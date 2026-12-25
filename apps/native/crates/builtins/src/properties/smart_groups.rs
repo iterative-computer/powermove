@@ -188,7 +188,6 @@ impl Properties {
         model: &Inspector,
         caller: Caller,
         intent: &Value,
-        time: f64,
     ) -> Result<Request, String> {
         let [selected] = model.selected_layers() else {
             return Err("Select one layer".into());
@@ -237,7 +236,6 @@ impl Properties {
             members: None,
             name: None,
             controls,
-            time,
         };
         Ok(Request::new(
             caller,

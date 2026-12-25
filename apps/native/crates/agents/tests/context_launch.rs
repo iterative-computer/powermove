@@ -39,7 +39,7 @@ impl ChatHost for RecordingModel {
     }
 }
 #[test]
-fn ordinary_provider_launch_receives_task_creative_response_and_authoring_guidance() {
+fn a_provider_launch_receives_the_persons_words_and_nothing_else() {
     let temp = support::Temp::new();
     let model = Arc::new(RecordingModel::default());
     let env = Environment {
@@ -84,29 +84,11 @@ fn ordinary_provider_launch_receives_task_creative_response_and_authoring_guidan
     let user_prompt = body.as_ref().unwrap()["messages"][1]["content"]
         .as_str()
         .unwrap();
-    for section in [
-        "TASK FOCUS",
-        "CREATIVE JUDGMENT",
-        "RESPONSE STYLE",
-        "BACKGROUND TESTING",
-        "TOOL RELIABILITY",
-        "EFFECT REQUESTS",
-        "NATIVE PANEL DESIGN",
-        "REVERSIBLE THEMES",
-    ] {
-        assert!(
-            user_prompt.contains(section),
-            "ordinary launch omitted {section}"
-        );
-    }
-    assert!(user_prompt.ends_with("Create an effect panel and theme"));
+    assert_eq!(user_prompt, "Create an effect panel and theme");
 }
 
-/// Aero brings its own instructions and project context (aero.rs): the CLI
-/// providers' brief, which names tools Aero does not have, never rides its
-/// prompt, so it is not resent on every model call (w119).
 #[test]
-fn an_aero_launch_receives_the_request_without_the_cli_brief() {
+fn an_aero_launch_receives_the_request_alone() {
     let temp = support::Temp::new();
     let (tx, rx) = std::sync::mpsc::channel();
     let tx = Mutex::new(tx);

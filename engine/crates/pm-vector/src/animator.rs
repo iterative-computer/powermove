@@ -40,8 +40,10 @@ pub enum Animator {
         angle: f64,
         center: Point,
     },
+    /// `center`: the point copies turn and scale about.
     Repeater {
         copies: u32,
+        center: Point,
         x: f64,
         y: f64,
         rotation: f64,
@@ -468,11 +470,23 @@ pub fn apply(path: &BezPath, animator: &Animator, time: f64) -> BezPath {
     }
 }
 
-pub fn repeat_transform(index: u32, x: f64, y: f64, rotation: f64, scale: f64) -> Affine {
+pub fn repeat_transform(
+    index: u32,
+    center: Point,
+    x: f64,
+    y: f64,
+    rotation: f64,
+    scale: f64,
+) -> Affine {
     let index = f64::from(index);
-    Affine::translate((x * index, y * index))
+    let turned = Affine::translate((x * index, y * index))
         * crate::path::rotate((rotation * index).to_radians())
-        * Affine::scale(libm::pow(scale / 100.0, index))
+        * Affine::scale(libm::pow(scale / 100.0, index));
+    if center == Point::ORIGIN {
+        turned
+    } else {
+        Affine::translate(center.to_vec2()) * turned * Affine::translate(-center.to_vec2())
+    }
 }
 
 #[cfg(test)]
@@ -575,7 +589,8 @@ mod tests {
 
     #[test]
     fn repeater_offsets_accumulate_with_scale_and_rotation() {
-        let transformed = repeat_transform(2, 10.0, 5.0, 45.0, 50.0) * Point::new(20.0, 0.0);
+        let transformed =
+            repeat_transform(2, Point::ORIGIN, 10.0, 5.0, 45.0, 50.0) * Point::new(20.0, 0.0);
         assert!(transformed.distance(Point::new(20.0, 15.0)) < 1e-6);
     }
 }

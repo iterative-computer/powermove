@@ -444,14 +444,39 @@ impl TimelineModel {
                 let tracks_mode = self.mode == TimelineMode::Tracks;
                 let margin = 1. / self.index.fps.max(1.);
                 let layers = if layers.is_empty() {
+                    // A group with a locked layer in it doesn't split, so its
+                    // other layers split by themselves. Any other group takes
+                    // everything in it along.
+                    let mut held = std::collections::HashSet::new();
+                    for l in self.index.layers.iter().filter(|l| l.effectively_locked) {
+                        let mut group = l.group.as_deref();
+                        while let Some(id) = group.filter(|id| held.insert(*id)) {
+                            group = self.index.layer(id).and_then(|g| g.group.as_deref());
+                        }
+                    }
+                    let taken = |l: &crate::Layer| {
+                        !l.effectively_locked
+                            && !held.contains(l.id.as_str())
+                            && time - l.from > margin + 1e-9
+                            && l.from + l.duration - time > margin + 1e-9
+                    };
+                    let with_group = |l: &crate::Layer| {
+                        let mut group = l.group.as_deref();
+                        for _ in 0..self.index.layers.len() {
+                            let Some(g) = group.and_then(|id| self.index.layer(id)) else {
+                                return false;
+                            };
+                            if g.kind == "group" && taken(g) {
+                                return true;
+                            }
+                            group = g.group.as_deref();
+                        }
+                        false
+                    };
                     self.index
                         .layers
                         .iter()
-                        .filter(|l| {
-                            !l.effectively_locked
-                                && time - l.from > margin + 1e-9
-                                && l.from + l.duration - time > margin + 1e-9
-                        })
+                        .filter(|l| taken(l) && !with_group(l))
                         .map(|l| l.id.clone())
                         .collect()
                 } else {

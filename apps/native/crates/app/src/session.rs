@@ -490,8 +490,6 @@ pub struct Controller {
     pub(crate) shortcut_asked: Option<String>,
     /// First run's Bring My Workspace waits for the project being created.
     pub(crate) workspace_after_open: bool,
-    /// First run's editor mash waits for the project being created.
-    pub(crate) mash_after_open: Option<serde_json::Value>,
     pub(crate) keymap_revision: Option<u64>,
     pub(crate) keymap_seen: Option<pm_model::Value>,
     pub(crate) shortcuts_page: serde_json::Value,
@@ -1991,7 +1989,6 @@ impl Controller {
             shortcut_recording: None,
             shortcut_asked: None,
             workspace_after_open: false,
-            mash_after_open: None,
             keymap_revision: None,
             keymap_seen: None,
             shortcuts_page: serde_json::Value::Null,
@@ -6539,27 +6536,13 @@ impl Controller {
                 };
                 self.run_layer_plan(plan, cx);
             }
-            // First run's Bring My Workspace / editor mash (onboarding handoffs):
-            // both need a project, so with none open a blank one comes first.
-            "firstRunWorkspace" | "firstRunInterfaceMash" => {
-                let mash = if cmd.name == "firstRunInterfaceMash" {
-                    let Some(m) = cmd.args.first().filter(|m| m.is_object()).cloned() else {
-                        return false;
-                    };
-                    Some(m)
-                } else {
-                    None
-                };
+            // First run's Bring My Workspace (onboarding's handoff): it needs a
+            // project, so with none open a blank one comes first.
+            "firstRunWorkspace" => {
                 if self.session.is_some() {
-                    match mash {
-                        Some(m) => self.send_interface_mash(m, window, cx),
-                        None => self.bring_workspace(window, cx),
-                    }
+                    self.bring_workspace(window, cx);
                 } else if let Some(library) = self.library(cx) {
-                    match mash {
-                        Some(m) => self.mash_after_open = Some(m),
-                        None => self.workspace_after_open = true,
-                    }
+                    self.workspace_after_open = true;
                     library.update(cx, |v, cx| {
                         let _ = v.controller.refresh();
                         let _ = v.controller.begin_new(

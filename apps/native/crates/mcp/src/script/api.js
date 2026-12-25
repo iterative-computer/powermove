@@ -8,6 +8,8 @@
   // What a script returns with its logs (pm_runtime_v8::OUTPUT_BYTES, w255:
   // 64 KB): the compact reads and pages are sized inside it.
   const RETURN_BYTES = 64 * 1024, RETURN_KB = RETURN_BYTES / 1024;
+  // A read over this comes back lean by default: what to act on.
+  const LEAN_BYTES = 8 * 1024;
   delete globalThis.__call;
   delete globalThis.__start;
   // Parallel reads: the host runs them off the script's thread and settles
@@ -22,7 +24,7 @@
   // this list may change the document and clears them (w247: three reels
   // read the timeline 739 times).
   const read = new Map();
-  const PURE = new Set(["get_timeline", "get_project_state", "probe_media", "transcribe_media", "media_waveform", "sample_media_frames", "list_media", "check_project", "render_frames", "script.state", "script.progress", "script.card", "script.show", "script.watch", "script.result", "script.skills", "media_contact_sheet", "list_commands", "get_panel_state", "get_panel_layout"]);
+  const PURE = new Set(["get_timeline", "get_project_state", "probe_media", "transcribe_media", "media_waveform", "sample_media_frames", "list_media", "check_project", "render_frames", "script.state", "script.code3d", "script.progress", "script.card", "script.show", "script.watch", "script.result", "script.skills", "media_contact_sheet", "list_commands", "get_panel_state", "get_panel_layout"]);
   const CACHED = new Set(["get_timeline", "get_project_state"]);
   Object.defineProperty(globalThis, "__settle", {
     value: (id, ok, text) => {
@@ -185,6 +187,24 @@
     const text = JSON.stringify(v) ?? "null";
     return text.length > 160 ? `${text.slice(0, 160)}…` : text;
   };
+  // What a 3D layer shows, in place of its whole stored scene node.
+  const OUTLINE_3D = {
+    clearcoatRoughness: 0.03, emissive: "#000000", emissiveIntensity: 1, ior: 1.5, opacity: 1, specular: 1, visible: true,
+    "light.angle": 45, "light.decay": 2, "light.penumbra": 0.4, "light.color": "#FFFFFF", "camera.near": 0.01, "camera.far": 1000, "camera.zoom": 1,
+    "environment.ambientColor": "#FFFFFF", "environment.exposure": 1,
+    "materialOptions.castsShadows": "on", "materialOptions.acceptsShadows": true, "materialOptions.acceptsLights": true, "materialOptions.appearsInReflections": true,
+  };
+  const outline3d = (kind, data) => {
+    if (kind === "light") return `3D ${data.light?.type ?? "sun"} light`;
+    if (kind === "camera") return `3D camera${data.environment?.background ? `, background ${data.environment.background}` : ""}`;
+    const o = data.object ?? {}, s = o.source ?? {};
+    for (const k of ["world", "fog", "terrain", "scatter"]) if (o[k]) return `3D ${k}${o[k].preset ? ` ${o[k].preset}` : ""}${o[k].model ? ` of ${o[k].model} on ${o[k].surface}` : ""}`;
+    if (s.code) return `3D model from code (${s.code.length} characters; pm.read3d reads it, pm.make3d changes it)`;
+    if (s.primitive) return `3D ${s.primitive} ${JSON.stringify(s.parameters ?? {})}`;
+    if (o.modeling) return `3D model, recipe ${JSON.stringify({ solid: o.modeling.solid }).slice(0, 300)}`;
+    if (s.mesh) return `3D mesh of ${Math.round((s.mesh.indices?.length ?? s.mesh.positions?.length ?? 0) / 3)} triangles`;
+    return `3D ${s.assetId ? `imported model ${s.assetId}` : s.nature ?? (s.lathe ? "turned shape" : "extruded shape")}`;
+  };
   const outlineLine = (l, item, names) => {
     const parts = [`${l.id} ${JSON.stringify(l.name)} ${l.type} ${num3(l.start)}–${num3(l.end)}`];
     const flags = [l.visible ? null : "hidden", l.locked ? "locked" : null, l.solo ? "solo" : null, l.group ? `in ${l.group}` : null, l.parent ? `parent ${l.parent}` : null].filter(Boolean);
@@ -200,7 +220,9 @@
     };
     const own = new Set(props.map((p) => p.path));
     const content = [];
-    for (const [key, raw] of Object.entries(item.content ?? {})) {
+    const studio = String(item.content?.definition ?? "").match(/^powermove\.3d\.(object|light|camera)$/)?.[1];
+    if (studio) content.push(outline3d(studio, item.content.data ?? {}));
+    for (const [key, raw] of studio ? [] : Object.entries(item.content ?? {})) {
       if (["asset", "w", "h", "fit"].includes(key) && l.asset) continue;
       if (own.has(`c.${key}`)) continue;
       const v = raw && typeof raw === "object" && !Array.isArray(raw) && "v" in raw ? raw.v : raw;
@@ -211,6 +233,8 @@
     const changed = [];
     for (const p of props) {
       if (effects.some((e) => p.path.startsWith(`${e.id}.`)) || p.path.startsWith("anchor.")) continue;
+      if (studio && !(p.keyframes ?? []).length && !p.expression && (p.value === OUTLINE_3D[p.path.replace(/^m\./, "")]
+        || p.path.startsWith("camera.target") && item.content.data?.camera?.autoOrient === "off")) continue;
       if ((p.keyframes ?? []).length) changed.push(`${p.path} ${keyed(p)}`);
       else if (p.expression) changed.push(`${p.path} expression ${outlineValue(p.expression)}`);
       else if (p.value !== (OUTLINE_DEFAULTS[p.path] ?? 0) && p.value !== null && p.value !== undefined) changed.push(`${p.path} ${outlineValue(p.value)}`);
@@ -668,6 +692,15 @@
       const r = call("edit_video", args);
       return r.clip ?? r;
     };
+    // A cut put back is cut again: ranges too short to take there are held,
+    // like any the gate holds, so the caller puts the first cut back.
+    const cutAgain = (args) => {
+      try { return video({ operation: "cut", ...args }); } catch (error) {
+        const why = String(error?.message ?? error);
+        if (!/nothing was cut/i.test(why)) throw error;
+        return { cut: [], cutIds: [], held: [{ range: args.ranges[0], note: why.slice(why.search(/nothing was cut/i)) }] };
+      }
+    };
     const waitFor = (tool, args) => {
       for (;;) {
         const r = call(tool, args);
@@ -949,7 +982,12 @@
       const colW = (W * (b.style.maxWidth ?? 80)) / 100, cx = W / 2 + (b.style.offsetX ?? 0);
       return { x0: cx - colW / 2, x1: cx + colW / 2, y0: b.y0 + dy, y1: b.y1 + dy };
     };
-    const safeZone = (W, H) => (H > W ? [H * 0.12, H * 0.75] : [H * 0.05, H * 0.95]);
+    // Where captions may sit: clear of what a vertical platform draws over
+    // its top 12% and bottom 20%.
+    const safeZone = (W, H) => (H > W ? [H * 0.12, H * 0.8] : [H * 0.05, H * 0.95]);
+    // Brow to mouth. In a close-up the face fills the frame, so captions
+    // may cross the chin, never this.
+    const faceCore = (q) => ({ ...q, y1: Math.round(q.y0 + 0.82 * (q.y1 - q.y0)) });
     // A face or inset is in a band when they overlap or come within `m` of
     // the height (1% to count as in it); a band moved clear keeps 3%.
     const bandHits = (r, list, H, m = 0.03) => list.some((q) => q.x0 < r.x1 && r.x0 < q.x1 && q.y0 - H * m < r.y1 && r.y0 < q.y1 + H * m);
@@ -1172,11 +1210,19 @@
     // The captions fitted into the largest clear stretch of the safe zone's
     // lower half when their band is too tall for it (w260: two lines at
     // 77 px needed 206 px under a face that left 178): on one line, or a
-    // size down to FIT_FLOOR of the style's, the largest that fits. Null when
-    // none does. { patch, y0 } with y0 the band's top.
+    // size down to FIT_FLOOR of the style's, the largest that fits. Under a
+    // close-up's chin that leaves tiny captions or none, so there they
+    // cross the chin (`chin`). Null when nothing fits. { patch, y0 } with
+    // y0 the band's top.
     const FIT_FLOOR = 0.6;
     const fitLower = (f, W, H, lo, hi) => {
-      const r0 = bandRect(f.st, W, H), m = H * CLEAR_MARGIN;
+      const under = fitUnder(f, W, H, lo, hi, CLEAR_MARGIN);
+      if (under && (under.patch.size ?? f.st.size) >= 0.85 * f.st.size) return under;
+      const over = fitUnder({ ...f, pf: f.pf.map((q) => ({ ...q, faces: q.faces.map(faceCore) })) }, W, H, lo, hi, CLEAR_MARGIN / 2);
+      return over && (over.patch.size ?? f.st.size) > (under?.patch.size ?? 0) ? { ...over, chin: true } : under;
+    };
+    const fitUnder = (f, W, H, lo, hi, margin) => {
+      const r0 = bandRect(f.st, W, H), m = H * margin;
       const obs = f.pf.flatMap((q) => [...q.faces, ...q.insets]).filter((q) => q.x0 < r0.x1 && r0.x0 < q.x1).map((q) => [q.y0 - m, q.y1 + m]).sort((a, b) => a[0] - b[0]);
       const free = [];
       let y = lo;
@@ -1237,10 +1283,9 @@
       })();
       const pl = asked && !asked.over.length ? { mode: "asked", dy: asked.dy }
         : band === "lower" ? bandPlan(facts, W, H, lo, hi, clear, lowerMost, null, true)[0] : clear ? { mode: "clear", dy: clear.dy[0] } : { mode: "fallback", dy: null };
-      // A locked lower band too tall for the room under the faces: the
-      // captions made to fit it rather than moved over the head (unlocked,
-      // a cue meeting a face glides off it instead).
-      const fit = band === "lower" && o.lock === true && pl.mode === "fallback" ? fitLower(facts[0], W, H, lo, hi) : null;
+      // A lower band too tall for the room under the faces: the captions
+      // made to fit it rather than left on a mouth or moved over the head.
+      const fit = band === "lower" && pl.mode === "fallback" ? fitLower(facts[0], W, H, lo, hi) : null;
       if (fit) {
         await one({ type: "edit_captions", target: layer, op: "style", style: fit.patch });
         Object.assign(st, fit.patch);
@@ -1249,13 +1294,13 @@
       const best = pl.mode === "clear" || pl.mode === "asked" || pl.mode === "fit" ? { dy: pl.dy, covered: 0 } : pl.mode === "lower" ? { dy: pl.dy, covered: null } : chooseBand(facts, band);
       const offsetY = Math.round((st.offsetY ?? 0) + best.dy);
       if (offsetY !== (st.offsetY ?? 0)) await one({ type: "edit_captions", target: layer, op: "style", style: { offsetY } });
-      const set = { baseY: H / 2, lock: o.lock === true, band, ...(pl.mode === "asked" ? { asked: true } : {}), ...(pl.mode === "lower" && o.lock !== true ? { lowerOnly: true } : {}) };
+      const set = { baseY: H / 2, lock: o.lock === true || fit !== null, band, ...(pl.mode === "asked" ? { asked: true } : {}), ...(pl.mode === "lower" && o.lock !== true ? { lowerOnly: true } : {}) };
       safeStateSet(placeKey(layer), set);
       const placed = await placeCuesByFace(layer, set);
       const r = bandRect({ ...st, offsetY }, W, H);
       const protection = o.protect === false ? null : await protectCaptions(layer).catch(() => null);
       return { layer, ...(protection ? { protection } : {}), band: [Math.round(r.y0), Math.round(r.y1)], placed: `one band at ${Math.round(r.y0)}–${Math.round(r.y1)} px (${Math.round((100 * r.y0) / H)}–${Math.round((100 * r.y1) / H)}% of the height)${set.lock ? ", locked: every cue stays there" : ""}`,
-        locked: set.lock, ...(best.covered !== null ? { covered: best.covered } : {}), ...(pl.mode === "lower" ? { lowerBand: { clearFor: pl.clearFor, note: "No band in the lower half clears every face and inset: the lower band clear of them for most of the captions, where a cue meeting a face moves within the safe zone's lower half." } } : {}), ...(pl.mode === "asked" ? { asked: "kept where asked: it overlaps no face or inset" } : {}), ...(pl.mode === "fit" ? { fitted: { ...fit.patch, note: `The lower band at ${Math.round(captionBand(captionStyleOf(d), H).y1 - captionBand(captionStyleOf(d), H).y0)} px didn't fit the ${Math.round(fit.stretch[1] - fit.stretch[0])} px clear under the faces: the captions fit it${fit.patch.maxLines === 1 ? " on one line" : ""}${fit.patch.size ? ` at ${fit.patch.size} px` : ""}.` } } : {}), ...(pl.mode === "clear" ? { clear: true, clearance: clear.clearance[0], ...(askedTop !== null && Math.abs(r.y0 - askedTop) > 1 ? { askedMoved: `the band asked at ${Math.round(askedTop)}–${Math.round(askedTop + (r.y1 - r.y0))} px overlaps ${asked?.over.map((q) => `${Math.round(q.x0)},${Math.round(q.y0)}–${Math.round(q.x1)},${Math.round(q.y1)}`).join("; ") || "a face or inset"}: it sits at ${Math.round(r.y0)} px, the nearest clear place` } : {}) } : {}), movedCues: placed.moved, ...(placed.over.length ? { over: placed.over } : {}) };
+        locked: set.lock, ...(best.covered !== null ? { covered: best.covered } : {}), ...(pl.mode === "lower" ? { lowerBand: { clearFor: pl.clearFor, note: "No band in the lower half clears every face and inset: the lower band clear of them for most of the captions, where a cue meeting a face moves within the safe zone's lower half." } } : {}), ...(pl.mode === "asked" ? { asked: "kept where asked: it overlaps no face or inset" } : {}), ...(pl.mode === "fit" ? { fitted: { ...fit.patch, note: `The lower band at ${Math.round(captionBand(captionStyleOf(d), H).y1 - captionBand(captionStyleOf(d), H).y0)} px didn't fit the ${Math.round(fit.stretch[1] - fit.stretch[0])} px clear under the faces: the captions fit it${fit.chin ? " over the chin, under the mouth" : ""}${fit.patch.maxLines === 1 ? " on one line" : ""}${fit.patch.size ? ` at ${fit.patch.size} px` : ""}.` } } : {}), ...(pl.mode === "clear" ? { clear: true, clearance: clear.clearance[0], ...(askedTop !== null && Math.abs(r.y0 - askedTop) > 1 ? { askedMoved: `the band asked at ${Math.round(askedTop)}–${Math.round(askedTop + (r.y1 - r.y0))} px overlaps ${asked?.over.map((q) => `${Math.round(q.x0)},${Math.round(q.y0)}–${Math.round(q.x1)},${Math.round(q.y1)}`).join("; ") || "a face or inset"}: it sits at ${Math.round(r.y0)} px, the nearest clear place` } : {}) } : {}), movedCues: placed.moved, ...(placed.over.length ? { over: placed.over } : {}) };
     };
     // Contrast protection (w260: cinematic captions were faint
     // over a grey jacket). The picture under the band is read per video
@@ -1361,9 +1406,9 @@
     // footage, inside the frame's safe zone (w232: captions sat on the chin
     // or far above the face, and reels.make only noted it): below the face
     // box first, then one line between the face and an inset, a column
-    // beside the inset, or above the face; of those that clear everything,
-    // the one whose words fit at the largest size (below preferred). When
-    // none clears the faces, it clears the insets alone and says so.
+    // beside the inset, or above the face (when lower down they'd be tiny); of
+    // those that clear everything, the one whose words fit at the largest
+    // size. When none clears the faces, it clears the insets alone and says so.
     const captionsClearOf = async (layer, clips) => {
       const comp = openComp();
       const { insets, faces: allFaces } = await insetsOver(clips);
@@ -1374,7 +1419,7 @@
         try {
           const st = captionStyleOf(await getLayers(layer));
           const H = comp.height, b = captionBand(st, H);
-          const [lo, hi] = H > comp.width ? [H * 0.12, H * 0.75] : [H * 0.05, H * 0.95];
+          const [lo, hi] = safeZone(comp.width, H);
           // …inside the platform's safe zone all the same.
           const by = b.y1 > hi ? hi - b.y1 : b.y0 < lo ? lo - b.y0 : 0;
           if (Math.abs(by) >= 1) {
@@ -1394,13 +1439,14 @@
       const st0 = captionStyleOf(d);
       const cues = await pm.captions.cues(layer);
       const margin = H * 0.03, side = W * 0.06;
-      const [lo, hi] = H > W ? [H * 0.12, H * 0.75] : [H * 0.05, H * 0.95];
+      const [lo, hi] = safeZone(W, H);
       const rect = (patch) => {
         const b = captionBand({ ...st0, ...patch }, H);
         const colW = (W * (b.style.maxWidth ?? 80)) / 100, cx = W / 2 + (b.style.offsetX ?? 0);
         return { x0: cx - colW / 2, x1: cx + colW / 2, y0: b.y0, y1: b.y1 };
       };
-      const hit = (r, list) => list.filter((q) => q.x0 < r.x1 && r.x0 < q.x1 && q.y0 - margin < r.y1 && r.y0 < q.y1 + margin);
+      // A band placed at an edge lands within a pixel of it (offsetY is whole).
+      const hit = (r, list) => list.filter((q) => q.x0 < r.x1 && r.x0 < q.x1 && q.y0 - margin < r.y1 - 1 && r.y0 + 1 < q.y1 + margin);
       const inSafe = (r) => r.y0 >= lo - 1 && r.y1 <= hi + 1;
       const box = (r) => `${Math.round(r.x0)},${Math.round(r.y0)}–${Math.round(r.x1)},${Math.round(r.y1)}`;
       const now = rect({});
@@ -1417,14 +1463,14 @@
       const extra = 2 * (st0.stroke ?? 0) + (st0.box ? 2 * (st0.boxPadding ?? 0) : 0);
       const slots = [];
       if (fBot !== null) slots.push({ where: "below the face", rank: 1, y0: fBot + margin, y1: hi, anchor: "top" });
-      if (fTop !== null) slots.push({ where: "above the face", rank: 0.9, y0: lo, y1: fTop - margin, anchor: "bottom" });
+      if (fTop !== null) slots.push({ where: "above the face", rank: FIT_FLOOR, y0: lo, y1: fTop - margin, anchor: "bottom" });
       if (!faces.length && insets.length) {
         const iTop = Math.min(...insets.map((q) => q.y0)), iBot = Math.max(...insets.map((q) => q.y1));
         slots.push({ where: "above the inset", rank: 1, y0: lo, y1: iTop - margin, anchor: "bottom" }, { where: "below the inset", rank: 0.95, y0: iBot + margin, y1: hi, anchor: "top" });
       }
       const fullCol = { x0: W / 2 + (st0.offsetX ?? 0) - (W * (st0.maxWidth ?? 80)) / 200, x1: W / 2 + (st0.offsetX ?? 0) + (W * (st0.maxWidth ?? 80)) / 200 };
       const options = [];
-      for (const sl of slots) {
+      const fill = (slots, faces) => { for (const sl of slots) {
         const ways = [];
         const crossing = insets.filter((q) => q.x0 < fullCol.x1 && fullCol.x0 < q.x1 && q.y0 - margin < sl.y1 && sl.y0 < q.y1 + margin);
         if (!crossing.length) ways.push({ col: {}, y0: sl.y0, y1: sl.y1, how: "" });
@@ -1452,6 +1498,13 @@
             options.push({ patch, size, score: size * sl.rank * (lines === 1 ? 0.97 : 1), where: `${sl.where}${lines === 1 && lines !== (st0.maxLines ?? 2) ? ", on one line" : ""}${w.how}`, r });
           }
         }
+      } };
+      fill(slots, faces);
+      // A close-up leaves tiny captions under the chin: they cross it, under
+      // the mouth, rather than sit over the head.
+      if (faces.length && !options.some((x) => x.size >= 0.85 * st0.size && !x.where.startsWith("above"))) {
+        const cores = faces.map(faceCore);
+        fill([{ where: "over the chin, under the mouth", rank: 1, y0: Math.max(...cores.map((f) => f.y1)) + margin, y1: hi, anchor: "top" }], cores);
       }
       if (options.length) {
         const best = options.sort((x, y) => y.score - x.score)[0];
@@ -1484,12 +1537,11 @@
         const n = Math.max(1, Math.min(48, o.count ?? 5));
         return Array.from({ length: n }, (_, i) => ms(n === 1 ? (a + b) / 2 : a + ((b - a) * (i + 0.5)) / n));
       };
-      const span = o.span ?? (clip ? [clip.from, clip.from + clip.duration] : null);
+      const span = o.span ?? (clip ? [clip.from, clip.from + clip.duration] : target === "composition" ? [0, openComp().duration] : null);
       const times = o.at !== undefined ? (Array.isArray(o.at) ? o.at : [o.at]) : span ? across(span[0], span[1]) : null;
       if (times && !times.every((t) => typeof t === "number" && Number.isFinite(t))) fail(`${usage} Got at ${JSON.stringify(o.at)}.`);
       let frames;
       if (target === "composition" || (clip && !o.source)) {
-        if (!times) fail(usage);
         frames = [];
         for (let i = 0; i < times.length; i += 5) frames.push(...(call("render_frames", { times: times.slice(i, i + 5), measure: region }).measured ?? []));
       } else {
@@ -1520,7 +1572,7 @@
           return out;
     };
     // Tinted preview boxes over the whole composition, on top: the vertical
-    // platform's unsafe top 12% and bottom 25% (red), each captions band
+    // platform's unsafe top 12% and bottom 20% (red), each captions band
     // (yellow) and, for "captions", the faces and insets (blue).
     const previewOverlay = async (kind, times) => {
       // Only what shows at the frames asked for (w238: 121 boxes for three
@@ -1538,8 +1590,8 @@
       };
       if (H > W) {
         await box("unsafe top", 0, 0, W, 0.12 * H, "#FF3B30", 30);
-        await box("unsafe bottom", 0, 0.75 * H, W, H, "#FF3B30", 30);
-        legend.push("the platform's unsafe top 12% and bottom 25% in red");
+        await box("unsafe bottom", 0, 0.8 * H, W, H, "#FF3B30", 30);
+        legend.push("the platform's unsafe top 12% and bottom 20% in red");
       } else {
         await box("unsafe edge", 0, 0, W, 0.05 * H, "#FF3B30", 30);
         await box("unsafe edge", 0, 0.95 * H, W, H, "#FF3B30", 30);
@@ -1623,7 +1675,8 @@
       }
       return {
         ...layer(s),
-        properties: props.map((p) => ({ path: p.path, value: p.value, keyframes: (p.keyframes ?? []).map((k) => ({ time: k.compositionTime ?? k.time, value: k.value })), expression: p.expression ?? null })),
+        // A list, and each property under its own path too.
+        properties: ((all) => Object.assign(all, Object.fromEntries(all.map((p) => [p.path, p]))))(props.map((p) => ({ path: p.path, value: p.value, keyframes: (p.keyframes ?? []).map((k) => ({ time: k.compositionTime ?? k.time, value: k.value })), expression: p.expression ?? null }))),
         // Each effect's parameters as set now (w259: an agent could change
         // a look but not read what it was): keyed ones say so in `animated`.
         effects: (item.effects ?? []).map((e) => {
@@ -2862,15 +2915,15 @@
     // The best window for one framing: the picture's crop (source
     // fractions) at a zoom past the fill, its centre, and what it costs.
     // `zoom` fixed (a punch-in on its shot's framing) or searched up to
-    // REFRAME_MAX_ZOOM; `cv` fixed keeps the height a pan holds.
-    const solveWindow = ({ W, H, vw, vh, face, places, graphics, zoom, cv: cvFixed, prefer }) => {
+    // REFRAME_MAX_ZOOM; `cu`, `cv` fixed keep a place (a pan's height).
+    const solveWindow = ({ W, H, vw, vh, face, places, graphics, zoom, cu: cuFixed, cv: cvFixed, prefer }) => {
       const s0 = Math.max(W / vw, H / vh);
       const zooms = zoom ? [zoom] : Array.from({ length: Math.round((REFRAME_MAX_ZOOM - 1) / 0.04) + 1 }, (_, i) => 1 + i * 0.04);
       const keep = [...places.map((p) => ({ box: p.box, weight: 40, kind: "text" })), ...graphics.map((b) => ({ box: b, weight: 25, kind: "graphic" }))];
       let best = null;
       for (const z of zooms) {
         const s = s0 * z, cw = Math.min(1, W / (vw * s)), ch = Math.min(1, H / (vh * s));
-        const us = cw >= 1 - 1e-9 ? [0.5] : Array.from({ length: 49 }, (_, i) => cw / 2 + ((1 - cw) * i) / 48);
+        const us = cuFixed !== undefined ? [Math.min(1 - cw / 2, Math.max(cw / 2, cuFixed))] : cw >= 1 - 1e-9 ? [0.5] : Array.from({ length: 49 }, (_, i) => cw / 2 + ((1 - cw) * i) / 48);
         const vs = cvFixed !== undefined ? [Math.min(1 - ch / 2, Math.max(ch / 2, cvFixed))] : ch >= 1 - 1e-9 ? [0.5] : Array.from({ length: 25 }, (_, i) => ch / 2 + ((1 - ch) * i) / 24);
         for (const cu of us) for (const cv of vs) {
           const win = [cu - cw / 2, cv - ch / 2, cu + cw / 2, cv + ch / 2];
@@ -2910,6 +2963,13 @@
       const PW = vw * w.scale, PH = vh * w.scale;
       return { scale: Number((100 * w.scale).toFixed(3)), x: Number((W / 2 - (w.cu - 0.5) * PW).toFixed(2)), y: Number((H / 2 - (w.cv - 0.5) * PH).toFixed(2)) };
     };
+    // Under a camera that never moves, bits of the room (a picture frame, a
+    // shelf) stay put just like a logo does, and framing round them dropped
+    // punch-ins and pushed the speaker off centre. A logo sits by an edge.
+    const overlaid = (g) => {
+      const x = (g[0] + g[2]) / 2, y = (g[1] + g[3]) / 2;
+      return area(g) >= 0.001 && Math.min(x, 1 - x, y, 1 - y) < 0.17;
+    };
     // The plan for one shot: its window at the fill's zoom (and for a pan,
     // where it goes frame to frame), from what its frames hold.
     const shotPlan = async (asset, a, b, W, H, vw, vh, extraGraphics) => {
@@ -2930,7 +2990,7 @@
       for (const [y0, y1, reach] of bands) if (!places.some((p) => p.changing && p.box[1] <= y0 + 1e-3 && p.box[3] >= y1 - 1e-3)) places.push({ box: [0, y0, 1, y1], share: 1, changing: true, band: true, ...(reach ? { reach } : {}) });
       const graphics = [];
       for (const g of [...read.graphics, ...extraGraphics]) {
-        if (places.some((p) => area(meet(p.box, g)) > 0.6 * area(g))) continue;
+        if (!overlaid(g) || places.some((p) => area(meet(p.box, g)) > 0.6 * area(g))) continue;
         const same = graphics.find((h) => area(meet(h, g)) > 0.5 * Math.min(area(h), area(g)));
         if (same) Object.assign(same, [Math.min(same[0], g[0]), Math.min(same[1], g[1]), Math.max(same[2], g[2]), Math.max(same[3], g[3])]);
         else graphics.push([...g]);
@@ -3202,10 +3262,19 @@
           let win = plan.base;
           if (level > 1.001) {
             const z = Math.min(REFRAME_MAX_ZOOM * 1.15, plan.base.zoom * level);
-            const punched = solveWindow({ W, H, vw, vh, face: plan.face, places: plan.places, graphics: plan.graphics, zoom: z });
+            // Zoomed about the face, so it stays where the wide framing has
+            // it across the cut (solved again, the face jumped sideways);
+            // up or down only when the head doesn't fit there.
+            const g = plan.base, f = plan.face, k = g.zoom / z;
+            const about = (c, at) => at + (c - at) * k;
+            const cu = about(g.cu, f ? (f[0] + f[2]) / 2 : g.cu), cv = about(g.cv, f ? f[1] + 0.42 * (f[3] - f[1]) : g.cv);
+            const holds = (w) => w && w.cuts.length <= g.cuts.length && (w.headIn || !g.headIn);
+            const same = { W, H, vw, vh, face: f, places: plan.places, graphics: plan.graphics, zoom: z, cu };
+            const pinned = solveWindow({ ...same, cv });
+            const punched = holds(pinned) ? pinned : solveWindow(same);
             // A punch-in that would cut text or a graphic the shot's framing
             // keeps whole isn't made (the piece keeps its shot's framing).
-            if (punched && punched.cuts.length <= plan.base.cuts.length && (punched.headIn || !plan.base.headIn)) win = punched; else level = 1;
+            if (holds(punched)) win = punched; else level = 1;
           }
           // Shown whole over a blurred fill: asked, or a faceless shot whose
           // text or graphics no fill framing keeps whole or out.
@@ -3394,7 +3463,7 @@
         skipped.push({ range: [s, e], why: "under one frame once kept off the words around it" });
         return false;
       });
-      const all = strips().filter((x) => (x.type === "video" || x.type === "audio") && !x.group);
+      const all = strips().filter((x) => (x.type === "video" || x.type === "audio") && !x.group && !isFill(x.id));
       const byClip = new Map();
       for (const { s, e, note } of pieces) {
         // Split [s, e] across every overlapping clip along the timeline (e.g.
@@ -3567,7 +3636,7 @@
           const host = strips().find((y) => y.assetId === strip.assetId && y.type === strip.type && typeof y.sourceIn === "number" && y.sourceIn <= k.a + 1e-6 && (y.sourceOut ?? y.sourceIn + y.duration * (y.speed ?? 1)) >= k.b - 1e-6);
           if (!host) { row.verdict = "held when cut again: no clip plays it now"; continue; }
           const sp = host.speed ?? 1, comp = (t) => host.from + (t - host.sourceIn) / sp;
-          const rr = video({ operation: "cut", layerId: host.id, ranges: [[comp(k.a), comp(k.b)]], words: it.words.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [it.noteFor(k, comp, sp)] });
+          const rr = cutAgain({ layerId: host.id, ranges: [[comp(k.a), comp(k.b)]], words: it.words.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [it.noteFor(k, comp, sp)] });
           if (!(rr.cut ?? []).length) { row.verdict = `held when cut again: ${String((rr.held ?? [])[0]?.note ?? "").replace(/\.+$/, "")}`; continue; }
           cutId = (rr.cutIds ?? [])[0] ?? null;
           c = cutsAt().find((x) => x.id === cutId);
@@ -3600,7 +3669,7 @@
     const cutSig = () => (call("get_timeline", { limit: 1, cuts: true }).cuts ?? []).map((c) => `${c.id}@${c.time}`).join(",");
     // The clips that play media, in time order (one asset, or all).
     const playing = (asset) => strips()
-      .filter((x) => (x.type === "video" || x.type === "audio") && x.assetId && (!asset || x.assetId === asset) && x.visible !== false && typeof x.sourceIn === "number")
+      .filter((x) => (x.type === "video" || x.type === "audio") && x.assetId && (!asset || x.assetId === asset) && x.visible !== false && typeof x.sourceIn === "number" && !isFill(x.id))
       .sort((a, b) => a.from - b.from);
     // The parts of a source range [a, b] that still play, one per piece (the
     // pictures' pieces when the media has them: a linked sound piece is cut
@@ -3815,11 +3884,13 @@
       // The out edge not asked about stays on the media it cut at (w261:
       // the join's composition time sat a frame off it, and the edge moved).
       const keepOut = host.sourceIn <= wasA + 1e-6 ? comp(wasA) : Math.max(host.from, at);
-      const r = video({ operation: "cut", layerId: host.id, ranges: [[moved[0] ? comp(sa) : keepOut, comp(sb)]], words: holding.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [note] });
+      // Held or refused: the cut goes back where it was, exactly, with its id.
+      const asItWas = () => video({ operation: "cut", layerId: host.id, ranges: [[comp(wasA), comp(wasB)]], notes: [{ ...note, exact: true, pin: [true, true] }] });
+      let r;
+      try { r = cutAgain({ layerId: host.id, ranges: [[moved[0] ? comp(sa) : keepOut, comp(sb)]], words: holding.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [note] }); } catch (error) { asItWas(); throw error; }
       const toSrc = (t) => Number((host.sourceIn + (t - host.from) * speed).toFixed(3));
       if (!(r.cut ?? []).length) {
-        // Held: the cut goes back where it was, exactly, with its id.
-        video({ operation: "cut", layerId: host.id, ranges: [[comp(wasA), comp(wasB)]], notes: [{ ...note, exact: true, pin: [true, true] }] });
+        asItWas();
         return { adjusted: false, id, source: c.source, why: (r.held ?? [])[0]?.note ?? "The gate held the new edges.", held: r.held ?? [], stillClipped: true };
       }
       let [x, y] = r.cut[0];
@@ -4071,6 +4142,15 @@
       const dissolved = pieces.some((x) => isObj(all.get(x.id)?.transitions?.out));
       const choice = !punched && dissolved ? { punchIn: false } : {};
       try {
+        // Punch-ins laid before come off first (the framing of the nearest
+        // piece they were made from), or a second round scales them again.
+        const framings = pieces.map((x) => TRANSFORM.map((path) => all.get(x.id)?.properties.find((y) => y.path === path)).map((y) => (y && typeof y.value === "number" && !y.keyframes.length && !y.expression ? y.value : NaN)));
+        const back = [];
+        framings.forEach((f, i) => {
+          const from = framings.map((g, j) => [Math.abs(i - j), g]).filter(([, g]) => Math.abs(f[0] - g[0] * PUNCH / 100) < 0.05 && Math.abs(f[1] - g[1] * PUNCH / 100) < 0.05).sort((a, b) => a[0] - b[0])[0]?.[1];
+          if (from) TRANSFORM.forEach((path, j) => back.push({ type: "set_property", target: pieces[i].id, path, value: from[j], mode: "static" }));
+        });
+        if (back.length) await edit(back);
         const h = await hideJoins(pieces[0], pieces, { shots: [], fps, ...choice });
         return { relaid: true, punchedIn: h.punchedIn?.length ?? 0, dissolved: h.dissolved?.length ?? 0, ...(choice.punchIn === false ? { kept: "dissolves, as the other joins (no punch-ins)" } : {}) };
       } catch (e) { return { relaid: false, why: String(e?.message ?? e) }; }
@@ -4781,7 +4861,7 @@
       // running). A word a cut removes is in neither (w261: listing them
       // apart read as the edit still holding a removed "know,").
       const shown = out.filter((w) => !w.cut);
-      return { words: shown, text: shown.map((w) => w.text).join(" "), duration: call("get_timeline", { limit: 1 }).duration ?? 0, ...(unheard.length ? { unheard: unheard.map((w) => ({ index: w.index, text: w.text, start: w.start, confidence: "low", why: `not heard when the joins were listened to (${w.listened}): the transcript's time for it may hold another word's sound or quiet; it stays in the text, low-confidence` })) } : {}) };
+      return { text: shown.map((w) => w.text).join(" "), duration: call("get_timeline", { limit: 1 }).duration ?? 0, words: shown, ...(unheard.length ? { unheard: unheard.map((w) => ({ index: w.index, text: w.text, start: w.start, confidence: "low", why: `not heard when the joins were listened to (${w.listened}): the transcript's time for it may hold another word's sound or quiet; it stays in the text, low-confidence` })) } : {}) };
     };
     // The nearest quiet either side of a source moment (within 0.75 s).
     const quietNear = (q, t) => {
@@ -4970,6 +5050,7 @@
       return [Math.min(Math.max(fx, xa), xb), Math.min(Math.max(fy, ya), yb)];
     };
     // Each join between a clip's pieces, hidden per its measured jump.
+    const PUNCH = 112;
     const hideJoins = async (s, pieces, o) => {
       const { fps } = o;
       const r3 = (x) => (typeof x === "number" ? Number(x.toFixed(3)) : null);
@@ -4984,7 +5065,7 @@
       if (!pairs.length) return out;
       const opts = typeof o.punchIn === "object" && o.punchIn ? o.punchIn : {};
       let allowPunch = o.punchIn !== false;
-      const scale = opts.scale ?? 112;
+      const scale = opts.scale ?? PUNCH;
       if (!(scale > 100 && scale <= 130)) fail(`punchIn.scale is a percentage, 101–130 (110–115 is usual); got ${scale}.`);
       // Insets baked into the footage stay whole: the punch-in scales about
       // a point that keeps them in frame, or isn't made at all.
@@ -5010,6 +5091,10 @@
       const all = strips();
       const order = new Map(all.map((x, i) => [x.id, i]));
       // Other media over the cut (an inset, b-roll), above the piece.
+      // A piece with a title card (or another section kept whole) in it plays
+      // at its own framing: a punch-in would push in on the card too.
+      const whole = o.whole ?? (await programmeOf(s.assetId, {})).spans;
+      const cardIn = (x) => whole.find((w) => w.kind !== "music" && w.end > x.sourceIn + 1 / fps && w.start < x.sourceOut - 1 / fps);
       const cutaway = (b) => all.some((x) => (order.get(x.id) ?? 0) < (order.get(b.id) ?? 0) && (x.type === "video" || x.type === "image") && x.assetId && x.assetId !== s.assetId
         && x.visible !== false && x.from <= b.from + 1e-3 && x.from + x.duration >= b.from - 1e-3);
       let level = 0, lastChange = pieces[0].from, focus = null;
@@ -5021,7 +5106,13 @@
         const fj = m ? faceJumpOf(m.faces?.[0], m.faces?.[1]) : null;
         const shift = m && typeof m.shift === "number" ? m.shift : null, change = m && typeof m.change === "number" ? m.change : null;
         if (m) Object.assign(row, { faceJump: r3(fj), shift: r3(shift), change: r3(change) });
-        if (p.shot) why = "a shot change (shots)";
+        const card = cardIn(p.b);
+        if (card && level) {
+          did = "punch-out";
+          why = `back out: the next piece holds a section kept whole (${card.kind})`;
+          level = 0;
+          lastChange = p.b.from;
+        } else if (p.shot) why = "a shot change (shots)";
         else if (!p.butts) why = "the pieces don't meet";
         else if (cutaway(p.b)) why = "it lands under a cutaway (other media plays over it)";
         else if (change !== null && change >= JOIN_NEW_SHOT && (fj === null || fj >= 1)) why = `the picture changes wholesale (change ${r3(change)}): a new shot, no jump`;
@@ -5046,11 +5137,12 @@
           // only where that is quiet (no word and no sound in the handles).
           const frames = small && (fj ?? 0) < 0.08 && (shift ?? 0) < 0.02 ? 2 : small ? 3 : 4;
           const quietHandles = handlesQuiet(p.a, p.b, frames, o);
-          if (out.dissolveId && change !== null && quietHandles && (small || !allowPunch || held < JOIN_MIN_SHOT)) {
+          if (out.dissolveId && change !== null && quietHandles && (small || !allowPunch || card || held < JOIN_MIN_SHOT)) {
             did = "dissolve";
-            why = small ? `the head barely moves on a static frame (${what})` : !allowPunch ? `${what}; no punch-ins asked, so a dissolve softens it` : `${what}, but a punch here would hold the last framing only ${r3(held)} s`;
+            why = card ? `${what}; the next piece holds a section kept whole (${card.kind}), so a dissolve softens it` : small ? `the head barely moves on a static frame (${what})` : !allowPunch ? `${what}; no punch-ins asked, so a dissolve softens it` : `${what}, but a punch here would hold the last framing only ${r3(held)} s`;
             row.frames = frames;
-          } else if (allowPunch) {
+          } else if (card) why = `${what}; the next piece holds a section kept whole (${card.kind}), so no punch-in`;
+          else if (allowPunch) {
             did = level ? "punch-out" : "punch-in";
             const face = (m?.faces?.[1] ?? [])[0];
             why = did === "punch-in" ? `${what}: a ${scale}% punch-in${face ? " on the face" : ""}` : `${what}: back out to the wide framing`;
@@ -5114,7 +5206,8 @@
     // read hears it: a piece whose voice sits 4 dB or more off the clip's
     // typical level, with a step at its join, is evened with clip gain
     // (at most 6 dB); a room-tone or tone step is bridged with a 2-frame
-    // crossfade of the clip's own air either side.
+    // crossfade of the clip's own air either side. A piece holding a section
+    // kept whole (a card's music) is only eased next to the join.
     const JOIN_LEVEL_FIX_DB = 4, JOIN_GAIN_MAX_DB = 6;
     // A voice step at one join this big (dB) is eased there (JOIN_RAMP_HOLD s
     // at the new level next to the join, JOIN_RAMP s back to the piece's own).
@@ -5149,7 +5242,7 @@
       };
       const stepped = (id) => mine.some((j) => (j.outLayer === id || j.inLayer === id) && Math.abs(j.audio?.levelJumpDb ?? 0) >= JOIN_LEVEL_FIX_DB);
       if (typical !== null) {
-        const off = pieces.filter((x) => levelOf.has(x.id) && Math.abs(levelOf.get(x.id) - typical) >= JOIN_LEVEL_FIX_DB && stepped(x.id));
+        const off = pieces.filter((x) => levelOf.has(x.id) && !o.whole.some((w) => w.end > x.sourceIn && w.start < x.sourceOut) && Math.abs(levelOf.get(x.id) - typical) >= JOIN_LEVEL_FIX_DB && stepped(x.id));
         if (off.length) {
           for (const d of await gainLayers(off.map((x) => x.id))) {
             const path = d.type === "audio" ? "c.gain" : "c.audioGain";
@@ -6173,7 +6266,7 @@
             if (!host) return { held: { note: "no clip plays that part of the media now" } };
             const sp = host.speed ?? 1, comp = (t) => host.from + (t - host.sourceIn) / sp;
             const toSrc = (t) => Number((host.sourceIn + (t - host.from) * sp).toFixed(3));
-            const rr = video({ operation: "cut", layerId: host.id, ranges: [[comp(k.a), comp(k.b)]], words: words.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [candNote(p, k, comp, sp)] });
+            const rr = cutAgain({ layerId: host.id, ranges: [[comp(k.a), comp(k.b)]], words: words.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [candNote(p, k, comp, sp)] });
             if (!(rr.cut ?? []).length) return { held: (rr.held ?? [])[0] ?? { note: "the gate held it" } };
             return { id: (rr.cutIds ?? [])[0] ?? null, source: [toSrc(rr.cut[0][0]), toSrc(rr.cut[0][1])], sameWord: (rr.sameWord ?? [])[0] ?? null };
           };
@@ -6351,13 +6444,13 @@
       // `punchIn: false`: no punch-ins (dissolves only); `jumpCuts: false`:
       // cuts only.
       const hidden = s.type === "video" && o.jumpCuts !== false
-        ? await hideJoins(s, pieces, { shots: o.shots ?? prog.shotChanges, punchIn: o.punchIn, fps, speed, words, q })
+        ? await hideJoins(s, pieces, { shots: o.shots ?? prog.shotChanges, whole: prog.spans, punchIn: o.punchIn, fps, speed, words, q })
         : { joins: [], jumps: [], punchedIn: [], dissolved: [], skipped: 0, scale: null };
       const { jumps, punchedIn, skipped } = hidden;
       // The sound at each join (w236): a level step between pieces is
       // evened with clip gain; a room-tone or tone step is bridged with a
       // short crossfade (the clip's own air either side).
-      const sound = gated && o.sound !== false && pieces.length > 1 ? await smoothJoins(s, pieces, hidden, { fps, speed, words, q }) : null;
+      const sound = gated && o.sound !== false && pieces.length > 1 ? await smoothJoins(s, pieces, hidden, { whole: prog.spans, fps, speed, words, q }) : null;
       const shortest = pieces.reduce((m, x) => Math.min(m, x.duration), Infinity);
       // What each range takes now (an edge widened or moved since the cut),
       // and the total from the committed timeline: what this clip's pieces
@@ -6410,6 +6503,27 @@
           (shortKept.length ? ` ${shortKept.length} short piece${shortKept.length === 1 ? " holds a word" : "s hold words"} you kept, left short rather than after a long pause (shortKept).` : "") +
           (joinedKept.length ? ` ${joinedKept.map((x) => `"${x.text}"`).join(", ")} said in one breath with a filler ${joinedKept.length === 1 ? "was" : "were"} kept: a conjunction carries the sentence (joinedKept; name it in a cut to take it).` : "") +
           (review.some((x) => x.held) ? ` Held cuts stay in the project until settled or dismissed (pm.cuts.held()).` : "") + reviewNote() + audioNote,
+      };
+    };
+
+    // What a script gets of a long clean-up, unless it asks for `full`: every
+    // cut, what still needs a decision, and only the joins something was
+    // done to or heard at. The measures behind them filled 20 KB of an
+    // agent's read.
+    const leanTighten = (r, o) => {
+      if (o?.full || !r.ranges || JSON.stringify(r).length <= LEAN_BYTES) return r;
+      const { jumps, joins, sound, folded, joinedTaken, ...rest } = r;
+      const bad = (x) => x.heard && x.heard !== "clean";
+      return {
+        ...rest,
+        ranges: r.ranges.map(({ start, end, compStart, compEnd, edges, leave, paced, restart, ...x }) => ({
+          ...Object.fromEntries(Object.entries(x).filter(([k, v]) => v !== null && v !== "" && !(k === "reason" && x.kind === "pause"))),
+          ...(restart ? { restart: { won: restart.won, does: restart.does, ...(bad(x) ? { tried: restart.tried } : {}) } } : {}),
+        })),
+        joins: (joins ?? []).filter((j) => j.did !== "none").map(({ at, did, pieces }) => ({ at, did, pieces })),
+        ...(sound?.some((j) => j.did.length) ? { sound: sound.filter((j) => j.did.length).map(({ at, did }) => ({ at, did })) } : {}),
+        ...(folded?.length ? { folded: folded.map(({ at, ...x }) => x) } : {}), ...(joinedTaken?.length ? { joinedTaken } : {}),
+        compact: "{ full: true } returns every join's measures and each cut's edges",
       };
     };
 
@@ -6482,6 +6596,42 @@
       return layerId;
     };
 
+    // Titles, lower thirds, stat cards and end cards share one build: each
+    // line measured as it is drawn, then rising to its place a beat after
+    // the one before; the way out is a fade.
+    const RISE = [0.16, 1, 0.3, 1];
+    const FADE = 0.3;
+    const addLine = async (words, o) => {
+      const { style, ...rest } = o;
+      const id = await pm.text.add(words, { align: "left", color: style.color, ...(style.font ? { font: style.font } : {}), ...rest });
+      return { id, words, o, y: o.y, size: o.size };
+    };
+    // Where a line is drawn, or near it where nothing can measure.
+    const lineBox = async (l) => {
+      const { size, weight, align, x, boxWidth, start, duration } = l.o;
+      const seen = await pm.layers.bounds(l.id, start + duration / 2).catch(() => null);
+      if (seen) return seen;
+      const width = Math.min(boxWidth || Infinity, textWidth(l.words, size, weight)), height = size * 0.86;
+      const left = align === "center" ? x - width / 2 : x;
+      return { left, right: left + width, width, top: l.y - height / 2, bottom: l.y + height / 2, height };
+    };
+    // Lines that would pass `most` pixels take a smaller size, all by the
+    // same share.
+    const fitLines = async (lines, most) => {
+      const boxes = await Promise.all(lines.map(lineBox));
+      const by = Math.min(1, most / Math.max(...boxes.map((b) => b.width)));
+      return { by, width: Math.max(...boxes.map((b) => b.width)) * by };
+    };
+    const key = (target, path, keys) => ({ type: "replace_keyframes", target, path, keyframes: local(target, keys) });
+    const inOut = (at, t, end, peak = 100) => {
+      const out = Math.min(FADE, (end - at) / 4);
+      return [{ time: t, value: 0, ease: "easeOut" }, { time: Math.min(t + 0.3, end - out), value: peak }, { time: end - out, value: peak, ease: "easeIn" }, { time: end, value: 0 }];
+    };
+    const riseLine = (l, i, at, end, wait = 0.1) => {
+      const pace = Math.min(1, (end - at) / 2), t = at + (wait + i * 0.09) * pace;
+      return [key(l.id, "position.y", [{ time: t, value: l.y + l.size * 0.45, ease: RISE }, { time: t + 0.7 * pace, value: l.y }]), key(l.id, "opacity", inOut(at, t, end))];
+    };
+    const softShadow = (l, size = l.size) => pm.effects.add(l.id, "shadow", { distance: 0, softness: Math.round(Math.max(12, size * 0.45)), opacity: 60 });
     const titleFade = (id, at, duration, peak) => {
       const edge = Math.min(0.4, duration / 3);
       return pm.keyframes.set(id, "opacity", [
@@ -6492,7 +6642,7 @@
     // A title moved or made longer or shorter (w260: none could be): every
     // layer of it, its fades in and out at the new edges.
     const retimeTitle = async (t, o = {}) => {
-      const ids = (typeof t === "string" ? [t] : [t?.text, t?.subtitle, t?.bar]).filter((x) => typeof x === "string");
+      const ids = (typeof t === "string" ? [t] : [t?.text, t?.subtitle, t?.bar, t?.plate]).filter((x) => typeof x === "string");
       if (!ids.length) fail("pm.text.retime(title, { at, duration }): title is what pm.text.title returned, or a text layer.");
       const ds = await pm.layers.get(ids);
       const at = o.at ?? ds[0].start, duration = o.duration ?? ds[0].duration;
@@ -6505,68 +6655,90 @@
       return { at, duration, layers: ids };
     };
     const title = async (content, o) => {
-      const s = call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0, cueLimit: 0 }).composition;
-      const [W, H] = [s.width, s.height];
-      const short = Math.min(W, H);
-      const at = o.at ?? 0, duration = o.duration ?? (o.kind === "lowerThird" ? 5 : 3.5);
-      const fade = (id, peak) => titleFade(id, at, duration, peak);
+      const c = openComp();
+      const [W, H] = [c.width, c.height], short = Math.min(W, H);
       const kind = o.kind ?? "center";
+      const at = o.at ?? 0, duration = o.duration ?? (kind === "lowerThird" ? 5 : 3.5), end = at + duration;
+      const g = graphicsStyle(o);
+      const label = kind === "lowerThird" ? "Lower third" : "Title";
+      const base = { style: g, start: at, duration };
       // `from`: in from past that edge of the frame, easing to its place.
-      const enter = async (ids, box) => {
-        if (!o.from) return;
-        const axis = o.from === "left" || o.from === "right" ? "x" : "y";
-        const off = { left: -(box.x + box.w), right: W - box.x, top: -(box.y + box.h), bottom: H - box.y }[o.from];
-        const edge = Math.min(0.6, duration / 3);
-        for (const [id, x, y] of ids) {
-          const home = axis === "x" ? x : y;
-          await pm.keyframes.set(id, `position.${axis}`, [{ time: at, value: home + off, ease: "easeOut" }, { time: at + edge, value: home }]);
-        }
+      const enter = (id, x, y, box) => {
+        const side = o.from === "left" || o.from === "right";
+        const off = { left: -box.right, right: W - box.left, top: -box.bottom, bottom: H - box.top }[o.from];
+        const home = side ? x : y;
+        return key(id, side ? "position.x" : "position.y", [{ time: at, value: home + off, ease: RISE }, { time: at + Math.min(0.8, duration / 3), value: home }]);
       };
+      const come = (lines, box) => lines.flatMap((l, i) => (o.from ? [enter(l.id, l.o.x, l.y, box), key(l.id, "opacity", inOut(at, at, end))] : riseLine(l, i, at, end)));
       // `group`: one Agent Group, with the words and the bar as its controls.
       const finish = async (t) => {
         if (!o.group) return t;
-        const group = await pm.layers.agentGroup([t.text, t.subtitle, t.bar].filter(Boolean), typeof o.group === "string" ? o.group : `Title: ${content}`, [
+        const group = await pm.layers.agentGroup([t.text, t.subtitle, t.bar, t.plate].filter(Boolean), typeof o.group === "string" ? o.group : `Title: ${content}`, [
           { layer: t.text, path: "c.text", label: kind === "lowerThird" ? "Name" : "Title" }, { layer: t.text, path: "c.color", label: "Colour" },
           ...(t.subtitle ? [{ layer: t.subtitle, path: "c.text", label: "Second line" }] : []),
           ...(t.bar ? [{ layer: t.bar, path: "c.color", label: "Bar colour" }] : []),
         ]);
         return { ...t, group };
       };
-      const g = graphicsStyle(o);
-      o = { ...o, font: g.font, accent: o.accent ?? g.plate };
-      const color = g.color;
       if (kind === "lowerThird") {
-        const margin = Math.round(short * 0.07);
-        const size = Math.round(short * 0.048);
-        const barH = Math.round(size * (o.subtitle ? 2.4 : 1.6));
-        const top = Math.round(H * 0.62);
-        const barW = Math.round(Math.min(W - margin * 2, Math.max(content.length, (o.subtitle ?? "").length * 0.6) * size * 0.62 + size * 2));
-        const bar = await pm.layers.add("solid", { name: `Lower third bar: ${content}`, start: at, duration, properties: { "c.w": barW, "c.h": barH, "c.color": o.accent ?? "#0B1F3A", "position.x": margin, "position.y": top } });
-        const txt = await pm.text.add(content, { name: `Lower third: ${content}`, start: at, duration, x: margin + size * 0.6, y: top + size * 1.15, size, weight: 700, color, align: "left", ...(o.font ? { font: o.font } : {}) });
-        const subtitle = o.subtitle
-          ? await pm.text.add(o.subtitle, { name: `Lower third line 2: ${content}`, start: at, duration, x: margin + size * 0.6, y: top + size * 2.05, size: Math.round(size * 0.6), weight: 400, color: g.muted, align: "left", ...(o.font ? { font: o.font } : {}) })
-          : null;
-        await fade(bar, 85);
-        await fade(txt, 100);
-        if (subtitle) await fade(subtitle, 100);
-        const x = margin + size * 0.6;
-        await enter([[bar, margin, top], [txt, x, top + size * 1.15], ...(subtitle ? [[subtitle, x, top + size * 2.05]] : [])], { x: margin, y: top, w: barW, h: barH });
-        return await finish({ text: txt, subtitle, bar });
+        const margin = Math.round(short * 0.075);
+        let size = Math.round(short * 0.06), small = Math.round(short * 0.032);
+        const gap = Math.round(size * 0.45), pad = g.boxed ? Math.round(size * 0.5) : 0;
+        const x = margin + pad + gap;
+        // Its foot in the safe area; higher where captions run under it.
+        const captioned = strips().some((l) => l.type === "captions" && l.visible !== false && l.from < end && l.end > at);
+        const foot = Math.round(H * (W >= H ? (captioned ? 0.72 : 0.89) : captioned ? 0.56 : 0.76)) - pad;
+        const plate = g.boxed ? await pm.layers.add("solid", { name: `Lower third plate: ${content}`, start: at, duration, content: { radius: Math.round(pad * 0.6) }, properties: { "c.color": g.plate } }) : null;
+        const bar = await pm.layers.add("solid", { name: `Lower third bar: ${content}`, start: at, duration, content: { radius: 2 }, properties: { "c.w": Math.max(3, Math.round(short * 0.005)), "c.color": g.accent, "position.x": margin + pad } });
+        const lines = [await addLine(content, { ...base, name: `Lower third: ${content}`, x, y: foot, size, weight: g.weight })];
+        if (o.subtitle) lines.push(await addLine(o.subtitle, { ...base, name: `Lower third line 2: ${content}`, x, y: foot, size: small, weight: 500, color: g.muted }));
+        const { by, width } = await fitLines(lines, W - margin * 2 - pad * 2 - gap);
+        if (by < 1) {
+          [size, small] = [Math.floor(size * by), Math.floor(small * by)];
+          for (const [i, l] of lines.entries()) await pm.text.set(l.id, { size: (l.size = i ? small : size), tracking: trackingFor(l.size) });
+        }
+        const tall = Math.round(size + (lines[1] ? small * 1.35 : 0)), top = foot - tall;
+        lines[0].y = top + size * 0.46;
+        if (lines[1]) lines[1].y = foot - small * 0.46;
+        if (!plate) for (const l of lines) await softShadow(l);
+        const box = { left: margin, right: x + width + pad, top: top - pad, bottom: foot + pad };
+        const grow = Math.min(0.5, duration / 4);
+        await edit([
+          ...lines.map((l) => ({ type: "set_property", target: l.id, path: "position.y", value: l.y })),
+          { type: "set_property", target: bar, path: "c.h", value: tall }, { type: "set_property", target: bar, path: "position.y", value: top },
+          ...(o.from ? [enter(bar, margin + pad, top, box)] : [
+            key(bar, "c.h", [{ time: at, value: 0, ease: RISE }, { time: at + grow, value: tall }]),
+            key(bar, "position.y", [{ time: at, value: foot, ease: RISE }, { time: at + grow, value: top }]),
+          ]),
+          key(bar, "opacity", inOut(at, at, end)),
+          ...(plate ? [
+            { type: "set_property", target: plate, path: "c.w", value: Math.round(box.right - box.left + gap * 0.5) }, { type: "set_property", target: plate, path: "c.h", value: tall + pad * 2 },
+            { type: "set_property", target: plate, path: "position.x", value: box.left }, { type: "set_property", target: plate, path: "position.y", value: box.top },
+            ...(o.from ? [enter(plate, box.left, box.top, box)] : []), key(plate, "opacity", inOut(at, at, end, 90)),
+          ] : []),
+          ...come(lines, box),
+        ], "Lower third");
+        return await finish({ text: lines[0].id, subtitle: lines[1]?.id ?? null, bar, ...(plate ? { plate } : {}) });
       }
-      const size = Math.round(short * (kind === "center" ? 0.09 : 0.06));
-      const y = kind === "center" ? H * 0.45 : H * 0.18;
-      const txt = await pm.text.add(content, { name: `Title: ${content}`, start: at, duration, x: W / 2, y, size, weight: 700, color, align: "center", ...(o.font ? { font: o.font } : {}) });
-      await pm.effects.add(txt, "shadow", {});
-      await fade(txt, 100);
-      const subtitle = o.subtitle
-        ? await pm.text.add(o.subtitle, { name: `Title line 2: ${content}`, start: at, duration, x: W / 2, y: y + size * 1.1, size: Math.round(size * 0.45), weight: 500, color, align: "center", ...(o.font ? { font: o.font } : {}) })
-        : null;
-      if (subtitle) {
-        await pm.effects.add(subtitle, "shadow", {});
-        await fade(subtitle, 100);
+      const top = kind === "top";
+      const x = W / 2, boxWidth = Math.round(W * 0.86);
+      const mid = top ? H * 0.16 : H * 0.5;
+      const small = Math.round(short * (top ? 0.032 : 0.04));
+      const head = await addLine(content, { ...base, name: `Title: ${content}`, align: "center", x, y: mid, size: Math.round(short * (top ? 0.08 : 0.135)), weight: g.weight, leading: 1.05, boxWidth });
+      // Two lines at most: a longer title is set smaller.
+      let box = await lineBox(head);
+      for (let k = 0; k < 6 && box.height > head.size * 2.6; k++) {
+        head.size = head.o.size = Math.floor(head.size * 0.85);
+        await pm.text.set(head.id, { size: head.size, tracking: trackingFor(head.size) });
+        box = await lineBox(head);
       }
-      await enter([[txt, W / 2, y], ...(subtitle ? [[subtitle, W / 2, y + size * 1.1]] : [])], { x: 0, y: y - size, w: W, h: size * 2.5 });
-      return await finish({ text: txt, subtitle, bar: null });
+      const lines = [head];
+      if (o.subtitle) lines.push(await addLine(o.subtitle, { ...base, name: `Title line 2: ${content}`, align: "center", x, y: box.bottom + small * 1.2, size: small, weight: 500, color: g.muted, boxWidth }));
+      // The two together sit on the middle.
+      const shift = lines[1] ? (small * 1.7) / 2 : 0;
+      for (const l of lines) { l.y -= shift; await softShadow(l, head.size * 0.6); }
+      await edit([...lines.map((l) => ({ type: "set_property", target: l.id, path: "position.y", value: l.y })), ...come(lines, { left: 0, right: W, top: box.top - shift, bottom: box.bottom + small * 2 })], label);
+      return await finish({ text: head.id, subtitle: lines[1]?.id ?? null, bar: null });
     };
 
     // The graphics house style (w263): titles, lower thirds, stat cards and
@@ -6583,7 +6755,9 @@
       let saved = null;
       try { const h = skillsCall({ op: "house", kind: "graphics" }); saved = h.project ?? h.user ?? null; } catch { saved = null; }
       const pick = (x) => Object.fromEntries(Object.entries(isObj(x) ? x : {}).filter(([k, v]) => GRAPHICS_KEYS.includes(k) && v !== undefined && v !== null));
-      return { color: "#FFFFFF", muted: "#C9D4E3", accent: "#5EE6FF", plate: "#0B1F3A", weight: 700, ...pick(saved), ...pick(o) };
+      const own = { ...pick(saved), ...pick(o) };
+      // boxed: a plate was asked for, by the call or the saved style.
+      return { color: "#FFFFFF", muted: "#FFFFFFD0", accent: "#FF7A3D", plate: "#0E0E10", weight: 700, ...own, boxed: own.plate !== undefined };
     };
     // An ease preset as the editor plays it: its cubic-bezier, solved for
     // the progress at a share of the time.
@@ -6632,60 +6806,66 @@
       await one({ type: "replace_keyframes", target: layer, path: "c.text", keyframes: local(layer, keys) });
       return { layer, from: fmt(from), to: fmt(o.to), start: t0, end: t1, keys: keys.length };
     };
+    // San Francisco, on every Mac: "SF Pro Display" is only there once
+    // someone installs it, and draws as another font until then.
+    const SYSTEM_FONT = "system-ui";
+    // Letter spacing for a size: large type a little tighter, small as it is.
+    const trackingFor = (size) => (size < 40 ? 0 : -Number((size * 0.022).toFixed(1)));
     // A text's width in pixels, a little wide (the caption fit's per-letter
     // advances, plus tracking in px).
     const textWidth = (text, size, weight, tracking = 0) => wordEm(text, { weight }) * size + tracking * Math.max(0, [...String(text)].length - 1);
-    const fadeKeys = (at, end, peak = 100, inS = 0.35, outS = 0.35) => [
-      { time: at, value: 0, ease: "easeOut" }, { time: at + inS, value: peak }, { time: end - outS, value: peak, ease: "easeIn" }, { time: end, value: 0 },
-    ];
-    // A stat card (w263, r08 built three by hand in ~35 commands each): a
-    // plate in a corner of the safe area with an accent bar, a small kicker,
-    // the value (counting up when it is a number and `count` isn't false)
-    // and a label; it slides in and out. Everything rides on the plate.
+    // A stat card (w263): a plate in a corner of the safe area holding a
+    // small kicker, the value (counting up when it is a number and `count`
+    // isn't false) and a label.
     const statCard = async (value, o = {}) => {
       const c = openComp();
       const [W, H] = [c.width, c.height], short = Math.min(W, H);
       const g = graphicsStyle(o);
       const at = o.at ?? fail("pm.text.stat(value, { at, … }): `at` is when it comes in (composition seconds), on the line that states it."), duration = o.duration ?? 5;
       const end = at + duration;
-      const vSize = Math.round(short * 0.075), kSize = Math.round(vSize * 0.3), lSize = Math.round(vSize * 0.4);
-      // Clear of the value's baseline and its figures' overshoot.
-      const labelGap = Math.round(vSize * 0.22);
-      const pad = Math.round(vSize * 0.55);
-      const kTrack = kSize * 0.12;
-      const text = String(value);
-      const plateW = Math.round(Math.min(W * 0.6, Math.max(textWidth(text, vSize, 700), o.kicker ? textWidth(o.kicker.toUpperCase(), kSize, 600, kTrack) : 0, o.label ? textWidth(o.label, lSize, 400) : 0) + pad * 2 + 6));
-      const plateH = Math.round(pad * 1.6 + (o.kicker ? kSize * 1.5 : 0) + vSize * 1.05 + (o.label ? lSize * 1.4 + labelGap : 0));
-      const margin = Math.round(short * 0.06);
+      const text = String(value), name = `Stat · ${text}`;
+      const pad = Math.round(short * 0.038), margin = Math.round(short * 0.06);
+      const plate = await pm.layers.add("solid", { name: `${name} · plate`, start: at, duration, content: { radius: Math.round(pad * 0.7) }, properties: { "c.color": g.plate } });
+      const base = { style: g, start: at, duration, x: 0, y: 0 };
+      const kicker = o.kicker ? await addLine(o.kicker, { ...base, name: `${name} · kicker`, size: Math.round(short * 0.026), weight: 600, color: g.accent }) : null;
+      const val = await addLine(text, { ...base, name: `${name} · value`, size: Math.round(short * 0.13), weight: g.weight });
+      const label = o.label ? await addLine(o.label, { ...base, name: `${name} · label`, size: Math.round(short * 0.03), weight: 500, color: g.muted }) : null;
+      const lines = [kicker, val, label].filter(Boolean);
+      const { by, width } = await fitLines(lines, Math.min(W - margin * 2, W >= H ? W * 0.6 : W) - pad * 2);
+      if (by < 1) for (const l of lines) await pm.text.set(l.id, { size: (l.size = Math.floor(l.size * by)), tracking: trackingFor(l.size) });
+      // Capitals and figures fill about 0.72 of their size.
+      const cap = 0.72;
+      let y = pad;
+      for (const [i, l] of lines.entries()) {
+        if (i) y += (l === label ? label.size : kicker.size) * 0.95;
+        l.y = y + (l.size * cap) / 2;
+        y += l.size * cap;
+      }
+      const plateW = Math.round(width + pad * 2), plateH = Math.round(y + pad);
       const place = o.place ?? "lowerLeft";
-      const left = place.endsWith("Right") ? W - margin - plateW : place === "center" ? (W - plateW) / 2 : margin;
-      const top = place.startsWith("upper") ? margin : place === "center" ? (H - plateH) / 2 : Math.round(H - margin * 1.6 - plateH);
-      const name = `Stat · ${text}`;
-      const plate = await pm.layers.add("solid", { name: `${name} · plate`, start: at, duration, content: { radius: Math.round(vSize * 0.18) }, properties: { "c.w": plateW, "c.h": plateH, "c.color": g.plate, "position.x": left, "position.y": top, opacity: 92 } });
-      const bar = await pm.layers.add("solid", { name: `${name} · bar`, start: at, duration, parent: plate, properties: { "c.w": 6, "c.h": plateH, "c.color": g.accent, "position.x": left, "position.y": top } });
-      let y = top + pad * 0.8;
-      const font = g.font ? { font: g.font } : {};
-      const x = left + pad + 6;
-      const kicker = o.kicker ? await pm.text.add(o.kicker.toUpperCase(), { name: `${name} · kicker`, start: at, duration, parent: plate, size: kSize, weight: 600, tracking: kTrack, color: g.accent, align: "left", x, y: (y += kSize) , ...font }) : null;
-      if (kicker) y += kSize * 0.5;
-      const val = await pm.text.add(text, { name: `${name} · value`, start: at, duration, parent: plate, size: vSize, weight: g.weight, color: g.color, align: "left", x, y: (y += vSize * 0.85), ...font });
-      const label = o.label ? await pm.text.add(o.label, { name: `${name} · label`, start: at, duration, parent: plate, size: lSize, weight: 400, color: g.muted, align: "left", x, y: (y += lSize * 1.45 + labelGap), ...font }) : null;
-      // In from the nearer side, out the same way.
-      const off = place.endsWith("Right") ? W + 20 : place === "center" ? left : -plateW - 20;
+      const left = Math.round(place.endsWith("Right") ? W - margin - plateW : place === "center" ? (W - plateW) / 2 : margin);
+      const [lo, hi] = W >= H ? [margin, H - margin] : safeZone(W, H);
+      const top = Math.round(place.startsWith("upper") ? lo : place === "center" ? (H - plateH) / 2 : hi - plateH);
+      const set = (target, path, v) => ({ type: "set_property", target, path, value: v });
+      for (const l of lines) l.y += top;
       await edit([
-        { type: "replace_keyframes", target: plate, path: "position.x", keyframes: local(plate, [{ time: at, value: off, ease: "expoOut" }, { time: at + 0.6, value: left }, { time: end - 0.5, value: left, ease: "expoIn" }, { time: end, value: off }]) },
-        ...(place === "center" ? [{ type: "replace_keyframes", target: plate, path: "opacity", keyframes: local(plate, fadeKeys(at, end, 92)) }] : []),
-        { type: "replace_keyframes", target: val, path: "opacity", keyframes: local(val, [{ time: at + 0.25, value: 0, ease: "easeOut" }, { time: at + 0.6, value: 100 }]) },
-        ...(label ? [{ type: "replace_keyframes", target: label, path: "opacity", keyframes: local(label, [{ time: at + 0.45, value: 0, ease: "easeOut" }, { time: at + 0.85, value: 100 }]) }] : []),
+        set(plate, "c.w", plateW), set(plate, "c.h", plateH), set(plate, "position.x", left), set(plate, "position.y", top),
+        key(plate, "opacity", inOut(at, at, end, 90)),
+        ...lines.flatMap((l, i) => [set(l.id, "position.x", left + pad), set(l.id, "position.y", l.y), ...riseLine(l, i, at, end)]),
       ], "Stat card");
-      // A number counts up to itself while it settles.
       const m = text.match(/^([^0-9-]*)(-?[0-9][0-9,]*(?:\.[0-9]+)?)(.*)$/);
-      const counted = o.count !== false && m ? await countUp(val, { to: Number(m[2].replace(/,/g, "")), from: o.countFrom ?? 0, start: at + 0.25, end: Math.min(end - 0.6, at + 1.6), prefix: m[1], suffix: m[3], decimals: (m[2].split(".")[1] ?? "").length, separator: m[2].includes(",") ? "," : "" }) : null;
-      return { plate, bar, kicker, value: val, label, layers: [plate, bar, kicker, val, label].filter(Boolean), start: at, end, ...(counted ? { counts: { from: counted.from, to: counted.to } } : {}) };
+      const counted = o.count !== false && m ? await countUp(val.id, { to: Number(m[2].replace(/,/g, "")), from: o.countFrom ?? 0, start: at + 0.2, end: Math.min(end - 0.6, at + 1.6), prefix: m[1], suffix: m[3], decimals: (m[2].split(".")[1] ?? "").length, separator: m[2].includes(",") ? "," : "" }) : null;
+      return { plate, kicker: kicker?.id ?? null, value: val.id, label: label?.id ?? null, layers: [plate, ...lines.map((l) => l.id)], start: at, end, ...(counted ? { counts: { from: counted.from, to: counted.to } } : {}) };
+    };
+    // Dark or light words, whichever reads on a colour.
+    const wordsOn = (color) => {
+      const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(color);
+      const [r, gr, b] = m ? m.slice(1).map((x) => parseInt(x, 16)) : [255, 255, 255];
+      return r * 0.299 + gr * 0.587 + b * 0.114 > 140 ? "#0E0E10" : "#FFFFFF";
     };
     // An end card (w263): a full-frame backdrop, a kicker, the headline and
-    // a call to action in an outlined pill, built in and faded to black at
-    // the end. A card over speech hides the speaker: review flags one.
+    // a call to action on a button, built in and faded to black at the end.
+    // A card over speech hides the speaker: review flags one.
     const endCard = async (headline, o = {}) => {
       const c = openComp();
       const [W, H] = [c.width, c.height], short = Math.min(W, H);
@@ -6695,37 +6875,50 @@
       const at = o.at ?? Math.max(0, (tl.duration ?? c.duration) - duration);
       const end = at + duration;
       if (end > (tl.duration ?? 0) + 1e-6) await roomFor(end);
-      const font = g.font ? { font: g.font } : {};
-      const hSize = Math.round(short * 0.085), kSize = Math.round(hSize * 0.32), cSize = Math.round(hSize * 0.55);
-      const cy = H * 0.46;
       // Over picture it fades in; after the picture ends (nothing under its
       // first moments) it cuts in, or the fade shows black (w263, r08).
       const under = strips().some((x) => ["video", "image", "solid", "shape", "composition"].includes(x.type) && x.visible !== false && x.from < at + 0.2 && x.end > at + 0.2);
       const backdrop = await pm.layers.add("solid", { name: "End card · backdrop", start: at, duration, properties: { "c.w": W, "c.h": H, "c.color": g.plate, "position.x": 0, "position.y": 0 } });
-      const kicker = o.kicker ? await pm.text.add(o.kicker.toUpperCase(), { name: "End card · kicker", start: at, duration, size: kSize, weight: 600, tracking: kSize * 0.12, color: g.accent, align: "center", x: W / 2, y: cy - hSize * 1.1, ...font }) : null;
-      const head = await pm.text.add(headline, { name: "End card · headline", start: at, duration, size: hSize, weight: g.weight, color: g.color, align: "center", x: W / 2, y: cy, ...font, boxWidth: Math.round(W * 0.84) });
+      const base = { style: g, start: at, duration, align: "center", x: W / 2, boxWidth: Math.round(W * 0.86) };
+      const kSize = Math.round(short * 0.032), cSize = Math.round(short * 0.036), pillH = Math.round(cSize * 2.2);
+      const head = await addLine(headline, { ...base, name: "End card · headline", y: H / 2, size: Math.round(short * 0.125), weight: g.weight, leading: 1.05 });
+      let box = await lineBox(head);
+      for (let k = 0; k < 6 && box.height > head.size * 2.6; k++) {
+        head.size = head.o.size = Math.floor(head.size * 0.85);
+        await pm.text.set(head.id, { size: head.size, tracking: trackingFor(head.size) });
+        box = await lineBox(head);
+      }
+      const gap = Math.round(short * 0.055);
+      const kicker = o.kicker ? await addLine(o.kicker, { ...base, name: "End card · kicker", y: box.top - kSize * 0.9, size: kSize, weight: 600, color: g.accent }) : null;
       let pill = null, cta = null;
       if (o.cta) {
-        const pw = Math.round(textWidth(o.cta, cSize, 600) + cSize * 1.6), ph = Math.round(cSize * 1.9);
-        const py = cy + hSize * 1.15;
-        pill = await pm.layers.add("shape", { name: "End card · button", start: at, duration, content: { shape: "rect", w: pw, h: ph, radius: ph / 2, color: /^#[0-9a-f]{6}$/i.test(g.accent) ? `${g.accent}22` : g.plate, stroke: 2, strokeColor: g.accent }, properties: { "position.x": W / 2, "position.y": py } });
-        cta = await pm.text.add(o.cta, { name: "End card · call to action", start: at, duration, size: cSize, weight: 600, color: g.color, align: "center", x: W / 2, y: py + cSize * 0.35, ...font });
+        const y = box.bottom + gap + pillH / 2;
+        const button = o.accent ?? g.color;
+        pill = await pm.layers.add("shape", { name: "End card · button", start: at, duration, content: { shape: "rect", h: pillH, radius: pillH / 2, color: button }, properties: { "position.x": W / 2, "position.y": y } });
+        cta = await addLine(o.cta, { ...base, boxWidth: 0, name: "End card · call to action", y, size: cSize, weight: 600, color: wordsOn(button) });
       }
+      // All of it together sits on the middle.
+      const shift = ((cta ? gap + pillH : 0) - (kicker ? kSize * 1.4 : 0)) / 2;
+      const lines = [kicker, head, cta].filter(Boolean);
+      for (const l of lines) l.y -= shift;
       const black = await pm.layers.add("solid", { name: "End card · fade to black", start: end - 0.6, duration: 0.6, properties: { "c.w": W, "c.h": H, "c.color": "#000000", "position.x": 0, "position.y": 0 } });
-      const rise = (id, t, y0) => [
-        { type: "replace_keyframes", target: id, path: "opacity", keyframes: local(id, [{ time: t, value: 0, ease: "easeOut" }, { time: t + 0.5, value: 100 }]) },
-        { type: "replace_keyframes", target: id, path: "position.y", keyframes: local(id, [{ time: t, value: y0 + short * 0.02, ease: "expoOut" }, { time: t + 0.7, value: y0 }]) },
-      ];
+      const pillW = cta ? Math.round((await lineBox(cta)).width + pillH * 1.1) : 0;
+      const rises = (l, i) => {
+        const t = at + 0.25 + i * 0.1;
+        return [key(l.id, "position.y", [{ time: t, value: l.y + l.size * 0.45, ease: RISE }, { time: t + 0.8, value: l.y }]), key(l.id, "opacity", [{ time: t, value: 0, ease: "easeOut" }, { time: t + 0.35, value: 100 }])];
+      };
+      const pressed = at + 0.25 + lines.length * 0.1;
       await edit([
-        ...(under ? [{ type: "replace_keyframes", target: backdrop, path: "opacity", keyframes: local(backdrop, [{ time: at, value: 0, ease: "easeOut" }, { time: at + 0.4, value: 100 }]) }] : []),
-        ...(kicker ? rise(kicker, at + 0.3, cy - hSize * 1.1) : []),
-        ...rise(head, at + 0.45, cy),
-        ...(pill ? [{ type: "replace_keyframes", target: pill, path: "opacity", keyframes: local(pill, [{ time: at + 0.8, value: 0, ease: "easeOut" }, { time: at + 1.2, value: 100 }]) },
-          { type: "replace_keyframes", target: pill, path: "c.w", keyframes: local(pill, [{ time: at + 0.8, value: Math.round(cSize * 1.9), ease: "expoOut" }, { time: at + 1.4, value: Math.round(textWidth(o.cta, cSize, 600) + cSize * 1.6) }]) },
-          ...rise(cta, at + 1.0, cy + hSize * 1.15 + cSize * 0.35)] : []),
-        { type: "replace_keyframes", target: black, path: "opacity", keyframes: local(black, [{ time: end - 0.6, value: 0 }, { time: end, value: 100 }]) },
+        ...(under ? [key(backdrop, "opacity", [{ time: at, value: 0, ease: "easeOut" }, { time: at + 0.4, value: 100 }])] : []),
+        ...lines.flatMap(rises),
+        ...(pill ? [
+          key(pill, "position.y", [{ time: pressed - 0.1, value: cta.y + cSize * 0.45, ease: RISE }, { time: pressed + 0.7, value: cta.y }]),
+          key(pill, "opacity", [{ time: pressed - 0.1, value: 0, ease: "easeOut" }, { time: pressed + 0.25, value: 100 }]),
+          key(pill, "c.w", [{ time: pressed - 0.1, value: pillH, ease: RISE }, { time: pressed + 0.6, value: pillW }]),
+        ] : []),
+        key(black, "opacity", [{ time: end - 0.6, value: 0 }, { time: end, value: 100 }]),
       ], "End card");
-      return { backdrop, kicker, headline: head, button: pill, cta, fade: black, layers: [backdrop, kicker, head, pill, cta, black].filter(Boolean), start: at, end };
+      return { backdrop, kicker: kicker?.id ?? null, headline: head.id, button: pill, cta: cta?.id ?? null, fade: black, layers: [backdrop, kicker?.id, head.id, pill, cta?.id, black].filter(Boolean), start: at, end };
     };
 
     const isMusicOnly = (c, detail, beds) => {
@@ -7066,7 +7259,7 @@
       }
       mark("jumpCuts");
       // Captions in a vertical frame stay inside the platform safe zone
-      // (clear of the top 12% and the bottom 25%, where the app's own text
+      // (clear of the top 12% and the bottom 20%, where the app's own text
       // and buttons sit).
       const W = t.width ?? compositions().find((c) => c.id === currentCompId())?.width ?? 0;
       const H = t.height ?? compositions().find((c) => c.id === currentCompId())?.height ?? 0;
@@ -7088,8 +7281,8 @@
             const f = captionFit(st, await pm.captions.cues(d.id), W);
             if (!f.fits) add("caption-fit", `${d.name}: "${cased(f.worst, st)}" is wider than the ${f.column} px column at ${st.size} px${st.highlight ? ` with the ${st.highlightScale}% highlight` : ""}, so it runs off the frame. Set the size to ${f.size} (pm.captions.style(layer, { size: ${f.size} })) or shorten the cue.`, d.start, d.id, st.size, f.size);
           }
-          if (y0 < 0.12 * H || y1 > 0.75 * H) {
-            add("caption-safe-zone", `${d.name} sits ${y1 > 0.75 * H ? `down to ${Math.round((100 * y1) / H)}% of the frame height, under the bottom 25%` : `up at ${Math.round((100 * y0) / H)}% of the frame height, inside the top 12%`} where a vertical platform puts its own text and buttons. Use placement "middle" with offsetY about ${Math.round(H * 0.1)} (clear of any inset in the footage), or a larger safeMargin.`, d.start, d.id, Number((y1 > 0.75 * H ? y1 / H : y0 / H).toFixed(3)), y1 > 0.75 * H ? 0.75 : 0.12);
+          if (y0 < 0.12 * H || y1 > 0.8 * H) {
+            add("caption-safe-zone", `${d.name} sits ${y1 > 0.8 * H ? `down to ${Math.round((100 * y1) / H)}% of the frame height, under the bottom 20%` : `up at ${Math.round((100 * y0) / H)}% of the frame height, inside the top 12%`} where a vertical platform puts its own text and buttons. Use placement "middle" with offsetY about ${Math.round(H * 0.1)} (clear of any inset in the footage), or a larger safeMargin.`, d.start, d.id, Number((y1 > 0.8 * H ? y1 / H : y0 / H).toFixed(3)), y1 > 0.8 * H ? 0.8 : 0.12);
           }
         }
       }
@@ -7310,7 +7503,7 @@
       const joinOf = (f) => (typeof f.time === "number" ? joins.find((j) => Math.abs(j.at - f.time) < 1e-3) ?? null : null);
       for (const f of findings) if (f.rank === "blocking") { const j = joinOf(f); if (j) j.rank = "blocking"; }
       const flaggedJoin = (j) => (j.problems?.length ?? 0) > 0 || (j.listen && j.listen.verdict !== "clean") || !!j.doubled;
-      const compact = o.compact ?? (JSON.stringify({ findings, joins, listened }).length > RETURN_BYTES * 0.73);
+      const compact = o.compact ?? (JSON.stringify({ findings, joins, listened }).length > LEAN_BYTES);
       // Compact joins carry what to act on (where, the words, the problems,
       // the verdict), not the measures behind them (w242: 20 flagged joins
       // passed 16 KB even compact). Their problems already say what the
@@ -7364,7 +7557,7 @@
         ...(scopedOut.length ? { outside: scopedOut.slice(0, 12).map((f) => ({ kind: f.kind, rank: f.rank, time: f.time ?? null, message: String(f.message).slice(0, 200) })) } : {}),
         joins: shown,
         ...(compact && findings.some(atListedJoin) ? { findingsInJoins: findings.filter(atListedJoin).length } : {}),
-        ...(compact ? { compact: true, joinsClean: joins.length - shown.length, note: `${joins.length - shown.length} of ${joins.length} joins are clean and counted, not listed (compact); every join with a problem is in joins, without its sound measures (audio, the listen details). Heard-join and cut-in-word findings at a listed join are its problems there (findingsInJoins counts them). A join heard not clean: move its edge onto the quiet beside the word (pm.cuts.adjust with the cut id), or restore the cut (pm.cuts.restore). review({ compact: false }) lists them all whole${o.compact === undefined ? ` (it would pass the ${RETURN_KB} KB a script returns: read it with pm.result.last() or pm.result.page(n) in the next script)` : ""}.` } : {}),
+        ...(compact ? { compact: true, joinsClean: joins.length - shown.length, note: `${joins.length - shown.length} of ${joins.length} joins are clean and counted, not listed (compact); every join with a problem is in joins, without its sound measures (audio, the listen details). Heard-join and cut-in-word findings at a listed join are its problems there (findingsInJoins counts them). A join heard not clean: move its edge onto the quiet beside the word (pm.cuts.adjust with the cut id), or restore the cut (pm.cuts.restore). review({ compact: false }) lists them all whole.` } : {}),
         ...(listened ? { listened } : {}),
         took,
         loudness: {
@@ -7435,6 +7628,61 @@
       j.rank = j.ranked.some((x) => x.rank === "blocking") ? "blocking" : j.ranked.some((x) => x.rank === "listen") ? "listen" : j.ranked.length ? "info" : "clean";
       if (clean && j.ranked.some((x) => /cuts into/.test(x.problem))) j.settled = "the ear hears the join clean: the edge in the word is by design (a same-word or dip join) or the word's time runs long";
       return j;
+    };
+    // Text and shapes with depth, in a finish that looks like what it names.
+    // Metal shows what surrounds it, so it comes with its surroundings: a dim
+    // studio nobody sees and strip softboxes beside the camera, whose
+    // reflections run across the faces as the piece turns. Faces are a little
+    // rough, so a word shades smoothly instead of letter by letter.
+    const FINISHES = {
+      gold: [["#FBB858", 0.3], ["#FFDC94", 0.13], ["#CC8232", 0.3], ["#8A5A1C", 0.3]],
+      roseGold: [["#EDB09A", 0.3], ["#FFDACB", 0.13], ["#B9715C", 0.24], ["#7C4638", 0.3]],
+      silver: [["#DDE1E6", 0.3], ["#FFFFFF", 0.13], ["#9EA4AD", 0.24], ["#6B7078", 0.3]],
+      steel: [["#8E959F", 0.32], ["#D5DAE0", 0.16], ["#565C66", 0.32], ["#3C4149", 0.35]],
+      copper: [["#E08A5B", 0.3], ["#FFC09A", 0.13], ["#A0522F", 0.26], ["#6A3018", 0.32]],
+    };
+    const SURFACES = ["front", "bevel", "side", "back"];
+    const tint = (hex, k) => `#${[1, 3, 5].map((i) => Math.min(255, Math.round(parseInt(hex.slice(i, i + 2), 16) * k)).toString(16).padStart(2, "0")).join("")}`;
+    const extrude = async (layer, o) => {
+      const known = ["finish", "color", "depth", "bevel", "bevelStyle", "lights"];
+      const unknown = Object.keys(o).filter((k) => !known.includes(k));
+      if (unknown.length) fail(`pm.scene3d.extrude: no option ${unknown.join(", ")}; options are ${known.join(", ")}.`);
+      const finish = o.finish ?? "satin";
+      if (finish !== "satin" && !FINISHES[finish]) fail(`pm.scene3d.extrude: finish is satin, ${Object.keys(FINISHES).join(", ")}; got ${JSON.stringify(finish)}.`);
+      const d = await getLayers(layer);
+      if (d.type !== "text" && d.type !== "shape") fail(`pm.scene3d.extrude takes a text or shape layer; "${d.name}" is a ${d.type} layer.`);
+      const at = (path, dflt) => { const v = d.properties.find((q) => q.path === path)?.value; return typeof v === "number" ? v : dflt; };
+      const plain = (v) => (isObj(v) && "v" in v ? v.v : v);
+      const size = d.type === "text" ? Number(plain(d.content?.size)) || 100 : Math.min(at("c.w", 200), at("c.h", 200));
+      const own = String(o.color ?? plain(d.content?.color) ?? "#E8E2CF").slice(0, 7);
+      const looks = finish === "satin" || o.color !== undefined
+        ? [[own, finish === "satin" ? 0.32 : 0.3], [tint(own, 1.25), finish === "satin" ? 0.16 : 0.12], [tint(own, 0.6), 0.4], [tint(own, 0.5), 0.45]]
+        : FINISHES[finish];
+      const edit3d = (args) => run("edit_3d", args);
+      await edit3d({ operation: "set_extrusion", target: layer, patch: {
+        enabled: true, depth: o.depth ?? Math.max(4, Math.round(size * 0.2)), bevelStyle: o.bevelStyle ?? "convex",
+        bevelDepth: o.bevel ?? Math.min(40, Math.max(1, Math.round(size * 0.025))), quality: "high" } });
+      for (const [i, surface] of SURFACES.entries()) {
+        const [color, roughness] = looks[i];
+        await edit3d({ operation: "set_surface_material_properties", target: layer, surface, patch: { color, roughness, metallic: finish !== "satin" ? 1 : surface === "bevel" ? 0.6 : 0 } });
+      }
+      const lit = async () => ((await run("get_3d_scene", {})).layers ?? []).some((l) => l.role === "light");
+      const lights = [];
+      if (o.lights !== false && (o.lights === true || !(await lit()))) {
+        const comp = openComp();
+        // The scene is six units tall, its origin the frame's centre.
+        const u = 6 / comp.height;
+        const x = (at("position.x", comp.width / 2) - comp.width / 2) * u, y = (comp.height / 2 - at("position.y", comp.height / 2)) * u;
+        const add = async (args) => { lights.push(needId((await edit3d(args)).result?.id, "pm.scene3d.extrude")); };
+        const strip = (name, turn, p) => add({ operation: "add_light", name, light: { type: "area", p: {
+          x: x + 8 * Math.sin((turn * Math.PI) / 180), y, z: 8 * Math.cos((turn * Math.PI) / 180), targetX: x, targetY: y, targetZ: 0, color: "#FFFDF6", ...p } } });
+        const sky = await edit3d({ operation: "set_world", world: { mode: "sky", preset: finish === "satin" ? "overcast" : "studio", p: { visible: false, sunIntensity: 0, ...(finish === "satin" ? { intensity: 0.8 } : { intensity: 0.45, rotation: 90 }) } } });
+        await strip("Sweep", 12, { width: 0.6, height: 6, intensity: 6 });
+        await strip("Wide sweep", -30, { width: 1.8, height: 6, intensity: 3.5 });
+        await strip("Top light", 0, { y: y + 6, z: 3, width: 10, height: 2, intensity: 9 });
+        await edit([sky.result?.id, ...lights].filter(Boolean).map((target) => ({ type: "set_layer", target, patch: { from: d.start, duration: d.duration } })));
+      }
+      return { layer, lights };
     };
     const variant = async (o) => {
       const from = o.from ?? compositions().find((c) => c.open)?.id ?? fail("No composition is open.");
@@ -7816,9 +8064,158 @@
       studio: async (target) => pm.scene3d.edit({ operation: "auto_studio", target }),
     };
 
+    // One call for a model written as code: check it, add or change its
+    // layer, and give a new scene a camera and light so it can be seen.
+    // Sky [height of the sun in degrees, haze, overcast, sun strength] and exposure.
+    const SKIES = { noon: [38, 2, 0, 1, 0.45], sunset: [1.6, 2, 0, 0.6, 2.2], overcast: [45, 4, 1, 0.1, 1.5], dusk: [-2, 2, 0, 0, 12] };
+    const LIGHTS = ["studio", "dark", "night", ...Object.keys(SKIES)];
+    const r2 = (v) => Math.round(v * 100) / 100;
+    const written = () => run("get_3d_scene", { written: true });
+    const findWritten = (layers, name) => layers.find((l) => l.id === name) ?? layers.find((l) => l.name === name && l.code) ?? layers.find((l) => l.name === name && l.shape) ?? null;
+    const read3d = async (name) => {
+      const l = findWritten((await written()).layers, name);
+      return l?.code ?? fail(`${name} is not a model made with pm.make3d.`);
+    };
+    const eyeFrom = ([az, el], to, distance) => {
+      const [a, e] = [az, el].map((d) => d * Math.PI / 180);
+      return [to[0] + Math.sin(a) * Math.cos(e) * distance, to[1] + Math.sin(e) * distance, to[2] + Math.cos(a) * Math.cos(e) * distance];
+    };
+    const cameraPatch = (cam, box, aspect, field) => {
+      const size = box.max.map((v, i) => v - box.min[i]);
+      const mid = box.max.map((v, i) => (v + box.min[i]) / 2);
+      const place = (c, wide) => {
+        const fov = wide ?? c.fov ?? 35;
+        if (Array.isArray(c)) {
+          // The whole model fits. On a sea or a meadow there is room around it.
+          const down = Math.tan(fov * Math.PI / 360) * 0.9;
+          const to = eyeFrom(c, [0, 0, 0], -1);
+          const right = [Math.cos(c[0] * Math.PI / 180), 0, -Math.sin(c[0] * Math.PI / 180)];
+          const up = [right[1] * to[2] - right[2] * to[1], right[2] * to[0] - right[0] * to[2], right[0] * to[1] - right[1] * to[0]];
+          const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+          const corners = [0, 1, 2, 3, 4, 5, 6, 7].map((k) => size.map((v, i) => (k >> i & 1 ? v : -v) / 2)).map((p) => [dot(p, right), dot(p, up), dot(p, to)]);
+          // Near corners look larger, so the middle of the picture is found
+          // along with the distance.
+          let [x, y, far] = [0, 0, 0];
+          for (let n = 0; n < 6; n++) {
+            far = Math.max(...corners.map(([a, b, z]) => Math.max(Math.abs(a - x) / (down * aspect), Math.abs(b - y) / down) - z));
+            const middle = (axis) => { const seen = corners.map((q) => q[axis] / (far + q[2])); return (Math.max(...seen) + Math.min(...seen)) / 2 * far; };
+            [x, y] = [middle(0), middle(1)];
+          }
+          const distance = (field ? Math.min(0.45 * field, 2.2 * far) : far) * (c[2] ?? 1);
+          const at = mid.map((v, i) => v + right[i] * x + up[i] * y);
+          return { from: eyeFrom(c, at, Math.max(distance, 0.05)), to: at, fov };
+        }
+        const to = c.to ?? mid;
+        return { from: c.from ?? eyeFrom([25, 14], to, 3 * Math.hypot(...size)), to, fov };
+      };
+      const moves = Array.isArray(cam) && typeof cam[0] === "object";
+      const placed = (moves ? cam : [cam]).map((c) => {
+        const view = place(moves && c.angle ? c.angle : c, moves ? c.fov : undefined);
+        const [x, y, z] = view.from.map((v, i) => v - view.to[i]);
+        const r = Math.hypot(x, y, z);
+        const angle = (moves && c.angle) || (Array.isArray(c) ? c : [Math.atan2(x, z) * 180 / Math.PI, Math.asin(y / (r || 1)) * 180 / Math.PI]);
+        return { t: moves ? c.t ?? 0 : 0, ease: c.ease ?? "easeInOut", ...view, r, angle, turned: Boolean(moves && c.angle) };
+      });
+      // Around one point the camera swings, where a straight path would cut
+      // the corner.
+      const shots = placed.flatMap((c, i) => {
+        const next = placed[i + 1];
+        if (!next) return [c];
+        let around = next.angle[0] - c.angle[0];
+        if (!c.turned || !next.turned) around = ((around + 540) % 360 + 360) % 360 - 180;
+        const up = next.angle[1] - c.angle[1];
+        const steps = Math.min(Math.ceil(Math.hypot(around, up) / 6), 120);
+        if (steps < 3 || !(c.turned && next.turned) && Math.hypot(...c.to.map((v, k) => v - next.to[k])) > 0.02 * c.r) return [c];
+        const mix = (a, b, k) => a + (b - a) * k;
+        return Array.from({ length: steps }, (_, n) => {
+          const [at, k] = [n / steps, c.ease === "linear" ? n / steps : (n / steps) ** 2 * (3 - 2 * n / steps)];
+          const to = c.to.map((v, j) => mix(v, next.to[j], k));
+          return { t: mix(c.t, next.t, at), ease: "linear", to, fov: mix(c.fov, next.fov, k), from: eyeFrom([c.angle[0] + around * k, c.angle[1] + up * k], to, mix(c.r, next.r, k)) };
+        });
+      });
+      const p = {};
+      const put = (key, get) => {
+        const values = shots.map(get);
+        p[key] = shots.length > 1 && values.some((v) => v !== values[0])
+          ? { v: values[0], kf: shots.map((s, i) => ({ t: s.t, v: values[i], ease: s.ease === "linear" ? "linear" : "ease-in-out" })), expr: null }
+          : values[0];
+      };
+      ["x", "y", "z"].forEach((k, i) => put(k, (s) => s.from[i]));
+      ["targetX", "targetY", "targetZ"].forEach((k, i) => put(k, (s) => s.to[i]));
+      put("fov", (s) => s.fov);
+      return { autoOrient: "target", p };
+    };
+    const make3d = async (name, code, o = {}) => {
+      if (typeof name !== "string" || !name.trim()) fail("pm.make3d(name, code): the name comes first.");
+      const now = await written();
+      const old = findWritten(now.layers, name);
+      if (Array.isArray(code)) {
+        if (!old?.code) fail(`${name} has no code to change; give all of it.`);
+        let next = old.code;
+        for (const [from, to] of code.length && !Array.isArray(code[0]) ? [code] : code) {
+          if (next.split(from).length !== 2) fail(`${JSON.stringify(from)} is in the code ${next.split(from).length - 1} times; give text that is there once. The code is now:\n${old.code}`);
+          next = next.replace(from, () => to);
+        }
+        code = next;
+      }
+      if (code === undefined || code === null) code = old?.code ?? fail("pm.make3d(name, code): the code is missing.");
+      const start = o.start ?? old?.from ?? 0;
+      const duration = o.duration ?? old?.dur ?? Math.max(now.dur - start, 0.1);
+      const models = now.layers.filter((l) => l.role === "object" && !l.world);
+      const at = JSON.parse(raw("script.code3d", JSON.stringify({ code, duration, times: [0, 0.37, 0.8].map((k) => k * duration), layers: models.flatMap((l) => [l.id, l.name]) })));
+      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^[^a-z]+|_$/g, "").slice(0, 40) || "model";
+      let id = old?.id ?? slug;
+      for (let k = 2; !old && strips().some((l) => l.id === id); k++) id = `${slug}_${k}`;
+      const place = Object.fromEntries((o.at ?? []).map((v, i) => [["x", "y", "z"][i], v]));
+      await pm.change(old ? `Edit ${name}` : `Make ${name}`, async () => {
+        await run("edit_3d", old
+          ? { operation: "update_object", target: id, patch: { source: { code }, ...(old.imported ? { useSourceMaterials: false } : {}), ...(o.at ? { p: place } : {}) } }
+          : { operation: "add_object", id, name, object: { source: { code }, material: { p: { color: "#D2D2D6", roughness: 0.5 } }, p: place } });
+        if (o.start !== undefined || o.duration !== undefined || !old) await pm.layers.set(id, { start, duration });
+        const box = at.min ? { min: at.min.map((v, i) => v + (o.at?.[i] ?? 0)), max: at.max.map((v, i) => v + (o.at?.[i] ?? 0)) } : { min: [-1, -1, -1], max: [1, 1, 1] };
+        const camera = now.layers.find((l) => l.role === "camera" && l.on !== false);
+        if (o.cam || !camera) {
+          const patch = cameraPatch(o.cam ?? [25, 14], box, now.w / now.h, at.field);
+          await run("edit_3d", camera ? { operation: "set_camera", target: camera.id, patch } : { operation: "add_camera", name: "Camera", camera: { camera: patch, environment: {} } });
+        }
+        const lit = now.layers.some((l) => l.role === "light" || l.world);
+        const light = o.light ?? (lit || at.sky ? null : "studio");
+        // A painted sky is the backdrop and the light.
+        if (at.sky && !light) await run("edit_3d", { operation: "set_environment", patch: { shadowCatcher: false, background: o.bg ?? null, ...(lit ? {} : { p: { ambient: 0, exposure: 1 } }) } });
+        else if (light) {
+          if (!LIGHTS.includes(light)) fail(`light is ${LIGHTS.join(", ")}.`);
+          const [sky, night] = [SKIES[light], light === "night"];
+          for (const l of now.layers) if (l.studio || (l.world && night)) await run("edit_3d", { operation: "remove", target: l.id });
+          await run("edit_3d", { operation: "set_environment", patch: { shadowCatcher: false, background: o.bg ?? ({ studio: "#E9E9EC", dark: "#050507", night: "#070B18" }[at.sky ? "" : light] ?? null),
+            p: { ambient: night ? 0.3 : 0, ambientColor: night ? "#6D86D6" : "#FFFFFF", exposure: at.sky ? 1 : sky?.[4] ?? 1 } } });
+          if (sky && at.sky) return;
+          if (sky) await run("edit_3d", { operation: "set_world", world: { mode: "sky", p: { elevation: sky[0], haze: sky[1], overcast: sky[2], sunIntensity: sky[3], groundColor: light === "noon" ? "#8FA9BE" : "#7C7C7C" } } });
+          else {
+            // Soft boxes that stay out of the picture, turned with the camera.
+            if (!night && !at.sky) await run("edit_3d", { operation: "set_world", world: { mode: "sky", preset: "studio", p: { visible: false, intensity: light === "dark" ? 0.14 : 1, rotation: Array.isArray(o.cam) && typeof o.cam[0] === "number" ? o.cam[0] : 25 } } });
+            const c = box.max.map((v, i) => (v + box.min[i]) / 2);
+            const r = Math.max(Math.hypot(...box.max.map((v, i) => v - box.min[i])) / 2, 0.1);
+            for (const [slot, title, angle, power, w, h] of night ? [["key", "Moon", [-50, 42], 9, 2.4, 2.4], ["rim", "Rim light", [150, 30], 5, 1.8, 0.8]] : [["key", "Key light", [-40, 48], 6, 2.6, 1.7], ["fill", "Fill light", [62, 18], 1.8, 3.4, 2.2], ["rim", "Rim light", [152, 28], 7, 1.8, 0.5]]) {
+              const [x, y, z] = eyeFrom(angle, c, r * 3.4);
+              await run("edit_3d", { operation: "add_light", name: title, light: { type: "area", studioSlot: slot, p: { x, y, z, targetX: c[0], targetY: c[1], targetZ: c[2], width: r * w, height: r * h, intensity: light === "dark" ? power * 0.25 : power, ...(night ? { color: "#A9C1FF" } : {}) } } });
+            }
+          }
+        } else if (o.bg) await run("edit_3d", { operation: "set_environment", patch: { background: o.bg } });
+      });
+      return {
+        id, ...(at.min ? { box: [at.min.map(r2), at.max.map(r2)] } : {}), triangles: at.triangles, ms: at.ms,
+        ...(at.sliders?.length ? { sliders: at.sliders.map((s) => `code.${s}`) } : {}),
+        ...(at.notes?.length ? { notes: at.notes } : {}),
+        ...(!at.min ? { warning: "Nothing is drawn." } : {}),
+      };
+    };
+
     const pm = {
-      show: (...frames) => {
+      make3d,
+      read3d,
+      show: (...given) => {
         // Never throws (w242): what cannot be shown is a warning.
+        const frames = given.flat();
         const ids = frames.map((f) => frameIds.get(f) ?? "");
         if (!ids.length) return { shown: 0 };
         let r;
@@ -7861,7 +8258,12 @@
           return err instanceof Error ? err.message : String(err);
         }
       },
-      state: stateApi,
+      state: new Proxy(stateApi, {
+        get: (api, key) => typeof key !== "string" || key in api ? api[key] : api.get(key),
+        set: (api, key, value) => (key in api ? fail(`pm.state.${key} is a function: keep the value under another name.`) : api.set(key, value), true),
+        deleteProperty: (api, key) => (api.remove(key), true),
+        has: (api, key) => key in api || api.keys().includes(key),
+      }),
       result: resultApi,
       skills: skillsApi,
       ids: {
@@ -7960,6 +8362,7 @@
           return await fn(makePm(checked));
         },
         variant: async (o) => variant(o),
+        open: async (id) => void (await one({ type: "open_composition", target: pm.ids.composition(id) })),
         remove: async (id) => {
           const target = pm.ids.composition(id);
           if (compositions().length <= 1) fail("The last composition can't be deleted.");
@@ -8144,7 +8547,7 @@
                   pf: avoid ? await p[INTERNAL].pieceFaces({ count: REEL_FACE_FRAMES }) : [] };
               }));
             }
-            const size = Math.floor(Math.min(...facts.map((f) => f.st.size)) * 100) / 100;
+            let size = Math.floor(Math.min(...facts.map((f) => f.st.size)) * 100) / 100;
             const KEYS = ["placement", "offsetY", "offsetX", "maxWidth", "maxLines"];
             const pick = (st) => Object.fromEntries(KEYS.map((k) => [k, st[k] ?? null]));
             // The style's own place (the most reels' own), at the shared size.
@@ -8153,12 +8556,10 @@
             const own = pick([...groups.values()].sort((x, y) => y.length - x.length)[0][0].st);
             const { W, H } = facts[0];
             const [lo, hi] = safeZone(W, H);
-            const styled = (f) => ({ ...f.st, ...own, size });
+            const styled = () => facts.map((f) => ({ ...f, st: { ...f.st, ...own, size } }));
             // One lower band (w238: the fewest-covered band was the top one,
             // 13–25% of the height), or the band asked for (captions.band).
             const total = facts.reduce((n, f) => n + f.cues.reduce((m, c) => m + c.end - c.start, 0), 0);
-            const best = chooseBand(facts.map((f) => ({ ...f, st: styled(f) })), o.captions?.band ?? "lower");
-            const basePatch = { size, ...Object.fromEntries(Object.entries(own).filter(([, v]) => v !== null)) };
             // The clear band (w245: the least-covered band still sat on a face
             // for 13 s, and one cue moved onto a mouth): every face and inset
             // read across each reel's pieces (several frames a piece, in the
@@ -8170,16 +8571,40 @@
             // A band asked for ({ y }) is where the band goes when it is clear;
             // else the nearest clear place to it (never onto a face).
             const askedTop = isObj(o.captions?.band) && typeof o.captions.band.y === "number" ? (o.captions.band.y <= 1 ? o.captions.band.y * H : o.captions.band.y) : null;
-            const clear = avoid && (askedTop !== null || o.captions?.band === undefined || o.captions?.band === "lower") ? clearBands(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi, askedTop) : null;
+            const lowerWanted = avoid && (o.captions?.band === undefined || o.captions?.band === "lower");
             // The lower band first (w247): a clear one, else the one clear for
             // most of the captions; an upper clear band only when neither is.
-            const lowerMost = avoid && (o.captions?.band === undefined || o.captions?.band === "lower") ? mostlyClearLower(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi) : null;
-            const plan = askedTop !== null ? facts.map((f, k) => (clear ? { mode: "clear", dy: clear.dy[k] } : { mode: "fallback", dy: best.dy })) : bandPlan(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi, clear, lowerMost, best.dy, o.captions?.band === "lower");
+            let best, clear;
+            const planned = () => {
+              const fs = styled();
+              best = chooseBand(fs, o.captions?.band ?? "lower");
+              clear = lowerWanted || (avoid && askedTop !== null) ? clearBands(fs, W, H, lo, hi, askedTop) : null;
+              if (askedTop !== null) return facts.map((_, k) => (clear ? { mode: "clear", dy: clear.dy[k] } : { mode: "fallback", dy: best.dy }));
+              return bandPlan(fs, W, H, lo, hi, clear, lowerWanted ? mostlyClearLower(fs, W, H, lo, hi) : null, best.dy, o.captions?.band === "lower");
+            };
+            let plan = planned();
+            // A reel with no room under its faces (a close-up): the set's
+            // captions made to fit there, over the chin if they must be,
+            // rather than on a mouth or above the head.
+            if (lowerWanted) {
+              const tight = (pl, f) => { const q = bandRect(f.st, W, H, pl.dy); return pl.mode === "fallback" || (pl.mode === "clear" && (q.y0 + q.y1) / 2 < (lo + hi) / 2); };
+              const fits = styled().map((f, k) => (tight(plan[k], f) ? fitLower(f, W, H, lo, hi) : null));
+              if (fits.some(Boolean)) {
+                size = Math.min(size, ...fits.map((x) => x?.patch.size ?? size));
+                if (fits.some((x) => x?.patch.maxLines === 1)) own.maxLines = 1;
+                size = Math.min(size, ...styled().map((f) => captionFit(f.st, f.cues, W).size));
+                plan = planned();
+                styled().forEach((f, k) => {
+                  if (fits[k]) plan[k] = { mode: "fit", dy: Math.round(fits[k].y0 - bandRect(f.st, W, H).y0), chin: fits[k].chin === true };
+                });
+              }
+            }
+            const basePatch = { size, ...Object.fromEntries(Object.entries(own).filter(([, v]) => v !== null)) };
             const sameBand = plan.every((x) => x.dy === plan[0].dy);
             const patchOf = (f) => ({ ...basePatch, offsetY: Math.round((own.offsetY ?? 0) + plan[facts.indexOf(f)].dy) });
             const bandOf = (f) => bandRect({ ...f.st, ...patchOf(f) }, W, H);
             const pct = (y) => Math.round((100 * y) / H);
-            const whereOf = (f) => { const b = bandOf(f), pl = plan[facts.indexOf(f)]; return `${sameBand ? "one band for the set" : "this reel's own band"} at ${Math.round(b.y0)}–${Math.round(b.y1)} px (${pct(b.y0)}–${pct(b.y1)}% of the height)${pl.mode === "clear" ? ", clear of every face and inset read in it" : pl.mode === "lower" ? `, the lower band, clear of faces and insets for ${Math.round(100 * pl.clearFor)}% of the captions (a cue meeting a face moves within the safe zone's lower half)` : ""}`; };
+            const whereOf = (f) => { const b = bandOf(f), pl = plan[facts.indexOf(f)]; return `${sameBand ? "one band for the set" : "this reel's own band"} at ${Math.round(b.y0)}–${Math.round(b.y1)} px (${pct(b.y0)}–${pct(b.y1)}% of the height)${pl.mode === "clear" ? ", clear of every face and inset read in it" : pl.mode === "lower" ? `, the lower band, clear of faces and insets for ${Math.round(100 * pl.clearFor)}% of the captions (a cue meeting a face moves within the safe zone's lower half)` : pl.mode === "fit" ? `, ${pl.chin ? "over the chin of a close-up, under the mouth" : "under the faces"}` : ""}`; };
             for (const f of facts) {
               const patch = patchOf(f), band = bandOf(f), where = whereOf(f);
               const res = await pm.compositions.with(f.r.composition, async (p) => {
@@ -8188,7 +8613,7 @@
                 // From the middle of the frame (w242: a base left elsewhere
                 // put the drawn band away from the one placed names).
                 const pl = plan[facts.indexOf(f)];
-                const set = { baseY: H / 2, lock: o.captions?.lock === true || !avoid || pl.mode === "clear", band: o.captions?.band ?? "lower", ...(pl.mode === "lower" && o.captions?.lock !== true ? { lowerOnly: true } : {}) };
+                const set = { baseY: H / 2, lock: o.captions?.lock === true || !avoid || pl.mode === "clear" || pl.mode === "fit", band: o.captions?.band ?? "lower", ...(pl.mode === "lower" && o.captions?.lock !== true ? { lowerOnly: true } : {}) };
                 const placed = await p[INTERNAL].placeCuesByFace(f.r.captions.layer, set);
                 p[INTERNAL].keepPlacement(set, f.r.captions.layer);
                 // The placement on a frame (w238): where a cue moved, else
@@ -8207,14 +8632,14 @@
               const overSeconds = f.cues.reduce((m, c) => {
                 const mid = (c.start + c.end) / 2;
                 const piece = f.pf.find((q) => q.from <= mid + 1e-3 && q.end > mid - 1e-3);
-                return m + (piece && bandHits(band, [...piece.faces, ...piece.insets], H, 0) ? c.end - c.start : 0);
+                return m + (piece && bandHits(band, [...(plan[facts.indexOf(f)].chin ? piece.faces.map(faceCore) : piece.faces), ...piece.insets], H, 0) ? c.end - c.start : 0);
               }, 0);
               f.r.captions = { ...f.r.captions, placed: where, band: [Math.round(band.y0), Math.round(band.y1)], overlap: { seconds: Number(overSeconds.toFixed(2)), of: Number(f.cues.reduce((m, c) => m + c.end - c.start, 0).toFixed(2)), ...(clear && plan[facts.indexOf(f)].mode === "clear" ? { clearance: clear.clearance[facts.indexOf(f)] } : {}) },
                 fit: { ...(f.r.captions.fit ?? {}), size, ...(f.st.size > size + 1e-6 ? { shrunk: true, was: f.st.size } : {}) },
                 ...(res.moved.length ? { movedCues: res.moved } : {}),
                 ...(res.over.length ? { over: res.over, note: `${res.over.length} cue${res.over.length === 1 ? "" : "s"} play over a face or inset with no clear band in the safe zone (over): check the frame and move them by hand.` } : {}),
                 ...(plan[facts.indexOf(f)].mode === "lower" ? { lowerBand: { clearFor: plan[facts.indexOf(f)].clearFor } } : {}),
-                shared: { size, sameBand, from: null, covered: clear ? Number(overSeconds.toFixed(2)) : best.covered, of: Number(total.toFixed(2)), ...(facesIn || insetsIn ? {} : { note: "No face or inset found in this reel's pieces." }) },
+                shared: { size, sameBand, from: null, covered: clear || plan[facts.indexOf(f)].mode === "fit" ? Number(overSeconds.toFixed(2)) : best.covered, of: Number(total.toFixed(2)), ...(facesIn || insetsIn ? {} : { note: "No face or inset found in this reel's pieces." }) },
                 ...(res.frame ? { frame: res.frame.label } : {}) };
               if (res.frame) shown.push(res.frame);
             }
@@ -8684,14 +9109,19 @@
         find: async (name) => (await layers()).find((l) => l.name.toLowerCase() === name.toLowerCase()) ?? (await layers()).find((l) => l.name.toLowerCase().includes(name.toLowerCase())),
         get: (idOrIds) => getLayers(idOrIds),
         isClip: (l) => isObj(l) && typeof l.asset === "string" && (l.type === "video" || l.type === "audio") && typeof l.sourceIn === "number",
-        add: async (type, o = {}) => {
+        add: async (type, given = {}) => {
+          // The colour of a solid or a shape is its fill.
+          const { color: fill, x, y, ...rest } = given;
+          const o = fill !== undefined && (type === "solid" || type === "shape") ? { ...rest, content: { color: fill, ...rest.content } } : { ...rest, ...(fill !== undefined ? { color: fill } : {}) };
           const r = await one({
             type: "add_layer", layerType: type, ...(o.name ? { name: o.name } : {}), ...(o.start !== undefined ? { from: o.start } : {}), ...(o.duration !== undefined ? { duration: o.duration } : {}),
             ...(o.index !== undefined ? { index: o.index } : {}), ...(o.blend ? { blend: o.blend } : {}), ...(o.color ? { color: o.color } : {}),
             ...(o.content ? { content: o.content } : {}),
           });
           const id = needId(r.id, "pm.layers.add");
-          const props = Object.entries(o.properties ?? {});
+          // A null's own point is its anchor, so what it carries is placed
+          // from it: a child at (0, 0) sits on it.
+          const props = Object.entries({ ...(type === "null" ? { "anchor.x": 0, "anchor.y": 0 } : {}), ...(x !== undefined ? { "position.x": x } : {}), ...(y !== undefined ? { "position.y": y } : {}), ...o.properties });
           if (props.length) await edit(props.map(([path, value]) => ({ type: "set_property", target: id, path, value, mode: "static" })));
           // Parented the way pm.layers.set parents (w263: add placed in the
           // parent's space, set kept the pose): where it shows at its start.
@@ -8702,9 +9132,11 @@
         set: async (ids, patch, o) => {
           // fit: Layer ▸ Transform's Fit to Frame / Fill Frame / Centre in
           // Frame, one undo step with the rest of the patch.
-          const { start, fit, ...rest } = patch;
+          const { start, fit, index, ...rest } = patch;
+          if (index !== undefined && list(ids).length !== 1) fail("pm.layers.set: index places one layer; give each its own.");
           if (fit !== undefined && !["frame", "fit", "fill", "centre", "center", "none"].includes(fit)) fail(`pm.layers.set: fit is "frame", "fill", "centre" or "none"; got ${JSON.stringify(fit)}.`);
           const framed = fit !== undefined && fit !== "none" ? list(ids).map((target) => ({ type: "set_layer", target, patch: { fit } })) : [];
+          if (index !== undefined) framed.push({ type: "reorder_layer", target: list(ids)[0], index });
           if (framed.length && !Object.keys(rest).length && start === undefined) return void (await edit(framed));
           const p = start !== undefined ? { ...rest, from: start } : rest;
           const extra = o?.preserveHandEdits !== undefined ? { preserveHandEdits: o.preserveHandEdits } : {};
@@ -8713,6 +9145,10 @@
           const from = p.parent !== undefined ? new Map(strips().map((x) => [x.id, x.from])) : null;
           const at = (target) => (from ? { time: typeof p.from === "number" ? p.from : from.get(target) ?? 0 } : {});
           await edit([...list(ids).map((target) => ({ type: "set_layer", target, patch: p, ...at(target), ...extra })), ...framed]);
+        },
+        bounds: async (ids, time) => {
+          const boxes = control("layers.bounds", { ids: list(ids), ...(time !== undefined ? { time } : {}), ...(compId !== null ? { compositionId: compId } : {}) });
+          return Array.isArray(ids) ? boxes : boxes[0];
         },
         remove: async (ids) => void (await one({ type: "delete_layers", targets: list(ids) })),
         group: async (ids, name) => {
@@ -8844,8 +9280,8 @@
           const out = tail ? { ...r, blankTail: tail, duration: call("get_timeline", { limit: 1 }).duration ?? r.duration } : r;
           return edges.length ? { ...out, edges } : out;
         },
-        tighten: async (clip, o) => withReflow(await tighten(clip, o ?? {})),
-        roughCut: async (clip, o) => withReflow(await roughCut(clip, o ?? {})),
+        tighten: async (clip, o) => withReflow(leanTighten(await tighten(clip, o ?? {}), o)),
+        roughCut: async (clip, o) => withReflow(leanTighten(await roughCut(clip, o ?? {}), o)),
         toComposition: (sourceTime, clip) => {
           if (typeof sourceTime !== "number" || !Number.isFinite(sourceTime)) fail("pm.timeline.toComposition(sourceTime, clip?): source seconds of the clip's media.");
           let asset = null;
@@ -9091,8 +9527,12 @@
           const compEnd = tl.duration, fps = tl.fps ?? 30;
           if (o.edit !== undefined && o.edit !== "place" && o.edit !== "insert" && o.edit !== "overwrite") fail(`pm.timeline.insert: edit is "place" (default: on top, nothing moves), "insert" (later clips ripple) or "overwrite" (replaces what plays there); got ${JSON.stringify(o.edit)}.`);
           if (!o.edit || o.edit === "place") {
-            const duration = o.duration ?? Math.min((m.duration ?? m.dur ?? 0) - sourceIn, compEnd - at);
-            if (!(duration > 0)) fail(`There is no room for ${m.name ?? asset} at ${at} s: the composition ends at ${compEnd} s.`);
+            // A clip placed at the end (or past it) makes the composition
+            // longer: the next one of a montage.
+            const whole = (m.duration ?? m.dur ?? 0) - sourceIn;
+            const duration = o.duration ?? (at >= compEnd - 0.5 / fps ? whole : Math.min(whole, compEnd - at));
+            if (!(duration > 0)) fail(`${m.name ?? asset} has nothing to play from ${sourceIn} s: it is ${m.duration ?? m.dur ?? 0} s long.`);
+            if (at >= compEnd - 0.5 / fps) await one({ type: "set_composition", patch: { duration: Number((at + duration).toFixed(6)) } });
             return needId(video({ operation: "insert", assetId: asset, from: at, sourceIn, duration }).layerId, "pm.timeline.insert");
           }
           // Insert and overwrite edits (w263), on whole frames: the new
@@ -9255,6 +9695,7 @@
         unlink: async (o) => control("timeline.unlink", o ?? {}),
       },
       properties: {
+        get: async (layerId, path) => (await getLayers(layerId)).properties[path] ?? fail(`Layer "${layerId}" has no property "${path}".`),
         set: async (layerId, path, value, o = {}) =>
           void (await one({ type: "set_property", target: layerId, path, value, ...(o.time !== undefined ? { time: o.time } : {}), ...(o.mode ? { mode: o.mode } : {}), ...(o.ease !== undefined ? { ease: ease(o.ease) } : {}), ...(o.hold !== undefined ? { hold: o.hold } : {}), ...(o.preserveHandEdits !== undefined ? { preserveHandEdits: o.preserveHandEdits } : {}) })),
         expression: async (layerId, path, expression) => void (await one({ type: "set_expression", target: layerId, path, expression })),
@@ -9315,6 +9756,67 @@
       // placed by a box in fractions of the layer's picture (a video, image
       // or solid) or of the frame (an adjustment, text or any other layer),
       // feathered in composition pixels.
+      shapes: (() => {
+        // The shape layers named, a group standing for every shape in it in
+        // the order the SVG draws them (the bottom one first).
+        const shapesIn = async (where, ids) => {
+          const all = strips();
+          const inside = (id) => {
+            const s = all.find((x) => x.id === id) ?? fail(`${where}: no layer ${JSON.stringify(id)}.`);
+            return s.type === "group" ? all.filter((x) => x.group === id).reverse().flatMap((x) => inside(x.id)) : s.type === "shape" ? [id] : [];
+          };
+          const found = [...new Set(list(ids).flatMap(inside))];
+          return found.length ? getLayers(found) : fail(`${where}: no shape layer there. pm.shapes.svg(markup) draws some.`);
+        };
+        const oneShape = async (where, id) => {
+          const found = await shapesIn(where, id);
+          return found.length === 1 ? found[0] : fail(`${where}: that group holds ${found.length} shapes; name one (art.layers.<id>).`);
+        };
+        const value = (x) => (isObj(x) && "v" in x ? x.v : x);
+        // A new animator on each layer, its numbers set and its lists keyed.
+        const animators = async (kind, on) => {
+          const first = (v) => (Array.isArray(v) ? v[0]?.value ?? fail(`pm.shapes.animate: keyframes are [{ time, value }, …].`) : v);
+          const r = await edit(on.map(({ id, params }) => ({ type: "edit_vector", target: id, action: "addAnimator", patch: { kind, ...Object.fromEntries(Object.entries(params).map(([k, v]) => [k, first(v)])) } })));
+          const paths = r.results.map((x) => `sa.${x.data.animatorId}`);
+          const keyed = on.flatMap(({ id, start, params }, i) => Object.entries(params).filter(([, v]) => Array.isArray(v)).map(([k, v]) => ({
+            type: "replace_keyframes", target: id, path: `${paths[i]}.${k}`, keyframes: v.map((key) => ({ ...key, time: key.time - start })) })));
+          if (keyed.length) await edit(keyed);
+          return paths;
+        };
+        return {
+          svg: async (markup, o = {}) => {
+            const r = await one({ type: "add_svg", svg: markup, ...(o.name ? { name: o.name } : {}), from: o.at ?? 0, ...(o.duration !== undefined ? { duration: o.duration } : {}), ...(o.position ? { position: [...o.position] } : {}), ...(o.scale !== undefined ? { scale: o.scale } : {}) });
+            return { group: needId(r.id, "pm.shapes.svg"), layers: r.layers, notes: r.notes };
+          },
+          draw: async (ids, o = {}) => {
+            const drawn = (await shapesIn("pm.shapes.draw", ids)).filter(({ content: c }) => (c.paths?.length ? c.paths.some((p) => value(p.p.strokeWidth) > 0) : c.shape === "line" || value(c.stroke) > 0));
+            if (!drawn.length) fail('pm.shapes.draw: no stroke to draw. Give the part one: stroke="#fff" stroke-width="4" in the SVG, { stroke: 4, strokeColor: "#ffffff" } in a shape layer\'s content.');
+            const [from, to] = o.reverse ? [100, 0] : [0, 100];
+            const spans = drawn.map((l, i) => { const at = (o.at ?? l.start) + i * (o.stagger ?? 0); return [at, at + (o.duration ?? 1)]; });
+            await animators("trim", drawn.map((l, i) => ({ id: l.id, start: l.start, params: { end: [{ time: spans[i][0], value: from, ease: o.ease ?? "easeInOut" }, { time: spans[i][1], value: to }] } })));
+            // The engine fills an outline once it is whole: ease that in.
+            const fills = o.reverse ? [] : drawn.flatMap((l, i) => (l.content.paths ?? []).filter((p) => value(p.p.fillEnabled) !== false && !p.p.fillOpacity?.kf?.length).map((p) => ({
+              type: "replace_keyframes", target: l.id, path: `g.${p.id}.fillOpacity`, keyframes: [{ time: spans[i][1] - l.start, value: 0, ease: "easeOut" }, { time: spans[i][1] + 0.3 - l.start, value: value(p.p.fillOpacity) ?? 100 }] })));
+            if (fills.length) await edit(fills);
+            return drawn.map((l) => l.id);
+          },
+          morph: async (id, to, o = {}) => {
+            const l = await oneShape("pm.shapes.morph", id);
+            const d = /^\s*[Mm][\s\d.+-]/.test(to);
+            const target = d ? { action: "morphToGeometry", patch: { geometry: to } } : { action: "morphToLayer", patch: { sourceLayerId: (await oneShape("pm.shapes.morph", to)).id } };
+            const at = o.at ?? l.start;
+            const step = (command) => ({ type: "edit_vector", target: l.id, pathId: l.content.paths?.[0]?.id ?? "path", time: at, ...command });
+            await edit([...(l.content.paths?.length ? [] : [step({ action: "convertShape" })]), step({ action: "key" }), step({ ...target, time: at + (o.duration ?? 1) }), step({ action: "setMorph", patch: { ease: o.ease ?? "easeInOut" } })]);
+          },
+          animate: async (id, kind, params = {}) => {
+            const l = await oneShape("pm.shapes.animate", id);
+            // Turned about the part's own middle, not the artboard's corner.
+            const middle = (axis) => l.properties.find((p) => p.path === `anchor.${axis}`)?.value ?? 0;
+            const about = kind === "twist" || kind === "repeater" ? { centerX: middle("x"), centerY: middle("y"), ...(kind === "repeater" ? { x: 0 } : {}) } : {};
+            return (await animators(kind, [{ id: l.id, start: l.start, params: { ...about, ...params } }]))[0];
+          },
+        };
+      })(),
       masks: (() => {
         const MODES = ["add", "subtract", "intersect", "difference"];
         const num = (x, d) => (typeof x === "number" ? x : typeof x?.v === "number" ? x.v : d);
@@ -9492,6 +9994,8 @@
           const properties = {};
           if (x !== undefined) properties["position.x"] = x;
           if (y !== undefined) properties["position.y"] = y;
+          style.font ??= SYSTEM_FONT;
+          style.tracking ??= trackingFor(typeof style.size === "number" ? style.size : 128);
           return pm.layers.add("text", { name: name ?? content.slice(0, 40), ...(start !== undefined ? { start } : {}), ...(duration !== undefined ? { duration } : {}), ...(parent ? { parent } : {}), content: { text: content, ...style }, ...(Object.keys(properties).length ? { properties } : {}) });
         },
         set: async (layerId, patch) => {
@@ -9630,6 +10134,43 @@
           }
           const r = call("import_media_to_timeline", { path, ...(o.at !== undefined ? { at: o.at } : {}), ...(o.svg ? { svgMode: o.svg } : {}), ...(o.sequenceFps ? { sequence: { fps: o.sequenceFps } } : {}) });
           return { asset: needId(r.assetId, "pm.media.add"), layer: r.layerId ?? null };
+        },
+        // The subject of a clip as a clip of its own, right above it: what
+        // goes between the two is behind the subject.
+        cutout: async (clip, o = {}) => {
+          const at = "pm.media.cutout";
+          const all = strips();
+          const s = all.find((x) => x.id === clip) ?? fail(`${at}: no layer "${clip}".`);
+          if (s.type !== "video" || !s.assetId) fail(`${at}: ${s.name} is not a video clip.`);
+          if (o.subject !== undefined && !["person", "object"].includes(o.subject)) fail(`${at}: subject is "person" or "object" (default: people, else what stands out).`);
+          const behind = [o.behind ?? []].flat();
+          const under = behind.map((id) => all.find((x) => x.id === id) ?? fail(`${at}: no layer "${id}" to put behind.`));
+          const from = Math.max(s.from, o.start ?? (under.length ? Math.min(...under.map((x) => x.from)) : s.from));
+          const to = Math.min(s.end, o.end ?? (under.length ? Math.max(...under.map((x) => x.end)) : s.end));
+          if (!(to > from)) fail(`${at}: ${s.name} plays ${s.from}–${s.end} s, outside the time asked.`);
+          const { content } = await getLayers(clip);
+          const plain = (t) => s.sourceIn + (t - s.from) * (s.speed ?? 1);
+          // A remapped clip may show any of its media at any time.
+          const remapped = (content.timeRemap?.v ?? content.timeRemap) === true;
+          const keys = (content.sourceTime?.kf ?? []).map((k) => k.v);
+          const shown = remapped ? (keys.length ? keys : [content.sourceTime?.v ?? content.sourceTime ?? 0]) : [plain(from), plain(to)];
+          read.clear();
+          const r = JSON.parse(raw("script.cutout", JSON.stringify({
+            assetId: s.assetId, subject: o.subject ?? "auto",
+            start: Math.max(0, Math.min(...shown) - 0.1), end: Math.max(...shown) + 0.1,
+          })));
+          const [layer] = await pm.timeline.duplicate([clip], { at: s.from });
+          await edit([
+            { type: "set_content", target: layer, patch: { asset: r.assetId } },
+            { type: "set_layer", target: layer, patch: { name: `${s.name} cutout` } },
+          ], "Cut out subject");
+          await pm.timeline.restack([layer], clip, "before");
+          if (from > s.from + 1e-3 || to < s.end - 1e-3) await pm.timeline.trim(layer, { start: from, end: to });
+          for (const [edge, moved] of [["in", from > s.from + 1e-3], ["out", to < s.end - 1e-3]]) {
+            if (moved) await pm.transitions.clear(layer, edge);
+          }
+          if (behind.length) await pm.timeline.restack(behind, clip, "before");
+          return { layer, media: r.assetId, subject: r.subject, coverage: r.coverage, start: from, end: to };
         },
         probe: async (s) => probe(await parallel("probe_media", source(s))),
         snapToSentences: (range, ws) => snapSentences(range, ws.map(wordOf)),
@@ -9901,6 +10442,7 @@
       scene3d: {
         get: () => run("get_3d_scene", {}),
         edit: (args) => run("edit_3d", args),
+        extrude: (layer, options) => extrude(layer, options ?? {}),
       },
       exports: {
         video: async (o = {}) => {
@@ -10322,7 +10864,7 @@
   // or a list), layerList, layerOrRanges, media, mediaList, medias (one or a list), source,
   // sourceOrComposition, composition; "?" allows undefined (and null).
   const ARGS = {
-    "layers.get": ["ids:layers"], "layers.set": ["ids:layers"], "layers.remove": ["ids:layers"],
+    "layers.get": ["ids:layers"], "layers.bounds": ["ids:layers"], "properties.get": ["layer:layer"], "layers.set": ["ids:layers"], "layers.remove": ["ids:layers"],
     "layers.agentGroup": ["ids:layerList"], "layers.setAgentControls": ["id:layer"], "layers.stretchAgentGroup": ["id:layer"],
     "layers.group": ["ids:layerList"], "layers.ungroup": ["groups:layerList"], "layers.moveToGroup": ["ids:layerList", "group:layer?"],
     "layers.reorder": ["id:layer"], "layers.reframe": ["clip:layer"], "layers.select": ["ids:layerList"],
@@ -10333,6 +10875,7 @@
     "timeline.insert": ["asset:media"],
     "properties.set": ["layer:layer"], "properties.expression": ["layer:layer"],
     "keyframes.set": ["layer:layer"], "keyframes.simplify": ["layers:layerList?"],
+    "shapes.draw": ["layers:layers"], "shapes.morph": ["layer:layer"], "shapes.animate": ["layer:layer"],
     "effects.add": ["layer:layer"], "effects.on": ["layer:layer"], "effects.get": ["layer:layer"],
     "color.grade": ["clips:layerList"], "color.lut": ["layer:layer"], "color.measure": ["target:sourceOrComposition?"],
     "transitions.set": ["clip:layer", "edge", "transition", { options: { with: "layer" } }], "transitions.clear": ["clip:layer"],

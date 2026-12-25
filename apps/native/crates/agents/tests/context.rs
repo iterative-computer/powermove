@@ -22,22 +22,6 @@ fn region_meaning_travels_with_pixels_and_fences_stale_documents() {
     assert!(targets(&[], "p", 7).is_empty());
 }
 #[test]
-fn ordinary_prompt_has_v1_task_creative_style_and_native_authoring_rules() {
-    let p = assemble("Create a polished effect panel and theme");
-    for section in ["TASK FOCUS", "CREATIVE JUDGMENT", "RESPONSE STYLE"] {
-        assert!(p.contains(section), "missing {section}");
-    }
-    assert!(!guidance("What is selected?").contains("CREATIVE JUDGMENT"));
-    assert!(!p.contains("returned in extensions"));
-}
-#[test]
-fn task_profile_uses_latest_request_instead_of_thread_history_or_observation() {
-    let prompt = "THREAD CONTEXT\nCreate an effect panel\n\nUSER REQUEST\nWhat is selected?\n\nLIVE COMPOSITION\n{\"name\":\"create effect panel\"}";
-    let p = guidance(prompt);
-    assert!(!p.contains("CREATIVE JUDGMENT"));
-    assert!(!p.contains("NATIVE PANEL DESIGN"));
-}
-#[test]
 fn region_metadata_is_bounded_without_cutting_json() {
     let a = json!({"name":"Frame.png","targetContext":{"projectId":"p","panelId":"viewer","compositionTime":1.5,"coordinateSpace":"composition-pixels","area":[1,2,30,40],"layersUnderBox":["x".repeat(50_000)]}});
     let text = targets(&[a], "p", 1);
@@ -46,32 +30,6 @@ fn region_metadata_is_bounded_without_cutting_json() {
     assert!(text.contains("viewer"));
     assert!(text.contains("compositionTime"));
     assert!(text.contains("layersUnderBoxCount"));
-}
-
-#[test]
-fn ordinary_prompt_contains_testing_tool_effect_panel_and_theme_guidance() {
-    let p = assemble("Create an effect panel and theme");
-    for section in [
-        "BACKGROUND TESTING",
-        "TOOL RELIABILITY",
-        "EFFECT REQUESTS",
-        "NATIVE PANEL DESIGN",
-        "REVERSIBLE THEMES",
-        "publish_extensions",
-        "panel_begin",
-        "api.onDispose",
-        "hot.dispose",
-        "validate_effect",
-    ] {
-        assert!(p.contains(section), "missing {section}");
-    }
-    assert!(!guidance("What is selected?").contains("EXTENSION COMPLETION"));
-    for request in ["Create a mod", "Build an integration", "Use the sandbox"] {
-        assert!(
-            guidance(request).contains("EXTENDING POWERMOVE"),
-            "{request}"
-        );
-    }
 }
 
 #[test]
@@ -103,6 +61,5 @@ fn observation_preserves_history_and_keeps_the_latest_request_last() {
         "What is selected?",
     );
     assert!(question.ends_with("USER REQUEST\nWhat is selected?"));
-    assert!(!guidance(&question).contains("CREATIVE JUDGMENT"));
     assert_eq!(with_observation("plain", "", "plain"), "plain");
 }

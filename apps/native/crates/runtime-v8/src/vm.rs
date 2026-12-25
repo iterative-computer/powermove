@@ -1100,6 +1100,10 @@ pub(crate) struct SharedBuiltinIsolate {
     turn: Arc<Turn>,
 }
 impl SharedBuiltinIsolate {
+    /// It went past its memory, and no script will run in it again.
+    pub(crate) fn failed(&self) -> bool {
+        self.quota.guard.exceeded.load(Ordering::Acquire)
+    }
     pub(crate) fn new(kind: SnapshotKind, limits: &Limits, reservation: Reservation) -> Result<Self> {
         let (blob, cache_prefix) = snapshot(kind);
         let plan = HeapPlan::new(limits);
