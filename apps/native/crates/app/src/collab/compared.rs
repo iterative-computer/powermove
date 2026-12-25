@@ -240,11 +240,12 @@ impl Drop for Drawing {
     }
 }
 /// `items` with what is seen best first, one person's after another's: another
-/// picture, then one that only looks another way, then a clip. What goes out
-/// comes last.
+/// picture, then one that only looks another way, then a clip, then what is only
+/// called something else. What goes out comes last.
 pub(super) fn sorted(items: Vec<Item>) -> Vec<Item> {
+    let renamed = |item: &Item| !item.change.parts.is_empty() && item.change.parts.iter().all(|part| part.name == "Name");
     let rank = |item: &Item| match item.change.shows {
-        _ if item.change.place.is_none() => 3,
+        _ if item.change.place.is_none() || renamed(item) => 3,
         Shows::Picture => 0,
         Shows::Look => 1,
         Shows::Clip => 2,

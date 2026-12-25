@@ -43,6 +43,8 @@ struct One {
     by: String,
     /// What it was, when it was more than a save.
     what: String,
+    /// The names of what it changed, what is seen best first.
+    touched: Option<String>,
     /// What somebody called it.
     name: Option<String>,
     /// What the project is now.
@@ -103,6 +105,7 @@ fn read(history: &ProjectHistory, limit: usize, behind: bool, ratio: f64) -> Res
             time: newest.time,
             by: pm_project_history::person(&newest.author).to_owned(),
             what: history::what(&newest.message),
+            touched: None,
             name: session.versions.iter().find_map(|version| names.get(&version.id)).cloned(),
             now: n == 0 && !behind,
             two: Compared::new(ratio),
@@ -118,9 +121,22 @@ fn changed(versions: &Versions, id: ObjectId, base: Option<ObjectId>) -> Vec<Ite
     let changes = base.and_then(|base| versions.changes(&State::Version(base), &State::Version(id)).ok()).unwrap_or_default();
     sorted(changes.into_iter().map(|change| Item::new(change, None, true)).collect())
 }
-/// A version's own small picture: of what it changed, where that is seen best.
-fn stands_for(versions: &Versions, id: ObjectId, base: Option<ObjectId>, stands: f64) -> Want {
-    small(State::Version(id), best_seen(&changed(versions, id, base)), stands)
+/// What a version is known by in the list: its small picture, of what it
+/// changed where that is seen best, and the names of that.
+fn stands_for(versions: &Versions, id: ObjectId, base: Option<ObjectId>, stands: f64) -> (Want, String) {
+    let items = changed(versions, id, base);
+    (small(State::Version(id), best_seen(&items), stands), touched(&items))
+}
+/// "Title", "Title and Subtitle", "Title and 3 others"; nothing for nothing.
+fn touched(items: &[Item]) -> String {
+    let mut names: Vec<&str> = vec![];
+    for item in items {
+        let name = item.change.name.as_str();
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() { String::new() } else { pm_shell::avatar::names(names) }
 }
 /// Draws what the panel opens with; `rooms` are those of a picture alone and
 /// of two.
@@ -146,7 +162,8 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, more: Option<String>, 
         let (time, day) = when(one.time);
         let heading = (day != under).then(|| day.clone());
         under = day;
-        let about = [one.by.as_str(), one.what.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+        let what = if one.what.is_empty() { one.touched.as_deref().unwrap_or_default() } else { &one.what };
+        let about = [one.by.as_str(), what].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
         Entry {
             heading,
             name: one.called(),
@@ -210,7 +227,9 @@ impl Controller {
                 let stuck = crate::mcp_services::keeper().and_then(|keeper| keeper.trouble(history.id()));
                 let mut read = read(&history, limit, changed || stuck.is_some(), ratio)?;
                 for one in read.0.iter_mut().take(SHOWN) {
-                    one.small = versions.kept_frame(&stands_for(&versions, one.id, one.base, stands)).map(|frame| Picture(frame.png));
+                    let (want, touched) = stands_for(&versions, one.id, one.base, stands);
+                    one.small = versions.kept_frame(&want).map(|frame| Picture(frame.png));
+                    one.touched = Some(touched);
                 }
                 Ok::<_, String>((read, !extensions.read(&history).is_empty(), stuck.map(|why| history::trouble(&why))))
             })
@@ -298,13 +317,17 @@ impl Controller {
             for (n, (id, base)) in all.into_iter().enumerate() {
                 let (versions, ends) = (versions.clone(), stop.clone());
                 let drawn = cx.background_spawn(async move {
-                    versions.frame(&stands_for(&versions, id, base, stands), &|| ends.load(Ordering::Relaxed))
+                    let (want, touched) = stands_for(&versions, id, base, stands);
+                    (versions.frame(&want, &|| ends.load(Ordering::Relaxed)), touched)
                 });
-                let drawn = drawn.await;
+                let (drawn, touched) = drawn.await;
                 let shown = this.update(cx, |v, _| {
                     let Some(open) = v.sync.history.as_mut().filter(|_| !stop.load(Ordering::Relaxed)) else { return false };
-                    if let (Ok(frame), Some(one)) = (drawn, open.known.all.get_mut(n)) {
-                        one.small = Some(Picture(frame.png));
+                    if let Some(one) = open.known.all.get_mut(n) {
+                        one.touched = Some(touched);
+                        if let Ok(frame) = drawn {
+                            one.small = Some(Picture(frame.png));
+                        }
                         v.show_history();
                     }
                     true
@@ -416,6 +439,7 @@ mod tests {
             time,
             by: "Ana".into(),
             what: String::new(),
+            touched: Some("Title".into()),
             name: None,
             now: false,
             two,
@@ -436,6 +460,7 @@ mod tests {
         let headings: Vec<bool> = shown.entries.iter().map(|entry| entry.heading.is_some()).collect();
         assert_eq!(headings, [true, false, true]);
         assert_eq!((shown.button, &*shown.sides[1].caption), (None, "Now"));
+        assert_eq!(shown.entries[0].about, "Ana · Title");
         assert_eq!((&*shown.entries[1].name, &*shown.entries[1].about), ("First Cut", "Ana · Pulled 3 changes"));
         open.at = 1;
         let shown = spec(&open, &people, None, &t);
@@ -443,5 +468,12 @@ mod tests {
         // The first there is was made from nothing.
         open.all[1].base = None;
         assert_eq!(spec(&open, &people, None, &t).sides.len(), 1);
+    }
+    #[test]
+    fn a_version_is_known_by_what_it_changed() {
+        let items = |names: &[&str]| names.iter().map(|name| Item::new(change(name, "", "text"), None, true)).collect::<Vec<_>>();
+        assert_eq!(touched(&items(&[])), "");
+        assert_eq!(touched(&items(&["Title", "Title"])), "Title");
+        assert_eq!(touched(&items(&["Title", "Pier", "Cranes"])), "Title and 2 others");
     }
 }
