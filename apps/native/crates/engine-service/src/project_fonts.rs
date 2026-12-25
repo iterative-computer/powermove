@@ -47,7 +47,9 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `<profile>/font-cache`: each font file once, named by its hash.
+/// `<profile>/font-cache`: each font file once, named by its hash. What was
+/// used longest ago goes when it grows large and nothing names it
+/// (`pm-project-history`).
 #[derive(Clone, Debug)]
 pub struct FontCache {
     dir: PathBuf,
@@ -81,6 +83,10 @@ impl FontCache {
     /// Keeps `bytes`, whose hash the caller took.
     pub fn keep(&self, sha256: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
         let path = self.path(sha256);
+        // Said first: one used now is not cleaned up meanwhile.
+        if let Ok(file) = std::fs::File::open(&path) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
         if self.read(sha256).is_some() {
             return Ok(path);
         }
@@ -203,6 +209,7 @@ impl ProjectFontHost {
         let held = self.broker.for_project(doc_id).project_fonts();
         let whole = both(&lock, &undo);
         let same = held.as_ref().is_some_and(|set| *set.lock() == whole);
+        let mut brought = BTreeSet::new();
         let bytes = |sha256: &str| {
             let held = held.iter().flat_map(|set| set.faces());
             if let Some(face) = held.into_iter().find(|f| f.file.sha256 == sha256) {
@@ -210,7 +217,7 @@ impl ProjectFontHost {
             }
             let bytes = match file(sha256).filter(|b| sha256_hex(b) == sha256) {
                 Some(bytes) => {
-                    let _ = self.cache.keep(sha256, &bytes);
+                    brought.insert(sha256.to_owned());
                     bytes
                 }
                 None => self.cache.read(sha256)?,
@@ -222,6 +229,12 @@ impl ProjectFontHost {
         } else {
             FontSet::load(&whole, bytes)
         };
+        // Once it is known to be a font.
+        for face in set.iter().flat_map(|set| set.faces()) {
+            if brought.remove(&face.file.sha256) {
+                let _ = self.cache.keep(&face.file.sha256, face.data.as_slice());
+            }
+        }
         {
             let mut projects = guard(&self.projects);
             let project = projects.entry(doc_id).or_default();
@@ -1454,6 +1467,43 @@ mod tests {
             fallback: vec![],
             postscript_name: String::new(),
         }
+    }
+
+    #[test]
+    fn only_a_font_is_kept_and_one_used_again_is_used_now() {
+        let profile = tempfile::tempdir().unwrap();
+        let host = ProjectFontHost {
+            broker: FontBroker::new(),
+            cache: FontCache::of_profile(profile.path()),
+            projects: Mutex::default(),
+            known: Mutex::default(),
+        };
+        let font = include_bytes!("../../recorder/tests/fixtures/recorder-test.ttf").to_vec();
+        let files = [font, b"not a font".to_vec()].map(|bytes| (sha256_hex(&bytes), bytes));
+        let mut lock = FontsLock::default();
+        for (sha256, _) in &files {
+            let mut face = file('0');
+            if let LockedFace::File(f) = &mut face {
+                f.sha256.clone_from(sha256);
+            }
+            lock.insert("Test", sha256, face);
+        }
+        let read = |sha256: &str| {
+            let (_, bytes) = files.iter().find(|(name, _)| name == sha256)?;
+            Some(bytes.clone())
+        };
+        let refused = host.register(1, lock.clone(), &read);
+        assert_eq!(refused.iter().map(|r| r.why).collect::<Vec<_>>(), [Refusal::Unreadable]);
+        assert_eq!(host.cache.read(&files[0].0).as_ref(), Some(&files[0].1));
+        assert!(!host.cache.path(&files[1].0).exists());
+
+        let used = || std::fs::metadata(host.cache.path(&files[0].0)).unwrap().modified().unwrap();
+        let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1);
+        let kept = std::fs::File::open(host.cache.path(&files[0].0)).unwrap();
+        kept.set_modified(long_ago).unwrap();
+        host.close(1);
+        host.register(1, lock, &read);
+        assert!(used() > long_ago);
     }
 
     #[test]
