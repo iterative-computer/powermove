@@ -543,10 +543,11 @@ impl Syncing<'_> {
 
     /// Brings this Mac and the cloud together: takes what the person's other
     /// Macs changed, sends what changed here. Where sync is off it learns which
-    /// versions are blocked, which links ended and what others changed, and
-    /// takes only what the person asked for.
+    /// versions are blocked, which links ended and what others changed, takes
+    /// only what the person asked for, and sends only what a copy kept
+    /// together with one of these has already.
     pub fn sync(&self, answers: &Answers) -> Result<Synced> {
-        let mut out = Synced::default();
+        let (mut out, mut moved) = (Synced::default(), BTreeSet::new());
         for _ in 0..TRIES {
             let library = self.get()?;
             self.heed(&library)?;
@@ -575,7 +576,7 @@ impl Syncing<'_> {
                 known = self.begin(&library)?;
             }
             out.library = Some(library);
-            match self.round(&mut known, answers, &mut out) {
+            match self.round(&mut known, answers, &mut moved, &mut out) {
                 Ok(()) => {
                     let here = own_folders(self.profile);
                     if mine.is_some() && known.forget(|id| here.contains_key(id.as_str())) {

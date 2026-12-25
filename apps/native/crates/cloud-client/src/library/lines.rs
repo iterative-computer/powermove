@@ -59,7 +59,14 @@ enum Came {
 }
 
 impl Syncing<'_> {
-    pub(super) fn round(&self, known: &mut Known, answers: &Answers, out: &mut Synced) -> Step<()> {
+    /// `moved`: see [`Syncing::of_a_pair`]; kept while a sync starts over.
+    pub(super) fn round(
+        &self,
+        known: &mut Known,
+        answers: &Answers,
+        moved: &mut BTreeSet<ExtensionCloudId>,
+        out: &mut Synced,
+    ) -> Step<()> {
         let library = out.library.clone().ok_or(Error::Unexpected)?;
         let on = out.standing == Standing::On;
         // An unreadable folder is no removal of everything in it.
@@ -68,6 +75,10 @@ impl Syncing<'_> {
             return Err(Error::Here("Your extensions folder can’t be read.".into()).into());
         }
         let mut mine = self.mine(&library, answers, on)?;
+        let pairs = matches!(out.standing, Standing::Off | Standing::Elsewhere);
+        if pairs {
+            moved.extend(self.of_a_pair(&mine)?);
+        }
         let (waits, store_waits) = match on {
             true => self.from_unknown_macs(&library, &mine, known, answers, out)?,
             false => Default::default(),
@@ -103,6 +114,15 @@ impl Syncing<'_> {
         if !clashes.is_empty() {
             out.asks.push(Question::Conflicts(clashes).ask());
         }
+        if pairs {
+            let there = |id: &ExtensionCloudId| library.extensions.iter().any(|line| line.id == *id && line.removed.is_none());
+            mine.retain(|x| moved.contains(&x.id) && there(&x.id) && !held.contains(&x.id));
+            return match self.send(&mine, known, answers, out) {
+                // The change stays in the other copy until there is a plan.
+                Err(Stop::Failed(error)) if error.code() == Some("plan_required") => Ok(()),
+                done => done,
+            };
+        }
         if !on {
             return Ok(());
         }
@@ -123,6 +143,36 @@ impl Syncing<'_> {
             self.store(known, out)?;
         }
         Ok(())
+    }
+    /// Those of `mine` that are kept together with a copy in another workspace
+    /// and hold nothing but what one of the two has in the cloud. The person
+    /// signed for a change to either to reach the other, whether they sync the
+    /// workspaces or not; what they only did on this Mac stays on it.
+    fn of_a_pair(&self, mine: &[Mine]) -> Result<Vec<ExtensionCloudId>> {
+        let (registry, history) = (registry::Registry::read(self.profile)?, self.history());
+        let mut out = vec![];
+        for x in mine {
+            let workspace = self.workspace.as_str();
+            let own = registry.together(workspace).find(|(copy, _)| *copy == x.id.as_str());
+            let own = own.map_or(x.id.as_str(), |(_, own)| own);
+            let copies = registry.all_together().filter(|(.., with)| *with == own).map(|(of, ..)| of);
+            let mut all: BTreeSet<_> = copies.collect();
+            if all.is_empty() {
+                continue;
+            }
+            all.extend(registry.home(own));
+            let Ok(files) = read_folder(&x.folder) else { continue };
+            let tree = tree_of(&files)?;
+            for of in all {
+                if let Some(line) = history.line(&x.key, of)?
+                    && history.version(&x.key, line)?.tree == tree
+                {
+                    out.push(x.id.clone());
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
     /// The version of `line` that comes here in this sync: the newest one
     /// where the person took it, else the newest their own Macs made.
@@ -742,8 +792,10 @@ impl Syncing<'_> {
     fn accepted(&self, here: &Mine, to: Sha1, known: &mut Known, out: &mut Synced) -> Result<()> {
         let history = self.history();
         history.line_accepted(&history.lock()?, &here.key, self.workspace.as_str(), to.0)?;
-        known.present.insert(here.id.clone());
-        self.mac.keep(known)?;
+        if known.mac.is_some() {
+            known.present.insert(here.id.clone());
+            self.mac.keep(known)?;
+        }
         out.sent.insert(here.name.clone());
         Ok(())
     }

@@ -838,6 +838,59 @@ fn an_extension_has_one_home_and_copies_that_go_together_or_apart() {
 }
 
 #[test]
+fn copies_kept_together_move_together_where_sync_is_off() {
+    let (world, sam, bo, harbour) = studio();
+    let (night, none) = (team(&world, &sam, &[&bo]), Answers::default());
+    sam.extension("glow", &[("index.js", TWO)]);
+    sam.sync();
+    sam.bring("glow", &harbour, false);
+    sam.bring("glow", &night, true);
+    let tree = |workspace: &Uuid| {
+        let lines = sam.cloud().library(workspace).unwrap().extensions;
+        let [line] = &lines[..] else { panic!("{lines:?}") };
+        line.tree
+    };
+    let look = |mac: &MacAt| [&harbour, &night].map(|workspace| mac.sync_in(workspace, &none));
+    let one = sam.open(&sam.file("show.pmv", &project("show", &[layer("a", Some("glow.look"))])));
+    join_team(&one, &harbour, &[]);
+    let first = tree(&harbour);
+
+    // Only done on this Mac, it is in neither.
+    sam.change("glow", "// one, better\n\n\n\n// two\n");
+    assert!(look(&sam).iter().all(|synced| synced.standing == Standing::Off && synced.sent.is_empty()));
+    assert_eq!((tree(&harbour), tree(&night)), (first, first));
+    // Pushed to the one, it goes to the other.
+    one.push();
+    assert_eq!(tree(&night), first);
+    look(&sam);
+    assert_ne!(tree(&harbour), first);
+    assert_eq!(tree(&night), tree(&harbour));
+
+    // So does what someone else did, once Sam has it.
+    let two = bo.receive(&harbour, "show");
+    two.change_extension("glow", "index.js", "// one, better\n\n\n\n// two, too\n");
+    two.push();
+    look(&sam);
+    assert_ne!(tree(&night), tree(&harbour));
+    one.pull();
+    look(&sam);
+    assert_eq!(tree(&night), tree(&harbour));
+
+    // And from the copy to the one it was made from.
+    bo.sync_in(&night, &bo.taking(&night, "glow"));
+    bo.turn_on_in(&night);
+    bo.sync_in(&night, &none);
+    bo.change("glow", "// Bo's\n");
+    bo.sync_in(&night, &none);
+    assert_eq!(look(&sam)[1].changed.len(), 1);
+    assert_ne!(tree(&night), tree(&harbour));
+    sam.sync_in(&night, &sam.taking(&night, "glow"));
+    look(&sam);
+    assert_eq!(sam.library("glow", "index.js"), "// Bo's\n");
+    assert_eq!(tree(&night), tree(&harbour));
+}
+
+#[test]
 fn one_person_deletes_it_from_their_macs_and_the_workspace_keeps_it() {
     let (world, sam, bo, studio) = studio();
     let none = Answers::default();
