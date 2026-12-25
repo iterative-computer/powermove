@@ -7,12 +7,19 @@
 //!     cargo test -p pm-compat-runner --test collaboration
 //!
 //! `PM_COLLAB_PROJECT`: also share a copy of this `.pmv`, back and forth.
+#[path = "collaboration/interrupted.rs"]
+mod interrupted;
+#[path = "collaboration/library.rs"]
+mod library;
+#[path = "collaboration/steps.rs"]
+mod steps;
+
 use pm_agents::inference::{PowermoveAccount, Session};
 use pm_cloud_client::{
     Cloud,
     person::{Action, Person, Pretend},
     shared::{
-        Account, Answers, Arrived, Pull, Pulled, Push, Pushed, Question, Reply, Sent,
+        Account, Answers, Arrived, Pull, Pulled, Push, Pushed, Question, Reply, Sent, Shared,
         State, receive,
     },
     transfer::{Fetched, Transfer},
@@ -20,12 +27,14 @@ use pm_cloud_client::{
 };
 use pm_compat_runner::{
     cloud_transport::AccountTransport,
-    shared_mac::{By, Here, OpenProject, Window},
+    shared_mac::{By, Here, OpenProject, Window, roomy},
 };
 use pm_ext_history::registry::{Registry, project_roots};
 use pm_kernel::{
-    KernelActor, KernelConfig, Snapshot, persistence::DiskFormat,
+    Call, Caller, HistoryCall, KernelActor, KernelConfig, Request, Snapshot,
+    persistence::DiskFormat,
     project_files::SharedProjectFiles,
+    project_fonts::{Axis, CarriedFonts, FontReport, ProjectFonts, SharedProjectFonts},
     session::{SessionHandle, SessionSource, ShellCall, ShellReply},
 };
 use pm_model::Document;
@@ -45,9 +54,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-
-#[path = "collaboration/library.rs"]
-mod library;
+use steps::{Line, Steps, Watched};
 
 /// The server, for as long as this lives.
 struct World {
@@ -133,17 +140,45 @@ impl PowermoveAccount for SignedIn {
 struct Folders {
     profile: PathBuf,
     project: String,
-    /// The app quits at the pull step this many from now; 0: it doesn't.
-    quits: Arc<AtomicUsize>,
     /// The small copies that came, by asset.
     small: Arc<Mutex<BTreeMap<String, PathBuf>>>,
+    fonts: Arc<Fonts>,
 }
-impl Folders {
-    fn step(&self) {
-        let left = |n: usize| n.checked_sub(1);
-        if self.quits.fetch_update(Ordering::Relaxed, Ordering::Relaxed, left) == Ok(1) {
-            std::panic::resume_unwind(Box::new("the app quits here"));
+/// The fonts of the one project that has any.
+#[derive(Default)]
+struct Fonts(Mutex<Option<FontsLock>>);
+impl ProjectFonts for Fonts {
+    fn opened(&self, _: u64, member: Option<&pm_model::Value>, _: &dyn Fn(&str) -> Option<Vec<u8>>) {
+        if let Some(member) = member {
+            let member = serde_json::from_str(&pm_model::json::to_canonical_string(member)).unwrap();
+            *self.0.lock().unwrap() = Some(FontsLock::from_value(&member).0);
         }
+    }
+    fn carried(&self, doc_id: u64, _: &Arc<Document>, _: bool) -> Option<CarriedFonts> {
+        let member = self.now(doc_id);
+        member.is_some().then(|| CarriedFonts { member, ..Default::default() })
+    }
+    fn now(&self, _: u64) -> Option<pm_model::Value> {
+        let lock = self.0.lock().unwrap();
+        let text = lock.as_ref().map(|lock| lock.to_value().to_string());
+        text.map(|text| pm_model::json::parse_bytes(text.as_bytes()).unwrap())
+    }
+    fn file(&self, _: &str) -> Option<Vec<u8>> {
+        None
+    }
+    fn closed(&self, _: u64) {}
+    fn look(&self, _: u64, _: &Document) -> Result<FontReport, String> {
+        Ok(FontReport::default())
+    }
+    fn report(&self, _: u64) -> FontReport {
+        FontReport::default()
+    }
+    fn families(&self, _: u64) -> Vec<String> {
+        vec![]
+    }
+    fn accept(&self, _: u64, _: &str) {}
+    fn axes(&self, _: u64, _: &str) -> Option<Vec<Axis>> {
+        None
     }
 }
 fn lock(
@@ -177,11 +212,9 @@ impl Window for Folders {
         lock(&self.profile, &self.project, &project.document, before)
     }
     fn fonts(&self, _: u64, _: &Document) -> Option<FontsLock> {
-        None
+        self.fonts.0.lock().unwrap().clone()
     }
-    fn extensions_changed(&self) {
-        self.step();
-    }
+    fn extensions_changed(&self) {}
     /// The start of a film stands in for its small copy; nothing else gets
     /// one.
     fn small_copy(
@@ -190,7 +223,9 @@ impl Window for Folders {
         going: &dyn Fn(f64) -> bool,
     ) -> Result<Option<PathBuf>, String> {
         let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
-        assert!(going(0.5));
+        if !going(0.5) {
+            return Err("It was stopped.".into());
+        }
         if !bytes.starts_with(b"film") {
             return Ok(None);
         }
@@ -213,7 +248,7 @@ struct Desk {
     profile: PathBuf,
     here: Here,
     key: Arc<Pretend>,
-    quits: Arc<AtomicUsize>,
+    steps: Arc<Steps>,
     small: Arc<Mutex<BTreeMap<String, PathBuf>>>,
     _app: Arc<App>,
     _dir: Arc<tempfile::TempDir>,
@@ -222,6 +257,7 @@ struct Desk {
 struct App {
     actor: KernelActor,
     keeper: Arc<Keeper>,
+    fonts: Arc<Fonts>,
 }
 /// A Mac: its profile outlives the projects opened on it.
 #[derive(Clone)]
@@ -236,26 +272,25 @@ struct MacAt(
 impl MacAt {
     /// One that nobody approved yet.
     fn blank(world: &World, who: &Who) -> Self {
+        Self::blank_on(world, who, tempfile::tempdir().unwrap())
+    }
+    fn blank_on(world: &World, who: &Who, disk: tempfile::TempDir) -> Self {
         let mac = Self(
-            Arc::new(tempfile::tempdir().unwrap()),
+            Arc::new(disk),
             who.clone(),
             world.origin,
             Arc::default(),
             Arc::default(),
             Arc::default(),
         );
-        fs::create_dir_all(mac.profile()).unwrap();
-        let history = pm_ext_history::History::new(&mac.profile());
-        let held = history.lock().unwrap();
-        Registry::change(&mac.profile(), &held, |registry| {
-            registry.sign_in(&who.account.id);
-            Ok(())
-        })
-        .unwrap();
-        mac
+        mac.signed_in()
     }
     fn new(world: &World, who: &Who) -> Self {
-        let mac = Self::blank(world, who);
+        Self::on(world, who, tempfile::tempdir().unwrap())
+    }
+    /// With all it keeps in `disk`.
+    fn on(world: &World, who: &Who, disk: tempfile::TempDir) -> Self {
+        let mac = Self::blank_on(world, who, disk);
         // It may approve things once the code mailed to them is typed here.
         let cloud = mac.cloud();
         let person = mac.person(&cloud);
@@ -265,13 +300,34 @@ impl MacAt {
         cloud.confirm_mac(&asked.id, mail["code"].as_str().unwrap()).unwrap();
         mac
     }
+    /// The same Mac with nothing of the app's on it but in `disk`.
+    fn again(&self, disk: tempfile::TempDir) -> Self {
+        let app = Arc::default();
+        let mac = Self(Arc::new(disk), self.1.clone(), self.2, self.3.clone(), app, self.5.clone());
+        mac.signed_in()
+    }
+    fn signed_in(self) -> Self {
+        fs::create_dir_all(self.profile()).unwrap();
+        let history = pm_ext_history::History::new(&self.profile());
+        let held = history.lock().unwrap();
+        Registry::change(&self.profile(), &held, |registry| {
+            registry.sign_in(&self.1.account.id);
+            Ok(())
+        })
+        .unwrap();
+        self
+    }
     fn profile(&self) -> PathBuf {
         self.0.path().join("profile")
     }
     fn cloud(&self) -> Cloud {
+        self.watched(&Arc::default())
+    }
+    fn watched(&self, steps: &Arc<Steps>) -> Cloud {
         let account = Arc::new(SignedIn(self.2, self.1.token.clone()));
         let calls = AccountTransport::new(self.2, account, "99.0.0");
-        Cloud::new(Arc::new(library::Line(calls, self.5.clone()))).from_macs(self.macs())
+        let line = Line(library::Line(calls, self.5.clone()), steps.clone());
+        Cloud::new(Arc::new(line)).from_macs(self.macs())
     }
     fn person<'a>(&'a self, cloud: &'a Cloud) -> Person<'a> {
         Person {
@@ -291,7 +347,7 @@ impl MacAt {
             return app;
         }
         let profile = self.profile();
-        let keeper = Keeper::start(&profile);
+        let (keeper, fonts) = (Keeper::start(&profile), Arc::<Fonts>::default());
         let home = profile.clone();
         keeper.ask_extensions(Box::new(move |project, _, document| {
             let history = ProjectHistory::open(&home, project).unwrap();
@@ -303,6 +359,7 @@ impl MacAt {
         let actor = KernelActor::spawn(KernelConfig {
             journal_root: Some(profile.join("journals")),
             project_files: Some(SharedProjectFiles(keeper.clone())),
+            fonts: Some(SharedProjectFonts(fonts.clone())),
             ..Default::default()
         });
         let library = ShellCall::AttachLibrary {
@@ -311,7 +368,7 @@ impl MacAt {
             electron_profile: None,
         };
         actor.handle().shell(library).wait().unwrap().unwrap();
-        let app = Arc::new(App { actor, keeper });
+        let app = Arc::new(App { actor, keeper, fonts });
         *running = Arc::downgrade(&app);
         app
     }
@@ -329,17 +386,17 @@ impl MacAt {
         };
         let published = kernel.published(&session.project).unwrap();
         let project = published.file_project.clone().unwrap();
-        let quits = Arc::<AtomicUsize>::default();
+        let steps = Arc::<Steps>::default();
         let small = Arc::<Mutex<BTreeMap<String, PathBuf>>>::default();
         let window = Arc::new(Folders {
             profile: profile.clone(),
             project: project.clone(),
-            quits: quits.clone(),
             small: small.clone(),
+            fonts: app.fonts.clone(),
         });
         Desk {
             here: Here {
-                cloud: self.cloud(),
+                cloud: self.watched(&steps),
                 account: self.1.account.clone(),
                 key: self.3.clone(),
                 mac: OpenProject {
@@ -353,7 +410,7 @@ impl MacAt {
                 transfer: Transfer::default(),
             },
             key: self.3.clone(),
-            quits,
+            steps,
             small,
             profile,
             _app: app,
@@ -397,20 +454,41 @@ impl Desk {
         let value = published.snapshot.root().unwrap().to_value();
         serde_json::from_str(&pm_model::json::to_canonical_string(&value)).unwrap()
     }
+    /// What the app does for the person, each request and each call of the
+    /// project's window a step of [`Steps`].
+    fn shared<T: Send>(
+        &self,
+        work: impl FnOnce(&Shared<'_>) -> pm_cloud_client::Result<T> + Send,
+    ) -> pm_cloud_client::Result<T> {
+        let Here { cloud, account, key, mac, transfer } = &self.here;
+        roomy(|| {
+            work(&Shared {
+                cloud,
+                profile: &self.profile,
+                account,
+                person: Some(Person { cloud, account: &account.id, key: &**key }),
+                history: ProjectHistory::open(&self.profile, &mac.project)?,
+                mac: &Watched(mac, &self.steps),
+                transfer,
+            })
+        })
+        .unwrap()
+    }
     /// One undo step of the person's.
     fn edit(&self, change: impl FnOnce(&mut Value)) {
         let mac = &self.here.mac;
         let mut project = self.project();
         change(&mut project);
         let at = mac.kernel.published(&mac.session.project).unwrap();
-        let call = pm_kernel::Call::TakeShared {
+        let call = Call::TakeShared {
+            file_project: None,
             project: pm_model::json::parse_bytes(project.to_string().as_bytes()).unwrap(),
             label: "Edit".into(),
             fonts: None,
             expected_revision: at.snapshot.revision,
             expected_document: at.snapshot.doc_id,
         };
-        let request = pm_kernel::Request::new(pm_kernel::Caller::native(), call);
+        let request = Request::new(Caller::native(), call);
         let done = mac.kernel.call_blocking(&mac.session.project, request).unwrap();
         assert!(matches!(done.reply, pm_kernel::Reply::Applied { .. }), "{:?}", done.reply);
     }
@@ -426,7 +504,7 @@ impl Desk {
         // From a dispatch worker, as in the app.
         std::thread::scope(|scope| {
             let worker = std::thread::Builder::new().stack_size(512 << 10);
-            let push = || self.here.shared(By::Person, |shared| shared.push(push));
+            let push = || self.shared(|shared| shared.push(push));
             worker.spawn_scoped(scope, push).unwrap().join().unwrap().unwrap()
         })
     }
@@ -450,7 +528,7 @@ impl Desk {
         self.push_as(None, |_| None)
     }
     fn try_pull(&self, answers: &Answers) -> Pulled {
-        self.here.shared(By::Person, |shared| shared.pull(Pull { answers })).unwrap()
+        self.shared(|shared| shared.pull(Pull { answers })).unwrap()
     }
     fn pull(&self) -> Arrived {
         match self.try_pull(&Answers::default()) {
@@ -583,9 +661,18 @@ struct Pair {
     two: Desk,
 }
 fn pair(name: &str, layers: &[Value], prepare: impl FnOnce(&MacAt)) -> Pair {
+    pair_on(tempfile::tempdir().unwrap(), name, layers, prepare)
+}
+/// With all of the second's in `disk`.
+fn pair_on(
+    disk: tempfile::TempDir,
+    name: &str,
+    layers: &[Value],
+    prepare: impl FnOnce(&MacAt),
+) -> Pair {
     let world = World::start();
     let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
-    let ada = MacAt::new(&world, &world.person("Ada", None));
+    let ada = MacAt::on(&world, &world.person("Ada", None), disk);
     prepare(&sam);
     let one = sam.open(&sam.file(&format!("{name}.pmv"), &project(name, layers)));
     one.push_as(Some(&sam.1.workspace), |_| None);
@@ -747,6 +834,66 @@ fn an_extension_travels_and_a_guests_change_waits_for_a_member() {
     p.two.change_extension("glow", "index.js", "// four");
     p.two.keep_edits();
     assert_eq!(p.two.state().ahead, 1);
+}
+
+/// Their picture is everyone's again; what they made of it stays in the
+/// extension's history.
+#[test]
+fn a_guests_change_a_member_undid_leaves_the_guests_mac_too() {
+    let p = pair("undone", &[layer("a", Some("glow.look"))], |mac| {
+        mac.extension("glow", &[("index.js", "// one\n\n\n\n// two\n")]);
+    });
+    let waiting = || p.one.state().guests_changes[0].0.clone();
+    let undo = || {
+        p.one.pull();
+        let id = waiting();
+        p.one.here.shared(By::Person, |shared| shared.use_newest(&id)).unwrap();
+    };
+    let holds = || !p.sam.cloud().refs(&p.one.link()).unwrap().held.is_empty();
+    let versions = |text: &str| {
+        let registry = Registry::read(&p.two.profile).unwrap();
+        let outside = registry.outside(&p.two.here.mac.project);
+        let folder = outside.into_iter().find(|x| x.id == "glow").unwrap().folder;
+        let key = pm_ext_history::key(&folder, "glow");
+        let history = pm_ext_history::History::new(&p.two.profile);
+        let had = |tree| history.files(&key, tree).unwrap()["index.js"].data == text.as_bytes();
+        history.log(&key, 50).unwrap().iter().filter(|version| had(version.tree)).count()
+    };
+    let hers = "// one\n\n\n\n// two, Ada's\n";
+    p.two.change_extension("glow", "index.js", hers);
+    p.two.push();
+    undo();
+    p.one.push();
+    assert!(!holds());
+    let arrived = p.two.pull();
+    assert_eq!(arrived.extensions.iter().map(|(x, _)| x.id.as_str()).collect::<Vec<_>>(), ["glow"]);
+    assert_eq!(p.two.extension("glow", "index.js"), "// one\n\n\n\n// two\n");
+    assert!(!p.two.confined("glow"));
+    assert!(versions(hers) > 0);
+    assert!(matches!(p.two.try_push(&Answers::default(), None), Pushed::Nothing));
+
+    // The library went on meanwhile: what it has now, without hers.
+    p.two.change_extension("glow", "index.js", hers);
+    p.two.push();
+    undo();
+    p.sam.extension("glow", &[("index.js", "// one, Sam's\n\n\n\n// two\n")]);
+    p.one.push_as(None, yes_to_guests);
+    p.two.pull();
+    assert_eq!(p.two.extension("glow", "index.js"), "// one, Sam's\n\n\n\n// two\n");
+
+    // She went on from it before she knew: that is hers to push or not.
+    p.two.change_extension("glow", "index.js", "// one, Sam's\n\n\n\n// two, Ada's\n");
+    p.two.push();
+    undo();
+    p.one.push();
+    let more = "// one, Sam's\n\n\n\n// two, Ada's, better\n";
+    p.two.change_extension("glow", "index.js", more);
+    p.two.pull();
+    assert_eq!(p.two.extension("glow", "index.js"), more);
+    p.two.push();
+    p.one.pull();
+    assert_eq!(p.one.extension("glow", "index.js"), more);
+    assert!(holds() && p.one.confined("glow"));
 }
 
 /// What a guest brings from their own Library is the project's copy of it,
@@ -1003,7 +1150,7 @@ fn small_copies_come_first() {
         known
     };
     assert_eq!((linked(), retained()), (None, false));
-    let rest = || p.two.here.shared(By::Person, |shared| shared.fetch_rest()).unwrap();
+    let rest = || p.two.here.shared(By::Person, |shared| shared.fetch_rest(&BTreeSet::new())).unwrap();
     assert_eq!(rest(), []);
     assert_eq!((linked().as_deref(), retained()), (Some("film one, all of it"), true));
     let small = |id: &str| fs::read_to_string(&p.two.small.lock().unwrap()[id]).unwrap();
@@ -1044,7 +1191,7 @@ fn small_copies_come_first() {
 /// nothing of its owner's own is touched by it.
 #[test]
 fn a_render_asked_for_is_drawn_from_what_was_asked() {
-    use pm_cloud_client::{shared::render::{Asking, Renderer}, wire::renders::{RenderState, Running}};
+    use pm_cloud_client::{shared::render::{Asking, Renderer, fetch_video}, wire::renders::{RenderState, Running}};
     let glow = |mac: &MacAt| mac.extension("glow", &[("index.js", "// Sam's")]);
     let p = pair("reel", &[layer("a", Some("glow.look"))], glow);
     let clip = p.sam.0.path().join("clip.mov");
@@ -1112,8 +1259,13 @@ fn a_render_asked_for_is_drawn_from_what_was_asked() {
     let theirs = p.ada.cloud();
     let done = theirs.render(&link, &id(1)).unwrap().request;
     assert_eq!(done.state, RenderState::Done);
-    let found = theirs.downloads(&link, &[done.video.unwrap().sha256]).unwrap();
+    let found = theirs.downloads(&link, &[done.video.clone().unwrap().sha256]).unwrap();
     assert!(matches!(found[..], [Download::Stored { size: 18, .. }]), "{found:?}");
+    // Ada saves it over an older one.
+    let saved = folder.join("Saved.mp4");
+    fs::write(&saved, "an older video").unwrap();
+    fetch_video(&theirs, &p.ada.profile(), &done, &saved, &Transfer::default()).unwrap();
+    assert_eq!(fs::read_to_string(&saved).unwrap(), "the finished video");
 
     // Sam asks Ada, who would rather not.
     p.one.pull();
@@ -1166,7 +1318,8 @@ fn an_image_sequence_travels_frame_by_frame() {
         let file = match project["assets"][id]["sourcePath"].as_str() {
             Some(path) => PathBuf::from(path),
             None => {
-                let record = &project["nativeMediaVersions"]["originals"]["v1"];
+                let version = project["assets"][id]["originalVersion"].as_str().unwrap();
+                let record = &project["nativeMediaVersions"]["originals"][version];
                 desk.profile.join("media/retained").join(record["sha256"].as_str().unwrap())
             }
         };
@@ -1190,13 +1343,24 @@ fn an_image_sequence_travels_frame_by_frame() {
     write(3, "at last 3");
     p.one.edit(|project| project["name"] = json!("Rendered"));
     p.one.push();
+    let before = ["linked", "kept"].map(|id| folder(&p.two, id));
     p.two.pull();
-    for id in ["linked", "kept"] {
+    for (id, before) in ["linked", "kept"].into_iter().zip(&before) {
         let theirs = folder(&p.two, id);
         assert_eq!(frame(&theirs, 2).as_deref(), Some("better 2"));
         assert_eq!(frame(&theirs, 3).as_deref(), Some("at last 3"));
         assert_eq!(frame(&theirs, 4).as_deref(), Some("frame 4"));
+        // Undo has the frames that were there.
+        assert_eq!(frame(before, 2).as_deref(), Some("frame 2"), "{id}");
+        assert_eq!(frame(before, 3), None, "{id}");
     }
+    let undo = Request::new(Caller::native(), Call::History(HistoryCall::Undo));
+    let mac = &p.two.here.mac;
+    mac.kernel.call_blocking(&mac.session.project, undo).unwrap();
+    let undone = ["linked", "kept"].map(|id| folder(&p.two, id));
+    assert_eq!(undone, before);
+    let redo = Request::new(Caller::native(), Call::History(HistoryCall::Redo));
+    mac.kernel.call_blocking(&mac.session.project, redo).unwrap();
     // Ada's edit brings nothing back, and Sam's folder stays Sam's.
     p.two.edit(|project| project["name"] = json!("Ada's"));
     p.two.push();
@@ -1391,45 +1555,6 @@ fn two_projects_move_one_extension_at_once() {
         assert_eq!(desk.extension("glow", "index.js"), "// one, Sam's\n\n\n\n// two, Bo's\n");
         assert_eq!(desk.state().behind.count(), 0);
     }
-}
-
-#[test]
-fn a_pull_that_stops_anywhere_is_finished_at_the_next_start() {
-    let mut p = pair("cut", &[layer("a", Some("glow.look")), layer("b", Some("rig.look"))], |mac| {
-        mac.extension("glow", &[("index.js", "// 0")]);
-        mac.extension("rig", &[("index.js", "// 0")]);
-    });
-    let mut finished = false;
-    for at in 1..12 {
-        let text = format!("// {at}");
-        for id in ["glow", "rig"] {
-            p.sam.extension(id, &[("index.js", &text)]);
-        }
-        p.one.edit(|project| layers(project)[0]["name"] = json!(text));
-        p.one.push_as(None, yes_to_guests);
-        // Something of Ada's own must live through it.
-        p.two.edit(|project| layers(project)[1]["name"] = json!(format!("Ada {at}")));
-        p.two.quits.store(at, Ordering::Relaxed);
-        let pulled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.two.pull()));
-        finished = pulled.is_ok();
-        p.two.quits.store(0, Ordering::Relaxed);
-        let file = p.two.file();
-        drop(p.two);
-        p.two = p.ada.open(&file);
-        p.two.here.shared(By::Person, |shared| shared.finish_pull()).unwrap();
-        for id in ["glow", "rig"] {
-            assert_eq!(p.two.extension(id, "index.js"), text, "quit at step {at}");
-        }
-        let names = names(&p.two.project());
-        assert_eq!((&names["a"], &names["b"]), (&text, &format!("Ada {at}")), "quit at step {at}");
-        p.two.push();
-        p.one.pull();
-        same(&p.one, &p.two);
-        if finished {
-            break;
-        }
-    }
-    assert!(finished, "a pull has fewer steps than that");
 }
 
 #[test]

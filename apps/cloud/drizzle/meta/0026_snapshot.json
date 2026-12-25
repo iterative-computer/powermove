@@ -1,5 +1,5 @@
 {
-  "id": "2dc1b955-3eba-41ce-91c7-58ad7a558b20",
+  "id": "4e2fc5ca-9be4-4a35-b94f-64a7114baa0a",
   "prevId": "912ed4f5-af31-4046-9edc-7767f54e8b06",
   "version": "7",
   "dialect": "postgresql",
@@ -46,6 +46,46 @@
           ]
         }
       },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.account_seen": {
+      "name": "account_seen",
+      "schema": "",
+      "columns": {
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "at": {
+          "name": "at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "account_seen_user_id_user_id_fk": {
+          "name": "account_seen_user_id_user_id_fk",
+          "tableFrom": "account_seen",
+          "tableTo": "user",
+          "columnsFrom": [
+            "user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
@@ -1658,18 +1698,38 @@
         "workspace_id": {
           "name": "workspace_id",
           "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "user_id": {
-          "name": "user_id",
-          "type": "text",
-          "primaryKey": false,
+          "primaryKey": true,
           "notNull": true
         },
         "on_since": {
           "name": "on_since",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "store": {
+          "name": "store",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        },
+        "store_revision": {
+          "name": "store_revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "store_at": {
+          "name": "store_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "store_mac": {
+          "name": "store_mac",
+          "type": "uuid",
           "primaryKey": false,
           "notNull": false
         },
@@ -1683,31 +1743,34 @@
       },
       "indexes": {},
       "foreignKeys": {
-        "libraries_member_fk": {
-          "name": "libraries_member_fk",
+        "libraries_workspace_id_workspaces_id_fk": {
+          "name": "libraries_workspace_id_workspaces_id_fk",
           "tableFrom": "libraries",
-          "tableTo": "workspace_members",
+          "tableTo": "workspaces",
           "columnsFrom": [
-            "workspace_id",
-            "user_id"
+            "workspace_id"
           ],
           "columnsTo": [
-            "workspace_id",
-            "user_id"
+            "id"
           ],
           "onDelete": "cascade",
           "onUpdate": "no action"
+        },
+        "libraries_store_mac_library_macs_id_fk": {
+          "name": "libraries_store_mac_library_macs_id_fk",
+          "tableFrom": "libraries",
+          "tableTo": "library_macs",
+          "columnsFrom": [
+            "store_mac"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
         }
       },
-      "compositePrimaryKeys": {
-        "libraries_workspace_id_user_id_pk": {
-          "name": "libraries_workspace_id_user_id_pk",
-          "columns": [
-            "workspace_id",
-            "user_id"
-          ]
-        }
-      },
+      "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
@@ -1732,12 +1795,6 @@
         "extension_id": {
           "name": "extension_id",
           "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "home_id": {
-          "name": "home_id",
-          "type": "uuid",
           "primaryKey": false,
           "notNull": true
         },
@@ -1782,21 +1839,6 @@
           "tableTo": "workspace_members",
           "columnsFrom": [
             "workspace_id",
-            "user_id"
-          ],
-          "columnsTo": [
-            "workspace_id",
-            "user_id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "library_links_home_fk": {
-          "name": "library_links_home_fk",
-          "tableFrom": "library_links",
-          "tableTo": "workspace_members",
-          "columnsFrom": [
-            "home_id",
             "user_id"
           ],
           "columnsTo": [
@@ -1865,12 +1907,6 @@
           "notNull": true,
           "default": "gen_random_uuid()"
         },
-        "workspace_id": {
-          "name": "workspace_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
         "user_id": {
           "name": "user_id",
           "type": "text",
@@ -1908,12 +1944,6 @@
           "name": "library_macs_active_unique",
           "columns": [
             {
-              "expression": "workspace_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
               "expression": "user_id",
               "isExpression": false,
               "asc": true,
@@ -1934,6 +1964,19 @@
         }
       },
       "foreignKeys": {
+        "library_macs_user_id_user_id_fk": {
+          "name": "library_macs_user_id_user_id_fk",
+          "tableFrom": "library_macs",
+          "tableTo": "user",
+          "columnsFrom": [
+            "user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
         "library_macs_person_key_id_person_keys_id_fk": {
           "name": "library_macs_person_key_id_person_keys_id_fk",
           "tableFrom": "library_macs",
@@ -1943,21 +1986,6 @@
           ],
           "columnsTo": [
             "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "library_macs_member_fk": {
-          "name": "library_macs_member_fk",
-          "tableFrom": "library_macs",
-          "tableTo": "workspace_members",
-          "columnsFrom": [
-            "workspace_id",
-            "user_id"
-          ],
-          "columnsTo": [
-            "workspace_id",
-            "user_id"
           ],
           "onDelete": "cascade",
           "onUpdate": "no action"
@@ -4175,6 +4203,13 @@
           "notNull": true,
           "default": "'{}'"
         },
+        "drawn": {
+          "name": "drawn",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "failure": {
           "name": "failure",
           "type": "jsonb",
@@ -4914,76 +4949,6 @@
           ]
         }
       },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.store_lists": {
-      "name": "store_lists",
-      "schema": "",
-      "columns": {
-        "user_id": {
-          "name": "user_id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "items": {
-          "name": "items",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "revision": {
-          "name": "revision",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "at": {
-          "name": "at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "mac": {
-          "name": "mac",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "store_lists_user_id_user_id_fk": {
-          "name": "store_lists_user_id_user_id_fk",
-          "tableFrom": "store_lists",
-          "tableTo": "user",
-          "columnsFrom": [
-            "user_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "store_lists_mac_library_macs_id_fk": {
-          "name": "store_lists_mac_library_macs_id_fk",
-          "tableFrom": "store_lists",
-          "tableTo": "library_macs",
-          "columnsFrom": [
-            "mac"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
@@ -5800,19 +5765,6 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
-        },
-        "removed_by": {
-          "name": "removed_by",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "removed_role": {
-          "name": "removed_role",
-          "type": "push_role",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {},
@@ -5828,19 +5780,6 @@
             "id"
           ],
           "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "workspace_extensions_removed_by_user_id_fk": {
-          "name": "workspace_extensions_removed_by_user_id_fk",
-          "tableFrom": "workspace_extensions",
-          "tableTo": "user",
-          "columnsFrom": [
-            "removed_by"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
           "onUpdate": "no action"
         }
       },

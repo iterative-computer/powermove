@@ -6,7 +6,7 @@ use pm_model::canonical::{canonical_project, realize_project};
 use pm_model::json::{Map, Value, parse, to_canonical_string};
 use pm_model::shared_tree::{
     Facts, Files, Media, Sequence, Split, TreeError, assign_ids, check_format, claim_comments,
-    join, media, proxies, split, split_with,
+    join, media, proxies, split, split_with, use_own_version,
 };
 
 fn fixtures() -> Vec<(String, Value)> {
@@ -385,4 +385,46 @@ fn an_asset_says_what_its_bytes_are() {
         .unwrap();
     let file = &file.as_array().unwrap()[0];
     assert_eq!(file.get("path").unwrap().as_str(), Some("/Users/ada/r.png"));
+}
+
+/// Frames rendered again in place keep the original's version: here each set
+/// has a name of its own, which no tree says.
+#[test]
+fn a_sequences_frames_have_a_version_of_their_own_only_here() {
+    let sequence = |hash: &str| Sequence {
+        prefix: "shot_".into(),
+        suffix: ".png".into(),
+        padding: 4,
+        first: 1,
+        last: 1,
+        rate: [24, 1],
+        frames: vec![(1, hash.repeat(64), 7)],
+    };
+    let version = |project: &Value| {
+        let asset = project.get("assets").unwrap().get("A/b").unwrap();
+        asset.get("originalVersion").unwrap().as_str().unwrap().to_owned()
+    };
+    let mut project = furnished();
+    let own = use_own_version(&mut project, "A/b", &sequence("a")).unwrap();
+    assert_eq!(version(&project), own);
+    // The same frames have the same name, and others another.
+    assert_eq!(use_own_version(&mut project, "A/b", &sequence("a")).unwrap(), own);
+    assert_ne!(use_own_version(&mut project, "A/b", &sequence("b")).unwrap(), own);
+    // It has no version to name.
+    assert_eq!(use_own_version(&mut project, "z", &sequence("a")), None);
+
+    use_own_version(&mut project, "A/b", &sequence("a"));
+    let versions = root(&mut project).get_mut("nativeMediaVersions").unwrap();
+    let originals = root(versions).get_mut("originals").unwrap();
+    let record = originals.get("v2").unwrap().clone();
+    root(originals).insert(own.as_str(), record);
+    let facts = Facts {
+        assets: [("A/b".to_owned(), Media::Sequence(sequence("a")))].into(),
+        ..Default::default()
+    };
+    let split = split_with(&project, &facts).unwrap();
+    assert!(!text(&split.files).contains(&own));
+    // Where its frames are here comes back; elsewhere it is the shared one.
+    assert_eq!(version(&join(&split.files, &split.local).unwrap()), own);
+    assert_eq!(version(&join(&split.files, &Value::Null).unwrap()), "v2");
 }

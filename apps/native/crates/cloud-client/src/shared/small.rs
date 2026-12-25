@@ -234,7 +234,7 @@ impl Shared<'_> {
     /// and first has those played meanwhile. It takes as long as it takes: the
     /// app has it go on beside everything else, and again when the project is
     /// next opened.
-    pub fn fetch_rest(&self) -> Result<Vec<NotHere>> {
+    pub fn fetch_rest(&self, first: &BTreeSet<String>) -> Result<Vec<NotHere>> {
         let (Some(link), Some(head)) = (self.link()?, self.history.head()?) else {
             return Ok(vec![]);
         };
@@ -246,7 +246,7 @@ impl Shared<'_> {
         let downloaded = media::kept(self.history.dir());
         let open = self.mac.open().map_err(Error::Here)?;
         let places = Places::look(self.profile, &self.history, &open.project)?;
-        let rest: Vec<(Sha256, Named)> = (named(&files)?.into_iter())
+        let mut rest: Vec<(Sha256, Named)> = (named(&files)?.into_iter())
             .filter(|(sha256, file)| {
                 copied.contains(sha256)
                     && downloaded.contains(sha256.as_str())
@@ -261,6 +261,12 @@ impl Shared<'_> {
         let small = self.bring_small(&link, &files, &places, &lacks, &mut not_ours)?;
         self.history.set_not_ours(&not_ours)?;
         let media = shared_tree::media(&files).map_err(media::here)?;
+        let first: BTreeSet<&str> = (first.iter().filter_map(|asset| match media.get(asset.as_str())? {
+            Media::Bytes { sha256, .. } => Some(sha256.as_str()),
+            _ => None,
+        }))
+        .collect();
+        rest.sort_by_key(|(sha256, _)| !first.contains(sha256.as_str()));
         let play = media.iter().filter_map(|(id, media)| {
             let Media::Bytes { sha256, .. } = media else {
                 return None;

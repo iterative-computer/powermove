@@ -191,13 +191,12 @@ impl Repo {
     /// yet: before anything does, [`Repo::check`] what they belong to.
     pub fn receive(&self, frames: &[u8]) -> Result<Vec<ObjectId>> {
         let objects = parse_frames(frames)?;
-        for (&id, (kind, body)) in &objects {
-            if !self.0.has_object(id) || !sound(&self.0, id) {
-                remove_loose(&self.0, id)?;
-                gix::prelude::Write::write_buf(&self.0, *kind, body).map_err(fail)?;
-            }
-        }
-        Ok(objects.into_keys().collect())
+        // What a crash leaves never has a version without its files.
+        let rank = |kind| [Kind::Blob, Kind::Tree, Kind::Commit].iter().position(|k| *k == kind);
+        let mut ids: Vec<_> = objects.keys().copied().collect();
+        ids.sort_by_key(|id| rank(objects[id].0));
+        write_objects(&self.0, &objects, ids.iter().copied())?;
+        Ok(ids)
     }
     /// Whether everything from `head` back to `known` is here and whole:
     /// every version, every parent and every file.
@@ -248,9 +247,9 @@ impl Repo {
         }
         Ok(())
     }
-    /// Whether `id` is kept here.
+    /// Whether `id` is kept here, and is what its id says.
     pub fn has(&self, id: ObjectId) -> bool {
-        self.0.has_object(id)
+        sound(&self.0, id)
     }
     /// Whether `ancestor` is `of` or in its past.
     pub fn contains(&self, of: ObjectId, ancestor: ObjectId) -> Result<bool> {

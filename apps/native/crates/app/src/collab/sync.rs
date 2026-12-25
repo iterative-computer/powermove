@@ -526,7 +526,14 @@ impl Controller {
             crate::library_sync::moved(cx);
         }
         let text = match done {
-            Ok(Done::Question(asked)) => return self.asked(ask, asked, cx),
+            Ok(Done::Question(asked)) => {
+                // The pull goes on with the answers.
+                let ask = match ask {
+                    Ask::Finish => Ask::Pull(Answers::default()),
+                    ask => ask,
+                };
+                return self.asked(ask, asked, cx);
+            }
             Ok(Done::PullFirst) => return self.pull_first(cx),
             Ok(Done::Found(found)) => return self.found(found, cx),
             Ok(Done::GuestChanges(changes)) => return self.guest_changes(changes, cx),

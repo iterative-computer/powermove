@@ -187,8 +187,15 @@
     {
       "idx": 26,
       "version": "7",
+      "when": 1798135150172,
+      "tag": "0026_seen_and_render_progress",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
       "when": 1798164333889,
-      "tag": "0026_every_workspace_has_a_library",
+      "tag": "0027_every_workspace_has_a_library",
       "breakpoints": true
     }
   ]

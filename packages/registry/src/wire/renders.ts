@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { IsoDate, Sha1, Sha256, Uuid } from './common';
-import { Empty, Req } from './req';
+import { Empty, NoContent, Req } from './req';
 import { ExtensionCloudId, Stamp } from './sync';
 
 /* Asking someone in the project to render a version of it, under `/v2/projects/:projectId/renders`. A request locks all
@@ -80,6 +80,8 @@ export const RenderRequest = z.object({
   state: RenderState, askedAt: IsoDate, expiresAt: IsoDate, answeredAt: IsoDate.nullable(), endedAt: IsoDate.nullable(),
   /** Files that the person who said yes gives from their own drive. */
   drive: z.array(Sha256),
+  /** While accepted: how much of it is drawn, in thousandths, as the other Mac last said. */
+  drawn: z.number().int().min(0).max(1000).default(0),
   failure: z.object({ reason: RenderFailure, media: z.array(Sha256) }).nullable(),
   /** The finished video: a file of the project from now on, fetched through Downloads. */
   video: z.object({ sha256: Sha256, size: z.number().int().nonnegative(), state: z.enum(['stored', 'removed']) }).nullable(),
@@ -88,6 +90,8 @@ export type RenderRequest = z.infer<typeof RenderRequest>;
 /** A file the version uses that isn't in the cloud. `yours`: the caller is who said it stays on their drive. `name` is
     what the project calls it, so for one of their own show the name it has on this Mac. */
 export const RenderFile = z.object({ sha256: Sha256, size: z.number().int().nonnegative(), state: z.enum(['drive', 'removed']), name: z.string(), by: Stamp, yours: z.boolean() });
+/** Someone who could be asked. `seen`: when their app was last there, no closer than that; null is longer than a week. */
+export const RenderPerson = z.object({ user: Stamp.shape.user.unwrap(), as: Stamp.shape.as, seen: z.enum(['now', 'day', 'week']).nullable() });
 
 const Project = z.object({ projectId: Uuid });
 const One = Project.extend({ renderId: Uuid });
@@ -105,6 +109,9 @@ export const Renders = {
     id: Uuid, commit: Sha1, comp: z.string().min(1).max(200).regex(/^[^\p{Cc}]*$/u), to: z.string().min(1).max(200),
     extensions: z.array(z.union([z.strictObject(Running), z.strictObject(RunningFromStore)])).max(500), settings: RenderSettings,
   })), Res: RenderRequest },
+  /** GET /renders/people: who can be asked to render the newest version the caller reads, last seen first, and which of its
+      files aren't in the cloud (`commit` null: there is no version yet). Someone has a `drive` file when `by` is them. */
+  People: { Req: Req(Project), Res: z.object({ commit: Sha1.nullable(), people: z.array(RenderPerson), absent: z.array(RenderFile) }) },
   /** GET /renders/:renderId, with the version's files that aren't in the cloud. */
   Get: { Req: Req(One), Res: z.object({ request: RenderRequest, absent: z.array(RenderFile) }) },
   /** POST /renders/:renderId/accept, by the person asked, with `accept_render_request`. `drive`: the files from their own
@@ -115,6 +122,8 @@ export const Renders = {
   Decline: { Req: Req(One), Res: RenderRequest },
   /** POST /renders/:renderId/cancel, by the asker. */
   Cancel: { Req: Req(One), Res: RenderRequest },
+  /** POST /renders/:renderId/progress, by the person who said yes, now and then while they draw. 204. */
+  Progress: { Req: Req(One, Empty, z.object({ drawn: z.number().int().min(0).max(1000) })), Res: NoContent },
   /** POST /renders/:renderId/fail, by the person who said yes. `media`: the version's files that stood in the way. */
   Fail: { Req: Req(One, Empty, z.object({ reason: RenderFailure, media: z.array(Sha256).max(1000).default([]) })), Res: RenderRequest },
   /** POST /renders/:renderId/finish, by the person who said yes, once the video was sent as any file of the project is

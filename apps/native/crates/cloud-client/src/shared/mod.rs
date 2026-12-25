@@ -56,6 +56,9 @@ use std::{
 pub struct Open {
     pub project: pm_model::Value,
     pub at: (u64, u64),
+    /// Only the place for a project that isn't here yet: nobody can have
+    /// changed it.
+    pub arriving: bool,
 }
 /// An extension the project loads, with the folder's files as they are now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +91,9 @@ pub struct Take<'a> {
     pub key: &'a str,
     /// The line, as its history calls it.
     pub line: &'a str,
+    /// A change the project took back: where the folder still is exactly
+    /// that, it gets the line's files.
+    pub undone: Option<ObjectId>,
     pub choices: &'a Choices,
     pub by: &'a Author,
     pub message: &'a str,
@@ -280,7 +286,7 @@ impl<'a> Shared<'a> {
     /// change of the project's too.
     fn save(&self, refs: &Refs) -> Result<Uses> {
         self.mac.save().map_err(Error::Here)?;
-        let head = (self.history.head()?)
+        let mut head = (self.history.head()?)
             .ok_or_else(|| Error::Here("Save the project first.".into()))?;
         let mut files = self.history.files(head)?;
         let before = lock_value(&files);
@@ -294,6 +300,13 @@ impl<'a> Shared<'a> {
             let elsewhere = new.into_iter().filter(|new| new.elsewhere);
             uses.joining = elsewhere.map(|new| new.extension.cloud_id).collect();
             now.entries.retain(|id, _| !uses.joining.contains(id));
+        }
+        if let Some(taken) = self.took_the_librarys(&Lock::of(&before)?, &now, refs)? {
+            files.insert(EXTENSIONS.into(), taken.bytes());
+            match self.history.commit(Some(head), files.clone(), &self.author(), "Extensions and fonts") {
+                Err(pm_project_history::Error::Moved) => return self.save(refs),
+                made => head = made?.id(),
+            }
         }
         let mut write = |name: &str, bytes: Vec<u8>| {
             let old = files.insert(name.to_owned(), bytes.clone());
@@ -318,6 +331,33 @@ impl<'a> Shared<'a> {
             .collect();
         self.change_registry(|registry| registry.set_trees(self.id(), trees))?;
         Ok(uses)
+    }
+    /// The lock as it was when the library's version took the place of one
+    /// the project held, where that was changed since: a version made from
+    /// the held one has its guest's change, and this one isn't.
+    fn took_the_librarys(&self, was: &Lock, now: &Lock, refs: &Refs) -> Result<Option<Lock>> {
+        let history = self.extensions();
+        let (mut lock, mut took) = (was.clone(), false);
+        let Some(link) = self.link()? else {
+            return Ok(None);
+        };
+        for line in &refs.extensions {
+            let (Some(old), Some(new)) = (was.entries.get(&line.id), now.entries.get(&line.id)) else {
+                continue;
+            };
+            if old.hold.is_none() || new.hold.is_some() || new.tree == line.tree {
+                continue;
+            }
+            let library = self.library(Some(&link.workspace), &line.id, &line.extension_id)?;
+            // Added to the library, it is in there: a member says yes to that.
+            if !history.has_had(&library.key, old.tree.0)? {
+                let mut entry = new.clone();
+                entry.set_tree(line.tree);
+                lock.entries.insert(line.id.clone(), entry);
+                took = true;
+            }
+        }
+        Ok(took.then_some(lock))
     }
     /// The person's signature on exactly `action`, asked for now.
     fn signed(&self, action: &Action, reason: &str) -> Result<Proof> {

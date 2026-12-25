@@ -145,7 +145,8 @@ pub struct SavedFile {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Sidecar {
-    /// The file the newest version was read from.
+    /// The file the newest version was read from. No hash: it has something
+    /// that isn't a version yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<SavedFile>,
     /// The project whose file this one's was copied from, while the file
@@ -246,6 +247,11 @@ impl ProjectHistory {
     /// The cloud's newest version, as last seen.
     pub fn cloud_head(&self) -> Result<Option<ObjectId>> {
         self.named(CLOUD)
+    }
+    /// Whether this is a shared project whose first version is still on its
+    /// way here.
+    pub fn arriving(&self) -> Result<bool> {
+        Ok(self.head()?.is_none() && self.sidecar()?.cloud_project.is_some())
     }
     fn named(&self, name: &str) -> Result<Option<ObjectId>> {
         match self.repo()? {

@@ -9,7 +9,7 @@
 use crate::commands::Origin;
 use crate::project_io::FileVersion;
 use crate::session::Destination;
-use crate::{Kernel, KernelFailure};
+use crate::{Kernel, KernelFailure, TransactionError};
 use pm_model::{Document, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -21,6 +21,12 @@ pub trait ProjectFiles: Send + Sync {
     /// The project the file at `path`, whose contents say `id`, is:
     /// another one when it is a copy.
     fn identify(&self, path: &Path, id: &str) -> String;
+    /// Whether `file` is only the place for the shared project `project`,
+    /// which isn't here yet. It takes no edits and no saves until
+    /// [`crate::Call::TakeShared`] brings it.
+    fn arriving(&self, _project: &str, _file: &FileVersion) -> bool {
+        false
+    }
     /// Which of this Mac's files that project may be given because its
     /// records name them.
     fn finds(&self, _path: &Path, _id: &str) -> Finds {
@@ -168,6 +174,8 @@ impl Kernel {
         };
         let project = files.0.identify(&version.path, &id);
         self.sessions.get_mut(session).unwrap().file_project = Some(project.clone());
+        let arriving = files.0.arriving(&project, &version);
+        self.project_mut(session).unwrap().store_mut().set_arriving(arriving);
         files.0.seen(ProjectFileSeen {
             copy_of: (project != id).then_some(id),
             project,
@@ -188,6 +196,9 @@ impl Kernel {
         let (Some(files), Some(id)) = (self.project_files(), self.document_id(session)) else {
             return Ok(None);
         };
+        if self.project(session).unwrap().store().arriving() {
+            return Err(KernelFailure::Storage(TransactionError::Arriving.to_string()));
+        }
         let was = Was {
             id,
             project: self.sessions[session].file_project.clone(),
