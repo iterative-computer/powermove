@@ -100,14 +100,23 @@ test('an app that knows only Main is told of Main, and moves nothing else', () =
   expect((await s.owner.ask('POST', `/v2/projects/${s.film}/push`, { from: s.one.commit, to: cut.commit })).body).toMatchObject({ project: { commit: cut.commit } });
   expect(await history(s.owner, s.film)).toEqual([cut.commit, s.one.commit]);
   // Its owner can't end branches they weren't shown.
-  const root = await commitOf({ a: 'anew' }), restart = (branches?: string[]) => s.owner.signed('start_history_again', { projectId: s.film, from: cut.commit, to: root.commit, extensions: [], ...branches && { branches } }, 'POST', `/v2/projects/${s.film}/restart`, { from: cut.commit, to: root.commit, branches });
+  const root = await commitOf({ a: 'anew' }), restart = (at?: string, branches = at && [{ id: CUT, commit: at }]) => s.owner.signed('start_history_again', { projectId: s.film, from: cut.commit, to: root.commit, extensions: [], ...at && { branches: [`${CUT} ${at}`] } }, 'POST', `/v2/projects/${s.film}/restart`, { from: cut.commit, to: root.commit, branches });
   await s.owner.send(s.film, root.objects);
   expect(code(await restart())).toEqual([409, 'changed']);
-  expect(await reads(s.owner, s.film, with_.commit)).toBe(true);
+  // Nor what someone put on one since.
+  const newer = await commitOf({ a: 'newer' }, [with_.commit]);
+  expect((await onto(s.member, s.film, CUT, with_.commit, newer)).status).toBe(200);
+  expect(code(await restart(with_.commit))).toEqual([409, 'changed']);
+  for (const { commit } of [with_, newer]) expect(await reads(s.member, s.film, commit)).toBe(true);
   // What was signed is what is ended.
-  expect(code(await s.owner.signed('start_history_again', { projectId: s.film, from: cut.commit, to: root.commit, extensions: [] }, 'POST', `/v2/projects/${s.film}/restart`, { from: cut.commit, to: root.commit, branches: [CUT] }))).toEqual([403, 'person_required']);
-  expect((await restart([CUT])).body).toMatchObject({ project: { commit: root.commit }, branches: [] });
+  expect(code(await s.owner.signed('start_history_again', { projectId: s.film, from: cut.commit, to: root.commit, extensions: [] }, 'POST', `/v2/projects/${s.film}/restart`, { from: cut.commit, to: root.commit, branches: [{ id: CUT, commit: newer.commit }] }))).toEqual([403, 'person_required']);
+  // One that is gone by now is no longer what they were shown either.
+  await remove(s.member, s.film, CUT, newer.commit);
+  expect(code(await restart(newer.commit))).toEqual([409, 'changed']);
+  await restore(s.member, s.film, CUT);
+  expect((await restart(newer.commit)).body).toMatchObject({ project: { commit: root.commit }, branches: [] });
   expect(await reads(s.owner, s.film, with_.commit)).toBe(false);
+  expect((await restart(newer.commit)).status).toBe(200);
   expect(code(await restore(s.owner, s.film, CUT))).toEqual([404, 'not_found']);
 }));
 

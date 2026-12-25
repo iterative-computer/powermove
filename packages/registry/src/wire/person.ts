@@ -41,8 +41,9 @@ export const PersonAction = z.enum([
   'raise_storage_limit',
   /** { workspaceId, plan, cents }: moving up to a plan now, for exactly this much, tax included */
   'change_plan',
-  /** { projectId, from, to, extensions }: the project's newest commit and its new first one, each extension as
-      "<id> <its line's newest commit> <its new first commit>" */
+  /** { projectId, from, to, extensions, branches }: the project's newest commit and its new first one, each extension as
+      "<id> <its line's newest commit> <its new first commit>", each branch as "<id> <its newest commit>"; without
+      `branches` when there are none */
   'start_history_again',
   /** { projectId, renderId, commit, drive }: `drive` is the SHA-256, in hex, of the accepted files' hashes, sorted and
       joined by newlines */

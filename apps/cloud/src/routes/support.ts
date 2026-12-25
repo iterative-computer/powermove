@@ -46,9 +46,9 @@ async function take(c: Context<Env>, id: string): Promise<string | null> {
 
 /** The person the site signs in: id, email and name from our own user row. */
 async function person(c: Context<Env>, userId: string) {
-  const [account] = await c.var.data.db.select({ id: user.id, name: user.name, email: user.email, image: user.image }).from(user).where(eq(user.id, userId)).limit(1);
+  const [account] = await c.var.data.db.select({ id: user.id, name: user.name, email: user.email }).from(user).where(eq(user.id, userId)).limit(1);
   if (!account) return null;
-  return { id: account.id, name: account.name, email: account.email, ...(account.image?.startsWith('https://') && { avatarUrl: account.image }) };
+  return { id: account.id, name: account.name, email: account.email };
 }
 
 function cookieOf(c: Context<Env>, name: string): string | null {

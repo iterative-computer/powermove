@@ -23,6 +23,7 @@ import { user } from './db/auth-schema';
 import { list, rowsOf } from './db/list';
 import { billingReversals, storageLapses, storageRemovals, workspaceMembers, workspaces } from './db/schema';
 import { footageEndingEmail } from './email';
+import { keepMedia } from './media/store';
 import { guestsIn, mailFrom, membersOf, record, tell } from './people';
 import { HOLD_DAYS, usage } from './storage';
 import { inUse } from './sync/footage';
@@ -134,6 +135,8 @@ async function mark(tx: Db, workspaceId: string, files: File[], out: boolean): P
   }
   const shown = files.filter(({ held }) => !held).map(({ sha256 }) => sha256), [from, to] = out ? ['stored', 'removed'] : ['removed', 'stored'];
   await tx.execute(sql`update project_media m set state = ${to}::media_state from projects p where p.id = m.project_id and p.workspace_id = ${workspaceId}::uuid and m.state = ${from}::media_state and m.sha256 in ${list(shown)}`);
+  // Sent again meanwhile, it has a lease no project needs any more.
+  if (!out) await keepMedia(tx, workspaceId, shown);
 }
 
 const bytesOf = (files: File[]) => files.reduce((sum, { size }) => sum + size, 0);

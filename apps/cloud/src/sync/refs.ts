@@ -1,13 +1,13 @@
 /* Where a shared project and the extensions it uses are, as the caller may see them. */
 import { sql, type SQL } from 'drizzle-orm';
 import type { z } from 'zod';
-import type { Stamp, Sync } from '@powermove/registry/wire';
+import type { Avatar, Stamp, Sync } from '@powermove/registry/wire';
 import type { ProjectAccess } from '../access';
 import type { Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
 import { locksOf, manifestsOf, readable } from '../objects/closure';
 import type { LockEntry } from '../objects/links';
-import { calledSql } from '../people';
+import { avatarSql, calledSql } from '../people';
 import { blocksOf } from './blocks';
 import { takesOnlyProxies } from './proxies';
 
@@ -15,10 +15,10 @@ export type RefState = z.infer<typeof Sync.Refs.Res>;
 type Role = Stamp['as'];
 export const iso = (time: SQL) => sql`to_char(${time} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 /** The columns `stampOf` reads: who, from the server's own record. */
-export const stampColumns = (by: SQL, role: SQL, at: SQL) => sql`${by} as user_id, ${calledSql(by)} as user_name, ${role} as role, ${iso(at)} as at`;
-export interface StampRow { user_id: string | null; user_name: string | null; role: Role; at: string }
+export const stampColumns = (by: SQL, role: SQL, at: SQL) => sql`${by} as user_id, ${calledSql(by)} as user_name, ${avatarSql(by)} as user_avatar, ${role} as role, ${iso(at)} as at`;
+export interface StampRow { user_id: string | null; user_name: string | null; user_avatar: Avatar | null; role: Role; at: string }
 export const stampOf = (row: StampRow, known = true): Stamp => known && row.user_id !== null
-  ? { user: { id: row.user_id, name: row.user_name ?? '' }, as: row.role, at: row.at }
+  ? { user: { id: row.user_id, name: row.user_name ?? '', avatar: row.user_avatar ?? undefined }, as: row.role, at: row.at }
   : { user: null, as: row.role, at: known ? row.at : null };
 /** People a guest knows from the project: its guests, and whoever pushed to it. */
 export const knownTo = (access: ProjectAccess, by: SQL): SQL => access.as !== 'guest' ? sql`true`
@@ -133,13 +133,13 @@ export const hasNow = (projectId: string, userId: string, commit: string, branch
   on conflict (project_id, user_id) do update set commit = excluded.commit, branch = excluded.branch, at = now() where (project_has.commit, project_has.branch) is distinct from (excluded.commit, excluded.branch)`;
 /** Which version everyone has whom the caller is shown (`/people`): a guest the owners and the other guests. */
 export async function whoHas(db: Db, access: ProjectAccess) {
-  const rows = rowsOf<{ id: string; name: string; as: Role; commit: string | null; branch: string | null; at: string | null }>(await db.execute(sql`select p.user_id as id, ${calledSql(sql`p.user_id`)} as name, p.as, c.sha as commit, case when c.sha is not null then h.branch end as branch, ${iso(sql`h.at`)} as at
+  const rows = rowsOf<{ id: string; name: string; avatar: Avatar; as: Role; commit: string | null; branch: string | null; at: string | null }>(await db.execute(sql`select p.user_id as id, ${calledSql(sql`p.user_id`)} as name, ${avatarSql(sql`p.user_id`)} as avatar, p.as, c.sha as commit, case when c.sha is not null then h.branch end as branch, ${iso(sql`h.at`)} as at
     from (select user_id, role::text as as from workspace_members where workspace_id = ${access.workspaceId}::uuid ${access.as === 'guest' ? sql`and role = 'owner'` : sql``}
       union all select g.user_id, 'guest' from project_guests g where g.project_id = ${access.projectId}::uuid and not exists (select 1 from workspace_members m where m.workspace_id = ${access.workspaceId}::uuid and m.user_id = g.user_id)) p
     left join project_has h on h.project_id = ${access.projectId}::uuid and h.user_id = p.user_id
     left join project_commits c on c.project_id = h.project_id and c.sha = h.commit and c.retired_at is null and ${readable(access, sql`c.sha`)}
     order by h.at desc nulls last, name, p.user_id`));
-  return rows.map(({ id, name, as, commit, branch, at }) => ({ user: { id, name }, as, has: at === null ? null : { commit, branch, at } }));
+  return rows.map(({ id, name, avatar, as, commit, branch, at }) => ({ user: { id, name, avatar }, as, has: at === null ? null : { commit, branch, at } }));
 }
 
 export const PAGE = 200;

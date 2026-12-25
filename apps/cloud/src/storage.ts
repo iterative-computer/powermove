@@ -17,14 +17,19 @@ export const HOLD_DAYS = 30;
 export const LEASE_HOURS = 24;
 export const leaseEnd = sql`now() + ${sql.raw(`interval '${LEASE_HOURS} hours'`)}`;
 
+/** Whether a workspace only holds one for deletion. Sent again, it is there for as long as its lease, and nothing of its
+    hold is lost if no push wants it. */
+export const heldObject = (row: string) => sql.raw(`(${row}.dropped_at is not null and ${row}.leased_until is null)`);
+export const heldMedia = (row: string) => sql.raw(`(${row}.removed_at is not null and ${row}.leased_until is null)`);
+
 export interface Usage { used: number; held: number; uploading: number }
 export async function usage(db: Db, workspaceId: string, guest?: string): Promise<Usage> {
   const theirs = (table: string): SQL => guest === undefined ? sql`` : table === 'uploads' ? sql`and user_id = ${guest} and by_guest` : sql`and added_by = ${guest} and by_guest`;
   const [row] = rowsOf<{ objects: string; media: string; held: string; uploading: string }>(await db.execute(sql`select
     (select coalesce(sum(size), 0) from workspace_objects where workspace_id = ${workspaceId}::uuid ${theirs('objects')}) as objects,
     (select coalesce(sum(size), 0) from workspace_media where workspace_id = ${workspaceId}::uuid ${theirs('media')}) as media,
-    (select coalesce(sum(size), 0) from workspace_objects where workspace_id = ${workspaceId}::uuid and dropped_at is not null ${theirs('objects')})
-      + (select coalesce(sum(size), 0) from workspace_media where workspace_id = ${workspaceId}::uuid and removed_at is not null ${theirs('media')}) as held,
+    (select coalesce(sum(size), 0) from workspace_objects o where workspace_id = ${workspaceId}::uuid and ${heldObject('o')} ${theirs('objects')})
+      + (select coalesce(sum(size), 0) from workspace_media m where workspace_id = ${workspaceId}::uuid and ${heldMedia('m')} ${theirs('media')}) as held,
     (select coalesce(sum(size), 0) from uploads where workspace_id = ${workspaceId}::uuid ${theirs('uploads')}) as uploading`));
   const uploading = Number(row!.uploading);
   return { used: Number(row!.objects) + Number(row!.media) + uploading, held: Number(row!.held), uploading };

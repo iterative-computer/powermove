@@ -14,4 +14,5 @@ ALTER TABLE "store_lists" ADD CONSTRAINT "store_lists_mac_person_keys_id_fk" FOR
 CREATE UNIQUE INDEX "person_keys_active_unique" ON "person_keys" USING btree ("user_id","public_key","sync_key") WHERE "person_keys"."ended_at" is null;--> statement-breakpoint
 -- It is on until its person turns it off, which is what is remembered.
 ALTER TABLE "libraries" ADD COLUMN "off_at" timestamp with time zone;--> statement-breakpoint
+UPDATE "libraries" SET "off_at" = now() WHERE "on_since" IS NULL;--> statement-breakpoint
 ALTER TABLE "libraries" DROP COLUMN "on_since";
