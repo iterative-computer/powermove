@@ -20,7 +20,7 @@
 //! Once per launch, what no history needs is taken from the profile's fonts.
 use crate::{
     before, brought::{self, At, Unasked}, fonts, Author, Committed, Error, Files, ObjectId, Placed, ProjectHistory, Result, SAVED,
-    SAVED_OUTSIDE, SavedFile, media::Saving, new_project_id, place, storage, usable_id,
+    SAVED_OUTSIDE, SavedFile, media::Saving, new_project_id, place, said::Said, storage, usable_id,
 };
 use pm_ext_history::{History, registry::Registry};
 use pm_kernel::Origin;
@@ -540,7 +540,7 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
     {
         return Ok(Committed::Already(head));
     }
-    let (mut files, local) = read(&history, seen, head, &mut locks)?;
+    let (mut files, local, said) = read(&history, seen, head, &mut locks)?;
     files.extend(locks);
     history.remember_local(&local)?;
     let me = known.me.as_deref();
@@ -551,7 +551,7 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
         // Before this history was kept, or a save this thread never got to.
         Seen::Opened { .. } => (Author::person(me), SAVED),
     };
-    let made = match history.make(head, files, &author, message, Some(file), look == Look::Again) {
+    let made = match history.make(head, files, &author, message, Some(file), Some(said), look == Look::Again) {
         // A pull or a push made one since `head` was read: what that one says
         // and the file can't is kept, by reading both again.
         Err(Error::Moved) => return record(profile, seen, look),
@@ -589,7 +589,8 @@ fn author(by: Origin, me: Option<&str>) -> Author {
     }
 }
 
-/// The shared files of the project `seen` holds, and what stays on this Mac.
+/// The shared files of the project `seen` holds, and what stays on this Mac:
+/// for all of its versions, and of this one.
 /// Originals a shared project links to are kept until the cloud has them.
 /// `locks` gets the fonts the file names, where no save said.
 fn read(
@@ -597,7 +598,7 @@ fn read(
     seen: &ProjectFileSeen,
     head: Option<ObjectId>,
     locks: &mut Files,
-) -> Result<(Files, Value)> {
+) -> Result<(Files, Value, Said)> {
     let file = held(seen)?;
     let mut read = opened(&file)?;
     let mut document = std::mem::take(&mut read.document);
@@ -613,6 +614,7 @@ fn read(
         return Err(storage("the file holds no project"));
     };
     members.insert("id", Value::from(seen.project.as_str()));
+    let said = history.says(project)?;
 
     let mut facts = Facts::default();
     for item in &read.media {
@@ -655,7 +657,7 @@ fn read(
         let embedded = read.media.iter().filter_map(|m| m.sha256.as_deref());
         keep_left_out(history, &embedded.collect())?;
     }
-    Ok((split.files, split.local))
+    Ok((split.files, split.local, said))
 }
 /// The very file that was seen.
 fn held(seen: &ProjectFileSeen) -> Result<std::fs::File> {

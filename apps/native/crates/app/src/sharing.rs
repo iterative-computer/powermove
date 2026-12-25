@@ -706,7 +706,11 @@ impl Controller {
         };
         // It names every file it brought: not read where the window waits.
         let left = cx.background_spawn(async move {
-            let pull = history.pull().ok().flatten()?;
+            let pull = match history.pull() {
+                Ok(pull) => pull?,
+                // It stays, and says so.
+                Err(why) => return Some(Left { here: true, stuck: Some(why.to_string()) }),
+            };
             let why = pull.failure().unwrap_or("The pull didn’t finish.").to_owned();
             Some(Left { here: pm_cloud_client::shared::left_here(&pull), stuck: pull.stuck().then_some(why) })
         });
