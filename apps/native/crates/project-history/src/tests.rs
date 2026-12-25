@@ -1,8 +1,10 @@
 use super::{
+    keeper::{Look, record},
     pull::{Pull, Recovery, Steps, unfinished},
     undone::{Brought, undone},
     *,
 };
+use pm_kernel::{project_files::{ProjectFileSeen, ProjectFiles, Seen}, project_io::FileVersion};
 use std::{
     cell::RefCell,
     os::unix::fs::MetadataExt,
@@ -505,6 +507,61 @@ fn a_crash_before_ready_leaves_everything_as_it_was() {
 }
 
 /// The next look at the file makes it a version, after a crash too.
+/// The look at the place for a project may come after the project did.
+#[test]
+fn the_place_for_a_project_on_its_way_never_becomes_a_version() {
+    let s = setup();
+    let (profile, id) = (s.profile.path(), s.history.id());
+    let path = profile.join("film.pmv");
+    fs::write(&path, format!(r#"{{"id":"{id}","layers":[]}}"#)).unwrap();
+    s.history
+        .update_sidecar(|kept| {
+            kept.cloud_project = Some("cloud".into());
+            kept.file = Some(saved(&path));
+        })
+        .unwrap();
+    let place = ProjectFileSeen {
+        project: id.to_owned(),
+        copy_of: None,
+        version: FileVersion::read(&path).unwrap().unwrap().into(),
+        why: Seen::Opened { ours: false },
+        locks: Default::default(),
+    };
+    let keeper = Keeper::start(profile);
+    let look = keeper.look(&place);
+    assert_eq!(look, Look::Place);
+    assert_eq!(record(profile, &place, look), Err(Error::Arriving));
+
+    let came = s.save("theirs");
+    let noted = s.history.sidecar().unwrap();
+    assert_eq!(record(profile, &place, look), Err(Error::Arriving));
+    assert_eq!(s.history.head().unwrap(), Some(came));
+    assert_eq!(s.history.sidecar().unwrap(), noted);
+    assert_eq!(keeper.look(&place), Look::New);
+}
+/// Whatever left the history saying another file, asking looks once more.
+#[test]
+fn a_file_its_history_lost_sight_of_is_looked_at_again() {
+    let s = setup();
+    let film = r##"{"id":"p1","name":"Film","compId":"c","compName":"Main","w":320,"h":180,"fps":30,"dur":1,"bg":"#000000","layers":[],"assets":{},"comps":{}}"##;
+    let path = s.write("film.pmv", film);
+    let keeper = Keeper::start(s.profile.path());
+    keeper.seen(ProjectFileSeen {
+        project: "p1".into(),
+        copy_of: None,
+        version: FileVersion::read(&path).unwrap().unwrap().into(),
+        why: Seen::Saved { by: pm_kernel::Origin::Interface },
+        locks: Default::default(),
+    });
+    let within = std::time::Duration::from_secs(20);
+    assert_eq!(keeper.versioned("p1", within), Ok(true));
+    let head = s.history.head().unwrap();
+    let lost = |kept: &mut Sidecar| kept.file.as_mut().unwrap().sha256 = "another".into();
+    s.history.update_sidecar(lost).unwrap();
+    assert_eq!(keeper.versioned("p1", within), Ok(true));
+    assert_eq!(s.history.head().unwrap(), head);
+    assert_eq!(s.history.sidecar().unwrap().file, Some(saved(&path)));
+}
 #[test]
 fn a_file_with_more_in_it_than_the_pull_is_no_version_yet() {
     let p = pulling();

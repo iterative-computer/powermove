@@ -108,6 +108,9 @@ pub(crate) enum Look {
     New,
     /// At the same bytes too: what is said of them changed.
     Again,
+    /// At where the place for a project on its way here is. Its bytes are
+    /// nobody's, and no version however late the look comes.
+    Place,
 }
 impl Queue {
     fn waiting(&self) -> MutexGuard<'_, Waiting> {
@@ -137,6 +140,13 @@ impl Keeper {
             queue,
             extensions: OnceLock::new(),
         })
+    }
+    pub(crate) fn look(&self, file: &ProjectFileSeen) -> Look {
+        let opened = matches!(file.why, Seen::Opened { .. });
+        match opened && self.arriving(&file.project, &file.version) {
+            true => Look::Place,
+            false => Look::New,
+        }
     }
     /// Has every save's version say which extensions `ask` found.
     pub fn ask_extensions(&self, ask: Box<AskExtensions>) {
@@ -174,22 +184,35 @@ impl Keeper {
     pub fn versioned(&self, project: &str, within: Duration) -> Result<bool> {
         let mut waiting = self.queue.waiting();
         self.retry(&mut waiting, &[project.to_owned()]);
-        let waiting = self.wait(waiting, within, |waiting| waiting.on_its_way(project));
-        if let Some(why) = waiting.why(project) {
-            return Err(why);
+        for looked in [false, true] {
+            waiting = self.wait(waiting, within, |waiting| waiting.on_its_way(project));
+            if let Some(why) = waiting.why(project) {
+                return Err(why);
+            }
+            if waiting.on_its_way(project) {
+                return Ok(false);
+            }
+            let Some(last) = waiting.last.get(project).map(|file| file.version.clone()) else {
+                return Ok(true);
+            };
+            drop(waiting);
+            let known = ProjectHistory::open(&self.profile, project)?.sidecar()?.file;
+            if known.is_some_and(|file| file.sha256 == last.hash) {
+                return Ok(true);
+            }
+            // Its look is over and the history says another file: once more.
+            waiting = self.queue.waiting();
+            let newest = waiting.last.get(project).cloned();
+            if !looked
+                && !waiting.closed
+                && !waiting.on_its_way(project)
+                && let Some(newest) = newest
+            {
+                waiting.files.push_back((newest, Look::New));
+                self.queue.changed.notify_all();
+            }
         }
-        if waiting.on_its_way(project) {
-            return Ok(false);
-        }
-        let Some(last) = waiting.last.get(project).cloned() else {
-            return Ok(true);
-        };
-        drop(waiting);
-        let known = ProjectHistory::open(&self.profile, project)?.sidecar()?.file;
-        match known.is_some_and(|file| file.sha256 == last.version.hash) {
-            true => Ok(true),
-            false => Err(Error::Storage),
-        }
+        Err(Error::Storage)
     }
     /// Why `project`'s last save isn't in its history, while that is being
     /// tried again.
@@ -290,6 +313,7 @@ impl ProjectFiles for Keeper {
         self.extensions.get()?(project, doc_id, document)
     }
     fn seen(&self, file: ProjectFileSeen) {
+        let look = self.look(&file);
         if let Some(from) = &file.copy_of {
             self.same_workspace(from, &file.project);
         }
@@ -301,7 +325,7 @@ impl ProjectFiles for Keeper {
         let before = waiting.files.iter_mut().rev().find(|(f, _)| f.project == file.project);
         match before {
             Some((last, Look::New)) if last.why == file.why => *last = file,
-            _ => waiting.files.push_back((file, Look::New)),
+            _ => waiting.files.push_back((file, look)),
         }
         self.queue.changed.notify_all();
     }
@@ -399,6 +423,9 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
         inode: version.stat.ino,
     };
     let (known, head) = (history.sidecar()?, history.head()?);
+    if look == Look::Place && head.is_some() {
+        return Err(Error::Arriving);
+    }
     if (known.file.as_ref() != Some(&file) || known.copy_of != seen.copy_of) && head.is_some() {
         // Noted before the version is made only where the bytes are the same.
         let same = known.file.as_ref().is_some_and(|f| f.sha256 == file.sha256);
@@ -412,9 +439,10 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
     if head.is_none() && known.cloud_project.is_some() {
         // What it is comes with the pull. The place for it may have moved;
         // a file the pull wrote is noted by the pull.
-        if known.file.as_ref().is_some_and(|f| f.sha256 == file.sha256) {
-            history.update_sidecar(|s| s.file = Some(file))?;
-        }
+        history.update_sidecar(|s| match &mut s.file {
+            Some(noted) if noted.sha256 == file.sha256 => *noted = file,
+            _ => {}
+        })?;
         return Err(Error::Arriving);
     }
     let mut locks = Files::new();
