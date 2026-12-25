@@ -165,9 +165,9 @@ pub fn fingerprint(text: &str) -> String {
 }
 
 const WHY: &str = "Inviting, joining and sharing code need Touch ID or this Mac’s password, so nothing else can do them for you. Your extensions stay the same on all the Macs you approve.";
-/// [`WHY`], and `brings`: what comes to this Mac with the yes.
+/// `brings`, what comes to this Mac with the yes, before [`WHY`].
 fn why(brings: &str) -> String {
-    format!("{WHY} {brings}").trim_end().to_owned()
+    format!("{brings}\n\n{WHY}").trim_start().to_owned()
 }
 
 /// The sheet for a Mac an emailed code lets in at once.
@@ -209,13 +209,12 @@ fn wait_surface(mac: &Mac, brings: &str) -> Surface {
     sheet
 }
 fn sheet(title: &str, fields: Vec<Field>, action: &'static str) -> Surface {
-    Surface::sheet(
-        DialogId("approve-mac".into()),
-        WindowId("collab".into()),
-        title,
-        fields,
-        action,
-    )
+    let (id, window) = (DialogId("approve-mac".into()), WindowId("collab".into()));
+    let mut sheet = Surface::sheet(id, window, title, fields, action);
+    if let Some(cancel) = sheet.buttons.iter_mut().find(|b| b.id == "cancel") {
+        cancel.label = "Not Now";
+    }
+    sheet
 }
 fn enable(sheet: &mut Surface, enabled: bool) {
     if let Some(button) = sheet.buttons.iter_mut().find(|b| b.id == "apply") {

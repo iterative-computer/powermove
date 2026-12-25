@@ -199,7 +199,7 @@ impl Shown<'_> {
             Standing::Elsewhere => {
                 let macs = of.library().map_or(&[][..], |library| &library.macs);
                 let macs: Vec<&str> = macs.iter().map(|mac| mac.name.as_str()).collect();
-                format!("On for {}, and for this Mac once you approve it.", listed(&macs))
+                format!("On for {}.", listed(&macs))
             }
             Standing::Off => "Yours are then the same on all your Macs.".into(),
         };
@@ -244,14 +244,17 @@ impl Shown<'_> {
 /// others pushed starts to run on this Mac with a press and never before.
 fn offer(synced: &Synced, line: &LibraryLine, here: &library_sync::Homes, row: Value) -> Option<Value> {
     let target = json!([line.id, line.commit]);
+    let own = line.yours.as_ref().is_some_and(|yours| yours.commit == line.commit);
+    let whose = if own { "Another of your Macs" } else { by(line) };
     if synced.changed.contains(&line.id) {
-        return Some(press(said(row, format!("{} changed it.", by(line))), "take", "Update", target));
+        return Some(press(said(row, format!("{whose} changed it.")), "take", "Update", target));
     }
     synced.elsewhere.contains(&line.id).then(|| {
         if here.contains_key(&line.extension_id) {
             return said(row, "Another one of this name is on this Mac.");
         }
-        press(said(row, format!("From {}. It isn’t on this Mac.", by(line))), "take", "Add", target)
+        let whose = if own { "another of your Macs" } else { whose };
+        press(said(row, format!("From {whose}. It isn’t on this Mac.")), "take", "Add", target)
     })
 }
 /// Where each extension on this Mac is at home, what it is kept together with
@@ -844,9 +847,9 @@ pub(super) fn brings(waiting: &Waiting) -> String {
 fn brought(waits: &BTreeSet<ExtensionId>) -> String {
     match &waits.iter().cloned().collect::<Vec<_>>()[..] {
         [] => "Your extensions are then the same here as on your other Macs.".into(),
-        [one] => format!("{} then comes here from another Mac.", called(one.as_str())),
-        all if all.len() <= 5 => format!("{} then come here from another Mac.", names(all)),
-        all => format!("{} extensions then come here from another Mac.", all.len()),
+        [one] => format!("{} then comes here from another of your Macs.", called(one.as_str())),
+        all if all.len() <= 5 => format!("{} then come here from another of your Macs.", names(all)),
+        all => format!("{} extensions then come here from another of your Macs.", all.len()),
     }
 }
 /// The person approved this Mac: their Libraries go on, and what the sheet
@@ -1102,7 +1105,7 @@ mod tests {
         for (state, on, can, line) in [
             ("off", false, true, "Yours are then the same on all your Macs."),
             ("free", false, false, "Comes with a paid plan."),
-            ("elsewhere", true, true, "On for Mac Studio, and for this Mac once you approve it."),
+            ("elsewhere", true, true, "On for Mac Studio."),
             ("paused", true, true, "Paused until the plan includes it again. Nothing is lost."),
             ("on", true, true, "Last synced today at 10:42 AM."),
             ("offline", true, true, "Offline. Last synced today at 10:42 AM."),
@@ -1136,7 +1139,7 @@ mod tests {
         assert_eq!(shown("another-mac"), ["Extensions | Changes from Another Mac | Review…"]);
         // One row for it, however often the sheet was closed.
         for (state, says) in [
-            ("approve", "Kinetic Type and Soft Glow then come here from another Mac."),
+            ("approve", "Kinetic Type and Soft Glow then come here from another of your Macs."),
             ("elsewhere", "Your extensions are then the same here as on your other Macs."),
         ] {
             assert_eq!(shown(state), ["Extensions | Approve This Mac | Approve…"]);
