@@ -113,6 +113,7 @@ fn row(index: usize) -> String {
     format!("clash:{index}")
 }
 /// Whose the two sides are, and how the sheet says so.
+#[derive(Debug)]
 pub struct Between {
     text: String,
     keep: [&'static str; 2],

@@ -30,7 +30,7 @@ mod asking;
 pub mod avatars;
 mod branches;
 mod changes_panel;
-mod clash_panel;
+mod clashes;
 mod compared;
 pub mod conflict_sheet;
 pub mod extensions;
