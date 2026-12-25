@@ -842,9 +842,11 @@ impl Card<'_> {
     /// What a side is, over it, and what it lacks.
     fn named(&self, side: &Side, x: f64, y: f64, w: f64) {
         let (t, s) = (self.t, &self.s);
-        let (mut x, mut w) = (x, w);
+        let (mut x, mut w, mut line) = (x, w, s.heading);
         if !side.people.is_empty() {
+            // A face stands off the picture below it, and its name beside it.
             let high = s.heading - s.lane;
+            line = high;
             let faces = crate::avatar::view(&side.people, high, self.mtm);
             let wide = faces.frame().size.width;
             faces.setFrame(at(x, y, wide, high));
@@ -853,11 +855,11 @@ impl Card<'_> {
         }
         let caption = self.caption(&side.caption, t.colors.secondary);
         let called = long(&caption).min(w);
-        line_of(&caption, x, y, s.heading, called);
+        line_of(&caption, x, y, line, called);
         self.view.addSubview(&caption);
         if !side.note.is_empty() {
             let note = self.caption(&side.note, t.colors.muted);
-            line_of(&note, x + called + s.gap, y, s.heading, w - called - s.gap);
+            line_of(&note, x + called + s.gap, y, line, w - called - s.gap);
             self.view.addSubview(&note);
         }
     }
