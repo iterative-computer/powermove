@@ -6,7 +6,7 @@
 //! this Mac's own history: completely or not at all
 //! (`pm_project_history::pull`).
 use super::{
-    Answers, Arrived, Link, Pull, Pulled, Shared, Step, Stop, Uses,
+    Answers, Arrived, Behind, Link, Pull, Pulled, Shared, Step, Stop, Uses,
     ask::{Conflicts, Question, Sides},
     lines::author,
     lock::{EXTENSIONS, FONTS, Lock, canonical},
@@ -103,7 +103,11 @@ impl Shared<'_> {
                 self.saved()?.0
             }
         };
-        Ok(self.history.make_branch(name, from)?)
+        let id = self.history.make_branch(name, from)?;
+        if self.history.head()? == Some(from) {
+            self.history.starts_as(&id, &self.mac.open().map_err(Error::Here)?.project)?;
+        }
+        Ok(id)
     }
     /// Merges `from` into `into`, which this Mac is on after it: one version
     /// there, and one undo step. The answers' "ours" is `into`.
@@ -143,28 +147,54 @@ impl Shared<'_> {
             Ok(self.history.newest_on(branch)?.ok_or(pm_project_history::Error::NoBranch)?)
         };
         let (ours, theirs) = (newest(into)?, newest(from)?);
-        let Some(both) = self.bring_together(ours, theirs, &self.name_of(from)?, answers)? else {
+        let Some(both) = self.bring_together((into, ours), (from, theirs), answers)? else {
             return Ok(Round::Done(finished.map_or(Pulled::Nothing, Pulled::Done)));
         };
         let elsewhere = (self.history.branch()? != *into).then_some(into);
         let onto = elsewhere.map(|_| both.ours);
         self.change_to(head, at, &both.files, elsewhere, onto, both.to, &both.label, answers)
     }
-    /// The version that has `theirs`, a branch called `name`, merged into
-    /// `ours`; `None` when that has all of it.
-    fn bring_together(&self, ours: ObjectId, theirs: ObjectId, name: &str, answers: &Answers) -> Step<Option<Both>> {
-        let parting = self.history.parting(ours, theirs)?;
-        let (base, related) = parting.ok_or_else(|| Error::Here("These two branches have nothing in common.".into()))?;
+    /// The version that has the branch `from`, at `theirs`, merged into `into`,
+    /// at `ours`; `None` when that has all of it.
+    fn bring_together(
+        &self,
+        (into, ours): (&BranchId, ObjectId),
+        (from, theirs): (&BranchId, ObjectId),
+        answers: &Answers,
+    ) -> Step<Option<Both>> {
+        let base = self.base(ours, theirs)?;
+        let base = base.ok_or_else(|| Error::Here("These two branches have nothing in common.".into()))?;
         if base == theirs {
             return Ok(None);
         }
-        let (was, mine, other) = (self.history.files(base)?, self.readable(ours)?, self.readable(theirs)?);
+        let (name, open) = (self.name_of(from)?, self.mac.open().map_err(Error::Here)?.project);
+        let mut conflicts = Conflicts::default();
+        let mut sides = Sides { base: Some(base), ours, theirs };
+        let (mut was, mine, mut other) = (self.history.files(base)?, self.readable(ours)?, self.readable(theirs)?);
+        // A pull that was undone isn't pulled there; it doesn't take out here
+        // what it brought.
+        let undone = self.history.undone_on(from, &open)?;
+        if !undone.is_empty() {
+            let (mut new, mut had) = (vec![], vec![]);
+            for pull in &undone {
+                new.extend((!self.history.has_pulled(ours, pull)?).then_some(pull));
+                had.extend(self.history.holds(base, pull.to)?.then(|| pull.clone()));
+            }
+            if !new.is_empty() {
+                let mut brings = Behind::default();
+                brings.again(&new);
+                let Behind { changes, by, .. } = brings;
+                answers.reply(Question::Undone { branch: name.clone(), into: self.name_of(into)?, changes, by })?;
+            }
+            other = self.again(&other, &undone, answers, &mut conflicts)?;
+            // As the last merge of the two had it.
+            was = self.again(&was, &had, &Answers::default(), &mut Conflicts::default())?;
+            let shown = |files: &Files, of| self.history.commit_merge(files.clone(), [of], &self.author(), "Pulled again");
+            (sides.base, sides.theirs) = (Some(shown(&was, base)?), shown(&other, theirs)?);
+        }
         let merged = project_merge::merge(&was, &mine, &other, &answers.project).map_err(media::here)?;
-        let mut conflicts = Conflicts {
-            project: merged.conflicts,
-            sides: Some(Sides { base: Some(base), ours, theirs }),
-            ..Conflicts::default()
-        };
+        conflicts.project.extend(merged.conflicts);
+        conflicts.sides = Some(sides);
         let faces = |files: &Files| media::fonts(files);
         let (fonts, clashes) = project_fonts::merge(&faces(&was)?, &faces(&mine)?, &faces(&other)?);
         let fonts = settle_fonts(fonts, clashes, answers, &mut conflicts);
@@ -180,10 +210,18 @@ impl Shared<'_> {
         files.insert(FONTS.into(), canonical(&fonts.to_value()));
         let label = format!("{MERGED}{name}");
         // The others never see what came before the project was shared.
+        let related = self.history.merge_base(ours, theirs)?.is_some();
         let parents = if related { vec![ours, theirs] } else { vec![ours] };
         let to = self.history.commit_merge(files.clone(), parents, &self.author(), &label)?;
         if !related {
             self.history.stands_for(to, theirs)?;
+        }
+        if let Some(out) = self.history.taken_out_by(from, &open, to, ours)? {
+            let told = format!("{} {into}", out.restore);
+            if !self.told()?.contains(&told) {
+                answers.reply(Question::MergeTakesOut { branch: name, into: self.name_of(into)?, out })?;
+                self.tell(vec![told])?;
+            }
         }
         Ok(Some(Both { ours, to, label, files }))
     }

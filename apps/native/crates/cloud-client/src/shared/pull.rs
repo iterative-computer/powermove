@@ -278,16 +278,17 @@ impl Shared<'_> {
         let held = pulled(&open.project);
         let undone = self.undone(held)?;
         let ours = self.again(&own, &undone, pull.answers, &mut conflicts)?;
-        let parting = match from {
-            Some(from) => self.history.parting(from, cloud)?,
-            None => None,
+        // Nothing of a history the others don't have goes along: that is only
+        // where this Mac came from.
+        let related = match from {
+            Some(from) => self.history.merge_base(from, cloud)?.is_some(),
+            None => true,
         };
-        // Started again since this Mac last looked: both go on from the old
-        // history's newest. Nothing of a history the others don't have goes
-        // along.
-        let old = self.history.cloud_head()?.filter(|_| from.is_some() && parting.is_none());
-        let related = from.is_none() || parting.is_some_and(|(_, related)| related);
-        let base = parting.map(|(base, _)| base).or(old);
+        if !related {
+            // It may have been started again since this Mac last looked.
+            self.know(&link, &refs)?;
+        }
+        let base = from.map(|from| self.base(from, cloud)).transpose()?.flatten();
         let theirs = match base {
             // Nothing new in the project itself.
             Some(base) if base == cloud => None,
@@ -318,7 +319,8 @@ impl Shared<'_> {
             self.plan(&link, &refs, &uses, &links, &before, &mut locked, pull.answers, &mut conflicts)?;
 
         let merges = from.is_some() && base != Some(cloud) && base != from;
-        let again = base == Some(cloud) && !undone.is_empty();
+        // With nothing new in it, it still has to go on from the others' own.
+        let again = base == Some(cloud) && (!undone.is_empty() || !related);
         let mut files = theirs.clone();
         let mut fonts = media::fonts(theirs)?;
         if merges {
@@ -709,7 +711,7 @@ impl Shared<'_> {
         Ok(self.history.undone_since(last, held)?)
     }
     /// `ours` with what each of `undone` had brought in it again.
-    fn again(
+    pub(super) fn again(
         &self,
         ours: &Files,
         undone: &[PastPull],

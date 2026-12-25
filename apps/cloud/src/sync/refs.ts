@@ -35,6 +35,8 @@ export const heads = sql`(select project_id, null::uuid as branch, commit, guest
   union all select project_id, id, commit, guest_commit, removed_at from project_branches)`;
 /** These commits, and all that came before them. */
 export const reached = (commits: SQL): SQL => sql`(with recursive line(sha) as (${commits} union select p.sha from line l join object_links o on o.sha = l.sha cross join lateral unnest(o.parents) p(sha)) select sha from line)`;
+/** Whether a version is `before`, or was made from it. */
+export const comesFrom = async (tx: Db, commit: string, before: string): Promise<boolean> => commit === before || rowsOf(await tx.execute(sql`select 1 where ${before} in ${reached(sql`select ${commit}::text`)}`)).length > 0;
 /** Whether the caller is told of the branch `id`: a guest of none they read nothing of, and of a removed one only if they made
     it, and so may put it back. */
 const told = (access: ProjectAccess, userId: string, id: SQL): SQL => access.as !== 'guest' ? sql`true`

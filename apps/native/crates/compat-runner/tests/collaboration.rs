@@ -17,6 +17,8 @@ mod from_here;
 mod interrupted;
 #[path = "collaboration/library.rs"]
 mod library;
+#[path = "collaboration/parted.rs"]
+mod parted;
 #[path = "collaboration/small_only.rs"]
 mod small_only;
 #[path = "collaboration/steps.rs"]

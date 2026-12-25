@@ -13,6 +13,7 @@
 mod ask;
 mod branch;
 mod check;
+mod common;
 mod copies;
 mod guest;
 mod lines;

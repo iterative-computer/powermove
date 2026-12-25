@@ -49,6 +49,7 @@ mod copies;
 mod fonts;
 mod keeper;
 mod media;
+mod past;
 pub mod pull;
 mod restore;
 mod share;
@@ -68,6 +69,8 @@ pub use restore::{Inexact, Restore, Whole};
 pub use share::Unsent;
 pub use small::{SmallCopy, known_as};
 pub use touched::{Touched, person};
+
+use past::{Past, stands_for};
 
 /// The profile folder that holds every project's history.
 pub const FOLDER: &str = "project-history";
@@ -426,8 +429,7 @@ impl ProjectHistory {
         Ok(!sent
             && !self.named_elsewhere(repo, head)?
             && repo.parents(head)?.len() < 2
-            && repo.named(BEFORE_SHARE)? != Some(head)
-            && repo.named(&share::squashed(head))?.is_none())
+            && !Past::of(repo)?.stands_for.contains_key(&head))
     }
     /// Stores the merge of two versions kept here, `parents` being this
     /// Mac's and the cloud's, or only the cloud's when its history was started
@@ -475,6 +477,7 @@ impl ProjectHistory {
         let tree = repo.version(head)?.tree;
         let root = repo.commit(tree, &[], author, message)?;
         repo.flush(tree, Some(head), root)?;
+        stands_for(&repo, root, head)?;
         // A crash between the two leaves `before-share` in the newest
         // version's past, which starts it again.
         if before != Some(head) {
@@ -497,21 +500,7 @@ impl ProjectHistory {
         let Some(head) = repo.named(&self.main()?)? else {
             return Ok(vec![]);
         };
-        let mut log = share::with_squashed(&repo, repo.log(Some(head), limit)?, limit)?;
-        if log.len() < limit
-            && let Some(before) = self.before_share(&repo, head)?
-        {
-            log.extend(repo.log(Some(before), limit - log.len())?);
-        }
-        Ok(log)
-    }
-    /// What this Mac had before `head`'s history was shared, when that isn't
-    /// in its past: a branch from before then has its own.
-    fn before_share(&self, repo: &Repo, head: ObjectId) -> Result<Option<ObjectId>> {
-        Ok(match repo.named(BEFORE_SHARE)? {
-            Some(before) if repo.merge_base(head, before)?.is_none() => Some(before),
-            _ => None,
-        })
+        Past::of(&repo)?.log(head, limit)
     }
     /// The history as a person reads it: the newest `limit` versions, those
     /// one author saved close together as one entry. A version that says

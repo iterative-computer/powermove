@@ -8,7 +8,7 @@
 //! "Restore This Version" isn't an undo: the person asked for the old one,
 //! and [`RESTORED`] says so. [`ProjectHistory::taken_out`] then names what of
 //! the others' work that takes out.
-use crate::{BranchId, ObjectId, ProjectHistory, Result, pull::{Pull, id}, storage, write_whole};
+use crate::{BranchId, ObjectId, ProjectHistory, Result, past::Past, pull::{Pull, id}, storage, write_whole};
 use pm_model::{NodeKind, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -109,9 +109,27 @@ impl ProjectHistory {
     /// The pulls that changed the open project on this branch, the oldest
     /// first.
     pub fn pulls(&self) -> Result<Vec<PastPull>> {
-        let (mut pulls, branch) = (self.all_pulls()?, self.branch()?);
-        pulls.retain(|pull| pull.branch == branch);
+        self.pulls_on(&self.branch()?)
+    }
+    fn pulls_on(&self, branch: &BranchId) -> Result<Vec<PastPull>> {
+        let mut pulls = self.all_pulls()?;
+        pulls.retain(|pull| pull.branch == *branch);
         Ok(pulls)
+    }
+    /// The pulls `branch` was taken back from, the oldest first. `project`: the
+    /// open one.
+    pub fn undone_on(&self, branch: &BranchId, project: &Value) -> Result<Vec<PastPull>> {
+        let held = self.said_on(branch, project, PULLED)?;
+        let held = held.and_then(|held| ObjectId::from_hex(held.as_bytes()).ok());
+        Ok(undone(&self.pulls_on(branch)?, held).into_iter().cloned().collect())
+    }
+    /// Whether version `one` has what `pull` brought.
+    pub fn has_pulled(&self, one: ObjectId, pull: &PastPull) -> Result<bool> {
+        let repo = self.existing()?;
+        let has = Past::of(&repo)?.all([one])?;
+        let mut came = repo.parents(pull.to)?;
+        came.retain(|parent| *parent != pull.from);
+        Ok(has.contains(&pull.to) || !came.is_empty() && came.iter().all(|came| has.contains(came)))
     }
     fn all_pulls(&self) -> Result<Vec<PastPull>> {
         match std::fs::read(self.dir.join("pulls.json")) {
@@ -136,6 +154,15 @@ impl ProjectHistory {
             Some(from) => self.note(PastPull { from, to, brought, branch: self.branch()?, aside }),
             None => Ok(()),
         }
+    }
+    /// Has `branch`, which was made from what is open, say of its pulls what
+    /// `project`, the open one, says: one that is undone here is there too.
+    pub fn starts_as(&self, branch: &BranchId, project: &Value) -> Result<()> {
+        let _held = self.lock()?;
+        for pull in self.pulls()? {
+            self.note(PastPull { branch: branch.clone(), ..pull })?;
+        }
+        self.says(branch, project)
     }
     fn note(&self, mut pull: PastPull) -> Result<()> {
         let mut pulls = self.all_pulls()?;
@@ -164,20 +191,30 @@ impl ProjectHistory {
     /// person brought back an older one, and that the cloud still has.
     /// `project`: the open one.
     pub fn taken_out(&self, project: &Value) -> Result<Option<TakenOut>> {
-        let Some(restore) = project.get(RESTORED).and_then(Value::as_str) else {
-            return Ok(None);
-        };
+        let restore = project.get(RESTORED).and_then(Value::as_str);
+        match (restore, self.head()?, self.cloud_head()?) {
+            (Some(restore), Some(head), Some(cloud)) => self.lost(restore, head, cloud),
+            _ => Ok(None),
+        }
+    }
+    /// The same for `merged`, which has `branch` merged into `into`.
+    pub fn taken_out_by(&self, branch: &BranchId, project: &Value, merged: ObjectId, into: ObjectId) -> Result<Option<TakenOut>> {
+        match self.said_on(branch, project, RESTORED)? {
+            Some(restore) => self.lost(&restore, merged, into),
+            None => Ok(None),
+        }
+    }
+    /// What `now` hasn't and `shared` has, because of `restore`.
+    fn lost(&self, restore: &str, now: ObjectId, shared: ObjectId) -> Result<Option<TakenOut>> {
         let mut ids = restore.split(' ').map(|id| ObjectId::from_hex(id.as_bytes()).ok());
         let (Some(Some(to)), Some(Some(over))) = (ids.next(), ids.next()) else {
             return Ok(None);
         };
-        let (Some(repo), Some(cloud)) = (self.repo()?, self.cloud_head()?) else {
-            return Ok(None);
-        };
         // A copy of the project says it too, and has another history.
-        let Some(head) = self.head()?.filter(|_| repo.has(to) && repo.has(over)) else {
+        let repo = self.existing()?;
+        if !repo.has(to) || !repo.has(over) {
             return Ok(None);
-        };
+        }
         let files = |id| -> Result<HashMap<String, ObjectId>> {
             let mut files: HashMap<_, _> = repo.entries(id)?.into_iter().collect();
             files.retain(|path, _| {
@@ -185,7 +222,7 @@ impl ProjectHistory {
             });
             Ok(files)
         };
-        let [then, had, now, shared] = [files(to)?, files(over)?, files(head)?, files(cloud)?];
+        let [then, had, now, shared] = [files(to)?, files(over)?, files(now)?, files(shared)?];
         let mut gone: BTreeSet<&String> = had.keys().chain(then.keys()).collect();
         gone.retain(|path| {
             let [then, had, now, shared] = [&then, &had, &now, &shared].map(|files| files.get(*path));

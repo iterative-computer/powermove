@@ -36,11 +36,11 @@ impl Desk {
         let (from, into) = (self.called(from), self.called(into));
         self.shared(|shared| shared.merge(&from, &into, answers)).unwrap()
     }
-    fn sets(&self, layer: &str, to: &str) {
+    pub(super) fn sets(&self, layer: &str, to: &str) {
         self.edit(|project| layers_of(project, layer, to));
     }
     /// What layer `id` is called in the newest version of branch `name`.
-    fn says(&self, name: &str, id: &str) -> String {
+    pub(super) fn says(&self, name: &str, id: &str) -> String {
         let history = self.history();
         let newest = history.newest_on(&self.called(name)).unwrap().unwrap();
         let layer = history.files(newest).unwrap().remove(&format!("comps/main/layers/{id}.json")).unwrap();

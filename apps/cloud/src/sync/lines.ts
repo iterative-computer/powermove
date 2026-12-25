@@ -12,7 +12,7 @@ import { syncError, V2Error } from '../v2-error';
 import { blockedTrees, type Origin } from './blocks';
 import { othersIn, settle } from './guests';
 import { key, Marks } from './marks';
-import { libraryOf, type Branch, type Line } from './refs';
+import { comesFrom, libraryOf, type Branch, type Line } from './refs';
 
 export type LineMove = z.infer<typeof Wire>;
 
@@ -75,7 +75,7 @@ export abstract class Lines {
     const roots = commits.filter(({ parents }) => !parents.length);
     if (now === null || this.restart) {
       if (commits.length !== 1 || !roots.length) throw not('parents', [to]);
-    } else if (roots.length || !commits.some(({ parents }) => parents.includes(now))) throw not('parents', roots.length ? roots.map(({ sha }) => sha) : [to]);
+    } else if (roots.length || !await comesFrom(tx, to, now)) throw not('parents', roots.length ? roots.map(({ sha }) => sha) : [to]);
     return parentsFirst(commits);
   }
 

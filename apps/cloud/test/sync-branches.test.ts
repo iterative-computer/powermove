@@ -58,6 +58,20 @@ test('a branch goes its own way beside Main, and is brought back into it', () =>
   expect((await refs(s.owner, s.film, CUT)).body.project.commit).toBe(merge.commit);
 }));
 
+test('Main takes a branch that brought the versions Main itself had not sent', () => withData(async (data) => {
+  const s = await cutting(data), mine = await commitOf({ a: 'mine' }, [s.one.commit]), cut = await commitOf({ a: 'cut' }, [mine.commit]);
+  await s.member.send(s.film, mine.objects);
+  expect(code(await onto(s.member, s.film, CUT, s.one.commit, cut))).toEqual([200, undefined]);
+  const merge = await commitOf({ a: 'cut' }, [mine.commit, cut.commit]), aside = await commitOf({ a: 'aside' }, [s.one.commit]);
+  expect((await pushed(s.member, s.film, s.one.commit, merge)).body).toMatchObject({ project: { commit: merge.commit } });
+  expect(new Set(await history(s.owner, s.film))).toEqual(new Set([merge, cut, mine, s.one].map((made) => made.commit)));
+  // One made from another branch's alone still leaves Main's out.
+  await pushed(s.owner, s.film, merge.commit, await commitOf({ a: 'on' }, [merge.commit]));
+  const now = (await refs(s.owner, s.film)).body.project.commit;
+  expect((await pushed(s.member, s.film, now, await commitOf({ a: 'out' }, [cut.commit]))).body.error).toMatchObject({ code: 'not_forward', reason: 'parents' });
+  expect((await pushed(s.member, s.film, now, aside)).body.error).toMatchObject({ code: 'not_forward', reason: 'parents' });
+}));
+
 test('a branch is made once, from a version the project has, under a name of its own', () => withData(async (data) => {
   const s = await cutting(data), cut = await commitOf({ a: 'cut' }, [s.one.commit]), elsewhere = await commitOf({ x: '1' });
   await onto(s.member, s.film, CUT, s.one.commit, cut);

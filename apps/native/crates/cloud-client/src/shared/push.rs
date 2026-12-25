@@ -643,12 +643,12 @@ impl Shared<'_> {
         Ok(())
     }
     /// The fields the person was told stay on this Mac.
-    fn told(&self) -> Result<BTreeSet<String>> {
+    pub(super) fn told(&self) -> Result<BTreeSet<String>> {
         let sidecar = self.history.sidecar()?;
         let list = sidecar.other.get("staysHere").and_then(serde_json::Value::as_array);
         Ok(list.into_iter().flatten().filter_map(|v| Some(v.as_str()?.to_owned())).collect())
     }
-    fn tell(&self, fields: Vec<String>) -> Result<()> {
+    pub(super) fn tell(&self, fields: Vec<String>) -> Result<()> {
         let mut told = self.told()?;
         told.extend(fields);
         self.history.update_sidecar(|sidecar| {

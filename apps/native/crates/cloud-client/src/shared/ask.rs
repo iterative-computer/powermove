@@ -97,6 +97,20 @@ pub enum Question {
     /// The person brought back an earlier version, and this work of others
     /// isn't in it: they lose it too. [`Reply::Yes`].
     TakesOut(TakenOut),
+    /// The same of a merge, which takes that out of `into`. [`Reply::Yes`].
+    MergeTakesOut {
+        branch: String,
+        into: String,
+        out: TakenOut,
+    },
+    /// The branch had pulls that were undone, and merging it brings what came
+    /// with them along. [`Reply::Yes`].
+    Undone {
+        branch: String,
+        into: String,
+        changes: usize,
+        by: Vec<String>,
+    },
     /// The workspace's members will be able to read and use these.
     /// [`Reply::Yes`], which the person signs, gives the workspace a copy of
     /// its own.
@@ -201,6 +215,13 @@ impl Question {
             Self::StaysHere(fields) => json!({ "kind": "staysHere", "fields": fields }),
             Self::TakesOut(out) => {
                 json!({ "kind": "takesOut", "restore": out.restore, "names": out.names, "others": out.others, "by": out.by })
+            }
+            Self::MergeTakesOut { branch, into, out } => json!({
+                "kind": "mergeTakesOut", "branch": branch, "into": into,
+                "restore": out.restore, "names": out.names, "others": out.others, "by": out.by,
+            }),
+            Self::Undone { branch, into, changes, by } => {
+                json!({ "kind": "undone", "branch": branch, "into": into, "changes": changes, "by": by })
             }
             Self::Joins {
                 workspace,

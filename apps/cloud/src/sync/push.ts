@@ -19,7 +19,7 @@ import { Lines, pushLock, type LineMove } from './lines';
 import { movingMac } from './macs';
 import { key, together, type Mark } from './marks';
 import { assetsIn, footageOf, guestsKnow, nameKinds, refuseOriginals, refuseUnproxied, takesOnlyProxies } from './proxies';
-import { hasNow, libraryOf, projectRef, reached, refState, type Branch, type Line, type Refs, type RefState } from './refs';
+import { comesFrom, hasNow, libraryOf, projectRef, reached, refState, type Branch, type Line, type Refs, type RefState } from './refs';
 
 export type Asked = z.infer<typeof Sync.Push.Req>['body'];
 /** What came with the request: the Mac that signed it, and the extensions its person agreed to show to the others in the
@@ -67,9 +67,6 @@ async function landed(tx: Db, access: ProjectAccess, branch: Branch, { to, exten
   const now = await projectRef(tx, access.projectId, branch);
   return now !== null && comesFrom(tx, now.commit, to);
 }
-
-/** Whether a version is `before`, or was made from it. */
-export const comesFrom = async (tx: Db, commit: string, before: string): Promise<boolean> => commit === before || rowsOf(await tx.execute(sql`select 1 where ${before} in ${reached(sql`select ${commit}::text`)}`)).length > 0;
 
 /** Gives the project files it knew only as kept on a drive. A member says so for each: that a version names a hash, or
     that the workspace has it for another project, never does it. */
