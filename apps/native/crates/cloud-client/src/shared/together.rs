@@ -66,6 +66,9 @@ impl Shared<'_> {
                 .and_then(|folder| registry.find(&folder))
                 .is_some_and(|found| found.place == Place::Library);
             let home = registry.home(own.as_str()).filter(|_| here).and_then(Uuid::new);
+            // At home in this workspace it goes there as itself: there is no
+            // second copy.
+            let home = home.filter(|home| *home != link.workspace);
             let can_keep_together = match &home {
                 Some(home) => {
                     if !links.contains_key(home) {

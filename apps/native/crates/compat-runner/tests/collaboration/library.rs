@@ -916,3 +916,42 @@ fn a_new_one_goes_to_the_workspace_that_is_selected() {
     assert_eq!(sam.shelf().extensions.iter().map(|x| x.extension_id.as_str()).collect::<Vec<_>>(), ["old"]);
     assert_eq!(bo.sync_in(&studio, &none).elsewhere.len(), 1);
 }
+
+#[test]
+fn one_made_in_the_projects_workspace_goes_there_as_itself() {
+    let (_world, sam, bo, studio) = studio();
+    sam.sync();
+    let history = History::new(&sam.profile());
+    {
+        let held = history.lock().unwrap();
+        Registry::change(&sam.profile(), &held, |registry| registry.select(studio.as_str())).unwrap();
+    }
+    sam.extension("new", &[("index.js", TWO)]);
+    let one = sam.open(&sam.file("show.pmv", &project("show", &[layer("a", Some("new.look"))])));
+    let mut answers = crate::Answers::default();
+    let mut asked = vec![];
+    loop {
+        match one.try_push(&answers, Some(&studio)) {
+            Pushed::Done(_) => break,
+            Pushed::Ask(question) => {
+                // Once, and nothing to choose: there is only this one.
+                let crate::Question::Joins { extensions, .. } = &question.question else { panic!("{question:?}") };
+                assert!(extensions.iter().all(|x| !x.can_keep_together), "{extensions:?}");
+                asked.push(question.id.clone());
+                assert!(asked.len() < 4, "asked again and again");
+                answers.replies.insert(question.id, Reply::Yes);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    asked.dedup();
+    assert_eq!(asked.len(), 1);
+    // Sam's change to it is the project's too, with nothing linked.
+    let registry = Registry::read(&sam.profile()).unwrap();
+    assert_eq!(registry.together(studio.as_str()).count(), 0);
+    let two = bo.receive(&studio, "show");
+    sam.extension("new", &[("index.js", "// better\n")]);
+    one.push();
+    two.pull();
+    assert_eq!(two.extension("new", "index.js"), "// better\n");
+}
