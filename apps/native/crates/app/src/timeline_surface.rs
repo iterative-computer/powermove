@@ -809,6 +809,10 @@ pub struct TimelineSurface {
     // of the same agent turn must not light up the whole timeline again.
     mark_deadlines: BTreeMap<String, (pm_panel_timeline::changes::Mark, std::time::Instant)>,
     mark_timer: Option<Task<()>>,
+    /// How far the marks and the bar have come in, and the marks that go.
+    arrival: pm_panel_timeline::changes::Arrival,
+    arrival_clock: pm_design::motion::Clock,
+    going: Arc<pm_panel_timeline::changes::Review>,
     review_starts: std::collections::HashMap<String, f64>,
     looking: pm_panel_timeline::changes::Looking,
     review_step: Option<usize>,
@@ -1018,6 +1022,9 @@ impl TimelineSurface {
             review_overlay: Default::default(),
             mark_deadlines: Default::default(),
             mark_timer: None,
+            arrival: Default::default(),
+            arrival_clock: Default::default(),
+            going: Default::default(),
             review_starts: Default::default(),
             looking: Default::default(),
             review_step: None,
@@ -7886,6 +7893,7 @@ impl Render for TimelineSurface {
                 if s.tool.get() == EditTool::Split && s.pointer.is_some() { cx.notify(); }
             }));
         }
+        self.arrive(window);
         let this = cx.entity().downgrade();
         let drops_weak = this.clone();
         let tokens = self.tokens.clone();
@@ -7915,10 +7923,11 @@ impl Render for TimelineSurface {
         let column = self.view.layer_column;
         let decorations = self.decorations.clone();
         let (review, looking, tracks_mode) = (
-            self.review_overlay.clone(),
+            if self.review.is_empty() { self.going.clone() } else { self.review_overlay.clone() },
             self.looking.clone(),
             self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
         );
+        let (arrival, still) = (self.arrival, self.tokens.accessibility.reduce_motion);
         let hover_clip = (self.tool.get() != EditTool::Split).then(|| self.hover_clip.clone()).flatten();
         let skimmer = self.skimmer_at();
         // The readout can stand in the ruler. As for the skimmer, omit a
@@ -8185,7 +8194,7 @@ impl Render for TimelineSurface {
         if ghost_card.is_none() || self.looking.open.is_some() {
             tell_drawn(&self.mark_card_at, None, &self.delegate, cx);
         }
-        if change_bar.is_none() {
+        if change_bar.is_none() || self.review.is_empty() {
             tell_drawn(&self.change_bar_at, None, &self.delegate, cx);
         }
         div()
@@ -8599,9 +8608,11 @@ impl Render for TimelineSurface {
                                     paint_with_controls(&op, origin, &tracks_tokens, &tracks_controls, window, cx);
                                 }
                                 if !review.is_empty() || !review.seams.is_empty() || looking.focus.is_some() {
-                                    for op in pm_panel_timeline::changes::ops(
+                                    let mut ops = pm_panel_timeline::changes::ops(
                                         &frame, &review, &looking, tracks_mode, &tracks_tokens,
-                                    ) {
+                                    );
+                                    pm_panel_timeline::changes::arrive(&mut ops, arrival, &frame, still);
+                                    for op in ops {
                                         // The markers stand in the ruler's layer.
                                         if op.shape == "cut-pin" || op.id.starts_with("ghost-count:") {
                                             continue;
@@ -9276,8 +9287,14 @@ impl TimelineSurface {
             self.review_step = None;
             self.review_mark = None;
         }
-        // Its buttons say whose it is.
-        if review.is_empty() || review.by.is_some() != self.review.by.is_some() {
+        if review.is_empty() {
+            self.going = Arc::new(pm_panel_timeline::changes::Review {
+                marks: self.review_overlay.marks.clone(),
+                by: self.review_overlay.by.clone(),
+                ..Default::default()
+            });
+        } else if self.review.is_empty() || review.by.is_some() != self.review.by.is_some() {
+            // Its buttons say whose it is.
             self.glass_bar = None;
         }
         if self.looking.open.is_none() {
@@ -9731,6 +9748,18 @@ impl TimelineSurface {
             .absolute()
             .inset_0()
     }
+    /// Brings the marks and the bar in as a review comes, and out as it goes.
+    fn arrive(&mut self, window: &Window) {
+        // A frame that took long moves them no further than any other: they
+        // are seen to come.
+        let dt = self.arrival_clock.tick(std::time::Instant::now()).min(1. / 30.);
+        if self.arrival.step(!self.review.is_empty(), dt) {
+            window.request_animation_frame();
+        } else {
+            self.arrival_clock.rest();
+            self.going = Default::default();
+        }
+    }
     /// The bar's two answers.
     fn review_words(&self) -> [&'static str; 2] {
         match self.review.by {
@@ -9743,10 +9772,12 @@ impl TimelineSurface {
     /// removed", ‹ › through them, Keep All and Undo All.
     fn change_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         use pm_shell::kit::{Button, Kit};
-        if self.review.is_empty() || self.scene.is_none() {
+        let going = self.review.is_empty();
+        if self.scene.is_none() || going && (self.arrival.gone() || self.glass_bar.is_none()) {
             self.glass_bar = None;
             return None;
         }
+        let there = self.arrival.of(0.);
         let toast_style = self.controls.resolve(&self.tokens, "card", "timeline", "change-bar");
         // Over the rows' lower edge: it moves nothing, and they scroll clear
         // of it ([`Self::foot`]).
@@ -9773,6 +9804,8 @@ impl TimelineSurface {
                     )
                 });
                 let pressed = cx.subscribe(&bar, |s: &mut Self, _, index: &usize, cx| match index {
+                    // It is on its way out.
+                    _ if s.review.is_empty() => {}
                     0 => s.step_review(-1, cx),
                     1 => s.step_review(1, cx),
                     2 => {
@@ -9792,21 +9825,26 @@ impl TimelineSurface {
             let ground = self.tokens.colors.panel;
             bar.update(cx, |b, _| {
                 b.set_ground(ground);
-                b.set_label(&summary);
+                if !going {
+                    b.set_label(&summary);
+                }
+                b.set_there(there);
             });
             let (_, slot_h) = bar.read(cx).size();
             let capsule = bar.read(cx).height();
             // The slot carries a margin round the capsule.
             let bottom = bottom - (slot_h - capsule) / 2.;
+            // It rises to its place, and sinks from it.
+            let rise = if self.tokens.accessibility.reduce_motion { 0. } else { self.tokens.space.md * (1. - there) };
             return Some(
                 div()
                     .absolute()
                     .left(px(self.view.layer_column as f32))
                     .right_0()
-                    .bottom(px(bottom))
+                    .bottom(px(bottom - rise))
                     .flex()
                     .justify_center()
-                    .child(div().relative().child(bar).child(self.drawn_at(&self.change_bar_at)))
+                    .child(div().relative().child(bar).children((!going).then(|| self.drawn_at(&self.change_bar_at))))
                     .into_any_element(),
             );
         }
@@ -11042,7 +11080,7 @@ fn paint_with_controls(
         "avatar" => {
             let side = area.size.width * window.scale_factor();
             let avatar = serde_json::from_value(op.detail.clone()).unwrap_or_default();
-            if let Some(face) = pm_shell::avatar::painted(&avatar, f32::from(side) as u32) {
+            if let Some(face) = pm_shell::avatar::faded(&avatar, f32::from(side) as u32, op.opacity as f32) {
                 let _ = window.paint_image(area, area, Corners::default(), 0., face, 0, false);
             }
         }

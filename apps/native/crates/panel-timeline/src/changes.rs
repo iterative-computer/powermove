@@ -573,6 +573,51 @@ pub struct Looking {
     pub focus: Option<String>,
 }
 
+/// How far a review has come in, as it arrives and as it goes. It goes back the
+/// way it came, faster, and turns round from wherever it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Arrival {
+    /// Seconds of the way in.
+    at: f32,
+}
+/// One mark's own time, and how much later the last one across starts.
+const ARRIVE: f32 = 0.2;
+const ACROSS: f32 = 0.12;
+const GOING: f32 = 2.5;
+/// A face's size as it starts.
+const FACE_FROM: f64 = 0.85;
+impl Arrival {
+    /// `dt` seconds further in, or out: whether it is still on its way.
+    pub fn step(&mut self, here: bool, dt: f32) -> bool {
+        let end = if here { ARRIVE + ACROSS } else { 0. };
+        self.at = if here { (self.at + dt).min(end) } else { (self.at - dt * GOING).max(end) };
+        self.at != end
+    }
+    pub fn gone(self) -> bool {
+        self.at <= 0.
+    }
+    /// How much of what stands `across` (0 to 1) is there.
+    pub fn of(self, across: f32) -> f32 {
+        let left = 1. - ((self.at - ACROSS * across.clamp(0., 1.)) / ARRIVE).clamp(0., 1.);
+        1. - left * left * left
+    }
+}
+/// The marks among `ops` as far as they have arrived, from the first to the
+/// last across; `still`, all at once and at their size.
+pub fn arrive(ops: &mut [Op], arrival: Arrival, frame: &Frame, still: bool) {
+    let v = &frame.viewport;
+    for op in ops.iter_mut().filter(|op| op.id.starts_with("change")) {
+        let across = (op.bounds.x - v.layer_column) / (v.width - v.layer_column).max(1.);
+        let there = arrival.of(if still { 0. } else { across as f32 }) as f64;
+        op.opacity *= there;
+        if op.shape == "avatar" && !still {
+            let b = op.bounds;
+            let off = b.width * (1. - FACE_FROM) * (1. - there) / 2.;
+            op.bounds = Rect::new(b.x + off, b.y + off, b.width - 2. * off, b.height - 2. * off);
+        }
+    }
+}
+
 /// The review's ops over a prepared (joined, perhaps folded) frame: seams,
 /// marks and ghosts, in paint order. Ids: `seam:<left>`, `change:<layer>`,
 /// `ghost:<cut>` (what takes the pointer) and `ghost-*:<cut>` (its parts).
@@ -945,6 +990,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn marks_arrive_from_the_first_to_the_last_and_turn_round_on_the_way() {
+        let mut arrival = Arrival::default();
+        assert!(arrival.gone() && arrival.of(0.) == 0.);
+        assert!(arrival.step(true, 0.1));
+        let on_the_way = arrival;
+        assert!(arrival.of(0.) > arrival.of(0.5) && arrival.of(0.5) > arrival.of(1.));
+        // Out again from where it is, without a jump, and sooner than it came.
+        assert!(arrival.step(false, 0.01));
+        assert!(arrival.of(0.) > 0.7 * on_the_way.of(0.));
+        assert!(!arrival.step(false, 0.05));
+        assert!(arrival.gone());
+        while arrival.step(true, 1. / 60.) {}
+        assert_eq!((arrival.of(0.), arrival.of(1.)), (1., 1.));
+    }
     #[test]
     fn a_kept_cut_is_a_seam_and_a_waiting_cut_a_gap() {
         // Kept: the pieces meet square at the join.

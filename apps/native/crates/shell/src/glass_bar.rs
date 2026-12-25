@@ -427,6 +427,8 @@ pub struct GlassBar {
     room: f64,
     size: (f64, f64),
     ground: Option<u32>,
+    /// How much of it is there, as it comes and goes.
+    there: f32,
 }
 /// A button was pressed: its index.
 impl EventEmitter<usize> for GlassBar {}
@@ -468,6 +470,7 @@ impl GlassBar {
             room: f64::MAX,
             size: (0., 0.),
             ground: None,
+            there: 1.,
         };
         bar.set_label(label);
         bar
@@ -478,6 +481,10 @@ impl GlassBar {
         if self.ground.replace(ground) != Some(ground) {
             self.capsule.glass.setTintColor(Some(&native_color_alpha(ground, GROUND)));
         }
+    }
+    /// `there` (0 to 1) of it shows, as it comes and goes.
+    pub fn set_there(&mut self, there: f32) {
+        self.there = there;
     }
     /// The label's text; the capsule fits it.
     pub fn set_label(&mut self, label: &str) {
@@ -533,11 +540,12 @@ impl Render for GlassBar {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let slot = self.slot.clone();
         let (w, h) = self.size();
+        let there = self.there;
         div().id("glass-bar").w(px(w)).h(px(h)).child(
             canvas(
                 |_, _, _| (),
                 move |painted, _, window, _| {
-                    slot.stage_alpha(1.);
+                    slot.stage_alpha(there.into());
                     match crate::slot_stage::place(painted, window.content_mask(), window) {
                         crate::slot_stage::Place::Window { bounds, clip, fade } => {
                             slot.stage_with_scroll_fade(bounds, clip, fade)
