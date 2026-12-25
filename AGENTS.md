@@ -19,6 +19,24 @@ Do not create a release tag, publish an app update, or dispatch the release
 workflow without explicit user authorization. The secret-scan workflow is
 security validation only and does not build or publish software.
 
+## Building on a shared Mac
+
+Several agents and worktrees often build on one Mac, and its memory and disk run
+out before its processor does.
+
+- Start heavy Cargo and Xcode builds with `tools/heavy-build <command>`. It runs
+  one at a time across worktrees, waits out memory pressure, and refuses to
+  start on a nearly full disk.
+- Hold it for compiling only: build tests with `--no-run` through it, then run
+  them without it, so a long test run doesn't block everyone else's build. Run
+  GPU and timing tests one at a time.
+- Check with the narrowest command: `cargo check -p <crate>` while editing, then
+  `cargo test -p <crate> --test <file>`. Build the app once, at the end.
+- Save long output to a file and search that, rather than running a build again
+  to see a different part of it.
+- Use the worktree's own `target`. A new `CARGO_TARGET_DIR` compiles everything
+  again and takes gigabytes.
+
 ## UI Geometry: Concentric Corner Radii
 
 Keep corners concentric on closely nested surfaces using
