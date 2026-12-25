@@ -54,6 +54,8 @@ impl Controller {
     /// Says who pays for what is done in the open project from now on. What
     /// already runs goes on with whom it started with.
     pub(crate) fn tell_payer(&mut self, cx: &mut Context<Self>) {
+        let own = cx.try_global::<super::Collab>().map(|collab| collab.own.clone());
+        pm_builtins::speech::set_own(own.filter(|own| !own.is_empty()));
         let Some(project) = self.session.as_ref().map(|s| s.project.clone()) else {
             return;
         };

@@ -224,7 +224,7 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
         ("GET", ["workspaces"]) => Ok(json!({"items": state["workspaces"]})),
         ("POST", ["workspaces"]) => {
             let made = fresh(state);
-            let mut team = workspace(0, body["name"].as_str().unwrap_or("Team"), "owner", 1);
+            let mut team = workspace(0, body["name"].as_str().unwrap_or("Studio"), "owner", 1);
             team["id"] = json!(made);
             team["plan"] = Value::Null;
             team["hosts"] = json!(false);
