@@ -194,6 +194,7 @@ pub trait EngineHook: Send + Sync {
             Ok(crate::media_tools::SheetOutput {
                 image: self.sheet(request)?,
                 completed: request.cells.len(),
+                left_out: vec![],
             })
         };
         sheets.iter().map(whole).collect()
