@@ -9789,7 +9789,11 @@ impl TimelineSurface {
                 self.glass_bar = Some((bar, pressed, height));
             }
             let bar = self.glass_bar.as_ref()?.0.clone();
-            bar.update(cx, |b, _| b.set_label(&summary));
+            let ground = self.tokens.colors.panel;
+            bar.update(cx, |b, _| {
+                b.set_ground(ground);
+                b.set_label(&summary);
+            });
             let (_, slot_h) = bar.read(cx).size();
             let capsule = bar.read(cx).height();
             // The slot carries a margin round the capsule.

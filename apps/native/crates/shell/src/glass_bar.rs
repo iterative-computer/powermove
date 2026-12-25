@@ -9,7 +9,7 @@
 //! spinner or a symbol, may take a tone, and grows into a card with its
 //! buttons under its two lines when something needs the person. The system
 //! draws, tracks and focuses it; GPUI only places it (`NativeControlSlot`).
-use crate::appkit::{gpui_view, native_color};
+use crate::appkit::{gpui_view, native_color, native_color_alpha};
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
@@ -32,6 +32,9 @@ const PILL: f64 = 36.;
 /// The buttons' inset from the capsule's trailing end, and the label's lead.
 const INSET: f64 = 4.;
 const LEAD: f64 = 14.;
+/// How much of its own ground a bar has that lies over what is read, a clip or
+/// a name: its words stay clear, and it is still glass.
+const GROUND: f64 = 0.8;
 /// A symbol button's width: the toolbar's tool segment.
 const SYMBOL_SEGMENT: f64 = 34.;
 /// How much lower a titled button stands than a symbol one: the toolbar
@@ -423,6 +426,7 @@ pub struct GlassBar {
     /// The widest the text may stand before it fades.
     room: f64,
     size: (f64, f64),
+    ground: Option<u32>,
 }
 /// A button was pressed: its index.
 impl EventEmitter<usize> for GlassBar {}
@@ -463,9 +467,17 @@ impl GlassBar {
             status: Default::default(),
             room: f64::MAX,
             size: (0., 0.),
+            ground: None,
         };
         bar.set_label(label);
         bar
+    }
+    /// It lies over what is read: the glass takes the colour (0xRRGGBB) of the
+    /// surface it floats on, where it looks the same as without.
+    pub fn set_ground(&mut self, ground: u32) {
+        if self.ground.replace(ground) != Some(ground) {
+            self.capsule.glass.setTintColor(Some(&native_color_alpha(ground, GROUND)));
+        }
     }
     /// The label's text; the capsule fits it.
     pub fn set_label(&mut self, label: &str) {
