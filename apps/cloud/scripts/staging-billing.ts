@@ -44,7 +44,7 @@ try {
       console.log('Its next period starts. Stripe takes about a minute.');
       for (const end = Date.now() + 5 * 60_000; Date.now() < end; await Bun.sleep(3000)) {
         const { latest_invoice: invoice } = await stripe.subscriptions.retrieve(plan.id, { expand: ['latest_invoice'] });
-        // The server has it paid as soon as it hears of it (src/billing/webhook.ts).
+        // The server has it paid as soon as it hears of it (src/billing/renewal.ts).
         if (invoice && typeof invoice !== 'string' && invoice.billing_reason === 'subscription_cycle' && invoice.status !== 'draft' && invoice.attempted) { console.log(`Its invoice is ${invoice.status}.`); return; }
       }
       throw new Error('Stripe has not renewed it, or the server has not had it paid.');
