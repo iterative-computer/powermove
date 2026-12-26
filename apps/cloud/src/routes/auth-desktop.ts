@@ -12,6 +12,7 @@ import { constantTimeEqual } from '../constant-time';
 import { clientIp, enforce } from '../abuse';
 import { base64url } from '../base64url';
 import { escapeHtml, icons, page } from '../page';
+import { appLink, letsInAccount } from '../staging';
 function decode(value: string): Uint8Array | null {
   try {
     if (!/^[A-Za-z0-9_-]+$/.test(value)) {
@@ -124,7 +125,7 @@ async function inBrowser(c: Context<Env>, run: () => Promise<Response>): Promise
 async function mint(c: Context<Env>, state: string, admin: boolean): Promise<string> {
   const auth = createAuth(c.var.data, c.env), headers = new Headers({ cookie: c.req.header('Cookie') ?? '' });
   const browser = await auth.api.getSession({ headers }).catch(() => null);
-  if (!browser) {
+  if (!browser || !letsInAccount(c.env, browser.user)) {
     throw new ApiError({ error: 'unauthorized' });
   }
   const [row] = await c.var.data.db.select().from(desktopAuth).where(eq(desktopAuth.state, state)).limit(1);
@@ -235,7 +236,7 @@ export const desktop = new Hono<Env>()
     (c) => inBrowser(c, async () => {
       const { state } = c.req.valid('query');
       const token = await mint(c, state, false);
-      const link = `powermove://auth?state=${encodeURIComponent(state)}&token=${encodeURIComponent(token)}`;
+      const link = appLink(c.env, `auth?state=${encodeURIComponent(state)}&token=${encodeURIComponent(token)}`);
       const nonce = crypto.randomUUID();
       c.header('Content-Security-Policy', `default-src 'none'; style-src 'nonce-${nonce}'`);
       c.header('Content-Type', 'text/html; charset=utf-8');

@@ -385,6 +385,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     await emit('customer.subscription.deleted', sub);
   }
 
+  const setup = { webhook_endpoints: [] as Obj[], 'billing_portal/configurations': [] as Obj[], tax: { status: 'pending' } as Obj };
   const list = (data: Obj[], url: string) => ({ object: 'list', data, has_more: false, url });
   const error = (status: number, message: string, code?: string) => Response.json({ error: { type: 'invalid_request_error', message, code } }, { status });
   const html = (title: string, body: string) => new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)}</title><style>body{font:15px/1.5 -apple-system,system-ui,sans-serif;max-width:420px;margin:64px auto;padding:0 16px;color:#1b1d23}h1{font-size:20px;font-weight:600}.muted{color:#6b6f78}button,a.button{display:inline-block;margin:6px 6px 0 0;padding:10px 16px;border-radius:6px;border:0;background:#635bff;color:#fff;font:inherit;text-decoration:none}button.secondary,a.secondary{background:#e8e8ee;color:#1b1d23}form{display:inline}.card{border:1px solid #e3e3e8;border-radius:10px;padding:20px;margin:16px 0}</style></head><body><p class="muted">Local fake Stripe · no real payment</p>${body}</body></html>`, { headers: { 'content-type': 'text/html; charset=utf-8' } });
@@ -653,6 +654,25 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         portal.url = `${base}/portal/${portal.id}`;
         state.sessions.set(portal.id, portal);
         return Response.json(portal);
+      }
+      // What stripe:setup makes in staging's sandbox.
+      if ((match = path.match(/^\/v1\/(webhook_endpoints|billing_portal\/configurations)(?:\/(\w+))?$/))) {
+        const [, kind, which] = match, all = setup[kind as 'webhook_endpoints' | 'billing_portal/configurations'];
+        if (method === 'GET' && !which) return Response.json(list(all, path));
+        if (method === 'POST' && !which) {
+          const made = { id: id(kind === 'webhook_endpoints' ? 'we' : 'bpc'), ...form };
+          all.push(made);
+          return Response.json(kind === 'webhook_endpoints' ? { ...made, secret: `whsec_${made.id}` } : made);
+        }
+        const at = all.findIndex((one) => one.id === which);
+        if (at < 0) return error(404, 'no such one');
+        if (method === 'DELETE') return Response.json({ ...all.splice(at, 1)[0], deleted: true });
+        return Response.json(Object.assign(all[at]!, form));
+      }
+      if (path === '/v1/account') return Response.json({ id: 'acct_fake', object: 'account' });
+      if (path === '/v1/tax/settings') {
+        if (method === 'POST') setup.tax = { ...form, status: 'active' };
+        return Response.json(setup.tax);
       }
       return error(404, `the fake has no ${method} ${path}`);
     },

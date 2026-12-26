@@ -5,6 +5,8 @@
   "compatibility_date": "2026-09-01",
   "compatibility_flags": ["nodejs_compat"],
   "account_id": "98dbb6e46f4901896327e5ff4035d637",
+  // Runs before every deploy, and stops one nobody asked for. Staging's panel is wrangler.staging.jsonc.
+  "build": { "command": "bun ../cloud/scripts/deploy-guard.ts production" },
   "workers_dev": false,
   "preview_urls": false,
   "routes": [{ "pattern": "admin.trypowermove.com", "custom_domain": true }],

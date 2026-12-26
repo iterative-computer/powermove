@@ -2,6 +2,7 @@
    table layout with inline styles only, in the website's colors. */
 
 import { escapeHtml } from './page';
+import { letsIn } from './staging';
 
 const font = "-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif";
 
@@ -82,8 +83,9 @@ export const footageEndingEmail = (workspace: string, { why, on, bytes, owner }:
 };
 const dayOf = (date: Date) => date.toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });
 
-/** Hands a mail to the sender; whether it was taken. */
+/** Hands a mail to the sender; whether it was taken. Staging writes to nobody but its own people, whatever it is about. */
 export async function deliver(env: CloudflareBindings, to: string, mail: Mail): Promise<boolean> {
+  if (!letsIn(env, to)) return false;
   if (env.DEV_LOG_OTP === '1') { console.log(`Mail for ${to}: ${mail.text}`); return true; }
   if (!env.EMAIL) { console.error('email delivery unavailable'); return false; }
   try {

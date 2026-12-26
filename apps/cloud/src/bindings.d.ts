@@ -4,8 +4,17 @@ interface CloudflareBindings {
   POSTHOG_KEY?: string;
   /** '1' lets a non-production Worker send PostHog events. */
   POSTHOG_LOCAL?: string;
-  /** 'production' on the deployed Worker (wrangler.jsonc); 'development' locally (.dev.vars). See production.ts. */
+  /** 'production' (wrangler.jsonc), 'staging' (wrangler.staging.jsonc) or 'development' (.dev.vars). See production.ts. */
   ENVIRONMENT?: string;
+  /* Staging only (staging.ts). STAGING_PEOPLE is a secret: the addresses that may use it, and theirs with +anything.
+     UPDATES holds the app's updates, given out to whoever has UPDATE_KEY (a secret, and in the app). COMMIT, BUILD (how
+     many commits it has behind it) and DEPLOYED_AT say what is deployed. */
+  STAGING_PEOPLE?: string;
+  UPDATES?: R2Bucket;
+  UPDATE_KEY?: string;
+  COMMIT?: string;
+  BUILD?: string;
+  DEPLOYED_AT?: string;
   DATABASE_URL: string;
   LOCAL_POSTGRES?: string;
   BETTER_AUTH_SECRET: string;
@@ -28,6 +37,8 @@ interface CloudflareBindings {
   /** The extra usage pack's exact price id (src/billing/packs.ts); without one, extra usage isn't sold. */
   STRIPE_PRICE_EXTRA_USAGE?: string;
   STRIPE_PRICE_STORAGE?: string;
+  /** The Customer Portal's settings (bpc_…), for an account whose dashboard has no default ones: staging's sandbox. */
+  STRIPE_PORTAL?: string;
   /** `1` lets a lapse take footage out of the cloud (lapse.ts). Anything else: it only says what it would take. */
   STORAGE_REMOVAL?: string;
   /** Development only: the local fake Stripe (loopback hosts only). */

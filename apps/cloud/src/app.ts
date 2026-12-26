@@ -32,7 +32,11 @@ import { inviteRoutes, inviteToProject, inviteToWorkspace } from './routes/invit
 import { noticeRoutes, reportRoutes } from './routes/notices';
 import { personRoutes } from './routes/person';
 import { V2Error, v2Body } from './v2-error';
+import { refusal } from './mark';
 import { productionProblems } from './production';
+import { letsInAccount, onlyOurs } from './staging';
+import { stagingRoutes } from './routes/staging';
+import { gc } from './gc';
 import { rateAuth } from './routes/session';
 export const MIN_DESKTOP_VERSION = '0.0.0';
 export function createApp(deps: {
@@ -40,11 +44,12 @@ export function createApp(deps: {
   beforeCommit?: PublishDeps['beforeCommit'];
 }) {
   const app = new Hono<Env>();
+  app.route('/v1', stagingRoutes((env) => gc(null, env)));
   app.use('*', async (c, next) => {
-    // A production Worker with development settings (or without its live keys) serves nothing at all.
+    // A deployed Worker with development settings, the other environment's, or without its own keys serves nothing at all.
     const problems = c.env ? productionProblems(c.env) : [];
     if (problems.length) {
-      console.error('refusing to serve: production misconfigured', problems.join(','));
+      console.error('refusing to serve: misconfigured', problems.join(','));
       return c.json({ error: { code: 'misconfigured' } }, 503);
     }
     await next();
@@ -69,6 +74,7 @@ export function createApp(deps: {
     }
     await next();
   });
+  app.use('*', onlyOurs((c) => c.req.header('Authorization')?.startsWith('Bearer ') ?? false));
   app.use('*', async (c, next) => {
     if (!c.env || c.req.path === '/health' || c.req.path === '/health/') {
       await next();
@@ -78,6 +84,11 @@ export function createApp(deps: {
     c.set('data', data);
     c.set('openData', () => deps.data(c.env));
     try {
+      const problems = await refusal(c.env, data);
+      if (problems.length) {
+        console.error('refusing to serve: misconfigured', problems.join(','));
+        return c.json({ error: { code: 'misconfigured' } }, 503);
+      }
       await next();
     } finally {
       await data.end();
@@ -90,7 +101,7 @@ export function createApp(deps: {
       try {
         // The bearer alone: no cookie (or any other header) can stand in for it, even when the bearer is invalid.
         const result = await createAuth(c.var.data, c.env).api.getSession({ headers: new Headers({ authorization }) });
-        c.set('session', result?.session ?? null);
+        c.set('session', result && letsInAccount(c.env, result.user) ? result.session : null);
       } catch (error) {
         // A session that couldn't be checked is not one that ended: a 401 here would sign the app out.
         if ((error as { status?: string })?.status !== 'UNAUTHORIZED') {
@@ -100,6 +111,7 @@ export function createApp(deps: {
     }
     await next();
   });
+  app.use('*', onlyOurs((c) => c.var.session !== null));
   app.onError((err, c) => {
     // v2 answers with a code (and maybe a reason): `{"error": {"code": "..."}}`, never the backend's own text.
     if (err instanceof V2Error) {
