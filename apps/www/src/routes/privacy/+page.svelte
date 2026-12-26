@@ -3,12 +3,12 @@
   import Footer from '$lib/Footer.svelte';
   import { GITHUB } from '$lib/links';
 
-  const updated = 'October 4, 2026';
+  const updated = 'December 25, 2026';
 </script>
 
 <svelte:head>
   <title>Privacy Policy · Powermove</title>
-  <meta name="description" content="How Powermove handles your data. Short version: your projects stay on your Mac, and your prompts go only to the AI provider you choose." />
+  <meta name="description" content="How Powermove handles your data. Short version: your projects stay on your Mac, and what you ask an agent goes to the AI provider you choose." />
   <link rel="canonical" href="https://trypowermove.com/privacy" />
 </svelte:head>
 
@@ -18,20 +18,68 @@
   <h1>Privacy Policy</h1>
   <p class="meta">Last updated {updated}</p>
 
-  <h2>What Powermove processes</h2>
+  <h2>Your projects</h2>
   <p>
-    Powermove opens and edits video projects on your computer. Project files, imported media, renders, and settings are stored locally. We never see them, and there is no Powermove server that receives them.
+    Powermove opens and edits video projects on your Mac. Your projects, media, renders, and settings are stored there, and you can use the app without an account. We never see them, except for what the AI features below send.
   </p>
 
-  <h2>AI providers</h2>
+  <h2>Your account</h2>
   <p>
-    The agent features are powered by Claude Code, Codex, or an OpenAI-compatible endpoint you configure. When you send a prompt, Powermove transmits that prompt and the files the agent needs to your chosen provider using your own credentials. We do not proxy, store, or log this traffic. How each provider retains and uses that data is governed by their terms:
-    <a href="https://www.anthropic.com/privacy" target="_blank" rel="noopener">Anthropic</a>,
-    <a href="https://openai.com/policies/privacy-policy" target="_blank" rel="noopener">OpenAI</a>.
-    If you use a local model, nothing leaves your machine.
+    If you make a Powermove account, we keep your email address, your name and picture if you signed in with Google, your handle if you chose one, the extensions you publish, and a list of the extensions you install from the Store. You can turn that list off in Settings › Account, which deletes it. For each sign-in we keep when it was, and the app or browser and IP address it came from. There is no password.
   </p>
   <p>
-    API keys you enter are encrypted with the macOS keychain via Electron's safeStorage and stay on your device.
+    Our servers run on Cloudflare, and our database is with Neon in the United States.
+  </p>
+
+  <h2>Email</h2>
+  <p>
+    <a href="https://loops.so/privacy" target="_blank" rel="noopener">Loops</a> sends our email: sign-in codes and news. It gets your email address and what the email says.
+  </p>
+  <p>
+    Everyone with an account gets our newsletter. Every issue has a link to unsubscribe. Sign-in codes keep coming after you do, and we don’t track whether you open them.
+  </p>
+  <p>
+    If an email to you bounces, or you mark one as spam, Loops stops sending to your address, sign-in codes included. You can still sign in with Google, or write to us and we’ll sort it out.
+  </p>
+
+  <h2>AI</h2>
+  <p>
+    With Claude Code or Codex, your prompts and the files the agent needs go from your Mac to Anthropic or OpenAI, with your own sign-in or key. We don’t see them. Keys you enter stay in your Mac’s Keychain.
+  </p>
+  <p>
+    With Aero, our own agent, your messages and what Aero reads for the task go through our servers to OpenAI or Anthropic. We don’t keep them, only which model ran, how much it used, and what it cost.
+  </p>
+  <p>
+    Speech is transcribed on your Mac if you choose one of the models that run there. With Powermove Cloud, the audio goes through our servers to ElevenLabs, and we keep only its length and cost. If Transcribe Speech on Import is on, that includes the clips you import.
+  </p>
+  <p>
+    When you import a 3D model with many parts, the names, positions, and sizes of its parts can go to your AI provider so it can group them. Choose Local only in Settings › General › 3D Models to keep that on your Mac.
+  </p>
+  <p>
+    How each provider keeps and uses what it gets is governed by its terms:
+    <a href="https://www.anthropic.com/privacy" target="_blank" rel="noopener">Anthropic</a>,
+    <a href="https://openai.com/policies/privacy-policy" target="_blank" rel="noopener">OpenAI</a>,
+    <a href="https://elevenlabs.io/privacy-policy" target="_blank" rel="noopener">ElevenLabs</a>.
+  </p>
+
+  <h2>Payments</h2>
+  <p>
+    <a href="https://stripe.com/privacy" target="_blank" rel="noopener">Stripe</a> handles payments and holds your card. We keep your plan, what you paid, and the credits you used.
+  </p>
+
+  <h2>Support</h2>
+  <p>
+    Our help center and its chat run on Median, which gets what you write there. If you sign in there, it also gets your name and email address, and can look up your account, plan, and billing to help you.
+  </p>
+
+  <h2>Usage and crash reports</h2>
+  <p>
+    Powermove sends anonymous reports about which features are used, crashes, and speed to PostHog in the United States. They never include your projects, files, names, prompts, or email address. You can turn them off in Settings › Privacy. The <a href={`${GITHUB}/blob/main/docs/telemetry.md`} target="_blank" rel="noopener">full list</a> is public. Separately, our servers report how much each Aero request or transcription used and cost, under your account’s random id.
+  </p>
+
+  <h2>Deleting your account</h2>
+  <p>
+    Settings › Account › Delete Account… ends your plan and deletes your account, its sign-ins, and the list of your extensions. Extensions you published stay in the Store under your handle, and Stripe keeps its records of your payments.
   </p>
 
   <h2>Updates</h2>
@@ -49,7 +97,7 @@
 
   <h2>Changes</h2>
   <p>
-    If we add something that touches your data, such as accounts or opt-in crash reports, we will update this page and the date above before it ships. The source is <a href={GITHUB} target="_blank" rel="noopener">on GitHub</a>, so you can see every change.
+    If we change what we do with your data, we will update this page and the date above before it ships. The source is <a href={GITHUB} target="_blank" rel="noopener">on GitHub</a>, so you can see every change.
   </p>
 
   <h2>Contact</h2>
