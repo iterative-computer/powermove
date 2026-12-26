@@ -156,6 +156,11 @@ impl Fake {
     pub fn set(&self, list: &str, n: u32, field: &str, to: Value) {
         find(&mut self.0.lock().unwrap(), list, &id(n)).unwrap()[field] = to;
     }
+    /// Something happened that the person is told of.
+    pub fn tell(&self, n: u32, kind: &str) {
+        let mut state = self.0.lock().unwrap();
+        state["notices"].as_array_mut().unwrap().insert(0, notice(n, kind, json!({}), 24, false));
+    }
     /// Nothing is paid for.
     pub fn no_plan(&self) {
         self.0.lock().unwrap()["plan"] = json!("none");
@@ -475,7 +480,8 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
             Ok(json!({"items": state["notices"], "unread": unread}))
         }
         ("POST", ["notices", "read"]) => {
-            for one in state["notices"].as_array_mut().into_iter().flatten() {
+            let read = |one: &&mut Value| body["ids"].as_array().is_some_and(|ids| ids.contains(&one["id"]));
+            for one in state["notices"].as_array_mut().into_iter().flatten().filter(read) {
                 one["readAt"] = json!(at(24));
             }
             Ok(DONE)
