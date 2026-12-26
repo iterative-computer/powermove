@@ -496,7 +496,7 @@ pub struct GlassBar {
     /// The widest the text may stand before it fades.
     room: f64,
     size: (f64, f64),
-    tail: String,
+    tail: (String, Option<u32>),
     /// Everything it has to say, and the width there is for it.
     all: (Vec<(usize, String, String)>, f64),
     ground: Option<u32>,
@@ -542,7 +542,7 @@ impl GlassBar {
             status: Default::default(),
             room: f64::MAX,
             size: (0., 0.),
-            tail: String::new(),
+            tail: Default::default(),
             all: Default::default(),
             ground: None,
             there: 1.,
@@ -593,10 +593,11 @@ impl GlassBar {
             self.size = self.capsule.layout(!self.text.1.is_empty(), room);
         }
     }
-    /// What is said quietly after the label.
-    pub fn set_tail(&mut self, tail: &str) {
-        if self.tail != tail {
-            self.tail = tail.to_owned();
+    /// What is said quietly after the label, in `ink` (0xRRGGBB).
+    pub fn set_tail(&mut self, tail: &str, ink: u32) {
+        if self.tail.0 != tail || self.tail.1 != Some(ink) {
+            self.tail = (tail.to_owned(), Some(ink));
+            self.capsule.tail.setTextColor(Some(&native_color(ink)));
             self.capsule.tail.setStringValue(&NSString::from_str(tail));
             self.capsule.tail.setHidden(tail.is_empty());
             self.size = self.capsule.layout(!self.text.1.is_empty(), self.room);

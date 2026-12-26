@@ -224,7 +224,7 @@ impl Controller {
                 let said = format!("Restored {called}.");
                 let shown = read.is_some_and(|(changes, at)| {
                     let changes = std::sync::Arc::new(changes.into_iter().map(|change| (change, None)).collect());
-                    v.show_pulled(Pulled { came: Came::Restored(called), by: None, faces: vec![], changes, at }, cx)
+                    v.show_pulled(Pulled { came: Came::Restored(called), by: None, faces: vec![], changes, at, sent: false }, cx)
                 });
                 if !shown {
                     v.say(said, cx);

@@ -7,7 +7,7 @@ use super::{
     asking, avatars,
     changes_panel::{Whose, ago},
     clashes::{self, Asks, Naming, Two},
-    compared::{self, Compared, Item, Place, Room, best_seen, small},
+    compared::{self, Compared, Item, Place, Room, best_seen, small, sorted},
     conflict_sheet::counted,
 };
 use crate::{
@@ -36,9 +36,13 @@ use std::{
 
 struct One {
     branch: Branch,
-    /// Main without and with it; Main itself, and one Main has all of, by what
-    /// its last version changed.
+    /// What is open and it. The open one: Main without and with it, or what
+    /// its last version changed; and so where Main has to choose first.
     two: Compared,
+    /// The name of the branch that is open, where it is compared with that.
+    against: Option<String>,
+    /// Where what it has that Main doesn't is seen best.
+    seen: Option<(String, f64)>,
     /// How much it has that Main doesn't.
     new: usize,
     /// Who made those, or its newest version, the last one first.
@@ -59,7 +63,7 @@ impl One {
         self.shows(self.state(), stands)
     }
     fn shows(&self, state: State, stands: f64) -> Want {
-        small(state, best_seen(self.two.items()).filter(|_| self.new > 0), stands)
+        small(state, self.seen.clone(), stands)
     }
     /// What there is of that already; its newest version until the open one is
     /// drawn as it is now.
@@ -152,12 +156,13 @@ impl Stand for Branch {
 fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: f64) -> Result<Vec<One>, String> {
     let said = |e: pm_project_history::Error| e.to_string();
     let main = all.iter().find(|branch| branch.id.is_main()).cloned();
+    let open = all.iter().find(|branch| branch.current).map(|branch| branch.name.clone());
     let shared = history.sidecar().is_ok_and(|kept| kept.cloud_project.is_some());
     let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item::new(change, None, true)).collect::<Vec<_>>();
     let one = |branch: Branch| {
         let by = vec![pm_project_history::person(&branch.newest.author).to_owned()];
         let only_here = shared && branch.cloud.is_none() && !branch.id.is_main();
-        let mut one = One { by, new: 0, small: None, two: Compared::new(ratio), branch, only_here, gone: None };
+        let mut one = One { by, new: 0, small: None, two: Compared::new(ratio), against: None, seen: None, branch, only_here, gone: None };
         let (newest, is) = (one.branch.newest.id, one.state());
         if let Some(main) = main.as_ref().filter(|main| main.id != one.branch.id)
             && let Some(base) = history.merge_base(main.newest.id, newest).map_err(said)?
@@ -171,10 +176,25 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
             let two = Two { base: Some(base), ours: (was, main.newest.id), theirs: (is.clone(), newest) };
             let come = clashes::together(versions, history, two, None)?;
             one.new = come.asked.len() + come.theirs.len();
-            if one.new > 0 {
-                one.two.read_asked(come.states, come.asks, come.asked, mine(come.theirs));
+            let (asks, theirs) = (come.asks.len() > 0, mine(come.theirs));
+            one.seen = best_seen(&come.asked).or_else(|| best_seen(&sorted(theirs.clone())));
+            if one.new > 0 && (one.branch.current || main.current && asks) {
+                one.two.read_asked(come.states, come.asks, come.asked, theirs);
                 return Ok(one);
             }
+            // Beside Main, what is new in it.
+            if one.new > 0 && main.current {
+                one.against = Some(main.name.clone());
+                one.two.read([Some(State::Open), Some(is)], theirs);
+                return Ok(one);
+            }
+        }
+        if let Some(open) = open.clone().filter(|_| !one.branch.current) {
+            let items = mine(versions.changes(&State::Open, &is)?);
+            let was = (!items.is_empty()).then_some(State::Open);
+            one.against = was.is_some().then_some(open);
+            one.two.read([was, Some(is)], items);
+            return Ok(one);
         }
         match one.branch.newest.parent.map(State::Version) {
             Some(was) => {
@@ -326,6 +346,9 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
     }
     let Some(one) = open.picked() else { return base };
     let (main, new) = (one.branch.id.is_main(), one.new > 0);
+    // From another branch than Main it only opens: what it would do to Main
+    // isn't what stands there.
+    let on_main = open.all.iter().any(|one| one.branch.current && one.branch.id.is_main());
     let person = |name: &String| {
         people.get(name).cloned().unwrap_or_else(|| Person { name: name.clone(), avatar: Avatar::Unknown })
     };
@@ -341,10 +364,11 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
             None if main || new => about(&one.branch),
             None => "Main has all of it".into(),
         },
-        sides: match (new, one.branch.newest.parent) {
-            (true, _) => one.two.sides("Main", "After", t),
-            (false, Some(_)) => one.two.sides("Before", "Now", t),
-            (false, None) => one.two.one("Now", t),
+        sides: match &one.against {
+            Some(open) => one.two.sides(open, &one.branch.name, t),
+            None if new && (one.branch.current || asks) => one.two.sides("Main", "After", t),
+            None if !one.two.has_two() => one.two.one(if one.branch.current { "Now" } else { &one.branch.name }, t),
+            None => one.two.sides("Before", "Now", t),
         },
         ratio: one.two.ratio,
         groups,
@@ -354,11 +378,11 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
             (true, false, true) => Some("Merge into Main".into()),
             _ => None,
         },
-        other: (!one.branch.current && !main && new).then(|| "Merge into Main".into()),
+        other: (on_main && !main && new).then(|| "Merge into Main".into()),
         choices: asks,
         waits: if settled { Waits::No } else { merges },
         // Bringing it into Main is what one is here for, chosen or not yet.
-        other_leads: merges == Waits::Other && !main && new,
+        other_leads: on_main && !main && new,
         ..base
     }
 }
@@ -377,7 +401,7 @@ pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f
         one.two.draw_small(versions, stop);
     }
     for one in &all {
-        one.two.keep(versions, now, rooms[usize::from(one.new > 0 || one.branch.newest.parent.is_some())], stop);
+        one.two.keep(versions, now, rooms[usize::from(one.two.has_two())], stop);
         if stop() {
             return Ok(());
         }
@@ -832,9 +856,11 @@ mod tests {
             branch: Branch { id, name: name.into(), newest, made_by: Some(by.into()), cloud: None, current, was_here: true },
             two: {
                 let mut two = Compared::default();
-                two.read([None, None], (0..changes).map(|n| Item::new(change(n), None, true)).collect());
+                two.read([Some(State::Open), None], (0..changes).map(|n| Item::new(change(n), None, true)).collect());
                 two
             },
+            against: None,
+            seen: None,
             new: changes,
             by: vec![by.into()],
             small: None,
@@ -864,6 +890,24 @@ mod tests {
         assert_eq!(red.entries[1].aside, "3 changes");
         assert!(red.entries[1].about.starts_with("Ana · "));
         assert_eq!(red.people[0].name, "Ana");
+    }
+    #[test]
+    fn one_that_is_pointed_at_stands_beside_the_open_one() {
+        let mut all = vec![one("Main", "Robin", false, 0), one("Red Titles", "Ana", true, 3), one("Blue", "Kit", false, 1)];
+        all[2].branch.id = BranchId::new("0f7f4c6e-3b0e-4c56-a1f2-6d2f0f0a9b11").unwrap();
+        for other in [0, 2] {
+            all[other].against = Some("Red Titles".into());
+        }
+        let mut open = listed(0, all);
+        let captions = |said: &Spec| said.sides.iter().map(|side| side.caption.clone()).collect::<Vec<_>>();
+        let main = said(&open);
+        assert_eq!((captions(&main), main.button.as_deref()), (vec!["Red Titles".into(), "Main".into()], Some("Open")));
+        open.pick(2);
+        let blue = said(&open);
+        // Merging it would change neither of the two.
+        assert_eq!((captions(&blue), blue.button.as_deref(), blue.other), (vec!["Red Titles".into(), "Blue".into()], Some("Open"), None));
+        open.pick(1);
+        assert_eq!(captions(&said(&open)), ["Main", "After"], "merging keeps its own");
     }
     #[test]
     fn the_open_branch_only_merges_and_one_that_is_merged_only_opens() {

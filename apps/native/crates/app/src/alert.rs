@@ -3,10 +3,11 @@
 //! sheet answers `None`, so a dismissed alert never chooses anything.
 use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSButtonCell, NSEventModifierFlags,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearanceCustomization,
+    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSButtonCell, NSColor, NSEventModifierFlags,
     NSModalResponse, NSWindow,
 };
-use objc2_foundation::NSString;
+use objc2_foundation::{NSArray, NSString};
 
 /// The key that presses a button, besides Return on the default one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +146,11 @@ impl<A: Clone + 'static> Alert<A> {
         if self.critical {
             native.setAlertStyle(NSAlertStyle::Critical);
         }
+        let names = unsafe { [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] };
+        let dark = window
+            .effectiveAppearance()
+            .bestMatchFromAppearancesWithNames(&NSArray::from_slice(&names))
+            .is_some_and(|name| &*name == names[1]);
         let mut default_cell = None;
         for b in &buttons {
             let button = native.addButtonWithTitle(&NSString::from_str(&b.label));
@@ -158,6 +164,10 @@ impl<A: Clone + 'static> Alert<A> {
             button.setKeyEquivalent(&NSString::from_str(key));
             button.setKeyEquivalentModifierMask(modifiers);
             button.setHasDestructiveAction(b.destructive);
+            if b.destructive && dark {
+                // Its red words on a dim red can hardly be read there.
+                button.setBezelColor(Some(&NSColor::systemRedColor()));
+            }
             // A default with its own key (a Cancel that is the default) takes
             // Return as the window's default cell.
             if b.default && b.key != Key::None {

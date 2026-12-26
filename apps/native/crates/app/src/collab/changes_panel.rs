@@ -82,7 +82,9 @@ pub struct Known {
     pub older: Vec<Person>,
     pub me: Option<Person>,
     pub two: Compared,
-    /// Only this person has the branch so far.
+    /// The branch that goes to them, where it isn't Main.
+    pub branch: Option<String>,
+    /// Only this person has it so far.
     pub first: bool,
     /// It was taken away: what it is called, and by whom.
     pub gone: Option<[String; 2]>,
@@ -139,15 +141,22 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
         let last = part.by.as_ref().or(own_name.filter(|_| !part.mine)).and_then(|name| known.last.get(name));
         last.map_or(name.clone(), |at| format!("{name} · {}", ago(*at)))
     });
+    // A press takes all of it, whichever is looked at.
+    let many = Some(known.two.items().len()).filter(|n| *n > 1).map(|n| counted(n, "change"));
     let note = match way {
         Way::Push if known.offline => "You’re offline. Push when you’re back.".into(),
         Way::Pull | Way::Both if known.offline => "You’re offline. Pull when you’re back.".into(),
         Way::Same if known.offline => "You’re offline, so there may be a newer one.".into(),
         _ if known.two.about().is_some() => known.two.about().unwrap_or_default(),
         // Several people's each stand with their own.
-        Way::Pull | Way::Merge if groups.len() < 2 => known.when.map(ago).unwrap_or_default(),
+        Way::Pull | Way::Merge if groups.len() < 2 => {
+            let when = known.when.map(ago);
+            many.clone().filter(|_| way == Way::Pull).into_iter().chain(when).collect::<Vec<_>>().join(" · ")
+        }
+        Way::Pull | Way::Both => many.clone().unwrap_or_default(),
         _ => String::new(),
     };
+    let all = |does: &str| if many.is_some() { format!("{does} All") } else { does.to_owned() };
     // Offline it only shows: a press couldn't do it.
     let does = |button: &str| (!known.offline).then(|| button.to_owned());
     let me = || known.me.iter().cloned().collect::<Vec<_>>();
@@ -161,6 +170,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
         choices: asks,
         waits: if known.two.settled() { versions::Waits::No } else { versions::Waits::Button },
         other: (asks && !known.offline).then(|| "Ask the Agent".into()),
+        other_help: "The agent keeps what fits the edit best, and asks you when it isn’t clear.".into(),
         ..Spec::default()
     };
     match way {
@@ -168,7 +178,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
             people: if own { me() } else { known.by.clone() },
             title: if own { "You, on another Mac".into() } else { who },
             sides: known.two.sides("Now", "After", t),
-            button: does("Pull"),
+            button: does(&all("Pull")),
             ..base
         },
         Way::Push => {
@@ -181,17 +191,21 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
             };
             // Who gets it, where there is anybody else.
             let to = known.others.clone().unwrap_or_default();
+            let push = |to| match &known.branch {
+                Some(branch) => format!("Push {branch} to {}", called(to)),
+                None => format!("Push to {}", called(to)),
+            };
             let (title, note) = match to.as_slice() {
                 [] => (what, base.note.clone()),
-                to if base.note.is_empty() => (format!("Push to {}", called(to)), what),
-                to => (format!("Push to {}", called(to)), base.note.clone()),
+                to if base.note.is_empty() => (push(to), what),
+                to => (push(to), base.note.clone()),
             };
             Spec {
                 people: to,
                 title,
                 note,
                 sides: if whole { known.two.one("This version", t) } else { known.two.sides("Before", "Now", t) },
-                button: does("Push"),
+                button: does(&all("Push")),
                 ..base
             }
         }
@@ -206,7 +220,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
                 _ => format!("{who} and you"),
             },
             sides: known.two.sides("Now", "After", t),
-            button: does(if known.only_pull { "Pull" } else { "Pull and Push" }),
+            button: does(&if known.only_pull { all("Pull") } else { "Pull and Push".into() }),
             ..base
         },
         Way::Merge => {
@@ -307,6 +321,8 @@ struct Read {
     by: Option<Vec<String>>,
     when: Option<i64>,
     last: BTreeMap<String, i64>,
+    /// The branch a push is of, where it isn't Main.
+    branch: Option<String>,
 }
 /// Whose changes come in, as the cloud says it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -382,7 +398,8 @@ fn read(
         Way::Push => {
             let sent = history.sent().map_err(said)?.ok_or("Nobody else has a version yet.")?;
             let items = mine(versions.changes(&State::Version(sent), &open)?);
-            Read { states: [Some(State::Version(sent)), Some(open)], items, ..Read::default() }
+            let branch = history.branches().map_err(said)?.into_iter().find(|branch| branch.current && !branch.id.is_main());
+            Read { states: [Some(State::Version(sent)), Some(open)], items, branch: branch.map(|branch| branch.name), ..Read::default() }
         }
         Way::Pull => {
             let newest = newest()?;
@@ -429,6 +446,7 @@ fn both(versions: &Versions, history: &ProjectHistory, two: Two, asked: Option<C
         by: Some(by),
         when: history.version(theirs).ok().map(|version| version.time),
         last: history.last_by(Some(ours), theirs).unwrap_or_default(),
+        branch: None,
     })
 }
 impl Controller {
@@ -710,7 +728,7 @@ impl Controller {
                         timeline.update(cx, |_, cx| cx.notify());
                     }
                 });
-                if !v.show_pulled(Pulled { came, by: Some(by), faces, changes: Arc::new(changes), at }, cx) {
+                if !v.show_pulled(Pulled { came, by: Some(by), faces, changes: Arc::new(changes), at, sent: false }, cx) {
                     v.say(format!("{label}."), cx);
                 }
             });
@@ -753,7 +771,7 @@ impl Controller {
                     known.by = read.by.unwrap_or_default().into_iter().map(person).collect();
                 }
                 first_first(&mut known.by, known.two.items());
-                (known.when, known.last) = (read.when, read.last);
+                (known.when, known.last, known.branch) = (read.when, read.last, read.branch);
             }
             // Without it nothing could be chosen: a sheet asks instead.
             Err(_) if panel.stopped.is_some() => {
@@ -959,17 +977,23 @@ mod tests {
         assert_eq!(both.people, people(&["ana"]));
         let headings: Vec<_> = both.groups.iter().filter_map(|group| group.heading.as_deref()).collect();
         assert_eq!(headings, ["ana", "You"]);
+        assert_eq!(both.note, "3 changes");
+        // A press takes all of them, whichever is looked at.
+        known.two = two(vec![item("Title", "ana"), item("Pier", "ana")]);
+        let pull = said(Way::of(2, 0), &known);
+        assert_eq!((pull.note.as_str(), pull.button.as_deref()), ("2 changes", Some("Pull All")));
         known.two = two(vec![item("Pier", ""), item("Cranes", "")]);
         let push = said(Way::of(0, 2), &known);
         // Who gets it, and how much.
-        assert_eq!((push.title.as_str(), push.note.as_str(), push.button.as_deref()), ("Push to ana and kit", "2 changes", Some("Push")));
+        assert_eq!((push.title.as_str(), push.note.as_str(), push.button.as_deref()), ("Push to ana and kit", "2 changes", Some("Push All")));
         assert_eq!(push.people, people(&["ana", "kit"]));
         let alone = Known { others: Some(vec![]), two: two(vec![item("Pier", "")]), ..Known::default() };
         let push = said(Way::Push, &alone);
         assert_eq!((push.title.as_str(), push.note.as_str(), push.people.len()), ("1 change", "", 0));
-        let branch = Known { others: known.others.clone(), first: true, two: two(vec![]), ..Known::default() };
+        let branch = Known { others: known.others.clone(), branch: Some("Night Cut".into()), first: true, two: two(vec![]), ..Known::default() };
         let push = said(Way::Push, &branch);
-        assert_eq!((push.title.as_str(), push.note.as_str(), push.sides.len()), ("Push to ana and kit", "Only you have this branch", 1));
+        assert_eq!((push.title.as_str(), push.note.as_str(), push.sides.len()), ("Push Night Cut to ana and kit", "Only you have this branch", 1));
+        assert_eq!(push.button.as_deref(), Some("Push"));
         assert_eq!(said(Way::of(0, 0), &known).button, None);
         // Offline it still shows, and offers nothing it can't do.
         known.offline = true;
@@ -994,7 +1018,7 @@ mod tests {
         known.last = [("ana".to_owned(), now - 26 * 60), ("sam".to_owned(), now)].into();
         let pull = said(Way::Pull, &known);
         // When stands with each, so the heading has nothing to add.
-        assert_eq!((pull.title.as_str(), pull.note.as_str()), ("ana and sam", ""));
+        assert_eq!((pull.title.as_str(), pull.note.as_str()), ("ana and sam", "4 changes"));
         let headings: Vec<_> = pull.groups.iter().filter_map(|group| group.heading.as_deref()).collect();
         assert_eq!(headings, ["ana · 26 min ago", "sam · just now", "You, on another Mac"]);
         known.by.clear();
