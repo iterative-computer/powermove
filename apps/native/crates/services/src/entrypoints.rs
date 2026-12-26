@@ -28,7 +28,7 @@ impl AuthLink {
             )
         })?;
         ensure!(
-            url.scheme() == "powermove"
+            url.scheme() == pm_environment::URL_SCHEME
                 && url.host_str() == Some("auth")
                 && url.username().is_empty()
                 && url.password().is_none()
@@ -142,7 +142,7 @@ impl EntryQueue {
         if !packaged_macos && !explicit_dev_override {
             return Ok(false);
         }
-        hook.register_associations("pmv", "powermove")?;
+        hook.register_associations("pmv", pm_environment::URL_SCHEME)?;
         Ok(true)
     }
 }

@@ -67,8 +67,9 @@ impl Plan {
         let defaults = support.as_deref().map(pm_first_launch::default_paths);
         let profile = profile.or_else(|| defaults.as_ref().map(|c| c.native_profile.clone()))?;
         // Powermove Preview never brings anything in from the original app:
-        // its library is a copy of Powermove's (`crate::preview`).
-        let preview = pm_first_launch::preview::identity().preview;
+        // its library is a copy of Powermove's (`crate::preview`). Nor does
+        // Powermove Staging, whose library is its own.
+        let preview = pm_first_launch::preview::identity().preview || pm_environment::STAGING;
         let original = Self::original_source(
             &profile,
             electron.clone(),

@@ -6,7 +6,7 @@ pub fn needs_panel(has_file: bool, save_as: bool) -> bool {
 }
 pub fn project_directory(home: &Path, last: Option<&Path>) -> PathBuf {
     last.map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join("Movies/Powermove"))
+        .unwrap_or_else(|| home.join("Movies").join(pm_environment::NAME))
 }
 fn writable_directory(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;

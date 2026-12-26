@@ -285,6 +285,8 @@ pub struct SaveReceipt {
     pub media: MediaTable,
     /// The fonts the file now carries; `None` when nothing was written.
     pub(crate) fonts: Option<crate::project_fonts::Written>,
+    /// What the file says of its cloud ([`crate::project_cloud`]).
+    pub(crate) cloud: Option<Value>,
     /// What the project used.
     pub(crate) locks: Locks,
     /// Bytes of media kept without being written again (append layout) or
@@ -785,6 +787,7 @@ impl SavePlan {
             // The store keeps its media ranges as they are.
             media: MediaTable::default(),
             fonts: None,
+            cloud: self.extra.get(crate::project_cloud::MEMBER).cloned(),
             locks: Locks::default(),
             reused_media_bytes: 0,
             backup: None,
@@ -1229,6 +1232,7 @@ impl SavePlan {
             document_sha256: doc_sha,
             version,
             fonts: Some(self.fonts_written(&table)),
+            cloud: self.extra.get(crate::project_cloud::MEMBER).cloned(),
             locks: Locks::default(),
             media: table,
             reused_media_bytes,

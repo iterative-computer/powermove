@@ -134,6 +134,8 @@ pub trait Mac {
     /// The last pull the open project holds
     /// ([`pm_project_history::undone::pulled`]).
     fn pulled(&self) -> std::result::Result<Option<ObjectId>, String>;
+    /// The cloud its file says it is shared in (`pm_kernel::project_cloud`).
+    fn cloud(&self) -> Option<String>;
     /// Makes `project` the open one, set in `fonts`, whose files are in the
     /// profile's font cache: in one undo step called `label`, or none where
     /// it is all that already. Unless it changed since `at`: then nothing
@@ -276,8 +278,24 @@ impl<'a> Shared<'a> {
         let held = self.extensions().lock()?;
         Ok(Registry::change(self.profile, &held, change)?)
     }
+    /// Its file is shared in another Powermove's cloud.
+    fn elsewhere(&self) -> bool {
+        let pulled = self.mac.pulled().is_ok_and(|pulled| pulled.is_some());
+        pm_environment::elsewhere(self.mac.cloud().as_deref(), pulled)
+    }
+    fn not_elsewhere(&self) -> Result<()> {
+        match self.elsewhere() {
+            true => Err(Error::Here(
+                "This project is shared from another Powermove app. Make a copy to share it from this one.".into(),
+            )),
+            false => Ok(()),
+        }
+    }
     /// Where the project is in the cloud; `None` while it is only here.
     pub fn link(&self) -> Result<Option<Link>> {
+        if self.elsewhere() {
+            return Ok(None);
+        }
         let sidecar = self.history.sidecar()?;
         let id = |text: Option<String>| text.and_then(Uuid::new);
         Ok(id(sidecar.cloud_project)

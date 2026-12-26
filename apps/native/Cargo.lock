@@ -5764,6 +5764,7 @@ dependencies = [
  "flate2",
  "libc",
  "pm-aero-core",
+ "pm-environment",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -5857,6 +5858,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
+ "pm-environment",
  "pm-ext-history",
  "pm-kernel",
  "pm-model",
@@ -5925,6 +5927,7 @@ dependencies = [
  "pm-agents",
  "pm-cloud-client",
  "pm-compat-host",
+ "pm-environment",
  "pm-ext-history",
  "pm-kernel",
  "pm-mcp",
@@ -6020,6 +6023,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-environment"
+version = "0.1.0"
+
+[[package]]
 name = "pm-eval"
 version = "0.1.0"
 dependencies = [
@@ -6102,6 +6109,7 @@ dependencies = [
  "libc",
  "memchr",
  "pbkdf2",
+ "pm-environment",
  "pm-kernel",
  "pm-model",
  "pm-native-migrate",
@@ -6223,6 +6231,7 @@ dependencies = [
  "pm-code3d",
  "pm-compat-runner",
  "pm-design",
+ "pm-environment",
  "pm-ext-history",
  "pm-fx-defs",
  "pm-glsl",
@@ -6352,6 +6361,7 @@ dependencies = [
  "pm-compat-runner",
  "pm-design",
  "pm-engine-service",
+ "pm-environment",
  "pm-eval",
  "pm-export",
  "pm-expr",
@@ -6506,6 +6516,7 @@ name = "pm-project-history"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "pm-environment",
  "pm-ext-history",
  "pm-kernel",
  "pm-model",
@@ -6662,6 +6673,7 @@ dependencies = [
  "fs2",
  "percent-encoding",
  "pm-captions",
+ "pm-environment",
  "regex",
  "semver",
  "serde",

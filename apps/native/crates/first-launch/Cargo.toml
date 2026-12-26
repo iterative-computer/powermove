@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+pm-environment = { path = "../environment" }
 anyhow = "1"
 aes = "0.8"
 base64 = "0.22"

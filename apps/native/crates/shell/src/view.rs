@@ -4351,6 +4351,10 @@ impl Editor {
                     .bottom_0()
                     .child(home),
             )
+            .children(self.integration.as_ref().and_then(|i| i.corner(cx)).map(|corner| {
+                let m = &self.tokens.metrics;
+                div().absolute().right(px(m.inset + m.gap)).bottom(px(m.gap)).child(corner)
+            }))
             // The window's notices (Update installed.) show on Home too.
             .children(self.integration.as_ref().and_then(|i| i.action_toast(cx)))
     }
@@ -7900,7 +7904,8 @@ impl Editor {
         let status_bar = if let Some(surface) = status_surface {
             status_bar.child(div().size_full().child(surface))
         } else {
-            status_bar.child(leading_el).children(status_center).child(trailing_el)
+            let corner = self.integration.as_ref().and_then(|i| i.corner(cx));
+            status_bar.child(leading_el).children(status_center).child(trailing_el).children(corner)
         };
         root.child(status_bar)
         .into_any_element()

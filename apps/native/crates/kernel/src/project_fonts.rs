@@ -242,6 +242,15 @@ impl SavePlan {
         Some(fonts)
     }
 
+    /// Something beside the document changed: it is written even where
+    /// nothing else is new.
+    pub(crate) fn write_anyway(&mut self) {
+        if self.unchanged.take().is_some() {
+            // Frozen as it is in memory: nothing was going to be written.
+            self.document = crate::model::without_derived_key_ids(&self.document);
+        }
+    }
+
     /// This plan with `fonts`, when they are not the ones it has.
     pub(crate) fn with_fonts(&self, fonts: &CarriedFonts) -> Option<SavePlan> {
         let had: Vec<&str> = (self.media.iter())
@@ -254,10 +263,7 @@ impl SavePlan {
             return None;
         }
         let mut plan = self.clone();
-        if plan.unchanged.take().is_some() {
-            // Frozen as it is in memory: nothing was going to be written.
-            plan.document = crate::model::without_derived_key_ids(&plan.document);
-        }
+        plan.write_anyway();
         set_member(&mut plan.extra, fonts.member.clone());
         plan.media.retain(|m| {
             let id = m.id.as_str().filter(|id| is_font_record(id));

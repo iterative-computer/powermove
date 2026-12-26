@@ -2217,6 +2217,10 @@ impl DocumentStore {
     pub(crate) fn saved_locks(&self) -> &Locks {
         &self.saved_locks
     }
+    /// The cloud its file says it is shared in ([`crate::project_cloud`]).
+    pub(crate) fn named_cloud(&self) -> Option<String> {
+        crate::project_cloud::named(&self.file.envelope.extra, self.root())
+    }
     /// The fonts a library project carries ([`crate::project_fonts`]).
     pub(crate) fn set_fonts_member(&mut self, member: Option<Value>) {
         crate::project_fonts::set_member(&mut self.file.envelope.extra, member);
@@ -2254,6 +2258,9 @@ impl DocumentStore {
         if let Some(fonts) = &receipt.fonts {
             let file = &mut self.file;
             crate::project_fonts::adopt(&mut file.envelope.extra, &mut file.media, fonts);
+        }
+        if let Some(cloud) = &receipt.cloud {
+            self.file.envelope.extra.insert(crate::project_cloud::MEMBER, cloud.clone());
         }
         self.saved_locks = receipt.locks.clone();
         if let Some(root) = self.root().cloned() {

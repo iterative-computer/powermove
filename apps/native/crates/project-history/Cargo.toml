@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 # The objects, versions and references extension history is made of.
+pm-environment = { path = "../environment" }
 pm-ext-history = { path = "../ext-history" }
 # Says which file a save wrote.
 pm-kernel = { path = "../kernel" }

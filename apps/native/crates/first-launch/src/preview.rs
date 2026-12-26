@@ -36,12 +36,12 @@ pub struct Identity {
     pub url_scheme: Option<&'static str>,
     pub preview: bool,
 }
-/// The shipping app, exactly as it has always been.
+/// The shipping app of this build's environment (`pm_environment`).
 pub const SHIPPING: Identity = Identity {
-    name: "Powermove",
-    bundle_id: "com.zellzoi.powermove",
-    profile_folder: crate::BETA_BUNDLE_ID,
-    url_scheme: Some("powermove"),
+    name: pm_environment::NAME,
+    bundle_id: pm_environment::BUNDLE_ID,
+    profile_folder: pm_environment::PROFILE_FOLDER,
+    url_scheme: Some(pm_environment::URL_SCHEME),
     preview: false,
 };
 pub const PREVIEW_BUNDLE_ID: &str = "com.powermove.native.preview";
@@ -572,6 +572,21 @@ impl Guard {
         }
         guard
     }
+    /// Only the folders, for Powermove Staging: it never reads the library of
+    /// the app everyone has, and a project file is the person's to open.
+    pub fn for_folders(profiles: &[PathBuf], unguarded: &[PathBuf]) -> Self {
+        let list = |paths: Vec<PathBuf>| {
+            let mut paths = paths;
+            paths.sort();
+            paths.dedup();
+            paths
+        };
+        Self {
+            folders: list(profiles.iter().flat_map(|p| spellings(p)).collect()),
+            unguarded: list(unguarded.iter().filter_map(|exe| exe.canonicalize().ok()).collect()),
+            ..Self::default()
+        }
+    }
     /// The agent CLIs under `roots` start outside the rule (see
     /// [`Guard::agent_clis`]): the profile's `runtimes` (downloaded) and the
     /// bundle's `Resources` (bundled).
@@ -648,7 +663,8 @@ impl Guard {
         if sandboxed {
             ensure!(
                 std::env::var_os(GUARDED).is_some_and(|v| v == "1"),
-                "Powermove Preview can’t protect Powermove’s library inside another sandbox"
+                "{} can’t protect Powermove’s library inside another sandbox",
+                identity().name
             );
             return Ok(());
         }
@@ -666,7 +682,7 @@ impl Guard {
                 unsafe { sandbox_free_error(error) };
                 text
             };
-            bail!("Powermove Preview couldn’t protect Powermove’s library: {reason}");
+            bail!("{} couldn’t protect Powermove’s library: {reason}", identity().name);
         }
         // SAFETY: set once at startup, before this process starts any thread
         // that reads the environment; children inherit it with the rule.

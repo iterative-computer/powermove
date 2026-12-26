@@ -79,7 +79,7 @@ use said::Said;
 use undone::Held;
 
 /// The profile folder that holds every project's history.
-pub const FOLDER: &str = "project-history";
+pub const FOLDER: &str = pm_environment::PROJECT_HISTORY;
 /// A project's shared files by path, as `pm_model::shared_tree` writes them.
 pub type Files = BTreeMap<String, Vec<u8>>;
 

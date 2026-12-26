@@ -48,6 +48,8 @@ use std::{
 const LOOK: Duration = Duration::from_secs(120);
 /// Clicking between windows doesn't ask the cloud each time.
 const SOON: Duration = Duration::from_secs(10);
+/// Nobody touched this Mac for so long: the cloud isn't asked again until they do.
+const AWAY: Duration = Duration::from_secs(300);
 
 /// What is asked for of a project.
 #[derive(Clone, Debug)]
@@ -364,13 +366,24 @@ pub fn init(cx: &mut App) {
         loop {
             cx.background_executor().timer(LOOK).await;
             cx.update(|cx| {
-                if cx.active_window().is_some() {
+                if cx.active_window().is_some() && !away() {
                     look_at_all(cx);
                 }
             });
         }
     })
     .detach();
+}
+/// An app left open in front of nobody lets the cloud's database sleep.
+fn away() -> bool {
+    use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
+    // Any event at all (`kCGAnyInputEventType`).
+    let any = CGEventType(u32::MAX);
+    let still = CGEventSource::seconds_since_last_event_type(
+        CGEventSourceStateID::CombinedSessionState,
+        any,
+    );
+    still > AWAY.as_secs_f64()
 }
 /// The app came to the front, or a project opened.
 pub fn look_at_all(cx: &mut App) {
@@ -493,8 +506,10 @@ impl Controller {
         let history = self.published.as_ref().and_then(|p| p.file_project.clone());
         let history = history.and_then(|id| ProjectHistory::open(&self.profile, &id).ok());
         let kept = history.and_then(|history| history.sidecar().ok()).unwrap_or_default();
+        let named = self.published.as_ref().and_then(|published| published.cloud.as_deref());
+        let here = !pm_environment::elsewhere(named, false);
         Link {
-            project: kept.cloud_project.and_then(Uuid::new),
+            project: kept.cloud_project.filter(|_| here).and_then(Uuid::new),
             workspace: kept.workspace.and_then(Uuid::new),
             branch: kept.branch,
         }

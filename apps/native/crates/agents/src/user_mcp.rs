@@ -93,6 +93,9 @@ pub fn load(provider: Provider, access: Access, vars: &BTreeMap<String, String>)
         let reserved = name.trim().to_ascii_lowercase();
         if reserved == "powermove"
             || reserved.starts_with("powermove__")
+            // Another Powermove on this Mac, under a name of its own: its
+            // agents are its own.
+            || server["args"].as_array().is_some_and(|a| a.iter().any(|v| v == "--powermove-mcp"))
             || server["enabled"] == false
             || config["disabledMcpServers"]
                 .as_array()

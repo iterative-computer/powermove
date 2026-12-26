@@ -169,6 +169,8 @@ mod recent_work;
 mod rows;
 mod session;
 mod speed_sheet;
+#[cfg(feature = "staging")]
+mod staging;
 mod settings_window;
 mod shader_panel;
 mod shape_tool;
@@ -222,6 +224,8 @@ mod vector_panels;
 mod viewer_overlays;
 mod waveforms;
 mod workspaces;
+#[cfg(all(feature = "staging", feature = "telemetry"))]
+compile_error!("Powermove Staging has no telemetry: the project it goes to is production's");
 use anyhow::{Context, Result};
 use gpui::AppContext;
 use pm_render::text::host::RenderFonts;
@@ -233,7 +237,7 @@ use std::{
     sync::Arc,
 };
 
-/// MCP's host export folder is ~/Powermove for the default native profile.
+/// MCP's host export folder is ~/Powermove (~/Powermove Staging) for the default native profile.
 /// An explicit test or lane profile keeps its exports to itself.
 fn export_folder(profile: &std::path::Path, home: Option<std::ffi::OsString>) -> PathBuf {
     let home = home.filter(|home| !home.is_empty()).map(PathBuf::from);
@@ -243,7 +247,7 @@ fn export_folder(profile: &std::path::Path, home: Option<std::ffi::OsString>) ->
                 .native_profile
                 == profile =>
         {
-            home.join("Powermove")
+            home.join(pm_environment::NAME)
         }
         _ => profile.join("exports"),
     }
@@ -329,8 +333,10 @@ fn profile_refusal(
     let home = home.filter(|h| !h.is_empty()).map(PathBuf::from)?;
     let support = home.join("Library/Application Support");
     let mine = resolved(&given);
-    // Both apps' native profiles (Powermove and Powermove Preview) and v1's.
+    // Every app's native profile (this environment's, Powermove's and
+    // Powermove Preview's) and v1's.
     [
+        support.join(pm_environment::PROFILE_FOLDER),
         pm_first_launch::beta_profile(&support),
         support.join(pm_first_launch::preview::PREVIEW.profile_folder),
         support.join(pm_first_launch::ELECTRON_FOLDER),
@@ -444,6 +450,8 @@ fn enter_mcp_helper(args: &[std::ffi::OsString]) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "staging")]
+    staging::own_temporary_folder();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let mcp_mode = args.iter().any(|a| a == "--powermove-mcp");
     let eval_host = args.iter().any(|a| a == "--listen");

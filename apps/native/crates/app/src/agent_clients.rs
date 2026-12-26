@@ -305,7 +305,7 @@ pub fn copy_setup(cx: &mut App) {
     let Ok(executable) = std::env::current_exe() else {
         return;
     };
-    let text = serde_json::to_string_pretty(&json!({"mcpServers":{"powermove":{
+    let text = serde_json::to_string_pretty(&json!({"mcpServers":{(pm_environment::MCP_NAME):{
         "command": executable, "args": [pm_services::surfaces::agent_clients::MCP_FLAG]}}}))
     .unwrap_or_default();
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};

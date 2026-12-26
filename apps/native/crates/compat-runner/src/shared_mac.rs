@@ -136,7 +136,10 @@ impl OpenProject {
         let closed = || "The project was closed.".to_owned();
         let save = self.kernel.prepare_save(self.session.clone(), None);
         let failed = |e: pm_kernel::KernelFailure| self.window.unsaved(e.to_string());
-        let save = save.wait().ok_or_else(closed)?.map_err(failed)?;
+        let mut save = save.wait().ok_or_else(closed)?.map_err(failed)?;
+        if self.history()?.sidecar().is_ok_and(|kept| kept.cloud_project.is_some()) {
+            save.shared_in(pm_environment::CLOUD);
+        }
         let saved = self.kernel.finish_save(save.run());
         match saved.wait().ok_or_else(closed)?.map_err(failed)? {
             ShellReply::Saved {
@@ -177,6 +180,9 @@ impl Mac for OpenProject {
     }
     fn pulled(&self) -> Said<Option<ObjectId>> {
         Ok(pm_project_history::undone::pulled_in(&self.published()?.snapshot))
+    }
+    fn cloud(&self) -> Option<String> {
+        self.published().ok()?.cloud.clone()
     }
     fn replace(
         &self,
