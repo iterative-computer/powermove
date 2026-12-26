@@ -4136,6 +4136,11 @@ impl Controller {
                             .detach();
                         }
                         if panel == "settings" {
+                            // Not seen before it has something in it
+                            // (`settings_window::install`).
+                            if let Some(window) = pm_shell::appkit::ns_window(window) {
+                                window.setAlphaValue(0.);
+                            }
                             cx.observe_window_appearance(
                                 window,
                                 |this: &mut SurfaceWindow, window, cx| {
@@ -4192,6 +4197,17 @@ impl Controller {
                                 }) else {
                                     return;
                                 };
+                                // Whatever becomes of the panel, its window
+                                // is seen.
+                                if let Some(view) = view.clone() {
+                                    cx.spawn(async move |cx| {
+                                        cx.background_executor()
+                                            .timer(std::time::Duration::from_millis(400))
+                                            .await;
+                                        crate::settings_window::seen(&view);
+                                    })
+                                    .detach();
+                                }
                                 let chrome = view.and_then(|view| {
                                     crate::settings_window::install(view, owner, cx)
                                 });
