@@ -1154,13 +1154,6 @@ async fn execute_inner(
             .is_empty()
         });
     request.replace = frozen.replace;
-    // The sheet's per-export 3D quality; the composition's saved one otherwise.
-    request.studio_quality = frozen
-        .options
-        .opaque
-        .get("studioQuality")
-        .filter(|q| q.as_str().is_some_and(|q| q != "composition"))
-        .cloned();
     request.studio_render_scale = frozen
         .options
         .opaque

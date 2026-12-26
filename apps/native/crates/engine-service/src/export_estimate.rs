@@ -26,16 +26,15 @@ pub enum ExportEstimateState {
         message: String,
     },
 }
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Milliseconds {
     pub min: f64,
     pub max: f64,
 }
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PresetEstimate {
-    pub preset: String,
+pub struct RenderEstimate {
     pub min_samples: u32,
     pub max_samples: u32,
     pub trace_ms: Milliseconds,
@@ -47,7 +46,7 @@ pub struct PresetEstimate {
     pub total_ms: Milliseconds,
     pub calibration: CalibrationTiming,
 }
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalibrationTiming {
     pub denoise_backend: String,
@@ -82,7 +81,7 @@ pub struct ExportEstimate {
     pub calibration_width: u32,
     pub calibration_height: u32,
     pub extrapolated: bool,
-    pub presets: Vec<PresetEstimate>,
+    pub render: RenderEstimate,
     pub warnings: Vec<String>,
     pub excludes: Vec<String>,
 }
@@ -115,7 +114,7 @@ impl Viewer {
     /// Measure the composition's shot camera at a bounded resolution when the
     /// worker is idle. Poll `status().export_estimate` or await this receiver
     /// off the UI thread. Repeated requests coalesce; input/editing cancels a
-    /// calibration between GPU passes. Selecting an export preset edits nothing.
+    /// calibration between GPU passes. It edits nothing.
     pub fn estimate_studio_export(
         &self,
         stamp: Stamp,
@@ -238,9 +237,11 @@ fn band(point: f64) -> Milliseconds {
         max: point * 1.2,
     }
 }
+/// The first, middle and last frame of the shot are measured.
+#[cfg(feature = "kernel")]
+const STAGES: usize = 3;
 #[cfg(feature = "kernel")]
 fn project(
-    preset: &str,
     min: u32,
     max: u32,
     measurements: &[Measurement],
@@ -248,7 +249,7 @@ fn project(
     area: f64,
     pixels: f64,
     frames: u64,
-) -> Result<PresetEstimate, String> {
+) -> Result<RenderEstimate, String> {
     if measurements.len() != 3
         || frames == 0
         || min == 0
@@ -287,17 +288,14 @@ fn project(
     {
         return Err("invalid measured export timing".into());
     }
-    if preset != "draft"
-        && measurements
-            .iter()
-            .any(|m| !m.backend.is_empty() && m.backend != model.backend)
+    if measurements.iter().any(|m| !m.backend.is_empty() && m.backend != model.backend)
     {
         return Err("Denoiser backend changed during calibration; request a new estimate".into());
     }
     let weighted = |get: fn(&Measurement) -> f64| {
         (get(&measurements[0]) + 4. * get(&measurements[1]) + get(&measurements[2])) / 6.
     };
-    let correction = if preset == "final" { 0.695 } else { 1. }; // Fit product + hero; chrome is held out. See studio3d-port.md.
+    let correction = 0.695; // Fit product + hero; chrome is held out. See studio3d-port.md.
     let trace = weighted(|m| m.trace_ms) * area * correction;
     // Static maps bootstrap once; moving geometry/light sets rebuild each frame.
     let warm_photons = (measurements[1].photon_ms + measurements[2].photon_ms) * 0.5;
@@ -308,11 +306,7 @@ fn project(
     };
     let beauty = weighted(|m| m.projected_beauty_pixels);
     let layers = weighted(|m| m.beauty_layers);
-    let oidn = if preset == "draft" {
-        0.
-    } else {
-        model.predict(pixels, beauty, layers)
-    };
+    let oidn = model.predict(pixels, beauty, layers);
     let guides = weighted(|m| m.guides_ms) * area;
     // Transport, composition and encode measured on the real 1080p product
     // path. Preparation is scene dependent; it is not multiplied by pixels.
@@ -323,8 +317,7 @@ fn project(
     }
     let frame = band(point);
     let total = band(point * frames as f64);
-    Ok(PresetEstimate {
-        preset: preset.into(),
+    Ok(RenderEstimate {
         min_samples: min,
         max_samples: max,
         trace_ms: band(trace),
@@ -335,11 +328,7 @@ fn project(
         frame_ms: frame,
         total_ms: total,
         calibration: CalibrationTiming {
-            denoise_backend: if preset == "draft" {
-                "none".into()
-            } else {
-                model.backend.into()
-            },
+            denoise_backend: model.backend.into(),
             projected_beauty_pixels: beauty,
             beauty_layers: layers,
             denoise_guide_fixed_ms: model.guide_fixed,
@@ -397,7 +386,6 @@ pub(crate) struct Calibration {
     denoise_probe: Option<DenoiseProbe>,
     denoise_model: Option<DenoiseModel>,
     sample_times: [i64; 3],
-    presets: Vec<PresetEstimate>,
     warnings: Vec<String>,
 }
 #[cfg(feature = "kernel")]
@@ -479,8 +467,7 @@ impl Calibration {
             frames,
             stage: 0,
             pair: Vec::new(),probe:None,denoise_probe:None,denoise_model:None,sample_times,
-            presets: Vec::new(),
-            warnings: vec!["Final trace correction is fitted on product and hero; other presets and unseen scene classes remain extrapolations".into()],
+            warnings: vec!["The trace correction is fitted on product and hero; unseen scene classes remain extrapolations".into()],
         })
     }
     /// Exactly one bounded render; the main loop services input before the next.
@@ -562,9 +549,8 @@ impl Calibration {
                 Ok(Some(self.1))
             }
         }
-        let name = ["draft", "preview", "final"][self.stage / 3];
-        let q = pm_scene3d::quality::preset(name).map_err(|e| e.to_string())?;
-        if name != "draft" && self.denoise_model.is_none() {
+        let q = pm_scene3d::quality::standard();
+        if self.denoise_model.is_none() {
             let probe = self
                 .denoise_probe
                 .get_or_insert_with(|| DenoiseProbe::new(true));
@@ -596,13 +582,13 @@ impl Calibration {
                 max_bounces: q["maxBounces"].as_u64().unwrap() as u32,
                 caustics: q["caustics"] == true,
                 denoise: true,
-                fast_denoise: name == "draft",
+                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             },
         );
         if self.probe.is_none() {
-            self.request.ticks = self.sample_times[self.stage % 3];
+            self.request.ticks = self.sample_times[self.stage];
             for failure in policy.layer_failures(&self.request)? {
                 let warning = format!("{}: {}", failure.layer, failure.message);
                 if !self.warnings.contains(&warning) {
@@ -619,7 +605,7 @@ impl Calibration {
             if !self.source.splat_layers(&self.request)?.is_empty() {
                 return Err("Gaussian splat export estimates are not available".into());
             }
-            if self.stage % 3 == 0 {
+            if self.stage == 0 {
                 self.service.as_mut().unwrap().reset_caustic_map();
             }
             self.probe = Some(self.service.as_mut().unwrap().begin_calibration(
@@ -641,11 +627,13 @@ impl Calibration {
         self.pair.push(m);
         self.probe = None;
         self.stage += 1;
-        if self.pair.len() == 3 {
+        if self.stage < STAGES {
+            return Ok(None);
+        }
+        let render = {
             let pixels = self.render_target.width as f64 * self.render_target.height as f64;
             let area = pixels / (self.request.width as f64 * self.request.height as f64);
-            self.presets.push(project(
-                name,
+            project(
                 q["minSamples"].as_u64().unwrap() as u32,
                 spp,
                 &self.pair,
@@ -653,10 +641,9 @@ impl Calibration {
                 area,
                 pixels,
                 self.frames,
-            )?);
-            self.pair.clear();
-        }
-        Ok((self.stage == 9).then(|| ExportEstimate {
+            )?
+        };
+        Ok(Some(ExportEstimate {
             composition: self.request.composition.clone(),
             revision: self.request.revision,
             ticks: self.sample_times[0],
@@ -669,7 +656,7 @@ impl Calibration {
             calibration_width: self.request.width,
             calibration_height: self.request.height,
             extrapolated: self.render_target != Size::new(self.request.width, self.request.height),
-            presets: self.presets.clone(),
+            render,
             warnings: self.warnings.clone(),
             excludes: vec![
                 "file I/O variation beyond the measured per-frame allowance".into(),
@@ -792,7 +779,7 @@ pub(crate) fn run_one(engine: &mut render::Engine, shared: &Arc<Shared>) {
             {
                 v.status.export_estimate = ExportEstimateState::Measuring {
                     completed: p.calibration.as_ref().unwrap().stage,
-                    total: 9,
+                    total: STAGES,
                 };
             }
             v.export_estimate = Some(p);
@@ -845,29 +832,29 @@ mod tests {
             beauty_fixed: 5.,
             beauty_pixel: 0.02,
         };
-        let p = project("final", 8, 128, &m, model, 4., 400., 30).unwrap();
+        let p = project(8, 128, &m, model, 4., 400., 30).unwrap();
         assert_eq!(p.photon_setup_ms, 1.);
         assert_eq!(p.oidn_ms, 27.);
         assert_eq!(p.calibration.average_samples, 20.);
         assert_eq!(p.calibration.denoise_backend, "cpu");
         m[1].backend = "metal";
-        assert!(project("final", 8, 128, &m, model, 4., 400., 30).is_err(),
+        assert!(project(8, 128, &m, model, 4., 400., 30).is_err(),
             "a CPU cost model must not project measurements from Metal");
         m[1].backend = "cpu";
-        assert!(project("final", 8, 128, &m, model, 4., 400., 30).is_ok());
+        assert!(project(8, 128, &m, model, 4., 400., 30).is_ok());
         m[1].photon_ms = 30.;
         m[2].photon_ms = 30.;
         assert_eq!(
-            project("final", 8, 128, &m, model, 4., 400., 30)
+            project(8, 128, &m, model, 4., 400., 30)
                 .unwrap()
                 .photon_setup_ms,
             30.
         );
         m[0].trace_ms = f64::NAN;
-        assert!(project("final", 8, 128, &m, model, 4., 400., 30).is_err());
+        assert!(project(8, 128, &m, model, 4., 400., 30).is_err());
         m[0].trace_ms = 10.;
         m[0].samples = 0;
-        assert!(project("final", 8, 128, &m, model, 4., 400., 30).is_err());
+        assert!(project(8, 128, &m, model, 4., 400., 30).is_err());
     }
     #[cfg(feature = "kernel")]
     #[test]
@@ -957,7 +944,7 @@ mod tests {
             calibration_width: 64,
             calibration_height: 64,
             extrapolated: false,
-            presets: vec![],
+            render: Default::default(),
             warnings: vec![],
             excludes: vec![],
         };

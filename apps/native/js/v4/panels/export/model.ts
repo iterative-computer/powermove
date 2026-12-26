@@ -40,8 +40,6 @@ export type Options = {
   dynamicRange: "sdr" | "pq" | "hlg";
   /** Use Proxies (Draft); absent means originals. */
   useProxies?: boolean;
-  /** This export's 3D quality; absent or `composition` uses the saved preset. */
-  studioQuality?: StudioQuality;
   /** Render 3D at 75% of the output size and scale up: faster, slightly
    * softer. Never automatic; absent means full size. */
   studioReducedSize?: boolean;
@@ -59,13 +57,6 @@ export type Options = {
   dolbyVision?: boolean;
   includeExtensions?: boolean;
 };
-export type StudioQuality =
-  | "composition"
-  | "draft"
-  | "preview"
-  /** Only in settings saved before Final replaced it. */
-  | "production"
-  | "final";
 /** Presets saved before profile, codec and depth existed keep today's output. */
 const withDefaults = (o: Options): Options => ({ ...fieldDefaults, ...o });
 export type Run =
@@ -139,11 +130,8 @@ export interface ExportSnapshot {
     duration?: number;
     /** The project keeps HDR light, so HDR delivery is on offer. */
     hdr?: boolean;
-    /** The composition has 3D layers; `saved` names its own quality preset. */
+    /** The composition has 3D layers. */
     studio?: {
-      saved: string;
-      /** The resolved preset of this export (draft, preview, final, custom). */
-      preset?: string;
       /** The render time for the Render Time row ("12–60 min", "measuring…"). */
       estimate?: string;
       /** Where `estimate` comes from: the viewer's measurement or a static guess. */
@@ -184,10 +172,6 @@ function validOptions(x: unknown): x is Options {
     (x.useProxies === undefined || typeof x.useProxies === "boolean") &&
     (x.studioReducedSize === undefined ||
       typeof x.studioReducedSize === "boolean") &&
-    (x.studioQuality === undefined ||
-      ["composition", "draft", "preview", "production", "final"].includes(
-        x.studioQuality as string,
-      )) &&
     (x.profile === undefined || profiles.some((p) => p.v === x.profile)) &&
     (x.codec === undefined || codecs.some((c) => c.v === x.codec)) &&
     (x.depth === undefined || x.depth === 8 || x.depth === 16) &&

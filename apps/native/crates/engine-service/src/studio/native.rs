@@ -1363,8 +1363,6 @@ impl SceneSource for DocumentSource {
         let min_samples = q["minSamples"].as_u64().unwrap() as u32;
         let max_samples = q["maxSamples"].as_u64().unwrap() as u32;
         let noise_threshold = q["noiseThreshold"].as_f64().unwrap() as f32;
-        let fast_denoise = q["preset"] == "draft";
-        let explicit_full = q["preset"] == "cinema";
         let custom = q["preset"] == "custom";
         Ok(Some(
             pm_studio3d_engine::extract::FinalQuality {
@@ -1381,8 +1379,8 @@ impl SceneSource for DocumentSource {
                 max_bounces: q["maxBounces"].as_u64().unwrap() as u32,
                 caustics: q["caustics"].as_bool().unwrap(),
                 denoise: q["denoise"].as_bool().unwrap(),
-                fast_denoise,
-                half_resolution_guides: !explicit_full,
+                fast_denoise: false,
+                half_resolution_guides: true,
                 custom,
             }
             .validate()?,
