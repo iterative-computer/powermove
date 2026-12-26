@@ -29,17 +29,22 @@ test('a renewal is paid for as it begins, once, and nothing else about a plan pa
       return asked.splice(0);
     };
     /** The next period begins, with a draft. */
-    const begins = (billing_reason = 'subscription_cycle') => {
+    const begins = (billing_reason = 'subscription_cycle', draft: object = {}, plan: object = {}) => {
       const item = sub().items.data[0], start = item.current_period_start + 1, end = item.current_period_end + 1, id = `in_draft${++events}`, latest_invoice = sub().latest_invoice ?? first.id;
       const invoice = structuredClone(first);
-      Object.assign(invoice, { id, status: 'draft', amount_paid: 0, billing_reason }); invoice.lines.data[0].period = { start, end };
-      s.stripe.state.invoices.set(id, invoice); Object.assign(item, { current_period_start: start, current_period_end: end }); Object.assign(sub(), { status: 'active', latest_invoice: id });
+      Object.assign(invoice, { id, status: 'draft', auto_advance: true, collection_method: 'charge_automatically', amount_paid: 0, billing_reason, ...draft }); invoice.lines.data[0].period = { start, end };
+      s.stripe.state.invoices.set(id, invoice); Object.assign(item, { current_period_start: start, current_period_end: end }); Object.assign(sub(), { status: 'active', pause_collection: null, latest_invoice: id }, plan);
       return says({ latest_invoice });
     };
     expect(await begins()).toEqual(['finalize', 'pay']);
     expect((await billing(s)).credits).toEqual({ included: 1000, used: 0, remaining: 1000 });
     // It is paid already, or nothing about its invoice changed, or it is an invoice of another kind.
     expect([await says({ latest_invoice: first.id }), await says({ cancel_at_period_end: true }), await begins('subscription_update')]).toEqual([[], [], []]);
+    // Stripe was told to leave this one: payments are paused, or it isn't to go on by itself, or it is sent to someone who pays it.
+    expect(await begins('subscription_cycle', { auto_advance: false }, { pause_collection: { behavior: 'keep_as_draft', resumes_at: null } })).toEqual([]);
+    expect(await begins('subscription_cycle', {}, { pause_collection: { behavior: 'void', resumes_at: null } })).toEqual([]);
+    expect(await begins('subscription_cycle', { auto_advance: false }, { status: 'unpaid' })).toEqual([]);
+    expect([await begins('subscription_cycle', { auto_advance: false }), await begins('subscription_cycle', { collection_method: 'send_invoice' })]).toEqual([[], []]);
     // Stripe not answering is no loss: it takes the payment itself, later.
     up = false;
     expect(new Set(await begins())).toEqual(new Set(['finalize']));

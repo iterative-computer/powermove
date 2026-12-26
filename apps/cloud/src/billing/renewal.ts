@@ -16,8 +16,11 @@ export async function payRenewal(db: Db, env: CloudflareBindings, event: Stripe.
   try {
     const [ours] = await db.select({ id: subscriptions.id }).from(subscriptions).where(and(eq(subscriptions.id, sub.id), eq(subscriptions.stripeCustomerId, customer))).limit(1);
     if (!ours || await isOwed(db, sub.id)) return;
-    const stripe = stripeClient(env), invoice = await stripe.invoices.retrieve(id);
-    if (invoice.status !== 'draft' || invoice.billing_reason !== 'subscription_cycle') return;
+    // As both are now, not as the event had them.
+    const stripe = stripeClient(env), [now, invoice] = await Promise.all([stripe.subscriptions.retrieve(sub.id), stripe.invoices.retrieve(id)]);
+    // Only what Stripe is about to take by itself (`auto_advance`): with payments paused, or a plan left unpaid, a draft is to stay one.
+    if (now.status !== 'active' || now.pause_collection || idOf(now.latest_invoice) !== id) return;
+    if (invoice.status !== 'draft' || invoice.billing_reason !== 'subscription_cycle' || !invoice.auto_advance || invoice.collection_method !== 'charge_automatically') return;
     await stripe.invoices.finalizeInvoice(id, {}, { idempotencyKey: `renewal-finalize:${id}` });
     await stripe.invoices.pay(id, {}, { idempotencyKey: `renewal-pay:${id}` });
   } catch (error) { console.error('billing: renewal not paid yet', (error as { code?: string })?.code ?? (error as Error)?.name); }
