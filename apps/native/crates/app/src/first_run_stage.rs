@@ -271,7 +271,7 @@ pub fn replay(cx: &mut gpui::App) {
         surface: "S107-replay".into(),
         animate: true,
         preview: Some("welcome".into()),
-        title: "Welcome to Powermove".into(),
+        title: format!("Welcome to {}", pm_environment::NAME),
         centred: true,
         buttons: vec![Button::new("done", "Done")],
         default: Some("done".into()),

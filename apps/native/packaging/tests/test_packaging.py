@@ -153,13 +153,72 @@ class PackagingTests(unittest.TestCase):
 
     def test_preview_icon_tints_only_the_background(self):
         source = SOURCE.parent.parent / "bundle/Powermove.icon"
-        made = package.preview_icon(source, self.root / "PowermovePreview.icon")
+        made = package.tinted_icon(source, self.root / "PowermovePreview.icon", package.PREVIEW_FILLS)
         original = json.loads((source / "icon.json").read_text())
         tinted = json.loads((made / "icon.json").read_text())
         self.assertEqual(tinted["groups"], original["groups"])
         self.assertNotEqual(tinted["fill-specializations"], original["fill-specializations"])
         for asset in (source / "Assets").iterdir():
             self.assertEqual((made / "Assets" / asset.name).read_bytes(), asset.read_bytes())
+
+    KEY = base64.b64encode(bytes(32)).decode()
+    CLOUD = "https://cloud.example"
+
+    def test_staging_is_its_own_app_that_updates_from_its_own_cloud(self):
+        info = package.info("staging", "2.1.0", "1234", self.CLOUD + "/v1/updates/appcast.xml", self.KEY)
+        shipped = package.info("cutover", "2.1.0", "2.1.0", "https://github.com/a/b/appcast.xml", self.KEY)
+        for key in ("CFBundleIdentifier", "CFBundleName", "CFBundleDisplayName", "CFBundleIconName", "CFBundleURLTypes", "SUFeedURL"):
+            self.assertNotEqual(info[key], shipped[key], key)
+        self.assertEqual(info["CFBundleURLTypes"][0]["CFBundleURLSchemes"], ["powermove-staging"])
+        for key in ("CFBundleDocumentTypes", "UTExportedTypeDeclarations", "CFBundleIconFile"):
+            self.assertNotIn(key, info)
+        self.assertEqual(info["SUScheduledCheckInterval"], 3600)
+        # Its write guard lets it start no launchd job, so Sparkle's service does.
+        self.assertIs(info["SUEnableInstallerLauncherService"], True)
+        self.assertNotIn("SUEnableInstallerLauncherService", shipped)
+        self.assertNotIn("SUScheduledCheckInterval", shipped)
+
+    def finished(self, channel, holds=b"", feed=None):
+        """A bundle as the packager leaves it, whose executable holds `holds`."""
+        app = self.root / f"{channel}-{len(list(self.root.iterdir()))}.app"
+        (app / "Contents/MacOS").mkdir(parents=True)
+        (app / "Contents/MacOS/Powermove").write_bytes(b"code\0" + holds + b"\0code")
+        feed = feed or (self.CLOUD + "/v1/updates/appcast.xml" if channel == "staging" else "https://github.com/a/b/appcast.xml")
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps(package.info(channel, "2.1.0", "12", feed, self.KEY)))
+        return app
+
+    def test_a_bundle_holds_one_environments_names(self):
+        cloud = self.CLOUD.encode()
+        package.environment(self.finished("staging", cloud))
+        package.environment(self.finished("cutover", b"https://cloud.trypowermove.com powermove://"))
+        # What staging may hold, and why, is listed; the same beside it isn't.
+        package.environment(self.finished("staging", cloud + b"\0com.zellzoi.powermove.native-beta\0library@users.trypowermove.com"))
+        for holds in (b"https://cloud.trypowermove.com", b"com.zellzoi.powermove\0", b"a@users.trypowermove.com",
+                      b"https://github.com/iterative-computer/powermove/releases/latest/download/appcast.xml"):
+            with self.assertRaisesRegex(ValueError, "another environment"):
+                package.environment(self.finished("staging", cloud + b"\0" + holds))
+        for holds in (b"powermove-staging://", b"com.powermove.staging", b"Powermove Staging", b"X-Powermove-Update-Key"):
+            with self.assertRaisesRegex(ValueError, "another environment"):
+                package.environment(self.finished("cutover", holds))
+        # One built without its cloud, or for another than it updates from.
+        for holds in (b"https://powermove-staging.invalid", b"https://elsewhere.example"):
+            with self.assertRaises(ValueError):
+                package.environment(self.finished("staging", holds))
+        with self.assertRaises(ValueError):
+            package.environment(self.finished("cutover", feed=self.CLOUD + "/v1/updates/appcast.xml"))
+        # Beside the executable counts too.
+        app = self.finished("cutover")
+        (app / "Contents/Resources").mkdir()
+        (app / "Contents/Resources/panel.js").write_bytes(b"fetch('powermove-staging')")
+        with self.assertRaisesRegex(ValueError, "panel.js"):
+            package.environment(app)
+
+    def test_what_a_merge_brought_is_said_instead_of_the_merge(self):
+        said = {"--first-parent": "c3\tc2 b2\tMerge branch 'b'\nc2\tc1\tTwo\n", "--no-merges": "From b\nAlso from b\n"}
+
+        def git(args, **_):
+            return unittest.mock.Mock(stdout=said[args[2]])
+        self.assertEqual(package.changes(run=git), [{"commit": "c3", "titles": ["From b", "Also from b"]}, {"commit": "c2", "titles": ["Two"]}])
 
     def test_only_dev_bundles_take_their_own_lane_id(self):
         self.assertEqual(package.info("dev", "2.0.0", "1", bundle_id="com.powermove.native.dev.w122")

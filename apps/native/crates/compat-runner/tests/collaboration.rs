@@ -13,6 +13,8 @@ mod branches;
 mod comments;
 #[path = "collaboration/copies.rs"]
 mod copies;
+#[path = "collaboration/elsewhere.rs"]
+mod elsewhere;
 #[path = "collaboration/from_here.rs"]
 mod from_here;
 #[path = "collaboration/interrupted.rs"]

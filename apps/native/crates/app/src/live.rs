@@ -13,6 +13,9 @@ const BURST: Duration = Duration::from_millis(150);
 const REST: Duration = Duration::from_secs(1);
 /// Beside the line: where it can't be had, and for what a look left undone.
 const ANYWAY: Duration = Duration::from_secs(15 * 60);
+/// Nobody touched this Mac for so long: that look waits until they do, and the
+/// cloud's database can sleep.
+const AWAY: Duration = Duration::from_secs(5 * 60);
 
 struct Live {
     /// Of whom it is, and what looks when it says something.
@@ -43,13 +46,18 @@ pub fn init(cx: &mut App) {
         loop {
             cx.background_executor().timer(ANYWAY).await;
             cx.update(|cx| {
-                if cx.global::<Live>().line.is_some() {
+                if cx.global::<Live>().line.is_some() && !nobody_here() {
                     look(&[Heard::Open].into(), cx);
                 }
             });
         }
     })
     .detach();
+}
+fn nobody_here() -> bool {
+    use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
+    let any = CGEventType(u32::MAX); // kCGAnyInputEventType
+    CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::CombinedSessionState, any) > AWAY.as_secs_f64()
 }
 /// One line for who is signed in, and none for nobody.
 fn follow(cx: &mut App) {

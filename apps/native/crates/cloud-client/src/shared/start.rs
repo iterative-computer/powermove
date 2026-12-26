@@ -211,6 +211,7 @@ pub(super) struct Instead {
 impl Shared<'_> {
     /// The workspace's project for this one, new in it until it is pushed.
     pub(super) fn start_sharing(&self, workspace: &Uuid) -> Result<()> {
+        self.not_elsewhere()?;
         let open = self.mac.open().map_err(Error::Here)?;
         let name = open.project.get("name").and_then(|name| name.as_str()).unwrap_or("Untitled");
         // Never a second one for a project that is there already.
@@ -264,7 +265,7 @@ impl Shared<'_> {
     /// record of having shared. An id is no secret: show `project`'s
     /// workspace and owners before [`Shared::reconnect`].
     pub fn find(&self) -> Result<Vec<Found>> {
-        if self.link()?.is_some() {
+        if self.elsewhere() || self.link()?.is_some() {
             return Ok(vec![]);
         }
         let found = self.transfer.ask(|_| self.cloud.find_projects(self.id()))?;
@@ -282,6 +283,7 @@ impl Shared<'_> {
         self.follow(&found.project.project)
     }
     fn follow(&self, project: &Project) -> Result<()> {
+        self.not_elsewhere()?;
         if self.link()?.is_some() {
             return Err(Error::Here("This project is connected already.".into()));
         }

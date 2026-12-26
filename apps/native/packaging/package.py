@@ -35,13 +35,23 @@ IDS = {
     # by hand. Its own name, id, profile and tinted icon; no URL scheme, no
     # document types (projects keep opening in Powermove) and no Sparkle.
     "preview": "com.powermove.native.preview",
+    # Powermove Staging: the app of the people who make Powermove, against a
+    # cloud of its own (crates/environment). Its own name, id, scheme, icon
+    # and Sparkle feed; projects keep opening in Powermove.
+    "staging": "com.powermove.staging",
 }
-PREVIEW_NAME = "Powermove Preview"
-PREVIEW_ICON = "PowermovePreview"
+# The apps that stand beside the shipped one: name, and icon.
+BESIDE = {"preview": ("Powermove Preview", "PowermovePreview"), "staging": ("Powermove Staging", "PowermoveStaging")}
+PREVIEW_NAME = BESIDE["preview"][0]
 # The preview icon's background (light, dark): the same playhead on indigo.
 PREVIEW_FILLS = (
     ["extended-srgb:0.38039,0.35294,0.92157,1.00000", "extended-srgb:0.22745,0.19608,0.70588,1.00000"],
     ["extended-srgb:0.23529,0.20784,0.60784,1.00000", "extended-srgb:0.11765,0.09804,0.36078,1.00000"],
+)
+# Staging's: the same playhead on teal.
+STAGING_FILLS = (
+    ["extended-srgb:0.05882,0.58824,0.53333,1.00000", "extended-srgb:0.03137,0.38431,0.36078,1.00000"],
+    ["extended-srgb:0.04706,0.36863,0.34118,1.00000", "extended-srgb:0.01961,0.19216,0.18039,1.00000"],
 )
 UTI = "com.zellzoi.powermove.project"
 MACHO = {bytes.fromhex(m) for m in (
@@ -118,10 +128,12 @@ def info(channel, version, build, sparkle_feed=None, sparkle_key=None, bundle_id
         "NSPrincipalClass": "NSApplication", "CFBundleIconFile": "icon.icns",
         "CFBundleIconName": "Powermove",
     }
-    if channel == "preview":
-        value.update(CFBundleName=PREVIEW_NAME, CFBundleDisplayName=PREVIEW_NAME,
-                     CFBundleIconName=PREVIEW_ICON)
+    if channel in BESIDE:
+        name, icon = BESIDE[channel]
+        value.update(CFBundleName=name, CFBundleDisplayName=name, CFBundleIconName=icon)
         del value["CFBundleIconFile"]
+    if channel == "staging":
+        value["CFBundleURLTypes"] = [{"CFBundleURLName": name, "CFBundleURLSchemes": ["powermove-staging"]}]
     # Beta/dev remain isolated; only production takes the shipped associations.
     if channel == "cutover":
         value["CFBundleURLTypes"] = [{"CFBundleURLName": "Powermove", "CFBundleURLSchemes": ["powermove"]}]
@@ -147,6 +159,11 @@ def info(channel, version, build, sparkle_feed=None, sparkle_key=None, bundle_id
         value.update(SUFeedURL=feed_url(sparkle_feed, channel), SUPublicEDKey=public_key(sparkle_key),
                      SUEnableAutomaticChecks=True, SUAutomaticallyUpdate=True,
                      SUVerifyUpdateBeforeExtraction=True, SURequireSignedFeed=True)
+        if channel == "staging":
+            value["SUScheduledCheckInterval"] = 3600
+            # The app runs under its own write guard, where macOS lets it start
+            # no launchd job: Sparkle's own service starts the installer.
+            value["SUEnableInstallerLauncherService"] = True
     return value
 
 
@@ -207,7 +224,7 @@ RESOURCES = {
 def bundle(executable, destination, channel, version, build,
            sparkle_framework=None, sparkle_feed=None, sparkle_key=None, compile_assets=True,
            glsl_compiler=None, claude_runtime=None, codex_vendor=None, transcribe_runtime=None,
-           bundle_id=None, oidn_dir=None):
+           bundle_id=None, oidn_dir=None, changes=None):
     metadata = info(channel, version, build, sparkle_feed, sparkle_key, bundle_id)
     if bool(sparkle_framework) != bool(sparkle_feed):
         raise ValueError("Sparkle needs its framework, feed and key together")
@@ -298,6 +315,8 @@ def bundle(executable, destination, channel, version, build,
         source = NATIVE / source
         if source.is_file():
             shutil.copy2(source, resources / name)
+    if changes:
+        shutil.copy2(changes, resources / "changes.json")
     with (contents / "Info.plist").open("wb") as file:
         plistlib.dump(metadata, file, sort_keys=True)
     (contents / "PkgInfo").write_bytes(b"APPL????")
@@ -321,7 +340,7 @@ def bundle(executable, destination, channel, version, build,
             for rpath in rpaths(exe_path):
                 if not rpath.startswith(("@executable_path", "@loader_path")):
                     run(["install_name_tool", "-delete_rpath", rpath, exe_path])
-    if channel != "preview":
+    if channel not in BESIDE:
         for name in ("icon.icns", "document.icns"):
             shutil.copy2(NATIVE / "bundle" / name, resources / name)
     # Source catalog is owned by pm-design/Opus; never generate new colour values.
@@ -332,24 +351,25 @@ def bundle(executable, destination, channel, version, build,
                    "--output-partial-info-plist", resources / "asset-info.plist",
                    resources / "Assets.xcassets"]
         icon_bundle = NATIVE / "bundle" / "Powermove.icon"
-        if channel == "preview":
-            icon_bundle = preview_icon(icon_bundle, contents / f"{PREVIEW_ICON}.icon")
+        if channel in BESIDE:
+            icon_bundle = tinted_icon(icon_bundle, contents / f"{BESIDE[channel][1]}.icon",
+                                      PREVIEW_FILLS if channel == "preview" else STAGING_FILLS)
         if icon_bundle.is_dir():
             command.extend(["--app-icon", icon_bundle.stem, icon_bundle])
         run(command)
-        if channel == "preview":
+        if channel in BESIDE:
             shutil.rmtree(icon_bundle)
     if sparkle_framework:
         shutil.copytree(framework, contents / "Frameworks" / "Sparkle.framework", symlinks=True)
     return destination
 
 
-def preview_icon(source, destination):
-    """Powermove Preview's icon: the app icon with its background tinted
-    indigo (the playhead and its trail stay), so the two apps never look alike."""
+def tinted_icon(source, destination, fills):
+    """The icon of an app beside the shipped one: the app icon with another
+    background (the playhead and its trail stay), so no two look alike."""
     shutil.copytree(source, destination)
     spec = json.loads((destination / "icon.json").read_text())
-    light, dark = PREVIEW_FILLS
+    light, dark = fills
     spec["fill-specializations"] = [
         {"value": {"linear-gradient": light}},
         {"appearance": "dark", "value": {"linear-gradient": dark}},
@@ -420,6 +440,58 @@ def sign(app, identity=None, *, adhoc_proof=False):
     run(["codesign", "--force", timestamp, *runtime, "--sign", identity,
          "--entitlements", HERE / "entitlements" / "app.plist", *proof_requirement, app])
     run(["codesign", "--verify", "--deep", "--strict", "--all-architectures", app])
+
+
+# What only one environment's bundle may hold. crates/environment is where the
+# app's own come from; everything else that holds one is a mistake or listed
+# below, with why.
+PRODUCTIONS = (b"cloud.trypowermove.com", b"users.trypowermove.com", b"com.zellzoi.powermove",
+               b"powermove/releases/latest/download", b"admin.trypowermove.com")
+STAGINGS = (b"com.powermove.staging", b"powermove-staging", b"Powermove Staging", b"PM_STAGING",
+            b"X-Powermove-Update-Key", b"staging-label")
+STAGING_MAY_HOLD = {
+    # Staging's write guard names Powermove's profile, to keep off it.
+    b"com.zellzoi.powermove.native-beta": "the folder its guard refuses to write",
+    b"com.zellzoi.powermove.project": "the type of a project file, the same everywhere",
+    # What the versions of an extension's line are signed off as, checked by
+    # both servers alike; no mail and no address of anyone's.
+    b"library@users.trypowermove.com": "part of the format of a line",
+}
+
+
+class Mixed(ValueError):
+    """A bundle holds another environment's names; said in full, they are public."""
+
+
+def environment(app):
+    """Whether a finished bundle holds one environment's names, and not the other's:
+    in its Info.plist, its executables, its libraries and its resources."""
+    app = Path(app).resolve(strict=True)
+    metadata = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    staging = metadata["CFBundleIdentifier"] == IDS["staging"]
+    if not staging and metadata["CFBundleIdentifier"] in (IDS["cutover"], IDS["beta"], IDS["preview"]) \
+            and not metadata.get("SUFeedURL", "https://github.com/").startswith("https://github.com/"):
+        raise ValueError("the shipped app updates from its releases only")
+    found = []
+    for path in sorted(p for p in app.rglob("*") if p.is_file() and not p.is_symlink()):
+        data = path.read_bytes()
+        if staging:
+            for allowed in STAGING_MAY_HOLD:
+                data = data.replace(allowed, b"")
+        found += [f"{path.relative_to(app)}: {name.decode()}" for name in (PRODUCTIONS if staging else STAGINGS) if name in data]
+    if staging:
+        origin = metadata.get("SUFeedURL", "").removesuffix("/v1/updates/appcast.xml")
+        main = (app / "Contents/MacOS" / EXECUTABLE).read_bytes()
+        if not origin.startswith("https://") or origin == metadata.get("SUFeedURL"):
+            found.append("Info.plist: no feed of a cloud's own")
+        elif origin.encode() not in main:
+            found.append("the executable: another cloud than its feed's")
+        if not metadata.get("SUEnableInstallerLauncherService"):
+            found.append("Info.plist: updates its write guard would stop from installing")
+        if b"https://powermove-staging.invalid" in main:
+            found.append("the executable: built without its cloud")
+    if found:
+        raise Mixed("this bundle holds what is another environment's:\n  " + "\n  ".join(found))
 
 
 def verify_helpers(app):
@@ -652,24 +724,68 @@ def feeds(archive, destination, version, build, tag, repo, sign_update, key_file
            f"sha512: {sha512}\nreleaseDate: '{stamp}'\n")
     for channel in ("latest", "beta"):
         (destination / f"{channel}-mac.yml").write_text(yml)
-    signature = sparkle_sign(sign_update, key_file, archive, "-p")
-    verify_ed25519(archive, signature, key)
     # A tagged (immutable) download; a local proof serves the archive itself.
     base = download_base or f"https://github.com/{repo}/releases/download/{tag}"
     if download_base and urlsplit(download_base).hostname not in LOOPBACK:
         raise ValueError("only a loopback proof may override the download location")
-    url = f"{base.rstrip('/')}/{archive.name}"
     text = Path(notes).read_text() if notes else "Fixes and improvements."
+    appcast(destination, archive, f"{base.rstrip('/')}/{archive.name}", "Powermove", version, build,
+            version, text, sign_update, key_file, key, minimum, date)
+    return destination
+
+
+def staging_feed(archive, destination, version, build, commit, feed, sign_update, key_file, key, minimum="26.0"):
+    """Powermove Staging's one feed, beside its archive in the bucket its cloud serves."""
+    archive = Path(archive).resolve(strict=True)
+    info("staging", version, build, feed, key)
+    destination = new_destination(destination)
+    destination.mkdir(parents=True)
+    appcast(destination, archive, feed_url(feed, "staging").rsplit("/", 1)[0] + "/" + archive.name,
+            BESIDE["staging"][0], version, build, f"{version} ({build})", f"Build {build}, {commit}",
+            sign_update, key_file, key, minimum, datetime.now(timezone.utc))
+    return destination
+
+
+def changes(run=subprocess.run, builds=60):
+    """What the newest builds brought, for staging's "New Since the Last Build": one entry for
+    each commit on the branch itself, a merge with the titles of what it brought."""
+    def git(*args):
+        return run(["git", "log", *args], check=True, capture_output=True, text=True, cwd=ROOT).stdout.splitlines()
+    out = []
+    for line in git("--first-parent", f"-{builds}", "--format=%H%x09%P%x09%s"):
+        commit, parents, title = line.split("\t", 2)
+        first, *merged = parents.split()
+        brought = git("--no-merges", "--format=%s", f"{first}..{commit}") if merged else []
+        out.append({"commit": commit, "titles": brought or [title]})
+    return out
+
+
+def public_key_of(key_file):
+    """The public half of a Sparkle EdDSA key file (the base64 of its 32 bytes)."""
+    seed = base64.b64decode(Path(key_file).read_text().strip(), validate=True)
+    if len(seed) != 32:
+        raise ValueError("expected Sparkle's 32-byte private key")
+    der = subprocess.run([openssl(), "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+                         input=bytes.fromhex("302e020100300506032b657004220420") + seed,
+                         check=True, capture_output=True).stdout
+    return base64.b64encode(der[-32:]).decode()
+
+
+def appcast(destination, archive, url, name, version, build, shown, text, sign_update, key_file, key, minimum, date):
+    """appcast.xml for one signed archive; the feed is signed too."""
+    signature = sparkle_sign(sign_update, key_file, archive, "-p")
+    verify_ed25519(archive, signature, key)
+    size = archive.stat().st_size
     description = escape(text) if "]]>" in text else "<![CDATA[" + text + "]]>"
     appcast = f"""<?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
   <channel>
-    <title>Powermove</title>
+    <title>{escape(name)}</title>
     <item>
-      <title>Powermove {escape(version)}</title>
+      <title>{escape(name)} {escape(shown)}</title>
       <pubDate>{format_datetime(date)}</pubDate>
       <sparkle:version>{escape(build)}</sparkle:version>
-      <sparkle:shortVersionString>{escape(version)}</sparkle:shortVersionString>
+      <sparkle:shortVersionString>{escape(shown)}</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>{minimum}</sparkle:minimumSystemVersion>
       <description sparkle:format="markdown">{description}</description>
       <enclosure url="{escape(url)}" length="{size}" type="application/octet-stream" sparkle:edSignature="{signature}"/>
@@ -679,7 +795,6 @@ def feeds(archive, destination, version, build, tag, repo, sign_update, key_file
 """
     (destination / "appcast.xml").write_text(appcast)
     sparkle_sign(sign_update, key_file, destination / "appcast.xml")  # embeds the feed signature
-    return destination
 
 
 POSTHOG_PROJECT = "766251"
@@ -755,6 +870,7 @@ def main():
     create.add_argument("--transcribe-runtime", type=Path, help="transcribe.cpp contract.json + dylibs")
     create.add_argument("--oidn-dir", type=Path, help="Pinned Metal+CPU OpenImageDenoise install")
     create.add_argument("--bundle-id", help="dev bundles only: com.powermove.native.dev.<name>")
+    create.add_argument("--changes", type=Path, help="staging: the newest builds' commit titles (JSON)")
     create.add_argument("--layout-only", action="store_true", help="Linux proof only; output cannot be distribution-signed")
     symbol_set = commands.add_parser("symbols")
     symbol_set.add_argument("--executable", required=True, type=Path)
@@ -778,8 +894,21 @@ def main():
     feed.add_argument("--public-key", required=True, help="SUPublicEDKey the app embeds")
     feed.add_argument("--notes", type=Path, help="Markdown release notes")
     feed.add_argument("--download-base", help="local proofs only: a loopback URL serving the ZIP")
+    beside = commands.add_parser("staging-feed")
+    beside.add_argument("--zip", required=True, type=Path)
+    beside.add_argument("--destination", required=True, type=Path)
+    beside.add_argument("--version", required=True)
+    beside.add_argument("--build", required=True)
+    beside.add_argument("--commit", required=True)
+    beside.add_argument("--feed", required=True, help="the appcast URL the app embeds")
+    beside.add_argument("--sign-update", required=True, type=Path)
+    beside.add_argument("--ed-key-file", required=True, type=Path)
+    beside.add_argument("--public-key", required=True)
     commands.add_parser("continuity").add_argument("artifact", type=Path)
     commands.add_parser("verify-helpers").add_argument("artifact", type=Path)
+    commands.add_parser("changes")
+    commands.add_parser("public-key").add_argument("artifact", type=Path)
+    commands.add_parser("environment").add_argument("artifact", type=Path)
     verify = commands.add_parser("verify-sparkle-archive")
     verify.add_argument("artifact", type=Path)
     for name in ("sign", "dmg", "transition-zip", "notarize"):
@@ -795,15 +924,24 @@ def main():
         bundle(args.executable, args.destination, args.channel, args.version, args.build,
                args.sparkle_framework, args.sparkle_feed, args.sparkle_key,
                not args.layout_only, args.glsl_compiler, args.claude_runtime, args.codex_vendor,
-               args.transcribe_runtime, args.bundle_id, args.oidn_dir)
+               args.transcribe_runtime, args.bundle_id, args.oidn_dir, args.changes)
     elif args.command == "feeds":
         feeds(args.zip, args.destination, args.version, args.build, args.tag, args.repo,
               args.sign_update, args.ed_key_file, args.public_key, notes=args.notes,
               download_base=args.download_base)
+    elif args.command == "staging-feed":
+        staging_feed(args.zip, args.destination, args.version, args.build, args.commit, args.feed,
+                     args.sign_update, args.ed_key_file, args.public_key)
     elif args.command == "continuity":
         continuity(args.artifact)
     elif args.command == "verify-helpers":
         verify_helpers(args.artifact)
+    elif args.command == "changes":
+        json.dump(changes(), sys.stdout, ensure_ascii=False)
+    elif args.command == "public-key":
+        print(public_key_of(args.artifact))
+    elif args.command == "environment":
+        environment(args.artifact)
     elif args.command == "symbols":
         symbols(args.executable, args.destination, args.version, args.build,
                 line_tables=not args.no_line_tables)
@@ -824,6 +962,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except Mixed as error:
+        print(f"Refused: {error}", file=sys.stderr)
+        sys.exit(1)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         # Do not forward command argv, identity selectors or notarization responses.
         print(f"Distribution operation failed ({type(error).__name__}); retained local outputs.", file=sys.stderr)

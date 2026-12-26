@@ -491,8 +491,10 @@ impl Controller {
         let history = self.published.as_ref().and_then(|p| p.file_project.clone());
         let history = history.and_then(|id| ProjectHistory::open(&self.profile, &id).ok());
         let kept = history.and_then(|history| history.sidecar().ok()).unwrap_or_default();
+        let named = self.published.as_ref().and_then(|published| published.cloud.as_deref());
+        let here = !pm_environment::elsewhere(named, false);
         Link {
-            project: kept.cloud_project.and_then(Uuid::new),
+            project: kept.cloud_project.filter(|_| here).and_then(Uuid::new),
             workspace: kept.workspace.and_then(Uuid::new),
             branch: kept.branch,
         }

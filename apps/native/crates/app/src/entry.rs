@@ -45,7 +45,7 @@ impl Global for Entries {}
 pub fn receive(urls: Vec<String>, cx: &mut App) {
     for raw in urls {
         #[cfg(debug_assertions)]
-        if let Some(rest) = raw.strip_prefix("powermove://review/")
+        if let Some(rest) = pm_environment::link(&raw).and_then(|l| l.strip_prefix("review/"))
             && receive_review(rest, cx)
         {
             continue;
@@ -61,7 +61,7 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
         // Back from Google: taken at once, even before the first editor window
         // exists. Onboarding's account step waits for it with only the Welcome
         // window open, and the queue below drains only once an editor is up.
-        if raw.starts_with("powermove://auth")
+        if pm_environment::link(&raw).is_some_and(|l| l.starts_with("auth"))
             && let Ok(link) = AuthLink::parse(&raw)
         {
             if !crate::cloud::receive_link(link.state(), link.token(), cx) {
@@ -347,7 +347,7 @@ fn admit(queue: &mut EntryQueue, raw: &str) -> Option<&'static str> {
         _ => queue
             .push_link(raw)
             .err()
-            .map(|_| "Ignored a powermove:// link that is not a sign-in."),
+            .map(|_| "Ignored a link that is not a sign-in."),
     }
 }
 
@@ -362,7 +362,7 @@ pub fn register(controller: &Entity<Controller>, window: AnyWindowHandle, cx: &m
         entries.ready = true;
         cx.defer(|cx| {
             let packaged = crate::platform::bundle_id().as_deref()
-                == Some(crate::updates::PRODUCTION_ID);
+                == Some(pm_environment::BUNDLE_ID);
             let _ = EntryQueue::register(packaged, false, &mut Hook { cx });
             drain(cx);
         });
@@ -622,7 +622,7 @@ mod tests {
         let mut queue = EntryQueue::default();
         assert_eq!(admit(&mut queue, "file:///tmp/Launch%20Film.pmv"), None);
         assert_eq!(admit(&mut queue, "file:///tmp/Launch%20Film.PMV"), None);
-        assert_eq!(admit(&mut queue, "powermove://auth?state=s&token=t"), None);
+        assert_eq!(admit(&mut queue, &format!("{}://auth?state=s&token=t", pm_environment::URL_SCHEME)), None);
         assert_eq!(queue.pending(), (1, 2));
         assert_eq!(
             admit(&mut queue, "file:///tmp/notes.txt"),
@@ -631,11 +631,12 @@ mod tests {
         for link in [
             "powermove://store/x",
             "powermove://auth?state=s",
+            "powermove-staging://auth?state=s",
             "nonsense",
         ] {
             assert_eq!(
                 admit(&mut queue, link),
-                Some("Ignored a powermove:// link that is not a sign-in.")
+                Some("Ignored a link that is not a sign-in.")
             );
         }
         assert_eq!(queue.pending(), (1, 2));

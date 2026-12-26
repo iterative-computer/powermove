@@ -30,7 +30,7 @@ use std::{
 /// The one release version rule (the registry's), compared as numbers.
 pub use pm_store_host::identity::{newer, release_version};
 
-pub const ORIGIN: &str = "https://cloud.trypowermove.com";
+pub use pm_environment::ORIGIN;
 /// The extension API this app runs (`pm_services::store::EXTENSION_API`), named on every Store request.
 pub const STORE_API: u32 = 4;
 const MAX_ENVELOPE: usize = 8 * 1024 * 1024;
@@ -1767,7 +1767,7 @@ mod tests {
         );
         assert_eq!(local_cloud_from(false, Some("http://127.0.0.1:8787")), None);
         for elsewhere in [
-            "https://cloud.trypowermove.com",
+            ORIGIN,
             "http://evil.example:8787",
             "http://127.0.0.1",
             "http://127.0.0.1:8787/v2",

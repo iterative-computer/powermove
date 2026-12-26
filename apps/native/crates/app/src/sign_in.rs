@@ -292,7 +292,7 @@ fn sheet_frame(flow: &SignInFlow) -> Frame {
     }
     let (title, line) = match flow.stage {
         SignInStage::Email => (
-            "Sign in to Powermove".to_owned(),
+            format!("Sign in to {}", pm_environment::NAME),
             "Use your email or Google account.".to_owned(),
         ),
         SignInStage::Code => (

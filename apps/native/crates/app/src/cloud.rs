@@ -76,8 +76,8 @@ impl Keychain {
         let mut keychain = Self::named("Powermove Cloud", "session");
         // Settings › Extensions › Sign-Ins from the Original App. Release builds
         // only: a development build never reads or touches a real account.
-        // Never in Powermove Preview: those items belong to the main app.
-        if !cfg!(debug_assertions) && !pm_first_launch::preview::identity().preview {
+        // Never in Powermove Preview or Staging: those items belong to the main app.
+        if !cfg!(debug_assertions) && !pm_environment::STAGING && !pm_first_launch::preview::identity().preview {
             keychain.migrated = Some(profile.to_owned());
         }
         keychain
@@ -720,6 +720,11 @@ impl Http {
         let body = (!with.is_empty()).then(|| json!({ "workspaces": with }));
         self.call("DELETE", "/v1/me", body, true)?;
         self.forget()
+    }
+    /// Which build staging's server is.
+    #[cfg(feature = "staging")]
+    pub(crate) fn server_version(&mut self) -> pm_services::Result<Value> {
+        self.call("GET", "/v1/version", None, false)
     }
     /// `GET /v2/billing`: the plan, this period's credits and what can be
     /// bought. A backend without the route says Missing.
@@ -1863,7 +1868,7 @@ pub fn receive_link(state: &str, token: &str, cx: &mut App) -> bool {
     }
     let cloud = cx.global_mut::<Cloud>();
     let waiting = cloud.google.is_some();
-    let raw = url::Url::parse_with_params("powermove://auth", [("state", state), ("token", token)])
+    let raw = url::Url::parse_with_params(&format!("{}://auth", pm_environment::URL_SCHEME), [("state", state), ("token", token)])
         .map(String::from)
         .unwrap_or_default();
     let origin = cloud.origin;
@@ -2179,7 +2184,7 @@ pub(crate) fn billing_url(raw: &str) -> Option<String> {
 /// when the link is exactly that.
 pub fn billing_return(raw: &str) -> Option<&'static str> {
     let url = url::Url::parse(raw).ok()?;
-    if url.scheme() != "powermove"
+    if url.scheme() != pm_environment::URL_SCHEME
         || url.host_str() != Some("billing")
         || url.path() != "/return"
         || !url.username().is_empty()
