@@ -153,6 +153,30 @@ impl TimelineModel {
             }
             timeline.insert("nativeModel", Value::Object(native));
         }
+        // The two graph flags are one choice: a new one is written whole.
+        let shown = |flag: &str| timeline.get(flag).and_then(Value::as_bool) == Some(true);
+        if shown("graph") != (self.graph_display != GraphDisplay::DopeSheet)
+            || shown("graphCombined") != (self.graph_display == GraphDisplay::Combined)
+        {
+            timeline.remove("graph");
+            timeline.remove("graphCombined");
+        }
+        // Tracks fold one by one, also the first ones of a composition.
+        if let Some(Value::Object(native)) = timeline.get_mut("nativeModel") {
+            let mut comps = native
+                .get("trackDisclosure")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for comp in self.reveal.tracks.keys() {
+                if comps.get(comp.as_str()).is_none() {
+                    comps.insert(comp.as_str(), Value::Object(Default::default()));
+                }
+            }
+            if !comps.is_empty() {
+                native.insert("trackDisclosure", Value::Object(comps));
+            }
+        }
         read.timeline = std::sync::Arc::new(Value::Object(timeline));
         read
     }
@@ -306,5 +330,38 @@ mod tests {
             assert!(model.follows_publication(&published));
             assert!(std::ptr::eq(model.rows(), before_ack.rows()));
         }
+    }
+
+    /// Two clients that each fold a first track both keep it folded.
+    #[test]
+    fn tracks_folded_by_two_clients_both_stay_folded() {
+        use crate::{TimelineClient, tracks::Area};
+        use std::future::Future;
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        let project = pm_model::json::parse(
+            r#"{"id":"P","name":"Test","dur":5,"layers":[{"id":"a","type":"shape","from":0,"dur":2}]}"#,
+        )
+        .unwrap();
+        kernel.open("P", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+        let client = || {
+            TimelineClient::new(kernel.clone(), "P", pm_kernel::Caller::native()).unwrap()
+        };
+        let (mut canvas, mut header) = (client(), client());
+        for (lane, client) in [&mut canvas, &mut header].into_iter().enumerate() {
+            let tracks = client.model.reveal.tracks.entry("comp".into()).or_default();
+            tracks.insert((Area::Video, lane), true);
+            let mut write = std::pin::pin!(client.publish_view());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            loop {
+                match write.as_mut().poll(&mut cx) {
+                    std::task::Poll::Ready(done) => break done.unwrap(),
+                    std::task::Poll::Pending => std::thread::yield_now(),
+                }
+            }
+        }
+        let folded = &header.model.reveal.tracks["comp"];
+        assert_eq!(folded.get(&(Area::Video, 0)), Some(&true));
+        assert_eq!(folded.get(&(Area::Video, 1)), Some(&true));
     }
 }

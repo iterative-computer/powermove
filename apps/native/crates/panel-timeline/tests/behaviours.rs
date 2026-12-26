@@ -4084,6 +4084,23 @@ fn a_mode_changed_back_elsewhere_is_followed() {
     assert_eq!(canvas.model.mode, TimelineMode::Layers);
 }
 
+/// The graph's two stored flags are one choice: a client that still saw the
+/// graph open gets the combined view it asks for, whatever was stored since.
+#[test]
+fn a_graph_view_chosen_on_an_old_view_lands_whole() {
+    let (_actor, mut canvas) = client();
+    command(&mut canvas, "graph", 0.);
+    block_on(canvas.publish_view()).unwrap();
+    let mut header =
+        TimelineClient::new(canvas.kernel.clone(), "P", Caller::native()).unwrap();
+    header.sync().unwrap();
+    command(&mut canvas, "graph", 0.);
+    block_on(canvas.publish_view()).unwrap();
+    command(&mut header, "graph.combined", 0.);
+    block_on(header.publish_view()).unwrap();
+    assert_eq!(header.model.graph_display, GraphDisplay::Combined);
+}
+
 /// No timeline error reaches the status line as a variant or an id.
 #[test]
 fn timeline_errors_read_as_sentences() {
