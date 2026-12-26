@@ -207,9 +207,10 @@ const isScriptTool = (toolName: unknown) =>
   /^(run_script|script)$/.test(short(toolName));
 /** What a script still running is doing, as its settled row will say it:
  * the host reads its source (`scriptIntent`), since the row never carries it. */
+const WORKING = "Working in the project";
+const WORKED = "Worked in the project";
 function runningScript(intent: unknown): string {
-  if (intent === "watch") return "Watching footage";
-  return "Working in the project";
+  return intent === "watch" ? "Watching footage" : WORKING;
 }
 /** Powermove's own tool, by its own name: Codex and Aero name it bare,
  * Claude Code and compatible clients `mcp__powermove__<name>`, exactly. A
@@ -386,6 +387,8 @@ export function workSummary(
     const family = toolFamily(v.toolName);
     const composition = COMPOSITION_EDITS.test(short(v.toolName));
     const effects = callEffects(v);
+    // One that hasn't answered, or was stopped first, says nothing it did.
+    if (noReply(v)) continue;
     // A script that failed before it changed anything did nothing but fail.
     if (v.status === "error" && isScriptTool(v.toolName) && untouched(v)) {
       untouchedFailures++;
@@ -514,10 +517,16 @@ export function lookedAt(labels: string[]): string {
     : `${done(unique[0]!)} and ${unique.length - 1} more`;
 }
 
-/** A script's reply, or what its call kept whole, says it changed nothing. */
-function untouched(step: Obj): boolean {
-  return callEffects(step).changed === false || replyObject(str(step.output))?.changed === false;
+/** Whether a script changed the project, by its reply or what its call kept
+ * whole. */
+function changed(step: Obj): unknown {
+  return callEffects(step).changed ?? replyObject(str(step.output))?.changed;
 }
+const untouched = (step: Obj): boolean => changed(step) === false;
+/** A script that ended, or goes on, without a word of what it changed. */
+const noReply = (step: Obj): boolean =>
+  isScriptTool(step.toolName) && /^(running|continued|error)$/.test(str(step.status)) &&
+  typeof changed(step) !== "boolean";
 /** What a call did (`trace::effects`); a Powermove script's row from
  * before reads its own reply. */
 function callEffects(step: Obj): Obj {
@@ -785,7 +794,9 @@ function groupedToolRow(work: Step[]): ToolsRow {
       : span
         ? `Thought for ${span}`
         : "Thought";
-  const summary = steps.length ? workSummary(steps.map((s) => s.v), false) : label;
+  const summary = steps.length
+    ? workSummary(steps.map((s) => s.v), false) || (status === "running" ? WORKING : WORKED)
+    : label;
   const meta =
     status === "running"
       ? ""
@@ -869,11 +880,13 @@ function groupedToolRow(work: Step[]): ToolsRow {
                 ? failure?.call
                   ? `Couldn’t ${failure.call.replace(/^./, (c) => c.toLowerCase())}`
                   : "The script stopped"
-                : effects.lookup === true
-                  ? "Read the pm API"
-                  : untouched(v) || trace?.changed === false
-                    ? "Inspected the project"
-                    : "Edited the composition";
+                : noReply(v)
+                  ? WORKED
+                  : effects.lookup === true
+                    ? "Read the pm API"
+                    : untouched(v) || trace?.changed === false
+                      ? "Inspected the project"
+                      : "Edited the composition";
           rowLabel = rowVerb;
         } else if (!looksLikeScript(rowVerb)) {
           scriptIntents.push(rowVerb);

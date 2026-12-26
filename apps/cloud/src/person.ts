@@ -47,6 +47,8 @@ export async function toKey(row: KeyRow, now = new Date()): Promise<PersonKey> {
     createdAt: row.createdAt.toISOString(), usableAt: row.usableAt?.toISOString() ?? null, lastUsedAt: row.lastUsedAt?.toISOString() ?? null, recovered: row.recovered,
   };
 }
+/** The sign-in of this request, as the one its Mac is on: a Mac that signs in again is on another. None if it has just ended. */
+export const onSignIn = (c: Context<Env>) => sql`(select s.id from session s where s.id = ${c.var.session!.id} for key share)`;
 /** Whether the account ever had a key that counted. */
 export async function everApproved(tx: Db, userId: string): Promise<boolean> {
   const [row] = await tx.select({ id: personKeys.id }).from(personKeys)
@@ -85,7 +87,7 @@ export async function requirePerson(c: Context<Env>, action: PersonAction, subje
   )).returning({ id: personChallenges.id });
   if (!spent) throw refuse('challenge');
   if (!signed) throw refuse('signature');
-  await db.update(personKeys).set({ lastUsedAt: new Date() }).where(eq(personKeys.id, keyId));
+  await db.update(personKeys).set({ lastUsedAt: new Date(), sessionId: onSignIn(c) }).where(eq(personKeys.id, keyId));
   return { userId, keyId };
 }
 

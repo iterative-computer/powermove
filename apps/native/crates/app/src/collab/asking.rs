@@ -151,15 +151,20 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
             words
         }
         Question::GuestsRead(exposures) => guests_read(exposures),
-        Question::GuestChange { extension, by, guests } => {
-            let who = guests_named(by);
-            let mut words = Words::new(
-                format!("Add {} Change to “{}”?", whose(&who), called(extension.id.as_str())),
-                "It goes into the library, and from then on it runs like any other extension: it can read files and run programs on the Mac of everyone who uses it. Undo it, and the project uses the library’s version again.",
-            )
+        Question::GuestChange { extension, by, guests, brought } => {
+            const ADDED: &str = "It goes into the library, and from then on it runs like any other extension: it can read files and run programs on the Mac of everyone who uses it.";
+            let (whose, name) = (whose(&guests_named(by)), called(extension.id.as_str()));
+            // One they brought has no version in the library to go back to.
+            let mut words = match brought {
+                true => Words::new(format!("Add {whose} “{name}” to the Library?"), ADDED),
+                false => Words::new(
+                    format!("Add {whose} Change to “{name}”?"),
+                    format!("{ADDED} Undo it, and the project uses the library’s version again."),
+                ),
+            }
             .rows("Guests Who Can Read It", people(guests));
             words.yes = Some(("Add to Library", Some(Say::Reply(Reply::Yes))));
-            words.other = Some(("Undo Change", Say::UndoChange));
+            words.other = (!brought).then_some(("Undo Change", Say::UndoChange));
             words
         }
         Question::Conflicts(_) => return None,
@@ -537,6 +542,20 @@ mod tests {
         assert_eq!(clash.keys, [Key::Project("x".into()), Key::Project("y".into())]);
         let one = Conflicts { project: vec![moved("y", 540., 600.)], ..Default::default() };
         assert_eq!((&*clashes(&one)[0].what, &*clashes(&one)[0].mine), ("Position", "540"));
+    }
+    #[test]
+    fn what_a_guest_brought_has_no_change_to_undo() {
+        let asked = |brought| {
+            let id = pm_cloud_client::wire::ExtensionCloudId::new("ext_00000000-0000-4000-8000-000000000001").unwrap();
+            let tree = pm_cloud_client::wire::Sha1(pm_ext_history::ObjectId::from_hex("1".repeat(40).as_bytes()).unwrap());
+            let name = pm_cloud_client::wire::ExtensionId::new("soft-glow").unwrap();
+            let extension = Extension { cloud_id: id, id: name, tree };
+            words(&Question::GuestChange { extension, by: vec![].into(), guests: vec![], brought }).unwrap()
+        };
+        assert_eq!(asked(false).other, Some(("Undo Change", Say::UndoChange)));
+        assert!(asked(false).text.contains("library’s version again"));
+        assert_eq!(asked(true).other, None);
+        assert!(!asked(true).text.contains("library’s version again") && asked(true).title.ends_with(" to the Library?"));
     }
     #[test]
     fn one_from_the_workspace_itself_is_no_copy() {

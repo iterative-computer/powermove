@@ -30,9 +30,17 @@ impl Shared<'_> {
             if let Some(less) = less.get(&next) {
                 let (mut files, mut side) = (self.history.files(next)?, self.history.side(next)?);
                 for merge in less {
+                    let said = [ours, theirs].into_iter().find_map(|side| side.without.get(merge));
+                    side.without.entry(*merge).or_insert_with(|| said.cloned().unwrap_or_default());
+                    if !self.history.has(*merge)? {
+                        // What it brought shows only in what undoing it took
+                        // away, among what else was changed then.
+                        let undid = self.history.files(self.history.undid([ours, theirs], *merge)?)?;
+                        files = alike(&Files::new(), &files, &undid, sides)?;
+                        continue;
+                    }
                     let before = self.files_or_none(self.history.version(*merge)?.parent)?;
                     files = self.both(&self.history.files(*merge)?, &files, &before, sides)?;
-                    side.without.entry(*merge).or_default();
                 }
                 next = made(files, &[next], side.without)?;
             }

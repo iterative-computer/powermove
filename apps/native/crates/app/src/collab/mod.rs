@@ -89,7 +89,14 @@ pub struct Lists {
     pub shared: Vec<Shared>,
     pub invites: Vec<ReceivedInvite>,
     pub notices: Vec<Notice>,
-    pub unread: u32,
+}
+impl Lists {
+    /// How many invites and notices, of those Notices lists, are new to the
+    /// person.
+    pub fn waiting(&self) -> usize {
+        let known = notices::known(&self.notices).into_iter();
+        known.filter(|(notice, _)| notice.read_at.is_none()).count() + self.invites.len()
+    }
 }
 /// What is kept of it on this Mac, for the account it was read for.
 #[derive(Default, Serialize, Deserialize)]
@@ -109,11 +116,15 @@ pub struct Collab {
     read_at: Option<Instant>,
     /// The notices there were at the last read: a newer one is news.
     seen: Option<BTreeSet<String>>,
+    /// Those the cloud was told the person has read.
+    looked: BTreeSet<Uuid>,
     error: Option<Error>,
     profile: PathBuf,
     page: settings::Page,
     /// The Library's part of Settings.
     library: library::Page,
+    #[cfg(test)]
+    cloud: Option<Cloud>,
 }
 impl Global for Collab {}
 
@@ -126,15 +137,24 @@ fn signed_out(profile: &std::path::Path) -> Collab {
         again: false,
         read_at: None,
         seen: None,
+        looked: BTreeSet::new(),
         error: None,
         profile: profile.to_owned(),
         page: Default::default(),
         library: Default::default(),
+        #[cfg(test)]
+        cloud: None,
     }
+}
+/// Someone is signed in, to `cloud`.
+#[cfg(test)]
+pub fn signed_in_to(cloud: Cloud, cx: &mut App) {
+    let account = Some(fake::ME.to_owned());
+    cx.set_global(Collab { account, cloud: Some(cloud), ..signed_out(std::path::Path::new("")) });
 }
 #[cfg(test)]
 fn stand_in(workspaces: Vec<Workspace>, page: settings::Page, cx: &mut App) {
-    let lists = Lists { workspaces, shared: vec![], invites: vec![], notices: vec![], unread: 0 };
+    let lists = Lists { workspaces, shared: vec![], invites: vec![], notices: vec![] };
     cx.set_global(Collab { lists: Some(lists), page, ..signed_out(std::path::Path::new("")) });
 }
 /// Starts following who is signed in. Once, at launch.
@@ -186,7 +206,12 @@ fn account_changed(who: Option<String>, cx: &mut App) {
 }
 /// The cloud's calls for who is signed in.
 pub fn cloud(cx: &App) -> Option<Cloud> {
-    cx.try_global::<Collab>()?.account.as_ref()?;
+    let collab = cx.try_global::<Collab>()?;
+    collab.account.as_ref()?;
+    #[cfg(test)]
+    if collab.cloud.is_some() {
+        return collab.cloud.clone();
+    }
     #[cfg(debug_assertions)]
     if let Some(fake) = fake::cloud() {
         return Some(fake);
@@ -354,12 +379,11 @@ fn read(cloud: &Cloud) -> Result<Lists, Error> {
     }
     let with_me = cloud.shared_projects()?;
     shared.extend(with_me.into_iter().map(|found| found.project));
-    let Notices { items, unread } = cloud.notices()?;
+    let Notices { items, .. } = cloud.notices()?;
     Ok(Lists {
         shared: shared.iter().map(listed).collect(),
         invites: cloud.invites()?,
         notices: items,
-        unread,
         workspaces,
     })
 }
@@ -382,9 +406,9 @@ fn changed(cx: &mut App) {
     // Deferred: it may come from inside one of theirs.
     cx.defer(|cx| {
         for editor in crate::entry::editors(cx) {
-            let library = editor.read(cx).library.clone();
+            let (library, shown) = (editor.read(cx).library.clone(), editor.read(cx).home_visible);
             if let Some(library) = library {
-                library.update(cx, |library, cx| library.workspaces_changed(cx));
+                library.update(cx, |library, cx| library.workspaces_changed(shown, cx));
             }
             editor.update(cx, |editor, cx| {
                 editor.tell_payer(cx);
@@ -394,20 +418,25 @@ fn changed(cx: &mut App) {
     });
 }
 
-/// The person looked at their notices.
+/// The person looks at their notices: at those known now, and, for as long as
+/// they do, at what each read brings.
 pub fn read_notices(cx: &mut App) {
-    let unread = |n: &&Notice| n.read_at.is_none();
-    let ids: Vec<Uuid> = (lists(cx).into_iter())
-        .flat_map(|l| l.notices.iter().filter(unread))
+    let Some(collab) = cx.try_global::<Collab>() else {
+        return;
+    };
+    let new = |n: &&Notice| n.read_at.is_none() && !collab.looked.contains(&n.id);
+    let ids: Vec<Uuid> = (collab.lists.iter())
+        .flat_map(|l| l.notices.iter().filter(new))
         .map(|n| n.id.clone())
         .collect();
-    // There may be some since the last read.
     if ids.is_empty() {
-        return refresh(cx);
+        return;
     }
-    run(cx, move |cloud| cloud.read_notices(&ids), |answer, cx| {
+    let told = ids.clone();
+    run(cx, move |cloud| cloud.read_notices(&told), |answer, cx| {
         // Not told, they stay new: the next look tells it again.
         if answer.is_ok() {
+            cx.global_mut::<Collab>().looked.extend(ids);
             refresh(cx);
         }
     });

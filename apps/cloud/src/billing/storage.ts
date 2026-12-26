@@ -13,6 +13,7 @@ import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type Stripe from 'stripe';
 import type { Data, Db } from '../db/client';
 import { rowsOf } from '../db/list';
+import { changed } from '../live';
 import { creditLedger, storageAccounts, storagePayments, stripeCustomers } from '../db/schema';
 import { usage } from '../storage';
 import { syncError, V2Error } from '../v2-error';
@@ -331,6 +332,7 @@ export async function setStorageLimit(data: Data, env: CloudflareBindings, payer
     const most = await mostBytes(tx, workspaceId);
     if (bytes > most) throw new V2Error(409, 'limit_too_high', undefined, undefined, { most });
     await tx.insert(storageAccounts).values({ workspaceId, limitBytes: bytes, limitBy: userId }).onConflictDoUpdate({ target: storageAccounts.workspaceId, set: { limitBytes: bytes, limitBy: userId } });
+    changed({ workspace: workspaceId });
   });
 }
 

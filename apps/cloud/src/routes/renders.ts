@@ -1,12 +1,22 @@
 /* Asking someone in a project to render it: the routes of wire/renders.ts. */
 import { Hono, type Context } from 'hono';
 import { Renders } from '@powermove/registry/wire';
+import type { ProjectAccess } from '../access';
 import type { Env } from '../env';
+import { here } from '../live';
 import { limited } from '../people';
 import { requirePerson } from '../person';
 import { acceptRender, askRender, cancelRender, declineRender, driveSubject, failRender, finishRender, listRenders, mine, readRender, renderDrawn, renderPeople } from '../sync/renders';
+import type { Branch } from '../sync/refs';
 import { bodyOf } from './session';
 import { enter, onBranch } from './sync';
+
+/** Whom they can ask, whoever has the app open first: with a line open it asks for nothing, so when it last did says too little. */
+async function people(c: Context<Env>, access: ProjectAccess, userId: string, branch: Branch) {
+  const answer = await renderPeople(c.var.data.db, access, userId, branch), open = await here(c.env, c.var.data.db, answer.people.map(({ user }) => user.id));
+  const now = answer.people.map((one) => open.has(one.user.id) ? { ...one, seen: 'now' as const } : one);
+  return { ...answer, people: [...now.filter(({ seen }) => seen === 'now'), ...now.filter(({ seen }) => seen !== 'now')] };
+}
 
 /** The caller at the project, and the request the path names. */
 async function at(c: Context<Env>) {
@@ -26,11 +36,11 @@ export const renderRoutes = new Hono<Env>()
   })
   .get('/:projectId/renders/people', async (c) => {
     const { access, userId } = await enter(c);
-    return c.json(await renderPeople(c.var.data.db, access, userId, null));
+    return c.json(await people(c, access, userId, null));
   })
   .get('/:projectId/branches/:branchId/renders/people', async (c) => {
     const { access, userId, branch } = await onBranch(c);
-    return c.json(await renderPeople(c.var.data.db, access, userId, branch));
+    return c.json(await people(c, access, userId, branch));
   })
   .get('/:projectId/renders/:renderId', async (c) => {
     const { access, userId, renderId } = await at(c);

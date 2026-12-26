@@ -232,6 +232,13 @@
       "when": 1798198060229,
       "tag": "0032_admin_sessions",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1798277065964,
+      "tag": "0033_a_mac_is_on_a_sign_in",
+      "breakpoints": true
     }
   ]
 }

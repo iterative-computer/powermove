@@ -17,6 +17,8 @@ mod copies;
 mod from_here;
 #[path = "collaboration/interrupted.rs"]
 mod interrupted;
+#[path = "collaboration/let_go.rs"]
+mod let_go;
 #[path = "collaboration/library.rs"]
 mod library;
 #[path = "collaboration/parted.rs"]

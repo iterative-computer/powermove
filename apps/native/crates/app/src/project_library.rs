@@ -670,9 +670,13 @@ impl ProjectLibrary {
         cx.notify();
     }
     /// What the cloud says of the workspaces, or who is signed in, changed.
-    pub(crate) fn workspaces_changed(&mut self, cx: &mut Context<Self>) {
+    /// `shown`: Home is what its window shows.
+    pub(crate) fn workspaces_changed(&mut self, shown: bool, cx: &mut Context<Self>) {
         self.follow_place(cx);
         self.notices &= self.controller.query.scope.is_some();
+        if self.notices && shown && cx.active_window().is_some() {
+            crate::collab::read_notices(cx);
+        }
         cx.notify();
     }
     fn follow_place(&mut self, cx: &mut Context<Self>) {
@@ -750,6 +754,8 @@ impl ProjectLibrary {
     pub(crate) fn show_notices(&mut self, cx: &mut Context<Self>) {
         self.notices = true;
         crate::collab::read_notices(cx);
+        // There may be some since the last read.
+        crate::collab::refresh(cx);
         cx.notify();
     }
     fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
@@ -2292,7 +2298,7 @@ impl Render for ProjectLibrary {
                 .on_click(cx.listener(|v, _, _, cx| (v.sink)(Outbound::Command("store"), cx))),
             )
             .children(crate::collab::lists(cx).filter(|_| identity.is_some()).map(|lists| {
-                let waiting = lists.unread as usize + lists.invites.len();
+                let waiting = lists.waiting();
                 self.nav_row(
                     &kit,
                     "home-notices",

@@ -216,7 +216,7 @@ impl Shared<'_> {
         }
         let state = State {
             role: refs.role,
-            branch,
+            branch: branch.clone(),
             presence,
             newest: refs.project.as_ref().filter(|_| there && !arriving).map(|project| project.commit.0),
             arriving,
@@ -228,6 +228,11 @@ impl Shared<'_> {
             waiting: refs.project.as_ref().map_or(refs.role.is_guest(), |project| project.waiting),
             guests_changes: (refs.held.iter())
                 .filter(|held| !held.guests.accepted())
+                // Undone here, which the next push says.
+                .filter(|held| {
+                    registry.copy(self.id(), held.id.as_str()).is_some()
+                        || !registry.was_let_go(self.id(), branch.as_str(), held.id.as_str(), held.tree.0)
+                })
                 .map(|x| (x.id.clone(), x.extension_id.clone(), x.tree, x.guests.clone()))
                 .collect(),
             blocked: self.blocked(&link, &lock)?,
