@@ -20,20 +20,34 @@
 
   <h2>Your projects</h2>
   <p>
-    Powermove opens and edits video projects on your Mac. Your projects, media, renders, and settings are stored there, and you can use the app without an account. We never see them, except for what the AI features below send.
+    Powermove opens and edits video projects on your Mac. Your projects, media, renders, and settings are stored there, and you can use the app without an account. They leave it only when you push a project to a workspace, and for what the AI features below send.
   </p>
 
   <h2>Your account</h2>
   <p>
-    If you make a Powermove account, we keep your email address, your name and picture if you signed in with Google, your handle if you chose one, the extensions you publish, and a list of the extensions you install from the Store. You can turn that list off in Settings › Account, which deletes it. For each sign-in we keep when it was, and the app or browser and IP address it came from. There is no password.
+    If you make a Powermove account, we keep your email address, your name and picture if you signed in with Google, a photo if you add one, your handle if you chose one, the extensions you publish, and a list of the extensions you install from the Store. You can turn that list off in Settings › Account, which deletes it. For each sign-in we keep when it was, and the app or browser and IP address it came from. There is no password.
   </p>
   <p>
     Our servers run on Cloudflare, and our database is with Neon in the United States.
   </p>
 
+  <h2>Workspaces</h2>
+  <p>
+    When you push a project to a workspace, we keep it, its earlier versions, and the media, renders, and extensions that go with it. Everyone in the workspace can open it, and so can the guests of that project. We also keep who is in a workspace, who did what there, and who was invited, with the address the invite went to.
+  </p>
+  <p>
+    Members see the name, picture, and email address of everyone they work with. Guests see names and pictures, and the email address of whoever invited them.
+  </p>
+  <p>
+    If your extensions sync between your Macs, we keep those extensions. For each Mac you approve, we keep its name and a key that shows it is yours.
+  </p>
+  <p>
+    A project or workspace you delete stays for 30 days, in case it was a mistake, and then goes.
+  </p>
+
   <h2>Email</h2>
   <p>
-    <a href="https://loops.so/privacy" target="_blank" rel="noopener">Loops</a> sends our email: sign-in codes and news. It gets your email address and what the email says.
+    <a href="https://loops.so/privacy" target="_blank" rel="noopener">Loops</a> sends our email: codes, invites, notices about your account and workspaces, and news. It gets your email address and what the email says.
   </p>
   <p>
     Everyone with an account gets our newsletter. Every issue has a link to unsubscribe. Sign-in codes keep coming after you do, and we don’t track whether you open them.
@@ -79,7 +93,7 @@
 
   <h2>Deleting your account</h2>
   <p>
-    Settings › Account › Delete Account… ends your plan and deletes your account, its sign-ins, and the list of your extensions. Extensions you published stay in the Store under your handle, and Stripe keeps its records of your payments.
+    Settings › Account › Delete Account… ends your plan and deletes your account, its sign-ins, and the list of your extensions. Workspaces only you own go with it, after the same 30 days. What you pushed to other workspaces stays there. Extensions you published stay in the Store under your handle, and Stripe keeps its records of your payments.
   </p>
 
   <h2>Updates</h2>
