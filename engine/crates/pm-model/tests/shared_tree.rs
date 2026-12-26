@@ -340,6 +340,7 @@ fn an_asset_says_what_its_bytes_are() {
         ]
         .into(),
         comment_files: [("/Users/ada/r.png".to_owned(), ("c".repeat(64), 9))].into(),
+        ..Default::default()
     };
     let mut project = furnished();
     root(root(&mut project).get_mut("assets").unwrap()).insert(

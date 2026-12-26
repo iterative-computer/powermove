@@ -1146,6 +1146,11 @@ pub(super) fn joined(
     let mut project = shared_tree::join(files, local).map_err(media::here)?;
     keep_own(&mut project, open, holds);
     media::point(&mut project, files, arrived, shared.profile, shared.id())?;
+    // A comment's file that was here for something else didn't arrive now.
+    if media::kept_with_comments(&project).any(|file| file.get("path").is_none()) {
+        let places = Places::look(shared.profile, &shared.history, open)?;
+        media::point_comments(&mut project, |sha256, there| places.own(sha256).filter(|_| !there));
+    }
     Ok(project)
 }
 pub(super) fn without_locks(mut files: Files) -> Files {

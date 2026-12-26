@@ -30,7 +30,7 @@ pub mod fields;
 mod ids;
 mod names;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -146,6 +146,9 @@ pub struct Facts {
     pub proxies: BTreeMap<String, (String, u64)>,
     /// By the path a comment's file is kept at: its SHA-256 and length.
     pub comment_files: BTreeMap<String, (String, u64)>,
+    /// By the id of a comment's message that only says a person wrote it at
+    /// this Mac: their name.
+    pub comment_names: BTreeMap<String, String>,
 }
 
 /// Takes a project apart. `project` is a saved document or the project in it,
@@ -156,13 +159,14 @@ pub fn split(project: &Value) -> Result<Split, TreeError> {
 
 /// An open project as its versions hold it: `known` has what the document
 /// doesn't: its id there, the hashes of the originals it links to, their
-/// small copies, and the hashes of its comments' files.
+/// small copies, the hashes of its comments' files, and who wrote them.
 pub fn split_known(project: &Value, known: &Files) -> Result<Split, TreeError> {
     let facts = Facts {
         id: known.get(PROJECT).and_then(|project| id(project)),
         assets: media(known)?,
         proxies: proxies(known)?,
         comment_files: comment_files(project, known),
+        comment_names: comment_names(project, known),
     };
     split_with(project, &facts)
 }
@@ -392,6 +396,8 @@ impl Job<'_> {
                 }
             }
             Job::Comment(id, thread) => {
+                let signed = context.signed(thread);
+                let thread = signed.as_ref().unwrap_or(thread);
                 let hashed = context.hashed(thread);
                 write_file(
                     comment_path(id),
@@ -1014,6 +1020,21 @@ impl Context<'_> {
         })
     }
 
+    /// The thread with who wrote each message, when one doesn't say.
+    fn signed(&self, thread: &Value) -> Option<Value> {
+        let names = &self.facts.comment_names;
+        unsigned(thread).find(|id| names.contains_key(*id))?;
+        let mut thread = thread.clone();
+        for message in thread.as_object_mut()?.get_mut("messages")?.as_array_mut()? {
+            let id = unsigned_id(message).and_then(|id| names.get(id));
+            if let Some(name) = id.cloned()
+                && let Some(m) = message.as_object_mut()
+            {
+                m.insert("name", Value::from(name));
+            }
+        }
+        Some(thread)
+    }
     /// The thread with the hashes of its files, when it lacks one.
     fn hashed(&self, thread: &Value) -> Option<Value> {
         let missing = |file: &Value| {
@@ -1221,6 +1242,43 @@ pub fn comment_files(project: &Value, tree: &Files) -> BTreeMap<String, (String,
                 && let Some(bytes) = bytes()
             {
                 out.insert(path.to_owned(), bytes);
+            }
+        }
+    }
+    out
+}
+
+fn unsigned_id(message: &Value) -> Option<&str> {
+    let agents = message.get("author").and_then(Value::as_str) == Some("agent");
+    let id = message.get("id")?.as_str()?;
+    let named = message.get("name").and_then(Value::as_str).is_some_and(|name| !name.is_empty());
+    (!agents && !named).then_some(id)
+}
+/// The ids of the messages of a comment that don't say which person wrote them.
+pub fn unsigned(thread: &Value) -> impl Iterator<Item = &str> {
+    let messages = thread.get("messages").and_then(Value::as_array);
+    messages.into_iter().flatten().filter_map(unsigned_id)
+}
+/// Who wrote those of `project` that don't say, as the comments of a tree
+/// have it: by the message's id.
+pub fn comment_names(project: &Value, tree: &Files) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let threads = project_of(project).get("comments").and_then(Value::as_array);
+    for thread in threads.into_iter().flatten() {
+        let there = || {
+            unsigned(thread).next()?;
+            let path = comment_path(thread.get("id")?.as_js_string()?);
+            File::read(&path, tree.get(&path)?).ok()
+        };
+        let Some(there) = there() else { continue };
+        let said = there.value.get("messages").and_then(Value::as_array);
+        let ids: BTreeSet<_> = unsigned(thread).collect();
+        for message in said.into_iter().flatten() {
+            let text = |key| message.get(key).and_then(Value::as_str).filter(|text| !text.is_empty());
+            if let (Some(id), Some(name)) = (text("id"), text("name"))
+                && ids.contains(id)
+            {
+                out.insert(id.to_owned(), name.to_owned());
             }
         }
     }

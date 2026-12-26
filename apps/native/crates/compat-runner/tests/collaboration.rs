@@ -664,9 +664,14 @@ fn names(project: &Value) -> BTreeMap<String, String> {
 fn drawn(desk: &Desk) -> Value {
     let mut project = desk.project();
     // Whose files they are is where they are; what is in them is the same.
-    let threads = project["comments"].as_array_mut().into_iter().flatten();
-    for file in threads.filter_map(|thread| thread["files"].as_array_mut()).flatten() {
-        file.as_object_mut().unwrap().retain(|name, _| name != "sha256" && name != "length");
+    // Only the other's messages say whose they are.
+    for thread in project["comments"].as_array_mut().into_iter().flatten() {
+        for file in thread["files"].as_array_mut().into_iter().flatten() {
+            file.as_object_mut().unwrap().retain(|name, _| name != "sha256" && name != "length");
+        }
+        for message in thread["messages"].as_array_mut().into_iter().flatten() {
+            message.as_object_mut().unwrap().remove("name");
+        }
     }
     let project = pm_model::json::parse_bytes(project.to_string().as_bytes()).unwrap();
     let facts = pm_model::shared_tree::Facts { id: Some("shared".into()), ..Default::default() };

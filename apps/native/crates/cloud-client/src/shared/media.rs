@@ -438,19 +438,25 @@ pub(super) fn point(
         let history = ProjectHistory::open(profile, id)?;
         history.bring(|brought| brought.sequences.extend(sequences))?;
     }
+    // Footage the project had here already is where it was.
+    point_comments(project, |sha256, there| {
+        at(sha256.as_str()).or_else(|| footage.get(sha256.as_str()).filter(|_| !there).cloned())
+    });
+    Ok(())
+}
+/// Says in the comments of `project` where their files are, by hash and
+/// whether that is said already.
+pub(super) fn point_comments(project: &mut Value, at: impl Fn(&Sha256, bool) -> Option<PathBuf>) {
     let threads = member(project, "comments").and_then(Value::as_array_mut);
     for thread in threads.into_iter().flatten() {
         for file in member(thread, "files").and_then(Value::as_array_mut).into_iter().flatten() {
-            let sha256 = file.get("sha256").and_then(Value::as_str).unwrap_or_default();
-            // Footage the project had here already didn't arrive now.
-            let own = || footage.get(sha256).cloned().filter(|_| file.get("path").is_none());
-            let path = at(sha256).or_else(own);
+            let sha256 = file.get("sha256").and_then(Value::as_str).and_then(Sha256::new);
+            let path = sha256.and_then(|sha256| at(&sha256, file.get("path").is_some()));
             if let (Some(file), Some(path)) = (file.as_object_mut(), path) {
                 file.insert("path", Value::from(&*path.to_string_lossy()));
             }
         }
     }
-    Ok(())
 }
 /// Gives sequence `asset` a folder with exactly its own frames, when any of
 /// them `arrived`, and the file that reads it from there. A folder is never

@@ -38,6 +38,19 @@ impl Desk {
         let all = project["comments"].as_array().unwrap();
         all.iter().find(|thread| thread["id"] == id).unwrap()["files"].as_array().unwrap().clone()
     }
+    fn wrote(&self, id: &str) -> Vec<String> {
+        let project = self.project();
+        let all = project["comments"].as_array().unwrap();
+        let messages = all.iter().find(|thread| thread["id"] == id).unwrap()["messages"].as_array().unwrap().clone();
+        messages.iter().map(|message| message["name"].as_str().unwrap_or_default().to_owned()).collect()
+    }
+    fn replies(&self, id: &str, message: &str) {
+        self.edit(|project| {
+            let thread = project["comments"].as_array_mut().unwrap().iter_mut().find(|thread| thread["id"] == id).unwrap();
+            let reply = json!({ "id": message, "author": "user", "text": "Yes", "at": 2 });
+            thread["messages"].as_array_mut().unwrap().push(reply);
+        });
+    }
     /// What the files of comment `id` say here, by name.
     fn reads(&self, id: &str) -> Vec<(String, Option<String>)> {
         let read = |file: &Value| {
@@ -136,6 +149,47 @@ fn files_of_a_comment_on_a_branch_come_once_online() {
     same(&p.one, &p.two);
 }
 
+#[test]
+fn everyone_sees_who_wrote_a_comment() {
+    let p = pair("film", &[layer("a", None)], |_| {});
+    let (sam, ada) = (&p.sam.1.account.name, &p.ada.1.account.name);
+    p.one.comments("one", &[]);
+    p.one.push();
+    p.two.pull();
+    assert_eq!(p.two.wrote("one"), [&**sam]);
+    // Both answer at once.
+    p.two.replies("one", "two-1");
+    p.two.push();
+    p.one.replies("one", "one-2");
+    p.one.pull();
+    p.one.push();
+    p.two.pull();
+    let mut all = p.two.wrote("one");
+    all.sort();
+    let mut said = vec![sam.clone(), sam.clone(), ada.clone()];
+    said.sort();
+    assert_eq!(all, said);
+    same(&p.one, &p.two);
+}
+
+/// The same picture with a later comment is there at once, too.
+#[test]
+fn a_file_that_is_here_already_is_found_for_another_comment() {
+    let p = pair("film", &[layer("a", None)], |_| {});
+    for id in ["one", "two"] {
+        p.one.comments(id, &[p.sam.attaches(id, "frame.png", "a frame")]);
+        p.one.push();
+        p.two.pull();
+        assert_eq!(p.two.reads(id), [("frame.png".to_owned(), Some("a frame".to_owned()))]);
+    }
+    // One of Ada's own, written before Sam's came.
+    p.two.comments("mine", &[p.ada.attaches("mine", "still.png", "a still")]);
+    p.one.comments("three", &[p.sam.attaches("three", "frame.png", "a still")]);
+    p.one.push();
+    p.two.pull();
+    assert_eq!(p.two.reads("three"), [("frame.png".to_owned(), Some("a still".to_owned()))]);
+}
+
 /// One an agent, or a project file from elsewhere, put with a comment.
 #[test]
 fn a_file_nobody_here_attached_is_asked_about_once() {
@@ -221,5 +275,6 @@ fn files_of_a_comment_from_before_sharing_go_with_the_project() {
     one.share_with(&sam, &ada);
     let two = ada.join("film");
     assert_eq!(two.reads("one"), both("a frame", "a take"));
+    assert_eq!(two.wrote("one"), [&*sam.1.account.name]);
     same(&one, &two);
 }
