@@ -384,7 +384,7 @@ pub(crate) fn own_temporary_folder() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Change, SHOWN_CHANGES, Server, Staging, Update, info, now_running, reset_if_asked, rows, server_line, since};
     fn change(commit: &str, titles: &[&str]) -> Change {
         Change { commit: commit.into(), titles: titles.iter().map(|t| (*t).to_owned()).collect() }
     }

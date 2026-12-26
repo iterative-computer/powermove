@@ -8,7 +8,7 @@ use crate::{
 };
 use pm_cloud_client::{
     Cloud, Failed, Moved, Reply as Answer, Request as Asked, Transport,
-    person::{Keys, Person, Pretend},
+    person::{Key, Keys, NoKey, Person},
     shared::{Account, Cross, Loaded, Mac, Open, Put, Shared, Take, Taken, Uses},
     transfer::Transfer,
 };
@@ -376,11 +376,22 @@ impl Transport for SignedOut {
         Err(Failed::SignedOut)
     }
 }
+impl Key for SignedOut {
+    fn public(&self) -> Result<[u8; 65], NoKey> {
+        Err(NoKey::Unavailable)
+    }
+    fn exists(&self) -> bool {
+        false
+    }
+    fn sign(&self, _: &[u8], _: &str) -> Result<[u8; 64], NoKey> {
+        Err(NoKey::Unavailable)
+    }
+}
 impl Here {
     /// `mac` with nobody signed in: its branches and versions work alike.
     /// There is no [`By::Person`] to ask then.
     pub fn alone(mac: OpenProject) -> Self {
-        let key = Arc::new(Pretend::default());
+        let key = Arc::new(SignedOut);
         Self {
             cloud: Cloud::new(Arc::new(SignedOut)),
             account: Account { id: String::new(), name: String::new() },
