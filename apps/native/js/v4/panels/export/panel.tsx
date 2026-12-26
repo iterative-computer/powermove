@@ -489,7 +489,6 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
             options={kinds}
             disabled={busy}
             style={{ flexShrink: 0 }}
-            data-pm-variant="glass"
             onChange={(kind) => {
               model.chooseKind(kind as "video" | "images" | "project");
               setTimeout(() => watch(model.refreshPlan()), 0);
@@ -634,34 +633,37 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                 : null}
               {shows(o, "scale") && o.scale === "custom" ? (
                 <FormRow name="size">
-                  {(["width", "height"] as const).map((axis, i) => (
-                    <div key={axis}>
-                      {i ? <text style={text}>×</text> : null}
-                      <UI.NumberField
-                        id={`export.${axis}`}
-                        label={axis === "width" ? "Width" : "Height"}
-                        title={rows.size[1]}
-                        value={model.size[axis]}
-                        binding={s.bindings[axis]}
-                        min={16}
-                        max={8192}
-                        step={1}
-                        unit="px"
-                        disabled={busy}
-                        metadata={{ export: { axis } }}
-                        onChange={(e) => {
-                          model.customSize(axis, Number(e.value));
-                          if (!model.error) watch(model.refreshPlan());
-                        }}
-                      />
-                    </div>
-                  ))}
-                  <text metadata={{ export: { symbol: "link" } }} />
-                  {model.error ? (
-                    <text style={{ ...detail, color: token("colors.danger") }}>
-                      {model.error}
-                    </text>
-                  ) : null}
+                  <div style={cluster}>
+                    {(["width", "height"] as const).map((axis) => (
+                      <div key={axis}>
+                        <UI.NumberField
+                          id={`export.${axis}`}
+                          label={axis === "width" ? "Width" : "Height"}
+                          prefix={UI.MARKS[axis]}
+                          quietUnit
+                          title={rows.size[1]}
+                          value={model.size[axis]}
+                          binding={s.bindings[axis]}
+                          min={16}
+                          max={8192}
+                          step={1}
+                          unit="px"
+                          disabled={busy}
+                          metadata={{ export: { axis } }}
+                          onChange={(e) => {
+                            model.customSize(axis, Number(e.value));
+                            if (!model.error) watch(model.refreshPlan());
+                          }}
+                        />
+                      </div>
+                    ))}
+                    <text metadata={{ export: { symbol: "link" } }} />
+                    {model.error ? (
+                      <text style={{ ...detail, color: token("colors.danger") }}>
+                        {model.error}
+                      </text>
+                    ) : null}
+                  </div>
                 </FormRow>
               ) : null}
               {shows(o, "fps") ? select("fps", rateOptions(o.fps)) : null}

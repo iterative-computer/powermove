@@ -1,5 +1,13 @@
 /** Native UI kit, language.md §§3,5–9,13,16. Host resolves tokens via pm-design. */
-import { h, type ComponentChildren } from "preact";
+import {
+  cloneElement,
+  createContext,
+  h,
+  isValidElement,
+  toChildArray,
+  type ComponentChildren,
+  type VNode,
+} from "preact";
 import { useContext, useId, useState } from "preact/hooks";
 import type { SurfaceProps } from "../jsx-runtime";
 import { Label } from "../label";
@@ -156,6 +164,280 @@ export function Cell({ plain, ...props }: SurfaceProps & { plain?: boolean }) {
     style: { flexGrow: 1, ...props.style },
   });
 }
+/** What stands in a value's leading square: an axis letter or a glyph. */
+export type Mark = { text: string } | { symbol: string };
+/** The marks people already read without a name. A value that none of these
+ * says keeps its name over its well: never make up a glyph for it. */
+export const MARKS = {
+  x: { text: "X" },
+  y: { text: "Y" },
+  z: { text: "Z" },
+  width: { text: "W" },
+  height: { text: "H" },
+  scaleX: { symbol: "scale.horizontal" },
+  scaleY: { symbol: "scale.vertical" },
+  scaleZ: { symbol: "scale.depth" },
+  angle: { symbol: "angle" },
+  anchor: { symbol: "scope" },
+  skew: { symbol: "skew" },
+  perspective: { symbol: "camera" },
+  opacity: { symbol: "circle.lefthalf.filled" },
+  textSize: { symbol: "textformat.size" },
+  leading: { symbol: "text.leading" },
+  tracking: { symbol: "text.tracking" },
+  radius: { symbol: "corner.top.left" },
+  stroke: { symbol: "stroke.width" },
+  feather: { symbol: "feather" },
+  volume: { symbol: "speaker.wave.2" },
+  fadeIn: { symbol: "fade.in" },
+  fadeOut: { symbol: "fade.out" },
+  speed: { symbol: "speed" },
+  duration: { symbol: "clock.fill" },
+  trim: { symbol: "timeline.trim" },
+} as const satisfies Record<string, Mark>;
+export type MarkName = keyof typeof MARKS;
+const markOf = (mark?: Mark | MarkName): Mark | undefined =>
+  typeof mark === "string" ? MARKS[mark] : mark;
+/** The place on the grid a field stands in: what it is, and its mark. */
+const Place = createContext<{ label: string; mark?: Mark } | undefined>(
+  undefined,
+);
+
+/** How a value stands on the grid: beside others with marks, under its name,
+ * a check before its name, or alone from edge to edge. */
+export type Standing = "marked" | "named" | "check" | "wide";
+/** Places values on lines, in order. Marked ones go two or three to a line
+ * (four are two and two), names and checks two; a line never mixes them, so
+ * wells on it share one height. */
+export function flow<T>(items: T[], stands: (item: T) => Standing): T[][] {
+  const lines: T[][] = [];
+  for (let from = 0; from < items.length; ) {
+    const kind = stands(items[from]);
+    let to = from + 1;
+    while (to < items.length && stands(items[to]) === kind) to++;
+    while (from < to) {
+      const left = to - from;
+      const take =
+        kind === "wide"
+          ? 1
+          : kind === "marked" && left !== 2 && left !== 4
+            ? 3
+            : 2;
+      lines.push(items.slice(from, Math.min(from + take, to)));
+      from += take;
+    }
+    from = to;
+  }
+  return lines;
+}
+/** A check's name this long takes the line: half of it would cut the name. */
+export const LONG_CHECK = 13;
+
+export interface ValueProps extends Omit<SurfaceProps, "label"> {
+  key?: string;
+  /** Its name: over the well, or its tooltip where a mark says it. */
+  label: string;
+  /** What it is, in the well's leading square, in place of its name. */
+  mark?: Mark | MarkName;
+  /** Neither name nor mark: what it holds says what it is (a font, the menu
+   * a section is about). The name stays its tooltip. */
+  bare?: boolean;
+  /** A checkbox, with its name after it. */
+  check?: boolean;
+  /** No well: a fact, a bar, a track of segments. */
+  plain?: boolean;
+  /** The whole line; beside others, twice their share. */
+  wide?: boolean;
+  /** At the well's end: a keyframe mark (`KeyMark`), a small action. */
+  trailing?: ComponentChildren;
+}
+/** One value in its place on a panel's grid: its field in a well, its mark
+ * or its name, and what acts on it. Put several in `Values`. */
+export function Value({
+  label,
+  mark: named,
+  bare,
+  check,
+  plain,
+  wide,
+  trailing,
+  children,
+  style,
+  ...props
+}: ValueProps) {
+  const mark = markOf(named);
+  const name = !mark && !bare && !check;
+  return h(
+    Column,
+    {
+      role: "group",
+      ...props,
+      label,
+      title: props.title ?? label,
+      span: wide ? 2 : 1,
+      style: {
+        flexDirection: "column",
+        ...(name ? { gap: token("space.hair") } : {}),
+        ...style,
+      },
+    },
+    name ? h("text", { style: valueName }, label) : null,
+    h(
+      Cell,
+      {
+        plain: check || plain,
+        metadata: { hoverGroup: "rest" },
+        style: { flexGrow: 0 },
+      },
+      h(Place.Provider, { value: { label, mark } }, children),
+      check
+        ? h(
+            "text",
+            {
+              title: label,
+              style: {
+                ...valueName,
+                color: style?.color ?? token("colors.text"),
+                paddingLeft: token("metrics.gap"),
+              },
+            },
+            label,
+          )
+        : null,
+      trailing,
+    ),
+  );
+}
+const valueName: Style = {
+  color: token("colors.secondary"),
+  fontSize: token("typography.label"),
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+};
+/** Parts two values that share one well (a colour and its opacity, red from
+ * green), so neither draws a well of its own. */
+export function Cut() {
+  return h("div", {
+    role: "presentation",
+    style: {
+      width: token("metrics.border"),
+      height: token("metrics.field"),
+      flexShrink: 0,
+      background: token("colors.separator"),
+    },
+  });
+}
+/** `Value`s on the grid every panel shares, from edge to edge of the panel:
+ * two or three to a line, by how each one stands. `name`: what they are
+ * together (Input), over them in place of a name each. */
+export function Values({
+  name,
+  action,
+  children,
+  ...props
+}: SurfaceProps & {
+  key?: string;
+  name?: string;
+  /** What acts on all of them, after their name. */
+  action?: ComponentChildren;
+}) {
+  const values = toChildArray(children).filter((child) =>
+    isValidElement(child),
+  ) as VNode<ValueProps>[];
+  const lines = flow(values, ({ props: value }) =>
+    value.wide || (value.check && value.label.length > LONG_CHECK)
+      ? "wide"
+      : value.check
+        ? "check"
+        : value.mark || value.bare || name
+          ? "marked"
+          : "named",
+  );
+  return h(
+    "div",
+    { role: "group", ...props, label: props.label ?? name },
+    name
+      ? h(
+          Columns,
+          null,
+          h(
+            Column,
+            { style: { paddingBottom: token("space.hair") } },
+            h("text", { style: { ...valueName, flexGrow: 1 } }, name),
+            action
+              ? h("div", { "data-pm-slot": "names-action" }, action)
+              : null,
+          ),
+        )
+      : null,
+    lines.map((line, index) =>
+      h(
+        Columns,
+        { key: String(index) },
+        line.map((value) =>
+          name && !value.props.mark && !value.props.check
+            ? cloneElement(value, { bare: true })
+            : value,
+        ),
+        // Alone, it keeps the column the others have.
+        line.length === 1 && !lineTaken(line[0].props) ? h(Column, null) : null,
+      ),
+    ),
+  );
+}
+const lineTaken = ({ wide, check, label }: ValueProps) =>
+  wide || (check && label.length > LONG_CHECK);
+/** A value's keyframe mark, at its well's end: outline = still, half =
+ * animated, filled = a key at the playhead. It shows under the pointer until
+ * the value is animated. */
+export function KeyMark({
+  label,
+  state,
+  onActivate,
+  ...props
+}: Omit<SurfaceProps, "label" | "onClick" | "state"> & {
+  /** The value's name. */
+  label: string;
+  state: "still" | "animated" | "key";
+  onActivate: (event: SurfaceEvent) => void;
+}) {
+  const says =
+    state === "key"
+      ? "keyframe at playhead"
+      : state === "animated"
+        ? "animated"
+        : "not animated";
+  return h(ToolbarItem, {
+    ...props,
+    label: `Keyframe, ${label}`,
+    title: says,
+    "aria-pressed": state === "key",
+    metadata: {
+      ...props.metadata,
+      ...(state === "still" ? { hoverOnly: true } : {}),
+    },
+    attr: {
+      symbol:
+        state === "key"
+          ? "diamond.fill"
+          : state === "animated"
+            ? "diamond.lefthalf.filled"
+            : "diamond",
+      value: says,
+    },
+    onClick: (event: SurfaceEvent) => {
+      event.stopPropagation();
+      if (!props.disabled) onActivate(event);
+    },
+    style: {
+      ...target,
+      color: token(state === "still" ? "colors.muted" : "colors.accent"),
+      symbolSize: token("metrics.symbol_inline"),
+      ...props.style,
+    },
+  });
+}
 function field(
   kind: string,
   control: string,
@@ -164,10 +446,17 @@ function field(
   style: Style = well,
 ) {
   const labelledBy = useContext(Label);
+  const place = useContext(Place);
   return kit(
     kind,
     primitive,
-    { ...props, control, labelledBy: props.labelledBy ?? labelledBy },
+    {
+      ...props,
+      // Alone in its place, it is what the place is called.
+      ...(place && props.label === undefined ? { label: place.label } : {}),
+      control,
+      labelledBy: props.labelledBy ?? labelledBy,
+    },
     style,
   );
 }
@@ -183,9 +472,17 @@ export interface NumberFieldProps extends Bound<number> {
   quietUnit?: boolean;
   /** What the value is, in the well's leading square: an axis letter or a
    * glyph. Dragging it scrubs the value. */
-  prefix?: { text: string } | { symbol: string };
+  prefix?: Mark;
 }
-export function NumberField({ prefix, quietUnit, ...props }: NumberFieldProps) {
+export function NumberField({
+  prefix: own,
+  quietUnit: quiet,
+  ...props
+}: NumberFieldProps) {
+  const place = useContext(Place);
+  const prefix = own ?? place?.mark;
+  // Beside its mark, pixels go undrawn.
+  const quietUnit = quiet ?? (!!place?.mark && props.unit === "px");
   return field("number-field", "number", "input", {
     ...props,
     ...(prefix || quietUnit
@@ -239,7 +536,9 @@ export function PopUpButton(
 ) {
   // Inside an InspectorRow a pop-up is a `field`-high value well; standalone
   // it is a `control`-high button (language.md §9).
-  const inRow = useContext(Label) !== undefined;
+  const row = useContext(Label);
+  const place = useContext(Place);
+  const inRow = row !== undefined || place !== undefined;
   const { widthSample, display, options, rows, ...rest } = props;
   return field("pop-up-button", "select", "button", {
     ...rest,
@@ -382,8 +681,9 @@ export function SegmentedControl(
             preventDefault: { keydown: keys },
             onClick: () => choose(option.id),
             onKeyDown: (event: SurfaceEvent) => {
-              const index = enabled.findIndex((o) => o.id === option.id);
-              if (!enabled.length || index < 0) return;
+              // From the chosen one: the keyboard may still be on the last.
+              const index = active ? enabled.indexOf(active) : -1;
+              if (index < 0) return;
               let next: number;
               switch (event.key) {
                 case "ArrowLeft":
@@ -416,8 +716,8 @@ export function SegmentedControl(
             flexGrow: 1,
             alignItems: "center",
             justifyContent: "center",
-            paddingLeft: token("metrics.inset"),
-            paddingRight: token("metrics.inset"),
+            paddingLeft: token("metrics.gap"),
+            paddingRight: token("metrics.gap"),
             borderRadius: token("metrics.segment_radius"),
             ...(value === option.id
               ? { background: token("colors.fill_strong") }
@@ -426,17 +726,16 @@ export function SegmentedControl(
         ),
       ),
     },
-    // One raised pill with a hairline edge; segments sit concentric inside it.
+    // One well; its segments sit concentric inside it.
     {
       display: "flex",
       flexDirection: "row",
-      height: token("metrics.tab"),
+      flexShrink: 0,
+      height: token("metrics.field"),
       padding: token("metrics.pill_inset"),
       gap: token("metrics.pill_inset"),
-      background: token("colors.floating"),
-      borderWidth: token("metrics.border"),
-      borderColor: token("colors.hairline"),
-      borderRadius: token("metrics.pill_radius"),
+      background: token("colors.field"),
+      borderRadius: token("metrics.inner_radius"),
     },
   );
 }
@@ -564,6 +863,80 @@ export function DisclosureGroup(
         : button,
       open ? h("div", { id }, children) : null,
     ],
+  });
+}
+/** A panel's section: parted from the one above by a hairline, its actions
+ * (`SectionAction`) at its heading's trailing edge. With nothing in it yet,
+ * `inert`: a quiet title beside the plus that adds something. */
+export function Section({
+  actions,
+  ...props
+}: Omit<Parameters<typeof DisclosureGroup>[0], "ruled" | "accessory"> & {
+  key?: string;
+  actions?: ComponentChildren;
+}) {
+  return h(DisclosureGroup, {
+    ...props,
+    ruled: true,
+    ...(props.inert
+      ? {
+          headingStyle: {
+            color: token("colors.secondary"),
+            ...props.headingStyle,
+          },
+        }
+      : {}),
+    ...(toChildArray(actions).length ? { accessory: actions } : {}),
+  });
+}
+/** A small icon action in a section's heading. Its `label` is spoken and its
+ * `title` the tooltip; `on` (an eye, a link) says a state by its ink. */
+export function SectionAction({
+  symbol,
+  title,
+  on,
+  onActivate,
+  ...props
+}: Omit<Common, "onClick"> & {
+  key?: string;
+  symbol: string;
+  on?: boolean;
+  onActivate: (event: SurfaceEvent) => void;
+}) {
+  return h(ToolbarItem, {
+    ...props,
+    title: title ?? props.label,
+    ...(on === undefined ? {} : { "aria-pressed": on }),
+    attr: { ...props.attr, symbol },
+    // A key pressed on it is its own, never the panel's.
+    onKeyDown: (event: SurfaceEvent) => event.stopPropagation(),
+    onClick: (event: SurfaceEvent) => {
+      event.stopPropagation();
+      if (!props.disabled) onActivate(event);
+    },
+    style: {
+      color: token(on === false ? "colors.muted" : "colors.secondary"),
+      symbolSize: token("metrics.symbol_inline"),
+      ...props.style,
+    },
+  });
+}
+/** Turns what a section does off and on, from its heading. */
+export function SectionEye({
+  name,
+  on,
+  ...props
+}: Omit<Parameters<typeof SectionAction>[0], "symbol" | "label" | "on"> & {
+  /** What it turns off and on. */
+  name: string;
+  on: boolean;
+}) {
+  return h(SectionAction, {
+    ...props,
+    label: `${on ? "Turn Off" : "Turn On"} ${name}`,
+    title: props.title ?? (on ? "Turn Off" : "Turn On"),
+    symbol: on ? "eye" : "eye.slash",
+    on,
   });
 }
 export function List(props: Common) {

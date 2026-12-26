@@ -38,7 +38,7 @@ Width `m.sheet_width_wide`, inset `m.sheet_inset`, content on `c.panel`
 ```
 ┌──────────────────────────────────────────────────────────────┐
 │ Export                                                       │  t.heading
-│ [   Video   |   Images   |   Project   ]                     │  NSSegmentedControl, full width
+│ [   Video   |   Images   |   Project   ]                     │  segmented well, full width
 │ MP4, WebM or ProRes for delivery and editing.                │  t.reading c.secondary
 │ ┌ Output ──────────────────────────────────────────────────┐ │
 │ │ Format          Container and codec…   [MP4 · H.264    ⌄]│ │  sheet_value_column
@@ -64,7 +64,7 @@ Width `m.sheet_width_wide`, inset `m.sheet_inset`, content on `c.panel`
 | Element | Tokens |
 |---|---|
 | Title | `t.heading` `c.text`, `Export` |
-| Kind control | `NSSegmentedControl`, regular, `selectOne`, fills the content width, segments `Video` · `Images` · `Project`; `m.inset` below the title |
+| Kind control | The kit's segmented well (`SegmentedControl`), fills the content width, segments `Video` · `Images` · `Project`; `m.inset` below the title |
 | Kind description | `t.reading` `c.secondary`, `m.gap` below the control: Video `MP4, WebM or ProRes for delivery and editing.`; Images `A single frame, or every frame as a PNG sequence.`; Project `An editable .pmv with every layer and its media.` |
 | Section card | settings group recipe (settings.md §3 *Group*): title `t.title` outside, card `c.field` (light) / `c.floating` (dark), radius `m.control_radius + m.inner_radius`, rows separated by inset hairlines. A section with no visible rows is hidden. |
 | Row | min height `m.row + m.inset`; label `t.body` `c.text`; detail `t.minimum` `c.muted` under it; control trailing in a column `m.sheet_value_column` wide (pop-ups fill it; checkboxes sit at its **trailing** edge, matching Settings switch placement — the sheet is a form, not an inspector). |
@@ -190,7 +190,7 @@ All strings are in §2–§3. Additional: menu item `Export…`; toolbar tooltip
 
 - Don't start rendering or show progress before a destination is chosen.
 - Don't offer Code/web export.
-- Don't use a custom-drawn segmented control or toggles; system controls.
+- Don't use the system's segmented capsule; the kind control is the kit's well. Toggles are system controls.
 - Don't put two accent buttons in the footer; don't label the default `OK`.
 - Don't show a fake percentage during Preparing.
 - Don't place the sheet yourself; the system positions sheets.

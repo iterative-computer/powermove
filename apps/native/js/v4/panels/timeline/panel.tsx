@@ -1212,88 +1212,85 @@ function Property({ row, send }: { row: PropertyRow; send: Send }) {
         }}
       />
     );
-  const valueWells = (
+  const axes = row.axes ?? [
+    { path: row.path, readout: row.readout, numeric: row.numeric },
+  ];
+  const single = row.numeric && row.scaleLinked === undefined;
+  const shown = single ? [{ ...axes[0]!, numeric: row.numeric }] : axes;
+  const values = shown.flatMap((axis, i) => {
+    const id = `timeline:value:${row.id}${single ? "" : `:${axis.path}`}`;
+    const label = single
+      ? row.label
+      : `${row.label} ${axis.path.split(".").at(-1)}`;
+    const value = axis.numeric ? (
+      <UI.NumberField
+        key={axis.path}
+        id={id}
+        label={label}
+        title={label}
+        // A cell is as wide as its share: pixels are only spoken there.
+        quietUnit={shown.length > 1 && axis.numeric.unit === "px"}
+        {...axis.numeric}
+        binding={
+          typeof axis.numeric.binding === "string"
+            ? axis.numeric.binding
+            : axis.numeric.binding.handle
+        }
+        disabled={row.locked}
+        tabIndex={-1}
+      />
+    ) : axis.editor ? (
+      <UI.TextField
+        key={axis.path}
+        id={`timeline:value-edit:${row.id}:${axis.path}`}
+        label={label}
+        value={axis.editor.value}
+        binding={axis.editor.binding}
+        tabIndex={-1}
+        metadata={{ cancelChange: true }}
+        onChange={(e) =>
+          send({ type: "editDone", value: String(e.value ?? "") })
+        }
+      />
+    ) : (
+      <text
+        key={axis.path}
+        id={id}
+        label={`${label}, ${axis.readout}`}
+        metadata={
+          row.locked
+            ? {}
+            : { timelineScrub: { layer: row.layer, path: axis.path } }
+        }
+        style={{
+          color: t(row.locked ? "colors.muted" : "colors.text"),
+          fontSize: t("typography.body"),
+          fontVariantNumeric: "tabular-nums",
+          flexGrow: 1,
+          flexBasis: t("metrics.hit"),
+          minWidth: t("metrics.hit"),
+          paddingLeft: t("metrics.gap"),
+          overflow: "hidden",
+        }}
+      >
+        {axis.readout}
+      </text>
+    );
+    return i ? [<UI.Cut key={`cut-${axis.path}`} />, value] : [value];
+  });
+  // Every row's values are one well, as wide as every other row's and cut
+  // where one ends and the next begins, so they stand in a column. The row
+  // is named, so they take no marks of their own.
+  const column = (
     <div
       style={{
         ...line,
-        width: t("metrics.value_column"),
+        width: t("metrics.timeline_value_column"),
         flexShrink: 0,
-        gap: t(row.scaleLinked === undefined ? "metrics.gap" : "space.xs"),
-        ...(row.scaleLinked === undefined ? { paddingRight: t("metrics.gap") } : {}),
+        paddingRight: t("metrics.gap"),
       }}
     >
-      {row.numeric && row.scaleLinked === undefined ? (
-        <UI.NumberField
-          id={`timeline:value:${row.id}`}
-          label={row.label}
-          {...row.numeric}
-          binding={
-            typeof row.numeric.binding === "string"
-              ? row.numeric.binding
-              : row.numeric.binding.handle
-          }
-          disabled={row.locked}
-          tabIndex={-1}
-        />
-      ) : (
-        (row.axes ?? [{ path: row.path, readout: row.readout }]).map(
-          (axis) =>
-            axis.numeric ? (
-              <UI.NumberField
-                id={`timeline:value:${row.id}:${axis.path}`}
-                label={`${row.label} ${axis.path.split(".").at(-1)}`}
-                {...axis.numeric}
-                binding={
-                  typeof axis.numeric.binding === "string"
-                    ? axis.numeric.binding
-                    : axis.numeric.binding.handle
-                }
-                disabled={row.locked}
-                tabIndex={-1}
-              />
-            ) : axis.editor ? (
-              <UI.TextField
-                id={`timeline:value-edit:${row.id}:${axis.path}`}
-                label={`${row.label} ${axis.path.split(".").at(-1)}`}
-                value={axis.editor.value}
-                binding={axis.editor.binding}
-                style={{
-                  flexGrow: 1,
-                  flexBasis: t("metrics.hit"),
-                  minWidth: t("metrics.hit"),
-                }}
-                tabIndex={-1}
-                metadata={{ cancelChange: true }}
-                onChange={(e) =>
-                  send({ type: "editDone", value: String(e.value ?? "") })
-                }
-              />
-            ) : (
-              <text
-                id={`timeline:value:${row.id}:${axis.path}`}
-                label={`${row.label} ${axis.path.split(".").at(-1)}, ${axis.readout}`}
-                metadata={
-                  row.locked
-                    ? {}
-                    : {
-                        timelineScrub: { layer: row.layer, path: axis.path },
-                      }
-                }
-                style={{
-                  color: t(row.locked ? "colors.muted" : "colors.text"),
-                  fontSize: t("typography.body"),
-                  fontVariantNumeric: "tabular-nums",
-                  flexGrow: 1,
-                  flexBasis: t("metrics.hit"),
-                  minWidth: t("metrics.hit"),
-                  overflow: "hidden",
-                }}
-              >
-                {axis.readout}
-              </text>
-            ),
-        )
-      )}
+      <UI.Cell>{values}</UI.Cell>
     </div>
   );
   return (
@@ -1328,9 +1325,11 @@ function Property({ row, send }: { row: PropertyRow; send: Send }) {
           {row.label}
         </text>
       </div>
-      {row.scaleLinked === undefined ? valueWells : (
-        <div style={{ ...line, flexShrink: 0, gap: t("space.xs"), paddingRight: t("metrics.gap") }}>
-          {valueWells}
+      {row.scaleLinked === undefined ? (
+        column
+      ) : (
+        // The link stands before the column, so Scale's well keeps its place.
+        <div style={{ ...line, flexShrink: 0, gap: t("space.hair") }}>
           <Icon
             id={`timeline:scale-link:${row.id}`}
             label={
@@ -1345,6 +1344,7 @@ function Property({ row, send }: { row: PropertyRow; send: Send }) {
             send={send}
             intent={{ type: "scaleLink", layer: row.layer }}
           />
+          {column}
         </div>
       )}
     </>

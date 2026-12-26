@@ -48,8 +48,8 @@ export interface SurfaceProps {
    * (inline, or quiet: no wash), a pull-down titled with its value (a
    * header's picker), a row whose selection spans its whole band,
    * code (a command, path or tool output, in the monospaced face), or a
-   * plate (the grading material a Colour panel group stands on), or
-   * glass (the system segmented control used for mode switches). */
+   * plate (the grading material a Colour panel group stands on).
+   * `glass` draws nothing of its own any more. */
   "data-pm-variant"?:
     | "inline"
     | "quiet"

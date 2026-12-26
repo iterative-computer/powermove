@@ -553,21 +553,7 @@ fn render(
         .and_then(|(a, _)| rows.get(a))
         .and_then(|w| w.cut.clone());
     let button = |id: &'static str, label: &'static str| {
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label)
-            .flex_none()
-            .h(px(m.control))
-            .px(px(m.inset))
-            .flex()
-            .items_center()
-            .rounded(px(m.control_radius))
-            .bg(rgb(c.field))
-            .when(has_selection, |d| d.hover_style(|s| s.bg(rgb(c.hover))))
-            .text_size(px(ty.reading))
-            .text_color(rgb(if has_selection { c.text } else { c.muted }))
-            .child(label)
+        pm_shell::kit::well_button(&t, id, label, has_selection)
     };
     let mut footer = div()
         .flex()
@@ -616,14 +602,7 @@ fn render(
         .h(px(height))
         .child(
             div().mx(px(m.inset)).mt(px(m.gap)).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(t.space.sm))
-                    .h(px(m.control))
-                    .px(px(t.space.md))
-                    .rounded(px(m.control_radius))
-                    .bg(pm_shell::kit::ink(c.text, t.translucency.hover))
+                pm_shell::kit::search_well(&t)
                     .child(pm_shell::symbol::symbol(
                         "magnifyingglass",
                         m.symbol_inline,

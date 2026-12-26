@@ -12,6 +12,24 @@ fn golden_stylesheet() {
     }
     assert_eq!(css, std::fs::read_to_string(path).unwrap());
 }
+/// A field on a web panel is the well a native one is.
+#[test]
+fn a_well_is_the_native_wells_fill_edge_and_size() {
+    let l = Tokens::new(Scheme::Light, Accessibility::default());
+    let d = Tokens::new(Scheme::Dark, Accessibility::default());
+    let css = stylesheet(&l, &d);
+    let (light, dark) = css.split_once(":root[data-pm-scheme=dark]").unwrap();
+    for (sheet, t, lines) in [(light, &l, 1), (dark, &d, 2)] {
+        assert!(sheet.contains(&format!("--pm-field-h:{}px;", t.metrics.field)));
+        assert!(sheet.contains(&format!("--pm-r-field:{}px;", t.metrics.inner_radius)));
+        assert!(sheet.contains(&format!("--pm-field-row-h:{}px;", t.metrics.inspector_row)));
+        let fill = rgba_css(t.colors.text, t.translucency.hover);
+        assert!(sheet.contains(&format!("--pm-well:{fill};")));
+        // Light along the top only on a dark panel, as `kit::well_edge`.
+        let edge = sheet.split_once("--pm-well-edge:").unwrap().1.split_once(';').unwrap().0;
+        assert_eq!(edge.matches("inset").count(), lines, "{edge}");
+    }
+}
 #[test]
 fn every_token_matches_each_resolved_scheme() {
     let l = Tokens::new(Scheme::Light, Accessibility::default());
@@ -292,7 +310,7 @@ fn opt_out_reset_has_only_valid_unique_custom_properties() {
         assert_eq!(value, "initial");
         assert!(names.insert(name));
     }
-    assert_eq!(names.len(), 73);
+    assert_eq!(names.len(), 79);
 }
 
 #[test]

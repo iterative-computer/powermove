@@ -7390,7 +7390,15 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
                 .map(str::to_owned)
         })
         .collect();
-    for label in ["Expo Out", "Easy Ease", "Apply curve", "Influence and interpolation"] {
+    for label in [
+        "Expo Out",
+        "Outgoing influence (%)",
+        "Incoming influence (%)",
+        "Interpolation",
+        "Mirror curve",
+        "Preset group",
+        "More easing tools",
+    ] {
         assert!(labels.iter().any(|l| l == label), "{label}: {labels:?}");
     }
     // Saving a named preset opens the editor, then persists through the same

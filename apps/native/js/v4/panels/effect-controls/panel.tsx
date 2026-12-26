@@ -717,40 +717,18 @@ function PointView({
   const disabled = locked || axes.some((p) => p.readonly);
   const key = axes.some((p) => p.keyAtPlayhead);
   const animated = axes.some((p) => p.animated);
-  const state = key
-    ? "keyframe at playhead"
-    : animated
-      ? "animated"
-      : "not animated";
   const mark = (axis: number) => (
-    <UI.ToolbarItem
-      label={`Keyframe, ${row.label}${axis ? " Y" : ""}`}
-      metadata={animated ? {} : { hoverOnly: true }}
-      title={state}
+    <UI.KeyMark
+      label={`${row.label}${axis ? " Y" : ""}`}
+      state={key ? "key" : animated ? "animated" : "still"}
       disabled={disabled}
-      aria-pressed={key}
-      attr={{
-        symbol: key
-          ? "diamond.fill"
-          : animated
-            ? "diamond.lefthalf.filled"
-            : "diamond",
-        value: state,
-      }}
-      onClick={(e) => {
-        stop(e);
-        if (disabled) return;
+      onActivate={(e) => {
         for (const p of axes)
           c.send({
             type: "parameter",
             id: p.id,
             action: e.altKey ? "stopwatch" : "diamond",
           });
-      }}
-      style={{
-        ...hit,
-        color: t(animated ? "colors.accent" : "colors.muted"),
-        symbolSize: t("metrics.symbol_inline"),
       }}
     />
   );
@@ -1125,43 +1103,21 @@ function ParameterView({
         {scalar(p.display ?? p.value) ?? "Custom value"}
       </text>
     );
-  const state = p.keyAtPlayhead
-    ? "keyframe at playhead"
-    : p.animated
-      ? "animated"
-      : "not animated";
   // A menu's well shows the mark only once it is animated, so its chevrons
   // never move; the row's own menu keys it.
   const mark =
     p.control === "choice" && !p.animated ? null : (
-      <UI.ToolbarItem
-        label={`Keyframe, ${p.label}`}
-        metadata={p.animated ? {} : { hoverOnly: true }}
-        title={state}
+      <UI.KeyMark
+        label={p.label}
+        state={p.keyAtPlayhead ? "key" : p.animated ? "animated" : "still"}
         disabled={disabled}
-        aria-pressed={p.keyAtPlayhead}
-        attr={{
-          symbol: p.keyAtPlayhead
-            ? "diamond.fill"
-            : p.animated
-              ? "diamond.lefthalf.filled"
-              : "diamond",
-          value: state,
-        }}
-        onClick={(e) => {
-          stop(e);
-          if (!disabled)
-            c.send({
-              type: "parameter",
-              id: p.id,
-              action: e.altKey ? "stopwatch" : "diamond",
-            });
-        }}
-        style={{
-          ...hit,
-          color: t(p.animated ? "colors.accent" : "colors.muted"),
-          symbolSize: t("metrics.symbol_inline"),
-        }}
+        onActivate={(e) =>
+          c.send({
+            type: "parameter",
+            id: p.id,
+            action: e.altKey ? "stopwatch" : "diamond",
+          })
+        }
       />
     );
   return (

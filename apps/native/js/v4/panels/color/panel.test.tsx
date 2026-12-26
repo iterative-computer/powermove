@@ -90,14 +90,13 @@ const projection = {
   rows: [wheels],
 } as Projection;
 
-// A person's click on the checkbox, and the agent's, arrive as the box's
-// change (the AppKit checkbox's action; the drawn box's click): it turns the
-// tool off or on. Before, only a click event toggled, which no host sends
-// for a checkbox, so the box did nothing.
-test("the enable checkbox turns its tool off and on", async () => {
+// The eye in a grade's heading turns the tool off and on, as an effect's
+// does everywhere else.
+test("the eye in a grade's heading turns its tool off and on", async () => {
   const { root, sent } = await mounted(projection);
-  const box = named(root, `${PANEL_ID}:on:w`);
-  await event(root, box.id, "change", { value: false });
+  const eye = named(root, `${PANEL_ID}:on:w`);
+  expect(eye.props.label).toBe("Turn Off Color Wheels");
+  await event(root, eye.id, "click");
   expect(sent.filter((i) => i.type === "toggle")).toEqual([
     { type: "toggle", id: "w" },
   ]);
@@ -167,7 +166,7 @@ test("grades stack in the order they apply, named apart, and move", async () => 
     null as unknown as string,
   ]);
   const grades = [...root.host.nodes.values()]
-    .filter((n) => n.props["data-pm-component"] === "disclosure-group")
+    .filter((n) => String(n.props.id).startsWith(`${PANEL_ID}:grade:`))
     .map((n) => n.props.label);
   expect(grades).toEqual(["Color Wheels", "Apply Color LUT", "Color Wheels 2"]);
   const add = named(root, `${PANEL_ID}:add`).id;
@@ -304,8 +303,9 @@ test("a Color Space Transform's rows stand under Input and Output", async () => 
 
 // PM-504: a clip's grade is a stack. After the last block the panel keeps
 // its add row, so wheels, a curve and a LUT all go on one clip: each adds a
-// block of its own after the others (a LUT and a CDL come from a file).
-test("the add row stays after the last grade, and each kind adds its own block", async () => {
+// block of its own after the others (a LUT comes from a file). A tool the
+// clip has is not offered twice there: the header's + adds another.
+test("the add row stays after the last grade, with the tools the clip lacks", async () => {
   const at = (h: ReturnType<typeof tool>, ordinal: number) => ({
     ...h,
     ordinal,
@@ -318,7 +318,7 @@ test("the add row stays after the last grade, and each kind adds its own block",
   const action = (id: string) => named(root, `${PANEL_ID}:add:${id}`);
   expect(action("colorCurves").props.label).toBe("Add Curve");
   expect(action("lut").props.label).toBe("Load LUT…");
-  for (const id of ["colorCurves", "colorWheels", "lut"]) {
+  for (const id of ["colorCurves", "colorSpaceTransform", "lut"]) {
     await event(root, action(id).id, "click");
   }
   expect(sent.filter((i) => i.type === "add")).toEqual([
@@ -328,14 +328,15 @@ test("the add row stays after the last grade, and each kind adds its own block",
       slot: 1,
       parameters: { channel: 0 },
     },
-    { type: "add", definition: "colorWheels", slot: 1 },
+    { type: "add", definition: "colorSpaceTransform", slot: 1 },
   ]);
+  expect(() => action("colorWheels")).toThrow();
   expect(commands).toEqual(["viewer.applyLut"]);
   // It follows every block, after the grades in the panel's order.
   const order = [...root.host.nodes.values()]
     .filter(
       (n) =>
-        n.props["data-pm-component"] === "disclosure-group" ||
+        String(n.props.id).startsWith(`${PANEL_ID}:grade:`) ||
         n.props.id === `${PANEL_ID}:add-row`,
     )
     .map((n) => n.props.id);
@@ -360,13 +361,12 @@ test("stacked grades end with reachable add actions", async () => {
   expect(add.props.style).toMatchObject({
     paddingBottom: { token: "metrics.inset" },
   });
-  const curve = named(root, `${PANEL_ID}:add:colorCurves`);
-  await event(root, curve.id, "click");
+  const cst = named(root, `${PANEL_ID}:add:colorSpaceTransform`);
+  await event(root, cst.id, "click");
   expect(sent).toContainEqual({
     type: "add",
-    definition: "colorCurves",
+    definition: "colorSpaceTransform",
     slot: 3,
-    parameters: { channel: 0 },
   });
   await root.dispose();
 });
@@ -387,12 +387,11 @@ test("the trailing add row offers every tool on an empty or locked clip", async 
       "colorCurves",
       "colorSpaceTransform",
       "lut",
-      "import-cdl",
     ]) {
       await event(root, named(root, `${PANEL_ID}:add:${choice}`).id, "click");
     }
     expect(sent.filter((i) => i.type === "add").length).toBe(locked ? 0 : 3);
-    expect(commands.length).toBe(locked ? 0 : 2);
+    expect(commands.length).toBe(locked ? 0 : 1);
     await root.dispose();
   }
 });

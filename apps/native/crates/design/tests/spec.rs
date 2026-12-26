@@ -315,6 +315,10 @@ const ROLES: &[(&str, &str)] = &[
         "Most width of a capped inspector row's value column (Effect Controls)",
     ),
     (
+        "metrics.timeline_value_column",
+        "Width of a timeline property row's values",
+    ),
+    (
         "metrics.label_column",
         "Most an inspector row's label takes before its value",
     ),

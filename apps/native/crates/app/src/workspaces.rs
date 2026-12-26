@@ -210,24 +210,11 @@ fn render(
         .unwrap_or(pm_shell::workspace::FALLBACK)
         .to_owned();
     let button = |id: &'static str, label: &'static str, command: &'static str| {
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label)
-            .flex_none()
-            .h(px(m.control))
-            .px(px(m.inset))
-            .flex()
-            .items_center()
-            .rounded(px(m.control_radius))
-            .bg(rgb(c.field))
-            .hover_style(|s| s.bg(rgb(c.hover)))
-            .text_size(px(ty.reading))
-            .text_color(rgb(c.text))
-            .child(label)
-            .on_click(cx.listener(move |v, _, _, _| {
+        pm_shell::kit::well_button(&t, id, label, true).on_click(cx.listener(
+            move |v, _, _, _| {
                 v.host.borrow().send_command(command, vec![]);
-            }))
+            },
+        ))
     };
     let mut list = div()
         .id("workspaces-rows")

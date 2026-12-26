@@ -1,7 +1,7 @@
 //! Publication-time compilation of accepted surfaces into immutable render facts.
 //! Runs on a worker. Render reads these facts; it never parses JSON or token paths.
 use gpui::{Styled, *};
-use pm_shell::text::FieldPrefix;
+use pm_shell::{kit::Recipes as _, text::FieldPrefix};
 use pm_design::{
     ControlMaterial, ControlStyleRegistry, ResolvedControlStyle, Tokens,
     look::{Host, Slot},
@@ -67,13 +67,6 @@ impl TokenTable {
         }
     }
 }
-/// A value well's fill: the ink at the wash step, so every well of a row
-/// (a field, a pop-up, a colour, a menu trigger) is one value on a
-/// translucent panel as on a solid one. An opaque `colors.field` nearly
-/// vanished on the panel's composite.
-pub fn well(t: &pm_design::Tokens) -> gpui::Rgba {
-    pm_shell::kit::ink(t.colors.text, t.translucency.hover)
-}
 /// A flag the kit's component set on its node (`metadata.pmKit`).
 fn kit_flag(node: &Node, name: &str) -> bool {
     node.props
@@ -82,21 +75,9 @@ fn kit_flag(node: &Node, name: &str) -> bool {
         .and_then(|kit| kit.get(name))
         == Some(&Value::Bool(true))
 }
-/// A segmented control that is a cell's value: drawn as that well, so it is
-/// as tall and as square as the wells beside it, which AppKit's capsule is not.
-pub(crate) fn segmented_well(surface: &Surface, node: &Node) -> bool {
-    Component::of(node) == Some(Component::SegmentedControl)
-        && node
-            .parent
-            .and_then(|p| surface.node(p))
-            .is_some_and(|p| p.props.get("data-pm-slot").and_then(Value::as_str) == Some("cell"))
-}
 /// `style` as a value well: its fill, its edge and its corners.
 fn walled(style: StyleRefinement, t: &pm_design::Tokens) -> StyleRefinement {
-    style
-        .bg(well(t))
-        .shadow(pm_shell::kit::well_edge(t))
-        .rounded(px(t.metrics.inner_radius))
+    style.well(t, t.metrics.inner_radius)
 }
 /// Typed per-panel surface metadata shared by `v4_compile` and `v4_view`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1168,47 +1149,45 @@ fn compile(
     };
     let slot = node.props.get("data-pm-slot").and_then(Value::as_str);
     let in_colour = in_value_slot && joined(node.parent);
-    // In an inspector value column a segmented control is a compact,
-    // field-high track filling the column (above); its segments share it
-    // equally (Align: three cells, as wide as the wells beside it) and stay
-    // concentric (language §9). Standing for a cell's value it is that well,
-    // with the edge and the glyph size of the wells beside it.
-    let slot_of = |id: Option<Id>| {
-        id.and_then(|p| surface.node(p))
+    // A segmented control is a well like any other (language §9), its chosen
+    // segment a step brighter and concentric inside it. Standing for a row's
+    // value it fills the column, its segments sharing it equally (Align:
+    // three cells, as wide as the wells beside it); elsewhere a segment is as
+    // wide as its words.
+    let track = match component {
+        Some(Component::SegmentedControl) => Some(node.id),
+        Some(Component::Segment) => node.parent,
+        _ => None,
+    };
+    if let Some(track) = track {
+        let inset = t.metrics.control_radius - t.metrics.inner_radius;
+        let height = px(t.metrics.field - 2. * inset);
+        let in_slot = surface
+            .node(track)
+            .and_then(|n| surface.node(n.parent?))
             .and_then(|p| p.props.get("data-pm-slot"))
             .and_then(Value::as_str)
-            .is_some_and(|slot| matches!(slot, "value" | "cell"))
-    };
-    let compact = match component {
-        Some(Component::SegmentedControl) => in_value_slot || in_cell,
-        Some(Component::Segment) => slot_of(node.parent.and_then(|p| surface.node(p)?.parent)),
-        _ => false,
-    };
-    let own_well = |id: Option<Id>| {
-        id.and_then(|c| surface.node(c)).is_some_and(|c| segmented_well(surface, c))
-    };
-    if compact {
-        let inset = t.metrics.control_radius - t.metrics.inner_radius;
-        compiled.sheet = if component == Some(Component::Segment) {
-            compiled
+            .is_some_and(|slot| matches!(slot, "value" | "cell"));
+        if component == Some(Component::Segment) {
+            let sheet = compiled
                 .sheet
-                .flex_1()
-                .px(px(t.metrics.gap))
                 .rounded(px((t.metrics.inner_radius - inset).max(t.radius.xs)))
+                .h(height)
+                .min_h(height);
+            compiled.sheet = if in_slot {
+                sheet.flex_1().px(px(0.)).min_w(px(0.))
+            } else {
+                sheet.px(px(t.metrics.gap))
+            };
+            compiled.symbol_size = Some(t.metrics.symbol_inline);
         } else {
-            compiled
+            let sheet = compiled
                 .sheet
                 .h(px(t.metrics.field))
                 .p(px(inset))
                 .gap(px(inset))
-                .rounded(px(t.metrics.inner_radius))
-        };
-        if own_well(Some(node.id)) {
-            compiled.sheet = walled(compiled.sheet.border(px(0.)), t);
-        } else if own_well(node.parent) {
-            let height = px(t.metrics.field - 2. * inset);
-            compiled.sheet = compiled.sheet.px(px(0.)).min_w(px(0.)).h(height).min_h(height);
-            compiled.symbol_size = Some(t.metrics.symbol_inline);
+                .border(px(0.));
+            compiled.sheet = walled(sheet, t);
         }
     }
     // A host-menu trigger in the value column (Font, Fill) reads as a well.
@@ -1447,13 +1426,12 @@ fn compile(
                 .justify_center();
         }
         // What stands under a row (its expression, what is wrong with its
-        // value): from the label's x to the panel's inset.
+        // value): from edge to edge of the panel's grid.
         Some("detail") => {
             compiled.sheet = compiled
                 .sheet
                 .gap(px(t.space.hair))
-                .pl(px(t.metrics.inset - hang + t.metrics.hit + t.space.hair))
-                .pr(px(t.metrics.inset))
+                .px(px(t.metrics.inset))
                 .pb(px(t.metrics.gap));
         }
         // A section's heading row: its title, and its action at the
@@ -2412,7 +2390,7 @@ fn apply(mut e: StyleRefinement, style: &pm_surface::Props, table: &TokenTable) 
             "background" | "backgroundColor" => {
                 // A well is the ink's wash, whatever panel it stands on.
                 if raw.get("token").and_then(Value::as_str) == Some("colors.field") {
-                    e = e.bg(well(&table.tokens)).shadow(pm_shell::kit::well_edge(&table.tokens));
+                    e = e.bg(pm_shell::kit::well_fill(&table.tokens)).shadow(pm_shell::kit::well_edge(&table.tokens));
                 } else if let Some(color) = table.color(raw) {
                     e = e.bg(rgb(color));
                 }
