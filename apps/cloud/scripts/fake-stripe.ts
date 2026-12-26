@@ -235,6 +235,13 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     return Object.assign(invoice, { subtotal, total, amount_due: Math.max(0, total) });
   }
   const NO_DATE = 'You cannot specify `proration_date` when `billing_cycle_anchor=now`';
+  const MANAGED = 'The subscription is managed by the subscription schedule, and updating any cancelation behavior directly is not allowed. Please update the schedule instead.';
+  /** Whether it still has its schedule, which lets go of it only when its last phase is over. */
+  function scheduled(sub: Obj): boolean {
+    const schedule = state.schedules.get(sub.schedule);
+    if (schedule && schedule.phases.length > 1 && Number(schedule.phases.at(-1).end_date) <= now()) { schedule.status = 'released'; sub.schedule = null; }
+    return Boolean(sub.schedule);
+  }
   const applyUpdate = (sub: Obj, priceId: string, at: number) => {
     Object.assign(sub, { pending_update: null, cancel_at_period_end: false, cancel_at: null });
     Object.assign(sub.items.data[0], { price: state.prices.get(priceId), current_period_start: at, current_period_end: addMonth(at) });
@@ -308,7 +315,11 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     const start = Math.max(now(), item.current_period_start + 1), end = addMonth(start);
     item.current_period_start = start; item.current_period_end = end;
     sub.status = 'active';
-    if (sub.schedule) { item.price = state.prices.get(state.schedules.get(sub.schedule)!.phases[1].items[0].price); state.schedules.get(sub.schedule)!.status = 'released'; sub.schedule = null; }
+    if (scheduled(sub)) {
+      const [, next] = state.schedules.get(sub.schedule)!.phases;
+      item.price = state.prices.get(next.items[0].price);
+      Object.assign(next, { start_date: start, end_date: next.duration ? end : start + Number(next.end_date) - Number(next.start_date) });
+    }
     if (!asStripe) {
       await emit('invoice.paid', invoiceFor(sub, 'subscription_cycle', { start, end }, item.price.unit_amount, 'paid'));
       await emit('customer.subscription.updated', sub);
@@ -520,17 +531,18 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         if (form.items) {
           if (sub.status !== 'active' || form.billing_cycle_anchor?.type !== 'now' || form.proration_behavior !== 'always_invoice' || form.payment_behavior !== 'pending_if_incomplete' || !state.prices.has(form.items[0].price)) return error(400, 'the fake changes a plan only this way');
           if (form.proration_date) return error(400, NO_DATE);
+          if (form.cancel_at_period_end !== undefined && scheduled(sub)) return error(400, MANAGED);
           return Response.json(changeNow(sub, form));
         }
         if (form.cancel_at_period_end !== undefined) {
-          if (sub.schedule) return error(400, 'The subscription is managed by a subscription schedule');
+          if (scheduled(sub)) return error(400, MANAGED);
           inBackground(setCancelAtPeriodEnd(sub.id, form.cancel_at_period_end === 'true'));
         }
         return Response.json(sub);
       }
       if (path === '/v1/subscription_schedules' && method === 'POST') {
         const sub = state.subscriptions.get(form.from_subscription), item = sub?.items.data[0];
-        if (!sub || sub.schedule) return error(400, 'no such subscription, or it has a schedule');
+        if (!sub || scheduled(sub)) return error(400, 'no such subscription, or it has a schedule');
         const schedule = { id: id('sub_sched'), object: 'subscription_schedule', subscription: sub.id, status: 'active', end_behavior: 'release', phases: [{ start_date: item.current_period_start, end_date: item.current_period_end, items: [{ price: item.price.id, quantity: 1 }], discounts: [] }] as Obj[] };
         state.schedules.set(schedule.id, schedule); sub.schedule = schedule.id;
         inBackground(emit('customer.subscription.updated', sub));

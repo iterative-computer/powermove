@@ -103,18 +103,24 @@ export async function atPeriodEnd(data: Data, env: CloudflareBindings, payer: Pa
     await tx.update(subscriptions).set({ nextPlan: to && to !== sub.plan ? to : null }).where(eq(subscriptions.id, sub.id));
   });
 }
+/** A subscription that does nothing else when its period ends: Stripe lets nobody end one, or keep it, while it has a schedule. */
+export async function unscheduled(stripe: Stripe, id: string): Promise<Stripe.Subscription> {
+  const sub = await stripe.subscriptions.retrieve(id), schedule = idOf(sub.schedule as string | { id: string } | null);
+  if (schedule) await stripe.subscriptionSchedules.release(schedule);
+  return sub;
+}
 /** Has Stripe do that when the period ends, whatever it was to do until now. */
 async function arrange(env: CloudflareBindings, sub: Sub, to: PlanId | null): Promise<void> {
-  const stripe = stripeClient(env), now = await stripe.subscriptions.retrieve(sub.id), schedule = idOf(now.schedule as string | { id: string } | null);
-  if (schedule) await stripe.subscriptionSchedules.release(schedule);
+  const stripe = stripeClient(env), now = await unscheduled(stripe, sub.id);
   if (now.cancel_at_period_end !== (to === null)) await stripe.subscriptions.update(sub.id, { cancel_at_period_end: to === null });
   if (to && to !== sub.plan) {
     const made = await stripe.subscriptionSchedules.create({ from_subscription: sub.id }), [phase] = made.phases;
     const discounts = (phase!.discounts ?? []).flatMap(({ coupon, discount, promotion_code }) => discount ? { discount: idOf(discount)! } : coupon ? { coupon: idOf(coupon)! } : promotion_code ? { promotion_code: idOf(promotion_code)! } : []);
     const kept = { ...(discounts.length && { discounts }), proration_behavior: 'none' as const };
+    // The smaller plan's part is over in a minute, and with it the schedule. The plan goes on by itself, and can be changed.
     await stripe.subscriptionSchedules.update(made.id, {
       end_behavior: 'release', proration_behavior: 'none',
-      phases: [{ ...kept, items: [{ price: idOf(phase!.items[0]!.price)!, quantity: 1 }], start_date: phase!.start_date, end_date: phase!.end_date }, { ...kept, items: [{ price: priceFor(env, planById(to)), quantity: 1 }], duration: { interval: 'month', interval_count: 1 } }],
+      phases: [{ ...kept, items: [{ price: idOf(phase!.items[0]!.price)!, quantity: 1 }], start_date: phase!.start_date, end_date: phase!.end_date }, { ...kept, items: [{ price: priceFor(env, planById(to)), quantity: 1 }], start_date: phase!.end_date, end_date: phase!.end_date + 60 }],
     });
   }
 }

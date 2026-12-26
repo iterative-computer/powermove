@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
-import { withData } from './db';
+import { setClock, withData } from './db';
 import { answer, billing, checkout, invoiceOf, later, pay, selling, signer, stack, state, subscribe, team, unheard, type Stack } from './billing-helpers';
 import { seedSession } from './helpers';
 import { creditLedger, subscriptions } from '../src/db/schema';
@@ -93,7 +93,7 @@ test('a payment that needs the bank changes nothing until it is made, and one gi
 })));
 
 test('moving down, and ending the plan, wait for the period; each undoes the other, and nothing is charged for either', () => withData(async (data) => selling(async () => {
-  const { s } = await opened(data);
+  const { s, sign, subject } = await opened(data);
   try {
     const { subscriptionId } = await subscribe(s, 'aero'), invoices = s.stripe.state.invoices.size;
     const to = async (plan: string | null) => { expect(await (await s.request('/v2/billing/plan', { json: { plan } })).json()).toEqual({ state: 'done' } as never); const now = await billing(s); return [now.plan.id, now.nextPlan, now.cancelAtPeriodEnd, now.credits.included]; };
@@ -109,7 +109,12 @@ test('moving down, and ending the plan, wait for the period; each undoes the oth
     expect([now.plan.id, now.nextPlan, now.credits.included]).toEqual(['aerolite', null, 1000]);
     // Moving up takes a yes to an amount.
     expect(await answer(await s.request('/v2/billing/plan', { json: { plan: 'aero' } }))).toEqual([409, 'changed']);
-  } finally { await s.stop(); }
+    // Soon after it can be changed again: up, or to end.
+    await setClock(data, new Date(Date.now() + 120_000));
+    const shown = await quote(s, 'aero');
+    expect(await (await s.request('/v2/billing/plan', { json: { plan: 'aero', quote: shown.quote } }, { ...s.user.headers, ...await sign('change_plan', subject(shown.dueCents)) })).json()).toEqual({ state: 'done' } as never);
+    expect((await billing(s)).credits.included).toBe(2000);
+  } finally { await setClock(data); await s.stop(); }
 })));
 
 test('only the cardholder changes a plan; one without members needs them gone; one that failed to pay can only end', () => withData(async (data) => selling(async () => {
