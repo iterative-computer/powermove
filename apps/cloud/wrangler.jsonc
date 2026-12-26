@@ -2,15 +2,16 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "powermove-cloud",
   "main": "src/index.ts",
-  // Runs before every deploy, and stops one nobody asked for (scripts/deploy-guard.ts). Staging is wrangler.staging.jsonc;
-  // test/staging-config.test.ts holds the two together: the same bindings and vars, and nothing shared.
-  "build": { "command": "bun scripts/deploy-guard.ts production" },
+  // Runs before every deploy, and stops one nobody asked for.
+  "build": { "command": "bun scripts/deploy-guard.ts" },
   "workers_dev": false,
   "preview_urls": false,
   "routes": [{ "pattern": "cloud.trypowermove.com", "custom_domain": true }],
   "compatibility_date": "2026-09-01",
   "compatibility_flags": ["nodejs_compat", "enable_request_signal", "durable_object_io_tasks_prevent_eviction"],
   "alias": { "@better-auth/kysely-adapter": "./src/kysely-unavailable.ts" },
+  // Beside its database, and not beside whoever asks: a request asks the database many times, one after the other.
+  "placement": { "region": "aws:us-east-2" },
   "account_id": "98dbb6e46f4901896327e5ff4035d637",
   "r2_buckets": [
     { "binding": "OBJECTS", "bucket_name": "powermove-objects" },
@@ -30,6 +31,7 @@
   "durable_objects": { "bindings": [{ "name": "AERO_CALLS", "class_name": "AeroCall" }, { "name": "LIVE", "class_name": "Live" }] },
   "migrations": [{ "tag": "aero-calls", "new_sqlite_classes": ["AeroCall"] }, { "tag": "live", "new_sqlite_classes": ["Live"] }],
   "triggers": { "crons": ["0 */6 * * *"] },
+  // Staging is wrangler.staging.jsonc; test/staging-config.test.ts holds the two together: the same bindings and vars, and nothing shared.
   // LOCAL_POSTGRES is intentionally unset here. Set it to "1" in .dev.vars only.
   // ADMIN_ORIGIN is the admin panel (apps/admin); web sign-in hands its token back only there.
   "vars": { "ENVIRONMENT": "production", "POSTHOG_HOST": "https://us.i.posthog.com", "STRIPE_PRICE_AEROLITE": "price_1UgIimRoSgKdCfjDZKQ3a3Yc", "STRIPE_PRICE_EXTRA_USAGE": "price_1UhgWQRoSgKdCfjD93lnD0zj", "COMP_COUPONS": "powermove-comp-forever", "AERO_GLOBAL_DAILY_USD": "250", "EMAIL_DAILY_LIMIT": "190", "TURNSTILE_ENABLED": "1", "TURNSTILE_SITE_KEY": "0x4AAAAAAFEFmLgsfY1Hnm3q", "TURNSTILE_CLEARANCE_DAYS": "30", "APP_ORIGIN": "https://cloud.trypowermove.com", "ADMIN_ORIGIN": "https://admin.trypowermove.com", "HANDLE_MAIL_DOMAIN": "users.trypowermove.com", "EMAIL_FROM": "Powermove <sign-in@trypowermove.com>", "MEDIAN_TOOLS_URL": "https://cloud.trypowermove.com/v1/median", "SUPPORT_SITE_URL": "https://iterative-computer.median.website" },

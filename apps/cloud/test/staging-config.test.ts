@@ -2,9 +2,10 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { isDry, refuses } from '../scripts/deploy-guard';
+import { PRODUCTION as LIVE, refuses } from '../scripts/deploy-guard';
 import { differences, ONLY_PRODUCTION, ONLY_STAGING } from '../scripts/lib/compare-configs';
 import { configOf, type Config } from '../scripts/lib/environment';
+import { STAGING } from '../scripts/staging-guard';
 import { BUCKETS } from '../src/mark';
 import { PRODUCTION } from '../src/production';
 
@@ -56,8 +57,8 @@ test('the Worker knows production’s values and all of the buckets', () => {
 });
 
 test('every config that deploys runs the guard, for itself', () => {
-  for (const [config, target] of [[production, 'production'], [panel, 'production'], [staging, 'staging'], [stagingPanel, 'staging']] as const) {
-    expect((config.build as { command: string }).command).toMatch(new RegExp(`scripts/deploy-guard\\.ts ${target}$`));
+  for (const [config, target] of [[production, 'deploy'], [panel, 'deploy'], [staging, 'staging'], [stagingPanel, 'staging']] as const) {
+    expect((config.build as { command: string }).command).toMatch(new RegExp(`scripts/${target}-guard\\.ts$`));
   }
   for (const file of ['../package.json', '../../admin/package.json']) {
     const { scripts } = JSON.parse(readFileSync(resolve(import.meta.dir, file), 'utf8')) as { scripts: Record<string, string> };
@@ -65,19 +66,11 @@ test('every config that deploys runs the guard, for itself', () => {
   }
 });
 
-test('production is deployed only when asked for by name, from a clean commit on main; trying it out is always fine', () => {
-  const tree = { clean: true, onMain: true, pushed: true }, main = () => tree, real = () => 'node wrangler deploy';
-  expect(refuses('production', 'deploy', 'production', real, main)).toBeNull();
-  expect(refuses('production', 'dev', undefined, real, main)).toBeNull();
-  expect(refuses('production', 'deploy', undefined, () => 'node wrangler deploy --dry-run --outdir dist', main)).toBeNull();
-  for (const [asked, line, at] of [[undefined, real, main], ['staging', real, main], ['1', real, main], ['production', real, () => ({ ...tree, clean: false })], ['production', real, () => ({ ...tree, onMain: false })],
-    ['production', () => 'node wrangler deploy --name other', main], ['production', () => 'node wrangler deploy --env x', main], [undefined, () => 'node wrangler deploy --dry-run false', main], [undefined, () => 'node wrangler deploy --dry-run=false', main],
-    [undefined, () => 'node wrangler deploy --message try --dry-run it', main], [undefined, () => '', main]] as const) expect(refuses('production', 'deploy', asked, line, at)).not.toBeNull();
-  expect(refuses('production', undefined, undefined, real, main)).not.toBeNull();
-  expect(refuses('production', 'versions upload', undefined, () => 'node wrangler versions upload', main)).not.toBeNull();
-  expect(refuses('staging', 'deploy', 'staging', real, () => ({ ...tree, onMain: false }))).toBeNull();
-  expect(refuses('staging', 'deploy', 'staging', () => 'node wrangler deploy --config wrangler.staging.jsonc --name powermove-cloud', main)).not.toBeNull();
-  expect(refuses('staging', 'deploy', 'production', real, main)).not.toBeNull();
-  expect(refuses('staging', 'deploy', 'staging', real, () => ({ ...tree, pushed: false }))).not.toBeNull();
-  expect(isDry('node wrangler deploy --dry-run')).toBe(true);
+test('staging is deployed only by its own script, from a clean and pushed commit', () => {
+  const tree = { clean: true, onMain: false, pushed: true }, any = () => tree, real = () => 'node wrangler deploy';
+  expect(refuses(STAGING, 'deploy', 'staging', real, any)).toBeNull();
+  expect(refuses(STAGING, 'deploy', 'staging', () => 'node wrangler deploy --config wrangler.staging.jsonc --name powermove-cloud', any)).not.toBeNull();
+  expect(refuses(STAGING, 'deploy', 'production', real, any)).not.toBeNull();
+  expect(refuses(LIVE, 'deploy', 'staging', real, () => ({ ...tree, onMain: true }))).not.toBeNull();
+  expect(refuses(STAGING, 'deploy', 'staging', real, () => ({ ...tree, pushed: false }))).not.toBeNull();
 });

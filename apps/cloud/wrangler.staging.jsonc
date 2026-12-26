@@ -5,7 +5,7 @@
   // added to one of the two files belongs in the other too, under a name and number of its own (test/staging-config.test.ts).
   "name": "powermove-cloud-staging",
   "main": "src/index.ts",
-  "build": { "command": "bun scripts/deploy-guard.ts staging" },
+  "build": { "command": "bun scripts/staging-guard.ts" },
   // On the account's workers.dev host: no route and no cookie on production's domain.
   "workers_dev": true,
   "preview_urls": false,
