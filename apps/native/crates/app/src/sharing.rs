@@ -366,7 +366,7 @@ pub fn look_at_all(cx: &mut App) {
     if editors.iter().any(|editor| editor.read(cx).home) {
         crate::collab::refresh_if_old(cx);
     }
-    if editors.iter().any(|editor| editor.read(cx).shows_workspaces()) {
+    if editors.iter().any(|editor| editor.read(cx).shows_cloud_page()) {
         crate::collab::settings::refresh_if_old(cx);
     }
     for editor in editors {

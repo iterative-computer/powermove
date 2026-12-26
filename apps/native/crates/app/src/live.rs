@@ -94,7 +94,7 @@ fn look(heard: &BTreeSet<Heard>, cx: &mut App) {
     let (mut home, mut settings) = (false, false);
     for editor in &editors {
         editor.update(cx, |editor, cx| {
-            (home, settings) = (home || editor.home, settings || editor.shows_workspaces());
+            (home, settings) = (home || editor.home, settings || editor.shows_cloud_page());
             let open = || editor.cloud_link().project.is_some_and(|id| heard.contains(&Heard::Project(id.to_string())));
             if all || project && open() {
                 editor.look_again(cx);

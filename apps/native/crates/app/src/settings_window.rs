@@ -15,8 +15,11 @@ pub(crate) fn base_tokens(editor: &pm_design::Tokens) -> pm_design::Tokens {
     pm_shell::theme::hold_still(pm_design::Tokens::new(editor.scheme, editor.accessibility))
 }
 
-/// The section of the workspace a person is in.
-const WORKSPACES: &str = "workspaces";
+/// The sections that show what the cloud has: the workspace a person is in, and
+/// the account's Macs.
+fn from_cloud(section: &str) -> bool {
+    matches!(section, "workspaces" | "account")
+}
 
 thread_local! {
     /// The editor hosting the Settings window.
@@ -399,10 +402,11 @@ impl Controller {
             });
         });
     }
-    /// This editor's Settings window is open on Workspaces.
-    pub(crate) fn shows_workspaces(&self) -> bool {
+    /// This editor's Settings window is open on a page with something the cloud
+    /// has: Workspaces, or Account with its Macs.
+    pub(crate) fn shows_cloud_page(&self) -> bool {
         self.builtins.windows.contains_key("settings")
-            && pm_shell::settings_window::remembered_section().as_deref() == Some(WORKSPACES)
+            && pm_shell::settings_window::remembered_section().is_some_and(|page| from_cloud(&page))
     }
     /// This editor is to host Settings: one another editor hosts closes.
     pub(crate) fn take_settings_from_others(&mut self, cx: &mut Context<Self>) {
@@ -447,7 +451,7 @@ impl Controller {
             self.builtins.settings_history.visit(active);
             // Come to from another page: who is in a workspace and what it
             // has, as they are now.
-            if active == WORKSPACES && pm_shell::settings_window::remembered_section().as_deref() != Some(active) {
+            if from_cloud(active) && pm_shell::settings_window::remembered_section().as_deref() != Some(active) {
                 cx.defer(crate::collab::settings::refresh_if_old);
             }
             pm_shell::settings_window::remember_section(active);
