@@ -1583,3 +1583,89 @@ fn a_composition_an_agent_made_is_not_a_deleted_target() {
     );
     assert_eq!(shown["value"], "Reel, vertical", "{shown}");
 }
+
+/// Imports by naming the revision it was given, as the app's importer does.
+struct Importer;
+impl pm_mcp::services::MediaImporter for Importer {
+    fn import(
+        &self,
+        r: &pm_mcp::services::MediaImport,
+    ) -> pm_mcp::Result<pm_mcp::services::ImportedMedia> {
+        Ok(pm_mcp::services::ImportedMedia {
+            status: "already_available",
+            asset: "still".into(),
+            name: "still.png".into(),
+            kind: "image".into(),
+            width: Some(64.),
+            height: Some(64.),
+            duration: None,
+            has_audio: false,
+            fingerprint: "print".into(),
+            revision: r.frozen.revision,
+            note: None,
+            layer: None,
+            svg_report: None,
+        })
+    }
+}
+/// The person edits while a run works: its next media edit goes through, as
+/// its other edits do, with nothing read in between. Deleting still asks it to
+/// look first.
+#[test]
+fn media_edits_go_on_after_the_persons_own() {
+    let (root, host, actor, mut session, id) = attached_fixture();
+    host.lock().unwrap().media_importer = Some(Arc::new(Importer));
+    user_opacity(&actor, &id, 55.);
+    let imported = ok(session.call("import_media", json!({"path":"/synthetic/still.png"})));
+    assert_eq!(imported["assetId"], "still");
+    user_opacity(&actor, &id, 60.);
+    let folder = ok(session.call("manage_media", json!({"operation":"create_folder","name":"Shots"})));
+    assert!(folder["folderId"].is_string(), "{folder}");
+    user_opacity(&actor, &id, 65.);
+    let refused = session.call("manage_media", json!({"operation":"delete","assetIds":["still"]}));
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("The project changed"), "{refused}");
+    let doc = host.lock().unwrap().read_document(&id).unwrap();
+    assert_eq!(doc["layers"][0]["p"]["opacity"]["v"].as_f64(), Some(65.), "the person's edit stays");
+    session.finish(true).unwrap();
+    drop(session);
+    drop(host);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// An expression that can't work is an error, not a change that did nothing.
+#[test]
+fn a_failing_expression_is_refused_and_leaves_no_trace() {
+    let (root, host, actor, mut session, id) = attached_fixture();
+    let run = |session: &mut McpSession, script: &str| -> Value {
+        let reply = session.call("run_script", json!({"script": script}));
+        serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let opacity = |host: &Arc<Mutex<Automation>>| {
+        host.lock().unwrap().read_document(&id).unwrap()["layers"][0]["p"]["opacity"].clone()
+    };
+    let before = opacity(&host);
+    for (source, why) in [
+        // A name nothing answers to, with the ones that do.
+        ("thisComp.layer('L').opacity", "sample(layerId"),
+        // Known names, no number: it would keep the old value on every frame.
+        ("layer.nothing * 2", "keep its old value"),
+        ("sample('gone', 'opacity', t) + 1", "keep its old value"),
+    ] {
+        let out = run(&mut session, &format!("await pm.properties.expression(pm.ids.layer('L'), 'opacity', {source:?});"));
+        assert_eq!(out["ok"], false, "{source}: {out}");
+        assert!(out.to_string().contains(why), "{source}: {out}");
+        assert_eq!(opacity(&host), before, "{source} rolled back");
+    }
+    let keyed = run(&mut session, "await pm.edit([{ type: 'replace_keyframes', target: pm.ids.layer('L'), path: 'opacity', keyframes: [{ time: 0, value: 1 }], expression: 'nope + 1' }]);");
+    assert!(keyed["ok"] == false && keyed.to_string().contains("nope"), "{keyed}");
+    let good = run(&mut session, "const l = pm.ids.layer('L'); await pm.properties.expression(l, 'opacity', 'value * 0.5 + 0 * sample(\"L\", \"position.x\", t)'); return await pm.properties.get(l, 'opacity');");
+    assert_eq!(good["ok"], true, "{good}");
+    assert!(good["value"]["expression"].is_string() && good["value"].get("error").is_none(), "{good}");
+    session.finish(true).unwrap();
+    drop(session);
+    drop(host);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}
