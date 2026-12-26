@@ -11,7 +11,7 @@ use super::{
     lines::author,
     lock::{EXTENSIONS, FONTS, Lock, canonical},
     media,
-    pull::{Done, Finish, NotHere, Writes, joined, said, settle_fonts, without_locks},
+    pull::{Done, Finish, NotHere, Writes, changing, joined, said, settle_fonts, without_locks},
 };
 use crate::{
     Error, Result,
@@ -24,10 +24,10 @@ use pm_ext_history::ObjectId;
 use pm_kernel::project_merge;
 use pm_model::{Value, shared_tree::{self, Files}};
 use pm_project_history::{
-    BranchId, InCloud, MERGED, ProjectHistory,
+    BranchId, InCloud, MERGED, ProjectHistory, With, Without,
     loads::{List, Says},
     pull::{CROSSED, Pull as Journal},
-    undone::Brought,
+    undone::{Brought, Held},
 };
 use pm_text::project_fonts::{self, FontsLock};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -127,7 +127,7 @@ impl Shared<'_> {
                 Err(Stop::Failed(error)) => return Err(error),
             }
         }
-        Err(Error::Here("The project keeps changing. Try again in a moment.".into()))
+        Err(changing())
     }
 
     fn switch_once(&self, to: &BranchId, answers: &Answers) -> Step<Round> {
@@ -166,18 +166,21 @@ impl Shared<'_> {
         (from, theirs): (&BranchId, ObjectId),
         answers: &Answers,
     ) -> Step<Option<Both>> {
-        let base = self.base(ours, theirs)?;
+        let open = self.mac.open().map_err(Error::Here)?.project;
+        let (into_side, mut from_side) = (self.history.side(ours)?, self.history.side(theirs)?);
+        let undone = self.history.undone_on(from, &open)?;
+        self.history.again(&mut from_side, &undone)?;
+        let (base, without) = self.base(&into_side, &from_side, With::Branch)?;
         let base = base.ok_or_else(|| Error::Here("These two branches have nothing in common.".into()))?;
         if base == theirs {
             return Ok(None);
         }
-        let (name, open) = (self.name_of(from)?, self.mac.open().map_err(Error::Here)?.project);
+        let name = self.name_of(from)?;
         let mut conflicts = Conflicts::default();
         let mut sides = Sides { base: Some(base), ours, theirs };
         let (mut was, mine, mut other) = (self.history.files(base)?, self.readable(ours)?, self.readable(theirs)?);
         // A pull that was undone isn't pulled there; it doesn't take out here
         // what it brought.
-        let undone = self.history.undone_on(from, &open)?;
         if !undone.is_empty() {
             let (mut new, mut had) = (vec![], vec![]);
             for pull in &undone {
@@ -194,7 +197,7 @@ impl Shared<'_> {
             other = self.again(&other, &undone, answers, &mut conflicts)?;
             // As the last merge of the two had it.
             was = self.again(&was, &had, &Answers::default(), &mut Conflicts::default())?;
-            let shown = |files: &Files, of| self.history.commit_merge(files.clone(), [of], None, &self.author(), "Pulled again");
+            let shown = |files: &Files, of| self.history.commit_merge(files.clone(), [of], None, Without::new(), &self.author(), "Pulled again");
             (sides.base, sides.theirs) = (Some(shown(&was, base)?), shown(&other, theirs)?);
         }
         let merged = project_merge::merge(&was, &mine, &other, &answers.project).map_err(media::here)?;
@@ -217,7 +220,7 @@ impl Shared<'_> {
         // The others never see what came before the project was shared.
         let related = self.history.merge_base(ours, theirs)?.is_some();
         let (parents, whole) = if related { (vec![ours, theirs], None) } else { (vec![ours], Some(theirs)) };
-        let to = self.history.commit_merge(files.clone(), parents, whole, &self.author(), &label)?;
+        let to = self.history.commit_merge(files.clone(), parents, whole, without, &self.author(), &label)?;
         if let Some(out) = self.history.taken_out_by(from, &open, to, ours)? {
             let told = format!("{} {into}", out.restore);
             if !self.told()?.contains(&told) {
@@ -250,8 +253,9 @@ impl Shared<'_> {
         let ready = match branch {
             Some(branch) => stage.switch(branch, to, label, writes),
             None => {
-                let before = self.mac.pulled().map_err(Error::Here)?;
-                stage.ready(to, None, label, Brought { before, ..Brought::default() }, writes)
+                let held = Held::by(&self.mac.open().map_err(Error::Here)?.project);
+                let brought = Brought { before: held.pulled, merged: held.merged, ..Brought::default() };
+                stage.ready(to, None, label, brought, writes)
             }
         };
         match ready {
@@ -273,12 +277,19 @@ impl Shared<'_> {
     /// The version what is open was saved as, and what is something else once
     /// that changes.
     pub(super) fn saved(&self) -> Result<(ObjectId, (u64, u64))> {
-        self.loads_follow()?;
-        self.mac.save().map_err(Error::Here)?;
-        self.keep_copies()?;
-        let at = self.mac.open().map_err(Error::Here)?.at;
-        let head = self.history.head()?;
-        Ok((head.ok_or_else(|| Error::Here("Save the project first.".into()))?, at))
+        for _ in 0..TRIES {
+            let held = Held::by(&self.mac.open().map_err(Error::Here)?.project);
+            self.loads_follow()?;
+            self.mac.save().map_err(Error::Here)?;
+            self.keep_copies()?;
+            let open = self.mac.open().map_err(Error::Here)?;
+            if Held::by(&open.project) == held {
+                let head = self.history.head()?;
+                return Ok((head.ok_or_else(|| Error::Here("Save the project first.".into()))?, open.at));
+            }
+            // Undone or redone in between: the newest version may not say so.
+        }
+        Err(changing())
     }
     /// The files of `version`, which this version of the app can open.
     fn readable(&self, version: ObjectId) -> Result<Files> {
@@ -592,16 +603,19 @@ impl Finish<'_, '_> {
             Ok::<_, String>(List { at, lock, label: None })
         };
         let (left, onto_list, to_list) = (list(from)?, list(onto)?, list(pull.to)?);
-        let project = |files: &Files| -> Done<Value> {
-            let mut project = joined(shared, files, &local, &open.project, None, &writes.files).map_err(said)?;
+        let project = |files: &Files, merged: bool| -> Done<Value> {
+            let mut project = joined(shared, files, &local, &open.project, Held::default(), &writes.files).map_err(said)?;
             history.come_back(branch, &mut project).map_err(said)?;
+            if merged {
+                Held { merged: Some(pull.to), ..Held::by(&project) }.put(&mut project);
+            }
             if let (Some(members), Some(crossing)) = (project.as_object_mut(), &pull.crossing) {
                 members.insert(CROSSED, crossing.as_str().into());
             }
             Ok(project)
         };
-        let mut merged = (onto != pull.to).then(|| project(&to)).transpose()?;
-        let opened = project(&there)?;
+        let mut merged = (onto != pull.to).then(|| project(&to, true)).transpose()?;
+        let opened = project(&there, false)?;
         let (leaves, goes) = (Says::by(history.branch().map_err(said)?, &open.project), Says::by(branch.clone(), &opened));
         let into = merged.as_mut().filter(|_| onto_list.lock != to_list.lock).map(|merged| goes.say(merged, &pull.to.to_string()));
         history

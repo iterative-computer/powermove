@@ -549,6 +549,13 @@ fn undoing_a_merge_loads_what_was_there_before_it() {
         p.one.switch("Main");
         assert_eq!(p.one.runs("glow"), Some(glow("Main", "Main's", "")));
         assert_eq!(p.one.locked("Main", "glow"), p.one.runs("glow"));
+        // Merged again, it brings the extension again too.
+        let done = p.one.merge("Short", "Main", &Answers::default());
+        assert!(matches!(done, Pulled::Done(_)), "{done:?}");
+        assert_eq!(p.one.runs("glow").as_ref(), Some(&both));
+        assert_eq!(names(&p.one.project())["b"], if titles { "Short's" } else { "b" });
+        p.one.steps_to(HistoryCall::Undo);
+        assert_eq!(p.one.runs("glow"), Some(glow("Main", "Main's", "")));
     }
 }
 

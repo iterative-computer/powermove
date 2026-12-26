@@ -158,6 +158,12 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
     let main = all.iter().find(|branch| branch.id.is_main()).cloned();
     let open = all.iter().find(|branch| branch.current).map(|branch| branch.name.clone());
     let shared = history.sidecar().is_ok_and(|kept| kept.cloud_project.is_some());
+    // An undone merge isn't merged, saved or not.
+    let now = versions.open().map_err(|e| e.to_string())?;
+    let side = |branch: &Branch| match history.open_side(&now.snapshot).map_err(said)?.filter(|_| branch.current) {
+        Some(open) => Ok(open),
+        None => history.side(branch.newest.id).map_err(said),
+    };
     let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item::new(change, None, true)).collect::<Vec<_>>();
     let one = |branch: Branch| {
         let by = vec![pm_project_history::person(&branch.newest.author).to_owned()];
@@ -165,7 +171,7 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
         let mut one = One { by, new: 0, small: None, two: Compared::new(ratio), against: None, seen: None, branch, only_here, gone: None };
         let (newest, is) = (one.branch.newest.id, one.state());
         if let Some(main) = main.as_ref().filter(|main| main.id != one.branch.id)
-            && let Some(base) = history.merge_base(main.newest.id, newest).map_err(said)?
+            && let Some(base) = history.parted(&side(main)?, &side(&one.branch)?).map_err(said)?
         {
             for author in history.authors(Some(base), newest).map_err(said)?.into_values() {
                 if !one.by.contains(&author) {
@@ -916,6 +922,45 @@ mod tests {
         let done = said(&listed(1, vec![one("Main", "Robin", true, 0), one("Red Titles", "Ana", false, 0)]));
         assert_eq!((done.button.as_deref(), done.other, done.note.as_str()), (Some("Open"), None, "Main has all of it"));
         assert!(done.groups.is_empty());
+    }
+    /// Puts a version in place, and nothing else.
+    struct InPlace(std::path::PathBuf);
+    impl pm_project_history::pull::Steps for InPlace {
+        fn extensions(&mut self, _: &pm_project_history::pull::Pull, _: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn media(&mut self, _: &pm_project_history::pull::Pull, _: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn document(&mut self, _: &pm_project_history::pull::Pull, _: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn save(&mut self, _: &pm_project_history::pull::Pull, _: &std::path::Path) -> Result<pm_project_history::SavedFile, String> {
+            Ok(pm_project_history::SavedFile { path: self.0.clone(), sha256: String::new(), device: 0, inode: 0 })
+        }
+    }
+    #[test]
+    fn a_branch_whose_merge_was_undone_is_offered_again_before_that_is_saved() {
+        use crate::versions::tests::{opened, titles};
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, versions) = opened(dir.path(), &titles("Hello"));
+        let history = versions.history();
+        let from = history.head().unwrap().unwrap();
+        let theirs = pm_model::shared_tree::split(&pm_model::json::parse(&titles("Theirs").to_string()).unwrap()).unwrap().files;
+        let made = |parents: &[ObjectId]| {
+            history.commit_merge(theirs.clone(), parents, None, Default::default(), &pm_project_history::Author::person(None), "Merged").unwrap()
+        };
+        let theirs = made(&[from]);
+        history.make_branch("Short", theirs).unwrap();
+        let new = || read(history, history.branches().unwrap(), &versions, 1.).unwrap().iter().map(|one| one.new).collect::<Vec<_>>();
+        assert_eq!(new(), [0, 1]);
+        // Merged, and undone since: the project says nothing of the merge.
+        let merged = made(&[from, theirs]);
+        history.stage().unwrap().ready(merged, None, "Merged Short", Default::default(), serde_json::Value::Null).unwrap();
+        history.finish(&mut InPlace(dir.path().join("Titles.pmv"))).unwrap();
+        assert_eq!(history.head().unwrap(), Some(merged));
+        assert_eq!(new(), [0, 1]);
+        actor.shutdown();
     }
     #[test]
     fn what_main_changed_too_is_chosen_before_the_branch_merges() {

@@ -159,9 +159,15 @@ impl Hand {
         self.does(WriteBody::Ops(ops.collect()))
     }
     fn does(&self, body: WriteBody) -> bool {
-        let call = Call::Transact { label: Some("Rename".into()), body, expected_revision: None };
+        let reply = self.calls(Call::Transact { label: Some("Rename".into()), body, expected_revision: None });
+        matches!(reply, pm_kernel::Reply::Applied { changed: true, .. })
+    }
+    pub fn undoes(&self) {
+        self.calls(Call::History(HistoryCall::Undo));
+    }
+    fn calls(&self, call: Call) -> pm_kernel::Reply {
         let done = self.kernel.call_blocking(&self.session.project, Request::new(Caller::native(), call));
-        matches!(done.unwrap().reply, pm_kernel::Reply::Applied { changed: true, .. })
+        done.unwrap().reply
     }
     fn saves(&self) {
         let save = self.kernel.prepare_save(self.session.clone(), None).wait().unwrap().unwrap();

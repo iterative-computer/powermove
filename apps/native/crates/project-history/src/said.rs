@@ -1,5 +1,5 @@
-//! What the project said in each version of the pulls it held and of the
-//! version it was brought back to ([`PULLED`], [`RESTORED`]), and which list
+//! What the project said in each version of the pulls and merges it held and of
+//! the version it was brought back to ([`PULLED`], [`MERGED`], [`RESTORED`]), and which list
 //! of extensions it loaded ([`LOADS`]). What is shared doesn't have it, and it stays on this Mac: a line of `said.jsonl` for each
 //! version made since there was something to say, the last one counting. A
 //! branch opens with what its newest version said, and one made from an old
@@ -10,7 +10,7 @@ use crate::{
     past::Past,
     pull::id,
     storage,
-    undone::{PULLED, RESTORED},
+    undone::{MERGED, PULLED, RESTORED},
 };
 use pm_ext_history::repo::Repo;
 use pm_model::Value;
@@ -22,6 +22,8 @@ use std::{collections::HashMap, fs, io::{Read, Seek, SeekFrom, Write}};
 pub(crate) struct Said {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pulled: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restored: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,11 +44,12 @@ struct Line {
 }
 impl Said {
     fn nothing(&self) -> bool {
-        self.pulled.is_none() && self.restored.is_none() && self.loads.is_none() && self.last.is_none()
+        self.pulled.is_none() && self.merged.is_none() && self.restored.is_none() && self.loads.is_none() && self.last.is_none()
     }
     pub fn of(&self, member: &str) -> Option<&String> {
         match member {
             PULLED => self.pulled.as_ref(),
+            MERGED => self.merged.as_ref(),
             RESTORED => self.restored.as_ref(),
             _ => self.loads.as_ref(),
         }
@@ -59,6 +62,7 @@ impl ProjectHistory {
         let of = |member: &str| project.get(member).and_then(Value::as_str).map(str::to_owned);
         Ok(Said {
             pulled: of(PULLED),
+            merged: of(MERGED),
             restored: of(RESTORED),
             loads: of(LOADS),
             last: self.pulls()?.last().map(|pull| pull.to),
