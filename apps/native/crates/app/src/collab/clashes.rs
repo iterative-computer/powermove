@@ -78,7 +78,7 @@ impl Asks {
     pub(super) fn name(&mut self, naming: &Naming) {
         self.whose = self.authors.iter().map(|authors| naming.of(authors)).collect();
         let names: Vec<String> = naming.by.iter().map(|one| one.name.clone()).collect();
-        self.between = Some(Between::people(&names));
+        self.between = Some(naming.branches.as_ref().map_or_else(|| Between::people(&names), Between::branches));
         self.heading = naming.branches.is_some().then_some("Both changed");
     }
     /// The next one nothing was chosen for, from the `at`th on.

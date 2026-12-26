@@ -962,8 +962,13 @@ impl Controller {
     pub(super) fn ask_in_sheet(&mut self, ask: Ask, asked: Asked, told: Told, cx: &mut Context<Self>) {
         let Question::Conflicts(conflicts) = &asked.question else { return };
         let (at, this, clashes) = (self.at(), cx.entity().downgrade(), asking::clashes(conflicts));
-        let who = self.sharing_state(cx).map(|state| state.behind.by).unwrap_or_default();
-        let between = Between::people(&who.iter().map(|who| who.name.clone()).collect::<Vec<_>>());
+        let between = self.merges(&ask).map_or_else(
+            || {
+                let who = self.sharing_state(cx).map(|state| state.behind.by).unwrap_or_default();
+                Between::people(&who.into_iter().map(|who| who.name).collect::<Vec<_>>())
+            },
+            |branches| Between::branches(&branches),
+        );
         cx.defer(move |cx| {
             conflict_sheet::open(clashes, &between, &at, cx, move |settled, cx| {
                 let _ = this.update(cx, |v, cx| match settled {
