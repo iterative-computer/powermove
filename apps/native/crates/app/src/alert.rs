@@ -165,10 +165,10 @@ impl<A: Clone + 'static> Alert<A> {
             button.setKeyEquivalentModifierMask(modifiers);
             button.setHasDestructiveAction(b.destructive);
             if b.destructive && dark {
-                // Its red words on a dim red can hardly be read there: white
-                // on the whole red, as a primary button's tint is.
-                button.setBezelColor(Some(&NSColor::systemRedColor()));
-                button.setTintProminence(NSTintProminence::Primary);
+                // Its red words on a dim red can hardly be read there: the
+                // brighter red, on a ground as quiet as Cancel's.
+                button.setTintProminence(NSTintProminence::Secondary);
+                button.setContentTintColor(Some(&NSColor::systemRedColor()));
             }
             // A default with its own key (a Cancel that is the default) takes
             // Return as the window's default cell.
