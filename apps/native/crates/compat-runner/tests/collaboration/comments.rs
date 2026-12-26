@@ -206,6 +206,43 @@ fn a_file_that_is_here_already_is_found_for_another_comment() {
     assert_eq!(p.two.reads("three"), [("frame.png".to_owned(), Some("a still".to_owned()))]);
 }
 
+/// Footage that so far plays from a small copy, which the person meanwhile
+/// put with a comment of their own: it is here, so it plays whole.
+#[test]
+fn footage_that_is_here_with_a_comment_plays_whole() {
+    let p = pair("film", &[layer("a", None)], |_| {});
+    let (linked, kept) = ("film one, all of it", "film two, kept by the app");
+    let path = p.sam.0.path().join("linked.mov");
+    fs::write(&path, linked).unwrap();
+    let retained = |mac: &MacAt| mac.profile().join("media/retained").join(hash(kept.as_bytes()));
+    fs::create_dir_all(retained(&p.sam).parent().unwrap()).unwrap();
+    fs::write(retained(&p.sam), kept).unwrap();
+    p.one.brings(&[&path], &[kept.as_bytes()]);
+    p.one.edit(|project| {
+        project["assets"]["linked"] =
+            json!({ "id": "linked", "name": "linked.mov", "kind": "video", "sourcePath": path, "size": linked.len() });
+        project["assets"]["kept"] =
+            json!({ "id": "kept", "name": "kept.mov", "kind": "video", "originalVersion": "v1" });
+        project["nativeMediaVersions"] = json!({
+            "version": 1, "baselines": {}, "owners": {},
+            "originals": { "v1": { "sha256": hash(kept.as_bytes()), "length": kept.len(), "mime": "video/quicktime" } },
+        });
+    });
+    p.one.push();
+    p.two.pull();
+    let there = || {
+        let path = p.two.project()["assets"]["linked"]["sourcePath"].as_str().unwrap().to_owned();
+        (fs::read_to_string(path).ok(), fs::read_to_string(retained(&p.ada)).ok())
+    };
+    assert_eq!(there(), (None, None));
+    p.two.comments("mine", &[p.ada.attaches("mine", "one.mov", linked), p.ada.attaches("mine", "two.mov", kept)]);
+    p.two.push();
+    let rest = || p.two.shared(|shared| shared.fetch_rest(&BTreeSet::new())).unwrap();
+    assert_eq!(rest(), []);
+    assert_eq!(there(), (Some(linked.into()), Some(kept.into())));
+    assert_eq!(rest(), []);
+}
+
 /// One an agent, or a project file from elsewhere, put with a comment.
 #[test]
 fn a_file_nobody_here_attached_is_asked_about_once() {
