@@ -1,0 +1,43 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Powermove Cloud's staging: a second Worker that shares nothing with production's (wrangler.jsonc). Deployed only by
+  // scripts/staging at the top of the repository, which fills in the empty vars from this Mac's staging folder. A binding or var
+  // added to one of the two files belongs in the other too, under a name and number of its own (test/staging-config.test.ts).
+  "name": "powermove-cloud-staging",
+  "main": "src/index.ts",
+  "build": { "command": "bun scripts/deploy-guard.ts staging" },
+  // On the account's workers.dev host: no route and no cookie on production's domain.
+  "workers_dev": true,
+  "preview_urls": false,
+  "compatibility_date": "2026-09-01",
+  "compatibility_flags": ["nodejs_compat", "enable_request_signal", "durable_object_io_tasks_prevent_eviction"],
+  "alias": { "@better-auth/kysely-adapter": "./src/kysely-unavailable.ts" },
+  "account_id": "98dbb6e46f4901896327e5ff4035d637",
+  "r2_buckets": [
+    { "binding": "OBJECTS", "bucket_name": "powermove-staging-objects" },
+    { "binding": "TARS", "bucket_name": "powermove-staging-tars" },
+    { "binding": "ICONS", "bucket_name": "powermove-staging-icons" },
+    { "binding": "MEDIA", "bucket_name": "powermove-staging-media" },
+    // The app's updates (src/staging.ts). Production's come from GitHub.
+    { "binding": "UPDATES", "bucket_name": "powermove-staging-updates" }
+  ],
+  // Cloudflare sends for one domain only, and its daily quota is the account's: staging has an address of its own there and
+  // few messages, which with production's own limit stay within it.
+  "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["staging@trypowermove.com"] }],
+  // The numbers are the account's: with production's, the two would count against one limit.
+  "unsafe": { "bindings": [
+    { "name": "RL_UPLOAD", "type": "ratelimit", "namespace_id": "9001", "simple": { "limit": 60, "period": 60 } },
+    { "name": "RL_AUTH", "type": "ratelimit", "namespace_id": "9002", "simple": { "limit": 10, "period": 60 } },
+    { "name": "RL_ADMIN", "type": "ratelimit", "namespace_id": "9003", "simple": { "limit": 120, "period": 60 } },
+    { "name": "RL_AERO", "type": "ratelimit", "namespace_id": "9004", "simple": { "limit": 120, "period": 60 } },
+    { "name": "RL_STORE", "type": "ratelimit", "namespace_id": "9005", "simple": { "limit": 1200, "period": 60 } },
+    { "name": "RL_SYNC", "type": "ratelimit", "namespace_id": "9006", "simple": { "limit": 1200, "period": 60 } }
+  ] },
+  "durable_objects": { "bindings": [{ "name": "AERO_CALLS", "class_name": "AeroCall" }, { "name": "LIVE", "class_name": "Live" }] },
+  "migrations": [{ "tag": "aero-calls", "new_sqlite_classes": ["AeroCall"] }, { "tag": "live", "new_sqlite_classes": ["Live"] }],
+  // Its database sleeps when nobody uses it, and each run wakes it: no more often than production's. `staging:billing … sweep`
+  // runs it now.
+  "triggers": { "crons": ["30 */6 * * *"] },
+  "vars": { "ENVIRONMENT": "staging", "POSTHOG_HOST": "", "STRIPE_PRICE_AEROLITE": "", "STRIPE_PRICE_AERO": "", "STRIPE_PRICE_EXTRA_USAGE": "", "STRIPE_PRICE_STORAGE": "", "STRIPE_PORTAL": "", "STORAGE_REMOVAL": "1", "COMP_COUPONS": "powermove-staging-comp", "AERO_GLOBAL_DAILY_USD": "5", "EMAIL_DAILY_LIMIT": "10", "TURNSTILE_ENABLED": "1", "TURNSTILE_SITE_KEY": "", "TURNSTILE_CLEARANCE_DAYS": "30", "APP_ORIGIN": "", "ADMIN_ORIGIN": "", "HANDLE_MAIL_DOMAIN": "users.powermove-staging.invalid", "EMAIL_FROM": "Powermove Staging <staging@trypowermove.com>", "MEDIAN_TOOLS_URL": "", "SUPPORT_SITE_URL": "", "COMMIT": "", "BUILD": "", "DEPLOYED_AT": "" },
+  "observability": { "enabled": true, "redact_query_string": true }
+}

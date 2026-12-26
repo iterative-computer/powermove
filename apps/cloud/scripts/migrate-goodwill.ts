@@ -7,8 +7,9 @@
 import { localData } from '../src/db/client';
 import { migrateGoodwill } from '../src/billing/ledger';
 import { parsePricing } from '../src/aero/pricing';
+import { database } from './lib/environment';
 
-const databaseUrl = process.env.DATABASE_URL;
+const databaseUrl = await database();
 const pricing = parsePricing(process.env.AERO_PRICING);
 if (!databaseUrl || !pricing) {
   console.error('Usage: DATABASE_URL=… AERO_PRICING=… bun scripts/migrate-goodwill.ts');

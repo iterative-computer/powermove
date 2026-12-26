@@ -1,9 +1,10 @@
 import { and, desc, eq, gte, inArray, isNull, like, lt, notInArray, sql } from 'drizzle-orm';
 import { memberOf } from '../access';
+import { creditUnit } from '../aero/pricing';
 import type { Db } from '../db/client';
 import { outer } from '../db/list';
 import { billingReversals, creditLedger, extraUsagePauses, subscriptions } from '../db/schema';
-import { PLANS, isPlanId, planById } from './plans';
+import { isPlanId, planById, plansForSale } from './plans';
 
 export type Status = 'active' | 'past_due' | 'canceled';
 /** Stripe's subscription statuses as the app sees them. `incomplete` (Checkout not paid yet) is no plan. */
@@ -98,9 +99,9 @@ export interface BillingState {
 
 const day = (date: Date) => date.toISOString().slice(0, 10);
 
-/** `unit` is one credit in nano-USD; null (no usable pricing) shows every credit figure as zero. */
-export async function billingState(db: Db, workspaceId: string, unit: number | null, now = new Date()): Promise<BillingState> {
-  const plans = PLANS.filter(plan => plan.forSale).map(({ id, name, priceCents, credits }) => ({ id, name, priceCents, credits }));
+/** Without usable pricing every credit figure is zero. */
+export async function billingState(db: Db, env: CloudflareBindings, workspaceId: string, now = new Date()): Promise<BillingState> {
+  const unit = creditUnit(env), plans = plansForSale(env).map(({ id, name, priceCents, credits }) => ({ id, name, priceCents, credits }));
   const sub = await currentSubscription(db, workspaceId);
   const status = sub ? publicStatus(sub.status) : null;
   const extraLeft = unit === null ? 0 : Math.max(0, Math.floor((await extraBalance(db, workspaceId, unit)).remainingNano / unit));

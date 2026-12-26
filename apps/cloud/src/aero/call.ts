@@ -17,6 +17,7 @@ import { endpointFor, languageModel } from './providers';
 import { ChatRequest, UnsupportedRequest, invalidRequest, prepare } from './translate';
 import { ChunkEncoder } from './sse';
 import { V2Error, v2Body } from '../v2-error';
+import { refusal } from '../mark';
 import { productionProblems } from '../production';
 import { emitter } from '../telemetry';
 import { priced, pricingOf } from './pricing';
@@ -196,6 +197,7 @@ export class AeroCall {
     if (!await this.ctx.storage.get('call') && !await this.ctx.storage.get('intent')) return;
     const data = this.data(this.env);
     try {
+      if ((await refusal(this.env, data)).length) throw new V2Error(503, 'misconfigured');
       await settleStored(this.ctx.storage, data, pricingOf(this.env), emitter(this.env, (promise) => this.ctx.waitUntil?.(promise)));
     } catch (error) {
       console.error('aero settle retry', (error as Error)?.name ?? 'unknown');

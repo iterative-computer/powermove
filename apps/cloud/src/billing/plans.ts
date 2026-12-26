@@ -1,5 +1,7 @@
 /* The plans the website lists (apps/www/src/lib/Pricing.svelte). Free is the absence of a plan: no credits.
    `forSale`: offered and bought now. Aero isn't yet (owner, 2026-11-26); its subscriptions, if any, still resolve. */
+import { isStaging } from '../production';
+
 export type PlanId = 'aerolite' | 'aero';
 /** `lookupKey` is only what stripe-setup names the price it creates; the Worker never resolves a plan by it. */
 export interface Plan { id: PlanId; name: string; priceCents: number; credits: number; lookupKey: string; envPrice: 'STRIPE_PRICE_AEROLITE' | 'STRIPE_PRICE_AERO'; forSale: boolean; includes: Includes }
@@ -15,7 +17,9 @@ export const PLANS: readonly Plan[] = [
     customer may add 1 TB; past 10 TB they talk to us. */
 export const EXTRA_STORAGE = { centsPerGb: 2.5, stepCents: 500, lookupKey: 'powermove_storage_500', newBytes: 1000 * GB, mostBytes: 10_000 * GB } as const;
 export const isPlanId = (value: unknown): value is PlanId => PLANS.some(plan => plan.id === value);
-export const isForSale = (value: unknown): value is PlanId => PLANS.some(plan => plan.id === value && plan.forSale);
+/** What is offered and bought: staging sells every plan, as it will be. */
+export const plansForSale = (env: CloudflareBindings) => PLANS.filter(plan => plan.forSale || isStaging(env));
+export const isForSale = (env: CloudflareBindings, value: unknown): value is PlanId => plansForSale(env).some(plan => plan.id === value);
 export const planById = (id: PlanId): Plan => PLANS.find(plan => plan.id === id)!;
 
 /** The plan a Stripe price sells: only by the exact price id configured for it (STRIPE_PRICE_*). Lookup keys and

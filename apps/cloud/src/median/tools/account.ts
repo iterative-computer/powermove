@@ -41,7 +41,7 @@ export function accountTools(data: Data, env: CloudflareBindings) {
           const providers = await data.db.select({ provider: accounts.providerId }).from(accounts).where(eq(accounts.userId, found.id));
           const [devices] = await data.db.select({ n: count() }).from(session).where(and(eq(session.userId, found.id), gt(session.expiresAt, new Date())));
           const [blocked] = await data.db.select({ at: aeroBlocks.createdAt }).from(aeroBlocks).where(eq(aeroBlocks.userId, found.id)).limit(1);
-          const state = await billingState(data.db, found.workspaceId, creditUnit(env));
+          const state = await billingState(data.db, env, found.workspaceId);
           return {
             known: true,
             email: found.email,
@@ -60,7 +60,7 @@ export function accountTools(data: Data, env: CloudflareBindings) {
             aeroPausedForReview: Boolean(blocked),
             plansForSale: state.plans,
             otherWorkspaces: await Promise.all((await otherWorkspaces(data.db, found.id)).map(async (one) => {
-              const its = await billingState(data.db, one.id, creditUnit(env));
+              const its = await billingState(data.db, env, one.id);
               return { ...one, plan: its.plan?.name ?? 'Free', status: its.status, ...(one.role === 'owner' && { cancelAtPeriodEnd: its.cancelAtPeriodEnd, periodEnd: its.period?.end ?? null, credits: its.credits, extraUsage: await extraUsage(one.id, its), storage: await storage(one.id, found.id) }) };
             })),
           };

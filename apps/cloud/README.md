@@ -325,6 +325,38 @@ while any development setting is present or a required one is missing
    tools with Median (otherwise the manifest Median holds drifts from the code) and checks that anonymous and
    wrong-key requests get 401 with no tool names. Mallo's knowledge lives in `docs/support` (`bun docs/support/sync.ts`).
 
+## Deploying
+
+`bun run deploy:production`, here and in `apps/admin`, from a clean commit that is on `origin/main`. Nothing else deploys
+production: wrangler runs `scripts/deploy-guard.ts` before every deploy and version upload, and it refuses a plain
+`wrangler deploy`, uncommitted changes, any other commit, and a flag that points the Worker somewhere else. Dry runs and
+`wrangler dev` go on. The guard can't see what wrangler does without a build (`secret put`, `rollback`, `versions deploy`),
+and a checkout from before it has none.
+
+## Staging
+
+A second Powermove Cloud to try things on, for the people who make it. It shares nothing with production: its own Worker
+(`wrangler.staging.jsonc`), database, buckets, Stripe sandbox, keys and app (“Powermove Staging”). `scripts/staging` at the
+top of the repository deploys it.
+
+- **Marks.** Staging's database (`powermove_environment.mark`) and each of its buckets (`.powermove-environment`) say whose
+  they are. Staging serves nothing unless all of them say staging, production serves nothing if any of them does, and
+  every script here that is given a database asks first (`src/mark.ts`). Production's carry no mark.
+- **Settings.** `src/production.ts` refuses a live Stripe key, or any id or address of production's, on staging, and
+  anything of staging's on production. `scripts/lib/compare-configs.ts` holds the two wrangler configs against each other:
+  a binding or var added to one belongs in the other, with a name of its own, or on its list of exceptions.
+- **People.** Only the addresses in the `STAGING_PEOPLE` secret get an account, a session or mail; `name+anything@` counts as
+  `name@`. Without a session everything is closed but the list in `src/staging.ts`; a new route is closed until it is there.
+- **Scripts.** `PM_ENVIRONMENT=staging` makes a script staging's. Its keys then come from one folder on the Mac that runs it
+  (`PM_STAGING_SECRETS`), never from the shell, and it checks that the database isn't on production's server and that the
+  Stripe key is the sandbox's: `staging:mark`, `staging:deploy`, `staging:reset`, `staging:billing` (renewals, declined cards
+  and the end of a plan, now instead of next month), and `migrate`, `stripe-setup`, `grant-admin`, `billing-check`.
+- **It sleeps.** Its database is paid for by the hour it is awake, so nothing asks it regularly but the six-hourly run, and a
+  request without a session is refused before it is asked.
+
+One on your own machine, beside the usual local stack:
+`PM_ENVIRONMENT=staging PM_CLOUD_STACK=staging PM_CLOUD_PORT_BASE=54420 bun run local:billing`.
+
 ## Production provisioning
 
 Cloudflare provisioned on 2026-09-26 in **Motioner** (`98dbb6e46f4901896327e5ff4035d637`):
@@ -375,7 +407,7 @@ The source was merged without squashing. No desktop release tag or app build
 was triggered. Provisioning the backend does not publish a desktop update.
 
 No workflow migrates or deploys the backend. By hand, one person at a time, before the app release that needs it: tests,
-`bun run db:migrate` on the direct Neon connection, `bun run deploy`, then the Worker and Store health checks. Migrations and
+`bun run db:migrate` on the direct Neon connection, `bun run deploy:production` (see below), then the Worker and Store health checks. Migrations and
 API changes must stay compatible with already-installed clients and with the Worker that is still serving; nothing rolls
 them back.
 
@@ -398,7 +430,7 @@ Remaining setup reference (skip resources already listed above):
 7. **Secrets** (`bunx wrangler secret put <NAME>`), never in `vars` or git:
    `DATABASE_URL`, `BETTER_AUTH_SECRET` (≥ 32 random chars),
    `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`.
-8. **Deploy** `bun run deploy`, then `curl https://cloud.trypowermove.com/health`.
+8. **Deploy** `bun run deploy:production`, then `curl https://cloud.trypowermove.com/health`.
 9. **The first admin.** Sign in once (desktop or admin panel) with the
    account, then run `bun scripts/grant-admin.ts <email>` with the direct
    `DATABASE_URL` (see Admins below).

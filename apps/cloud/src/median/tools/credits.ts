@@ -24,7 +24,7 @@ export function creditTools(data: Data, env: CloudflareBindings) {
           const account = await accountOf(data.db, context, workspace);
           if (!account) return UNKNOWN;
           const unit = creditUnit(env);
-          const state = await billingState(data.db, account.workspaceId, unit);
+          const state = await billingState(data.db, env, account.workspaceId);
           if (!state.period || unit === null) return { known: true, plan: state.plan?.name ?? 'Free', credits: state.credits, extraUsage: state.extra, days: [], requests: [] };
           const rows = await data.db.select({
             at: creditLedger.createdAt, model: creditLedger.model, kind: creditLedger.kind, cost: creditLedger.costNanoUsd, hold: creditLedger.holdNanoUsd, extra: creditLedger.extraNanoUsd,
