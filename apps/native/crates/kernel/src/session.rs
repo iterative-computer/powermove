@@ -3735,7 +3735,7 @@ impl Kernel {
     fn log_unrecorded(&mut self, settled: &project_io::Settled) {
         for path in &settled.unrecorded {
             self.log(format!(
-                "A file a save left beside a project is not named by any save's record and                  was left as it is: {}",
+                "A file a save left beside a project is not named by any save's record and was left as it is: {}",
                 path.display()
             ));
         }
