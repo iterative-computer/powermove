@@ -512,6 +512,10 @@ impl ProjectHistory {
         Ok(root)
     }
 
+    /// Whether this Mac has a version, which another may only name.
+    pub fn has(&self, commit: ObjectId) -> Result<bool> {
+        Ok(self.existing()?.has(commit))
+    }
     pub fn version(&self, commit: ObjectId) -> Result<Version> {
         Ok(self.existing()?.version(commit)?)
     }

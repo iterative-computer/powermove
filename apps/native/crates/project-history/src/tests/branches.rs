@@ -501,6 +501,13 @@ struct Any {
     said: BTreeSet<ObjectId>,
     /// What it says it holds beside its parents.
     holds: BTreeSet<ObjectId>,
+    /// What it says again: its parents say it only for a merge, and it has
+    /// that without the merge too.
+    again: BTreeSet<ObjectId>,
+    /// By the parents alone.
+    parents: BTreeSet<ObjectId>,
+    /// But for what merges took in.
+    unmerged: BTreeSet<ObjectId>,
 }
 
 /// Whatever became of them, two versions have in common the newest ones both
@@ -515,14 +522,15 @@ fn what_two_versions_have_in_common_is_every_newest_one() {
     };
     s.saves("one");
     let repo = s.history.existing().unwrap();
-    let (mut several, mut away) = (0, 0);
+    let (mut several, mut away, mut again) = (0, 0, 0);
     for round in 0..20 {
         let mut made: Vec<Any> = vec![];
         for n in 0..14 {
             // Some never got to this Mac.
             if n > 0 && any(5) == 0 {
                 let id = ObjectId::from_hex(format!("{:040x}", round * 100 + n + 1).as_bytes()).unwrap();
-                made.push(Any { id, all: [id].into(), said: [id].into(), holds: [].into() });
+                let [all, said, parents, unmerged] = [(); 4].map(|()| BTreeSet::from([id]));
+                made.push(Any { id, all, said, holds: [].into(), again: [].into(), parents, unmerged });
                 continue;
             }
             let of = |id: ObjectId| made.iter().find(|one| one.id == id).unwrap();
@@ -535,7 +543,12 @@ fn what_two_versions_have_in_common_is_every_newest_one() {
             let mut all: BTreeSet<_> = parents.iter().flat_map(|id| of(*id).all.clone()).collect();
             all.extend(whole.iter().flat_map(|whole| whole.all.clone()));
             let (parents, text) = (Vec::from_iter(parents), format!("{round} {n}"));
-            let mut holds = BTreeSet::new();
+            let by = |of: fn(&Any) -> &BTreeSet<ObjectId>| -> BTreeSet<_> {
+                made.iter().filter(|one| parents.contains(&one.id)).flat_map(|one| of(one).clone()).collect()
+            };
+            let (by_parents, own) = (by(|one| &one.parents), by(|one| &one.unmerged));
+            let (mut holds, mut anew) = (BTreeSet::new(), BTreeSet::new());
+            let mut unmerged = parents.first().map_or(BTreeSet::new(), |id| of(*id).unmerged.clone());
             let id = match whole {
                 // Only this Mac knows.
                 Some(whole) if repo.has(whole.id) && any(3) == 0 => {
@@ -545,17 +558,26 @@ fn what_two_versions_have_in_common_is_every_newest_one() {
                 }
                 _ => {
                     holds.extend(whole.iter().flat_map(|whole| &whole.all - &said));
+                    let only_said = &(&said - &by_parents) - &own;
+                    anew.extend(whole.iter().flat_map(|whole| &whole.all & &only_said));
                     let whole = whole.map(|whole| whole.id);
                     s.history.commit_merge(project(&text), &parents, whole, Without::new(), &me(), "Merged").unwrap()
                 }
             };
+            if parents.len() < 2
+                && let Some(whole) = Past::of(&repo).unwrap().whole(id).unwrap()
+            {
+                unmerged.extend(&of(whole).unmerged);
+            }
             said.extend(holds.iter().copied().chain([id]));
-            all.insert(id);
-            made.push(Any { id, all, said, holds });
+            (all.insert(id), unmerged.insert(id));
+            let parents = &by_parents | &[id].into();
+            made.push(Any { id, all, said, holds, again: anew, parents, unmerged });
         }
         for one in made.iter().filter(|one| repo.has(one.id)) {
             let said = repo.holds(one.id).unwrap();
-            assert_eq!((said.len(), &BTreeSet::from_iter(said)), (one.holds.len(), &one.holds));
+            again += one.again.len();
+            assert_eq!((said.len(), BTreeSet::from_iter(said)), (one.holds.len() + one.again.len(), &one.holds | &one.again));
             for other in made.iter().filter(|other| repo.has(other.id)) {
                 let both = &one.all & &other.all;
                 let newest = both.iter().filter(|id| {
@@ -582,7 +604,7 @@ fn what_two_versions_have_in_common_is_every_newest_one() {
             }
         }
     }
-    assert!(several > 10 && away > 10, "{several} {away}");
+    assert!(several > 10 && away > 10 && again > 0, "{several} {away} {again}");
 }
 
 #[test]

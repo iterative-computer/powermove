@@ -168,6 +168,21 @@ impl<'r> Past<'r> {
         Ok([all, by_parents])
     }
 
+    /// `from` and what is before them, but for what merges took in.
+    fn unmerged(&self, from: &[ObjectId]) -> Result<HashSet<ObjectId>> {
+        let (mut own, mut next) = (HashSet::new(), from.to_vec());
+        while let Some(id) = next.pop() {
+            if own.insert(id) && self.has(id) {
+                let mut before = self.before(id)?;
+                if self.repo.parents(id)?.len() > 1 {
+                    before.truncate(1);
+                }
+                next.extend(before);
+            }
+        }
+        Ok(own)
+    }
+
     /// What `id` says it is without.
     pub fn without(&self, id: ObjectId) -> Result<Without> {
         if !self.has(id) {
@@ -305,7 +320,12 @@ impl<'r> Past<'r> {
         let took = |all: &HashSet<ObjectId>| -> Result<Took> {
             let (mut by, mut only) = (vec![], true);
             for id in all.difference(&both).filter(|id| self.has(**id)) {
-                let holds = self.said_but(*id, &undone)?;
+                let mut holds = self.said_but(*id, &undone)?;
+                if holds.iter().any(|id| gone.contains(id)) {
+                    // Not what it only says again.
+                    let [known, _] = self.found(&self.repo.parents(*id)?, &undone)?;
+                    holds.retain(|id| !known.contains(id));
+                }
                 if holds.iter().any(|id| gone.contains(id)) {
                     only &= holds.iter().all(|id| both.contains(id));
                     by.push((self.all([*id])?.len(), *id, self.repo.parents(*id)?.first().copied()));
@@ -424,8 +444,14 @@ pub(crate) fn commit_for(
 ) -> Result<ObjectId> {
     let past = Past::of(repo)?;
     let undone = past.undone(&without)?;
-    // What the others find by the parents themselves.
-    let [known, _] = past.found(parents, &undone)?;
+    // What the others find by the parents themselves. Of what those only say
+    // they hold for a merge that took it in, this says again what it has
+    // without that: the merge can be undone, and is not here for the others.
+    let [mut known, by_parents] = past.found(parents, &undone)?;
+    if !whole.is_empty() && known.iter().any(|id| !by_parents.contains(id)) {
+        let own = past.unmerged(parents)?;
+        known.retain(|id| by_parents.contains(id) || own.contains(id));
+    }
     if !without.is_empty() {
         let [all, by_parents] = past.found(parents, &Undone::new())?;
         let mut most = MOST / 2;
@@ -490,7 +516,8 @@ impl ProjectHistory {
         for id in common.here {
             // Before all that isn't in common.
             let from = match common.less.get(&id).and_then(|less| less.last()) {
-                Some(merge) => repo.version(*merge)?.parent.unwrap_or(id),
+                Some(merge) if repo.has(*merge) => repo.version(*merge)?.parent.unwrap_or(id),
+                Some(merge) => self.undid([ours, theirs], *merge)?,
                 None => id,
             };
             let from = repo.version(from)?;
@@ -499,6 +526,21 @@ impl ProjectHistory {
             }
         }
         Ok(newest.map(|version| version.id))
+    }
+    /// The first version of the one of `sides` that is without `merge` to be
+    /// without it: what it hasn't of the one before that is what the merge
+    /// brought, where that isn't here, and what was changed as it was undone.
+    pub fn undid(&self, sides: [&Side; 2], merge: ObjectId) -> Result<ObjectId> {
+        let repo = self.existing()?;
+        let past = Past::of(&repo)?;
+        let side = if sides[0].without.contains_key(&merge) { sides[0] } else { sides[1] };
+        let mut first = side.version;
+        while let Some(from) = repo.version(first)?.parent
+            && past.without(from)?.contains_key(&merge)
+        {
+            first = from;
+        }
+        Ok(first)
     }
     /// Whether `one` goes on from `other`, or is it, and isn't without it.
     pub fn holds(&self, one: ObjectId, other: ObjectId) -> Result<bool> {

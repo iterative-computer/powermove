@@ -408,3 +408,70 @@ fn what_a_pull_undid_inside_the_branch_stays_as_it_is() {
     p.two.merges("Short", "Main");
     assert_eq!(p.two.called_now(), ["Sam's", "Ada's", "Sam's"]);
 }
+
+/// Everyone else has the project from when it was merged only, and nothing of
+/// what it was before. Undone, the branch is offered again with all it has: on
+/// another Mac, which can't tell what the two had in common, it is asked about.
+#[test]
+fn a_merge_from_before_the_project_was_shared_can_be_undone() {
+    // Who merges it again, and whether something else was changed as it was
+    // undone.
+    for (then, sams, changed) in [(Then::Quit, true, false), (Then::Nothing, false, false), (Then::Save, false, true)] {
+        let case = format!("{then:?}, Sam {sams}, changed {changed}");
+        let world = World::start();
+        let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+        let ada = MacAt::new(&world, &world.person("Ada", None));
+        let one = sam.open(&sam.file("film.pmv", &project("film", &three())));
+        one.branch_off("Short");
+        one.sets("a", "Short's");
+        one.sets("b", "Short's");
+        one.switch("Main");
+        one.sets("a", "Main's");
+        assert_eq!(one.keeps("Short", "Main", Choice::Ours), Some(1), "{case}");
+        one.push_as(Some(&sam.1.workspace), |_| None);
+        one.switch("Short");
+        // It takes in what the cloud has of Main, its answer for "a" too.
+        one.catches_up();
+        one.push();
+        one.switch("Main");
+        one.share_with(&sam, &ada);
+        let two = ada.join("film");
+        assert_eq!(two.called_now(), ["Main's", "Short's", "c"], "{case}");
+
+        one.undoes();
+        let c = if changed { "Later" } else { "c" };
+        if changed {
+            one.sets("c", c);
+        }
+        let one = after(then, &sam, one);
+        assert_eq!(one.called_now(), ["Main's", "b", c], "{case}");
+        one.here.mac.save().unwrap();
+        assert_eq!(one.state().ahead, 1, "{case}");
+        one.push();
+        assert_eq!((one.state().ahead, one.state().behind.count()), (0, 0), "{case}");
+        assert_eq!(two.catches(), ["Main's", "b", c], "{case}");
+        same(&one, &two);
+
+        for desk in [&one, &two] {
+            let history = desk.history();
+            let [main, short] = ["Main", "Short"].map(|name| history.newest_on(&desk.called(name)).unwrap().unwrap());
+            let from = history.parted(&history.side(main).unwrap(), &history.side(short).unwrap()).unwrap().unwrap();
+            assert_ne!(history.files(from).unwrap(), history.files(short).unwrap(), "{case}: it brings something");
+        }
+        let (first, other) = if sams { (&one, &two) } else { (&two, &one) };
+        let asked = match (sams, changed) {
+            (true, _) => 0,
+            (false, false) => 1,
+            (false, true) => 2,
+        };
+        assert_eq!(first.keeps("Short", "Main", Choice::Theirs), Some(asked), "{case}");
+        let short = ["Main's", "Short's", "c"];
+        assert_eq!(first.called_now(), short, "{case}");
+        first.push();
+        assert_eq!(other.catches(), short, "{case}");
+        for desk in [first, other] {
+            assert_eq!(desk.keeps("Short", "Main", Choice::Ours), None, "{case}");
+        }
+        same(&one, &two);
+    }
+}
