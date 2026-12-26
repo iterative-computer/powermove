@@ -5,14 +5,14 @@ use pm_ext_history::ObjectId;
 
 /// What happens between the undo and what comes after it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Then {
+pub(super) enum Then {
     Nothing,
     Save,
     Quit,
     Crash,
 }
 /// Ada's project after `then`.
-fn after(then: Then, ada: &MacAt, desk: Desk) -> Desk {
+pub(super) fn after(then: Then, ada: &MacAt, desk: Desk) -> Desk {
     let file = desk.file();
     match then {
         Then::Nothing => return desk,

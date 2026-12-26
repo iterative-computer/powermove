@@ -27,6 +27,8 @@ mod small_only;
 mod steps;
 #[path = "collaboration/undone.rs"]
 mod undone;
+#[path = "collaboration/unmerged.rs"]
+mod unmerged;
 
 use pm_agents::inference::{PowermoveAccount, Session};
 use pm_cloud_client::{

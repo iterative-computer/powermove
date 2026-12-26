@@ -19,7 +19,7 @@
 //! must come out the same when it finds its work done already.
 use crate::{
     BranchId, Error, Fault, ProjectHistory, Result, SavedFile, all, fault, loads::Says, past::Past, said::Said,
-    storage, undone::Brought, write_whole,
+    storage, undone::{Brought, Held}, write_whole,
 };
 use pm_ext_history::{Lock, ObjectId, repo::Repo};
 use pm_model::Value;
@@ -198,7 +198,9 @@ impl Stage<'_> {
             return Err(Error::Moved);
         }
         repo.flush(repo.version(to)?.tree, self.from, to)?;
-        self.journal(to, None, Some(branch.clone()), label, Brought::default(), writes)
+        let held = Held::said(&history.said_last(branch)?);
+        let brought = Brought { before: held.pulled, merged: held.merged, ..Brought::default() };
+        self.journal(to, None, Some(branch.clone()), label, brought, writes)
     }
     fn journal(
         &self,
@@ -329,7 +331,7 @@ impl ProjectHistory {
         Ok(pull.to)
     }
     /// Notes what the version a pull or a merge puts in place says of the
-    /// pulls it holds, and which list it loads. One that is only gone over to
+    /// ones it holds, and which list it loads. One that is only gone over to
     /// said it before.
     fn said_after(&self, repo: &Repo, pull: &Pull) -> Result<()> {
         let from = match &pull.switch {
@@ -346,6 +348,8 @@ impl ProjectHistory {
         if pull.brought.changes > 0 {
             said.pulled = Some(pull.to.to_string());
             (said.last, said.branch) = (self.pulls()?.last().map(|pull| pull.to), self.branch()?);
+        } else {
+            said.merged = Some(pull.to.to_string());
         }
         let branch = pull.switch.clone().map_or_else(|| self.branch(), Ok)?;
         let of_its_own = Says { branch, list: pull.to.to_string() };

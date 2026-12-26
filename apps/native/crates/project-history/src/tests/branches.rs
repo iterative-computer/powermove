@@ -44,11 +44,12 @@ impl Setup {
     fn theirs(&self, parents: &[ObjectId], text: &str) -> ObjectId {
         let repo = self.history.existing().unwrap();
         let tree = repo.store(&plain(project(text))).unwrap();
-        repo.commit(tree, parents, &Author::person(Some("Ana")), SAVED, &[]).unwrap()
+        repo.commit(tree, parents, &Author::person(Some("Ana")), SAVED, &[], &[]).unwrap()
     }
     /// The newest both have, all of them here.
     fn common(&self, one: ObjectId, other: ObjectId) -> Vec<ObjectId> {
-        let common = self.history.common(one, other).unwrap();
+        let [one, other] = [one, other].map(|version| self.history.side(version).unwrap());
+        let common = self.history.common(&one, &other, With::Branch).unwrap();
         assert_eq!(common.gone, None);
         common.here
     }
@@ -423,7 +424,7 @@ fn what_was_made_before_the_project_was_shared_still_has_its_place() {
     // Nobody else can read that: they aren't of one history.
     assert_eq!(s.history.merge_base(root, two).unwrap(), None);
     // A merge that leaves that past here.
-    let both = s.history.commit_merge(project("both"), [root], Some(two), &me(), "Merged Short").unwrap();
+    let both = s.history.commit_merge(project("both"), [root], Some(two), Without::new(), &me(), "Merged Short").unwrap();
     let stage = s.history.stage().unwrap();
     fs::write(stage.dir().join("document"), "both").unwrap();
     stage.switch(&BranchId::default(), both, "Merged Short", serde_json::Value::Null).unwrap();
@@ -466,7 +467,7 @@ fn merging_a_branch_moves_only_the_one_it_goes_into() {
     let two = s.saves("short");
     s.go(&BranchId::default());
     // Also when Main hadn't moved: the merge is a version of its own.
-    let both = s.history.commit_merge(project("short"), [one, two], None, &me(), "Merged Short").unwrap();
+    let both = s.history.commit_merge(project("short"), [one, two], None, Without::new(), &me(), "Merged Short").unwrap();
     let stage = s.history.stage().unwrap();
     fs::write(stage.dir().join("document"), "short").unwrap();
     stage.ready(both, None, "Merged Short", Brought::default(), serde_json::Value::Null).unwrap();
@@ -545,7 +546,7 @@ fn what_two_versions_have_in_common_is_every_newest_one() {
                 _ => {
                     holds.extend(whole.iter().flat_map(|whole| &whole.all - &said));
                     let whole = whole.map(|whole| whole.id);
-                    s.history.commit_merge(project(&text), &parents, whole, &me(), "Merged").unwrap()
+                    s.history.commit_merge(project(&text), &parents, whole, Without::new(), &me(), "Merged").unwrap()
                 }
             };
             said.extend(holds.iter().copied().chain([id]));
@@ -568,7 +569,8 @@ fn what_two_versions_have_in_common_is_every_newest_one() {
                     let by: Vec<_> = by.filter(|by| gone.iter().any(|id| by.holds.contains(id))).collect();
                     (BTreeSet::from_iter(by.iter().map(|by| by.id)), by.iter().all(|by| by.holds.is_subset(&both)))
                 });
-                let common = s.history.common(one.id, other.id).unwrap();
+                let sides = [one.id, other.id].map(|version| s.history.side(version).unwrap());
+                let common = s.history.common(&sides[0], &sides[1], With::Same).unwrap();
                 assert_eq!((common.here, common.gone.is_some()), (here, !gone.is_empty()));
                 for (known, (by, only)) in common.gone.into_iter().flatten().zip(took) {
                     assert!(!known.by.is_empty() && known.by.is_sorted_by_key(|(id, _)| {
@@ -607,7 +609,7 @@ fn a_version_that_holds_very_many_says_the_newest() {
     let repo = s.history.existing().unwrap();
     let away: Vec<_> = (1..=25_000).map(|n| ObjectId::from_hex(format!("{n:040x}").as_bytes()).unwrap()).collect();
     let tree = repo.version(s.saves("two")).unwrap().tree;
-    let old = repo.commit(tree, &[], &me(), "Started again", &away).unwrap();
+    let old = repo.commit(tree, &[], &me(), "Started again", &away, &[]).unwrap();
     let new = s.history.restart_from(old, &me(), "Started again").unwrap();
     let holds = repo.holds(new).unwrap();
     assert_eq!((holds.len(), holds[0], &holds[1..]), (20_000, old, &away[..19_999]));
@@ -631,7 +633,7 @@ fn a_version_another_branch_has_is_never_replaced() {
     let more = again("short, said better");
     assert!(!s.history.holds(more, two).unwrap());
     // Main took it in.
-    let both = s.history.commit_merge(project("both"), [one, more], None, &me(), "Merged Short").unwrap();
+    let both = s.history.commit_merge(project("both"), [one, more], None, Without::new(), &me(), "Merged Short").unwrap();
     s.go(&BranchId::default());
     let stage = s.history.stage().unwrap();
     fs::write(stage.dir().join("document"), "both").unwrap();
@@ -639,4 +641,70 @@ fn a_version_another_branch_has_is_never_replaced() {
     s.history.finish(&mut Switch(s.profile.path().join("film.pmv"))).unwrap();
     s.go(&short);
     assert!(s.history.holds(again("short, once more"), more).unwrap());
+}
+
+/// A version says which merges it is without, for everybody: what those took
+/// in then comes with the branch again, and with nothing else.
+#[test]
+fn an_undone_merge_took_nothing_in() {
+    let s = setup();
+    let root = s.saves("one");
+    let repo = s.history.existing().unwrap();
+    let short = s.theirs(&[root], "short");
+    let more = s.theirs(&[short], "more");
+    let merge = |parents: &[ObjectId], without: Without| {
+        s.history.commit_merge(project("some"), parents, None, without, &me(), "Merged Short").unwrap()
+    };
+    let common = |one, other, with| {
+        let [one, other] = [one, other].map(|version| s.history.side(version).unwrap());
+        let common = s.history.common(&one, &other, with).unwrap();
+        (common.here, Vec::from_iter(common.without.into_keys()))
+    };
+    let merged = merge(&[root, short], Without::new());
+    let undone = merge(&[merged], [(merged, vec![])].into());
+    // The branch has all of it for Main again, also what it made since.
+    for theirs in [short, more] {
+        assert_eq!(common(undone, theirs, With::Branch), (vec![root], vec![]));
+    }
+    // Main on another Mac loses it with the next pull, whoever pulls.
+    let elsewhere = s.theirs(&[merged], "elsewhere");
+    assert_eq!(common(undone, elsewhere, With::Same), (vec![merged], vec![merged]));
+    assert_eq!(common(elsewhere, undone, With::Same), (vec![merged], vec![merged]));
+    // A branch made while it was there keeps it, and doesn't bring it back.
+    assert_eq!(common(elsewhere, undone, With::Branch).1, Vec::<ObjectId>::new());
+    assert_eq!(common(undone, elsewhere, With::Branch), (vec![merged], vec![merged]));
+    // Merged again, it is there, also for who had only heard of the undoing.
+    let again = merge(&[undone, more], Without::new());
+    let after = s.history.commit_merge(project("after"), [undone], None, [(merged, vec![])].into(), &me(), SAVED).unwrap();
+    assert_eq!(common(again, more, With::Branch).0, [more]);
+    for (one, other) in [(again, after), (after, again)] {
+        assert_eq!(common(one, other, With::Same), (vec![undone], vec![]));
+    }
+    // Redone in one and merged again in the other, both have it, but not from
+    // what is newest in both.
+    let redone = s.history.commit_merge(project("some"), [undone], Some(merged), Without::new(), &me(), SAVED).unwrap();
+    for (one, other) in [(redone, again), (again, redone)] {
+        let (here, without) = common(one, other, With::Branch);
+        assert_eq!((BTreeSet::from_iter(here), without), ([merged, undone].into(), vec![]));
+    }
+    // Bringing in the undone one takes it out of neither.
+    for with in [With::Same, With::Branch] {
+        assert_eq!(common(redone, undone, with), (vec![undone], vec![]));
+    }
+    // The second one undone too, it is as after the first.
+    let twice = merge(&[again], [(merged, vec![]), (again, vec![])].into());
+    assert_eq!(common(twice, more, With::Branch), (vec![root], vec![]));
+    // Where others see neither the merge nor the branch before it, it says
+    // what that took in, and once redone that it has it.
+    let start = s.history.restart_from(merged, &me(), "Started again").unwrap();
+    assert_eq!(common(start, short, With::Branch).0, [short]);
+    let undone = s.history.commit_merge(project("one"), [start], None, [(merged, vec![])].into(), &me(), SAVED).unwrap();
+    assert_eq!(repo.without(undone).unwrap(), [[merged, short]]);
+    assert_eq!(common(undone, more, With::Branch), (vec![root], vec![]));
+    let start = s.history.restart_from(undone, &me(), "Started again").unwrap();
+    let holds = repo.holds(start).unwrap();
+    assert!(!holds.contains(&merged) && !holds.contains(&short) && holds.contains(&root), "{holds:?}");
+    let redone = s.history.commit_merge(project("some"), [start], Some(merged), Without::new(), &me(), SAVED).unwrap();
+    assert_eq!(BTreeSet::from_iter(repo.holds(redone).unwrap()), [merged, short].into());
+    assert_eq!(repo.version(undone).unwrap().message, SAVED);
 }

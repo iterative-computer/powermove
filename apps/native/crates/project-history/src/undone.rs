@@ -8,7 +8,18 @@
 //! "Restore This Version" isn't an undo: the person asked for the old one,
 //! and [`RESTORED`] says so. [`ProjectHistory::taken_out`] then names what of
 //! the others' work that takes out.
-use crate::{BranchId, ObjectId, ProjectHistory, Result, past::Past, pull::{Pull, id}, said::Said, storage, write_whole};
+//!
+//! A branch merged here is noted beside the pulls ([`MERGED`]) and undone the
+//! same way, only no pull brings it again. The versions made since say that they
+//! are without it ([`Without`]).
+use crate::{
+    BranchId, ObjectId, ProjectHistory, Result, Side, Without,
+    past::Past,
+    pull::{Pull, id},
+    said::Said,
+    storage, write_whole,
+};
+use pm_ext_history::repo::Repo;
 use pm_model::{NodeKind, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -16,6 +27,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// The project's member for the version its last pull put in place. It stays
 /// on this Mac.
 pub const PULLED: &str = "pulled";
+/// The same for the last branch that was merged here.
+pub const MERGED: &str = "merged";
 /// The project's member for the version it was last brought back to, while it
 /// is shared. It stays on this Mac.
 pub const RESTORED: &str = "restored";
@@ -39,6 +52,18 @@ pub struct PastPull {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     aside: bool,
 }
+impl PastPull {
+    /// Nothing came from others: a branch was merged here.
+    fn merged(&self) -> bool {
+        self.brought.changes == 0
+    }
+    /// What a project said before it, and once it was there.
+    fn went(&self) -> [Held; 2] {
+        let before = Held { pulled: self.brought.before, merged: self.brought.merged };
+        let to = Some(self.to);
+        [before, if self.merged() { Held { merged: to, ..before } } else { Held { pulled: to, ..before } }]
+    }
+}
 /// Somebody, as the cloud named them when their work came in.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Maker {
@@ -54,6 +79,9 @@ pub struct Brought {
     /// What [`PULLED`] said before.
     #[serde(with = "id::option", default)]
     pub before: Option<ObjectId>,
+    /// What [`MERGED`] said before.
+    #[serde(with = "id::option", default, skip_serializing_if = "Option::is_none")]
+    pub merged: Option<ObjectId>,
     /// None when nobody else made them: a branch was merged here.
     pub changes: usize,
     /// Who made them, the newest first.
@@ -72,16 +100,46 @@ pub struct TakenOut {
     pub by: Vec<String>,
 }
 
-/// What `project` says its last pull was.
-pub fn pulled(project: &Value) -> Option<ObjectId> {
-    ObjectId::from_hex(project.get(PULLED)?.as_str()?.as_bytes()).ok()
+/// The last pull and the last merge a project says it holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    pub pulled: Option<ObjectId>,
+    pub merged: Option<ObjectId>,
 }
-/// The same of an open project.
+impl Held {
+    pub fn by(project: &Value) -> Self {
+        let of = |member| version(project.get(member)?.as_str()?);
+        Self { pulled: of(PULLED), merged: of(MERGED) }
+    }
+    /// The same of an open project.
+    pub fn by_open(project: &pm_kernel::Snapshot) -> Self {
+        let of = |member| match project.root()?.get(member)?.kind() {
+            NodeKind::String(says) => version(says.as_str()?),
+            _ => None,
+        };
+        Self { pulled: of(PULLED), merged: of(MERGED) }
+    }
+    pub(crate) fn said(said: &Said) -> Self {
+        let of = |says: &Option<String>| version(says.as_ref()?);
+        Self { pulled: of(&said.pulled), merged: of(&said.merged) }
+    }
+    /// Has `project` say so.
+    pub fn put(self, project: &mut Value) {
+        let Some(members) = project.as_object_mut() else { return };
+        for (member, held) in [(PULLED, self.pulled), (MERGED, self.merged)] {
+            match held {
+                Some(held) => members.insert(member, held.to_string().into()),
+                None => members.remove(member),
+            };
+        }
+    }
+}
+fn version(says: &str) -> Option<ObjectId> {
+    ObjectId::from_hex(says.as_bytes()).ok()
+}
+/// What an open project says its last pull was.
 pub fn pulled_in(project: &pm_kernel::Snapshot) -> Option<ObjectId> {
-    let NodeKind::String(says) = project.root()?.get(PULLED)?.kind() else {
-        return None;
-    };
-    ObjectId::from_hex(says.as_str()?.as_bytes()).ok()
+    Held::by_open(project).pulled
 }
 /// Those of `pulls` that a project which says `held` doesn't hold, the oldest
 /// first. None, when it says something no pull did.
@@ -104,6 +162,18 @@ fn since(pulls: &[PastPull], last: Option<ObjectId>, held: Option<ObjectId>) -> 
     out.reverse();
     out
 }
+/// The pulls and merges a project that said `last` has undone once it says
+/// `held`, by their places in `noted`, the newest first; `None` when undoing
+/// doesn't lead there.
+fn between(noted: &[PastPull], last: Held, held: Held) -> Option<Vec<usize>> {
+    let (mut out, mut at) = (vec![], last);
+    while at != held {
+        let n = noted.iter().rposition(|pull| pull.went()[1] == at).filter(|n| !out.contains(n))?;
+        out.push(n);
+        at = noted[n].went()[0];
+    }
+    Some(out)
+}
 
 impl ProjectHistory {
     /// The pulls that changed the open project on this branch, the oldest
@@ -112,9 +182,15 @@ impl ProjectHistory {
         self.pulls_on(&self.branch()?)
     }
     fn pulls_on(&self, branch: &BranchId) -> Result<Vec<PastPull>> {
-        let mut pulls = self.all_pulls()?;
-        pulls.retain(|pull| pull.branch == *branch);
+        let mut pulls = self.noted_on(branch)?;
+        pulls.retain(|pull| !pull.merged());
         Ok(pulls)
+    }
+    /// The same with the branches that were merged there.
+    fn noted_on(&self, branch: &BranchId) -> Result<Vec<PastPull>> {
+        let mut noted = self.all_pulls()?;
+        noted.retain(|pull| pull.branch == *branch);
+        Ok(noted)
     }
     /// The pulls `branch` was taken back from, the oldest first. `project`: the
     /// open one.
@@ -126,7 +202,7 @@ impl ProjectHistory {
     /// Whether version `one` has what `pull` brought.
     pub fn has_pulled(&self, one: ObjectId, pull: &PastPull) -> Result<bool> {
         let repo = self.existing()?;
-        let has = Past::of(&repo)?.all([one])?;
+        let has = Past::of(&repo)?.in_it(one)?;
         let mut came = repo.parents(pull.to)?;
         came.retain(|parent| *parent != pull.from);
         Ok(has.contains(&pull.to) || !came.is_empty() && came.iter().all(|came| has.contains(came)))
@@ -143,6 +219,53 @@ impl ProjectHistory {
     pub fn undone_since(&self, last: Option<ObjectId>, held: Option<ObjectId>) -> Result<Vec<PastPull>> {
         Ok(since(&self.pulls()?, last, held).into_iter().cloned().collect())
     }
+    /// The newest version of this branch, without what `project`, the open one,
+    /// has undone since.
+    pub fn open_side(&self, project: &pm_kernel::Snapshot) -> Result<Option<Side>> {
+        let Some(version) = self.head()? else {
+            return Ok(None);
+        };
+        let repo = self.existing()?;
+        let was = Past::of(&repo)?.without(version)?;
+        Ok(Some(Side { version, without: self.without_now(&repo, version, Held::by_open(project), &was)? }))
+    }
+    /// What the open project, which says it holds `held`, is without. `was`:
+    /// what its newest version `head` is.
+    pub(crate) fn without_now(&self, repo: &Repo, head: ObjectId, held: Held, was: &Without) -> Result<Without> {
+        let had = Held::said(&self.said_in(repo, head)?);
+        if had == held {
+            return Ok(was.clone());
+        }
+        let (noted, past) = (self.noted_on(&self.branch()?)?, Past::of(repo)?);
+        // Undone, it is as it was before the first of them; redone, as after
+        // the last. What was merged later is undone either way.
+        let (mut without, later) = if let Some(&first) = between(&noted, had, held).as_ref().and_then(|undone| undone.last()) {
+            (past.without(noted[first].from)?, first)
+        } else if let Some(&last) = between(&noted, held, had).as_ref().and_then(|redone| redone.first()) {
+            (past.without(noted[last].to)?, last + 1)
+        } else {
+            return Ok(was.clone());
+        };
+        let all = past.all([head])?;
+        for pull in &noted[later..] {
+            if pull.merged() && all.contains(&pull.to) {
+                without.entry(pull.to).or_default();
+            }
+        }
+        Ok(without)
+    }
+    /// What a project that is `without` those is once it has what `undone`
+    /// brought again.
+    pub fn again(&self, side: &mut Side, undone: &[PastPull]) -> Result<()> {
+        let repo = self.existing()?;
+        let past = Past::of(&repo)?;
+        for pull in undone {
+            let (was, is) = (past.without(pull.from)?, past.without(pull.to)?);
+            side.without.retain(|merge, _| is.contains_key(merge) || !was.contains_key(merge));
+            side.without.extend(is.into_iter().filter(|(merge, _)| !was.contains_key(merge)));
+        }
+        Ok(())
+    }
     /// Notes that a pull put `to` in place of `from` in the open project.
     pub fn note_pull(&self, from: ObjectId, to: ObjectId, brought: &Brought) -> Result<()> {
         self.note(PastPull { from, to, brought: brought.clone(), branch: self.branch()?, aside: false })
@@ -150,8 +273,12 @@ impl ProjectHistory {
     /// The same for the pull that is being finished, or given up (`aside`).
     pub(crate) fn note_journal(&self, pull: &Pull, aside: bool) -> Result<()> {
         let (to, brought) = (pull.to, pull.brought.clone());
-        match pull.from.filter(|from| *from != to && brought.changes > 0) {
-            Some(from) => self.note(PastPull { from, to, brought, branch: self.branch()?, aside }),
+        let (branch, from) = match &pull.switch {
+            Some(branch) => (branch.clone(), self.newest_on(branch)?),
+            None => (self.branch()?, pull.from),
+        };
+        match from.filter(|from| *from != to) {
+            Some(from) => self.note(PastPull { from, to, brought, branch, aside }),
             None => Ok(()),
         }
     }
@@ -176,8 +303,8 @@ impl ProjectHistory {
         if let Some(n) = pulls.iter().position(|old| old.to == pull.to && old.branch == pull.branch) {
             // Given up once with its step done: that has what came before.
             let old = pulls.remove(n);
-            if pull.brought.before == Some(pull.to) {
-                pull.brought.before = old.brought.before;
+            if pull.went()[0] == pull.went()[1] {
+                (pull.brought.before, pull.brought.merged) = (old.brought.before, old.brought.merged);
             }
         }
         pulls.push(pull);
