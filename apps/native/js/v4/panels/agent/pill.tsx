@@ -62,7 +62,7 @@ export function turnPhase(s: Snapshot, n: NativeFacts, starting: boolean): strin
     case "thought":
       return "Thinking";
     case "question":
-      return "Waiting for you";
+      return live.value.status === "open" ? "Waiting for you" : "Working";
     default:
       return "Working";
   }
