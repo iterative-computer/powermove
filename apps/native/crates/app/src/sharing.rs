@@ -1252,6 +1252,7 @@ mod tests {
             newer: Behind::default(),
             pulls: vec![],
             waiting: false,
+            going: vec![],
             guests_changes: vec![],
             blocked: vec![],
         }

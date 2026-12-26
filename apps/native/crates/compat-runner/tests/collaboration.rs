@@ -805,6 +805,16 @@ fn the_same_thing_changed_twice_waits_for_an_answer() {
     assert_eq!(done["status"], "pulled", "{done}");
     assert_eq!(names(&p.two.project())["a"], "Sam's");
     assert_eq!(tool("project_history", json!({ "op": "status" }))["behind"]["changes"], 0);
+    // Sam has all of that already, so there is nothing to pull.
+    p.two.push();
+    let state = p.one.state();
+    assert_eq!((state.ahead, state.behind.count()), (0, 0));
+    assert_eq!(p.one.history().head().unwrap(), p.two.history().head().unwrap());
+    assert!(matches!(p.one.try_pull(&Answers::default()), Pulled::Nothing));
+    p.one.edit(|project| layers(project)[0]["name"] = json!("Sam's again"));
+    p.one.push();
+    p.two.pull();
+    same(&p.one, &p.two);
 
     // It can tell whose the name is, and what there was before the pull.
     let history = p.two.history();
@@ -842,9 +852,10 @@ fn an_extension_travels_and_a_guests_change_waits_for_a_member() {
     // Ada changes it: hers is the project's, not Sam's Library's.
     p.two.change_extension("glow", "index.js", "// one, better\n\n\n\n// two, brighter\n");
     p.two.keep_edits();
-    assert_eq!(p.two.state().ahead, 1);
+    let going = |desk: &Desk| -> Vec<_> { desk.state().going.into_iter().map(|one| (one.id.to_string(), one.lets_go)).collect() };
+    assert_eq!((p.two.state().ahead, going(&p.two)), (1, vec![("glow".to_owned(), false)]));
     p.two.push();
-    assert_eq!(p.two.state().ahead, 0);
+    assert_eq!((p.two.state().ahead, going(&p.two)), (0, vec![]));
     p.one.pull();
     assert_eq!((p.one.state().ahead, p.one.state().behind.count()), (0, 0));
     let library = p.sam.profile().join("extensions/glow/index.js");
@@ -879,7 +890,7 @@ fn an_extension_travels_and_a_guests_change_waits_for_a_member() {
     assert_eq!(fs::read_to_string(&library).unwrap(), "// one, better\n\n\n\n// two, brighter\n");
     assert!(!p.one.confined("glow"));
     // The others get it from Sam's library with a push, which the count says.
-    assert_eq!(p.one.state().ahead, 1);
+    assert_eq!((p.one.state().ahead, going(&p.one)), (1, vec![("glow".to_owned(), true)]));
     p.one.push();
     p.two.pull();
     assert_eq!((p.one.state().ahead, p.two.state().ahead), (0, 0));

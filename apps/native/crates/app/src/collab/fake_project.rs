@@ -418,6 +418,7 @@ impl Made {
                 newer: behind,
                 pulls: vec![],
                 waiting: false,
+                going: vec![],
                 guests_changes: match used().is_some() {
                     true => vec![change()],
                     false => vec![],

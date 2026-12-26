@@ -19,12 +19,12 @@ use crate::{
 };
 use gpui::{AppContext as _, Context, WeakEntity};
 use pm_cloud_client::{
-    shared::{Asked, Behind, Conflicts, Presence, Question},
+    shared::{Asked, Behind, Conflicts, Goes, Presence, Question},
     transfer::Took,
     wire::{Sha1, Uuid, avatar::Who, sync::WhoHas},
 };
 use pm_design::Tokens;
-use pm_kernel::project_changes::Change;
+use pm_kernel::project_changes::{About, Change, Kind, Shows};
 use pm_model::shared_tree::encode_name;
 use pm_panel_timeline::changes::{By, Came};
 use pm_project_history::{
@@ -97,6 +97,8 @@ pub struct Known {
     /// When everybody made the last of it, by name, and the newest version.
     pub last: BTreeMap<String, i64>,
     pub when: Option<i64>,
+    /// What somebody of the workspace looks at before it is theirs.
+    pub waits: Option<String>,
 }
 /// "26 min ago"
 pub(super) fn ago(at: i64) -> String {
@@ -187,8 +189,10 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
             let what = match (&known.two.items, whole) {
                 (_, true) => "Only you have this branch".to_owned(),
                 (Some(items), _) if !items.is_empty() => counted(items.len(), "change"),
-                _ => "Your changes".into(),
+                (Some(_), _) => "Nothing looks different".into(),
+                (None, _) => "Your changes".into(),
             };
+            let what = known.waits.iter().fold(what, |what, waits| format!("{what} · {waits}"));
             // Who gets it, where there is anybody else.
             let to = known.others.clone().unwrap_or_default();
             let push = |to| match &known.branch {
@@ -265,6 +269,7 @@ pub struct Key {
     first: bool,
     newest: Option<ObjectId>,
     whose: Whose,
+    going: Vec<Goes>,
     /// The project as it is open.
     open: Option<(u64, u64)>,
     name: Option<String>,
@@ -375,6 +380,36 @@ impl Whose {
         items
     }
 }
+/// Has `items` name the extensions that go too. A version that was saved may
+/// name one already.
+fn take_along(items: &mut Vec<Item>, going: &[Goes]) {
+    items.retain(|item| !item.mine || item.change.about != About::Extensions || going.iter().all(|one| one.cloud_id.as_str() != item.change.id));
+    items.extend(going.iter().map(|one| {
+        let name = super::extensions::called(one.id.as_str());
+        let done = if one.lets_go { "uses the newest version again" } else { "updated" };
+        let change = Change {
+            kind: Kind::Changed,
+            about: About::Extensions,
+            layer_type: None,
+            id: one.cloud_id.to_string(),
+            line: format!("{name} {done}"),
+            name,
+            said: vec![],
+            parts: vec![],
+            place: None,
+            spans: [None; 2],
+            shows: Shows::Picture,
+        };
+        Item::new(change, None, true)
+    }));
+}
+/// Who looks at what a guest changed in `going`, of the extensions of
+/// `workspace`.
+fn waits(going: &[Goes], workspace: &str) -> Option<String> {
+    let names: Vec<String> = going.iter().filter(|one| !one.lets_go).map(|one| super::extensions::called(one.id.as_str())).collect();
+    let what = if names.len() == 1 { "change" } else { "changes" };
+    (!names.is_empty()).then(|| format!("Someone at {workspace} reviews your {what} to {}", super::share_sheet::listed(&names)))
+}
 fn read(
     way: Way,
     versions: &Versions,
@@ -468,6 +503,7 @@ impl Controller {
             first: state.presence != Presence::Shared,
             newest: state.newest,
             whose: Whose::is(&state.behind),
+            going: state.going,
             open: self.published.as_ref().map(|published| (published.snapshot.doc_id, published.revision())),
             name: self.sharing_name().map(|name| name.to_string()),
         };
@@ -563,10 +599,11 @@ impl Controller {
             others: self.sync.others.clone(),
             first: key.first,
             gone: self.gone(cx).map(|branch| [branch.name.clone(), super::branches::gone(&branch)]),
+            waits: self.sharing_state(cx).filter(|state| state.role.is_guest()).and_then(|_| waits(&key.going, &self.shared_workspace(cx)?)),
             two: Compared::new(self.frame_ratio()),
             ..Known::default()
         };
-        let (way, newest, whose) = (key.way, key.newest, key.whose.clone());
+        let (way, newest, whose, going) = (key.way, key.newest, key.whose.clone(), key.going.clone());
         let held = self.published.as_ref().and_then(|published| pulled_in(&published.snapshot));
         let stop = Arc::new(AtomicBool::new(false));
         self.sync.panel = Some(Panel {
@@ -582,7 +619,13 @@ impl Controller {
             // Who gets it is said as it opens.
             self.read_people(cx);
         }
-        let work = cx.background_spawn(async move { read(way, &versions, &history, newest, held, &whose) });
+        let work = cx.background_spawn(async move {
+            let mut read = read(way, &versions, &history, newest, held, &whose)?;
+            if matches!(way, Way::Push | Way::Both) {
+                take_along(&mut read.items, &going);
+            }
+            Ok(read)
+        });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let read = work.await;
             let _ = this.update(cx, |v, cx| {
@@ -835,6 +878,7 @@ impl Controller {
             first: false,
             newest: conflicts.sides.as_ref().map(|sides| sides.theirs),
             whose: whose.clone(),
+            going: vec![],
             open: None,
             name: self.sharing_name().map(|name| name.to_string()),
         };
@@ -1025,6 +1069,27 @@ mod tests {
         known.by.clear();
         known.two = two(vec![]);
         assert_eq!(said(Way::Pull, &known).title, "You, on another Mac");
+    }
+    #[test]
+    fn an_extension_that_goes_is_named_and_a_guest_hears_who_reviews_it() {
+        let goes = |id: &str, lets_go| {
+            let id = serde_json::from_value(serde_json::json!(id)).unwrap();
+            Goes { cloud_id: pm_cloud_client::wire::ExtensionCloudId::new("ext_7a37bb09-0bbb-404a-ae16-8883a046ebb5").unwrap(), id, lets_go }
+        };
+        // A version that was saved said it too.
+        let mut saved = item("Warm Haze", "");
+        (saved.change.about, saved.change.id) = (About::Extensions, "ext_7a37bb09-0bbb-404a-ae16-8883a046ebb5".into());
+        let rows = |lets_go| {
+            let mut items = vec![saved.clone(), item("Pier", "")];
+            take_along(&mut items, &[goes("warm-haze", lets_go)]);
+            let push = said(Way::Push, &Known { others: Some(people(&["ana"])), waits: waits(&[goes("warm-haze", lets_go)], "Long Way"), two: two(items), ..Known::default() });
+            (push.note, push.groups[0].rows.iter().map(|row| format!("{}: {}", row.name, row.detail)).collect::<Vec<_>>())
+        };
+        assert_eq!(rows(false), ("2 changes · Someone at Long Way reviews your change to Warm Haze".into(), vec!["Pier: Trimmed".into(), "Warm Haze: Updated".into()]));
+        assert_eq!(rows(true), ("2 changes".into(), vec!["Pier: Trimmed".into(), "Warm Haze: Uses the newest version again".into()]));
+        // What only says who merged what names nothing that changed.
+        let none = said(Way::Push, &Known { others: Some(vec![]), two: two(vec![]), ..Known::default() });
+        assert_eq!(none.title, "Nothing looks different");
     }
     #[test]
     fn many_changes_of_one_kind_are_one_row_that_steps_through_them() {

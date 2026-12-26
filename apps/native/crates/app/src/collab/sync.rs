@@ -1239,6 +1239,7 @@ mod tests {
             newer: behind,
             pulls: vec![],
             waiting: false,
+            going: vec![],
             guests_changes: vec![],
             blocked: vec![],
         }
