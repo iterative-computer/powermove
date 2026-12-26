@@ -452,6 +452,19 @@ pub(crate) fn commit_for(
     }
     Ok(repo.commit(tree, parents, author, message, &holds, &listed(&without))?)
 }
+/// The versions `to` has and `known` hasn't, each after those it descends
+/// from: also those of a merge that was undone in `known`.
+pub(crate) fn new_in(repo: &Repo, known: Option<ObjectId>, to: ObjectId) -> Result<Vec<ObjectId>> {
+    let past = Past::of(repo)?;
+    let without = known.map(|known| past.without(known)).transpose()?.unwrap_or_default();
+    let Some(known) = known.filter(|_| !without.is_empty()) else {
+        return Ok(repo.since_in_order(Some(to), known)?);
+    };
+    let (had, has) = (past.in_it(known)?, past.in_it(to)?);
+    let mut new = repo.since_in_order(Some(to), None)?;
+    new.retain(|id| has.contains(id) && !had.contains(id));
+    Ok(new)
+}
 /// As a version says it.
 pub(crate) fn listed(without: &Without) -> Vec<Vec<ObjectId>> {
     without.iter().map(|(merge, took)| [*merge].into_iter().chain(took.iter().copied()).collect()).collect()

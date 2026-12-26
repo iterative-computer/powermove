@@ -64,10 +64,15 @@ impl ProjectHistory {
             && repo.version(head)?.tree == repo.version(sent)?.tree
         {
             let past = Past::of(&repo)?;
-            let mut merged = !unsent.is_empty() && past.without(head)? != past.without(sent)?;
-            for id in &unsent {
+            let (mut without, said) = (past.without(head)?, past.without(sent)?);
+            let mut merged = false;
+            for id in unsent.iter().filter(|id| !without.contains_key(*id)) {
                 merged |= repo.parents(*id)?.iter().skip(1).any(|parent| unsent.contains(parent));
             }
+            // Nobody has to hear of a merge undone that they never had.
+            let known = past.all([sent])?;
+            without.retain(|merge, _| known.contains(merge) || said.contains_key(merge));
+            merged |= !unsent.is_empty() && without != said;
             return Ok((0, merged));
         }
         let mut changes = 0;
