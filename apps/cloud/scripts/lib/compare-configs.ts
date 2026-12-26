@@ -8,7 +8,7 @@ export const ONLY_PRODUCTION: string[] = [];
 /** Settings that say how, not which: these may be the same in both. */
 const SAME = ['TURNSTILE_ENABLED', 'TURNSTILE_CLEARANCE_DAYS', 'STORAGE_REMOVAL', 'AERO_GLOBAL_DAILY_USD', 'EMAIL_DAILY_LIMIT'];
 /** Parts of a config that name nothing of the account's. Anything else is an identifier until it is written here. */
-const NEUTRAL = ['$schema', 'main', 'workers_dev', 'preview_urls', 'compatibility_date', 'compatibility_flags', 'alias', 'account_id', 'observability', 'triggers', 'durable_objects', 'migrations', 'assets', 'build', 'env'];
+const NEUTRAL = ['$schema', 'main', 'workers_dev', 'preview_urls', 'compatibility_date', 'compatibility_flags', 'alias', 'account_id', 'observability', 'triggers', 'placement', 'durable_objects', 'migrations', 'assets', 'build', 'env'];
 
 type Named = { [key: string]: unknown };
 /** Every binding by its name, and what it leads to. */
