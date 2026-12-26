@@ -783,12 +783,7 @@ impl Controller {
         let signed_in = crate::cloud::shared_account(cx).is_some();
         match (left, self.sharing_name()) {
             // It failed before: the person says whether to try again.
-            (Some(Left { stuck: Some(why), .. }), Some(name)) => {
-                let status = cx.global_mut::<Sharing>().projects.entry(name).or_default();
-                status.last = Some((Ask::Finish, Err(Error::Here(why))));
-                self.show_sync(cx);
-                cx.notify();
-            }
+            (Some(Left { stuck: Some(why), .. }), Some(_)) => self.left_unfinished(Error::Here(why), cx),
             // Signed out, one that needs the cloud waits.
             (Some(left), _) if (signed_in || left.here) && self.share(Ask::Finish, cx) => {}
             (None, _) if receive.is_some_and(|ask| self.share(ask, cx)) => {}
@@ -797,6 +792,14 @@ impl Controller {
         let name = self.sharing_name().filter(|_| arriving);
         self.sync.arriving =
             name.and_then(|name| status(&name, cx)).is_some_and(|status| status.running.is_some());
+    }
+    /// The window says that something stopped halfway, until it is finished.
+    pub(crate) fn left_unfinished(&mut self, why: Error, cx: &mut Context<Self>) {
+        let Some(name) = self.sharing_name() else { return };
+        let status = cx.global_mut::<Sharing>().projects.entry(name).or_default();
+        status.last = Some((Ask::Finish, Err(why)));
+        self.show_sync(cx);
+        cx.notify();
     }
     pub(crate) fn sharing_look(&self, cx: &mut App) -> Option<Box<Look>> {
         #[cfg(debug_assertions)]
