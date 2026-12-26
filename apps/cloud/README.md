@@ -328,7 +328,7 @@ while any development setting is present or a required one is missing
 ## Deploying
 
 `bun run deploy:production`, here and in `apps/admin`, from a clean commit that is on `origin/main`. Nothing else deploys
-production: wrangler runs `scripts/deploy-guard.ts` before every deploy and version upload, and it refuses a plain
+production: wrangler runs `scripts/deploy-guard.ts` (`staging-guard.ts` for staging) before every deploy and version upload, and it refuses a plain
 `wrangler deploy`, uncommitted changes, any other commit, and a flag that points the Worker somewhere else. Dry runs and
 `wrangler dev` go on. The guard can't see what wrangler does without a build (`secret put`, `rollback`, `versions deploy`),
 and a checkout from before it has none.
