@@ -869,9 +869,11 @@ impl EngineJobs {
         std::fs::create_dir_all(&self.cache)?;
         tempfile::tempdir_in(&self.cache)
     }
-    /// Its jobs render only once nothing went on for `quiet`.
+    /// Its jobs, those that run too, render only once nothing went on for
+    /// `quiet`.
     pub(crate) fn give_way(&self, quiet: std::time::Duration) {
-        let _ = self.gives_way.set(Arc::new((quiet.as_millis() as u64).into()));
+        let delay = self.gives_way.get_or_init(Default::default);
+        delay.store(quiet.as_millis() as u64, std::sync::atomic::Ordering::Release);
     }
 
     fn settled_installed_resources(&self) -> Option<Resources> {

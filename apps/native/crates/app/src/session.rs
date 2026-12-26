@@ -286,6 +286,8 @@ pub struct Controller {
     pub rows: crate::rows::LayerRows,
     /// The last refresh saw a save in flight (drives the status note).
     pub saving_note: bool,
+    /// A branch, a pull or a merge is put in the project, and saved.
+    taking_in: bool,
     pub output_mode: crate::viewer2::OutputMode,
     /// View › Viewer Media for this editor's viewers.
     pub media_mode: pm_engine_service::MediaMode,
@@ -453,8 +455,13 @@ pub struct Controller {
     /// The outline's layers, shown with the picture of the revision they
     /// show (`gizmo_layer::Lock`).
     pub gizmo_lock: crate::gizmo_layer::Lock,
+    /// The last seek: from where, and to where. The viewer's clock gets there
+    /// a moment later.
+    sought: Option<(f64, f64)>,
     /// The document revision the gizmo's next lines show (`set_gizmos`).
     pub gizmo_depicts: crate::gizmo_layer::Depicts,
+    /// Where the playhead stood for them.
+    pub gizmo_time: Option<f64>,
     /// The gizmo's marks, sent just before its lines (`set_gizmos`).
     pub gizmo_marks: Vec<crate::gizmo_layer::Mark>,
     /// The toolbar tool, mirrored from shell commands for native surfaces.
@@ -1635,6 +1642,43 @@ impl Controller {
             cx,
         );
     }
+    /// The window's name, and under it whether it is saved.
+    fn show_title(&self, p: &Published, saving: bool) {
+        let title = p
+            .snapshot
+            .document
+            .root()
+            .and_then(|r| r.get("name"))
+            .and_then(crate::node_string)
+            .unwrap_or("Untitled");
+        // Named as its Home card names it: a project still "Untitled" saved
+        // as "RC Edit.pmv" reads "RC Edit" in its tab, the window title and
+        // the menus from the moment the save lands.
+        let title = crate::library_surface::model::shown_name(title, self.path.as_deref());
+        let dirty = p.dirty && !self.taking_in;
+        self.host.borrow().set_document_metadata(
+            &title,
+            &copy_subtitle(
+                p.session.as_ref().map(|s| s.metadata.as_ref()),
+                if self.unprotected && !saving {
+                    "Not protected: save now"
+                } else {
+                    pm_shell::document_subtitle(dirty, saving)
+                },
+            ),
+            dirty,
+            self.path.as_deref(),
+        );
+    }
+    /// What came in is here, and what isn't saved is said again.
+    pub(crate) fn took_in(&mut self, cx: &App) {
+        let still = self.takes_in(cx);
+        if std::mem::replace(&mut self.taking_in, still) && !still
+            && let Some(p) = self.published.clone()
+        {
+            self.show_title(&p, p.saving);
+        }
+    }
     /// Status bar copy (language §14): a pending message or error, else
     /// `Saved`/`Edited` with layer and keyframe counts.
     pub fn status_text(&self) -> String {
@@ -1653,7 +1697,7 @@ impl Controller {
             if (!self.message.is_empty() && self.message != "Saved") || self.session.is_none() {
                 self.message.clone()
             } else {
-                let dirty = self.published.as_ref().is_some_and(|p| p.dirty);
+                let dirty = !self.taking_in && self.published.as_ref().is_some_and(|p| p.dirty);
                 panels::status_line(
                     dirty,
                     self.path.is_some(),
@@ -1881,6 +1925,7 @@ impl Controller {
             settling_open: 0,
             rows: Default::default(),
             saving_note: false,
+            taking_in: false,
             output_mode: Default::default(),
             media_mode: Default::default(),
             quality: Default::default(),
@@ -1970,7 +2015,9 @@ impl Controller {
             close_window: None,
             close_operation: None,
             gizmo_lock: Default::default(),
+            sought: None,
             gizmo_depicts: crate::gizmo_layer::Depicts::Now,
+            gizmo_time: None,
             gizmo_marks: Vec::new(),
             tool: "toolSelect".into(),
             shape_variant: "rect".into(),
@@ -2547,7 +2594,10 @@ impl Controller {
         }
         self.follow_project_output();
         self.settle_message(p.revision());
-        let saving = p.saving || (self.save_pending && !self.choosing_save_path);
+        self.branch_came(previous.as_ref().map_or(0, |old| old.revision()), &p);
+        self.taking_in = self.takes_in(cx);
+        // What comes in saves itself: only the person's own save is said.
+        let saving = !self.taking_in && (p.saving || (self.save_pending && !self.choosing_save_path));
         if let Some(note) = save_note(self.saving_note, saving, p.dirty, &self.message) {
             self.message = note.into();
         }
@@ -2590,30 +2640,7 @@ impl Controller {
             SessionDestination::File(path) => Some(path.clone()),
             _ => None,
         });
-        let title = p
-            .snapshot
-            .document
-            .root()
-            .and_then(|r| r.get("name"))
-            .and_then(crate::node_string)
-            .unwrap_or("Untitled");
-        // Named as its Home card names it: a project still "Untitled" saved
-        // as "RC Edit.pmv" reads "RC Edit" in its tab, the window title and
-        // the menus from the moment the save lands.
-        let title = crate::library_surface::model::shown_name(title, self.path.as_deref());
-        self.host.borrow().set_document_metadata(
-            &title,
-            &copy_subtitle(
-                p.session.as_ref().map(|s| s.metadata.as_ref()),
-                if self.unprotected && !saving {
-                    "Not protected: save now"
-                } else {
-                    pm_shell::document_subtitle(p.dirty, saving)
-                },
-            ),
-            p.dirty,
-            self.path.as_deref(),
-        );
+        self.show_title(&p, saving);
         // The menu bar is the app's: only the editor last in front names
         // its Undo and Redo (a tab behind publishing its own history left
         // a bare "Undo" over the front project's, PM-396).
@@ -3379,6 +3406,14 @@ impl Controller {
         })
         .detach();
     }
+    /// The time the viewer is on its way to, or else where it stands.
+    pub(crate) fn sought(&self) -> f64 {
+        let now = self.time();
+        match self.sought {
+            Some((from, to)) if from == now && !self.playing() => to,
+            _ => now,
+        }
+    }
     pub fn time(&self) -> f64 {
         self.viewer
             .as_ref()
@@ -3404,6 +3439,7 @@ impl Controller {
     }
     pub fn seek_at(&mut self, seconds: f64, input: f64) {
         let mut target = None;
+        let from = self.time();
         if let Some(v) = &self.viewer
             && let Some(time) = frame_start_at(self.rate, seconds.clamp(0., self.duration()))
         {
@@ -3412,6 +3448,7 @@ impl Controller {
                 self.message = e.to_string();
             }
         }
+        self.sought = target.map(|to| (from, to));
         // The viewer's clock lands later (always so for a viewer bound a
         // moment ago, as on open): record the time asked for, so MCP's
         // playhead and the saved transport never read the old one. A ruler
@@ -6616,7 +6653,7 @@ impl Controller {
             "version.go" | "version.branch" | "version.name" | "version.unname" => {
                 self.history_panel(&[cmd.name.trim_start_matches("version.").into()], cx)
             }
-            "branch.open" | "branch.merge" | "branch.ask" | "branch.rename" | "branch.remove" => {
+            "branch.open" | "branch.merge" | "branch.ask" | "branch.rename" | "branch.remove" | "branch.back" => {
                 self.branches_panel(&[cmd.name.trim_start_matches("branch.").into()], cx)
             }
             "newBranch" => self.new_branch(cx),

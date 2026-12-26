@@ -698,7 +698,7 @@ impl Controller {
                     this.show_sync(cx);
                     let took = self::status(&name, cx).and_then(crate::collab::sync::took);
                     if let Some(took) = took.filter(|_| this.sharing_name().as_deref() == Some(&*name)) {
-                        this.pull_took(took, false, cx);
+                        this.pull_took(took, None, cx);
                     }
                     this.show_footage(cx);
                     cx.notify();
@@ -819,8 +819,12 @@ impl Controller {
     /// here, and doesn't wait for the cloud to be asked.
     pub(crate) fn count_unsent(&mut self, cx: &mut Context<Self>) {
         let (Some(name), Some(open)) = (self.sharing_name(), self.open_project()) else { return };
+        let brought = self.only_brought();
         let Some(status) = cx.global_mut::<Sharing>().projects.get_mut(&name) else { return };
-        status.saved();
+        // A pull that was saved is counted too, but nothing to push till then.
+        if !brought {
+            status.saved();
+        }
         if status.state.is_none() {
             return;
         }

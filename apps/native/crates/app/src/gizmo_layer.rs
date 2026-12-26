@@ -464,11 +464,24 @@ pub enum Depicts {
 /// shows.
 pub struct Drawing {
     pub depicts: Depicts,
+    /// The start, in ticks, of the only frame it belongs over, where another
+    /// one is still on screen.
+    pub time: Option<i64>,
     pub lines: Vec<OverlayLine>,
     pub marks: Vec<Mark>,
     pub at: Option<Placement>,
     pub scale: f64,
     pub since: Instant,
+}
+impl Drawing {
+    /// Whether it belongs over the picture of `time`: to the millisecond, as
+    /// seconds and frames round.
+    fn over(&self, time: i64) -> bool {
+        self.time.is_none_or(|own| same(own, time))
+    }
+}
+fn same(one: i64, other: i64) -> bool {
+    (one - other).abs() < pm_protocol::common::TICKS_PER_SECOND / 1000
 }
 /// A waiting drawing: its revision once known, and the step that gives it.
 struct Waiting {
@@ -490,6 +503,11 @@ struct Locked {
     /// The newest revision whose picture has finished (`retired`): a
     /// drawing of it or an earlier one is shown at once.
     finished: Option<u64>,
+    /// The time, in ticks, of the picture on screen.
+    on_screen: i64,
+    /// Another time's picture was handed over and isn't seen yet: what is
+    /// drawn now would be seen before it.
+    lands: bool,
     /// The revisions of the drawings shown, in order.
     #[cfg(test)]
     shown: Vec<Option<u64>>,
@@ -522,17 +540,12 @@ impl Locked {
     }
     /// The newest waiting drawing whose revision is known and at most
     /// `revision` (any known one for `None`), now. A step not answered yet
-    /// keeps waiting.
+    /// keeps waiting, and so does one of another time.
     fn show_through(&mut self, revision: Option<u64>, via: &str) {
-        let mut due = None;
-        while let Some(front) = self.waiting.front()
-            && front
-                .revision
-                .is_some_and(|r| revision.is_none_or(|limit| r <= limit))
-        {
-            due = self.waiting.pop_front();
-        }
-        if let Some(w) = due {
+        let known = |w: &&Waiting| w.revision.is_some_and(|r| revision.is_none_or(|limit| r <= limit));
+        let known = self.waiting.iter().take_while(known).enumerate();
+        let due = known.filter(|(_, w)| revision.is_none() || w.drawing.over(self.on_screen)).map(|(at, _)| at).last();
+        if let Some(w) = due.and_then(|at| self.waiting.drain(..=at).next_back()) {
             self.show(w.revision, &w.drawing, via);
         }
     }
@@ -560,12 +573,12 @@ impl Lock {
                 l.waiting.clear();
                 l.show(None, &d, "now");
             }
-            Depicts::Revision(r) if l.finished.is_none_or(|f| r <= f) => {
+            Depicts::Revision(r) if l.finished.is_none_or(|f| r <= f && d.over(l.on_screen) && !(l.lands && d.time.is_some())) => {
                 l.waiting.clear();
                 l.show(Some(r), &d, "now");
             }
             Depicts::Revision(r) => {
-                l.waiting.retain(|w| w.revision.is_some_and(|w| w < r));
+                l.waiting.retain(|w| w.revision.is_some_and(|was| was < r) || w.drawing.time != d.time);
                 l.wait(Waiting {
                     revision: Some(r),
                     step: None,
@@ -604,14 +617,19 @@ impl Lock {
             .retain(|w| w.revision.is_some() || w.step.is_none_or(|s| s > step));
     }
     /// Render thread, inside the transaction presenting a picture of
-    /// `revision`: the newest drawing of that revision or an earlier one.
-    pub fn presented(&self, revision: u64) {
-        self.0.lock().unwrap().show_through(Some(revision), "present");
-    }
-    /// Main thread: a picture of `revision` finished. Drawings it should
-    /// have taken with it (no drawable, a playing frame) show now.
-    pub fn retired(&self, revision: u64) {
+    /// `revision` at `time`: the newest drawing of that revision or an
+    /// earlier one.
+    pub fn presented(&self, revision: u64, time: i64) {
         let mut l = self.0.lock().unwrap();
+        l.lands |= !same(l.on_screen, time);
+        l.on_screen = time;
+        l.show_through(Some(revision), "present");
+    }
+    /// Main thread: a picture of `revision` at `time` finished. Drawings it
+    /// should have taken with it (no drawable, a playing frame) show now.
+    pub fn retired(&self, revision: u64, time: i64) {
+        let mut l = self.0.lock().unwrap();
+        (l.on_screen, l.lands) = (time, false);
         l.finished = l.finished.max(Some(revision));
         let finished = l.finished;
         l.show_through(finished, "retired");
@@ -620,22 +638,27 @@ impl Lock {
     /// viewer's last frame never keeps the layers alive off the main thread.
     pub fn sync(&self) -> pm_engine_service::PresentSync {
         let lock: Weak<Mutex<Locked>> = Arc::downgrade(&self.0);
-        Arc::new(move |stamp| {
+        Arc::new(move |stamp, time| {
             if let Some(lock) = lock.upgrade() {
                 if crate::diag::enabled() {
                     crate::diag::line(serde_json::json!({
                         "gizmo_present": stamp.revision, "sequence": stamp.sequence,
                     }));
                 }
-                Lock(lock).presented(stamp.revision);
+                Lock(lock).presented(stamp.revision, time.get());
             }
         })
     }
     /// A new viewer: none of its pictures has finished yet.
     pub fn restart(&self) {
         let mut l = self.0.lock().unwrap();
-        l.finished = None;
+        (l.finished, l.lands) = (None, false);
         l.show_through(None, "restart");
+    }
+    /// Whether the picture on screen is the one of the frame that starts at
+    /// `time`, from the moment it is put there.
+    pub fn pictures(&self, time: i64) -> bool {
+        same(self.0.lock().unwrap().on_screen, time)
     }
     /// Since when the oldest drawing has waited.
     pub fn waiting_since(&self) -> Option<Instant> {
@@ -646,6 +669,7 @@ impl Lock {
     /// step the kernel never answered is dropped.
     pub fn flush(&self) {
         let mut l = self.0.lock().unwrap();
+        l.lands = false;
         l.show_through(None, "overdue");
         l.waiting.clear();
     }
@@ -831,6 +855,7 @@ mod tests {
     fn outline(revision: Option<u64>) -> Drawing {
         Drawing {
             depicts: revision.map_or(Depicts::Now, Depicts::Revision),
+            time: None,
             lines: vec![],
             marks: vec![],
             at: None,
@@ -843,17 +868,17 @@ mod tests {
     #[test]
     fn the_box_waits_for_the_picture_of_its_revision() {
         let lock = Lock::default();
-        lock.retired(4);
+        lock.retired(4, 0);
         lock.draw(outline(Some(4)));
         assert_eq!(lock.shown(), [Some(4)], "its picture is on screen");
         lock.draw(outline(Some(5)));
         lock.draw(outline(Some(6)));
         assert_eq!(lock.shown(), [Some(4)], "never ahead of the picture");
-        lock.presented(4);
+        lock.presented(4, 0);
         assert_eq!(lock.shown(), [Some(4)], "an older picture again");
-        lock.presented(5);
+        lock.presented(5, 0);
         assert_eq!(lock.shown(), [Some(4), Some(5)]);
-        lock.presented(6);
+        lock.presented(6, 0);
         assert_eq!(lock.shown(), [Some(4), Some(5), Some(6)]);
         assert!(lock.waiting_since().is_none());
     }
@@ -862,13 +887,13 @@ mod tests {
     #[test]
     fn a_picture_takes_the_newest_drawing_at_or_before_its_revision() {
         let lock = Lock::default();
-        lock.retired(1);
+        lock.retired(1, 0);
         for r in [2, 3, 4] {
             lock.draw(outline(Some(r)));
         }
-        lock.presented(3);
+        lock.presented(3, 0);
         assert_eq!(lock.shown(), [Some(3)]);
-        lock.presented(9);
+        lock.presented(9, 0);
         assert_eq!(lock.shown(), [Some(3), Some(4)]);
     }
     /// A newer drawing of an earlier revision replaces the ones waiting for
@@ -876,10 +901,10 @@ mod tests {
     #[test]
     fn the_newest_drawing_wins() {
         let lock = Lock::default();
-        lock.retired(1);
+        lock.retired(1, 0);
         lock.draw(outline(Some(5)));
         lock.draw(outline(Some(3)));
-        lock.presented(5);
+        lock.presented(5, 0);
         assert_eq!(lock.shown(), [Some(3)]);
     }
     /// A picture presented without the sync (no drawable, playing) lets its
@@ -887,25 +912,56 @@ mod tests {
     #[test]
     fn a_finished_picture_or_no_revision_shows_the_box_at_once() {
         let lock = Lock::default();
-        lock.retired(1);
+        lock.retired(1, 0);
         lock.draw(outline(Some(2)));
-        lock.retired(2);
+        lock.retired(2, 0);
         assert_eq!(lock.shown(), [Some(2)]);
         lock.draw(outline(Some(3)));
         lock.draw(outline(None));
         assert_eq!(lock.shown(), [Some(2), None]);
-        lock.presented(3);
+        lock.presented(3, 0);
         assert_eq!(lock.shown(), [Some(2), None], "the waiting one was dropped");
         lock.draw(outline(Some(7)));
         lock.flush();
         assert_eq!(lock.shown(), [Some(2), None, Some(7)], "overdue");
+    }
+    /// The playhead jumped: the box of where it is now comes with the picture
+    /// there, not over the one that is still shown, however many pictures of
+    /// other times come first.
+    #[test]
+    fn the_box_waits_for_the_picture_of_its_time() {
+        let frame = |n: i64| n * pm_protocol::common::TICKS_PER_SECOND / 25;
+        let at = |n| Drawing { time: Some(frame(n)), ..outline(Some(4)) };
+        let lock = Lock::default();
+        lock.retired(4, frame(2));
+        lock.draw(at(2));
+        assert_eq!(lock.shown().len(), 1);
+        lock.draw(at(4));
+        lock.draw(at(6));
+        lock.retired(4, frame(2));
+        assert_eq!(lock.shown().len(), 1, "another time is on screen");
+        lock.presented(4, frame(4));
+        lock.presented(4, frame(5));
+        assert_eq!(lock.shown().len(), 2);
+        lock.presented(4, frame(6));
+        assert_eq!(lock.shown().len(), 3);
+        // The picture was handed over, and isn't seen before it is done.
+        lock.draw(at(6));
+        assert_eq!(lock.shown().len(), 3);
+        lock.retired(4, frame(6));
+        lock.draw(at(6));
+        assert_eq!(lock.shown().len(), 5);
+        // A picture that never comes keeps no box from being seen.
+        lock.draw(at(8));
+        lock.flush();
+        assert_eq!(lock.shown().len(), 6);
     }
     /// The engine's present sync names the picture by its stamp; a lock
     /// gone with its window ignores it.
     #[test]
     fn the_present_sync_presents_by_stamp() {
         let lock = Lock::default();
-        lock.retired(1);
+        lock.retired(1, 0);
         lock.draw(outline(Some(2)));
         let sync = lock.sync();
         let stamp = |revision| pm_engine_service::Stamp {
@@ -914,10 +970,11 @@ mod tests {
             revision,
             sequence: 9,
         };
-        sync(stamp(2));
+        let time = pm_protocol::common::Ticks::ZERO;
+        sync(stamp(2), time);
         assert_eq!(lock.shown(), [Some(2)]);
         drop(lock);
-        sync(stamp(3));
+        sync(stamp(3), time);
     }
     fn step(step: u64) -> Drawing {
         Drawing {
@@ -932,23 +989,23 @@ mod tests {
     #[test]
     fn a_steps_outline_waits_for_its_answer_and_then_its_picture() {
         let lock = Lock::default();
-        lock.retired(4);
+        lock.retired(4, 0);
         lock.draw(step(1));
         lock.draw(step(2));
-        lock.presented(9);
+        lock.presented(9, 0);
         assert!(lock.shown().is_empty(), "no revision yet: never ahead");
         lock.resolve(2, 6);
-        lock.presented(5);
+        lock.presented(5, 0);
         assert!(lock.shown().is_empty());
-        lock.presented(6);
+        lock.presented(6, 0);
         assert_eq!(lock.shown(), [Some(6)], "step 1 went out in step 2");
         lock.draw(step(3));
         lock.abandon(3);
-        lock.presented(7);
+        lock.presented(7, 0);
         assert_eq!(lock.shown(), [Some(6)]);
         // An answer that comes after its picture finished shows at once.
         lock.draw(step(4));
-        lock.retired(8);
+        lock.retired(8, 0);
         lock.resolve(4, 8);
         assert_eq!(lock.shown(), [Some(6), Some(8)]);
     }

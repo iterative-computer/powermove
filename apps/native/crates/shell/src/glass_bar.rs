@@ -9,7 +9,7 @@
 //! spinner or a symbol, may take a tone, and grows into a card with its
 //! buttons under its two lines when something needs the person. The system
 //! draws, tracks and focuses it; GPUI only places it (`NativeControlSlot`).
-use crate::appkit::{gpui_view, native_color};
+use crate::appkit::{gpui_view, native_color, native_color_alpha};
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
@@ -23,6 +23,21 @@ use objc2_foundation::{
 use objc2_quartz_core::CAGradientLayer;
 use std::rc::Rc;
 
+/// `symbol` in the titles' own ink, light and dark: a toolbar bezel that shows
+/// tints a template with the accent.
+fn in_ink(symbol: Retained<NSImage>, name: &str) -> Retained<NSImage> {
+    let size = symbol.size();
+    let draw = block2::RcBlock::new(move |at: NSRect| -> objc2::runtime::Bool {
+        symbol.drawInRect(at);
+        NSColor::labelColor().set();
+        NSRectFillUsingOperation(at, NSCompositingOperation::SourceAtop);
+        objc2::runtime::Bool::YES
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(size, false, &draw);
+    image.setAccessibilityDescription(Some(&NSString::from_str(name)));
+    image
+}
+
 /// Room round the capsule inside the slot, so the system's glass edge and
 /// shadow are never clipped by the slot's wrapper.
 pub const MARGIN: f64 = 10.;
@@ -32,6 +47,9 @@ const PILL: f64 = 36.;
 /// The buttons' inset from the capsule's trailing end, and the label's lead.
 const INSET: f64 = 4.;
 const LEAD: f64 = 14.;
+/// How much of its own ground a bar has that lies over what is read, a clip or
+/// a name: its words stay clear, and it is still glass.
+const GROUND: f64 = 0.8;
 /// A symbol button's width: the toolbar's tool segment.
 const SYMBOL_SEGMENT: f64 = 34.;
 /// How much lower a titled button stands than a symbol one: the toolbar
@@ -45,6 +63,10 @@ const FADE: f64 = 20.;
 const BLOCK_INSET: f64 = 7.;
 /// The room between a lead (spinner or symbol) and the label.
 const LEAD_GAP: f64 = 8.;
+/// The room between the label and what is said quietly after it.
+const TAIL_GAP: f64 = 12.;
+/// The side of a person's picture before the label.
+const FACE: f64 = 20.;
 /// A stacked card's text inset, and its buttons' inset from its edge (the
 /// card's radius is theirs plus this: concentric).
 const CARD_PAD: f64 = 14.;
@@ -69,6 +91,8 @@ pub enum Lead {
     Spinner,
     /// An SF Symbol, in the label's tone.
     Symbol(String),
+    /// The pictures of the people it is about, one over the other.
+    Faces(Vec<crate::avatar::Avatar>),
 }
 
 struct TargetState {
@@ -107,6 +131,10 @@ pub(crate) struct Capsule {
     /// The buttons stand under the lines, in a card.
     stacked: bool,
     body_size: f64,
+    /// Said quietly before the buttons ("1 of 5"), and how wide everything
+    /// before them stands whatever it says: the buttons stay where they are.
+    tail: Retained<NSTextField>,
+    hold: f64,
 }
 
 impl Capsule {
@@ -129,8 +157,7 @@ impl Capsule {
             for (i, item) in items.iter().enumerate() {
                 let button = match *item {
                     Item::Symbol(symbol, name) => {
-                        let image = crate::native::toolbar_symbol(symbol, name, t);
-                        image.setTemplate(true);
+                        let image = in_ink(crate::native::toolbar_symbol(symbol, name, t), name);
                         let b = unsafe {
                             NSButton::buttonWithImage_target_action(
                                 &image,
@@ -141,25 +168,23 @@ impl Capsule {
                         };
                         b.setToolTip(Some(&NSString::from_str(name)));
                         b.setAccessibilityLabel(Some(&NSString::from_str(name)));
+                        b.setContentTintColor(Some(&NSColor::labelColor()));
                         b
                     }
-                    Item::Text(title) => unsafe {
-                        NSButton::buttonWithTitle_target_action(
-                            &NSString::from_str(title),
-                            Some(target),
-                            Some(action),
-                            mtm,
-                        )
-                    },
+                    Item::Text(title) => {
+                        let b = unsafe {
+                            NSButton::buttonWithTitle_target_action(
+                                &NSString::from_str(title),
+                                Some(target),
+                                Some(action),
+                                mtm,
+                            )
+                        };
+                        b.setContentTintColor(Some(&NSColor::labelColor()));
+                        b
+                    }
                     Item::Titled(symbol, title) => {
-                        // In the title's own ink: a toolbar bezel shown at
-                        // rest tints a template symbol with the accent.
-                        let image = crate::native::toolbar_symbol(symbol, title, t);
-                        let ink = NSImageSymbolConfiguration::configurationWithHierarchicalColor(
-                            &NSColor::labelColor(),
-                        );
-                        let image = image.imageWithSymbolConfiguration(&ink).unwrap_or(image);
-                        image.setTemplate(false);
+                        let image = in_ink(crate::native::toolbar_symbol(symbol, title, t), title);
                         let b = unsafe {
                             NSButton::buttonWithTitle_image_target_action(
                                 &NSString::from_str(title),
@@ -205,6 +230,12 @@ impl Capsule {
         glass.setContentView(Some(&body));
         body.addSubview(&label);
         body.addSubview(&detail);
+        let tail = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        let digits = NSFont::monospacedDigitSystemFontOfSize_weight(t.typography.body as f64, unsafe { NSFontWeightRegular });
+        tail.setFont(Some(&digits));
+        tail.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        tail.setHidden(true);
+        body.addSubview(&tail);
         body.addSubview(&controls);
         let root = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         root.addSubview(&glass);
@@ -218,7 +249,23 @@ impl Capsule {
             tone: None,
             stacked: false,
             body_size: t.typography.body as f64,
+            tail,
+            hold: 0.,
         }
+    }
+    /// How wide all but the text stands, led by faces.
+    fn around(&self) -> f64 {
+        (PILL - FACE) / 2. + LEAD / 2. + self.controls.frame().size.width + INSET
+    }
+    /// How wide a lead of `faces` (none for 0), `text` and `tail` stand.
+    fn wide(&self, (faces, text, tail): &(usize, String, String)) -> f64 {
+        let ruler = NSTextField::labelWithString(&NSString::from_str(text), self.tail.mtm());
+        ruler.setFont(self.tail.font().as_deref());
+        let text = ruler.fittingSize().width.ceil();
+        ruler.setStringValue(&NSString::from_str(tail));
+        let tail = if tail.is_empty() { 0. } else { ruler.fittingSize().width.ceil() + TAIL_GAP };
+        let lead = if *faces > 0 { crate::avatar::width(*faces, FACE).ceil() + LEAD_GAP } else { 0. };
+        lead + text + tail
     }
 
     /// Makes it a status capsule: `lead` before the label (its digits
@@ -238,7 +285,7 @@ impl Capsule {
                 view.removeFromSuperview();
             }
             let view: Option<Retained<NSView>> = match lead {
-                Lead::None => None,
+                Lead::None | Lead::Faces(_) => None,
                 Lead::Spinner => {
                     let spinner =
                         NSProgressIndicator::initWithFrame(NSProgressIndicator::alloc(mtm), NSRect::ZERO);
@@ -266,6 +313,14 @@ impl Capsule {
                     })
                 }
             };
+            let view = view.or_else(|| match lead {
+                Lead::Faces(faces) => {
+                    let v = NSImageView::imageViewWithImage(&crate::avatar::image(faces, FACE), mtm);
+                    v.setFrameSize(NSSize::new(crate::avatar::width(faces.len(), FACE), FACE));
+                    Some(Retained::into_super(Retained::into_super(v)))
+                }
+                _ => None,
+            });
             if let Some(view) = view {
                 crate::native::contents(&self.glass).addSubview(&view);
                 self.lead = Some((lead.clone(), view));
@@ -335,9 +390,22 @@ impl Capsule {
         };
         let sizes: Vec<NSSize> = lines.iter().map(|l| l.fittingSize()).collect();
         let fitted = sizes.iter().map(|s| s.width.ceil()).fold(0., f64::max);
-        let room = fitted.min(room.max(FADE * 3.));
+        let after = if self.tail.isHidden() { 0. } else { self.tail.fittingSize().width.ceil() };
+        let taken = lead_width + if after > 0. { after + TAIL_GAP } else { 0. };
+        let room = if self.hold > 0. {
+            fitted.min((self.hold - taken).max(0.))
+        } else {
+            fitted.min(room.max(FADE * 3.))
+        };
+        // What the text and what is after it take, or the room kept for them.
+        let held = (self.hold - lead_width).max(room);
         let block: f64 = sizes.iter().map(|s| s.height).sum();
-        let pad = if stacked { CARD_PAD } else { LEAD };
+        let pad = match &self.lead {
+            _ if stacked => CARD_PAD,
+            // As far from the end as from its top and foot.
+            Some((Lead::Faces(_), _)) => (PILL - FACE) / 2.,
+            _ => LEAD,
+        };
         let text_x = pad + lead_width;
         let (width, height, radius) = if stacked {
             let width = (text_x + room + pad).max(seg.width + 2. * CARD_INSET);
@@ -351,7 +419,7 @@ impl Capsule {
             let width = if bare {
                 seg.width + 2. * INSET
             } else if seg.width > 0. {
-                text_x + room + LEAD / 2. + seg.width + INSET
+                text_x + held + LEAD / 2. + seg.width + INSET
             } else {
                 text_x + room + LEAD
             };
@@ -384,6 +452,11 @@ impl Capsule {
                     (y + (size.height - own.height) / 2.).round(),
                 ));
             }
+        }
+        if after > 0. {
+            let y = lines.first().map_or(0., |line| line.frame().origin.y);
+            let size = NSSize::new(after, self.tail.fittingSize().height);
+            self.tail.setFrame(NSRect::new(NSPoint::new(text_x + held - after, y), size));
         }
         // Beside the label the buttons centre by what they draw, not their
         // frames: a toolbar bezel keeps more room under it than over it.
@@ -423,6 +496,12 @@ pub struct GlassBar {
     /// The widest the text may stand before it fades.
     room: f64,
     size: (f64, f64),
+    tail: String,
+    /// Everything it has to say, and the width there is for it.
+    all: (Vec<(usize, String, String)>, f64),
+    ground: Option<u32>,
+    /// How much of it is there, as it comes and goes.
+    there: f32,
 }
 /// A button was pressed: its index.
 impl EventEmitter<usize> for GlassBar {}
@@ -463,9 +542,24 @@ impl GlassBar {
             status: Default::default(),
             room: f64::MAX,
             size: (0., 0.),
+            tail: String::new(),
+            all: Default::default(),
+            ground: None,
+            there: 1.,
         };
         bar.set_label(label);
         bar
+    }
+    /// It lies over what is read: the glass takes the colour (0xRRGGBB) of the
+    /// surface it floats on, where it looks the same as without.
+    pub fn set_ground(&mut self, ground: u32) {
+        if self.ground.replace(ground) != Some(ground) {
+            self.capsule.glass.setTintColor(Some(&native_color_alpha(ground, GROUND)));
+        }
+    }
+    /// `there` (0 to 1) of it shows, as it comes and goes.
+    pub fn set_there(&mut self, there: f32) {
+        self.there = there;
     }
     /// The label's text; the capsule fits it.
     pub fn set_label(&mut self, label: &str) {
@@ -499,6 +593,33 @@ impl GlassBar {
             self.size = self.capsule.layout(!self.text.1.is_empty(), room);
         }
     }
+    /// What is said quietly after the label.
+    pub fn set_tail(&mut self, tail: &str) {
+        if self.tail != tail {
+            self.tail = tail.to_owned();
+            self.capsule.tail.setStringValue(&NSString::from_str(tail));
+            self.capsule.tail.setHidden(tail.is_empty());
+            self.size = self.capsule.layout(!self.text.1.is_empty(), self.room);
+        }
+    }
+    /// One width for `all` it gets to say, each by the faces that lead it, its
+    /// label and its tail: no wider than `within`, and its text no longer than
+    /// `most`.
+    pub fn hold(&mut self, all: Vec<(usize, String, String)>, within: f64, most: f64) {
+        if self.all.0 == all && (self.all.1 - within).abs() < 0.5 {
+            return;
+        }
+        let widest = all.iter().map(|one| self.capsule.wide(one)).fold(0., f64::max);
+        self.capsule.hold = widest.min(most).min(within - self.capsule.around()).max(FADE * 3.);
+        self.all = (all, within);
+        self.size = self.capsule.layout(!self.text.1.is_empty(), self.room);
+    }
+    /// What the button at `index` does, in words.
+    pub fn set_help(&self, index: usize, help: &str) {
+        if let Some(button) = self.capsule.button(index) {
+            button.setToolTip(Some(&NSString::from_str(help)));
+        }
+    }
     /// The slot's size: the capsule and its margin all round.
     pub fn size(&self) -> (f32, f32) {
         (
@@ -521,11 +642,12 @@ impl Render for GlassBar {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let slot = self.slot.clone();
         let (w, h) = self.size();
+        let there = self.there;
         div().id("glass-bar").w(px(w)).h(px(h)).child(
             canvas(
                 |_, _, _| (),
                 move |painted, _, window, _| {
-                    slot.stage_alpha(1.);
+                    slot.stage_alpha(there.into());
                     match crate::slot_stage::place(painted, window.content_mask(), window) {
                         crate::slot_stage::Place::Window { bounds, clip, fade } => {
                             slot.stage_with_scroll_fade(bounds, clip, fade)

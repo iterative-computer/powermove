@@ -3,7 +3,7 @@
 //! press after looking, and an edit like any other. What is read here, and
 //! what going back does, is [`super::history`]'s.
 use super::{
-    compared::{Compared, Item, Place, Room, best_seen, small, sorted},
+    compared::{Compared, Item, Place, Room, Waits, best_seen, small, sorted},
     history::{self, Loaded},
     history_sheet::when,
 };
@@ -43,6 +43,8 @@ struct One {
     by: String,
     /// What it was, when it was more than a save.
     what: String,
+    /// The names of what it changed, what is seen best first.
+    touched: Option<String>,
     /// What somebody called it.
     name: Option<String>,
     /// What the project is now.
@@ -52,8 +54,23 @@ struct One {
     small: Option<Picture>,
 }
 impl One {
+    /// Its name, or else what was done, or what it changed.
     fn called(&self) -> String {
-        self.name.clone().unwrap_or_else(|| when(self.time).0)
+        let done = Some(&self.what).filter(|what| !what.is_empty() && !self.pulled());
+        let changed = self.touched.as_ref().filter(|names| !names.is_empty());
+        match (&self.name, done.or(changed), self.base) {
+            (Some(name), ..) => name.clone(),
+            (_, Some(what), _) => what.clone(),
+            (.., None) => "First version".into(),
+            _ if self.pulled() => self.what.clone(),
+            // Not read yet, or nothing that stands anywhere.
+            _ if self.touched.is_none() => String::new(),
+            _ => "Small changes".into(),
+        }
+    }
+    /// What others did came in with it.
+    fn pulled(&self) -> bool {
+        self.what.starts_with("Pulled")
     }
 }
 #[derive(Debug, Default)]
@@ -103,6 +120,7 @@ fn read(history: &ProjectHistory, limit: usize, behind: bool, ratio: f64) -> Res
             time: newest.time,
             by: pm_project_history::person(&newest.author).to_owned(),
             what: history::what(&newest.message),
+            touched: None,
             name: session.versions.iter().find_map(|version| names.get(&version.id)).cloned(),
             now: n == 0 && !behind,
             two: Compared::new(ratio),
@@ -118,9 +136,32 @@ fn changed(versions: &Versions, id: ObjectId, base: Option<ObjectId>) -> Vec<Ite
     let changes = base.and_then(|base| versions.changes(&State::Version(base), &State::Version(id)).ok()).unwrap_or_default();
     sorted(changes.into_iter().map(|change| Item::new(change, None, true)).collect())
 }
-/// A version's own small picture: of what it changed, where that is seen best.
-fn stands_for(versions: &Versions, id: ObjectId, base: Option<ObjectId>, stands: f64) -> Want {
-    small(State::Version(id), best_seen(&changed(versions, id, base)), stands)
+/// What a version is known by in the list: its small picture, of what it
+/// changed where that is seen best, and the names of that.
+fn stands_for(versions: &Versions, id: ObjectId, base: Option<ObjectId>, stands: f64) -> (Want, String) {
+    let items = changed(versions, id, base);
+    (small(State::Version(id), best_seen(&items), stands), touched(&items))
+}
+/// "Title", "Title and Subtitle", "Low Angle and 3 others"; nothing for
+/// nothing. A clip goes without its file's ending: there is one line for it.
+fn touched(items: &[Item]) -> String {
+    /// Two names longer than this say more as one and a number.
+    const BOTH: usize = 22;
+    let short = |name: &str| match name.rsplit_once('.') {
+        Some((name, end)) if !name.is_empty() && (2..=4).contains(&end.len()) && end.chars().all(|c| c.is_ascii_alphanumeric()) && end.contains(|c: char| c.is_ascii_alphabetic()) => name.to_owned(),
+        _ => name.to_owned(),
+    };
+    let mut names: Vec<String> = vec![];
+    for name in items.iter().map(|item| short(&item.change.name)) {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    match &names[..] {
+        [] => String::new(),
+        [one, two] if one.chars().count() + two.chars().count() > BOTH => format!("{one} and 1 other"),
+        all => pm_shell::avatar::names(all.iter().map(String::as_str)),
+    }
 }
 /// Draws what the panel opens with; `rooms` are those of a picture alone and
 /// of two.
@@ -129,8 +170,9 @@ pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f
     for (n, mut one) in all.into_iter().take(SHOWN).enumerate() {
         let items = changed(versions, one.id, one.base);
         let _ = versions.frame(&small(State::Version(one.id), best_seen(&items), stands), stop);
+        one.two.read([one.base.map(State::Version), Some(State::Version(one.id))], items);
+        one.two.draw_small(versions, stop);
         if n < 2 {
-            one.two.read([one.base.map(State::Version), Some(State::Version(one.id))], items);
             one.two.keep(versions, now, rooms[usize::from(one.base.is_some())], stop);
         }
         if stop() {
@@ -140,40 +182,41 @@ pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f
     Ok(())
 }
 
+/// All of the project goes back, not the change that is looked at.
+const RESTORE: &str = "Restore This Version";
+fn said(parts: [&str; 2]) -> String {
+    parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+}
 fn spec(open: &Listed, people: &BTreeMap<String, Person>, more: Option<String>, t: &Tokens) -> Spec {
     let mut under = String::new();
     let list = open.all.iter().map(|one| {
         let (time, day) = when(one.time);
         let heading = (day != under).then(|| day.clone());
         under = day;
-        let about = [one.by.as_str(), one.what.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
         Entry {
             heading,
             name: one.called(),
-            about,
-            aside: if one.name.is_some() { time } else { String::new() },
+            about: said([&one.by, &time]),
+            aside: String::new(),
             current: one.now,
             picture: one.small.clone(),
         }
     });
     let entries = list.collect();
     let one = &open.all[open.at];
+    let list = Spec { kind: Kind::History, entries, at: open.at, more, ..Spec::default() };
+    // It comes up beside the list with its pictures in it.
+    if !one.two.shown() {
+        return list;
+    }
     let ((time, day), by) = (when(one.time), &one.by);
     let person = people.get(by).cloned().unwrap_or_else(|| Person { name: by.clone(), avatar: Avatar::Unknown });
     let (groups, lit) = one.two.groups(|_| String::new());
     let caption = if one.now { "Now" } else { "This version" };
     Spec {
-        kind: Kind::History,
-        entries,
-        at: open.at,
-        more,
         people: vec![person],
         title: one.called(),
-        note: match &one.name {
-            Some(_) => format!("{day}, {time}"),
-            None if one.what.is_empty() => day,
-            None => format!("{day} · {}", one.what),
-        },
+        note: said([by, &format!("{day}, {time}")]),
         sides: match one.base {
             Some(_) => one.two.sides("Before", caption, t),
             None => one.two.one(caption, t),
@@ -181,9 +224,9 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, more: Option<String>, 
         ratio: one.two.ratio,
         groups,
         lit,
-        button: (!one.now).then(|| "Restore".into()),
+        button: (!one.now).then(|| RESTORE.into()),
         other: Some(if one.name.is_some() { "Rename…" } else { "Name…" }.into()),
-        ..Spec::default()
+        ..list
     }
 }
 
@@ -210,7 +253,9 @@ impl Controller {
                 let stuck = crate::mcp_services::keeper().and_then(|keeper| keeper.trouble(history.id()));
                 let mut read = read(&history, limit, changed || stuck.is_some(), ratio)?;
                 for one in read.0.iter_mut().take(SHOWN) {
-                    one.small = versions.kept_frame(&stands_for(&versions, one.id, one.base, stands)).map(|frame| Picture(frame.png));
+                    let (want, touched) = stands_for(&versions, one.id, one.base, stands);
+                    one.small = versions.kept_frame(&want).map(|frame| Picture(frame.png));
+                    one.touched = Some(touched);
                 }
                 Ok::<_, String>((read, !extensions.read(&history).is_empty(), stuck.map(|why| history::trouble(&why))))
             })
@@ -236,9 +281,8 @@ impl Controller {
                     versions,
                     stop: Arc::default(),
                 });
-                if !v.host.borrow().versions_open() {
-                    v.open_with_pictures(Place::Version(at), cx);
-                }
+                let waits = if v.host.borrow().versions_open() { Waits::Picked } else { Waits::Panel };
+                v.hold_open(Place::Version(at), waits, cx);
                 v.look_at_version(cx);
                 v.draw_history(cx);
                 v.name_people(cx);
@@ -256,17 +300,20 @@ impl Controller {
             let Some(one) = open.known.all.get_mut(n).filter(|one| !one.reading) else { continue };
             one.reading = true;
             let (is, was) = (State::Version(one.id), one.base.map(State::Version));
-            let (versions, stop) = (open.versions.clone(), open.stop.clone());
+            let (versions, stop, mut two) = (open.versions.clone(), open.stop.clone(), Compared::new(one.two.ratio));
             let work = cx.background_spawn(async move {
                 let changes = was.as_ref().map(|was| versions.changes(was, &is)).transpose();
-                (changes.unwrap_or_default().unwrap_or_default(), [was, Some(is)])
+                let changes = changes.unwrap_or_default().unwrap_or_default();
+                two.read([was, Some(is)], changes.into_iter().map(|change| Item::new(change, None, true)).collect());
+                two.stand_in(&versions);
+                two
             });
             cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                let (changes, states) = work.await;
+                let two = work.await;
                 let _ = this.update(cx, |v, cx| {
                     let Some(open) = v.sync.history.as_mut().filter(|_| !stop.load(Ordering::Relaxed)) else { return };
                     let Some(one) = open.known.all.get_mut(n) else { return };
-                    one.two.read(states, changes.into_iter().map(|change| Item::new(change, None, true)).collect());
+                    one.two = two;
                     v.show_history();
                     v.draw_compared(Place::Version(n), cx);
                 });
@@ -298,13 +345,17 @@ impl Controller {
             for (n, (id, base)) in all.into_iter().enumerate() {
                 let (versions, ends) = (versions.clone(), stop.clone());
                 let drawn = cx.background_spawn(async move {
-                    versions.frame(&stands_for(&versions, id, base, stands), &|| ends.load(Ordering::Relaxed))
+                    let (want, touched) = stands_for(&versions, id, base, stands);
+                    (versions.frame(&want, &|| ends.load(Ordering::Relaxed)), touched)
                 });
-                let drawn = drawn.await;
+                let (drawn, touched) = drawn.await;
                 let shown = this.update(cx, |v, _| {
                     let Some(open) = v.sync.history.as_mut().filter(|_| !stop.load(Ordering::Relaxed)) else { return false };
-                    if let (Ok(frame), Some(one)) = (drawn, open.known.all.get_mut(n)) {
-                        one.small = Some(Picture(frame.png));
+                    if let Some(one) = open.known.all.get_mut(n) {
+                        one.touched = Some(touched);
+                        if let Ok(frame) = drawn {
+                            one.small = Some(Picture(frame.png));
+                        }
                         v.show_history();
                     }
                     true
@@ -321,8 +372,10 @@ impl Controller {
         let at = args.get(1).and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
         let Some(open) = &mut self.sync.history else { return };
         let picked = open.known.at;
-        let id = open.known.all[picked].id;
+        let (id, called) = (open.known.all[picked].id, open.known.all[picked].called());
         match args.first().and_then(|action| action.as_str()) {
+            // One is shown and another was picked since: it isn't meant for that.
+            Some("go" | "other") if args.get(1).and_then(serde_json::Value::as_u64).is_some_and(|_| at != picked) => {}
             Some(action @ ("pick" | "menu")) if at < open.known.all.len() => {
                 if std::mem::take(&mut open.naming) && at == picked {
                     self.show_history();
@@ -331,6 +384,7 @@ impl Controller {
                 if at != picked {
                     open.known.at = at;
                     let (last, limit) = (at + 1 == open.known.all.len() && open.older, open.limit);
+                    self.hold_open(Place::Version(at), Waits::Picked, cx);
                     self.look_at_version(cx);
                     if last {
                         self.read_history(limit + PAGE, at, cx);
@@ -341,10 +395,7 @@ impl Controller {
                 }
             }
             Some("look") => {
-                if open.known.all[picked].two.pick(at) {
-                    self.show_history();
-                    self.draw_compared(Place::Version(picked), cx);
-                }
+                self.look_in(Place::Version(picked), at, cx);
             }
             Some("more") => {
                 self.host.borrow_mut().close_versions();
@@ -352,7 +403,7 @@ impl Controller {
             }
             Some("go") => {
                 self.host.borrow_mut().close_versions();
-                self.ask_to_restore(&id.to_string(), cx);
+                self.ask_to_restore(&id.to_string(), called, cx);
             }
             Some(how @ ("other" | "name" | "unnamed")) => {
                 open.naming = how != "unnamed";
@@ -381,7 +432,7 @@ impl Controller {
                 self.host.borrow_mut().close_versions();
                 self.branch_from(Some(id), cx);
             }
-            Some("closed") => self.sync.history = None,
+            Some("closed") => (self.sync.history, self.sync.held) = (None, None),
             _ => {}
         }
     }
@@ -389,7 +440,7 @@ impl Controller {
         let Some(one) = self.sync.history.as_ref().map(|open| &open.known.all[open.known.at]) else { return };
         let mut rows = vec![];
         if !one.now {
-            rows.push(MenuEntry::item("Restore", "version.go"));
+            rows.push(MenuEntry::item(RESTORE, "version.go"));
         }
         rows.push(MenuEntry::item("New Branch from Here…", "version.branch"));
         rows.push(MenuEntry::item(if one.name.is_some() { "Rename…" } else { "Name…" }, "version.name"));
@@ -416,6 +467,7 @@ mod tests {
             time,
             by: "Ana".into(),
             what: String::new(),
+            touched: Some("Title".into()),
             name: None,
             now: false,
             two,
@@ -436,12 +488,38 @@ mod tests {
         let headings: Vec<bool> = shown.entries.iter().map(|entry| entry.heading.is_some()).collect();
         assert_eq!(headings, [true, false, true]);
         assert_eq!((shown.button, &*shown.sides[1].caption), (None, "Now"));
-        assert_eq!((&*shown.entries[1].name, &*shown.entries[1].about), ("First Cut", "Ana · Pulled 3 changes"));
+        // What was done stands first, and nothing says when twice.
+        let time = |n: usize| when(open.all[n].time).0;
+        let rows: Vec<_> = shown.entries.iter().map(|entry| (entry.name.clone(), entry.about.clone())).collect();
+        let is = |name: &str, n| (name.to_owned(), format!("Ana · {}", time(n)));
+        assert_eq!(rows, [is("Title", 0), is("First Cut", 1), is("Title", 2)]);
+        assert!(shown.title == "Title" && shown.note.starts_with("Ana · ") && shown.note.ends_with(&time(0)));
+        let called = |change: fn(&mut One)| {
+            let mut one = one(4, 0);
+            change(&mut one);
+            one.called()
+        };
+        assert_eq!(called(|one| one.what = "Pulled 3 changes".into()), "Title");
+        assert_eq!(called(|one| one.what = "Merged Warm Evening".into()), "Merged Warm Evening");
+        assert_eq!(called(|one| (one.touched, one.base) = (Some(String::new()), None)), "First version");
         open.at = 1;
         let shown = spec(&open, &people, None, &t);
-        assert_eq!((shown.button.as_deref(), &*shown.title, shown.other.as_deref()), (Some("Restore"), "First Cut", Some("Rename…")));
+        assert_eq!((shown.button.as_deref(), &*shown.title, shown.other.as_deref()), (Some("Restore This Version"), "First Cut", Some("Rename…")));
         // The first there is was made from nothing.
         open.all[1].base = None;
         assert_eq!(spec(&open, &people, None, &t).sides.len(), 1);
+        // Not read yet: the list is all there is.
+        open.all[1].two = Compared::new(1.);
+        let shown = spec(&open, &people, None, &t);
+        assert_eq!((shown.entries.len(), &*shown.title, shown.sides.len(), shown.button), (3, "", 0, None));
+    }
+    #[test]
+    fn a_version_is_known_by_what_it_changed() {
+        let items = |names: &[&str]| names.iter().map(|name| Item::new(change(name, "", "text"), None, true)).collect::<Vec<_>>();
+        assert_eq!(touched(&items(&[])), "");
+        assert_eq!(touched(&items(&["Title", "Title"])), "Title");
+        assert_eq!(touched(&items(&["Title", "Pier", "Cranes"])), "Title and 2 others");
+        assert_eq!(touched(&items(&["Low Angle.mp4", "v1.2 final", "Pier.mov"])), "Low Angle and 2 others");
+        assert_eq!(touched(&items(&["Garden Theme.wav", "Behind the Tree.mp4"])), "Garden Theme and 1 other");
     }
 }

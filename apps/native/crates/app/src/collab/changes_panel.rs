@@ -7,8 +7,8 @@
 use super::{
     asking, avatars,
     clashes::{self, Asks, Naming, Two},
-    compared::{Compared, Item, Part, Place, sorted},
-    conflict_sheet::Settled,
+    compared::{Compared, Item, Part, Place, Waits, sorted},
+    conflict_sheet::{Settled, counted},
     told::Told,
 };
 use crate::{
@@ -26,14 +26,14 @@ use pm_cloud_client::{
 use pm_design::Tokens;
 use pm_kernel::project_changes::Change;
 use pm_model::shared_tree::encode_name;
-use pm_panel_timeline::changes::By;
+use pm_panel_timeline::changes::{By, Came};
 use pm_project_history::{
     BranchId, ObjectId, ProjectHistory,
     undone::{pulled_in, undone},
 };
 use pm_shell::{
     avatar::{Avatar, Person, names},
-    versions::{Spec, Waits},
+    versions::{self, Spec},
 };
 use std::{
     collections::BTreeMap,
@@ -52,6 +52,8 @@ pub enum Way {
     Both,
     /// One branch comes into another.
     Merge,
+    /// The branch was taken away for everyone, and can come back.
+    Back,
     /// Everybody has the same version.
     Same,
 }
@@ -82,6 +84,8 @@ pub struct Known {
     pub two: Compared,
     /// Only this person has the branch so far.
     pub first: bool,
+    /// It was taken away: what it is called, and by whom.
+    pub gone: Option<[String; 2]>,
     /// The cloud can't be reached, so nothing can go or come.
     pub offline: bool,
     /// The branches of a merge, the one it goes into first.
@@ -103,25 +107,22 @@ pub(super) fn ago(at: i64) -> String {
 pub(super) fn called(of: &[Person]) -> String {
     names(of.iter().map(|one| one.name.as_str()))
 }
-fn and_you(others: &[Person]) -> String {
-    match others {
-        [] => "Someone and you".into(),
-        [one] => format!("{} and you", one.name),
-        [one, two] => format!("{}, {} and you", one.name, two.name),
-        [one, rest @ ..] => format!("{}, {} others and you", one.name, rest.len()),
-    }
-}
-/// Whose `items` are that came in, for the bar over them. This person's own
-/// come back with a pull again, or in a branch both worked on.
-fn came_of(people: &[Person], items: &[Item]) -> String {
-    if items.iter().any(|item| item.by.is_none()) { and_you(people) } else { called(people) }
-}
 
 /// `people` as their changes stand in `items`.
 fn first_first(people: &mut [Person], items: &[Item]) {
     people.sort_by_key(|one| items.iter().position(|item| item.by.as_ref() == Some(&one.name)).unwrap_or(usize::MAX));
 }
 
+/// "You and Ana Reyes both changed 3 things".
+fn clashing(by: &[Person], own: bool, n: usize) -> String {
+    let what = if n == 1 { "this".to_owned() } else { format!("{n} things") };
+    match by {
+        _ if own => format!("You changed {what} on both Macs"),
+        [] => format!("You and someone else both changed {what}"),
+        [one] => format!("You and {} both changed {what}", one.name),
+        more => format!("You and {} others changed {}", more.len(), if n == 1 { "this".into() } else { format!("the same {n} things") }),
+    }
+}
 /// The panel for what is `known`.
 pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
     // What this person did on another Mac comes in as well, but is no news.
@@ -138,13 +139,11 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
         let last = part.by.as_ref().or(own_name.filter(|_| !part.mine)).and_then(|name| known.last.get(name));
         last.map_or(name.clone(), |at| format!("{name} · {}", ago(*at)))
     });
-    let alone = way == Way::Push && known.others.as_ref().is_some_and(Vec::is_empty);
     let note = match way {
         Way::Push if known.offline => "You’re offline. Push when you’re back.".into(),
         Way::Pull | Way::Both if known.offline => "You’re offline. Pull when you’re back.".into(),
         Way::Same if known.offline => "You’re offline, so there may be a newer one.".into(),
         _ if known.two.about().is_some() => known.two.about().unwrap_or_default(),
-        _ if alone => "Nobody else is in this project yet.".into(),
         // Several people's each stand with their own.
         Way::Pull | Way::Merge if groups.len() < 2 => known.when.map(ago).unwrap_or_default(),
         _ => String::new(),
@@ -152,14 +151,15 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
     // Offline it only shows: a press couldn't do it.
     let does = |button: &str| (!known.offline).then(|| button.to_owned());
     let me = || known.me.iter().cloned().collect::<Vec<_>>();
-    let asks = known.two.asks.is_some();
+    let clashes = known.two.asks.as_ref().map_or(0, Asks::len);
+    let asks = clashes > 0;
     let base = Spec {
         ratio: known.two.ratio,
         groups,
         lit,
         note,
         choices: asks,
-        waits: if known.two.settled() { Waits::No } else { Waits::Button },
+        waits: if known.two.settled() { versions::Waits::No } else { versions::Waits::Button },
         other: (asks && !known.offline).then(|| "Ask the Agent".into()),
         ..Spec::default()
     };
@@ -171,24 +171,40 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
             button: does("Pull"),
             ..base
         },
-        // A branch goes to the others as it is, too.
-        Way::Push if known.first && known.two.items().is_empty() => Spec {
-            people: me(),
-            title: "Only you have this branch".into(),
-            sides: known.two.one("This version", t),
-            button: does("Push"),
-            ..base
-        },
-        Way::Push => Spec {
-            people: me(),
-            title: "Your changes".into(),
-            sides: known.two.sides("Before", "Now", t),
-            button: does("Push"),
-            ..base
-        },
+        Way::Push => {
+            // A branch goes to the others as it is, too.
+            let whole = known.first && known.two.items().is_empty();
+            let what = match (&known.two.items, whole) {
+                (_, true) => "Only you have this branch".to_owned(),
+                (Some(items), _) if !items.is_empty() => counted(items.len(), "change"),
+                _ => "Your changes".into(),
+            };
+            // Who gets it, where there is anybody else.
+            let to = known.others.clone().unwrap_or_default();
+            let (title, note) = match to.as_slice() {
+                [] => (what, base.note.clone()),
+                to if base.note.is_empty() => (format!("Push to {}", called(to)), what),
+                to => (format!("Push to {}", called(to)), base.note.clone()),
+            };
+            Spec {
+                people: to,
+                title,
+                note,
+                sides: if whole { known.two.one("This version", t) } else { known.two.sides("Before", "Now", t) },
+                button: does("Push"),
+                ..base
+            }
+        }
         Way::Both => Spec {
-            people: if own { me() } else { known.by.clone() },
-            title: if own { "You, here and on another Mac".into() } else { and_you(&known.by) },
+            // Whose is whose stands over the pictures.
+            people: if asks { vec![] } else if own { me() } else { known.by.clone() },
+            title: match known.by.as_slice() {
+                by if asks => clashing(by, own, clashes),
+                _ if own => "You, here and on another Mac".into(),
+                [one, two] => format!("{}, {} and you", one.name, two.name),
+                [one, rest @ ..] if !rest.is_empty() => format!("{}, {} others and you", one.name, rest.len()),
+                _ => format!("{who} and you"),
+            },
             sides: known.two.sides("Now", "After", t),
             button: does(if known.only_pull { "Pull" } else { "Pull and Push" }),
             ..base
@@ -203,6 +219,10 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
                 of_branch: true,
                 ..base
             }
+        }
+        Way::Back => {
+            let [title, note] = known.gone.clone().unwrap_or_default();
+            Spec { title, note, sides: known.two.one("This version", t), button: does("Bring Back"), ..base }
         }
         Way::Same => Spec {
             people: me().into_iter().chain(known.have.iter().cloned()).collect(),
@@ -355,7 +375,7 @@ fn read(
     let made = |id: ObjectId| Some(history.version(id).ok()?.time);
     let last = |has, newest| history.last_by(has, newest).unwrap_or_default();
     Ok(match way {
-        Way::Same => {
+        Way::Same | Way::Back => {
             let when = history.head().map_err(said)?.and_then(made);
             Read { states: [None, Some(open)], when, ..Read::default() }
         }
@@ -419,8 +439,9 @@ impl Controller {
         // What was undone counts as an edit, and isn't theirs to push.
         // Nor is what a pull has put in the project and is still saving.
         let own = !state.undone() && super::sync::took(status).is_none();
-        let ahead = if own { state.ahead + usize::from(self.edited()) } else { 0 };
+        let ahead = if own { state.ahead + usize::from(self.edited_here()) } else { 0 };
         let way = match Way::of(state.behind.count(), ahead) {
+            _ if matches!(state.presence, Presence::Removed(_)) => Way::Back,
             Way::Same if state.presence != Presence::Shared => Way::Push,
             way => way,
         };
@@ -474,8 +495,7 @@ impl Controller {
             panel.open = true;
             panel.known.two.afresh();
         }
-        self.show_changes();
-        self.draw_compared(Place::Sync, cx);
+        self.show_with_pictures(Place::Sync, Waits::Panel, cx);
         self.read_people(cx);
     }
     /// Has what the button would show ready, once nothing changed for a moment.
@@ -501,7 +521,7 @@ impl Controller {
         }
         (self.sync.panel, self.sync.warming) = (None, None);
         let Some(key) = looks else { return };
-        let wait = std::time::Duration::from_millis(if key.way == Way::Push { 2500 } else { 300 });
+        let wait = std::time::Duration::from_millis(if key.way == Way::Push { 800 } else { 300 });
         self.sync.warming = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |v, cx| {
@@ -522,7 +542,9 @@ impl Controller {
             by: avatars::people(&key.whose.by),
             elsewhere: key.whose.elsewhere,
             me: avatars::me(cx),
+            others: self.sync.others.clone(),
             first: key.first,
+            gone: self.gone(cx).map(|branch| [branch.name.clone(), super::branches::gone(&branch)]),
             two: Compared::new(self.frame_ratio()),
             ..Known::default()
         };
@@ -538,6 +560,10 @@ impl Controller {
             stop: stop.clone(),
         });
         self.read_photos(cx);
+        if way == Way::Push && self.sync.others.is_none() {
+            // Who gets it is said as it opens.
+            self.read_people(cx);
+        }
         let work = cx.background_spawn(async move { read(way, &versions, &history, newest, held, &whose) });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let read = work.await;
@@ -581,7 +607,7 @@ impl Controller {
     /// Has everybody's photo in the panel once it came.
     fn read_photos(&self, cx: &mut Context<Self>) {
         let Some(known) = self.sync.panel.as_ref().map(|panel| &panel.known) else { return };
-        let people: Vec<Person> = known.by.iter().chain(&known.have).chain(&known.me).cloned().collect();
+        let people: Vec<Person> = known.by.iter().chain(&known.have).chain(&known.me).chain(known.others.iter().flatten()).cloned().collect();
         let this = cx.entity().downgrade();
         avatars::photos(&people, cx, move |cx| {
             let _ = this.update(cx, |v, _| v.host.borrow().draw_versions_again());
@@ -612,7 +638,11 @@ impl Controller {
                 let with = |is: fn(Option<bool>) -> bool| {
                     avatars::people(has.iter().filter(|(who, newest)| Some(&who.id) != me.as_ref() && is(*newest)).map(|(who, _)| who))
                 };
-                panel.known.others = Some(with(|_| true));
+                // By name: the same one is named first on every Mac.
+                let mut others = with(|_| true);
+                others.sort_by_key(|one| one.name.to_lowercase());
+                panel.known.others = Some(others);
+                v.sync.others = panel.known.others.clone();
                 panel.known.have = with(|newest| newest == Some(true));
                 panel.known.older = with(|newest| newest == Some(false));
                 v.show_changes();
@@ -622,26 +652,35 @@ impl Controller {
         .detach();
     }
     /// Marks what came in between two versions on the timeline, as theirs who
-    /// made it: with a pull, or a branch that was `merged`.
-    pub(crate) fn pull_took(&mut self, took: Took, merged: bool, cx: &mut Context<Self>) {
-        let Some(whose) = self.sync.pulling.take() else { return };
+    /// made it: with a pull, or with a branch that was `merged` into another.
+    pub(crate) fn pull_took(&mut self, took: Took, merged: Option<[BranchId; 2]>, cx: &mut Context<Self>) {
         let Took { went, label } = took;
-        let Some(versions) = self.versions() else { return };
-        let history = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published));
         // The window hears of the pull a moment later than the kernel.
         let now = self.session.as_ref().and_then(|session| self.kernel.published(&session.project));
-        let Some(at) = now.map(|now| (now.snapshot.doc_id, now.revision())) else { return };
+        let at = now.map(|now| (now.snapshot.doc_id, now.revision()));
+        // Told more than once, and an edit may follow the first time.
+        if merged.is_none() && self.sync.brought.as_ref().is_none_or(|(version, ..)| *version != went.1) {
+            self.sync.brought = at.clone().map(|(doc, revision)| (went.1, doc, revision));
+        }
+        let (Some(whose), Some(at)) = (self.sync.pulling.take(), at) else { return };
+        let Some(versions) = self.versions() else { return };
+        let history = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published));
         let work = cx.background_spawn(async move {
             let changes = versions.changes(&State::Version(went.0), &State::Version(went.1))?;
+            let came = merged.map_or(Came::Pulled, |merged| {
+                let branches = history.as_ref().and_then(|history| history.branches().ok()).unwrap_or_default();
+                let [from, into] = merged.map(|id| branches.iter().find(|branch| branch.id == id).map_or_else(|| "a branch".into(), |branch| branch.name.clone()));
+                Came::Merged { from, into }
+            });
             let authors = || history.and_then(|history| history.authors(Some(went.0), went.1).ok()).unwrap_or_default();
             // Named in the order the panel had them.
             let items = sorted(whose.of(changes, authors));
             let mut people = avatars::people(&whose.by);
             first_first(&mut people, &items);
-            Ok::<_, String>((items, people, whose.elsewhere))
+            Ok::<_, String>((items, people, whose.elsewhere, came))
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let Ok((items, mut people, elsewhere)) = work.await else { return };
+            let Ok((items, mut people, elsewhere, came)) = work.await else { return };
             let _ = this.update(cx, |v, cx| {
                 for one in people.iter_mut().filter(|one| matches!(one.avatar, Avatar::Unknown)) {
                     if let Some(known) = v.sync.people.get(&one.name) {
@@ -657,18 +696,21 @@ impl Controller {
                     }
                     None => by(me.clone(), "you".into()),
                 };
-                let named = came_of(&people, &items);
-                let changes = items.into_iter().map(|item| (item.change, own(&item.by))).collect();
-                let by = match people.first() {
-                    Some(first) => by(first.avatar.clone(), named),
-                    None if elsewhere => by(me, "You".into()),
-                    None => by(Avatar::Unknown, "Someone".into()),
-                };
+                // This person stands among them where some of it is theirs.
+                let mine = items.iter().any(|item| item.by.is_none()) || people.is_empty() && elsewhere;
+                let changes = items.into_iter().map(|item| (item.change, Some(own(&item.by)))).collect();
+                let you = mine.then(|| Person { name: "You".into(), avatar: me.clone() });
+                let all: Vec<Person> = you.into_iter().chain(people.iter().cloned()).collect();
+                let by = by(all.first().map(|one| one.avatar.clone()).unwrap_or_default(), called(&all));
+                let faces = all.iter().map(|one| serde_json::to_value(&one.avatar).unwrap_or_default()).collect();
                 let this = cx.entity().downgrade();
                 avatars::photos(&people, cx, move |cx| {
-                    let _ = this.update(cx, |_, cx| cx.notify());
+                    let timeline = this.read_with(cx, |v, _| v.builtins.timeline.clone());
+                    if let Ok(Some(timeline)) = timeline {
+                        timeline.update(cx, |_, cx| cx.notify());
+                    }
                 });
-                if !v.show_pulled(Pulled { by, changes: Arc::new(changes), at, merged }, cx) {
+                if !v.show_pulled(Pulled { came, by: Some(by), faces, changes: Arc::new(changes), at }, cx) {
                     v.say(format!("{label}."), cx);
                 }
             });
@@ -734,10 +776,10 @@ impl Controller {
         if let Some(Known { by, two, merges, .. }) = sync.panel.as_mut().map(|panel| &mut panel.known)
             && let Some(asks) = &mut two.asks
         {
-            asks.name(&Naming { me: me.clone(), by, people: &sync.people, branches: merges.clone() });
+            asks.name(&Naming { me: me.clone(), by, branches: merges.clone() });
         }
         if let Some(open) = &mut sync.branches {
-            open.name_asks(me, &sync.people);
+            open.name_asks(me);
         }
     }
     /// Puts what `ask` stopped at to the person in the panel. Gives `told` back
@@ -794,7 +836,7 @@ impl Controller {
         }
         let (Some(versions), Some(history), Some(sides)) = (self.versions(), history, conflicts.sides.clone()) else { return Err(told) };
         self.sync.panel = Some(panel(known, Some(versions.clone()), told));
-        self.open_with_pictures(Place::Sync, cx);
+        self.hold_open(Place::Sync, Waits::Panel, cx);
         self.name_people(cx);
         let (conflicts, merge) = (conflicts.clone(), matches!(ask, Ask::Merge { .. }));
         let work = cx.background_spawn(async move {
@@ -842,6 +884,7 @@ impl Controller {
                 self.keep_in(Place::Sync, at == 1, branch, cx);
             }
             Some("go") => self.go_on(cx),
+            Some("undecided") => self.ask_undecided(Place::Sync, cx),
             Some("other") => {
                 let Some(mut panel) = self.sync.panel.take() else { return };
                 self.sync.next = None;
@@ -899,12 +942,6 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_over_what_came_in_names_the_reader_for_their_own() {
-        let ana = people(&["ana"]);
-        assert_eq!(came_of(&ana, &[item("Title", "ana")]), "ana");
-        assert_eq!(came_of(&ana, &[item("Title", "ana"), item("Pier", "")]), "ana and you");
-    }
-    #[test]
     fn the_panel_says_whose_and_what_a_press_does() {
         let mut known = Known {
             by: people(&["ana"]),
@@ -924,8 +961,15 @@ mod tests {
         assert_eq!(headings, ["ana", "You"]);
         known.two = two(vec![item("Pier", ""), item("Cranes", "")]);
         let push = said(Way::of(0, 2), &known);
-        assert_eq!((push.title.as_str(), push.button.as_deref()), ("Your changes", Some("Push")));
-        assert_eq!((push.people, push.note.as_str()), (people(&["robin"]), ""));
+        // Who gets it, and how much.
+        assert_eq!((push.title.as_str(), push.note.as_str(), push.button.as_deref()), ("Push to ana and kit", "2 changes", Some("Push")));
+        assert_eq!(push.people, people(&["ana", "kit"]));
+        let alone = Known { others: Some(vec![]), two: two(vec![item("Pier", "")]), ..Known::default() };
+        let push = said(Way::Push, &alone);
+        assert_eq!((push.title.as_str(), push.note.as_str(), push.people.len()), ("1 change", "", 0));
+        let branch = Known { others: known.others.clone(), first: true, two: two(vec![]), ..Known::default() };
+        let push = said(Way::Push, &branch);
+        assert_eq!((push.title.as_str(), push.note.as_str(), push.sides.len()), ("Push to ana and kit", "Only you have this branch", 1));
         assert_eq!(said(Way::of(0, 0), &known).button, None);
         // Offline it still shows, and offers nothing it can't do.
         known.offline = true;
@@ -989,6 +1033,16 @@ mod tests {
         assert_eq!((same.title.as_str(), same.note.as_str()), ("You and ana have this version", "kit still has an older one."));
         known.have = known.others.clone().unwrap();
         assert_eq!(title(&known), "Everyone has this version");
+    }
+    #[test]
+    fn a_branch_taken_away_comes_back_with_one_press() {
+        let gone = Some(["Night Cut", "Removed by Ana · 2 hr ago"].map(String::from));
+        let mut known = Known { gone, two: two(vec![]), ..Known::default() };
+        let back = said(Way::Back, &known);
+        assert_eq!((back.title.as_str(), back.note.as_str(), back.button.as_deref()), ("Night Cut", "Removed by Ana · 2 hr ago", Some("Bring Back")));
+        assert_eq!((back.sides.len(), back.people.len()), (1, 0));
+        known.offline = true;
+        assert_eq!(said(Way::Back, &known).button, None);
     }
     #[test]
     fn a_pull_that_comes_again_doesnt_count_what_was_done_since_as_theirs() {

@@ -449,11 +449,6 @@ function SettingRow({
         settingsLayout: "row",
         ...(agentApp && { agentApp }),
         ...(row.avatar && { avatar: row.avatar }),
-        // One's own is pressed to change it.
-        ...(row.avatar &&
-          row.secondaryActionLabel && {
-            avatarChanges: row.secondaryActionLabel,
-          }),
       }}
     >
       <RowCopy

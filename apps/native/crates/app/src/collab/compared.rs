@@ -71,20 +71,11 @@ impl Item {
     }
 }
 /// The stretch of the composition's time both versions of a clip are shown on:
-/// all of both, or, where that is too long for the difference to be seen, what
-/// is around the end that moved.
+/// always all of both, so that one is as much longer than the other as it is.
 pub(super) fn stretch(change: &Change) -> Option<[f64; 2]> {
     let spans = || change.spans.iter().flatten();
     let from = spans().map(|span| span[0]).reduce(f64::min)?;
     let to = spans().map(|span| span[1]).reduce(f64::max).filter(|to| *to > from)?;
-    if let [Some(was), Some(is)] = change.spans {
-        let ends = [0, 1].map(|end| ((was[end] - is[end]).abs(), (was[end] + is[end]) / 2.));
-        let (moved, at) = if ends[0].0 > ends[1].0 { ends[0] } else { ends[1] };
-        if moved > 0. && moved < (to - from) * 0.15 {
-            let from = (at - moved * 2.5).max(0.);
-            return Some([from, from + moved * 5.]);
-        }
-    }
     let room = (to - from) * 0.04;
     Some([(from - room).max(0.), to + room])
 }
@@ -143,10 +134,10 @@ fn parts(items: &[Item], asks: Option<&Asks>, lit: Option<usize>) -> Vec<Part> {
 /// What was done to what, without how much: "Moved later", "Shorter".
 fn kind(change: &Change) -> (String, String) {
     let Row { icon, detail, .. } = row(change);
-    let much = |word: &&str| !word.starts_with(|c: char| c.is_ascii_digit()) && !matches!(*word, "s" | "frame" | "frames");
+    let much = |word: &&str| !word.starts_with(|c: char| c.is_ascii_digit()) && !matches!(*word, "s" | "dB" | "frame" | "frames" | "to" | "over");
     (icon, capital(&detail.split(' ').filter(much).collect::<Vec<_>>().join(" ")))
 }
-fn capital(words: &str) -> String {
+pub(crate) fn capital(words: &str) -> String {
     let mut letters = words.chars();
     letters.next().map_or(String::new(), |first| first.to_uppercase().chain(letters).collect())
 }
@@ -179,14 +170,10 @@ pub fn row(change: &Change) -> Row {
         Kind::Changed => "changed",
         Kind::Removed => "removed",
     });
-    let value = |name: &str| {
-        let part = change.parts.iter().find(|part| part.name == name)?;
-        part.values.as_ref().map(|[was, is]| (was.as_str(), is.as_str()))
-    };
-    // What a text says now, and from what to what the only thing changed went.
-    let detail = match (value("Text"), value(detail)) {
-        (Some((_, is)), _) if detail.starts_with("new text") => format!("“{is}”"),
-        (_, Some((was, is))) if was.len() + is.len() <= 24 => format!("{detail} {was} to {is}"),
+    // What a text says now.
+    let text = change.parts.iter().find(|part| part.name == "Text").and_then(|part| part.values.as_ref());
+    let detail = match text {
+        Some([_, is]) if detail.starts_with("new text") => format!("“{is}”"),
         _ => capital(detail),
     };
     Row { icon: icon.into(), name: change.name.clone(), detail }
@@ -222,8 +209,13 @@ pub struct Compared {
     pub ratio: f64,
     /// The change picked.
     pub lit: Option<usize>,
-    /// The one whose pair shows: it follows once that is drawn.
+    /// The one that shows, row and pictures: it follows once those are drawn.
     drawn: Option<usize>,
+    /// Shown for what it opens on until that is drawn: the small pictures of a
+    /// list, and which change they are of.
+    stands_in: Option<(usize, Pair)>,
+    /// It shows without being drawn: that took too long.
+    late: bool,
     /// The person picked it.
     chosen: bool,
     drawing: Option<Drawing>,
@@ -240,11 +232,12 @@ impl Drop for Drawing {
     }
 }
 /// `items` with what is seen best first, one person's after another's: another
-/// picture, then one that only looks another way, then a clip. What goes out
-/// comes last.
+/// picture, then one that only looks another way, then a clip, then what is only
+/// called something else. What goes out comes last.
 pub(super) fn sorted(items: Vec<Item>) -> Vec<Item> {
+    let renamed = |item: &Item| !item.change.parts.is_empty() && item.change.parts.iter().all(|part| part.name == "Name");
     let rank = |item: &Item| match item.change.shows {
-        _ if item.change.place.is_none() => 3,
+        _ if item.change.place.is_none() || renamed(item) => 3,
         Shows::Picture => 0,
         Shows::Look => 1,
         Shows::Clip => 2,
@@ -290,6 +283,7 @@ impl Compared {
     /// The same, with what is asked first: `asked` shows each of `asks`.
     pub(super) fn read_asked(&mut self, states: [Option<State>; 2], asks: Asks, asked: Vec<Item>, items: Vec<Item>) {
         self.pairs.clear();
+        self.stands_in = None;
         for (at, _) in asked.iter().enumerate().filter(|(_, item)| matches!(item.of, Some([None, None]))) {
             let [before, after] = clashes::values(&asks, at).map(Frame::Words);
             self.pairs.insert(Some(at), Pair { before, after, lacks: None });
@@ -304,9 +298,9 @@ impl Compared {
         let of = of?;
         self.asks.as_ref().filter(|asks| of < asks.len()).map(|asks| (asks, of))
     }
-    /// Said of the picked one, where the pictures can't.
+    /// Said of the one shown, where the pictures can't.
     pub(super) fn about(&self) -> Option<String> {
-        let (asks, at) = self.asked(self.lit)?;
+        let (asks, at) = self.asked(self.showing())?;
         asks.about(at)
     }
     /// Whether everything that is asked is chosen.
@@ -317,9 +311,51 @@ impl Compared {
     pub fn afresh(&mut self) {
         (self.lit, self.chosen) = (self.best(), false);
     }
-    /// What is picked is drawn.
+    fn pair_of(&self, of: Option<usize>) -> Option<&Pair> {
+        self.pairs.get(&of).or_else(|| self.stands_in.as_ref().filter(|(at, _)| of == Some(*at)).map(|(_, pair)| pair))
+    }
+    /// The change that is shown: what was picked, once there are pictures of it.
+    fn showing(&self) -> Option<usize> {
+        if self.late || self.pair_of(self.drawn).is_some() { self.drawn } else { self.lit }
+    }
+    /// It has something to show.
+    pub(super) fn shown(&self) -> bool {
+        self.late || self.pair_of(self.drawn).is_some() || self.nothing()
+    }
+    /// What is picked is drawn, or there is nothing of it to draw.
     pub fn ready(&self) -> bool {
-        self.pairs.contains_key(&self.lit)
+        self.pair_of(self.lit).is_some() || self.nothing()
+    }
+    /// It is read, and there is nothing of it to draw.
+    fn nothing(&self) -> bool {
+        self.items.is_some() && self.states(self.lit)[1].is_none()
+    }
+    /// The small pictures that can stand in for what it opens on, and for which
+    /// change.
+    pub(super) fn small(&self) -> Option<(usize, [Option<Want>; 2])> {
+        let at = self.best().filter(|_| self.asks.is_none())?;
+        let change = &self.items()[at].change;
+        let place = change.place.as_ref().filter(|_| change.shows != Shows::Clip)?;
+        let want = |state: Option<State>| Some(small(state?, Some((place.composition.clone(), place.at)), 0.));
+        let states = self.states(Some(at));
+        states[1].is_some().then(|| (at, states.map(want)))
+    }
+    /// Has those that are drawn already stand in; `None` where one isn't.
+    pub(super) fn stand_in(&mut self, versions: &Versions) -> Option<()> {
+        let (at, wants) = self.small()?;
+        let [before, after] = wants.map(|want| match want {
+            None => Some(Frame::Drawing),
+            Some(want) => Some(Frame::Drawn(Picture(versions.kept_frame(&want)?.png), None)),
+        });
+        let pair = Pair { before: before?, after: after?, lacks: None };
+        self.stands_in = pair.differs().then_some((at, pair));
+        self.stands_in.as_ref().map(|_| ())
+    }
+    /// Draws them for that.
+    pub(super) fn draw_small(&self, versions: &Versions, stop: &(dyn Fn() -> bool + Sync)) {
+        for want in self.small().into_iter().flat_map(|(_, wants)| wants).flatten() {
+            let _ = versions.frame(&want, stop);
+        }
     }
     fn states(&self, of: Option<usize>) -> [Option<State>; 2] {
         of.and_then(|of| self.items().get(of)?.of.as_ref()).unwrap_or(&self.states).clone()
@@ -392,38 +428,44 @@ impl Compared {
     /// The rows, each person's under what `heading` calls them where there is
     /// more than one, and which of them is lit.
     pub fn groups(&self, heading: impl Fn(&Part) -> String) -> (Vec<Group>, Option<usize>) {
-        let parts = parts(self.items(), self.asks.as_ref(), self.lit);
-        let lit = self.lit.and_then(|lit| {
+        let lit = self.showing();
+        let parts = parts(self.items(), self.asks.as_ref(), lit);
+        let lit = lit.and_then(|lit| {
             parts.iter().flat_map(|part| &part.lines).position(|line| line.items.contains(&lit))
         });
         let several = parts.len() > 1;
         let group = |part: Part| Group {
             heading: match &self.asks {
-                Some(asks) if part.asked => Some(asks.heading.into()),
+                Some(asks) if part.asked => asks.heading.map(Into::into),
                 _ => several.then(|| heading(&part)),
             },
             rows: part.lines.into_iter().map(|line| line.row).collect(),
         };
         (parts.into_iter().map(group).collect(), lit)
     }
-    /// What the pictures show now follows what is picked, once all of it is
-    /// there: never one change's before beside another's after.
+    /// What shows follows what is picked, once all of that is there: never one
+    /// change's row, or its before, beside another's after.
     pub fn follow(&mut self) {
-        if self.pairs.contains_key(&self.lit) {
-            self.drawn = self.lit;
+        if self.pair_of(self.lit).is_some() {
+            (self.drawn, self.late) = (self.lit, false);
         }
-        if let Some(Pair { after: Frame::Drawn(picture, _), .. }) = self.pairs.get(&self.drawn) {
+        if let Some(Pair { after: Frame::Drawn(picture, _), .. }) = self.pair_of(self.drawn) {
             self.ratio = picture.ratio().unwrap_or(self.ratio);
         }
     }
+    /// It took too long: what is picked shows, and its pictures as they come.
+    fn go_ahead(&mut self) {
+        (self.drawn, self.late) = (self.lit, true);
+    }
     pub fn sides(&self, before: &str, after: &str, t: &Tokens) -> Vec<Side> {
         let none = Pair::default();
-        let pair = self.pairs.get(&self.drawn).unwrap_or(&none);
-        let own = self.drawn.and_then(|at| self.items().get(at)).is_some_and(|item| item.mine && item.of.is_some());
+        let (shows, none) = (self.showing(), &none);
+        let pair = self.pair_of(shows).unwrap_or(none);
+        let own = shows.and_then(|at| self.items().get(at)).is_some_and(|item| item.mine && item.of.is_some());
         let (before, after) = if own { ("Before", "Now") } else { (before, after) };
         let mut sides = vec![side_of(before, &pair.before, t), side_of(after, &pair.after, t)];
         sides[1].note = pair.lacks.clone().unwrap_or_default();
-        if let Some((asks, at)) = self.asked(self.drawn) {
+        if let Some((asks, at)) = self.asked(shows) {
             asks.label(at, &mut sides);
         }
         sides
@@ -445,8 +487,19 @@ pub enum Place {
 }
 /// How long a choice is seen before the next clash comes.
 const SEEN: std::time::Duration = std::time::Duration::from_millis(350);
-/// The longest a panel waits for its first pictures before it opens.
+/// The longest a panel waits for its pictures before it opens without.
 const PATIENCE: std::time::Duration = std::time::Duration::from_millis(900);
+/// And before it goes on to what was picked: what is shown is whole for as
+/// long, so that is only for a picture that doesn't come at all.
+const LONGEST: std::time::Duration = std::time::Duration::from_secs(6);
+/// What waits for its pictures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waits {
+    /// The panel, to open.
+    Panel,
+    /// What was picked, while what was shown before still is.
+    Picked,
+}
 impl Controller {
     /// What is compared at `place`, by what it is drawn, and whether all of it
     /// is wanted and not just what is picked.
@@ -468,9 +521,15 @@ impl Controller {
     pub(super) fn look_in(&mut self, place: Place, line: usize, cx: &mut Context<Self>) {
         self.sync.next = None;
         if self.compared(place).is_some_and(|(two, ..)| two.pick(line)) {
-            self.show_compared(place);
-            self.draw_compared(place, cx);
+            self.show_with_pictures(place, Waits::Picked, cx);
         }
+    }
+    /// Shows what is picked at `place` once its pictures are there, and until
+    /// then what was shown before.
+    pub(super) fn show_with_pictures(&mut self, place: Place, waits: Waits, cx: &mut Context<Self>) {
+        self.hold_open(place, waits, cx);
+        self.show_compared(place);
+        self.draw_compared(place, cx);
     }
     /// Keeps the first or the `other` side of the clash that is shown there,
     /// `of` the merge of a branch or of a pull, and goes on to the next one
@@ -488,20 +547,30 @@ impl Controller {
         self.show_compared(place);
         self.draw_compared(place, cx);
     }
-    /// Has the panel of `place` open with its pictures in it, or without them
-    /// where they take long.
-    pub(super) fn open_with_pictures(&mut self, place: Place, cx: &mut Context<Self>) {
-        self.sync.held = Some((place, cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            cx.background_executor().timer(PATIENCE).await;
-            let _ = this.update(cx, |v, _| v.open_held(place));
-        })));
-    }
-    /// It waits no longer.
-    pub(super) fn open_held(&mut self, place: Place) {
-        if self.sync.held.as_ref().is_some_and(|(held, _)| *held == place) {
-            self.sync.held = None;
-            self.show_compared(place);
+    /// The button was pressed before everything was chosen: shows what isn't,
+    /// or points at that where it is shown.
+    pub(super) fn ask_undecided(&mut self, place: Place, cx: &mut Context<Self>) {
+        let Some((two, ..)) = self.compared(place) else { return };
+        let Some(open) = two.asks.as_ref().and_then(|asks| asks.open_from(0)) else { return };
+        if two.asked(two.showing()).is_some_and(|(asks, at)| asks.open_from(at) == Some(at)) {
+            return self.host.borrow().point_at_choice();
         }
+        self.look_in(place, open, cx);
+    }
+    /// Has the panel of `place` stay as it is, or closed, until what it shows
+    /// next is drawn, or without that where it takes long.
+    pub(super) fn hold_open(&mut self, place: Place, waits: Waits, cx: &mut Context<Self>) {
+        self.sync.held = Some((place, waits, cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            cx.background_executor().timer(if waits == Waits::Panel { PATIENCE } else { LONGEST }).await;
+            let _ = this.update(cx, |v, _| {
+                if v.sync.held.take_if(|(held, ..)| *held == place).is_some() {
+                    if let Some((two, ..)) = v.compared(place).filter(|_| waits != Waits::Panel) {
+                        two.go_ahead();
+                    }
+                    v.show_compared(place);
+                }
+            });
+        })));
     }
     /// The time in the composition that stands for all of it in a list.
     pub(super) fn stands(&self) -> f64 {
@@ -509,7 +578,7 @@ impl Controller {
     }
     /// Whether the panel of `place` still waits.
     pub(super) fn held(&mut self, place: Place) -> bool {
-        let waits = self.sync.held.as_ref().is_some_and(|(held, _)| *held == place)
+        let waits = self.sync.held.as_ref().is_some_and(|(held, ..)| *held == place)
             && self.compared(place).is_some_and(|(two, versions, _)| versions.is_some() && !two.ready());
         if !waits {
             self.sync.held = None;
@@ -520,6 +589,7 @@ impl Controller {
     pub(super) fn draw_compared(&mut self, place: Place, cx: &mut Context<Self>) {
         let now = self.time();
         let (t, beside) = (self.host.borrow().tokens.clone(), matches!(place, Place::Branch(_) | Place::Version(_)));
+        let waits = self.sync.held.is_some() || self.host.borrow().versions_open();
         let Some((of, versions, ahead)) = self.compared(place) else { return };
         #[cfg(debug_assertions)]
         if versions.is_none() {
@@ -529,6 +599,7 @@ impl Controller {
             return self.show_compared(place);
         }
         let Some(versions) = versions else { return };
+        versions.waited_for(waits);
         let Some(next) = of.next(ahead) else { return };
         let states = of.states(next);
         if states[1].is_none() {
@@ -637,6 +708,7 @@ pub mod tests {
             id: name.into(),
             name: name.into(),
             line: line.into(),
+            said: vec![],
             parts: vec![],
             place: None,
             spans: [None; 2],
@@ -659,7 +731,7 @@ pub mod tests {
         let mut two = Compared::default();
         let ana = |item: Item| Item { by: Some("Ana".into()), ..item };
         let mine = Item { mine: true, ..of("Credit", Shows::Picture) };
-        two.read([None, None], vec![mine, of("Theme", Shows::Clip), ana(of("Grade", Shows::Look)), ana(of("Title", Shows::Picture))]);
+        two.read([None, Some(State::Open)], vec![mine, of("Theme", Shows::Clip), ana(of("Grade", Shows::Look)), ana(of("Title", Shows::Picture))]);
         let names: Vec<&str> = two.items().iter().map(|item| item.change.name.as_str()).collect();
         assert_eq!(names, ["Title", "Grade", "Theme", "Credit"]);
         assert_eq!(two.next(false), Some(Some(0)));
@@ -673,22 +745,24 @@ pub mod tests {
         assert!(two.pick(2) && !two.pick(2));
         two.follow();
         assert_eq!((two.lit, two.drawn), (Some(2), Some(1)));
+        // The row that is lit is the one whose pictures show.
+        assert_eq!((two.groups(|_| String::new()).1, two.ready()), (Some(1), false));
         two.drew(Some(2), drawn(1));
         two.follow();
         assert_eq!((two.lit, two.drawn), (Some(2), Some(2)));
+        assert_eq!((two.groups(|_| String::new()).1, two.ready()), (Some(2), true));
         two.read([None, None], vec![of("Theme", Shows::Clip)]);
         assert_eq!(two.lit, Some(0));
     }
     #[test]
-    fn a_change_of_time_is_shown_on_one_scale_where_it_can_be_seen() {
+    fn a_change_of_time_is_shown_on_one_scale_with_all_of_both() {
         let mut clip = change("Pier.mov", "Pier.mov: shorter", "video");
         clip.spans = [Some([10., 20.]), Some([10., 15.])];
         assert_eq!(stretch(&clip), Some([9.6, 20.4]));
-        // A second of ten minutes: around the end that moved.
-        clip.spans = [Some([0., 600.]), Some([0., 599.])];
-        assert_eq!(stretch(&clip), Some([597., 602.]));
-        clip.spans = [Some([0.5, 600.]), Some([0., 600.])];
-        assert_eq!(stretch(&clip), Some([0., 2.5]));
+        // However little it is: 3.4 s are as much of 3.92 s as they are.
+        clip.spans = [Some([4., 7.92]), Some([4., 7.4])];
+        let [from, to] = stretch(&clip).unwrap();
+        assert!(from < 4. && to > 7.92);
         clip.spans = [None, Some([1., 1.])];
         assert_eq!(stretch(&clip), None);
     }
@@ -723,11 +797,11 @@ pub mod tests {
             name: name.into(),
             values: Some([was.into(), is.into()]),
         };
-        let mut title = change("Title", "Title: new text and Size", "text");
+        let mut title = change("Title", "Title: new text and larger text", "text");
         title.parts = vec![part("Text", "The Garden", "A Quiet Garden"), part("Size", "170", "190")];
         assert_eq!(said(title.clone()).2, "“A Quiet Garden”");
-        (title.line, title.parts) = ("Title: Size".into(), title.parts.split_off(1));
-        assert_eq!(said(title).2, "Size 170 to 190");
+        title.line = "Title: larger text".into();
+        assert_eq!(said(title).2, "Larger text");
         assert_eq!(said(change("Rig", "Something else", "null")), is("null", "Rig", "Changed"));
     }
 }

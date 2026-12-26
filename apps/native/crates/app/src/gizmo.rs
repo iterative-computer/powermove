@@ -308,7 +308,7 @@ pub trait Host: 'static {
     fn marks(&self, _marks: Vec<Mark>, _cx: &mut App) {}
     /// The document revision the next marks and lines show: they go on
     /// screen with that revision's picture, never before it.
-    fn depicts(&self, _depicts: crate::gizmo_layer::Depicts, _cx: &mut App) {}
+    fn depicts(&self, _depicts: crate::gizmo_layer::Depicts, _time: Option<f64>, _cx: &mut App) {}
     /// Where a drag step's answer names the revision its outline shows,
     /// off the main thread (`Depicts::Step`).
     fn outline_lock(&self, _cx: &App) -> Option<crate::gizmo_layer::Lock> {
@@ -712,6 +712,8 @@ pub struct GizmoSurface {
     step_input: Option<f64>,
     /// The document revision the drawn outline shows (`Host::revision`).
     depicts: Option<u64>,
+    /// The playhead's time the poses were read at.
+    posed_at: Option<f64>,
     /// The drag steps drawn so far (`Depicts::Step`), and the one the drawn
     /// outline belongs to while a move or a turn drags.
     steps: u64,
@@ -738,6 +740,9 @@ pub struct GizmoSurface {
     cursor: CursorStyle,
     /// The handle (or corner turn) under the pointer: lit in the accent.
     hot: Option<Hit>,
+    /// What the change bar shows: corners stand round it, and its handles are
+    /// back with the next press.
+    looked: Option<Looked>,
     fly_capture: Option<Rc<std::cell::Cell<bool>>>,
     part_assets_revision: Option<(u64, u64)>,
     part_assets: Option<Arc<dyn pm_scene3d::geometry::AssetGeometry>>,
@@ -1482,6 +1487,7 @@ impl GizmoSurface {
             busy: false,
             step_input: None,
             depicts: None,
+            posed_at: None,
             steps: 0,
             drawn_step: None,
             reread: SingleFlight::default(),
@@ -1502,6 +1508,7 @@ impl GizmoSurface {
             snapping_enabled: pm_shell::viewer_preference("PowermoveViewerSnapping", true),
             cursor: CursorStyle::Arrow,
             hot: None,
+            looked: None,
             focus: None,
             refreshing: false,
             sketch: None,
@@ -1827,6 +1834,7 @@ impl GizmoSurface {
                         s.poses = if s.host.playing(cx) { Arc::default() } else { Arc::new(poses) };
                         s.drawn_step = None;
                         s.depicts = read_revision;
+                        s.posed_at = Some(time);
                     }
                     let had = s.studio.scene.is_some();
                     // Flight belongs to the composition it began in. Stop its
@@ -1908,16 +1916,26 @@ impl GizmoSurface {
         };
         let editing = self.text_session().is_some() || self.host.tool(cx).is_vector();
         let poses = self.view_poses();
-        let (mut lines, mut marks) = overlay(
-            if self.controls && !editing && !self.studio_flying() {
-                &poses
-            } else {
-                &[]
-            },
-            frame,
-            &self.tokens,
-            self.drag.as_ref().map(|d| d.hit).or(self.hot),
-        );
+        let shown = if self.controls && !editing && !self.studio_flying() { &poses[..] } else { &[] };
+        let mut posed_at = self.posed_at;
+        let (mut lines, mut marks) = match &self.looked {
+            Some(looked) if shown.iter().all(|pose| self.looks_at(pose)) => {
+                let read = shown.iter().find(|pose| pose.id == looked.layer);
+                let there = looked.at == self.host.time(cx);
+                let corners = match (read, looked.corners) {
+                    (Some(pose), _) if !there || posed_at == Some(looked.at) => Some(pose.corners),
+                    (_, Some(corners)) if there => {
+                        posed_at = Some(looked.at);
+                        corners
+                    }
+                    // What was shown stays until it is known.
+                    _ if there => return,
+                    _ => None,
+                };
+                (vec![], corners.map_or_else(Vec::new, |corners| looked_at(&corners, frame)))
+            }
+            _ => overlay(shown, frame, &self.tokens, self.drag.as_ref().map(|d| d.hit).or(self.hot)),
+        };
         // The hover outline: a fainter hairline (viewer-chrome.md), never
         // over a gesture or on a layer the selection already outlines.
         if let Some((id, c)) = &self.hover_box
@@ -2008,7 +2026,7 @@ impl GizmoSurface {
             (_, Some(revision)) => crate::gizmo_layer::Depicts::Revision(revision),
             _ => crate::gizmo_layer::Depicts::Now,
         };
-        self.host.depicts(depicts, cx);
+        self.host.depicts(depicts, posed_at, cx);
         self.host.marks(marks, cx);
         self.host.overlay(lines, Some(at), cx);
     }
@@ -2224,6 +2242,39 @@ impl GizmoSurface {
             self.draw(cx);
         }
     }
+    /// Shows where `layer` is at the time now, and nothing to take hold of;
+    /// `None`: its handles again. Read here, before it is selected: its
+    /// corners come with the picture.
+    pub fn look_at(&mut self, layer: Option<String>, cx: &mut Context<Self>) {
+        let was = self.looked.take();
+        let Some(layer) = layer else {
+            if was.is_some() {
+                self.redraw(cx);
+            }
+            return;
+        };
+        let before = self.poses.iter().map(|pose| pose.id.clone()).chain(was.map(|was| was.layer)).collect();
+        let at = self.host.time(cx);
+        let read = cx.background_spawn({
+            let (kernel, project, layer) = (self.kernel.clone(), self.project.clone(), layer.clone());
+            async move { outline(&*kernel.published(&project)?, &layer, at) }
+        });
+        let read = cx.spawn(async move |this, cx| {
+            let corners = read.await;
+            let _ = this.update(cx, |s, cx| {
+                if let Some(looked) = &mut s.looked {
+                    looked.corners = Some(corners);
+                    s.draw(cx);
+                }
+            });
+        });
+        // Nothing is shown of what is gone.
+        let corners = layer.is_empty().then_some(None);
+        self.looked = Some(Looked { layer, before, at, corners, _read: read });
+    }
+    fn looks_at(&self, pose: &Pose) -> bool {
+        self.looked.as_ref().is_some_and(|looked| looked.layer.is_empty() || looked.layer == pose.id || looked.before.contains(&pose.id))
+    }
     /// The pointer moved onto the timeline row of `layer` (`None`: off every
     /// row): that layer is outlined as a viewer hover is.
     pub fn timeline_hover(&mut self, layer: Option<String>, cx: &mut Context<Self>) {
@@ -2312,7 +2363,7 @@ impl GizmoSurface {
     }
     fn handle_at(&self, at: [f64; 2], scale: f64) -> Option<Hit> {
         let pose = self.handle_pose()?;
-        if pose.locked || !self.controls {
+        if pose.locked || !self.controls || self.looks_at(&pose) {
             return None;
         }
         let distance = |p: [f64; 2]| (p[0] - at[0]).hypot(p[1] - at[1]);
@@ -2369,6 +2420,11 @@ impl GizmoSurface {
             return;
         };
         self.unhover(cx);
+        if self.looked.is_some() {
+            // After this press: it takes no handle that wasn't seen.
+            let this = cx.entity();
+            cx.defer(move |cx| this.update(cx, |s, cx| s.look_at(None, cx)));
+        }
         // Space held over the viewer: the hand, whatever the tool.
         if self.space_hand {
             self.panning = Some((event.position, event.position));
@@ -4534,6 +4590,45 @@ fn hairline(a: [f32; 2], b: [f32; 2], opacity: f32, t: &pm_design::Tokens) -> Ma
             offset: 0.,
         }),
     }
+}
+/// What the change bar shows.
+struct Looked {
+    /// Empty for what is gone.
+    layer: String,
+    /// What is selected until it is.
+    before: Vec<String>,
+    /// The time it is shown at.
+    at: f64,
+    /// Where it is then, once that is read.
+    corners: Option<Option<[[f64; 2]; 4]>>,
+    _read: Task<()>,
+}
+/// Round what changed, four short corners as in the panels that compare two
+/// versions; none round most of the frame.
+fn looked_at(corners: &[[f64; 2]; 4], frame: ViewFrame) -> Vec<Mark> {
+    use pm_shell::versions::{MARK, corners_of, small};
+    let size = frame.size.map(|side| side * frame.scale);
+    if !small(&corners.map(|[x, y]| [x / frame.size[0], y / frame.size[1]])) {
+        return vec![];
+    }
+    let shown = corners.map(|corner| corner.map(|at| at * frame.scale));
+    let line = |from: [f64; 2], corner: [f64; 2]| {
+        // Both of a corner's lines end past it: it is closed.
+        let long = (corner[0] - from[0]).hypot(corner[1] - from[1]).max(1e-6);
+        let end = [0, 1].map(|n| corner[n] + (corner[n] - from[n]) / long * MARK / 2.);
+        let at = |p: [f64; 2]| [(p[0] / size[0]) as f32, (p[1] / size[1]) as f32];
+        Mark {
+            shape: Shape::To(at(end)),
+            at: at(from),
+            size: 0.,
+            fill: None,
+            stroke: Some([1.; 4]),
+            width: MARK as f32,
+            under: false,
+            halo: Some(Halo { opacity: 0.6, radius: 1.5, offset: 0. }),
+        }
+    };
+    corners_of(shown).into_iter().flat_map(|[from, corner, to]| [line(from, corner), line(to, corner)]).collect()
 }
 /// A handle's turn on screen: its box's top edge.
 fn handle_turn(pose: &Pose) -> f32 {

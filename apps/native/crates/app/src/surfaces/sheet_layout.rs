@@ -10,6 +10,9 @@ pub struct SheetLayout {
     pub inset: f64,
     /// A row's inset inside its card.
     pub pad: f64,
+    /// How far the text column stands in from the margin: a row's inset, for
+    /// the titles over cards to start where their rows do.
+    pub lead: f64,
     /// The widest a trailing control stands.
     pub value_column: f64,
     /// The least height of a row that carries a control.
@@ -27,6 +30,7 @@ impl SheetLayout {
             }),
             inset: t.metrics.sheet_inset.into(),
             pad: t.metrics.inset.into(),
+            lead: t.metrics.inset.into(),
             value_column: t.metrics.sheet_value_column.into(),
             row: t.metrics.form_row.into(),
             field: t.metrics.field.into(),
@@ -36,7 +40,7 @@ impl SheetLayout {
     /// The one x every line of text starts on: the sheet's title, section
     /// headings, row titles and notes.
     pub fn text_x(self) -> f64 {
-        self.inset + self.pad
+        self.inset + self.lead
     }
     /// Where a label's frame starts so that its first glyph stands on
     /// `text_x`: AppKit sets a label's text this far inside its frame.
@@ -122,6 +126,8 @@ pub mod native {
         Row(Row),
         /// A multi-line editor that is a card of its own, this high.
         Editor(Retained<NSScrollView>, f64),
+        /// A view in a card's place, on no card.
+        Own(Retained<NSView>, NSSize),
     }
     /// Real AppKit sheet, retained with its controls until the owner closes it.
     /// Control keys are stable field/action IDs, never translated labels.
@@ -139,8 +145,8 @@ pub mod native {
         /// Items from here on scroll once the sheet would be too tall.
         scroll_from: Option<usize>,
         footer_message: OnceCell<Retained<NSTextField>>,
-        /// The footer's button order and leading button, once laid out.
-        buttons_order: RefCell<Option<(Vec<String>, Option<String>)>>,
+        /// The footer's button order and leading buttons, once laid out.
+        buttons_order: RefCell<Option<(Vec<String>, Vec<String>)>>,
         /// The cards and hairlines of the last layout, replaced by the next.
         placed: RefCell<Vec<Retained<NSBox>>>,
         mtm: MainThreadMarker,
@@ -230,6 +236,15 @@ pub mod native {
                 reserve: reserve.into(),
             }, false));
             label
+        }
+        /// A view of its own size in a card's place, on no card: as wide as
+        /// one, it ends where the buttons do, and with no card beside it the
+        /// text starts there too.
+        pub fn own(&mut self, view: &NSView) {
+            if !self.items.iter().any(|item| matches!(item, Item::Row(_))) {
+                self.layout.lead = 0.;
+            }
+            self.items.push(Item::Own(view.into(), view.frame().size));
         }
         /// A quiet heading over the card of rows that follows it.
         pub fn heading(&mut self, text: &str) {
@@ -606,12 +621,12 @@ pub mod native {
         }
         /// Lays the sheet out: the title, then lines and cards of rows down the
         /// one text column, then the buttons at the trailing edge in the spec's
-        /// reading order (Cancel before the default), with a leading tertiary
-        /// action. Call it last.
-        pub fn footer(&self, order: &[&str], leading: Option<&str>) {
+        /// reading order (Cancel before the default), with `leading` tertiary
+        /// ones at the other edge. Call it last.
+        pub fn footer<'a>(&self, order: &[&str], leading: impl IntoIterator<Item = &'a str>) {
             *self.buttons_order.borrow_mut() = Some((
                 order.iter().map(|id| (*id).to_owned()).collect(),
-                leading.map(str::to_owned),
+                leading.into_iter().map(str::to_owned).collect(),
             ));
             self.place(false);
         }
@@ -682,7 +697,7 @@ pub mod native {
                         row.unit.as_ref().map(|u| fitting(u).width)
                     }
                     Item::Row(_) => None,
-                    Item::Line(..) | Item::Editor(..) => None,
+                    Item::Line(..) | Item::Editor(..) | Item::Own(..) => None,
                 })
                 .fold(0., f64::max);
             let measure = |note: &Note, width: f64| {
@@ -733,6 +748,15 @@ pub mod native {
                             ),
                         ));
                         y += height + l.gap;
+                        after_line = false;
+                    }
+                    Item::Own(view, size) => {
+                        if let Some(top) = card.take() {
+                            cards.push((top, y));
+                        }
+                        y += space.2;
+                        frames.push((view.clone(), NSRect::new(NSPoint::new(l.inset, y), *size)));
+                        y += size.height;
                         after_line = false;
                     }
                     Item::Line(note, heading) => {
@@ -864,12 +888,12 @@ pub mod native {
                 ));
                 x -= space.1;
             }
-            if let Some(id) = leading {
+            let mut x = l.inset;
+            for id in leading {
                 let b = &self.buttons[id.as_str()];
-                frames.push((
-                    b.clone().into_super().into_super(),
-                    NSRect::new(NSPoint::new(l.inset, y), b.frame().size),
-                ));
+                let size = b.frame().size;
+                frames.push((b.clone().into_super().into_super(), NSRect::new(NSPoint::new(x, y), size)));
+                x += size.width + space.1;
             }
             let mut total = (y + tallest + l.inset).ceil();
             let list = list_top.map(|top| (top, list_end - top, (total - l.width).max(0.)));

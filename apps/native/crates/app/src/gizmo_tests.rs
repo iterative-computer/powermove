@@ -219,6 +219,7 @@ impl Host for Recording {
             lines: lines.clone(),
             marks: vec![],
             at,
+            time: None,
             scale: 2.,
             since: std::time::Instant::now(),
         });
@@ -231,7 +232,7 @@ impl Host for Recording {
     fn marks(&self, marks: Vec<crate::gizmo_layer::Mark>, _: &mut App) {
         *self.0.marks.borrow_mut() = marks;
     }
-    fn depicts(&self, depicts: crate::gizmo_layer::Depicts, _: &mut App) {
+    fn depicts(&self, depicts: crate::gizmo_layer::Depicts, _: Option<f64>, _: &mut App) {
         self.0.depicts.borrow_mut().push(depicts);
     }
     fn navigate(&self, change: Navigate, _: &mut App) {
@@ -658,7 +659,7 @@ fn a_moves_outline_waits_for_the_picture_of_its_step(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     let lock = s.recorder.lock.clone();
     let base = s.rig.kernel.published(PROJECT).unwrap().snapshot.revision;
-    lock.retired(base);
+    lock.retired(base, 0);
     let (body, ..) = s.points();
     let from = s.point_of([body[0] + 30., body[1] + 30.]);
     let first = |s: &Stage| s.recorder.lines.borrow()[0].ends;
@@ -682,15 +683,15 @@ fn a_moves_outline_waits_for_the_picture_of_its_step(cx: &mut TestAppContext) {
     assert!(matches!(s.recorder.depicts.borrow().last(), Some(Depicts::Step(_))));
     // ...that no picture puts on screen before its answer.
     let shown = lock.shown().len();
-    lock.presented(base + 100);
+    lock.presented(base + 100, 0);
     assert_eq!(lock.shown().len(), shown, "never ahead of the picture");
     let surface = s.surface.clone();
     settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
     let published = s.rig.kernel.published(PROJECT).unwrap().snapshot.revision;
     assert!(published > base);
-    lock.presented(published - 1);
+    lock.presented(published - 1, 0);
     assert_eq!(lock.shown().len(), shown, "an earlier picture keeps the earlier box");
-    lock.presented(published);
+    lock.presented(published, 0);
     assert_eq!(lock.shown().last(), Some(&Some(published)));
     s.vcx
         .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
@@ -973,6 +974,26 @@ fn pressing_another_layer_selects_it_and_the_same_drag_moves_it(cx: &mut TestApp
         .layers()
         .to_vec();
     assert_eq!(selected, vec!["l1".to_string()]);
+}
+/// The change bar goes to a layer that isn't selected yet: corners stand round
+/// that one, read for itself, and nothing round the one it comes from.
+#[gpui::test]
+fn what_the_change_bar_shows_is_marked_before_it_is_selected(cx: &mut TestAppContext) {
+    let mut s = stage_on(cx, &pair());
+    let marks = |s: &Stage| s.recorder.marks.borrow().iter().map(|mark| mark.at).collect::<Vec<_>>();
+    let boxed = marks(&s);
+    s.surface.update(&mut s.vcx, |g, cx| g.look_at(Some("l1".into()), cx));
+    let recorder = s.recorder.clone();
+    settle(cx, move |_| recorder.marks.borrow().len() == 8);
+    let shown = marks(&s);
+    assert_ne!(shown, boxed);
+    // Between it and the edge, round 400 to 500 of 640 across.
+    assert!(shown.iter().all(|[x, _]| (0.6..0.8).contains(x)), "{shown:?}");
+    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().selection.layers(), ["l0".to_string()]);
+    // What is gone stands nowhere.
+    s.surface.update(&mut s.vcx, |g, cx| g.look_at(Some(String::new()), cx));
+    let recorder = s.recorder.clone();
+    settle(cx, move |_| recorder.marks.borrow().is_empty());
 }
 /// A tap-to-click (down and up in the same instant) picks like a held press.
 #[gpui::test]

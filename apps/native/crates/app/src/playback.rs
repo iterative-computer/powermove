@@ -711,7 +711,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         if let Some(over) = &mut overlay {
                             let picker = v.builtins.natives.cover().map(|at| (at, metrics.popover_radius));
                             let timeline = v.builtins.timeline.as_ref().map(|t| t.read(cx).covers());
-                            let covers: Vec<_> = timeline.into_iter().flatten().flatten().chain(picker).collect();
+                            let covers: Vec<_> = timeline.into_iter().flatten().chain(picker).collect();
                             over.uncover(&covers, bounds);
                         }
                         let (pps,scroll_time,column)=v.builtins.timeline.as_ref().map_or((100.,0.,0.),|t|t.read(cx).time_mapping());

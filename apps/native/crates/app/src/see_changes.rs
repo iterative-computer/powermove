@@ -12,7 +12,7 @@ use pm_kernel::{
     project_changes,
     Call, Caller, ChangeCause, HistoryCall, KernelHandle, Origin, Published, Reply, Request, Writer,
 };
-use pm_panel_timeline::changes::{By, Ghost, Mark, Review, Stop, Treatment};
+use pm_panel_timeline::changes::{By, Came, Ghost, Mark, Review, Stop, Treatment};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -47,16 +47,34 @@ pub struct State {
     /// What the last pull brought, until it is seen or something is edited.
     pulled: Option<Pulled>,
 }
-/// What came with a pull, and whose it is.
+/// What came with a pull, a merge or an earlier version, and whose it is.
 #[derive(Clone)]
 pub(crate) struct Pulled {
-    pub by: By,
+    pub came: Came,
+    pub by: Option<By>,
+    /// Everybody's pictures.
+    pub faces: Vec<Value>,
     /// Each with whoever made it.
-    pub changes: Arc<Vec<(project_changes::Change, By)>>,
+    pub changes: Arc<Vec<(project_changes::Change, Option<By>)>>,
     /// The document and revision it made.
     pub at: (u64, u64),
-    /// It was a branch that was merged.
-    pub merged: bool,
+}
+/// "Title · “A Quiet Garden”, larger text": the change in one line.
+fn in_a_line(change: &project_changes::Change) -> String {
+    use project_changes::Kind;
+    let text = change.parts.iter().find(|part| part.name == "Text").and_then(|part| part.values.as_ref());
+    let said = change.said.iter().map(|said| match text {
+        Some([_, is]) if said == "new text" => format!("“{is}”"),
+        _ => said.clone(),
+    });
+    let said = said.collect::<Vec<_>>().join(", ");
+    let done = match change.kind {
+        Kind::Added => "Added",
+        Kind::Removed => "Removed",
+        Kind::Changed if said.is_empty() => "Changed",
+        Kind::Changed => &said,
+    };
+    format!("{} · {}", change.name, crate::collab::compared::capital(done))
 }
 /// The review of a pull with `comp` open: its layers marked, and a stop for
 /// everything that is on a timeline.
@@ -67,31 +85,40 @@ fn pulled_review(pulled: &Pulled, comp: &str) -> Review {
         (change.about == About::Layer && change.kind != Kind::Removed).then(|| change.id.clone())
     };
     let marks = placed().filter(|(_, place, _)| place.composition == comp).filter_map(|(change, _, by)| {
-        let said = |part: &project_changes::Part| match &part.values {
-            // Words say themselves what they are.
-            Some([was, is]) if part.name == "Text" => format!("{was} → {is}"),
-            Some([was, is]) => format!("{} {was} → {is}", part.name),
-            None => part.name.clone(),
+        let text = change.parts.iter().find(|part| part.name == "Text").and_then(|part| part.values.as_ref());
+        let said = |said: &String| match text {
+            Some([was, is]) if said == "new text" => format!("“{was}” → “{is}”"),
+            _ => said.clone(),
         };
-        let mut lines: Vec<String> = change.parts.iter().map(said).collect();
+        let mut lines: Vec<String> = change.said.iter().map(said).collect();
         if lines.len() > 4 {
             let more = lines.len() - 3;
             lines.truncate(3);
             lines.push(format!("{more} more"));
         }
         let treatment = if change.kind == Kind::Added { Treatment::Added } else { Treatment::Changed };
-        Some(Mark { layer: layer(change)?, treatment, lines, by: Some(by.clone()) })
+        Some(Mark { layer: layer(change)?, treatment, lines, by: by.clone() })
     });
-    let mut stops: Vec<Stop> = placed().map(|(change, place, _)| Stop {
+    let mut stops: Vec<Stop> = placed().map(|(change, place, by)| Stop {
         composition: place.composition.clone(),
         layer: layer(change),
         at: place.at,
+        said: in_a_line(change),
+        by: by.clone(),
     }).collect();
     // From left to right, one composition after another.
     let compositions: Vec<String> = stops.iter().map(|stop| stop.composition.clone()).collect();
     let nth = |stop: &Stop| compositions.iter().position(|one| *one == stop.composition);
     stops.sort_by(|a, b| nth(a).cmp(&nth(b)).then(a.at.total_cmp(&b.at)));
-    Review { marks: marks.collect(), stops, by: Some(pulled.by.clone()), merged: pulled.merged, ..Review::default() }
+    Review {
+        marks: marks.collect(),
+        stops,
+        came: Some(pulled.came.clone()),
+        by: pulled.by.clone(),
+        faces: pulled.faces.clone(),
+        since: Some(pulled.at.1),
+        ..Review::default()
+    }
 }
 
 fn value(node: Option<&pm_model::Node>) -> Value {
@@ -557,6 +584,8 @@ impl Controller {
         if let Some(pulled) = self.review.pulled.clone() {
             // Another edit, or its undo: they have moved on.
             if !edited_since(&p, &pulled) {
+                // One still being built would put its own in place of this.
+                self.review.task = None;
                 let comp = p.snapshot.render_comp();
                 let review = Arc::new(pulled_review(&pulled, &comp));
                 if let Some(timeline) = &self.builtins.timeline {
@@ -617,7 +646,7 @@ impl Controller {
         }));
     }
 
-    /// Marks what a pull brought on the timeline.
+    /// Marks what came in on the timeline.
     pub(crate) fn show_pulled(&mut self, pulled: Pulled, cx: &mut Context<Self>) -> bool {
         if pulled.changes.iter().all(|(change, _)| change.place.is_none()) {
             return false;

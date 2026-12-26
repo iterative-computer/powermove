@@ -1883,7 +1883,7 @@ fn called(path: &[&str], objects: &[&Value]) -> Option<String> {
 fn label(key: &str) -> Option<&'static str> {
     Some(match key {
         "from" => "Start",
-        "dur" => "Duration",
+        "dur" => "Length",
         "on" => "Visibility",
         "followPath" => "Follow Path",
         "smartControls" => "Smart Controls",

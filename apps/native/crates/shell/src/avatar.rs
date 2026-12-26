@@ -91,6 +91,10 @@ pub fn missing<'a>(people: impl IntoIterator<Item = &'a Avatar>) -> Vec<String> 
 /// Of its side: the corner's radius, how far the next one in a stack covers
 /// it, and the gap cut round that one.
 const CORNER: f32 = 0.24;
+/// The corner's radius of one `side` points across.
+pub fn corner(side: f64) -> f64 {
+    side * f64::from(CORNER)
+}
 const OVERLAP: f64 = 0.15;
 const GAP: f32 = 0.07;
 /// The most faces a stack shows.
@@ -203,14 +207,23 @@ pub fn pixels(of: &[Avatar], side: f64, scale: f64) -> Option<(u32, u32, Vec<u8>
 }
 /// The same for GPUI, `side` pixels across, kept once drawn.
 pub fn painted(avatar: &Avatar, side: u32) -> Option<Arc<gpui::RenderImage>> {
+    faded(avatar, side, 1.)
+}
+/// The same as it comes in: `there` (0 to 1) of it, in a few steps.
+pub fn faded(avatar: &Avatar, side: u32, there: f32) -> Option<Arc<gpui::RenderImage>> {
+    const STEPS: f32 = 12.;
     thread_local! {
-        static DRAWN: RefCell<HashMap<(Avatar, u32), Arc<gpui::RenderImage>>> = RefCell::default();
+        static DRAWN: RefCell<HashMap<(Avatar, u32, u16), Arc<gpui::RenderImage>>> = RefCell::default();
     }
-    let key = (avatar.clone(), side);
+    let step = (there.clamp(0., 1.) * STEPS).round() as u16;
+    let key = (avatar.clone(), side, step);
     if let Some(drawn) = DRAWN.with(|drawn| drawn.borrow().get(&key).cloned()) {
         return Some(drawn);
     }
-    let (w, h, bgra) = pixels(std::slice::from_ref(avatar), side.into(), 1.)?;
+    let (w, h, mut bgra) = pixels(std::slice::from_ref(avatar), side.into(), 1.)?;
+    for alpha in bgra.iter_mut().skip(3).step_by(4) {
+        *alpha = (u16::from(*alpha) * step / STEPS as u16) as u8;
+    }
     let image = Arc::new(gpui::RenderImage::new([image::Frame::new(image::RgbaImage::from_raw(w, h, bgra)?)]));
     // A photo that is on its way isn't this one's picture yet.
     if missing([avatar]).is_empty() {

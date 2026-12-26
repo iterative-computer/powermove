@@ -8,6 +8,7 @@ use pm_model::{
     merge::{self, MergeError},
     shared_tree::{Files, encode_name},
 };
+mod words;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
@@ -27,6 +28,9 @@ pub struct Change {
     pub name: String,
     /// `Station Tour.mp4: 1.2 s shorter`, `Title: new text`, `Logo added`.
     pub line: String,
+    /// What the line says was done, each by itself: `1.2 s shorter`. Empty
+    /// for what was added or removed.
+    pub said: Vec<String>,
     /// Every property that differs, in the order the app lists them. None
     /// for what was added or removed.
     pub parts: Vec<Part>,
@@ -333,8 +337,11 @@ impl Both<'_> {
             // Its list of files follows from the files.
             change.parts.retain(|part| part.name != "Order");
             if !change.parts.is_empty() {
-                let names: Vec<String> = change.parts.iter().map(|part| part.name.clone()).collect();
-                change.line = format!("Project: {}", list(&names));
+                change.said.retain(|said| said != "order changed");
+                if let Some(renamed) = change.said.iter_mut().find(|said| said.starts_with("renamed from ")) {
+                    *renamed = format!("renamed to {}", change.name);
+                }
+                change.line = words::line("Project", &change.said);
                 out.push(((LAST, 2., 0), change));
             }
         } else if path == "extensions.lock" {
@@ -412,14 +419,18 @@ impl Both<'_> {
         let newest = sides[1].or(sides[0]);
         let name = value(newest).unwrap_or_else(|| unnamed.into());
         let kind = kind_of(sides);
-        let parts: Vec<Part> = self.parts(path, sides)?.into_iter().map(|(_, part)| part).collect();
-        let line = match kind {
-            Kind::Added => format!("{name} added"),
-            Kind::Removed => format!("{name} removed"),
-            Kind::Changed => line(&name, value(sides[0]).filter(|old| *old != name), vec![], &parts),
-        };
+        let found = self.parts(path, sides)?;
+        let mut said: Vec<String> = value(sides[0]).filter(|old| *old != name).map(|old| format!("renamed from {old}")).into_iter().collect();
+        if let [Some(was), Some(is)] = sides {
+            let fps = number(is.get("value"), "fps").filter(|fps| *fps > 0.).unwrap_or(30.);
+            let told = words::Told { files: [was, is], layer: None, fps };
+            let rest = found.iter().filter(|(_, part)| part.name != "Name").filter_map(|(path, part)| told.did(path, part));
+            each(&mut said, rest);
+        }
+        let line = line(kind, &name, &said);
+        let parts = found.into_iter().map(|(_, part)| part).collect();
         let id = text(newest, "id").unwrap_or_default();
-        Ok(Change { kind, about, layer_type: None, id, name, line, parts, place: None, spans: [None; 2], shows: Shows::Picture })
+        Ok(Change { kind, about, layer_type: None, id, name, line, said, parts, place: None, spans: [None; 2], shows: Shows::Picture })
     }
     fn composition(&self, path: &str, sides: Sides<'_>, comp: &Comp) -> Result<Option<Change>, MergeError> {
         let mut change = self.plain(About::Composition, path, sides, "Composition")?;
@@ -442,7 +453,8 @@ impl Both<'_> {
                 let other: BTreeSet<&String> = other.iter().collect();
                 of.iter().filter(|id| other.contains(id)).cloned().collect()
             };
-            if common(&a, &b) == common(&b, &a) {
+            let another = common(&a, &b) != common(&b, &a);
+            if !another {
                 change.parts.retain(|part| part.name != "Order");
             }
             for part in change.parts.iter_mut().filter(|part| part.name == "Order") {
@@ -451,8 +463,11 @@ impl Both<'_> {
             if change.parts.is_empty() {
                 return Ok(None);
             }
-            let old = change.parts.iter().find(|part| part.name == "Name").and_then(|part| Some(part.values.clone()?[0].clone()));
-            change.line = line(&change.name, old, vec![], &change.parts);
+            change.said.retain(|said| said != "order changed");
+            if another {
+                change.said.push("layers in another order".into());
+            }
+            change.line = words::line(&change.name, &change.said);
         }
         Ok(Some(change))
     }
@@ -474,45 +489,34 @@ impl Both<'_> {
             to: spans.iter().map(|span| span[1]).fold(0., f64::max),
             at: moment(&spans, values, &found),
         };
-        let has = |keys: &[&str]| found.iter().any(|(path, _)| matches!(&path[..], [_, key, ..] if keys.contains(&key.as_str())));
-        let content = |key: &str| found.iter().any(|(path, _)| matches!(&path[..], [_, d, at, ..] if d == "d" && at == key));
-        let mut done = vec![];
+        let layer_type = text(newest, "type");
+        let mut done: Vec<String> = text(values[0], "name").filter(|old| *old != name).map(|old| format!("renamed from {old}")).into_iter().collect();
         if at[0] != at[1] {
             done.push(format!("moved to {}", comp.name));
         }
-        done.extend(retimed(&spans, comp.fps));
-        if done.is_empty() {
-            if content("trim") {
-                done.push("trimmed".to_owned());
-            } else if has(&["track"]) {
-                done.push("moved".to_owned());
-            }
+        let timed = words::retimed(&spans, comp.fps);
+        let still = timed.is_empty();
+        done.extend(timed);
+        if let [Some(was), Some(is)] = sides {
+            let told = words::Told { files: [was, is], layer: layer_type.as_deref(), fps: comp.fps };
+            let key = |path: &[String]| path.iter().skip(1).take(2).cloned().collect::<Vec<_>>().join(".");
+            // What it says and how loud it is come before how it looks.
+            let mut rest: Vec<_> = found.iter().map(|(path, part)| (key(path), path, part)).collect();
+            rest.sort_by_key(|(key, ..)| !["d.text", "d.gain"].contains(&key.as_str()));
+            let rest = rest.into_iter().filter_map(|(key, path, part)| match key.as_str() {
+                "name" | "from" | "dur" => None,
+                "track" => still.then(|| "moved to another track".to_owned()),
+                // Which part of the file it plays follows from where it was cut.
+                "d.trim" if !still => None,
+                _ => told.did(path, part),
+            });
+            each(&mut done, rest);
         }
-        if content("text") {
-            done.push("new text".to_owned());
-        }
-        let louder = louder(values.map(|value| value?.get("d")?.get("gain")));
-        done.extend(louder.clone());
-        if has(&["on"]) {
-            let on = values[1].and_then(|value| value.get("on")).map(constant);
-            done.push(if matches!(on, Some(Value::Bool(false))) { "hidden" } else { "shown" }.to_owned());
-        }
-        let told = |path: &[String]| match path {
-            [_, key] => ["name", "from", "dur", "track", "on"].contains(&key.as_str()),
-            [_, d, key, ..] => d == "d" && (["trim", "text"].contains(&key.as_str()) || key == "gain" && louder.is_some()),
-            _ => false,
-        };
-        let rest: Vec<Part> = found.iter().filter(|(path, _)| !told(path)).map(|(_, part)| part.clone()).collect();
-        let line = match kind {
-            Kind::Added => format!("{name} added"),
-            Kind::Removed => format!("{name} removed"),
-            Kind::Changed => line(&name, text(values[0], "name").filter(|old| *old != name), done, &rest),
-        };
+        let line = line(kind, &name, &done);
         let id = text(sides[1].or(sides[0]), "id").unwrap_or_default();
-        let layer_type = text(newest, "type");
         let shows = shows(kind, layer_type.as_deref(), found.iter().map(|(path, _)| path.as_slice()));
         let parts = found.into_iter().map(|(_, part)| part).collect();
-        Ok(Change { kind, about: About::Layer, layer_type, id, name, line, parts, place: Some(place), spans: runs, shows })
+        Ok(Change { kind, about: About::Layer, layer_type, id, name, line, said: done, parts, place: Some(place), spans: runs, shows })
     }
     fn comment(&self, sides: Sides<'_>) -> Change {
         let values = sides.map(|file| file.and_then(|file| file.get("value")));
@@ -541,6 +545,7 @@ impl Both<'_> {
             id: text(sides[1].or(sides[0]), "id").unwrap_or_default(),
             line: format!("Comment {what}: “{name}”"),
             name,
+            said: vec![],
             parts: vec![],
             place: comp.map(|(_, comp)| Place {
                 composition: comp.id.clone(),
@@ -575,67 +580,27 @@ fn shows<'a>(kind: Kind, layer: Option<&str>, paths: impl Iterator<Item = &'a [S
     }
     Shows::Picture
 }
+/// Adds what isn't said yet.
+fn each(said: &mut Vec<String>, more: impl Iterator<Item = String>) {
+    for one in more {
+        if !said.contains(&one) {
+            said.push(one);
+        }
+    }
+}
+fn line(kind: Kind, name: &str, said: &[String]) -> String {
+    match kind {
+        Kind::Added => format!("{name} added"),
+        Kind::Removed => format!("{name} removed"),
+        Kind::Changed => words::line(name, said),
+    }
+}
 fn kind_of(sides: Sides<'_>) -> Kind {
     match sides {
         [None, _] => Kind::Added,
         [_, None] => Kind::Removed,
         _ => Kind::Changed,
     }
-}
-/// `Title moved 3 s later`, `Title: new text`, `Title: Opacity and Glow added`.
-fn line(name: &str, old: Option<String>, done: Vec<String>, parts: &[Part]) -> String {
-    let named = |part: &Part| match part.kind {
-        Kind::Added if part.values.is_none() => format!("{} added", part.name),
-        Kind::Removed if part.values.is_none() => format!("{} removed", part.name),
-        _ => part.name.clone(),
-    };
-    let renamed = old.map(|old| format!("renamed from {old}"));
-    let rest = parts.iter().filter(|part| part.name != "Name").map(named);
-    let all: Vec<String> = renamed.iter().cloned().chain(done).chain(rest).collect();
-    match &all[..] {
-        [] => format!("{name} changed"),
-        [one] if one.starts_with(char::is_lowercase) && one != "new text" => format!("{name} {one}"),
-        all => format!("{name}: {}", list(all)),
-    }
-}
-/// `moved 3 s later`, `1.2 s shorter`: how a layer runs now that it ran
-/// otherwise before.
-fn retimed(spans: &[[f64; 2]], fps: f64) -> Vec<String> {
-    let &[was, is] = spans else { return vec![] };
-    let long = |by: f64| match by.abs() {
-        by if by < 1. => counted((by * fps).round().max(1.) as usize, "frame"),
-        by if by < 60. => format!("{} s", (by * 10.).round() / 10.),
-        by => format!("{}:{:02}", (by / 60.) as u64, (by % 60.) as u64),
-    };
-    let differs = |by: f64| by.abs() * fps > 0.5;
-    let (start, end) = (is[0] - was[0], is[1] - was[1]);
-    let mut out = vec![];
-    // With one end where it was it is only longer or shorter.
-    if differs(start) && differs(end) {
-        out.push(format!("moved {} {}", long(start), if start > 0. { "later" } else { "earlier" }));
-    }
-    if differs(end - start) {
-        out.push(format!("{} {}", long(end - start), if end > start { "longer" } else { "shorter" }));
-    }
-    out
-}
-/// `6 dB quieter`: how loud a sound plays, unless either version animates it.
-fn louder(gains: Sides<'_>) -> Option<String> {
-    let still = |gain: Option<&Value>| {
-        let gain = gain?;
-        let animates = said(gain) != said(constant(gain));
-        constant(gain).as_f64().filter(|_| !animates)
-    };
-    let (was, is) = (still(gains[0])?, still(gains[1])?);
-    if was == is || was <= 0. || is < 0. {
-        return None;
-    }
-    if is == 0. {
-        return Some("silent".into());
-    }
-    let by = 20. * (is / was).log10();
-    let much = if by.abs() < 10. { (by.abs() * 10.).round() / 10. } else { by.abs().round() };
-    Some(format!("{} dB {}", much.max(0.1), if by > 0. { "louder" } else { "quieter" }))
 }
 /// The middle of what a layer covers in one version and not in the other, or
 /// the first keyframe that differs, or the middle of the layer.
@@ -696,7 +661,7 @@ fn entries(sides: Sides<'_>, member: &'static str, about: About) -> impl Iterato
             Kind::Removed => "removed",
             Kind::Changed => "updated",
         };
-        Some(Change { kind, about, layer_type: None, id: key, line: format!("{name} {done}"), name, parts: vec![], place: None, spans: [None; 2], shows: Shows::Picture })
+        Some(Change { kind, about, layer_type: None, id: key, line: format!("{name} {done}"), name, said: vec![], parts: vec![], place: None, spans: [None; 2], shows: Shows::Picture })
     })
 }
 
@@ -759,7 +724,7 @@ mod tests {
         assert_eq!(gain(1., json!({ "v": 0.5, "kf": [], "expr": null })), "Tour: 6 dB quieter");
         assert_eq!(gain(0.5, json!(0.8)), "Tour: 4.1 dB louder");
         assert_eq!(gain(1., json!(0)), "Tour silent");
-        assert_eq!(gain(1., json!({ "v": 1, "kf": [{ "t": 0, "v": 0 }, { "t": 1, "v": 1 }], "expr": null })), "Tour: Volume");
+        assert_eq!(gain(1., json!({ "v": 1, "kf": [{ "t": 0, "v": 0 }, { "t": 1, "v": 1 }], "expr": null })), "Tour: volume animated");
         assert_eq!(said_of(|p| at(p, 1)["dur"] = json!(10.2)), ["Tour: 6 frames longer"]);
         assert_eq!(said_of(|p| at(p, 1)["from"] = json!(3)), ["Tour moved 3 s later"]);
         // Cut from the front: it ends where it did.
@@ -777,11 +742,11 @@ mod tests {
         assert_eq!(after(|p| at(p, 0)["p"]["opacity"]["v"] = json!(50))[0].shows, Shows::Look);
         assert_eq!(after(|p| at(p, 0)["p"]["position.x"]["v"] = json!(50))[0].shows, Shows::Picture);
         assert_eq!(said_of(|p| at(p, 0)["name"] = json!("Headline")), ["Headline renamed from Title"]);
-        assert_eq!(said_of(|p| at(p, 0)["p"]["opacity"]["v"] = json!(50)), ["Title: Opacity"]);
-        assert_eq!(said_of(|p| p["comps"]["main"]["layers"].as_array_mut().unwrap().swap(0, 2)), ["Main: Layer Order"]);
-        assert_eq!(said_of(|p| p["comps"]["main"]["dur"] = json!(25)), ["Main: Duration"]);
+        assert_eq!(said_of(|p| at(p, 0)["p"]["opacity"]["v"] = json!(50)), ["Title: opacity down to 50%"]);
+        assert_eq!(said_of(|p| p["comps"]["main"]["layers"].as_array_mut().unwrap().swap(0, 2)), ["Main: layers in another order"]);
+        assert_eq!(said_of(|p| p["comps"]["main"]["dur"] = json!(25)), ["Main: 5 s longer"]);
         assert_eq!(said_of(|p| p["assets"]["tour"]["name"] = json!("Station.mp4")), ["Station.mp4 renamed from Tour.mp4"]);
-        assert_eq!(said_of(|p| p["name"] = json!("Summer")), ["Project: Name"]);
+        assert_eq!(said_of(|p| p["name"] = json!("Summer")), ["Project renamed to Summer"]);
         let blur = json!([{ "id": "f", "type": "blur", "on": true, "p": {} }]);
         assert_eq!(said_of(|p| at(p, 0)["fx"] = blur), ["Title: Gaussian Blur added"]);
         // One line of a layer that a person changed twice.
@@ -790,10 +755,69 @@ mod tests {
             at(p, 0)["p"]["position.x"]["v"] = json!(3);
             at(p, 0)["p"]["position.y"]["v"] = json!(4);
         });
-        assert_eq!(both[0].line, "Title: new text and Position");
+        assert_eq!(both[0].line, "Title: new text and moved up and left");
         let part = |name: &str| both[0].parts.iter().find(|part| part.name == name).unwrap().values.clone().unwrap();
         assert_eq!(part("Text"), ["Hello", "Goodbye"]);
         assert_eq!(part("Position"), ["100, 100", "3, 4"]);
+    }
+    #[test]
+    fn no_change_reads_like_a_field_and_two_numbers() {
+        let line = |edit: &dyn Fn(&mut Json)| said_of(edit).join("; ");
+        let still = |v: Json| json!({ "v": v, "kf": [], "expr": null });
+        let p = |key: &'static str, was: f64, is: f64| {
+            let mut project = project();
+            at(&mut project, 0)["p"][key] = still(json!(was));
+            let before = tree(&project);
+            at(&mut project, 0)["p"][key] = still(json!(is));
+            between(&before, &tree(&project)).unwrap().remove(0).line
+        };
+        assert_eq!(p("position.y", 975., 1006.), "Title moved down");
+        assert_eq!(p("position.x", 975., 900.), "Title moved left");
+        assert_eq!(p("scale.x", 100., 120.), "Title: 20% wider");
+        assert_eq!(p("rotation", 0., -12.), "Title rotated 12°");
+        assert_eq!(p("opacity", 40., 80.), "Title: opacity up to 80%");
+        assert_eq!(p("anchor.x", 0., 80.), "Title: anchor point moved");
+        // Hardly sideways is down.
+        let slanted = |p: &mut Json| {
+            at(p, 0)["p"]["position.x"]["v"] = json!(102);
+            at(p, 0)["p"]["position.y"]["v"] = json!(400);
+        };
+        assert_eq!(line(&slanted), "Title moved down");
+        let keys = json!({ "v": 100, "kf": [{ "i": "k", "t": 0, "v": 0 }], "expr": null });
+        assert_eq!(line(&|p| at(p, 0)["p"]["position.x"] = keys.clone()), "Title: position animated");
+        assert_eq!(line(&|p| at(p, 0)["d"]["size"] = still(json!(90))), "Title: size changed");
+        let d = |n: usize, key: &'static str, was: Json, is: Json| {
+            let mut project = project();
+            at(&mut project, n)["d"][key] = still(was);
+            let before = tree(&project);
+            at(&mut project, n)["d"][key] = still(is);
+            between(&before, &tree(&project)).unwrap().remove(0).line
+        };
+        assert_eq!(d(0, "size", json!(170), json!(190)), "Title: larger text");
+        assert_eq!(d(0, "tracking", json!(12), json!(0)), "Title: letters closer together");
+        assert_eq!(d(0, "color", json!("#ffffff"), json!("#ff0000")), "Title: new color");
+        assert_eq!(d(1, "speed", json!(1), json!(2)), "Tour: 200% speed");
+        assert_eq!(d(1, "trim", json!(0), json!(2)), "Tour slipped 2 s");
+        assert_eq!(d(1, "fadeIn", json!(0), json!(1.5)), "Tour fades in over 1.5 s");
+        // Effects by their name, and a dial by its own.
+        let blur = |on: bool, radius: i64| json!([{ "id": "f", "type": "blur", "on": on, "p": { "radius": still(json!(radius)), "other": still(json!(radius)) } }]);
+        let fx = |was: Json, is: Json| {
+            let mut project = project();
+            at(&mut project, 0)["fx"] = was;
+            let before = tree(&project);
+            at(&mut project, 0)["fx"] = is;
+            between(&before, &tree(&project)).unwrap().remove(0).line
+        };
+        assert_eq!(fx(blur(true, 4), blur(false, 4)), "Title: Gaussian Blur off");
+        assert_eq!(fx(blur(true, 4), blur(true, 9)), "Title: Gaussian Blur adjusted");
+        let one = |radius: i64| json!([{ "id": "f", "type": "blur", "on": true, "p": { "radius": still(json!(radius)) } }]);
+        assert_eq!(fx(one(4), one(9)), "Title: Gaussian Blur radius up");
+        assert_eq!(line(&|p| p["comps"]["main"]["w"] = json!(1080)), "Main now 1080 × 1080");
+        assert_eq!(line(&|p| p["comps"]["main"]["fps"] = json!(25)), "Main now 25 fps");
+        // What has no words of its own: what the app calls it, and no numbers.
+        assert_eq!(line(&|p| at(p, 0)["matteMode"] = json!("luma")), "Title: matte mode changed");
+        assert_eq!(line(&|p| at(p, 0)["d"]["fit"] = json!(true)), "Title: fit in box on");
+        assert_eq!(line(&|p| at(p, 0)["mblur"] = json!(true)), "Title: motion blur on");
     }
     #[test]
     fn a_layer_s_own_changes_come_along_the_timeline_then_the_rest() {
@@ -807,7 +831,7 @@ mod tests {
         });
         let lines: Vec<&str> = changes.iter().map(|change| change.line.as_str()).collect();
         // A new composition brings its layers with it, and one line.
-        assert_eq!(lines, ["Tour: Asset", "Logo removed", "Title: new text", "Dot added", "End added", "Logo.png removed"]);
+        assert_eq!(lines, ["Tour replaced with other", "Logo removed", "Title: new text", "Dot added", "End added", "Logo.png removed"]);
         let place = changes[3].place.as_ref().unwrap();
         assert_eq!((place.composition.as_str(), place.composition_name.as_str()), ("intro", "Intro"));
         assert_eq!(changes[0].parts[0].values.as_ref().unwrap()[0], "Tour.mp4");

@@ -6,7 +6,7 @@ use super::{
     history_sheet::{self, Back, Chosen, Entry, Listed},
     invite_sheet::refused,
 };
-use crate::{project_extensions::Inventory, session::Controller, sharing::Ask};
+use crate::{project_extensions::Inventory, see_changes::Pulled, session::Controller, sharing::Ask, versions::State};
 use gpui::{AppContext as _, Context};
 use pm_cloud_client::{
     shared::{Earlier, GoBack, Shared, WentBack},
@@ -15,6 +15,7 @@ use pm_cloud_client::{
 use pm_compat_runner::shared_mac::OpenProject;
 use pm_kernel::{Snapshot, actor::Published};
 use pm_mcp::extension_lock::{ExtensionLock, Locked};
+use pm_panel_timeline::changes::Came;
 use pm_project_history::{Error, ObjectId, ProjectHistory, SAVED};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
@@ -160,9 +161,10 @@ impl Controller {
         })
         .detach();
     }
-    /// Goes back to `version`, which was looked at. Where not all of it can be
-    /// as it was, or extensions were others then, that is asked first.
-    pub(super) fn ask_to_restore(&mut self, version: &str, cx: &mut Context<Self>) {
+    /// Goes back to `version`, which was looked at and is `called` so. Where
+    /// not all of it can be as it was, or extensions were others then, that is
+    /// asked first.
+    pub(super) fn ask_to_restore(&mut self, version: &str, called: String, cx: &mut Context<Self>) {
         let (Some(published), Ok(version)) = (self.published.clone(), ObjectId::from_hex(version.as_bytes())) else {
             return;
         };
@@ -175,24 +177,27 @@ impl Controller {
         });
         cx.spawn(async move |_, cx| match prepared.await {
             Ok((back, to)) if back.inexact.is_empty() && back.extensions.is_empty() => {
-                let _ = this.update(cx, |v, cx| v.go_back(to, cx));
+                let _ = this.update(cx, |v, cx| v.go_back(to, Some(called), cx));
             }
             Ok((back, mut to)) => cx.update(|cx| {
                 history_sheet::ask(&back, &at, cx, move |too, cx| {
                     if !too {
                         to.extensions.clear();
                     }
-                    let _ = this.update(cx, |v, cx| v.go_back(to, cx));
+                    let _ = this.update(cx, |v, cx| v.go_back(to, Some(called), cx));
                 });
             }),
             Err(why) => cx.update(|_| refused(NOT_RESTORED, &why, &at.window)),
         })
         .detach();
     }
-    fn go_back(&mut self, to: GoBack, cx: &mut Context<Self>) {
+    /// `called`: the version the project goes back to.
+    fn go_back(&mut self, to: GoBack, called: Option<String>, cx: &mut Context<Self>) {
+        let was = self.session.as_ref().and_then(|session| self.kernel.published(&session.project));
         if !self.share(Ask::GoBack(Box::new(to)), cx) {
-            refused(NOT_RESTORED, BUSY, &self.host.borrow().window);
+            return refused(NOT_RESTORED, BUSY, &self.host.borrow().window);
         }
+        self.sync.restores = called.zip(was);
     }
     /// What came of it.
     pub(super) fn went_back(&mut self, to: &GoBack, went: &WentBack, cx: &mut Context<Self>) {
@@ -203,12 +208,36 @@ impl Controller {
             let id = called(one.as_str());
             self.say(format!("This project uses the earlier “{id}”. Your other projects don’t change."), cx);
         }
+        let Some((called, was)) = self.sync.restores.take() else { return };
+        let (Some(session), Some(versions)) = (self.session.clone(), self.versions()) else { return };
+        let kernel = self.kernel.clone();
+        // What is different now, to be looked through.
+        let read = cx.background_spawn(async move {
+            let now = kernel.published(&session.project)?;
+            let was = State::Files(versions.files_of(&was).ok()?);
+            let changes = versions.changes(&was, &State::Files(versions.files_of(&now).ok()?)).ok()?;
+            Some((changes, (now.snapshot.doc_id, now.revision())))
+        });
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            let _ = this.update(cx, |v, cx| {
+                let said = format!("Restored {called}.");
+                let shown = read.is_some_and(|(changes, at)| {
+                    let changes = std::sync::Arc::new(changes.into_iter().map(|change| (change, None)).collect());
+                    v.show_pulled(Pulled { came: Came::Restored(called), by: None, faces: vec![], changes, at }, cx)
+                });
+                if !shown {
+                    v.say(said, cx);
+                }
+            });
+        })
+        .detach();
     }
     /// An extension's version, for this project alone.
     fn use_here(&mut self, extension: Locked, version: &str, cx: &mut Context<Self>) {
         let Ok(version) = ObjectId::from_hex(version.as_bytes()) else { return };
         let label = format!("Use the earlier “{}”", called(&extension.id));
-        self.go_back(GoBack { to: None, label, extensions: earlier(vec![(extension, version)]) }, cx);
+        self.go_back(GoBack { to: None, label, extensions: earlier(vec![(extension, version)]) }, None, cx);
     }
 }
 /// Each as a version to go back to.

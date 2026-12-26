@@ -424,6 +424,7 @@ pub fn clashes(conflicts: &Conflicts) -> Vec<Clash> {
             rest = others;
             axes.push(first);
             axes.sort_by(|a, b| a.property.cmp(&b.property));
+            clash.what = name.to_owned();
             if axes.len() > 1 {
                 let all: Vec<Clash> = axes.into_iter().map(one).collect();
                 let side = |side: fn(&Clash) -> &String| {
@@ -431,7 +432,7 @@ pub fn clashes(conflicts: &Conflicts) -> Vec<Clash> {
                     values.dedup();
                     values.join(", ")
                 };
-                (clash.what, clash.mine, clash.theirs) = (name.to_owned(), side(|c| &c.mine), side(|c| &c.theirs));
+                (clash.mine, clash.theirs) = (side(|c| &c.mine), side(|c| &c.theirs));
                 clash.keys = all.into_iter().flat_map(|c| c.keys).collect();
             }
         }
@@ -535,7 +536,7 @@ mod tests {
         assert_eq!((&*clash.what, &*clash.mine, &*clash.theirs), ("Position", "960, 540", "960, 600"));
         assert_eq!(clash.keys, [Key::Project("x".into()), Key::Project("y".into())]);
         let one = Conflicts { project: vec![moved("y", 540., 600.)], ..Default::default() };
-        assert_eq!((&*clashes(&one)[0].what, &*clashes(&one)[0].mine), ("Position Y", "540"));
+        assert_eq!((&*clashes(&one)[0].what, &*clashes(&one)[0].mine), ("Position", "540"));
     }
     #[test]
     fn one_from_the_workspace_itself_is_no_copy() {

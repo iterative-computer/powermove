@@ -182,11 +182,11 @@ impl OverlayGeometry {
 /// the render worker against the very document and time used for the picture.
 /// It must never call GPUI, JS, or wait for the main thread.
 /// Runs on the viewer's render thread for each picture presented while not
-/// playing, with its stamp, inside the Core Animation transaction that puts
+/// playing, with its stamp and its time, inside the Core Animation transaction that puts
 /// the picture on screen: layers changed here reach the glass in the same
 /// display frame as the picture, never before it (the viewer's transform box
 /// over a dragged layer).
-pub type PresentSync = Arc<dyn Fn(Stamp) + Send + Sync>;
+pub type PresentSync = Arc<dyn Fn(Stamp, Ticks) + Send + Sync>;
 pub type LockedOverlayProvider =
     Arc<dyn Fn(&pm_model::Document, &str, Ticks) -> Result<OverlayGeometry> + Send + Sync>;
 #[derive(Clone, Default, PartialEq)]
@@ -5876,7 +5876,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             if let Some(sync) = present_after
                 && let Some(flight) = flights.back()
             {
-                flight.submission.present_synced(|| sync(stamp));
+                flight.submission.present_synced(|| sync(stamp, flight.spec.time));
             }
             pass.mark("submit");
             if !interrupted()
@@ -7307,7 +7307,7 @@ mod worker_tests {
         let seen = Arc::new(Mutex::new(Vec::<Stamp>::new()));
         let record = seen.clone();
         let shared = Arc::downgrade(&service.shared);
-        v.present_sync(Some(Arc::new(move |stamp| {
+        v.present_sync(Some(Arc::new(move |stamp, _| {
             // The UI must still be able to read playback state while a
             // synced present waits on Metal and updates the other layers.
             let shared = shared.upgrade().unwrap();

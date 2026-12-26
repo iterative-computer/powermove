@@ -439,9 +439,9 @@ impl Chrome {
             return;
         };
         let target = band(table.rectOfRow(row), table.bounds().size.width);
-        // The avatar is round: its selection is a capsule around it.
+        // Round the picture at the account's own even inset.
         let radius = if account {
-            account_height() / 2.
+            crate::avatar::corner(avatar_side()) + avatar_inset()
         } else {
             selection_radius()
         };

@@ -30,17 +30,15 @@ pub(super) struct Naming<'a> {
     pub me: Option<Person>,
     /// Who else did, by the cloud.
     pub by: &'a [Person],
-    /// Everybody known, by name.
-    pub people: &'a BTreeMap<String, Person>,
     /// The two branches of a merge, the one it goes into first.
     pub branches: Option<[String; 2]>,
 }
 impl Naming<'_> {
-    /// Both sides of a clash whose file `authors` changed last.
+    /// Both sides of a clash whose file `authors` changed last: branches are
+    /// nobody's.
     fn of(&self, authors: &[Option<String>; 2]) -> [Whose; 2] {
         if let Some(branches) = &self.branches {
-            let face = |name: &Option<String>| name.as_ref().and_then(|name| self.people.get(name)).cloned().into_iter().collect();
-            return std::array::from_fn(|n| Whose { people: face(&authors[n]), called: branches[n].clone() });
+            return branches.clone().map(|called| Whose { people: vec![], called });
         }
         let me: Vec<Person> = self.me.iter().cloned().collect();
         let own = Whose { people: me.clone(), called: "You".into() };
@@ -66,7 +64,8 @@ pub struct Asks {
     whose: Vec<[Whose; 2]>,
     chosen: Vec<Option<Side>>,
     between: Option<Between>,
-    pub heading: &'static str,
+    /// Over their rows, where the panel's own title says something else.
+    pub heading: Option<&'static str>,
 }
 impl Asks {
     pub(super) fn new(clashes: Vec<Clash>, authors: Vec<[Option<String>; 2]>) -> Self {
@@ -80,11 +79,7 @@ impl Asks {
         self.whose = self.authors.iter().map(|authors| naming.of(authors)).collect();
         let names: Vec<String> = naming.by.iter().map(|one| one.name.clone()).collect();
         self.between = Some(Between::people(&names));
-        self.heading = match self.whose.iter().all(|[own, _]| own.called == "This Mac") {
-            _ if naming.branches.is_some() => "Both changed",
-            true => "Changed on both Macs",
-            false => "You both changed",
-        };
+        self.heading = naming.branches.is_some().then_some("Both changed");
     }
     /// The next one nothing was chosen for, from the `at`th on.
     pub fn open_from(&self, at: usize) -> Option<usize> {
@@ -105,9 +100,11 @@ impl Asks {
         let chosen = self.clashes.iter().zip(&self.chosen);
         chosen.flat_map(|(clash, side)| clash.keys.iter().filter_map(move |key| Some((key.clone(), (*side)?)))).collect()
     }
-    /// Said of the `at`th in the heading: a gap has to be told.
+    /// Said of the `at`th in the heading: what there is to do, and of a gap
+    /// what it is.
     pub fn about(&self, at: usize) -> Option<String> {
-        Some(self.between.as_ref()?.about(self.clashes.get(at)?.gap.as_ref()?))
+        let gap = self.clashes.get(at)?.gap.as_ref();
+        Some(self.between.as_ref().zip(gap).map_or_else(|| "Choose which to keep.".into(), |(between, gap)| between.about(gap)))
     }
     /// Puts whose each of `sides` is over it, and says what the pictures don't.
     pub fn label(&self, at: usize, sides: &mut [pm_shell::versions::Side]) {
@@ -121,8 +118,8 @@ impl Asks {
                 continue;
             }
             (side.people, side.caption) = (whose.people.clone(), whose.called.clone());
-            // A text can be read in the pictures.
-            let read = clash.what == "Text" || matches!(side.shown, pm_shell::versions::Shown::Words(_));
+            // A text can be read in the pictures, and where something stands seen.
+            let read = matches!(&*clash.what, "Text" | "Position" | "Anchor") || matches!(side.shown, pm_shell::versions::Shown::Words(_));
             if values[0] != values[1] && !read {
                 let lacks = std::mem::take(&mut side.note);
                 side.note = if lacks.is_empty() { value } else { format!("{value}, {lacks}") };
@@ -271,6 +268,7 @@ fn said_only(clash: &Clash) -> Change {
         id: String::new(),
         name: clash.place.clone(),
         line: clash.what.clone(),
+        said: vec![],
         parts: vec![],
         place: None,
         spans: [None; 2],
@@ -314,7 +312,7 @@ pub(super) mod tests {
     /// `n` clashes of Robin, whose Mac this is, and Ana.
     pub fn asks(n: usize) -> (Asks, Vec<Item>) {
         let mut asks = Asks::new((0..n).map(clash).collect(), vec![[None, Some("Ana".into())]; n]);
-        asks.name(&Naming { me: Some(person("Robin")), by: &[person("Ana")], people: &BTreeMap::new(), branches: None });
+        asks.name(&Naming { me: Some(person("Robin")), by: &[person("Ana")], branches: None });
         let item = |n| Item::new(Change { name: format!("Layer {n}"), ..said_only(&clash(n)) }, None, false);
         (asks, (0..n).map(item).collect())
     }
@@ -329,7 +327,7 @@ pub(super) mod tests {
         let shown = sides(&asks, 0);
         assert!(shown.iter().all(|side| side.kept == Some(false)));
         assert_eq!(shown.iter().map(|side| (&*side.caption, &*side.note)).collect::<Vec<_>>(), [("You", "80%"), ("Ana", "45%")]);
-        assert_eq!((asks.heading, asks.open_from(0), asks.any_chosen()), ("You both changed", Some(0), false));
+        assert_eq!((asks.heading, asks.open_from(0), asks.any_chosen()), (None, Some(0), false));
         asks.choose(0, Side::Theirs);
         asks.choose(2, Side::Mine);
         assert_eq!((asks.open_from(2), asks.all_chosen(), asks.choices().len()), (Some(1), false, 2));
@@ -357,8 +355,8 @@ pub(super) mod tests {
     #[test]
     fn each_side_is_named_after_whoever_made_it() {
         let (robin, ana, kit) = (person("Robin"), person("Ana"), person("Kit"));
-        let (by, people) = ([ana.clone(), kit], [("Ana".to_owned(), ana.clone())].into());
-        let mut naming = Naming { me: Some(robin), by: &by, people: &people, branches: None };
+        let by = [ana, kit];
+        let mut naming = Naming { me: Some(robin), by: &by, branches: None };
         let called = |naming: &Naming, ours: Option<&str>, theirs: Option<&str>| {
             naming.of(&[ours, theirs].map(|name| name.map(str::to_owned))).map(|whose| (whose.called, whose.people.len()))
         };
@@ -367,6 +365,6 @@ pub(super) mod tests {
         assert_eq!(called(&naming, None, Some("Robin")), is("This Mac", 1, "Your Other Mac", 1));
         assert_eq!(called(&naming, None, None), is("You", 1, "Ana and Kit", 2));
         naming.branches = Some(["Main".into(), "Warm Evening".into()]);
-        assert_eq!(called(&naming, Some("Ana"), Some("Nobody")), is("Main", 1, "Warm Evening", 0));
+        assert_eq!(called(&naming, Some("Ana"), Some("Nobody")), is("Main", 0, "Warm Evening", 0));
     }
 }
