@@ -106,7 +106,12 @@ fn latest_searches(events: Vec<Event>) -> Vec<Event> {
 /// Shows the window `view` is in, which opens unseen until its sidebar and its
 /// page are there.
 pub(crate) fn seen(view: &objc2_app_kit::NSView) {
-    if let Some(window) = view.window() {
+    if let Some(window) = view.window().filter(|w| w.alphaValue() < 1.) {
+        // A window's alpha changes at once, what is in it at the end of the
+        // turn: that goes first.
+        window.layoutIfNeeded();
+        window.displayIfNeeded();
+        objc2_quartz_core::CATransaction::flush();
         window.setAlphaValue(1.);
     }
 }
@@ -185,6 +190,18 @@ pub(crate) fn install(
                 })
                 .await;
             let _ = tell_owner.update(cx, |v, cx| v.drain_builtins(cx));
+            // Its page may come a moment after its sidebar.
+            for _ in 0..50 {
+                let page = tell_owner.update(cx, |v, _| {
+                    v.builtins.settings_form.as_ref().is_none_or(form::Form::has_page)
+                });
+                if page.unwrap_or(true) {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(8))
+                    .await;
+            }
             seen(&view);
         })
         .detach();
