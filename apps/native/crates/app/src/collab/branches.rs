@@ -164,7 +164,7 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
         Some(open) => Ok(open),
         None => history.side(branch.newest.id).map_err(said),
     };
-    let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item::new(change, None, true)).collect::<Vec<_>>();
+    let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item::new(change, vec![], true)).collect::<Vec<_>>();
     let one = |branch: Branch| {
         let by = vec![pm_project_history::person(&branch.newest.author).to_owned()];
         let only_here = shared && branch.cloud.is_none() && !branch.id.is_main();
@@ -173,7 +173,7 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
         if let Some(main) = main.as_ref().filter(|main| main.id != one.branch.id)
             && let Some(base) = history.parted(&side(main)?, &side(&one.branch)?).map_err(said)?
         {
-            for author in history.authors(Some(base), newest).map_err(said)?.into_values() {
+            for author in history.everybody(Some(base), newest).map_err(said)? {
                 if !one.by.contains(&author) {
                     one.by.push(author);
                 }
@@ -880,7 +880,7 @@ mod tests {
             branch: Branch { id, name: name.into(), newest, made_by: Some(by.into()), cloud: None, current, was_here: true },
             two: {
                 let mut two = Compared::default();
-                two.read([Some(State::Open), None], (0..changes).map(|n| Item::new(change(n), None, true)).collect());
+                two.read([Some(State::Open), None], (0..changes).map(|n| Item::new(change(n), vec![], true)).collect());
                 two
             },
             against: None,

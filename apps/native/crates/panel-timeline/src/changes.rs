@@ -17,7 +17,7 @@
 //! Everything here works on a prepared [`Frame`]: the clips' boxes are where
 //! the timeline drew them. The host owns the pointer and the actions.
 use crate::render::{Frame, Op, Rect};
-use pm_design::{StripState, Tokens};
+use pm_design::{StripState, Tokens, stack};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
@@ -109,8 +109,8 @@ impl Mark {
 pub struct By {
     /// "ana", or "ana and kit".
     pub name: String,
-    /// Their picture, as the painter knows it.
-    pub avatar: serde_json::Value,
+    /// Everybody's picture, as the painter knows it, whoever did last first.
+    pub faces: Vec<serde_json::Value>,
 }
 /// How what is shown came into the project.
 #[derive(Clone, Debug, PartialEq)]
@@ -167,8 +167,8 @@ pub enum Step {
     Stop(usize),
 }
 impl Review {
-    /// Whose picture `mark`'s layer carries.
-    fn face_of<'a>(&'a self, mark: &'a Mark) -> Option<&'a By> {
+    /// Whose pictures `mark`'s layer carries.
+    fn faces_of<'a>(&'a self, mark: &'a Mark) -> Option<&'a By> {
         mark.by.as_ref().filter(|_| self.faces.len() > 1)
     }
     pub fn count(&self) -> usize {
@@ -245,7 +245,12 @@ impl Review {
                 };
                 (name(layer).map_or(what.clone(), |name| format!("{name} · {what}")), mark.by.as_ref())
             }
-            Step::Stop(at) => self.stops.get(*at).map_or_else(Default::default, |stop| (stop.said.clone(), stop.by.as_ref())),
+            Step::Stop(at) => {
+                let Some(stop) = self.stops.get(*at) else { return Default::default() };
+                // One person's face says it; several are named.
+                let several = stop.by.as_ref().filter(|by| by.faces.len() > 1);
+                (several.map_or(stop.said.clone(), |by| format!("{} · {}", by.name, stop.said)), stop.by.as_ref())
+            }
         }
     }
 }
@@ -277,7 +282,7 @@ pub const MARKER_TALL: f64 = 20.;
 /// Markers whose heads would come closer than this merge into one.
 const MARKER_ROOM: f64 = MARKER + 3.;
 const MARK_DOT: f64 = 6.;
-/// The picture of whoever changed a layer, on its strip.
+/// The pictures of who changed a layer, on its strip.
 const BADGE: f64 = 14.;
 /// An open ghost's glass, against the clip's: footage taken out.
 const GHOST_ALPHA: f64 = 0.55;
@@ -473,23 +478,27 @@ fn cut_x(frame: &Frame, review: &Review, looking: &Looking, g: &Ghost) -> f64 {
     }
 }
 
-/// Where the picture of whoever changed a layer stands on its strip, where
-/// there is room for it beside the name: as far from the end as from the top,
-/// in the middle of a low strip and in the corner of a tall one.
-fn face(strip: &Op) -> Option<Rect> {
+/// Where the pictures of who changed a layer stand on its strip, and whose:
+/// where there is no room beside the name for the stack, whoever did last.
+/// It is as far from the end as from the top, in the middle of a low strip and
+/// in the corner of a tall one.
+fn faces<'a>(strip: &Op, by: &'a By) -> Option<(Rect, &'a [serde_json::Value])> {
     let b = strip.bounds;
     let edges = strip.detail["stripEdges"].as_array();
     let end = edges.and_then(|e| e.get(1)).and_then(|e| e.as_f64()).unwrap_or(b.x + b.width).min(b.x + b.width);
     let side = BADGE.min(b.height - 4.);
     let gap = ((b.height - side) / 2.).min(6.);
-    (end - b.x > 3. * side).then(|| Rect::new(end - side - gap, b.y + gap, side, side))
+    [by.faces.len(), 1].into_iter().filter(|people| (1..=by.faces.len()).contains(people)).find_map(|people| {
+        let wide = stack::width(people, side);
+        (end - b.x > wide + 2. * side).then(|| (Rect::new(end - wide - gap, b.y + gap, wide, side), &by.faces[..people]))
+    })
 }
-/// Ends the names of changed layers before the face on their strip.
+/// Ends the names of changed layers before the faces on their strip.
 fn clear_faces(frame: &mut Frame, review: &Review) {
     let ends: HashMap<String, f64> = {
         let clips = clips(frame);
-        let faced = review.marks.iter().filter(|mark| review.face_of(mark).is_some());
-        faced.filter_map(|mark| Some((format!("clip-content:{}", mark.layer), face(clips.get(mark.layer.as_str())?)?.x - NAME_GAP))).collect()
+        let stand = |mark: &Mark| Some(faces(clips.get(mark.layer.as_str())?, review.faces_of(mark)?)?.0.x);
+        review.marks.iter().filter_map(|mark| Some((format!("clip-content:{}", mark.layer), stand(mark)? - NAME_GAP))).collect()
     };
     for op in frame.ops.iter_mut().filter(|op| op.shape == "text") {
         if let Some(end) = ends.get(&op.id) {
@@ -666,8 +675,8 @@ pub fn arrive(ops: &mut [Op], arrival: Arrival, frame: &Frame, still: bool) {
         op.opacity *= there;
         if op.shape == "avatar" && !still {
             let b = op.bounds;
-            let off = b.width * (1. - FACE_FROM) * (1. - there) / 2.;
-            op.bounds = Rect::new(b.x + off, b.y + off, b.width - 2. * off, b.height - 2. * off);
+            let [x, y] = [b.width, b.height].map(|side| side * (1. - FACE_FROM) * (1. - there) / 2.);
+            op.bounds = Rect::new(b.x + x, b.y + y, b.width - 2. * x, b.height - 2. * y);
         }
     }
 }
@@ -733,7 +742,7 @@ pub fn ops(
         let by = mark.by.as_ref().or(review.by.as_ref());
         let brought = by.is_some() || review.came.is_some();
         let color = match mark.treatment {
-            // The face says who.
+            // The faces say who.
             _ if brought => t.colors.text,
             Treatment::Added => t.colors.success,
             Treatment::Changed => t.strip(t.colors.labels.blue, StripState::Rest).bottom,
@@ -748,12 +757,12 @@ pub fn ops(
             Treatment::Added => "added", Treatment::Changed => "changed" }});
         out.push(rim);
         if brought {
-            if let (Some(by), Some(at)) = (review.face_of(mark), face(op)) {
-                let mut face = Op::new(format!("change-who:{}", mark.layer), "avatar", at, color);
-                face.detail = by.avatar.clone();
-                face.clip = strip;
-                face.decorative = true;
-                out.push(face);
+            if let Some((at, whose)) = review.faces_of(mark).and_then(|by| faces(op, by)) {
+                let mut faces = Op::new(format!("change-who:{}", mark.layer), "avatar", at, color);
+                faces.detail = json!(whose);
+                faces.clip = strip;
+                faces.decorative = true;
+                out.push(faces);
             }
             continue;
         }
@@ -1437,14 +1446,14 @@ mod tests {
     #[test]
     fn a_pull_is_marked_with_whose_it_is_and_steps_through_every_change() {
         let (f, t) = frame();
-        let ana = By { name: "ana".into(), avatar: json!({"face": "pip"}) };
+        let ana = By { name: "ana".into(), faces: vec![json!({"face": "pip"})] };
         let stop = |layer: Option<&str>, at| Stop {
             composition: "main".into(), layer: layer.map(Into::into), at, said: "Title · Larger text".into(), by: Some(ana.clone()),
         };
         let mut r = Review {
             came: Some(Came::Pulled),
             by: Some(ana.clone()),
-            faces: vec![ana.avatar.clone()],
+            faces: ana.faces.clone(),
             stops: vec![stop(None, 9.), stop(Some("C"), 5.)],
             ghosts: vec![],
             ..review()
@@ -1468,12 +1477,45 @@ mod tests {
         let find = |id: &str| ops.iter().find(|op| op.id == id).unwrap();
         assert_eq!(find("change:C").color, t.colors.text);
         assert_eq!(find("change:C").detail["tooltip"], "Changed by ana: Scale 100% → 110%");
-        assert_eq!(find("change-who:C").detail["face"], "pip");
+        assert_eq!(find("change-who:C").detail, json!([{"face": "pip"}]));
         let mut f = f.clone();
         let who = find("change-who:C").bounds;
         let name = |f: &Frame| f.ops.iter().find(|op| op.id == "clip-content:C").unwrap().bounds;
         f.ops.iter_mut().find(|op| op.id == "clip-content:C").unwrap().bounds.width = 500.;
         clear_names(&mut f, &r, &Looking::default());
         assert!(name(&f).x + name(&f).width < who.x, "a long name ends before the face");
+    }
+    #[test]
+    fn what_several_changed_carries_all_their_faces_where_there_is_room() {
+        let (f, t) = frame();
+        let face = |name: &str| json!({"face": name});
+        let all = ["pip", "nova", "dawn", "curl"].map(face);
+        let marked = |people: usize, f: &Frame| {
+            let by = By { name: "ana and kit".into(), faces: all[..people].to_vec() };
+            let mut r = Review { came: Some(Came::Pulled), faces: all.to_vec(), ghosts: vec![], ..review() };
+            r.marks[0].by = Some(by.clone());
+            r.stops = vec![Stop { said: "Title · Larger text".into(), by: Some(by), ..Default::default() }];
+            let ops = ops(f, &r, &Looking::default(), false, &t);
+            let op = ops.iter().find(|op| op.id == "change-who:C").map(|op| (op.bounds, op.detail.as_array().unwrap().len()));
+            (op, r.says(&Step::Stop(0), |_| None).0)
+        };
+        let clip = f.ops.iter().find(|op| op.id == "clip:C").unwrap().bounds;
+        let mut low = f.clone();
+        let strip = low.ops.iter_mut().find(|op| op.id == "clip:C").unwrap();
+        strip.bounds.width = 5. * BADGE;
+        strip.detail["stripEdges"] = json!(null);
+        for (people, wide) in [(1, 1.), (2, 1.85), (4, 2.7)] {
+            let ((at, drawn), said) = (marked(people, &f).0.unwrap(), marked(people, &f).1);
+            assert_eq!(((at.width / at.height * 100.).round() / 100., drawn), (wide, people));
+            assert!(at.x > clip.x && at.x + at.width < clip.x + clip.width);
+            // One person's face says who it was.
+            assert_eq!(said, if people > 1 { "ana and kit · Title · Larger text" } else { "Title · Larger text" });
+        }
+        // No room for all of them: whoever did last, as if they were alone.
+        assert_eq!(marked(4, &low).0.unwrap().1, 4);
+        low.ops.iter_mut().find(|op| op.id == "clip:C").unwrap().bounds.width = 3.5 * BADGE;
+        assert_eq!(marked(2, &low), (marked(1, &low).0, marked(2, &f).1));
+        low.ops.iter_mut().find(|op| op.id == "clip:C").unwrap().bounds.width = 2. * BADGE;
+        assert_eq!(marked(2, &low).0, None);
     }
 }
