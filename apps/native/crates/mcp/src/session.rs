@@ -1742,8 +1742,14 @@ impl McpSession {
             } else if !crate::sharing::ANYWHERE.contains(&name) {
                 return Err(Error::invalid("This tool requires an attached project."));
             }
+            let grants = host.agent_grants.clone();
             drop(host);
-            return sharing.call(&id, name, args);
+            let (halt, token) = (self.script_halt.clone(), self.agent_token.clone());
+            let stopped = move || {
+                halt.as_ref().is_some_and(|halt| halt.load(Ordering::Acquire))
+                    || token.as_deref().zip(grants.as_ref()).is_some_and(|(token, grants)| grants(token).is_none())
+            };
+            return sharing.call(&id, name, args, &stopped);
         }
         if !catalog::IMPLEMENTED.contains(&name) {
             return Err(Error::unavailable(catalog::backing(name)));

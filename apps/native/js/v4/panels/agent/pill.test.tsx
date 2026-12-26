@@ -46,9 +46,9 @@ test("the phase is the turn's: starting, thinking, working, writing, waiting on 
   expect(turnPhase(p.snapshot, p.native, false)).toBe("Starting…");
   p.snapshot.activity = "Continuing…";
   expect(turnPhase(p.snapshot, p.native, false)).toBe("Continuing");
-  for (const [kind, phase] of [["thought", "Thinking"], ["tool", "Working"], ["text", "Writing"], ["question", "Waiting for you"]]) {
-    const q = running([live("tool", { status: "done" }), live(kind!)], 0);
-    expect(turnPhase(q.snapshot, q.native, false)).toBe(phase);
+  for (const [kind, phase, status] of [["thought", "Thinking"], ["tool", "Working"], ["text", "Writing"], ["question", "Waiting for you", "open"], ["question", "Working", "answered"]]) {
+    const q = running([live("tool", { status: "done" }), live(kind!, status ? { status } : {})], 0);
+    expect(turnPhase(q.snapshot, q.native, false)).toBe(phase!);
   }
   p.snapshot.stopping = true;
   expect(turnPhase(p.snapshot, p.native, false)).toBe("Stopping…");
