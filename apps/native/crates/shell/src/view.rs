@@ -7902,12 +7902,12 @@ impl Editor {
             status_bar = status_bar.filter(vec![f]);
         }
         let status_bar = if let Some(surface) = status_surface {
-            status_bar.child(div().size_full().child(surface))
+            status_bar.child(div().h_full().flex_1().min_w(px(0.)).child(surface))
         } else {
-            let corner = self.integration.as_ref().and_then(|i| i.corner(cx));
-            status_bar.child(leading_el).children(status_center).child(trailing_el).children(corner)
+            status_bar.child(leading_el).children(status_center).child(trailing_el)
         };
-        root.child(status_bar)
+        let corner = self.integration.as_ref().and_then(|i| i.corner(cx));
+        root.child(status_bar.children(corner))
         .into_any_element()
     }
 }

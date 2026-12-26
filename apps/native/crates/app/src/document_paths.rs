@@ -143,7 +143,7 @@ mod tests {
     fn first_save_uses_movies_powermove() {
         assert_eq!(
             project_directory(Path::new("/editor"), None),
-            PathBuf::from("/editor/Movies/Powermove")
+            Path::new("/editor/Movies").join(pm_environment::NAME)
         );
     }
     #[test]
@@ -253,14 +253,14 @@ mod unavailable_folder_tests {
         let movies = home.join("Movies");
         let profile = root.join("profile");
         std::fs::create_dir_all(&movies).unwrap();
-        std::fs::write(movies.join("Powermove"), b"synthetic obstruction").unwrap();
+        std::fs::write(movies.join(pm_environment::NAME), b"synthetic obstruction").unwrap();
         assert_eq!(prepare_save_folder(&profile, &home), movies);
-        std::fs::remove_file(movies.join("Powermove")).unwrap();
+        std::fs::remove_file(movies.join(pm_environment::NAME)).unwrap();
         assert_eq!(
             prepare_save_folder(&profile, &home),
-            movies.join("Powermove")
+            movies.join(pm_environment::NAME)
         );
-        assert!(movies.join("Powermove").is_dir());
+        assert!(movies.join(pm_environment::NAME).is_dir());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

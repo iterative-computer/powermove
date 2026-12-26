@@ -351,17 +351,17 @@ cfg = os.path.join(os.environ["HOME"], ".claude.json")
 data = json.load(open(cfg)) if os.path.exists(cfg) else {}
 idx = sys.argv.index("--")
 exe, flag = sys.argv[idx + 1], sys.argv[idx + 2]
-data.setdefault("mcpServers", {})["powermove"] = {"type": "stdio", "command": exe, "args": [flag], "env": {}}
+data.setdefault("mcpServers", {})[sys.argv[idx - 1]] = {"type": "stdio", "command": exe, "args": [flag], "env": {}}
 json.dump(data, open(cfg, "w"))
 ' "$@"
 elif [ "$sub" = "remove" ]; then
   /usr/bin/python3 -c '
-import json, os
+import json, os, sys
 cfg = os.path.join(os.environ["HOME"], ".claude.json")
 data = json.load(open(cfg)) if os.path.exists(cfg) else {}
-data.get("mcpServers", {}).pop("powermove", None)
+data.get("mcpServers", {}).pop(sys.argv[-1], None)
 json.dump(data, open(cfg, "w"))
-'
+' "$@"
 else
   exit 2
 fi
@@ -378,12 +378,12 @@ fi
         let after_add: serde_json::Value =
             serde_json::from_slice(&std::fs::read(home.path().join(".claude.json")).unwrap())
                 .unwrap();
-        assert!(after_add["mcpServers"]["powermove"].is_object());
+        assert!(after_add["mcpServers"][pm_environment::MCP_NAME].is_object());
 
         assert_eq!(change(&r, "claude-code", false).unwrap(), "Removed.");
         let after_remove: serde_json::Value =
             serde_json::from_slice(&std::fs::read(home.path().join(".claude.json")).unwrap())
                 .unwrap();
-        assert!(after_remove["mcpServers"].get("powermove").is_none());
+        assert!(after_remove["mcpServers"].get(pm_environment::MCP_NAME).is_none());
     }
 }
