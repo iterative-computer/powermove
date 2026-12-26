@@ -1287,6 +1287,12 @@ impl Controller {
             since: std::time::Instant::now(),
         });
     }
+    /// The picture of `seconds` waits for the timeline's next frame.
+    pub(crate) fn hold_picture(&self, seconds: f64) {
+        if let Some(start) = crate::session::frame_start_at(self.rate, seconds) {
+            self.gizmo_lock.hold(start);
+        }
+    }
     /// Whether the picture on screen is the one of `seconds`.
     pub(crate) fn pictured(&self, seconds: f64) -> bool {
         self.viewer.is_none() || crate::session::frame_start_at(self.rate, seconds).is_none_or(|start| self.gizmo_lock.pictures(start))

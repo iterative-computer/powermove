@@ -765,6 +765,7 @@ impl Controller {
                 }
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
                 seen = sent.brought.is_empty() && sent.withheld.is_empty();
+                let text = pushed(&sent, state.is_some_and(|state| state.presence != Presence::Shared));
                 self.sync.pushed = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(PUSHED).await;
                     let _ = this.update(cx, |v: &mut Self, cx| {
@@ -772,7 +773,8 @@ impl Controller {
                         v.show_sync(cx);
                     });
                 }));
-                Some(pushed(&sent, state.is_some_and(|state| state.presence != Presence::Shared)))
+                self.sent_pulled(cx);
+                Some(text)
             }
             Ok(Done::Pulled(arrived)) => {
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());

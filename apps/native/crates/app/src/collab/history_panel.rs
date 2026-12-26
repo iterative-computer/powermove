@@ -68,6 +68,16 @@ impl One {
             _ => "Small changes".into(),
         }
     }
+    /// What going back to it is said as: by its name, or when it was made.
+    fn restored(&self) -> String {
+        let (time, day) = when(self.time);
+        match (&self.name, day.as_str()) {
+            (Some(name), _) => name.clone(),
+            (_, "Today") => format!("the {time} version"),
+            (_, "Yesterday") => format!("yesterday’s {time} version"),
+            _ => format!("the version of {day}, {time}"),
+        }
+    }
     /// What others did came in with it.
     fn pulled(&self) -> bool {
         self.what.starts_with("Pulled")
@@ -372,7 +382,7 @@ impl Controller {
         let at = args.get(1).and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
         let Some(open) = &mut self.sync.history else { return };
         let picked = open.known.at;
-        let (id, called) = (open.known.all[picked].id, open.known.all[picked].called());
+        let (id, called) = (open.known.all[picked].id, open.known.all[picked].restored());
         match args.first().and_then(|action| action.as_str()) {
             // One is shown and another was picked since: it isn't meant for that.
             Some("go" | "other") if args.get(1).and_then(serde_json::Value::as_u64).is_some_and(|_| at != picked) => {}

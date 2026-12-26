@@ -155,6 +155,8 @@ pub struct Review {
     /// The revision that has it, where that is known: before it nothing is
     /// marked.
     pub since: Option<u64>,
+    /// It was pushed as well: undoing it takes it back here alone.
+    pub sent: bool,
 }
 /// One change the bar steps to.
 #[derive(Clone, Debug, PartialEq)]
@@ -185,7 +187,8 @@ impl Review {
         let things = if n == 1 { "thing" } else { "things" };
         match &self.came {
             Some(Came::Pulled) => return format!("{} changed {n} {things}", self.by.as_ref().map_or("Somebody", |by| &by.name)),
-            Some(Came::Merged { from, into }) => return format!("Merged {from} into {into}"),
+            Some(Came::Merged { from, into }) if self.sent => return format!("Merged {from} into {into}"),
+            Some(Came::Merged { from, into }) => return format!("Merged {from} into {into} on this Mac"),
             Some(Came::Restored(version)) => return format!("Restored {version}"),
             None => {}
         }
@@ -194,6 +197,14 @@ impl Review {
             format!("Agent changed {n} {things} · {} removed", seconds(removed))
         } else {
             format!("Agent changed {n} {things}")
+        }
+    }
+    /// "4 changes": said after the summary where that doesn't say how many.
+    pub fn counted(&self) -> String {
+        match (&self.came, self.count()) {
+            (Some(Came::Restored(_)), 1) => "1 change".into(),
+            (Some(Came::Restored(_)), n) => format!("{n} changes"),
+            _ => String::new(),
         }
     }
     pub fn ghost(&self, id: &str) -> Option<&Ghost> {
@@ -1442,9 +1453,13 @@ mod tests {
         // Where one is gone there is no strip to mark, and still a step to it.
         assert_eq!(r.steps(|_| None), [(9., Step::Stop(0)), (5., Step::Stop(1))]);
         assert_eq!(r.says(&Step::Stop(1), |_| None), ("Title · Larger text".into(), Some(&ana)));
-        assert_eq!(Review { came: Some(Came::Restored("First Cut".into())), ..r.clone() }.summary(), "Restored First Cut");
+        assert_eq!(r.counted(), "", "it is in the summary");
+        let restored = Review { came: Some(Came::Restored("First Cut".into())), ..r.clone() };
+        assert_eq!((restored.summary().as_str(), restored.counted().as_str()), ("Restored First Cut", "2 changes"));
         let merged = Came::Merged { from: "Warm Evening".into(), into: "Main".into() };
-        assert_eq!(Review { came: Some(merged), ..r.clone() }.summary(), "Merged Warm Evening into Main");
+        let merged = Review { came: Some(merged), ..r.clone() };
+        assert_eq!((merged.summary().as_str(), merged.counted().as_str()), ("Merged Warm Evening into Main on this Mac", ""));
+        assert_eq!(Review { sent: true, ..merged }.summary(), "Merged Warm Evening into Main");
         r.marks[0].by = Some(ana.clone());
         let all = ops(&f, &r, &Looking::default(), false, &t);
         assert!(!all.iter().any(|op| op.shape == "avatar"), "one person's face is in the bar");

@@ -35,6 +35,8 @@ pub(crate) struct Recorder {
     /// The kernel the layer menu reads its rows from.
     pub published: RefCell<Option<pm_kernel::KernelHandle>>,
     pub skimming: std::cell::Cell<bool>,
+    /// The viewer doesn't show the picture gone to yet.
+    pub undrawn: std::cell::Cell<bool>,
     /// How often the panel said the time under it moved (scroll, zoom, size).
     pub moved: std::cell::Cell<usize>,
     pub view_facts: std::cell::Cell<usize>,
@@ -126,6 +128,9 @@ impl Delegate for Recording {
     }
     fn skimming(&self, _: &App) -> bool {
         self.0.skimming.get()
+    }
+    fn pictured(&self, _: f64, _: &App) -> bool {
+        !self.0.undrawn.get()
     }
     fn command(&self, name: &str, _: &mut App) {
         self.0.commands.borrow_mut().push(name.to_owned());

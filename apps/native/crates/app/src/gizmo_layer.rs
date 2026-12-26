@@ -7,7 +7,7 @@
 use objc2::{msg_send, rc::Retained, runtime::AnyObject};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Condvar, Mutex, Weak},
     time::Instant,
 };
 use objc2_core_graphics::{CGColor, CGColorSpace, CGMutablePath};
@@ -495,7 +495,7 @@ struct Waiting {
 /// transaction). The newest drawing wins: older ones waiting for a later
 /// picture are dropped.
 #[derive(Clone, Default)]
-pub struct Lock(Arc<Mutex<Locked>>);
+pub struct Lock(Arc<(Mutex<Locked>, Condvar)>);
 #[derive(Default)]
 struct Locked {
     layer: Option<GizmoLayer>,
@@ -508,6 +508,8 @@ struct Locked {
     /// Another time's picture was handed over and isn't seen yet: what is
     /// drawn now would be seen before it.
     lands: bool,
+    /// The time whose picture waits for what the main thread draws with it.
+    held: Option<i64>,
     /// The revisions of the drawings shown, in order.
     #[cfg(test)]
     shown: Vec<Option<u64>>,
@@ -518,6 +520,8 @@ struct Locked {
 unsafe impl Send for Locked {}
 /// At most this many drawings wait (a drag far ahead of its pictures).
 const WAITING: usize = 16;
+/// The longest a picture that is ready waits for the main thread's own frame.
+const HELD_AT_MOST: std::time::Duration = std::time::Duration::from_millis(250);
 impl Locked {
     /// `via`: what put it on screen, for the main trace's box timing.
     fn show(&mut self, revision: Option<u64>, d: &Drawing, via: &str) {
@@ -559,7 +563,7 @@ impl Locked {
 impl Lock {
     /// Main thread: the layer under `parent` (the viewer's can be replaced).
     pub fn attach(&self, parent: Retained<CALayer>) {
-        let mut l = self.0.lock().unwrap();
+        let mut l = self.0.0.lock().unwrap();
         if l.layer.as_ref().is_none_or(|layer| !layer.on(&parent)) {
             l.layer = Some(GizmoLayer::new(parent));
         }
@@ -567,7 +571,7 @@ impl Lock {
     /// Main thread: shown now when its picture has already finished (or it
     /// names none), else with that picture.
     pub fn draw(&self, d: Drawing) {
-        let mut l = self.0.lock().unwrap();
+        let mut l = self.0.0.lock().unwrap();
         match d.depicts {
             Depicts::Now => {
                 l.waiting.clear();
@@ -599,7 +603,7 @@ impl Lock {
     /// shows `revision`. Older steps never answered (their pointer moves
     /// went out in this step) are dropped.
     pub fn resolve(&self, step: u64, revision: u64) {
-        let mut l = self.0.lock().unwrap();
+        let mut l = self.0.0.lock().unwrap();
         l.waiting
             .retain(|w| w.revision.is_some() || w.step.is_none_or(|s| s >= step));
         for w in l.waiting.iter_mut().filter(|w| w.step == Some(step)) {
@@ -612,7 +616,7 @@ impl Lock {
     }
     /// The kernel refused the step: its drawing never shows.
     pub fn abandon(&self, step: u64) {
-        let mut l = self.0.lock().unwrap();
+        let mut l = self.0.0.lock().unwrap();
         l.waiting
             .retain(|w| w.revision.is_some() || w.step.is_none_or(|s| s > step));
     }
@@ -620,16 +624,31 @@ impl Lock {
     /// `revision` at `time`: the newest drawing of that revision or an
     /// earlier one.
     pub fn presented(&self, revision: u64, time: i64) {
-        let mut l = self.0.lock().unwrap();
+        let mut l = self.0.0.lock().unwrap();
         l.lands |= !same(l.on_screen, time);
         l.on_screen = time;
+        l = self.0.1.wait_timeout_while(l, HELD_AT_MOST, |l| l.held.is_some_and(|held| same(held, time))).unwrap().0;
         l.show_through(Some(revision), "present");
+    }
+    /// Main thread: the picture of `time` goes on screen with the frame that
+    /// is drawn once it is ready ([`Self::pictures`]), when [`Self::let_go`]
+    /// says so.
+    pub fn hold(&self, time: i64) {
+        self.0.0.lock().unwrap().held = Some(time);
+        self.0.1.notify_all();
+    }
+    pub fn let_go(&self) {
+        self.0.0.lock().unwrap().held = None;
+        self.0.1.notify_all();
     }
     /// Main thread: a picture of `revision` at `time` finished. Drawings it
     /// should have taken with it (no drawable, a playing frame) show now.
     pub fn retired(&self, revision: u64, time: i64) {
-        let mut l = self.0.lock().unwrap();
-        (l.on_screen, l.lands) = (time, false);
+        let mut l = self.0.0.lock().unwrap();
+        // One that is held comes after it.
+        if !l.held.is_some_and(|held| same(held, l.on_screen)) {
+            (l.on_screen, l.lands) = (time, false);
+        }
         l.finished = l.finished.max(Some(revision));
         let finished = l.finished;
         l.show_through(finished, "retired");
@@ -637,7 +656,7 @@ impl Lock {
     /// For the viewer's present sync: holds the lock weakly, so a retired
     /// viewer's last frame never keeps the layers alive off the main thread.
     pub fn sync(&self) -> pm_engine_service::PresentSync {
-        let lock: Weak<Mutex<Locked>> = Arc::downgrade(&self.0);
+        let lock: Weak<(Mutex<Locked>, Condvar)> = Arc::downgrade(&self.0);
         Arc::new(move |stamp, time| {
             if let Some(lock) = lock.upgrade() {
                 if crate::diag::enabled() {
@@ -651,31 +670,31 @@ impl Lock {
     }
     /// A new viewer: none of its pictures has finished yet.
     pub fn restart(&self) {
-        let mut l = self.0.lock().unwrap();
+        let mut l = self.0.0.lock().unwrap();
         (l.finished, l.lands) = (None, false);
         l.show_through(None, "restart");
     }
     /// Whether the picture on screen is the one of the frame that starts at
-    /// `time`, from the moment it is put there.
+    /// `time`, from the moment it is ready to be put there.
     pub fn pictures(&self, time: i64) -> bool {
-        same(self.0.lock().unwrap().on_screen, time)
+        same(self.0.0.lock().unwrap().on_screen, time)
     }
     /// Since when the oldest drawing has waited.
     pub fn waiting_since(&self) -> Option<Instant> {
-        self.0.lock().unwrap().waiting.front().map(|w| w.drawing.since)
+        self.0.0.lock().unwrap().waiting.front().map(|w| w.drawing.since)
     }
     /// Main thread: every waiting drawing's picture is overdue (a failed
     /// frame, a hidden viewer): the newest of a known revision shows now; a
     /// step the kernel never answered is dropped.
     pub fn flush(&self) {
-        let mut l = self.0.lock().unwrap();
+        let mut l = self.0.0.lock().unwrap();
         l.lands = false;
         l.show_through(None, "overdue");
         l.waiting.clear();
     }
     #[cfg(test)]
     pub(crate) fn shown(&self) -> Vec<Option<u64>> {
-        self.0.lock().unwrap().shown.clone()
+        self.0.0.lock().unwrap().shown.clone()
     }
 }
 /// The viewer view's layer, as a CALayer.
@@ -958,6 +977,33 @@ mod tests {
     }
     /// The engine's present sync names the picture by its stamp; a lock
     /// gone with its window ignores it.
+    #[test]
+    fn a_held_picture_is_ready_and_waits_to_be_let_go() {
+        let lock = Lock::default();
+        lock.hold(5000);
+        lock.presented(1, 0);
+        let (done, on_screen) = std::sync::mpsc::channel();
+        let render = std::thread::spawn({
+            let lock = lock.clone();
+            move || {
+                lock.presented(1, 5000);
+                done.send(()).unwrap();
+            }
+        });
+        while !lock.pictures(5000) {
+            std::thread::yield_now();
+        }
+        lock.retired(1, 0);
+        assert!(lock.pictures(5000), "the one before it finished only now");
+        assert!(on_screen.try_recv().is_err());
+        lock.let_go();
+        assert!(on_screen.recv_timeout(HELD_AT_MOST / 2).is_ok());
+        render.join().unwrap();
+        // Nobody lets go: it is shown all the same.
+        lock.hold(9000);
+        lock.presented(1, 9000);
+        assert!(lock.pictures(9000));
+    }
     #[test]
     fn the_present_sync_presents_by_stamp() {
         let lock = Lock::default();

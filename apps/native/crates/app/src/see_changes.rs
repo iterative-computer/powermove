@@ -58,6 +58,8 @@ pub(crate) struct Pulled {
     pub changes: Arc<Vec<(project_changes::Change, Option<By>)>>,
     /// The document and revision it made.
     pub at: (u64, u64),
+    /// It was pushed as well.
+    pub sent: bool,
 }
 /// "Title · “A Quiet Garden”, larger text": the change in one line.
 fn in_a_line(change: &project_changes::Change) -> String {
@@ -117,6 +119,7 @@ fn pulled_review(pulled: &Pulled, comp: &str) -> Review {
         by: pulled.by.clone(),
         faces: pulled.faces.clone(),
         since: Some(pulled.at.1),
+        sent: pulled.sent,
         ..Review::default()
     }
 }
@@ -654,6 +657,13 @@ impl Controller {
         self.review.pulled = Some(pulled);
         self.refresh_review(cx);
         true
+    }
+    /// What came in and still stands there was pushed as well.
+    pub(crate) fn sent_pulled(&mut self, cx: &mut Context<Self>) {
+        if let Some(pulled) = &mut self.review.pulled {
+            pulled.sent = true;
+            self.refresh_review(cx);
+        }
     }
     /// A timeline review action: the cut ones as the Review Cuts card sends
     /// them, `keepAll` (every ghost kept, the turn's marks gone) and
