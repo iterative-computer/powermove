@@ -1,5 +1,5 @@
 //! All profiles/projects in this suite are disposable synthetic fixtures.
-mod common;
+use crate::common;
 use pm_kernel::{persistence::DiskFormat, profile::*, session::*, *};
 use pm_model::Value;
 use std::{fs, path::Path};

@@ -1,6 +1,6 @@
 //! N3/N4: synthetic v1.2 and gzip v1.3 library inputs, edited natively and
 //! reopened with the actual tagged project/history readers (development only).
-mod common;
+use crate::common;
 use pm_kernel::{
     commands::comps::CompPatch,
     library::LibraryStore,

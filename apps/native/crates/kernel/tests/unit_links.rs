@@ -2,7 +2,7 @@
 //! layers placed in scene units (Studio objects, lights, cameras, 3D nulls). A
 //! null must carry both kinds of child across the frame together, and a group
 //! both kinds of member.
-mod common;
+use crate::common;
 use pm_eval::space3d::{Mat4, multiply, pixel_to_scene, scene_units_per_pixel};
 use pm_kernel::commands::layers::{AddLayer, LayerPatch, ParentChange};
 use pm_kernel::commands::properties::SetProperty;

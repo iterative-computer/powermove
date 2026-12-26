@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use common::TempDir;
 use pm_kernel::{
     Ack, Call, Caller, HistoryCall, Kernel, KernelConfig, MediaAdmission, MediaBinding, OpenSource,

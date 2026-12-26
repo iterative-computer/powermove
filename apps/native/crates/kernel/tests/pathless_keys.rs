@@ -4,7 +4,7 @@
 //! stays on the key for the session and is taken off whenever the project is
 //! written, so v1.2.0 reads the file as it wrote it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use pm_kernel::commands::layers::LayerCommand;

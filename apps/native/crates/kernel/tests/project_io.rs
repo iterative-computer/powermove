@@ -1,6 +1,6 @@
 //! Open/save round trips over real fixtures, and what a failed save leaves.
 
-mod common;
+use crate::common;
 
 use common::*;
 use pm_kernel::project_io::save::{SaveLayout, VerifyLevel, WriteFault};

@@ -1,5 +1,5 @@
 //! Synthetic lifecycle fixtures: recovery files remain ordinary durable projects.
-mod common;
+use crate::common;
 use pm_kernel::{persistence::DiskFormat, session::*, *};
 
 fn kernel(root: &std::path::Path) -> Kernel {

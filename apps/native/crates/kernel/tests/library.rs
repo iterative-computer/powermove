@@ -1,7 +1,7 @@
 //! The v1.2.0 library store read path and persisted-history round trips,
 //! over synthetic fixtures (tests/fixtures/library-store).
 
-mod common;
+use crate::common;
 
 use pm_kernel::library::{LibraryStore, StoreKey, legacy_apply_patches, parse_key};
 use pm_kernel::{Caller, History, HistoryCall, Kernel, KernelConfig, OpenSource, Reply, Request};
