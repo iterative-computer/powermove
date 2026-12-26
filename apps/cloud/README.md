@@ -31,6 +31,10 @@ them on the desktop.
   a Durable Object of its own (`call.ts`, binding `AERO_CALLS`) that reserves, calls the
   provider once and settles the request's credits (`meter.ts`); an uncertain settle takes the whole
   hold, and a period never spends past its grant.
+- `src/live.ts` is `GET /v1/live`, the WebSocket the app hears changes on, and the one place that sends on it, around
+  every request and the scheduled run. Each account's lines are in a Durable Object (`live-object.ts`, binding `LIVE`) that
+  must sleep between messages: awake, it is paid for by the second for every account. `test/live.test.ts` fails when
+  something in it could keep it up, and when a new changing route doesn't tell of what it changes.
 - `src/lifecycle.ts` is the state table (visibility × moderation × tombstone
   × yank). Every read decides through it.
 - `src/objects/` presence, references (the one reachability predicate shared
@@ -291,7 +295,7 @@ while any development setting is present or a required one is missing
    `GOOGLE_DISCOVERY_URL`, `LOCAL_POSTGRES`, `STRIPE_API_BASE`,
    `AERO_OPENAI_BASE_URL`, `AERO_ANTHROPIC_BASE_URL`. `wrangler secret list`
    must show none of them.
-4. **Bindings**: `AERO_CALLS` (Durable Object, migration `aero-calls`), the rate
+4. **Bindings**: `AERO_CALLS` and `LIVE` (Durable Objects, migrations `aero-calls` and `live`), the rate
    limits `RL_UPLOAD`, `RL_AUTH`, `RL_ADMIN`, `RL_AERO`, `RL_STORE`, and the cron (it also
    sweeps expired Aero holds into full-hold spends, takes off the cards of people who are no longer owners, and charges
    and renews prepaid storage). `STORAGE_REMOVAL` stays unset: see “Footage nobody pays for” below.

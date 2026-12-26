@@ -8,6 +8,7 @@ import { user } from './db/auth-schema';
 import { notices, projectGuests, projects, publishers, workspaceActivity, workspaceMembers, workspaces } from './db/schema';
 import { deliver, type Mail } from './email';
 import type { Env } from './env';
+import { changed } from './live';
 import { HOLD_DAYS } from './storage';
 import { V2Error } from './v2-error';
 
@@ -84,12 +85,15 @@ export type ActivityAction = 'workspace_created' | 'workspace_renamed' | 'worksp
     they were told of it before: a new one, so that having read the last is not having read this. */
 export async function tell(tx: Db, people: Iterable<string>, kind: NoticeKind, detail: Detail, except?: string): Promise<void> {
   const to = [...new Set(people)].filter((id) => id !== except);
+  for (const you of to) changed({ you });
   if (!to.length) return;
   if (detail.render) await tx.delete(notices).where(and(inArray(notices.userId, to), sql`${notices.detail}->'render'->>'id' = ${detail.render.id}`));
   await tx.insert(notices).values(to.map((userId) => ({ userId, kind, detail })));
 }
 /** Adds a line to the workspace's log, which its owners read. */
 export async function record(tx: Db, workspaceId: string, actorId: string | null, action: ActivityAction, detail: Detail): Promise<void> {
+  changed({ workspace: workspaceId });
+  if (detail.project) changed({ project: detail.project.id });
   await tx.insert(workspaceActivity).values({ workspaceId, actorId, action, detail });
 }
 

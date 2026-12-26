@@ -6,6 +6,7 @@ import type { Db } from './db/client';
 import { user } from './db/auth-schema';
 import { outer } from './db/list';
 import { projectInvites, projects, publishers, workspaceInvites, workspaces } from './db/schema';
+import { changed } from './live';
 import { personColumns, toPerson } from './people';
 
 export const INVITE_DAYS = 7;
@@ -68,6 +69,7 @@ export const inviteFor = (tx: Db, caller: Caller, id: string) => find(tx, id, (t
 /** Answers an open invite, once: false when it was already answered, cancelled or too old. */
 export async function close(tx: Db, invite: Pick<Invite, 'kind' | 'id'>, state: 'accepted' | 'declined' | 'cancelled'): Promise<boolean> {
   const table = TABLES[invite.kind];
+  changed({ invite: invite.id });
   return (await tx.update(table).set({ state, closedAt: sql`now()` }).where(and(eq(table.id, invite.id), open(table))).returning({ id: table.id })).length > 0;
 }
 
@@ -78,6 +80,7 @@ export async function closeInvitesFor(tx: Db, workspaceId: string, userId: strin
     const within = table === workspaceInvites ? eq(workspaceInvites.workspaceId, workspaceId)
       : projectId ? eq(projectInvites.projectId, projectId) : sql`${projectInvites.projectId} in (select ${projects.id} from ${projects} where ${projects.workspaceId} = ${workspaceId}::uuid)`;
     const sent = eq(table.invitedBy, userId), received = addressedTo(table, userId);
-    await tx.update(table).set({ state: 'cancelled', closedAt: sql`now()` }).where(and(within, eq(table.state, 'open'), which === 'sent' ? sent : which === 'received' ? received : or(sent, received)));
+    const closed = await tx.update(table).set({ state: 'cancelled', closedAt: sql`now()` }).where(and(within, eq(table.state, 'open'), which === 'sent' ? sent : which === 'received' ? received : or(sent, received))).returning({ id: table.id });
+    for (const { id } of closed) changed({ invite: id });
   }
 }
