@@ -1,0 +1,51 @@
+#!/bin/bash
+# Runs one heavy build at a time on a shared Mac, and not into a full disk.
+#   tools/heavy-build cargo test --locked -p pm-kernel --no-run
+#
+# Waits for the lock every worktree shares, then for memory pressure to pass,
+# and refuses to start when the disk is nearly full: a build that runs out of
+# space part way costs its whole compile and leaves the Mac without swap room.
+#
+#   PM_BUILD_LOCK           lock file (default /tmp/pm-build.lock)
+#   PM_BUILD_MIN_FREE_GB    refuse below this much free disk (default 8; 0 turns it off)
+#   PM_BUILD_PRESSURE_WAIT  longest wait for memory pressure, in seconds (default 600)
+set -euo pipefail
+[ $# -gt 0 ] || { sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 64; }
+
+# Inside a build that already holds the lock: waiting for it again would hang.
+[ "${PM_BUILD_LOCK_HELD:-}" = 1 ] && exec "$@"
+
+lock=${PM_BUILD_LOCK:-/tmp/pm-build.lock}
+# Someone's own `lockf <lock> tools/heavy-build ...` holds it too.
+held_above() {
+  local pid=$PPID line
+  while [ "${pid:-0}" -gt 1 ]; do
+    line=$(ps -o ppid=,command= -p "$pid") || return 1
+    case $line in *lockf*" $lock "*) return 0 ;; esac
+    read -r pid _ <<< "$line"
+  done
+  return 1
+}
+if [ "${1:-}" = --locked-stage ]; then
+  shift
+elif ! held_above; then
+  exec /usr/bin/lockf -k "$lock" "$0" --locked-stage "$@"
+fi
+export PM_BUILD_LOCK_HELD=1
+
+min=${PM_BUILD_MIN_FREE_GB:-8}
+free=$(df -g "$PWD" | awk 'END { print $4 }')
+if [ "$free" -lt "$min" ]; then
+  echo "heavy-build: only ${free} GB free, and a build needs ${min}. Remove build folders you own (cargo clean) and try again." >&2
+  exit 75
+fi
+
+# 1 is normal, 2 is a warning, 4 is critical.
+pressure() { sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null || echo 1; }
+end=$((SECONDS + ${PM_BUILD_PRESSURE_WAIT:-600}))
+while [ "$(pressure)" -gt 1 ] && [ "$SECONDS" -lt "$end" ]; do
+  [ -n "${told:-}" ] || { echo "heavy-build: waiting for memory pressure to pass" >&2; told=1; }
+  sleep 5
+done
+
+exec nice -n 10 "$@"
