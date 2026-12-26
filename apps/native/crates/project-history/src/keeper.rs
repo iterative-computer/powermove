@@ -641,9 +641,12 @@ fn read(
         let said = said_of_comments(history, project, head)?;
         facts.comment_files = shared_tree::comment_files(project, &said);
         facts.comment_names = shared_tree::comment_names(project, &said);
-        // Whatever no version has a name for was written here.
+        // What no version has was written here, and so was all of it before
+        // anyone else had the project.
         if let Some(me) = &kept.me {
-            for id in comments(project).flat_map(shared_tree::unsigned) {
+            let alone = history.cloud_head()?.is_none();
+            let there: BTreeSet<_> = said.values().flat_map(|thread| shared_tree::message_ids(thread)).collect();
+            for id in comments(project).flat_map(shared_tree::unsigned).filter(|id| alone || !there.contains(*id)) {
                 facts.comment_names.entry(id.to_owned()).or_insert_with(|| me.clone());
             }
         }

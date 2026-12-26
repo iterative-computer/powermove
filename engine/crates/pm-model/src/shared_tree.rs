@@ -1259,6 +1259,13 @@ pub fn unsigned(thread: &Value) -> impl Iterator<Item = &str> {
     let messages = thread.get("messages").and_then(Value::as_array);
     messages.into_iter().flatten().filter_map(unsigned_id)
 }
+/// The ids of the messages in one comment's file of a tree.
+pub fn message_ids(thread: &[u8]) -> Vec<String> {
+    let thread = parse_bytes(thread).ok();
+    let messages = thread.as_ref().and_then(|file| file.get("value")?.get("messages")?.as_array());
+    let id = |message: &Value| Some(message.get("id")?.as_str()?.to_owned());
+    messages.into_iter().flatten().filter_map(id).collect()
+}
 /// Who wrote those of `project` that don't say, as the comments of a tree
 /// have it: by the message's id.
 pub fn comment_names(project: &Value, tree: &Files) -> BTreeMap<String, String> {

@@ -172,6 +172,22 @@ fn everyone_sees_who_wrote_a_comment() {
     same(&p.one, &p.two);
 }
 
+/// One that came without a name is nobody's here to sign.
+#[test]
+fn a_comment_that_came_unsigned_stays_so() {
+    let p = pair("film", &[layer("a", None)], |_| {});
+    p.one.history().update_sidecar(|sidecar| sidecar.me = None).unwrap();
+    p.one.comments("one", &[]);
+    pm_cloud_client::shared::Mac::save(&p.one.here.mac).unwrap();
+    p.one.push();
+    p.two.pull();
+    assert_eq!(p.two.wrote("one"), [""]);
+    p.two.replies("one", "two-1");
+    p.two.push();
+    p.one.pull();
+    assert_eq!(p.one.wrote("one"), ["", &*p.ada.1.account.name]);
+}
+
 /// The same picture with a later comment is there at once, too.
 #[test]
 fn a_file_that_is_here_already_is_found_for_another_comment() {
