@@ -152,14 +152,14 @@ pub fn row(change: &Change) -> Row {
             Some("text" | "caption" | "captions") => "textformat",
             Some("camera") => "camera",
             Some("light") => "lightbulb",
-            Some("null") => "null",
+            Some("null") => "circle.dashed",
             Some("adjustment" | "effect" | "shader") => "wand.and.stars",
             Some("group") => "square.stack",
-            _ => "shape",
+            _ => "square.on.circle",
         },
         About::Composition => "film.stack",
         About::File => "file",
-        About::Comment => "comment",
+        About::Comment => "composer.comment",
         About::Project => "gearshape",
         About::Extensions => "square.stack.3d.up",
         About::Fonts => "textformat.size",
@@ -802,6 +802,19 @@ pub mod tests {
         assert_eq!(said(title.clone()).2, "“A Quiet Garden”");
         title.line = "Title: larger text".into();
         assert_eq!(said(title).2, "Larger text");
-        assert_eq!(said(change("Rig", "Something else", "null")), is("null", "Rig", "Changed"));
+        assert_eq!(said(change("Rig", "Something else", "null")), is("circle.dashed", "Rig", "Changed"));
+    }
+    #[test]
+    fn whatever_a_change_is_of_its_row_has_a_picture() {
+        let layers = [
+            "video", "image", "audio", "text", "caption", "captions", "camera", "light", "null", "adjustment", "effect",
+            "shader", "group", "shape", "composition", "model", "something new",
+        ];
+        let of = |about| Change { about, ..change("Rig", "Rig: moved", "null") };
+        let rest = [About::Composition, About::File, About::Comment, About::Project, About::Extensions, About::Fonts];
+        for change in layers.map(|kind| change("Rig", "Rig: moved", kind)).into_iter().chain(rest.map(of)) {
+            let icon = row(&change).icon;
+            assert!(pm_shell::icons::glyph(&icon).is_some(), "{icon}");
+        }
     }
 }
