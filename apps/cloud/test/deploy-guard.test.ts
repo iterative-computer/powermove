@@ -10,6 +10,7 @@ test('production is deployed only when asked for by name, from a clean commit on
   for (const [asked, line, at] of [[undefined, real, main], ['staging', real, main], ['1', real, main], ['production', real, () => ({ ...tree, clean: false })], ['production', real, () => ({ ...tree, onMain: false })],
     ['production', real, () => ({ ...tree, pushed: false })], ['production', () => 'node wrangler deploy --name other', main], ['production', () => 'node wrangler deploy --env x', main],
     [undefined, () => 'node wrangler deploy --dry-run false', main], [undefined, () => 'node wrangler deploy --dry-run=false', main],
+    [undefined, () => 'node wrangler deploy --dry-run --outdir dist --dry-run=false', main], [undefined, () => 'node wrangler deploy --dry-run --no-dry-run', main], [undefined, () => 'node wrangler deploy --dry-run --dryRun=false', main],
     [undefined, () => 'node wrangler deploy --message try --dry-run it', main], [undefined, () => '', main]] as const) expect(refuses(PRODUCTION, 'deploy', asked, line, at)).not.toBeNull();
   expect(refuses(PRODUCTION, undefined, undefined, real, main)).not.toBeNull();
   expect(refuses(PRODUCTION, 'versions upload', undefined, () => 'node wrangler versions upload', main)).not.toBeNull();
