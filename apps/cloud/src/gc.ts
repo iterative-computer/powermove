@@ -68,7 +68,7 @@ export async function runGc(data: Data, env: CloudflareBindings): Promise<void> 
   await reconcileAll(data, env);
   await data.db.delete(objectLeases).where(sql`${objectLeases.expiresAt} < now()`);
   await data.db.delete(desktopAuth).where(sql`${desktopAuth.expiresAt} < now() - interval '1 hour'`);
-  await data.db.delete(abuseCounters).where(sql`${abuseCounters.windowStart} < now() - interval '2 days'`);
+  await data.db.delete(abuseCounters).where(sql`${abuseCounters.windowStart} < now() - case when ${abuseCounters.scope} = 'email_lift_addr' then interval '31 days' else interval '2 days' end`);
   // Resume rows left claimed by an interrupted cron before claiming new work.
   const prior = await data.db.select({sha:objects.sha}).from(objects).where(sql`${objects.gcState} in ('claimed','deleting')`).limit(500);
   const claimed = [...prior.map(row => row.sha), ...await claimGcCandidates(data, 500-prior.length)];

@@ -1,6 +1,8 @@
 /* Transactional email, sent by Loops. What a mail says is written here and passed as variables; how it looks is in the
    template of emails/, which `bun run loops:templates` publishes. */
 
+import { consume } from './abuse';
+import type { Db } from './db/client';
 import { isLoopback } from './loopback';
 
 /** A mail with a code to type in: the template's variables, all of them our own words. */
@@ -18,7 +20,7 @@ export const loopsBase = (base = 'https://app.loops.so'): string | null => base 
 /** Within the 30 seconds the app waits, both times together. */
 const PATIENCE_MS = 8_000;
 
-/** Hands a mail to Loops; whether it was taken. Taken isn't arrived: an address Loops no longer sends to is taken too.
+/** Hands a mail to Loops; whether it was taken. Taken isn't arrived: one to a blocked address is taken too (`reaches`).
     Never sends `addToAudience`: that would put the person on the marketing list. */
 export async function deliver(env: CloudflareBindings, to: string, mail: CodeMail): Promise<boolean> {
   const base = loopsBase(env.LOOPS_API_BASE);
@@ -40,4 +42,26 @@ export async function deliver(env: CloudflareBindings, to: string, mail: CodeMai
     await new Promise((resolve) => setTimeout(resolve, 1_000 + Math.random() * 500));
   }
   return false;
+}
+
+/** Loops blocks an address once a mail to it came back or was marked as spam: it still takes mail for it, and sends none. */
+const aboutBlock = async (env: CloudflareBindings, to: string, method: 'GET' | 'DELETE', patience: number) => {
+  const base = loopsBase(env.LOOPS_API_BASE);
+  if (!env.LOOPS_API_KEY || !base || env.DEV_LOG_OTP === '1') return null;
+  try {
+    const response = await fetch(`${base}/contacts/suppression?email=${encodeURIComponent(to)}`, { method, headers: { Authorization: `Bearer ${env.LOOPS_API_KEY}` }, signal: AbortSignal.timeout(patience) });
+    return { status: response.status, body: await response.json() as { isSuppressed?: boolean; removalQuota?: { remaining: number } } };
+  } catch { return null; }
+};
+/** Whether a code can arrive. An account's address that is blocked is let through again, since its person asks for the mail;
+    not twice in a month, so nobody uses up what Loops allows us for everyone. No answer from Loops holds no code up. */
+export async function reaches(db: Db, env: CloudflareBindings, to: string, account: boolean): Promise<boolean> {
+  const found = await aboutBlock(env, to, 'GET', 2_000);
+  if (found?.status !== 200 || !found.body.isSuppressed) return true;
+  // On their free plan there is nothing to lift it with.
+  if (!account || !found.body.removalQuota?.remaining || !(await consume(db, 'email_lift_addr', to, new Date(), undefined, 0)).ok) return false;
+  const lifted = await aboutBlock(env, to, 'DELETE', 5_000);
+  if (lifted?.status !== 200) { console.error('email block not lifted', lifted?.status ?? 'no answer'); return false; }
+  await consume(db, 'email_lift_addr', to);
+  return true;
 }

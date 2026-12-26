@@ -62,6 +62,13 @@ export class FakeLoops {
   /** Refuses every mail while set. */
   down = false;
   domain = 'mail.trypowermove.com';
+  /** Addresses it takes mail for and sends nothing to. */
+  readonly blocked = new Set<string>();
+  /** How many more blocks it lifts, and every address it was asked to lift one for. None on their free plan. */
+  lifts = 100;
+  readonly lifted: string[] = [];
+  /** What it answers about blocks instead. */
+  aboutBlocks: number | 'silence' | null = null;
   private readonly keys = new Set<string>();
   private made = 0;
   constructor(readonly url: string) {}
@@ -79,6 +86,7 @@ export class FakeLoops {
     const path = new URL(request.url).pathname.replace('/api/v1', ''), body = await request.json().catch(() => ({})) as any;
     try {
       if (request.method === 'POST' && path === '/transactional') return await this.send(request, body);
+      if (path === '/contacts/suppression') return await this.block(request, new URL(request.url).searchParams.get('email') ?? '');
       return Response.json(this.content(request.method, path, new URL(request.url).searchParams, body), { status: request.method === 'POST' && path === '/transactional-emails' ? 201 : 200 });
     } catch (error) {
       if (error instanceof Refused) return Response.json({ success: false, message: error.message }, { status: error.status });
@@ -86,6 +94,16 @@ export class FakeLoops {
     }
   }
 
+  private async block(request: Request, email: string): Promise<Response> {
+    if (this.aboutBlocks === 'silence') await new Promise((resolve) => request.signal.addEventListener('abort', resolve));
+    if (this.aboutBlocks) throw new Refused(Number(this.aboutBlocks) || 500, `Not now for ${email}`);
+    const removalQuota = () => ({ limit: 100, remaining: this.lifts }), isSuppressed = this.blocked.has(email);
+    if (request.method === 'GET') { if (!isSuppressed) throw new Refused(404, 'Contact not found.'); return Response.json({ contact: { id: 'contact', email, userId: null }, isSuppressed, removalQuota: removalQuota() }); }
+    this.lifted.push(email);
+    if (!isSuppressed || !this.lifts) throw new Refused(400, 'Contact is not suppressed.');
+    this.blocked.delete(email); this.lifts--;
+    return Response.json({ success: true, message: 'Email removed from suppression list.', removalQuota: removalQuota() });
+  }
   private async send(request: Request, body: any): Promise<Response> {
     const key = request.headers.get('Idempotency-Key') ?? '', how = this.next.shift();
     this.tries.push(key);
@@ -100,10 +118,11 @@ export class FakeLoops {
     if (key && this.keys.has(key)) throw new Refused(409, `Request with idempotency key ${key} has already been processed.`);
     const message = this.templates.find(({ id }) => id === transactionalId)?.published;
     if (!message) throw new Refused(404, 'Transactional email not found');
+    if (key) this.keys.add(key);
+    if (this.blocked.has(email)) return;
     const fill = (text: string) => render([text], dataVariables), html = render(parse(message.lmx).nodes, dataVariables);
     this.outbox.push({ to: email, from: `${message.fromName} <${message.fromEmail}@${this.domain}>`, replyTo: message.replyToEmail, subject: fill(message.subject), preview: fill(message.previewText), html,
       text: html.replace(/<[^>]*>/g, '').trim(), key, body: { email, transactionalId, dataVariables, ...(addToAudience !== undefined && { addToAudience }) } });
-    if (key) this.keys.add(key);
     if (addToAudience) this.audience.push(email);
   }
 
