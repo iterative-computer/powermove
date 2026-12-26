@@ -42,7 +42,7 @@ export async function cloud(data: Data, perRequest: () => Data = () => data) {
     await data.db.insert(publishers).values({ handle: `${name}-h`, userId: session.id });
     if (options.plan) await subscribe(session.id, options.plan, session.workspaceId);
     const [own] = await data.db.select().from(workspaces).where(eq(workspaces.defaultOf, session.id));
-    const keyId = options.keyless ? '' : (await data.db.insert(personKeys).values({ userId: session.id, name: `${name}'s Mac`, publicKey: key.publicKey, syncKey: key.syncKey, usableAt: new Date(Date.now() - 1000) }).returning())[0]!.id;
+    const keyId = options.keyless ? '' : (await data.db.insert(personKeys).values({ userId: session.id, sessionId: session.sessionId, name: `${name}'s Mac`, publicKey: key.publicKey, syncKey: key.syncKey, usableAt: new Date(Date.now() - 1000) }).returning())[0]!.id;
     const call = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => request({ ...session.headers, ...headers }, method, path, body);
     /** The header a yes to `action` on `subject` travels in, signed on `by`. */
     const proof = async (action: PersonAction, subject: PersonSubject, by: Mac = { ...key, id: keyId }) => {

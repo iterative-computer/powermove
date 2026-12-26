@@ -10,7 +10,7 @@ import type { Db } from '../db/client';
 import { rowsOf } from '../db/list';
 import { personKeys } from '../db/schema';
 import type { Env } from '../env';
-import { signedBy, usable } from '../person';
+import { onSignIn, signedBy, usable } from '../person';
 import { V2Error } from '../v2-error';
 
 const FRESH_MS = 5 * 60_000;
@@ -24,7 +24,9 @@ export async function signingMac(c: Context<Env>, body: string): Promise<string 
   const mac = (await approvedMacs(c.var.data.db, userId)).find(({ syncKey }) => syncKey === key);
   if (!mac) return null;
   const message = ['powermove-mac', '1', userId, time, c.req.method, new URL(c.req.url).pathname, await sha256Hex(new TextEncoder().encode(body))].join('\n');
-  return await signedBy(key, signature, message) ? mac.id : null;
+  if (!await signedBy(key, signature, message)) return null;
+  if (mac.sessionId !== c.var.session!.id) await c.var.data.db.update(personKeys).set({ sessionId: onSignIn(c) }).where(eq(personKeys.id, mac.id));
+  return mac.id;
 }
 
 /** Whether the workspace's plan has a Library to sync. */

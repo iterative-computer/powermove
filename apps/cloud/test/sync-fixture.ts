@@ -54,13 +54,13 @@ export async function mediaForm(files: Uint8Array[]): Promise<FormData> {
 export async function studio(data: Data) {
   const env = makeEnv(data), app = createApp({ data: () => ({ ...data, end: async () => {} }) }), { db } = data, { ctx, done } = afterwards();
   const person = async (name: string) => {
-    const { id, headers } = await seedSession(data, env, `${name}@example.com`);
+    const { id, headers, sessionId } = await seedSession(data, env, `${name}@example.com`);
     const request = (method: string, path: string, body?: unknown, more: Record<string, string> = {}) => app.request(path, {
       method, headers: { ...headers, ...(body !== undefined && !(body instanceof FormData) && !(body instanceof Uint8Array) && { 'content-type': 'application/json' }), ...more },
       body: body === undefined ? undefined : body instanceof FormData ? body : body instanceof Uint8Array ? new Blob([new Uint8Array(body)]) : JSON.stringify(body),
     }, env, ctx);
     const key = await mac();
-    const [made] = await db.insert(personKeys).values({ userId: id, name: `${name}'s Mac`, publicKey: key.publicKey, syncKey: key.syncKey, usableAt: new Date(Date.now() - 1000) }).returning();
+    const [made] = await db.insert(personKeys).values({ userId: id, sessionId, name: `${name}'s Mac`, publicKey: key.publicKey, syncKey: key.syncKey, usableAt: new Date(Date.now() - 1000) }).returning();
     /** The answer's status and JSON, for whatever holds the sign-in. */
     const bare = async (method: string, path: string, body?: unknown, more?: Record<string, string>) => {
       const response = await request(method, path, body, more), text = await response.text();
