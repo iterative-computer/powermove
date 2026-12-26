@@ -495,6 +495,18 @@ impl Capsule {
         true
     }
 
+    /// How wide the button at `index` would be with `title` on it.
+    pub(crate) fn width_of(&self, index: usize, title: &str) -> f64 {
+        let Some(button) = self.button(index) else { return 0. };
+        let (says, frame) = (button.title(), button.frame());
+        button.setTitle(&NSString::from_str(title));
+        button.sizeToFit();
+        let width = button.frame().size.width;
+        button.setTitle(&says);
+        button.setFrame(frame);
+        width
+    }
+
     /// The button at `index` (its tag).
     pub(crate) fn button(&self, index: usize) -> Option<Retained<NSButton>> {
         self.controls
@@ -517,6 +529,8 @@ pub struct GlassBar {
     tail: (String, Option<u32>),
     /// Everything it has to say, and the width there is for it.
     all: (Vec<(usize, String, String)>, f64),
+    /// The words a button may come to say, and how wide it is with them.
+    later: (usize, String, f64),
     ground: Option<u32>,
     /// How much of it is there, as it comes and goes.
     there: f32,
@@ -562,6 +576,7 @@ impl GlassBar {
             size: (0., 0.),
             tail: Default::default(),
             all: Default::default(),
+            later: Default::default(),
             ground: None,
             there: 1.,
         };
@@ -640,6 +655,17 @@ impl GlassBar {
             self.all = Default::default();
             self.size = self.capsule.layout(!self.text.1.is_empty(), self.room);
         }
+    }
+    /// The button at `index` may come to say `title`: [`Self::spare`].
+    pub fn expect(&mut self, index: usize, title: &str) {
+        if (self.later.0, self.later.1.as_str()) != (index, title) {
+            self.later = (index, title.into(), self.capsule.width_of(index, title));
+        }
+    }
+    /// How much wider it gets once that button says so.
+    pub fn spare(&self) -> f64 {
+        let now = self.capsule.button(self.later.0).map_or(0., |b| b.frame().size.width);
+        (self.later.2 - now).max(0.)
     }
     /// What the button at `index` does, in words.
     pub fn set_help(&self, index: usize, help: &str) {

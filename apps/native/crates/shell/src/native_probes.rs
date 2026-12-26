@@ -117,8 +117,10 @@ pub fn glass_bar_retitled(mtm: MainThreadMarker) -> [Vec<[f64; 4]>; 2] {
     };
     let to = ["Keep All", "Undo on This Mac"];
     let changed = bar(["Done", "Undo Pull"]);
+    let wide = changed.width_of(2, to[1]);
     assert_eq!([1, 2].map(|i| changed.set_title(i, to[i - 1])), [true; 2]);
     assert!(!changed.set_title(2, to[1]), "it says that already");
+    assert_eq!(changed.button(2).expect("a button").frame().size.width, wide, "as wide as foretold");
     [changed, bar(to)].map(|bar| {
         bar.set_lines("Ana Reyes changed 3 things", "", None, f64::MAX);
         let buttons = (0..3).map(|i| bar.button(i).expect("a button").frame());

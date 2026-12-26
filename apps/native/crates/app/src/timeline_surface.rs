@@ -9363,6 +9363,9 @@ mod review_tests {
     }
 }
 
+/// What the change bar's last button says of a pull that is pushed.
+const UNDO_SENT: &str = "Undo on This Mac";
+
 /// What the change bar's place depends on.
 #[derive(PartialEq)]
 struct BarRoom {
@@ -10014,7 +10017,7 @@ impl TimelineSurface {
     fn review_words(&self) -> ([&'static str; 2], &'static str) {
         use pm_panel_timeline::changes::Came;
         match self.review.came {
-            Some(Came::Pulled) if self.review.sent => (["Done", "Undo on This Mac"], "Takes it back on this Mac only. The others keep it."),
+            Some(Came::Pulled) if self.review.sent => (["Done", UNDO_SENT], "Takes it back on this Mac only. The others keep it."),
             Some(Came::Pulled) => (["Done", "Undo Pull"], "Takes it back on this Mac only. You can pull it again."),
             Some(Came::Merged { .. }) => (["Done", "Undo Merge"], "Takes it back on this Mac. You can merge it again. The others see that when you push."),
             Some(Came::Restored(_)) => (["Done", "Undo Restore"], "Goes back to how it was before."),
@@ -10053,6 +10056,7 @@ impl TimelineSurface {
         // of it ([`Self::foot`]).
         let bottom = Self::bar_of(self.body, &self.tokens, self.show_footer, self.header_band) + self.tokens.space.md;
         if pm_shell::text::available(window) && !toast_style.wants_flat_native_replacement() {
+            use pm_panel_timeline::changes::Came;
             use pm_shell::{avatar::{self, Avatar}, glass_bar::{GlassBar, Item, Lead}};
             let starts = &self.review_starts;
             let steps = self.review.steps(|l| starts.get(l).copied());
@@ -10118,6 +10122,7 @@ impl TimelineSurface {
                 if !going {
                     // What undoing it does changes once it is pushed.
                     b.set_title(3, undo);
+                    b.expect(3, if matches!(self.review.came, Some(Came::Pulled)) { UNDO_SENT } else { undo });
                     if !help.is_empty() {
                         b.set_help(3, help);
                     }
@@ -10129,12 +10134,14 @@ impl TimelineSurface {
                 b.set_there(there);
             });
             let (slot_w, slot_h) = bar.read(cx).size();
+            let spare = bar.read(cx).spare();
             let capsule = bar.read(cx).height();
             // The slot carries a margin round the capsule.
             let margin = (slot_h - capsule) / 2.;
             let left = match (&self.bar_place, going) {
                 (Some(place), true) => place.left,
-                _ => self.bar_left((slot_w - 2. * margin) as f64, capsule as f64, cx),
+                // Where it can stay once it says more.
+                _ => self.bar_left(((slot_w - 2. * margin) as f64 + spare).round(), capsule as f64, cx),
             };
             if self.lift.is_some() {
                 self.move_rows(window, cx);
