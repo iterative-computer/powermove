@@ -221,8 +221,8 @@ pub(crate) fn took(status: &Status) -> Option<Took> {
 /// for the person once the project has it, unless a push goes on from it.
 fn shown(status: &Status, state: Option<&State>, conflicts: bool, edited: bool, then_push: bool) -> Option<SyncStatus> {
     if let (Some((ask, _)), Some(progress)) = (&status.running, status.progress())
-        // Looking whose project it is comes and goes.
-        && !matches!(ask, Ask::Find)
+        // Looking whose project it is comes and goes, and so does a new name.
+        && !matches!(ask, Ask::Find | Ask::NameVersion(..) | Ask::RenameBranch(..))
         && (then_push || took(status).is_none())
     {
         let mut said = moving(ask, &progress);
@@ -794,6 +794,7 @@ impl Controller {
                 }
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
                 seen = sent.brought.is_empty() && sent.withheld.is_empty();
+                let text = pushed(&sent, state.is_some_and(|state| state.presence != Presence::Shared));
                 self.sync.pushed = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(PUSHED).await;
                     let _ = this.update(cx, |v: &mut Self, cx| {
@@ -801,7 +802,8 @@ impl Controller {
                         v.show_sync(cx);
                     });
                 }));
-                Some(pushed(&sent, state.is_some_and(|state| state.presence != Presence::Shared)))
+                self.sent_pulled(cx);
+                Some(text)
             }
             Ok(Done::Pulled(arrived)) => {
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());

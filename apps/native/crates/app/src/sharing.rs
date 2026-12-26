@@ -282,6 +282,11 @@ impl Status {
     /// it is counted. A look from before the save doesn't know of it.
     fn saved(&mut self) {
         self.again |= self.looking;
+        // The pull that goes on saves what it put in the project: nobody has
+        // that to push, and it looks for itself once it is done.
+        if crate::collab::sync::took(self).is_some() {
+            return;
+        }
         if let Some(state) = &mut self.state {
             state.ahead = state.ahead.max(1);
         }
@@ -1254,6 +1259,21 @@ mod tests {
         assert!(status.looked(Ok(Some(ahead(0)))), "it is looked at again");
         assert!(!status.looked(Ok(Some(ahead(3)))), "and that is enough");
         assert_eq!(status.state.as_ref().unwrap().ahead, 3);
+    }
+    /// What a pull brought saves itself, and is nobody's to push: the button
+    /// went from Up to Date to Push and back when that save was quick.
+    #[test]
+    fn a_pull_that_is_saved_is_nothing_to_push() {
+        let transfer = Transfer::default();
+        let mut status = Status { state: Some(ahead(0)), ..Status::default() };
+        status.begin(Ask::Pull(Answers::default()), transfer.clone(), false);
+        let version = |digit: &str| digit.repeat(40).parse::<ObjectId>().unwrap();
+        transfer.took(pm_cloud_client::transfer::Took { went: (version("a"), version("b")), label: "Pulled".into() });
+        status.saved();
+        assert_eq!(status.state.as_ref().unwrap().ahead, 0);
+        status.over(true, None);
+        status.saved();
+        assert_eq!(status.state.unwrap().ahead, 1, "an edit after it is");
     }
     /// An edit taken back leaves nothing to push: the cloud is asked.
     #[test]

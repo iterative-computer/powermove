@@ -360,6 +360,10 @@ impl Compared {
     fn states(&self, of: Option<usize>) -> [Option<State>; 2] {
         of.and_then(|of| self.items().get(of)?.of.as_ref()).unwrap_or(&self.states).clone()
     }
+    /// There is something to compare with.
+    pub(super) fn has_two(&self) -> bool {
+        self.states[0].is_some()
+    }
     /// Draws what it opens on, and the first of what it asks after that, for
     /// it to be there then.
     pub(super) fn keep(&self, versions: &Versions, now: f64, room: Room, stop: &(dyn Fn() -> bool + Sync)) {
@@ -613,6 +617,8 @@ impl Controller {
         let shown = next.and_then(|at| of.items().get(at)).cloned();
         let room = pm_shell::versions::room(&t, of.ratio, states[0].is_some(), beside);
         let ends = stop.clone();
+        // What stands there waits for no small picture of a list.
+        let versions = if waits && ahead && next == of.lit { versions.first() } else { versions };
         let work = cx.background_spawn(async move {
             pair(&versions, states, shown.as_ref(), now, room, &|| ends.load(Ordering::Relaxed))
         });

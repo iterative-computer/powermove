@@ -167,6 +167,8 @@ pub struct Spec {
     /// What it does about it, and what else can be done.
     pub button: Option<String>,
     pub other: Option<String>,
+    /// What that does, in more words.
+    pub other_help: String,
     /// Some of it is chosen by its pictures, and one of the two waits for that.
     pub choices: bool,
     pub waits: Waits,
@@ -848,6 +850,8 @@ impl Card<'_> {
                 button.setAlphaValue(0.45);
                 button.setAccessibilityEnabled(false);
                 button.setToolTip(Some(ns_string!("First choose which to keep")));
+            } else if which == Waits::Other && !spec.other_help.is_empty() {
+                button.setToolTip(Some(&NSString::from_str(&spec.other_help)));
             }
             if does {
                 button.setBezelColor(Some(&native_color(t.colors.accent)));
@@ -1439,7 +1443,8 @@ fn build(view: &View, t: &Tokens) -> NSSize {
     };
     let two = spec.sides.len() > 1;
     let (width, bottom) = if spec.entries.is_empty() {
-        let w = if two { width(t, false) } else { list + pad * 2. };
+        // One picture is narrow, but its heading still says who gets it.
+        let w = if two { width(t, false) } else { (list * 1.25).round() };
         compared(shadow, w, kept.first().copied())
     } else {
         let l = card(shadow, list);

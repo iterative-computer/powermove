@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::SystemTime,
 };
@@ -114,7 +114,7 @@ pub(crate) fn files_arrived() {
 /// One open project's versions. Everything here reads or draws: never on the
 /// main thread.
 #[derive(Clone)]
-pub(crate) struct Versions(Arc<Inner>);
+pub(crate) struct Versions(Arc<Inner>, Option<Arc<First>>);
 struct Inner {
     kernel: KernelHandle,
     /// The project's session.
@@ -129,6 +129,15 @@ struct Inner {
     memory: Mutex<VecDeque<(String, Lacking, Frame)>>,
     saved: Mutex<Option<((u64, u64, ObjectId), Option<ObjectId>)>>,
     drawing: Mutex<()>,
+    /// How many of those that draw go before the others.
+    first: AtomicUsize,
+}
+/// As long as there is one, only those that have it draw.
+struct First(Arc<Inner>);
+impl Drop for First {
+    fn drop(&mut self) {
+        self.0.first.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 /// What of the project stays on this Mac, as it is open.
 struct Local {
@@ -166,7 +175,14 @@ impl Versions {
             memory: Mutex::default(),
             saved: Mutex::default(),
             drawing: Mutex::default(),
-        }))
+            first: AtomicUsize::new(0),
+        }), None)
+    }
+    /// The same, whose pictures are drawn before all others: somebody looks at
+    /// where they come.
+    pub(crate) fn first(&self) -> Self {
+        self.0.first.fetch_add(1, Ordering::Relaxed);
+        Self(self.0.clone(), Some(Arc::new(First(self.0.clone()))))
     }
     /// The merge the open project says it holds.
     pub(crate) fn merged(&self) -> Result<Option<ObjectId>, String> {
@@ -198,13 +214,13 @@ impl Versions {
             if stop() {
                 return Err(NoFrame::Stopped);
             }
+            let turn = self.1.is_some() || self.0.first.load(Ordering::Relaxed) == 0;
             match self.0.drawing.try_lock() {
-                Ok(one) => break one,
-                Err(std::sync::TryLockError::Poisoned(one)) => break one.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
+                Ok(one) if turn => break one,
+                Err(std::sync::TryLockError::Poisoned(one)) if turn => break one.into_inner(),
+                _ => {}
             }
+            std::thread::sleep(std::time::Duration::from_millis(if self.1.is_some() { 4 } else { 15 }));
         };
         let open = self.open()?;
         let stopped = |why: anyhow::Error| if stop() { NoFrame::Stopped } else { failed(why) };
@@ -803,6 +819,21 @@ pub(crate) mod tests {
         assert_ne!(goodbye.png, hello.png);
         assert_eq!(goodbye.clips, None);
         assert_eq!(draw("gone", &State::Version(first), 4.).clips.as_deref(), Some("gone.mov"));
+        actor.shutdown();
+    }
+    #[test]
+    fn what_is_looked_at_is_drawn_before_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, versions) = opened(dir.path(), &titles("Hello"));
+        let want = Want { state: State::Open, composition: None, time: 0., longest: 160 };
+        let first = versions.first();
+        // Nothing else draws, and still the others wait.
+        let asked = AtomicUsize::new(0);
+        let stop = || asked.fetch_add(1, Ordering::Relaxed) == 3;
+        assert!(matches!(versions.frame(&want, &stop), Err(NoFrame::Stopped)));
+        assert_eq!(asked.load(Ordering::Relaxed), 4);
+        drop(first);
+        assert_eq!(versions.0.first.load(Ordering::Relaxed), 0);
         actor.shutdown();
     }
     #[test]

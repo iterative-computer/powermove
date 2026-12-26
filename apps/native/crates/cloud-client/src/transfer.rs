@@ -148,7 +148,8 @@ impl Transfer {
     pub(crate) fn phase(&self, phase: Phase) {
         self.change(|s| s.progress.phase = phase);
     }
-    pub(crate) fn took(&self, took: Took) {
+    /// The open project has what a pull brought.
+    pub fn took(&self, took: Took) {
         self.change(|s| s.progress.took = Some(took));
     }
     /// Waits while it is paused. An error once it is cancelled.

@@ -1262,6 +1262,7 @@ impl Backend {
             "interfaceMods":self.native.facts["interfaceMods"],
             "accountName":self.native.facts["cloud"]["identity"],
             "accountEmail":self.native.facts["cloud"]["email"],
+            "accountAvatar":self.native.facts["cloud"]["avatar"],
             "speech":speech.as_ref().map(crate::speech::models).unwrap_or_default(),
             "speechNote":speech.as_ref().and_then(crate::speech::note),
             // The Models list is in use only while Local is: greyed out otherwise.
