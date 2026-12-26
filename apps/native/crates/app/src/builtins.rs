@@ -6420,6 +6420,13 @@ impl crate::timeline_surface::Delegate for ControllerDelegate {
             gizmos.update(cx, |g, cx| g.look_at(layer, cx));
         }
     }
+    fn hold_picture(&self, seconds: Option<f64>, cx: &App) {
+        let Some(controller) = self.0.upgrade() else { return };
+        match seconds {
+            Some(seconds) => controller.read(cx).hold_picture(seconds),
+            None => controller.read(cx).gizmo_lock.let_go(),
+        }
+    }
     fn pictured(&self, seconds: f64, cx: &App) -> bool {
         self.0.upgrade().is_none_or(|c| c.read(cx).pictured(seconds))
     }

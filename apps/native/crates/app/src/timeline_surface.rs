@@ -149,6 +149,9 @@ pub trait Delegate: 'static {
     /// The change bar went to what changed on `layer`: the viewer shows where
     /// that is, and not its handles; nothing for `""`. `None`: they are back.
     fn look_at(&self, _layer: Option<String>, _cx: &mut App) {}
+    /// The picture of a time waits, once ready, for what the timeline draws
+    /// with it; none lets it go.
+    fn hold_picture(&self, _seconds: Option<f64>, _cx: &App) {}
     /// Whether the viewer shows the picture of `seconds` by now.
     fn pictured(&self, _seconds: f64, _cx: &App) -> bool {
         true
@@ -9589,6 +9592,7 @@ impl TimelineSurface {
             Step::Ghost(id) => self.open_ghost(Some(id), cx),
             Step::Mark(layer) => {
                 self.open_ghost(None, cx);
+                self.delegate.hold_picture(Some(time), cx);
                 self.delegate.seek(time, cx);
                 self.delegate.look_at(Some(layer), cx);
             }
@@ -9598,6 +9602,8 @@ impl TimelineSurface {
                     // Another composition opens at it.
                     self.delegate
                         .review_action(serde_json::json!({"type": "openComposition", "id": stop.composition}), cx);
+                } else {
+                    self.delegate.hold_picture(Some(time), cx);
                 }
                 self.delegate.seek(time, cx);
                 self.delegate.look_at(Some(stop.layer.unwrap_or_default()), cx);
@@ -9676,6 +9682,9 @@ impl TimelineSurface {
             _ => {}
         }
         self.outline.step_shown(cx);
+        // Runs once the frame all this is in is drawn.
+        let delegate = self.delegate.clone();
+        cx.spawn(async move |_, cx| cx.update(|cx| delegate.hold_picture(None, cx))).detach();
     }
     /// Shows `layer` selected before the project has it so.
     fn show_selected(&mut self, layer: &str, cx: &mut Context<Self>) {
