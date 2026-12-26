@@ -831,6 +831,7 @@ impl Controller {
                 #[cfg(debug_assertions)]
                 if super::fake_project::project().is_some() && matches!(ask, Ask::Pull(_)) {
                     self.made_up_came(cx);
+                    seen = true;
                 }
                 // The titlebar says which branch is open.
                 seen |= quiet && matches!(ask, Ask::Switch(_) | Ask::NewBranch(..));
