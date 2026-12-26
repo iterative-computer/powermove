@@ -61,8 +61,8 @@ impl Default for Waits {
 enum Event {
     /// Of the `n`th socket.
     Of(usize, Said),
-    /// The Mac woke, or is on another network.
-    Moved,
+    /// See [`Line::moved`].
+    Moved(bool),
     End,
 }
 enum Said {
@@ -102,10 +102,11 @@ impl Line {
         std::thread::Builder::new().name("pm-live".into()).spawn(move || keeper.run())?;
         Ok(Self(tx))
     }
-    /// The Mac woke, or is on another network: whether the line is still
-    /// there shows only when it is tried.
-    pub fn moved(&self) {
-        let _ = self.0.send(Event::Moved);
+    /// The Mac slept or its network changed: whether the line is still there
+    /// shows only when it is tried. One that answers has missed nothing; after
+    /// a time without network (`away`), what looked meanwhile may have.
+    pub fn moved(&self, away: bool) {
+        let _ = self.0.send(Event::Moved(away));
     }
 }
 impl Drop for Line {
@@ -157,7 +158,7 @@ impl<F: Fn(Heard)> Keeper<F> {
                 match self.rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                     Ok(Event::End) | Err(RecvTimeoutError::Disconnected) => return,
                     Ok(Event::Of(..)) => {}
-                    Ok(Event::Moved) => {
+                    Ok(Event::Moved(_)) => {
                         failed = 0;
                         break;
                     }
@@ -168,7 +169,7 @@ impl<F: Fn(Heard)> Keeper<F> {
     }
     fn listen(&self, n: usize, socket: &system::Socket) -> Over {
         let mut open: Option<Instant> = None;
-        // Until when it has to answer, and whether that is news.
+        // Until when it has to answer, and whether that is news (`moved`).
         let mut asked = Some(Instant::now() + self.waits.answer);
         let mut moved = false;
         loop {
@@ -176,9 +177,9 @@ impl<F: Fn(Heard)> Keeper<F> {
             let said = match self.rx.recv_timeout(wait) {
                 Ok(Event::Of(of, said)) if of == n => said,
                 Ok(Event::Of(..)) => continue,
-                Ok(Event::Moved) => {
+                Ok(Event::Moved(away)) => {
                     if open.is_some() {
-                        moved = true;
+                        moved |= away;
                         asked = Some(Instant::now() + self.waits.answer / 2);
                         socket.ping();
                     }
@@ -518,8 +519,10 @@ mod tests {
         let end = std::thread::spawn(move || end.answers());
         assert_eq!(cloud.hears(), Heard::Open);
         cloud.hears_nothing();
-        // Nothing of the look is missed after a sleep, on the same line.
-        cloud.line.moved();
+        // On another network it missed nothing; after a sleep it is looked again, on the same line.
+        cloud.line.moved(false);
+        cloud.hears_nothing();
+        cloud.line.moved(true);
         assert_eq!(cloud.hears(), Heard::Open);
         assert!(!cloud.tried());
         drop(cloud.line);
@@ -531,7 +534,7 @@ mod tests {
         let cloud = Cloud::start(Waits { answer: Duration::from_millis(600), ..waits() });
         let _silent = cloud.opens();
         assert_eq!(cloud.hears(), Heard::Open);
-        cloud.line.moved();
+        cloud.line.moved(true);
         assert_eq!(cloud.hears(), Heard::Lost);
         cloud.opens();
         assert_eq!(cloud.hears(), Heard::Open);
@@ -565,7 +568,7 @@ mod tests {
             assert!(!cloud.tried(), "{status}");
             cloud.hears_nothing();
             // On another network there may be one.
-            cloud.line.moved();
+            cloud.line.moved(false);
         }
         let _end = cloud.opens();
         assert_eq!(cloud.hears(), Heard::Open);

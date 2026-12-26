@@ -27,12 +27,12 @@ pub fn init(cx: &mut App) {
     follow(cx);
     let moved = crate::platform::moved();
     cx.spawn(async move |cx| {
-        while moved.recv().await.is_ok() {
+        while let Ok(away) = moved.recv().await {
             cx.update(|cx| {
                 let live = cx.global::<Live>();
                 let Some((_, line, _)) = &live.line else { return };
-                line.moved();
-                if !live.up {
+                line.moved(away);
+                if away && !live.up {
                     look(&[Heard::Open].into(), cx);
                 }
             });

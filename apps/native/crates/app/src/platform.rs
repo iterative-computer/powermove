@@ -965,8 +965,10 @@ fn open_as(
         true
     })
 }
-/// Says when the Mac woke, and when it is on another network or on none.
-pub fn moved() -> async_channel::Receiver<()> {
+/// Says when the Mac woke, or has a network again (true), and when its network
+/// is another one or gone (false).
+pub fn moved() -> async_channel::Receiver<bool> {
+    use std::sync::atomic::{AtomicI32, Ordering};
     use std::ffi::c_void;
     #[link(name = "Network", kind = "framework")]
     unsafe extern "C" {
@@ -974,11 +976,12 @@ pub fn moved() -> async_channel::Receiver<()> {
         fn nw_path_monitor_set_queue(monitor: *mut c_void, queue: *mut c_void);
         fn nw_path_monitor_set_update_handler(monitor: *mut c_void, handler: &block2::DynBlock<dyn Fn(*mut c_void)>);
         fn nw_path_monitor_start(monitor: *mut c_void);
+        fn nw_path_get_status(path: *mut c_void) -> i32;
         fn dispatch_get_global_queue(class: isize, flags: usize) -> *mut c_void;
     }
     let (tx, rx) = async_channel::unbounded();
     let woke = tx.clone();
-    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| drop(woke.try_send(())));
+    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| drop(woke.try_send(true)));
     // SAFETY: a notification name constant; the observer lives for the process.
     let token = unsafe {
         NSWorkspace::sharedWorkspace().notificationCenter().addObserverForName_object_queue_usingBlock(
@@ -990,10 +993,15 @@ pub fn moved() -> async_channel::Receiver<()> {
     };
     std::mem::forget(token);
     // What it says first is how things are.
-    let first = std::sync::atomic::AtomicBool::new(true);
-    let block = block2::RcBlock::new(move |_: *mut c_void| {
-        if !first.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            let _ = tx.try_send(());
+    const UNKNOWN: i32 = -1;
+    const SATISFIED: i32 = 1;
+    let status = AtomicI32::new(UNKNOWN);
+    let block = block2::RcBlock::new(move |path: *mut c_void| {
+        // SAFETY: the handler is given a path for as long as it runs.
+        let now = unsafe { nw_path_get_status(path) };
+        let was = status.swap(now, Ordering::Relaxed);
+        if was != UNKNOWN {
+            let _ = tx.try_send(now == SATISFIED && was != SATISFIED);
         }
     });
     // SAFETY: the monitor copies the block, and lives for the process.
