@@ -223,6 +223,7 @@ fn question(state: &str) -> Option<Question> {
             extension: extension(72, "soft-glow"),
             by: vec![stamp("Kit Lindqvist")].into(),
             guests: vec![],
+            brought: false,
         },
         "conflicts" => Question::Conflicts(Conflicts {
             project: vec![

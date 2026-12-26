@@ -316,7 +316,19 @@ impl Shared<'_> {
         let theirs = theirs.as_ref().unwrap_or(&ours);
         let lock = |files: &Files| Lock::read(files.get(EXTENSIONS).map(Vec::as_slice));
         let before = lock(&base_files)?;
-        let mut locked = Lock::merge(&before, &lock(&ours)?, &lock(theirs)?);
+        let mine = lock(&ours)?;
+        let mut locked = Lock::merge(&before, &mine, &lock(theirs)?);
+        // What was let go of here before it came stays with the library's.
+        let (registry, branch) = (self.registry()?, self.history.branch()?);
+        for (id, entry) in &mut locked.entries {
+            let comes = entry.hold.is_some() && mine.entries.get(id).is_none_or(|mine| mine.hold.is_none());
+            if comes && registry.was_let_go(self.id(), branch.as_str(), id.as_str(), entry.tree.0) {
+                entry.set_hold(None);
+                if let Some(line) = refs.extensions.iter().find(|line| line.id == *id) {
+                    entry.set_tree(line.tree);
+                }
+            }
+        }
         // What no version names yet is the project's all the same, unless
         // theirs brings one of that name.
         for (id, entry) in Lock::of(&uses.lock)?.entries {

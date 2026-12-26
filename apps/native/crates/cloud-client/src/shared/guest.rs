@@ -98,6 +98,7 @@ impl Shared<'_> {
                 extension: extension(held),
                 by: held.guests.clone(),
                 guests: readers,
+                brought: refs.extensions.iter().all(|line| line.id != held.id),
             };
             if self.person.is_none() || answers.reply(question.clone())? != Reply::Yes {
                 return Err(question.ask().into());
@@ -128,7 +129,7 @@ impl Shared<'_> {
             };
             return Err(Question::Conflicts(conflicts).ask().into());
         }
-        self.let_go(&held.id, &held.extension_id)?;
+        self.let_go(&refs, &held.id, &held.extension_id)?;
         Ok(())
     }
     /// The project uses the library's newest version again. What the held
@@ -162,7 +163,7 @@ impl Shared<'_> {
                 return Err(Error::Here("The library doesn’t have this extension.".into()).into());
             }
         }
-        Ok(self.let_go(id, &name)?)
+        Ok(self.let_go(&refs, id, &name)?)
     }
     /// The member's folder of the library's extension, with what its line
     /// has. One a guest brought has no line yet, and starts empty.
@@ -191,9 +192,14 @@ impl Shared<'_> {
         }
         Ok(library)
     }
-    /// This project stops loading its own copy.
-    fn let_go(&self, id: &ExtensionCloudId, name: &ExtensionId) -> Result<()> {
+    /// This project stops loading its own copy, and the one of `refs` too
+    /// where that isn't pulled yet.
+    fn let_go(&self, refs: &Refs, id: &ExtensionCloudId, name: &ExtensionId) -> Result<()> {
+        let branch = self.history.branch()?;
         self.change_registry(|registry| {
+            if let Ok(held) = held(refs, id) {
+                registry.note_let_go(self.id(), branch.as_str(), id.as_str(), held.tree.0)?;
+            }
             registry.end_copy(self.id(), id.as_str());
             // `None`: not shared, so it loads the Library's by itself.
             let Some(mut uses) = registry.uses(self.id()).cloned() else {
