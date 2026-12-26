@@ -20,7 +20,7 @@ if (!email || !['renew', 'fail', 'recover', 'end', 'age', 'sweep'].includes(act 
 const db = new Client({ connectionString: (await database())! }), stripe = await stagingStripe();
 await db.connect();
 try {
-  const { rows: [found] } = await db.query('select w.id, c.stripe_customer_id as customer from "user" u join workspaces w on w.default_of = u.id left join stripe_customers c on c.workspace_id = w.id where lower(u.email) = $1', [email.toLowerCase()]);
+  const { rows: [found] } = await db.query('select w.id, c.stripe_customer_id as customer from "user" u join workspaces w on w.personal_of = u.id left join stripe_customers c on c.workspace_id = w.id where lower(u.email) = $1', [email.toLowerCase()]);
   if (!found) throw new Error('Nobody in staging has this address.');
   if (act === 'age') {
     const past = (column: string) => `${column} = ${column} - make_interval(days => $2)`;
