@@ -127,6 +127,9 @@ runs:
       with:
         path: ${{ runner.temp }}/sccache
         key: release-rust-1.96.1-${{ steps.tools.outputs.platform }}-${{ hashFiles('apps/native/Cargo.lock', 'apps/native/Cargo.toml', 'apps/native/packaging/release.sh', '.github/actions/compile-native/action.yml') }}
+        # sccache checks every object's own inputs, so an older cache is safe: a
+        # lockfile change recompiles the crates it changed, not all of them.
+        restore-keys: release-rust-1.96.1-${{ steps.tools.outputs.platform }}-
     - name: Compile and link the app and helpers
       shell: bash
       env:
@@ -136,6 +139,9 @@ runs:
         RUSTC_WRAPPER: sccache
         SCCACHE_DIR: ${{ runner.temp }}/sccache
         SCCACHE_CACHE_SIZE: 3G
+        # The final link outlasts the server's 10-minute idle limit, and a
+        # restarted server forgets its hit counts.
+        SCCACHE_IDLE_TIMEOUT: '0'
       run: |
         set -euo pipefail
         trap 'sccache --show-stats || true; sccache --stop-server || true' EXIT
