@@ -66,9 +66,10 @@ export const storeUtility = new Hono<Env>()
    const session=c.var.session;
    const [publisher]=session ? await c.var.data.db.select().from(publishers).where(eq(publishers.userId,session.userId)).limit(1) : [];
    const rows=await c.var.data.db.select({repo:repos}).from(extensions).innerJoin(repos,eq(repos.id,extensions.repoId)).where(eq(extensions.iconKey,key));
+   const [person]=await c.var.data.db.select({id:publishers.id}).from(publishers).where(and(eq(publishers.avatarKey,key),isNull(publishers.tombstonedAt))).limit(1);
    const readable=rows.filter(row=>canViewDetail(row.repo,{publisherId:publisher?.id ?? null,admin:false})==='ok');
-   if (!readable.length) throw new ApiError({error:'not_found'});
-   const publiclyReadable=readable.some(row=>canViewDetail(row.repo,{publisherId:null,admin:false})==='ok');
+   if (!person && !readable.length) throw new ApiError({error:'not_found'});
+   const publiclyReadable=!!person || readable.some(row=>canViewDetail(row.repo,{publisherId:null,admin:false})==='ok');
    const obj=await c.env.ICONS.get(`icons/${key}`);
    if (!obj) throw new ApiError({error:'not_found'});
    return new Response(obj.body,{headers:{'Content-Type':'image/png','Cache-Control':publiclyReadable?'public, max-age=300':'private, no-store',...(publiclyReadable?{'ETag':`"${key.slice(0,-4)}"`}:{})}});

@@ -1,5 +1,8 @@
 import { ApiError } from '@powermove/registry/wire';
 import { sha256Hex } from '@powermove/registry/git';
+import { eq } from 'drizzle-orm';
+import type { Db } from '../db/client';
+import { extensions, publishers } from '../db/schema';
 
 /** The most pixels a side of a Store icon may have. Apps draw icons far smaller; a decoder allocates by these numbers, not by the file's size. */
 export const ICON_MAX_SIDE = 1024;
@@ -39,4 +42,13 @@ export async function storeIcon(bucket: R2Bucket, base64?: string): Promise<stri
   const icon = await readIcon(base64);
   if (icon) await putIcon(bucket, icon);
   return icon?.key;
+}
+/** Deletes a picture its person took away, once nothing shows it: the same bytes can be another's, or an extension's icon. */
+export async function dropIcon(db: Db, bucket: R2Bucket, key: string | null): Promise<void> {
+  if (!key) return;
+  const [person, extension] = await Promise.all([
+    db.select({id: publishers.id}).from(publishers).where(eq(publishers.avatarKey, key)).limit(1),
+    db.select({id: extensions.repoId}).from(extensions).where(eq(extensions.iconKey, key)).limit(1),
+  ]);
+  if (!person.length && !extension.length) await bucket.delete(`icons/${key}`).catch(e => console.error('icon delete failed', e));
 }

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
-import { and, asc, desc, eq, gt, ilike, inArray, isNotNull, lt, lte, or, sql } from 'drizzle-orm';
-import { ApiError, Category, clientApi, Store } from '@powermove/registry/wire';
+import { and, asc, desc, eq, gt, ilike, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
+import { ApiError, Category, clientApi, type ProfileDto, Store } from '@powermove/registry/wire';
 import { EXTENSION_API_VERSION } from '@powermove/registry/manifest';
 import { base64url } from '../base64url';
 import { clientIp, enforce, rateLimited } from '../abuse';
@@ -13,12 +13,16 @@ import type { Context } from 'hono';
 import type { Env } from '../env';
 import type { Db } from '../db/client';
 import { extensions, featured, objects, publishers, refs, releaseObjects, releases, repos } from '../db/schema';
-import { latestColumns, lineageFor, lineagesFor, releaseColumns, toDetail, toListing, toRelease } from '../dto';
+import { latestColumns, lineageFor, lineagesFor, releaseColumns, toDetail, toListing, toPublisher, toRelease } from '../dto';
 import { canBrowse, canReadFiles, canViewDetail, updateOffered, type Viewer } from '../lifecycle';
 type Release = typeof releases.$inferSelect;
 type ListingRow = Awaited<ReturnType<typeof listingQuery>>[number];
 /** A shelf of the Store's front page shows this many listings. */
 const SHELF = 12;
+/** A publisher's page lists at most this many extensions, most installed first. */
+const PROFILE_LISTINGS = 200;
+/** and this many of their releases, newest first. */
+const PROFILE_RELEASES = 8;
 /** The detail page lists at most this many releases, newest first. */
 const DETAIL_RELEASES = 200;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -463,6 +467,27 @@ export const storeRoutes = new Hono<Env>()
       items: await listings(db, page),
       nextCursor: visible.length > limit && last ? encodeCursor(sortValue!, last.repo.id) : null,
     });
+  })
+  .get('/publishers/:handle', async (c) => {
+    const { handle } = Store.Publisher.Req.shape.params.parse(c.req.param());
+    const db = c.var.data.db;
+    const [owner] = await db.select().from(publishers).where(eq(publishers.handle, handle)).limit(1);
+    if (!owner || owner.tombstonedAt) {
+      throw missing();
+    }
+    // The page is the same for everyone, its owner included: their unlisted extensions are in Made by You.
+    const rows = await listingQuery(db, apiOf(c)).where(and(eq(repos.ownerId, owner.id), browseFilter()))
+      .orderBy(desc(extensions.installCount), desc(repos.id)).limit(PROFILE_LISTINGS);
+    const recent = rows.length ? await db.select({
+      repoId: releases.repoId, version: releases.version, notes: releases.notes, publishedAt: releases.publishedAt,
+    }).from(releases).where(and(
+      inArray(releases.repoId, rows.map((row) => row.repo.id)), isNull(releases.yankedAt), lte(releases.apiVersion, apiOf(c)),
+    )).orderBy(desc(releases.publishedAt), desc(releases.id)).limit(PROFILE_RELEASES) : [];
+    return c.json({
+      ...toPublisher(owner), bio: owner.bio, link: owner.link, joinedAt: owner.claimedAt.toISOString(),
+      items: await listings(db, rows),
+      releases: recent.map((release) => ({ ...release, publishedAt: release.publishedAt.toISOString() })),
+    } satisfies ProfileDto);
   })
   .get('/x/:handle/:slug', async (c) => {
     const { handle, slug } = Store.Detail.Req.shape.params.parse(c.req.param());

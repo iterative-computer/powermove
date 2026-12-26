@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import { Category, ClientApi, Handle, IsoDate, Sha1, Slug, Uuid, Version, Visibility } from './common';
-import { CompareDto, ExtensionDetailDto, InstallDto, ListingDto, MeDto, PublisherDto, ReleaseDto, SessionDto, TreeDto } from './dto';
+import { Category, ClientApi, Handle, IsoDate, ProfileBio, ProfileLink, ProfileName, Sha1, Slug, Uuid, Version, Visibility } from './common';
+import { CompareDto, ExtensionDetailDto, InstallDto, ListingDto, MeDto, ProfileDto, PublisherDto, ReleaseDto, SessionDto, TreeDto } from './dto';
 
 const Empty = z.object({});
 const Ok = z.object({ ok: z.literal(true) });
@@ -34,6 +34,8 @@ export const Auth = {
 export const Me = {
   Get: { Req: Req(), Res: MeDto },
   SetHandle: { Req: Req(Empty, Empty, z.object({ handle: Handle })), Res: z.object({ publisher: PublisherDto }) },
+  /** What the account's publisher page shows. A field left out stays as it is; an empty one is taken away (`avatarPng`: null). */
+  Profile: { Req: Req(Empty, Empty, z.object({ name: ProfileName.optional(), bio: ProfileBio.optional(), link: ProfileLink.optional(), avatarPng: iconPng.nullable() })), Res: z.object({ publisher: PublisherDto }) },
   Settings: { Req: Req(Empty, Empty, z.object({ rememberInstalls: z.boolean().optional() })), Res: z.object({ settings: z.object({ rememberInstalls: z.boolean() }) }) },
   Delete: { Req: Req(), Res: NoContent },
   Repos: { Req: Req(Empty, Api), Res: repoList }
@@ -46,6 +48,7 @@ export const Store = {
   Browse: { Req: Req(Empty, Api), Res: z.object({ sections: z.array(z.object({ id: z.union([z.enum(['featured', 'picks', 'new']), Category]), title: z.string(), items: z.array(ListingDto) })) }) },
   Extensions: { Req: Req(Empty, Api.extend({ category: Category.optional(), q: z.string().optional(), sort: z.enum(['new', 'installs', 'name']).optional(), cursor: z.string().optional(), limit: z.coerce.number().int().min(1).max(50).optional() })), Res: z.object({ items: z.array(ListingDto), nextCursor: z.string().nullable() }) },
   Detail: { Req: Req(Coordinate, Api), Res: ExtensionDetailDto },
+  Publisher: { Req: Req(z.object({ handle: Handle }), Api), Res: ProfileDto },
   Release: { Req: Req(ReleaseCoordinate), Res: ReleaseDto },
   Tree: { Req: Req(ReleaseCoordinate), Res: TreeDto },
   Tar: { Req: Req(ReleaseCoordinate), Res: z.instanceof(Uint8Array) },
@@ -83,7 +86,7 @@ export const Publish = {
   DeleteRepo: { Req: Req(Coordinate), Res: NoContent }
 } as const;
 const AdminUser = z.object({ id: z.string().min(1), email: z.email(), name: z.string().nullable() });
-const AdminPublisher = z.object({ publisher: PublisherDto, user: AdminUser.nullable(), claimedAt: IsoDate, verifiedAt: IsoDate.nullable(), tombstonedAt: IsoDate.nullable(), extensionCount: z.number().int().nonnegative() });
+const AdminPublisher = z.object({ publisher: PublisherDto, user: AdminUser.nullable(), claimedAt: IsoDate, verifiedAt: IsoDate.nullable(), tombstonedAt: IsoDate.nullable(), extensionCount: z.number().int().nonnegative(), bio: z.string().nullable(), link: z.string().nullable() });
 const AdminExtension = z.object({ repoId: Uuid, owner: PublisherDto, slug: Slug, name: z.string(), tagline: z.string(), visibility: Visibility, moderation: z.enum(['none', 'hidden', 'removed']), tombstoned: z.boolean(), latestVersion: Version.nullable(), installCount: z.number().int().nonnegative(), updatedAt: IsoDate });
 const AdminAccount = AdminUser.extend({
   emailVerified: z.boolean(), createdAt: IsoDate, updatedAt: IsoDate,
@@ -126,6 +129,8 @@ export const Admin = {
   Publisher: { Req: Req(PublisherId), Res: AdminPublisher.extend({ extensions: z.array(AdminExtension) }) },
   /** Sets or clears `verified_at`; the blue check on every PublisherDto. */
   SetVerified: { Req: Req(PublisherId, Empty, z.object({ verified: z.boolean() })), Res: AdminPublisher },
+  /** Empties the publisher's page: its name, picture, bio and link. */
+  ClearProfile: { Req: Req(PublisherId), Res: AdminPublisher },
   /** Name, slug or handle, substring match, in every moderation and tombstone state. */
   Extensions: { Req: Req(Empty, search), Res: z.object({ items: z.array(AdminExtension) }) },
   Extension: { Req: Req(z.object({ repoId: Uuid })), Res: AdminExtension },

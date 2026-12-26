@@ -9,9 +9,12 @@
 mod owner_page;
 #[path = "store_publish_page.rs"]
 mod publish_page;
+#[path = "store_profile_page.rs"]
+mod profile_page;
 #[path = "store_readme.rs"]
 mod readme;
 use pm_services::store::SourceChange;
+use profile_page::{Place, ProfilePage, open_listing};
 use publish_page::{PublishPage, PublishPhase};
 
 use crate::{
@@ -456,6 +459,10 @@ enum Reply {
     Shelves(u64, Result<Vec<Shelf>, String>),
     Catalog(pm_services::surfaces::store::SearchReply),
     Detail(u64, Box<Result<Detail, String>>),
+    Profile(
+        u64,
+        Box<Result<Option<pm_services::surfaces::store::Profile>, String>>,
+    ),
     OwnerListing(u64, Result<Listing, String>),
     OwnerChanged(u64, Listing, Result<String, String>),
     OwnerForks(u64, Result<Vec<Listing>, String>),
@@ -520,10 +527,16 @@ pub struct StoreWindow {
     kind_anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
     #[cfg(test)]
     capture_account: Option<&'static str>,
+    #[cfg(test)]
+    capture_avatar: Option<String>,
     pub focus: FocusHandle,
     pub shelves: Load<Vec<Shelf>>,
     catalog: Catalog,
     pub detail: Option<(Listing, Load<Detail>)>,
+    /// The open profile; it or `detail`, never both.
+    pub(crate) profile: Option<ProfilePage>,
+    /// The pages under the open one, oldest first.
+    trail: Vec<Place>,
     pub library: Load<Vec<Installed>>,
     /// Extensions made on this Mac (Library › Yours).
     pub yours: Vec<Yours>,
@@ -645,10 +658,14 @@ impl StoreWindow {
             kind_anchor: Default::default(),
             #[cfg(test)]
             capture_account: None,
+            #[cfg(test)]
+            capture_avatar: None,
             focus: cx.focus_handle(),
             shelves,
             catalog: Catalog::default(),
             detail: None,
+            profile: None,
+            trail: Vec::new(),
             library: Load::Loading,
             yours: Vec::new(),
             publishing: None,
@@ -949,7 +966,7 @@ impl StoreWindow {
             self.close_publish(cx);
         }
         if self.page == Page::Extensions {
-            self.extensions_scroll = if self.detail.is_some() {
+            self.extensions_scroll = if self.over() {
                 self.listing_scroll
             } else {
                 self.scroll.offset()
@@ -977,7 +994,7 @@ impl StoreWindow {
         self.page = page;
         self.just_published = None;
         self.generation += 1;
-        self.detail = None;
+        self.close_places();
         self.message = None;
         // What is on this Mac changes outside the Store (an import, an
         // agent's edit, a delete in Settings): its pages read it again.
@@ -993,7 +1010,7 @@ impl StoreWindow {
         if self.query == text {
             return;
         }
-        if self.page != Page::Extensions || self.detail.is_some() {
+        if self.page != Page::Extensions || self.over() {
             self.set_page(Page::Extensions, cx);
         }
         self.query = text.to_owned();
@@ -1022,6 +1039,16 @@ impl StoreWindow {
         {
             self.just_published = None;
         }
+        // Opened again (Try Again, an edit): the same page, not one over it.
+        let again = self
+            .detail
+            .as_ref()
+            .is_some_and(|(open, _)| open.repo_id == listing.repo_id);
+        if again {
+            self.detail_scroll.set_offset(Point::default());
+        } else {
+            self.leave();
+        }
         self.show_versions = false;
         self.owner_forks = None;
         self.fork_changes = None;
@@ -1029,17 +1056,23 @@ impl StoreWindow {
         self.source_file = None;
         self.source_closed.clear();
         self.source_generation += 1;
-        if self.detail.is_none() {
-            self.listing_scroll = self.scroll.offset();
-        }
-        self.detail_scroll.set_offset(Point::default());
         self.transitions
             .navigate(1., self.tokens.accessibility.reduce_motion);
-        self.generation += 1;
-        let generation = self.generation;
-        let (handle, slug) = (listing.handle.clone(), listing.slug.clone());
+        self.ensure_icons(listing.avatar_url.clone());
         self.detail = Some((listing, Load::Loading));
         self.message = None;
+        self.load_detail();
+        cx.notify();
+    }
+    /// Asks the Store for the open listing's page.
+    fn load_detail(&mut self) {
+        let Some((listing, load)) = &mut self.detail else {
+            return;
+        };
+        *load = Load::Loading;
+        let (handle, slug) = (listing.handle.clone(), listing.slug.clone());
+        self.generation += 1;
+        let generation = self.generation;
         self.run(move |client| {
             let detail = client
                 .and_then(|mut c| c.detail(&handle, &slug))
@@ -1047,7 +1080,6 @@ impl StoreWindow {
                 .and_then(|value| Detail::from_value(&value).ok_or_else(|| GENERIC.to_owned()));
             Reply::Detail(generation, Box::new(detail))
         });
-        cx.notify();
     }
     fn open_owner(&mut self, coordinate: &str, cx: &mut Context<Self>) {
         if let Some(listing) = self
@@ -1077,21 +1109,6 @@ impl StoreWindow {
         });
     }
 
-    pub fn back(&mut self, cx: &mut Context<Self>) {
-        if self.detail.take().is_some() {
-            self.just_published = None;
-            self.transitions
-                .navigate(-1., self.tokens.accessibility.reduce_motion);
-            self.scroll.set_offset(self.listing_scroll);
-            self.message = None;
-            // Back on a page of this Mac's extensions: read them again, as
-            // choosing the page does.
-            if self.page != Page::Extensions && self.busy.is_none() {
-                self.load_library();
-            }
-            cx.notify();
-        }
-    }
     fn installed_repo(&self, repo: &str) -> bool {
         matches!(&self.library, Load::Ready(items) if items.iter().any(|i| i.repo.as_deref() == Some(repo)))
     }
@@ -1317,6 +1334,7 @@ impl StoreWindow {
         let failure = match &reply {
             Reply::Shelves(_, Err(error)) => Some(error.as_str()),
             Reply::Detail(_, result) => result.as_ref().as_ref().err().map(String::as_str),
+            Reply::Profile(_, result) => result.as_ref().as_ref().err().map(String::as_str),
             _ => None,
         };
         if let Some(error) = failure {
@@ -1362,20 +1380,23 @@ impl StoreWindow {
                 self.ensure_icons(urls);
             }
             Reply::Detail(generation, result) if generation == self.generation => {
-                let mut detail_icon = None;
+                let mut pictures = Vec::new();
                 if let Some((_, load)) = &mut self.detail {
                     *load = match *result {
                         Ok(detail) => {
-                            detail_icon = detail.listing.icon_url.clone();
+                            let listing = &detail.listing;
+                            pictures.extend(listing.icon_url.clone());
+                            pictures.extend(listing.avatar_url.clone());
                             Load::Ready(detail)
                         }
                         Err(error) => Load::Failed(error),
                     };
                 }
-                if let Some(url) = detail_icon {
-                    self.ensure_icons([url]);
-                }
+                self.ensure_icons(pictures);
                 self.fetch_source_ahead();
+            }
+            Reply::Profile(generation, result) if generation == self.generation => {
+                self.profile_arrived(*result);
             }
             Reply::OwnerListing(generation, result) if generation == self.generation => {
                 match result {
@@ -1582,13 +1603,9 @@ impl StoreWindow {
         let listings = self
             .all_listings
             .iter_mut()
-            .chain(self.detail.as_mut().into_iter().flat_map(|(listing, load)| {
-                let page = match load {
-                    Load::Ready(detail) => Some(&mut detail.listing),
-                    _ => None,
-                };
-                std::iter::once(listing).chain(page)
-            }))
+            .chain(self.detail.iter_mut().flat_map(open_listing))
+            .chain(self.profile.iter_mut().flat_map(ProfilePage::listings))
+            .chain(self.trail.iter_mut().flat_map(Place::listings))
             .chain(match &mut self.shelves {
                 Load::Ready(shelves) => shelves.iter_mut().flat_map(|s| s.listings.iter_mut()).collect(),
                 _ => vec![],
@@ -1624,7 +1641,7 @@ impl StoreWindow {
             .map(|item| &item.name)
             .or(installed)
             .map_or_else(|| id.clone(), Clone::clone);
-        self.detail = None;
+        self.close_places();
         self.page = Page::MadeByYou;
         self.message = None;
         self.publishing = Some(PublishPage::new(id, name));
@@ -1952,7 +1969,7 @@ impl StoreWindow {
                 self.close_publish(cx);
                 return;
             }
-            if self.detail.is_none() && self.embedded {
+            if !self.over() && self.embedded {
                 pm_shell::send_menu_command("closeTab");
             } else {
                 self.back(cx);
@@ -2057,23 +2074,21 @@ pub(crate) fn local_clash_text(name: &str, local: &str) -> String {
         "{name} can’t be installed beside the {local} you made on this Mac. Delete yours in Settings › Extensions first."
     )
 }
-/// "Forked from" as people read it: the original's name (the link to its
-/// page) and "by @handle (version)", never its `handle/slug`. The name is
-/// the original listing's when this window has seen it, else the fork's
-/// own (a fork keeps its original's name unless renamed).
-pub(crate) fn fork_origin_words(
+/// The original's name in "Forked from", never its `handle/slug`: its
+/// listing's when this window has seen it, else the fork's own (a fork keeps
+/// its original's name unless renamed).
+pub(crate) fn fork_origin_name(
     origin: &pm_services::surfaces::store::ForkOrigin,
     known: &[Listing],
     fork_name: &str,
-) -> (String, String) {
-    let name = known
+) -> String {
+    known
         .iter()
         .find(|listing| listing.repo_id == origin.repo_id)
         .map(|listing| listing.name.trim())
         .filter(|name| !name.is_empty())
         .unwrap_or(fork_name.trim())
-        .to_owned();
-    (name, format!("by @{} ({})", origin.handle, origin.version))
+        .to_owned()
 }
 
 fn now_seconds() -> u64 {
@@ -2497,6 +2512,26 @@ impl StoreWindow {
                         .into_any_element()
                 });
             page.child(strip).child(self.list_card(head, rows.into()))
+        } else if kind == Skeleton::Profile {
+            let facts = div()
+                .flex()
+                .items_center()
+                .gap(px(t.space.xl))
+                .h(px(m.control))
+                .children([72., 112., 104.].map(bar));
+            let icon = profile_page::SHARE_ICON;
+            let rows = [(64., 176.), (88., 136.), (48., 208.), (104., 160.), (72., 192.)]
+                .map(|(name, value)| {
+                    self.table_row()
+                        .child(self.skeleton_block(icon, icon, t.radius.sm))
+                        .child(div().flex_none().w(px(m.value_column * 1.5)).child(bar(name)))
+                        .child(bar(value))
+                        .child(div().flex_1())
+                        .child(bar(56.))
+                        .into_any_element()
+                });
+            page.child(facts)
+                .child(self.list_card(self.card_head().child(bar(80.)), rows.into()))
         } else {
             let rows = [(112., 312.), (88., 264.), (152., 344.), (72., 288.), (104., 232.)]
                 .map(|(name, tagline)| {
@@ -2522,7 +2557,8 @@ impl StoreWindow {
                     .child(self.skeleton_block(m.control * 7., m.control, m.control / 2.))
                     .child(bar(96.))
             });
-            page.children(filters).child(self.rows_card(rows.into()))
+            page.children(filters)
+                .child(self.rows_card(rows.into()))
         };
         let breath = (self.transitions.phase() * std::f32::consts::TAU).cos();
         page.opacity(0.75 + 0.25 * breath)
@@ -2542,7 +2578,10 @@ impl StoreWindow {
                     .id("store-loading")
                     .debug_selector(|| "store-skeleton".into())
                     .role(Role::Status)
-                    .aria_label("Loading extensions")
+                    .aria_label(match kind {
+                        Skeleton::Profile => "Loading profile",
+                        _ => "Loading extensions",
+                    })
                     .child(placeholder()),
             );
         }
@@ -2569,8 +2608,10 @@ impl StoreWindow {
         let retry = self
             .button("store-retry", "Try Again", true, false)
             .on_click(cx.listener(|v, _, _, cx| {
-                if let Some((listing, _)) = v.detail.clone() {
-                    v.open_detail(listing, cx);
+                if v.detail.is_some() {
+                    v.load_detail();
+                } else if v.profile.is_some() {
+                    v.load_profile();
                 } else if v.page == Page::Extensions {
                     v.load_shelves();
                     v.load_catalog();
@@ -2794,7 +2835,7 @@ impl StoreWindow {
         }
         let rows = items
             .iter()
-            .map(|listing| self.catalog_row(listing, cx))
+            .map(|listing| self.extension_row(listing, cx))
             .collect();
         let mut cards = vec![self.catalog_controls(cx), self.rows_card(rows)];
         if self.catalog.next_cursor.is_some() && self.catalog.state != CatalogState::Loading {
@@ -2842,7 +2883,16 @@ impl StoreWindow {
         div()
             .flex_none()
             .size(px(side))
-            .corner(t, if side < t.metrics.control * 2. { t.radius.lg } else { t.radius.xl })
+            .corner(
+                t,
+                if side < t.metrics.control {
+                    t.radius.sm
+                } else if side < t.metrics.control * 2. {
+                    t.radius.lg
+                } else {
+                    t.radius.xl
+                },
+            )
             .overflow_hidden()
             .bg(linear_gradient(
                 135.,
@@ -2858,7 +2908,8 @@ impl StoreWindow {
 
 
 
-    fn catalog_row(&self, listing: &Listing, cx: &mut Context<Self>) -> AnyElement {
+    /// An extension as a list shows it: the whole row opens its page.
+    fn extension_row(&self, listing: &Listing, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.tokens;
         let c = &t.colors;
         let id = format!("store-list-{}", listing.repo_id);
@@ -2913,13 +2964,22 @@ impl StoreWindow {
             }))
             .into_any_element()
         };
-        let meta = format!(
-            "{} · {} · {}{}",
-            listing.handle,
+        let facts = format!(
+            "{} · {}{}",
             kind_label(&listing.category),
             installs_text(listing.install_count),
             api_fact(listing.latest.as_ref().and_then(|latest| latest.2))
         );
+        let maker = self.maker_link(
+            format!("{id}-maker"),
+            listing.handle.clone(),
+            &listing.handle,
+            cx,
+        );
+        let meta = div()
+            .flex()
+            .child(maker)
+            .child(div().min_w(px(0.)).truncate().child(format!(" · {facts}")));
         self.list_row(
             &id,
             self.icon_well(
@@ -2932,9 +2992,13 @@ impl StoreWindow {
                 .items_center()
                 .gap(px(t.space.xs))
                 .child(div().min_w(px(0.)).truncate().child(listing.name.clone()))
-                .children(listing.verified.then(|| self.seal(format!("{id}-verified")))),
+                .children(
+                    listing
+                        .verified
+                        .then(|| self.seal(format!("{id}-verified"), t.metrics.symbol_panel)),
+                ),
             &listing.tagline,
-            div().child(meta),
+            meta,
             action,
         )
         .role(Role::Button)
@@ -2945,7 +3009,7 @@ impl StoreWindow {
     }
 
     /// The verified maker's mark.
-    fn seal(&self, id: String) -> Stateful<Div> {
+    fn seal(&self, id: String, side: f32) -> Stateful<Div> {
         let t = &self.tokens;
         div()
             .id(id)
@@ -2954,7 +3018,7 @@ impl StoreWindow {
             .aria_label("Verified")
             .child(self.kit().symbol(
                 "checkmark.seal.fill",
-                t.metrics.symbol_panel,
+                side,
                 Weight::Semibold,
                 t.colors.verified,
             ))
@@ -3012,13 +3076,21 @@ impl StoreWindow {
     fn sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = &self.tokens;
         let m = &t.metrics;
-        let identity = crate::cloud::store_identity(cx);
-        #[cfg(test)]
-        let identity = identity.or_else(|| self.capture_account.map(str::to_owned));
+        let me = self.me(cx);
+        let identity = me
+            .as_ref()
+            .map(|(handle, _)| format!("@{handle}"))
+            .or_else(|| crate::cloud::store_identity(cx));
+        // Your own profile is the account row's page, not the list's under it.
+        let at_home = self
+            .profile
+            .as_ref()
+            .zip(me.as_ref())
+            .is_some_and(|(open, (handle, _))| open.handle == *handle);
         let updates = self.waiting_updates().count();
         let nav = |page, id: &'static str, label: &str, symbol: &str, count: Option<usize>| {
             self.kit()
-                .nav_row(id, symbol, label.to_owned(), count, self.page == page)
+                .nav_row(id, symbol, label.to_owned(), count, self.page == page && !at_home)
                 .debug_selector(move || id.into())
                 .when_some(count, |d, n| d.aria_label(format!("{label}, {n}")))
                 .on_click(cx.listener(move |v, _, _, cx| v.set_page(page, cx)))
@@ -3047,11 +3119,28 @@ impl StoreWindow {
             ))
             .child(nav(Page::MadeByYou, "store-made-by-you", "Made by You", "pencil", None))
             .child(div().flex_1())
-            .children(identity.map(|handle| {
-                self.kit()
-                    .nav_row("store-account", "person.crop.circle.fill", handle.clone(), None, false)
-                    .debug_selector(|| "store-account".into())
-                    .aria_label(handle)
+            .children(identity.map(|label| {
+                let picture = me.as_ref().and_then(|(_, picture)| picture.as_deref());
+                let row = self
+                    .kit()
+                    .nav_row_led(
+                        "store-account",
+                        |ink| {
+                            self.avatar(&label, picture, Kit::NAV_SYMBOL, ink)
+                                .into_any_element()
+                        },
+                        label.clone(),
+                        None,
+                        at_home,
+                    )
+                    .debug_selector(|| "store-account".into());
+                match &me {
+                    Some((handle, _)) => {
+                        let handle = handle.clone();
+                        row.on_click(cx.listener(move |v, _, _, cx| v.open_profile(&handle, cx)))
+                    }
+                    None => row,
+                }
             }))
     }
     /// Whether the extension runs: on, and not stopped for this run.
@@ -4249,7 +4338,7 @@ impl StoreWindow {
         let icon = self.icon_for_url(listing.icon_url.as_deref());
         let seal = listing
             .verified
-            .then(|| self.seal("store-detail-verified".into()));
+            .then(|| self.seal("store-detail-verified".into(), m.symbol_panel));
         let tagline = (!listing.tagline.is_empty())
             .then(|| div().child(listing.tagline.clone()).into_any_element());
         let head = self
@@ -4409,22 +4498,37 @@ impl StoreWindow {
         let top = self
             .card_head()
             .text_role(t, Text::Reading)
-            .child(self.kit().symbol(
-                "person.crop.circle.fill",
-                HEAD_SYMBOL,
-                Weight::Regular,
-                c.secondary,
-            ))
             .child(
                 div()
+                    .id("store-maker")
+                    .debug_selector(|| "store-maker".into())
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(t.space.xs))
-                    .text_role(t, Text::Title)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(listing.handle.clone())
-                    .children(seal),
+                    .gap(px(t.space.md))
+                    .role(Role::Button)
+                    .aria_label(format!("{}’s profile", listing.handle))
+                    .hover_style(|d| d.opacity(0.75))
+                    .child(self.avatar(
+                        listing.owner_name.as_deref().unwrap_or(&listing.handle),
+                        listing.avatar_url.as_deref(),
+                        HEAD_SYMBOL,
+                        c.secondary,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(t.space.xs))
+                            .text_role(t, Text::Title)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(listing.handle.clone())
+                            .children(seal),
+                    )
+                    .on_click({
+                        let handle = listing.handle.clone();
+                        cx.listener(move |v, _, _, cx| v.open_profile(&handle, cx))
+                    }),
             )
             .child(
                 div()
@@ -4552,25 +4656,12 @@ impl StoreWindow {
             );
         }
         if let Some(origin) = &listing.forked_from {
-            let (name, by) = fork_origin_words(origin, &self.known_listings(), &listing.name);
-            let coordinate = format!("{}/{}", origin.handle, origin.slug);
             facts.push(
                 self.repo_row(
                     "arrow.triangle.branch",
                     c.muted,
                     "Forked from".into(),
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_baseline()
-                        .gap(px(t.space.xs))
-                        .child(
-                            self.link("store-forked-from", name)
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.open_owner(&coordinate, cx)
-                                })),
-                        )
-                        .child(by),
+                    self.fork_origin("store-forked-from", origin, &listing.name, cx),
                 )
                 .into_any_element(),
             );
@@ -5476,7 +5567,14 @@ impl StoreWindow {
 impl Render for StoreWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.motion.frame(window);
+        if let Some((_, picture)) = self.me(cx) {
+            self.ensure_icons(picture);
+        }
         let (kind, loading) = match (&self.detail, self.page) {
+            _ if self.profile.is_some() => (
+                Skeleton::Profile,
+                matches!(self.profile.as_ref().map(|p| &p.load), Some(Load::Loading)),
+            ),
             (Some((_, state)), _) => (Skeleton::Detail, matches!(state, Load::Loading)),
             (None, Page::Extensions) => (
                 Skeleton::Catalogue,
@@ -5506,6 +5604,8 @@ impl Render for StoreWindow {
             self.publish_page(cx)
         } else if let Some((listing, load)) = &self.detail {
             div().children(self.detail_view(listing, load, cx))
+        } else if let Some(profile) = &self.profile {
+            self.profile_view(profile, cx)
         } else {
             let list = if loading {
                 vec![]
@@ -5532,7 +5632,7 @@ impl Render for StoreWindow {
             .child(content.w_full().max_w(px(DETAIL_WIDTH)))
             .relative()
             .left(px(x))
-            .when(self.detail.is_none() && !publishing, |d| d.opacity(opacity));
+            .when(!self.over() && !publishing, |d| d.opacity(opacity));
         // Home's layout: the sidebar on the window's ground, and one inset
         // sheet holding Home's header (the title, the search in the middle,
         // the page's actions; then a quiet count and text actions) over the
@@ -5555,13 +5655,13 @@ impl Render for StoreWindow {
         .w(px(search_width));
         let side = || div().flex().flex_1().min_w(px(0.)).items_center();
         // A page over another leads back to it; each page names itself.
-        let back = (publishing || self.detail.is_some()).then(|| {
-            let page = self.page.title();
+        let back = (publishing || self.over()).then(|| {
+            let page = self.back_title();
             div()
                 .id("store-back")
                 .debug_selector(|| "store-back".into())
                 .flex()
-                .flex_none()
+                .min_w(px(0.))
                 .items_center()
                 .gap(px(t.space.sm))
                 .h(px(m.control))
@@ -5574,7 +5674,7 @@ impl Render for StoreWindow {
                     self.kit()
                         .symbol("chevron.left", m.symbol_inline, Weight::Semibold, c.muted),
                 )
-                .child(page)
+                .child(div().min_w(px(0.)).truncate().child(page))
                 .on_click(cx.listener(|v, _, _, cx| {
                     if v.publishing.is_some() {
                         v.close_publish(cx)
@@ -5626,7 +5726,7 @@ impl Render for StoreWindow {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .track_scroll(if self.detail.is_some() {
+            .track_scroll(if self.over() {
                 &self.detail_scroll
             } else {
                 &self.scroll
@@ -5920,7 +6020,7 @@ mod final_polish_tests {
         .unwrap()
     }
     #[::core::prelude::v1::test]
-    fn forked_from_names_the_original_and_its_publisher_not_its_slug() {
+    fn forked_from_names_the_original_not_its_slug() {
         let origin = pm_services::surfaces::store::ForkOrigin {
             repo_id: "orig".into(),
             release_id: "r1".into(),
@@ -5929,11 +6029,9 @@ mod final_polish_tests {
             version: "1.0.2".into(),
         };
         let known = [listing("orig", "Shot Notes", None)];
-        let (name, by) = fork_origin_words(&origin, &known, "My Notes");
-        assert_eq!(format!("{name} {by}"), "Shot Notes by @mara (1.0.2)");
+        assert_eq!(fork_origin_name(&origin, &known, "My Notes"), "Shot Notes");
         // Not seen here: the fork's own name, never the slug.
-        let (name, _) = fork_origin_words(&origin, &[], "Shot Notes");
-        assert_eq!(name, "Shot Notes");
+        assert_eq!(fork_origin_name(&origin, &[], "Shot Notes"), "Shot Notes");
     }
     #[::core::prelude::v1::test]
     fn an_owner_page_missing_its_live_version_is_a_failed_refresh() {
@@ -6149,6 +6247,10 @@ mod redesign_tests {
 impl StoreWindow {
     pub(crate) fn store_capture_account(&mut self) {
         self.capture_account = Some("@fixture");
+    }
+    /// Signed in with a public picture.
+    pub(crate) fn store_capture_avatar(&mut self, url: String) {
+        self.capture_avatar = Some(url);
     }
 
     pub(crate) fn store_capture_publish(&mut self, failed: bool, progress: bool) {

@@ -29,6 +29,10 @@ pub struct Account {
     pub email: String,
     pub handle: Option<String>,
     pub image: Option<String>,
+    /// The picture on their public profile, a Store address (never `image`,
+    /// the sign-in provider's).
+    #[serde(default)]
+    pub avatar: Option<String>,
     pub remember_installs: bool,
 }
 impl Account {
@@ -422,6 +426,7 @@ mod tests {
             email: "test@example.com".into(),
             handle: None,
             image: None,
+            avatar: None,
             remember_installs: false,
         };
         assert_eq!(a.identity(), "test");
