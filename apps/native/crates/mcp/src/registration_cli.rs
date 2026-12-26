@@ -67,17 +67,19 @@ fn drain(pipe: &mut impl Read, output: &mut Vec<u8>) -> io::Result<bool> {
 }
 impl ClaudeCli for NativeClaudeCli {
     fn run_mcp(&self, args: &[String]) -> Result<()> {
-        let mut child = Command::new(&self.executable)
-            .arg("mcp")
-            .args(args)
-            .current_dir(&self.cwd)
-            .env_clear()
-            .envs(&self.environment)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()?;
+        let mut child = pm_agents::child::own_signals(
+            Command::new(&self.executable)
+                .arg("mcp")
+                .args(args)
+                .current_dir(&self.cwd)
+                .env_clear()
+                .envs(&self.environment)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0),
+        )
+        .spawn()?;
         let mut reaped = false;
         let outcome = (|| -> Result<()> {
             let mut stdout = child.stdout.take().expect("piped stdout");
