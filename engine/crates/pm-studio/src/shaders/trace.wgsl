@@ -658,18 +658,18 @@ fn eval_transmit_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> Ref
   let nv = dot(n, v);
   let nl = dot(n, l);
   if (nv <= 1e-4 || nl >= -1e-4 || w.trans <= 1e-6) {
-    return ReflectionPdf(vec3f(0.0), vec3f(0.0), 0.0);
+    return ReflectionPdf(vec3f(0.0), vec3f(0.0), 0.0, vec3f(0.0));
   }
   let ior = max(m.extra.x, 1.001);
   let ht = ior * v + l;
   let ht_len = length(ht);
-  if (ht_len <= 1e-6) { return ReflectionPdf(vec3f(0.0), vec3f(0.0), 0.0); }
+  if (ht_len <= 1e-6) { return ReflectionPdf(vec3f(0.0), vec3f(0.0), 0.0, vec3f(0.0)); }
   let h = ht / ht_len;
   let nh = dot(n, h);
   let vh = dot(v, h);
   let lh = dot(l, h);
   if (nh <= 1e-5 || vh <= 1e-5 || lh >= -1e-5) {
-    return ReflectionPdf(vec3f(0.0), vec3f(0.0), 0.0);
+    return ReflectionPdf(vec3f(0.0), vec3f(0.0), 0.0, vec3f(0.0));
   }
   let a = max(m.spec.x * m.spec.x, 0.0005);
   let F = fresnel_dielectric(vh, 1.0 / ior);
@@ -679,7 +679,7 @@ fn eval_transmit_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> Ref
   let p_trans = w.trans * (1.0 - F) * p_hm * jac;
   let glass_w = (1.0 - m.spec.y * fresnel_dielectric(nv, 1.5)) * m.spec.w * (1.0 - m.base.w);
   let f_trans = glass_w * m.base.xyz * (1.0 - F) * p_hm * jac;
-  return ReflectionPdf(f_trans, f_trans, p_trans);
+  return ReflectionPdf(f_trans, f_trans, p_trans, vec3f(0.0));
 }
 
 fn shadows_on() -> bool { return (P.opts.y & 1u) == 0u; }
@@ -2590,7 +2590,7 @@ fn eval_hair_pdf(m: Material, n: vec3f, v: vec3f, l: vec3f) -> ReflectionPdf {
   let l3 = dot(a3, vec3f(0.2126, 0.7152, 0.0722));
   let lsum = max(l0 + l1 + l2 + l3, 1e-6);
   let pdf_acc = (l0 * m0 * n0 + l1 * m1 * n1 + l2 * m2 * n2 + l3 * m3 * n3) / lsum;
-  return ReflectionPdf(total, total, pdf_acc);
+  return ReflectionPdf(total, total, pdf_acc, total);
 }
 fn sample_hair_dir(m: Material, n: vec3f, v: vec3f, u1: vec2f, u2: vec2f) -> vec3f {
   let u_dir = hair_tangent(n);
@@ -2807,6 +2807,12 @@ fn coat_layer_albedo(roughness: f32, cosine: f32) -> f32 {
 fn under_coat_weight(m: Material, cosine: f32) -> f32 {
   if (m.spec.y == 0.) { return 1.; }
   return 1. - m.spec.y * coat_layer_albedo(m.spec.z, cosine);
+}
+// The share of light arriving from everywhere that gets under a surface's gloss.
+fn matte_weight(m: Material, n: vec3f, v: vec3f) -> f32 {
+  let nv = max(dot(n, v), 1e-4);
+  return isotropic_diffuse_weight(m, nv, .65) * sheen_layer_weight(m, nv, .65)
+      * under_coat_weight(m, max(dot(shading.coat_normal, v), 1e-4));
 }
 fn isotropic_diffuse_weight(m:Material,nv:f32,nl:f32)->f32 {
   let f0=fresnel_dielectric_f0(m);
@@ -3106,6 +3112,9 @@ fn brush_cross_factor(k:f32, ax:vec2f, v:vec2f, l:vec2f) -> f32 {
 // diffuse substrate, sheen and recovered multiple scattering still need
 // both ordinary light sampling and the matching BSDF-hit estimate.
 var<private> photon_lighting: bool = false;
+// The share of lamp light through glass and mirrors that photons leave to this
+// path: what the last matte surface does with it beyond scattering it evenly.
+var<private> photon_owed: vec3f = vec3f(1.);
 
 fn isotropic_multiple_scattering(m: Material, nv: f32, nl: f32) -> vec3f {
   let q = clamp(m.spec.x, 0., 1.) * 15.;
@@ -3332,13 +3341,20 @@ fn pdf_reflect(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> f32 {
   return sampling_lobes.y*(coat_pdf + w.spec * sp) + (diff_pdf + fiber_pdf);
 }
 
-struct ReflectionPdf { total: vec3f, residual: vec3f, pdf: f32 }
+// `residual` leaves out what photons bring off polished metal, `matte` is what
+// they bring to any other surface.
+struct ReflectionPdf { total: vec3f, residual: vec3f, pdf: f32, matte: vec3f }
+// Lamps aimed at from polished metal, where photons deliver one reflection of
+// their light: what is left for this path.
+fn beside_photons(rp: ReflectionPdf) -> vec3f {
+  return select(rp.total, mix(rp.residual, rp.total, photon_owed), photon_lighting);
+}
 
 fn eval_reflect_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> ReflectionPdf {
   if (thin_leaf(m)) {
     let p_leaf = sampling_lobes.x * abs(dot(n, l)) / PI * select(0.35, 0.65, dot(n, l) >= 0.);
     let f_leaf = m.base.xyz * p_leaf;
-    return ReflectionPdf(f_leaf, f_leaf, p_leaf);
+    return ReflectionPdf(f_leaf, f_leaf, p_leaf, f_leaf);
   }
   if (is_hair(m)) { return eval_hair_pdf(m, n, v, l); }
   let soft = cloth_normal(m, n);
@@ -3346,7 +3362,7 @@ fn eval_reflect_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> Refl
   let lit = dot(n, l) > 0.;
   let nl = select(1e-6, dot(n, l), lit);
   let nv = dot(n, v);
-  if ((!lit && soft_nl <= 0.) || nv <= 0.0) { return ReflectionPdf(vec3f(0.), vec3f(0.), 0.0); }
+  if ((!lit && soft_nl <= 0.) || nv <= 0.0) { return ReflectionPdf(vec3f(0.), vec3f(0.), 0.0, vec3f(0.)); }
   let hs = v + l;
   let hl2 = dot(hs, hs);
   let h = select(vec3f(0.0), hs * inverseSqrt(hl2), hl2 > 1e-12);
@@ -3461,6 +3477,7 @@ fn eval_reflect_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> Refl
     top + (fabric + (sampling_lobes.y * spec + matte) * layer) * atten,
     top + (fabric + (sampling_lobes.y * multi + matte) * layer) * atten,
     pdf,
+    matte * (layer * atten),
   );
 }
 
@@ -3713,7 +3730,7 @@ fn draw_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> RigDraw {
   let s = surface_light(l, p, qmc_rnd2(5u + lamp), n, v, m, w);
   if (s.pdf <= 0. || all(s.radiance <= vec3f(0.)) || (dot(n, s.dir) <= 0. && dot(cloth_normal(m, n), s.dir) <= 0. && !thin_leaf(m) && !is_hair(m))) { return RigDraw(); }
   let rp = eval_reflect_pdf(m, w, n, v, s.dir);
-  let f = select(rp.total, rp.residual, photon_lighting);
+  let f = beside_photons(rp);
   let pl = s.pdf * rig_odds(lamp, p);
   let mis = select(1., pl * pl / (pl * pl + rp.pdf * rp.pdf), !shadowless(l));
   return RigDraw(f * s.radiance * (mis / s.pdf) * (total / score), s.dir, s.dist, shadowless(l));
@@ -3920,7 +3937,7 @@ fn sample_one_light_pmf(li:u32,sel_pmf:f32,p: vec3f, n: vec3f, v: vec3f, m: Mate
     pb = nl / PI;
   } else if (glass_exit_nee && dot(n, s.dir) < 0.0) {
     let tp_tr = eval_transmit_pdf(m, w, n, v, s.dir);
-    f = tp_tr.total;
+    f = tp_tr.total * photon_owed;
     pb = tp_tr.pdf;
     shadow_origin = glass_exit_p;
   } else if (mode() != 0u && glint.width > 0.) {
@@ -3929,7 +3946,7 @@ fn sample_one_light_pmf(li:u32,sel_pmf:f32,p: vec3f, n: vec3f, v: vec3f, m: Mate
     pb = value.w;
   } else {
     let rp = eval_reflect_pdf(m, w, n, v, s.dir);
-    f = select(rp.total, rp.residual, photon_lighting);
+    f = beside_photons(rp);
     pb = rp.pdf;
   }
   if (all(f <= vec3f(0.0))) { return vec3f(0.0); }
@@ -5053,7 +5070,7 @@ fn mirror_radiance(p: vec3f, d: vec3f) -> vec3f {
       } else {
         let rp = eval_reflect_pdf(m, w, n, -d, r2);
         pdf = rp.pdf;
-        weight = select(rp.total, rp.residual, photon_lighting);
+        weight = beside_photons(rp);
       }
       if (pdf <= 1e-8 || dot(r2, ng) <= 0.) {
         glint.width = 0.;
@@ -5746,6 +5763,7 @@ fn path_core(px: vec2f)->Sample {
   // Caustics: 1 after a matte bounce, 2 once glass or a mirror follows it.
   // Photons already deliver that light, so the path must not count it twice.
   var chain = 0;
+  photon_owed = vec3f(1.);
   // Fraction of this segment's throughput still owed by explicit lights.
   // The environment and further surface bounces use the full throughput.
   var lamp_share = vec3f(1.);
@@ -6073,6 +6091,7 @@ fn path_core(px: vec2f)->Sample {
           indirect = true;
           prev_glow_sampled = false;
           chain = select(0, 1, photons_on);
+          photon_owed = vec3f(0.);
           continue;
         }
         break;
@@ -6107,6 +6126,7 @@ fn path_core(px: vec2f)->Sample {
       ro = origin;
       rd = cosine_dir(n, rnd2());
       chain = select(0, 1, photons_on);
+      photon_owed = vec3f(0.);
       prev_glow_sampled = false;
       last_pdf = dot(n, rd) / PI;
       view_blur = 1.;
@@ -6398,7 +6418,10 @@ fn path_core(px: vec2f)->Sample {
     indirect_light_sampling = (!was_primary || single_primary) && !split_glint && indirect_single_light();
     guide_pos = sf.p;
     let photon_caustic_chain = photons_on && (chain == 1 || chain == 2);
-    glass_exit_nee = exiting_rough_glass(m, front) && !photon_caustic_chain;
+    if (!photon_caustic_chain) { photon_owed = vec3f(1.); }
+    // Little is owed behind a plain matte surface: not worth more rays.
+    let exit_paid = photon_caustic_chain && all(photon_owed <= vec3f(.05));
+    glass_exit_nee = exiting_rough_glass(m, front) && !exit_paid;
     var mirror_aimed = false;
     mirror_back = 0.;
     if (mirror_aiming() && mirror_open) {
@@ -6476,7 +6499,7 @@ fn path_core(px: vec2f)->Sample {
     // through glass and mirrors. Each gather costs as much as a ray, and a
     // second-hand focus is far below the noise of one sample.
     if ((plain_sight || mode() != 2u) && photons_on && w.diff > 0.0 && m.emit.w <= 0.0 && !thin_leaf(m) && sampling_lobes.x>0.) {
-      let focus = limit_indirect(tp * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) / PI * caustic_at(sf.p, n), true);
+      let focus = limit_indirect(tp * matte_weight(m, n, v) * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) / PI * caustic_at(sf.p, n), true);
       s.radiance += focus;
       if (watches_caustics()) { caustic_light += focus; }
     }
@@ -6614,7 +6637,7 @@ fn path_core(px: vec2f)->Sample {
           if(limits.z>0u && used.z>=limits.z){break;}
           used.z++;
           rd = refr_d; ro = sf.p - ng * ray_epsilon(); tp *= m.base.xyz;
-          if (exiting_rough_glass(m, front) && !photon_caustic_chain) {
+          if (exiting_rough_glass(m, front) && !exit_paid) {
             trans_pdf = eval_transmit_pdf(m, w, n, v, rd).pdf;
           }
           if(volume.w>0.){
@@ -6625,7 +6648,7 @@ fn path_core(px: vec2f)->Sample {
       if (mode() >= 2u && plain_sight && m.spec.x < 0.1) { clear_bounces = min(clear_bounces + 1u, 8u); }
       let photon_glass = m.spec.w * (1.0 - m.base.w) > 0.5;
       if (chain == 1 || chain == 2) { chain = select(0, 2, photon_glass); } else if (chain == 3) { chain = 0; }
-      if (chain == 2) { lamp_share = vec3f(0.); }
+      if (chain == 2) { lamp_share = photon_owed; }
       // A ray that left through the rough face shares glowing meshes with
       // the one aimed at them; one sent back inside does not.
       prev_glow_sampled = prev_glow_sampled && trans_pdf > 0.;
@@ -6665,14 +6688,11 @@ fn path_core(px: vec2f)->Sample {
         l = reflect(-v, interface_normal(m, n, v, m.spec.x * m.spec.x, u_spec));
       }
       view_blur = max(view_blur, m.spec.x);
-      // Polished metal continues a caustic chain; anything else ends it.
-      chain = select(0, 2, focused);
     } else if (w.fiber > 0. && r < (w.coat + w.spec + w.fiber) / wr) {
       if (sampling_lobes.x <= 0.) { break; }
       used.x++;
       l = microfiber_dir(fabric_fit(m), cloth_normal(m, n), v, select(rnd2(), camera_direction(3u), use_qmc));
       view_blur = 1.;
-      chain = select(0, 1, photons_on);
     } else if (cap_on(1024u) && m.emit.w > 0.0) {
       if(sampling_lobes.x<=0.){break;}
       used.x++;
@@ -6762,13 +6782,16 @@ fn path_core(px: vec2f)->Sample {
         s.radiance = vec3f(0.0);
         last_pdf = select(pdf_reflect(m, w, n, v, l), 0.0, direct_bsdf_only);
         chain = select(0, 1, photons_on);
+        photon_owed = vec3f(0.);
         ro = p;
         rd = l;
         continue;
       }
-      chain = select(0, 1, photons_on);
     }
-    if (r < w.coat / wr) { chain = 0; }
+    // Polished metal continues a caustic chain. Where photons land, one begins.
+    // Anything else ends it.
+    let landed = photons_on && w.diff > 0. && m.emit.w <= 0.;
+    chain = select(select(0, 1, landed), 2, focused);
     if (dot(l, ng) <= 0.0) { break; }
     if (mirror_aiming() && mirrors_met == 0u) {
       let by_spec = r * wr < w.coat + w.spec;
@@ -6776,7 +6799,7 @@ fn path_core(px: vec2f)->Sample {
           && !gi_open && m.emit.w <= 0. && m.spec.x > .05 && m.spec.x < select(.35, .6, m.base.w > .5) && m.extra.w == 0.
           && medium_majorant() <= 0.;
       if (mirror_open) {
-        gloss = Gloss(p, m.spec.x * m.spec.x, n, w.spec, v, w.diff, mix(vec3f(fresnel_dielectric_f0(m)), m.base.xyz, opaque_metallic(m)), 0., tp, by_spec);
+        gloss = Gloss(p, m.spec.x * m.spec.x, n, w.spec, v, w.diff, mix(vec3f(fresnel_dielectric_f0(m)), m.base.xyz, opaque_metallic(m)), 0., tp, by_spec || landed);
         mirror_length = 0.;
       }
     }
@@ -6789,8 +6812,13 @@ fn path_core(px: vec2f)->Sample {
     } else {
       let rp = eval_reflect_pdf(m, w, n, v, l);
       f = rp.total;
+      // Photons bring the even part of a surface's light, so a path keeps the
+      // rest, whichever part of the surface chose its direction.
       if (focused) {
-        lamp_share = rp.residual / max(f, vec3f(1e-30));
+        lamp_share = mix(rp.residual, f, photon_owed) / max(f, vec3f(1e-30));
+        photon_owed = lamp_share;
+      } else if (landed) {
+        photon_owed = saturate(1. - rp.matte / max(f, vec3f(1e-30)));
       }
       pdf = rp.pdf;
     }
