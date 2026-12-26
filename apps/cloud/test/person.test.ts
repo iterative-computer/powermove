@@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm';
 import { PersonKeys, PERSON_HEADER } from '@powermove/registry/wire';
 import { personChallenges, personKeys } from '../src/db/schema';
 import { withData } from './db';
+import { loopsOf } from './loops';
 import { cloud, code, mac, type Mac, type Someone } from './people-helpers';
 
 const codeIn = (text: string) => text.match(/\b\d{6}\b/)![0];
@@ -76,6 +77,16 @@ test('a code takes five guesses, and a day only so many codes', () => withData(a
   expect(code(await jude.call('POST', `/v2/person/keys/${key.id}/confirm`, { code: sent }))).toEqual([400, 'bad_code']);
   for (let i = 0; i < 4; i++) expect((await jude.call('POST', `/v2/person/keys/${key.id}/code`))[0]).toBe(204);
   expect(code(await jude.call('POST', `/v2/person/keys/${key.id}/code`))).toEqual([429, 'rate_limited']);
+}));
+
+test('an address that was blocked gets its code all the same, or is told that none can come', () => withData(async (data) => {
+  const { someone, env, outbox } = await cloud(data), loops = loopsOf(env), jude = await someone('jude', { keyless: true }), key = await add(jude), ask = () => jude.call('POST', `/v2/person/keys/${key.id}/code`);
+  loops.blocked.add('jude@example.com');
+  expect((await ask())[0]).toBe(204);
+  expect([loops.lifted, outbox.length]).toEqual([['jude@example.com'], 1]);
+  loops.blocked.add('jude@example.com');
+  expect(code(await ask())).toEqual([422, 'email_blocked']);
+  expect([loops.lifted.length, outbox.length]).toEqual([1, 1]);
 }));
 
 test('a second Mac is approved from the first, by its fingerprint', () => withData(async (data) => {

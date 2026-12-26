@@ -5,7 +5,7 @@ import type { Db } from './db/client';
 import { abuseCounters } from './db/schema';
 import type { Env } from './env';
 
-export type Scope = 'email_send_addr' | 'email_send_addr_day' | 'email_send_ip' | 'email_send_ip_day' | 'email_send_global' | 'email_verify_ip' | 'email_verify_addr_ip' | 'email_verify_addr'
+export type Scope = 'email_send_addr' | 'email_send_addr_day' | 'email_send_ip' | 'email_send_ip_day' | 'email_send_global' | 'email_lift_addr' | 'email_verify_ip' | 'email_verify_addr_ip' | 'email_verify_addr'
   | 'auth_start_ip' | 'exchange_ip' | 'handle_claim_user' | 'publish_user_hour' | 'publish_user_day'
   | 'human_verify_ip' | 'human_result_ip' | 'upload_req_user' | 'missing_req_user' | 'report_ip' | 'report_repo_ip' | 'install_user' | 'admin_write_user'
   | 'billing_user' | 'aero_user' | 'transcribe_user' | 'support_ticket_user' | 'support_site_ip' | 'median_connect_ip' | 'objects_ip' | 'listing_patch_user'
@@ -22,6 +22,8 @@ export const RULES: Record<Scope, Omit<Rule, 'scope'>> = {
   // A ceiling on what a flood can make us send; EMAIL_DAILY_LIMIT overrides it. A fifth is kept for addresses that have an
   // account: `newAddressLimit` is what the others may take.
   email_send_global: { limit: 5000, windowSeconds: 86400 },
+  // Loops lifts 100 blocks in 30 days for all of us together: an address that is blocked again so soon doesn't get another.
+  email_lift_addr: { limit: 1, windowSeconds: 30 * 86400 },
   // One caller's guesses at one address are few. The address's own ceiling, across callers, is far looser: a code
   // takes three guesses at most, so it only has to stop a flood.
   email_verify_addr_ip: { limit: 5, windowSeconds: 900 },

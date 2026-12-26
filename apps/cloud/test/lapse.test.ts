@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
+import { user } from '../src/db/auth-schema';
 import { notices, projectMedia, projects, storageLapses, storageRemovals, workspaceActivity } from '../src/db/schema';
 import { runGc } from '../src/gc';
 import { runLapses } from '../src/lapse';
@@ -173,6 +174,15 @@ test('whatever is unclear keeps it: Stripe says it is paid, or nothing; mail fai
     await t.pass(45);
     expect(await t.fate(file)).toBe('stored');
     loopsOf(t.s.env).down = false;
+    // Taken by Loops all the same, for an address it no longer sends to; then it doesn't say whether it does.
+    const loops = loopsOf(t.s.env), addresses = (await data.db.select({ email: user.email }).from(user)).map(({ email }) => email);
+    for (const email of addresses) loops.blocked.add(email);
+    await t.pass(12);
+    expect(await t.fate(file)).toBe('stored');
+    loops.blocked.clear(); loops.aboutBlocks = 500;
+    await t.pass(12);
+    expect(await t.fate(file)).toBe('stored');
+    loops.aboutBlocks = null;
     // Told, but Stripe doesn't answer.
     t.s.stripe.failRequests(/./); await t.pass(4);
     expect(await t.fate(file)).toBe('stored');

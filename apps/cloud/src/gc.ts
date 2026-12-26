@@ -78,7 +78,7 @@ export async function runGc(data: Data, env: CloudflareBindings): Promise<void> 
   await runLapses(data, env);
   await data.db.delete(objectLeases).where(sql`${objectLeases.expiresAt} < now()`);
   await data.db.delete(desktopAuth).where(sql`${desktopAuth.expiresAt} < now() - interval '1 hour'`);
-  await data.db.delete(abuseCounters).where(sql`${abuseCounters.windowStart} < now() - interval '2 days'`);
+  await data.db.delete(abuseCounters).where(sql`${abuseCounters.windowStart} < now() - case when ${abuseCounters.scope} = 'email_lift_addr' then interval '31 days' else interval '2 days' end`);
   await data.db.delete(personChallenges).where(sql`${personChallenges.expiresAt} < now() - interval '1 hour'`);
   // A Mac that asked and was never answered.
   await data.db.delete(personKeys).where(sql`${personKeys.usableAt} is null and ${personKeys.createdAt} < now() - interval '7 days'`);

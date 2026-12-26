@@ -666,6 +666,16 @@ mod tests {
         let frame = sheet_frame(&f);
         assert_eq!(frame.fine.as_deref(), Some(NEWS));
         assert_eq!(frame.title, "Sign in to Powermove");
+        // An address no code can reach: the registry's sentence, whole.
+        f.busy = true;
+        f.code_sent(Err("api:email_blocked".into()));
+        assert!(
+            sheet_frame(&f)
+                .error
+                .unwrap()
+                .ends_with("Sign in with Google, or write to hello@iterative.computer.")
+        );
+        f.error = None;
         let ids: Vec<_> = frame.buttons.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(ids, ["continue", "google", "cancel"]);
         assert!(!frame.buttons[0].enabled, "Continue waits for an address");

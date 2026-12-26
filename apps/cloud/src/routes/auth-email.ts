@@ -3,6 +3,7 @@ import { zValidator } from '@hono/zod-validator';
 import { ApiError, Auth } from '@powermove/registry/wire';
 import type { Env } from '../env';
 import { createAuth } from '../auth';
+import { reaches } from '../email';
 import { rateAuth } from './session';
 import { session as sessionTable, user } from '../db/auth-schema';
 import { eq } from 'drizzle-orm';
@@ -64,6 +65,8 @@ export const email = new Hono<Env>()
         console.error('email ceiling reached');
         rateLimited(c, all.retryAfterSeconds);
       }
+      // The app says this in the same words (services/src/surfaces/copy.rs).
+      if (!await reaches(db, c.env, address, !!account)) throw new ApiError({ error: 'email_blocked', detail: 'We can’t email this address: an earlier email came back or was marked as spam. Sign in with Google, or write to hello@iterative.computer.' });
       await new Promise(resolve => setTimeout(resolve, 30));
       let delivery: Promise<boolean> | undefined;
       try {

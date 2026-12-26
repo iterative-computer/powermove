@@ -6,7 +6,7 @@ import { consume } from '../abuse';
 import type { Db } from '../db/client';
 import { user } from '../db/auth-schema';
 import { projectGuests, projectInvites, projects, publishers, workspaceInvites, workspaceMembers, workspaces } from '../db/schema';
-import { inviteEmail } from '../email';
+import { blocked, inviteEmail } from '../email';
 import type { Env } from '../env';
 import { close, closeInvitesFor, INVITE_DAYS, inviteById, inviteFor, receivedInvites, sentInvites } from '../invites';
 import { guestsOf, limited, mail, membersOf, named, record, tell, within } from '../people';
@@ -33,7 +33,7 @@ async function send(c: Context<Env>, caller: Caller, to: { userId: string | null
   const [from] = await db.select({ name: user.name, email: user.email }).from(user).where(eq(user.id, caller.userId)).limit(1);
   const [account] = to.userId ? await db.select({ email: user.email }).from(user).where(and(eq(user.id, to.userId), user.emailVerified)).limit(1) : [];
   const address = to.email ?? account?.email;
-  if (!address || !(await consume(db, 'invite_addr_day', address)).ok) return false;
+  if (!address || !(await consume(db, 'invite_addr_day', address)).ok || await blocked(c.env, address)) return false;
   return mail(c, address, inviteEmail(from!, what, `${c.env.APP_ORIGIN}/v2/invites/open`));
 }
 

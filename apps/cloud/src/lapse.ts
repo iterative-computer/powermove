@@ -22,7 +22,7 @@ import type { Data, Db } from './db/client';
 import { user } from './db/auth-schema';
 import { list, rowsOf } from './db/list';
 import { billingReversals, storageLapses, storageRemovals, workspaceMembers, workspaces } from './db/schema';
-import { footageEndingEmail } from './email';
+import { blocked, footageEndingEmail } from './email';
 import { keepMedia } from './media/store';
 import { guestsIn, mailFrom, membersOf, record, tell } from './people';
 import { HOLD_DAYS, usage } from './storage';
@@ -217,7 +217,7 @@ async function take(data: Data, env: CloudflareBindings, workspaceId: string): P
 }
 
 /** Reminds everyone in the workspace and its projects: when it begins, a week before, and two days before. It counts once
-    an owner's mail was taken too. */
+    an owner's mail was taken too, for an address that surely isn't blocked. */
 async function remind(data: Data, env: CloudflareBindings, lapse: Lapse, { members, guests, over }: Look): Promise<void> {
   const { workspaceId, part, dueAt, toldAt } = lapse, now = Date.now(), left = dueAt.getTime() - now, last = toldAt?.getTime() ?? 0;
   const next = left > 7 * DAY ? 0 : dueAt.getTime() - (left > 2 * DAY ? 7 : 2) * DAY;
@@ -226,7 +226,7 @@ async function remind(data: Data, env: CloudflareBindings, lapse: Lapse, { membe
   const { db } = data, { name } = await nameOf(db, workspaceId), on = new Date(Math.max(dueAt.getTime(), (lapse.firstToldAt?.getTime() ?? now) + 7 * DAY, now + DAY));
   const owners = new Set((await db.select({ id: workspaceMembers.userId }).from(workspaceMembers).where(and(eq(workspaceMembers.workspaceId, workspaceId), eq(workspaceMembers.role, 'owner')))).map(({ id }) => id));
   const people = await db.select({ id: user.id, email: user.email }).from(user).where(inArray(user.id, [...members, ...guests]));
-  const write = (id: string, email: string) => mailFrom(db, env, email, footageEndingEmail(name, { why: part, on, bytes: guests.includes(id) ? null : over, owner: owners.has(id) }));
+  const write = async (id: string, email: string) => await blocked(env, email) === false && mailFrom(db, env, email, footageEndingEmail(name, { why: part, on, bytes: guests.includes(id) ? null : over, owner: owners.has(id) }));
   let reached = owners.size === 0;
   for (const { id, email } of people) if (owners.has(id)) reached = await write(id, email) || reached;
   if (!reached) return;

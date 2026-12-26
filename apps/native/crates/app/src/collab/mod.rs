@@ -444,6 +444,7 @@ pub fn why(error: &Error) -> String {
         ("invite_closed", _) => "This invite isn’t open any more. Ask for a new one.".into(),
         ("project_exists", _) => "This project was shared again since. Open that one.".into(),
         ("bad_code", _) => "That code isn’t right, or it’s too old. Ask for a new one.".into(),
+        ("email_blocked", _) => "We can’t email you a code: an earlier email came back or was marked as spam. Write to hello@iterative.computer.".into(),
         ("in_use", _) => "A project still uses this.".into(),
         ("not_cardholder", _) => "Another owner’s card pays for this workspace, so only they can change that.".into(),
         ("payment_disputed", _) => "A payment for storage is disputed. Nothing can be added until that is settled.".into(),

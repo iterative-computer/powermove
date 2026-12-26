@@ -6,7 +6,7 @@ import { constantTimeEqual } from '../constant-time';
 import type { Db } from '../db/client';
 import { user } from '../db/auth-schema';
 import { personKeys } from '../db/schema';
-import { macCodeEmail, messageEmail } from '../email';
+import { macCodeEmail, messageEmail, reaches } from '../email';
 import type { Env } from '../env';
 import { limited, mail, tell } from '../people';
 import { challenge, codeHash, everApproved, fingerprint, importKey, newCode, RECOVERY_DAYS, requirePerson, toKey, type KeyRow } from '../person';
@@ -66,6 +66,7 @@ export const personRoutes = new Hono<Env>()
       await tx.update(personKeys).set({ codeHash: hash, codeExpiresAt: new Date(Date.now() + CODE_MS), codeTries: 0 }).where(eq(personKeys.id, keyId));
       return { to: account.email, mac: key.name, wait: await everApproved(tx, userId) };
     });
+    if (!await reaches(c.var.data.db, c.env, to.toLowerCase(), true)) throw new V2Error(422, 'email_blocked');
     if (!await mail(c, to, macCodeEmail(code, mac, wait ? `${RECOVERY_DAYS} days` : null), true)) throw new V2Error(503, 'email_unavailable');
     return c.body(null, 204);
   })

@@ -427,8 +427,10 @@ A change to mail is tried before anyone depends on it: a version deployed at 0% 
 
 A mail that can't be handed over is tried once more with the same key, so nobody gets two; then whoever asked is told, and
 the log says `email send failed` with the kind of mail and Loops' status, never an address.
-Loops stops sending to an address whose mail bounced or was marked as spam, and answers as if it had sent:
-`GET https://app.loops.so/api/v1/contacts/suppression?email=…` says whether that is so.
+Loops blocks an address whose mail bounced or was marked as spam, and answers as if it had sent. So it is asked first
+(`GET https://app.loops.so/api/v1/contacts/suppression?email=…`). An account's address is let through again, once a month: they
+lift 100 in 30 days, on a paid plan. Otherwise whoever asked is told that no code can come (`email_blocked`). When Loops doesn't
+say, the code goes out. An invite or a storage reminder to a blocked address counts as not sent; a reminder also when Loops doesn't say.
 
 ## Local sign-in with the Google emulator
 
