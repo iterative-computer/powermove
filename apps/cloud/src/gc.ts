@@ -8,6 +8,7 @@ import { releaseCards } from './billing/cardholder';
 import { sweepHolds } from './billing/ledger';
 import { renewStorage } from './billing/storage';
 import { runLapses } from './lapse';
+import { tellingAfter } from './live';
 import { sweepStorage } from './sweep';
 import { reconcileAll } from './billing/webhook';
 import { refusal } from './mark';
@@ -99,7 +100,7 @@ export async function gc(_event: ScheduledEvent | null, env: CloudflareBindings)
   const data = dataFor(env);
   try {
     const problems = await refusal(env, data);
-    if (problems.length) { console.error('refusing to run: misconfigured', problems.join(',')); return; }
-    await runGc(data,env);
+    if (problems.length) throw new Error(`refusing to run: misconfigured ${problems.join(',')}`);
+    await tellingAfter(env, () => dataFor(env), () => runGc(data,env));
   } finally { await data.end(); }
 }

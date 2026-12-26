@@ -7,6 +7,7 @@ import type { Env } from './env';
 import type { Data } from './db/client';
 import { createAuth } from './auth';
 import { human } from './turnstile';
+import { liveRoute, telling } from './live';
 import { health } from './routes/health';
 import { desktop, web } from './routes/auth-desktop';
 import { email } from './routes/auth-email';
@@ -94,6 +95,7 @@ export function createApp(deps: {
       await data.end();
     }
   });
+  app.use('*', telling);
   app.use('*', async (c, next) => {
     c.set('session', null);
     const authorization = c.req.header('Authorization');
@@ -147,7 +149,7 @@ export function createApp(deps: {
   const routes = app.route('/v1/human', human).route('/health', health).route('/v1/auth/desktop', desktop).route('/v1/auth/web', web).route('/v1/auth/email', email).route(
     '/v1/auth/sign-out',
     signout,
-  ).route('/v1/me', me).route('/v1/objects', objectRoutes).route(
+  ).route('/v1/live', liveRoute).route('/v1/me', me).route('/v1/objects', objectRoutes).route(
     '/v1/repos',
     publishRoutes({ beforeCommit: deps.beforeCommit }),
   ).route('/v1/repos', repoManagement).route('/v1/admin', adminRoutes).route('/v1/store', storeRoutes).route(

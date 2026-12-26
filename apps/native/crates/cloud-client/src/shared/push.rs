@@ -1127,6 +1127,7 @@ impl Shared<'_> {
             },
             by: held.map(|held| held.guests.clone()).unwrap_or_default(),
             guests: readers,
+            brought: refs.extensions.iter().all(|line| line.id != change.id),
         }
         .ask())
     }

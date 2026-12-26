@@ -142,10 +142,13 @@ fn what_was_made_from_a_blocked_version_waits_until_it_is_cleared() {
         let blocks = Blocks { versions: names(blocked), cleared: names(cleared) };
         change(profile, |r| Ok(r.note_blocked("studio", [(GLOW.into(), blocks)].into())));
     };
-    keep("one");
+    let one = keep("one");
     let bad = keep("bad");
     judge(&[bad], &[]);
     assert_eq!(runs(&shelf), Err(Refused::Blocked));
+    // Whichever version the folder has.
+    let older = |tree| Registry::read(profile).unwrap().is_version_blocked(&shelf, tree);
+    assert!(older(bad) && !older(one));
     // A fix on top of it, recorded or not.
     write(&shelf, "fixed");
     assert_eq!(runs(&shelf), Err(Refused::Blocked));

@@ -140,6 +140,59 @@ fn home_opens_where_the_person_left_it() {
     }
 }
 
+/// What comes in while Notices is what the person looks at is read, like what
+/// was there when they opened it; what comes in later is counted.
+#[::core::prelude::v1::test]
+fn notices_that_come_in_while_they_are_shown_are_read() {
+    use crate::collab::{self, fake::Fake};
+    let fixture = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx, _) = open(&mut cx, &fixture);
+    let fake = Arc::new(Fake::studio());
+    fake.set("notices", 51, "readAt", json!("2026-12-24T10:00:00.000Z"));
+    let cloud = pm_cloud_client::Cloud::new(fake.clone());
+    let counts = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| collab::lists(cx).map_or(usize::MAX, collab::Lists::waiting))
+    };
+    // Every look tells this Home, as it does every window's.
+    let until = |cx: &mut VisualTestContext, shown: bool, notices: usize, count: usize| {
+        let start = Instant::now();
+        loop {
+            view.update(cx, |v, cx| v.workspaces_changed(shown, cx));
+            cx.run_until_parked();
+            let there = cx.update(|_, cx| collab::lists(cx).map_or(0, |lists| lists.notices.len()));
+            if there == notices && counts(cx) == count {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{there} notices, {} counted", counts(cx));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    cx.update(|window, cx| {
+        window.activate();
+        collab::signed_in_to(cloud, cx);
+        collab::refresh(cx);
+    });
+    // The open invite.
+    until(cx, true, 3, 1);
+    // Known only once Notices is open.
+    fake.tell(81, "signed_in");
+    view.update(cx, |v, cx| v.show_notices(cx));
+    until(cx, true, 4, 1);
+    fake.tell(82, "member_joined");
+    cx.update(|_, cx| collab::refresh(cx));
+    until(cx, true, 5, 1);
+    // A project stands in front of Home.
+    fake.tell(83, "member_joined");
+    cx.update(|_, cx| collab::refresh(cx));
+    until(cx, false, 6, 2);
+    until(cx, true, 6, 1);
+    // One this version has no words for isn't in the list, so nor in the count.
+    fake.tell(84, "something_new");
+    cx.update(|_, cx| collab::refresh(cx));
+    until(cx, false, 7, 1);
+}
+
 #[::core::prelude::v1::test]
 fn lists_the_library_filters_by_search_and_escape_clears_then_leaves() {
     let fixture = fixture();

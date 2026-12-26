@@ -54,6 +54,8 @@ interface CloudflareBindings {
   ELEVENLABS_BASE_URL?: string;
   /** One Durable Object per Aero call (src/aero/call.ts): it owns the provider stream and settles the call. */
   AERO_CALLS?: DurableObjectNamespace;
+  /** One Durable Object per account (src/live-object.ts): the lines its apps hear changes on. */
+  LIVE?: DurableObjectNamespace;
   /** Per-IP edge limit for Aero and billing (Workers Rate Limiting). */
   RL_AERO?: RateLimit;
   /** The most Aero may spend across all accounts in a UTC day, in USD (default 50). */

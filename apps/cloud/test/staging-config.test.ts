@@ -19,7 +19,7 @@ test('staging has every binding and var production has, and shares nothing with 
 
 test('whatever is added to one config alone, or is the same in both, is found', () => {
   const found = (change: (config: any) => void, of = staging) => differences(production, but(of, change)).join('\n');
-  expect(differences(but(production, (c) => { c.durable_objects.bindings.push({ name: 'LIVE', class_name: 'Live' }); }), staging).join()).toContain("LIVE is in production's config and not in staging's");
+  expect(differences(but(production, (c) => { c.durable_objects.bindings.push({ name: 'ROOM', class_name: 'Room' }); }), staging).join()).toContain("ROOM is in production's config and not in staging's");
   expect(differences(but(production, (c) => { c.vars.NEW = 'x'; }), staging).join()).toContain('NEW is in production');
   expect(differences(but(production, (c) => { c.queues = { producers: [{ binding: 'Q', queue: 'q' }] }; }), staging).join()).toContain('queues is new here');
   expect(found((c) => { c.vars.EXTRA = 'x'; })).toContain("EXTRA is in staging's config and not in production's");

@@ -140,6 +140,8 @@ pub enum Question {
         extension: Extension,
         by: Guests,
         guests: Vec<Reader>,
+        /// They brought it: the library has none to go back to.
+        brought: bool,
     },
     /// Both sides changed the same thing. [`Answers::project`],
     /// [`Answers::extensions`] and [`Answers::fonts`] settle them.
@@ -262,8 +264,10 @@ impl Question {
                 extension,
                 by,
                 guests,
+                brought,
             } => json!({
                 "kind": "guestChange",
+                "brought": brought,
                 "extension": extension,
                 "by": by.named().iter().map(|by| by.user.as_ref().map(|who| &who.name)).collect::<Vec<_>>(),
                 "guests": people(guests),

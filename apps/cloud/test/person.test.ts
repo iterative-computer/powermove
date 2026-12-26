@@ -1,8 +1,11 @@
 import { expect, test } from 'bun:test';
 import { eq } from 'drizzle-orm';
 import { PersonKeys, PERSON_HEADER } from '@powermove/registry/wire';
+import { session } from '../src/db/auth-schema';
 import { personChallenges, personKeys } from '../src/db/schema';
+import { fingerprint } from '../src/person';
 import { withData } from './db';
+import { signInAgain } from './helpers';
 import { cloud, code, mac, type Mac, type Someone } from './people-helpers';
 
 const codeIn = (text: string) => text.match(/\b\d{6}\b/)![0];
@@ -116,4 +119,80 @@ test('recovering by mail waits, every approved Mac can refuse it, and removing t
   await data.db.update(personKeys).set({ usableAt: new Date(Date.now() - 1000) }).where(eq(personKeys.id, back.key.id));
   expect(await states(jude)).toEqual(['approved']);
   expect((await invite(back.key))[0]).toBe(201);
+}));
+
+/** An account on two Macs: the one it was made on, and a laptop signed in on its own, whose key the first approved. */
+async function twoMacs(data: Parameters<typeof cloud>[0]) {
+  const { env, someone, outbox } = await cloud(data), jude = await someone('jude', { plan: 'aerolite' }), { id, headers } = await signInAgain(data, env, jude.id);
+  const laptop: Pick<Someone, 'call'> = { call: (method, path, body, more = {}) => jude.call(method, path, body, { ...headers, ...more }) };
+  const key = await add(laptop as Someone, 'Laptop');
+  await data.db.update(personKeys).set({ usableAt: new Date(Date.now() - 1000) }).where(eq(personKeys.id, key.id));
+  const at = async (keyId: string) => (await data.db.select().from(personKeys).where(eq(personKeys.id, keyId)))[0]!;
+  const remove = async (keyId: string, by: Mac = jude.mac, from: Pick<Someone, 'call'> = jude) =>
+    (await from.call('DELETE', `/v2/person/keys/${keyId}`, undefined, await jude.proof('remove_mac', { keyId, fingerprint: await fingerprint(await at(keyId)) }, by)))[0];
+  const signedIn = async (who: Pick<Someone, 'call'>) => (await who.call('GET', '/v2/workspaces'))[0] === 200;
+  return { env, outbox, jude, laptop: { ...laptop, key, session: id }, at, remove, signedIn };
+}
+
+test('removing a Mac signs it out, and refusing one that asks does too', () => withData(async (data) => {
+  const { env, jude, laptop, remove, signedIn, at } = await twoMacs(data);
+  expect((await at(laptop.key.id)).sessionId).toBe(laptop.session);
+  expect(await remove(laptop.key.id)).toBe(204);
+  expect([await signedIn(jude), await signedIn(laptop)]).toEqual([true, false]);
+  expect(code(await laptop.call('GET', '/v2/workspaces'))).toEqual([401, 'unauthorized']);
+  const { headers } = await signInAgain(data, env, jude.id), asking = { call: (method: string, path: string, body?: unknown) => jude.call(method, path, body, headers) };
+  const key = await add(asking as Someone, 'Somebody');
+  expect(await remove(key.id)).toBe(204);
+  expect([await signedIn(jude), await signedIn(asking)]).toEqual([true, false]);
+}));
+
+test('the Mac that removes itself stays signed in, and can ask again', () => withData(async (data) => {
+  const { jude, laptop, remove, signedIn } = await twoMacs(data);
+  expect(await remove(laptop.key.id, laptop.key, laptop)).toBe(204);
+  expect([await signedIn(jude), await signedIn(laptop)]).toEqual([true, true]);
+  await add(laptop as unknown as Someone, 'Laptop');
+}));
+
+test('a Mac is on the sign-in it last signed something with; one nobody knows of is only removed', () => withData(async (data) => {
+  const { env, jude, laptop, remove, signedIn, at } = await twoMacs(data);
+  // From before it was noted.
+  await data.db.update(personKeys).set({ sessionId: null });
+  await laptop.call('POST', `/v2/workspaces/${jude.own}/library/start`, { readers: [] }, await jude.proof('sync_library', { workspaceId: jude.own, readers: [] }, laptop.key));
+  expect((await at(laptop.key.id)).sessionId).toBe(laptop.session);
+  // What a Mac signs without asking says it as well.
+  await data.db.update(personKeys).set({ sessionId: null });
+  const path = `/v2/workspaces/${jude.own}/library/push`, push = { extensions: [] };
+  await laptop.call('POST', path, push, await laptop.key.moves(jude.id, 'POST', path, push));
+  expect((await at(laptop.key.id)).sessionId).toBe(laptop.session);
+  // Signed out by itself its key stays, and is on whichever sign-in it comes back with.
+  expect((await laptop.call('POST', '/v1/auth/sign-out'))[0]).toBe(200);
+  expect(await at(laptop.key.id)).toMatchObject({ sessionId: null, endedAt: null });
+  const next = await signInAgain(data, env, jude.id), back = { call: (method: string, path: string, body?: unknown, more: Record<string, string> = {}) => jude.call(method, path, body, { ...next.headers, ...more }) };
+  const same = { name: 'Laptop', publicKey: laptop.key.publicKey, syncKey: laptop.key.syncKey };
+  expect((await back.call('POST', '/v2/person/keys', same))[1].id).toBe(laptop.key.id);
+  expect((await at(laptop.key.id)).sessionId).toBe(next.id);
+  // Another sign-in that only names it takes nothing over.
+  await jude.call('POST', '/v2/person/keys', same);
+  expect((await at(laptop.key.id)).sessionId).toBe(next.id);
+  await data.db.update(personKeys).set({ sessionId: null });
+  expect(await remove(laptop.key.id)).toBe(204);
+  expect([await signedIn(jude), await signedIn(back)]).toEqual([true, true]);
+  expect(await states(jude)).toEqual(['approved']);
+}));
+
+test('after recovering by mail the lost Macs can be removed, which signs them out; a deleted account leaves none', () => withData(async (data) => {
+  const { env, outbox, jude, laptop, remove, signedIn, at } = await twoMacs(data), { headers } = await signInAgain(data, env, jude.id);
+  const found = { call: (method: string, path: string, body?: unknown, more: Record<string, string> = {}) => jude.call(method, path, body, { ...headers, ...more }) };
+  const key = await add(found as Someone, 'New Mac');
+  await found.call('POST', `/v2/person/keys/${key.id}/code`);
+  await found.call('POST', `/v2/person/keys/${key.id}/confirm`, { code: codeIn(outbox.at(-1)!.text) });
+  // While it waits it can end nobody's sign-in, and the others can still refuse it.
+  expect(await remove(laptop.key.id, key, found)).toBe(403);
+  expect(await signedIn(laptop)).toBe(true);
+  await data.db.update(personKeys).set({ usableAt: new Date(Date.now() - 1000) }).where(eq(personKeys.id, key.id));
+  expect(await remove(laptop.key.id, key, found)).toBe(204);
+  expect([await signedIn(laptop), await signedIn(found)]).toEqual([false, true]);
+  expect((await at(key.id)).endedAt).toBeNull();
+  expect((await found.call('DELETE', '/v1/me'))[0]).toBe(204);
+  expect([await data.db.$count(personKeys), await data.db.$count(session)]).toEqual([0, 0]);
 }));

@@ -9,6 +9,7 @@ import { projectGuests, projectInvites, projects, publishers, workspaceInvites, 
 import { inviteEmail } from '../email';
 import type { Env } from '../env';
 import { close, closeInvitesFor, INVITE_DAYS, inviteById, inviteFor, receivedInvites, sentInvites } from '../invites';
+import { changed } from '../live';
 import { guestsOf, limited, mail, membersOf, named, record, tell, within } from '../people';
 import { requirePerson } from '../person';
 import { icons, page } from '../page';
@@ -67,6 +68,7 @@ export const inviteToWorkspace = async (c: Context<Env>) => {
     const [made] = await tx.insert(workspaceInvites).values({ workspaceId, ...who, role, invitedBy: caller.userId, expiresAt: days }).returning({ id: workspaceInvites.id });
     const [workspace] = await tx.select({ id: workspaces.id, name: workspaces.name }).from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1);
     await record(tx, workspaceId, caller.userId, 'member_invited', { workspace, to, role });
+    changed({ invite: made!.id });
     return { id: made!.id, who, workspace: workspace! };
   });
   const emailed = await send(c, caller, who, { workspace: workspace.name });
@@ -102,6 +104,7 @@ export const inviteToProject = async (c: Context<Env>) => {
     const [made] = await tx.insert(projectInvites).values({ projectId, ...who, invitedBy: caller.userId, expiresAt: days }).returning({ id: projectInvites.id });
     const [project] = await tx.select({ id: projects.id, name: projects.name }).from(projects).where(eq(projects.id, projectId)).limit(1);
     await record(tx, workspaceId, caller.userId, 'guest_invited', { project, to });
+    changed({ invite: made!.id });
     return { id: made!.id, who, project: project! };
   });
   const emailed = await send(c, caller, who, { project: project.name });

@@ -83,6 +83,7 @@ mod interpret_sheet;
 mod interaction_work;
 mod keyframe_sheets;
 mod poster;
+mod version_extensions;
 mod versions;
 mod preview;
 

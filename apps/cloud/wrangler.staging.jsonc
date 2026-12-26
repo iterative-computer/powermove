@@ -33,8 +33,8 @@
     { "name": "RL_STORE", "type": "ratelimit", "namespace_id": "9005", "simple": { "limit": 1200, "period": 60 } },
     { "name": "RL_SYNC", "type": "ratelimit", "namespace_id": "9006", "simple": { "limit": 1200, "period": 60 } }
   ] },
-  "durable_objects": { "bindings": [{ "name": "AERO_CALLS", "class_name": "AeroCall" }] },
-  "migrations": [{ "tag": "aero-calls", "new_sqlite_classes": ["AeroCall"] }],
+  "durable_objects": { "bindings": [{ "name": "AERO_CALLS", "class_name": "AeroCall" }, { "name": "LIVE", "class_name": "Live" }] },
+  "migrations": [{ "tag": "aero-calls", "new_sqlite_classes": ["AeroCall"] }, { "tag": "live", "new_sqlite_classes": ["Live"] }],
   // Its database sleeps when nobody uses it, and each run wakes it: no more often than production's. `staging:billing … sweep`
   // runs it now.
   "triggers": { "crons": ["30 */6 * * *"] },

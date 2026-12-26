@@ -102,7 +102,10 @@ pub fn lock_under(
             let tree = recorded(&history, &key, &found.directory)?;
             let unchanged = registry.trees(project).and_then(|trees| trees.get(&cloud_id))
                 == Some(&tree.to_string());
-            let earlier = before.get(&cloud_id).filter(|_| unchanged);
+            // What the project held says nothing of the library's, which it
+            // loads instead.
+            let own = registry.copy(project, &cloud_id).is_some();
+            let earlier = before.get(&cloud_id).filter(|said| unchanged && (own || said["held"].is_null()));
             let mut entry = match earlier {
                 Some(earlier) => earlier.clone(),
                 None if cloud_id.starts_with(STORE) => {

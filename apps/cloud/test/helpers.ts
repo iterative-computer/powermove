@@ -14,7 +14,12 @@ export async function seedSession(data:Data, env:CloudflareBindings, email='jude
   const auth=createAuth(data,env);
   const session=await (await auth.$context).internalAdapter.createSession(id);
   if(!session) throw new Error('session not created');
-  return {id,workspaceId:await defaultWorkspace(data.db,id),token:session.token,headers:{Authorization:`Bearer ${session.token}`}};
+  return {id,workspaceId:await defaultWorkspace(data.db,id),token:session.token,sessionId:session.id,headers:{Authorization:`Bearer ${session.token}`}};
+}
+/** The same account signed in once more, as on another Mac. */
+export async function signInAgain(data: Data, env: CloudflareBindings, id: string) {
+  const session = await (await createAuth(data, env).$context).internalAdapter.createSession(id);
+  return { id: session.id, headers: { Authorization: `Bearer ${session.token}` } };
 }
 /** A browser signing in on the cloud origin: its session cookie, as a sign-in's callback sets it. */
 export async function cookieSignIn(data: Data, env: CloudflareBindings, email: string) {
