@@ -1560,7 +1560,11 @@ mod native_shadow_tests {
             let shared = r.rt.as_mut().unwrap().opaque_native[0].replace(dynamic.clone()).unwrap();
             let (reference, reference_counts) = render(&mut r);
             r.rt.as_mut().unwrap().opaque_native[0] = Some(shared);
-            assert_eq!(counts, reference_counts);
+            // The weights are sums too: the last bit may round the other way.
+            assert_eq!(counts.len(), reference_counts.len());
+            for (a, b) in counts.iter().zip(&reference_counts) {
+                assert!((a - b).abs() <= 1e-6, "edit {edit}: weight {a} vs {b}");
+            }
             assert!(reference.chunks_exact(4).any(|p| p[0] > 0.1));
             for (a, b) in actual.iter().zip(reference) {
                 assert!((a - b).abs() <= 1e-4 * b.abs().max(1.), "edit {edit}: {a} vs {b}");

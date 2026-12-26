@@ -424,6 +424,96 @@ fn opposing_softboxes_keep_motion_light_stable() {
 }
 
 #[test]
+fn an_export_weighs_many_lights_without_changing_how_bright_they_are() {
+    // Exports weigh many points on the lamps and the sky and trace one of them.
+    // The panels stand in front of the sky and over each other, so a direction
+    // has several ways to be found, and each must keep only its own share.
+    let mut s = receiver();
+    let radius = 0.05f32;
+    s.extra_lights = vec![
+        GpuLight::sun(
+            v3(-0.6, 0.6, 0.5),
+            radius,
+            Vec3::splat(0.6 / (std::f32::consts::PI * radius.sin().powi(2))),
+        ),
+        GpuLight::sphere(v3(1.5, 1.6, 2.), 0.15, v3(18., 12., 6.)),
+    ];
+    s.lights = vec![
+        Softbox::aimed(Vec3::ZERO, 35., 40., 6., 3., 1.5, v3(4., 4., 5.)),
+        Softbox::aimed(Vec3::ZERO, 40., 45., 8., 5., 5., v3(1., 0.8, 0.6)),
+        Softbox::aimed(Vec3::ZERO, -70., 10., 5., 0.4, 3., Vec3::splat(9.)),
+    ];
+    s.objects.clear();
+    s.materials = vec![
+        Material::dielectric(Vec3::splat(0.6), 0.3),
+        Material::metal(v3(0.9, 0.7, 0.5), 0.15),
+        Material { anisotropy: 0.7, ..Material::metal(Vec3::splat(0.8), 0.35) },
+        Material { coat: 1., coat_roughness: 0.05, ..Material::dielectric(v3(0.5, 0.1, 0.1), 0.7) },
+        Material { sheen: 0.8, ..Material::dielectric(v3(0.2, 0.2, 0.5), 0.9) },
+    ];
+    for i in 0..s.materials.len() {
+        let mesh = pm_studio::mesh::sphere(v3(i as f32 - 2., 0., 0.), 0.45, 48, 96);
+        s.objects.push(Object { mesh, material: i });
+    }
+    s.camera = Camera::lens(v3(0., 0., 9.), Vec3::ZERO, 216., 0.);
+    let mut sky = vec![v3(0.15, 0.2, 0.3); 64 * 32];
+    for y in 5..12 {
+        for x in 20..34 {
+            sky[y * 64 + x] = Vec3::splat(3.);
+        }
+    }
+    s.world.hdri = Some(pm_studio::environment::EnvironmentMap {
+        width: 64,
+        height: 32,
+        pixels: sky,
+        ..Default::default()
+    });
+    let (w, h) = (160usize, 32usize);
+    let mut r = Renderer::new(w as u32, h as u32).expect("GPU");
+    r.resampled_gi = false;
+    r.set_scene(&s, &s.prepare());
+    r.trace(4096, 3, true, 1000000);
+    let reference = r.linear_beauty();
+    r.instant_cycles = true;
+    let frames = 256;
+    let mut sum = vec![0f64; w * h * 4];
+    let mut first = vec![];
+    for frame in 0..frames {
+        r.set_time_seed(frame * 7919);
+        r.trace(4, 3, true, 1000000);
+        let pixels = r.linear_beauty();
+        for (a, b) in sum.iter_mut().zip(&pixels) {
+            *a += f64::from(*b) / f64::from(frames);
+        }
+        if frame == 0 {
+            first = pixels;
+        }
+    }
+    for (i, name) in ["plastic", "metal", "brushed", "coated", "cloth"].into_iter().enumerate() {
+        let (mut mean, mut expected, mut error, mut count) = (0., 0., 0., 0.);
+        for y in 0..h {
+            for x in w * i / 5..w * (i + 1) / 5 {
+                // Inside the ball, away from the pixels it shares with the sky.
+                let to = (x as f64 + 0.5 - w as f64 * (i as f64 + 0.5) / 5.).hypot(y as f64 + 0.5 - h as f64 / 2.);
+                if to > 8. {
+                    continue;
+                }
+                let at = (y * w + x) * 4 + 1;
+                mean += sum[at];
+                expected += f64::from(reference[at]);
+                error += (f64::from(first[at]) - sum[at]).powi(2);
+                count += 1.;
+            }
+        }
+        let gain = mean / expected;
+        let noise = (error / count).sqrt();
+        eprintln!("{name}: {:.4} of light, {gain:.4} of the still, one frame's noise {noise:.4}", mean / count);
+        assert!((gain - 1.).abs() < 0.01, "{name} changed brightness: {gain}");
+        assert!(noise < 0.035, "{name} is noisy: {noise}");
+    }
+}
+
+#[test]
 fn rgb_dispersion_does_not_add_channel_count_noise_in_a_white_furnace() {
     let mut scene = receiver();
     scene.extra_lights.clear();

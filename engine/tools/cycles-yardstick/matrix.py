@@ -300,6 +300,8 @@ def execute(options, blender, folder, scene, variant, pose):
         command.extend(['--fiber-layers', fiber_layers])
     if getattr(options, 'diagnose', False):
         command.append('--diagnose')
+    if getattr(options, 'export', None) is not None:
+        command.extend(['--export', options.export])
     # macOS strips DYLD variables when launching /usr/bin/nice. Set them in its child.
     if os.environ.get('OIDN_DIR'):
         command = ['env', f"DYLD_LIBRARY_PATH={os.environ['OIDN_DIR']}/lib", *command]
@@ -397,6 +399,8 @@ def main():
     parser.add_argument('--reuse', type=Path, help='reuse a --keep run after checking every exported input')
     parser.add_argument('--diagnose', action='store_true',
                         help='retain per-stage Studio output diagnostics, excluding this run from timing comparisons')
+    parser.add_argument('--export', type=int, nargs='?', const=8, metavar='FRAMES',
+                        help='judge the last frame of a slow camera move drawn as a video export, after this many others')
     parser.add_argument('--keep', action='store_true', help='retain all intermediate geometry and frames')
     parser.add_argument('--baseline', type=Path,
                         help='check this run against matched baseline results.jsonl')
@@ -404,6 +408,8 @@ def main():
     args = parser.parse_args()
     if args.baseline and (args.diagnose or not args.baseline.is_file()):
         parser.error('--baseline requires a results file and normal rendering')
+    if args.export is not None and (args.export < 0 or args.diagnose or args.fiber_layers):
+        parser.error('--export takes a frame count and normal rendering')
     if args.diagnose:
         args.keep = True
     if not 1 <= args.frames <= 180 or not 1 <= args.samples <= 4096 or args.cycles_samples < 1:

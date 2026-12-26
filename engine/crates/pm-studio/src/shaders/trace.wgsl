@@ -5182,6 +5182,170 @@ fn sun_seen(d: vec3f) -> vec3f {
   return other_lights(vec3f(0.), d, 0., LightHits(miss, miss, false, true), vec3f(0.));
 }
 
+// ── Many tries, one ray ─────────────────────────────────
+// Nearly all the noise of a few samples is lamp and sky light on the first
+// surface: one point on one lamp is a poor guess at a highlight. What it takes
+// to weigh a point is far cheaper than the ray that asks whether it is hidden.
+// So weigh many, from every way there is to find light here, keep one in
+// proportion to what it brings, and trace only that (resampled importance
+// sampling, Talbot 2005). Each try keeps the weight its own way of sampling has
+// against the other, so the light is the same on average.
+const LAMP_TRIES: u32 = 8u;
+const LOBE_TRIES: u32 = 8u;
+const MANY_LAMPS: u32 = 32u;
+// Beside lamps the sky is mostly a soft fill. Alone it is all the light.
+fn sky_tries() -> u32 { return select(1u, 8u, P.counts.x == 0u); }
+var<private> lamp_odds: array<f32, MANY_LAMPS>;
+// The first surface already has all the light that reaches it directly.
+var<private> direct_done: bool = false;
+
+fn many_tries(m: Material, w: Lobes) -> bool {
+  return mode() == 3u && !gi_active() && P.counts.x <= MANY_LAMPS && w.trans <= 0. && m.emit.w <= 0.
+      && !thin_leaf(m) && !is_hair(m) && medium_majorant() <= 0.;
+}
+// The better of two tries, by what each brings.
+struct Kept { light: vec3f, dir: vec3f, dist: f32, by_lobe: bool, total: f32 }
+fn keep(kept: ptr<function, Kept>, light: vec3f, dir: vec3f, dist: f32, by_lobe: bool) {
+  let score = dot(light, vec3f(.2126, .7152, .0722));
+  if (!(score > 0.) || score > 1e20) { return; }
+  (*kept).total += score;
+  if (rnd() * (*kept).total < score) {
+    (*kept).light = light / score;
+    (*kept).dir = dir;
+    (*kept).dist = dist;
+    (*kept).by_lobe = by_lobe;
+  }
+}
+fn kept_light(kept: Kept, p: vec3f, m: Material) -> vec3f {
+  if (kept.total <= 0.) { return vec3f(0.); }
+  let light = kept.light * kept.total;
+  // The path itself stops at whatever it meets, and goes on from there.
+  if (kept.by_lobe) {
+    return select(vec3f(0.), light, secondary_intersect(p, kept.dir, kept.dist).tri < 0);
+  }
+  if (!shadows_on() || (u32(m.policy.y) & 2u) == 0u) { return light; }
+  return light * transmittance(p + cloth_rise(m, kept.dir), kept.dir, kept.dist);
+}
+// A direction the path could leave in, as path_core() picks one.
+fn lobe_try(n: vec3f, v: vec3f, m: Material, w: Lobes, k: u32) -> vec3f {
+  let pick = f32((pcg(cur_pixel_idx ^ 0x3c6ef372u) + k * 0x9e3779b9u) >> 8u) * (1. / 16777216.);
+  let u = qmc_point(cur_pixel_idx, 0x1f83d9abu, k);
+  if (pick < w.coat) {
+    let tb = basis(shading.coat_normal);
+    return reflect(-v, tb * sample_vndf(transpose(tb) * v, m.spec.z * m.spec.z, u));
+  }
+  if (pick < w.coat + w.spec) {
+    let within = pick - w.coat;
+    var broad = 0.;
+    if (spec_on(262144u) && m.extra.w != 0.) { broad = w.spec * aniso_broad_probability(m, dot(n, v)); }
+    if (within < broad) {
+      let rho = brush_correlation(m);
+      let strip = rho * broad;
+      if (within < strip) { return brush_dir(m, n, v, rho, u); }
+      let cosine = within - strip < (broad - strip) * saturate(2. * m.spec.x * m.spec.x);
+      return cosine_dir(n, vec2f(select(1. - u.x * u.x, u.x, cosine), u.y));
+    }
+    return reflect(-v, interface_normal(m, n, v, m.spec.x * m.spec.x, u));
+  }
+  if (w.fiber > 0. && pick < w.coat + w.spec + w.fiber) { return microfiber_dir(fabric_fit(m), cloth_normal(m, n), v, u); }
+  return sample_guided_diffuse(guide_pos, cloth_normal(m, n), u);
+}
+fn direct_light(p: vec3f, n: vec3f, ng: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f {
+  receiver_normal = n;
+  let first = qmc_index();
+  var open = vec3f(0.);
+  var lamps = Kept();
+  var sky = Kept();
+  var step = 0.;
+  var next = 0.;
+  if (P.counts.x > 0u) {
+    let r = glow_receiver(p, n, v, m);
+    var total = 0.;
+    for (var i = 0u; i < P.counts.x; i++) {
+      lamp_odds[i] = 0.;
+      if (!light_links_surface(i, shading.light_group)) { continue; }
+      let s = sample_light_uv(light_at(i), p, vec2f(.5));
+      if (!(s.pdf > 0.)) { continue; }
+      let size = min(inverseSqrt(PI * s.pdf), 1.);
+      let cosine = dot(n, s.dir) + size;
+      if (cosine <= 0.) { continue; }
+      let weight = dot(s.radiance, vec3f(.2126, .7152, .0722)) / s.pdf * glow_response(r, s.dir, clamp(cosine, .02, 1.), size);
+      if (!(weight > 0.) || weight > 1e20) { continue; }
+      lamp_odds[i] = weight;
+      total += weight;
+    }
+    step = total / f32(LAMP_TRIES);
+    next = fract(f32(pcg(cur_pixel_idx ^ pcg(P.dims.z * 0x9e3779b9u + 0x85ebca6bu)) >> 8u) * (1. / 16777216.) + f32(sequence_index()) * 0.61803399) * step;
+  }
+  // The first lamp tries take even steps through the lamps, so each lamp gets
+  // its share of them. One loop for all kinds: the material is long, and the
+  // shader should have it once.
+  let sky_from = select(LAMP_TRIES, 0u, step <= 0.);
+  let lobe_from = sky_from + select(0u, sky_tries(), map_count() > 0u);
+  var lamp = 0xffffffffu;
+  var reached = 0.;
+  var odds = 0.;
+  let was = shading.prev_light_group;
+  shading.prev_light_group = shading.light_group;
+  for (var k = 0u; k < lobe_from + LOBE_TRIES; k++) {
+    var dir: vec3f;
+    var pdf = 0.;
+    var dist = BIG;
+    var light = vec3f(0.);
+    var alone = false;
+    if (k < sky_from) {
+      while (next >= reached && lamp + 1u < P.counts.x) {
+        lamp++;
+        reached += lamp_odds[lamp];
+        if (next < reached) { odds = light_selection_pdf(lamp, p); }
+      }
+      next += step;
+      let l = light_at(lamp);
+      let s = surface_light(l, p, qmc_point(cur_pixel_idx, 5u + lamp, first * LAMP_TRIES + k), n, v, m, w);
+      alone = shadowless(l);
+      if (lamp_odds[lamp] > 0.) { pdf = s.pdf; }
+      dir = s.dir;
+      dist = s.dist;
+      light = s.radiance * (step / max(lamp_odds[lamp], 1e-30));
+    } else if (k < lobe_from) {
+      let s = sample_environment_at(qmc_point(cur_pixel_idx, 0x2e9f6a41u, first * sky_tries() + k - sky_from));
+      dir = s.d;
+      pdf = s.pdf;
+      light = environment(s.d) * (1. / f32(sky_tries()));
+      if (floor_t(p, dir) < BIG) { continue; }
+    } else {
+      dir = lobe_try(n, v, m, w, first * LOBE_TRIES + k - lobe_from);
+      if (dot(dir, ng) <= 0.) { continue; }
+      pdf = 1.;
+    }
+    if (!(pdf > 0.) || (dot(n, dir) <= 0. && dot(cloth_normal(m, n), dir) <= 0.)) { continue; }
+    let rp = eval_reflect_pdf(m, w, n, v, dir);
+    if (k >= lobe_from) {
+      if (rp.pdf <= 1e-8) { continue; }
+      let weight = rp.total / (rp.pdf * f32(LOBE_TRIES));
+      let floor = floor_t(p, dir);
+      let hits = light_hits(p, dir, floor);
+      dist = min(hits.panel.t, hits.bulb.t);
+      if (dist < floor) {
+        keep(&lamps, reflected_lights(hits, p, dir, floor, rp.pdf, vec3f(0.), weight), dir, dist, true);
+      } else if (floor >= BIG) {
+        let pe = environment_pdf(dir);
+        light = environment(dir) * (m.policy.x * rp.pdf * rp.pdf / (rp.pdf * rp.pdf + pe * pe));
+        if (hits.sun) { light += other_lights(p, dir, rp.pdf, hits, vec3f(0.)); }
+        keep(&sky, weight * light, dir, BIG, true);
+      }
+    } else if (alone) {
+      open += rp.total * light / pdf;
+    } else {
+      let pl = pdf * select(1., odds, k < sky_from);
+      light *= rp.total * (pl * pl / (pl * pl + rp.pdf * rp.pdf) / pdf);
+      if (k < sky_from) { keep(&lamps, light, dir, dist, false); } else { keep(&sky, light, dir, BIG, false); }
+    }
+  }
+  shading.prev_light_group = was;
+  return open + kept_light(lamps, p, m) + kept_light(sky, p, m);
+}
+
 struct Sample { radiance:vec3f, bg:vec3f, normal:vec3f, depth:f32, void_hit:f32, emit:vec3f, object:u32 }
 
 // Preserve temporal jitter and the random stream used by motion preview.
@@ -5540,6 +5704,7 @@ fn path_core(px: vec2f)->Sample {
   hard_pixel_spp=1u;
   strand = vec3u(0u);
   indirect_light_sampling=false;
+  direct_done = false;
   rig_lighting=false;
   if (watches_caustics()) { caustic_light=vec3f(0.); }
   glow_luck = 0.;
@@ -5634,6 +5799,7 @@ fn path_core(px: vec2f)->Sample {
       tp = split_tp;
       primary = false;
       indirect = false;
+      direct_done = false;
       fire_shared = false;
       glow_shared = false;
       prev_glow_sampled = false;
@@ -5824,7 +5990,7 @@ fn path_core(px: vec2f)->Sample {
         (h.tri < 0 || light_distance < h.t)) { break; }
     if(light_distance<h.t && light_distance<tf){
       if (!split_leg) { gi_record_direct_hit(); }
-      if(chain==3 || all(lamp_share <= vec3f(0.))){break;}
+      if(chain==3 || direct_done || all(lamp_share <= vec3f(0.))){break;}
       let incoming = reflected_lights(lights, ro, rd, min(h.t, tf), select(last_pdf, film_chance, split_leg && film_chance > 0.), volume_absorption, tp * lamp_share);
       let value = limit_indirect(incoming, indirect);
       let detail = value * select(0., reflection_detail, b == 1u);
@@ -5843,6 +6009,7 @@ fn path_core(px: vec2f)->Sample {
         if(map_count()>0u && world_row(1u).z>0.5){s.radiance+=tp*(environment_seen(rd)+sun_seen(rd));}
         else{let transmission=select(clamp(max(tp.x,max(tp.y,tp.z)),0.,1.),open_sky,open_sky>=0.);s.bg = P.backdrop.xyz*transmission;s.void_hit = transmission;}
       } else {
+        if (direct_done) { break; }
         let pe=environment_pdf(rd);
         var mis=1.;if(last_pdf>0. && pe>0.){mis=last_pdf*last_pdf/(last_pdf*last_pdf+pe*pe);}
         var sky = vec3f(0.);
@@ -5860,6 +6027,7 @@ fn path_core(px: vec2f)->Sample {
       break;
     }
     glint.width = 0.;
+    direct_done = false;
     // Keep the explicit specialization here. Even with floor_t folded to
     // BIG, the GPU compiler cannot bound the hardware intersection distance.
     if (spec_on(16384u) && tf < h.t) {
@@ -6256,9 +6424,13 @@ fn path_core(px: vec2f)->Sample {
       primary_lighting = split_glint || (was_primary && (mode() == 3u || mode() == 0u || stratified_rig || (mode() == 2u && P.counts.x > 8u)));
       photon_lighting = focused;
       var lamps = vec3f(0.);
+      var sky = vec3f(0.);
       let in_glow_pass = was_primary && !thin_leaf(m) && m.emit.w <= 0. && glow_meets(h);
+      direct_done = was_primary && !in_glow_pass && !glass_exit_nee && !split_glint && !photon_lighting && many_tries(m, w);
+      if (direct_done) { lamps = direct_light(p, n, ng, v, m, w); } else {
       if (rig_lighting && !glass_exit_nee) { if (!in_glow_pass) { lamps = sample_rig(p, n, v, m, w); } }
       else if (!mirror_aimed) { lamps = sample_lights(p, n, v, m, w, false); }
+      sky = sample_environment(p, n, v, m, w); }
       // What shows sharply in frosted glass, or in a floor beside it, is not
       // smoothed the way a distant bounce is. Aim at glowing meshes there too.
       let glow_leaves = glass_exit_nee && any(refract(-v, n, max(m.extra.x, 1.001)) != vec3f(0.));
@@ -6291,7 +6463,7 @@ fn path_core(px: vec2f)->Sample {
         }
         fire_shared = true;
       }
-      s.radiance += limit_indirect(tp * (lamps + flames + sample_environment(p,n,v,m,w)), indirect);
+      s.radiance += limit_indirect(tp * (lamps + flames + sky), indirect);
       primary_lighting = false;
       if (in_glow_pass) {
         glow_shared = true;
