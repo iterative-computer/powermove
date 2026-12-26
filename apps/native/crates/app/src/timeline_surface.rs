@@ -10017,8 +10017,8 @@ impl TimelineSurface {
     fn review_words(&self) -> ([&'static str; 2], &'static str) {
         use pm_panel_timeline::changes::Came;
         match self.review.came {
-            Some(Came::Pulled) if self.review.sent => (["Done", UNDO_SENT], "Takes it back on this Mac only. The others keep it."),
-            Some(Came::Pulled) => (["Done", "Undo Pull"], "Takes it back on this Mac only. You can pull it again."),
+            Some(Came::Pulled) if self.review.sent => (["Done", UNDO_SENT], "The others keep it."),
+            Some(Came::Pulled) => (["Done", "Undo Pull"], "You can pull it again."),
             Some(Came::Merged { .. }) => (["Done", "Undo Merge"], "Takes it back on this Mac. You can merge it again. The others see that when you push."),
             Some(Came::Restored(_)) => (["Done", "Undo Restore"], "Goes back to how it was before."),
             None => (["Keep All", "Undo All"], ""),
