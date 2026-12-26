@@ -1,6 +1,6 @@
 //! Files attached to a comment: a picture, a recording, anything. They reach
 //! everyone the comment does.
-use super::{from_here::stored, *};
+use super::{from_here::{linked, stored}, *};
 use pm_cloud_client::shared::kept_files;
 
 impl MacAt {
@@ -170,6 +170,43 @@ fn files_of_a_comment_go_whole_where_only_small_copies_do() {
     p.one.push();
     assert_eq!(p.two.pull().files, []);
     assert_eq!(p.two.reads("one"), both("a frame", "a take"));
+}
+
+/// There, footage somebody attaches to a comment stays where that footage
+/// does, whether the project still has it or once did, and holds up nothing.
+/// Whoever has that footage has the comment's, too.
+#[test]
+fn footage_attached_to_a_comment_stays_where_only_small_copies_go() {
+    let p = pair("film", &[layer("a", None)], |_| {});
+    p.sam.cloud().set_proxies_only(&p.sam.1.workspace, true).unwrap();
+    let clip = p.sam.0.path().join("clip.mov");
+    fs::write(&clip, "film one, all of it").unwrap();
+    p.one.brings(&[&clip], &[]);
+    p.one.edit(|project| project["assets"]["clip"] = linked("clip", &clip, 19));
+    p.one.push();
+    p.two.pull();
+    let says = |id: &str| p.two.comments(id, &[p.ada.attaches(id, "frame.png", id), p.ada.attaches(id, "clip.mp4", "film one, all of it")]);
+    let there = |id: &str| [("frame.png", id), ("clip.mp4", "film one, all of it")].map(|(name, says)| (name.to_owned(), Some(says.to_owned())));
+    says("now");
+    p.two.push();
+    p.one.pull();
+    assert_eq!(p.one.reads("now"), there("now"));
+    p.one.edit(|project| {
+        project["assets"].as_object_mut().unwrap().remove("clip");
+        project["comments"] = json!([]);
+    });
+    p.one.push();
+    p.two.pull();
+    says("since");
+    p.two.push();
+    p.one.pull();
+    assert_eq!(p.one.reads("since"), there("since"));
+    assert!(!stored(&p.sam, &p.one.link(), "film one, all of it"));
+    same(&p.one, &p.two);
+    // Once the workspace takes everything, it comes too.
+    p.sam.cloud().set_proxies_only(&p.sam.1.workspace, false).unwrap();
+    p.one.push();
+    assert!(stored(&p.sam, &p.one.link(), "film one, all of it"));
 }
 
 /// Those written before the project was shared, or offline, go with it.

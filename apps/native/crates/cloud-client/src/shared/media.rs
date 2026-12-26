@@ -406,7 +406,7 @@ pub(super) fn point(
     };
     // The app looks for these among its own.
     let versions = originals(files);
-    let mut sequences = vec![];
+    let (mut sequences, mut footage) = (vec![], HashMap::new());
     for (hash, path) in versions.keys().filter_map(|hash| Some((hash, at(hash)?))) {
         let sha256 = Sha256::new(hash).ok_or_else(unreadable)?;
         // One still on its way is put there when it comes.
@@ -426,11 +426,12 @@ pub(super) fn point(
         };
         let assets = member(project, "assets").and_then(Value::as_object_mut);
         let asset = assets.and_then(|assets| assets.get_mut(&asset)?.as_object_mut());
-        let (Some(asset), Some(path)) = (asset, at(&sha256)) else {
-            continue;
-        };
-        if !versions.contains_key(&sha256) {
+        let Some(asset) = asset else { continue };
+        if let Some(path) = at(&sha256).filter(|_| !versions.contains_key(&sha256)) {
             asset.insert("sourcePath", Value::from(&*path.to_string_lossy()));
+        }
+        if let Some(path) = asset.get("sourcePath").and_then(Value::as_str) {
+            footage.insert(sha256, PathBuf::from(path));
         }
     }
     if !sequences.is_empty() {
@@ -440,7 +441,10 @@ pub(super) fn point(
     let threads = member(project, "comments").and_then(Value::as_array_mut);
     for thread in threads.into_iter().flatten() {
         for file in member(thread, "files").and_then(Value::as_array_mut).into_iter().flatten() {
-            let path = file.get("sha256").and_then(Value::as_str).and_then(at);
+            let sha256 = file.get("sha256").and_then(Value::as_str).unwrap_or_default();
+            // Footage the project had here already didn't arrive now.
+            let own = || footage.get(sha256).cloned().filter(|_| file.get("path").is_none());
+            let path = at(sha256).or_else(own);
             if let (Some(file), Some(path)) = (file.as_object_mut(), path) {
                 file.insert("path", Value::from(&*path.to_string_lossy()));
             }
