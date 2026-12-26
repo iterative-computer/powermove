@@ -532,6 +532,8 @@ static CONTENT: Record = Record {
         ("sourceTime", Prop),
         ("embeddedAudio", Share),
         ("audioMuted", Share),
+        // The layer its sound was put on.
+        ("detachedAudio", Share),
         ("audioGain", Prop),
         ("audioFadeIn", Prop),
         ("audioFadeOut", Prop),
