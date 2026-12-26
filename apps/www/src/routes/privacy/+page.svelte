@@ -36,10 +36,10 @@
     <a href="https://loops.so/privacy" target="_blank" rel="noopener">Loops</a> sends our email: sign-in codes and news. It gets your email address and what the email says.
   </p>
   <p>
-    Everyone with an account gets our newsletter. Every issue has a link to unsubscribe. Sign-in codes keep coming after you do, and we don’t track whether you open them.
+    We also email news about Powermove to everyone with an account. Every one of those emails has a link to unsubscribe. Unsubscribing doesn’t stop sign-in codes, and we don’t track whether you open them.
   </p>
   <p>
-    If an email to you bounces, or you mark one as spam, Loops stops sending to your address, sign-in codes included. You can still sign in with Google, or write to us and we’ll sort it out.
+    If an email to you bounces, or you mark one as spam, Loops blocks your address. When you then ask for a sign-in code, we ask Loops to send to you again. If that isn’t possible, we tell you, and you can sign in with Google or write to us.
   </p>
 
   <h2>AI</h2>
