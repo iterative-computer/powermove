@@ -2,7 +2,7 @@
 //! a Save As, a quit, a lost network and a full disk. After any of them,
 //! nothing of anyone's is gone and nothing differs unsaid.
 use super::*;
-use pm_cloud_client::shared::Mac as _;
+use pm_cloud_client::{shared::Mac as _, wire::Sha1};
 use pm_kernel::{Call, Caller, KernelHandle, Request, WriteBody, project_io};
 use pm_model::{ops::Op, patch::{Patch, PathPart}};
 use std::{os::fd::AsRawFd as _, sync::atomic::AtomicBool};
@@ -634,26 +634,36 @@ fn a_project_on_its_way_takes_no_edit() {
     assert!(Hand::of(&desk).sets(&["name"], "Ada's"));
 }
 
-/// Cut as it asks for the second part, the first being here: commits come
-/// first in the server's list.
+/// Cut at every step, each try going on from what the one before it left:
+/// many answers come at once, and any of them may be the last. The version
+/// itself isn't here before all it holds is, or a part would pass for whole.
 #[test]
 fn a_download_cut_between_two_answers_is_made_whole() {
     let many: Vec<_> = (0..1200).map(|n| layer(&format!("l{n}"), None)).collect();
     let p = pair("many", &many, |_| {});
     let project = p.ada.cloud().shared_projects().unwrap().remove(0).project;
+    let version = p.one.history().head().unwrap().unwrap();
+    let listed = p.ada.cloud().list_objects((&project.id).into(), &[Sha1(version)], &[]).unwrap();
+    let all: Vec<_> = listed.iter().map(|object| object.sha.0).collect();
     let mac = MacAt::new(&p.world, &p.ada.1);
     let file = receive(&mac.cloud(), &mac.profile(), &project, &mac.0.path().join("Projects")).unwrap().0;
     let mut desk = mac.open(&file);
     let answers = Answers::default();
-    let gets = |step: &String| step.ends_with("objects/fetch");
+    let mut left = vec![desk.history().lacks(&all).unwrap().len()];
     for at in 1..STEPS {
         let work = |shared: &Shared<'_>| shared.receive(&project, Pull { answers: &answers });
         let ran = run(&mut desk, What::Offline, at, None, |_| false, work);
-        if ran.steps.iter().filter(|step| gets(step)).count() == 2 {
+        let lacks = desk.history().lacks(&all).unwrap();
+        assert!(lacks.is_empty() || lacks.contains(&version), "a part passes for whole at {at}");
+        left.push(lacks.len());
+        if lacks.is_empty() {
             break;
         }
-        assert!(ran.happened, "never two of {:?}", ran.steps);
+        assert!(ran.happened, "not all came, and nothing cut it: {:?}", ran.steps);
     }
+    assert!(left.is_sorted_by(|a, b| a >= b), "what was here is gone: {left:?}");
+    left.dedup();
+    assert!(left.len() > 2, "all of it came at once: {left:?}");
     desk.shared(|shared| shared.receive(&project, Pull { answers: &answers })).unwrap();
     same(&p.one, &desk);
 }
