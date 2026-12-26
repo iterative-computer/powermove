@@ -751,6 +751,8 @@ impl Controller {
         // What the button or the timeline shows already: told to VoiceOver
         // and to the agent that asked, not written on the screen again.
         let mut seen = false;
+        // What of it is nowhere else on the screen.
+        let mut news: Vec<String> = vec![];
         let text = match done {
             Ok(Done::Question(asked)) => {
                 // The pull goes on with the answers.
@@ -807,26 +809,23 @@ impl Controller {
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
                 let guest = state.is_some_and(|state| state.role.is_guest());
                 let mut text = pulled(&arrived, guest);
-                let mut quiet = guest || !arrived.extensions.iter().any(|(_, by)| by.role.is_guest());
+                news.extend(to_review(&arrived, guest));
                 // Opened here for the first time: all of it is new.
                 let opened = matches!(ask, Ask::Receive(..)) && arrived.extensions.is_empty();
-                if let Some(blocked) = self.newly_blocked(cx) {
-                    text += &format!(" {blocked}");
-                    quiet = false;
-                } else if opened {
+                let blocked = self.newly_blocked(cx);
+                if opened && blocked.is_none() {
                     text.clear();
                 }
-                if let Some(rest) = &arrived.rest {
-                    text += &format!(" What it uses isn’t all here yet. {}", super::why(rest));
-                    quiet = false;
-                }
+                news.extend(blocked);
+                news.extend(arrived.rest.as_ref().map(|rest| format!("What it uses isn’t all here yet. {}", super::why(rest))));
+                let text = std::iter::once(text).filter(|text| !text.is_empty()).chain(news.iter().cloned()).collect::<Vec<_>>().join(" ");
                 if let (Some(went), Ask::Pull(_) | Ask::Merge { .. }) = (arrived.went, &ask) {
                     let merged = match &ask {
                         Ask::Merge { from, into, .. } => Some([from.clone(), into.clone()]),
                         _ => None,
                     };
-                    self.pull_took(Took { went, label: arrived.label.clone() }, merged, cx);
-                    seen = quiet;
+                    self.pull_took(went, text.clone(), merged, cx);
+                    seen = true;
                 }
                 #[cfg(debug_assertions)]
                 if super::fake_project::project().is_some() && matches!(ask, Ask::Pull(_)) {
@@ -834,7 +833,7 @@ impl Controller {
                     seen = true;
                 }
                 // The titlebar says which branch is open.
-                seen |= quiet && matches!(ask, Ask::Switch(_) | Ask::NewBranch(..));
+                seen |= matches!(ask, Ask::Switch(_) | Ask::NewBranch(..));
                 self.show_arrived(arrived, cx);
                 Some(text).filter(|text| !text.is_empty())
             }
@@ -890,8 +889,13 @@ impl Controller {
         }
         self.show_sync(cx);
         match text {
-            Some(text) if seen => crate::v4_native::announce(&self.host.borrow().window, &text),
-            Some(text) => self.say(text, cx),
+            Some(text) => {
+                crate::v4_native::announce(&self.host.borrow().window, &text);
+                let shown = if seen { news.join(" ") } else { text };
+                if !shown.is_empty() {
+                    self.show_said(shown, cx);
+                }
+            }
             None => {}
         }
         if pushes {
@@ -899,8 +903,11 @@ impl Controller {
         }
     }
     pub(crate) fn say(&mut self, text: String, cx: &mut Context<Self>) {
-        use gpui::AppContext as _;
         crate::v4_native::announce(&self.host.borrow().window, &text);
+        self.show_said(text, cx);
+    }
+    fn show_said(&mut self, text: String, cx: &mut Context<Self>) {
+        use gpui::AppContext as _;
         self.action_toast = Some(cx.new(|cx| crate::action_toast::ToastView::notice(None, text, cx)));
         cx.notify();
     }
@@ -1129,22 +1136,23 @@ fn pushed(sent: &Sent, first: bool) -> String {
     }
     text
 }
-/// `guest`: the one who pulled is a guest, who can't review what another did.
+/// The extensions that `arrived`: what guests changed and is there to review,
+/// or the others. `guest`: the one who pulled is a guest, who can't review
+/// what another did.
+fn came_with(arrived: &Arrived, guest: bool, to_review: bool) -> Vec<String> {
+    let of = arrived.extensions.iter().filter(|(_, by)| to_review == (by.role.is_guest() && !guest));
+    of.map(|(e, _)| called(e.id.as_str())).collect::<BTreeSet<_>>().into_iter().collect()
+}
 fn pulled(arrived: &Arrived, guest: bool) -> String {
-    let named = |guests: bool| -> Vec<String> {
-        let of = arrived.extensions.iter().filter(|(_, by)| guests == (by.role.is_guest() && !guest));
-        of.map(|(e, _)| called(e.id.as_str())).collect::<BTreeSet<_>>().into_iter().collect()
-    };
-    let mut text = match named(false).as_slice() {
+    match came_with(arrived, guest, false).as_slice() {
         [] => format!("{}.", arrived.label),
         names if names.len() <= 3 => format!("{}, with {}.", arrived.label, listed(names)),
         names => format!("{}, with {} extensions.", arrived.label, names.len()),
-    };
-    let theirs = named(true);
-    if !theirs.is_empty() {
-        text += &format!(" A guest changed {}. You can review that in Settings › Mods & Extensions.", listed(&theirs));
     }
-    text
+}
+fn to_review(arrived: &Arrived, guest: bool) -> Option<String> {
+    let theirs = came_with(arrived, guest, true);
+    (!theirs.is_empty()).then(|| format!("A guest changed {}. You can review that in Settings › Mods & Extensions.", listed(&theirs)))
 }
 /// The report after a pull: what this Mac can't draw yet, `fonts` with it.
 fn missing(arrived: &Arrived, fonts: &[FontNotice]) -> Option<Words<()>> {
@@ -1170,7 +1178,7 @@ fn missing(arrived: &Arrived, fonts: &[FontNotice]) -> Option<Words<()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_cloud_client::{shared::Behind, wire::people::Role};
+    use pm_cloud_client::{shared::Behind, wire::{people::Role, sync::Stamp}};
     #[test]
     fn a_switch_that_is_in_the_window_cant_be_left_out() {
         let label = Some("Switched to High Tide");
@@ -1180,6 +1188,20 @@ mod tests {
         assert_eq!((there.yes, there.other), (Some(("Try Again", Some(Goes::Again))), None));
         assert_eq!(there.title, "“Switched to High Tide” Didn’t Finish");
         assert_eq!(there.text, "This window shows “High Tide” already, but it isn’t saved yet. The disk is full.");
+    }
+    /// The bar has what came in; a notice only what somebody has to look at.
+    #[test]
+    fn what_a_guest_changed_is_told_apart_from_the_rest_of_a_pull() {
+        let by = |role: &str| -> Stamp {
+            serde_json::from_value(json!({"user": {"id": "kit", "name": "Kit", "avatar": null}, "as": role, "at": "2026-12-24T00:00:00.000Z"})).unwrap()
+        };
+        let one = |n: u32, id: &str| super::super::fake_project::extension(n, id);
+        let mut arrived = Arrived { label: "Pulled changes from Kit".into(), extensions: vec![(one(1, "grain"), by("member"))], ..Default::default() };
+        assert_eq!((pulled(&arrived, false).as_str(), to_review(&arrived, false)), ("Pulled changes from Kit, with Grain.", None));
+        arrived.extensions = vec![(one(2, "warm-haze"), by("guest"))];
+        assert_eq!(pulled(&arrived, false), "Pulled changes from Kit.");
+        assert_eq!(to_review(&arrived, false).unwrap(), "A guest changed Warm Haze. You can review that in Settings › Mods & Extensions.");
+        assert_eq!((pulled(&arrived, true).as_str(), to_review(&arrived, true)), ("Pulled changes from Kit, with Warm Haze.", None));
     }
     #[test]
     fn a_push_whose_bytes_are_up_says_it_finishes() {

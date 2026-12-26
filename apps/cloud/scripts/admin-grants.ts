@@ -1,4 +1,5 @@
 import { Pool } from 'pg';
+import { database } from './lib/environment';
 
 /* Grants or revokes admin for an existing account, by email, against
    DATABASE_URL. Admins can do the same from the admin panel; this is the
@@ -9,7 +10,7 @@ export async function run(mode: 'grant' | 'revoke'): Promise<void> {
     console.error(`Usage: DATABASE_URL=… bun scripts/${mode}-admin.ts <email>`);
     process.exit(2);
   }
-  const databaseUrl = process.env.DATABASE_URL;
+  const databaseUrl = await database();
   if (!databaseUrl) {
     console.error('DATABASE_URL is not set.');
     process.exit(2);

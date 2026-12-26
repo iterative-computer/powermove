@@ -14,6 +14,7 @@ import { guestsOf, limited, mail, membersOf, named, record, tell, within } from 
 import { requirePerson } from '../person';
 import { icons, page } from '../page';
 import { openTo } from '../sync/guests';
+import { appLink, letsIn } from '../staging';
 import { readBy } from '../sync/refs';
 import { V2Error } from '../v2-error';
 import { bodyOf } from './session';
@@ -22,8 +23,11 @@ const days = sql`now() + make_interval(days => ${INVITE_DAYS})`;
 const idOf = (c: { req: { param(): Record<string, string> } }) => Invites.Accept.Req.shape.params.parse(c.req.param()).inviteId;
 
 /** Who `to` names: the account behind a handle, or an address. Whether an address has an account isn't said. */
-async function target(tx: Db, to: string): Promise<{ userId: string; email: null } | { userId: null; email: string }> {
-  if (!to.startsWith('@')) return { userId: null, email: to };
+async function target(tx: Db, env: CloudflareBindings, to: string): Promise<{ userId: string; email: null } | { userId: null; email: string }> {
+  if (!to.startsWith('@')) {
+    if (!letsIn(env, to)) throw new V2Error(403, 'not_on_the_list');
+    return { userId: null, email: to };
+  }
   const [row] = await tx.select({ userId: publishers.userId }).from(publishers).where(and(eq(publishers.handle, to.slice(1)), isNull(publishers.tombstonedAt))).limit(1);
   if (!row?.userId) throw new V2Error(404, 'no_such_handle');
   return { userId: row.userId, email: null };
@@ -55,7 +59,7 @@ export const inviteToWorkspace = async (c: Context<Env>) => {
     await requireMembers(tx, workspaceId);
     // A yes to letting them read these, and no others. Whatever comes after them is asked about when it does (`share_extension`).
     sameExtensions(await readBy(tx, workspaceId), extensions);
-    const who = await target(tx, to);
+    const who = await target(tx, c.env, to);
     const members = await tx.select({ id: user.id, email: sql<string>`lower(${user.email})`, verified: user.emailVerified }).from(workspaceMembers).innerJoin(user, eq(user.id, workspaceMembers.userId)).where(eq(workspaceMembers.workspaceId, workspaceId));
     if (members.some((member) => member.id === who.userId || (member.verified && member.email === who.email))) throw new V2Error(409, 'already_in');
     within('members', members.length);
@@ -90,7 +94,7 @@ export const inviteToProject = async (c: Context<Env>) => {
     await requireHosting(tx, workspaceId);
     // A yes to letting them read these, and no others.
     sameExtensions(await openTo(tx, projectId), extensions);
-    const who = await target(tx, to), guests = await guestsOf(tx, projectId);
+    const who = await target(tx, c.env, to), guests = await guestsOf(tx, projectId);
     const there = [...await membersOf(tx, workspaceId), ...guests];
     const [account] = who.email ? await tx.select({ id: user.id }).from(user).where(and(sql`lower(${user.email}) = ${who.email}`, user.emailVerified)).limit(1) : [{ id: who.userId! }];
     if (account && there.includes(account.id)) throw new V2Error(409, 'already_in');
@@ -113,7 +117,7 @@ export const inviteRoutes = new Hono<Env>()
   .get('/', async (c) => c.json({ items: await receivedInvites(c.var.data.db, callerOf(c)) }))
   /* Where the mail's button leads. It says nothing about the invite: that waits in the app, for the right account. */
   .get('/open', (c) => {
-    const nonce = crypto.randomUUID(), link = 'powermove://invites';
+    const nonce = crypto.randomUUID(), link = appLink(c.env, 'invites');
     c.header('Content-Security-Policy', `default-src 'none'; style-src 'nonce-${nonce}'`);
     c.header('Cache-Control', 'no-store');
     c.header('Referrer-Policy', 'no-referrer');

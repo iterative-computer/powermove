@@ -124,6 +124,8 @@ pub enum Came {
 /// One change of a pull, wherever in the project it is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stop {
+    /// Empty for what is on no timeline: a file, an extension. The bar says
+    /// it, and nothing else moves.
     pub composition: String,
     /// `None` for what is gone, or no layer.
     pub layer: Option<String>,
@@ -132,6 +134,13 @@ pub struct Stop {
     /// "Title · Larger text".
     pub said: String,
     pub by: Option<By>,
+}
+
+impl Stop {
+    /// Whether there is a timeline to go to.
+    pub fn placed(&self) -> bool {
+        !self.composition.is_empty()
+    }
 }
 
 /// Everything a run left to review, or a pull brought in, and the joins a

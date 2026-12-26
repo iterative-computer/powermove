@@ -63,8 +63,16 @@ pub struct State {
 pub struct Goes {
     pub cloud_id: ExtensionCloudId,
     pub id: ExtensionId,
+    pub what: Sends,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sends {
+    /// It was edited.
+    Edited,
+    /// The project has a version of its own from now on.
+    Held,
     /// The project lets go of a version of its own.
-    pub lets_go: bool,
+    LetGo,
 }
 /// What a pull would bring.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -180,11 +188,16 @@ impl Shared<'_> {
                 behind.mine |= line.by.user.as_ref().is_some_and(|who| mine(&who.id));
                 let by = line.by.user.as_ref().filter(|who| !mine(&who.id) && !behind.by.iter().any(|by| by.id == who.id));
                 behind.by.extend(by.cloned());
-            } else if lock.entries.contains_key(&line.id)
+            }
+            let used = lock.entries.contains_key(&line.id);
+            // The lock says so once it is pushed.
+            if used && !refs.role.is_guest() && registry.copy(self.id(), line.id.as_str()).is_some() {
+                going.push(Goes { cloud_id: line.id.clone(), id: line.extension_id.clone(), what: Sends::Held });
+            } else if has && used
                 && at.tree != line.tree.0
                 && !(refs.role.is_guest() && said(&line.id, at.tree))
             {
-                going.push(Goes { cloud_id: line.id.clone(), id: line.extension_id.clone(), lets_go: false });
+                going.push(Goes { cloud_id: line.id.clone(), id: line.extension_id.clone(), what: Sends::Edited });
             }
         }
         // One the project holds: edited here, or let go for the library's.
@@ -192,7 +205,8 @@ impl Shared<'_> {
             let at = self.own_copy(id, &entry.id)?;
             let gone = !refs.role.is_guest() && registry.copy(self.id(), id.as_str()).is_none();
             if gone || (at.folder.is_dir() && history.head(&at.key)?.is_some() && at.tree != entry.tree.0) {
-                going.push(Goes { cloud_id: id.clone(), id: entry.id.clone(), lets_go: gone });
+                let what = if gone { Sends::LetGo } else { Sends::Edited };
+                going.push(Goes { cloud_id: id.clone(), id: entry.id.clone(), what });
             }
         }
         // What only joins versions still has to go.

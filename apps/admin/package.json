@@ -11,7 +11,7 @@
     "preview": "vite build && wrangler dev --env local --port 5174",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "typecheck": "bun run check",
-    "deploy": "vite build && wrangler deploy"
+    "deploy:production": "vite build && PM_DEPLOY=production wrangler deploy"
   },
   "dependencies": {
     "@powermove/registry": "workspace:*",

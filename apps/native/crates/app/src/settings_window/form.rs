@@ -3460,9 +3460,7 @@ impl Render<'_, '_> {
                 let person = || {
                     let avatar = serde_json::from_str(meta["avatar"].as_str()?).unwrap_or_default();
                     let image = pm_shell::avatar::image(&[avatar], agent_app_icons::size());
-                    let image = NSImageView::imageViewWithImage(&image, mtm);
-                    image.setAccessibilityElement(false);
-                    Some(view(image))
+                    Some(view(agent_app_icons::leading(mtm, Some(&image))))
                 };
                 Widget::Row(Row::new(mtm, app.map(view).or_else(person), badge))
             }
