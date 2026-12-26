@@ -1714,7 +1714,7 @@ pub(crate) fn welcome_frame() -> Frame {
     Frame {
         surface: "S107".into(),
         animate: true,
-        title: "Welcome to Powermove".into(),
+        title: format!("Welcome to {}", pm_environment::NAME),
         line: "A few quick steps, then your editor.\nYou can change any of them later.".into(),
         outline: Some(steps_outline(None)),
         centred: true,
