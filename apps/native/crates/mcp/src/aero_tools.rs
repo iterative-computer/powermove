@@ -332,7 +332,7 @@ impl Tools {
                 }) => {}
             Permission::Approve => {
                 return Err(Error::invalid(
-                    "This change needs approval. Ask the user to approve it in the Agent panel.",
+                    "The person was asked, and said no. Leave it; don’t ask again unless they bring it up.",
                 ));
             }
             Permission::Deny => {
@@ -2281,6 +2281,21 @@ mod tests {
         let ran = tools.call("script", &script, &mut |_| true).unwrap();
         assert_eq!(ran["ok"], true, "{ran}");
         assert_eq!(ran["value"], json!(["Synthetic", "Renamed"]), "{ran}");
+    }
+
+    /// The person is asked once: their no is not a reason to ask again.
+    #[test]
+    fn a_push_they_said_no_to_is_left() {
+        let fixture = fixture();
+        let mut asked = vec![];
+        let push = json!({"op":"run","args":{"script":"const keeper = pm.ids.layer('keeper');\nawait pm.edit([{ type: 'set_property', target: keeper, path: 'rotation', value: 4 }]);\nreturn await pm.sharing.push();"}}).to_string();
+        let error = tools(&fixture).call("script", &push, &mut |title| {
+            asked.push(title.to_owned());
+            false
+        });
+        assert_eq!(asked, ["Allow Aero to push this project to everyone it’s shared with?"]);
+        let said = error.unwrap_err().message;
+        assert!(said.contains("said no") && !said.contains("Ask the user"), "{said}");
     }
 
     /// Aero's script runs each call as the op it names (permission,
