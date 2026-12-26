@@ -120,6 +120,9 @@ impl Archive {
         Ok(Self { root })
     }
 
+    pub(crate) fn has(&self, hash: &str) -> bool {
+        valid_hash(hash) && self.root.join(hash).is_file()
+    }
     /// Recovered ownership grants a bounded read capability, never readiness.
     /// The consumer streams and verifies length/SHA before using these bytes.
     pub(crate) fn reference(

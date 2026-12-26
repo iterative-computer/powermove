@@ -305,7 +305,9 @@ fn at_home(status: &Status, name: &ExtensionId, id: &ExtensionCloudId, home: Opt
             let row = on(home, &format!("home.{id}"), "", &format!("In {called}"), used_by(of.library(), called, "it"));
             rows.push(press(row, "take-out", "Remove…", id.as_str()));
         }
-        None => rows.push(on(HERE, &format!("home.{id}"), "", "On This Mac Only", "It’s in none of your workspaces.")),
+        // What it is kept together with is said by itself.
+        None if linked(status, id) => {}
+        None => rows.push(on(HERE, &format!("home.{id}"), "", ONLY_HERE, "It’s in none of your workspaces.")),
     }
     if !could_go(status, name).is_empty() {
         let row = on(HERE, &format!("bring.{id}"), "", "Another Workspace", "Everyone there can use it then.");
@@ -313,6 +315,20 @@ fn at_home(status: &Status, name: &ExtensionId, id: &ExtensionCloudId, home: Opt
     }
     rows.into_iter().map(|row| on_page_of(name, row)).collect()
 }
+/// Whether one of the workspaces has a copy kept together with `id`.
+fn linked(status: &Status, id: &ExtensionCloudId) -> bool {
+    let mut links = status.all.values().filter_map(Of::library).flat_map(|library| &library.links);
+    links.any(|link| link.id == *id || link.other.id == *id)
+}
+/// The rows of the person's own of each of `theirs`, which the open project
+/// has another of, say whose they are.
+pub(super) fn yours(rows: &mut [Value], theirs: &serde_json::Map<String, Value>) {
+    let own = |row: &&mut Value| row["label"] == ONLY_HERE && row["extension"].as_str().is_some_and(|name| theirs.contains_key(name));
+    for row in rows.iter_mut().filter(own) {
+        row["label"] = json!("Yours Is on This Mac Only");
+    }
+}
+const ONLY_HERE: &str = "On This Mac Only";
 /// The workspaces that have no extension called so.
 fn could_go<'a>(status: &'a Status, name: &ExtensionId) -> Vec<&'a Workspace> {
     let works = |x: &&Workspace| x.deleted_at.is_none() && !x.suspended;
@@ -1217,6 +1233,16 @@ mod tests {
         assert_eq!(on_page("on", "light-leaks"), ["Workspace | On This Mac Only | ", "Workspace | Another Workspace | Add to Workspace…"]);
         assert_eq!(on_page("others", "kinetic-type"), ["Workspace | In Studio | Add"]);
         assert!(on_page("together", "soft-glow").contains(&"Workspace | Kept Together with Studio’s | Keep Separate…".into()));
+        // One that is kept together with a workspace's copy isn't alone here.
+        let mut status = status_of("together");
+        let kept = status.homes.get_mut(&ExtensionId::new("soft-glow").unwrap()).unwrap();
+        kept.1 = None;
+        let rows: Vec<Value> = on_pages(&status).into_iter().filter(|row| row["extension"] == "soft-glow").collect();
+        assert!(rows.iter().all(|row| row["label"] != ONLY_HERE) && !rows.is_empty(), "{rows:?}");
+        // Beside another workspace's of that name, it says whose it is.
+        let mut rows = on_pages(&status_of("on"));
+        yours(&mut rows, json!({"light-leaks": "Long Way"}).as_object().unwrap());
+        assert!(rows.iter().any(|row| row["extension"] == "light-leaks" && row["label"] == "Yours Is on This Mac Only"));
         assert!(on_page("stays-here", "old-grain").contains(&"Workspace | Not Synced | Allow…".into()));
     }
     #[test]

@@ -27,10 +27,10 @@ use pm_model::{
     shared_tree::{self, Files, Media},
 };
 use pm_project_history::{
-    SavedFile,
+    SavedFile, With, Without,
     loads::{List, Says},
     pull::Pull as Journal,
-    undone::{Brought, PULLED, PastPull, pulled},
+    undone::{Brought, Held, PastPull},
 };
 use pm_text::project_fonts::{self, FontsLock, LockedFace};
 use serde::{Deserialize, Serialize};
@@ -190,7 +190,7 @@ impl Shared<'_> {
                 Err(Stop::Failed(error)) => return Err(error),
             }
         }
-        Err(Error::Here("The project keeps changing. Try again in a moment.".into()))
+        Err(changing())
     }
     /// Finishes a pull that was cut short. Call it when the project opens. A
     /// question is one of [`Shared::pull`]'s: pull again with the answers.
@@ -270,9 +270,14 @@ impl Shared<'_> {
             self.find_again(&link)?;
             return Ok(Round::Again);
         }
+        let held = Held::by(&self.mac.open().map_err(Error::Here)?.project);
         let uses = if arriving { Uses::default() } else { self.save(&refs)? };
         let from = self.history.head()?;
         let open = self.mac.open().map_err(Error::Here)?;
+        if Held::by(&open.project) != held {
+            // Undone or redone in between: the newest version may not say so.
+            return Ok(Round::Again);
+        }
         let at = open.at;
         self.fetch_project(&link, cloud)?;
 
@@ -280,8 +285,7 @@ impl Shared<'_> {
         // One that is still arriving has nothing of its own.
         let own = from.map_or(Ok(Files::new()), |from| self.history.files(from))?;
         // A pull that was undone isn't pulled: what it brought comes again.
-        let held = pulled(&open.project);
-        let undone = self.undone(held)?;
+        let undone = self.undone(held.pulled)?;
         let ours = self.again(&own, &undone, pull.answers, &mut conflicts)?;
         // Nothing of a history the others don't have goes along: that is only
         // where this Mac came from.
@@ -289,7 +293,12 @@ impl Shared<'_> {
             Some(from) => self.history.merge_base(from, cloud)?.is_some(),
             None => true,
         };
-        let base = from.map(|from| self.base(from, cloud)).transpose()?.flatten();
+        let (mut base, mut without) = (None, Without::new());
+        if let Some(from) = from {
+            let mut ours = self.history.side(from)?;
+            self.history.again(&mut ours, &undone)?;
+            (base, without) = self.base(&ours, &self.history.side(cloud)?, With::Same)?;
+        }
         let theirs = match base {
             // Nothing new in the project itself.
             Some(base) if base == cloud => None,
@@ -307,7 +316,19 @@ impl Shared<'_> {
         let theirs = theirs.as_ref().unwrap_or(&ours);
         let lock = |files: &Files| Lock::read(files.get(EXTENSIONS).map(Vec::as_slice));
         let before = lock(&base_files)?;
-        let mut locked = Lock::merge(&before, &lock(&ours)?, &lock(theirs)?);
+        let mine = lock(&ours)?;
+        let mut locked = Lock::merge(&before, &mine, &lock(theirs)?);
+        // What was let go of here before it came stays with the library's.
+        let (registry, branch) = (self.registry()?, self.history.branch()?);
+        for (id, entry) in &mut locked.entries {
+            let comes = entry.hold.is_some() && mine.entries.get(id).is_none_or(|mine| mine.hold.is_none());
+            if comes && registry.was_let_go(self.id(), branch.as_str(), id.as_str(), entry.tree.0) {
+                entry.set_hold(None);
+                if let Some(line) = refs.extensions.iter().find(|line| line.id == *id) {
+                    entry.set_tree(line.tree);
+                }
+            }
+        }
         // What no version names yet is the project's all the same, unless
         // theirs brings one of that name.
         for (id, entry) in Lock::of(&uses.lock)?.entries {
@@ -353,7 +374,7 @@ impl Shared<'_> {
             files.insert(EXTENSIONS.into(), known.bytes());
             files.insert(FONTS.into(), canonical(&fonts.to_value()));
             let (parents, whole) = if related { (vec![from, cloud], None) } else { (vec![cloud], Some(from)) };
-            self.history.commit_merge(files.clone(), parents, whole, &self.author(), &label)?
+            self.history.commit_merge(files.clone(), parents, whole, without, &self.author(), &label)?
         } else if let Some(from) = from.filter(|_| base != from) {
             files.clone_from(&ours);
             from
@@ -385,9 +406,16 @@ impl Shared<'_> {
         let choices = serde_json::to_vec(&pull.answers.extensions).map_err(media::here)?;
         std::fs::write(stage.dir().join(CHOICES), choices).map_err(media::here)?;
         let writes = serde_json::to_value(writes).map_err(media::here)?;
-        let brought = Brought { before: held, changes: behind.changes.max(1), by: makers(&behind.by) };
+        let brought = Brought {
+            before: held.pulled,
+            merged: held.merged,
+            changes: behind.changes.max(1),
+            by: makers(&behind.by),
+        };
         stage.ready(to, there.then_some(cloud), &label, brought, writes)?;
-        self.finish(pull.answers)?;
+        if self.finish(pull.answers)?.is_none() {
+            return Ok(Round::Again);
+        }
         Ok(Round::Done(Pulled::Done(Arrived {
             label,
             went: from.map(|from| (from, to)),
@@ -443,17 +471,26 @@ impl Shared<'_> {
                 continue;
             }
             held.insert(version.id.clone());
+            let at = self.own_copy(&version.id, &version.extension_id)?;
+            let copy = registry.copy(self.id(), version.id.as_str());
+            // What the folder has of one it held before or, a guest's, of
+            // the workspace's is no change to what it holds now.
+            let left = match self.record_edits(&at)?.filter(|_| copy.is_none_or(|copy| copy.held.is_none())) {
+                Some(tree) if copy.is_none() || self.extensions().line_has(&at.key, link.workspace.as_str(), tree)? => {
+                    Some(Sha1(tree))
+                }
+                _ => None,
+            };
             let write = Write {
                 cloud_id: version.id.clone(),
                 id: version.extension_id.clone(),
                 place: Where::Copy { held: version.base },
                 line: HELD.into(),
-                undone: None,
+                undone: left,
                 tree: version.tree,
                 trust: version.guests.trusted_by(&self.account.id),
                 by: author(&version.by).name,
             };
-            let at = self.own_copy(&version.id, &version.extension_id)?;
             self.fetch_held(link, &at.key, HELD, version)?;
             self.change_registry(|registry| {
                 registry.note_arrival(self.id(), write.cloud_id.as_str(), version.tree.0, write.trust)
@@ -499,7 +536,11 @@ impl Shared<'_> {
         }
         let mut out = vec![];
         for (write, at, by) in plans {
-            let Some(after) = self.incoming(&write, &at, answers, conflicts)? else {
+            // The files may be there already, and it doesn't load them yet.
+            let lets_in = held.contains(&write.cloud_id)
+                && self.registry()?.copy(self.id(), write.cloud_id.as_str()).is_none();
+            let after = self.incoming(&write, &at, answers, conflicts)?;
+            let Some(after) = after.or(lets_in.then_some(write.tree.0)) else {
                 continue;
             };
             // The lock follows the folder only where it has more than the
@@ -744,10 +785,11 @@ impl Shared<'_> {
         let (changes, by, _) = self.behind(link, None)?;
         for _ in 0..TRIES {
             let open = self.mac.open().map_err(Error::Here)?;
+            let held = Held::by(&open.project);
             let split = shared_tree::split(&open.project).map_err(media::here)?;
             let local = self.history.with_local(&split.local)?;
-            let project = joined(self, &files, &local, &open.project, Some(cloud), &arrived)?;
-            let brought = Brought { before: pulled(&open.project), changes, by: makers(&by) };
+            let project = joined(self, &files, &local, &open.project, Held { pulled: Some(cloud), ..held }, &arrived)?;
+            let brought = Brought { before: held.pulled, merged: held.merged, changes: changes.max(1), by: makers(&by) };
             self.history.note_pull(from, cloud, &brought)?;
             let label = "Open the shared version";
             let fonts = media::fonts(&files)?;
@@ -756,7 +798,7 @@ impl Shared<'_> {
                 return Ok(());
             }
         }
-        Err(Error::Here("The project keeps changing. Try again in a moment.".into()))
+        Err(changing())
     }
 
     /// What this Mac has of the project: `ours`, and each branch as it was
@@ -1027,14 +1069,19 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
         // The person may have gone on working: what they did since is theirs.
         for _ in 0..TRIES {
             let open = shared.mac.open()?;
-            let held = pulled(&open.project);
-            if held == Some(pull.to) {
+            let held = Held::by(&open.project);
+            if [held.pulled, held.merged].contains(&Some(pull.to)) {
                 return Ok(());
             }
             let mut live = shared_tree::split_known(&open.project, from.as_ref().unwrap_or(&to))
                 .map_err(|e| e.to_string())?;
-            // An earlier pull was undone since this one was made ready.
-            let undone = history.undone_since(pull.brought.before, held).map_err(said)?;
+            // A merge was undone since this one was made ready, which has it.
+            if held.merged != pull.brought.merged {
+                self.back = true;
+                return Err("A merge was undone in the meantime.".into());
+            }
+            // An earlier pull was undone since then.
+            let undone = history.undone_since(pull.brought.before, held.pulled).map_err(said)?;
             if let Some(from) = pull.from.filter(|_| !undone.is_empty()) {
                 let mut files = history.files(from).map_err(said)?;
                 files.retain(|path, _| path == EXTENSIONS || path == FONTS);
@@ -1070,8 +1117,10 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
                 }
             };
             let local = history.with_local(&live.local).map_err(said)?;
-            // A branch merged here is no pull.
-            let holds = if pull.brought.changes == 0 { held } else { Some(pull.to) };
+            let holds = match pull.brought.changes {
+                0 => Held { merged: Some(pull.to), ..held },
+                _ => Held { pulled: Some(pull.to), ..held },
+            };
             let mut project = joined(shared, &files, &local, &open.project, holds, &writes.files).map_err(said)?;
             if let (Some((was, is)), Some(from)) = (&lists, pull.from) {
                 let before = Says::by(history.branch().map_err(said)?, &project);
@@ -1111,19 +1160,28 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
     }
 }
 /// `files` as the open project, with what this Mac says of it: `local`, and
-/// where the files that `arrived` are. `holds`: the last pull it has.
+/// where the files that `arrived` are. `holds`: the last pull and merge it has.
 pub(super) fn joined(
     shared: &Shared<'_>,
     files: &Files,
     local: &Value,
     open: &Value,
-    holds: Option<ObjectId>,
+    holds: Held,
     arrived: &BTreeMap<Sha256, PathBuf>,
 ) -> Result<Value> {
     let mut project = shared_tree::join(files, local).map_err(media::here)?;
     keep_own(&mut project, open, holds);
     media::point(&mut project, files, arrived, shared.profile, shared.id())?;
+    // A comment's file that was here for something else didn't arrive now.
+    if media::kept_with_comments(&project).any(|file| file.get("path").is_none()) {
+        let places = Places::look(shared.profile, &shared.history, open)?;
+        media::point_comments(&mut project, |sha256, there| places.own(sha256).filter(|_| !there));
+    }
     Ok(project)
+}
+/// Somebody works faster than this can keep up with.
+pub(super) fn changing() -> Error {
+    Error::Here("The project keeps changing. Try again in a moment.".into())
 }
 pub(super) fn without_locks(mut files: Files) -> Files {
     files.remove(EXTENSIONS);
@@ -1131,13 +1189,10 @@ pub(super) fn without_locks(mut files: Files) -> Files {
     files
 }
 /// What the project is on this Mac stays: its id.
-fn keep_own(project: &mut Value, open: &Value, holds: Option<ObjectId>) {
+fn keep_own(project: &mut Value, open: &Value, holds: Held) {
     let Some(members) = project.as_object_mut() else { return };
     if let Some(id) = open.get("id") {
         members.insert("id", id.clone());
     }
-    match holds {
-        Some(holds) => members.insert(PULLED, holds.to_string().into()),
-        None => members.remove(PULLED),
-    };
+    holds.put(project);
 }

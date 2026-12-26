@@ -12,7 +12,7 @@
 //! version (`refs/local/removed/<id>`), so nothing made on it is ever lost.
 use crate::{
     Error, Fault, ObjectId, ProjectHistory, Result, Version, fault, loads::LOADS, new_project_id, past::Past, storage,
-    said::Said, undone::{PULLED, RESTORED},
+    said::Said, undone::{MERGED as MERGE, PULLED, RESTORED},
     write_whole,
 };
 use pm_ext_history::repo::Repo;
@@ -324,7 +324,7 @@ impl ProjectHistory {
         Ok(said.of(member).cloned())
     }
     /// What `branch`'s newest version said.
-    fn said_last(&self, branch: &BranchId) -> Result<Said> {
+    pub(crate) fn said_last(&self, branch: &BranchId) -> Result<Said> {
         match self.newest_on(branch)? {
             Some(newest) => self.said_in(&self.existing()?, newest),
             None => Ok(Said::default()),
@@ -334,7 +334,7 @@ impl ProjectHistory {
     pub fn come_back(&self, branch: &BranchId, project: &mut Value) -> Result<()> {
         let said = self.said_last(branch)?;
         let members = project.as_object_mut().ok_or_else(|| storage("no project"))?;
-        for member in [PULLED, RESTORED, LOADS] {
+        for member in [PULLED, MERGE, RESTORED, LOADS] {
             match said.of(member) {
                 Some(said) => members.insert(member, said.as_str().into()),
                 None => members.remove(member),
@@ -493,7 +493,8 @@ impl ProjectHistory {
     /// Notes what the cloud has, the versions being here already. False when
     /// something changed since it was asked: it is to be asked again. The
     /// branch this Mac is on moves with a push or a pull, unless this Mac's
-    /// has all of it. A branch the cloud doesn't have any more, with nothing
+    /// has all of it, or what came goes on from it and is the same project:
+    /// there is nothing in that to pull. A branch the cloud doesn't have any more, with nothing
     /// of this Mac's on it, goes; one with work of this Mac's stays, as a
     /// branch nobody else has. What was named here and not sent stays.
     pub fn note_cloud(&self, says: &InCloud) -> Result<bool> {
@@ -518,11 +519,16 @@ impl ProjectHistory {
         for (id, _, newest) in there {
             let before = repo.named(&id.cloud())?;
             if *id == current {
+                let Some(here) = repo.named(&id.here())?.filter(|_| before != Some(*newest)) else { continue };
+                let same = here != *newest
+                    && !self.pull_waiting()
+                    && repo.version(here)?.tree == repo.version(*newest)?.tree
+                    && repo.contains(*newest, here)?;
+                if same {
+                    repo.point(&id.here(), *newest, Some(here))?;
+                }
                 // The answer to a push that got there never came.
-                if let Some(here) = repo.named(&id.here())?
-                    && before != Some(*newest)
-                    && repo.contains(here, *newest)?
-                {
+                if same || repo.contains(here, *newest)? {
                     self.move_cloud(&repo, *newest)?;
                 }
                 continue;

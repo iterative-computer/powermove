@@ -41,6 +41,8 @@ pub struct State {
     pub arriving: bool,
     /// Versions and extensions changed here that a push would send.
     pub ahead: usize,
+    /// The extensions among them.
+    pub going: Vec<Goes>,
     /// As the open project was then; [`State::at`] for what it is now.
     pub behind: Behind,
     /// What others changed that was never pulled.
@@ -55,6 +57,14 @@ pub struct State {
     /// Extensions here whose version an owner blocked, or that was made from
     /// such a one: they aren't loaded until an owner clears that version.
     pub blocked: Vec<Extension>,
+}
+/// An extension that a push would send something of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Goes {
+    pub cloud_id: ExtensionCloudId,
+    pub id: ExtensionId,
+    /// The project lets go of a version of its own.
+    pub lets_go: bool,
 }
 /// What a pull would bring.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -105,11 +115,17 @@ impl Shared<'_> {
             return Ok(None);
         };
         let arriving = self.arriving()?;
+        let had = self.history.head()?;
         let refs = match arriving {
             true => self.look(&link)?,
             false => self.learn(&link, || self.look(&link))?,
         };
         let branch = self.history.branch()?;
+        // What came was the same project: the others hear that this Mac has it.
+        if let Some(newest) = self.history.cloud_head()?.filter(|newest| had != Some(*newest) && self.history.head().is_ok_and(|head| head == Some(*newest))) {
+            let on = Uuid::new(branch.as_str()).filter(|_| !branch.is_main());
+            let _ = self.cloud.say_has(&link.project, &Sha1(newest), on.as_ref());
+        }
         let gone = |b: &Removed| b.id == branch && b.by.is_some();
         let presence = match self.there(&refs)? {
             true => Presence::Shared,
@@ -125,12 +141,17 @@ impl Shared<'_> {
             && !self.has(project.commit.0)?
         {
             lacking = true;
-            let last = self.history.cloud_head()?;
+            // A look from another branch knows newer ones, which aren't here.
+            let last = match (self.history.head()?, self.history.cloud_head()?) {
+                (Some(head), Some(last)) if self.history.holds(head, last)? => Some(last),
+                _ => None,
+            };
             (behind.changes, behind.by, behind.mine) = self.behind(&link, last)?;
         }
         let history = self.extensions();
         let lock = self.lock_of(self.history.head()?)?;
-        let (mut ahead, unsent) = self.history.unsent_made()?;
+        let (made, unsent) = self.history.unsent_made()?;
+        let mut going = vec![];
         let registry = self.registry()?;
         // A guest whose change was undone still has it, and has sent it.
         let said = |id: &ExtensionCloudId, tree: ObjectId| {
@@ -163,7 +184,7 @@ impl Shared<'_> {
                 && at.tree != line.tree.0
                 && !(refs.role.is_guest() && said(&line.id, at.tree))
             {
-                ahead += 1;
+                going.push(Goes { cloud_id: line.id.clone(), id: line.extension_id.clone(), lets_go: false });
             }
         }
         // One the project holds: edited here, or let go for the library's.
@@ -171,27 +192,33 @@ impl Shared<'_> {
             let at = self.own_copy(id, &entry.id)?;
             let gone = !refs.role.is_guest() && registry.copy(self.id(), id.as_str()).is_none();
             if gone || (at.folder.is_dir() && history.head(&at.key)?.is_some() && at.tree != entry.tree.0) {
-                ahead += 1;
+                going.push(Goes { cloud_id: id.clone(), id: entry.id.clone(), lets_go: gone });
             }
         }
         // What only joins versions still has to go.
-        ahead = ahead.max(usize::from(unsent));
+        let ahead = (made + going.len()).max(usize::from(unsent));
         if behind.extensions.is_empty() && behind.changes == 0 && lacking {
             behind.changes = 1;
         }
         let state = State {
             role: refs.role,
-            branch,
+            branch: branch.clone(),
             presence,
             newest: refs.project.as_ref().filter(|_| there && !arriving).map(|project| project.commit.0),
             arriving,
             ahead,
+            going,
             behind: Behind::default(),
             newer: behind,
             pulls: self.history.pulls()?,
             waiting: refs.project.as_ref().map_or(refs.role.is_guest(), |project| project.waiting),
             guests_changes: (refs.held.iter())
                 .filter(|held| !held.guests.accepted())
+                // Undone here, which the next push says.
+                .filter(|held| {
+                    registry.copy(self.id(), held.id.as_str()).is_some()
+                        || !registry.was_let_go(self.id(), branch.as_str(), held.id.as_str(), held.tree.0)
+                })
                 .map(|x| (x.id.clone(), x.extension_id.clone(), x.tree, x.guests.clone()))
                 .collect(),
             blocked: self.blocked(&link, &lock)?,

@@ -144,7 +144,7 @@ fn read(history: &ProjectHistory, limit: usize, behind: bool, ratio: f64) -> Res
 /// What `of` changed, what is seen best first.
 fn changed(versions: &Versions, id: ObjectId, base: Option<ObjectId>) -> Vec<Item> {
     let changes = base.and_then(|base| versions.changes(&State::Version(base), &State::Version(id)).ok()).unwrap_or_default();
-    sorted(changes.into_iter().map(|change| Item::new(change, None, true)).collect())
+    sorted(changes.into_iter().map(|change| Item::new(change, vec![], true)).collect())
 }
 /// What a version is known by in the list: its small picture, of what it
 /// changed where that is seen best, and the names of that.
@@ -314,7 +314,7 @@ impl Controller {
             let work = cx.background_spawn(async move {
                 let changes = was.as_ref().map(|was| versions.changes(was, &is)).transpose();
                 let changes = changes.unwrap_or_default().unwrap_or_default();
-                two.read([was, Some(is)], changes.into_iter().map(|change| Item::new(change, None, true)).collect());
+                two.read([was, Some(is)], changes.into_iter().map(|change| Item::new(change, vec![], true)).collect());
                 two.stand_in(&versions);
                 two
             });
@@ -470,7 +470,7 @@ mod tests {
 
     fn one(n: u8, time: i64) -> One {
         let mut two = Compared::new(16. / 9.);
-        two.read([None, None], vec![Item::new(change("Title", "Title: new text", "text"), None, true)]);
+        two.read([None, None], vec![Item::new(change("Title", "Title: new text", "text"), vec![], true)]);
         One {
             id: ObjectId::from_hex(format!("{n:040x}").as_bytes()).unwrap(),
             base: Some(ObjectId::from_hex(format!("{:040x}", n + 1).as_bytes()).unwrap()),
@@ -525,7 +525,7 @@ mod tests {
     }
     #[test]
     fn a_version_is_known_by_what_it_changed() {
-        let items = |names: &[&str]| names.iter().map(|name| Item::new(change(name, "", "text"), None, true)).collect::<Vec<_>>();
+        let items = |names: &[&str]| names.iter().map(|name| Item::new(change(name, "", "text"), vec![], true)).collect::<Vec<_>>();
         assert_eq!(touched(&items(&[])), "");
         assert_eq!(touched(&items(&["Title", "Title"])), "Title");
         assert_eq!(touched(&items(&["Title", "Pier", "Cranes"])), "Title and 2 others");

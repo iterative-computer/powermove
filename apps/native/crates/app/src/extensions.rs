@@ -322,10 +322,10 @@ pub struct Extensions {
     v4_theme_requested: Option<u64>,
     v4_themes: Vec<Value>,
     v4_themes_seen: u64,
-    /// Mounted v4 realms and their source hashes. Only panel owners have a title.
+    /// Mounted v4 realms and what each runs as ([`runs_as`]). Only panel owners have a title.
     pub(crate) surfaces: BTreeMap<String, (Option<String>, String)>,
     /// Closed pure-panel v4 surface extensions deferred until opened:
-    /// `id -> (title, source_hash, graph)`.
+    /// `id -> (title, runs_as, graph)`.
     pub(crate) deferred_surfaces: BTreeMap<String, (String, String, Value)>,
     /// Compiled graphs of mounted pure-panel v4 extensions so closing them can
     /// park (unmount) their V8 isolate and return them to `deferred_surfaces`.
@@ -1616,12 +1616,7 @@ impl Controller {
         let wanted = host.surfaces();
         self.extensions.native_seen |= !wanted.is_empty();
         let ready = host.is_ready();
-        let source = |surface: &Value| surface["graph"]["hash"].as_str().map(str::to_owned);
-        let still = |id: &str, hash: &str| {
-            wanted
-                .iter()
-                .any(|s| s["id"] == id && source(s).as_deref() == Some(hash))
-        };
+        let still = |id: &str, hash: &str| wanted.iter().any(|s| s["id"] == id && runs_as(s) == hash);
         let gone_deferred: Vec<String> = self
             .extensions
             .deferred_surfaces
@@ -1660,7 +1655,7 @@ impl Controller {
             };
             // A new version: the old one hands over `api.hot.data`, then goes.
             let title = surface_panel_title(rebuilt, id);
-            let hash = source(rebuilt).unwrap_or_default();
+            let hash = runs_as(rebuilt);
             let pure_panel = title.is_some() && !surface_has_background_contributions(rebuilt);
             self.extensions.surfaces.insert(id.clone(), (title, hash));
             if pure_panel {
@@ -1745,7 +1740,7 @@ impl Controller {
             {
                 continue;
             }
-            let hash = source(&surface).unwrap_or_default();
+            let hash = runs_as(&surface);
             if let Some(panel) = crate::extension_authoring::replaced_panel(&surface["manifest"]) {
                 if self.extensions.panel_replacements.contains_key(panel) {
                     continue;
@@ -2721,7 +2716,8 @@ impl Controller {
     }
     /// The source an extension runs (its compiled graph's hash), or "".
     fn extension_source(&self, id: &str) -> String {
-        self.extensions
+        let runs = self
+            .extensions
             .surfaces
             .get(id)
             .map(|(_, hash)| hash.clone())
@@ -2732,7 +2728,8 @@ impl Controller {
                     .get(id)
                     .map(|(_, hash, _)| hash.clone())
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        runs.split(' ').next().unwrap_or_default().to_owned()
     }
     /// A registered theme's key: `<extension>:<id>`.
     fn theme_key(&self, theme: &Value) -> String {
@@ -4439,12 +4436,25 @@ fn v4_entries(panel: &str, items: &Value) -> Vec<MenuEntry> {
         .collect()
 }
 
+/// Its files and whether they are confined: the same files start again once
+/// they may run another way.
+pub(crate) fn runs_as(surface: &Value) -> String {
+    let graph = &surface["graph"];
+    format!("{} {}", graph["hash"].as_str().unwrap_or_default(), graph["confined"])
+}
+
 /// How long a panel whose extension left the registry keeps its place before
 /// it is parked (an extension restarting for a project open comes back sooner).
 const PARK_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 #[cfg(test)]
 mod recovered_runtime_tests {
     use super::Extensions;
+    #[test]
+    fn the_same_files_start_again_once_they_are_accepted() {
+        let surface = |confined: bool| serde_json::json!({"id": "glow", "graph": {"hash": "a1", "confined": confined}});
+        assert_eq!(super::runs_as(&surface(true)), super::runs_as(&surface(true)));
+        assert_ne!(super::runs_as(&surface(true)), super::runs_as(&surface(false)));
+    }
     #[test]
     fn effect_realms_stay_loaded_without_dock_or_result_panels() {
         use serde_json::json;

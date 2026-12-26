@@ -108,6 +108,10 @@ struct Project {
     /// What is known of the versions of copies it loads no more, or not yet.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     apart: BTreeMap<String, Copy>,
+    /// By branch and cloud id, the version the cloud holds there that was
+    /// let go of on this Mac: a pull doesn't bring it back.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    let_go: BTreeMap<String, BTreeMap<String, String>>,
     /// Extensions that came inside its file and aren't in the Library, by id.
     brought: BTreeMap<String, String>,
     /// Each used extension's tree here when the project was last committed
@@ -547,6 +551,28 @@ impl Registry {
             && !(copy.accepted.is_empty() && copy.unaccepted.is_empty())
         {
             project.apart.insert(cloud_id.into(), copy);
+        }
+    }
+    /// Somebody here let go of version `tree`, which the cloud holds on
+    /// `branch`: whether it is on this Mac yet or not.
+    pub fn note_let_go(&mut self, project: &str, branch: &str, cloud_id: &str, tree: ObjectId) -> Result<()> {
+        let on = self.project_mut(project)?.let_go.entry(branch.into()).or_default();
+        on.insert(cloud_id.into(), tree.to_string());
+        Ok(())
+    }
+    pub fn was_let_go(&self, project: &str, branch: &str, cloud_id: &str, tree: ObjectId) -> bool {
+        let on = self.saved.projects.get(project).and_then(|project| project.let_go.get(branch));
+        on.and_then(|on| on.get(cloud_id)).is_some_and(|gone| *gone == tree.to_string())
+    }
+    /// The cloud holds `held` on `branch` now, by cloud id and tree: what was
+    /// let go of before that is over.
+    pub fn held_there(&mut self, project: &str, branch: &str, held: &[(&str, ObjectId)]) {
+        let Some(project) = self.saved.projects.get_mut(project) else { return };
+        if let Some(on) = project.let_go.get_mut(branch) {
+            on.retain(|gone, tree| held.iter().any(|(id, held)| id == gone && held.to_string() == *tree));
+            if on.is_empty() {
+                project.let_go.remove(branch);
+            }
         }
     }
     /// `copy` was made from `project`'s file: it loads what that one does,

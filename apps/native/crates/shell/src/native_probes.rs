@@ -106,6 +106,29 @@ pub fn glass_bar_centring(mtm: MainThreadMarker, capture: Option<&std::path::Pat
     ]
 }
 
+/// Where the parts of a glass bar stand once its buttons say something else,
+/// and where they stand in one made with those words (main thread only).
+pub fn glass_bar_retitled(mtm: MainThreadMarker) -> [Vec<[f64; 4]>; 2] {
+    use crate::glass_bar::{Capsule, Item};
+    let target = NSObject::new();
+    let bar = |titles: [&str; 2]| {
+        let items = [Item::Symbol("chevron.right", "Next Change"), Item::Text(titles[0]), Item::Text(titles[1])];
+        Capsule::new(&items, "probe", crate::scale(), &target, sel!(description), mtm)
+    };
+    let to = ["Keep All", "Undo on This Mac"];
+    let changed = bar(["Done", "Undo Pull"]);
+    let wide = changed.width_of(2, to[1]);
+    assert_eq!([1, 2].map(|i| changed.set_title(i, to[i - 1])), [true; 2]);
+    assert!(!changed.set_title(2, to[1]), "it says that already");
+    assert_eq!(changed.button(2).expect("a button").frame().size.width, wide, "as wide as foretold");
+    [changed, bar(to)].map(|bar| {
+        bar.set_lines("Ana Reyes changed 3 things", "", None, f64::MAX);
+        let buttons = (0..3).map(|i| bar.button(i).expect("a button").frame());
+        let all = [bar.root.frame(), bar.controls.frame()].into_iter().chain(buttons);
+        all.map(|f| [f.origin.x, f.origin.y, f.size.width, f.size.height]).collect()
+    })
+}
+
 /// Probe snapshot produced by [`probe_toolbar_with_controls`] for verifying
 /// flat/square replacement, capsule reset, custom component mounts, and Settings
 /// protection on the real unified `NSToolbar`.

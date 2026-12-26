@@ -41,12 +41,13 @@ fn words(clips: &[OfflineClip], not_here: &[NotHere], someone: bool) -> Words<Sa
     let mut pick = |answer, title: &str, note: &str| {
         words.options.push(Pick { answer, title: title.into(), note: note.into() });
     };
-    if places.iter().any(|(_, can)| *can) {
-        let (get, note) = match clips.len() {
-            1 => ("Get the original", "It comes first now. Export again once it’s here."),
-            _ => ("Get the originals", "They come first now. Export again once they’re here."),
-        };
-        pick(Say::Get, get, note);
+    let there = places.iter().filter(|(_, can)| *can).count();
+    let some = format!("{there} of {} can come. The rest stay small copies.", clips.len());
+    match (there, clips.len()) {
+        (0, _) => {}
+        (1, 1) => pick(Say::Get, "Get the original", "It comes first now. Export again once it’s here."),
+        (n, all) if n < all => pick(Say::Get, "Get what’s in the cloud", &some),
+        _ => pick(Say::Get, "Get the originals", "They come first now. Export again once they’re here."),
     }
     if someone {
         pick(Say::Someone, "Ask someone to render it", "Someone whose Mac has the originals makes the video for you.");
@@ -179,6 +180,10 @@ mod tests {
         assert_eq!(said.options.iter().map(|x| x.answer).collect::<Vec<_>>(), [Say::Get, Say::Someone, Say::Small]);
         let rows: Vec<_> = said.parts[0].rows.iter().map(|row| row.value.as_str()).collect();
         assert_eq!(rows, ["In the cloud", "On Ana’s drive"]);
+        // It promises no more than can come.
+        assert_eq!(said.options[0].note, "1 of 2 can come. The rest stay small copies.");
+        let said = words(&[clip("Boat.mov"), clip("Pier.mov")], &[], true);
+        assert_eq!(said.options[0].title, "Get the originals");
         // Nothing to get, nobody to ask.
         let said = words(&[clip("Pier.mov")], &[on_a_drive("Pier.mov")], false);
         assert_eq!(said.options.iter().map(|x| x.answer).collect::<Vec<_>>(), [Say::Small]);

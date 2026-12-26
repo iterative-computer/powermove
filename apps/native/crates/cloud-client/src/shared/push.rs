@@ -209,7 +209,10 @@ impl Shared<'_> {
             self.history.send_latest_only(&self.author(), "Saved")?;
             return Ok(Round::Again);
         }
-        self.send(&link, &going)?;
+        match self.send(&link, &going) {
+            Err(Error::Refused(refusal)) if self.is_footage(&refusal, &going)? => return Ok(Round::Again),
+            sent => sent?,
+        }
         self.moving(&link, &refs, &uses, &going, push)
     }
 
@@ -555,7 +558,8 @@ impl Shared<'_> {
     }
     /// Those of `files` that stay on the person's own drive: what they keep
     /// there or didn't want to share, and where the workspace takes only small
-    /// copies the originals one stands in for. True for one without.
+    /// copies the originals one stands in for, attached to a comment or not.
+    /// True for one without.
     fn staying(
         &self,
         refs: &Refs,
@@ -567,19 +571,44 @@ impl Shared<'_> {
         let left = |sha256: &Sha256| {
             brought.left.contains(sha256.as_str()) && !brought.files.contains(sha256.as_str())
         };
+        let attached = files.values().any(|file| file.kind == Kind::Comment);
+        let was = self.sidecar_list("wasFootage")?;
         let mut goes = BTreeMap::new();
         for (unsent, _) in versions {
-            for (sha256, how) in small::goes(&unsent.files)? {
+            // What it changed doesn't say what else the project has.
+            let all = if attached { self.history.files(unsent.version.id)? } else { unsent.files.clone() };
+            for (sha256, how) in small::goes(&all)? {
                 let known = goes.entry(sha256).or_insert(how);
                 *known = how.max(*known);
             }
         }
         let stays = files.iter().filter(|(sha256, file)| {
-            let whole = file.kind != Kind::Footage || goes.get(*sha256) == Some(&Goes::Whole);
+            let goes = goes.get(*sha256).map(|goes| *goes == Goes::Whole);
+            let whole = match file.kind {
+                Kind::Footage => goes == Some(true),
+                Kind::Comment => goes.unwrap_or(!was.contains(sha256.as_str())),
+                _ => true,
+            };
             kept.contains(*sha256) || left(sha256) || refs.proxies_only && !whole
         });
         let without = |sha256| goes.get(sha256) != Some(&Goes::AsSmall);
         Ok(stays.map(|(sha256, _)| (sha256.clone(), without(sha256))).collect())
+    }
+    /// Whether `refusal` is of files attached to a comment, for having been the
+    /// project's footage once: only the cloud still knows. They stay here too.
+    fn is_footage(&self, refusal: &crate::http::Refusal, going: &Going) -> Result<bool> {
+        let Some(SyncRefusal::ProxiesOnly { files }) = refusal.sync.as_deref() else {
+            return Ok(false);
+        };
+        let attached = |sha256: &Sha256| {
+            let file = going.files.get(sha256).filter(|_| !going.stay.contains_key(sha256));
+            file.is_some_and(|file| file.kind == Kind::Comment)
+        };
+        if files.is_empty() || !files.iter().all(|file| attached(&file.sha256)) {
+            return Ok(false);
+        }
+        self.add_to_sidecar("wasFootage", files.iter().map(|file| file.sha256.to_string()))?;
+        Ok(true)
     }
     /// What the project still uses of the originals an earlier push left here
     /// for its workspace's sake alone, once that takes them.
@@ -644,15 +673,21 @@ impl Shared<'_> {
     }
     /// The fields the person was told stay on this Mac.
     pub(super) fn told(&self) -> Result<BTreeSet<String>> {
-        let sidecar = self.history.sidecar()?;
-        let list = sidecar.other.get("staysHere").and_then(serde_json::Value::as_array);
-        Ok(list.into_iter().flatten().filter_map(|v| Some(v.as_str()?.to_owned())).collect())
+        self.sidecar_list("staysHere")
     }
     pub(super) fn tell(&self, fields: Vec<String>) -> Result<()> {
-        let mut told = self.told()?;
-        told.extend(fields);
+        self.add_to_sidecar("staysHere", fields)
+    }
+    fn sidecar_list(&self, name: &str) -> Result<BTreeSet<String>> {
+        let sidecar = self.history.sidecar()?;
+        let list = sidecar.other.get(name).and_then(serde_json::Value::as_array);
+        Ok(list.into_iter().flatten().filter_map(|v| Some(v.as_str()?.to_owned())).collect())
+    }
+    fn add_to_sidecar(&self, name: &str, more: impl IntoIterator<Item = String>) -> Result<()> {
+        let mut list = self.sidecar_list(name)?;
+        list.extend(more);
         self.history.update_sidecar(|sidecar| {
-            sidecar.other.insert("staysHere".into(), serde_json::json!(told));
+            sidecar.other.insert(name.into(), serde_json::json!(list));
         })?;
         Ok(())
     }
@@ -1092,6 +1127,7 @@ impl Shared<'_> {
             },
             by: held.map(|held| held.guests.clone()).unwrap_or_default(),
             guests: readers,
+            brought: refs.extensions.iter().all(|line| line.id != change.id),
         }
         .ask())
     }

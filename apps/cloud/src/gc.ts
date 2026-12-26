@@ -8,6 +8,7 @@ import { releaseCards } from './billing/cardholder';
 import { sweepHolds } from './billing/ledger';
 import { renewStorage } from './billing/storage';
 import { runLapses } from './lapse';
+import { tellingAfter } from './live';
 import { sweepStorage } from './sweep';
 import { reconcileAll } from './billing/webhook';
 import { productionProblems } from './production';
@@ -99,5 +100,5 @@ export async function gc(_event: ScheduledEvent, env: CloudflareBindings): Promi
   const problems = productionProblems(env);
   if (problems.length) { console.error('refusing to run: production misconfigured', problems.join(',')); return; }
   const data = dataFor(env);
-  try { await runGc(data,env); } finally { await data.end(); }
+  try { await tellingAfter(env, () => dataFor(env), () => runGc(data,env)); } finally { await data.end(); }
 }

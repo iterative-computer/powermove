@@ -6995,7 +6995,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
                 .model
                 .toggle_disclosure(&layer)
                 .map_err(|error| error.to_string())?;
-            client.publish_view_if_changed().await.map_err(text)?;
+            client.publish_view().await.map_err(text)?;
             Ok(vec![])
         }
         Job::SelectAll(focused) => {
@@ -7034,7 +7034,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
         Job::ScrollToLayer(layer) => {
             client.sync().map_err(text)?;
             client.model.scroll_to_layer(layer);
-            client.publish_view_if_changed().await.map_err(text)?;
+            client.publish_view().await.map_err(text)?;
             Ok(vec![])
         }
         Job::PaletteSelectLayer { layer, document, composition } => {
@@ -7054,7 +7054,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             }).await.map_err(text)?;
             if client.model.index.comp_id == composition {
                 client.model.reveal_layer(layer);
-                client.publish_view_if_changed().await.map_err(text)?;
+                client.publish_view().await.map_err(text)?;
             }
             Ok(effects)
         }
@@ -7202,6 +7202,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             frames,
             shift,
         } => {
+            client.sync().map_err(text)?;
             let plan = client
                 .model
                 .command(
@@ -7214,7 +7215,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
                 )
                 .map_err(|e| e.to_string())?;
             let effects = client.dispatch(plan).await.map_err(text)?;
-            client.publish_view_if_changed().await.map_err(text)?;
+            client.publish_view().await.map_err(text)?;
             Ok(effects)
         }
         Job::Menu {
@@ -7222,6 +7223,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             action,
             time,
         } => {
+            client.sync().map_err(text)?;
             let plan = client
                 .model
                 .menu_action(&context, &action, time)
@@ -7229,7 +7231,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             let effects = client.dispatch(plan).await.map_err(text)?;
             // The menu and the Layers | Tracks control drive one state: a
             // mode chosen here reaches the header and the layer column.
-            client.publish_view_if_changed().await.map_err(text)?;
+            client.publish_view().await.map_err(text)?;
             Ok(effects)
         }
         Job::Reveal { layer, keys } => {
@@ -7263,9 +7265,14 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
         }
         Job::Persist(view) => {
             use pm_kernel::state::{StateOp, StateTransaction};
-            let state = client.kernel.state();
-            let mut ui = state.ui.get(&client.project).cloned().unwrap_or_default();
-            let mut timeline = ui.timeline.as_object().cloned().unwrap_or_default();
+            let ui = |timeline| pm_kernel::state::UiState {
+                timeline: Arc::new(pm_model::Value::Object(timeline)),
+                ..Default::default()
+            };
+            // The column goes when none is chosen; the rest is always written.
+            let mut read = pm_model::Map::new();
+            read.insert("nativeLayerColumn", pm_model::Value::Null);
+            let mut timeline = pm_model::Map::new();
             timeline.insert("nativePps", pm_model::Value::from(view.pps));
             timeline.insert("nativeScrollTime", pm_model::Value::from(view.scroll_time));
             timeline.insert("nativeScrollY", pm_model::Value::from(view.scroll_y));
@@ -7274,14 +7281,12 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
                     "nativeLayerColumn",
                     pm_model::Value::from(view.layer_column),
                 );
-            } else {
-                timeline.remove("nativeLayerColumn");
             }
-            ui.timeline = Arc::new(pm_model::Value::Object(timeline));
             let pending = client.kernel.state_transaction(StateTransaction {
-                ops: vec![StateOp::Ui {
+                ops: vec![StateOp::UiMerge {
                     project: client.project.clone(),
-                    next: ui,
+                    base: ui(read),
+                    next: ui(timeline),
                 }],
                 ..Default::default()
             });
@@ -9216,7 +9221,7 @@ mod review_tests {
             s.surface.read_with(&s.vcx, |t, _| t.skimmer.is_some())
         };
         assert!(skims(&mut s));
-        let ana = By { name: "Ana".into(), avatar: Default::default() };
+        let ana = By { name: "Ana".into(), faces: vec![Default::default()] };
         let main = s.surface.read_with(&s.vcx, |t, _| t.model.index.comp_id.clone().unwrap());
         let stop = |layer: &str| Stop { composition: main.clone(), layer: Some(layer.into()), at: 1., said: format!("{layer} · Added"), by: Some(ana.clone()), ..Default::default() };
         let review = Review { came: Some(Came::Pulled), by: Some(ana.clone()), stops: vec![stop("l0"), stop("l1")], since: Some(0), ..Default::default() };
@@ -9363,6 +9368,9 @@ mod review_tests {
     }
 }
 
+/// What the change bar's last button says of a pull that is pushed.
+const UNDO_SENT: &str = "Undo on This Mac";
+
 /// What the change bar's place depends on.
 #[derive(PartialEq)]
 struct BarRoom {
@@ -9411,10 +9419,6 @@ impl TimelineSurface {
             }
         }
         let another = (&self.review.came, self.review.since) != (&review.came, review.since);
-        if self.review.sent != review.sent {
-            // Its button says what undoing it does now.
-            self.glass_bar = None;
-        }
         if review.is_empty() || another {
             let waited = self.awaits_step();
             (self.review_step, self.review_said, self.review_went) = (None, None, None);
@@ -10018,9 +10022,9 @@ impl TimelineSurface {
     fn review_words(&self) -> ([&'static str; 2], &'static str) {
         use pm_panel_timeline::changes::Came;
         match self.review.came {
-            Some(Came::Pulled) if self.review.sent => (["Done", "Undo on This Mac"], "Takes it back on this Mac only. The others keep it."),
-            Some(Came::Pulled) => (["Done", "Undo Pull"], "Takes it back on this Mac only. You can pull it again."),
-            Some(Came::Merged { .. }) => (["Done", "Undo Merge"], "Takes it back on this Mac. The others see that when you push."),
+            Some(Came::Pulled) if self.review.sent => (["Done", UNDO_SENT], "The others keep it."),
+            Some(Came::Pulled) => (["Done", "Undo Pull"], "You can pull it again."),
+            Some(Came::Merged { .. }) => (["Done", "Undo Merge"], "Takes it back on this Mac. You can merge it again. The others see that when you push."),
             Some(Came::Restored(_)) => (["Done", "Undo Restore"], "Goes back to how it was before."),
             None => (["Keep All", "Undo All"], ""),
         }
@@ -10057,6 +10061,7 @@ impl TimelineSurface {
         // of it ([`Self::foot`]).
         let bottom = Self::bar_of(self.body, &self.tokens, self.show_footer, self.header_band) + self.tokens.space.md;
         if pm_shell::text::available(window) && !toast_style.wants_flat_native_replacement() {
+            use pm_panel_timeline::changes::Came;
             use pm_shell::{avatar::{self, Avatar}, glass_bar::{GlassBar, Item, Lead}};
             let starts = &self.review_starts;
             let steps = self.review.steps(|l| starts.get(l).copied());
@@ -10068,10 +10073,10 @@ impl TimelineSurface {
             let mut faces: Vec<&serde_json::Value> = self.review.faces.iter().collect();
             for (n, (_, step)) in steps.iter().enumerate() {
                 let (text, by) = self.review.says(step, name);
-                let face = by.map(|by| &by.avatar).filter(|_| !self.review.faces.is_empty());
-                all.push((face.iter().count(), text, format!("{} of {}", n + 1, steps.len())));
+                let whose: Vec<_> = by.filter(|_| !self.review.faces.is_empty()).iter().flat_map(|by| &by.faces).collect();
+                all.push((whose.len(), text, format!("{} of {}", n + 1, steps.len())));
                 if said == Some(n) {
-                    faces = face.into_iter().collect();
+                    faces = whose;
                 }
             }
             let (_, summary, tail) = all[said.map_or(0, |n| n + 1)].clone();
@@ -10112,9 +10117,6 @@ impl TimelineSurface {
                     }
                 });
                 let height = bar.read(cx).height();
-                if !help.is_empty() {
-                    bar.read(cx).set_help(3, help);
-                }
                 self.glass_bar = Some((bar, pressed, height));
             }
             let bar = self.glass_bar.as_ref()?.0.clone();
@@ -10123,6 +10125,12 @@ impl TimelineSurface {
             bar.update(cx, |b, _| {
                 b.set_ground(ground);
                 if !going {
+                    // What undoing it does changes once it is pushed.
+                    b.set_title(3, undo);
+                    b.expect(3, if matches!(self.review.came, Some(Came::Pulled)) { UNDO_SENT } else { undo });
+                    if !help.is_empty() {
+                        b.set_help(3, help);
+                    }
                     b.set_label(&summary);
                     b.set_status(if faces.is_empty() { Lead::None } else { Lead::Faces(faces) }, None, false);
                     b.set_tail(&tail, quiet);
@@ -10131,12 +10139,14 @@ impl TimelineSurface {
                 b.set_there(there);
             });
             let (slot_w, slot_h) = bar.read(cx).size();
+            let spare = bar.read(cx).spare();
             let capsule = bar.read(cx).height();
             // The slot carries a margin round the capsule.
             let margin = (slot_h - capsule) / 2.;
             let left = match (&self.bar_place, going) {
                 (Some(place), true) => place.left,
-                _ => self.bar_left((slot_w - 2. * margin) as f64, capsule as f64, cx),
+                // Where it can stay once it says more.
+                _ => self.bar_left(((slot_w - 2. * margin) as f64 + spare).round(), capsule as f64, cx),
             };
             if self.lift.is_some() {
                 self.move_rows(window, cx);
@@ -11393,10 +11403,10 @@ fn paint_with_controls(
             );
         }
         "avatar" => {
-            let side = area.size.width * window.scale_factor();
-            let avatar = serde_json::from_value(op.detail.clone()).unwrap_or_default();
-            if let Some(face) = pm_shell::avatar::faded(&avatar, f32::from(side) as u32, op.opacity as f32) {
-                let _ = window.paint_image(area, area, Corners::default(), 0., face, 0, false);
+            let side = area.size.height * window.scale_factor();
+            let of: Vec<pm_shell::avatar::Avatar> = serde_json::from_value(op.detail.clone()).unwrap_or_default();
+            if let Some(faces) = pm_shell::avatar::faded(&of, f32::from(side) as u32, op.opacity as f32) {
+                let _ = window.paint_image(area, area, Corners::default(), 0., faces, 0, false);
             }
         }
         "circle" => {

@@ -41,7 +41,7 @@ struct One {
     two: Compared,
     /// The name of the branch that is open, where it is compared with that.
     against: Option<String>,
-    /// Where what it has that Main doesn't is seen best.
+    /// Where what it has that Main doesn't is seen best, or its last change.
     seen: Option<(String, f64)>,
     /// How much it has that Main doesn't.
     new: usize,
@@ -51,7 +51,7 @@ struct One {
     /// Nobody else has it until it is pushed.
     only_here: bool,
     /// It was taken away for everyone, and this Mac has work on it: by whom.
-    gone: Option<String>,
+    gone: Option<Removed>,
 }
 impl One {
     /// As it is now: with what isn't saved yet where it is open.
@@ -158,16 +158,22 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
     let main = all.iter().find(|branch| branch.id.is_main()).cloned();
     let open = all.iter().find(|branch| branch.current).map(|branch| branch.name.clone());
     let shared = history.sidecar().is_ok_and(|kept| kept.cloud_project.is_some());
-    let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item::new(change, None, true)).collect::<Vec<_>>();
+    // An undone merge isn't merged, saved or not.
+    let now = versions.open().map_err(|e| e.to_string())?;
+    let side = |branch: &Branch| match history.open_side(&now.snapshot).map_err(said)?.filter(|_| branch.current) {
+        Some(open) => Ok(open),
+        None => history.side(branch.newest.id).map_err(said),
+    };
+    let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item::new(change, vec![], true)).collect::<Vec<_>>();
     let one = |branch: Branch| {
         let by = vec![pm_project_history::person(&branch.newest.author).to_owned()];
         let only_here = shared && branch.cloud.is_none() && !branch.id.is_main();
         let mut one = One { by, new: 0, small: None, two: Compared::new(ratio), against: None, seen: None, branch, only_here, gone: None };
         let (newest, is) = (one.branch.newest.id, one.state());
         if let Some(main) = main.as_ref().filter(|main| main.id != one.branch.id)
-            && let Some(base) = history.merge_base(main.newest.id, newest).map_err(said)?
+            && let Some(base) = history.parted(&side(main)?, &side(&one.branch)?).map_err(said)?
         {
-            for author in history.authors(Some(base), newest).map_err(said)?.into_values() {
+            for author in history.everybody(Some(base), newest).map_err(said)? {
                 if !one.by.contains(&author) {
                     one.by.push(author);
                 }
@@ -189,6 +195,13 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
                 return Ok(one);
             }
         }
+        let last = match one.branch.newest.parent.map(State::Version) {
+            Some(was) => versions.changes(&was, &is).map(|changes| Some((mine(changes), was))),
+            None => Ok(None),
+        };
+        if let (None, Ok(Some((items, _)))) = (&one.seen, &last) {
+            one.seen = best_seen(&sorted(items.clone()));
+        }
         if let Some(open) = open.clone().filter(|_| !one.branch.current) {
             let items = mine(versions.changes(&State::Open, &is)?);
             let was = (!items.is_empty()).then_some(State::Open);
@@ -196,13 +209,8 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
             one.two.read([was, Some(is)], items);
             return Ok(one);
         }
-        match one.branch.newest.parent.map(State::Version) {
-            Some(was) => {
-                let items = mine(versions.changes(&was, &is)?);
-                one.two.read([Some(was), Some(is)], items);
-            }
-            None => one.two.read([None, Some(is)], vec![]),
-        }
+        let (items, was) = last?.map_or((vec![], None), |(items, was)| (items, Some(was)));
+        one.two.read([was, Some(is)], items);
         Ok(one)
     };
     all.into_iter().map(one).collect()
@@ -235,14 +243,14 @@ impl Listed {
     fn say_gone(&mut self, taken: &[Removed]) {
         for one in &mut self.all {
             let taken = taken.iter().find(|gone| gone.id == one.branch.id && gone.by.is_some());
-            one.gone = taken.filter(|_| one.only_here).map(self::gone);
+            one.gone = taken.filter(|_| one.only_here).cloned();
         }
     }
     /// Goes to the `at`th: what it has stands beside the list, but for the open
     /// one with nothing to do about it.
     fn pick(&mut self, at: usize) {
         (self.at, self.naming) = (at, None);
-        self.beside = self.picked().is_none_or(|one| !one.branch.current || one.new > 0 && !one.branch.id.is_main());
+        self.beside = self.picked().is_none_or(|one| !one.branch.current || one.gone.is_some() || one.new > 0 && !one.branch.id.is_main());
     }
     /// Goes to the `at`th for its menu, which has nothing come up beside the
     /// list that doesn't stand there.
@@ -300,7 +308,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
         Entry {
             name: branch.name.clone(),
             about: match (&one.gone, made_by) {
-                (Some(gone), _) => gone.clone(),
+                (Some(gone), _) => self::gone(gone),
                 (None, _) if one.only_here => ONLY_HERE.into(),
                 (None, Some(by)) => format!("Made by {} · {}", pm_project_history::person(by), ago(branch.newest.time)),
                 (None, None) => about(branch),
@@ -354,13 +362,16 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
     };
     let (groups, lit) = one.two.groups(|_| one.branch.name.clone());
     let (asks, settled) = (one.two.asks.is_some(), one.two.settled());
+    // The open one, taken away for everyone, comes back first of all.
+    let back = one.branch.current && one.gone.is_some();
     // What merges it: the button of the branch that is open, or the other one.
-    let merges = if one.branch.current { Waits::Button } else { Waits::Other };
+    let merges = if one.branch.current && !back { Waits::Button } else { Waits::Other };
     Spec {
         people: one.by.iter().map(person).collect(),
         title: one.branch.name.clone(),
         note: match one.two.about() {
             Some(gap) => gap,
+            None if back => one.gone.as_ref().map(self::gone).unwrap_or_default(),
             None if main || new => about(&one.branch),
             None => "Main has all of it".into(),
         },
@@ -375,10 +386,11 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
         lit,
         button: match (one.branch.current, main, new) {
             (false, ..) => Some("Open".into()),
+            _ if back => Some("Bring Back".into()),
             (true, false, true) => Some("Merge into Main".into()),
             _ => None,
         },
-        other: (on_main && !main && new).then(|| "Merge into Main".into()),
+        other: ((on_main || back) && !main && new).then(|| "Merge into Main".into()),
         choices: asks,
         waits: if settled { Waits::No } else { merges },
         // Bringing it into Main is what one is here for, chosen or not yet.
@@ -455,6 +467,7 @@ impl Controller {
         let known = self.sync.branches.as_ref().map(|open| &open.known);
         let picked = known.and_then(Listed::picked).map(|one| (one.branch.clone(), one.new > 0));
         let gone = known.and_then(Listed::picked_gone).map(|gone| gone.branch.clone());
+        let taken = known.and_then(Listed::picked).and_then(|one| one.gone.clone());
         let elsewhere = known.is_some_and(|known| known.at != at);
         match (action, picked) {
             // One is shown and another was picked since: it isn't meant for that.
@@ -470,6 +483,14 @@ impl Controller {
                 if let Some(branch) = gone {
                     self.do_with_branch(Ask::RestoreBranch(branch), cx);
                 }
+            }
+            ("back", Some(_)) => {
+                if let Some(branch) = taken {
+                    self.do_with_branch(Ask::RestoreBranch(branch), cx);
+                }
+            }
+            ("go", Some((Branch { current: true, .. }, _))) if taken.is_some() => {
+                self.do_with_branch(Ask::RestoreBranch(taken.unwrap()), cx);
             }
             ("pick" | "menu", _) => {
                 let Some(open) = self.sync.branches.as_mut().map(|open| &mut open.known).filter(|open| at < open.len()) else { return };
@@ -785,6 +806,9 @@ impl Controller {
         if !current {
             rows.push(MenuEntry::item("Open", "branch.open"));
         }
+        if one.gone.is_some() {
+            rows.push(MenuEntry::item("Bring Back", "branch.back"));
+        }
         if !main && one.new > 0 && one.two.settled() {
             rows.push(MenuEntry::item("Merge into Main", "branch.merge"));
         }
@@ -856,7 +880,7 @@ mod tests {
             branch: Branch { id, name: name.into(), newest, made_by: Some(by.into()), cloud: None, current, was_here: true },
             two: {
                 let mut two = Compared::default();
-                two.read([Some(State::Open), None], (0..changes).map(|n| Item::new(change(n), None, true)).collect());
+                two.read([Some(State::Open), None], (0..changes).map(|n| Item::new(change(n), vec![], true)).collect());
                 two
             },
             against: None,
@@ -916,6 +940,45 @@ mod tests {
         let done = said(&listed(1, vec![one("Main", "Robin", true, 0), one("Red Titles", "Ana", false, 0)]));
         assert_eq!((done.button.as_deref(), done.other, done.note.as_str()), (Some("Open"), None, "Main has all of it"));
         assert!(done.groups.is_empty());
+    }
+    /// Puts a version in place, and nothing else.
+    struct InPlace(std::path::PathBuf);
+    impl pm_project_history::pull::Steps for InPlace {
+        fn extensions(&mut self, _: &pm_project_history::pull::Pull, _: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn media(&mut self, _: &pm_project_history::pull::Pull, _: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn document(&mut self, _: &pm_project_history::pull::Pull, _: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn save(&mut self, _: &pm_project_history::pull::Pull, _: &std::path::Path) -> Result<pm_project_history::SavedFile, String> {
+            Ok(pm_project_history::SavedFile { path: self.0.clone(), sha256: String::new(), device: 0, inode: 0 })
+        }
+    }
+    #[test]
+    fn a_branch_whose_merge_was_undone_is_offered_again_before_that_is_saved() {
+        use crate::versions::tests::{opened, titles};
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, versions) = opened(dir.path(), &titles("Hello"));
+        let history = versions.history();
+        let from = history.head().unwrap().unwrap();
+        let theirs = pm_model::shared_tree::split(&pm_model::json::parse(&titles("Theirs").to_string()).unwrap()).unwrap().files;
+        let made = |parents: &[ObjectId]| {
+            history.commit_merge(theirs.clone(), parents, None, Default::default(), &pm_project_history::Author::person(None), "Merged").unwrap()
+        };
+        let theirs = made(&[from]);
+        history.make_branch("Short", theirs).unwrap();
+        let new = || read(history, history.branches().unwrap(), &versions, 1.).unwrap().iter().map(|one| one.new).collect::<Vec<_>>();
+        assert_eq!(new(), [0, 1]);
+        // Merged, and undone since: the project says nothing of the merge.
+        let merged = made(&[from, theirs]);
+        history.stage().unwrap().ready(merged, None, "Merged Short", Default::default(), serde_json::Value::Null).unwrap();
+        history.finish(&mut InPlace(dir.path().join("Titles.pmv"))).unwrap();
+        assert_eq!(history.head().unwrap(), Some(merged));
+        assert_eq!(new(), [0, 1]);
+        actor.shutdown();
     }
     #[test]
     fn what_main_changed_too_is_chosen_before_the_branch_merges() {
@@ -996,5 +1059,14 @@ mod tests {
         assert!(!open.lacks(&ana));
         open.say_gone(&[ana]);
         assert_eq!(said(&open).entries[1].about, "Removed by Ana · 2 hr ago");
+        // The open one is one row, and comes back from there.
+        (open.all[0].branch.current, open.all[1].branch.current) = (false, true);
+        open.pick(1);
+        let short = said(&open);
+        assert_eq!((short.entries.len(), short.note.as_str()), (2, "Removed by Ana · 2 hr ago"));
+        assert_eq!((short.button.as_deref(), short.other.as_deref()), (Some("Bring Back"), Some("Merge into Main")));
+        open.all[1].new = 0;
+        open.pick(1);
+        assert_eq!((said(&open).button.as_deref(), said(&open).other), (Some("Bring Back"), None));
     }
 }

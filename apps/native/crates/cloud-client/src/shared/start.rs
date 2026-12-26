@@ -224,10 +224,13 @@ impl Shared<'_> {
         self.connect(&made)
     }
     /// Remembers where the project is in the cloud, and makes the newest
-    /// version name the originals it links to: until now they were nobody's
-    /// business but this Mac's.
+    /// version name the originals it links to and who wrote its comments:
+    /// until now they were nobody's business but this Mac's.
     fn connect(&self, project: &Project) -> Result<()> {
-        self.history.update_sidecar(|sidecar| link_to(sidecar, project))?;
+        self.history.update_sidecar(|sidecar| {
+            link_to(sidecar, project);
+            sidecar.me = Some(self.account.name.clone());
+        })?;
         self.mac.write().map_err(Error::Here)?;
         self.mac.save_again().map_err(Error::Here)?;
         Ok(())

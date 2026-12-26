@@ -3,10 +3,12 @@
 //! version by its id, one that isn't kept anywhere yet (what a merge would
 //! come to), or the project as it is now, unsaved edits too.
 //!
-//! Frames are drawn off the main thread, one at a time, with the open
-//! project's extensions. Those of versions are kept in the profile
-//! (`caches/version-frames`), limited in size, and never sent anywhere.
+//! Frames are drawn off the main thread, one at a time, with the extensions
+//! the version holds ([`crate::version_extensions`]). Those of versions are
+//! kept in the profile (`caches/version-frames`), limited in size, and never
+//! sent anywhere.
 use crate::mcp_services::{EngineJobs, Resources, version_frame};
+use crate::version_extensions::{Other, Started, others};
 use crate::session::Controller;
 use pm_kernel::{
     KernelHandle,
@@ -69,10 +71,12 @@ pub(crate) struct Frame {
     pub clips: Option<String>,
     /// The fonts it lacks: their text is drawn with others.
     pub fonts: Vec<String>,
+    /// The extensions that aren't drawn as this version has them.
+    pub extensions: Vec<String>,
 }
 impl Frame {
     fn whole(&self) -> bool {
-        self.clips.is_none() && self.fonts.is_empty()
+        self.clips.is_none() && self.fonts.is_empty() && self.extensions.is_empty()
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,7 +125,9 @@ struct Inner {
     project: String,
     history: ProjectHistory,
     jobs: Arc<EngineJobs>,
+    profile: PathBuf,
     dir: PathBuf,
+    started: Started,
     local: Mutex<Option<(u64, Arc<Local>)>>,
     /// The versions drawn last, put together, by what they are and what the
     /// project was here.
@@ -169,7 +175,9 @@ impl Versions {
             project,
             history,
             jobs,
+            profile: profile.to_owned(),
             dir: profile.join("caches").join("version-frames"),
+            started: Started::default(),
             local: Mutex::default(),
             put: Mutex::default(),
             memory: Mutex::default(),
@@ -197,7 +205,7 @@ impl Versions {
     pub(crate) fn kept_frame(&self, want: &Want) -> Option<Frame> {
         let open = self.open().ok()?;
         let resources = self.0.jobs.resources(&open, false, &|| false).ok()?;
-        self.find(&open, &self.key(&open, want, &resources)?)
+        self.find(&open, &self.key(&open, want, &resources, &self.others(&want.state))?)
     }
     /// The frame, drawn unless it was before. `stop` ends the wait.
     pub(crate) fn frame(
@@ -220,11 +228,13 @@ impl Versions {
         let open = self.open()?;
         let stopped = |why: anyhow::Error| if stop() { NoFrame::Stopped } else { failed(why) };
         let resources = self.0.jobs.resources(&open, true, stop).map_err(stopped)?;
-        let key = self.key(&open, want, &resources);
+        let others = self.others(&want.state);
+        let key = self.key(&open, want, &resources, &others);
         if let Some(frame) = key.as_ref().and_then(|key| self.find(&open, key)) {
             return Ok(frame);
         }
         let drawable = self.drawable(&open, want)?;
+        let (resources, extensions) = self.0.started.put(&self.0.profile, resources, &others);
         let ((w, h), duration) = crate::poster::frame_of(&drawable.published);
         let fps = fps(&drawable.published);
         let last = duration.map_or(f64::MAX, |d| (d - 1. / fps).max(0.));
@@ -239,7 +249,7 @@ impl Versions {
             stop,
         )
         .map_err(stopped)?;
-        let frame = Frame { png: Arc::new(png), clips, fonts: drawable.gone.clone() };
+        let frame = Frame { png: Arc::new(png), clips, fonts: drawable.gone.clone(), extensions };
         if let Some(key) = key {
             self.keep(&open, key, &frame);
         }
@@ -423,13 +433,29 @@ impl Versions {
         let still = self.open().ok().filter(|is| (is.snapshot.doc_id, is.revision()) == (now.0, now.1));
         still.and_then(|_| saved.insert((now, tree)).1)
     }
-    fn open(&self) -> Result<Arc<Published>, NoFrame> {
+    pub(crate) fn open(&self) -> Result<Arc<Published>, NoFrame> {
         let published = self.0.kernel.published(&self.0.project);
         published.ok_or_else(|| failed("The project was closed."))
     }
+    /// The extensions of `state` that aren't what is loaded.
+    fn others(&self, state: &State) -> Vec<Other> {
+        let history = &self.0.history;
+        let (list, newest) = match state {
+            State::Open => return vec![],
+            // What a merge comes to is what its branch will have.
+            State::Files(files) => (files.get("extensions.lock").cloned(), true),
+            State::Version(id) => {
+                let branches = history.branches().unwrap_or_default();
+                let newest = branches.iter().any(|branch| branch.newest.id == *id || branch.cloud == Some(*id));
+                (history.file(*id, "extensions.lock").ok().flatten(), newest)
+            }
+        };
+        let list = list.and_then(|list| serde_json::from_slice(&list).ok()).unwrap_or_default();
+        others(&self.0.profile, history.id(), &list, newest)
+    }
     /// Names the picture: the same name is the same picture. `None` while the
     /// extensions load, which it may lack.
-    fn key(&self, open: &Published, want: &Want, resources: &Resources) -> Option<Key> {
+    fn key(&self, open: &Published, want: &Want, resources: &Resources, others: &[Other]) -> Option<Key> {
         if resources.pending {
             return None;
         }
@@ -468,6 +494,7 @@ impl Versions {
         say(&((want.time * 1000.).round() as i64).to_le_bytes());
         say(&want.longest.to_le_bytes());
         say(&serde_json::to_vec(&resources.definitions).ok()?);
+        others.iter().for_each(|other| say(other.says().as_bytes()));
         say(crate::poster::identity().as_bytes());
         Some(Key { name: name.finalize().to_hex().to_string(), kept })
     }
@@ -481,7 +508,7 @@ impl Versions {
         let png = key.kept.then(|| fs::read(&file).ok()).flatten()?;
         // The ones looked at last go last.
         let _ = fs::File::open(&file).and_then(|file| file.set_modified(SystemTime::now()));
-        Some(Frame { png: Arc::new(png), clips: None, fonts: vec![] })
+        Some(Frame { png: Arc::new(png), clips: None, fonts: vec![], extensions: vec![] })
     }
     fn keep(&self, open: &Published, key: Key, frame: &Frame) {
         if key.kept && frame.whole() {
@@ -739,7 +766,7 @@ pub(crate) mod tests {
         let resources = Resources::default();
         let named = |state: State| {
             let want = Want { state, composition: None, time: 1.5, longest: 320 };
-            versions.key(&versions.open().unwrap(), &want, &resources).map(|key| (key.name, key.kept)).unwrap()
+            versions.key(&versions.open().unwrap(), &want, &resources, &[]).map(|key| (key.name, key.kept)).unwrap()
         };
         assert_eq!(named(State::Open), named(State::Version(first)));
         // Changed since, and not saved.
@@ -777,11 +804,95 @@ pub(crate) mod tests {
         assert_eq!(text(&merged.published), "Hello");
         // Each its own picture, and the same one again.
         assert!(!named(State::Open).1);
-        let name = |want: &Want| versions.key(&open, want, &resources).unwrap().name;
+        let name = |want: &Want| versions.key(&open, want, &resources, &[]).unwrap().name;
         let (a, b) = (want(State::Version(first), None), want(State::Open, None));
         assert_eq!(name(&a), name(&a));
         assert_ne!(name(&a), name(&b));
         assert_ne!(name(&a), name(&Want { time: 1.6, ..a.clone() }));
+        actor.shutdown();
+    }
+    /// The Library's "glow" at two versions, darker and then lighter; what it
+    /// is called and its two trees.
+    fn glow(profile: &Path) -> (String, [ObjectId; 2]) {
+        use pm_ext_history::{Author, History, registry::Registry};
+        let folder = profile.join("extensions/glow");
+        fs::create_dir_all(&folder).unwrap();
+        let manifest = serde_json::json!({"id": "glow", "name": "Glow", "version": "1.0.0", "apiVersion": 3,
+            "entry": "index.ts", "contributes": ["effects"]});
+        fs::write(folder.join("manifest.json"), manifest.to_string()).unwrap();
+        let (history, key) = (History::new(profile), pm_ext_history::key(&folder, "glow"));
+        let trees = ["0.25", "0.75"].map(|shade| {
+            let source = format!(
+                "export default function (api) {{ api.effects.register({{ id: 'glow.look', label: 'Glow', \
+                 group: 'Test', params: [], frag: 'o = vec4(vec3({shade}), 1.0);' }}); }}"
+            );
+            fs::write(folder.join("index.ts"), source).unwrap();
+            history.record(&key, &folder, &Author::person(None), shade).unwrap();
+            history.head(&key).unwrap().unwrap().tree
+        });
+        let held = history.lock().unwrap();
+        let cloud_id = Registry::change(profile, &held, |r| r.record(&folder)).unwrap().unwrap();
+        (cloud_id, trees)
+    }
+    /// `files` as a version that uses `glow` at `tree` has them.
+    fn with_glow(files: &Files, glow: &str, tree: &str, held: bool) -> Files {
+        let mut entry = serde_json::json!({"id": "glow", "tree": tree, "provides": ["glow.look"]});
+        if held {
+            entry["held"] = serde_json::json!({"base": null});
+        }
+        let mut files = files.clone();
+        files.insert("extensions.lock".into(), serde_json::json!({"extensions": {glow: entry}}).to_string().into_bytes());
+        files
+    }
+    #[test]
+    fn a_version_is_drawn_with_the_extensions_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, versions) = opened(dir.path(), &titles("Hello"));
+        let profile = dir.path().join("profile");
+        let (id, [then, now]) = glow(&profile);
+        let folder = profile.join("extensions/glow");
+        let definitions = crate::extension_authoring::started_confined("glow", &folder, pm_ext_history::origin::Runs::Unaccepted);
+        let loaded = pm_engine_service::resources::ResourceSnapshot { definitions: definitions.unwrap(), ..Default::default() };
+        let loaded: Resources = Arc::new(loaded);
+        let drawn = |state: &State| {
+            let (with, not) = versions.0.started.put(&profile, loaded.clone(), &versions.others(state));
+            let [one] = &with.definitions[..] else { panic!("{:?}", with.definitions) };
+            let source = &one.glsl.as_ref().unwrap().source;
+            (["0.25", "0.75"].into_iter().find(|shade| source.contains(shade)).unwrap(), not)
+        };
+        let files = versions.files(&State::Open).unwrap();
+        let of = |tree: &str, held| State::Files(Arc::new(with_glow(&files, &id, tree, held)));
+        let (was, is) = (of(&then.to_string(), true), of(&now.to_string(), true));
+        assert_eq!(drawn(&was), ("0.25", vec![]));
+        assert_eq!(drawn(&is), ("0.75", vec![]));
+        assert_eq!(drawn(&State::Open), ("0.75", vec![]));
+        // What a branch doesn't hold is its library's newest there.
+        assert_eq!(drawn(&of(&then.to_string(), false)), ("0.75", vec![]));
+        // One that isn't on this Mac is said to be lacking.
+        let away = of(&"1".repeat(40), true);
+        assert_eq!(drawn(&away), ("0.75", vec!["glow".to_owned()]));
+        // Each its own picture.
+        let open = versions.open().unwrap();
+        let named = |state: &State| {
+            let want = Want { state: state.clone(), composition: None, time: 0., longest: 160 };
+            versions.key(&open, &want, &loaded, &versions.others(state)).unwrap().name
+        };
+        assert_ne!(named(&was), named(&is));
+
+        // An older version was drawn with what there was then, and the newest
+        // is with what there is.
+        let history = &versions.0.history;
+        let author = pm_project_history::Author::person(None);
+        let mut head = history.head().unwrap();
+        let mut save = |tree: ObjectId| {
+            let files = with_glow(&files, &id, &tree.to_string(), false);
+            head = Some(history.commit(head, files, &author, "Saved").unwrap().id());
+            State::Version(head.unwrap())
+        };
+        let (older, between) = (save(then), save(now));
+        assert_eq!((drawn(&older).0, drawn(&between).0), ("0.25", "0.75"));
+        let newest = save(then);
+        assert_eq!(drawn(&newest).0, "0.75");
         actor.shutdown();
     }
     #[test]
@@ -814,6 +925,16 @@ pub(crate) mod tests {
         assert_ne!(goodbye.png, hello.png);
         assert_eq!(goodbye.clips, None);
         assert_eq!(draw("gone", &State::Version(first), 4.).clips.as_deref(), Some("gone.mov"));
+        // Each with the version of an extension it holds.
+        let (id, trees) = glow(&dir.path().join("profile"));
+        let mut lit = titles("Hello");
+        lit["layers"][0]["fx"] = serde_json::json!([{"id": "g", "type": "glow.look", "on": true, "p": {}}]);
+        let lit = shared_tree::split(&pm_model::json::parse(&lit.to_string()).unwrap()).unwrap().files;
+        let [darker, lighter] = trees.map(|tree| {
+            draw(&format!("glow-{tree}"), &State::Files(Arc::new(with_glow(&lit, &id, &tree.to_string(), true))), 1.5)
+        });
+        assert_eq!((&darker.extensions, &lighter.extensions), (&vec![], &vec![]));
+        assert_ne!(darker.png, lighter.png);
         actor.shutdown();
     }
     #[test]
@@ -837,7 +958,7 @@ pub(crate) mod tests {
         let (actor, versions) = opened(dir.path(), &titles("Hello"));
         let open = versions.open().unwrap();
         let key = |name: &str| Key { name: name.into(), kept: true };
-        let whole = Frame { png: Arc::new(vec![1]), clips: None, fonts: vec![] };
+        let whole = Frame { png: Arc::new(vec![1]), clips: None, fonts: vec![], extensions: vec![] };
         let lacking = Frame { clips: Some("a.mov".into()), ..whole.clone() };
         versions.keep(&open, key("whole"), &whole);
         versions.keep(&open, key("lacking"), &lacking);

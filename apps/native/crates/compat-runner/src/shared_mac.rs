@@ -57,6 +57,11 @@ pub trait Window: Send + Sync {
     fn take_small(&self, copies: Vec<(String, PathBuf)>);
     /// Files the project names are on this Mac since.
     fn files_arrived(&self);
+    /// Why the project couldn't be saved, for the person: `detail` is what
+    /// the kernel says of it.
+    fn unsaved(&self, detail: String) -> String {
+        detail
+    }
 }
 
 pub struct OpenProject {
@@ -130,9 +135,10 @@ impl OpenProject {
         self.published()?;
         let closed = || "The project was closed.".to_owned();
         let save = self.kernel.prepare_save(self.session.clone(), None);
-        let save = save.wait().ok_or_else(closed)?.map_err(|e| e.to_string())?;
+        let failed = |e: pm_kernel::KernelFailure| self.window.unsaved(e.to_string());
+        let save = save.wait().ok_or_else(closed)?.map_err(failed)?;
         let saved = self.kernel.finish_save(save.run());
-        match saved.wait().ok_or_else(closed)?.map_err(|e| e.to_string())? {
+        match saved.wait().ok_or_else(closed)?.map_err(failed)? {
             ShellReply::Saved {
                 recovery_copy: None,
                 ..

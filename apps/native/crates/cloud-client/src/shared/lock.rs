@@ -1,11 +1,16 @@
 //! `extensions.lock` as a push and a pull read it: which extensions a
 //! version of the project uses, and which of them it holds a version of its
 //! own of. Never merged as text.
+use super::media::fonts;
 use crate::{
     Error, Result,
     wire::{ExtensionCloudId, ExtensionId, Sha1, sync::Refs},
 };
-use pm_model::json::{parse_bytes, to_canonical_string};
+use pm_model::{
+    json::{parse_bytes, to_canonical_string},
+    shared_tree::Files,
+};
+use pm_text::project_fonts;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -137,6 +142,30 @@ impl Lock {
         out
     }
 }
+/// What a project's lists of extensions and fonts come to as `theirs` is
+/// brought into `ours`, to be shown before anything is asked or done: theirs
+/// where both sides hold another version, ours where both chose another font.
+/// An extension nobody holds is the workspace's newest on either side.
+pub fn lists_together([was, ours, theirs]: [&Files; 3]) -> Result<Files> {
+    let mut out = Files::new();
+    let anywhere = |list: &str| [was, ours, theirs].iter().any(|files| files.contains_key(list));
+    if anywhere(EXTENSIONS) {
+        let read = |files: &Files| Lock::read(files.get(EXTENSIONS).map(Vec::as_slice));
+        let ours = read(ours)?;
+        let mut both = Lock::merge(&read(was)?, &ours, &read(theirs)?);
+        for (cloud_id, entry) in both.entries.iter_mut().filter(|(_, entry)| entry.hold.is_none()) {
+            if let Some(ours) = ours.entries.get(cloud_id).filter(|ours| ours.hold.is_none()) {
+                entry.set_tree(ours.tree);
+            }
+        }
+        out.insert(EXTENSIONS.into(), both.bytes());
+    }
+    if anywhere(FONTS) {
+        let (both, _) = project_fonts::merge(&fonts(was)?, &fonts(ours)?, &fonts(theirs)?);
+        out.insert(FONTS.into(), canonical(&both.to_value()));
+    }
+    Ok(out)
+}
 /// Three sides of a list by key: a side that changed an entry wins over one
 /// that didn't, `both` settles the rest.
 fn pick<K: Ord + Clone, V: PartialEq + Clone>(
@@ -253,6 +282,25 @@ mod tests {
         let theirs = lock(json!({ RIG: { "id": "glow", "tree": tree(2) } }));
         let merged = Lock::merge(&Lock::default(), &ours, &theirs);
         assert_eq!(merged.entries.keys().map(|id| id.as_str()).collect::<Vec<_>>(), [RIG]);
+    }
+    #[test]
+    fn a_version_only_one_side_holds_is_what_comes_in() {
+        let entry = |n, held: bool| {
+            let mut said = json!({ "id": "glow", "tree": tree(n) });
+            if held {
+                said["held"] = json!({ "base": tree(1) });
+            }
+            Files::from([(EXTENSIONS.to_owned(), lock(json!({ GLOW: said })).bytes())])
+        };
+        let come = |was: &Files, ours: &Files, theirs: &Files| lists_together([was, ours, theirs]).unwrap();
+        let was = entry(1, false);
+        assert_eq!(come(&was, &was, &entry(2, true)), entry(2, true));
+        assert_eq!(come(&was, &entry(3, true), &entry(2, true)), entry(2, true));
+        assert_eq!(come(&was, &entry(2, true), &was), entry(2, true));
+        assert_eq!(come(&entry(2, true), &entry(2, true), &was), was, "it was let go there");
+        // The newest is the newest whichever branch was saved with it.
+        assert_eq!(come(&was, &was, &entry(2, false)), was);
+        assert_eq!(come(&Files::new(), &Files::new(), &Files::new()), Files::new());
     }
     #[test]
     fn a_lock_that_names_a_path_or_no_hash_is_refused() {

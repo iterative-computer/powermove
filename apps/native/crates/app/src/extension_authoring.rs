@@ -6,7 +6,7 @@ use pm_builtins::{BUILTIN_PANELS, Builtins, is_protected_surface};
 use pm_compat_runner::{CompatRunner, ext_write, host::confined_definitions, manifest};
 use pm_ext_history::origin::{Origin, Runs};
 use pm_mcp::{effect::compile_program, extensions::ExtensionHost};
-use pm_protocol::definitions::DefinitionSnapshot;
+use pm_protocol::definitions::{DefinitionKind, DefinitionSnapshot};
 use pm_runtime_v8::{Evaluation, Ticket};
 use serde_json::Value;
 use std::{
@@ -405,9 +405,9 @@ fn activate(
             return Ok(Vec::new());
         }
         let id = manifest["id"].as_str().unwrap_or_default();
-        return confined_definitions(id, draft.files(), graph.runs(), CONFINED, &|kernel, host, record| {
-            crate::publish::mount_trial(kernel, host, record, CONFINED)
-        });
+        let mut found = started_confined(id, draft.files(), graph.runs())?;
+        found.retain(|definition| definition.kind == DefinitionKind::Effect);
+        return Ok(found);
     }
     if api < 4 {
         let installed = runner
@@ -453,6 +453,13 @@ fn activate(
     })();
     actor.shutdown();
     result
+}
+/// What the extension in `folder` registers when it runs as `runs` in the
+/// sandbox, apart from anything that is open.
+pub(crate) fn started_confined(id: &str, folder: &Path, runs: Runs) -> Result<Vec<DefinitionSnapshot>, String> {
+    confined_definitions(id, folder, runs, CONFINED, &|kernel, host, record| {
+        crate::publish::mount_trial(kernel, host, record, CONFINED)
+    })
 }
 /// What v4 surfaces registered for the renderer.
 pub(crate) fn registered(

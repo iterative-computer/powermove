@@ -78,14 +78,16 @@ impl Shared<'_> {
                 entry.set_hold(None);
                 continue;
             }
+            let from = registry.copy(self.id(), id.as_str()).and_then(|copy| copy.held.as_deref());
+            // A copy of what the library has is held, whichever version it is.
+            let kept = own && (from.is_some() || self.in_library(&registry, id, &entry.id));
             if let Some(earlier) = before.entries.get(id)
-                && (earlier.hold.is_some() || earlier.tree == entry.tree)
+                && (earlier.hold.is_some() || !kept && earlier.tree == entry.tree)
             {
                 entry.set_hold(earlier.hold);
                 continue;
             }
             let base = |commit: Option<ObjectId>| Some(Hold { base: commit.map(Sha1) });
-            let from = registry.copy(self.id(), id.as_str()).and_then(|copy| copy.held.as_deref());
             let hold = if let Some(from) = from.filter(|_| own) {
                 base(ObjectId::from_hex(from.as_bytes()).ok())
             } else {
@@ -93,7 +95,7 @@ impl Shared<'_> {
                 let workspace = link.map_or("", |link| link.workspace.as_str());
                 let line = if link.is_some() { history.line(&loaded.key, workspace)? } else { None };
                 match line {
-                    Some(_) if history.line_has(&loaded.key, workspace, entry.tree.0)? => None,
+                    Some(_) if !kept && history.line_has(&loaded.key, workspace, entry.tree.0)? => None,
                     Some(line) => {
                         let head = history.head(&loaded.key)?.map(|head| head.id);
                         base(match head {

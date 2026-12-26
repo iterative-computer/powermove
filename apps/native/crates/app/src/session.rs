@@ -180,6 +180,23 @@ struct CompositionView {
     timeline: Arc<pm_model::Value>,
     viewer: pm_model::Value,
 }
+impl CompositionView {
+    /// Shows a composition as it was left. Layers or Tracks is how the person
+    /// works, not a place in the composition: it stays as last chosen.
+    fn show(&self, ui: &mut pm_kernel::state::UiState) {
+        let mut timeline = self.timeline.as_object().cloned().unwrap_or_default();
+        match ui.timeline.get("mode") {
+            Some(mode) => {
+                timeline.insert("mode", mode.clone());
+            }
+            None => {
+                timeline.remove("mode");
+            }
+        }
+        ui.timeline = Arc::new(pm_model::Value::Object(timeline));
+        ui.viewer = self.viewer.clone();
+    }
+}
 
 thread_local! {
     /// The time of an input the app dispatches itself (MCP `computer_use_panel`),
@@ -2505,8 +2522,17 @@ impl Controller {
             let saved = self.composition_views.get(&key).cloned();
             let mut next = (*p).clone();
             let time = if let Some(saved) = saved {
-                next.ui_state.timeline = saved.timeline;
-                next.ui_state.viewer = saved.viewer;
+                saved.show(&mut next.ui_state);
+                if let Some(session) = &self.session {
+                    let _ = self.kernel.state_transaction(StateTransaction {
+                        ops: vec![StateOp::UiMerge {
+                            project: session.project.clone(),
+                            base: p.ui_state.clone(),
+                            next: next.ui_state.clone(),
+                        }],
+                        ..Default::default()
+                    });
+                }
                 saved.time
             } else {
                 0.
@@ -3487,40 +3513,39 @@ impl Controller {
         time: f64,
     ) -> Option<pm_kernel::Pending<Result<pm_kernel::state::StateAck, pm_kernel::KernelFailure>>>
     {
-        let (Some(s), Some(p)) = (&self.session, &self.published) else {
+        let (Some(s), Some(_)) = (&self.session, &self.published) else {
             return None;
         };
-        let mut ui = p.ui_state.clone();
-        // A project saved without viewer or transport state still records them.
-        for value in [&mut ui.transport, &mut ui.viewer] {
-            if !matches!(value, pm_model::Value::Object(_)) {
-                *value = pm_model::Value::Object(Default::default());
-            }
-        }
-        if let pm_model::Value::Object(m) = &mut ui.transport {
-            m.insert("time", pm_model::Value::from(time));
-            m.insert(
-                "playing",
-                pm_model::Value::from(
-                    self.viewer
-                        .as_ref()
-                        .and_then(|v| v.status().clock)
-                        .is_some_and(|c| c.state != TransportState::Stopped),
-                ),
-            );
-        }
-        if let pm_model::Value::Object(m) = &mut ui.viewer {
-            m.insert("zoom", pm_model::Value::from(self.view.zoom.unwrap_or(1.)));
-            m.insert("fit", pm_model::Value::from(self.view.zoom.is_none()));
-            m.insert(
-                "pan",
-                pm_model::Value::Array(vec![self.view.pan[0].into(), self.view.pan[1].into()]),
-            );
-        }
+        let mut transport = pm_model::Map::new();
+        transport.insert("time", pm_model::Value::from(time));
+        transport.insert(
+            "playing",
+            pm_model::Value::from(
+                self.viewer
+                    .as_ref()
+                    .and_then(|v| v.status().clock)
+                    .is_some_and(|c| c.state != TransportState::Stopped),
+            ),
+        );
+        let mut viewer = pm_model::Map::new();
+        viewer.insert("zoom", pm_model::Value::from(self.view.zoom.unwrap_or(1.)));
+        viewer.insert("fit", pm_model::Value::from(self.view.zoom.is_none()));
+        viewer.insert(
+            "pan",
+            pm_model::Value::Array(vec![self.view.pan[0].into(), self.view.pan[1].into()]),
+        );
+        // Only these members: the timeline, its header and the tools write
+        // the same entry, and `published` may not have their last write yet.
+        let ui = |transport, viewer| pm_kernel::state::UiState {
+            transport: pm_model::Value::Object(transport),
+            viewer: pm_model::Value::Object(viewer),
+            ..Default::default()
+        };
         Some(self.kernel.state_transaction(StateTransaction {
-            ops: vec![StateOp::Ui {
+            ops: vec![StateOp::UiMerge {
                 project: s.project.clone(),
-                next: ui,
+                base: ui(Default::default(), Default::default()),
+                next: ui(transport, viewer),
             }],
             ..Default::default()
         }))
@@ -3820,6 +3845,16 @@ impl Controller {
                     }
                     r
                 });
+                // A pull, a merge or a switch it quit in is no edit to ask about.
+                let whole = matches!(reply, ShellReply::RecoveryRequired { recovery: RecoveryResult::Recovered { truncated: false }, .. });
+                let profile = this.update(cx, |v, _| v.profile.clone()).ok();
+                let halfway = match (profile, path.clone()) {
+                    (Some(profile), Some(path)) if whole => {
+                        let look = move || crate::sharing::left_halfway(&profile, &path);
+                        cx.background_executor().spawn(async move { look() }).await
+                    }
+                    _ => false,
+                };
                 if let Some(recovery) = recovery {
                     let ticket = match reply {
                         ShellReply::RecoveryRequired { ticket, .. } => ticket.clone(),
@@ -3856,7 +3891,7 @@ impl Controller {
                         // the affected project stays strictly protected.
                         v.mcp.mark_window_recovering(window_key, project_id.clone(), name.clone());
                         // Mark the project while its question waits for the front.
-                        let hidden = !v.host.borrow().window.isKeyWindow();
+                        let hidden = !halfway && !v.host.borrow().window.isKeyWindow();
                         if hidden {
                             v.host.borrow().set_attention(true);
                         }
@@ -3864,8 +3899,8 @@ impl Controller {
                         // runs on an isolated profile, `PM_NATIVE_AUTO_RECOVER=1`)
                         // answer Recover themselves: nothing is lost and no one
                         // has to be at the window. Release builds always ask.
-                        let auto = cfg!(debug_assertions)
-                            && std::env::var_os("PM_NATIVE_AUTO_RECOVER").is_some()
+                        let unattended = cfg!(debug_assertions) && std::env::var_os("PM_NATIVE_AUTO_RECOVER").is_some();
+                        let auto = (halfway || unattended)
                             && recovery
                                 .alert
                                 .buttons
@@ -7255,6 +7290,24 @@ mod save_note_tests {
         // One bound a moment ago has none yet: the seek that restored it.
         assert_eq!(left_at(None, Some(12.)), 12.);
         assert_eq!(left_at(None, None), 0.);
+    }
+    /// Going back to a composition returns to its zoom and scroll, never to
+    /// the Layers | Tracks choice it was left in.
+    #[::core::prelude::v1::test]
+    fn a_composition_shown_again_keeps_the_mode_chosen_meanwhile() {
+        let v = |json: &str| pm_model::json::parse(json).unwrap();
+        let left = CompositionView {
+            time: 0.,
+            timeline: Arc::new(v(r#"{"mode":"layers","nativePps":80}"#)),
+            viewer: v(r#"{"zoom":2}"#),
+        };
+        let mut ui = pm_kernel::state::UiState {
+            timeline: Arc::new(v(r#"{"mode":"tracks","nativePps":120}"#)),
+            ..Default::default()
+        };
+        left.show(&mut ui);
+        assert_eq!(*ui.timeline, v(r#"{"mode":"tracks","nativePps":80}"#));
+        assert_eq!(ui.viewer, left.viewer);
     }
     #[::core::prelude::v1::test]
     fn ntsc_projects_get_the_exact_rate_the_viewer_needs() {

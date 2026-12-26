@@ -516,7 +516,8 @@ pub fn differences(old: &Value, new: &Value) -> Vec<String> {
 }
 
 impl State {
-    /// A person's next layer edit clears the marks until another agent edit.
+    /// A person's next layer edit clears the marks until another agent edit,
+    /// and so does another branch, a pull or an earlier version.
     pub(crate) fn follow_edits(&mut self, p: &Published) -> bool {
         let document = p.snapshot.doc_id;
         if self.edits_of != document {
@@ -538,6 +539,12 @@ impl State {
                     if matches!(change.cause, ChangeCause::Edit { .. } | ChangeCause::Write { .. })
                         && edits_layers(change) =>
                 {
+                    &mut self.person_at
+                }
+                Origin::Interface if matches!(change.cause, ChangeCause::Restore { .. }) => {
+                    if change.revision > self.person_at {
+                        self.turn = None;
+                    }
                     &mut self.person_at
                 }
                 _ => continue,
@@ -699,6 +706,46 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With another branch, a pull or an earlier version in the window, what
+    /// the turn began from says nothing any more.
+    #[test]
+    fn a_turns_marks_stay_with_what_it_worked_on() {
+        let base = json!({"id": "base", "type": "shape", "from": 0, "dur": 2, "on": true,
+            "d": {"shape": "rect", "w": 10, "h": 10}});
+        let desk = crate::parity_tests::Desk::new(crate::parity_tests::project(vec![base]));
+        let (kernel, project) = (desk.kernel(), desk.session.project.clone());
+        let mut state = State::default();
+        let writer = Writer { realm: 77, generation: 1 };
+        let agent = Caller { writer, origin: Origin::Agent };
+        let turn = |state: &mut State, name: &str| {
+            let rename = pm_kernel::Command::SetLayerName { layer_id: "base".into(), name: name.into() };
+            let edit = Call::Transact {
+                label: None,
+                body: pm_kernel::WriteBody::Commands(vec![rename]),
+                expected_revision: None,
+            };
+            let ack = kernel.call_blocking(&project, Request::new(agent, edit)).unwrap();
+            assert!(matches!(ack.reply, Reply::Applied { changed: true, .. }), "{:?}", ack.reply);
+            assert!(!state.follow_edits(&desk.published()), "the agent's own are for review");
+        };
+        let other = desk.published().snapshot.root().unwrap().to_value();
+        turn(&mut state, "Blue");
+        state.turn = Some((vec![writer], String::new(), Arc::default()));
+        let here = desk.published().snapshot.clone();
+        desk.call(Call::TakeShared {
+            file_project: None,
+            project: other,
+            label: pm_kernel::tx::SWITCHED.into(),
+            fonts: None,
+            expected_revision: here.revision,
+            expected_document: here.doc_id,
+        });
+        assert!(state.follow_edits(&desk.published()), "nothing here is the agent's");
+        // It works on here: read anew, from this branch's own steps.
+        turn(&mut state, "Red");
+        assert!(state.turn.is_none());
+    }
 
     fn piece(id: &str, from: f64, dur: f64, cuts: Value) -> Value {
         json!({"id": id, "type": "video", "from": from, "dur": dur,

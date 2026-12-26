@@ -35,7 +35,7 @@ pub use ask::{
 };
 pub use back::{Earlier, GoBack, WentBack};
 pub use branch::{Cross, Removed};
-pub use check::{Behind, Presence, State};
+pub use check::{Behind, Goes, Presence, State};
 pub use guest::{GuestChange, Settled};
 pub(crate) use lines::{author, fetch_line};
 pub(crate) use secrets::in_extension;
@@ -318,6 +318,9 @@ impl<'a> Shared<'a> {
             crate::library::note_workspaces(self.profile, &self.account.id, &all)?;
         }
         self.note_blocked(link, &refs)?;
+        let branch = self.history.branch()?;
+        let held: Vec<_> = refs.held.iter().map(|held| (held.id.as_str(), held.tree.0)).collect();
+        self.change_registry(|registry| Ok(registry.held_there(self.id(), branch.as_str(), &held)))?;
         // Versions made from here on say whose they are.
         self.history.update_sidecar(|kept| kept.me = Some(self.account.name.clone()))?;
         Ok(refs)

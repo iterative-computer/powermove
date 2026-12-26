@@ -11,6 +11,7 @@ import { idOf, invoiceSubscriptionId, liveSubscriptions, stripeClient, subscript
 import { storageLimit } from './workspace-plan';
 import type { Emit } from '../telemetry';
 import { putBack } from '../lapse';
+import { changed } from '../live';
 
 /* Trust: a workspace owns a Stripe customer only through the `stripe_customers` row the Worker wrote when it created
    that customer. client_reference_id, metadata and lookup keys are never trusted for ownership or plans. A plan is
@@ -44,6 +45,7 @@ export async function processEvent(data: Data, env: CloudflareBindings, event: S
     return { processed: true, workspaceId: done ?? null, owed: done ? await undoSeconds(tx, env, done) : [] };
   });
   if (result.processed) for (const item of pending) emit?.(item.event, item.who, item.properties);
+  if (result.workspaceId) changed({ workspace: result.workspaceId });
   await payBack(data, env, result.owed);
   if (result.workspaceId) await putBack(data, env, result.workspaceId);
   return result.processed;

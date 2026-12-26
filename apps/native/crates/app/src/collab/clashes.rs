@@ -10,7 +10,7 @@ use super::{
     conflict_sheet::{Between, Choices, Clash, Key, Side},
 };
 use crate::versions::{State, Versions};
-use pm_cloud_client::shared::Conflicts;
+use pm_cloud_client::shared::{Conflicts, lock::lists_together};
 use pm_kernel::{
     project_changes::{About, Change, Kind, Shows},
     project_merge::{self, Choice},
@@ -34,19 +34,20 @@ pub(super) struct Naming<'a> {
     pub branches: Option<[String; 2]>,
 }
 impl Naming<'_> {
-    /// Both sides of a clash whose file `authors` changed last: branches are
+    /// Both sides of a clash in a file that `authors` changed: branches are
     /// nobody's.
-    fn of(&self, authors: &[Option<String>; 2]) -> [Whose; 2] {
+    fn of(&self, authors: &[Vec<String>; 2]) -> [Whose; 2] {
         if let Some(branches) = &self.branches {
             return branches.clone().map(|called| Whose { people: vec![], called });
         }
         let me: Vec<Person> = self.me.iter().cloned().collect();
         let own = Whose { people: me.clone(), called: "You".into() };
-        let theirs = authors[1].as_ref();
-        if let Some(one) = theirs.and_then(|name| self.by.iter().find(|one| one.name == *name)) {
-            return [own, Whose { people: vec![one.clone()], called: one.name.clone() }];
+        let theirs = &authors[1];
+        let people: Vec<Person> = theirs.iter().filter_map(|name| self.by.iter().find(|one| one.name == *name)).cloned().collect();
+        if !people.is_empty() {
+            return [own, Whose { called: called(&people), people }];
         }
-        let mine = theirs.is_some_and(|name| self.me.as_ref().is_some_and(|me| me.name == *name));
+        let mine = self.me.as_ref().is_some_and(|me| theirs.contains(&me.name));
         if mine {
             return [Whose { called: "This Mac".into(), ..own }, Whose { people: me, called: "Your Other Mac".into() }];
         }
@@ -60,7 +61,7 @@ impl Naming<'_> {
 pub struct Asks {
     clashes: Vec<Clash>,
     /// Who changed the file of each last, on either side.
-    authors: Vec<[Option<String>; 2]>,
+    authors: Vec<[Vec<String>; 2]>,
     whose: Vec<[Whose; 2]>,
     chosen: Vec<Option<Side>>,
     between: Option<Between>,
@@ -68,7 +69,7 @@ pub struct Asks {
     pub heading: Option<&'static str>,
 }
 impl Asks {
-    pub(super) fn new(clashes: Vec<Clash>, authors: Vec<[Option<String>; 2]>) -> Self {
+    pub(super) fn new(clashes: Vec<Clash>, authors: Vec<[Vec<String>; 2]>) -> Self {
         let whose = vec![Default::default(); clashes.len()];
         Self { chosen: vec![None; clashes.len()], whose, authors, clashes, ..Self::default() }
     }
@@ -78,7 +79,7 @@ impl Asks {
     pub(super) fn name(&mut self, naming: &Naming) {
         self.whose = self.authors.iter().map(|authors| naming.of(authors)).collect();
         let names: Vec<String> = naming.by.iter().map(|one| one.name.clone()).collect();
-        self.between = Some(Between::people(&names));
+        self.between = Some(naming.branches.as_ref().map_or_else(|| Between::people(&names), Between::branches));
         self.heading = naming.branches.is_some().then_some("Both changed");
     }
     /// The next one nothing was chosen for, from the `at`th on.
@@ -195,16 +196,21 @@ pub(super) fn together(versions: &Versions, history: &ProjectHistory, two: Two, 
     };
     let clashes = asking::clashes(&conflicts);
     let ids: Vec<Vec<String>> = clashes.iter().map(project_ids).collect();
-    // Who changed each file last on either side.
+    // Who changed each file on either side.
     let made = [two.ours.1, two.theirs.1].map(|to| if clashes.is_empty() { BTreeMap::new() } else { history.authors(two.base, to).unwrap_or_default() });
     let author = |ids: &Vec<String>| {
         let file = ids.first().and_then(|id| Some(&conflicts.project.iter().find(|one| one.id == *id)?.file));
-        [0, 1].map(|side| made[side].get(file?).cloned())
+        [0, 1].map(|side| file.and_then(|file| made[side].get(file)).cloned().unwrap_or_default())
     };
     let authors = ids.iter().map(author).collect();
     let all = |choice: &Choice| -> Result<State, String> {
         let choices = conflicts.project.iter().map(|one| (one.id.clone(), choice.clone())).collect();
-        Ok(State::Files(Arc::new(merged(&choices)?.files)))
+        let mut files = merged(&choices)?.files;
+        let [base, ours, theirs] = three.each_ref().map(|files| &**files);
+        // What comes in is the other side's.
+        let sides = if *choice == Choice::Ours { [base, ours, theirs] } else { [base, theirs, ours] };
+        files.extend(lists_together(sides).map_err(|e| e.to_string())?);
+        Ok(State::Files(Arc::new(files)))
     };
     let (with_ours, with_theirs) = (all(&Choice::Ours)?, all(&Choice::Theirs)?);
     let of = [two.ours.0, two.theirs.0];
@@ -230,14 +236,14 @@ fn shown(versions: &Versions, three: &[Arc<Files>; 3], clashes: &[Clash], ids: &
             Some(other) => {
                 let changes = versions.changes(&kept, other)?;
                 // The one of them that is seen best stands for it.
-                compared::sorted(changes.into_iter().map(|change| Item::new(change, None, false)).collect()).into_iter().next()
+                compared::sorted(changes.into_iter().map(|change| Item::new(change, vec![], false)).collect()).into_iter().next()
             }
             None => None,
         };
         items.push(match best {
             Some(item) => Item { of: Some([Some(kept.clone()), other]), ..item },
             // No picture shows it: the pair is its two values.
-            None => Item { of: Some([None, None]), ..Item::new(said_only(clash), None, false) },
+            None => Item { of: Some([None, None]), ..Item::new(said_only(clash), vec![], false) },
         });
     }
     Ok(items)
@@ -284,10 +290,10 @@ pub(super) fn made_up(conflicts: &Conflicts, theirs: Option<&String>) -> (Asks, 
         (change.about, change.spans, change.shows) = (About::Layer, [Some([2., 8.]); 2], Shows::Picture);
         change.layer_type = Some(if name == "Logo" { "image" } else { "text" }.into());
         (change.id, change.name) = (name.into(), name.into());
-        Item::new(change, None, false)
+        Item::new(change, vec![], false)
     };
     let items = clashes.iter().map(item).collect();
-    let authors = vec![[None, theirs.cloned()]; clashes.len()];
+    let authors = vec![[vec![], theirs.cloned().into_iter().collect()]; clashes.len()];
     (Asks::new(clashes, authors), items)
 }
 
@@ -311,10 +317,33 @@ pub(super) mod tests {
     }
     /// `n` clashes of Robin, whose Mac this is, and Ana.
     pub fn asks(n: usize) -> (Asks, Vec<Item>) {
-        let mut asks = Asks::new((0..n).map(clash).collect(), vec![[None, Some("Ana".into())]; n]);
+        let mut asks = Asks::new((0..n).map(clash).collect(), vec![[vec![], vec!["Ana".into()]]; n]);
         asks.name(&Naming { me: Some(person("Robin")), by: &[person("Ana")], branches: None });
-        let item = |n| Item::new(Change { name: format!("Layer {n}"), ..said_only(&clash(n)) }, None, false);
+        let item = |n| Item::new(Change { name: format!("Layer {n}"), ..said_only(&clash(n)) }, vec![], false);
         (asks, (0..n).map(item).collect())
+    }
+    /// A branch can differ from Main in nothing but the version of an extension
+    /// it holds.
+    #[test]
+    fn a_version_a_branch_holds_comes_in_like_any_change() {
+        use crate::versions::tests::{opened, titles};
+        let dir = tempfile::tempdir().unwrap();
+        let (_actor, versions) = opened(dir.path(), &titles("Hello"));
+        let head = versions.history().head().unwrap().unwrap();
+        let holds = |tree: u8, held: serde_json::Value| {
+            let entry = serde_json::json!({"id": "deep-glow", "tree": format!("{tree:040x}"), "held": held});
+            let list = serde_json::json!({"extensions": {"ext_0b7d9ad2-58a5-4b9c-8f1a-000000000001": entry}});
+            let mut files = (*versions.files(&State::Version(head)).unwrap()).clone();
+            files.insert("extensions.lock".into(), list.to_string().into_bytes());
+            State::Files(Arc::new(files))
+        };
+        let base = serde_json::json!({"base": null});
+        let come = |ours: State, theirs: State| {
+            let come = together(&versions, versions.history(), Two { base: Some(head), ours: (ours, head), theirs: (theirs, head) }, None).unwrap();
+            [come.theirs, come.ours].map(|changes| changes.into_iter().map(|change| change.line).collect::<Vec<_>>())
+        };
+        assert_eq!(come(State::Version(head), holds(2, base.clone())), [vec!["Deep Glow added".to_owned()], vec![]]);
+        assert_eq!(come(holds(3, base.clone()), holds(2, base)), [["Deep Glow updated"], ["Deep Glow updated"]]);
     }
     #[test]
     fn nothing_is_chosen_until_it_is_pressed_and_every_one_is_asked() {
@@ -353,18 +382,19 @@ pub(super) mod tests {
         assert!(kept.0.is_empty());
     }
     #[test]
-    fn each_side_is_named_after_whoever_made_it() {
+    fn each_side_is_named_after_everybody_who_made_it() {
         let (robin, ana, kit) = (person("Robin"), person("Ana"), person("Kit"));
         let by = [ana, kit];
         let mut naming = Naming { me: Some(robin), by: &by, branches: None };
-        let called = |naming: &Naming, ours: Option<&str>, theirs: Option<&str>| {
-            naming.of(&[ours, theirs].map(|name| name.map(str::to_owned))).map(|whose| (whose.called, whose.people.len()))
+        let called = |naming: &Naming, ours: &[&str], theirs: &[&str]| {
+            naming.of(&[ours, theirs].map(|names| names.iter().map(|name| name.to_string()).collect())).map(|whose| (whose.called, whose.people.len()))
         };
         let is = |a: &str, n, b: &str, m| [(a.to_owned(), n), (b.to_owned(), m)];
-        assert_eq!(called(&naming, None, Some("Kit")), is("You", 1, "Kit", 1));
-        assert_eq!(called(&naming, None, Some("Robin")), is("This Mac", 1, "Your Other Mac", 1));
-        assert_eq!(called(&naming, None, None), is("You", 1, "Ana and Kit", 2));
+        assert_eq!(called(&naming, &[], &["Kit"]), is("You", 1, "Kit", 1));
+        assert_eq!(called(&naming, &[], &["Kit", "Robin", "Ana"]), is("You", 1, "Kit and Ana", 2));
+        assert_eq!(called(&naming, &[], &["Robin"]), is("This Mac", 1, "Your Other Mac", 1));
+        assert_eq!(called(&naming, &[], &[]), is("You", 1, "Ana and Kit", 2));
         naming.branches = Some(["Main".into(), "Warm Evening".into()]);
-        assert_eq!(called(&naming, Some("Ana"), Some("Nobody")), is("Main", 0, "Warm Evening", 0));
+        assert_eq!(called(&naming, &["Ana"], &["Nobody"]), is("Main", 0, "Warm Evening", 0));
     }
 }

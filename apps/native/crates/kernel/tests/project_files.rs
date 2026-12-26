@@ -4,7 +4,7 @@
 //! new id in the file at its next save. Synthetic fixtures only.
 mod common;
 use common::TempDir;
-use pm_kernel::project_files::{ProjectFileSeen, ProjectFiles, Seen, SharedProjectFiles};
+use pm_kernel::project_files::{Finds, ProjectFileSeen, ProjectFiles, Seen, SharedProjectFiles};
 use pm_kernel::{persistence::DiskFormat, session::*, *};
 use pm_model::Value;
 use std::collections::BTreeMap;
@@ -19,6 +19,8 @@ struct Keeper {
     seen: Mutex<Vec<ProjectFileSeen>>,
     /// What each project uses.
     extensions: Mutex<BTreeMap<String, Value>>,
+    /// Which originals its projects find.
+    finds: Finds,
 }
 impl ProjectFiles for Keeper {
     fn identify(&self, path: &Path, id: &str) -> String {
@@ -33,6 +35,9 @@ impl ProjectFiles for Keeper {
     fn extensions(&self, project: &str, _: u64, document: &pm_model::Document) -> Option<Value> {
         assert!(document.root().is_some());
         self.extensions.lock().unwrap().get(project).cloned()
+    }
+    fn finds(&self, _: &Path, _: &str) -> Finds {
+        self.finds.clone()
     }
     fn seen(&self, file: ProjectFileSeen) {
         self.seen.lock().unwrap().push(file);
@@ -375,4 +380,32 @@ fn a_crash_around_a_save_that_gives_an_id_loses_nothing() {
             }
         }
     }
+}
+
+/// In a shared project an original can be on another Mac, whatever is thought
+/// to be here.
+#[test]
+fn an_original_that_is_not_on_this_mac_holds_up_no_save() {
+    use sha2::Digest as _;
+    let root = TempDir::new("project-files-original");
+    let keeper = Keeper { finds: Finds::OriginalsBut(Default::default()), ..Default::default() };
+    let mut k = kernel(&root.0, &Arc::new(keeper));
+    let (gone, here) = ("a".repeat(64), format!("{:x}", sha2::Sha256::digest(b"here")));
+    std::fs::create_dir_all(root.path("media/retained")).unwrap();
+    std::fs::write(root.path("media/retained").join(&here), "here").unwrap();
+    let mut project = serde_json::from_str::<serde_json::Value>(&pm_model::json::to_canonical_string(&value())).unwrap();
+    for (id, sha256) in [("gone", &gone), ("here", &here)] {
+        project["assets"][id] = serde_json::json!({ "id": id, "name": id, "kind": "video", "originalVersion": id });
+        project["nativeMediaVersions"]["originals"][id] =
+            serde_json::json!({ "sha256": sha256, "length": 4, "mime": "video/mp4" });
+    }
+    project["nativeMediaVersions"]["version"] = 1.into();
+    project["nativeMediaVersions"]["baselines"] = serde_json::json!({});
+    project["nativeMediaVersions"]["owners"] = serde_json::json!({});
+    std::fs::write(root.path("one.pmv"), project.to_string()).unwrap();
+    let s = reopen(&mut k, "p", root.path("one.pmv"));
+    rename(&mut k, &s, "Two", Origin::Interface);
+    k.shell(ShellCall::Save(s.clone())).unwrap();
+    let media = k.project("p").unwrap().store().media();
+    assert_eq!(["gone", "here"].map(|id| media.get(id).is_some()), [false, true]);
 }

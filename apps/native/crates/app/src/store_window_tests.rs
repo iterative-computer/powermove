@@ -2618,7 +2618,7 @@ fn an_extension_made_here_with_the_same_id_is_not_the_listing_and_blocks_install
         .unwrap_or_default();
     assert_eq!(
         message,
-        "Soft Glow can’t be installed beside the Soft Glow you made on this Mac. Delete yours in Settings › Extensions first."
+        "Soft Glow can’t be installed beside the Soft Glow you made on this Mac. Delete yours in Settings › Mods & Extensions first."
     );
 }
 

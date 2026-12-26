@@ -103,6 +103,7 @@ pub static PROJECT: Record = Record {
         ("media", Mac),
         // Which versions of its history it holds here.
         ("pulled", Mac),
+        ("merged", Mac),
         ("restored", Mac),
         // Which versions of its extensions it loads.
         ("loads", Mac),
@@ -531,6 +532,8 @@ static CONTENT: Record = Record {
         ("sourceTime", Prop),
         ("embeddedAudio", Share),
         ("audioMuted", Share),
+        // The layer its sound was put on.
+        ("detachedAudio", Share),
         ("audioGain", Prop),
         ("audioFadeIn", Prop),
         ("audioFadeOut", Prop),

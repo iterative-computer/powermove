@@ -1,5 +1,5 @@
 //! What a push sends of a history and a pull adds to it.
-use crate::{Author, BEFORE_SHARE, Error, Files, LIMITS, ObjectId, ProjectHistory, Result, Sidecar, Version, past::{commit_for, stands_for}, storage};
+use crate::{Author, BEFORE_SHARE, Error, Files, LIMITS, ObjectId, ProjectHistory, Result, Sidecar, Version, past::{Past, commit_for, stands_for}, storage};
 use pm_ext_history::repo::Repo;
 use pm_model::shared_tree::LOCKS;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -58,14 +58,21 @@ impl ProjectHistory {
         let (head, sent) = (self.head()?, self.sent()?);
         let unsent = repo.since_in_order(head, sent)?;
         // What was undone and pulled again: they come to what everyone has.
-        // That another branch was merged is still news, whatever came of it.
+        // That another branch was merged, or that this was undone, is still
+        // news, whatever came of it.
         if let (Some(head), Some(sent)) = (head, sent)
             && repo.version(head)?.tree == repo.version(sent)?.tree
         {
+            let past = Past::of(&repo)?;
+            let (mut without, said) = (past.without(head)?, past.without(sent)?);
             let mut merged = false;
-            for id in &unsent {
+            for id in unsent.iter().filter(|id| !without.contains_key(*id)) {
                 merged |= repo.parents(*id)?.iter().skip(1).any(|parent| unsent.contains(parent));
             }
+            // Nobody has to hear of a merge undone that they never had.
+            let known = past.all([sent])?;
+            without.retain(|merge, _| known.contains(merge) || said.contains_key(merge));
+            merged |= !unsent.is_empty() && without != said;
             return Ok((0, merged));
         }
         let mut changes = 0;
@@ -145,7 +152,8 @@ impl ProjectHistory {
             return Ok(head);
         }
         let tree = repo.version(head)?.tree;
-        let one = commit_for(&repo, Some(head), tree, cloud.as_slice(), author, message)?;
+        let without = Past::of(&repo)?.without(head)?;
+        let one = commit_for(&repo, &[head], tree, cloud.as_slice(), author, message, without)?;
         repo.flush(tree, Some(head), one)?;
         self.note_said(one, &self.said_in(&repo, head)?)?;
         repo.point(&main, one, Some(head))?;
@@ -158,7 +166,8 @@ impl ProjectHistory {
         let _held = self.lock()?;
         let repo = self.existing()?;
         let tree = repo.version(from)?.tree;
-        let one = commit_for(&repo, Some(from), tree, &[], author, message)?;
+        let without = Past::of(&repo)?.without(from)?;
+        let one = commit_for(&repo, &[from], tree, &[], author, message, without)?;
         repo.flush(tree, Some(from), one)?;
         Ok(one)
     }

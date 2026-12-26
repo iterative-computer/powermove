@@ -23,8 +23,8 @@
     { "name": "RL_STORE", "type": "ratelimit", "namespace_id": "5", "simple": { "limit": 1200, "period": 60 } },
     { "name": "RL_SYNC", "type": "ratelimit", "namespace_id": "6", "simple": { "limit": 1200, "period": 60 } }
   ] },
-  "durable_objects": { "bindings": [{ "name": "AERO_CALLS", "class_name": "AeroCall" }] },
-  "migrations": [{ "tag": "aero-calls", "new_sqlite_classes": ["AeroCall"] }],
+  "durable_objects": { "bindings": [{ "name": "AERO_CALLS", "class_name": "AeroCall" }, { "name": "LIVE", "class_name": "Live" }] },
+  "migrations": [{ "tag": "aero-calls", "new_sqlite_classes": ["AeroCall"] }, { "tag": "live", "new_sqlite_classes": ["Live"] }],
   // Which version answered: /health says it, for `bun run mail:check`.
   "version_metadata": { "binding": "VERSION" },
   "triggers": { "crons": ["0 */6 * * *"] },

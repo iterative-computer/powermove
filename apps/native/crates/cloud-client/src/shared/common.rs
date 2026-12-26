@@ -7,7 +7,7 @@ use super::{
 use crate::Result;
 use pm_ext_history::ObjectId;
 use pm_kernel::project_merge;
-use pm_project_history::{Common, Files};
+use pm_project_history::{Common, Files, Side, With, Without};
 use pm_text::project_fonts::{self, FontsLock};
 
 impl Shared<'_> {
@@ -15,27 +15,47 @@ impl Shared<'_> {
     /// started again in between. Where each had the other's merged before
     /// there are several, and what they have in common may not be here: then
     /// one is made of what is known, which stays on this Mac and which nothing
-    /// names.
-    pub(super) fn base(&self, ours: ObjectId, theirs: ObjectId) -> Result<Option<ObjectId>> {
-        let Common { here, gone } = self.history.common(ours, theirs)?;
-        if here.len() < 2 && gone.is_none() {
-            return Ok(here.first().copied());
+    /// names. With it, what the two are without once they are merged.
+    pub(super) fn base(&self, ours: &Side, theirs: &Side, with: With) -> Result<(Option<ObjectId>, Without)> {
+        let Common { here, less, without, gone } = self.history.common(ours, theirs, with)?;
+        if here.len() < 2 && less.is_empty() && gone.is_none() {
+            return Ok((here.first().copied(), without));
         }
-        let sides = [&self.history.files(ours)?, &self.history.files(theirs)?];
-        let made = |files, from: &[ObjectId]| self.history.commit_merge(files, from, None, &self.author(), "Both have");
+        let sides = [&self.history.files(ours.version)?, &self.history.files(theirs.version)?];
+        let made = |files, from: &[ObjectId], without| {
+            self.history.commit_merge(files, from, None, without, &self.author(), "Both have")
+        };
         let mut base = None;
-        for next in here {
+        for mut next in here {
+            if let Some(less) = less.get(&next) {
+                let (mut files, mut side) = (self.history.files(next)?, self.history.side(next)?);
+                for merge in less {
+                    let said = [ours, theirs].into_iter().find_map(|side| side.without.get(merge));
+                    side.without.entry(*merge).or_insert_with(|| said.cloned().unwrap_or_default());
+                    if !self.history.has(*merge)? {
+                        // What it brought shows only in what undoing it took
+                        // away, among what else was changed then.
+                        let undid = self.history.files(self.history.undid([ours, theirs], *merge)?)?;
+                        files = alike(&Files::new(), &files, &undid, sides)?;
+                        continue;
+                    }
+                    let before = self.files_or_none(self.history.version(*merge)?.parent)?;
+                    files = self.both(&self.history.files(*merge)?, &files, &before, sides)?;
+                }
+                next = made(files, &[next], side.without)?;
+            }
             base = Some(match base {
                 Some(base) => {
-                    let was = self.files_or_none(self.base(base, next)?)?;
+                    let (was, without) = self.base(&self.history.side(base)?, &self.history.side(next)?, With::Branch)?;
+                    let was = self.files_or_none(was)?;
                     let files = self.both(&was, &self.history.files(base)?, &self.history.files(next)?, sides)?;
-                    made(files, &[base, next])?
+                    made(files, &[base, next], without)?
                 }
                 None => next,
             });
         }
         let Some(mut gone) = gone else {
-            return Ok(base);
+            return Ok((base, without));
         };
         // The same whoever merges.
         gone.sort();
@@ -54,7 +74,8 @@ impl Shared<'_> {
             [(_, one), (_, other)] => alike(&was, one, other, sides)?,
             _ => unreachable!("two sides"),
         };
-        Ok(Some(made(files, base.as_slice())?))
+        let known = base.map(|base| self.history.side(base)).transpose()?.map(|base| base.without);
+        Ok((Some(made(files, base.as_slice(), known.unwrap_or_default())?), without))
     }
     fn files_or_none(&self, version: Option<ObjectId>) -> Result<Files> {
         Ok(version.map(|version| self.history.files(version)).transpose()?.unwrap_or_default())

@@ -273,6 +273,29 @@ pub(crate) fn folder(profile: &Path, id: &str) -> Option<PathBuf> {
     pm_ext_history::folders(&crate::extensions::roots(profile)).remove(id)
 }
 
+/// What a version is said to be when nothing here says who brought it: a
+/// workspace's own commits name nobody, and no time.
+pub(crate) const FROM_A_WORKSPACE: &str = "From a workspace";
+/// The versions of `log` that changed files. What a workspace's own commit
+/// holds is listed as the version that brought it here, which does say who
+/// and when.
+pub(crate) fn that_changed<'a>(
+    history: &'a History,
+    key: &'a str,
+    log: &'a [pm_ext_history::Version],
+) -> impl Iterator<Item = &'a pm_ext_history::Version> {
+    let unchanged = |version: &pm_ext_history::Version| {
+        version
+            .parent
+            .and_then(|parent| history.version(key, parent).ok())
+            .is_some_and(|parent| parent.tree == version.tree && parent.time != 0)
+    };
+    let brought = |version: &pm_ext_history::Version| {
+        version.time == 0 && log.iter().any(|x| x.parent == Some(version.id) && x.tree == version.tree)
+    };
+    log.iter().filter(move |version| !unchanged(version) && !brought(version))
+}
+
 /// Extension `id`'s versions, newest first, for Settings › Extensions ›
 /// History: what each was, who made it and when (milliseconds), and the
 /// release whose files it is. A version that changed no files (a link to the
@@ -285,19 +308,7 @@ pub(crate) fn versions(profile: &Path, id: &str) -> serde_json::Value {
     let key = pm_ext_history::key(&folder, id);
     let releases = history.release_trees(&key).unwrap_or_default();
     let log = history.log(&key, SHOWN).unwrap_or_default();
-    let unchanged = |version: &pm_ext_history::Version| {
-        version
-            .parent
-            .and_then(|parent| history.version(&key, parent).ok())
-            // A workspace's own commits say neither who nor when: the one that
-            // brought it here does, and is listed for it.
-            .is_some_and(|parent| parent.tree == version.tree && parent.time != 0)
-    };
-    let brought = |version: &pm_ext_history::Version| {
-        version.time == 0 && log.iter().any(|x| x.parent == Some(version.id) && x.tree == version.tree)
-    };
-    log.iter()
-        .filter(|version| !unchanged(version) && !brought(version))
+    that_changed(&history, &key, &log)
         .enumerate()
         .map(|(at, version)| {
             let names = releases.get(&version.tree);
@@ -305,7 +316,7 @@ pub(crate) fn versions(profile: &Path, id: &str) -> serde_json::Value {
             // (`handle/id 1.0.0`).
             let summary = match names.and_then(newest) {
                 Some(release) if !version.local => format!("Released {release}"),
-                _ if version.time == 0 => "From a workspace".to_owned(),
+                _ if version.time == 0 => FROM_A_WORKSPACE.to_owned(),
                 _ => version.message.lines().next().unwrap_or_default().to_owned(),
             };
             serde_json::json!({

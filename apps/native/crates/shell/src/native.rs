@@ -22,7 +22,7 @@ mod probes;
 #[doc(hidden)]
 pub use probes::{
     ToolbarControlProbe, ToolsGeometry, capture_agent_picker, check_palette_typing,
-    click_toolbar_item, glass_bar_centring, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
+    click_toolbar_item, glass_bar_centring, glass_bar_retitled, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
 };
 use coedit_presence::CoeditPresence;
 pub use flowchart::FlowchartRow;

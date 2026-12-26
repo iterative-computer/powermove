@@ -74,15 +74,28 @@ pub fn question_card(item_id: &str, title: &str, detail: &str, reason: &str) -> 
     let clipped: String = detail.chars().take(2000).collect();
     let longest = clipped.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(3.max(longest + 1));
-    let suffix = if detail.chars().count() > 2000 {
-        "…"
-    } else {
-        ""
+    let more = if detail.chars().count() > 2000 { "…" } else { "" };
+    // With nothing to show, no empty box.
+    let detail = match clipped.trim() {
+        "" => String::new(),
+        _ => format!("\n\n{fence}\n{clipped}{more}\n{fence}"),
     };
     let reason = if reason.is_empty() {
         String::new()
     } else {
         format!("\n\n{}", reason.chars().take(600).collect::<String>())
     };
-    json!({"kind":"question","itemId":item_id,"transport":"reply","blocking":true,"questions":[{"id":"decision","header":"Approval needed","question":format!("{title}\n\n{fence}\n{clipped}{suffix}\n{fence}{reason}"),"options":[{"label":"Allow once","description":""},{"label":"Allow for this run","description":"Don’t ask again until this run ends"},{"label":"Deny","description":""}],"allowOther":true,"secret":false}]})
+    json!({"kind":"question","itemId":item_id,"transport":"reply","blocking":true,"questions":[{"id":"decision","header":"Approval needed","question":format!("{title}{detail}{reason}"),"options":[{"label":"Allow once","description":""},{"label":"Allow for this run","description":"Don’t ask again until this run ends"},{"label":"Deny","description":""}],"allowOther":true,"secret":false}]})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_question_has_a_box_only_for_something_to_show() {
+        let asked = |detail| question_card("1", "Push?", detail, "")["questions"][0]["question"].clone();
+        assert_eq!(asked(""), "Push?");
+        assert_eq!(asked("git push"), "Push?\n\n```\ngit push\n```");
+    }
 }

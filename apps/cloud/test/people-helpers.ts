@@ -8,7 +8,7 @@ import { personKeys, publishers, subscriptions, workspaces } from '../src/db/sch
 import { eq } from 'drizzle-orm';
 import { test } from 'bun:test';
 import { withData } from './db';
-import { makeEnv } from './env';
+import { afterwards, makeEnv } from './env';
 import { loopsOf } from './loops';
 import { seedSession } from './helpers';
 
@@ -30,9 +30,9 @@ export type Mac = Awaited<ReturnType<typeof mac>> & { id: string };
 export type Someone = Awaited<ReturnType<Awaited<ReturnType<typeof cloud>>['someone']>>;
 /** The server with people to sign in: `call` answers `[status, body]`. */
 export async function cloud(data: Data, perRequest: () => Data = () => data) {
-  const env = makeEnv(data), app = createApp({ data: perRequest }), outbox = loopsOf(env).outbox;
+  const env = makeEnv(data), app = createApp({ data: perRequest }), outbox = loopsOf(env).outbox, { ctx, done } = afterwards();
   const request = async (headers: Record<string, string>, method: string, path: string, body?: unknown): Promise<[number, any]> => {
-    const res = await app.request(path, { method, headers: { ...headers, 'Content-Type': 'application/json' }, ...(body !== undefined && { body: JSON.stringify(body) }) }, env);
+    const res = await app.request(path, { method, headers: { ...headers, 'Content-Type': 'application/json' }, ...(body !== undefined && { body: JSON.stringify(body) }) }, env, ctx);
     const text = await res.text();
     return [res.status, text ? JSON.parse(text) : null];
   };
@@ -43,7 +43,7 @@ export async function cloud(data: Data, perRequest: () => Data = () => data) {
     await data.db.insert(publishers).values({ handle: `${name}-h`, userId: session.id });
     if (options.plan) await subscribe(session.id, options.plan, session.workspaceId);
     const [own] = await data.db.select().from(workspaces).where(eq(workspaces.defaultOf, session.id));
-    const keyId = options.keyless ? '' : (await data.db.insert(personKeys).values({ userId: session.id, name: `${name}'s Mac`, publicKey: key.publicKey, syncKey: key.syncKey, usableAt: new Date(Date.now() - 1000) }).returning())[0]!.id;
+    const keyId = options.keyless ? '' : (await data.db.insert(personKeys).values({ userId: session.id, sessionId: session.sessionId, name: `${name}'s Mac`, publicKey: key.publicKey, syncKey: key.syncKey, usableAt: new Date(Date.now() - 1000) }).returning())[0]!.id;
     const call = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => request({ ...session.headers, ...headers }, method, path, body);
     /** The header a yes to `action` on `subject` travels in, signed on `by`. */
     const proof = async (action: PersonAction, subject: PersonSubject, by: Mac = { ...key, id: keyId }) => {
@@ -86,7 +86,7 @@ export async function cloud(data: Data, perRequest: () => Data = () => data) {
     id: `sub_${workspaceId}`, userId, workspaceId, stripeCustomerId: `cus_${workspaceId}`, stripePriceId: 'price', plan, status: 'active',
     currentPeriodStart: new Date(Date.now() - 86400000), currentPeriodEnd: new Date(Date.now() + 86400000), stripeUpdatedAt: new Date(),
   });
-  return { env, outbox, request, someone };
+  return { env, outbox, request, someone, done };
 }
 /** A rule for every workspace alike: once in the one made with someone's account, and once in another. */
 export const each = (rule: string, run: (data: Data, another: boolean) => Promise<void>) => {
