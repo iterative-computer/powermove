@@ -133,7 +133,9 @@ fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
     let finishing = share == Some(100);
     let verb = match ask {
         Ask::Push { .. } => "Pushing",
-        Ask::Pull(_) | Ask::Receive(..) | Ask::Finish => "Pulling",
+        Ask::Pull(_) | Ask::Receive(..) => "Pulling",
+        // It may be a pull, a merge or a switch.
+        Ask::Finish => "Finishing",
         Ask::Render(_) => "Asking",
         Ask::Merge { .. } => "Merging",
         Ask::GoBack(to) if to.to.is_some() => "Restoring",
@@ -677,7 +679,7 @@ impl Controller {
         }
         self.show_sync(cx);
     }
-    /// A pull stopped halfway and couldn't be finished either.
+    /// A pull, a merge or a switch stopped halfway and couldn't be finished either.
     fn ask_to_finish(&mut self, why: String, cx: &mut Context<Self>) {
         // Nobody can tell what would be left out.
         let unread = why == pm_project_history::Error::PullUnreadable.to_string();
@@ -685,7 +687,12 @@ impl Controller {
             true => "What is left of it can’t be read. Your file is as you saved it. To go on, save it as another file.".to_owned(),
             false => format!("{why} Try again, or leave it out: the project stays as it was before it."),
         };
-        let mut words = Words::new("The Last Pull Didn’t Finish", text);
+        let history = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published));
+        let title = match history.and_then(|history| history.pull().ok()?) {
+            Some(pull) if pull.brought.changes == 0 && pull.cloud.is_none() => format!("“{}” Didn’t Finish", pull.label),
+            _ => "The Last Pull Didn’t Finish".into(),
+        };
+        let mut words = Words::new(&title, text);
         let (again, instead) = (("Try Again", Goes::Again), if unread { ("Save As…", Goes::SaveAs) } else { ("Leave It Out", Goes::Without) });
         // What gets the person on is the button that leads.
         let (yes, other) = if unread { (instead, again) } else { (again, instead) };

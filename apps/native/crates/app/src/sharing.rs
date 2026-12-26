@@ -765,7 +765,7 @@ impl Controller {
                 // It stays, and says so.
                 Err(why) => return Some(Left { here: true, stuck: Some(why.to_string()) }),
             };
-            let why = pull.failure().unwrap_or("The pull didn’t finish.").to_owned();
+            let why = pull.failure().unwrap_or("Powermove quit while it was being done.").to_owned();
             Some(Left { here: pm_cloud_client::shared::left_here(&pull), stuck: pull.stuck().then_some(why) })
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
