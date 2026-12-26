@@ -5,7 +5,7 @@ use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearanceCustomization,
     NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSButtonCell, NSColor, NSEventModifierFlags,
-    NSModalResponse, NSWindow,
+    NSModalResponse, NSTintProminence, NSWindow,
 };
 use objc2_foundation::{NSArray, NSString};
 
@@ -165,8 +165,10 @@ impl<A: Clone + 'static> Alert<A> {
             button.setKeyEquivalentModifierMask(modifiers);
             button.setHasDestructiveAction(b.destructive);
             if b.destructive && dark {
-                // Its red words on a dim red can hardly be read there.
+                // Its red words on a dim red can hardly be read there: white
+                // on the whole red, as a primary button's tint is.
                 button.setBezelColor(Some(&NSColor::systemRedColor()));
+                button.setTintProminence(NSTintProminence::Primary);
             }
             // A default with its own key (a Cancel that is the default) takes
             // Return as the window's default cell.
