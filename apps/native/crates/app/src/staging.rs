@@ -38,7 +38,11 @@ pub(crate) enum Update {
     /// The version that comes.
     Downloading(String),
     Ready(String),
+    /// Looking failed, and why.
     Failed(String),
+    /// An update was found and didn't get in: which, and why. It stays said
+    /// until the next look, or an old build would run on unnoticed.
+    Stuck(String, String),
 }
 /// What `/v1/version` says is deployed.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -145,17 +149,22 @@ fn ask_server(cx: &mut App) {
     .detach();
 }
 
+/// What is said once `update` is heard after `was`; `None` leaves it.
+fn after(was: &Update, update: Update, asked: bool) -> Option<Update> {
+    Some(match (was, update) {
+        (Update::Ready(ready), Update::Ready(newer)) if *ready == newer => return None,
+        // One that is ready stays ready while Sparkle looks for another.
+        (Update::Ready(_), update) if !matches!(update, Update::Ready(_) | Update::Downloading(_)) => return None,
+        (Update::Downloading(version), Update::Failed(why)) => Update::Stuck(version.clone(), why),
+        // Nobody asked: a look that found nothing says nothing.
+        (_, Update::UpToDate | Update::Failed(_)) if !asked => Update::Quiet,
+        (_, update) => update,
+    })
+}
 /// Sparkle's delegate heard `update`.
 pub(crate) fn heard(update: Update, cx: &mut App) {
     let Some(staging) = cx.try_global::<Staging>() else { return };
-    // One that is ready stays ready while Sparkle looks for another.
-    let update = match (&staging.update, update) {
-        (ready @ Update::Ready(_), Update::Ready(newer)) if *ready == Update::Ready(newer.clone()) => return,
-        (Update::Ready(_), Update::Checking | Update::UpToDate | Update::Failed(_) | Update::Quiet) => return,
-        // Nobody asked: a look that found nothing says nothing.
-        (_, Update::UpToDate | Update::Failed(_)) if !staging.asked => Update::Quiet,
-        (_, update) => update,
-    };
+    let Some(update) = after(&staging.update, update, staging.asked) else { return };
     let answers = matches!(update, Update::UpToDate | Update::Failed(_));
     if !matches!(update, Update::Checking) {
         ask_server(cx);
@@ -188,6 +197,7 @@ fn label_text(update: &Update) -> String {
         Update::Downloading(version) => format!("Downloading {version}…"),
         Update::Ready(version) => format!("{version} is ready"),
         Update::Failed(_) => "Couldn’t check for updates".into(),
+        Update::Stuck(version, _) => format!("Couldn’t install {version}"),
     };
     format!("Staging · {says}")
 }
@@ -196,7 +206,7 @@ pub(crate) fn label(cx: &App) -> Option<AnyElement> {
     let update = &cx.try_global::<Staging>()?.update;
     let t = pm_shell::tokens();
     let (c, m) = (&t.colors, &t.metrics);
-    let (text, color) = (label_text(update), if matches!(update, Update::Ready(_)) { c.text } else { c.muted });
+    let (text, color) = (label_text(update), if matches!(update, Update::Ready(_) | Update::Stuck(..)) { c.text } else { c.muted });
     let place = Rc::new(Cell::new(Bounds::default()));
     let (painted, hover) = (place.clone(), c.hover);
     Some(
@@ -241,7 +251,7 @@ fn rows(staging: &Staging, account: Option<&str>, updates: bool) -> Vec<Value> {
         _ if !updates => says("This Build Doesn’t Update Itself".into()),
         _ => does("Check for Updates", "check"),
     }];
-    if let Update::Failed(why) = &staging.update {
+    if let Update::Failed(why) | Update::Stuck(_, why) = &staging.update {
         rows.push(says(why.clone()));
     }
     let mut new: Vec<_> = staging.changes.iter().take(SHOWN_CHANGES).map(|title| json!({"label": title})).collect();
@@ -287,7 +297,7 @@ fn info(staging: &Staging, account: Option<&str>) -> String {
         server_line(staging.server.as_ref(), build(), commit()),
         format!("Update: {}", label_text(&staging.update).trim_start_matches("Staging · ")),
     ];
-    if let Update::Failed(why) = &staging.update {
+    if let Update::Failed(why) | Update::Stuck(_, why) = &staging.update {
         lines.push(why.clone());
     }
     lines.push(account.map_or("Signed out".into(), |who| format!("Signed in as {who}")));
@@ -384,7 +394,7 @@ pub(crate) fn own_temporary_folder() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Change, SHOWN_CHANGES, Server, Staging, Update, info, now_running, reset_if_asked, rows, server_line, since};
+    use super::{Change, SHOWN_CHANGES, Server, Staging, Update, after, info, label_text, now_running, reset_if_asked, rows, server_line, since};
     fn change(commit: &str, titles: &[&str]) -> Change {
         Change { commit: commit.into(), titles: titles.iter().map(|t| (*t).to_owned()).collect() }
     }
@@ -424,6 +434,23 @@ mod tests {
         assert_eq!(all[1]["children"][SHOWN_CHANGES]["label"], "And 5 More");
         assert!(all.iter().any(|row| row["label"] == "Signed In as someone"));
         assert!(info(&staging, Some("someone")).contains("- Change 29"));
+    }
+    #[test]
+    fn an_update_that_didnt_get_in_is_said_whoever_asked() {
+        let (new, why) = ("2.1.3 (41)".to_owned(), "No room".to_owned());
+        let stuck = after(&Update::Downloading(new.clone()), Update::Failed(why.clone()), false).unwrap();
+        assert_eq!(stuck, Update::Stuck(new.clone(), why.clone()));
+        assert_eq!(label_text(&stuck), "Staging · Couldn’t install 2.1.3 (41)");
+        let staging = Staging { update: stuck, ..Default::default() };
+        assert_eq!(rows(&staging, None, true)[0]["do"], "check", "it can be tried again");
+        assert_eq!(rows(&staging, None, true)[1]["label"], "No room");
+        // Only looking failed: said to someone who asked, and to nobody else.
+        assert_eq!(after(&Update::Checking, Update::Failed(why.clone()), false), Some(Update::Quiet));
+        assert_eq!(after(&Update::Checking, Update::Failed(why.clone()), true), Some(Update::Failed(why.clone())));
+        // One that is ready stays so.
+        assert_eq!(after(&Update::Ready(new.clone()), Update::Failed(why), true), None);
+        assert_eq!(after(&Update::Ready(new.clone()), Update::Ready("2.1.3 (42)".into()), false), Some(Update::Ready("2.1.3 (42)".into())));
+        assert_eq!(after(&Update::Ready(new.clone()), Update::Ready(new), false), None);
     }
     #[test]
     fn only_a_profile_that_asked_is_reset() {

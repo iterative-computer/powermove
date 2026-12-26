@@ -161,6 +161,9 @@ def info(channel, version, build, sparkle_feed=None, sparkle_key=None, bundle_id
                      SUVerifyUpdateBeforeExtraction=True, SURequireSignedFeed=True)
         if channel == "staging":
             value["SUScheduledCheckInterval"] = 3600
+            # The app runs under its own write guard, where macOS lets it start
+            # no launchd job: Sparkle's own service starts the installer.
+            value["SUEnableInstallerLauncherService"] = True
     return value
 
 
@@ -483,6 +486,8 @@ def environment(app):
             found.append("Info.plist: no feed of a cloud's own")
         elif origin.encode() not in main:
             found.append("the executable: another cloud than its feed's")
+        if not metadata.get("SUEnableInstallerLauncherService"):
+            found.append("Info.plist: updates its write guard would stop from installing")
         if b"https://powermove-staging.invalid" in main:
             found.append("the executable: built without its cloud")
     if found:

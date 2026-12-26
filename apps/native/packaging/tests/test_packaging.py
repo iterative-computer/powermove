@@ -173,6 +173,9 @@ class PackagingTests(unittest.TestCase):
         for key in ("CFBundleDocumentTypes", "UTExportedTypeDeclarations", "CFBundleIconFile"):
             self.assertNotIn(key, info)
         self.assertEqual(info["SUScheduledCheckInterval"], 3600)
+        # Its write guard lets it start no launchd job, so Sparkle's service does.
+        self.assertIs(info["SUEnableInstallerLauncherService"], True)
+        self.assertNotIn("SUEnableInstallerLauncherService", shipped)
         self.assertNotIn("SUScheduledCheckInterval", shipped)
 
     def finished(self, channel, holds=b"", feed=None):
