@@ -863,11 +863,17 @@ fn removing(name: &str, shared: bool, new: bool, until: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use super::super::compared::tests::change;
     use pm_project_history::{ObjectId, Version};
 
+    /// Taken away two hours ago.
+    pub(in crate::collab) fn removed(name: &str, by: Option<&str>) -> Removed {
+        let until = pm_kernel::locks::now_ms() as i64 + KEPT - 2 * 3_600_000 - 60_000;
+        let by = by.map(|by| (by.to_owned(), pm_cloud_client::wire::Time(until)));
+        Removed { id: BranchId::default(), name: name.into(), newest: None, by }
+    }
     fn one(name: &str, by: &str, current: bool, changes: usize) -> One {
         let id = match name {
             "Main" => BranchId::default(),
@@ -1037,12 +1043,7 @@ mod tests {
     }
     #[test]
     fn one_that_was_removed_stands_under_the_others_and_can_be_brought_back() {
-        let gone = |name: &str, by: Option<&str>| {
-            // Two hours ago.
-            let until = pm_kernel::locks::now_ms() as i64 + KEPT - 2 * 3_600_000 - 60_000;
-            let by = by.map(|by| (by.to_owned(), pm_cloud_client::wire::Time(until)));
-            Gone::new(Removed { id: BranchId::default(), name: name.into(), newest: None, by }, 1.)
-        };
+        let gone = |name: &str, by: Option<&str>| Gone::new(removed(name, by), 1.);
         let mut open = listed(0, vec![one("Main", "Robin", true, 0)]);
         open.gone = vec![gone("Red Titles", Some("Ana")), gone("Short", None)];
         open.pick(2);

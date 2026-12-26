@@ -23,6 +23,8 @@ mod interrupted;
 mod let_go;
 #[path = "collaboration/library.rs"]
 mod library;
+#[path = "collaboration/live.rs"]
+mod live;
 #[path = "collaboration/parted.rs"]
 mod parted;
 #[path = "collaboration/small_only.rs"]
@@ -754,8 +756,8 @@ fn edits_on_both_sides_merge() {
     assert_eq!((state.behind.count(), state.behind.by.iter().map(|who| who.name.as_str()).collect::<Vec<_>>()), (1, vec!["Sam"]));
     assert!(matches!(p.two.try_push(&Answers::default(), None), Pushed::PullFirst));
     let arrived = p.two.pull();
-    assert_eq!(arrived.label, "Pulled 1 change from Sam");
-    assert_eq!(p.two.undo_label().as_deref(), Some("Pulled 1 change from Sam"));
+    assert_eq!(arrived.label, "Pulled changes from Sam");
+    assert_eq!(p.two.undo_label().as_deref(), Some("Pulled changes from Sam"));
     p.two.push();
     p.one.pull();
     for desk in [&p.one, &p.two] {
@@ -856,8 +858,9 @@ fn an_extension_travels_and_a_guests_change_waits_for_a_member() {
     // Ada changes it: hers is the project's, not Sam's Library's.
     p.two.change_extension("glow", "index.js", "// one, better\n\n\n\n// two, brighter\n");
     p.two.keep_edits();
-    let going = |desk: &Desk| -> Vec<_> { desk.state().going.into_iter().map(|one| (one.id.to_string(), one.lets_go)).collect() };
-    assert_eq!((p.two.state().ahead, going(&p.two)), (1, vec![("glow".to_owned(), false)]));
+    use pm_cloud_client::shared::Sends;
+    let going = |desk: &Desk| -> Vec<_> { desk.state().going.into_iter().map(|one| (one.id.to_string(), one.what)).collect() };
+    assert_eq!((p.two.state().ahead, going(&p.two)), (1, vec![("glow".to_owned(), Sends::Edited)]));
     p.two.push();
     assert_eq!((p.two.state().ahead, going(&p.two)), (0, vec![]));
     p.one.pull();
@@ -894,7 +897,7 @@ fn an_extension_travels_and_a_guests_change_waits_for_a_member() {
     assert_eq!(fs::read_to_string(&library).unwrap(), "// one, better\n\n\n\n// two, brighter\n");
     assert!(!p.one.confined("glow"));
     // The others get it from Sam's library with a push, which the count says.
-    assert_eq!((p.one.state().ahead, going(&p.one)), (1, vec![("glow".to_owned(), true)]));
+    assert_eq!((p.one.state().ahead, going(&p.one)), (1, vec![("glow".to_owned(), Sends::LetGo)]));
     p.one.push();
     p.two.pull();
     assert_eq!((p.one.state().ahead, p.two.state().ahead), (0, 0));
@@ -1683,7 +1686,7 @@ fn a_lost_answer_a_long_absence_and_the_end_of_access() {
         p.one.push();
     }
     assert_eq!(p.two.state().behind.changes, 4);
-    assert_eq!(p.two.pull().label, "Pulled 4 changes from Sam");
+    assert_eq!(p.two.pull().label, "Pulled changes from Sam");
     p.two.push();
     p.one.pull();
     same(&p.one, &p.two);

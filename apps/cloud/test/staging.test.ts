@@ -124,6 +124,9 @@ test('staging writes to nobody else, whatever it is about', () => withData(async
   expect(await deliver(env, 'eve@example.com', about)).toBe(false);
   expect(await deliver(with_(env, { DEV_LOG_OTP: '1' }), 'eve@example.com', about)).toBe(false);
   expect(await deliver(env, 'jude+x@example.com', about)).toBe(true);
+  // A made-up person's mail counts as sent and never reaches the sender.
+  const madeUp = with_(env, { STAGING_PEOPLE: 'nobody@staging.invalid' });
+  for (const to of ['nobody@staging.invalid', 'nobody+x@Staging.INVALID', 'nobody@staging.invalid ']) expect(await deliver(madeUp, to, about)).toBe(true);
   expect(outbox.map((one) => one.to)).toEqual(['jude+x@example.com']);
 }));
 

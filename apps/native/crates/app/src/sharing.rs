@@ -44,12 +44,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How often an open shared project is looked at while the app is in front.
-const LOOK: Duration = Duration::from_secs(120);
 /// Clicking between windows doesn't ask the cloud each time.
 const SOON: Duration = Duration::from_secs(10);
-/// Nobody touched this Mac for so long: the cloud isn't asked again until they do.
-const AWAY: Duration = Duration::from_secs(300);
 
 /// What is asked for of a project.
 #[derive(Clone, Debug)]
@@ -362,28 +358,6 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
-    cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(LOOK).await;
-            cx.update(|cx| {
-                if cx.active_window().is_some() && !away() {
-                    look_at_all(cx);
-                }
-            });
-        }
-    })
-    .detach();
-}
-/// An app left open in front of nobody lets the cloud's database sleep.
-fn away() -> bool {
-    use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
-    // Any event at all (`kCGAnyInputEventType`).
-    let any = CGEventType(u32::MAX);
-    let still = CGEventSource::seconds_since_last_event_type(
-        CGEventSourceStateID::CombinedSessionState,
-        any,
-    );
-    still > AWAY.as_secs_f64()
 }
 /// The app came to the front, or a project opened.
 pub fn look_at_all(cx: &mut App) {
@@ -392,7 +366,7 @@ pub fn look_at_all(cx: &mut App) {
     if editors.iter().any(|editor| editor.read(cx).home) {
         crate::collab::refresh_if_old(cx);
     }
-    if editors.iter().any(|editor| editor.read(cx).shows_workspaces()) {
+    if editors.iter().any(|editor| editor.read(cx).shows_cloud_page()) {
         crate::collab::settings::refresh_if_old(cx);
     }
     for editor in editors {
@@ -598,6 +572,7 @@ impl Controller {
                     this.sync.arriving = false;
                     this.shared_done(ask, done, cx);
                     this.bring_rest(cx);
+                    this.look_if_changed(cx);
                 }
                 cx.notify();
             });
@@ -614,8 +589,16 @@ impl Controller {
         self.sharing_changed(cx);
         if !next.is_some_and(|ask| self.share(ask, cx)) {
             self.bring_rest(cx);
+            self.look_if_changed(cx);
         }
         cx.notify();
+    }
+    /// What ran is over: whether something changed that it didn't see.
+    fn look_if_changed(&mut self, cx: &mut Context<Self>) {
+        let status = self.sharing_name().and_then(|name| cx.global_mut::<Sharing>().projects.get_mut(&name));
+        if status.is_some_and(|status| status.running.is_none() && std::mem::take(&mut status.again)) {
+            self.look_again(cx);
+        }
     }
     /// Brings the whole files the open project so far plays small copies of.
     pub(crate) fn bring_rest(&mut self, cx: &mut Context<Self>) {
@@ -722,7 +705,7 @@ impl Controller {
                     this.show_sync(cx);
                     let took = self::status(&name, cx).and_then(crate::collab::sync::took);
                     if let Some(took) = took.filter(|_| this.sharing_name().as_deref() == Some(&*name)) {
-                        this.pull_took(took, None, cx);
+                        this.pull_took(took.went, format!("{}.", took.label), None, cx);
                     }
                     this.show_footage(cx);
                     cx.notify();
@@ -838,7 +821,7 @@ impl Controller {
     pub(crate) fn look_again(&mut self, cx: &mut Context<Self>) {
         let name = self.sharing_name();
         if let Some(status) = name.and_then(|name| cx.global_mut::<Sharing>().projects.get_mut(&name)) {
-            (status.looked, status.again) = (None, status.looking);
+            (status.looked, status.again) = (None, status.looking || status.running.is_some());
         }
         self.look_at_sharing(cx);
     }

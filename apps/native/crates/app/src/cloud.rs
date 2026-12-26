@@ -12,7 +12,10 @@ use gpui::{App, AsyncApp, Global};
 use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
 use pm_agents::inference::{Billing, BillingAnswer};
-use pm_compat_runner::store_install;
+use pm_compat_runner::{
+    live::{Heard, Line, Waits},
+    store_install,
+};
 use pm_services::{
     ServiceError, ServiceErrorCode,
     surfaces::{
@@ -1323,6 +1326,13 @@ pub fn aero_account(
 /// Who pays for what is done in each project.
 pub fn payers(cx: &App) -> Option<crate::collab::payer::Payers> {
     Some(cx.try_global::<Cloud>()?.aero.payers.clone())
+}
+/// The line on which the cloud says that something changed, over the same
+/// session.
+pub(crate) fn line(waits: Waits, heard: impl Fn(Heard) + Send + 'static, cx: &App) -> Option<Line> {
+    let cloud = cx.try_global::<Cloud>()?;
+    let account = std::sync::Arc::new(cloud.aero.clone());
+    Line::keep(cloud.origin, account, env!("CARGO_PKG_VERSION"), waits, heard).ok()
 }
 /// Shared projects' calls over the same session, for a worker to make.
 /// `None` until the account service has started.

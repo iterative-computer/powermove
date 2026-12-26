@@ -699,7 +699,7 @@ fn two_people_and_a_branch() {
         &history.files(newest).unwrap(),
     );
     assert_eq!(changes.unwrap().len(), 1);
-    assert_eq!(two.pull().label, "Pulled 1 change from Sam");
+    assert_eq!(two.pull().label, "Pulled changes from Sam");
     same(one, two);
 
     // Main has had Sam's name for the layer since.
@@ -1141,7 +1141,7 @@ fn what_came_to_main_while_on_a_branch_is_said_to_be_whose_it_is() {
     two.switch("Main");
     let behind = two.state().behind;
     assert_eq!((behind.changes, behind.by.iter().map(|who| who.name.as_str()).collect::<Vec<_>>()), (2, vec!["Sam"]));
-    assert_eq!(two.pull().label, "Pulled 2 changes from Sam");
+    assert_eq!(two.pull().label, "Pulled changes from Sam");
     same(&p.one, two);
 }
 

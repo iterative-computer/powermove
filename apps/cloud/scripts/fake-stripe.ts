@@ -31,7 +31,8 @@ export interface FakeStripe {
   state: { customers: Map<string, Obj>; prices: Map<string, Obj>; products: Map<string, Obj>; sessions: Map<string, Obj>; subscriptions: Map<string, Obj>; invoices: Map<string, Obj>; charges: Map<string, Obj>; paymentMethods: Map<string, Obj>; schedules: Map<string, Obj>; events: Obj[]; /** Tax on top of every made-by-hand or prorated invoice, in percent. */ tax: number };
   /** Completes a Checkout Session as if the Pay button was pressed. Returns the success URL. */
   pay(sessionId: string, backdateDays?: number): Promise<string>;
-  renew(subscriptionId: string): Promise<void>;
+  /** Its invoice is paid by the time anything is sent. `asStripe`: the period begins first, with a draft (`setCard` counts). */
+  renew(subscriptionId: string, asStripe?: boolean): Promise<void>;
   failRenewal(subscriptionId: string): Promise<void>;
   /** The portal's actions, without the page. */
   setCancelAtPeriodEnd(subscriptionId: string, value: boolean): Promise<void>;
@@ -163,9 +164,9 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   /** What someone does: over once everything it sets off is delivered. */
   const action = <A extends unknown[], T>(act: (...args: A) => Promise<T>) => async (...args: A): Promise<T> => { const work = act(...args); inBackground(work); const result = await work; await settled(); return result; };
   const disputes = new Map<string, Obj>();
-  async function emit(type: string, object: Obj) {
+  async function emit(type: string, object: Obj, previous_attributes?: Obj) {
     if (object.object === 'dispute') disputes.set(object.id, object);
-    const event = { id: id('evt'), object: 'event', api_version: API_VERSION, created: now(), type, livemode: false, pending_webhooks: 1, request: { id: null, idempotency_key: null }, data: { object: structuredClone(object) } };
+    const event = { id: id('evt'), object: 'event', api_version: API_VERSION, created: now(), type, livemode: false, pending_webhooks: 1, request: { id: null, idempotency_key: null }, data: { object: structuredClone(object), ...(previous_attributes && { previous_attributes }) } };
     state.events.push(event);
     await send(event);
   }
@@ -181,7 +182,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     return status;
   }
 
-  function invoiceFor(sub: Obj, reason: string, period: { start: number; end: number }, amount: number, status: 'paid' | 'open') {
+  function invoiceFor(sub: Obj, reason: string, period: { start: number; end: number }, amount: number, status: 'paid' | 'open' | 'draft') {
     const item = sub.items.data[0];
     const invoice = {
       id: id('in'), object: 'invoice', customer: sub.customer, billing_reason: reason, status, currency: 'usd', number: `FAKE-${state.invoices.size + 1}`,
@@ -211,6 +212,12 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     if (does === 'pays') { charged(invoice); return null; }
     return does === 'asks' ? { code: 'invoice_payment_intent_requires_action', message: 'This payment needs its bank.' } : does === 'none' ? { code: 'invoice_no_payment_method_types', message: 'No way to pay.' } : { code: 'card_declined', message: 'Your card was declined.' };
   }
+  /** Charges for an invoice and tells of it; a plan whose card doesn't pay is past due. */
+  function collect(invoice: Obj, method?: string): { failed: ReturnType<typeof charge>; told: Promise<void> } {
+    const sub = state.subscriptions.get(invoice.parent?.subscription_details?.subscription), failed = charge(invoice, method ?? sub?.default_payment_method);
+    if (failed && sub) sub.status = 'past_due';
+    return { failed, told: (async () => { await emit(failed ? failedEvent(failed) : 'invoice.paid', invoice); if (failed && sub) await emit('customer.subscription.updated', sub, { status: 'active' }); })() };
+  }
   const failedEvent = (error: { code: string }) => error.code === 'invoice_payment_intent_requires_action' ? 'invoice.payment_action_required' : 'invoice.payment_failed';
 
   /** The invoice of a price that changes now, with a new period from now: what is left of the old one, less than zero, and
@@ -227,13 +234,21 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     const subtotal = invoice.lines.data.reduce((sum: number, line: Obj) => sum + line.amount, 0), total = subtotal + Math.round(subtotal * state.tax / 100);
     return Object.assign(invoice, { subtotal, total, amount_due: Math.max(0, total) });
   }
+  const NO_DATE = 'You cannot specify `proration_date` when `billing_cycle_anchor=now`';
+  const MANAGED = 'The subscription is managed by the subscription schedule, and updating any cancelation behavior directly is not allowed. Please update the schedule instead.';
+  /** Whether it still has its schedule, which lets go of it only when its last phase is over. */
+  function scheduled(sub: Obj): boolean {
+    const schedule = state.schedules.get(sub.schedule);
+    if (schedule && schedule.phases.length > 1 && Number(schedule.phases.at(-1).end_date) <= now()) { schedule.status = 'released'; sub.schedule = null; }
+    return Boolean(sub.schedule);
+  }
   const applyUpdate = (sub: Obj, priceId: string, at: number) => {
     Object.assign(sub, { pending_update: null, cancel_at_period_end: false, cancel_at: null });
     Object.assign(sub.items.data[0], { price: state.prices.get(priceId), current_period_start: at, current_period_end: addMonth(at) });
   };
   /** `items[0].price` with `billing_cycle_anchor=now`, `always_invoice` and `pending_if_incomplete`. */
   function changeNow(sub: Obj, form: Obj): Obj {
-    const priceId = form.items[0].price, at = Number(form.proration_date), invoice = changing(sub, priceId, at), failed = charge(invoice, sub.default_payment_method);
+    const priceId = form.items[0].price, at = now(), invoice = changing(sub, priceId, at), failed = charge(invoice, sub.default_payment_method);
     sub.latest_invoice = invoice.id;
     if (failed) {
       sub.pending_update = { billing_cycle_anchor: at, expires_at: now() + 23 * 3600, subscription_items: [{ price: priceId }] };
@@ -293,17 +308,27 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     return session.success_url;
   }
 
-  async function renew(subscriptionId: string) {
+  async function renew(subscriptionId: string, asStripe = false) {
     const sub = state.subscriptions.get(subscriptionId);
     if (!sub) throw new Error('no such subscription');
     const item = sub.items.data[0];
     const start = Math.max(now(), item.current_period_start + 1), end = addMonth(start);
     item.current_period_start = start; item.current_period_end = end;
     sub.status = 'active';
-    if (sub.schedule) { item.price = state.prices.get(state.schedules.get(sub.schedule)!.phases[1].items[0].price); state.schedules.get(sub.schedule)!.status = 'released'; sub.schedule = null; }
-    const invoice = invoiceFor(sub, 'subscription_cycle', { start, end }, item.price.unit_amount, 'paid');
-    await emit('invoice.paid', invoice);
-    await emit('customer.subscription.updated', sub);
+    if (scheduled(sub)) {
+      const [, next] = state.schedules.get(sub.schedule)!.phases;
+      item.price = state.prices.get(next.items[0].price);
+      Object.assign(next, { start_date: start, end_date: next.duration ? end : start + Number(next.end_date) - Number(next.start_date) });
+    }
+    if (!asStripe) {
+      await emit('invoice.paid', invoiceFor(sub, 'subscription_cycle', { start, end }, item.price.unit_amount, 'paid'));
+      await emit('customer.subscription.updated', sub);
+      return;
+    }
+    // The period begins with its invoice a draft, which is paid for about an hour later, unless someone does it before.
+    const latest_invoice = sub.latest_invoice, invoice = invoiceFor(sub, 'subscription_cycle', { start, end }, item.price.unit_amount, 'draft');
+    await emit('customer.subscription.updated', sub, { latest_invoice });
+    if (invoice.status === 'draft') { invoice.status = 'open'; await collect(invoice).told; }
   }
 
   async function failRenewal(subscriptionId: string) {
@@ -436,7 +461,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
       if ((match = path.match(/^\/_fake\/subscriptions\/(sub_\w+)\/(renew|fail-renewal|end|cancel-at-period-end)$/)) && method === 'POST') {
         const [, subId, action] = match;
         try {
-          if (action === 'renew') await renew(subId!);
+          if (action === 'renew') await renew(subId!, true);
           else if (action === 'fail-renewal') await failRenewal(subId!);
           else if (action === 'end') await end(subId!);
           else await setCancelAtPeriodEnd(subId!, true);
@@ -505,19 +530,19 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         if (!sub) return error(404, 'no such subscription');
         if (form.items) {
           if (sub.status !== 'active' || form.billing_cycle_anchor?.type !== 'now' || form.proration_behavior !== 'always_invoice' || form.payment_behavior !== 'pending_if_incomplete' || !state.prices.has(form.items[0].price)) return error(400, 'the fake changes a plan only this way');
-          const at = Number(form.proration_date), item = sub.items.data[0];
-          if (!(at >= item.current_period_start && at <= item.current_period_end)) return error(400, 'proration_date is outside the period');
+          if (form.proration_date) return error(400, NO_DATE);
+          if (form.cancel_at_period_end !== undefined && scheduled(sub)) return error(400, MANAGED);
           return Response.json(changeNow(sub, form));
         }
         if (form.cancel_at_period_end !== undefined) {
-          if (sub.schedule) return error(400, 'The subscription is managed by a subscription schedule');
+          if (scheduled(sub)) return error(400, MANAGED);
           inBackground(setCancelAtPeriodEnd(sub.id, form.cancel_at_period_end === 'true'));
         }
         return Response.json(sub);
       }
       if (path === '/v1/subscription_schedules' && method === 'POST') {
         const sub = state.subscriptions.get(form.from_subscription), item = sub?.items.data[0];
-        if (!sub || sub.schedule) return error(400, 'no such subscription, or it has a schedule');
+        if (!sub || scheduled(sub)) return error(400, 'no such subscription, or it has a schedule');
         const schedule = { id: id('sub_sched'), object: 'subscription_schedule', subscription: sub.id, status: 'active', end_behavior: 'release', phases: [{ start_date: item.current_period_start, end_date: item.current_period_end, items: [{ price: item.price.id, quantity: 1 }], discounts: [] }] as Obj[] };
         state.schedules.set(schedule.id, schedule); sub.schedule = schedule.id;
         inBackground(emit('customer.subscription.updated', sub));
@@ -533,9 +558,8 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
       if (path === '/v1/invoices/create_preview' && method === 'POST') {
         const sub = state.subscriptions.get(form.subscription), details = form.subscription_details;
         if (!sub || details?.billing_cycle_anchor?.type !== 'now' || details.proration_behavior !== 'always_invoice') return error(400, 'the fake previews only a plan changed now');
-        const at = Number(details.proration_date), item = sub.items.data[0];
-        if (!(at >= item.current_period_start && at <= item.current_period_end)) return error(400, 'proration_date is outside the period');
-        const invoice = changing(sub, details.items[0].price, at);
+        if (details.proration_date) return error(400, NO_DATE);
+        const invoice = changing(sub, details.items[0].price, now());
         state.invoices.delete(invoice.id);
         return Response.json({ ...invoice, id: undefined });
       }
@@ -561,10 +585,9 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         }
         if (invoice.status !== 'open' && !(match[2] === 'void' && invoice.status === 'uncollectible')) return error(400, `Invoice is ${invoice.status}`, invoice.status === 'paid' ? 'invoice_already_paid' : 'invoice_not_open');
         if (match[2] === 'void') { inBackground(closeInvoice(invoice.id, 'void')); return Response.json(invoice); }
-        const failed = charge(invoice, form.payment_method);
-        if (failed) { inBackground(emit(failedEvent(failed), invoice)); return Response.json({ error: { type: 'card_error', ...failed } }, { status: 402 }); }
-        inBackground(emit('invoice.paid', invoice));
-        return Response.json(invoice);
+        const { failed, told } = collect(invoice, form.payment_method);
+        inBackground(told);
+        return failed ? Response.json({ error: { type: 'card_error', ...failed } }, { status: 402 }) : Response.json(invoice);
       }
       if (path === '/v1/charges' && method === 'GET') return Response.json(list([...state.charges.values()].filter(charge => charge.payment_intent === url.searchParams.get('payment_intent')), path));
       if ((match = path.match(/^\/v1\/disputes\/(dp_\w+)$/)) && method === 'GET') {

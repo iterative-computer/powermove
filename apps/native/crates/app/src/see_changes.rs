@@ -73,13 +73,13 @@ fn in_a_line(change: &project_changes::Change) -> String {
     let done = match change.kind {
         Kind::Added => "Added",
         Kind::Removed => "Removed",
-        Kind::Changed if said.is_empty() => "Changed",
+        Kind::Changed if said.is_empty() => &crate::collab::compared::row(change).detail,
         Kind::Changed => &said,
     };
     format!("{} · {}", change.name, crate::collab::compared::capital(done))
 }
 /// The review of a pull with `comp` open: its layers marked, and a stop for
-/// everything that is on a timeline.
+/// every change, so that the bar has as many as the panel said there are.
 fn pulled_review(pulled: &Pulled, comp: &str) -> Review {
     use project_changes::{About, Kind};
     let placed = || pulled.changes.iter().filter_map(|(change, by)| Some((change, change.place.as_ref()?, by)));
@@ -101,17 +101,21 @@ fn pulled_review(pulled: &Pulled, comp: &str) -> Review {
         let treatment = if change.kind == Kind::Added { Treatment::Added } else { Treatment::Changed };
         Some(Mark { layer: layer(change)?, treatment, lines, by: by.clone() })
     });
-    let mut stops: Vec<Stop> = placed().map(|(change, place, by)| Stop {
-        composition: place.composition.clone(),
-        layer: layer(change),
-        at: place.at,
-        said: in_a_line(change),
-        by: by.clone(),
+    let mut stops: Vec<Stop> = pulled.changes.iter().map(|(change, by)| {
+        let place = change.place.as_ref();
+        Stop {
+            composition: place.map(|place| place.composition.clone()).unwrap_or_default(),
+            layer: layer(change).filter(|_| place.is_some()),
+            at: place.map_or(0., |place| place.at),
+            said: in_a_line(change),
+            by: by.clone(),
+        }
     }).collect();
-    // From left to right, one composition after another.
+    // From left to right, one composition after another, and then what is on
+    // none.
     let compositions: Vec<String> = stops.iter().map(|stop| stop.composition.clone()).collect();
     let nth = |stop: &Stop| compositions.iter().position(|one| *one == stop.composition);
-    stops.sort_by(|a, b| nth(a).cmp(&nth(b)).then(a.at.total_cmp(&b.at)));
+    stops.sort_by(|a, b| b.placed().cmp(&a.placed()).then(nth(a).cmp(&nth(b))).then(a.at.total_cmp(&b.at)));
     Review {
         marks: marks.collect(),
         stops,
@@ -656,9 +660,10 @@ impl Controller {
         }));
     }
 
-    /// Marks what came in on the timeline.
+    /// Marks what came in on the timeline. Whether there is one, and anything
+    /// for its bar to say.
     pub(crate) fn show_pulled(&mut self, pulled: Pulled, cx: &mut Context<Self>) -> bool {
-        if pulled.changes.iter().all(|(change, _)| change.place.is_none()) {
+        if pulled.changes.is_empty() || self.builtins.timeline.is_none() {
             return false;
         }
         self.review.pulled = Some(pulled);
@@ -745,6 +750,42 @@ mod tests {
         // It works on here: read anew, from this branch's own steps.
         turn(&mut state, "Red");
         assert!(state.turn.is_none());
+    }
+
+    /// One pull has one number: the bar steps through all the panel listed.
+    #[test]
+    fn a_pull_has_a_step_for_what_is_on_no_timeline_too() {
+        use project_changes::{About, Change, Kind, Place, Shows};
+        let change = |about, name: &str, line: &str, said: &[&str], at: Option<(&str, f64)>| Change {
+            kind: Kind::Changed,
+            about,
+            layer_type: None,
+            id: name.into(),
+            name: name.into(),
+            line: line.into(),
+            said: said.iter().map(|said| said.to_string()).collect(),
+            parts: vec![],
+            place: at.map(|(composition, at)| Place { composition: composition.into(), composition_name: "Main".into(), from: at, to: at + 1., at }),
+            spans: [None; 2],
+            shows: Shows::Picture,
+        };
+        let changes = [
+            change(About::Extensions, "Warm Haze", "Warm Haze updated", &[], None),
+            change(About::Layer, "Title", "Title: larger text", &["larger text"], Some(("main", 4.))),
+            change(About::Layer, "Logo", "Logo: moved up", &["moved up"], Some(("main", 2.))),
+        ];
+        let pulled = Pulled {
+            came: Came::Pulled,
+            by: None,
+            faces: vec![],
+            changes: Arc::new(changes.into_iter().map(|change| (change, None)).collect()),
+            at: (1, 1),
+            sent: false,
+        };
+        let review = pulled_review(&pulled, "main");
+        assert_eq!((review.count(), review.marks.len()), (3, 2));
+        let stops: Vec<_> = review.stops.iter().map(|stop| (stop.said.as_str(), stop.placed())).collect();
+        assert_eq!(stops, [("Logo · Moved up", true), ("Title · Larger text", true), ("Warm Haze · Updated", false)]);
     }
 
     fn piece(id: &str, from: f64, dur: f64, cuts: Value) -> Value {
