@@ -449,17 +449,26 @@ impl Shared<'_> {
                 continue;
             }
             held.insert(version.id.clone());
+            let at = self.own_copy(&version.id, &version.extension_id)?;
+            let copy = registry.copy(self.id(), version.id.as_str());
+            // What the folder has of one it held before or, a guest's, of
+            // the workspace's is no change to what it holds now.
+            let left = match self.record_edits(&at)?.filter(|_| copy.is_none_or(|copy| copy.held.is_none())) {
+                Some(tree) if copy.is_none() || self.extensions().line_has(&at.key, link.workspace.as_str(), tree)? => {
+                    Some(Sha1(tree))
+                }
+                _ => None,
+            };
             let write = Write {
                 cloud_id: version.id.clone(),
                 id: version.extension_id.clone(),
                 place: Where::Copy { held: version.base },
                 line: HELD.into(),
-                undone: None,
+                undone: left,
                 tree: version.tree,
                 trust: version.guests.trusted_by(&self.account.id),
                 by: author(&version.by).name,
             };
-            let at = self.own_copy(&version.id, &version.extension_id)?;
             self.fetch_held(link, &at.key, HELD, version)?;
             self.change_registry(|registry| {
                 registry.note_arrival(self.id(), write.cloud_id.as_str(), version.tree.0, write.trust)
@@ -505,7 +514,11 @@ impl Shared<'_> {
         }
         let mut out = vec![];
         for (write, at, by) in plans {
-            let Some(after) = self.incoming(&write, &at, answers, conflicts)? else {
+            // The files may be there already, and it doesn't load them yet.
+            let lets_in = held.contains(&write.cloud_id)
+                && self.registry()?.copy(self.id(), write.cloud_id.as_str()).is_none();
+            let after = self.incoming(&write, &at, answers, conflicts)?;
+            let Some(after) = after.or(lets_in.then_some(write.tree.0)) else {
                 continue;
             };
             // The lock follows the folder only where it has more than the
