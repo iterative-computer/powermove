@@ -17,8 +17,10 @@ import { and, eq, isNotNull } from 'drizzle-orm';
 import { pgliteData } from './db';
 import { type FakeEmail, makeEnv } from './env';
 import { seedSession } from './helpers';
+import { FakeLive, type Line } from './live';
 
-const data = await pgliteData(), env = makeEnv(data), app = createApp({ data: () => data });
+const data = await pgliteData(), env = makeEnv(data), app = createApp({ data: () => data }), live = new FakeLive();
+env.LIVE = live as unknown as DurableObjectNamespace;
 const DAY = 86_400_000;
 const subscribe = (userId: string, plan: string, workspaceId: string) => data.db.insert(subscriptions).values({
   id: `sub_${workspaceId}`, userId, workspaceId, stripeCustomerId: `cus_${workspaceId}`, stripePriceId: 'price', plan, status: 'active',
@@ -56,17 +58,24 @@ const helpers: Record<string, (body: any) => Promise<unknown>> = {
   async spoil(what) { spoiled.push(what); return {}; },
 };
 
-const server = Bun.serve({
+const server = Bun.serve<Line>({
   port: 0,
   hostname: '127.0.0.1',
   maxRequestBodySize: 512 * 1024 * 1024,
-  async fetch(request) {
+  // The app's lines are real, on the objects' stand-in.
+  websocket: {
+    open(socket) { socket.data.opened = socket; },
+    message(socket) { live.spoke(socket.data); },
+    close({ data: line }) { line.readyState = WebSocket.CLOSED; },
+  },
+  async fetch(request, server) {
     const path = new URL(request.url).pathname;
     if (path.startsWith('/test/')) return Response.json(await helpers[path.slice(6)]!(await request.json()));
     const wrong = spoiled.find((one) => one.times > 0 && path.includes(one.path));
     if (wrong) wrong.times--;
     if (wrong?.how === 'busy') return Response.json({ error: { code: 'internal' } }, { status: 503 });
     const answer = await app.fetch(request, env);
+    if (answer.status === 101) return server.upgrade(request, { data: live.last! }) ? undefined : new Response(null, { status: 426 });
     if (!wrong) return answer;
     const bytes = new Uint8Array(await answer.arrayBuffer());
     if (wrong.how === 'bytes' && bytes.length) bytes[bytes.length >> 1]! ^= 1;
