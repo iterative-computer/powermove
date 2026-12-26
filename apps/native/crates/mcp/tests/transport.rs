@@ -488,6 +488,10 @@ fn the_eval_host_and_proxy_work_under_the_runners_long_run_path() {
         command
             .arg("-p")
             .arg(&seatbelt)
+            // Where a build that isn't bundled finds FFmpeg: macOS drops it
+            // on the way through sandbox-exec, so it is said again after.
+            .arg("/usr/bin/env")
+            .args(std::env::vars().filter(|(k, _)| k.starts_with("DYLD_")).map(|(k, v)| format!("{k}={v}")))
             .arg(env!("CARGO_BIN_EXE_powermove-mcp"))
             .args(args)
             .current_dir(&profile)
