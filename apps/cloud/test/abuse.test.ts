@@ -4,7 +4,8 @@ import { abuseCounters, reports } from '../src/db/schema';
 import { consume } from '../src/abuse';
 import { createApp } from '../src/app';
 import { withData } from './db';
-import { type FakeEmail, makeEnv } from './env';
+import { makeEnv } from './env';
+import { loopsOf } from './loops';
 import { files, publisher, publishRequest, uploadTree } from './publish-fixture';
 
 const post = (body: unknown) => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -57,7 +58,7 @@ test('one caller cannot use up another\'s code checks for an address; the addres
   expect((await guess('198.51.100.1')).status).toBe(429);
   // The address's owner, somewhere else, still signs in with a fresh code.
   expect((await app.request('/v1/auth/email/send', from('203.0.113.1', { email: 'verify@example.com' }), env)).status).toBe(200);
-  const otp = (env.EMAIL as FakeEmail).outbox.at(-1)!.text.match(/\b\d{6}\b/)![0];
+  const otp = loopsOf(env).outbox.at(-1)!.text.match(/\b\d{6}\b/)![0];
   expect((await app.request('/v1/auth/email/verify', from('203.0.113.1', { email: 'verify@example.com', otp }), env)).status).toBe(200);
   // Callers past their own budget draw nothing from the address's, which takes a hundred checks in a window.
   for (let i = 0; i < 20; i++) expect((await guess('198.51.100.1')).status).toBe(429);

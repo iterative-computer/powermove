@@ -27,7 +27,7 @@ export const email = new Hono<Env>()
       await enforce(c, 'email_send_addr_day', address);
       await enforce(c, 'email_send_ip', clientIp(c));
       await enforce(c, 'email_send_ip_day', clientIp(c));
-      // The day's mail, under the quota, is one budget, and addresses without an account take only a part of it:
+      // The day's mail is one budget, and addresses without an account take only a part of it:
       // sign-ups never use up what accounts sign in with. Either kind of address runs the same statements. Past the
       // part, a new address is told to wait, as everyone is past the whole; until midnight UTC the answer then says
       // whether an address has an account, which is better than a code that never comes.
@@ -46,9 +46,6 @@ export const email = new Hono<Env>()
         rateLimited(c, all.retryAfterSeconds);
       }
       await new Promise(resolve => setTimeout(resolve, 30));
-      if (!c.env.OTP_SENDER && !c.env.EMAIL && c.env.DEV_LOG_OTP !== '1') {
-        throw new ApiError({ error: 'bad_request', detail: "Couldn't send the code. Try again." });
-      }
       let delivery: Promise<boolean> | undefined;
       try {
         await createAuth(c.var.data, c.env, (pending) => {

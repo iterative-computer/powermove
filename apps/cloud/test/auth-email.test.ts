@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
 import { createApp } from '../src/app';
 import { withData } from './db';
-import { FakeEmail, makeEnv } from './env';
+import { makeEnv } from './env';
+import { loopsOf } from './loops';
 test('email OTP signs in and returns a usable bearer', async () =>
   withData(async (data) => {
     const env = makeEnv(data), app = createApp({ data: () => data });
@@ -13,9 +14,9 @@ test('email OTP signs in and returns a usable bearer', async () =>
       }, env);
       expect(sent.status).toBe(200);
     }
-    const message = (env.EMAIL as FakeEmail).outbox[0]!;
+    const message = loopsOf(env).outbox[0]!;
     expect(message.to).toBe('otp@example.com');
-    expect(message.from).toBe(env.EMAIL_FROM);
+    expect(message.from).toBe('Powermove <sign-in@mail.trypowermove.com>');
     expect(message.subject).toBe('Your Powermove sign-in code');
     const otp = message.text.match(/\b\d{6}\b/)?.[0];
     expect(otp).toBeTruthy();
@@ -44,7 +45,7 @@ test('email OTP signs in and returns a usable bearer', async () =>
 test('OTP delivery without a configured sender fails without logging a code', () =>
   withData(async (data) => {
     const env = makeEnv(data), app = createApp({ data: () => data });
-    delete (env as Partial<CloudflareBindings>).EMAIL;
+    delete env.LOOPS_API_KEY;
     const calls: unknown[][] = [];
     const previous = console.log;
     console.log = (...args) => {
@@ -67,7 +68,7 @@ test('OTP delivery without a configured sender fails without logging a code', ()
 test('OTP sender failure becomes bad_request', () =>
   withData(async (data) => {
     const env = makeEnv(data), app = createApp({ data: () => data });
-    env.EMAIL = { send: async () => { throw Object.assign(new Error('delivery failed'), { code: 'E_RATE_LIMIT_EXCEEDED' }); } };
+    loopsOf(env).next.push({ status: 429 }, { status: 429 });
     const response = await app.request('/v1/auth/email/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

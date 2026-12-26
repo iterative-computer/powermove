@@ -3,6 +3,7 @@ import { and, eq } from 'drizzle-orm';
 import { medianSecret, medianSiteSigningKey, publicKeyFromMedianKey } from '@mediansh/agent-tools';
 import { withData } from './db';
 import { seedSession } from './helpers';
+import { loopsOf } from './loops';
 import { type Stack, buyPack, stack, subscribe } from './billing-helpers';
 import { session as sessionTable, user, verification } from '../src/db/auth-schema';
 import { aeroBlocks, moderationLog } from '../src/db/schema';
@@ -375,7 +376,7 @@ test('browser sign-in for the help site: the page only returns to our own route,
 
       const email = 'mara@example.com';
       expect((await s.app.request('/v1/auth/email/send', { method: 'POST', headers: own, body: JSON.stringify({ email }) }, s.env)).status).toBe(200);
-      const otp = (s.env.EMAIL as unknown as { outbox: Array<{ text: string }> }).outbox.at(-1)!.text.match(/\b\d{6}\b/)![0];
+      const otp = loopsOf(s.env).outbox.at(-1)!.text.match(/\b\d{6}\b/)![0];
       const verify = (headers: Record<string, string>, code = otp) => s.app.request('/v1/support/email', { method: 'POST', headers, body: JSON.stringify({ email, otp: code }) }, s.env);
       expect((await verify({ origin: 'https://evil.example', 'content-type': 'application/json' })).status).toBe(403);
       expect((await verify(own, otp === '000000' ? '111111' : '000000')).status).toBe(400);

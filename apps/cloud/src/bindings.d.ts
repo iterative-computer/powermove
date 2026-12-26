@@ -12,7 +12,11 @@ interface CloudflareBindings {
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
   GOOGLE_DISCOVERY_URL?: string;
-  EMAIL_FROM: string;
+  /* Mail (email.ts). LOOPS_API_KEY is a secret; the template's id is what `bun run loops:templates` prints. */
+  LOOPS_API_KEY?: string;
+  LOOPS_CODE_TEMPLATE?: string;
+  /** Development only: the tests' fake Loops (loopback hosts only). */
+  LOOPS_API_BASE?: string;
   DEV_LOG_OTP?: string;
   OTP_SENDER?: (email: string, otp: string) => Promise<void>;
   TURNSTILE_ENABLED?: string;
@@ -46,7 +50,7 @@ interface CloudflareBindings {
   AERO_GLOBAL_DAILY_USD?: string;
   /** What Aero costs, a secret (aero/pricing.ts has the shape). */
   AERO_PRICING?: string;
-  /** Sign-in codes sent across all addresses in a UTC day (default 190, below the mail quota). */
+  /** Sign-in codes sent across all addresses in a UTC day (default 5,000). */
   EMAIL_DAILY_LIMIT?: string;
   /* Support (Median). MEDIAN_KEY is a secret (median_key_…): it signs the widget identity and verifies Median's tool
      calls. MEDIAN_TOOLS_URL is the tools route's public address. */

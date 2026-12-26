@@ -167,12 +167,9 @@ Registry URL. `normalizeOrigin` accepts this HTTP localhost origin.
 
 `local:up` creates `.dev.vars` from `.dev.vars.example` only when missing.
 Local Postgres is at `localhost:54329`; the three R2 buckets, rate limits,
-scheduled handler and Email Sending are simulated by Wrangler. R2 objects
+and scheduled handler are simulated by Wrangler. R2 objects
 live under `apps/cloud/.wrangler/state/`. With the example's `DEV_LOG_OTP=1`,
 email sign-in codes appear in the `dev:local` terminal as `OTP for …: …`.
-Use the example’s `EMAIL_FROM` address, which matches the Worker’s allowed sender.
-When `DEV_LOG_OTP` is disabled, Wrangler logs simulated email and prints the
-saved text file path (typically `/tmp/miniflare-…/files/email-text/<id>.txt`).
 
 For Google sign-in instead, run `bun run dev:emulate` from `apps/cloud` in
 another terminal, uncomment the three Google variables in `.dev.vars`, then
@@ -253,16 +250,17 @@ while any development setting is present or a required one is missing
 2. **Vars set** (wrangler.jsonc or `--var`): `ENVIRONMENT=production`,
    `TURNSTILE_ENABLED=1`, a live `TURNSTILE_SITE_KEY`, `STRIPE_PRICE_AEROLITE`
    (and `STRIPE_PRICE_AERO`) and `STRIPE_PRICE_EXTRA_USAGE` as the live price ids `stripe:setup --live` printed, the webhook endpoint also
-   sending `checkout.session.async_payment_succeeded`, `AERO_GLOBAL_DAILY_USD` (250 in `wrangler.jsonc`, fallback 50) and `EMAIL_DAILY_LIMIT`
-   (default 190, under the 200-message mail quota; addresses without an account take at most four fifths of it).
+   sending `checkout.session.async_payment_succeeded`, `AERO_GLOBAL_DAILY_USD` (250 in `wrangler.jsonc`, fallback 50) and `LOOPS_CODE_TEMPLATE`
+   (what `bun run loops:templates` prints; see “Mail” below). `EMAIL_DAILY_LIMIT` overrides the most codes sent in a day (5,000; addresses
+   without an account take at most four fifths of it).
    `POSTHOG_KEY` is the desktop app's public PostHog project key
    (`apps/native/crates/telemetry`); set it with `wrangler secret put POSTHOG_KEY`
    (kept out of the repo only because the secret scanner can't tell a public key
    from a private one). Without it the Worker sends no PostHog events.
 3. **Unset everywhere** (secrets and vars): `DEV_LOG_OTP`, `OTP_SENDER`,
-   `GOOGLE_DISCOVERY_URL`, `LOCAL_POSTGRES`, `STRIPE_API_BASE`,
-   `AERO_OPENAI_BASE_URL`, `AERO_ANTHROPIC_BASE_URL`. `wrangler secret list`
-   must show none of them.
+   `GOOGLE_DISCOVERY_URL`, `LOCAL_POSTGRES`, `STRIPE_API_BASE`, `LOOPS_API_BASE`,
+   `AERO_OPENAI_BASE_URL`, `AERO_ANTHROPIC_BASE_URL`, `ELEVENLABS_BASE_URL`. `bun run deploy` reads the vars and the names of
+   the secrets first, and refuses when one of these is set or one production can't run without is missing.
 4. **Bindings**: `AERO_CALLS` (Durable Object, migration `aero-calls`), the rate
    limits `RL_UPLOAD`, `RL_AUTH`, `RL_ADMIN`, `RL_AERO`, `RL_STORE`, and the cron (it also
    sweeps expired Aero holds into full-hold spends).
@@ -298,10 +296,7 @@ Cloudflare provisioned on 2026-09-26 in **Motioner** (`98dbb6e46f4901896327e5ff4
   The HTTPS `/health` endpoint returns 200. It checks the Worker only, not Postgres.
 - Private R2 buckets `powermove-objects`, `powermove-tars`, `powermove-icons`,
   Standard storage in WNAM. No public bucket endpoints are needed.
-- Email Sending enabled for `trypowermove.com`, with SPF, DKIM, DMARC and bounce MX
-  DNS configured. Sender restricted to `sign-in@trypowermove.com`.
-  The account dashboard currently shows a **200-message daily sending quota**;
-  check capacity before launch. Actual inbox delivery is still to be tested.
+- Mail goes out through Loops from `sign-in@mail.trypowermove.com`; see “Mail” below.
 - Managed Turnstile widget `Powermove production`, restricted to
   `cloud.trypowermove.com`. Production enforcement and 30-day clearance are set.
 - Worker secrets `BETTER_AUTH_SECRET`, `TURNSTILE_SECRET_KEY` installed.
@@ -360,9 +355,7 @@ Remaining setup reference (skip resources already listed above):
    (names in `wrangler.jsonc`). No public access; the Worker serves them.
 3. **OAuth app.** Google, redirect URI
    `https://cloud.trypowermove.com/v1/auth/oauth2/callback/google`.
-4. **Cloudflare Email Service.** Onboard the sending domain
-   `trypowermove.com` (configured). The `send_email` binding allows
-   `sign-in@trypowermove.com` as its sender and requires Workers Paid.
+4. **Loops.** The sending domain `mail.trypowermove.com`, verified there, then the key and the template; see “Mail” below.
 5. **DNS.** `cloud.trypowermove.com` as the Worker's custom domain.
 6. **Workers Paid plan** (interactive Postgres transactions and the Rate
    Limiting binding). Rate limiters are declared as `unsafe.bindings` in
@@ -382,10 +375,31 @@ Remaining setup reference (skip resources already listed above):
 11. **Built-ins.** See below.
 
 Without `GOOGLE_CLIENT_ID` Google sign-in is omitted so local boot works.
-The Email Sending binding delivers sign-in codes. Local `wrangler dev`
-simulates delivery by logging messages and writing them to local files.
-`DEV_LOG_OTP=1` prints codes to the console even when the binding is present.
+`DEV_LOG_OTP=1` prints codes to the console instead of sending them.
 Never set that in production.
+
+## Mail
+
+Sign-in codes go out through [Loops](https://loops.so) (`src/email.ts`) as transactional mail: no tracking, and nobody is put on the
+marketing list. What the mail says is in the code; how it looks is the template `emails/code.lmx`. After changing that:
+
+    LOOPS_API_KEY=… bun run loops:templates
+
+creates or updates it at Loops, publishes it and prints its id, which stays the same from then on and is a var in `wrangler.jsonc`.
+What it publishes is what goes out next: there is no test mode. So a template never needs a variable the live Worker doesn't send yet.
+The key is the Worker secret `LOOPS_API_KEY`. Without it or the id, `bun run deploy` refuses, and a production Worker serves nothing.
+
+A change to mail is tried before anyone depends on it: a version deployed at 0% answers only requests that name it.
+
+    bun scripts/deploy-check.ts && bunx wrangler versions upload
+    bunx wrangler versions deploy <old>@100% <new>@0%
+    bun run mail:check <new> <an address of ours>
+    bunx wrangler versions deploy <new>@100%
+
+A mail that can't be handed over is tried once more with the same key, so nobody gets two; then whoever asked is told, and
+the log says `email send failed` with Loops' status, never an address.
+Loops stops sending to an address whose mail bounced or was marked as spam, and answers as if it had sent:
+`GET https://app.loops.so/api/v1/contacts/suppression?email=…` says whether that is so.
 
 ## Local sign-in with the Google emulator
 
