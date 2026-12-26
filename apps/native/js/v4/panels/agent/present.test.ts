@@ -994,3 +994,25 @@ test("a turn's edits, counted or named, are not said again as editing the compos
   expect(workSummary([edit("a", "Added the warm wash"), edit("b", "Added the end card"), script])).toBe("Made 2 edits");
   expect(workSummary([plain])).toBe("Edited the composition");
 });
+
+test("a script says it edited only once its reply does", () => {
+  const script = (status: string, more = {}) =>
+    ({ id: "s", kind: "tool", toolName: "run_script", label: "Run script", status, ...more }) as Record<string, never>;
+  const said = (one: Record<string, never>) => {
+    const group = activity([step("s", one)])[0]!;
+    if (group.kind !== "tools") throw new Error("group");
+    return [group.summary, group.details[0]!.verb];
+  };
+  // On its way: a pull it makes may take a while.
+  expect(workSummary([script("running")])).toBe("");
+  expect(said(script("running"))).toEqual(["Working in the project", "Working in the project"]);
+  // The person stopped the run before it answered.
+  expect(workSummary([script("continued")])).toBe("");
+  expect(said(script("continued"))).toEqual(["Worked in the project", "Worked in the project"]);
+  const stopped = script("error", { output: "The run stopped, so the script was stopped." });
+  expect(workSummary([stopped])).toBe("1 didn’t finish");
+  // Stopped after it changed something, and it says so.
+  const late = script("error", { effects: { ok: false, changed: true, trace: [], count: 1 } });
+  expect(workSummary([late])).toBe("Edited the composition · 1 didn’t finish");
+  expect(workSummary([script("done", { output: "{}" })])).toBe("Edited the composition");
+});
