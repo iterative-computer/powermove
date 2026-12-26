@@ -2592,8 +2592,10 @@ impl Renderer {
             }
             _ => None,
         };
+        // Settling the gain over time makes it trail a moving camera.
+        let follows = t.previous_camera.is_some() && !self.centred;
         let params = TemporalParams {
-            dims: [w, h, u32::from(t.previous_camera.is_some()), ortho],
+            dims: [w, h, u32::from(follows), ortho],
             cameras: [
                 camera[0], camera[1], camera[2], camera[3],
                 previous[0], previous[1], previous[2], previous[3],
@@ -2665,7 +2667,10 @@ impl Renderer {
             (&t.blend, pixels, &swapped),
             (&t.apply, pixels, &swapped),
         ];
-        for (pipeline, groups, buffers) in if before { &input[..] } else { &finish[..] } {
+        // A frame that is averaged with those on both sides of it later takes no
+        // history. It only gets back the light it lost.
+        let finish = if self.centred { &finish[..3] } else { &finish[..] };
+        for (pipeline, groups, buffers) in if before { &input[..] } else { finish } {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, *buffers, &[]);
@@ -2976,6 +2981,12 @@ impl Renderer {
             self.encode_export_temporal(w, h, false);
         } else if let Some(zc) = self.oidn_zc.as_mut() {
             zc.temporal.previous_camera = None;
+        }
+        if self.centred && !use_adaptive {
+            let denoised = self.oidn_zc.as_ref().unwrap().output().clone();
+            self.keep_film_guide(&denoised);
+        } else {
+            self.film_guide = None;
         }
         // Last, so that no frame hands its own to the next.
         self.restore_relief(self.oidn_zc.as_ref().unwrap().output(), self.exposure);

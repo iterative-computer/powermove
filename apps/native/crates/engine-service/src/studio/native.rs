@@ -209,6 +209,7 @@ pub struct DocumentSource {
     // Only frozen export sources set this, including full-size (1.0) jobs.
     export_render_scale: Option<f32>,
     video_sequence: bool,
+    frames: Option<pm_export::schedule::FrameSchedule>,
     camera: super::ViewCamera,
     view_composition: Option<String>,
     environment_maps: Mutex<Vec<(String, Arc<pm_studio3d_engine::environment::EnvironmentMap>)>>,
@@ -392,6 +393,7 @@ impl DocumentSource {
             glance: false,
             export_render_scale: None,
             video_sequence: false,
+            frames: None,
             camera: super::ViewCamera::Active,
             view_composition: None,
             environment_maps: Mutex::default(),
@@ -419,6 +421,11 @@ impl DocumentSource {
     }
     pub fn with_video_sequence(mut self, video_sequence: bool) -> Self {
         self.video_sequence = video_sequence;
+        self
+    }
+    /// The frames an export draws in turn.
+    pub fn with_frames(mut self, frames: Option<pm_export::schedule::FrameSchedule>) -> Self {
+        self.frames = frames;
         self
     }
     pub fn with_resource_cache(mut self, cache: StudioResourceCache) -> Self {
@@ -1026,6 +1033,18 @@ impl pm_studio3d_engine::compositor::Source for DocumentSource {
             }
         }
         Ok(request.clone())
+    }
+    fn frames_beside(&self, ticks: i64) -> [Option<i64>; 2] {
+        let Some(frames) = self.frames else { return [None; 2] };
+        let unit = i128::from(frames.rate.den()) * i128::from(pm_protocol::common::TICKS_PER_SECOND);
+        let since = (i128::from(ticks) - i128::from(frames.start)) * i128::from(frames.rate.num());
+        let n = (2 * since + unit).div_euclid(2 * unit) as i64;
+        let count = frames.frames as i64;
+        // Between two frames there is only a sample of one.
+        if !(0..count).contains(&n) || (frames.tick_at(n) - ticks).abs() > 2 {
+            return [None; 2];
+        }
+        [n - 1, n + 1].map(|m| (0..count).contains(&m).then(|| frames.tick_at(m) - frames.tick_at(n)))
     }
     fn needs_materials(&self, request: &SceneRequest) -> Result<bool, String> {
         Ok(!self.material_references(request)?.is_empty())

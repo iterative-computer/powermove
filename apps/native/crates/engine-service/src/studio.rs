@@ -539,11 +539,26 @@ pub fn attach_with_export_options(
     fonts:Option<&pm_render::text::host::RenderFonts>,
     video_sequence: bool,
 )->Result<(),String>{
+    attach_frames(renderer, doc, media, composition, quality, scale, fonts, video_sequence, None)
+}
+/// As above, for a delivery that draws every frame of `frames` in turn. Its 3D
+/// frames are each averaged with the ones on either side.
+#[cfg(feature="kernel")]
+#[allow(clippy::too_many_arguments)]
+pub fn attach_frames(
+    renderer:&mut pm_render::Renderer, doc:std::sync::Arc<pm_model::Document>,
+    media:&pm_export::render::MediaPaths, composition:&str,
+    quality:Option<serde_json::Value>, scale:f32,
+    fonts:Option<&pm_render::text::host::RenderFonts>,
+    video_sequence: bool,
+    frames: Option<pm_export::schedule::FrameSchedule>,
+)->Result<(),String>{
     if keep_electron_renderer(renderer, &doc) { return Ok(()); }
     let mut source=DocumentSource::new(doc,media.clone())
         .with_native_fonts(fonts)
         .with_export_render_scale(scale)?
-        .with_video_sequence(video_sequence);
+        .with_video_sequence(video_sequence)
+        .with_frames(frames);
     if let Some(quality)=quality {source=source.with_quality_override(composition,quality)?;}
     attach_source(renderer,source,Tier::QualityLive);Ok(())
 }

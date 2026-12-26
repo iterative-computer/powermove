@@ -1,0 +1,62 @@
+enable wgpu_ray_query;
+
+// What a finished video frame keeps for the frames beside it (window.wgsl):
+// how far each pixel's surface is, which object it belongs to, and how much
+// noise the denoiser took out of it.
+struct Guide {
+  dims: vec4u,        // width, height, 0, orthographic
+  pos: vec4f,
+  fwd: vec4f,
+  right: vec4f,       // w: horizontal tangent scale
+  up: vec4f,          // w: vertical tangent scale
+}
+@group(0) @binding(0) var<uniform> Q: Guide;
+// w: first-hit distance (negative for the void).
+@group(0) @binding(1) var<storage, read> guide: array<vec4f>;
+@group(0) @binding(2) var<storage, read> raw: array<vec4f>;
+@group(0) @binding(3) var<storage, read> denoised: array<vec4f>;
+@group(0) @binding(4) var<storage, read> emission: array<vec4f>;
+@group(0) @binding(5) var<storage, read_write> kept: array<vec2u>;
+@group(0) @binding(6) var tlas: acceleration_structure;
+
+const LUM = vec3f(0.2126, 0.7152, 0.0722);
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) g: vec3u) {
+  if (any(g.xy >= Q.dims.xy)) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  let distance = guide[i].w;
+  if (distance <= 0.0 || !(distance < 1e20)) {
+    kept[i] = vec2u(bitcast<u32>(-1.0), 0u);
+    return;
+  }
+  var variance = 0.0;
+  var light = 0.0;
+  let last = vec2i(Q.dims.xy) - 1;
+  for (var k = 0; k < 25; k++) {
+    let q = clamp(vec2i(g.xy) + vec2i(k % 5, k / 5) - 2, vec2i(0), last);
+    let j = u32(q.y) * Q.dims.x + u32(q.x);
+    let seen = dot(max(denoised[j].xyz, vec3f(0.0)), LUM);
+    let r = dot(raw[j].xyz, LUM) - seen;
+    variance += r * r;
+    light += seen + dot(emission[j].xyz, LUM);
+  }
+  let noise = sqrt(variance / 25.0) / max(light / 25.0, 1e-4);
+
+  let ndc = (vec2f(g.xy) + 0.5) / vec2f(Q.dims.xy) * 2.0 - 1.0;
+  let across = Q.right.xyz * ndc.x * Q.right.w - Q.up.xyz * ndc.y * Q.up.w;
+  var origin = Q.pos.xyz;
+  var direction = normalize(Q.fwd.xyz + across);
+  if (Q.dims.w != 0u) {
+    origin += across;
+    direction = Q.fwd.xyz;
+  }
+  // Only the object at the stored distance is the one this pixel shows.
+  var rq: ray_query;
+  rayQueryInitialize(&rq, tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE, 3u, distance * 0.95, distance * 1.05, origin, direction));
+  rayQueryProceed(&rq);
+  let hit = rayQueryGetCommittedIntersection(&rq);
+  var object = 0xffffu;
+  if (hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE) { object = min(hit.instance_index, 0xffffu); }
+  kept[i] = vec2u(bitcast<u32>(distance), object | (pack2x16float(vec2f(0.0, min(noise, 100.0))) & 0xffff0000u));
+}

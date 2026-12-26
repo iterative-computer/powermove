@@ -811,7 +811,11 @@ struct Run {
 fn export(source: &Source, salt: u32, frames: u32, w: u32, h: u32) -> Run {
     let mut service = StudioService::default();
     let mut run = Run { frames: vec![], ms: vec![], path: String::new() };
-    for f in 0..frames {
+    // PM_SCENARIO_CENTRED=1 averages each frame with those on either side of
+    // it, as a delivered video does. It traces one frame past the last.
+    service.centred = var("PM_SCENARIO_CENTRED").is_some();
+    let mut film = Vec::new();
+    for f in 0..frames + u32::from(service.centred) {
         let request = SceneRequest {
             composition: "comp".into(),
             revision: 1,
@@ -824,9 +828,23 @@ fn export(source: &Source, salt: u32, frames: u32, w: u32, h: u32) -> Run {
         let r = service
             .render(source, request, Tier::Final { samples: 128, salt, denoise: Denoise::Oidn })
             .unwrap();
-        let pixels = common::read(service.device().unwrap(), service.queue().unwrap(), &r.layers[0].texture);
-        run.ms.push(start.elapsed().as_secs_f64() * 1000.);
         run.path = format!("{:?}", r.timings.export_path);
+        let mut picture = r.layers[0].texture.clone();
+        if service.centred {
+            film.push((picture.clone(), service.take_film_guide()));
+            if f == 0 { continue; }
+            let kept = |i: usize| film[i].1.as_ref().map(|guide| (&film[i].0, guide));
+            let now = f as usize - 1;
+            picture = film[now].0.clone();
+            if now > 0
+                && let (Some(own), Some(before), Some(after)) = (kept(now), kept(now - 1), kept(now + 1))
+                && let Some(laid) = service.lay_over(own, [before, after], false)
+            {
+                picture = laid;
+            }
+        }
+        let pixels = common::read(service.device().unwrap(), service.queue().unwrap(), &picture);
+        run.ms.push(start.elapsed().as_secs_f64() * 1000.);
         run.frames.push(pixels);
     }
     run

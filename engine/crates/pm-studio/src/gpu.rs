@@ -20,6 +20,10 @@ mod mirrors;
 #[cfg(any(feature = "metalfx", feature = "oidn"))]
 #[cfg(target_os = "macos")]
 mod motion;
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+mod window;
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+pub use window::FilmGuide;
 #[cfg_attr(not(all(feature = "metalfx", target_os = "macos")), allow(dead_code))]
 mod caustic_watch;
 pub use caustic_watch::Cadence;
@@ -2560,6 +2564,13 @@ pub struct Renderer {
     /// Stabilise consecutive native (OIDN) video export frames with
     /// reprojected history. See shaders/oidn-temporal.wgsl.
     pub export_temporal: bool,
+    /// This video frame is averaged with the ones on either side of it later,
+    /// so it keeps a [`FilmGuide`] and takes nothing from those before it.
+    pub centred: bool,
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    film_guide: Option<FilmGuide>,
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    window: Option<window::Window>,
     /// Trace photons for caustics (glass or polished metal in the scene; not Live).
     pub caustics: bool,
     sharp_caustics: bool,
@@ -2960,6 +2971,11 @@ impl Renderer {
             live: false,
             quality_temporal: false,
             export_temporal: false,
+            centred: false,
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            film_guide: None,
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            window: None,
             caustics: false,
             sharp_caustics: false,
             caustics_enabled: true,

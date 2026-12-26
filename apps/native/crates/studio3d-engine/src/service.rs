@@ -445,6 +445,12 @@ pub struct StudioService {
     uploaded_maps: Option<crate::extract::TextureMaps>,
     last_instant_export: Option<motion::Export>,
     rt_extraction: Option<bool>,
+    /// The next video frame is averaged with those on either side of it later.
+    /// See [`Renderer::centred`].
+    pub centred: bool,
+    /// It has a frame on one side only, at a cut or where the video begins or
+    /// ends, so it cannot be averaged. It traces the rays of three instead.
+    pub alone: bool,
 }
 
 impl StudioService {
@@ -565,6 +571,25 @@ impl StudioService {
             self.renderer = Some(renderer);
         }
         Ok(self.renderer.as_mut().unwrap())
+    }
+
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    fn frames_worth(&self) -> u32 { if self.centred && self.alone { 3 } else { 1 } }
+
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    pub fn take_film_guide(&mut self) -> Option<pm_studio::gpu::FilmGuide> {
+        self.renderer.as_mut()?.take_film_guide()
+    }
+
+    /// See [`Renderer::lay_over`].
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    pub fn lay_over(
+        &mut self,
+        now: (&wgpu::Texture, &pm_studio::gpu::FilmGuide),
+        beside: [(&wgpu::Texture, &pm_studio::gpu::FilmGuide); 2],
+        bottom_up: bool,
+    ) -> Option<wgpu::Texture> {
+        self.renderer.as_mut()?.lay_over(now, beside, bottom_up)
     }
 
     /// Precompile the lightweight Fast forward raster pipelines so the first
@@ -1646,7 +1671,9 @@ impl StudioService {
             } else {
                 features.native_scale(q.max_samples)
             };
-            let scale = if sequence_export { scale * q.video_passes() } else { scale };
+            let scale = if sequence_export { scale * q.video_passes() * self.frames_worth() } else { scale };
+            // To tell what more rays would change.
+            let scale = std::env::var("STUDIO_NATIVE_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(scale);
             // Cancellation is independent of convergence. Only presets get a
             // time budget or relaxed thresholds in the Full Quality viewer.
             // Auto's picture at rest always gets both: nobody asked to wait for it.
@@ -1714,6 +1741,7 @@ impl StudioService {
             r.export_temporal = sequence_export
                 && !adaptive_still
                 && std::env::var_os("STUDIO_NO_EXPORT_TEMPORAL").is_none();
+            r.centred = self.centred && r.export_temporal;
             if !(r.export_temporal && follows) {
                 r.reset_export_temporal();
             }

@@ -80,6 +80,7 @@ impl StudioService {
         }
 
         let salt = frame_salt(salt.wrapping_add(salt_offset()), last.ticks);
+        let frames_worth = self.frames_worth();
         let mut scene = None;
         for second in [false, true] {
             if second && !self.renderer.as_ref().unwrap().wants_second_look() {
@@ -112,13 +113,14 @@ impl StudioService {
                         r.export_temporal = std::env::var_os("STUDIO_NO_EXPORT_TEMPORAL").is_none();
                         let follows = before.as_ref()
                             .is_some_and(|(prev, _)| next_video_frame(prev, last) && source.same_shot(prev, last));
+                        r.centred = self.centred && r.export_temporal;
                         if !(r.export_temporal && follows) {
                             r.reset_export_temporal();
                         }
                     }
                     let bounces = native_bounces(q, false, posed.heavy, false);
                     let scale = if posed.heavy { 1 } else { posed.features.native_scale(q.max_samples) };
-                    if let Err(error) = r.trace_exposure(moment, moments, scale * q.video_passes(), bounces) {
+                    if let Err(error) = r.trace_exposure(moment, moments, scale * q.video_passes() * frames_worth, bounces) {
                         eprintln!("Studio exposure failed; rendering its moments apart: {error}");
                         return Ok(None);
                     }
