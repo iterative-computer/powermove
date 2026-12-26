@@ -26,15 +26,20 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
 /// Requests at once; one, with rests between, while the person plays or
-/// exports.
-const AT_ONCE: usize = 3;
+/// exports. Small ones wait more than they carry, so there are many; a large
+/// one takes the place of several.
+const AT_ONCE: usize = 12;
+const LARGE: usize = AT_ONCE / 3;
+/// What a small one carries at most, unless a single thing is larger.
+const PIECE: usize = 48;
+const PIECE_BYTES: u64 = 2 << 20;
 /// What one download request asks for.
 const STRETCH: u64 = 8 << 20;
 
@@ -93,6 +98,7 @@ struct State {
 pub struct Transfer {
     state: Arc<(Mutex<State>, Condvar)>,
     busy: Arc<AtomicBool>,
+    brief: bool,
 }
 impl std::fmt::Debug for Transfer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -107,6 +113,11 @@ impl Transfer {
             busy,
             ..Default::default()
         }
+    }
+    /// For what nobody waits for and is done again anyway: it says soon that
+    /// the cloud can't be reached.
+    pub fn brief(self) -> Self {
+        Self { brief: true, ..self }
     }
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -197,7 +208,7 @@ impl Transfer {
         &self,
         mut request: impl FnMut(&mut dyn FnMut(Moved) -> bool) -> Result<T>,
     ) -> Result<T> {
-        let mut tries = 0;
+        let (mut tries, most) = (0, if self.brief { 2 } else { 6 });
         loop {
             self.go()?;
             let answer = request(&mut |_| self.going());
@@ -207,7 +218,7 @@ impl Transfer {
             }
             match answer {
                 Err(Error::Stopped) => {}
-                Err(e) if e.passes() && tries < 6 => {
+                Err(e) if e.passes() && tries < most => {
                     let after = match &e {
                         Error::Refused(r) => r.retry_after,
                         _ => None,
@@ -259,23 +270,44 @@ impl Transfer {
     }
 }
 
-/// Does what is in `queue` and what that adds to it, a few at a time. The
-/// first failure stops the rest.
+/// How many places a request of so many bytes takes.
+fn places(bytes: u64) -> usize {
+    if bytes > PIECE_BYTES { LARGE } else { 1 }
+}
+/// `all` in their order, in pieces for one small request each.
+fn pieces<T>(all: impl IntoIterator<Item = T>, takes: impl Fn(&T) -> u64) -> Vec<(Vec<T>, u64)> {
+    let mut pieces: Vec<(Vec<T>, u64)> = vec![];
+    for one in all {
+        let size = takes(&one);
+        match pieces.last_mut() {
+            Some((piece, bytes)) if piece.len() < PIECE && *bytes + size <= PIECE_BYTES => {
+                piece.push(one);
+                *bytes += size;
+            }
+            _ => pieces.push((vec![one], size)),
+        }
+    }
+    pieces
+}
+/// Does what is in `queue` and what that adds to it, as many at a time as
+/// have their `places`. The first failure stops the rest.
 fn work<W: Send>(
     transfer: &Transfer,
     queue: VecDeque<W>,
+    places: impl Fn(&W) -> usize + Sync,
     run: impl Fn(W) -> Result<Vec<W>> + Sync,
 ) -> Result<()> {
     struct Shared<W> {
         queue: VecDeque<W>,
-        running: usize,
+        /// Places taken by what runs.
+        taken: usize,
         failed: Option<Error>,
         /// Passed on once the others ended, or they would wait for it.
         panicked: Option<Box<dyn Any + Send>>,
     }
     let shared = Mutex::new(Shared {
         queue,
-        running: 0,
+        taken: 0,
         failed: None,
         panicked: None,
     });
@@ -283,21 +315,23 @@ fn work<W: Send>(
     let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
     std::thread::scope(|scope| {
         for worker in 0..AT_ONCE {
-            let (lock, changed, run) = (&lock, &changed, &run);
+            let (lock, changed, places, run) = (&lock, &changed, &places, &run);
             scope.spawn(move || {
                 loop {
                     let mut state = lock();
-                    let next = loop {
+                    let (next, takes) = loop {
                         if state.failed.is_some()
                             || state.panicked.is_some()
-                            || (state.queue.is_empty() && state.running == 0)
+                            || (state.queue.is_empty() && state.taken == 0)
                         {
                             return;
                         }
+                        let takes = state.queue.front().map(places);
                         if (worker == 0 || !transfer.busy())
+                            && let Some(takes) = takes.filter(|takes| state.taken + takes <= AT_ONCE)
                             && let Some(next) = state.queue.pop_front()
                         {
-                            break next;
+                            break (next, takes);
                         }
                         // Looked at again now and then: `busy` tells nobody.
                         state = changed
@@ -305,12 +339,12 @@ fn work<W: Send>(
                             .unwrap_or_else(|e| e.into_inner())
                             .0;
                     };
-                    state.running += 1;
+                    state.taken += takes;
                     drop(state);
                     let started = Instant::now();
                     let done = catch_unwind(AssertUnwindSafe(|| run(next)));
                     let mut state = lock();
-                    state.running -= 1;
+                    state.taken -= takes;
                     match done {
                         Ok(Ok(more)) => {
                             for work in more.into_iter().rev() {
@@ -466,7 +500,7 @@ struct Large<R> {
     left: Mutex<u32>,
 }
 enum Sending {
-    Small(Vec<usize>),
+    Small(Vec<usize>, u64),
     Start(usize),
     Part(Arc<Large<Reading>>),
 }
@@ -489,25 +523,9 @@ pub fn send_files(
             .collect(),
     );
     transfer.phase(Phase::Sending);
-    let mut queue = VecDeque::new();
-    let (mut batch, mut bytes) = (vec![], 0);
-    for (i, file) in files.iter().enumerate() {
-        if file.size > MEDIA_BYTES {
-            queue.push_back(Sending::Start(i));
-            continue;
-        }
-        // Room for the names around each part.
-        let takes = file.size as usize + 400;
-        if bytes + takes > REQUEST_BYTES - 1000 || batch.len() == OBJECTS {
-            queue.push_back(Sending::Small(std::mem::take(&mut batch)));
-            bytes = 0;
-        }
-        batch.push(i);
-        bytes += takes;
-    }
-    if !batch.is_empty() {
-        queue.push_back(Sending::Small(batch));
-    }
+    let (large, small): (Vec<_>, Vec<_>) = (0..files.len()).partition(|&i| files[i].size > MEDIA_BYTES);
+    let mut queue: VecDeque<_> = large.into_iter().map(Sending::Start).collect();
+    queue.extend(pieces(small, |&i| files[i].size).into_iter().map(|(batch, bytes)| Sending::Small(batch, bytes)));
     let unread = |file: &Outgoing| {
         let name = file.name.clone();
         move |e: std::io::Error| {
@@ -516,8 +534,12 @@ pub fn send_files(
             trouble(&name, if cut { Problem::Changed } else { Problem::Missing })
         }
     };
-    work(transfer, queue, |next| match next {
-        Sending::Small(mut batch) => {
+    let takes = |next: &Sending| match next {
+        Sending::Small(_, bytes) => places(*bytes),
+        _ => LARGE,
+    };
+    work(transfer, queue, takes, |next| match next {
+        Sending::Small(mut batch, _) => {
             transfer.go()?;
             let mut whole = vec![];
             for &i in &batch {
@@ -657,6 +679,7 @@ pub fn send_objects(
     }
     let mut lacking = VecDeque::from(lacking);
     let mut tries = 0;
+    // So many at a time are held here, and go side by side.
     while !lacking.is_empty() {
         let (mut batch, mut sent, mut inflated) = (vec![], 0, 0);
         while let Some(&sha) = lacking.front() {
@@ -682,15 +705,25 @@ pub fn send_objects(
         if batch.is_empty() {
             continue;
         }
-        let answer = transfer.ask(|watch| cloud.send_objects(whose, &batch, watch))?;
-        let stored: HashSet<_> = answer.stored.into_iter().collect();
-        let again: Vec<_> = batch.into_iter().map(|(sha, _)| sha).filter(|s| !stored.contains(s)).collect();
-        if !again.is_empty() {
+        let again = Mutex::new(vec![]);
+        let batch = pieces(batch, |(_, loose)| loose.len() as u64);
+        work(transfer, batch.into(), |(_, bytes)| places(*bytes), |(piece, _)| {
+            let answer = transfer.ask(|watch| cloud.send_objects(whose, &piece, watch))?;
             for rejected in &answer.rejected {
                 eprintln!("[cloud] {} was refused: {}", rejected.sha, rejected.code);
             }
+            if answer.rejected.iter().any(|r| r.code != "try_again") {
+                return Err(Error::Unexpected);
+            }
+            let stored: HashSet<_> = answer.stored.into_iter().collect();
+            let missed = piece.into_iter().map(|(sha, _)| sha).filter(|sha| !stored.contains(sha));
+            again.lock().unwrap_or_else(|e| e.into_inner()).extend(missed);
+            Ok(vec![])
+        })?;
+        let again = again.into_inner().unwrap_or_else(|e| e.into_inner());
+        if !again.is_empty() {
             tries += 1;
-            if tries > 5 || answer.rejected.iter().any(|r| r.code != "try_again") {
+            if tries > 5 {
                 return Err(Error::Unexpected);
             }
             lacking.extend(again);
@@ -772,8 +805,19 @@ pub fn fetch_objects(
     for (batch, _) in batches {
         // The size listed is the server's word: what it may send is ours.
         let limit = LARGE_OBJECT_BYTES + REQUEST_BYTES + (2 << 20);
-        let frames = transfer.ask(|watch| cloud.fetch_objects(whose, &batch, limit, watch))?;
-        keep(&frames)?;
+        let batch = pieces(batch, |sha| sizes.get(&sha.0).copied().unwrap_or(0));
+        let came: Vec<_> = batch.iter().map(|_| OnceLock::new()).collect();
+        let queue = batch.into_iter().enumerate().collect();
+        let done = work(transfer, queue, |(_, (_, bytes))| places(*bytes), |(n, (piece, _))| {
+            let frames = transfer.ask(|watch| cloud.fetch_objects(whose, &piece, limit, watch))?;
+            let _ = came[n].set(frames);
+            Ok(vec![])
+        });
+        // Also of one that was cut off, up to the first that is missing.
+        for frames in came.iter().map_while(OnceLock::get) {
+            keep(frames)?;
+        }
+        done?;
     }
     Ok(ids)
 }
@@ -914,7 +958,11 @@ pub fn fetch_files(
         .collect();
     let names = transfer.progress().files;
     let once = Mutex::new(HashSet::new());
-    work(transfer, queue, |next| match next {
+    let takes = |next: &Get| match next {
+        Get::Start(_, size, _) => places(*size),
+        Get::Stretch(incoming, _) => places(incoming.size),
+    };
+    work(transfer, queue, takes, |next| match next {
         Get::Start(file, size, url) => {
             transfer.go()?;
             let FileProgress { sha256, name, .. } = &names[file];

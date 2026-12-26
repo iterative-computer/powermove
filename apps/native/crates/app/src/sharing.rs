@@ -208,6 +208,9 @@ pub struct Status {
     pub first: BTreeSet<String>,
     /// All that can be had is here, until the next push or pull.
     rested: bool,
+    /// The person stopped them. They wait until they are asked for again, or
+    /// something new comes.
+    held: bool,
     /// The last try to bring the rest came to nothing.
     failed: bool,
     /// One thing at a time reads and writes the project's downloads.
@@ -233,6 +236,7 @@ impl Status {
     }
     /// `ask` runs from here on, before the files that come in the background.
     fn begin(&mut self, ask: Ask, transfer: Transfer, agents: bool) -> Arc<Mutex<()>> {
+        self.held &= matches!(ask, Ask::Push { .. });
         (self.running, self.agents) = (Some((ask, transfer)), agents);
         // It goes on after this.
         if let Some(rest) = &self.rest {
@@ -240,6 +244,13 @@ impl Status {
         }
         self.rested = false;
         self.downloads.clone()
+    }
+    fn hold(&mut self) {
+        self.held = true;
+        self.first.clear();
+        if let Some(rest) = &self.rest {
+            rest.cancel();
+        }
     }
     /// The turn of an agent's `ask`, unless something runs.
     fn turn(&mut self, ask: Ask, transfer: Transfer) -> Option<Arc<Mutex<()>>> {
@@ -514,7 +525,12 @@ impl Controller {
         let transfer = here.transfer.clone();
         let work = move |ask: &Ask| {
             let done = here.shared(By::Person, |shared| run(shared, ask));
-            (done, here.shared(By::Person, |shared| shared.check()))
+            let saw = match &done {
+                // It tried for long enough.
+                Err(Error::Offline) => Err(Error::Offline),
+                _ => here.shared(By::Person, |shared| shared.check()),
+            };
+            (done, saw)
         };
         Some((transfer, Box::new(work)))
     }
@@ -612,7 +628,7 @@ impl Controller {
             return;
         };
         let now = status(&name, cx).is_some_and(|status| {
-            status.running.is_none() && status.rest.is_none() && !status.rested
+            status.running.is_none() && status.rest.is_none() && !status.rested && !status.held
         });
         let Some(here) = now.then(|| self.sharing(cx)).flatten() else {
             return;
@@ -667,12 +683,21 @@ impl Controller {
         };
         let shown = cx.global_mut::<Sharing>().projects.entry(name).or_default();
         shown.first.extend(assets);
-        shown.rested = false;
+        (shown.rested, shown.held) = (false, false);
         match &shown.rest {
             // Starts over at once, these first.
             Some(rest) => rest.cancel(),
             None => self.bring_rest(cx),
         }
+    }
+    /// Leaves the footage whose originals are on their way at its small copies.
+    /// What came of them is kept for the next time.
+    pub(crate) fn stop_originals(&mut self, cx: &mut Context<Self>) {
+        let name = self.sharing_name();
+        if let Some(status) = name.and_then(|name| cx.global_mut::<Sharing>().projects.get_mut(&name)) {
+            status.hold();
+        }
+        cx.notify();
     }
     /// Has the window show what moves, and it go slow while the person plays
     /// or exports.
@@ -813,7 +838,8 @@ impl Controller {
         if let Some(made) = crate::collab::fake_project::project() {
             return Some(Box::new(move || made.check()));
         }
-        let here = self.sharing(cx)?;
+        let mut here = self.sharing(cx)?;
+        here.transfer = here.transfer.brief();
         Some(Box::new(move || here.shared(By::Person, |shared| shared.check())))
     }
     /// Asks who is ahead now that something changed, however short ago it
@@ -1328,6 +1354,17 @@ mod tests {
     }
     fn push() -> Ask {
         Ask::Push { answers: Answers::default(), workspace: None }
+    }
+    #[test]
+    fn originals_somebody_stopped_wait_until_something_new_comes() {
+        let mut status = Status { rest: Some(Transfer::default()), ..Default::default() };
+        status.first.insert("boat".into());
+        status.hold();
+        assert!(status.rest.as_ref().unwrap().cancelled() && status.first.is_empty());
+        status.begin(push(), Transfer::default(), false);
+        assert!(status.held);
+        status.begin(Ask::of_agent("pull_project").unwrap(), Transfer::default(), false);
+        assert!(!status.held);
     }
     #[test]
     fn a_window_is_busy_while_an_agent_works_and_what_was_answered_goes_next() {

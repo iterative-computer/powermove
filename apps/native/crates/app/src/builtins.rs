@@ -4595,13 +4595,16 @@ impl Controller {
                                     as_folder,
                                     cx,
                                 ),
-                                pm_panel_media::Effect::Download(_) => self.bring_rest(cx),
+                                pm_panel_media::Effect::Download(id) => {
+                                    self.get_originals(vec![id], cx)
+                                }
                                 pm_panel_media::Effect::Renditions { action, assets } => {
                                     self.renditions(action, assets, cx)
                                 }
                                 pm_panel_media::Effect::GetOriginals(assets) => {
                                     self.get_originals(assets, cx)
                                 }
+                                pm_panel_media::Effect::StopOriginals => self.stop_originals(cx),
                                 // Space on the selection: Quick Look, as in Finder.
                                 pm_panel_media::Effect::TogglePreview(id)
                                 | pm_panel_media::Effect::ShowPreview(id) => {

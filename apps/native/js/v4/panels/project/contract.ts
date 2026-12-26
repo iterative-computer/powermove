@@ -107,6 +107,7 @@ export type Command =
   | "RemoveUnusedMedia"
   | "NewComposition"
   | "ImportFiles"
+  | "StopOriginals"
   | { AddAsset: string }
   | { NewCompFromAsset: string }
   | { Replace: string }

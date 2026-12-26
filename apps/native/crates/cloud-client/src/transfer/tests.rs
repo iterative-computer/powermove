@@ -168,7 +168,7 @@ fn files_of_every_size_arrive_as_they_are() {
     let transfer = Transfer::default();
     s.send(&files, &transfer).unwrap();
     assert_eq!(s.fake.held().busy, 0);
-    assert!((2..=4).contains(&s.fake.asked("/media")), "two batches, and what was refused");
+    assert!((15..=17).contains(&s.fake.asked("/media")), "fifteen pieces, and what was refused");
     let progress = transfer.progress();
     assert_eq!((progress.done(), progress.files.len()), (progress.total(), 701));
     // And back, on another Mac.
@@ -203,7 +203,7 @@ fn small_files_count_as_they_go_up() {
 #[test]
 fn a_panic_in_one_worker_ends_the_others_too() {
     let done = catch_unwind(|| {
-        work(&Transfer::default(), (0..20).collect(), |n| {
+        work(&Transfer::default(), (0..20).collect(), |_| 1, |n| {
             if n == 5 {
                 resume_unwind(Box::new("fell over"));
             }
@@ -308,4 +308,194 @@ fn one_that_cannot_reach_the_cloud_says_so_while_it_tries_again() {
         sending.join().unwrap().unwrap();
     });
     assert!(!transfer.progress().unreached);
+}
+#[test]
+fn what_is_done_again_anyway_says_soon_that_the_cloud_is_out_of_reach() {
+    let s = setup();
+    let file = s.file("a.txt", b"a");
+    s.fake.held().cut_after = Some(0);
+    let from = Instant::now();
+    assert!(matches!(s.send(&[file], &Transfer::default().brief()), Err(Error::Offline)));
+    assert!(from.elapsed() < Duration::from_secs(5));
+}
+/// A cloud for objects at the far end of a line: every request takes a while
+/// to get there and a little for each object, and all of them share its speed.
+#[derive(Default)]
+struct Line {
+    /// Bytes a second; 0: as fast as it goes.
+    speed: u64,
+    free: Mutex<Option<Instant>>,
+    held: Mutex<HashMap<String, Vec<u8>>>,
+    /// The objects of each request, and what goes on now and went on at most:
+    /// requests, and their bytes.
+    asked: Mutex<Vec<Vec<String>>>,
+    now: Mutex<[u64; 2]>,
+    most: Mutex<[u64; 2]>,
+    /// Told to try these again, once.
+    again: Mutex<HashSet<String>>,
+    /// Never answers for this one.
+    stuck: Option<String>,
+}
+impl Line {
+    fn carry(&self, bytes: usize, watch: &mut dyn FnMut(Moved) -> bool) -> bool {
+        for part in 0..bytes.div_ceil(16 << 10) {
+            if let Some(nanos) = (1_000_000_000u64 * (16 << 10)).checked_div(self.speed) {
+                let mut free = self.free.lock().unwrap();
+                let there = free.map_or_else(Instant::now, |free| free.max(Instant::now())) + Duration::from_nanos(nanos);
+                *free = Some(there);
+                drop(free);
+                std::thread::sleep(there.saturating_duration_since(Instant::now()));
+            }
+            let moved = (part as u64 + 1) * (16 << 10);
+            if !watch(Moved { sent: moved, received: moved }) {
+                return false;
+            }
+        }
+        true
+    }
+}
+impl Transport for Line {
+    fn send(&self, r: Request, watch: &mut dyn FnMut(Moved) -> bool) -> std::result::Result<Reply, Failed> {
+        let said = |value: Value| Ok(Reply { status: 200, retry_after: None, body: value.to_string().into_bytes() });
+        let body: Value = serde_json::from_slice(&r.body.bytes).unwrap_or_default();
+        let named = || body["objects"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let what = r.path.rsplit_once(&format!("{PROJECT}/")).unwrap().1;
+        match what {
+            "missing" => {
+                let lacks: Vec<_> = named().into_iter().filter(|sha| !self.held.lock().unwrap().contains_key(sha)).collect();
+                return said(json!({"objects":lacks,"media":[]}));
+            }
+            "objects/list" => {
+                let held = self.held.lock().unwrap();
+                let mut all: Vec<_> = held.iter().map(|(sha, bytes)| json!({"sha":sha,"size":bytes.len()})).collect();
+                all.sort_by_key(|one| one["sha"].to_string());
+                return said(json!({ "objects": all }));
+            }
+            _ => {}
+        }
+        let (mut stored, mut rejected, mut frames) = (vec![], vec![], vec![]);
+        let names = if what == "objects/fetch" {
+            let held = self.held.lock().unwrap();
+            named().iter().for_each(|sha| frames.extend_from_slice(&held[sha]));
+            named()
+        } else {
+            let text = r.body.bytes.windows(7).enumerate().filter(|(_, at)| at == b"; name=");
+            let name = |(at, _)| String::from_utf8(r.body.bytes[at + 8..at + 48].to_vec()).unwrap();
+            text.map(name).collect()
+        };
+        let bytes = r.body.bytes.len().max(frames.len());
+        let add = |sign: i64| {
+            let mut now = self.now.lock().unwrap();
+            *now = [now[0].strict_add_signed(sign), now[1].strict_add_signed(sign * bytes as i64)];
+            let mut most = self.most.lock().unwrap();
+            *most = [most[0].max(now[0]), most[1].max(now[1])];
+        };
+        add(1);
+        self.asked.lock().unwrap().push(names.clone());
+        std::thread::sleep(Duration::from_millis(5 + names.len() as u64 / 4));
+        let mut whole = self.carry(bytes, watch);
+        while whole && self.stuck.as_ref().is_some_and(|stuck| names.contains(stuck)) {
+            std::thread::sleep(Duration::from_millis(5));
+            whole = watch(Moved::default());
+        }
+        add(-1);
+        if !whole {
+            return Err(Failed::Stopped);
+        }
+        if what == "objects/fetch" {
+            return Ok(Reply { status: 200, retry_after: None, body: frames });
+        }
+        for sha in names {
+            if self.again.lock().unwrap().remove(&sha) {
+                rejected.push(json!({"sha":sha,"code":"try_again"}));
+            } else {
+                self.held.lock().unwrap().insert(sha.clone(), vec![]);
+                stored.push(sha);
+            }
+        }
+        said(json!({ "stored": stored, "rejected": rejected }))
+    }
+}
+/// The `n`th object, and it as a loose one of so many bytes.
+fn object(n: u32) -> ObjectId {
+    ObjectId::from_hex(format!("{n:040x}").as_bytes()).unwrap()
+}
+fn loose(size: usize) -> Vec<u8> {
+    let whole = [format!("blob {size}\0").as_bytes(), &vec![7; size]].concat();
+    let mut out = vec![0x78, 1];
+    let mut parts = whole.chunks(0xffff).peekable();
+    while let Some(part) = parts.next() {
+        let length = part.len() as u16;
+        out.push(parts.peek().is_none().into());
+        out.extend([length.to_le_bytes(), (!length).to_le_bytes()].concat());
+        out.extend_from_slice(part);
+    }
+    let (a, b) = whole.iter().fold((1u32, 0u32), |(a, b), &byte| ((a + byte as u32) % 65521, (a + b + byte as u32) % 65521));
+    out.extend((b << 16 | a).to_be_bytes());
+    out
+}
+fn push_objects(line: &Arc<Line>, sizes: &[usize], transfer: &Transfer) -> Result<()> {
+    let ids: Vec<_> = (0..sizes.len() as u32).map(object).collect();
+    let load = |id: ObjectId| Ok(loose(sizes[ids.iter().position(|one| *one == id).unwrap()]));
+    let project = Uuid::new(PROJECT).unwrap();
+    send_objects(&Cloud::new(line.clone()), (&project).into(), &ids, &load, transfer)
+}
+#[test]
+fn many_small_objects_go_up_side_by_side_and_no_more_is_under_way_than_one_request_may_carry() {
+    let line = Arc::new(Line::default());
+    line.again.lock().unwrap().extend([object(3), object(700)].map(|id| id.to_string()));
+    push_objects(&line, &[900; 1200], &Transfer::default()).unwrap();
+    assert_eq!(line.held.lock().unwrap().len(), 1200);
+    let asked = line.asked.lock().unwrap();
+    assert!(asked.iter().all(|one| one.len() <= PIECE));
+    assert_eq!(asked.iter().map(Vec::len).sum::<usize>(), 1202, "only what was refused goes twice");
+    let [most, _] = *line.most.lock().unwrap();
+    assert!((9..=AT_ONCE as u64).contains(&most), "{most}");
+    // Larger ones.
+    let line = Arc::new(Line::default());
+    push_objects(&line, &[1_000_000; 60], &Transfer::default()).unwrap();
+    assert_eq!(line.held.lock().unwrap().len(), 60);
+    let [_, bytes] = *line.most.lock().unwrap();
+    assert!(bytes <= REQUEST_BYTES as u64, "{bytes}");
+}
+fn pull_objects(line: &Arc<Line>, transfer: &Transfer) -> (Result<Vec<ObjectId>>, String) {
+    let (project, mut kept) = (Uuid::new(PROJECT).unwrap(), String::new());
+    let mut keep = |frames: &[u8]| {
+        kept.push_str(std::str::from_utf8(frames).unwrap());
+        Ok(())
+    };
+    let lacks = |ids: &[ObjectId]| Ok(ids.to_vec());
+    let done = fetch_objects(&Cloud::new(line.clone()), (&project).into(), &[object(0)], &[], &lacks, &mut keep, transfer);
+    (done, kept)
+}
+#[test]
+fn many_small_objects_come_side_by_side_and_are_kept_in_their_order() {
+    let there = |stuck| {
+        // The later, the shorter: what is asked for last is here first.
+        let held = (0..1100).map(|n| (object(n).to_string(), format!("{n:<w$}", w = 5 + n as usize).into_bytes()));
+        Arc::new(Line { held: Mutex::new(held.collect()), stuck, ..Line::default() })
+    };
+    let (line, order) = (there(None), |kept: &str| kept.split_whitespace().map(|n| n.parse().unwrap()).collect::<Vec<u32>>());
+    let (done, kept) = pull_objects(&line, &Transfer::default());
+    assert_eq!(done.unwrap().len(), 1100);
+    assert_eq!(order(&kept), (0..1100).rev().collect::<Vec<_>>(), "versions, listed first, come last");
+    assert!(line.asked.lock().unwrap().iter().all(|one| one.len() <= PIECE));
+    assert!((9..=AT_ONCE as u64).contains(&line.most.lock().unwrap()[0]));
+    // Stopped while one never came: what came before it is kept.
+    let line = there(Some(object(500).to_string()));
+    let transfer = Transfer::default();
+    let stop = transfer.clone();
+    let (done, kept) = std::thread::scope(|scope| {
+        let pulling = scope.spawn(|| pull_objects(&line, &transfer));
+        // Both rounds of eleven were asked for, and only that one is left.
+        while line.asked.lock().unwrap().len() < 22 || line.now.lock().unwrap()[0] != 1 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.cancel();
+        pulling.join().unwrap()
+    });
+    assert_eq!(done, Err(Error::Stopped));
+    let kept = order(&kept);
+    assert_eq!(kept, (1100 - kept.len() as u32..1100).rev().collect::<Vec<_>>());
+    assert!(kept.len() >= 500 && !kept.contains(&500), "{}", kept.len());
 }
