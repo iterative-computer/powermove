@@ -326,6 +326,11 @@ impl Form {
         publication
     }
 
+    /// Whether anything has been shown in it.
+    pub(crate) fn has_page(&self) -> bool {
+        self.publication.is_some()
+    }
+
     pub(crate) fn publish(
         &mut self,
         publication: Publication,
