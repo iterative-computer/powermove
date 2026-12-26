@@ -26,7 +26,7 @@ use pm_kernel::{
     KernelEvent, KernelHandle, RealmEnvelope, RealmMessage, Writer,
     state::{Registration, StateOp, StateTransaction},
 };
-use pm_protocol::definitions::{DefinitionKind, DefinitionSnapshot};
+use pm_protocol::definitions::DefinitionSnapshot;
 use pm_remote_dom::{TrySink, protocol::Session};
 use pm_runtime_v8::*;
 use pm_store_host::adapter::StoreSession;
@@ -549,7 +549,7 @@ pub fn confined_definitions(
                 let registered = host.publication().contributions.unwrap_or_default();
                 let all = registered["definitions"].as_array().into_iter().flatten();
                 let all = all.filter_map(|d| serde_json::from_value::<DefinitionSnapshot>(d.clone()).ok());
-                Ok(all.filter(|d| d.kind == DefinitionKind::Effect && d.origin.sandboxed()).collect())
+                Ok(all.filter(|d| d.origin.sandboxed()).collect())
             }
         },
     )

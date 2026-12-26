@@ -326,6 +326,17 @@ impl Registry {
         folder.is_dir()
             && matches!(Origin::of(folder).may_run([]), Err(Refused::Blocked | Refused::Unknown))
     }
+    /// The same of version `tree` of the extension whose folder is, or would
+    /// be, `folder`.
+    pub fn is_version_blocked(&self, folder: &Path, tree: ObjectId) -> bool {
+        let (Some(found), Some(profile)) = (self.find(folder), profile_of(folder)) else {
+            return true;
+        };
+        let history = History::new(profile);
+        (self.blocks(&found).iter()).any(|(workspace, blocks)| {
+            history.made_from(&found.key, tree, blocks, Some(workspace)).unwrap_or(true)
+        })
+    }
 }
 
 #[cfg(test)]

@@ -644,11 +644,13 @@ pub(super) fn draw(versions: &Versions, want: &Want, shown: Option<&Item>, stop:
         Err(NoFrame::NoComposition) => return missing("Not in this version"),
         Err(NoFrame::Failed(_)) => return missing("No picture of this version"),
     };
-    let lacks = match (frame.clips, frame.fonts.as_slice()) {
-        (Some(clips), _) => Some(format!("without {clips}, not here yet")),
-        (None, []) => None,
-        (None, [font]) => Some(format!("without the font {font}")),
-        (None, _) => Some("without some of its fonts".into()),
+    let lacks = match (frame.clips, frame.fonts.as_slice(), frame.extensions.as_slice()) {
+        (Some(clips), ..) => Some(format!("without {clips}, not here yet")),
+        (None, [font], _) => Some(format!("without the font {font}")),
+        (None, [_, ..], _) => Some("without some of its fonts".into()),
+        (None, [], []) => None,
+        (None, [], [one]) => Some(format!("without its own {}", super::extensions::called(one))),
+        (None, [], _) => Some("without some of its extensions".into()),
     };
     let stands = shown.filter(|item| item.change.about == About::Layer && item.change.shows == Shows::Picture);
     let outline = stands.and_then(|item| versions.outline(want, &item.change.id));
