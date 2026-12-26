@@ -1019,7 +1019,7 @@ impl Turn {
     /// Waits for it; nothing else reads or writes the project's downloads
     /// while the second is locked.
     fn wait(project: String, ask: &Ask, transfer: &Transfer) -> Option<(Self, Arc<Mutex<()>>)> {
-        loop {
+        while !transfer.cancelled() {
             let (to, answer) = std::sync::mpsc::sync_channel(1);
             WANTED.get()?.send_blocking(Wanted::Turn(project.clone(), ask.clone(), transfer.clone(), to)).ok()?;
             if let Some(downloads) = answer.recv().ok()? {
@@ -1027,7 +1027,24 @@ impl Turn {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        None
     }
+}
+/// Does `work`, whose `transfer` ends once the agent's run is `stopped`.
+fn until_stopped<T>(stopped: &(dyn Fn() -> bool + Sync), transfer: &Transfer, work: impl FnOnce() -> T) -> T {
+    let (working, over) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|all| {
+        // Dropped with the work, also where that panics.
+        let _working = working;
+        all.spawn(move || {
+            while over.recv_timeout(Duration::from_millis(100)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                if stopped() {
+                    return transfer.cancel();
+                }
+            }
+        });
+        work()
+    })
 }
 impl Drop for Turn {
     fn drop(&mut self) {
@@ -1059,6 +1076,7 @@ impl pm_mcp::sharing::Sharing for ForAgents {
         project: &str,
         tool: &str,
         args: &serde_json::Value,
+        stopped: &(dyn Fn() -> bool + Sync),
     ) -> pm_mcp::Result<serde_json::Value> {
         let invalid = |why: String| pm_mcp::Error::invalid(why);
         match tool {
@@ -1109,7 +1127,7 @@ impl pm_mcp::sharing::Sharing for ForAgents {
         })?;
         let (mut turn, downloads) = match Ask::of_agent(tool) {
             Some(ask) => {
-                let turn = Turn::wait(name, &ask, &here.transfer);
+                let turn = until_stopped(stopped, &here.transfer, || Turn::wait(name, &ask, &here.transfer));
                 let (turn, downloads) = turn.ok_or_else(|| invalid(NEEDS_FILE.into()))?;
                 (Some(turn), Some(downloads))
             }
@@ -1117,19 +1135,23 @@ impl pm_mcp::sharing::Sharing for ForAgents {
         };
         let _one = downloads.as_ref().map(|downloads| downloads.lock());
         let mut said = None;
-        let done = here.shared(By::Agent, |shared| {
+        let done = until_stopped(stopped, &here.transfer, || here.shared(By::Agent, |shared| {
             said = Some(match tool {
                 "restore_version" => crate::collab::history::restore_now(shared, &here.mac, args).map_err(invalid),
                 _ => pm_compat_runner::shared_tools::call(shared, tool, args),
             });
             Ok(())
-        });
+        }));
         if let Some(turn) = &mut turn {
             let status = said.as_ref().and_then(|said| said.as_ref().ok()?["status"].as_str());
             turn.did = matches!(status, Some("pushed" | "pulled" | "done"));
-            let signed_in = !here.account.id.is_empty();
-            turn.saw = signed_in.then(|| here.shared(By::Person, |shared| shared.check()));
-        } else if let Some(to) = WANTED.get().filter(|_| tool != "project_history") {
+            // A stopped one asks nothing more: the window looks again itself.
+            let looks = !here.account.id.is_empty() && !here.transfer.cancelled();
+            turn.saw = looks.then(|| here.shared(By::Person, |shared| shared.check()));
+        }
+        let look = turn.is_none() && tool != "project_history" || here.transfer.cancelled();
+        if let Some(to) = WANTED.get().filter(|_| look) {
+            drop(turn);
             let _ = to.send_blocking(Wanted::Changed(project.to_owned()));
         }
         done.map_err(|e| pm_mcp::Error::invalid(e.to_string()))?;
@@ -1246,6 +1268,23 @@ mod tests {
         assert!(!left_halfway(&profile, &dir.path().join("Other.pmv")));
         history.set_aside().unwrap();
         assert!(!left_halfway(&profile, &file));
+    }
+    #[test]
+    fn a_transfer_ends_with_the_run_it_is_for() {
+        let (transfer, stopped) = (Transfer::default(), AtomicBool::new(false));
+        let heard = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(until_stopped(&heard, &transfer, || 1), 1);
+        assert!(!transfer.cancelled());
+        until_stopped(&heard, &transfer, || {
+            stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+            let from = Instant::now();
+            while !transfer.cancelled() {
+                assert!(from.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        // Nor does one wait for its turn any more.
+        assert!(Turn::wait("film".into(), &Ask::of_agent("push_project").unwrap(), &transfer).is_none());
     }
     /// An edit is something to push from the moment it is saved, and stays so
     /// when a look that began before it comes back without it.

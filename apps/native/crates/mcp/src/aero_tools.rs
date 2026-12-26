@@ -2298,6 +2298,27 @@ mod tests {
         assert!(said.contains("said no") && !said.contains("Ask the user"), "{said}");
     }
 
+    #[test]
+    fn stop_reaches_a_push_that_is_on_its_way() {
+        struct Pushing(Arc<AtomicBool>, AtomicBool);
+        impl crate::sharing::Sharing for Pushing {
+            fn call(&self, _: &str, _: &str, _: &Value, stopped: &(dyn Fn() -> bool + Sync)) -> Result<Value> {
+                assert!(!stopped());
+                self.0.store(true, Ordering::Release);
+                self.1.store(stopped(), Ordering::Release);
+                Err(Error::invalid("stopped"))
+            }
+        }
+        let (fixture, halt) = (fixture(), Arc::new(AtomicBool::new(false)));
+        let app = Arc::new(Pushing(halt.clone(), AtomicBool::new(false)));
+        fixture.host.lock().unwrap().sharing = Some(app.clone());
+        let mut tools = tools(&fixture);
+        tools.halt_flag(halt);
+        let push = json!({"op":"run","args":{"script":"return await pm.sharing.push();"}}).to_string();
+        tools.call("script", &push, &mut |_| true).unwrap_err();
+        assert!(app.1.load(Ordering::Acquire));
+    }
+
     /// Aero's script runs each call as the op it names (permission,
     /// revision and project checks), and the whole script is one Undo step.
     #[test]

@@ -3,13 +3,15 @@
 //! person.
 use pm_mcp::{Automation, McpSession, Result, automation::SurfaceHook, sharing::Sharing};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 
 /// The app: what reached it, and what it says to the next `ask_person`.
 #[derive(Default)]
 struct App {
     calls: Mutex<Vec<(String, Value)>>,
     says: Mutex<Value>,
+    /// Whether the run goes on, which ends in the middle of the next call.
+    stops: Mutex<Option<Arc<AtomicBool>>>,
 }
 impl App {
     fn called(&self) -> Vec<(String, Value)> {
@@ -17,8 +19,14 @@ impl App {
     }
 }
 impl Sharing for App {
-    fn call(&self, _: &str, tool: &str, args: &Value) -> Result<Value> {
+    fn call(&self, _: &str, tool: &str, args: &Value, stopped: &(dyn Fn() -> bool + Sync)) -> Result<Value> {
         self.calls.lock().unwrap().push((tool.into(), args.clone()));
+        let stop = self.stops.lock().unwrap().take();
+        if let Some(run) = stop {
+            assert!(!stopped());
+            run.store(false, Ordering::Release);
+            assert!(stopped(), "it is heard in the middle of it");
+        }
         Ok(match tool {
             "ask_person" => self.says.lock().unwrap().clone(),
             _ => json!({"tool": tool}),
@@ -51,6 +59,24 @@ fn script(session: &mut McpSession, body: &str) -> Value {
     let said: Value = serde_json::from_str(&text).unwrap();
     assert_ne!(said["ok"], false, "{text}");
     said["value"].clone()
+}
+
+#[test]
+fn a_run_that_is_stopped_ends_the_pull_it_waits_for() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut host = Automation::new(profile.path().into(), profile.path().join("exports")).unwrap();
+    host.create_project(&json!({"name": "Synthetic sharing"})).unwrap();
+    let (app, runs) = (Arc::new(App::default()), Arc::new(AtomicBool::new(true)));
+    host.sharing = Some(app.clone());
+    let on = runs.clone();
+    host.agent_grants = Some(Arc::new(move |_| on.load(Ordering::Acquire).then(|| ("thread".into(), "run".into()))));
+    let mut session = McpSession::new(Arc::new(Mutex::new(host)));
+    session.set_agent_run("token");
+    session.dispatch("start_session", &json!({"prompt": "Synthetic sharing"})).unwrap();
+    *app.stops.lock().unwrap() = Some(runs);
+    let _ = session.dispatch("pull_project", &json!({}));
+    assert_eq!(app.called().last().unwrap().0, "pull_project");
+    assert!(app.stops.lock().unwrap().is_none());
 }
 
 #[test]
