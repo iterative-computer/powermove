@@ -1346,7 +1346,7 @@ fn version(repo: &gix::Repository, id: ObjectId) -> Result<Version> {
         local: author.email.ends_with(b"@local.powermove"),
         agent: author.email == AGENT,
         time: author.seconds(),
-        message: repo::said_and_beside(decoded.message).0.to_str_lossy().into_owned(),
+        message: repo::said_and_held(decoded.message).0.to_str_lossy().into_owned(),
     })
 }
 /// Stores `files` as a tree. What the history already has is hashed but

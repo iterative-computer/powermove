@@ -78,35 +78,18 @@ impl Repo {
         message: &str,
         holds: &[ObjectId],
     ) -> Result<ObjectId> {
-        self.commit_beside(tree, parents, author, message, &Beside { holds: holds.to_vec(), ..Beside::default() })
-    }
-    /// [`Repo::commit`] of a version that says all this of others.
-    pub fn commit_beside(
-        &self,
-        tree: ObjectId,
-        parents: &[ObjectId],
-        author: &Author,
-        message: &str,
-        beside: &Beside,
-    ) -> Result<ObjectId> {
         let mut message = message.to_owned();
-        for (starts, ids) in STARTS.iter().zip([&beside.holds, &beside.undid, &beside.redid]) {
-            for (n, id) in ids.iter().enumerate() {
-                message += if n == 0 { starts } else { " " };
-                message += &id.to_string();
-            }
+        for (n, id) in holds.iter().enumerate() {
+            message += if n == 0 { HOLDS } else { " " };
+            message += &id.to_string();
         }
         commit(&self.0, tree, parents, author, &message)
     }
     /// The versions `id` says it holds beside those it was made from, here or
     /// not.
     pub fn holds(&self, id: ObjectId) -> Result<Vec<ObjectId>> {
-        Ok(self.beside(id)?.holds)
-    }
-    /// What `id` says of versions beside those it was made from.
-    pub fn beside(&self, id: ObjectId) -> Result<Beside> {
         let commit = self.0.find_commit(id).map_err(fail)?;
-        Ok(said_and_beside(commit.message_raw().map_err(fail)?.as_bstr()).1)
+        Ok(said_and_held(commit.message_raw().map_err(fail)?.as_bstr()).1)
     }
     pub fn version(&self, id: ObjectId) -> Result<Version> {
         version(&self.0, id)
@@ -454,31 +437,17 @@ pub(crate) fn create(dir: &Path, folder: Option<&Path>) -> Result<gix::Repositor
     fs::rename(&making, dir)?;
     gix::open_opts(dir, gix::open::Options::isolated()).map_err(fail)
 }
-/// What a version says of others beside those it was made from, by their ids:
-/// they may not be here.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Beside {
-    /// It has everything of these.
-    pub holds: Vec<ObjectId>,
-    /// These merges were undone in it: what they brought isn't merged.
-    pub undid: Vec<ObjectId>,
-    /// These were undone, and are merged again.
-    pub redid: Vec<ObjectId>,
-}
-/// What starts each of these at the end of a message, in this order.
-const STARTS: [&str; 3] = ["\n\nHolds: ", "\n\nUndid: ", "\n\nRedid: "];
-/// What a version's message says, and what it says of others.
-pub(crate) fn said_and_beside(mut message: &BStr) -> (&BStr, Beside) {
-    let mut beside = Beside::default();
-    for (starts, all) in STARTS.iter().zip([&mut beside.holds, &mut beside.undid, &mut beside.redid]).rev() {
-        if let Some(at) = message.rfind(starts) {
-            let ids = message[at + starts.len()..].split_str(" ").map(ObjectId::from_hex);
-            if let Ok(ids) = ids.collect() {
-                (message, *all) = (message[..at].as_bstr(), ids);
-            }
+/// What starts the end of a message that says which versions it holds.
+const HOLDS: &str = "\n\nHolds: ";
+/// What a version's message says, and the versions it says it holds.
+pub(crate) fn said_and_held(message: &BStr) -> (&BStr, Vec<ObjectId>) {
+    if let Some(at) = message.rfind(HOLDS) {
+        let ids = message[at + HOLDS.len()..].split_str(" ").map(ObjectId::from_hex);
+        if let Ok(ids) = ids.collect() {
+            return (&message[..at], ids);
         }
     }
-    (message, beside)
+    (message, vec![])
 }
 pub(crate) fn log(
     repo: &gix::Repository,

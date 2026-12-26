@@ -30,7 +30,7 @@ use pm_project_history::{
     SavedFile,
     loads::{List, Says},
     pull::Pull as Journal,
-    undone::{Brought, MERGED_IN, PULLED, PastPull, merged_in, pulled},
+    undone::{Brought, PULLED, PastPull, pulled},
 };
 use pm_text::project_fonts::{self, FontsLock, LockedFace};
 use serde::{Deserialize, Serialize};
@@ -289,13 +289,7 @@ impl Shared<'_> {
             Some(from) => self.history.merge_base(from, cloud)?.is_some(),
             None => true,
         };
-        let base = match from {
-            // What Main started again with comes to a branch as a merge of it
-            // does: also where one was undone.
-            Some(from) if !there => self.branched(from, cloud)?,
-            Some(from) => self.base(from, cloud)?,
-            None => None,
-        };
+        let base = from.map(|from| self.base(from, cloud)).transpose()?.flatten();
         let theirs = match base {
             // Nothing new in the project itself.
             Some(base) if base == cloud => None,
@@ -1047,7 +1041,7 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
         for _ in 0..TRIES {
             let open = shared.mac.open()?;
             let held = pulled(&open.project);
-            if held == Some(pull.to) || merged_in(&open.project) == Some(pull.to) {
+            if held == Some(pull.to) {
                 return Ok(());
             }
             let mut live = shared_tree::split_known(&open.project, from.as_ref().unwrap_or(&to))
@@ -1090,12 +1084,8 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
             };
             let local = history.with_local(&live.local).map_err(said)?;
             // A branch merged here is no pull.
-            let merged = pull.brought.changes == 0;
-            let holds = if merged { held } else { Some(pull.to) };
+            let holds = if pull.brought.changes == 0 { held } else { Some(pull.to) };
             let mut project = joined(shared, &files, &local, &open.project, holds, &writes.files).map_err(said)?;
-            if merged {
-                merges(&mut project, pull.to);
-            }
             if let (Some((was, is)), Some(from)) = (&lists, pull.from) {
                 let before = Says::by(history.branch().map_err(said)?, &project);
                 let after = before.say(&mut project, &pull.to.to_string());
@@ -1157,12 +1147,6 @@ pub(super) fn without_locks(mut files: Files) -> Files {
     files.remove(EXTENSIONS);
     files.remove(FONTS);
     files
-}
-/// Has `project` say that the version `to` merged a branch into it.
-pub(super) fn merges(project: &mut Value, to: ObjectId) {
-    if let Some(members) = project.as_object_mut() {
-        members.insert(MERGED_IN, to.to_string().into());
-    }
 }
 /// What the project is on this Mac stays: its id.
 fn keep_own(project: &mut Value, open: &Value, holds: Option<ObjectId>) {

@@ -159,18 +159,13 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
     let open = all.iter().find(|branch| branch.current).map(|branch| branch.name.clone());
     let shared = history.sidecar().is_ok_and(|kept| kept.cloud_project.is_some());
     let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item::new(change, None, true)).collect::<Vec<_>>();
-    // What is open may be a step ahead of its newest version.
-    let is_at = |branch: &Branch| match branch.current {
-        true => history.as_open(branch.newest.id, versions.merged()?).map_err(said),
-        false => Ok(branch.newest.id),
-    };
     let one = |branch: Branch| {
         let by = vec![pm_project_history::person(&branch.newest.author).to_owned()];
         let only_here = shared && branch.cloud.is_none() && !branch.id.is_main();
         let mut one = One { by, new: 0, small: None, two: Compared::new(ratio), against: None, seen: None, branch, only_here, gone: None };
         let (newest, is) = (one.branch.newest.id, one.state());
         if let Some(main) = main.as_ref().filter(|main| main.id != one.branch.id)
-            && let Some(base) = history.branched(is_at(main)?, is_at(&one.branch)?).map_err(said)?
+            && let Some(base) = history.merge_base(main.newest.id, newest).map_err(said)?
         {
             for author in history.authors(Some(base), newest).map_err(said)?.into_values() {
                 if !one.by.contains(&author) {

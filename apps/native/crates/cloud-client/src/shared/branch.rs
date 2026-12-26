@@ -11,7 +11,7 @@ use super::{
     lines::author,
     lock::{EXTENSIONS, FONTS, Lock, canonical},
     media,
-    pull::{Done, Finish, NotHere, Writes, joined, merges, said, settle_fonts, without_locks},
+    pull::{Done, Finish, NotHere, Writes, joined, said, settle_fonts, without_locks},
 };
 use crate::{
     Error, Result,
@@ -166,7 +166,7 @@ impl Shared<'_> {
         (from, theirs): (&BranchId, ObjectId),
         answers: &Answers,
     ) -> Step<Option<Both>> {
-        let base = self.branched(ours, theirs)?;
+        let base = self.base(ours, theirs)?;
         let base = base.ok_or_else(|| Error::Here("These two branches have nothing in common.".into()))?;
         if base == theirs {
             return Ok(None);
@@ -519,7 +519,7 @@ impl Shared<'_> {
         })
         .map_err(|error| match error {
             Error::Refused(no) if no.code == "branch_removed" => Error::Here(format!(
-                "“{name}” was removed for everyone. Bring it back, or merge it into another branch."
+                "“{name}” was removed for everyone. Put it back, or merge it into another branch."
             )),
             error => error,
         })?;
@@ -601,9 +601,6 @@ impl Finish<'_, '_> {
             Ok(project)
         };
         let mut merged = (onto != pull.to).then(|| project(&to)).transpose()?;
-        if let Some(merged) = &mut merged {
-            merges(merged, pull.to);
-        }
         let opened = project(&there)?;
         let (leaves, goes) = (Says::by(history.branch().map_err(said)?, &open.project), Says::by(branch.clone(), &opened));
         let into = merged.as_mut().filter(|_| onto_list.lock != to_list.lock).map(|merged| goes.say(merged, &pull.to.to_string()));

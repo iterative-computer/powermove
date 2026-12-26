@@ -1,5 +1,5 @@
 //! What a push sends of a history and a pull adds to it.
-use crate::{Author, BEFORE_SHARE, Error, Files, LIMITS, ObjectId, ProjectHistory, Result, Sidecar, Version, past::{Past, commit_for, stands_for}, storage};
+use crate::{Author, BEFORE_SHARE, Error, Files, LIMITS, ObjectId, ProjectHistory, Result, Sidecar, Version, past::{commit_for, stands_for}, storage};
 use pm_ext_history::repo::Repo;
 use pm_model::shared_tree::LOCKS;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -58,15 +58,12 @@ impl ProjectHistory {
         let (head, sent) = (self.head()?, self.sent()?);
         let unsent = repo.since_in_order(head, sent)?;
         // What was undone and pulled again: they come to what everyone has.
-        // That another branch was merged is still news, whatever came of it,
-        // and so is that a merge they have was undone.
+        // That another branch was merged is still news, whatever came of it.
         if let (Some(head), Some(sent)) = (head, sent)
             && repo.version(head)?.tree == repo.version(sent)?.tree
         {
-            let past = Past::of(&repo)?;
-            let undone = [past.undone([head])?.merges, past.undone([sent])?.merges];
-            let mut merged = undone[0].symmetric_difference(&undone[1]).any(|merge| !unsent.contains(merge));
-            for id in unsent.iter().filter(|id| !undone[0].contains(*id)) {
+            let mut merged = false;
+            for id in &unsent {
                 merged |= repo.parents(*id)?.iter().skip(1).any(|parent| unsent.contains(parent));
             }
             return Ok((0, merged));

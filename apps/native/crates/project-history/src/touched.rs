@@ -1,5 +1,5 @@
 //! Who changed one thing of a project: a layer's file, or any other.
-use crate::{ObjectId, ProjectHistory, Result, Version, past::{Past, new_in}};
+use crate::{ObjectId, ProjectHistory, Result, Version, past::Past};
 use pm_model::shared_tree::encode_name;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
@@ -41,7 +41,7 @@ impl ProjectHistory {
     pub fn authors(&self, known: Option<ObjectId>, to: ObjectId) -> Result<BTreeMap<String, String>> {
         let repo = self.existing()?;
         let mut out = BTreeMap::new();
-        for id in new_in(&repo, known, to)? {
+        for id in repo.since_in_order(Some(to), known)? {
             let files = |id| Ok::<BTreeMap<_, _>, crate::Error>(repo.entries(id)?.into_iter().collect());
             let is = files(id)?;
             let before = repo.parents(id)?.into_iter().map(files).collect::<Result<Vec<_>>>()?;
@@ -58,7 +58,7 @@ impl ProjectHistory {
     pub fn last_by(&self, known: Option<ObjectId>, to: ObjectId) -> Result<BTreeMap<String, i64>> {
         let repo = self.existing()?;
         let mut out = BTreeMap::new();
-        for id in new_in(&repo, known, to)? {
+        for id in repo.since_in_order(Some(to), known)? {
             let version = repo.version(id)?;
             // Bringing others' work in is no news of one's own.
             if repo.parents(id)?.len() < 2 {

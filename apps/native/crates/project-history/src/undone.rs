@@ -5,16 +5,10 @@
 //! a crash leave it true. [`ProjectHistory::undone`] compares it with the
 //! pulls there were.
 //!
-//! Undoing the merge of a branch means it isn't merged. That is for everyone
-//! who has the branch to know, so the first version without it says which
-//! merge was undone ([`ProjectHistory::steps`]); [`MERGED_IN`] is how the
-//! project tells.
-//!
 //! "Restore This Version" isn't an undo: the person asked for the old one,
 //! and [`RESTORED`] says so. [`ProjectHistory::taken_out`] then names what of
 //! the others' work that takes out.
-use crate::{Author, BranchId, ObjectId, ProjectHistory, Result, past::Past, pull::{Pull, id}, said::Said, storage, write_whole};
-use pm_ext_history::repo::{Beside, Repo};
+use crate::{BranchId, ObjectId, ProjectHistory, Result, past::Past, pull::{Pull, id}, said::Said, storage, write_whole};
 use pm_model::{NodeKind, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -22,9 +16,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// The project's member for the version its last pull put in place. It stays
 /// on this Mac.
 pub const PULLED: &str = "pulled";
-/// The project's member for the last branch that was merged into it here, by
-/// the version that did. It stays on this Mac.
-pub const MERGED_IN: &str = "merged";
 /// The project's member for the version it was last brought back to, while it
 /// is shared. It stays on this Mac.
 pub const RESTORED: &str = "restored";
@@ -83,25 +74,11 @@ pub struct TakenOut {
 
 /// What `project` says its last pull was.
 pub fn pulled(project: &Value) -> Option<ObjectId> {
-    version(project, PULLED)
-}
-/// The same of the last merge made here.
-pub fn merged_in(project: &Value) -> Option<ObjectId> {
-    version(project, MERGED_IN)
-}
-fn version(project: &Value, member: &str) -> Option<ObjectId> {
-    ObjectId::from_hex(project.get(member)?.as_str()?.as_bytes()).ok()
+    ObjectId::from_hex(project.get(PULLED)?.as_str()?.as_bytes()).ok()
 }
 /// The same of an open project.
 pub fn pulled_in(project: &pm_kernel::Snapshot) -> Option<ObjectId> {
-    said_in(project, PULLED)
-}
-/// [`merged_in`] of an open project.
-pub fn merged_into(project: &pm_kernel::Snapshot) -> Option<ObjectId> {
-    said_in(project, MERGED_IN)
-}
-fn said_in(project: &pm_kernel::Snapshot, member: &str) -> Option<ObjectId> {
-    let NodeKind::String(says) = project.root()?.get(member)?.kind() else {
+    let NodeKind::String(says) = project.root()?.get(PULLED)?.kind() else {
         return None;
     };
     ObjectId::from_hex(says.as_str()?.as_bytes()).ok()
@@ -129,43 +106,6 @@ fn since(pulls: &[PastPull], last: Option<ObjectId>, held: Option<ObjectId>) -> 
 }
 
 impl ProjectHistory {
-    /// Which merges were undone, and which redone, between the version `head`
-    /// and a project that says `now`.
-    pub(crate) fn steps(&self, repo: &Repo, head: ObjectId, now: &Said) -> Result<[Vec<ObjectId>; 2]> {
-        let was = self.said_in(repo, head)?;
-        if was.merged == now.merged {
-            return Ok(Default::default());
-        }
-        // The merges made here from the one a project says back to `end`.
-        let back = |said: &Said, end: &Said| -> Result<Option<Vec<ObjectId>>> {
-            let (mut out, mut at) = (vec![], said.merged.clone());
-            while at != end.merged {
-                let merge = at.and_then(|id| ObjectId::from_hex(id.as_bytes()).ok());
-                let Some(merge) = merge.filter(|id| repo.has(*id) && !out.contains(id)) else { return Ok(None) };
-                out.push(merge);
-                let Some(from) = repo.parents(merge)?.first().copied() else { return Ok(None) };
-                at = self.said_in(repo, from)?.merged;
-            }
-            Ok(Some(out))
-        };
-        Ok(match back(&was, now)? {
-            Some(undid) => [undid, vec![]],
-            None => [vec![], back(now, &was)?.unwrap_or_default()],
-        })
-    }
-    /// What to compare in place of the newest version `head`, where the open
-    /// project says it holds the merge `merged`: a merge that was undone is
-    /// undone before it is saved. Nothing names it.
-    pub fn as_open(&self, head: ObjectId, merged: Option<ObjectId>) -> Result<ObjectId> {
-        let repo = self.existing()?;
-        let now = Said { merged: merged.map(|id| id.to_string()), ..Said::default() };
-        let [undid, redid] = self.steps(&repo, head, &now)?;
-        if undid.is_empty() && redid.is_empty() {
-            return Ok(head);
-        }
-        let beside = Beside { undid, redid, ..Beside::default() };
-        Ok(repo.commit_beside(repo.version(head)?.tree, &[head], &Author::person(None), "Open", &beside)?)
-    }
     /// The pulls that changed the open project on this branch, the oldest
     /// first.
     pub fn pulls(&self) -> Result<Vec<PastPull>> {

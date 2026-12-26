@@ -17,13 +17,7 @@ impl Shared<'_> {
     /// one is made of what is known, which stays on this Mac and which nothing
     /// names.
     pub(super) fn base(&self, ours: ObjectId, theirs: ObjectId) -> Result<Option<ObjectId>> {
-        self.of(self.history.common(ours, theirs)?, ours, theirs)
-    }
-    /// The same for merging a branch into another.
-    pub(super) fn branched(&self, ours: ObjectId, theirs: ObjectId) -> Result<Option<ObjectId>> {
-        self.of(self.history.merged_in_both(ours, theirs)?, ours, theirs)
-    }
-    fn of(&self, Common { here, gone }: Common, ours: ObjectId, theirs: ObjectId) -> Result<Option<ObjectId>> {
+        let Common { here, gone } = self.history.common(ours, theirs)?;
         if here.len() < 2 && gone.is_none() {
             return Ok(here.first().copied());
         }

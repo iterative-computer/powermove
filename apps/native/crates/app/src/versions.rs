@@ -184,11 +184,6 @@ impl Versions {
         self.0.first.fetch_add(1, Ordering::Relaxed);
         Self(self.0.clone(), Some(Arc::new(First(self.0.clone()))))
     }
-    /// The merge the open project says it holds.
-    pub(crate) fn merged(&self) -> Result<Option<ObjectId>, String> {
-        let open = self.open().map_err(|e| e.to_string())?;
-        Ok(pm_project_history::undone::merged_into(&open.snapshot))
-    }
     /// Whether somebody waits for what is drawn: the press that asked for it
     /// doesn't hold it up.
     pub(crate) fn waited_for(&self, waits: bool) {
