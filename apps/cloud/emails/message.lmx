@@ -1,0 +1,11 @@
+<Style backgroundColor="#EEEEF1" backgroundXPadding="16" backgroundYPadding="40" bodyColor="#EEEEF1" bodyXPadding="0" bodyYPadding="0" bodyFontCategory="ui-sans-serif" borderWidth="0" textBaseColor="#5A5C63" textBaseFontSize="14" textBaseLineHeight="150" heading2Color="#1B1D23" heading2FontSize="20" heading2LineHeight="130" heading2LetterSpacing="-0.4" />
+<Section blockColor="#FDFDFE" blockBorderRadius="12" blockBorderWidth="1" blockBorderColor="#E3E3E8" paddingTop="32" paddingRight="32" paddingBottom="32" paddingLeft="32">
+  <H2>{data.subject}</H2>
+  <For variable="{data.lines}">
+    <Paragraph paddingTop="8" paddingBottom="24">{data.lines[].text}</Paragraph>
+  </For>
+  <Section if="{data.buttonUrl}">
+    <Button href="{data.buttonUrl}" notrack="true" bgColor="#F0580A" textColor="#FFFFFF" borderRadius="6" innerXPadding="18" innerYPadding="10" fontSize="14">{data.buttonLabel}</Button>
+  </Section>
+</Section>
+<Paragraph fontSize="12" paddingTop="20" paddingLeft="4" paddingRight="4"><Text textColor="#8E9096">Powermove · trypowermove.com</Text></Paragraph>

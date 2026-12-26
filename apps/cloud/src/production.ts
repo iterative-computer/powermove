@@ -1,11 +1,11 @@
 /* What a production Worker must and must not have. `ENVIRONMENT=production` (wrangler.jsonc) turns the checks on;
    local stacks set `ENVIRONMENT=development` in .dev.vars. */
 
-/** Development-only settings: each one sends mail to a log, trusts a local identity provider, database, Stripe or
+/** Development-only settings: each one sends mail to a log, trusts a local identity provider, database, Stripe, Loops or
     model provider, or lets a script deliver one-time codes. */
-export const DEVELOPMENT_ONLY = ['DEV_LOG_OTP', 'OTP_SENDER', 'GOOGLE_DISCOVERY_URL', 'LOCAL_POSTGRES', 'STRIPE_API_BASE', 'AERO_OPENAI_BASE_URL', 'AERO_ANTHROPIC_BASE_URL', 'ELEVENLABS_BASE_URL'] as const;
+export const DEVELOPMENT_ONLY = ['DEV_LOG_OTP', 'OTP_SENDER', 'GOOGLE_DISCOVERY_URL', 'LOCAL_POSTGRES', 'STRIPE_API_BASE', 'LOOPS_API_BASE', 'AERO_OPENAI_BASE_URL', 'AERO_ANTHROPIC_BASE_URL', 'ELEVENLABS_BASE_URL'] as const;
 /** Settings production can't run without. */
-export const REQUIRED = ['BETTER_AUTH_SECRET', 'TURNSTILE_SITE_KEY', 'TURNSTILE_SECRET_KEY', 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_PRICE_AEROLITE'] as const;
+export const REQUIRED = ['BETTER_AUTH_SECRET', 'TURNSTILE_SITE_KEY', 'TURNSTILE_SECRET_KEY', 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_PRICE_AEROLITE', 'LOOPS_API_KEY', 'LOOPS_CODE_TEMPLATE', 'LOOPS_MESSAGE_TEMPLATE'] as const;
 /** Cloudflare's published Turnstile test keys (always pass): never live keys. */
 const TEST_TURNSTILE = /^[123]x0{20,}/;
 

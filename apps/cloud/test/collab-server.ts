@@ -15,7 +15,8 @@ import { personKeys, publishers, subscriptions, workspaceMembers, workspaces } f
 import { user } from '../src/db/auth-schema';
 import { and, eq, isNotNull } from 'drizzle-orm';
 import { pgliteData } from './db';
-import { type FakeEmail, makeEnv } from './env';
+import { makeEnv } from './env';
+import { loopsOf } from './loops';
 import { seedSession } from './helpers';
 
 const data = await pgliteData(), env = makeEnv(data), app = createApp({ data: () => data });
@@ -35,7 +36,7 @@ const helpers: Record<string, (body: any) => Promise<unknown>> = {
     return { id, name, email: `${name}@example.com`, workspaceId, token };
   },
   async code({ email }) {
-    const mail = (env.EMAIL as unknown as FakeEmail).outbox.filter((message) => message.to.toLowerCase() === email.toLowerCase()).at(-1);
+    const mail = loopsOf(env).outbox.filter((message) => message.to.toLowerCase() === email.toLowerCase()).at(-1);
     return { code: mail?.text.match(/\b\d{6}\b/)?.[0] };
   },
   async team({ name, owner, members }) {

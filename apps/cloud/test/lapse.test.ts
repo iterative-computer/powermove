@@ -8,6 +8,7 @@ import { giveMedia } from '../src/media/store';
 import { sweepStorage } from '../src/sweep';
 import { answer, checkout, elsewhere, invoiceOf, later, pay, state, unheard } from './billing-helpers';
 import { withData } from './db';
+import { loopsOf } from './loops';
 import { GB, on, type Studio } from './storage-fixture';
 import { bytesOf, commitOf, mediaForm, pushed, studio as sync, type Files } from './sync-fixture';
 
@@ -168,10 +169,10 @@ test('whatever is unclear keeps it: Stripe says it is paid, or nothing; mail fai
     const file = await t.footage(100), late = () => t.pass(1);
     await leave(t);
     // Nobody could be told.
-    const send = t.s.env.EMAIL!.send; t.s.env.EMAIL!.send = async () => { throw new Error('down'); };
+    loopsOf(t.s.env).down = true;
     await t.pass(45);
     expect(await t.fate(file)).toBe('stored');
-    t.s.env.EMAIL!.send = send;
+    loopsOf(t.s.env).down = false;
     // Told, but Stripe doesn't answer.
     t.s.stripe.failRequests(/./); await t.pass(4);
     expect(await t.fate(file)).toBe('stored');

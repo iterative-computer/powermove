@@ -231,7 +231,7 @@ catch(error){say((error&&error.message)||'Couldn’t verify the code. Try again.
 $('send').addEventListener('click',send);$('verify').addEventListener('click',verify);
 $('email').addEventListener('keydown',(e)=>{if(e.key==='Enter')send();});$('code').addEventListener('keydown',(e)=>{if(e.key==='Enter')verify();});
 </script>`,
-      foot: `In Powermove, Help ▸ Contact Support… signs you in for you. <a href="${escapeHtml(site)}">Continue without signing in</a>`,
+      foot: `We’ll email you about updates. Unsubscribe anytime.<br>In Powermove, Help ▸ Contact Support… signs you in for you. <a href="${escapeHtml(site)}">Continue without signing in</a>`,
     }));
   })
   .get('/google', async (c) => {

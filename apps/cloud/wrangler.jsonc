@@ -15,7 +15,6 @@
     { "binding": "ICONS", "bucket_name": "powermove-icons" },
     { "binding": "MEDIA", "bucket_name": "powermove-media" }
   ],
-  "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["sign-in@trypowermove.com"] }],
   "unsafe": { "bindings": [
     { "name": "RL_UPLOAD", "type": "ratelimit", "namespace_id": "1", "simple": { "limit": 60, "period": 60 } },
     { "name": "RL_AUTH", "type": "ratelimit", "namespace_id": "2", "simple": { "limit": 10, "period": 60 } },
@@ -26,9 +25,12 @@
   ] },
   "durable_objects": { "bindings": [{ "name": "AERO_CALLS", "class_name": "AeroCall" }] },
   "migrations": [{ "tag": "aero-calls", "new_sqlite_classes": ["AeroCall"] }],
+  // Which version answered: /health says it, for `bun run mail:check`.
+  "version_metadata": { "binding": "VERSION" },
   "triggers": { "crons": ["0 */6 * * *"] },
   // LOCAL_POSTGRES is intentionally unset here. Set it to "1" in .dev.vars only.
   // ADMIN_ORIGIN is the admin panel (apps/admin); web sign-in hands its token back only there.
-  "vars": { "ENVIRONMENT": "production", "POSTHOG_HOST": "https://us.i.posthog.com", "STRIPE_PRICE_AEROLITE": "price_1UgIimRoSgKdCfjDZKQ3a3Yc", "STRIPE_PRICE_EXTRA_USAGE": "price_1UhgWQRoSgKdCfjD93lnD0zj", "COMP_COUPONS": "powermove-comp-forever", "AERO_GLOBAL_DAILY_USD": "250", "EMAIL_DAILY_LIMIT": "190", "TURNSTILE_ENABLED": "1", "TURNSTILE_SITE_KEY": "0x4AAAAAAFEFmLgsfY1Hnm3q", "TURNSTILE_CLEARANCE_DAYS": "30", "APP_ORIGIN": "https://cloud.trypowermove.com", "ADMIN_ORIGIN": "https://admin.trypowermove.com", "HANDLE_MAIL_DOMAIN": "users.trypowermove.com", "EMAIL_FROM": "Powermove <sign-in@trypowermove.com>", "MEDIAN_TOOLS_URL": "https://cloud.trypowermove.com/v1/median", "SUPPORT_SITE_URL": "https://iterative-computer.median.website" },
+  // LOOPS_*_TEMPLATE are what `bun run loops:templates` prints. Empty, `bun run deploy` refuses, and so does the Worker.
+  "vars": { "ENVIRONMENT": "production", "POSTHOG_HOST": "https://us.i.posthog.com", "STRIPE_PRICE_AEROLITE": "price_1UgIimRoSgKdCfjDZKQ3a3Yc", "STRIPE_PRICE_EXTRA_USAGE": "price_1UhgWQRoSgKdCfjD93lnD0zj", "COMP_COUPONS": "powermove-comp-forever", "AERO_GLOBAL_DAILY_USD": "250", "TURNSTILE_ENABLED": "1", "TURNSTILE_SITE_KEY": "0x4AAAAAAFEFmLgsfY1Hnm3q", "TURNSTILE_CLEARANCE_DAYS": "30", "APP_ORIGIN": "https://cloud.trypowermove.com", "ADMIN_ORIGIN": "https://admin.trypowermove.com", "HANDLE_MAIL_DOMAIN": "users.trypowermove.com", "LOOPS_CODE_TEMPLATE": "", "LOOPS_MESSAGE_TEMPLATE": "", "MEDIAN_TOOLS_URL": "https://cloud.trypowermove.com/v1/median", "SUPPORT_SITE_URL": "https://iterative-computer.median.website" },
   "observability": { "enabled": true, "redact_query_string": true }
 }
