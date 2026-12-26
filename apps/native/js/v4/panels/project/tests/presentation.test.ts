@@ -47,6 +47,10 @@ test("footage that plays from a small copy says so, and where its original is", 
   ]);
   expect(labels({ GetOriginals: { all: false } }, 2)[1]).toEqual(["Get Originals", true]);
   expect(labels({ GetOriginals: { all: true } })[1]).toEqual(["Get Originals", false]);
+  expect(labels("StopOriginals").slice(1)).toEqual([
+    ["Stop Getting Originals", false],
+    ["Replace File…", false],
+  ]);
 });
 
 test("project menu renders unused media commands and preserves their enabled state", () => {

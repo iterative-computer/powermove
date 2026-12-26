@@ -921,6 +921,7 @@ impl MediaPanel {
                 }
                 out.effects.push(Effect::GetOriginals(assets));
             }
+            StopOriginals => out.effects.push(Effect::StopOriginals),
             NewComposition => out.effects.push(Effect::NewComposition),
             ImportFiles => out.effects.push(Effect::PickFiles { replace: None }),
             ImportFolder(folder) => {
