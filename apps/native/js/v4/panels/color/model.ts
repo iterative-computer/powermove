@@ -192,14 +192,19 @@ export class ColorModel {
       if (ack.value !== undefined) await this.adopt(ack.value);
     });
   }
-  /** A control's menu: Reset clears its keys and expression. */
+  /** A control's menu: a key at the playhead (a menu's well has no mark until
+   * it is animated), and Reset, which clears its keys and expression. */
   async controlMenu(row: ParameterRow) {
     if (this.current.locked || row.parameter.readonly) return;
     const choice = await this.platform.contextMenu([
+      {
+        id: "diamond",
+        label: row.parameter.keyAtPlayhead ? "Remove Keyframe" : "Add Keyframe",
+      },
       { id: "reset", label: "Reset" },
     ]);
-    if (choice === "reset")
-      this.send({ type: "parameter", id: row.parameter.id, action: "reset" });
+    if (choice === "reset" || choice === "diamond")
+      this.send({ type: "parameter", id: row.parameter.id, action: choice });
   }
   async dispose() {
     this.disposed = true;

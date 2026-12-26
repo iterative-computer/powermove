@@ -184,9 +184,12 @@ the surface host (`PopUpButton`, `PushButton`, `Checkbox`, `Toggle`, `Switch`,
 pop-up in a bar of controls (`data-pm-variant="inline"`: the viewer's zoom
 and resolution) keeps the primary ink; one in an option row under the content
 it qualifies (`"quiet"`: a composer's options, Home's sort) is titled in the
-secondary ink. A header's one mode switch (`"glass"` on a `SegmentedControl`:
-the timeline's Layers | Tracks) is the system's capsule at the large size,
-the macOS 26 control, its selection still the neutral pill. A panel's
+secondary ink. A panel draws no system capsule: its `SegmentedControl` is one
+well at the `field` height, the chosen segment a step brighter, in a header
+(the timeline's Layers | Tracks) as in a row (Off | On). The system's
+segmented control is for the app's own windows (Home, Settings, the Store).
+A panel's bounded value is a well lit from its start to its level, its number
+over it, not a track and a knob. A panel's
 header is the child it marks
 `data-pm-slot="header"`: the dock shows it as the panel's one title row. A
 composer is the kit's multi-line `TextField` with `metadata.submitOnReturn`,
@@ -197,6 +200,7 @@ long scrolling lists, the timeline, anything over the viewer, and windows with
 no AppKit view (tests). `Kit::new(&tokens, &motion, access, window, cx)` once
 per frame, then: `button` (primary, neutral, quiet, destructive),
 `icon_button`, `segmented` (pill track or flat tabs, gliding selection),
+`choices` (a panel's segmented well), `level` (a well lit to its value),
 `search`, `switch` (the system switch's shape at the small size), `check`
 (checkbox or radio), `slider`, `disclosure`, `row`, `menu` and `menu_row`,
 `card` and `form_row` (the Settings anatomy sheets reuse), `progress`,
@@ -326,29 +330,39 @@ top between a resize and the next paint.
 
 ## Properties
 
-One grid for every panel of rows (Properties, Effect Controls, extension
-panels built from `InspectorRow`), from the kit, so a panel never sets it:
+One grid for every panel of values (Properties, Color, Easing, Effect
+Controls, extension and generated panels), from the kit (`Section`, `Values`,
+`Value`, `KeyMark`), so a panel never sets it:
 
-- One text edge at the panel inset: the panel's title, the layer's name,
-  section headings, and the leading point of a row's keyframe mark, which
-  hangs in a gutter of its own. A row without a mark keeps the gutter, so
-  every label starts on one x. An effect's heading puts its disclosure in
-  the same gutter.
-- A label keeps `metrics.label_column` and gives way first in a narrow
-  panel; the value column takes the rest and is never under
-  `metrics.value_column`. A trailing control (a scale's link) stands
-  outside the value column.
-- A split value (Position, Scale, Anchor Point) is two wells with no X or
-  Y letters: the values first; the row's
-  label names the property. A locked layer shows each value once, dimmed,
-  in the same wells.
-- Three ranks, one size apart at most: the panel's title (Title), then the
-  layer's name and section headings (Label: 12 medium, text ink; the kind
-  after the name in the muted ink), then row labels (Body, secondary ink)
-  and values (Body, tabular, text ink; units muted). Rows are 28 with 22
-  wells; sections stand a gap apart with no rule between them.
-- A section's own action (Refresh Fonts, Add Mask, Add Text Animator) is a
-  quiet text action at the trailing edge of its heading row.
+- One edge at the panel inset: the panel's title, section headings, names and
+  wells all start on it, and wells and a heading's actions end on the other.
+- A value says what it is in one of two ways, never both. A **mark** (an axis
+  letter, a glyph) stands in the well's leading square, only where people
+  already read it: X, Y, W, H, scale, angle, opacity, fades, volume, speed
+  (`MARKS`). Any other value keeps its **name over its well**. Never make up a
+  glyph for a value. The name stays the tooltip and what VoiceOver says.
+- Values with marks go two or three to a line, four as two and two; named ones
+  two to a line; checks two, a long name (over 13 characters) taking the line.
+  A line never mixes them (`flow`). A value alone keeps its column.
+- What is one thing is one well: a colour and its opacity, red, green and blue,
+  parted by a hairline. A scale's link stands after its two wells.
+- A mark makes a pixel unit redundant, so it goes undrawn; other units stay,
+  muted. Dragging a mark scrubs the value.
+- Sections are parted by a hairline and open with a heading (Label: 12
+  medium, text ink). What acts on the whole section stands at the heading's
+  trailing edge as small icons: an eye that turns it off, reset, remove, a
+  plus. A section with nothing in it is its title in the secondary ink and the
+  plus that adds to it, and doesn't open.
+- Three ranks, one size apart at most: the panel's title (Title), section
+  headings (Label), then names (secondary ink) and values (Body, tabular, text
+  ink; units muted). A line is 32 with 24 wells.
+- A timeline property row keeps its name, so its values take no marks. Every
+  row's values are one well as wide as the others'
+  (`metrics.timeline_value_column`), cut by a hairline between axes, so the
+  wells stand in one column. What acts on them (Scale's link) stands before
+  the column.
+- Settings and sheets are forms, not grids: they keep a title and a control on
+  each row, and only a size's two fields take marks.
 - One well for every value: the ink at the wash step (never an opaque
   field colour, which vanishes on a translucent panel), the well corner, a
   6 pt text inset, a step deeper under the pointer, and while edited a
@@ -357,13 +371,16 @@ panels built from `InspectorRow`), from the kit, so a panel never sets it:
   with no bezel on that well; a font or a fill that opens a menu is the
   same well with the pop-up's chevrons; a colour is one well holding its
   chip (a keyline inside its edge) and its hex; a multi-line text is as
-  tall as its lines, from two to six. Yes-or-no rows are checkboxes;
-  segmented rows are the small system control.
-- The keyframe mark is one glyph whose shape and ink say its state, as the
-  timeline's (outline muted, half accent, filled accent), with no lit
-  ground. A scale's link is one glyph whose ink says linked or not.
-- An expression stands under its row, from the label's x to the panel's
-  inset, in the fixed-width face, as many lines as it has; a problem with
+  tall as its lines, from two to six. Yes-or-no values are checkboxes. The
+  well is one recipe wherever it is drawn: `Recipes::well` in Rust
+  (`well_button`, `search_well` and `Kit::search` are built on it), the
+  kit's fields in a panel, `--pm-well` and `--pm-well-edge` in a web panel.
+  A 24 pt field takes `inner_radius`, a 28 pt control `control_radius`.
+- The keyframe mark stands at its well's end: one glyph whose shape and ink
+  say its state, as the timeline's (outline muted, half accent, filled
+  accent), with no lit ground. It shows under the pointer until the value is
+  animated. A scale's link is one glyph whose ink says linked or not.
+- An expression stands under its line, from edge to edge of the grid, in the fixed-width face, as many lines as it has; a problem with
   it is one line under it in the danger ink, and a valid one says nothing.
   The value it drives is in the accent ink. Its sheet is an editor that is
   the card itself: seven lines, the fixed-width face, nothing that rewrites

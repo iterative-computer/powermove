@@ -19,6 +19,9 @@ import {
   TreeItem,
   Column,
   Columns,
+  Cut,
+  Section as RuledSection,
+  type Mark,
   token,
 } from "../../src/components";
 import type { SurfaceProps } from "../../src/jsx-runtime";
@@ -51,7 +54,6 @@ import {
   type Line,
   type Part,
   type Power,
-  type Prefix,
   type LineAction,
   type Slot,
 } from "./layout";
@@ -111,13 +113,6 @@ const InspectorRow = (props: Parameters<typeof KitRow>[0]) => (
 const glyph = { symbolSize: token("metrics.symbol_inline") };
 /** A colour's opacity, at the end of its well. */
 const percentField = { flexGrow: 0, width: token("metrics.percent_field") };
-/** Parts two values in one well. */
-const cut = {
-  width: token("metrics.border"),
-  height: token("metrics.field"),
-  flexShrink: 0,
-  background: token("colors.separator"),
-};
 /** One of the icons that share a well equally. */
 const share = {
   ...glyph,
@@ -506,7 +501,7 @@ function Field({
             <>
               {/* On the colour's side, so the opacity keeps its place. */}
               <KeyframeMark row={row} session={session} />
-              <div style={cut} />
+              <Cut />
               <NumberField
                 id={`opacity:${row.id}`}
                 label={`${row.label} Opacity`}
@@ -2822,7 +2817,7 @@ function ToolDefaultsSection({
     key: string,
     label: string,
     value: number,
-    prefix: Prefix,
+    prefix: Mark,
     set: (value: number) => void,
     range: {
       min?: number;
@@ -2883,7 +2878,7 @@ function ToolDefaultsSection({
         />
         {seen ? (
           <>
-            <div style={cut} />
+            <Cut />
             <NumberField
               id={`opacity:tool.${key}`}
               label={`${label} Opacity`}
@@ -3181,7 +3176,7 @@ function InspectorSectionSlotView({
       style={column}
     >
       {entry.title || entry.rows?.length || entry.text ? (
-        <DisclosureGroup
+        <RuledSection
           id={`section:slot:${entry.id}`}
           label={label}
           open={!collapsed}
@@ -3202,7 +3197,7 @@ function InspectorSectionSlotView({
               {entry.text}
             </text>
           ) : null}
-        </DisclosureGroup>
+        </RuledSection>
       ) : null}
     </div>
   );

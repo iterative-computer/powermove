@@ -73,6 +73,13 @@ pub fn well_edge(t: &Tokens) -> Vec<BoxShadow> {
         vec![edge]
     }
 }
+/// A value well's fill: the ink at the wash step, so every well (a field, a
+/// pop-up, a colour, a menu trigger) is one value on a translucent panel as
+/// on a solid one. An opaque `colors.field` nearly vanished on the panel's
+/// composite.
+pub fn well_fill(t: &Tokens) -> Rgba {
+    ink(t.colors.text, t.translucency.hover)
+}
 /// The edge of the well that is being typed in.
 pub fn editing_edge(t: &Tokens) -> Vec<BoxShadow> {
     vec![BoxShadow {
@@ -134,6 +141,11 @@ pub trait Recipes: Styled + Sized {
     fn elevated(self, t: &Tokens, elevation: Elevation) -> Self {
         self.shadow(shadows(t, elevation))
     }
+    /// A value well: its fill, its edge and its corner. `inner_radius` for a
+    /// `field`-high one, `control_radius` for a `control`-high one.
+    fn well(self, t: &Tokens, radius: f32) -> Self {
+        self.bg(well_fill(t)).shadow(well_edge(t)).rounded(px(radius))
+    }
     /// A corner of the radius scale; `lg` and larger surfaces are continuous.
     fn corner(self, t: &Tokens, radius: f32) -> Self {
         let me = self.rounded(px(radius));
@@ -145,6 +157,129 @@ pub trait Recipes: Styled + Sized {
     }
 }
 impl<T: Styled> Recipes for T {}
+
+/// A push button drawn by a view that has no [`Kit`]: its words in a well a
+/// step deeper under the pointer. Off, it is muted and answers nothing.
+pub fn well_button(
+    t: &Tokens,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+) -> Stateful<Div> {
+    let (m, label) = (&t.metrics, label.into());
+    let over = ink(t.colors.text, t.translucency.selected);
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .flex_none()
+        .h(px(m.control))
+        .px(px(m.inset))
+        .flex()
+        .items_center()
+        .justify_center()
+        .well(t, m.control_radius)
+        .when(on, |d| d.hover_style(move |s| s.bg(over)))
+        .text_size(px(t.typography.reading))
+        .text_color(rgb(if on { t.colors.text } else { t.colors.muted }))
+        .child(label)
+}
+/// A few exclusive choices as one well (language §9), as tall and as square
+/// as the wells beside it: the choices share it equally and the chosen one is
+/// a step brighter, concentric inside it. As wide as it is given.
+/// `on_choose` hears a choice that isn't `chosen` already.
+pub fn choices<L: Into<SharedString>>(
+    t: &Tokens,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    options: impl IntoIterator<Item = L>,
+    chosen: Option<usize>,
+    on: bool,
+    on_choose: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (c, m, tr) = (&t.colors, &t.metrics, &t.translucency);
+    let pad = m.control_radius - m.inner_radius;
+    let on_choose = std::rc::Rc::new(on_choose);
+    let (over, lit) = (ink(c.text, tr.hover), ink(c.text, tr.selected));
+    div()
+        .id(id)
+        .role(Role::RadioGroup)
+        .aria_label(label.into())
+        .w_full()
+        .h(px(m.field))
+        .p(px(pad))
+        .gap(px(pad))
+        .flex()
+        .well(t, m.inner_radius)
+        .children(options.into_iter().enumerate().map(|(i, option)| {
+            let (option, selected) = (option.into(), chosen == Some(i));
+            let on_choose = on_choose.clone();
+            div()
+                .id(i)
+                .role(Role::RadioButton)
+                .aria_label(option.clone())
+                .aria_toggled(if selected { Toggled::True } else { Toggled::False })
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px((m.inner_radius - pad).max(t.radius.xs)))
+                .text_color(rgb(match (on, selected) {
+                    (false, _) => c.muted,
+                    (_, true) => c.text,
+                    _ => c.secondary,
+                }))
+                .when(selected, |d| d.bg(lit))
+                .when(on && !selected, |d| {
+                    d.hover_style(move |s| s.bg(over))
+                        .on_click(move |_, window, cx| on_choose(i, window, cx))
+                })
+                .child(div().truncate().child(option))
+        }))
+}
+/// A value between a least and a most, in its (`relative`) well: the well is
+/// lit from its start to `fraction` of its width, with `text` over it. What a
+/// panel draws in place of a slider's track and knob.
+pub fn level(
+    t: &Tokens,
+    well: Stateful<Div>,
+    fraction: f32,
+    text: impl Into<SharedString>,
+) -> Stateful<Div> {
+    well.child(
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .h_full()
+            .w(relative(fraction.clamp(0., 1.)))
+            .rounded(px(t.metrics.inner_radius))
+            .bg(ink(t.colors.text, t.translucency.selected)),
+    )
+    .child(
+        div()
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .truncate()
+            .font_features(tabular())
+            .child(text.into()),
+    )
+}
+/// A search field's well with nothing in it yet: the magnifier and the field
+/// go in it, in that order.
+pub fn search_well(t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(t.space.sm))
+        .h(px(t.metrics.control))
+        .px(px(t.space.md))
+        .well(t, t.metrics.control_radius)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
@@ -609,24 +744,15 @@ impl Kit {
             self.wash(d, k, resolved.radius)
         }
     }
-    /// A search field: a soft fill with no edge, a magnifier, the native
-    /// field, and a right-aligned shortcut hint.
+    /// A search field: a well with a magnifier, the native field, and a
+    /// right-aligned shortcut hint.
     pub fn search(&self, field: Option<Entity<TextField>>, hint: Option<&str>) -> Div {
         let t = &self.t;
         let missing = field.is_none();
         let (c, m) = (&t.colors, &t.metrics);
         let resolved = self.also_class(self.resolve("input", "panel", "kit.search"), "search");
         let icon_color = resolved.quiet_text().unwrap_or(c.muted);
-        let d = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(t.space.sm))
-            .h(px(m.control))
-            .pl(px(t.space.md))
-            .pr(px(t.space.md))
-            .rounded(px(m.control_radius))
-            .bg(ink(c.text, t.translucency.hover))
+        let d = search_well(t)
             .child(self.symbol("magnifyingglass", m.symbol_inline, Weight::Medium, icon_color))
             .child(
                 div()
@@ -1747,8 +1873,7 @@ impl Kit {
                     .h(px(m.control))
                     .min_w(px(96.))
                     .px(px(t.space.md))
-                    .rounded(px(m.control_radius))
-                    .bg(rgb(c.field))
+                    .well(t, m.control_radius)
                     .text_role(t, Text::Body)
                     .text_color(rgb(if text_val.is_empty() {
                         c.faint

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { replay } from "../../eval/native-wire";
 import { recorder } from "../../test/helpers";
 import { EasingModel, type EasingState } from "./model";
-import { EasingPanel } from "./panel";
+import { EasingPanel, type MenuItem } from "./panel";
 
 async function fixture(count = 0) {
   let state: EasingState = {
@@ -21,10 +21,17 @@ async function fixture(count = 0) {
     },
   );
   model.refresh();
+  // The More menu answers with `choices`, in turn.
+  const choices: string[] = [];
+  const menus: MenuItem[][] = [];
   const { root, commits } = recorder();
   await root.render(
     <EasingPanel
       model={model}
+      menu={async (items) => {
+        menus.push(items);
+        return choices.shift() ?? null;
+      }}
       bindings={{ curve: "c", outX: "x", inX: "i" }}
     />,
   );
@@ -54,6 +61,14 @@ async function fixture(count = 0) {
     actions,
     node,
     fire,
+    menus,
+    /** Chooses a row of the More menu. */
+    choose: async (id: string) => {
+      choices.push(id);
+      await fire("easing:more", "click");
+      await new Promise((r) => setTimeout(r, 0));
+      await root.flush();
+    },
     select: async (count: number) => {
       state = { ...state, count };
       model.refresh();
@@ -67,46 +82,80 @@ async function fixture(count = 0) {
     settle: () => model.settled(),
   };
 }
-test("all twelve toolbar buttons publish symbols the native renderer reads", async () => {
-  const f = await fixture();
+test("the header and the headings publish symbols the native renderer reads", async () => {
+  const f = await fixture(1);
+  await f.fire("easing:curve", "input", { value: [0.2, 0.1, 0.8, 0.9] });
   const symbols = {
-    more: "ellipsis",
     copy: "square.on.square",
-    paste: "point.topleft.down.to.point.bottomright.curvepath",
-    easy: "clock.fill",
+    more: "ellipsis",
+    apply: "return",
+    mirror: "flip.horizontal",
     undo: "arrow.uturn.backward",
     redo: "arrow.uturn.forward",
-    coordinates: "slider.horizontal.3",
-    mirror: "arrow.clockwise",
     "save-preset": "plus",
-    "auto-apply": "bolt.fill",
-    apply: "return",
-    "add-group": "plus",
   };
+  await f.choose("auto-apply");
+  await f.fire("easing:curve", "change", { value: [0.2, 0.1, 0.8, 0.9] });
   for (const [id, symbol] of Object.entries(symbols)) {
-    const { metadata } = f.node(`easing:${id}`).props;
-    expect(metadata).toHaveProperty("symbol", symbol);
+    const { metadata, attr } = f.node(`easing:${id}`).props;
+    expect({ ...metadata, ...attr }).toHaveProperty("symbol", symbol);
     expect(metadata).not.toHaveProperty("pmKit.symbol");
   }
-  expect(f.node("easing:auto-apply").props.style).toMatchObject({
-    color: { token: "colors.text" },
-    background: { token: "colors.selected_fill" },
-  });
   await f.root.dispose();
 });
 
-test("preset group tabs center their label alongside the add button", async () => {
+test("the More menu holds the one-step curves and how a curve is applied", async () => {
   const f = await fixture();
-  const tab = f.node("easing:group:default");
-  const add = f.node("easing:add-group");
-  expect(tab.props.label).toBe("1");
-  expect(tab.parent).toBe(add.parent);
-  expect(tab.props.style).toMatchObject({
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    height: add.props.style?.height,
+  await f.fire("easing:more", "click");
+  const rows = f.menus[0];
+  expect(rows.map((r) => r?.label ?? "")).toEqual([
+    "Easy Ease",
+    "Ease In",
+    "Ease Out",
+    "Reset Curve",
+    "",
+    "Paste Easing",
+    "Apply Curve",
+    "Auto Apply",
+    "",
+    "Ease Between Keyframes",
+    "Ease All Sides",
+  ]);
+  const row = (id: string) => f.menus.at(-1)!.find((r) => r?.id === id)!;
+  expect(row("apply").disabled).toBe(true);
+  expect(row("auto-apply").checked).toBe(true);
+  expect(row("between").checked).toBe(true);
+  await f.choose("auto-apply");
+  await f.choose("all");
+  await f.fire("easing:more", "click");
+  expect(row("auto-apply").checked).toBe(false);
+  expect(row("between").checked).toBe(false);
+  expect(row("all").checked).toBe(true);
+  await f.root.dispose();
+});
+
+test("a preset group is chosen by name, and the menu starts a new one", async () => {
+  const f = await fixture();
+  await f.refresh({
+    library: {
+      stateRevision: "1",
+      source: {
+        version: 1,
+        active: "fav",
+        groups: [{ id: "fav", name: "Favorites", presets: [] }],
+      },
+    },
   });
+  const group = () => f.node("easing:group").props;
+  expect(JSON.stringify(group())).toContain("Group 1");
+  expect(group().value).toBe("fav");
+  expect(f.node("easing:preset:easeOut")).toBeUndefined();
+  await f.fire("easing:group", "change", { value: "default" });
+  expect(group().value).toBe("default");
+  expect(f.node("easing:preset:easeOut")).toBeDefined();
+  await f.fire("easing:group", "change", { value: "new-group" });
+  expect(group().value).toBe("default");
+  expect(f.node("easing:group-name").props.value).toBe("Group 3");
   await f.root.dispose();
 });
 
@@ -130,12 +179,8 @@ test("the dock can scroll the full panel body as selection changes", async () =>
   expect([...f.root.host.nodes.values()].some((n) => n.type === "scroll")).toBe(
     false,
   );
-  expect(f.node("easing:preset:easeOut").parent?.parent).toBe(body);
   expect(body.children.at(-1)).toBe(f.node("easing:status"));
-  expect(f.node("easing:apply").props.disabled).toBe(true);
-  expect(f.node("easing:influence:outgoing")).toBeUndefined();
   await f.select(1);
-  expect(f.node("easing:apply").props.disabled).toBe(false);
   expect(layout()).toEqual(before);
   await f.select(5);
   expect(layout()).toEqual(before);
@@ -185,11 +230,8 @@ test("native surface validator accepts selection, preview and apply publications
   await f.fire("easing:preset:easeOut", "click");
   await f.settle();
   await f.root.flush();
-  await f.fire("easing:more", "click");
-  await f.fire("easing:coordinates", "click");
-  await f.fire("easing:more", "click");
   await f.fire("easing:save-preset", "click");
-  await f.fire("easing:add-group", "click");
+  await f.fire("easing:group", "change", { value: "new-group" });
   await f.refresh({
     library: {
       stateRevision: "1",
@@ -200,7 +242,7 @@ test("native surface validator accepts selection, preview and apply publications
       },
     },
   });
-  await f.fire("easing:group:default", "click");
+  await f.fire("easing:group", "change", { value: "default" });
   const rows = replay(f.commits);
   expect(rows.filter((r) => !r.accepted)).toEqual([]);
   expect(rows).toHaveLength(f.commits.length);
@@ -209,7 +251,6 @@ test("native surface validator accepts selection, preview and apply publications
 
 test("interpolation and matching curve read back from the native selection", async () => {
   const f = await fixture(2);
-  await f.fire("easing:coordinates", "click");
   await f.refresh({ interpolation: "hold", curve: [0, 0, 1, 1] });
   expect(f.node("easing:interpolation").props.value).toBe("hold");
   await f.refresh({ interpolation: "continuous", curve: [0, 0, 0.58, 1] });
@@ -240,7 +281,6 @@ test("curve and influence drags preview locally and commit once", async () => {
   await f.settle();
   expect(f.actions).toEqual([{ type: "curve", curve: [0.3, 0.1, 0.8, 0.9] }]);
   const n = await fixture(2);
-  await n.fire("easing:coordinates", "click");
   await n.fire("easing:influence:outgoing", "input", { value: "50" });
   await n.fire("easing:influence:outgoing", "input", { value: "70" });
   expect(n.actions).toEqual([]);
@@ -254,7 +294,7 @@ test("curve and influence drags preview locally and commit once", async () => {
 
 test("manual drag, mirror and undo stay local until Apply", async () => {
   const f = await fixture(2);
-  await f.fire("easing:auto-apply", "click");
+  await f.choose("auto-apply");
   await f.fire("easing:curve", "input", { value: [0.1, 0, 0.6, 1] });
   await f.fire("easing:curve", "input", { value: [0.2, 0, 0.6, 1] });
   await f.fire("easing:curve", "change", { value: [0.2, 0, 0.6, 1] });
@@ -277,12 +317,11 @@ test("copy uses the selected keys and paste applies their curve to another selec
   const f = await fixture(1);
   const from = [0.25, 0, 0.75, 1] as const;
   await f.refresh({ selection: [1, ["a"], []], curve: [...from] });
-  await f.fire("easing:auto-apply", "click");
+  await f.choose("auto-apply");
   await f.fire("easing:curve", "change", { value: [0.4, 0, 0.6, 1] });
   await f.fire("easing:copy", "click");
-  expect(f.node("easing:copy").props["aria-pressed"]).toBe(true);
   await f.refresh({ selection: [1, ["b"], []], curve: [0, 0, 1, 1] });
-  await f.fire("easing:paste", "click");
+  await f.choose("paste");
   await f.settle();
   expect(f.actions).toEqual([{ type: "curve", curve: [...from] }]);
   expect(f.node("easing:curve").props.value).toEqual([...from]);
@@ -307,11 +346,7 @@ test("multi-keyframe mixed curves unify on edit and support scope toggle", async
   await f.settle();
   expect(f.actions).toEqual([{ type: "preset", preset: "easeOut" }]);
   // Toggling scope in More tools sends explicit scope:"all".
-  await f.fire("easing:more", "click");
-  const allSides = f
-    .node("easing:scope")
-    .children.find((c) => c.props.label === "All Sides")!;
-  await f.fire(allSides.props.id as string, "click");
+  await f.choose("all");
   await f.fire("easing:preset:easeOut", "click");
   await f.settle();
   expect(f.actions[1]).toEqual({

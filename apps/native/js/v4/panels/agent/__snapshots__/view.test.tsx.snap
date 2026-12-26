@@ -8777,24 +8777,19 @@ exports[`spec §4 sign-in: op-tree snapshot and Rust wire/accessibility validato
         "role": "radiogroup",
         "style": {
           "background": {
-            "token": "colors.floating",
-          },
-          "borderColor": {
-            "token": "colors.hairline",
+            "token": "colors.field",
           },
           "borderRadius": {
-            "token": "metrics.pill_radius",
-          },
-          "borderWidth": {
-            "token": "metrics.border",
+            "token": "metrics.inner_radius",
           },
           "display": "flex",
           "flexDirection": "row",
+          "flexShrink": 0,
           "gap": {
             "token": "metrics.pill_inset",
           },
           "height": {
-            "token": "metrics.tab",
+            "token": "metrics.field",
           },
           "padding": {
             "token": "metrics.pill_inset",
@@ -8872,10 +8867,10 @@ exports[`spec §4 sign-in: op-tree snapshot and Rust wire/accessibility validato
             "token": "metrics.hit",
           },
           "paddingLeft": {
-            "token": "metrics.inset",
+            "token": "metrics.gap",
           },
           "paddingRight": {
-            "token": "metrics.inset",
+            "token": "metrics.gap",
           },
         },
         "tabIndex": 0,
@@ -9887,24 +9882,19 @@ exports[`spec §4 unavailable: op-tree snapshot and Rust wire/accessibility vali
         "role": "radiogroup",
         "style": {
           "background": {
-            "token": "colors.floating",
-          },
-          "borderColor": {
-            "token": "colors.hairline",
+            "token": "colors.field",
           },
           "borderRadius": {
-            "token": "metrics.pill_radius",
-          },
-          "borderWidth": {
-            "token": "metrics.border",
+            "token": "metrics.inner_radius",
           },
           "display": "flex",
           "flexDirection": "row",
+          "flexShrink": 0,
           "gap": {
             "token": "metrics.pill_inset",
           },
           "height": {
-            "token": "metrics.tab",
+            "token": "metrics.field",
           },
           "padding": {
             "token": "metrics.pill_inset",
@@ -9982,10 +9972,10 @@ exports[`spec §4 unavailable: op-tree snapshot and Rust wire/accessibility vali
             "token": "metrics.hit",
           },
           "paddingLeft": {
-            "token": "metrics.inset",
+            "token": "metrics.gap",
           },
           "paddingRight": {
-            "token": "metrics.inset",
+            "token": "metrics.gap",
           },
         },
         "tabIndex": 0,

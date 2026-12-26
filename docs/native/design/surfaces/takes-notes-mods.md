@@ -74,7 +74,7 @@ Dockable panel `mods`, title `Mods`, default extent 260 pt.
 | Row | `m.row × 2`: name `t.body`; description `t.minimum` `c.muted`, truncating; lineage `Forked from {base} v{version}` when present |
 | Needs setup | third line `c.warning` with symbol `Needs setup` + borderless `Set Up…` |
 | Failed | third line Error, first line of the failure (full text in tooltip), + borderless `Turn Off` |
-| On/off | `SegmentedControl` `Off` · `On`, panels/README tab size; AX group `{name} enabled` |
+| On/off | `SegmentedControl` `Off` · `On`, a segmented well at the `field` height; AX group `{name} enabled` |
 | More | `ellipsis.circle`, AX `More for {name}`; `NSMenu` |
 
 Menu: `Reload` · `Set Up…` or `Variables…` · `Show in Finder` · separator · `Remove…`

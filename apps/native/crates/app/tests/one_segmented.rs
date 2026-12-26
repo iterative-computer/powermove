@@ -1,5 +1,7 @@
-//! PM-409: v4 panels and the toolbar share the kit's AppKit segmented
-//! control. AppKit draws the capsule at each context's control size.
+//! One segmented control per place. In a panel it is the kit's flat well
+//! (`SegmentedControl` in TSX, `pm_shell::kit::choices` in Rust), never the
+//! system's glass capsule. The toolbar and the app's own windows (Home,
+//! Settings, the Store) keep the system's (PM-409).
 use std::path::{Path, PathBuf};
 
 fn root() -> PathBuf {
@@ -56,13 +58,23 @@ fn panels_use_the_kit_segmented_control_and_draw_none_of_their_own() {
 }
 
 #[test]
-fn every_native_segmented_control_is_the_glass_one() {
+fn a_panel_draws_no_glass_capsule_and_a_window_only_the_kits() {
     let mut sources = vec![];
     files(&root().join("crates/app/src"), &[".rs"], &mut sources);
     files(&root().join("crates/shell/src"), &[".rs"], &mut sources);
     let kit_path = root().join("crates/shell/src/native_control.rs");
+    // The windows and sheets that host the system's control.
+    let windows = ["store_button.rs", "project_library.rs", "form.rs"];
     for file in &sources {
         let text = std::fs::read_to_string(file).unwrap();
+        let name = file.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            *file == kit_path
+                || windows.contains(&name.as_str())
+                || !text.contains("kind: Kind::Segmented"),
+            "{}: a panel's segments are `pm_shell::kit::choices`",
+            file.display()
+        );
         for banned in ["pub fn segmented(", "segment_face("] {
             assert!(
                 !text.contains(banned),
@@ -96,7 +108,7 @@ fn every_native_segmented_control_is_the_glass_one() {
         let text = std::fs::read_to_string(file).unwrap();
         assert!(
             !text.contains("Role::RadioButton"),
-            "{}: options drawn as radio buttons; use the kit's segmented control",
+            "{}: options drawn as radio buttons; use `pm_shell::kit::choices`",
             file.display()
         );
     }

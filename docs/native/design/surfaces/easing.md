@@ -17,30 +17,29 @@ are the user's own marks, like label colours.
 Dockable panel `easing`, title `Easing`, default extent 320 pt as v1.2.0.
 
 ```
-┌ Easing ───────────────────────────────── [⋯] ┐ header
-│ [Copy] [Paste Easing] [Paste Values] [⇄]     │ tools row, m.row
-│ ┌ graph ────────────────────────────┐        │ square-fit, c.panel_secondary
+┌ Easing ──────────────────────────── [⧉] [⋯] ┐ header
+├──────────────────────────────────────────────┤
+│ Curve                         [⏎] [⇋] [↶] [↷]│ section, its actions
+│ ┌ graph ────────────────────────────┐        │
 │ │        ╭───●                      │        │
 │ │   ●───╯                           │        │
 │ └───────────────────────────────────┘        │
-│ [↶][↷] [xy] [Mirror] [+]     [Auto] [Apply]  │ graph tools, m.row
-│ Outgoing   [ 0.33 ][ 0.00 ]                  │ coordinates, when on
-│ (1) (2) (3) [+]                              │ preset group tabs
-│ ▢ ▢ ▢ ▢ ▢ ▢                                  │ standard presets
-│ ▢ ▢ ▢                                        │ multi-keyframe presets
-│ 3 keyframes copied                           │ status line, t.minimum
+│ [◢ 33%   ] [◣ 33%   ] [Bezier             ⌄] │ outgoing, incoming, kind
+├──────────────────────────────────────────────┤
+│ Presets                                    + │ section
+│ [Group 1                                  ⌄] │ preset group
+│ ▢ ▢ ▢ ▢ ▢ ▢                                  │ presets
+│ 3 keyframes selected · 2 segments            │ status line, t.minimum
 └──────────────────────────────────────────────┘
 ```
 
 | Element | Spec |
 |---|---|
-| Header `⋯` | `More Easing Tools` menu, below |
-| Tools row | toolbar `Easing tools`. Borderless `m.hit` buttons: `Copy Keyframes` (`doc.on.doc`, with a `t.minimum` count badge when the clipboard holds keys), `Paste Easing` (`doc.on.clipboard`), `Paste Values` (`clock`), and in Toggle layout `Toggle Graph and Library` (`arrow.left.arrow.right`). Paste buttons disable with an empty clipboard |
+| Header | `Copy Easing`, then `More Easing Tools`: `Easy Ease`, `Ease In`, `Ease Out`, `Reset Curve` · `Paste Easing`, `Apply Curve`, `Auto Apply` ✓ · `Ease Between Keyframes` ✓ or `Ease All Sides` ✓ |
 | Graph | `Curve Editor` group. `c.panel_secondary`, `m.control_radius`, unit-square grid hairlines `c.separator`, diagonal `c.separator`. Curve 1.5 pt, `c.accent` for `Accent`, `c.text` for `Mono`. Key points `m.gizmo_handle` squares `c.text`; active point `c.accent`; tangent lines `m.gizmo_keyline` `c.secondary`, ends `m.tangent_end` circles. Overshoot extends beyond the square with `c.muted` guides at 0 and 1 |
-| Graph tools | toolbar `Graph tools`: `Undo Curve`, `Redo Curve`, `Input Coordinates` (toggle), `Mirror Curve`, `Save Easing Preset`; trailing `Auto Apply` (toggle) and `Apply Curve` |
-| Toggle buttons | pressed = `c.selected_fill` + `c.text` glyph, never accent fill |
-| Coordinates | inspector rows; `Point` pop-up when the curve has more than two points; `Outgoing`, `Incoming` as X/Y pairs, 3 decimals, X 0–1. AX `outgoing handle X` |
-| Preset groups | small tab group (panels/README tab recipe), then `New Preset Group` `plus`. ←/→/Home/End move between tabs |
+| Curve actions | Actions of the `Curve` section's heading: `Mirror Curve`, `Undo Curve`, `Redo Curve`; before them `Apply to Keyframes` (`return`), only while the graph holds a curve the selected keyframes don't have |
+| Influence | One line under the graph: outgoing and incoming influence (`fade.in` and `fade.out` marks, whole percents), then how the keys interpolate, a bare pop-up twice as wide |
+| Preset groups | A bare pop-up over the presets with every group by name (one only ever numbered reads `Group 1`), then `New Group…`; the section's `+` is `Save Curve as Preset` |
 | Preset tile | `prefs.size` square, `m.control_radius`, `c.field`; miniature curve in the preset's colour, else `c.secondary`; label below per preference. Tooltip = name, AX `Apply {name}`. Hover `c.hover`; Preview on: hovering plays a small dot along the curve (static under Reduce Motion) |
 | Grids | `Standard presets`, then `Multi-keyframe presets`, each its own AX group. Columns from preference; 0 fits the width |
 | Status | one line `t.minimum` `c.muted`, polite live region, replaces itself |

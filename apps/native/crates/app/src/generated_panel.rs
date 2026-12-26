@@ -4,9 +4,9 @@
 //! properties, transform or layer fields (`$selection` is the first selected
 //! layer), or a local `stateKey` kept in the workspace record. Numbers, text
 //! and colours are typed in a small sheet, a select opens its options as a
-//! menu, toggles and buttons act on click. Rows are the inspector's: the
+//! menu, toggles and buttons act on click, a slider's well is pulled. Rows are the inspector's: the
 //! label in its column and a value well (a toggle as Off and On segments, a
-//! slider filled to its place), a gradient's colours as one ramp above
+//! slider's lit to where its value stands), a gradient's colours as one ramp above
 //! them. Each document edit is one Undo step named for its control; a
 //! `stateKey` edit is tool state, no Undo step (v1's `local` edit mode). A
 //! sheet or menu edits the layer its control targeted when it opened. A
@@ -18,7 +18,10 @@ use crate::session::Controller;
 use gpui::{prelude::*, *};
 use objc2_app_kit::NSAccessibility;
 use pm_kernel::{Call, Caller, HistoryCall, Request, WriteBody};
-use pm_shell::native_control::{ControlSpec, Kind, NativeControl};
+use pm_shell::{
+    kit::Recipes as _,
+    text::FieldPrefix,
+};
 use pm_shell::workspace::{self, Write};
 use serde_json::{Value, json};
 
@@ -446,7 +449,6 @@ fn build_frame(
 
 const BUILD_ROW: f32 = 32.;
 const BUILD_HEADER: f32 = 42.;
-const BUILD_INSET: f32 = 16.;
 
 fn ground(t: &pm_design::Tokens, _build: Option<&panel_build::State>) -> Div {
     div()
@@ -460,7 +462,7 @@ fn panel_title(def: &Value, t: &pm_design::Tokens) -> Div {
     div()
         .h(px(BUILD_HEADER))
         .flex_none()
-        .px(px(BUILD_INSET))
+        .px(px(t.metrics.inset))
         .flex()
         .items_center()
         .text_size(px(14.))
@@ -469,77 +471,32 @@ fn panel_title(def: &Value, t: &pm_design::Tokens) -> Div {
         .child(def["title"].as_str().unwrap_or("Controls").to_owned())
 }
 
-/// The actual generated slider's label, track, value fill and numeric text.
-/// Sharing this element prevents capture-only stand-ins from drifting from UI.
-fn slider_control(control: &Value, current: &Value, t: &pm_design::Tokens) -> Div {
-    let fraction = control_fraction(control, current);
-    let text = format!(
-        "{}{}",
-        shown(current),
-        control["unit"].as_str().unwrap_or("")
-    );
-    div()
-        .h(px(BUILD_ROW))
-        .flex_none()
-        .px(px(BUILD_INSET))
-        .child(
-            div()
-                .relative()
-                .size_full()
-                .text_size(px(12.))
-                .text_color(rgb(t.colors.secondary))
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .h_full()
-                        .w(relative(0.34))
-                        .flex()
-                        .items_center()
-                        .truncate()
-                        .child(control["label"].as_str().unwrap_or("").to_owned()),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(relative(0.38))
-                        .top(px(15.))
-                        .w(relative(0.44))
-                        .h(px(2.))
-                        .rounded(px(1.))
-                        .bg(pm_shell::kit::ink(t.colors.text, 0.14))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(fraction))
-                                .rounded(px(1.))
-                                .bg(rgb(t.colors.text)),
-                        ),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(relative(0.87))
-                        .top_0()
-                        .h_full()
-                        .w(relative(0.13))
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .text_size(px(11.))
-                        .text_color(rgb(t.colors.text))
-                        .child(
-                            div()
-                                .flex_none()
-                                .whitespace_nowrap()
-                                .font_family(pm_design::TEXT_FONT)
-                                .font_features(pm_shell::kit::tabular())
-                                .letter_spacing(px(0.))
-                                .child(text),
-                        ),
-                ),
-        )
+/// A press on a slider's well: a click types a value, a pull sets it, once,
+/// when it lets go.
+pub(crate) struct Slide {
+    panel: String,
+    index: usize,
+    /// The layer the slider edited when it was pressed.
+    bound: Option<String>,
+    from: Pixels,
+    /// The value the pull is at, once it is a pull.
+    value: Option<f64>,
+    released: bool,
+}
+
+/// The value `fraction` of the way along a slider, on its step (without one,
+/// about a hundred steps from end to end).
+fn slid(control: &Value, fraction: f64) -> Option<f64> {
+    let (lo, hi) = (control["min"].as_f64()?, control["max"].as_f64()?);
+    if hi <= lo {
+        return None;
+    }
+    let step = control["step"]
+        .as_f64()
+        .filter(|s| *s > 0.)
+        .unwrap_or_else(|| 10f64.powf(((hi - lo) / 100.).log10().floor()));
+    let at = lo + (fraction.clamp(0., 1.) * (hi - lo) / step).round() * step;
+    Some(((at * 1e6).round() / 1e6).clamp(lo, hi))
 }
 
 fn control_fraction(control: &Value, current: &Value) -> f32 {
@@ -892,6 +849,44 @@ fn bound_layer(v: &Controller, control: &Value) -> Option<String> {
 }
 
 impl Controller {
+    /// The value a pull on slider `index` of `panel` is at.
+    fn generated_slid(&self, panel: &str, index: usize) -> Option<f64> {
+        self.generated_slide
+            .as_ref()
+            .filter(|s| !s.released && s.panel == panel && s.index == index)
+            .and_then(|s| s.value)
+    }
+    /// The pointer moved to `x` over a slider drawn at `well`.
+    fn generated_slide_to(
+        &mut self,
+        control: &Value,
+        well: Bounds<Pixels>,
+        x: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(slide) = self.generated_slide.as_mut().filter(|s| !s.released) else {
+            return;
+        };
+        if slide.value.is_none() && f32::from(x - slide.from).abs() < 3. {
+            return;
+        }
+        let along = f32::from(x - well.left()) / f32::from(well.size.width).max(1.);
+        slide.value = slid(control, f64::from(along));
+        cx.notify();
+    }
+    /// The pointer let go: a pull writes its value, one Undo step. The slide
+    /// stays until the click that follows it has seen it was a pull.
+    fn generated_slide_end(&mut self, cx: &mut Context<Self>) {
+        let Some(slide) = self.generated_slide.as_mut().filter(|s| !s.released) else {
+            return;
+        };
+        slide.released = true;
+        let (panel, index, bound) = (slide.panel.clone(), slide.index, slide.bound.clone());
+        if let Some(value) = slide.value {
+            self.generated_set_on(&panel, index, json!(value), bound, cx);
+        }
+        cx.notify();
+    }
     /// Writes `next` through control `index` of generated panel `panel`.
     pub fn generated_set(
         &mut self,
@@ -1145,6 +1140,106 @@ fn readout(v: &Controller, source: &str) -> String {
     }
 }
 
+/// The kit's marks (`MARKS` in `js/v4/src/components/index.ts`): a value's
+/// name there, and the letter or glyph that says it.
+const MARKS: &[(&str, FieldPrefix)] = {
+    const fn text(s: &'static str) -> FieldPrefix {
+        FieldPrefix::Text(SharedString::new_static(s))
+    }
+    const fn symbol(s: &'static str) -> FieldPrefix {
+        FieldPrefix::Symbol(SharedString::new_static(s))
+    }
+    &[
+        ("x", text("X")),
+        ("y", text("Y")),
+        ("z", text("Z")),
+        ("width", text("W")),
+        ("height", text("H")),
+        ("scaleX", symbol("scale.horizontal")),
+        ("scaleY", symbol("scale.vertical")),
+        ("scaleZ", symbol("scale.depth")),
+        ("angle", symbol("angle")),
+        ("anchor", symbol("scope")),
+        ("skew", symbol("skew")),
+        ("perspective", symbol("camera")),
+        ("opacity", symbol("circle.lefthalf.filled")),
+        ("textSize", symbol("textformat.size")),
+        ("leading", symbol("text.leading")),
+        ("tracking", symbol("text.tracking")),
+        ("radius", symbol("corner.top.left")),
+        ("stroke", symbol("stroke.width")),
+        ("feather", symbol("feather")),
+        ("volume", symbol("speaker.wave.2")),
+        ("fadeIn", symbol("fade.in")),
+        ("fadeOut", symbol("fade.out")),
+        ("speed", symbol("speed")),
+        ("duration", symbol("clock.fill")),
+        ("trim", symbol("timeline.trim")),
+    ]
+};
+/// What a control's value is, where people read it without its name: the
+/// `mark` it asks for, or the one its whole label is the name of. Any other
+/// keeps its name over its well.
+fn mark(control: &Value) -> Option<FieldPrefix> {
+    if !matches!(control["type"].as_str(), Some("number" | "text" | "select")) {
+        return None;
+    }
+    let squeezed = |s: &str| s.replace([' ', '-', '_'], "").to_lowercase();
+    let name = match control["mark"].as_str() {
+        Some(name) => squeezed(name),
+        None if control["type"] == "number" => {
+            match squeezed(control["label"].as_str().unwrap_or("")).as_str() {
+                "rotation" => "angle".into(),
+                "cornerradius" => "radius".into(),
+                // A letter's own name; "Radius" or "Stroke" alone may be a
+                // blur's or a brush's.
+                name @ ("x" | "y" | "z" | "width" | "height" | "angle" | "opacity" | "volume"
+                | "fadein" | "fadeout" | "speed" | "duration") => name.to_owned(),
+                _ => return None,
+            }
+        }
+        None => return None,
+    };
+    MARKS
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(&name))
+        .map(|(_, mark)| mark.clone())
+}
+/// How a control stands on the panel's grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standing {
+    /// A mark in its well, two or three to a line.
+    Marked,
+    /// Its name over its well, two to a line.
+    Named,
+    /// The whole line.
+    Wide,
+}
+fn standing(control: &Value) -> Standing {
+    match control["type"].as_str().unwrap_or("") {
+        "note" | "readout" | "button" | "text" => Standing::Wide,
+        _ if mark(control).is_some() => Standing::Marked,
+        _ => Standing::Named,
+    }
+}
+/// The grid's lines, as the kit's `flow` lays `Values` out: a line never
+/// mixes how its values stand, and four marks are two and two.
+fn flow(stands: &[Standing]) -> Vec<std::ops::Range<usize>> {
+    let (mut lines, mut from) = (vec![], 0);
+    while from < stands.len() {
+        let left = stands[from..].iter().take_while(|s| **s == stands[from]).count();
+        let take = match stands[from] {
+            Standing::Wide => 1,
+            Standing::Marked if left != 2 && left != 4 => 3,
+            _ => 2,
+        };
+        let to = from + take.min(left);
+        lines.push(from..to);
+        from = to;
+    }
+    lines
+}
+
 /// The control a gradient ramp's end edits: v1's `startColor` / `endColor`
 /// (a colour control named so by its state key, parameter or label).
 fn ramp_end(controls: &[Value], end: &str) -> Option<usize> {
@@ -1217,20 +1312,18 @@ fn render(
                 .child(note.to_owned()),
         );
     }
-    // The inspector's row: the label in its column, the value well taking
-    // the rest (the kit's InspectorRow and value well).
+    // A fact's line: its name in the grid's first column, what it is in the
+    // second.
     let row = |label: &str| {
         div()
             .flex()
             .items_center()
-            .gap(px(m.gap))
-            .h(px(m.row))
-            .flex_none()
+            .gap(px(t.space.md))
+            .h(px(m.inspector_row))
             .px(px(m.inset))
             .child(
                 div()
-                    .w(px(m.label_column))
-                    .flex_shrink(1.)
+                    .flex_1()
                     .min_w(px(0.))
                     .truncate()
                     .text_size(px(ty.label))
@@ -1238,22 +1331,46 @@ fn render(
                     .child(label.to_owned()),
             )
     };
-    let well = |eid: String, label: String, enabled: bool| {
+    // A value's place on the grid: its well, under its name unless a mark in
+    // the well says it.
+    let place = |label: &str, marked: bool, value: AnyElement| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(t.space.hair))
+            .py(px(t.space.xs))
+            .when(!marked, |d| {
+                d.child(
+                    div()
+                        .truncate()
+                        .text_size(px(ty.label))
+                        .text_color(rgb(c.secondary))
+                        .child(label.to_owned()),
+                )
+            })
+            .child(value)
+    };
+    let well = |eid: String, label: String, mark: Option<&FieldPrefix>, enabled: bool| {
+        let over = ink(c.text, tr.selected);
         div()
             .id(SharedString::from(eid))
             .role(Role::Button)
-            .aria_label(label)
+            .aria_label(label.clone())
             .relative()
-            .flex_1()
-            .min_w(px(m.value_column.min(m.control * 2.)))
+            .w_full()
             .h(px(m.field))
             .px(px(m.gap))
+            .when_some(mark, |d, mark| {
+                d.pl(px(m.field))
+                    .child(mark.element(&t, window))
+                    .tooltip(pm_shell::view::tooltip(&t, label))
+            })
             .flex()
             .items_center()
             .gap(px(m.gap))
             .overflow_hidden()
-            .rounded(px(m.control_radius))
-            .bg(ink(c.text, tr.hover))
+            .well(&t, m.inner_radius)
+            .when(enabled, |d| d.hover_style(move |s| s.bg(over)))
             .text_color(rgb(if enabled { c.text } else { c.muted }))
     };
     // A gradient's two colours as one ramp above their rows (v1's RampField);
@@ -1317,12 +1434,14 @@ fn render(
             window,
         )
     };
-    let mut switches = vec![];
+    let mut places = vec![];
     for (index, control) in controls.iter().enumerate() {
         let kind = control["type"].as_str().unwrap_or("");
         let label = control["label"].as_str().unwrap_or("").to_owned();
         let panel = id.to_owned();
         let eid = format!("generated-{id}-{index}");
+        let mark = mark(control);
+        let mark = mark.as_ref();
         let element = match kind {
             "note" => div()
                 .px(px(m.inset))
@@ -1338,19 +1457,6 @@ fn render(
                     .text_color(rgb(c.text))
                     .child(readout(v, control["source"].as_str().unwrap_or(""))),
             ),
-            "slider" => {
-                let current = value(v, def, control).unwrap_or_else(|_| control["def"].clone());
-                let text = shown(&current);
-                div().child(
-                    slider_control(control, &current, &t)
-                        .id(SharedString::from(eid))
-                        .role(Role::Slider)
-                        .aria_label(label.clone())
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.generated_edit(panel.clone(), index, text.clone(), cx)
-                        })),
-                )
-            }
             "button" => {
                 let accent = control["primary"] == true && primaries == 1;
                 div().px(px(m.inset)).py(px(m.gap / 2.)).child(
@@ -1363,11 +1469,12 @@ fn render(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(m.control_radius))
-                        .bg(if accent {
-                            rgb(c.accent)
-                        } else {
-                            ink(c.text, tr.hover)
+                        .map(|d| {
+                            if accent {
+                                return d.rounded(px(m.control_radius)).bg(rgb(c.accent));
+                            }
+                            let over = ink(c.text, tr.selected);
+                            d.well(&t, m.control_radius).hover_style(move |s| s.bg(over))
                         })
                         .text_color(rgb(if accent { c.accent_text } else { c.text }))
                         .child(label)
@@ -1377,84 +1484,34 @@ fn render(
                 )
             }
             _ => match value(v, def, control) {
-                Err(why) => row(&label).child(
-                    well(eid, label.clone(), false)
+                // Its reason is the tooltip, so its name stays over it.
+                Err(why) => place(
+                    &label,
+                    false,
+                    well(eid, label.clone(), None, false)
                         .child("—")
-                        .tooltip(pm_shell::view::tooltip(&t, why.to_owned())),
+                        .tooltip(pm_shell::view::tooltip(&t, why.to_owned()))
+                        .into_any_element(),
                 ),
-                Ok(current) => row(&label).child(match kind {
+                Ok(current) => place(&label, mark.is_some(), match kind {
                     // Off and On as two segments (v1's ToggleField): the
-                    // state reads as a word. The kit's one segmented control
-                    // (PM-409), the system's glass one; until the window can
-                    // host it, its place stays empty.
+                    // state reads as a word.
                     "toggle" => {
-                        let key = format!("{panel}#{index}");
-                        let selected = json!(usize::from(current == true));
-                        let options = vec![json!({"label": "Off"}), json!({"label": "On"})];
-                        let switch = if let Some(s) = v.generated_switches.get(&key) {
-                            Some(s.clone())
-                        } else if pm_shell::text::available(window) {
-                            let tokens = t.clone();
-                            let (eid, label) = (eid.to_string(), label.to_string());
-                            let switch = cx.new(|cx| {
-                                let mut s = NativeControl::new(
-                                    ControlSpec {
-                                        kind: Kind::Segmented,
-                                        label: &label,
-                                        identifier: &eid,
-                                        value: &selected,
-                                        options: options.clone(),
-                                        disabled: false,
-                                        default: false,
-                                        destructive: false,
-                                        inline: false,
-                                        quiet: false,
-                                        pull: false,
-                                        tint: None,
-                                        symbol: None,
-                                        glass: false,
-                                        well: true,
-                                    },
-                                    &tokens,
-                                    window,
-                                    cx,
-                                );
-                                s.stretch();
-                                s
-                            });
-                            let panel = panel.clone();
-                            cx.subscribe(
-                                &switch,
-                                move |v: &mut Controller, _, value: &Value, cx| {
-                                    v.generated_set(
-                                        &panel,
-                                        index,
-                                        json!(value.as_u64() == Some(1)),
-                                        cx,
-                                    )
-                                },
-                            )
-                            .detach();
-                            v.generated_switches.insert(key.clone(), switch.clone());
-                            Some(switch)
-                        } else {
-                            None
-                        };
-                        switches.push(key);
-                        let place = div()
-                            .id(SharedString::from(eid.clone()))
-                            .flex_1()
-                            .min_w(px(m.value_column.min(m.control * 2.)))
-                            .h(px(m.field))
-                            .flex()
-                            .items_center();
-                        match switch {
-                            Some(switch) => {
-                                switch.update(cx, |s, cx| s.update(&selected, &options, false, cx));
-                                place.child(switch)
-                            }
-                            None => place,
-                        }
+                        let this = cx.entity();
+                        pm_shell::kit::choices(
+                            &t,
+                            SharedString::from(eid),
+                            label.clone(),
+                            ["Off", "On"],
+                            Some(usize::from(current == true)),
+                            true,
+                            move |i, _, cx| {
+                                this.update(cx, |v, cx| {
+                                    v.generated_set(&panel, index, json!(i == 1), cx)
+                                })
+                            },
+                        )
+                        .into_any_element()
                     }
                     "select" => {
                         let options: Vec<(Value, String)> = control["options"]
@@ -1467,7 +1524,7 @@ fn render(
                             .iter()
                             .find(|(v, _)| *v == current)
                             .map_or_else(|| shown(&current), |(_, l)| l.clone());
-                        well(eid, label.clone(), true)
+                        well(eid, label.clone(), mark, true)
                             .child(div().flex_1().min_w(px(0.)).truncate().child(text))
                             .child(chevron(window))
                             .on_click(cx.listener(move |v, e: &ClickEvent, _, _| {
@@ -1491,32 +1548,105 @@ fn render(
                                     f32::from(at.y),
                                 );
                             }))
+                            .into_any_element()
                     }
-                    "slider" | "number" | "text" | "color" => {
+                    "slider" => {
+                        let current = v
+                            .generated_slid(&panel, index)
+                            .map_or(current, |at| json!(at));
                         let text = shown(&current);
-                        let mut f = well(eid, label.clone(), true);
-                        if kind == "slider"
-                            && let (Some(lo), Some(hi), Some(x)) = (
-                                control["min"].as_f64(),
-                                control["max"].as_f64(),
-                                current.as_f64(),
+                        let unit = control["unit"].as_str().unwrap_or("");
+                        let (this, pulled) = (cx.entity(), control.clone());
+                        let mine = {
+                            let panel = panel.clone();
+                            move |v: &Controller| {
+                                v.generated_slide.as_ref().is_some_and(|s| {
+                                    !s.released && s.panel == panel && s.index == index
+                                })
+                            }
+                        };
+                        let pressed = panel.clone();
+                        pm_shell::kit::level(
+                            &t,
+                            well(eid, label.clone(), mark, true),
+                            control_fraction(control, &current),
+                            format!("{text}{unit}"),
+                        )
+                            .role(Role::Slider)
+                            // The pull is followed anywhere in the window.
+                            .child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, _, window, _| {
+                                        let (view, held) = (this.clone(), mine.clone());
+                                        window.on_mouse_event(
+                                            move |e: &MouseMoveEvent, phase, _, cx| {
+                                                if phase != DispatchPhase::Capture {
+                                                    return;
+                                                }
+                                                view.update(cx, |v, cx| {
+                                                    if !held(v) {
+                                                    } else if e.pressed_button
+                                                        == Some(MouseButton::Left)
+                                                    {
+                                                        v.generated_slide_to(
+                                                            &pulled,
+                                                            bounds,
+                                                            e.position.x,
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        v.generated_slide = None;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            },
+                                        );
+                                        window.on_mouse_event(
+                                            move |e: &MouseUpEvent, phase, _, cx| {
+                                                if phase == DispatchPhase::Capture
+                                                    && e.button == MouseButton::Left
+                                                {
+                                                    this.update(cx, |v, cx| {
+                                                        if mine(v) {
+                                                            v.generated_slide_end(cx);
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                        );
+                                    },
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
                             )
-                            && hi > lo
-                        {
-                            // Filled to its place in the range (v1's
-                            // filled slider), the number over it.
-                            let fraction = ((x - lo) / (hi - lo)).clamp(0., 1.) as f32;
-                            f = f.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .h_full()
-                                    .w(relative(fraction))
-                                    .rounded(px(m.control_radius))
-                                    .bg(ink(c.text, tr.hover)),
-                            );
-                        }
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, e: &MouseDownEvent, _, _| {
+                                    let bound = bound_layer(v, &control_at(v, &pressed, index));
+                                    v.generated_slide = Some(Slide {
+                                        panel: pressed.clone(),
+                                        index,
+                                        bound,
+                                        from: e.position.x,
+                                        value: None,
+                                        released: false,
+                                    });
+                                }),
+                            )
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if v.generated_slide.take().is_some_and(|s| s.value.is_some()) {
+                                    return;
+                                }
+                                v.generated_edit(panel.clone(), index, text.clone(), cx)
+                            }))
+                            .into_any_element()
+                    }
+                    "number" | "text" | "color" => {
+                        let text = shown(&current);
+                        let mut f = well(eid, label.clone(), mark, true);
                         if kind == "color"
                             && let Some(hex) = crate::v4_compile::parse_hex(&text)
                         {
@@ -1530,7 +1660,11 @@ fn render(
                                     .bg(rgb(hex)),
                             );
                         }
-                        let unit = control["unit"].as_str().unwrap_or("").to_owned();
+                        // Beside its mark, pixels go undrawn.
+                        let unit = control["unit"]
+                            .as_str()
+                            .filter(|u| mark.is_none() || u.trim() != "px")
+                            .unwrap_or("");
                         f.child(
                             div()
                                 .relative()
@@ -1543,20 +1677,22 @@ fn render(
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.generated_edit(panel.clone(), index, text.clone(), cx)
                         }))
+                        .into_any_element()
                     }
-                    _ => well(eid, label.clone(), false)
+                    _ => well(eid, label.clone(), None, false)
                         .child(shown(&current))
                         .tooltip(pm_shell::view::tooltip(
                             &t,
                             "This control can’t be edited here yet.",
-                        )),
+                        ))
+                        .into_any_element(),
                 }),
             },
         };
-        body = body.child(
+        places.push(
             div()
-                .flex_none()
-                .w_full()
+                .flex_1()
+                .min_w(px(0.))
                 .child(element)
                 .filter(dot_filter(build.as_ref(), Some(index), &t))
                 .opacity(control_opacity(
@@ -1564,6 +1700,28 @@ fn render(
                     index,
                     t.accessibility.reduce_motion,
                 )),
+        );
+    }
+    let stands: Vec<Standing> = controls.iter().map(standing).collect();
+    let mut places = places.into_iter();
+    for line in flow(&stands) {
+        // What takes the line brings its own insets; text is a value there.
+        let own = stands[line.start] == Standing::Wide && controls[line.start]["type"] != "text";
+        let alone = line.len() == 1
+            && stands[line.start] != Standing::Wide
+            && controls[line.start]["type"] != "slider";
+        body = body.child(
+            div()
+                .flex_none()
+                .flex()
+                .items_start()
+                .w_full()
+                .gap(px(t.space.md))
+                .when(!own, |d| d.px(px(m.inset)))
+                .children(places.by_ref().take(line.len()))
+                // Alone, it keeps the column the others have; a slider's
+                // range takes the line.
+                .when(alone, |d| d.child(div().flex_1())),
         );
     }
     body.into_any_element()
@@ -1604,6 +1762,64 @@ mod tests {
         SelectionCall, WorkspaceCall, WriteBody,
     };
     use serde_json::{Value, json};
+
+    #[test]
+    fn the_marks_are_the_kits() {
+        use pm_shell::text::FieldPrefix;
+        let kit = include_str!("../../../js/v4/src/components/index.ts");
+        let marks = kit.split_once("export const MARKS = {").unwrap().1;
+        let marks = marks.split_once("} as const").unwrap().0;
+        let theirs: Vec<String> =
+            marks.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
+        let ours: Vec<String> = super::MARKS
+            .iter()
+            .map(|(name, mark)| match mark {
+                FieldPrefix::Text(s) => format!(r#"{name}: {{ text: "{s}" }},"#),
+                FieldPrefix::Symbol(s) => format!(r#"{name}: {{ symbol: "{s}" }},"#),
+            })
+            .collect();
+        assert_eq!(ours, theirs);
+    }
+
+    #[test]
+    fn a_pull_lands_on_the_sliders_step() {
+        let slider = |min: f64, max: f64, step: Option<f64>| json!({"min": min, "max": max, "step": step});
+        use super::slid;
+        assert_eq!(slid(&slider(0., 100., None), 0.604), Some(60.));
+        assert_eq!(slid(&slider(0., 1., None), 0.573), Some(0.57));
+        assert_eq!(slid(&slider(-10., 10., Some(2.5)), 0.6), Some(2.5));
+        // Past either end it stops there.
+        assert_eq!(slid(&slider(5., 20., None), -3.), Some(5.));
+        assert_eq!(slid(&slider(5., 20., None), 3.), Some(20.));
+        // Without a range there is nothing to pull along.
+        assert_eq!(slid(&json!({"min": 0.}), 0.5), None);
+    }
+    #[test]
+    fn controls_stand_on_the_kits_grid() {
+        use super::Standing::{Marked, Named, Wide};
+        let c = |kind: &str, label: &str| json!({"type": kind, "label": label});
+        for (control, stands) in [
+            (c("number", "Rotation"), Marked),
+            (c("number", "Fade In"), Marked),
+            (c("number", "Amount"), Named),
+            (json!({"type":"number","label":"Amount X","mark":"x"}), Marked),
+            (json!({"type":"number","label":"Amount","mark":"no such"}), Named),
+            // A glyph says a number's meaning, not a menu's.
+            (c("select", "Speed"), Named),
+            (c("toggle", "Opacity"), Named),
+            (c("text", "Title"), Wide),
+            (c("slider", "Strength"), Named),
+        ] {
+            assert_eq!(super::standing(&control), stands, "{control}");
+        }
+        let lines = |stands: &[super::Standing]| -> Vec<usize> {
+            super::flow(stands).into_iter().map(|l| l.len()).collect()
+        };
+        assert_eq!(lines(&[Marked; 4]), [2, 2]);
+        assert_eq!(lines(&[Marked; 5]), [3, 2]);
+        assert_eq!(lines(&[Marked; 7]), [3, 2, 2]);
+        assert_eq!(lines(&[Marked, Named, Named, Named, Wide, Wide]), [1, 2, 1, 1, 1]);
+    }
 
     #[test]
     fn panel_build_publications_ignore_state_edits() {
@@ -1798,11 +2014,12 @@ mod tests {
 
 #[cfg(test)]
 mod panel_build_capture {
-    use super::{build_frame, control_opacity, panel_build, panel_title, slider_control};
+    use super::{build_frame, control_opacity, panel_build, panel_title};
     use gpui::{
-        AppContext, HeadlessAppContext, IntoElement, ParentElement, Render, Styled, px, size,
+        AppContext, HeadlessAppContext, InteractiveElement, IntoElement, ParentElement, Render, Styled, px, size,
     };
     use pm_design::{Accessibility, Scheme, Tokens};
+    use pm_shell::kit::Recipes as _;
     use serde_json::json;
     use std::sync::Arc;
 
@@ -1862,7 +2079,19 @@ mod panel_build_capture {
                 .enumerate()
             {
                 body = body.child(
-                    slider_control(control, &control["def"], &self.tokens)
+                    pm_shell::kit::level(
+                        &self.tokens,
+                        gpui::div()
+                            .id(index)
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .h(px(self.tokens.metrics.field))
+                            .px(px(self.tokens.metrics.gap))
+                            .well(&self.tokens, self.tokens.metrics.inner_radius),
+                        super::control_fraction(control, &control["def"]),
+                        super::shown(&control["def"]),
+                    )
                         .filter(super::dot_filter(
                             Some(&self.state),
                             Some(index),
@@ -2223,7 +2452,7 @@ pub(crate) fn agent_slot(
         body = body.child(
             div()
                 .h(px(BUILD_HEADER))
-                .px(px(16.))
+                .px(px(tokens.metrics.inset))
                 .filter(dot_filter(Some(&state), None, &tokens))
                 .child(build.title.clone()),
         );
@@ -2231,7 +2460,7 @@ pub(crate) fn agent_slot(
             body = body.child(
                 div()
                     .h(px(BUILD_ROW))
-                    .px(px(16.))
+                    .px(px(tokens.metrics.inset))
                     .opacity(control_opacity(
                         Some(&state),
                         row,

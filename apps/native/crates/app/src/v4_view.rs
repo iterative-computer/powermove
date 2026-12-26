@@ -1794,12 +1794,7 @@ impl SurfaceView {
                 continue;
             }
             let lease = view.binding.clone();
-            // A segmented control's choices are its segment children.
-            let options = if view.component == Some(Component::SegmentedControl) {
-                Value::Array(segments(&surface, node).0)
-            } else {
-                node.props.get("options").cloned().unwrap_or(Value::Null)
-            };
+            let options = node.props.get("options").cloned().unwrap_or(Value::Null);
             let leased = self.leases.get(&id) == Some(&lease);
             if leased
                 && view.component == Some(Component::PopUpButton)
@@ -1831,8 +1826,7 @@ impl SurfaceView {
             }
             let kind = (!view.hidden && !in_hidden_header(id) && self.appkit)
                 .then(|| control_kind(&self.publication.panel, node))
-                .flatten()
-                .filter(|_| !crate::v4_compile::segmented_well(&surface, node));
+                .flatten();
             if let Some(kind) = kind {
                 if !self.controls.contains_key(&id) && self.cull_large() && self.in_scroller(id) {
                     // Made when its row is first built (`v4_cull`).
@@ -1855,13 +1849,9 @@ impl SurfaceView {
                         );
                     }
                 }
-                // Segmented controls own their Tab stop in the kit.
                 if !view.disabled
                     && view.tab_index.is_none_or(|t| t >= 0)
-                    && !matches!(
-                        kind,
-                        crate::v4_control::Kind::Search | crate::v4_control::Kind::Segmented
-                    )
+                    && !matches!(kind, crate::v4_control::Kind::Search)
                 {
                     self.focus.entry(id).or_insert_with(|| cx.focus_handle());
                 }
@@ -2088,16 +2078,7 @@ impl SurfaceView {
         cx: &mut Context<Self>,
     ) {
         let id = view.id;
-        let segmented = matches!(kind, crate::v4_control::Kind::Segmented)
-            .then(|| segments(&self.publication.surface, node));
-        // A segmented control in the panel's header is its mode switch, at
-        // the header's size; elsewhere the system's regular size.
-        let header_switch = matches!(kind, crate::v4_control::Kind::Segmented)
-            && (self.in_header(id) || crate::v4_compile::variant(node) == Some("glass"));
-        let value = match &segmented {
-            Some((_, selected, _)) => json!(selected),
-            None => node.props.get("value").cloned().unwrap_or(Value::Null),
-        };
+        let value = node.props.get("value").cloned().unwrap_or(Value::Null);
         // A pop-up may title itself apart from its rows (`Fit (54 %)`).
         let display = node
             .props
@@ -2130,10 +2111,7 @@ impl SurfaceView {
                 let label = pm_surface::kit::accessible_label(&self.publication.surface, node);
                 control.update(cx, |v, cx| v.retitle(&label, cx));
             }
-            let options = match &segmented {
-                Some((options, _, _)) => options.clone(),
-                None => control_options(kind, node),
-            };
+            let options = control_options(kind, node);
             let styles = self.table.tokens.look.styles;
             control.update(cx, |v, cx| {
                 v.update(&value, &options, view.disabled, cx);
@@ -2174,10 +2152,7 @@ impl SurfaceView {
                 .and_then(Value::as_str)
                 .unwrap_or(label)
         );
-        let options = match segmented {
-            Some((options, _, _)) => options,
-            None => control_options(kind, node),
-        };
+        let options = control_options(kind, node);
         let button_role = node
             .props
             .get("metadata")
@@ -2224,12 +2199,7 @@ impl SurfaceView {
                     pull: crate::v4_compile::variant(node) == Some("pulldown"),
                     tint: None,
                     symbol: None,
-                    // Every segmented control is the kit's one: the system's
-                    // Liquid Glass capsule (PM-409); large as a header's mode
-                    // switch, small in a row's value well.
-                    glass: header_switch
-                        && !resolved.wants_flat_native_replacement()
-                        && !resolved.material.is_flat_or_solid(),
+                    glass: false,
                 },
                 &tokens,
                 window,
@@ -2253,15 +2223,6 @@ impl SurfaceView {
                     crate::v4_control::Kind::Push | crate::v4_control::Kind::PopupTrigger
                 ) {
                     v.send(id, "click", EventDetail::default(), cx);
-                } else if matches!(kind, crate::v4_control::Kind::Segmented) {
-                    // Choosing a segment is a press on that segment's node.
-                    let segment = v.publication.surface.node(id).and_then(|node| {
-                        let (_, _, ids) = segments(&v.publication.surface, node);
-                        ids.get(usize::try_from(value.as_i64()?).ok()?).copied()
-                    });
-                    if let Some(segment) = segment {
-                        v.send(segment, "click", EventDetail::default(), cx);
-                    }
                 } else if matches!(kind, crate::v4_control::Kind::Search) {
                     // The text as it is typed and the keys that leave the
                     // field, as a text field reports them.
@@ -5503,7 +5464,7 @@ impl SurfaceView {
                     .h(px(t.metrics.field))
                     .rounded(px(t.metrics.inner_radius))
                     .when(!node.segment, |d| {
-                        d.bg(crate::v4_compile::well(t)).shadow(pm_shell::kit::well_edge(t))
+                        d.bg(pm_shell::kit::well_fill(t)).shadow(pm_shell::kit::well_edge(t))
                     })
                     .overflow_hidden()
             } else if node.segment && node.component == Some(Component::Checkbox) {
@@ -8678,28 +8639,6 @@ fn rich_text(
         .flatten();
     StyledText::new(rich.text.clone()).with_highlights(highlights.collect::<Vec<_>>())
 }
-/// A segmented control's segments as the native control takes them (a label,
-/// and a symbol where the segment is a glyph), the selected one's index (-1
-/// for none) and the segments' nodes, in order.
-fn segments(surface: &pm_surface::Surface, node: &pm_surface::Node) -> (Vec<Value>, i64, Vec<Id>) {
-    let (mut options, mut selected, mut ids) = (vec![], -1, vec![]);
-    for child in node.children.iter().filter_map(|id| surface.node(*id)) {
-        if Component::of(child) != Some(Component::Segment) {
-            continue;
-        }
-        if child.props.get("aria-checked") == Some(&Value::Bool(true)) {
-            selected = ids.len() as i64;
-        }
-        options.push(json!({
-            "label": child.props.get("label"),
-            "symbol": child.props.get("attr").and_then(|a| a.get("symbol")),
-            "tip": child.props.get("title"),
-            "disabled": child.props.get("disabled"),
-        }));
-        ids.push(child.id);
-    }
-    (options, selected, ids)
-}
 /// A pop-up's rows, with the checkmarks its kit metadata carries (the
 /// frozen option shape has only `v`, `label` and `disabled`).
 fn native_options(node: &pm_surface::Node) -> Vec<Value> {
@@ -8848,7 +8787,6 @@ fn control_kind(panel: &str, node: &pm_surface::Node) -> Option<crate::v4_contro
         Some(Component::PopUpButton) => Some(Kind::Popup),
         Some(Component::Checkbox | Component::Toggle) => Some(Kind::Checkbox),
         Some(Component::Switch) => Some(Kind::Switch),
-        Some(Component::SegmentedControl) => Some(Kind::Segmented),
         Some(Component::PushButton) => Some(Kind::Push),
         // A text field its panel marks as a search (`metadata.search`).
         Some(Component::TextField)

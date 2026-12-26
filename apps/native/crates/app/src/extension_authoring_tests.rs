@@ -301,8 +301,8 @@ edited_fork!(
     edited_fork_easing,
     "easing",
     "panel.tsx",
-    r#"<div role="toolbar" label="Easing tools" style={toolbar}>"#,
-    r#"<text>Custom Easing</text><div role="toolbar" label="Easing tools" style={toolbar}>"#,
+    "          {PANEL_TITLE}\n        </text>",
+    "          {PANEL_TITLE}\n        </text><text>Custom Easing</text>",
     "Custom Easing"
 );
 edited_fork!(

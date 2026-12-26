@@ -750,8 +750,7 @@ impl Render for TextField {
                     t.metrics.control_radius
                 }))
                 .when(!segment, |d| {
-                    d.bg(crate::kit::ink(t.colors.text, t.translucency.hover))
-                        .shadow(crate::kit::well_edge(t))
+                    d.bg(crate::kit::well_fill(t)).shadow(crate::kit::well_edge(t))
                 })
                 // A step deeper under the pointer: the well takes input.
                 .when(!editing && !segment, |d| {

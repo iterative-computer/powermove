@@ -10,7 +10,7 @@ use gpui::{prelude::*, *};
 use pm_kernel::Command;
 use pm_kernel::commands::effects::{EffectCommand, add_audio_effect};
 use pm_services::surface_backing::mixer::Strip;
-use pm_shell::native_control::{ControlSpec, Kind, NativeControl};
+use pm_shell::kit::Recipes as _;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -34,9 +34,6 @@ const DUCK: [(&str, f64); 4] = [
 
 #[derive(Default)]
 pub struct State {
-    role: Option<Entity<NativeControl>>,
-    /// The role control's layer: a change of selection re-reads it.
-    role_layer: Option<String>,
     slide: Option<Slide>,
     rails: HashMap<&'static str, Bounds<Pixels>>,
     /// The last loudness pass, as one line, or the pass running.
@@ -344,66 +341,19 @@ pub(crate) fn column(
                 )),
         );
 
-    // Role: the kit's one segmented control.
-    if let Some(id) = &id {
-        let selected = ROLES
-            .iter()
-            .position(|(r, _)| Some(*r) == role.as_deref())
-            .map_or(Value::Null, |i| json!(i));
-        let options: Vec<Value> = ROLES.iter().map(|(_, l)| json!({ "label": l })).collect();
-        if v.mixer.fixes.role.is_none() && pm_shell::text::available(window) {
-            let tokens = t.clone();
-            let control = cx.new(|cx| {
-                let mut s = NativeControl::new(
-                    ControlSpec {
-                        kind: Kind::Segmented,
-                        label: "Audio Role",
-                        identifier: "audio-role",
-                        value: &selected,
-                        options: options.clone(),
-                        disabled: locked,
-                        default: false,
-                        destructive: false,
-                        inline: false,
-                        quiet: false,
-                        pull: false,
-                        tint: None,
-                        symbol: None,
-                        glass: false,
-                        well: true,
-                    },
-                    &tokens,
-                    window,
-                    cx,
-                );
-                s.stretch();
-                s
-            });
-            cx.subscribe(&control, move |v: &mut Controller, _, value: &Value, cx| {
-                let layer = v.mixer.fixes.role_layer.clone();
-                if let (Some(layer), Some(index)) = (layer, value.as_u64()) {
-                    v.fixes_role(layer, index as usize, cx);
-                }
-            })
-            .detach();
-            v.mixer.fixes.role = Some(control);
-        }
-        v.mixer.fixes.role_layer = Some(id.clone());
-        let place = div()
-            .id("audio-role")
-            .w_full()
-            .h(px(m.field))
-            .flex()
-            .items_center();
-        col = col.child(match v.mixer.fixes.role.clone() {
-            Some(control) => {
-                control.update(cx, |s, cx| s.update(&selected, &options, locked, cx));
-                place.child(control)
-            }
-            None => place,
-        });
-    } else {
-        v.mixer.fixes.role_layer = None;
+    if let Some(id) = id.clone() {
+        let this = cx.entity();
+        col = col.child(pm_shell::kit::choices(
+            t,
+            "audio-role",
+            "Audio Role",
+            ROLES.iter().map(|(_, label)| *label),
+            ROLES.iter().position(|(r, _)| Some(*r) == role.as_deref()),
+            !locked,
+            move |index, _, cx| {
+                this.update(cx, |v, cx| v.fixes_role(id.clone(), index, cx))
+            },
+        ));
     }
 
     let kit = pm_shell::kit::Kit::new(
@@ -418,6 +368,8 @@ pub(crate) fn column(
         (Some(l), Some("dialogue")) => {
             let id = id.clone().unwrap_or_default();
             let fx = voice(l);
+            // Its two dials two up, each its name over its well.
+            let mut dials = div().flex().gap(px(t.space.md));
             for (key, label, value) in [
                 ("amount", "Clean-up", fx.as_ref().map_or(0., |f| f.1)),
                 ("dereverb", "Room", fx.as_ref().map_or(0., |f| f.2)),
@@ -428,55 +380,70 @@ pub(crate) fn column(
                 };
                 let this = cx.entity();
                 let layer = id.clone();
-                col = col.child(
-                    row(label)
-                        .child(
-                            kit.slider(
-                                SharedString::from(format!("audio-fix-{key}")),
-                                (shown / 100.) as f32,
-                            )
-                            .flex_1()
-                            .aria_label(format!("{label}, Voice Enhance"))
-                            .child(
-                                canvas(
-                                    move |bounds, _, cx| {
-                                        this.update(cx, |v, _| {
-                                            v.mixer.fixes.rails.insert(key, bounds);
-                                        })
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .size_full(),
-                            )
-                            .when(!locked, |d| {
-                                d.on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |v, e: &MouseDownEvent, _, cx| {
-                                        v.mixer.fixes.slide = Some(Slide {
-                                            key,
-                                            layer: layer.clone(),
-                                            value,
-                                        });
-                                        v.fixes_slide_to(e.position.x, cx);
-                                    }),
-                                )
+                let over = pm_shell::kit::ink(c.text, t.translucency.hover);
+                let well = div()
+                    .id(SharedString::from(format!("audio-fix-{key}")))
+                    .role(Role::Slider)
+                    .aria_label(format!("{label}, Voice Enhance"))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .h(px(m.field))
+                    .px(px(m.gap))
+                    .overflow_hidden()
+                    .well(t, m.inner_radius)
+                    .text_size(px(ty.body))
+                    .text_color(rgb(if locked { c.muted } else { c.text }))
+                    .child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                this.update(cx, |v, _| {
+                                    v.mixer.fixes.rails.insert(key, bounds);
+                                })
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
+                    .when(!locked, |d| {
+                        d.hover_style(move |s| s.bg(over)).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                                v.mixer.fixes.slide = Some(Slide {
+                                    key,
+                                    layer: layer.clone(),
+                                    value,
+                                });
+                                v.fixes_slide_to(e.position.x, cx);
                             }),
                         )
+                    });
+                dials = dials.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(t.space.hair))
                         .child(
                             div()
-                                .w(px(m.hit))
-                                .flex_none()
-                                .text_size(px(ty.body))
-                                .font_features(FontFeatures(std::sync::Arc::new(vec![(
-                                    "tnum".into(),
-                                    1,
-                                )])))
-                                .text_color(rgb(c.text))
-                                .child(format!("{}", shown.round())),
-                        ),
+                                .truncate()
+                                .text_size(px(ty.label))
+                                .text_color(rgb(c.secondary))
+                                .child(label),
+                        )
+                        .child(pm_shell::kit::level(
+                            t,
+                            well,
+                            (shown / 100.) as f32,
+                            format!("{}", shown.round()),
+                        )),
                 );
             }
+            col = col.child(dials);
         }
         // A music bed: ducked under the dialogue.
         (Some(l), Some("music")) => {
@@ -514,23 +481,10 @@ pub(crate) fn column(
 
     // The mix's delivery loudness.
     let button = |target: f64| {
-        div()
-            .id(SharedString::from(format!(
-                "audio-fix-lufs{}",
-                -target as i64
-            )))
-            .role(Role::Button)
+        let id = format!("audio-fix-lufs{}", -target as i64);
+        pm_shell::kit::well_button(&t, SharedString::from(id), format!("−{} LUFS", -target), true)
             .aria_label(format!("Mix to {} LUFS", target))
             .flex_1()
-            .h(px(m.control))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(m.control_radius))
-            .bg(pm_shell::kit::ink(c.text, t.translucency.hover))
-            .text_size(px(ty.body))
-            .text_color(rgb(c.text))
-            .child(format!("−{} LUFS", -target))
             .on_click(cx.listener(move |v, _, _, cx| v.fixes_loudness(target, cx)))
     };
     col = col

@@ -203,11 +203,11 @@ test.each<[keyof typeof states, string[]]>([
       '+ Button "Remove Keyframe"',
       '+ Button "Next Keyframe (⇧K)"',
       '+ "Scale" (scale)',
+      '+ Button "Unlock Aspect Ratio"',
       '+ "Scale x, 100"',
       '+ "100"',
       '+ "Scale y, 100"',
       '+ "100"',
-      '+ Button "Unlock Aspect Ratio"',
     ],
   ],
 ])("%s changes only what it must", async (state, expected) => {
@@ -295,7 +295,7 @@ test("60,000 layers draw only the rows in view, numbered from where they are", a
   );
 });
 
-test("Scale gives both full percentage wells and the link space in one row", async () => {
+test("Scale is one well cut in two, in the column every property's well stands in", async () => {
   const { root, commits } = recorder();
   const f = states["scale-compound"]();
   const row = f.window.rows[0] as PropertyRow;
@@ -310,13 +310,23 @@ test("Scale gives both full percentage wells and the link space in one row", asy
   const link = byId(root, "timeline:scale-link:property:scale");
   expect(x.props).toMatchObject({ value: 100, unit: "%", precision: 1 });
   expect(y.props).toMatchObject({ value: 200, unit: "%", precision: 1 });
-  expect(x.parent).toBe(y.parent);
-  expect(x.parent?.parent).toBe(link.parent);
-  expect(x.parent?.props.style).toMatchObject({
-    width: { token: "metrics.value_column" },
+  // The row is named, so its values take no marks.
+  expect(x.props.metadata?.prefix).toBeUndefined();
+  // One well, cut between its two values.
+  const cell = x.parent!;
+  expect(cell).toBe(y.parent!);
+  expect(cell.props["data-pm-slot"]).toBe("cell");
+  expect(cell.children).toHaveLength(3);
+  // The link stands before the column, so the well keeps the column's place.
+  const column = cell.parent!;
+  expect(column.props.style).toMatchObject({
+    width: { token: "metrics.timeline_value_column" },
     flexShrink: 0,
-    gap: { token: "space.xs" },
   });
+  expect(column.parent).toBe(link.parent);
+  expect(link.parent!.children.indexOf(link)).toBeLessThan(
+    link.parent!.children.indexOf(column),
+  );
   const accepted = replay(commits).at(-1);
   expect(accepted.accepted).toBe(true);
   expect(accepted.diagnostics).toEqual([]);

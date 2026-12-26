@@ -321,6 +321,8 @@ pub struct Controller {
     pub workspaces_status: String,
     /// The layer a generated select's open menu edits, bound when it opened.
     pub(crate) generated_menu_layer: Option<String>,
+    /// The pointer on a generated slider's well.
+    pub(crate) generated_slide: Option<crate::generated_panel::Slide>,
     pub(crate) agent_panel_sweep: bool,
     pub(crate) agent_panel_builds:
         std::collections::HashMap<String, crate::generated_panel::AgentBuild>,
@@ -332,10 +334,6 @@ pub struct Controller {
         std::collections::HashMap<String, Entity<crate::generated_panel::BuildAuroraView>>,
     /// The workspace `panel_builds` last followed, as JSON (`refresh`).
     pub(crate) workspace_json: crate::generated_panel::WorkspaceJson,
-    /// Generated panels' Off/On toggles: the system's segmented control per
-    /// `panel#index`, kept while the control is shown.
-    pub(crate) generated_switches:
-        std::collections::HashMap<String, Entity<pm_shell::native_control::NativeControl>>,
     /// This window's shell view (its live layout).
     pub(crate) shell: Option<gpui::WeakEntity<pm_shell::view::Editor>>,
     /// Cloud media offered and downloading in this window.
@@ -1892,12 +1890,12 @@ impl Controller {
             workspace_store: Default::default(),
             workspaces_status: String::new(),
             generated_menu_layer: None,
+            generated_slide: None,
             agent_panel_sweep: false,
             agent_panel_builds: Default::default(),
             panel_builds: Default::default(),
             panel_build_views: Default::default(),
             workspace_json: Default::default(),
-            generated_switches: Default::default(),
             shell: None,
             cloud: Default::default(),
             captions: Default::default(),

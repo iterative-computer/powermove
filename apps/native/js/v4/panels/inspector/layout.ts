@@ -1,7 +1,5 @@
+import { flow, LONG_CHECK, MARKS, type Mark } from "../../src/components";
 import type { Row, Section, SectionAction, VectorAction } from "./contracts";
-
-/** What stands in a value's leading square: an axis letter or a glyph. */
-export type Prefix = { text: string } | { symbol: string };
 
 /** One place on the panel's grid of two equal columns. Three on a line share
  * it in thirds. */
@@ -50,52 +48,49 @@ export interface Part {
   power?: Power;
 }
 
-const xyz: Prefix[] = [{ text: "X" }, { text: "Y" }, { text: "Z" }];
-/** By value, or by each of its axes. */
-const marks: Record<string, Prefix | Prefix[]> = {
+const xyz: Mark[] = [MARKS.x, MARKS.y, MARKS.z];
+/** What marks each of the panel's values, or each of its axes: the kit's
+ * marks (`MARKS`), and a few only a shape's own settings need. */
+const marks: Record<string, Mark | Mark[]> = {
   position: xyz,
-  scale: [
-    { symbol: "scale.horizontal" },
-    { symbol: "scale.vertical" },
-    { symbol: "scale.depth" },
-  ],
-  rotation: { symbol: "angle" },
+  scale: [MARKS.scaleX, MARKS.scaleY, MARKS.scaleZ],
+  rotation: MARKS.angle,
   rotation3d: xyz,
   orientation: xyz,
   target: xyz,
-  anchor: { symbol: "scope" },
-  skew: { symbol: "skew" },
-  perspective: { symbol: "camera" },
-  opacity: { symbol: "circle.lefthalf.filled" },
-  "content.size": { symbol: "textformat.size" },
-  "content.leading": { symbol: "text.leading" },
-  "content.tracking": { symbol: "text.tracking" },
-  "content.w": { text: "W" },
-  "content.h": { text: "H" },
+  anchor: MARKS.anchor,
+  skew: MARKS.skew,
+  perspective: MARKS.perspective,
+  opacity: MARKS.opacity,
+  "content.size": MARKS.textSize,
+  "content.leading": MARKS.leading,
+  "content.tracking": MARKS.tracking,
+  "content.w": MARKS.width,
+  "content.h": MARKS.height,
   "content.points": { symbol: "star" },
-  "content.radius": { symbol: "corner.top.left" },
+  "content.radius": MARKS.radius,
   "content.smoothing": { symbol: "app" },
-  "content.radiusTL": { symbol: "corner.top.left" },
+  "content.radiusTL": MARKS.radius,
   "content.radiusTR": { symbol: "corner.top.right" },
   "content.radiusBL": { symbol: "corner.bottom.left" },
   "content.radiusBR": { symbol: "corner.bottom.right" },
-  "content.stroke": { symbol: "stroke.width" },
-  "content.gain": { symbol: "speaker.wave.2" },
-  "content.audioGain": { symbol: "speaker.wave.2" },
-  "content.fadeIn": { symbol: "fade.in" },
-  "content.fadeOut": { symbol: "fade.out" },
-  "content.speed": { symbol: "speed" },
-  "content.trim": { symbol: "timeline.trim" },
-  "mask.x": { text: "X" },
-  "mask.y": { text: "Y" },
-  "mask.w": { text: "W" },
-  "mask.h": { text: "H" },
-  "mask.rotation": { symbol: "angle" },
-  "mask.feather": { symbol: "feather" },
-  width: { text: "W" },
-  height: { text: "H" },
-  duration: { symbol: "clock.fill" },
-  fps: { symbol: "speed" },
+  "content.stroke": MARKS.stroke,
+  "content.gain": MARKS.volume,
+  "content.audioGain": MARKS.volume,
+  "content.fadeIn": MARKS.fadeIn,
+  "content.fadeOut": MARKS.fadeOut,
+  "content.speed": MARKS.speed,
+  "content.trim": MARKS.trim,
+  "mask.x": MARKS.x,
+  "mask.y": MARKS.y,
+  "mask.w": MARKS.width,
+  "mask.h": MARKS.height,
+  "mask.rotation": MARKS.angle,
+  "mask.feather": MARKS.feather,
+  width: MARKS.width,
+  height: MARKS.height,
+  duration: MARKS.duration,
+  fps: MARKS.speed,
 };
 /** A mask's rows are `m.<mask>.<field>`: every mask is laid out alike. */
 const role = (id: string) => id.replace(/^m\..+\.([^.]+)$/, "mask.$1");
@@ -104,7 +99,7 @@ export function axesOf(row: Row) {
   return "axes" in row.control ? row.control.axes : [];
 }
 /** What marks axis `index` of `row` where it stands without its name. */
-export function prefixOf(row: Row, index = 0): Prefix | undefined {
+export function prefixOf(row: Row, index = 0): Mark | undefined {
   const mark = marks[role(row.id)];
   if (!mark) {
     const axis = axesOf(row)[index]?.axis;
@@ -149,26 +144,20 @@ class Rows {
   }
   /** What has no place of its own: named lines, and switches two up. */
   rest(): Line[] {
-    const lines: Line[] = [];
-    let open: Slot[] | null = null;
-    for (const row of this.left.splice(0)) {
-      if (row.control.kind !== "toggle") {
-        open = null;
-        lines.push({ labelled: row });
-        continue;
-      }
-      // Its name follows its box, so a long one takes the line.
-      const long = row.label.length > 13;
-      if (open && !long) {
-        open.push({ row });
-        open = null;
-      } else {
-        const slots: Slot[] = [{ row, ...(long ? { span: 2 as const } : {}) }];
-        lines.push({ slots });
-        open = long ? null : slots;
-      }
-    }
-    return lines;
+    // A switch's name follows its box, so a long one takes the line.
+    const long = (row: Row) => row.label.length > LONG_CHECK;
+    return flow(this.left.splice(0), (row) =>
+      row.control.kind !== "toggle" || long(row) ? "wide" : "check",
+    ).map((line): Line => {
+      const [row] = line;
+      if (row.control.kind !== "toggle") return { labelled: row };
+      return {
+        slots: line.map((row) => ({
+          row,
+          ...(long(row) ? { span: 2 as const } : {}),
+        })),
+      };
+    });
   }
 }
 const lines = (...all: Slot[][]): Line[] =>

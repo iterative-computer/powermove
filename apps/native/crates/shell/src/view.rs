@@ -6898,22 +6898,9 @@ impl Editor {
                 // Actions run only with an app attached (the bare shell has no importer).
                 if let Some((label, command)) = action.filter(|_| self.integration.is_some()) {
                     empty = empty.child(
-                        div()
-                            .id(format!("empty-action-{id}"))
-                            .role(Role::Button)
-                            .aria_label(label)
+                        crate::kit::well_button(&t, format!("empty-action-{id}"), label, true)
                             .tab_index(100)
                             .mt(px(m.gap))
-                            .h(px(m.control))
-                            .px(px(m.inset))
-                            .flex()
-                            .items_center()
-                            .rounded(px(m.control_radius))
-                            .bg(rgb(c.field))
-                            .hover_style(|s| s.bg(rgb(c.hover)))
-                            .text_size(px(t.typography.reading))
-                            .text_color(rgb(c.text))
-                            .child(label)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let cmd = Command {
                                     name: command.into(),

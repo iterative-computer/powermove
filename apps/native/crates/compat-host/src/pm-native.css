@@ -117,6 +117,71 @@
     padding: 0 var(--pm-gap);
   }
 
+  /* A value well: the fill, edge and corner every field of the editor has.
+     A named button is one too, at its own height. */
+  input:not(
+      [type="checkbox"],
+      [type="radio"],
+      [type="range"],
+      [type="color"],
+      [type="file"]
+    ):where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ),
+  select:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ),
+  textarea:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ),
+  .pm-field:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ),
+  .pm-select:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ) {
+    min-height: var(--pm-field-h);
+    border-radius: var(--pm-r-field);
+    background-color: var(--pm-well);
+    box-shadow: var(--pm-well-edge);
+  }
+  .pm-button:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ) {
+    background: var(--pm-well);
+    box-shadow: var(--pm-well-edge);
+  }
+
   /* The shared legacy Row expects the editor's label and value columns.
      The label id identifies that control without styling arbitrary rows. */
   .row.split:has(> .k[id^="pm-control-label-"]):where(
@@ -130,7 +195,7 @@
     position: relative;
     display: flex;
     align-items: center;
-    height: var(--pm-row-h);
+    height: var(--pm-field-row-h);
     gap: var(--pm-gap);
     padding: 0 var(--pm-inset);
 
@@ -237,6 +302,7 @@
   ) {
     background: var(--pm-accent);
     color: var(--pm-accent-text);
+    box-shadow: none;
   }
 
   .pm-button--quiet:where(
@@ -256,6 +322,7 @@
     )
   ) {
     background: transparent;
+    box-shadow: none;
   }
   .pm-icon-button:where(
     :not(
@@ -314,6 +381,8 @@
       )
     ) {
     appearance: searchfield;
+    min-height: var(--pm-ctl-h);
+    border-radius: var(--pm-r-control);
     padding-left: var(--pm-gap);
   }
   input[type="search"].pm-search:where(
@@ -386,8 +455,10 @@
       )
     ) {
     display: flex;
-    background: var(--pm-fill);
-    border-radius: var(--pm-r-control);
+    min-height: var(--pm-field-h);
+    background: var(--pm-well);
+    border-radius: var(--pm-r-field);
+    box-shadow: var(--pm-well-edge);
   }
 
   .pm-segmented
@@ -495,7 +566,9 @@
       [data-pm-style="tokens-only"] *
     )
   ) {
-    min-height: var(--pm-row-h);
+    min-height: var(--pm-field-row-h);
+    font-size: var(--pm-fs-body);
+    color: var(--pm-text);
     font-weight: var(--pm-weight-medium);
   }
 
@@ -508,9 +581,48 @@
     )
   ) {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: var(--pm-space-md);
     align-items: center;
-    min-height: var(--pm-row-h);
+    min-height: var(--pm-field-row-h);
+  }
+
+  /* Values two to a line, each under its name; `--marks`, three to a line,
+     for values a letter or a glyph names. */
+  .pm-values:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--pm-space-md);
+  }
+  .pm-values--marks:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .pm-value:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ) {
+    display: flex;
+    flex-direction: column;
+    gap: var(--pm-space-hair);
+    min-width: 0;
   }
   .pm-row-label:where(
     :not(
@@ -835,6 +947,18 @@
     display: flex;
     flex-direction: column;
     gap: var(--pm-gap);
+  }
+  /* A hairline parts a section from the one above it. */
+  .pm-section
+    + .pm-section:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ) {
+    border-top: 1px solid var(--pm-separator);
   }
   .pm-row-value:where(
     :not(

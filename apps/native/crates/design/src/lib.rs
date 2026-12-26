@@ -374,6 +374,8 @@ pub struct Metrics {
     /// (`valueMostToken`): on a wide panel the label and its control stay
     /// together instead of the control stretching to the far edge.
     pub value_column_most: f32,
+    /// A timeline property row's values: two wells, each with its mark.
+    pub timeline_value_column: f32,
     /// The most a row's label takes before its value; it gives way first
     /// when the panel is too narrow for both.
     pub label_column: f32,
@@ -1133,6 +1135,7 @@ impl Tokens {
                 value_column: 128.,
                 align_well: 72.,
                 value_column_most: 240.,
+                timeline_value_column: 152.,
                 label_column: 120.,
                 keyframe: 9.,
                 // v1's row height: the strip is 26 pt, tall enough for its
@@ -1466,7 +1469,7 @@ impl Tokens {
         metrics.segment_radius: size,
         metrics.agent_attachment: size, metrics.agent_preview: size, metrics.agent_attachment_sent: size,
         metrics.row: size, metrics.control: size, metrics.field: size,
-        metrics.value_column: size, metrics.border: size, metrics.track_row: size,
+        metrics.timeline_value_column: size, metrics.value_column: size, metrics.border: size, metrics.track_row: size,
         metrics.layer_column: size, metrics.keyframe: size, metrics.toolbar: size,
         metrics.sidebar: size,
         radius.base: size, radius.xs: size, radius.sm: size,

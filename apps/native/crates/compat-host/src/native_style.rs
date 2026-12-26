@@ -193,6 +193,17 @@ pub fn stylesheet_with_controls(
         write!(css, "--pm-ground-2:#{:06x};", t.colors.panel_secondary).unwrap();
         write!(css, "--pm-window:#{:06x};", t.colors.window).unwrap();
         write!(css, "--pm-fill:#{:06x};", t.colors.fill).unwrap();
+        // A value well as the native controls draw it (`kit::well_fill` and
+        // `kit::well_edge`): ink at the wash step, a hairline inside it, and
+        // light along its top on a dark panel.
+        write!(css, "--pm-well:{};", rgba_css(t.colors.text, t.translucency.hover)).unwrap();
+        let line = rgba_css(t.colors.text, t.translucency.hover / 2.);
+        let border = fmt_px(t.metrics.border);
+        write!(css, "--pm-well-edge:").unwrap();
+        if t.scheme == pm_design::Scheme::Dark {
+            write!(css, "inset 0 {border} 0 {line},").unwrap();
+        }
+        write!(css, "inset 0 0 0 {border} {line};").unwrap();
         write!(css, "--pm-fill-strong:#{:06x};", t.colors.fill_strong).unwrap();
         write!(css, "--pm-hover:#{:06x};", t.colors.hover).unwrap();
         write!(css, "--pm-hairline:#{:06x};", t.colors.hairline).unwrap();
@@ -214,15 +225,19 @@ pub fn stylesheet_with_controls(
         write!(css, "--pm-fs-title:{}px;", t.typography.title).unwrap();
         write!(css, "--pm-fs-heading:{}px;", t.typography.heading).unwrap();
         write!(css, "--pm-r-control:{}px;", t.metrics.control_radius).unwrap();
+        write!(css, "--pm-r-field:{}px;", t.metrics.inner_radius).unwrap();
         write!(css, "--pm-r-check:{}px;", t.radius.xs).unwrap();
         write!(css, "--pm-r-card:{}px;", t.radius.md).unwrap();
         write!(css, "--pm-r-capsule:{}px;", t.metrics.capsule_radius).unwrap();
         write!(css, "--pm-row-h:{}px;", t.metrics.row).unwrap();
+        write!(css, "--pm-field-h:{}px;", t.metrics.field).unwrap();
+        write!(css, "--pm-field-row-h:{}px;", t.metrics.inspector_row).unwrap();
         write!(css, "--pm-ctl-h:{}px;", t.metrics.control).unwrap();
         write!(css, "--pm-header-h:{}px;", t.metrics.header).unwrap();
         write!(css, "--pm-thumb-min:{}px;", t.metrics.thumbnail_min).unwrap();
         write!(css, "--pm-gap:{}px;", t.metrics.gap).unwrap();
         write!(css, "--pm-inset:{}px;", t.metrics.inset).unwrap();
+        write!(css, "--pm-space-hair:{}px;", t.space.hair).unwrap();
         write!(css, "--pm-space-xs:{}px;", t.space.xs).unwrap();
         write!(css, "--pm-space-sm:{}px;", t.space.sm).unwrap();
         write!(css, "--pm-space-md:{}px;", t.space.md).unwrap();

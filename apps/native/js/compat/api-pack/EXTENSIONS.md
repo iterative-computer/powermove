@@ -902,6 +902,14 @@ endpoints and use `onSelect(id)` to open the existing color editor. Optional
 stops in its shared color picker. Disclosure accepts `label`, `count`, `changed`,
 `remember` and a children snippet. Keep controls connected to real source values.
 
+**Values on the panel's grid.** Lay values out as Properties does. A generated
+panel does it by itself: `number`, `select`, `toggle` and `color` controls go two
+to a line with their names over them, and a number whose whole label is a value
+people read without a name (`X`, `Width`, `Rotation`, `Opacity`, `Fade In`,
+`Speed`…) gets its mark in the well, two or three to a line. Ask for a mark with
+`mark: "x"` on a control whose label says more (`Amount X`, `Amount Y`). Order
+controls so related ones are neighbours.
+
 **Reuse before you build.** Open the built-in panel closest to the job with
 `get_panel_state`/`capture_panel` and copy its structure. Let
 `api.panels.register` supply the frame, header, docking and scrolling. Wherever
@@ -923,13 +931,14 @@ The kit styles bare controls too. All defaults are in `@layer pm-base`, so your 
 
 | Class | Native counterpart | Look |
 |---|---|---|
-| `.pm-button` (+ `.pm-button--primary`, `--quiet`) | `powermove/ui` button / toolbar button | `--pm-ctl-h`, tonal `--pm-fill`, no border, hover `--pm-hover`; primary = `--pm-accent` fill + `--pm-accent-text`; quiet = transparent |
+| `.pm-button` (+ `.pm-button--primary`, `--quiet`) | `powermove/ui` button / toolbar button | `--pm-ctl-h`, a well (`--pm-well`, `--pm-well-edge`), no border, hover `--pm-hover`; primary = `--pm-accent` fill + `--pm-accent-text`; quiet = transparent |
 | `.pm-icon-button` | panel-header icon buttons (Project list/grid/search/+) | square `--pm-ctl-h`, transparent, `--pm-text-2` |
 | `.pm-segmented` > `button` / `[role=radio]` | `Segmented` (the 2D/3D control, Project list/grid) | track `--pm-fill`, radius control; segments equal width, transparent; **selected (`aria-pressed=true` / `aria-checked=true` / `.is-selected`) = `--pm-fill-strong` fill, `--pm-text`, no outline, never accent** |
-| `.pm-field`, `input[type=search].pm-search` | `TextField`; Project search | `--pm-ctl-h`, `--pm-fill`, no border, radius control, placeholder `--pm-text-3`; search gets a leading magnifier (CSS mask) |
+| `.pm-field`, `input[type=search].pm-search` | `TextField`; Project search | a well: `--pm-field-h`, `--pm-well`, `--pm-well-edge`, `--pm-r-field`, no border, placeholder `--pm-text-3`; search is `--pm-ctl-h` with `--pm-r-control` and a leading magnifier (CSS mask) |
 | `.pm-select` | `SelectField` | field look + chevron |
-| `.pm-section` / `.pm-section-header` | `Section` | header: `--pm-fs-caption`, medium, `--pm-text-2`, height `--pm-row-h`; no rule lines |
-| `.pm-row` (+ `.pm-row-label`, `.pm-row-value`) | `Row` (Properties) | label column `--pm-text-2`, value column aligned, `--pm-row-h` |
+| `.pm-section` / `.pm-section-header` | `Section` | header: `--pm-fs-body`, medium, `--pm-text`, height `--pm-field-row-h`; a `--pm-separator` hairline parts a section from the one above it |
+| `.pm-row` (+ `.pm-row-label`, `.pm-row-value`) | `Row` (Properties) | two equal columns, label `--pm-text-2`, `--pm-field-row-h` |
+| `.pm-values` (+ `.pm-values--marks`) > `.pm-value` | the grid of Properties | values two to a line, each with its `.pm-row-label` over its field; `--marks`: three to a line, for values an axis letter or a well-known glyph names |
 | `.pm-list` > `.pm-list-item` | Project list rows | `--pm-row-h`, hover `--pm-hover`, selected `--pm-selected-fill`/`--pm-selected-text` |
 | `.pm-grid` > `.pm-card` (`.pm-card-media`, `.pm-card-title`, `.pm-card-meta`, `.pm-badge`) | Project grid card | `grid-template-columns:repeat(auto-fill,minmax(var(--pm-thumb-min),1fr))`, gap `--pm-gap`; media radius card, `--pm-ground-2`; title body/medium one line ellipsis; meta caption `--pm-text-2`; badge = media-badge capsule; selected = `--pm-selected-fill` ring 2px **of the selection colour, not accent-orange outline on the button** |
 | `.pm-empty` | native empty state | centred, `--pm-text-2`, title `--pm-fs-title`, one optional `.pm-button` |
@@ -950,7 +959,8 @@ Use `--pm-*`. The v1–3 names below remain legacy aliases. Colours come from th
 | `--pm-ground` | `--bg-panel` | `colors.panel` |
 | `--pm-ground-2` | `--bg-panel-2`, `--bg-sunken` | `colors.panel_secondary` |
 | `--pm-window` | `--bg-window` | `colors.window` |
-| `--pm-fill` | `--bg-field` | `colors.fill` (tracks, search fields, wells) |
+| `--pm-fill` | `--bg-field` | `colors.fill` (tracks) |
+| `--pm-well` / `--pm-well-edge` | — | a value well's fill (`background`) and edge (`box-shadow`), as every native field has |
 | `--pm-fill-strong` | — | `colors.fill_strong` (selected segment / tab / toggle) |
 | `--pm-hover` | — | `colors.hover` |
 | `--pm-hairline` | `--line` | `colors.hairline` |
@@ -963,9 +973,10 @@ Use `--pm-*`. The v1–3 names below remain legacy aliases. Colours come from th
 | `--pm-media-badge` | — | `media_badge` @ `metrics.media_badge_opacity` |
 | `--pm-font` / `--pm-font-mono` | `--f-ui` / `--f-mono` | `-apple-system, system-ui` / `ui-monospace, "SF Mono"` |
 | `--pm-fs-caption` `-body` `-title` `-heading` | `--fs-md` = body | `type.minimum`(11) `body`(12) `title`(13) `heading`(15); weights `regular/medium/semibold_weight` |
-| `--pm-space-xs…xl`, `--pm-gap`, `--pm-inset` | — | `space.*`, `metrics.gap`, `metrics.inset` |
-| `--pm-r-control` `--pm-r-card` `--pm-r-capsule` | `--r-base` = control | `metrics.control_radius`, `radii.md`, `metrics.capsule_radius` |
+| `--pm-space-hair`, `--pm-space-xs…xl`, `--pm-gap`, `--pm-inset` | — | `space.*`, `metrics.gap`, `metrics.inset` |
+| `--pm-r-control` `--pm-r-field` `--pm-r-card` `--pm-r-capsule` | `--r-base` = control | `metrics.control_radius`, `metrics.inner_radius`, `radii.md`, `metrics.capsule_radius` |
 | `--pm-row-h` / `--pm-ctl-h` / `--pm-header-h` | `--row-h` / `--ctl-h` | `metrics.row` / `control` / `header` |
+| `--pm-field-h` / `--pm-field-row-h` | — | `metrics.field` (24) / `metrics.inspector_row` (32) |
 | `--pm-thumb-min` | — | `metrics.thumbnail_min` (120) |
 | `--pm-dur` / `--pm-ease` | `--dur-2` / `--ease` | `motion` (respect Reduce Motion → 0ms) |
 
