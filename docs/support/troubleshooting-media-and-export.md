@@ -60,7 +60,7 @@ The project uses an extension's effect that this Mac doesn't have. Install that 
 
 ## "The renderer stopped unexpectedly"
 
-Try again. If it stops again, use a lower 3D Quality or a smaller size in the export settings. If it keeps happening, Mallo files it for the team.
+Try again. If it stops again, turn on Render at 75% Size or pick a smaller size in the export settings. If it keeps happening, Mallo files it for the team.
 
 ## "Rendering stopped because the fonts on this Mac changed."
 

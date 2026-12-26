@@ -1741,7 +1741,7 @@ fn cube_request(destination: std::path::PathBuf, seconds: i32) -> ExportRequest 
         pm_scene3d::from_model(&published.snapshot.root().unwrap().to_value()).unwrap();
     // Few samples: this is about the export finishing, not how finely it traces.
     let quality = pm_scene3d::quality::resolve(
-        &pm_scene3d::quality::preset("production").unwrap(),
+        &pm_scene3d::quality::standard(),
         &serde_json::json!({"minSamples":1,"maxSamples":1,"noiseThreshold":0,"caustics":false,"denoise":false}),
     )
     .unwrap();

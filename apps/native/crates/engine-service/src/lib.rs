@@ -5,7 +5,7 @@ pub mod clock;
 pub mod color;
 pub mod compat;
 pub mod export_estimate;
-pub use export_estimate::{ExportEstimate, ExportEstimateState, PresetEstimate};
+pub use export_estimate::{ExportEstimate, ExportEstimateState, RenderEstimate};
 mod font_warm;
 pub mod frame_codec;
 mod frame_inputs;

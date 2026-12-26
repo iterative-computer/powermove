@@ -237,7 +237,7 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
 
 #[test]
 fn export_quality_is_a_separate_validated_job_option() {
-    let args = json!({"studioQuality":{"preset":"final","maxSamples":512}});
+    let args = json!({"studioQuality":{"maxSamples":512}});
     catalog::validate("export_video", &args).unwrap();
     assert_eq!(
         pm_mcp::services::VideoOptions::parse(&args)
@@ -247,7 +247,8 @@ fn export_quality_is_a_separate_validated_job_option() {
     );
     for quality in [
         json!("unknown"),
-        json!("production"),
+        json!("draft"),
+        json!({"preset":"draft"}),
         json!({"maxSamples":4097}),
         json!({"denoise":7}),
         json!({"unknown":true}),
@@ -480,10 +481,10 @@ fn environment_and_quality_ops_reach_the_kernel_and_readback() {
     ));
     ok(session.call(
         "edit_3d",
-        json!({"operation":"set_render_quality","preset":"preview"}),
+        json!({"operation":"set_render_quality","patch":{"maxSamples":256}}),
     ));
     let result = ok(session.call("get_3d_scene", json!({})));
-    assert_eq!(result["scene"]["studioQuality"]["preset"], "preview");
+    assert_eq!(result["scene"]["studioQuality"]["maxSamples"], 256);
     assert!(
         result["channels"]
             .as_array()

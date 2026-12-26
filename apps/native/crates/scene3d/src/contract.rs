@@ -326,7 +326,7 @@ pub fn plan(
             update["preset"] = preset.clone();
         }
         if update.as_object().unwrap().is_empty() {
-            return fail("Choose a quality preset or patch");
+            return fail("Expected Studio quality settings to change");
         }
         let quality = crate::quality::resolve(&current, &update)?;
         return Ok(Plan {

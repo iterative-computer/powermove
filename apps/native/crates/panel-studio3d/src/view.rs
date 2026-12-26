@@ -1252,12 +1252,6 @@ pub const SKIES: &[(&str, &str, &str)] = &[
     ("night", "Night", "Dark sky; your own lights lead."),
     ("studio", "Studio", "Soft boxes for metal and glass."),
 ];
-/// Per-composition render presets: id, name, and what each one trades.
-pub const QUALITY: &[(&str, &str, &str)] = &[
-    ("draft", "Draft", "Fast checks: 4–16 samples, no caustics."),
-    ("preview", "Preview", "Clean motion tests: 16–64 samples."),
-    ("final", "Final", "Delivery: clean frames, caustics."),
-];
 pub const NATURE: &[(&str, &str)] = &[
     ("conifer", "Pine Trees"),
     ("broadleaf", "Oak Trees"),
@@ -1298,24 +1292,6 @@ fn scene_commands(
     arg: Value,
 ) -> Result<(String, Vec<Command>)> {
     match id {
-        "quality" => {
-            let name = arg
-                .as_str()
-                .ok_or_else(|| invalid("Choose a quality preset"))?;
-            let label = QUALITY
-                .iter()
-                .find(|(k, _, _)| *k == name)
-                .ok_or_else(|| invalid("Unknown quality preset"))?
-                .1;
-            Ok((
-                format!("3D Quality: {label}"),
-                vec![scene(
-                    p,
-                    time,
-                    json!({"operation":"set_render_quality","preset":name}),
-                )],
-            ))
-        }
         "sky" => {
             let name = arg.as_str().ok_or_else(|| invalid("Choose a sky"))?;
             let world = if name == "none" {
@@ -1806,26 +1782,14 @@ pub fn add_layer(
     };
     Ok((format!("Add {label}"), commands, select))
 }
-/// The 3D quality an export renders with, for a composition (`None` without 3D
-/// layers): `choice` is the sheet's per-export override, or `composition` /
-/// absent for the composition's saved preset. Returns the policy and its name.
-pub fn export_quality(comp: &Value, choice: Option<&str>) -> Option<(Value, String)> {
+/// The policy an export of this composition's 3D renders with; `None` without
+/// 3D layers.
+pub fn export_quality(comp: &Value) -> Option<Value> {
     let layers = comp["layers"].as_array()?;
     if !layers.iter().any(|l| schema::role(l).is_some()) {
         return None;
     }
-    let saved = pm_scene3d::quality::get(comp).ok()?;
-    let policy = match choice {
-        Some(name) if name != "composition" => pm_scene3d::quality::preset(name).ok()?,
-        _ => saved,
-    };
-    let name = policy["preset"].as_str().unwrap_or("custom");
-    let label = QUALITY
-        .iter()
-        .find(|(k, _, _)| *k == name)
-        .map_or("Custom", |q| q.1)
-        .to_string();
-    Some((policy, label))
+    pm_scene3d::quality::get(comp).ok()
 }
 /// "About 7 min" style copy for a duration in seconds.
 pub fn about(seconds: f64) -> String {
