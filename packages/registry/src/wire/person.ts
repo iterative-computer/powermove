@@ -26,7 +26,7 @@ export const PersonAction = z.enum([
   /** { keyId, fingerprint }: that Mac's two keys, so what it changes in the person's extensions reaches their other Macs from
       then on too, in each workspace whose Library they sync (library.ts). */
   'approve_mac',
-  /** { keyId, fingerprint }: also refuses one that is asking or waiting. */
+  /** { keyId, fingerprint }: also refuses one that is asking or waiting. Signs that Mac out, unless it is the one that asks. */
   'remove_mac',
   /** { projectId, id, tree, guests }: `guests` the ids of `Exposure`, here and below. */
   'accept_guest_change',
@@ -88,7 +88,8 @@ export const PersonKeys = {
   Confirm: { Req: Req(KeyId, Empty, z.object({ code: z.string().regex(/^\d{6}$/) })), Res: PersonKey },
   /** POST /v2/person/keys/:keyId/approve, signed by an approved Mac. */
   Approve: { Req: Req(KeyId), Res: PersonKey },
-  /** DELETE /v2/person/keys/:keyId, signed by an approved Mac: removes it, or refuses one that is asking or waiting. */
+  /** DELETE /v2/person/keys/:keyId, signed by an approved Mac: removes it, or refuses one that is asking or waiting, and
+      ends the sign-in it is on, unless this request is on it: a Mac can remove itself, and stays signed in. Signing out removes no key. */
   Remove: { Req: Req(KeyId), Res: NoContent },
   /** POST /v2/person/challenges */
   Challenge: { Req: Req(Empty, Empty, z.object({ action: PersonAction, subject: PersonSubject })), Res: z.object({ id: z.string(), message: z.string(), expiresAt: IsoDate }) },
