@@ -357,8 +357,9 @@ pub fn changes(way: Way, by: &[Who]) -> (Who, usize, Vec<Item>) {
     items.extend(mine.into_iter().filter(|_| go));
     (who("Robin Vale"), others, items)
 }
-/// What a pull of it brings: of the first `layers` of `composition` the first
-/// is by one person, the next by two, and so on.
+/// What a pull of it brings, as many as the panel said: of the `layers` of
+/// `composition` the first is by one person, the next by two, and so on. The
+/// rest is on no timeline.
 pub fn came(layers: &[Value], composition: &str, by: &[Who]) -> Vec<Item> {
     let text = |layer: &Value, member: &str| layer[member].as_str().unwrap_or_default().to_owned();
     let one = |(n, layer): (usize, &Value)| {
@@ -381,7 +382,8 @@ pub fn came(layers: &[Value], composition: &str, by: &[Who]) -> Vec<Item> {
         };
         Item::new(change, by.iter().take(n % by.len().max(1) + 1).map(|who| who.name.clone()).collect(), false)
     };
-    layers.iter().take(6).enumerate().map(one).collect()
+    let (.., all) = changes(Way::Pull, by);
+    all.into_iter().enumerate().map(|(n, item)| layers.get(n).map_or(item, |layer| one((n, layer)))).collect()
 }
 /// Both sides of `shown`: `before.png` and `after.png` in the folder
 /// `PM_REVIEW_FRAMES` names, `tall-…` for "long", or a clip `w` points wide.
@@ -493,7 +495,7 @@ impl Made {
         if matches!(ask, Ask::Push { .. }) {
             return Ok(Done::Pushed(Sent { versions: 2, changes: 2, ..Default::default() }));
         }
-        let mut arrived = Arrived { label: "Pulled 3 changes from Ana Reyes".into(), ..Default::default() };
+        let mut arrived = Arrived { label: "Pulled changes from Ana Reyes".into(), ..Default::default() };
         if self.state == "missing" {
             let sha256 = pm_cloud_client::wire::Sha256::new(&"b".repeat(64)).expect("a hash");
             arrived.files.push(NotHere {

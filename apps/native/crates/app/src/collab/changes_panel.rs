@@ -20,7 +20,6 @@ use crate::{
 use gpui::{AppContext as _, Context, WeakEntity};
 use pm_cloud_client::{
     shared::{Asked, Behind, Conflicts, Goes, Presence, Question},
-    transfer::Took,
     wire::{Sha1, Uuid, avatar::Who, sync::WhoHas},
 };
 use pm_design::Tokens;
@@ -694,8 +693,8 @@ impl Controller {
     }
     /// Marks what came in between two versions on the timeline, as theirs who
     /// made it: with a pull, or with a branch that was `merged` into another.
-    pub(crate) fn pull_took(&mut self, took: Took, merged: Option<[BranchId; 2]>, cx: &mut Context<Self>) {
-        let Took { went, label } = took;
+    /// `said` where nothing looks different.
+    pub(crate) fn pull_took(&mut self, went: (ObjectId, ObjectId), said: String, merged: Option<[BranchId; 2]>, cx: &mut Context<Self>) {
         // The window hears of the pull a moment later than the kernel.
         let now = self.session.as_ref().and_then(|session| self.kernel.published(&session.project));
         let at = now.map(|now| (now.snapshot.doc_id, now.revision()));
@@ -724,7 +723,7 @@ impl Controller {
             let Ok((items, people, elsewhere, came)) = work.await else { return };
             let _ = this.update(cx, |v, cx| {
                 if !v.mark_came(items, people, elsewhere, came, at, cx) {
-                    v.say(format!("{label}."), cx);
+                    v.say(said, cx);
                 }
             });
         })

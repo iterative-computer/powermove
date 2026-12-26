@@ -9269,6 +9269,29 @@ mod review_tests {
         s.idle(cx);
         assert_eq!(shows(&mut s), second);
     }
+    /// An extension is on no timeline: the bar says it, and the time stays.
+    #[gpui::test]
+    fn a_step_to_what_is_on_no_timeline_moves_nothing(cx: &mut TestAppContext) {
+        use pm_panel_timeline::changes::{Came, Review, Stop};
+        let mut s = crate::timeline_tests::stage(cx, 2);
+        let main = s.surface.read_with(&s.vcx, |t, _| t.model.index.comp_id.clone().unwrap());
+        let placed = Stop { composition: main, layer: Some("l1".into()), at: 1., said: "l1 · Added".into(), ..Default::default() };
+        let nowhere = Stop { said: "Warm Haze · Updated".into(), ..Default::default() };
+        let review = Review { came: Some(Came::Pulled), stops: vec![placed, nowhere], since: Some(0), ..Default::default() };
+        s.surface.update(&mut s.vcx, |t, cx| t.set_review(Arc::new(review), Default::default(), cx));
+        s.idle(cx);
+        for step in 0..2 {
+            s.surface.update(&mut s.vcx, |t, cx| t.step_review(1, cx));
+            s.idle(cx);
+            // No picture of it is coming either.
+            s.recorder.undrawn.set(step == 0);
+            s.vcx.update(|window, cx| window.simulate_next_frame(cx));
+            s.recorder.undrawn.set(true);
+            s.idle(cx);
+        }
+        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.review_said), Some(1));
+        assert_eq!(*s.recorder.seeks.borrow(), [1.]);
+    }
     /// The change bar moves no row, and none can stay under it.
     #[gpui::test]
     fn the_change_bar_floats_and_the_last_row_scrolls_clear_of_it(cx: &mut TestAppContext) {
@@ -9597,14 +9620,18 @@ impl TimelineSurface {
             }
             Step::Stop(at) => {
                 let Some(stop) = self.review.stops.get(at).cloned() else { return };
-                if self.model.index.comp_id.as_ref() != Some(&stop.composition) {
+                if !stop.placed() {
+                    self.open_ghost(None, cx);
+                } else if self.model.index.comp_id.as_ref() != Some(&stop.composition) {
                     // Another composition opens at it.
                     self.delegate
                         .review_action(serde_json::json!({"type": "openComposition", "id": stop.composition}), cx);
                 } else {
                     self.delegate.hold_picture(Some(time), cx);
                 }
-                self.delegate.seek(time, cx);
+                if stop.placed() {
+                    self.delegate.seek(time, cx);
+                }
                 self.delegate.look_at(Some(stop.layer.unwrap_or_default()), cx);
             }
         }
@@ -9626,7 +9653,7 @@ impl TimelineSurface {
     }
     /// Whether the composition of the step gone to is the open one.
     fn stop_open(&self) -> bool {
-        self.stop_gone_to().is_none_or(|stop| self.model.index.comp_id.as_ref() == Some(&stop.composition))
+        self.stop_gone_to().is_none_or(|stop| !stop.placed() || self.model.index.comp_id.as_ref() == Some(&stop.composition))
     }
     /// Once the picture of the step gone to is there, and its layer selected
     /// in the names, what the bar says, the row, and the selection come with
@@ -9643,7 +9670,7 @@ impl TimelineSurface {
             Some((_, Step::Mark(layer))) => Some(layer.clone()),
             _ => self.stop_gone_to().and_then(|stop| stop.layer.clone()),
         };
-        let time = gone_to.map(|(time, _)| *time);
+        let time = gone_to.map(|(time, _)| *time).filter(|_| self.stop_gone_to().is_none_or(|stop| stop.placed()));
         let open = self.stop_open();
         if open && !std::mem::replace(&mut self.review_asked, open)
             && let Some(layer) = &layer

@@ -705,7 +705,9 @@ impl Shared<'_> {
             .collect())
     }
 
-    /// "Pulled 3 changes from Chike", by the server's record of who pushed.
+    /// "Pulled changes from Chike", by the server's record of who pushed. How
+    /// many isn't said: what is counted here are versions, and the person was
+    /// shown what is different.
     fn label(
         &self,
         link: &Link,
@@ -727,10 +729,7 @@ impl Shared<'_> {
             (behind.changes, behind.by, behind.mine) = self.behind(link, base)?;
         }
         behind.again(&undone.iter().collect::<Vec<_>>());
-        // As the title bar counted them ([`Behind::count`]).
-        let count = (behind.changes + plans.len()).max(1);
-        let changes = if count == 1 { "1 change".to_owned() } else { format!("{count} changes") };
-        Ok((format!("Pulled {changes}{}", super::check::from(&behind.by)), behind))
+        Ok((format!("Pulled changes{}", super::check::from(&behind.by)), behind))
     }
     /// The pulls a project that says it holds `held` was taken back from, the
     /// oldest first.

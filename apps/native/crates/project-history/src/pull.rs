@@ -55,7 +55,7 @@ pub struct Pull {
     /// own: two branches can be at one version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crossing: Option<String>,
-    /// The undo step's name ("Pulled 3 changes from Sam").
+    /// The undo step's name ("Pulled changes from Sam").
     pub label: String,
     #[serde(flatten)]
     pub brought: Brought,
