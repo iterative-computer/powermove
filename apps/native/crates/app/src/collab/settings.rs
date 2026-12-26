@@ -1111,6 +1111,12 @@ fn change_mac(row: For, mac: Mac, approve: bool, at: At, cx: &mut App) {
         return;
     }
     let asking = mac.state != MacState::Approved;
+    let here = cx.global::<super::Collab>().page.here.as_ref() == Some(&mac.fingerprint);
+    // Only the one it is done on stays signed in.
+    let says = match here {
+        true => "It can’t invite, join or share code for your account. It stays signed in, and can ask again.",
+        false => "It can’t invite, join or share code for your account. This also signs it out.",
+    };
     let (message, yes) = match asking {
         true => (format!("Refuse “{}”?", mac.name), "Refuse"),
         false => (format!("Remove “{}”?", mac.name), "Remove"),
@@ -1119,7 +1125,7 @@ fn change_mac(row: For, mac: Mac, approve: bool, at: At, cx: &mut App) {
     confirm(
         &window,
         message,
-        "It can’t invite, join or share code for your account. It stays signed in, and can ask again.",
+        says,
         yes,
         cx,
         move |cx| {
