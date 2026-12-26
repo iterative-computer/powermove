@@ -291,6 +291,9 @@ impl Controller {
         let status = self.session.as_ref().and_then(|s| crate::sharing::status(&s.project, cx));
         let state = status.and_then(|status| status.state.as_ref());
         let mut own = self::fact(&self.sync.used, state, self.shared_workspace(cx).as_deref());
+        if let (Some(all), Some(theirs)) = (fact["rows"].as_array_mut(), own["from"].as_object()) {
+            super::library::yours(all, theirs);
+        }
         if let (Some(all), Some(own)) = (fact["rows"].as_array_mut(), own["rows"].as_array_mut()) {
             all.append(own);
         }
@@ -473,6 +476,7 @@ mod tests {
             newer: Behind::default(),
             pulls: vec![],
             waiting: false,
+            going: vec![],
             guests_changes: if change { vec![one] } else { vec![] },
             blocked: vec![],
         }

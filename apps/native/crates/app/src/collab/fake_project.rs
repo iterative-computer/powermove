@@ -19,7 +19,7 @@ use pm_cloud_client::{
     },
 };
 use pm_kernel::{
-    project_changes::{About, Change, Kind, Shows},
+    project_changes::{About, Change, Kind, Place, Shows},
     project_merge::{Conflict, ConflictKind},
 };
 use pm_panel_timeline::render::Label;
@@ -292,7 +292,7 @@ fn change() -> (ExtensionCloudId, ExtensionId, Sha1, Guests) {
     (cloud_id, id, tree, vec![stamp("Kit Lindqvist")].into())
 }
 /// Somebody, who else is in the project, and what `by` and this person changed.
-pub fn changes(way: Way, by: &[Who]) -> (Who, Vec<Who>, Vec<Item>) {
+pub fn changes(way: Way, by: &[Who]) -> (Who, usize, Vec<Item>) {
     let state = project().map(|made| made.state.clone()).unwrap_or_default();
     let change = |layer: &str, name: &str, did: &str, spans: [Option<[f64; 2]>; 2]| Change {
         kind: match did {
@@ -342,19 +342,46 @@ pub fn changes(way: Way, by: &[Who]) -> (Who, Vec<Who>, Vec<Item>) {
     ];
     // Each person's together, as they are read.
     let several = by.len().max(1);
+    let name = |who: &Who| who.name.clone();
     let mut theirs: Vec<Item> =
-        theirs.into_iter().enumerate().map(|(n, change)| Item::new(change, by.get(n % several).map(|who| who.name.clone()), false)).collect();
-    theirs.sort_by_key(|item| by.iter().position(|who| Some(&who.name) == item.by.as_ref()));
-    let mine: Vec<Item> = mine.into_iter().map(|change| Item::new(change, None, true)).collect();
-    let mut others: Vec<Who> = ["Ana Reyes", "Kit Lindqvist"].map(who).into();
-    others.extend(by.iter().filter(|who| who.name == "Sam Okafor").cloned());
-    if state == "alone" {
-        others.clear();
+        theirs.into_iter().enumerate().map(|(n, change)| Item::new(change, by.iter().skip(n % several).take(1).map(name).collect(), false)).collect();
+    // The last of them, whoever works on it.
+    if let Some(all) = theirs.last_mut().filter(|_| several > 1) {
+        all.by = by.iter().map(name).collect();
     }
+    theirs.sort_by_key(|item| (item.by.len(), by.iter().position(|who| Some(&who.name) == item.by.first())));
+    let mine: Vec<Item> = mine.into_iter().map(|change| Item::new(change, vec![], true)).collect();
+    let others = if state == "alone" { 0 } else { by.len().max(2) };
     let (come, go) = (matches!(way, Way::Pull | Way::Both), matches!(way, Way::Push | Way::Both));
     let mut items = if come { theirs } else { vec![] };
     items.extend(mine.into_iter().filter(|_| go));
     (who("Robin Vale"), others, items)
+}
+/// What a pull of it brings: of the first `layers` of `composition` the first
+/// is by one person, the next by two, and so on.
+pub fn came(layers: &[Value], composition: &str, by: &[Who]) -> Vec<Item> {
+    let text = |layer: &Value, member: &str| layer[member].as_str().unwrap_or_default().to_owned();
+    let one = |(n, layer): (usize, &Value)| {
+        let from = layer["from"].as_f64().unwrap_or(0.);
+        let to = from + layer["dur"].as_f64().unwrap_or(0.);
+        let (name, said) = (text(layer, "name"), ["moved up", "warmer", "slower fade in"][n % 3]);
+        let place = Place { composition: composition.into(), composition_name: "Main".into(), from, to, at: from };
+        let change = Change {
+            kind: Kind::Changed,
+            about: About::Layer,
+            layer_type: Some(text(layer, "type")),
+            id: text(layer, "id"),
+            line: format!("{name}: {said}"),
+            name,
+            said: vec![said.into()],
+            parts: vec![],
+            place: Some(place),
+            spans: [Some([from, to]); 2],
+            shows: Shows::Picture,
+        };
+        Item::new(change, by.iter().take(n % by.len().max(1) + 1).map(|who| who.name.clone()).collect(), false)
+    };
+    layers.iter().take(6).enumerate().map(one).collect()
 }
 /// Both sides of `shown`: `before.png` and `after.png` in the folder
 /// `PM_REVIEW_FRAMES` names, `tall-…` for "long", or a clip `w` points wide.
@@ -418,6 +445,7 @@ impl Made {
                 newer: behind,
                 pulls: vec![],
                 waiting: false,
+                going: vec![],
                 guests_changes: match used().is_some() {
                     true => vec![change()],
                     false => vec![],

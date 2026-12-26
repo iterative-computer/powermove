@@ -121,7 +121,20 @@ pub fn between(was: &Files, is: &Files) -> Result<Vec<Change>, MergeError> {
     }
     out.sort_by(|(a, _), (b, _)| a.partial_cmp(b).unwrap_or(Ordering::Equal));
     let mut out: Vec<Change> = out.into_iter().map(|(_, change)| change).collect();
+    // A file that came with the layer that shows it is that change.
+    let came = shown_by_new_layers(was, is)?;
+    out.retain(|change| (change.about, change.kind) != (About::File, Kind::Added) || !came.contains(&change.id));
     apart(&mut out);
+    Ok(out)
+}
+/// The files that the layers only `is` has show.
+fn shown_by_new_layers(was: &Files, is: &Files) -> Result<BTreeSet<String>, MergeError> {
+    let mut out = BTreeSet::new();
+    for path in is.keys().filter(|path| path.contains("/layers/") && !was.contains_key(*path)) {
+        let layer = merge::read(is, path)?;
+        let asset = layer.as_ref().and_then(|file| file.get("value")?.get("d")?.get("asset"));
+        out.extend(asset.and_then(|asset| constant(asset).as_js_string()).map(|asset| asset.to_string_lossy()));
+    }
     Ok(out)
 }
 /// Looks at a layer that is one way all along where the fewest others changed
@@ -884,6 +897,22 @@ mod tests {
         });
         assert_eq!(lines(&changes, 5), ["Tour: 2 s shorter", "2 layers added", "Title: new text"]);
         assert_eq!(lines(&changes, 2), ["Tour: 2 s shorter", "3 more"]);
+    }
+    #[test]
+    fn a_file_that_came_with_its_layer_is_one_change() {
+        let file = |id: &str| json!({ "id": id, "kind": "video", "name": format!("{id}.mp4"), "dur": 5 });
+        let adds = |p: &mut Json, shown: Option<&str>| {
+            p["assets"]["walk"] = file("walk");
+            if let Some(asset) = shown {
+                let clip = layer("walk.mp4", "video", 0., 5., json!({ "asset": { "v": asset, "kf": [], "expr": null } }));
+                p["comps"]["main"]["layers"].as_array_mut().unwrap().push(clip);
+            }
+        };
+        assert_eq!(lines(&after(|p| adds(p, Some("walk"))), 9), ["walk.mp4 added"]);
+        // One that nothing shows yet is news, and so is one put to a clip.
+        assert_eq!(lines(&after(|p| adds(p, None)), 9), ["walk.mp4 added"]);
+        assert_eq!(after(|p| adds(p, None))[0].about, About::File);
+        assert_eq!(lines(&after(|p| adds(p, Some("tour"))), 9), ["walk.mp4 added"; 2]);
     }
     #[test]
     fn locks_and_comments_say_what_happened() {
