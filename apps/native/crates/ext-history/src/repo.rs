@@ -69,7 +69,9 @@ impl Repo {
     }
     /// Stores a version of `tree` with `parents`. Nothing names it yet
     /// ([`Repo::point`]). `holds`: versions it has everything of that others
-    /// can't find by its parents. It says so by their ids.
+    /// can't find by its parents. It says so by their ids. `without`: what it
+    /// says it hasn't of what it was made from, in the caller's own words, a
+    /// list of ids for each.
     pub fn commit(
         &self,
         tree: ObjectId,
@@ -77,11 +79,17 @@ impl Repo {
         author: &Author,
         message: &str,
         holds: &[ObjectId],
+        without: &[Vec<ObjectId>],
     ) -> Result<ObjectId> {
         let mut message = message.to_owned();
-        for (n, id) in holds.iter().enumerate() {
-            message += if n == 0 { HOLDS } else { " " };
-            message += &id.to_string();
+        let ids = |ids: &[ObjectId], between| ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(between);
+        if !without.is_empty() {
+            message += WITHOUT;
+            message += &without.iter().map(|of| ids(of, "+")).collect::<Vec<_>>().join(" ");
+        }
+        if !holds.is_empty() {
+            message += HOLDS;
+            message += &ids(holds, " ");
         }
         commit(&self.0, tree, parents, author, &message)
     }
@@ -89,7 +97,14 @@ impl Repo {
     /// not.
     pub fn holds(&self, id: ObjectId) -> Result<Vec<ObjectId>> {
         let commit = self.0.find_commit(id).map_err(fail)?;
-        Ok(said_and_held(commit.message_raw().map_err(fail)?.as_bstr()).1)
+        let (_, held) = ending(commit.message_raw().map_err(fail)?.as_bstr(), HOLDS);
+        Ok(held.into_iter().flatten().collect())
+    }
+    /// What `id` says it hasn't of what it was made from ([`Repo::commit`]).
+    pub fn without(&self, id: ObjectId) -> Result<Vec<Vec<ObjectId>>> {
+        let commit = self.0.find_commit(id).map_err(fail)?;
+        let (message, _) = ending(commit.message_raw().map_err(fail)?.as_bstr(), HOLDS);
+        Ok(ending(message, WITHOUT).1)
     }
     pub fn version(&self, id: ObjectId) -> Result<Version> {
         version(&self.0, id)
@@ -437,17 +452,23 @@ pub(crate) fn create(dir: &Path, folder: Option<&Path>) -> Result<gix::Repositor
     fs::rename(&making, dir)?;
     gix::open_opts(dir, gix::open::Options::isolated()).map_err(fail)
 }
-/// What starts the end of a message that says which versions it holds.
+/// What starts the end of a message that says which versions it holds, and
+/// the part before it that says what it hasn't.
 const HOLDS: &str = "\n\nHolds: ";
-/// What a version's message says, and the versions it says it holds.
-pub(crate) fn said_and_held(message: &BStr) -> (&BStr, Vec<ObjectId>) {
-    if let Some(at) = message.rfind(HOLDS) {
-        let ids = message[at + HOLDS.len()..].split_str(" ").map(ObjectId::from_hex);
-        if let Ok(ids) = ids.collect() {
+const WITHOUT: &str = "\n\nWithout: ";
+/// `message` up to the part that `starts` so, and the ids in that.
+fn ending<'m>(message: &'m BStr, starts: &str) -> (&'m BStr, Vec<Vec<ObjectId>>) {
+    if let Some(at) = message.rfind(starts) {
+        let of = message[at + starts.len()..].split_str(" ");
+        if let Ok(ids) = of.map(|of| of.split_str("+").map(ObjectId::from_hex).collect()).collect() {
             return (&message[..at], ids);
         }
     }
     (message, vec![])
+}
+/// What somebody said in a version's message.
+pub(crate) fn said(message: &BStr) -> &BStr {
+    ending(ending(message, HOLDS).0, WITHOUT).0
 }
 pub(crate) fn log(
     repo: &gix::Repository,

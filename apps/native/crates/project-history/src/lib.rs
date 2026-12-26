@@ -67,14 +67,15 @@ pub use copies::{Placed, new_project_id, place};
 pub use fonts::KeptFonts;
 pub use keeper::{AskExtensions, Keeper};
 pub use media::{PendingMedia, Pinned};
-pub use past::{Common, Took};
+pub use past::{Common, Side, Took, With, Without};
 pub use restore::{Inexact, Restore, Whole};
 pub use share::Unsent;
 pub use small::{SmallCopy, known_as};
 pub use touched::{Touched, person};
 
-use past::{Past, commit_for};
+use past::{Past, commit_for, listed};
 use said::Said;
+use undone::Held;
 
 /// The profile folder that holds every project's history.
 pub const FOLDER: &str = "project-history";
@@ -389,8 +390,13 @@ impl ProjectHistory {
             return Err(Error::Moved);
         }
         let tree = repo.store(&plain(files))?;
+        let was = head.map(|head| Past::of(&repo)?.without(head)).transpose()?.unwrap_or_default();
+        let without = match (head, &said) {
+            (Some(head), Some(said)) => self.without_now(&repo, head, Held::said(said), &was)?,
+            _ => was.clone(),
+        };
         let done = match head {
-            Some(head) if repo.version(head)?.tree == tree => {
+            Some(head) if repo.version(head)?.tree == tree && without == was => {
                 if let Some(said) = said.filter(|said| self.said_in(&repo, head).as_ref() != Ok(said)) {
                     self.note_said(head, &said)?;
                 }
@@ -404,9 +410,15 @@ impl ProjectHistory {
                 let commit = match old {
                     Some(old) => {
                         let said = repo.version(old)?.message;
-                        repo.commit(tree, &repo.parents(old)?, author, &said, &[])?
+                        repo.commit(tree, &repo.parents(old)?, author, &said, &[], &listed(&without))?
                     }
-                    None => repo.commit(tree, head.as_slice(), author, message, &[])?,
+                    None if without == was => {
+                        repo.commit(tree, head.as_slice(), author, message, &[], &listed(&without))?
+                    }
+                    None => {
+                        let back: Vec<_> = was.into_keys().filter(|merge| !without.contains_key(merge)).collect();
+                        commit_for(&repo, &back, tree, head.as_slice(), author, message, without)?
+                    }
                 };
                 repo.flush(tree, head, commit)?;
                 if let Some(said) = said {
@@ -441,14 +453,16 @@ impl ProjectHistory {
     }
     /// Stores the merge of two versions kept here, `parents` being this
     /// Mac's and the cloud's, or only the cloud's when its history was started
-    /// again. `whole`: this Mac's, where it isn't one of them. It is not the
-    /// newest version yet: finishing the pull that made it moves the history
+    /// again. `whole`: this Mac's, where it isn't one of them; `without`: the
+    /// merges it is without ([`Common::without`]). It is not the newest
+    /// version yet: finishing the pull that made it moves the history
     /// there ([`pull`]).
     pub fn commit_merge(
         &self,
         files: Files,
         parents: impl AsRef<[ObjectId]>,
         whole: Option<ObjectId>,
+        without: Without,
         author: &Author,
         message: &str,
     ) -> Result<ObjectId> {
@@ -456,7 +470,7 @@ impl ProjectHistory {
         let repo = self.existing()?;
         let tree = repo.store(&plain(files))?;
         let parents = parents.as_ref();
-        let commit = commit_for(&repo, whole, tree, parents, author, message)?;
+        let commit = commit_for(&repo, whole.as_slice(), tree, parents, author, message, without)?;
         repo.flush(tree, parents.first().copied(), commit)?;
         Ok(commit)
     }
@@ -485,7 +499,8 @@ impl ProjectHistory {
             return Ok(repo.log(Some(head), usize::MAX)?.last().map_or(head, |v| v.id));
         }
         let tree = repo.version(head)?.tree;
-        let root = commit_for(&repo, Some(head), tree, &[], author, message)?;
+        let without = Past::of(&repo)?.without(head)?;
+        let root = commit_for(&repo, &[head], tree, &[], author, message, without)?;
         repo.flush(tree, Some(head), root)?;
         // A crash between the two leaves `before-share` in the newest
         // version's past, which starts it again.

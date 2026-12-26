@@ -425,11 +425,11 @@ fn pulling() -> Pulling {
     let repo = s.history.existing().unwrap();
     let tree = repo.store(&plain(project("theirs"))).unwrap();
     let theirs = repo
-        .commit(tree, &[base], &Author::person(Some("Sam")), SAVED, &[])
+        .commit(tree, &[base], &Author::person(Some("Sam")), SAVED, &[], &[])
         .unwrap();
     let merged = s
         .history
-        .commit_merge(project("both"), [ours, theirs], None, &me(), "Pulled")
+        .commit_merge(project("both"), [ours, theirs], None, Without::new(), &me(), "Pulled")
         .unwrap();
     assert_eq!(s.history.merge_base(ours, theirs).unwrap(), Some(base));
     assert_eq!(s.history.head().unwrap(), Some(ours));
@@ -461,7 +461,7 @@ impl Pulling {
             self.merged,
             self.theirs,
             "Pulled 1 change from Sam",
-            Brought { before: None, changes: 1, by: vec![Maker { id: "sam".into(), name: "Sam".into(), ..Maker::default() }] },
+            Brought { before: None, merged: None, changes: 1, by: vec![Maker { id: "sam".into(), name: "Sam".into(), ..Maker::default() }] },
             serde_json::json!({"extensions": ["glow"]}),
         )
     }
@@ -731,7 +731,7 @@ fn what_is_unsent_counts_what_somebody_changed() {
     assert_eq!(s.history.unsent_made().unwrap(), (1, true));
     noting.insert("more.json".into(), b"{}\n".to_vec());
     // As a pull ends: a version of its own that joins the two.
-    let joined = s.history.commit_merge(noting.clone(), [mine, noted], None, &me(), "Pulled 1 change").unwrap();
+    let joined = s.history.commit_merge(noting.clone(), [mine, noted], None, Without::new(), &me(), "Pulled 1 change").unwrap();
     s.history.existing().unwrap().point("refs/heads/main", joined, Some(mine)).unwrap();
     assert_eq!(s.history.unsent_made().unwrap(), (1, true));
     noting.remove("more.json");
@@ -781,7 +781,7 @@ fn a_page_of_the_history_is_part_of_the_whole() {
         assert_eq!(ids(page), wanted[at + 1..].iter().take(3).copied().collect::<Vec<_>>(), "after {at}");
     }
     let files = s.history.files(wanted[0]).unwrap();
-    let elsewhere = s.history.commit_merge(files, [wanted[3]], None, &me(), "Elsewhere").unwrap();
+    let elsewhere = s.history.commit_merge(files, [wanted[3]], None, Without::new(), &me(), "Elsewhere").unwrap();
     assert!(s.history.log_before(elsewhere, 3).unwrap().is_none());
 }
 
@@ -793,12 +793,12 @@ fn who_changed_a_file_is_who_made_the_change_not_who_pulled_it() {
     let commit = |parents: &[ObjectId], files: Files, author: &Author, message: &str| {
         let repo = s.history.existing().unwrap();
         let tree = repo.store(&plain(files)).unwrap();
-        repo.commit(tree, parents, author, message, &[]).unwrap()
+        repo.commit(tree, parents, author, message, &[], &[]).unwrap()
     };
     let one = s.commit(with("Old", "1"), &me(), SAVED).unwrap().id();
     let theirs = commit(&[one], with("New", "1"), &kit, "Kit's");
     let ours = s.commit(with("Old", "2"), &me(), SAVED).unwrap().id();
-    let both = s.history.commit_merge(with("New", "2"), [ours, theirs], None, &me(), "Pulled").unwrap();
+    let both = s.history.commit_merge(with("New", "2"), [ours, theirs], None, Without::new(), &me(), "Pulled").unwrap();
     s.history.existing().unwrap().point("refs/heads/main", both, Some(ours)).unwrap();
     let last = s.commit(with("New", "3"), &me(), SAVED).unwrap().id();
     let touched = s.history.touched("title", 9).unwrap();
@@ -822,7 +822,7 @@ fn what_was_undone_is_told_from_what_the_project_holds() {
     let s = setup();
     s.save("{}\n");
     let id = |n: u8| ObjectId::from_hex(format!("{n:040x}").as_bytes()).unwrap();
-    let brought = |before: Option<u8>| Brought { before: before.map(id), ..Brought::default() };
+    let brought = |before: Option<u8>| Brought { before: before.map(id), changes: 1, ..Brought::default() };
     let undone = |held: Option<u8>| -> Vec<ObjectId> {
         let pulls = s.history.pulls().unwrap();
         undone(&pulls, held.map(id)).into_iter().map(|pull| pull.to).collect()

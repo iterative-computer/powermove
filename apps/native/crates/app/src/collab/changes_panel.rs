@@ -1076,7 +1076,7 @@ mod tests {
         let history = versions.history();
         let from = history.head().unwrap().unwrap();
         let theirs = pm_model::shared_tree::split(&pm_model::json::parse(&titles("Theirs").to_string()).unwrap()).unwrap();
-        let to = history.commit_merge(theirs.files, [from], None, &Author::person(None), "Edit").unwrap();
+        let to = history.commit_merge(theirs.files, [from], None, Default::default(), &Author::person(None), "Edit").unwrap();
         history.note_pull(from, to, &Brought { changes: 1, ..Brought::default() }).unwrap();
         // It was undone, and a composition deleted since.
         let mut now = titles("Hello");

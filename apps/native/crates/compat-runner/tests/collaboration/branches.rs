@@ -1031,7 +1031,8 @@ fn a_merge_with_a_clash_asks_before_anything_changes() {
     // One undo takes it back, and Main is Main again.
     two.does(HistoryCall::Undo);
     assert_eq!(names(&two.project())["a"], "Main's");
-    assert!(matches!(two.merge("Short", "Main", &answers), Pulled::Nothing), "it was merged");
+    let again = two.merge("Short", "Main", &Answers::default());
+    assert!(matches!(again, Pulled::Ask(_)), "it isn't merged any more: {again:?}");
 }
 
 /// Two make a branch of one name, one of them before the project is shared.

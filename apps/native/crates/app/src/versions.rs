@@ -423,7 +423,7 @@ impl Versions {
         let still = self.open().ok().filter(|is| (is.snapshot.doc_id, is.revision()) == (now.0, now.1));
         still.and_then(|_| saved.insert((now, tree)).1)
     }
-    fn open(&self) -> Result<Arc<Published>, NoFrame> {
+    pub(crate) fn open(&self) -> Result<Arc<Published>, NoFrame> {
         let published = self.0.kernel.published(&self.0.project);
         published.ok_or_else(|| failed("The project was closed."))
     }

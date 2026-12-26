@@ -11,18 +11,18 @@ use pm_kernel::project_merge::Choice;
 use pm_project_history::BranchId;
 
 impl Desk {
-    fn called_now(&self) -> [String; 3] {
+    pub(super) fn called_now(&self) -> [String; 3] {
         let names = names(&self.project());
         ["a", "b", "c"].map(|id| names[id].clone())
     }
     /// Pulls, if there is anything.
-    fn catches_up(&self) {
+    pub(super) fn catches_up(&self) {
         let done = self.try_pull(&Answers::default());
         assert!(matches!(done, Pulled::Done(_) | Pulled::Nothing), "{done:?}");
     }
     /// Merges `from` into `into`, agreeing to what is asked first, and says
     /// what that was.
-    fn merges(&self, from: &str, into: &str) -> Vec<Question> {
+    pub(super) fn merges(&self, from: &str, into: &str) -> Vec<Question> {
         let (mut answers, mut asked) = (Answers::default(), vec![]);
         for _ in 0..4 {
             match self.merge(from, into, &answers) {
@@ -36,7 +36,7 @@ impl Desk {
         panic!("asked again and again: {asked:?}")
     }
     /// Has everyone's history start again from what is open.
-    fn starts_again(&self) {
+    pub(super) fn starts_again(&self) {
         self.catches_up();
         self.try_push(&Answers::default(), None);
         self.state();
@@ -44,7 +44,7 @@ impl Desk {
         self.state();
     }
 }
-fn three() -> [Value; 3] {
+pub(super) fn three() -> [Value; 3] {
     ["a", "b", "c"].map(|id| layer(id, None))
 }
 
@@ -346,7 +346,7 @@ fn a_branch_sent_again_after_a_restart_keeps_what_was_taken_back_on_it() {
 }
 
 /// Another Mac of Sam's, which has only what is shared.
-fn fresh(world: &World, sam: &MacAt, one: &Desk) -> (MacAt, Desk) {
+pub(super) fn fresh(world: &World, sam: &MacAt, one: &Desk) -> (MacAt, Desk) {
     let other = MacAt::new(world, &sam.1);
     let desk = other.fill(other.cloud().project(&one.link()).unwrap());
     desk.state();
@@ -537,12 +537,19 @@ impl Told {
     /// one step of each, if it has as many.
     fn removes(&mut self, mac: usize, branch: &BranchId, steps: [usize; 2]) {
         self.macs[mac].0.here.mac.save().unwrap();
+        let history = self.macs[mac].0.history();
+        let was = history.branches().unwrap().into_iter().find(|b| b.id == *branch).unwrap();
+        let own = was.cloud.is_none_or(|cloud| !history.holds(cloud, was.newest.id).unwrap());
         for (at, putting_back) in steps.into_iter().zip([false, true]) {
-            let desk = &mut self.macs[mac].0;
+            let (desk, places) = &mut self.macs[mac];
             let gone = |desk: &Desk| desk.shared(|shared| shared.removed_branches()).unwrap().into_iter().find(|b| b.id == *branch);
             let (file, removed) = (desk.file(), gone(desk));
             if putting_back && removed.is_none() {
                 break;
+            }
+            if putting_back && !own {
+                // It is back as the others have it.
+                places.remove(branch);
             }
             let ran = run(desk, What::Quit, at, None, |_| false, |shared| match &removed {
                 Some(removed) if putting_back => shared.restore_branch(removed),
@@ -632,7 +639,8 @@ impl Told {
         self.macs[mac].1.insert(to.clone(), there);
         self.check(mac);
     }
-    fn merge(&mut self, mac: usize, from: &BranchId, into: &BranchId) {
+    /// Whether there was anything to merge.
+    fn merge(&mut self, mac: usize, from: &BranchId, into: &BranchId) -> bool {
         let (source, target) = (self.newest(mac, from), self.newest(mac, into));
         self.says(mac, format!("merges {} into {}", &from.to_string()[..4], &into.to_string()[..4]));
         let mut answers = Answers::default();
@@ -648,17 +656,46 @@ impl Told {
             }
         };
         let now = both(target.now, source.all());
+        let merged = matches!(done, Pulled::Done(_));
         match done {
             Pulled::Done(_) => _ = self.macs[mac].1.insert(into.clone(), Place { now, ..target }),
             Pulled::Nothing => assert_eq!(now, target.now),
             other => panic!("{other:?}"),
         }
         self.check(mac);
+        merged
+    }
+    /// Undoes the merge just made there, which was `before` it: at once, or
+    /// once others could have it, and maybe redoes it.
+    fn unmerges(&mut self, mac: usize, before: Place, [pushed, sends, redoes]: [bool; 3]) {
+        if pushed {
+            self.push(mac);
+        }
+        let label = self.macs[mac].0.undo_label();
+        if !label.is_some_and(|label| label.starts_with("Merged ")) {
+            // It had to pull first.
+            return;
+        }
+        self.says(mac, format!("undoes the merge, pushed: {pushed}"));
+        self.macs[mac].0.does(HistoryCall::Undo);
+        let merged = std::mem::replace(self.place(mac), before);
+        self.check(mac);
+        if pushed || sends {
+            self.push(mac);
+        }
+        let label = self.macs[mac].0.undo_label();
+        if redoes && !label.is_some_and(|label| label.starts_with("Pulled ")) {
+            self.says(mac, "redoes it");
+            self.macs[mac].0.does(HistoryCall::Redo);
+            *self.place(mac) = merged;
+            self.check(mac);
+        }
     }
 }
 
 /// Three Macs of two people change names, take changes back, make branches,
-/// merge them either way, push, pull, undo pulls and start the history again.
+/// merge them either way, push, pull, undo pulls, undo and redo merges, and
+/// start the history again.
 /// Branches are taken away and put back, begin at old versions, and are at one
 /// version with others. After each step the project is what it should be, and
 /// in the end a Mac that has only what was sent brings all of it together:
@@ -718,8 +755,9 @@ fn whatever_people_do(seed: u64) {
             }
             15..20 => {
                 let (from, into) = (dice.of(&there).unwrap(), dice.of(&there).unwrap());
-                if from != into && told.newest(mac, &into).pulled.is_none() {
-                    told.merge(mac, &from, &into);
+                let before = told.newest(mac, &into);
+                if from != into && before.pulled.is_none() && told.merge(mac, &from, &into) && dice.below(2) == 0 {
+                    told.unmerges(mac, before, [0; 3].map(|_| dice.below(2) == 0));
                 }
             }
             20 => {
@@ -760,7 +798,10 @@ fn whatever_people_do(seed: u64) {
             }
             23 => {
                 let on = told.on(mac);
-                let others: Vec<_> = there.into_iter().filter(|id| *id != on && !id.is_main()).collect();
+                let mut others = told.macs[mac].0.history().branches().unwrap();
+                // A guest takes away only what they made.
+                others.retain(|b| b.id != on && !b.id.is_main() && (mac != 1 || b.made_by.as_deref() == Some("Ada")));
+                let others: Vec<_> = others.into_iter().map(|b| b.id).collect();
                 let Some(branch) = dice.of(&others) else { continue };
                 told.removes(mac, &branch, [1 + dice.below(9), 1 + dice.below(9)]);
             }
