@@ -275,6 +275,8 @@ thread_local! {
     static OPEN: RefCell<Option<Rc<RefCell<Sheet>>>> = const { RefCell::new(None) };
 }
 
+/// Under every way to sign in or up.
+pub(crate) const NEWS: &str = "We’ll email you about updates. Unsubscribe anytime.";
 /// The sheet's words and actions for the flow as it stands.
 fn sheet_frame(flow: &SignInFlow) -> Frame {
     // The registry's browser check is open: a quiet wait with Cancel.
@@ -359,6 +361,7 @@ fn sheet_frame(flow: &SignInFlow) -> Frame {
         error: flow.error.as_ref().map(|(message, _)| message.clone()),
         busy: flow.busy,
         buttons,
+        fine: (flow.stage == SignInStage::Email).then(|| NEWS.into()),
         default: default.map(str::to_owned),
         sign_in: Some(flow.frame()),
         ..Frame::default()
@@ -661,6 +664,7 @@ mod tests {
     fn the_sheet_names_each_step_and_its_actions() {
         let mut f = flow();
         let frame = sheet_frame(&f);
+        assert_eq!(frame.fine.as_deref(), Some(NEWS));
         assert_eq!(frame.title, "Sign in to Powermove");
         let ids: Vec<_> = frame.buttons.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(ids, ["continue", "google", "cancel"]);
@@ -669,6 +673,7 @@ mod tests {
         assert!(sheet_frame(&f).buttons[0].enabled);
         f.stage = SignInStage::Code;
         assert_eq!(sheet_frame(&f).title, "Check your email");
+        assert_eq!(sheet_frame(&f).fine, None);
         f.stage = SignInStage::Handle;
         assert_eq!(sheet_frame(&f).default.as_deref(), Some("choose"));
         f.stage = SignInStage::Done;

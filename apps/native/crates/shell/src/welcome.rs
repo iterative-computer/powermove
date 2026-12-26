@@ -141,6 +141,8 @@ pub struct Frame {
     pub details: Option<String>,
     pub error: Option<String>,
     pub note: Option<String>,
+    /// What signing in brings with it: the last line, under every way in.
+    pub fine: Option<String>,
     pub buttons: Vec<Button>,
     pub default: Option<String>,
     /// Centred, the title on its own lines, the button under it (the
