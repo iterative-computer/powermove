@@ -1253,6 +1253,11 @@ impl ZeroCopyOidn {
         })
     }
 
+    /// The filtered picture of the last frame.
+    pub(super) fn output(&self) -> &wgpu::Buffer {
+        self.output.as_ref().unwrap()
+    }
+
     fn make_frame_image(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some("oidn zero-copy frame"),
@@ -2820,6 +2825,10 @@ impl Renderer {
         self.oidn_zc.as_mut().unwrap().ensure_bound(
             w, h, q_int, use_guides, &self.device, &self.queue, &self.oidn_mtl,
         )?;
+        if stage != Stage::Filter {
+            let (moment, moments) = self.moment.unwrap_or((0, 1));
+            self.light_relief(moment, moments);
+        }
         if stage == Stage::Trace {
             self.exposure_photons = self.photons_emitted;
             if ic_timings {
@@ -2968,6 +2977,8 @@ impl Renderer {
         } else if let Some(zc) = self.oidn_zc.as_mut() {
             zc.temporal.previous_camera = None;
         }
+        // Last, so that no frame hands its own to the next.
+        self.restore_relief(self.oidn_zc.as_ref().unwrap().output(), self.exposure);
         // One pass adds the backdrop itself only where it also draws its floor.
         let mut backdrop = self.backdrop;
         if !self.film_holds_backdrop() && backdrop[3] > 0.5 {

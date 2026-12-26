@@ -1818,7 +1818,7 @@ fn light_sample_count()->u32 {
   return min(P.counts.x,1u);
 }
 fn light_selection_pdf(i:u32,p:vec3f)->f32 {
-  if(rig_lighting){return 1.;}
+  if(rig_lighting && P.counts.x<=8u){return 1.;}
   if(indirect_light_sampling){return indirect_light_pmf(i,p);}
   if(light_sample_count()>1u){return 1.;}
   if(!world_on()){return 1./max(f32(P.counts.x),1.);}
@@ -3659,6 +3659,17 @@ fn medium_rig() -> bool {
   return (mode() == 2u && P.counts.x > 8u && P.counts.x <= RIG_LIGHTS)
       || (mode() == 3u && !opaque_native && P.counts.x >= 4u && P.counts.x <= EXPORT_RIG_LIGHTS);
 }
+// Bounced light stops at the first lamp panel it meets, direct light passes
+// panels by. Where one lamp stands behind another, the two disagree, and how
+// they are weighed decides how much of the hidden lamp is seen. So weigh them
+// as a still does: by the odds of the light tree, which it uses above 8 lamps.
+fn rig_odds(i: u32, p: vec3f) -> f32 {
+  let was = rig_lighting;
+  rig_lighting = true;
+  let odds = light_selection_pdf(i, p);
+  rig_lighting = was;
+  return odds;
+}
 struct RigDraw { light: vec3f, dir: vec3f, dist: f32, shadowless: bool }
 fn draw_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> RigDraw {
   receiver_normal = n;
@@ -3701,7 +3712,8 @@ fn draw_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> RigDraw {
   if (s.pdf <= 0. || all(s.radiance <= vec3f(0.)) || (dot(n, s.dir) <= 0. && dot(cloth_normal(m, n), s.dir) <= 0. && !thin_leaf(m) && !is_hair(m))) { return RigDraw(); }
   let rp = eval_reflect_pdf(m, w, n, v, s.dir);
   let f = select(rp.total, rp.residual, photon_lighting);
-  let mis = select(1., s.pdf * s.pdf / (s.pdf * s.pdf + rp.pdf * rp.pdf), !shadowless(l));
+  let pl = s.pdf * rig_odds(lamp, p);
+  let mis = select(1., pl * pl / (pl * pl + rp.pdf * rp.pdf), !shadowless(l));
   return RigDraw(f * s.radiance * (mis / s.pdf) * (total / score), s.dir, s.dist, shadowless(l));
 }
 // A small lamp seen in a mirror from a rough floor lights a streak on it.
@@ -3866,7 +3878,8 @@ fn film_lamps(p: vec3f, n: vec3f, v: vec3f, m: Material) -> vec3f {
   if (s.pdf <= 0. || dot(n, s.dir) <= 0.) { return vec3f(0.); }
   let bounce = film_pdf(m, n, v, s.dir);
   // The reflected ray leaves lamps without shadows to this sample.
-  let mis = select(s.pdf * s.pdf / (s.pdf * s.pdf + bounce * bounce), 1., shadowless(chosen));
+  let pl = s.pdf * rig_odds(lamp, p);
+  let mis = select(pl * pl / (pl * pl + bounce * bounce), 1., shadowless(chosen));
   let light = s.radiance * (bounce * mis / s.pdf * total / score);
   if (dot(light, vec3f(.2126, .7152, .0722)) * P.env_zenith.w < 1e-4) { return vec3f(0.); }
   return light * lamp_visibility(chosen, p, s.dir, s.dist);
@@ -5338,7 +5351,32 @@ fn gi_record_miss(rd: vec3f, analytic_only: bool) {}
 fn gi_record_surface_hit(pos: vec3f, ng: vec3f, diffuse_like: bool) {}
 fn gi_finalize(rad: ptr<function, vec3f>) {}
 
+// A camera lens is a stack of thin coated layers, each mostly see-through. To
+// toss a coin at each leaves the few rays of a video pixel to agree by luck, and
+// neighbours that disagree about what is there look like detail to the
+// denoiser. One number, spread evenly over the rays of a pixel and over two by
+// two pixels, settles the whole stack: a layer takes its share of what the ones
+// before it let through, and the rest is stretched back over 0 to 1.
+var<private> veil: f32;
+// This pixel looks through a layer that shows.
+var<private> veiled: bool;
+fn passes_through(opacity: f32, primary: bool) -> bool {
+  let random = rnd();
+  if (mode() != 3u || !primary) { return random >= opacity; }
+  if (veil < 0.) {
+    let pixel = vec2u(cur_pixel_idx % P.dims.x, cur_pixel_idx / P.dims.x) & vec2u(1u);
+    let quarter = 2u * (pixel.x ^ pixel.y) + pixel.y;
+    // Not the golden ratio: camera_lobe steps by that.
+    veil = f32((quarter * 0x40000000u + 0x10000000u + sequence_index() * 0x6a09e667u) >> 8u) * (1. / 16777216.);
+  }
+  veiled = veiled || opacity > .02;
+  if (veil < opacity) { return false; }
+  veil = (veil - opacity) / (1. - opacity);
+  return true;
+}
+
 fn path(px: vec2f) -> Sample {
+  veil = -1.;
   receiver_energy = vec2f(0.);
   receiver_ray = vec3f(0.);
   var s = path_core(px);
@@ -5945,7 +5983,7 @@ fn path_core(px: vec2f)->Sample {
     if (spec_on(262144u) || spec2_on(1u)) { shading.tangent = tangent; }
     // Partly transparent surfaces: pass straight through with 1 − opacity.
     let front = dot(rd, sf.ng) < 0.0;
-    if ((spec_on(67108864u) && m.extra.z < 0.999 && rnd() >= m.extra.z) || (!front && ((u32(m.policy.y) & 4u) == 0u || is_hair(m)))) {
+    if ((spec_on(67108864u) && m.extra.z < 0.999 && passes_through(m.extra.z, primary)) || (!front && ((u32(m.policy.y) & 4u) == 0u || is_hair(m)))) {
       if (primary) { glow_see_through(spec_on(67108864u) && m.extra.z >= 0.5 && (front || (u32(m.policy.y) & 4u) != 0u)); }
       // Exiting the back wall of a cylindrical hair strand is a geometric pass-through,
       // not a physical scatter event; do not consume bounce depth.
@@ -6761,6 +6799,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   glow_start();
   var i = 0u;
   // The budget is the whole frame's; this moment draws its share of it.
+  veiled = false;
   while (i * shutter.moments < total_samples) {
     cur_sample_idx = i;
     let place = sequence_index();
@@ -6910,6 +6949,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
           }
         }
       }
+      if (veiled) { total_samples = max(total_samples, u32(ceil(each * 12.))); }
       if (refine > 0u) { total_samples = select(refine, max(16u, refine), opaque_native); }
       albedo_sum += sample_albedo;
       normal_sum += sample_normal;

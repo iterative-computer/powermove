@@ -42,6 +42,8 @@ pub use query::SurfacePick;
 mod metalfx;
 #[cfg(all(feature="oidn",target_os="macos"))]
 mod oidn_zero_copy;
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+mod surface_grain;
 #[cfg(all(feature="oidn",target_os="macos"))]
 pub use oidn_zero_copy::AdaptiveConfig;
 
@@ -2502,6 +2504,8 @@ pub struct Renderer {
     readback: wgpu::Buffer,
     f32_readback: std::cell::RefCell<Option<(u64, wgpu::Buffer)>>,
     scene_caps: u32,
+    /// Some material came with an imported model.
+    imported_models: bool,
     scene_caps2: u32,
     timeline_cap_hints: u32,
     aniso_tri_fraction: f32,
@@ -2580,6 +2584,8 @@ pub struct Renderer {
     last_adaptive: Option<(crate::environment::AdaptiveSampling, bool)>,
     pub budget_batch_samples: u32,
     shutter_guides: bool,
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    grain: Option<surface_grain::SurfaceGrain>,
     /// Use hardware ray tracing when the GPU has it (Apple M3 and later
     /// accelerate it; M1/M2 run Metal's ray queries in software).
     pub hardware_rt: bool,
@@ -2906,6 +2912,7 @@ impl Renderer {
             readback: buf("readback", 64, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             f32_readback: std::cell::RefCell::new(None),
             scene_caps: 0,
+            imported_models: false,
             scene_caps2: 0,
             timeline_cap_hints: 0,
             aniso_tri_fraction: 1.0,
@@ -2968,6 +2975,8 @@ impl Renderer {
             last_adaptive: None,
             budget_batch_samples: 4,
             shutter_guides: false,
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            grain: None,
             hardware_rt: true,
             rt,
             #[cfg(all(feature="metalfx",target_os="macos"))] metalfx:None,
@@ -4177,6 +4186,7 @@ impl Renderer {
     fn classify_scene(&mut self, scene: &Scene, prepared: &Prepared) {
         let counts = (self.material_tri_counts.len() == prepared.materials.len())
             .then_some(self.material_tri_counts.as_slice());
+        self.imported_models = prepared.materials.iter().any(|m| m.imported[5][3] > 0.5);
         self.scene_caps = compute_scene_caps_cached(
             prepared,
             self.light_count,
@@ -5709,6 +5719,13 @@ impl Renderer {
     pub fn set_adaptive_sampling_with_floor(&mut self, settings: crate::environment::AdaptiveSampling, explicit_floor: bool) {
         self.last_adaptive = Some((settings, explicit_floor));
         self.adaptive_enabled = settings.enabled;
+        // Past eight lamps each ray lights a surface from one of them. A pixel
+        // whose few rays have yet to draw a faint one looks finished without it,
+        // and the light of that lamp goes missing from whole areas.
+        let mut settings = settings;
+        if self.light_count > 8 {
+            settings.min_samples = settings.min_samples.max((4 * self.light_count).min(128));
+        }
         self.adaptive_floor = if settings.enabled { settings.min_samples } else { 0 };
         let row = 4 * self.light_count as u64 + 9 * self.instance_count as u64 + 5;
         if self.scene_buffers[3].size() >= (row + 1) * 16 {
@@ -6995,7 +7012,10 @@ impl Renderer {
         self.ensure_aovs(self.uses_hardware_rt());
         self.ensure_aov_buffer();
         let mut enc=self.device.create_command_encoder(&Default::default());
-        self.encode_guides(&mut enc,Some(index),false);self.queue.submit([enc.finish()]);self.wait();self.shutter_guides=true;
+        self.encode_guides(&mut enc,Some(index),false);self.queue.submit([enc.finish()]);
+        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        self.light_relief(index, 4);
+        self.wait();self.shutter_guides=true;
     }
 
     #[allow(clippy::type_complexity)]
@@ -7023,6 +7043,8 @@ impl Renderer {
         if (denoise.is_some() || gpu_filter.is_some()) && !self.shutter_guides {
             self.ensure_aovs(self.uses_hardware_rt());
             self.ensure_aov_buffer();
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            self.light_relief(0, 1);
         }
         let mut timings=PipelineTimings {gi_history_available:self.timings.gi_history_available,sample_mean:self.timings.sample_mean,sample_p95:self.timings.sample_p95,sample_statistics_ms:self.timings.sample_statistics_ms,trace_ms:self.timings.trace_ms,photon_setup_ms:self.timings.photon_setup_ms,trace_deferred:self.timings.trace_deferred,convergence_check_ms:self.timings.convergence_check_ms,..Default::default()};
         let (w, h) = (self.width, self.height);
@@ -7121,6 +7143,11 @@ impl Renderer {
                 self.queue.write_buffer(&self.display[0], 0, bytemuck::cast_slice(&color));
             }
             timings.denoise_ms=denoise_start.elapsed().as_secs_f64()*1000.;
+        }
+        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        if denoise.is_some() || gpu_filter.is_some() {
+            self.queue.submit([std::mem::replace(&mut enc, self.device.create_command_encoder(&Default::default())).finish()]);
+            self.restore_relief(&self.display[0], 1.);
         }
         let mut cur = 0;
         if self.live || self.quality_temporal {

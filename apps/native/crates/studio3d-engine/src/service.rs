@@ -940,12 +940,13 @@ impl StudioService {
         if instant_cycles && !combined_all && outputs.len() != 1 {
             // A video frame can also hand over its background separately,
             // e.g. when text or an adjustment layer sits between it and the
-            // models. Cities keep the several times faster temporal path, and
-            // an adaptive frame has no void mask to split it by.
+            // models. How many lights or triangles there are makes no
+            // difference: the temporal path is smaller than the frame and drags
+            // reflections behind a turning model. An adaptive frame has no void
+            // mask to split it by.
             instant_cycles = source.is_video_sequence()
                 && !strict_sampling
                 && failures.is_empty()
-                && !heavy
                 && owns_only_background(&outputs, extracted.layers.len())
                 && (separate_backdrop || outputs.len() == 2);
         }
@@ -1619,7 +1620,9 @@ impl StudioService {
                 self.renderer.as_mut().unwrap().resize(width, height)?;
             }
             let q = quality.unwrap();
-            let bounces = native_bounces(q, preview_final, heavy, moving || sequence_export);
+            // An export keeps them all: a lens is a stack of clear layers, and
+            // each takes one from the light behind it.
+            let bounces = native_bounces(q, preview_final, heavy, moving && !sequence_export);
             let salt = match tier {
                 Tier::Final { salt, .. } => salt,
                 _ => 0,

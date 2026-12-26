@@ -2474,12 +2474,17 @@ fn grouped_models_preserve_separate_world_and_individual_mask_requests() {
 fn native_video_hands_over_its_background_without_changing_the_frame() {
     use pm_studio3d_engine::extract::{AuxiliaryLayer, FinalQuality};
     use pm_studio::strategy::Path;
-    struct Film { inner: BackdropSource, owner: &'static str, shadow_lens: bool, single: bool, strict: bool }
+    struct Film { inner: BackdropSource, owner: &'static str, shadow_lens: bool, single: bool, strict: bool, lamps: usize }
     impl SceneSource for Film {
         fn is_video_sequence(&self) -> bool { true }
         fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
             let mut input = self.inner.scene(req)?;
             if self.single { input.instances.truncate(1); }
+            for k in 0..self.lamps {
+                input.scene.lights.push(pm_studio::scene::Softbox::aimed(
+                    Vec3::ZERO, k as f32 * 30., 40., 6., 0.6, 0.6, Vec3::splat(0.4),
+                ));
+            }
             if self.shadow_lens {
                 input.scene.shadow_catcher = true;
                 input.scene.camera = Camera::lens(v3(0., 0.4, 5.), Vec3::ZERO, 32., 1.4);
@@ -2505,12 +2510,14 @@ fn native_video_hands_over_its_background_without_changing_the_frame() {
     }
     let tier = Tier::Final { samples: 16, salt: 1, denoise: Denoise::Oidn };
     let req = SceneRequest { width: 320, height: 180, ..request() };
-    for (owner, shadow_lens, single) in [
-        ("sky", false, false), ("sky", true, false), ("sky", false, true), ("left", false, false), ("", false, false),
+    // A dozen lamps, as around a product, take the same path as one.
+    for (owner, shadow_lens, single, lamps) in [
+        ("sky", false, false, 0), ("sky", true, false, 0), ("sky", false, true, 0), ("left", false, false, 0),
+        ("", false, false, 0), ("sky", false, false, 12), ("", false, true, 12),
     ] {
         let source = Film {
             inner: BackdropSource { source: Source::new(), owners: vec!["sky".into()] },
-            owner, shadow_lens, single, strict: false,
+            owner, shadow_lens, single, strict: false, lamps,
         };
         let models: &[&str] = if single { &["left"] } else { &["left", "right"] };
         let mut whole = StudioService::for_image_comparison();
@@ -2553,7 +2560,7 @@ fn native_video_hands_over_its_background_without_changing_the_frame() {
     // background must still arrive on its own, not inside the models' layer.
     let source = Film {
         inner: BackdropSource { source: Source::new(), owners: vec!["sky".into()] },
-        owner: "sky", shadow_lens: false, single: false, strict: true,
+        owner: "sky", shadow_lens: false, single: false, strict: true, lamps: 0,
     };
     let mut service = StudioService::for_image_comparison();
     let parts = service.render_bottom_up_combined(&source, req, tier, &["left", "right"]).unwrap();
