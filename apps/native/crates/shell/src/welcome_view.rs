@@ -1548,6 +1548,7 @@ impl WelcomeView {
                     })),
             );
         }
+        actions = actions.children(self.fine_line());
         let left = div()
             .absolute()
             .left_0()
@@ -1630,6 +1631,22 @@ impl WelcomeView {
             .child(left)
             .child(right)
             .child(actions)
+    }
+    /// The frame's `fine`, under the links: last, so it moves nothing.
+    fn fine_line(&self) -> Option<Stateful<Div>> {
+        let fine = self.frame.fine.clone()?;
+        Some(
+            div()
+                .id("welcome-fine")
+                .debug_selector(|| "welcome-fine".into())
+                .role(Role::Label)
+                .aria_label(fine.clone())
+                .mt(px(12.))
+                .text_size(px(ts().sm))
+                .text_color(rgb(self.tokens.colors.secondary))
+                .text_center()
+                .child(fine),
+        )
     }
     /// The sign-in sheet, one column 32 pt in from its edges: the Powermove
     /// tile, the title and one line; Continue with Google first, "or",
@@ -1873,6 +1890,7 @@ impl WelcomeView {
                     .items_center()
                     .child(column)
                     .child(foot)
+                    .children(self.fine_line())
                     .child(measure),
             )
     }

@@ -1336,6 +1336,7 @@ fn sign_in_frame(s: &SignInFlow, powermove: Option<&str>, frame: &mut Frame) {
         frame.line = line;
         frame.note = (s.stage == SignInStage::Email)
             .then(|| "Already have an account? Use the same email.".into());
+        frame.fine = (s.stage == SignInStage::Email).then(|| crate::sign_in::NEWS.into());
         frame.error = s.error.as_ref().map(|(message, _)| message.clone());
         frame.busy = s.busy;
         let browser = s.stage == SignInStage::Browser;
