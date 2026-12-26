@@ -2,14 +2,14 @@ import { expect, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
 import { createApp } from '../src/app';
 import type { Data } from '../src/db/client';
-import { createAuth } from '../src/auth';
 import { session } from '../src/db/auth-schema';
-import { publishers } from '../src/db/schema';
+import { personKeys, publishers } from '../src/db/schema';
 import { changeAt, changed, telling, tellingAfter } from '../src/live';
 import { PER_ACCOUNT, PER_SESSION } from '../src/live-object';
 import { stack, subscribe } from './billing-helpers';
 import { withData } from './db';
 import { FakeLive, type Line } from './live';
+import { signInAgain } from './helpers';
 import { mac } from './people-helpers';
 import { commitOf, pushed, settings, studio, type Studio } from './sync-fixture';
 
@@ -28,8 +28,8 @@ async function scene(data: Data) {
   const heard = async (...lines: Line[]) => { await s.done(); return lines.map((line) => line.heard().sort((a, b) => JSON.stringify(a) < JSON.stringify(b) ? -1 : 1)); };
   /** The same account on another Mac. */
   const again = async (who: Who) => {
-    const made = await (await createAuth(data, s.env).$context).internalAdapter.createSession(who.id), Authorization = `Bearer ${made.token}`;
-    return { ...who, request: (method: string, path: string, body?: unknown, more?: Record<string, string>) => who.request(method, path, body, { Authorization, ...more }) } as Who;
+    const { headers } = await signInAgain(data, s.env, who.id);
+    return { ...who, request: (method: string, path: string, body?: unknown, more?: Record<string, string>) => who.request(method, path, body, { ...headers, ...more }) } as Who;
   };
   return { s, live, open, heard, again };
 }
@@ -84,6 +84,17 @@ test('signing out closes that Mac’s line and no other; signed out there is non
   await pushed(s.owner, s.other, null, await commitOf({ 'a.txt': 'one' }));
   expect(await heard(other, third)).toEqual([[], [project(s.other)]]);
   expect(other.closed).toBe(4401);
+}));
+
+test('a Mac that is removed has its line closed, and the others hear of it', () => withData(async (data) => {
+  const { s, open, heard, again } = await scene(data), laptop = await again(s.owner), key = await mac();
+  const [here, lost] = [await open(s.owner), await open(laptop)];
+  const added = await (await laptop.request('POST', '/v2/person/keys', { name: 'Laptop', publicKey: key.publicKey, syncKey: key.syncKey })).json() as { id: string; fingerprint: string };
+  await data.db.update(personKeys).set({ usableAt: new Date(Date.now() - 1000) }).where(eq(personKeys.id, added.id));
+  await heard(here, lost);
+  expect((await s.owner.signed('remove_mac', { keyId: added.id, fingerprint: added.fingerprint }, 'DELETE', `/v2/person/keys/${added.id}`)).status).toBe(204);
+  expect(await heard(here, lost)).toEqual([[you], []]);
+  expect([here.closed, lost.closed]).toEqual([null, 4401]);
 }));
 
 test('a deleted account’s lines are closed, and whoever it worked with hears of it', () => withData(async (data) => {
