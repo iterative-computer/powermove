@@ -9411,10 +9411,6 @@ impl TimelineSurface {
             }
         }
         let another = (&self.review.came, self.review.since) != (&review.came, review.since);
-        if self.review.sent != review.sent {
-            // Its button says what undoing it does now.
-            self.glass_bar = None;
-        }
         if review.is_empty() || another {
             let waited = self.awaits_step();
             (self.review_step, self.review_said, self.review_went) = (None, None, None);
@@ -10112,9 +10108,6 @@ impl TimelineSurface {
                     }
                 });
                 let height = bar.read(cx).height();
-                if !help.is_empty() {
-                    bar.read(cx).set_help(3, help);
-                }
                 self.glass_bar = Some((bar, pressed, height));
             }
             let bar = self.glass_bar.as_ref()?.0.clone();
@@ -10123,6 +10116,11 @@ impl TimelineSurface {
             bar.update(cx, |b, _| {
                 b.set_ground(ground);
                 if !going {
+                    // What undoing it does changes once it is pushed.
+                    b.set_title(3, undo);
+                    if !help.is_empty() {
+                        b.set_help(3, help);
+                    }
                     b.set_label(&summary);
                     b.set_status(if faces.is_empty() { Lead::None } else { Lead::Faces(faces) }, None, false);
                     b.set_tail(&tail, quiet);

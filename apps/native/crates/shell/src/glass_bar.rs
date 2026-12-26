@@ -477,6 +477,24 @@ impl Capsule {
         (width, height)
     }
 
+    /// Titles the button at `index`, which stands as wide as its title; the
+    /// ones after it make room. False when it says that already.
+    pub(crate) fn set_title(&self, index: usize, title: &str) -> bool {
+        let title = NSString::from_str(title);
+        let Some(button) = self.button(index).filter(|b| b.title() != title) else { return false };
+        button.setTitle(&title);
+        let before = button.frame().size;
+        button.sizeToFit();
+        let more = button.frame().size.width - before.width;
+        for after in (index + 1..).map_while(|i| self.button(i)) {
+            let at = after.frame().origin;
+            after.setFrameOrigin(NSPoint::new(at.x + more, at.y));
+        }
+        let row = self.controls.frame().size;
+        self.controls.setFrameSize(NSSize::new(row.width + more, row.height));
+        true
+    }
+
     /// The button at `index` (its tag).
     pub(crate) fn button(&self, index: usize) -> Option<Retained<NSButton>> {
         self.controls
@@ -614,6 +632,14 @@ impl GlassBar {
         self.capsule.hold = widest.min(most).min(within - self.capsule.around()).max(FADE * 3.);
         self.all = (all, within);
         self.size = self.capsule.layout(!self.text.1.is_empty(), self.room);
+    }
+    /// The title of the button at `index`; the capsule fits it.
+    pub fn set_title(&mut self, index: usize, title: &str) {
+        if self.capsule.set_title(index, title) {
+            // There is less or more room for the rest.
+            self.all = Default::default();
+            self.size = self.capsule.layout(!self.text.1.is_empty(), self.room);
+        }
     }
     /// What the button at `index` does, in words.
     pub fn set_help(&self, index: usize, help: &str) {

@@ -33,6 +33,8 @@ fn main() {
         "the glass bar's label, symbols and titles must centre in it: {offsets:?}"
     );
     println!("glass bar centring: {offsets:?}");
+    let [changed, made] = pm_shell::glass_bar_retitled(mtm);
+    assert_eq!(changed, made, "a button that says something else stands as if it always had");
     pm_shell::probe_toolbar_source(mtm, capture_dir.as_deref());
     println!("toolbar_tools: ok");
 }
