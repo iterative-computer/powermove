@@ -325,7 +325,7 @@ pub fn extension_versions(project: &OpenProject, args: &Value) -> Result<Value, 
 fn extension_listed(entries: Vec<Entry>, older: bool) -> Listed {
     Listed {
         title: "Versions of Extensions".into(),
-        text: "Use an earlier version in this project only. Changes to the extension don’t reach the project from then on, until you choose Use the Newest in Settings › Extensions.".into(),
+        text: "Use an earlier version in this project only. Changes to the extension don’t reach the project from then on, until you choose Use the Newest in Settings › Mods & Extensions.".into(),
         entries,
         older,
         back: "Use Here",

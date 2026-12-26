@@ -174,7 +174,7 @@ fn back_sheet(back: &Back, tokens: &pm_design::Tokens) -> Sheet {
             n => (format!("{n} extensions"), "were"),
         };
         let note = format!(
-            "{names} {were} different then. Only this project goes back to it, until you choose Use the Newest in Settings › Extensions."
+            "{names} {were} different then. Only this project goes back to it, until you choose Use the Newest in Settings › Mods & Extensions."
         );
         sheet.note(&note, &note, c.muted);
     }
