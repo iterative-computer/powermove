@@ -1439,7 +1439,8 @@ fn build(view: &View, t: &Tokens) -> NSSize {
     };
     let two = spec.sides.len() > 1;
     let (width, bottom) = if spec.entries.is_empty() {
-        let w = if two { width(t, false) } else { list + pad * 2. };
+        // One picture is narrow, but its heading still says who gets it.
+        let w = if two { width(t, false) } else { (list * 1.25).round() };
         compared(shadow, w, kept.first().copied())
     } else {
         let l = card(shadow, list);

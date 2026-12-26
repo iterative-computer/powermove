@@ -172,6 +172,8 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
       })),
       accountName: model.publication.accountName,
       accountEmail: model.publication.accountEmail,
+      // The app draws it; a new one is told as a new name is.
+      accountAvatar: model.publication.accountAvatar,
       active: model.active,
       query: model.query,
     };
