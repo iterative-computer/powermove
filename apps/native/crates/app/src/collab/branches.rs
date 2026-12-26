@@ -41,7 +41,7 @@ struct One {
     two: Compared,
     /// The name of the branch that is open, where it is compared with that.
     against: Option<String>,
-    /// Where what it has that Main doesn't is seen best.
+    /// Where what it has that Main doesn't is seen best, or its last change.
     seen: Option<(String, f64)>,
     /// How much it has that Main doesn't.
     new: usize,
@@ -195,6 +195,13 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
                 return Ok(one);
             }
         }
+        let last = match one.branch.newest.parent.map(State::Version) {
+            Some(was) => versions.changes(&was, &is).map(|changes| Some((mine(changes), was))),
+            None => Ok(None),
+        };
+        if let (None, Ok(Some((items, _)))) = (&one.seen, &last) {
+            one.seen = best_seen(&sorted(items.clone()));
+        }
         if let Some(open) = open.clone().filter(|_| !one.branch.current) {
             let items = mine(versions.changes(&State::Open, &is)?);
             let was = (!items.is_empty()).then_some(State::Open);
@@ -202,13 +209,8 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
             one.two.read([was, Some(is)], items);
             return Ok(one);
         }
-        match one.branch.newest.parent.map(State::Version) {
-            Some(was) => {
-                let items = mine(versions.changes(&was, &is)?);
-                one.two.read([Some(was), Some(is)], items);
-            }
-            None => one.two.read([None, Some(is)], vec![]),
-        }
+        let (items, was) = last?.map_or((vec![], None), |(items, was)| (items, Some(was)));
+        one.two.read([was, Some(is)], items);
         Ok(one)
     };
     all.into_iter().map(one).collect()
