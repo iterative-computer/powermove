@@ -107,6 +107,7 @@ mod looks;
 mod frame_facts;
 #[path = "surfaces/library.rs"]
 mod library_surface;
+mod live;
 mod lifecycle;
 mod mcp;
 mod mcp_extensions;
@@ -875,6 +876,7 @@ fn main() -> Result<()> {
                 sharing::init(cx);
                 collab::renders::init(cx);
                 library_sync::init(entity.read(cx).kernel.clone(), cx);
+                live::init(cx);
                 let opening = entry::take_for_new_window(cx)
                     .or_else(|| launch.take().map(entry::Pending::File));
                 entity.update(cx, |v, cx| v.initialize(opening, cx));

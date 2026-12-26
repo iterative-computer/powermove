@@ -965,6 +965,46 @@ fn open_as(
         true
     })
 }
+/// Says when the Mac woke, and when it is on another network or on none.
+pub fn moved() -> async_channel::Receiver<()> {
+    use std::ffi::c_void;
+    #[link(name = "Network", kind = "framework")]
+    unsafe extern "C" {
+        fn nw_path_monitor_create() -> *mut c_void;
+        fn nw_path_monitor_set_queue(monitor: *mut c_void, queue: *mut c_void);
+        fn nw_path_monitor_set_update_handler(monitor: *mut c_void, handler: &block2::DynBlock<dyn Fn(*mut c_void)>);
+        fn nw_path_monitor_start(monitor: *mut c_void);
+        fn dispatch_get_global_queue(class: isize, flags: usize) -> *mut c_void;
+    }
+    let (tx, rx) = async_channel::unbounded();
+    let woke = tx.clone();
+    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| drop(woke.try_send(())));
+    // SAFETY: a notification name constant; the observer lives for the process.
+    let token = unsafe {
+        NSWorkspace::sharedWorkspace().notificationCenter().addObserverForName_object_queue_usingBlock(
+            Some(objc2_app_kit::NSWorkspaceDidWakeNotification),
+            None,
+            None,
+            &block,
+        )
+    };
+    std::mem::forget(token);
+    // What it says first is how things are.
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let block = block2::RcBlock::new(move |_: *mut c_void| {
+        if !first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let _ = tx.try_send(());
+        }
+    });
+    // SAFETY: the monitor copies the block, and lives for the process.
+    unsafe {
+        let monitor = nw_path_monitor_create();
+        nw_path_monitor_set_queue(monitor, dispatch_get_global_queue(0, 0));
+        nw_path_monitor_set_update_handler(monitor, &block);
+        nw_path_monitor_start(monitor);
+    }
+    rx
+}
 /// Selects `path` in Finder.
 pub fn reveal(path: &std::path::Path) {
     objc2::rc::autoreleasepool(|_| {

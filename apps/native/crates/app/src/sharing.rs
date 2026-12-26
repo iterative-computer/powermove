@@ -44,8 +44,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How often an open shared project is looked at while the app is in front.
-const LOOK: Duration = Duration::from_secs(120);
 /// Clicking between windows doesn't ask the cloud each time.
 const SOON: Duration = Duration::from_secs(10);
 
@@ -360,17 +358,6 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
-    cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(LOOK).await;
-            cx.update(|cx| {
-                if cx.active_window().is_some() {
-                    look_at_all(cx);
-                }
-            });
-        }
-    })
-    .detach();
 }
 /// The app came to the front, or a project opened.
 pub fn look_at_all(cx: &mut App) {
@@ -583,6 +570,7 @@ impl Controller {
                     this.sync.arriving = false;
                     this.shared_done(ask, done, cx);
                     this.bring_rest(cx);
+                    this.look_if_changed(cx);
                 }
                 cx.notify();
             });
@@ -599,8 +587,16 @@ impl Controller {
         self.sharing_changed(cx);
         if !next.is_some_and(|ask| self.share(ask, cx)) {
             self.bring_rest(cx);
+            self.look_if_changed(cx);
         }
         cx.notify();
+    }
+    /// What ran is over: whether something changed that it didn't see.
+    fn look_if_changed(&mut self, cx: &mut Context<Self>) {
+        let status = self.sharing_name().and_then(|name| cx.global_mut::<Sharing>().projects.get_mut(&name));
+        if status.is_some_and(|status| status.running.is_none() && std::mem::take(&mut status.again)) {
+            self.look_again(cx);
+        }
     }
     /// Brings the whole files the open project so far plays small copies of.
     pub(crate) fn bring_rest(&mut self, cx: &mut Context<Self>) {
@@ -823,7 +819,7 @@ impl Controller {
     pub(crate) fn look_again(&mut self, cx: &mut Context<Self>) {
         let name = self.sharing_name();
         if let Some(status) = name.and_then(|name| cx.global_mut::<Sharing>().projects.get_mut(&name)) {
-            (status.looked, status.again) = (None, status.looking);
+            (status.looked, status.again) = (None, status.looking || status.running.is_some());
         }
         self.look_at_sharing(cx);
     }

@@ -78,9 +78,6 @@ const FILE: &str = "workspaces.json";
 /// How long what was read stands before Home or the app coming forward asks
 /// again.
 const FRESH: Duration = Duration::from_secs(30);
-/// How often who shares projects is asked for in the background: somebody may
-/// wait for them.
-const LOOK: Duration = Duration::from_secs(120);
 
 /// What the cloud says of the person's workspaces, all at once.
 #[derive(Clone, Debug, Default)]
@@ -164,21 +161,6 @@ pub fn init(profile: &std::path::Path, cx: &mut App) {
     crate::cloud::on_change(cx, account_changed);
     let who = crate::cloud::identity(cx);
     account_changed(who, cx);
-    cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(LOOK).await;
-            cx.update(|cx| {
-                let shares = |c: &Collab| {
-                    let mut all = c.lists.iter().flat_map(|lists| &lists.workspaces);
-                    !c.scope.shared.is_empty() || all.any(|w| w.members > 1)
-                };
-                if cx.try_global::<Collab>().is_some_and(shares) {
-                    refresh_if_old(cx);
-                }
-            });
-        }
-    })
-    .detach();
 }
 fn account_changed(who: Option<String>, cx: &mut App) {
     let collab = cx.global_mut::<Collab>();
