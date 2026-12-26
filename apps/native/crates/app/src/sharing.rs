@@ -1191,6 +1191,16 @@ fn serve_agents(cx: &mut App) {
     .detach();
 }
 
+/// Whether a quit came in the middle of a pull, a merge or a switch of the
+/// project in the file at `path`. The project was saved before it began: what
+/// isn't saved is the step itself, which goes on once the project is open.
+pub(crate) fn left_halfway(profile: &std::path::Path, path: &std::path::Path) -> bool {
+    pm_project_history::pull::unfinished(profile).iter().any(|history| {
+        let its = history.sidecar().is_ok_and(|kept| kept.file.is_some_and(|file| file.path == path));
+        its && history.pull().is_ok_and(|pull| pull.is_some_and(|pull| !pull.stuck()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,6 +1221,19 @@ mod tests {
             guests_changes: vec![],
             blocked: vec![],
         }
+    }
+    #[test]
+    fn a_step_a_quit_cut_short_is_known_by_the_projects_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_actor, versions) = crate::versions::tests::opened(dir.path(), &crate::versions::tests::titles("Hello"));
+        let (profile, file, history) = (dir.path().join("profile"), dir.path().join("Titles.pmv"), versions.history());
+        assert!(!left_halfway(&profile, &file));
+        let head = history.head().unwrap().unwrap();
+        history.stage().unwrap().ready(head, None, "Switched to Main", Default::default(), serde_json::json!({})).unwrap();
+        assert!(left_halfway(&profile, &file));
+        assert!(!left_halfway(&profile, &dir.path().join("Other.pmv")));
+        history.set_aside().unwrap();
+        assert!(!left_halfway(&profile, &file));
     }
     /// An edit is something to push from the moment it is saved, and stays so
     /// when a look that began before it comes back without it.

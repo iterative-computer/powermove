@@ -3820,6 +3820,16 @@ impl Controller {
                     }
                     r
                 });
+                // A pull, a merge or a switch it quit in is no edit to ask about.
+                let whole = matches!(reply, ShellReply::RecoveryRequired { recovery: RecoveryResult::Recovered { truncated: false }, .. });
+                let profile = this.update(cx, |v, _| v.profile.clone()).ok();
+                let halfway = match (profile, path.clone()) {
+                    (Some(profile), Some(path)) if whole => {
+                        let look = move || crate::sharing::left_halfway(&profile, &path);
+                        cx.background_executor().spawn(async move { look() }).await
+                    }
+                    _ => false,
+                };
                 if let Some(recovery) = recovery {
                     let ticket = match reply {
                         ShellReply::RecoveryRequired { ticket, .. } => ticket.clone(),
@@ -3856,7 +3866,7 @@ impl Controller {
                         // the affected project stays strictly protected.
                         v.mcp.mark_window_recovering(window_key, project_id.clone(), name.clone());
                         // Mark the project while its question waits for the front.
-                        let hidden = !v.host.borrow().window.isKeyWindow();
+                        let hidden = !halfway && !v.host.borrow().window.isKeyWindow();
                         if hidden {
                             v.host.borrow().set_attention(true);
                         }
@@ -3864,8 +3874,8 @@ impl Controller {
                         // runs on an isolated profile, `PM_NATIVE_AUTO_RECOVER=1`)
                         // answer Recover themselves: nothing is lost and no one
                         // has to be at the window. Release builds always ask.
-                        let auto = cfg!(debug_assertions)
-                            && std::env::var_os("PM_NATIVE_AUTO_RECOVER").is_some()
+                        let unattended = cfg!(debug_assertions) && std::env::var_os("PM_NATIVE_AUTO_RECOVER").is_some();
+                        let auto = (halfway || unattended)
                             && recovery
                                 .alert
                                 .buttons
