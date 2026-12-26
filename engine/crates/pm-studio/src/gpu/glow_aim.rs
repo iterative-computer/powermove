@@ -59,7 +59,7 @@ impl Renderer {
         }
         let device = &self.device;
         let (pipelines, layout, params) = self.glow_aim.pass.get_or_insert_with(|| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
                 label: Some("glow-aim.wgsl"),
                 source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/glow-aim.wgsl").into()),
             });

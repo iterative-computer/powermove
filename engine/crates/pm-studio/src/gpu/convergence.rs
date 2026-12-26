@@ -12,7 +12,7 @@ impl Renderer {
     pub(super) fn max_sample_count(&mut self)->u32 {
         let probe=self.convergence_probe.get_or_insert_with(|| {
             let layout=self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("Studio sample maximum"),entries:&[uniform(0),storage(1,true),storage(2,false)]});
-            let module=self.device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("sample-max.wgsl"),source:wgpu::ShaderSource::Wgsl(include_str!("../shaders/sample-max.wgsl").into())});
+            let module=super::own_kernel(&self.device, wgpu::ShaderModuleDescriptor{label:Some("sample-max.wgsl"),source:wgpu::ShaderSource::Wgsl(include_str!("../shaders/sample-max.wgsl").into())});
             let pipeline=self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("Studio sample maximum"),layout:Some(&self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&layout)],immediate_size:0})),module:&module,entry_point:Some("main"),compilation_options:Default::default(),cache:None});
             let dims=self.device.create_buffer(&wgpu::BufferDescriptor{label:None,size:16,usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
             let result=self.device.create_buffer(&wgpu::BufferDescriptor{label:None,size:4,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});

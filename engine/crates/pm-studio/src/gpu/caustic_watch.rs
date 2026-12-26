@@ -228,7 +228,7 @@ impl Pass {
                 entry(2, wgpu::BufferBindingType::Storage { read_only: false }),
             ],
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("caustic-watch.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/caustic-watch.wgsl").into()),
         });

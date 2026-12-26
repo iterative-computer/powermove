@@ -151,7 +151,7 @@ impl Compaction {
             label: Some("studio compact read"),
             entries: &[storage(0, true), storage(1, true)],
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("compact.wgsl"),
             source: wgpu::ShaderSource::Wgsl(concat!(
                 include_str!("../shaders/queue-grid.wgsl"),
@@ -309,7 +309,7 @@ impl Compaction {
         trace_layout: &wgpu::BindGroupLayout,
     ) -> &wgpu::ComputePipeline {
         if self.sw_trace.is_none() {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
                 label: Some("trace sw compact"),
                 source: wgpu::ShaderSource::Wgsl(
                     format!("{}\n{COMPACT_SW_ENTRY}{COMPACT_MAIN}", trace_source()).into(),

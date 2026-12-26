@@ -20,6 +20,7 @@ mod mirrors;
 #[cfg(any(feature = "metalfx", feature = "oidn"))]
 #[cfg(target_os = "macos")]
 mod motion;
+mod pass_times;
 #[cfg_attr(not(all(feature = "metalfx", target_os = "macos")), allow(dead_code))]
 mod caustic_watch;
 pub use caustic_watch::Cadence;
@@ -152,8 +153,7 @@ fn intersect_masked(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool, ma
   var h = Hit(tmax, -1, vec2f(0.0), 0u);
   if (arrayLength(&pos) < 3u || P.opts.z == 0u) { return h; }
   var rq: ray_query;
-  var flags = RAY_FLAG_FORCE_OPAQUE;
-  if (any) { flags |= RAY_FLAG_TERMINATE_ON_FIRST_HIT; }
+  let flags = RAY_FLAG_FORCE_OPAQUE | select(0u, RAY_FLAG_TERMINATE_ON_FIRST_HIT, any);
   rayQueryInitialize(&rq, tlas, RayDesc(flags, mask, minimum, tmax, ro, rd));
   rayQueryProceed(&rq);
   let x = rayQueryGetCommittedIntersection(&rq);
@@ -161,6 +161,20 @@ fn intersect_masked(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool, ma
   return Hit(x.t, i32(x.primitive_index + x.instance_custom_data), x.barycentrics, x.instance_index);
 }
 "#;
+
+/// A kernel of Studio's own. Every read stays inside its buffer, as in any shader
+/// wgpu makes. Two guards are left out: the one that counts a loop's turns, and
+/// the one that asks whether each ray query was begun and stepped. Without the
+/// second, Metal traces a ray with one intersector call
+/// (`third_party/naga/POWERMOVE.md`).
+fn own_kernel(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
+    let mut checks = wgpu::ShaderRuntimeChecks::checked();
+    checks.force_loop_bounding = false;
+    checks.ray_query_initialization_tracking = false;
+    // SAFETY: only Studio's fixed sources come here. Their loops all end, and
+    // every ray query is begun and stepped before it is read.
+    unsafe { device.create_shader_module_trusted(desc, checks) }
+}
 
 const TRACE_WGSL: &str = concat!(
     include_str!("shaders/trace.wgsl"),
@@ -1566,7 +1580,7 @@ fn directions(@builtin(local_invocation_index) i: u32) {
   accum[i] = vec4f(f32(value >> 16u), f32(value & 65535u), 0., 0.);
 }
 "#;
-        let module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = own_kernel(&r.device, wgpu::ShaderModuleDescriptor {
             label: Some("Sobol directions"),
             source: wgpu::ShaderSource::Wgsl(format!("{TRACE_WGSL}\n{source}").into()),
         });
@@ -1717,7 +1731,7 @@ fn verify_floor(@builtin(global_invocation_id) g: vec3u) {
   }
 }
 "#;
-        let module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = own_kernel(&r.device, wgpu::ShaderModuleDescriptor {
             label: Some("photon grid round trip"),
             source: wgpu::ShaderSource::Wgsl(format!("{TRACE_WGSL}\n{source}").into()),
         });
@@ -2668,7 +2682,7 @@ fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
 }
 /// Names a compute pass in Instruments and Xcode's GPU captures.
 fn named_pass(label: &'static str) -> wgpu::ComputePassDescriptor<'static> {
-    wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None }
+    wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: pass_times::writes(label) }
 }
 fn uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -2716,7 +2730,8 @@ impl Renderer {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("pm-studio"),
             required_limits: limits,
-            required_features: if rt_ok { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() },
+            required_features: (adapter.features() & wgpu::Features::TIMESTAMP_QUERY)
+                | if rt_ok { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() },
             // SAFETY: ray queries are wgpu's experimental feature; Studio only
             // traces opaque triangles through one instance, the tested path.
             experimental_features: if rt_ok { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
@@ -2745,6 +2760,7 @@ impl Renderer {
     /// tracing unless the device was created with ray queries (`rt`).
     pub fn with_device(device: wgpu::Device, queue: wgpu::Queue, adapter: String, rt_ok: bool, width: u32, height: u32) -> Result<Renderer, String> {
         crate::validation::target_bytes(width,height,u64::from(device.limits().max_storage_buffer_binding_size))?;
+        pass_times::begin(&device, &queue);
         let rt_ok = rt_ok && device.limits().max_storage_buffers_per_shader_stage >= 14;
         if device.limits().max_storage_buffers_per_shader_stage < 10 {
             return Err("Studio needs 10 storage buffers per shader stage".into());
@@ -2795,7 +2811,7 @@ impl Renderer {
                     count: None,
                 }, storage(1, true), storage(2, false)],
             });
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let module = own_kernel(&device, wgpu::ShaderModuleDescriptor {
                 label: Some("trace rt"),
                 source: wgpu::ShaderSource::Wgsl(
                     format!("{}\n{}", rt_source(), compact::RT_ENTRY_SOURCE).into(),
@@ -4906,7 +4922,7 @@ impl Renderer {
     }
 
     fn compile_sw(device: &wgpu::Device, trace_layout: &wgpu::BindGroupLayout) -> SwPipelines {
-        let trace_src = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let trace_src = own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("trace.wgsl"),
             source: wgpu::ShaderSource::Wgsl(trace_source().into()),
         });
@@ -5124,7 +5140,7 @@ impl Renderer {
                 cache: None,
             })
         };
-        let post_src = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let post_src = own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("post.wgsl"),
             source: wgpu::ShaderSource::Wgsl(format!("{DISPLAY_TONE_WGSL}\n{}", include_str!("shaders/post.wgsl")).into()),
         });
@@ -5255,7 +5271,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&self.trace_layout), Some(&rt.layout), Some(&layout)],
             immediate_size: 0,
         });
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
             label: Some("trace rt aniso split"),
             source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", rt_source(), ANISO_SPLIT_WGSL).into()),
         });
@@ -5268,7 +5284,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&prepare_layout)],
             immediate_size: 0,
         });
-        let prepare_mod = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let prepare_mod = own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
             label: Some("aniso split prepare"),
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
@@ -5525,7 +5541,7 @@ impl Renderer {
         {
             let rt = self.rt.as_mut().unwrap();
             if rt.guides_native.is_none() {
-                let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                let module = own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
                     label: Some("guides-native.wgsl"),
                     source: wgpu::ShaderSource::Wgsl(concat!(
                         include_str!("shaders/guides-native.wgsl"),
@@ -5593,7 +5609,7 @@ impl Renderer {
         };
         if rt.resampled_src.is_none() {
             let ris_src = resampling::source(&rt_source());
-            let ris_module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let ris_module = own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
                 label: Some("trace reservoirs"),
                 source: wgpu::ShaderSource::Wgsl(ris_src.into()),
             });
@@ -5647,7 +5663,7 @@ impl Renderer {
             let cap_mask = self.specialized_cap_mask(false);
             let Some(rt) = self.rt.as_mut() else { return };
             let (module, layout) = rt.aovs_src.get_or_insert_with(|| {
-                let guide_source = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                let guide_source = own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
                     label: Some("aovs rt"),
                     source: wgpu::ShaderSource::Wgsl(
                         format!("{}\n{}", rt_source(), AOV_WGSL.replacen("@group(1)", "@group(2)", 1)).into(),
@@ -5685,7 +5701,7 @@ impl Renderer {
             self.ensure_sw();
             let sw = self.sw.as_mut().unwrap();
             if sw.aovs.is_none() {
-                let aov_src = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                let aov_src = own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
                     label: Some("aov"),
                     source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", TRACE_WGSL, AOV_WGSL).into()),
                 });
@@ -6142,6 +6158,7 @@ impl Renderer {
         let mapped = photons && !self.caustic_watch.muted();
         let use_rt = self.uses_hardware_rt();
         if !use_rt { self.ensure_sw(); }
+        if reset { pass_times::print(); }
         let mode_opt = self.trace_mode();
         let path_guiding = mode_opt == 0 && !mapped && spp >= 32 && bounces >= 2
             && std::env::var_os("STUDIO_NO_PATH_GUIDING").is_none();
@@ -6375,6 +6392,10 @@ impl Renderer {
         if let Some(progress)=progress { let _=progress(spp-left,spp); }
         let elapsed=start.elapsed().as_secs_f64()*1000.;
         self.timings.trace_ms=elapsed;
+        if wait && std::env::var_os("STUDIO_IC_TIMINGS").is_some() {
+            eprintln!("  [IC_TIMINGS] photons={:.1}ms caps={:x?}/{:x} lights={} instances={}",
+                self.timings.photon_setup_ms, kernel.mask, kernel.caps2, self.light_count, self.instance_count);
+        }
         if !self.live && self.samples>0 && std::env::var_os("STUDIO_SAMPLE_COUNTS").is_some() {
             let start=Instant::now();let counts=self.sample_counts();
             let mut hist=vec![0usize;4097];let mut sum=0.;
@@ -6856,7 +6877,7 @@ impl Renderer {
         if present.pipelines.contains_key(&format) {
             return;
         }
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("present.wgsl"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/present.wgsl").into()) });
+        let module = own_kernel(device, wgpu::ShaderModuleDescriptor { label: Some("present.wgsl"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/present.wgsl").into()) });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("present"), bind_group_layouts: &[Some(&present.layout)], immediate_size: 0 });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("present"),
@@ -7555,7 +7576,7 @@ fn probe_main() {{
  if(b.tri>=0){{let sf=surface(r[0],r[1],b);probe_out[3]=vec4f(sf.m.base.xyz,sf.m.spec.w);}}
 }}
 "#,portable=if rt {"intersect_bvh_from"}else{"intersect_from"});
-        let module=self.device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("probe"),source:wgpu::ShaderSource::Wgsl(format!("{base}\n{kernel}").into())});
+        let module=own_kernel(&self.device, wgpu::ShaderModuleDescriptor{label:Some("probe"),source:wgpu::ShaderSource::Wgsl(format!("{base}\n{kernel}").into())});
         let empty=self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:None,entries:&[]});
         let ray_layout=if rt {&self.rt.as_ref().unwrap().layout}else{&empty};
         let pipeline=self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("probe"),layout:Some(&self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&self.trace_layout),Some(ray_layout),Some(&layout)],immediate_size:0})),module:&module,entry_point:Some("probe_main"),compilation_options:Default::default(),cache:None});
