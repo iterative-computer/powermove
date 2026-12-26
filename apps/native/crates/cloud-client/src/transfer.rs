@@ -98,6 +98,7 @@ struct State {
 pub struct Transfer {
     state: Arc<(Mutex<State>, Condvar)>,
     busy: Arc<AtomicBool>,
+    brief: bool,
 }
 impl std::fmt::Debug for Transfer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -112,6 +113,11 @@ impl Transfer {
             busy,
             ..Default::default()
         }
+    }
+    /// For what nobody waits for and is done again anyway: it says soon that
+    /// the cloud can't be reached.
+    pub fn brief(self) -> Self {
+        Self { brief: true, ..self }
     }
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -202,7 +208,7 @@ impl Transfer {
         &self,
         mut request: impl FnMut(&mut dyn FnMut(Moved) -> bool) -> Result<T>,
     ) -> Result<T> {
-        let mut tries = 0;
+        let (mut tries, most) = (0, if self.brief { 2 } else { 6 });
         loop {
             self.go()?;
             let answer = request(&mut |_| self.going());
@@ -212,7 +218,7 @@ impl Transfer {
             }
             match answer {
                 Err(Error::Stopped) => {}
-                Err(e) if e.passes() && tries < 6 => {
+                Err(e) if e.passes() && tries < most => {
                     let after = match &e {
                         Error::Refused(r) => r.retry_after,
                         _ => None,

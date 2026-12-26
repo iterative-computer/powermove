@@ -523,7 +523,12 @@ impl Controller {
         let transfer = here.transfer.clone();
         let work = move |ask: &Ask| {
             let done = here.shared(By::Person, |shared| run(shared, ask));
-            (done, here.shared(By::Person, |shared| shared.check()))
+            let saw = match &done {
+                // It tried for long enough.
+                Err(Error::Offline) => Err(Error::Offline),
+                _ => here.shared(By::Person, |shared| shared.check()),
+            };
+            (done, saw)
         };
         Some((transfer, Box::new(work)))
     }
@@ -831,7 +836,8 @@ impl Controller {
         if let Some(made) = crate::collab::fake_project::project() {
             return Some(Box::new(move || made.check()));
         }
-        let here = self.sharing(cx)?;
+        let mut here = self.sharing(cx)?;
+        here.transfer = here.transfer.brief();
         Some(Box::new(move || here.shared(By::Person, |shared| shared.check())))
     }
     /// Asks who is ahead now that something changed, however short ago it

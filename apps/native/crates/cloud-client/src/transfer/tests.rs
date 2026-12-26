@@ -309,6 +309,15 @@ fn one_that_cannot_reach_the_cloud_says_so_while_it_tries_again() {
     });
     assert!(!transfer.progress().unreached);
 }
+#[test]
+fn what_is_done_again_anyway_says_soon_that_the_cloud_is_out_of_reach() {
+    let s = setup();
+    let file = s.file("a.txt", b"a");
+    s.fake.held().cut_after = Some(0);
+    let from = Instant::now();
+    assert!(matches!(s.send(&[file], &Transfer::default().brief()), Err(Error::Offline)));
+    assert!(from.elapsed() < Duration::from_secs(5));
+}
 /// A cloud for objects at the far end of a line: every request takes a while
 /// to get there and a little for each object, and all of them share its speed.
 #[derive(Default)]
