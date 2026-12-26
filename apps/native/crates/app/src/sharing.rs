@@ -445,6 +445,10 @@ impl Window for Editor {
         self.media.originals_arrived();
         crate::versions::files_arrived();
     }
+    fn unsaved(&self, detail: String) -> String {
+        eprintln!("[cloud] the project couldn't be saved: {detail}");
+        crate::surfaces::documents::WriteFailure::of(&detail).sentence().into()
+    }
 }
 
 impl Controller {
