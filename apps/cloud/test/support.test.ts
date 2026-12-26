@@ -170,6 +170,17 @@ test('billing workflow: checkout, history, cancel at period end, resume, and a r
     } finally { await s.stop(); }
   }));
 
+test('a plan about to become the smaller one can be ended by support too', async () =>
+  withData(async (data) => selling(async () => {
+    const s = await supported(data);
+    try {
+      await subscribe(s, 'aero');
+      expect((await s.request('/v2/billing/plan', { json: { plan: 'aerolite' } })).status).toBe(200);
+      expect((await call(s, 'cancelSubscription', { reason: 'other' }, as(s), { approvedBy: 'Jude' })).result).toMatchObject({ ok: true, status: 'updated', cancelAtPeriodEnd: true });
+      expect((await call(s, 'accountStatus', {}, as(s))).result).toMatchObject({ plan: 'Aero', cancelAtPeriodEnd: true });
+    } finally { await s.stop(); }
+  })));
+
 test('credits: goodwill is extra usage, once per call, bounded, in credits or dollars; the review pause lifts once', async () =>
   withData(async (data) => {
     const s = await supported(data);

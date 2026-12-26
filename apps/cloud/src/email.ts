@@ -2,6 +2,7 @@
    table layout with inline styles only, in the website's colors. */
 
 import { escapeHtml } from './page';
+import { isStaging } from './production';
 import { letsIn } from './staging';
 
 const font = "-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif";
@@ -87,6 +88,8 @@ const dayOf = (date: Date) => date.toLocaleDateString('en-US', { month: 'long', 
 export async function deliver(env: CloudflareBindings, to: string, mail: Mail): Promise<boolean> {
   if (!letsIn(env, to)) return false;
   if (env.DEV_LOG_OTP === '1') { console.log(`Mail for ${to}: ${mail.text}`); return true; }
+  // Staging's made-up people have addresses no mail can reach: one that bounced would count against the domain production sends from.
+  if (isStaging(env) && /\.invalid$/i.test(to.trim())) return true;
   if (!env.EMAIL) { console.error('email delivery unavailable'); return false; }
   try {
     await env.EMAIL.send({ to, from: env.EMAIL_FROM, ...mail });
