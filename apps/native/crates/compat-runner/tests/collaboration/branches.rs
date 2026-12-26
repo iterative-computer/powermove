@@ -1194,7 +1194,7 @@ fn a_merge_that_was_undone_can_be_made_again() {
             let was = head();
             assert!(matches!(p.one.merge("Short", "Main", &Answers::default()), Pulled::Done(_)), "{case}");
             let made = p.one.history().authors(Some(was), head()).unwrap();
-            let who: Vec<_> = made.iter().filter(|(path, _)| path.ends_with("/a.json")).map(|(_, who)| who.as_str()).collect();
+            let who: Vec<_> = made.iter().filter(|(path, _)| path.ends_with("/a.json")).map(|(_, who)| who.join(", ")).collect();
             assert_eq!(who, ["Ada"], "{case}");
             let has = names(&p.one.project());
             assert_eq!((&*has["a"], &*has["b"]), ("Short's", if edit.is_some() { "Main's" } else { "b" }), "{case}");

@@ -1,13 +1,18 @@
 //! A person's picture: the one their account has, wherever they are shown. A
 //! drawn face in a colour, or a photo of their own, in a rounded square;
-//! several people stand as one stack.
+//! several people stand as one stack ([`pm_design::stack`]).
 //!
 //! The faces are @winkfold/avatars 2.6.1, pack `bauhaus` (MIT,
 //! `assets/avatars/LICENSE`), drawn here from our own copies.
 use crate::settings_window::bitmap_image;
-use objc2::{MainThreadMarker, rc::Retained};
-use objc2_app_kit::{NSAccessibility, NSAccessibilityImageRole, NSImage, NSImageView};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2::{AnyThread as _, MainThreadMarker, rc::Retained, runtime::AnyObject};
+use objc2_app_kit::{
+    NSAccessibility, NSAccessibilityImageRole, NSAttributedStringNSStringDrawing as _, NSBitmapImageRep, NSColor, NSDeviceRGBColorSpace,
+    NSFont, NSFontAttributeName, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSImageView,
+};
+use objc2_foundation::{NSAttributedString, NSDictionary, NSPoint, NSRect, NSSize, NSString};
+use pm_design::stack::{FACES as MOST, OVERLAP, squares};
+pub use pm_design::stack::width;
 use resvg::{
     tiny_skia::{BlendMode, FillRule, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Transform},
     usvg,
@@ -88,17 +93,14 @@ pub fn missing<'a>(people: impl IntoIterator<Item = &'a Avatar>) -> Vec<String> 
     out
 }
 
-/// Of its side: the corner's radius, how far the next one in a stack covers
-/// it, and the gap cut round that one.
+/// Of its side: the corner's radius, and the gap cut round the next one in a
+/// stack.
 const CORNER: f32 = 0.24;
 /// The corner's radius of one `side` points across.
 pub fn corner(side: f64) -> f64 {
     side * f64::from(CORNER)
 }
-const OVERLAP: f64 = 0.15;
 const GAP: f32 = 0.07;
-/// The most faces a stack shows.
-const MOST: usize = 3;
 
 fn square(x: f32, y: f32, side: f32, radius: f32) -> Option<Path> {
     // A quarter circle as a cubic.
@@ -158,17 +160,50 @@ fn one(avatar: &Avatar, side: u32) -> Option<Pixmap> {
     }
     Some(out)
 }
-/// How wide `count` people's stack is at `side` points.
-pub fn width(count: usize, side: f64) -> f64 {
-    side + count.clamp(1, MOST).saturating_sub(1) as f64 * side * (1. - OVERLAP)
+/// "+1": the square after the faces, for those a stack doesn't show.
+fn more(people: usize, side: u32) -> Option<Pixmap> {
+    let mut out = Pixmap::new(side, side)?;
+    let s = side as f32;
+    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+    // Of its own, so white reads on it whatever it stands on.
+    paint.set_color_rgba8(104, 100, 95, 255);
+    out.fill_path(&square(0., 0., s, s * CORNER)?, &paint, FillRule::Winding, Transform::identity(), None);
+    let said = NSString::from_str(&format!("+{people}"));
+    let written = |points: f64| {
+        let font = NSFont::systemFontOfSize_weight(points, unsafe { NSFontWeightSemibold });
+        let white = NSColor::whiteColor();
+        let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+        let values: [&AnyObject; 2] = [font.as_ref(), white.as_ref()];
+        let how = NSDictionary::from_slices(&keys, &values);
+        unsafe { NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &said, Some(&how)) }
+    };
+    let (points, room) = (f64::from(side) * 0.56, f64::from(side) * 0.84);
+    let mut text = written(points);
+    if text.size().width > room {
+        text = written(points * room / text.size().width);
+    }
+    let mut data = out.data_mut().as_mut_ptr();
+    // Over the square's own pixels, which stay where they are until it is done.
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(), &mut data, side as isize, side as isize, 8, 4, true, false, NSDeviceRGBColorSpace, side as isize * 4, 32,
+        )?
+    };
+    let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&ctx));
+    let size = text.size();
+    text.drawAtPoint(NSPoint::new((f64::from(side) - size.width) / 2., (f64::from(side) - size.height) / 2.));
+    ctx.flushGraphics();
+    NSGraphicsContext::restoreGraphicsState_class();
+    Some(out)
 }
-/// The first few of `of`, each over the end of the one before with a gap cut
-/// round it, so the stack stands on any ground.
+/// The first two of `of` and how many more there are, each over the end of the
+/// one before with a gap cut round it, so the stack stands on any ground.
 fn stack(of: &[Avatar], side: f64, scale: f64) -> Option<Pixmap> {
     let px = (side * scale).round().max(1.);
-    let of = &of[..of.len().min(MOST)];
     let mut out = Pixmap::new((width(of.len(), side) * scale).round().max(1.) as u32, px as u32)?;
-    for (n, avatar) in of.iter().enumerate() {
+    for n in 0..squares(of.len()) {
         let x = (n as f64 * px * (1. - OVERLAP)).round();
         if n > 0 {
             let gap = px as f32 * GAP;
@@ -176,7 +211,8 @@ fn stack(of: &[Avatar], side: f64, scale: f64) -> Option<Pixmap> {
             let paint = Paint { anti_alias: true, blend_mode: BlendMode::Clear, ..Paint::default() };
             out.fill_path(&cut, &paint, FillRule::Winding, Transform::identity(), None);
         }
-        out.draw_pixmap(x as i32, 0, one(avatar, px as u32)?.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        let drawn = if n < MOST { one(&of[n], px as u32) } else { more(of.len() - MOST, px as u32) };
+        out.draw_pixmap(x as i32, 0, drawn?.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     }
     Some(out)
 }
@@ -207,26 +243,26 @@ pub fn pixels(of: &[Avatar], side: f64, scale: f64) -> Option<(u32, u32, Vec<u8>
 }
 /// The same for GPUI, `side` pixels across, kept once drawn.
 pub fn painted(avatar: &Avatar, side: u32) -> Option<Arc<gpui::RenderImage>> {
-    faded(avatar, side, 1.)
+    faded(std::slice::from_ref(avatar), side, 1.)
 }
-/// The same as it comes in: `there` (0 to 1) of it, in a few steps.
-pub fn faded(avatar: &Avatar, side: u32, there: f32) -> Option<Arc<gpui::RenderImage>> {
+/// The stack of `of` as it comes in: `there` (0 to 1) of it, in a few steps.
+pub fn faded(of: &[Avatar], side: u32, there: f32) -> Option<Arc<gpui::RenderImage>> {
     const STEPS: f32 = 12.;
     thread_local! {
-        static DRAWN: RefCell<HashMap<(Avatar, u32, u16), Arc<gpui::RenderImage>>> = RefCell::default();
+        static DRAWN: RefCell<HashMap<(Vec<Avatar>, u32, u16), Arc<gpui::RenderImage>>> = RefCell::default();
     }
     let step = (there.clamp(0., 1.) * STEPS).round() as u16;
-    let key = (avatar.clone(), side, step);
+    let key = (of.to_vec(), side, step);
     if let Some(drawn) = DRAWN.with(|drawn| drawn.borrow().get(&key).cloned()) {
         return Some(drawn);
     }
-    let (w, h, mut bgra) = pixels(std::slice::from_ref(avatar), side.into(), 1.)?;
+    let (w, h, mut bgra) = pixels(of, side.into(), 1.)?;
     for alpha in bgra.iter_mut().skip(3).step_by(4) {
         *alpha = (u16::from(*alpha) * step / STEPS as u16) as u8;
     }
     let image = Arc::new(gpui::RenderImage::new([image::Frame::new(image::RgbaImage::from_raw(w, h, bgra)?)]));
     // A photo that is on its way isn't this one's picture yet.
-    if missing([avatar]).is_empty() {
+    if missing(of).is_empty() {
         DRAWN.with(|drawn| drawn.borrow_mut().insert(key, image.clone()));
     }
     Some(image)
@@ -285,13 +321,27 @@ mod tests {
         assert_eq!(one(&face("from a newer app", "green"), 32).unwrap().data(), empty.data());
     }
     #[test]
-    fn a_stack_shows_three_at_most_and_the_ground_between_them() {
-        let people = vec![face("dizzy", "yellow"); 5];
-        assert_eq!((width(1, 20.), width(2, 20.), width(5, 20.)), (20., 37., 54.));
-        let drawn = stack(&people, 20., 2.).unwrap();
-        assert_eq!((drawn.width(), drawn.height()), (108, 40));
-        let clear = |x: u32| drawn.pixel(x, 20).unwrap().alpha() == 0;
+    fn a_stack_shows_two_and_how_many_more_and_the_ground_between_them() {
+        let people = |n| vec![face("dizzy", "yellow"); n];
+        assert_eq!([0, 1, 2, 3, 5].map(|n| width(n, 20.)), [20., 20., 37., 54., 54.]);
+        let drawn = |n| stack(&people(n), 20., 2.).unwrap();
+        assert_eq!((drawn(5).width(), drawn(5).height()), (108, 40));
+        let clear = |x: u32| drawn(5).pixel(x, 20).unwrap().alpha() == 0;
         assert!((20..40).any(clear), "there is a gap before the second");
+        // Two are the two of them; the third square is a number.
+        // Round its corners the one before is still seen.
+        let square = |n: usize, at: u32| {
+            let drawn = drawn(n);
+            (6..34).flat_map(|y| (6..34).map(move |x| (x, y))).map(|(x, y)| drawn.pixel(at + x, y).unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(square(2, 34), square(1, 0));
+        let [one, two, dozen] = [3, 4, 14].map(|n| square(n, 68));
+        assert!(one != square(1, 0) && one != two && two != dozen);
+        // Written in white, and inside its square.
+        for number in [one, two, dozen] {
+            let white: Vec<_> = number.iter().enumerate().filter(|(_, p)| p.red() > 200).map(|(at, _)| at / 28).collect();
+            assert!(!white.is_empty() && !white.contains(&0) && !white.contains(&27), "{white:?}");
+        }
     }
     #[test]
     fn a_photo_is_shown_once_it_is_here() {

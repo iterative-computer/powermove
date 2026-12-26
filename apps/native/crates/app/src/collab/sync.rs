@@ -84,8 +84,6 @@ pub struct Sync {
     pub(super) chosen: super::clashes::Chosen,
     /// Goes on to the next of those.
     pub(super) next: Option<gpui::Task<()>>,
-    /// Everybody else in the project, as the cloud last said.
-    pub(super) others: Option<Vec<pm_shell::avatar::Person>>,
     /// What was pushed just now is said by the button, for as long as this.
     pushed: Option<gpui::Task<()>>,
     /// Everybody the list of branches knew, by name.
@@ -830,6 +828,11 @@ impl Controller {
                     self.pull_took(Took { went, label: arrived.label.clone() }, merged, cx);
                     seen = quiet;
                 }
+                #[cfg(debug_assertions)]
+                if super::fake_project::project().is_some() && matches!(ask, Ask::Pull(_)) {
+                    self.made_up_came(cx);
+                    seen = true;
+                }
                 // The titlebar says which branch is open.
                 seen |= quiet && matches!(ask, Ask::Switch(_) | Ask::NewBranch(..));
                 self.show_arrived(arrived, cx);
@@ -1239,6 +1242,7 @@ mod tests {
             newer: behind,
             pulls: vec![],
             waiting: false,
+            going: vec![],
             guests_changes: vec![],
             blocked: vec![],
         }

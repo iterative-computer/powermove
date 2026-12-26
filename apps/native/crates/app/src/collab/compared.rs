@@ -58,17 +58,21 @@ impl Pair {
 #[derive(Clone, Debug)]
 pub struct Item {
     pub change: Change,
-    /// `None`: this person.
-    pub by: Option<String>,
+    /// Everybody who did, whoever did last first; none: this person.
+    pub by: Vec<String>,
     /// It is what goes out, not what comes in.
     pub mine: bool,
     /// The two it is shown between, where they aren't the same for all.
     pub(super) of: Option<[Option<State>; 2]>,
 }
 impl Item {
-    pub fn new(change: Change, by: Option<String>, mine: bool) -> Self {
+    pub fn new(change: Change, by: Vec<String>, mine: bool) -> Self {
         Self { change, by, mine, of: None }
     }
+}
+/// Whether two changes are by the same people, whoever of them was last.
+fn same_people(one: &[String], other: &[String]) -> bool {
+    one.len() == other.len() && one.iter().all(|name| other.contains(name))
 }
 /// The stretch of the composition's time both versions of a clip are shown on:
 /// always all of both, so that one is as much longer than the other as it is.
@@ -87,9 +91,9 @@ struct Line {
     row: Row,
     items: Vec<usize>,
 }
-/// One person's part of the list.
+/// One person's part of the list, or what the same several changed.
 pub struct Part {
-    pub by: Option<String>,
+    pub by: Vec<String>,
     pub mine: bool,
     /// What both changed.
     asked: bool,
@@ -104,11 +108,11 @@ fn parts(items: &[Item], asks: Option<&Asks>, lit: Option<usize>) -> Vec<Part> {
     let mut kinds = vec![];
     if let Some(asks) = asks {
         let line = |(at, item): (usize, &Item)| Line { row: asks.row(at, &item.change), items: vec![at] };
-        out.push(Part { by: None, mine: false, asked: true, lines: items.iter().take(first).enumerate().map(line).collect() });
+        out.push(Part { by: vec![], mine: false, asked: true, lines: items.iter().take(first).enumerate().map(line).collect() });
         kinds.push(vec![]);
     }
     for (at, item) in items.iter().enumerate().skip(first) {
-        let part = out.iter().position(|part| !part.asked && part.mine == item.mine && part.by == item.by).unwrap_or_else(|| {
+        let part = out.iter().position(|part| !part.asked && part.mine == item.mine && same_people(&part.by, &item.by)).unwrap_or_else(|| {
             out.push(Part { by: item.by.clone(), mine: item.mine, asked: false, lines: vec![] });
             kinds.push(vec![]);
             out.len() - 1
@@ -243,8 +247,8 @@ pub(super) fn sorted(items: Vec<Item>) -> Vec<Item> {
         Shows::Clip => 2,
     };
     // Whose each is: how well the best of theirs is seen, and which was first.
-    let mut whose: Vec<(bool, Option<String>, u8)> = vec![];
-    let person = |whose: &[(bool, Option<String>, u8)], item: &Item| whose.iter().position(|(mine, by, _)| *mine == item.mine && *by == item.by);
+    let mut whose: Vec<(bool, Vec<String>, u8)> = vec![];
+    let person = |whose: &[(bool, Vec<String>, u8)], item: &Item| whose.iter().position(|(mine, by, _)| *mine == item.mine && same_people(by, &item.by));
     for item in &items {
         match person(&whose, item) {
             Some(at) => whose[at].2 = whose[at].2.min(rank(item)),
@@ -729,7 +733,7 @@ pub mod tests {
         let of = |name: &str, shows| {
             let mut change = change(name, name, "video");
             (change.shows, change.place) = (shows, Some(place(1.)));
-            Item::new(change, None, false)
+            Item::new(change, vec![], false)
         };
         let drawn = |after: u8| Pair {
             before: Frame::Drawn(Picture(Arc::new(vec![1])), None),
@@ -737,7 +741,7 @@ pub mod tests {
             lacks: None,
         };
         let mut two = Compared::default();
-        let ana = |item: Item| Item { by: Some("Ana".into()), ..item };
+        let ana = |item: Item| Item { by: vec!["Ana".into()], ..item };
         let mine = Item { mine: true, ..of("Credit", Shows::Picture) };
         two.read([None, Some(State::Open)], vec![mine, of("Theme", Shows::Clip), ana(of("Grade", Shows::Look)), ana(of("Title", Shows::Picture))]);
         let names: Vec<&str> = two.items().iter().map(|item| item.change.name.as_str()).collect();

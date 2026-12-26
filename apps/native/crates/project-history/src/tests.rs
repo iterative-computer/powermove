@@ -810,10 +810,96 @@ fn who_changed_a_file_is_who_made_the_change_not_who_pulled_it() {
     let robot = Author { name: "Kit’s agent".into(), ..Author::agent("Agent") };
     let by_agent = commit(&[last], with("Newer", "3"), &robot, SAVED);
     let authors = s.history.authors(Some(one), by_agent).unwrap();
-    assert_eq!([&authors["title"], &authors["project.json"]], ["Kit", "Jo"]);
+    assert_eq!([&authors["title"], &authors["project.json"]], [&["Kit"], &["Jo"]]);
     let other: Vec<_> = s.history.touched("project.json", 2).unwrap().iter().map(|t| t.version.id).collect();
     assert_eq!(other, [last, ours]);
     assert!(both != last && s.history.touched("nothing", 9).unwrap().is_empty());
+}
+
+/// One layer that several people work on, each on a Mac of their own.
+struct Shared(Setup);
+impl Shared {
+    fn new() -> Self {
+        let s = setup();
+        s.save("{}");
+        Self(s)
+    }
+    fn layer(name: &str, x: u32, effects: &[(&str, u32)]) -> String {
+        let effects: Vec<_> = effects.iter().map(|(id, amount)| serde_json::json!({ "id": id, "amount": amount })).collect();
+        serde_json::json!({ "id": "a", "kind": "layer", "value": { "name": name, "p": { "x": x }, "effects": effects } }).to_string()
+    }
+    fn made(&self, parents: &[ObjectId], layer: Option<&str>, who: &str) -> ObjectId {
+        let mut tree = files(&[("project.json", "{}")]);
+        tree.extend(layer.map(|layer| (LAYER.to_owned(), layer.as_bytes().to_vec())));
+        let repo = self.0.history.existing().unwrap();
+        let tree = repo.store(&plain(tree)).unwrap();
+        repo.commit(tree, parents, &Author::person(Some(who)), SAVED, &[], &[]).unwrap()
+    }
+    fn who(&self, known: ObjectId, to: ObjectId) -> Vec<String> {
+        self.0.history.authors(Some(known), to).unwrap().remove(LAYER).unwrap_or_default()
+    }
+}
+const LAYER: &str = "comps/main/layers/a.json";
+
+#[test]
+fn everybody_who_changed_a_layer_is_named_the_last_first() {
+    let p = Shared::new();
+    let layer = Shared::layer;
+    let one = p.made(&[], Some(&layer("Title", 0, &[])), "Jo");
+    let ana = p.made(&[one], Some(&layer("Dawn", 0, &[])), "Ana");
+    let kit = p.made(&[ana], Some(&layer("Dawn", 9, &[])), "Kit");
+    assert_eq!(p.who(one, kit), ["Kit", "Ana"]);
+    assert_eq!(p.who(ana, kit), ["Kit"], "this Mac has Ana's");
+    // Again by the same person, and by the agent of one of them.
+    let again = p.made(&[kit], Some(&layer("Dawn", 9, &[("glow", 1)])), "Ana");
+    assert_eq!(p.who(one, again), ["Ana", "Kit"]);
+    let agent = p.made(&[again], Some(&layer("Dawn", 8, &[("glow", 1)])), "Kit’s agent");
+    assert_eq!(p.who(one, agent), ["Kit", "Ana"]);
+    // Four, of whom one took back what they did and one had theirs taken back.
+    let sam = p.made(&[agent], Some(&layer("Dawn", 8, &[("glow", 1), ("blur", 3)])), "Sam");
+    let lee = p.made(&[sam], Some(&layer("Dusk", 8, &[("glow", 1), ("blur", 3)])), "Lee");
+    assert_eq!(p.who(one, lee), ["Lee", "Sam", "Kit", "Ana"]);
+    let sams = p.made(&[lee], Some(&layer("Dusk", 8, &[("glow", 1)])), "Sam");
+    assert_eq!(p.who(one, sams), ["Lee", "Kit", "Ana"]);
+    let back = p.made(&[sams], Some(&layer("Dawn", 8, &[("glow", 1)])), "Kit");
+    assert_eq!(p.who(one, back), ["Kit", "Ana"], "putting it back is no change of Kit's either");
+    let all = p.made(&[back], Some(&layer("Title", 0, &[])), "Lee");
+    assert!(p.who(one, all).is_empty());
+    // What is gone was removed by one of them, whoever worked on it before.
+    let gone = p.made(&[back], None, "Sam");
+    assert_eq!(p.who(one, gone), ["Sam"]);
+}
+
+#[test]
+fn a_merge_of_what_two_changed_of_a_layer_is_theirs_and_not_whose_merge_it_is() {
+    let p = Shared::new();
+    let layer = Shared::layer;
+    // Two who worked at once: whoever was last, by the clock.
+    let who = |known, to| {
+        let mut who = p.who(known, to);
+        who.sort();
+        who
+    };
+    let one = p.made(&[], Some(&layer("Title", 0, &[])), "Jo");
+    let ana = p.made(&[one], Some(&layer("Dawn", 0, &[])), "Ana");
+    let kit = p.made(&[one], Some(&layer("Title", 9, &[])), "Kit");
+    let both = p.made(&[ana, kit], Some(&layer("Dawn", 9, &[])), "Sam");
+    assert_eq!(who(one, both), ["Ana", "Kit"]);
+    assert_eq!(who(ana, both), ["Kit"]);
+    // They go on after it, and Sam with them.
+    let lee = p.made(&[both], Some(&layer("Dawn", 9, &[("glow", 1)])), "Lee");
+    let sam = p.made(&[lee], Some(&layer("Dawn", 9, &[("glow", 2)])), "Sam");
+    assert_eq!(who(one, sam), ["Ana", "Kit", "Lee", "Sam"]);
+    assert_eq!(p.who(one, sam)[..2], ["Sam", "Lee"]);
+    // Kit's is taken back after the merge that brought it.
+    let less = p.made(&[sam], Some(&layer("Dawn", 0, &[("glow", 2)])), "Lee");
+    assert_eq!(who(one, less), ["Ana", "Lee", "Sam"]);
+    // Both changed the name, and Ana's was kept.
+    let kits = p.made(&[one], Some(&layer("Noon", 0, &[])), "Kit");
+    let kept = p.made(&[ana, kits], Some(&layer("Dawn", 0, &[])), "Sam");
+    assert_eq!(who(one, kept), ["Ana"]);
+    let third = p.made(&[ana, kits], Some(&layer("Dusk", 0, &[])), "Sam");
+    assert_eq!(who(one, third), ["Ana", "Kit", "Sam"], "a third name is Sam's own");
 }
 
 /// Which pulls a project was taken back from, by what it says it holds.

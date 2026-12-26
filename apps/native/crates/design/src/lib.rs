@@ -20,6 +20,7 @@ pub mod presets;
 mod recipe;
 pub mod settings;
 pub mod sketch;
+pub mod stack;
 mod strip;
 pub mod theme_override;
 pub use color::mix;

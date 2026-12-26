@@ -19,12 +19,12 @@ use crate::{
 };
 use gpui::{AppContext as _, Context, WeakEntity};
 use pm_cloud_client::{
-    shared::{Asked, Behind, Conflicts, Presence, Question},
+    shared::{Asked, Behind, Conflicts, Goes, Presence, Question},
     transfer::Took,
     wire::{Sha1, Uuid, avatar::Who, sync::WhoHas},
 };
 use pm_design::Tokens;
-use pm_kernel::project_changes::Change;
+use pm_kernel::project_changes::{About, Change, Kind, Shows};
 use pm_model::shared_tree::encode_name;
 use pm_panel_timeline::changes::{By, Came};
 use pm_project_history::{
@@ -75,11 +75,11 @@ pub struct Known {
     pub by: Vec<Person>,
     /// Some of it this person made, on another Mac.
     pub elsewhere: bool,
-    /// Everybody else in the project, `None` until the cloud said.
-    pub others: Option<Vec<Person>>,
-    /// Those of them known to have the newest version, and an older one.
-    pub have: Vec<Person>,
-    pub older: Vec<Person>,
+    /// How many others are in the project, once the cloud said, and how many
+    /// of them are known to have the newest version, and an older one.
+    pub others: usize,
+    pub have: usize,
+    pub older: usize,
     pub me: Option<Person>,
     pub two: Compared,
     /// The branch that goes to them, where it isn't Main.
@@ -97,6 +97,8 @@ pub struct Known {
     /// When everybody made the last of it, by name, and the newest version.
     pub last: BTreeMap<String, i64>,
     pub when: Option<i64>,
+    /// What somebody of the workspace looks at before it is theirs.
+    pub waits: Option<String>,
 }
 /// "26 min ago"
 pub(super) fn ago(at: i64) -> String {
@@ -110,9 +112,16 @@ pub(super) fn called(of: &[Person]) -> String {
     names(of.iter().map(|one| one.name.as_str()))
 }
 
-/// `people` as their changes stand in `items`.
-fn first_first(people: &mut [Person], items: &[Item]) {
-    people.sort_by_key(|one| items.iter().position(|item| item.by.as_ref() == Some(&one.name)).unwrap_or(usize::MAX));
+/// `people` as their changes stand in `items`. Those of whom nothing is there
+/// aren't shown: it was undone.
+fn first_first(people: &mut Vec<Person>, items: &[Item]) {
+    let place = |one: &Person| {
+        items.iter().enumerate().find_map(|(at, item)| Some((at, item.by.iter().position(|name| *name == one.name)?)))
+    };
+    if people.iter().any(|one| place(one).is_some()) {
+        people.retain(|one| place(one).is_some());
+        people.sort_by_key(place);
+    }
 }
 
 /// "You and Ana Reyes both changed 3 things".
@@ -132,13 +141,14 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
     let who = if known.by.is_empty() { "Someone".into() } else { called(&known.by) };
     let own_name = known.me.as_ref().map(|me| &me.name);
     let (groups, lit) = known.two.groups(|part: &Part| {
-        let name = match &part.by {
+        let name = match part.by.as_slice() {
             _ if known.merges.is_some() => known.merges.iter().map(|[_, from]| from.clone()).collect(),
-            Some(name) => name.clone(),
-            None if part.mine => "You".into(),
-            None => "You, on another Mac".into(),
+            [] if part.mine => "You".into(),
+            [] => "You, on another Mac".into(),
+            by => names(by.iter().map(String::as_str)),
         };
-        let last = part.by.as_ref().or(own_name.filter(|_| !part.mine)).and_then(|name| known.last.get(name));
+        let own = own_name.filter(|_| part.by.is_empty() && !part.mine);
+        let last = part.by.iter().chain(own).filter_map(|name| known.last.get(name)).max();
         last.map_or(name.clone(), |at| format!("{name} · {}", ago(*at)))
     });
     // A press takes all of it, whichever is looked at.
@@ -187,23 +197,14 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
             let what = match (&known.two.items, whole) {
                 (_, true) => "Only you have this branch".to_owned(),
                 (Some(items), _) if !items.is_empty() => counted(items.len(), "change"),
-                _ => "Your changes".into(),
+                (Some(_), _) => "Nothing looks different".into(),
+                (None, _) => "Your changes".into(),
             };
-            // Who gets it, where there is anybody else.
-            let to = known.others.clone().unwrap_or_default();
-            let push = |to| match &known.branch {
-                Some(branch) => format!("Push {branch} to {}", called(to)),
-                None => format!("Push to {}", called(to)),
-            };
-            let (title, note) = match to.as_slice() {
-                [] => (what, base.note.clone()),
-                to if base.note.is_empty() => (push(to), what),
-                to => (push(to), base.note.clone()),
-            };
+            let what = known.waits.iter().fold(what, |what, waits| format!("{what} · {waits}"));
+            // It is this person's own work, so nobody is named or shown.
             Spec {
-                people: to,
-                title,
-                note,
+                title: known.branch.as_ref().map_or_else(|| "Push to Main".into(), |branch| format!("Push {branch}")),
+                note: if base.note.is_empty() { what } else { base.note.clone() },
                 sides: if whole { known.two.one("This version", t) } else { known.two.sides("Before", "Now", t) },
                 button: does(&all("Push")),
                 ..base
@@ -239,18 +240,12 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
             Spec { title, note, sides: known.two.one("This version", t), button: does("Bring Back"), ..base }
         }
         Way::Same => Spec {
-            people: me().into_iter().chain(known.have.iter().cloned()).collect(),
-            title: match (known.others.as_ref().map_or(0, Vec::len), known.have.as_slice()) {
-                (0, _) | (_, []) => "You have the newest version".into(),
-                (all, have) if all == have.len() => "Everyone has this version".into(),
-                (_, [one]) => format!("You and {} have this version", one.name),
-                (_, have) => format!("You and {} others have this version", have.len()),
-            },
-            note: match known.older.as_slice() {
+            title: if known.others > 0 && known.have == known.others { "Everyone has this version" } else { "You have the newest version" }.into(),
+            note: match known.older {
                 _ if !base.note.is_empty() => base.note.clone(),
-                [] => String::new(),
-                [one] => format!("{} still has an older one.", one.name),
-                older => format!("{} still have an older one.", called(older)),
+                0 => String::new(),
+                1 => "1 person still has an older one.".into(),
+                older => format!("{older} people still have an older one."),
             },
             sides: known.two.one("This version", t),
             ..base
@@ -265,6 +260,7 @@ pub struct Key {
     first: bool,
     newest: Option<ObjectId>,
     whose: Whose,
+    going: Vec<Goes>,
     /// The project as it is open.
     open: Option<(u64, u64)>,
     name: Option<String>,
@@ -341,12 +337,13 @@ impl Whose {
         let by: Vec<Who> = others.map(|name| Who { id: String::new(), name: name.clone(), avatar: None }).collect();
         Self { elsewhere: by.len() < names.len(), by }
     }
-    /// `changes`, each with whoever made it, one person's after another's.
-    fn of(&self, changes: Vec<Change>, authors: impl FnOnce() -> BTreeMap<String, String>) -> Vec<Item> {
-        let first = self.by.first().map(|who| who.name.clone());
+    /// `changes`, each with everybody who made it, one person's after another's
+    /// and then what several did.
+    fn of(&self, changes: Vec<Change>, authors: impl FnOnce() -> BTreeMap<String, Vec<String>>) -> Vec<Item> {
+        let first: Vec<String> = self.by.iter().take(1).map(|who| who.name.clone()).collect();
         let everything = match (self.by.len(), self.elsewhere) {
-            (0, true) => Some(None),
-            (0, false) => Some(Some("Someone".to_owned())),
+            (0, true) => Some(vec![]),
+            (0, false) => Some(vec!["Someone".to_owned()]),
             (1, false) => Some(first.clone()),
             _ => None,
         };
@@ -355,7 +352,7 @@ impl Whose {
         }
         // A thing's file is called after it, and so is a composition's folder.
         let authors = authors();
-        let mut made: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut made: BTreeMap<&str, &[String]> = BTreeMap::new();
         for (path, author) in &authors {
             let mut names = path.trim_end_matches(".json").rsplit('/');
             made.insert(names.next().unwrap_or_default(), author);
@@ -363,17 +360,51 @@ impl Whose {
                 made.entry(folder).or_insert(author);
             }
         }
+        let of = |id: &str| made.get(encode_name(&id.into()).as_str()).copied();
         let by = |change: &Change| {
-            let author = made.get(encode_name(&change.id.as_str().into()).as_str());
-            let named = author.and_then(|author| self.by.iter().find(|who| who.name == *author)).map(|who| who.name.clone());
+            let file = if change.about == About::Project { "project" } else { &change.id };
+            // Where a layer stands among the others is in its composition.
+            let all = of(file).or_else(|| of(&change.place.as_ref()?.composition));
+            let named = |name: &&String| self.by.iter().any(|who| who.name == **name);
+            let named: Vec<String> = all.unwrap_or_default().iter().filter(named).cloned().collect();
             // Somebody the cloud doesn't name is this person, or can't be told.
-            named.or_else(|| first.clone().filter(|_| author.is_none() || !self.elsewhere))
+            if named.is_empty() && !(all.is_some() && self.elsewhere) { first.clone() } else { named }
         };
-        let mut items: Vec<Item> = changes.into_iter().map(|change| Item { by: by(&change), ..Item::new(change, None, false) }).collect();
-        let place = |item: &Item| self.by.iter().position(|who| Some(&who.name) == item.by.as_ref()).unwrap_or(usize::MAX);
-        items.sort_by_key(place);
+        let mut items: Vec<Item> = changes.into_iter().map(|change| Item { by: by(&change), ..Item::new(change, vec![], false) }).collect();
+        let place = |item: &Item| self.by.iter().position(|who| Some(&who.name) == item.by.first()).unwrap_or(usize::MAX);
+        items.sort_by_key(|item| (item.by.is_empty(), item.by.len(), place(item)));
         items
     }
+}
+/// Has `items` name the extensions that go too. A version that was saved may
+/// name one already.
+fn take_along(items: &mut Vec<Item>, going: &[Goes]) {
+    items.retain(|item| !item.mine || item.change.about != About::Extensions || going.iter().all(|one| one.cloud_id.as_str() != item.change.id));
+    items.extend(going.iter().map(|one| {
+        let name = super::extensions::called(one.id.as_str());
+        let done = if one.lets_go { "uses the newest version again" } else { "updated" };
+        let change = Change {
+            kind: Kind::Changed,
+            about: About::Extensions,
+            layer_type: None,
+            id: one.cloud_id.to_string(),
+            line: format!("{name} {done}"),
+            name,
+            said: vec![],
+            parts: vec![],
+            place: None,
+            spans: [None; 2],
+            shows: Shows::Picture,
+        };
+        Item::new(change, vec![], true)
+    }));
+}
+/// Who looks at what a guest changed in `going`, of the extensions of
+/// `workspace`.
+fn waits(going: &[Goes], workspace: &str) -> Option<String> {
+    let names: Vec<String> = going.iter().filter(|one| !one.lets_go).map(|one| super::extensions::called(one.id.as_str())).collect();
+    let what = if names.len() == 1 { "change" } else { "changes" };
+    (!names.is_empty()).then(|| format!("Someone at {workspace} reviews your {what} to {}", super::share_sheet::listed(&names)))
 }
 fn read(
     way: Way,
@@ -384,7 +415,7 @@ fn read(
     whose: &Whose,
 ) -> Result<Read, String> {
     let authors = |has: Option<ObjectId>, newest| move || history.authors(has, newest).unwrap_or_default();
-    let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item::new(change, None, true)).collect::<Vec<_>>();
+    let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item::new(change, vec![], true)).collect::<Vec<_>>();
     let said = |e: pm_project_history::Error| e.to_string();
     let open = State::Open;
     let newest = || newest.ok_or("The other version isn’t on this Mac yet.");
@@ -434,16 +465,13 @@ fn both(versions: &Versions, history: &ProjectHistory, two: Two, asked: Option<C
     let (base, ours, theirs) = (two.base, two.ours.1, two.theirs.1);
     let come = clashes::together(versions, history, two, asked)?;
     let mut items = whose.of(come.theirs, || history.authors(Some(ours), theirs).unwrap_or_default());
-    items.extend(come.ours.into_iter().map(|change| Item { of: Some(come.own.clone()), ..Item::new(change, None, true) }));
-    let mut by: Vec<String> = history.authors(base, theirs).unwrap_or_default().into_values().collect();
-    by.sort();
-    by.dedup();
+    items.extend(come.ours.into_iter().map(|change| Item { of: Some(come.own.clone()), ..Item::new(change, vec![], true) }));
     Ok(Read {
         states: come.states,
         asks: come.asks,
         asked: come.asked,
         items,
-        by: Some(by),
+        by: Some(history.everybody(base, theirs).unwrap_or_default()),
         when: history.version(theirs).ok().map(|version| version.time),
         last: history.last_by(Some(ours), theirs).unwrap_or_default(),
         branch: None,
@@ -468,6 +496,7 @@ impl Controller {
             first: state.presence != Presence::Shared,
             newest: state.newest,
             whose: Whose::is(&state.behind),
+            going: state.going,
             open: self.published.as_ref().map(|published| (published.snapshot.doc_id, published.revision())),
             name: self.sharing_name().map(|name| name.to_string()),
         };
@@ -514,7 +543,7 @@ impl Controller {
             panel.known.two.afresh();
         }
         self.show_with_pictures(Place::Sync, Waits::Panel, cx);
-        self.read_people(cx);
+        self.read_who_has(cx);
     }
     /// Has what the button would show ready, once nothing changed for a moment.
     pub(crate) fn warm_changes(&mut self, cx: &mut Context<Self>) {
@@ -560,13 +589,13 @@ impl Controller {
             by: avatars::people(&key.whose.by),
             elsewhere: key.whose.elsewhere,
             me: avatars::me(cx),
-            others: self.sync.others.clone(),
             first: key.first,
             gone: self.gone(cx).map(|branch| [branch.name.clone(), super::branches::gone(&branch)]),
+            waits: self.sharing_state(cx).filter(|state| state.role.is_guest()).and_then(|_| waits(&key.going, &self.shared_workspace(cx)?)),
             two: Compared::new(self.frame_ratio()),
             ..Known::default()
         };
-        let (way, newest, whose) = (key.way, key.newest, key.whose.clone());
+        let (way, newest, whose, going) = (key.way, key.newest, key.whose.clone(), key.going.clone());
         let held = self.published.as_ref().and_then(|published| pulled_in(&published.snapshot));
         let stop = Arc::new(AtomicBool::new(false));
         self.sync.panel = Some(Panel {
@@ -578,11 +607,13 @@ impl Controller {
             stop: stop.clone(),
         });
         self.read_photos(cx);
-        if way == Way::Push && self.sync.others.is_none() {
-            // Who gets it is said as it opens.
-            self.read_people(cx);
-        }
-        let work = cx.background_spawn(async move { read(way, &versions, &history, newest, held, &whose) });
+        let work = cx.background_spawn(async move {
+            let mut read = read(way, &versions, &history, newest, held, &whose)?;
+            if matches!(way, Way::Push | Way::Both) {
+                take_along(&mut read.items, &going);
+            }
+            Ok(read)
+        });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let read = work.await;
             let _ = this.update(cx, |v, cx| {
@@ -604,14 +635,13 @@ impl Controller {
     #[cfg(debug_assertions)]
     fn make_up(&mut self, key: Key, offline: bool, cx: &mut Context<Self>) {
         let (me, others, items) = super::fake_project::changes(key.way, &key.whose.by);
-        let (me, others) = (avatars::person(&me), avatars::people(&others));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |now| now.as_secs() as i64);
         let by = avatars::people(&key.whose.by);
         let mut known = Known {
-            me: Some(me),
-            have: others.iter().take(1).cloned().collect(),
-            older: others.iter().skip(1).cloned().collect(),
-            others: Some(others),
+            me: Some(avatars::person(&me)),
+            others,
+            have: others.min(1),
+            older: others.saturating_sub(1),
             last: by.iter().zip([12, 47, 125]).map(|(one, ago)| (one.name.clone(), now - ago * 60)).collect(),
             when: Some(now - 12 * 60),
             by,
@@ -625,16 +655,16 @@ impl Controller {
     /// Has everybody's photo in the panel once it came.
     fn read_photos(&self, cx: &mut Context<Self>) {
         let Some(known) = self.sync.panel.as_ref().map(|panel| &panel.known) else { return };
-        let people: Vec<Person> = known.by.iter().chain(&known.have).chain(&known.me).chain(known.others.iter().flatten()).cloned().collect();
+        let people: Vec<Person> = known.by.iter().chain(&known.me).cloned().collect();
         let this = cx.entity().downgrade();
         avatars::photos(&people, cx, move |cx| {
             let _ = this.update(cx, |v, _| v.host.borrow().draw_versions_again());
         });
     }
-    /// Who else is in the project, and which version they have.
-    fn read_people(&mut self, cx: &mut Context<Self>) {
+    /// Which version the others have, where the panel says so.
+    fn read_who_has(&mut self, cx: &mut Context<Self>) {
         let Some(here) = self.sharing(cx) else { return };
-        let Some(stop) = self.sync.panel.as_ref().map(|panel| panel.stop.clone()) else { return };
+        let Some(stop) = self.sync.panel.as_ref().filter(|panel| panel.key.way == Way::Same).map(|panel| panel.stop.clone()) else { return };
         let me = crate::cloud::account_id(cx);
         let work = cx.background_spawn(async move {
             here.shared(pm_compat_runner::shared_mac::By::Person, |shared| {
@@ -653,18 +683,11 @@ impl Controller {
             let Ok(has) = work.await else { return };
             let _ = this.update(cx, |v, cx| {
                 let Some(panel) = v.sync.panel.as_mut().filter(|_| !stop.load(Ordering::Relaxed)) else { return };
-                let with = |is: fn(Option<bool>) -> bool| {
-                    avatars::people(has.iter().filter(|(who, newest)| Some(&who.id) != me.as_ref() && is(*newest)).map(|(who, _)| who))
-                };
-                // By name: the same one is named first on every Mac.
-                let mut others = with(|_| true);
-                others.sort_by_key(|one| one.name.to_lowercase());
-                panel.known.others = Some(others);
-                v.sync.others = panel.known.others.clone();
+                let with = |is: fn(Option<bool>) -> bool| has.iter().filter(|(who, newest)| Some(&who.id) != me.as_ref() && is(*newest)).count();
+                panel.known.others = with(|_| true);
                 panel.known.have = with(|newest| newest == Some(true));
                 panel.known.older = with(|newest| newest == Some(false));
                 v.show_changes();
-                v.read_photos(cx);
             });
         })
         .detach();
@@ -698,42 +721,51 @@ impl Controller {
             Ok::<_, String>((items, people, whose.elsewhere, came))
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let Ok((items, mut people, elsewhere, came)) = work.await else { return };
+            let Ok((items, people, elsewhere, came)) = work.await else { return };
             let _ = this.update(cx, |v, cx| {
-                for one in people.iter_mut().filter(|one| matches!(one.avatar, Avatar::Unknown)) {
-                    if let Some(known) = v.sync.people.get(&one.name) {
-                        one.avatar = known.avatar.clone();
-                    }
-                }
-                let by = |avatar: Avatar, name: String| By { name, avatar: serde_json::to_value(&avatar).unwrap_or_default() };
-                let me = crate::cloud::avatar(cx);
-                let own = |name: &Option<String>| match name {
-                    Some(name) => {
-                        let who = people.iter().find(|one| one.name == *name);
-                        by(who.map(|one| one.avatar.clone()).unwrap_or_default(), name.clone())
-                    }
-                    None => by(me.clone(), "you".into()),
-                };
-                // This person stands among them where some of it is theirs.
-                let mine = items.iter().any(|item| item.by.is_none()) || people.is_empty() && elsewhere;
-                let changes = items.into_iter().map(|item| (item.change, Some(own(&item.by)))).collect();
-                let you = mine.then(|| Person { name: "You".into(), avatar: me.clone() });
-                let all: Vec<Person> = you.into_iter().chain(people.iter().cloned()).collect();
-                let by = by(all.first().map(|one| one.avatar.clone()).unwrap_or_default(), called(&all));
-                let faces = all.iter().map(|one| serde_json::to_value(&one.avatar).unwrap_or_default()).collect();
-                let this = cx.entity().downgrade();
-                avatars::photos(&people, cx, move |cx| {
-                    let timeline = this.read_with(cx, |v, _| v.builtins.timeline.clone());
-                    if let Ok(Some(timeline)) = timeline {
-                        timeline.update(cx, |_, cx| cx.notify());
-                    }
-                });
-                if !v.show_pulled(Pulled { came, by: Some(by), faces, changes: Arc::new(changes), at, sent: false }, cx) {
+                if !v.mark_came(items, people, elsewhere, came, at, cx) {
                     v.say(format!("{label}."), cx);
                 }
             });
         })
         .detach();
+    }
+    /// Marks `items` on the timeline, theirs of `people` and maybe this
+    /// person's own; whether any of them stands on one.
+    fn mark_came(&mut self, items: Vec<Item>, mut people: Vec<Person>, elsewhere: bool, came: Came, at: (u64, u64), cx: &mut Context<Self>) -> bool {
+        for one in people.iter_mut().filter(|one| matches!(one.avatar, Avatar::Unknown)) {
+            if let Some(known) = self.sync.people.get(&one.name) {
+                one.avatar = known.avatar.clone();
+            }
+        }
+        let by = |of: &[Person]| By { name: called(of), faces: of.iter().map(|one| serde_json::to_value(&one.avatar).unwrap_or_default()).collect() };
+        let me = |name: &str| Person { name: name.into(), avatar: crate::cloud::avatar(cx) };
+        let own = |names: &[String]| {
+            let one = |name: &String| people.iter().find(|one| one.name == *name).cloned().unwrap_or(Person { name: name.clone(), avatar: Avatar::Unknown });
+            if names.is_empty() { by(&[me("you")]) } else { by(&names.iter().map(one).collect::<Vec<_>>()) }
+        };
+        // This person stands among them where some of it is theirs.
+        let mine = items.iter().any(|item| item.by.is_empty()) || people.is_empty() && elsewhere;
+        let all: Vec<Person> = mine.then(|| me("You")).into_iter().chain(people.iter().cloned()).collect();
+        let whose: Vec<By> = items.iter().map(|item| own(&item.by)).collect();
+        let changes = items.into_iter().map(|item| item.change).zip(whose.into_iter().map(Some)).collect();
+        let this = cx.entity().downgrade();
+        avatars::photos(&people, cx, move |cx| {
+            let timeline = this.read_with(cx, |v, _| v.builtins.timeline.clone());
+            if let Ok(Some(timeline)) = timeline {
+                timeline.update(cx, |_, cx| cx.notify());
+            }
+        });
+        let by = by(&all);
+        self.show_pulled(Pulled { came, faces: by.faces.clone(), by: Some(by), changes: Arc::new(changes), at, sent: false }, cx)
+    }
+    /// The same after the pull of a review launch, which changes nothing: the
+    /// first layers of the open composition stand for what came in.
+    #[cfg(debug_assertions)]
+    pub(super) fn made_up_came(&mut self, cx: &mut Context<Self>) {
+        let (Some(whose), Some(published)) = (self.sync.pulling.take(), self.published.clone()) else { return };
+        let items = super::fake_project::came(&crate::see_changes::layers(&published), &published.snapshot.render_comp(), &whose.by);
+        self.mark_came(items, avatars::people(&whose.by), false, Came::Pulled, (published.snapshot.doc_id, published.revision()), cx);
     }
     /// Tells the others which version this Mac took in.
     pub(super) fn tell_version(&mut self, cx: &mut Context<Self>) {
@@ -770,7 +802,10 @@ impl Controller {
                     let person = |name: String| self.sync.people.get(&name).cloned().unwrap_or(Person { name, avatar: Avatar::Unknown });
                     known.by = read.by.unwrap_or_default().into_iter().map(person).collect();
                 }
-                first_first(&mut known.by, known.two.items());
+                // What both changed is theirs too, and is asked.
+                if known.two.asks.is_none() {
+                    first_first(&mut known.by, known.two.items());
+                }
                 (known.when, known.last, known.branch) = (read.when, read.last, read.branch);
             }
             // Without it nothing could be chosen: a sheet asks instead.
@@ -835,6 +870,7 @@ impl Controller {
             first: false,
             newest: conflicts.sides.as_ref().map(|sides| sides.theirs),
             whose: whose.clone(),
+            going: vec![],
             open: None,
             name: self.sharing_name().map(|name| name.to_string()),
         };
@@ -943,7 +979,7 @@ mod tests {
     use pm_shell::versions::Shown;
 
     fn item(name: &str, by: &str) -> Item {
-        Item::new(change(name, &format!("{name} trimmed"), "video"), (!by.is_empty()).then(|| by.into()), by.is_empty())
+        Item::new(change(name, &format!("{name} trimmed"), "video"), by.split(", ").filter(|by| !by.is_empty()).map(Into::into).collect(), by.is_empty())
     }
     fn two(items: Vec<Item>) -> Compared {
         let mut two = Compared::default();
@@ -964,7 +1000,6 @@ mod tests {
     fn the_panel_says_whose_and_what_a_press_does() {
         let mut known = Known {
             by: people(&["ana"]),
-            others: Some(people(&["ana", "kit"])),
             me: people(&["robin"]).pop(),
             ..Known::default()
         };
@@ -985,16 +1020,15 @@ mod tests {
         assert_eq!((pull.note.as_str(), pull.button.as_deref()), ("2 changes", Some("Pull All")));
         known.two = two(vec![item("Pier", ""), item("Cranes", "")]);
         let push = said(Way::of(0, 2), &known);
-        // Who gets it, and how much.
-        assert_eq!((push.title.as_str(), push.note.as_str(), push.button.as_deref()), ("Push to ana and kit", "2 changes", Some("Push All")));
-        assert_eq!(push.people, people(&["ana", "kit"]));
-        let alone = Known { others: Some(vec![]), two: two(vec![item("Pier", "")]), ..Known::default() };
-        let push = said(Way::Push, &alone);
-        assert_eq!((push.title.as_str(), push.note.as_str(), push.people.len()), ("1 change", "", 0));
-        let branch = Known { others: known.others.clone(), branch: Some("Night Cut".into()), first: true, two: two(vec![]), ..Known::default() };
+        // Where it goes and how much of it, and nobody is shown.
+        assert_eq!((push.title.as_str(), push.note.as_str(), push.button.as_deref()), ("Push to Main", "2 changes", Some("Push All")));
+        assert!(push.people.is_empty());
+        let mut branch = Known { branch: Some("Night Cut".into()), first: true, two: two(vec![]), ..Known::default() };
         let push = said(Way::Push, &branch);
-        assert_eq!((push.title.as_str(), push.note.as_str(), push.sides.len()), ("Push Night Cut to ana and kit", "Only you have this branch", 1));
+        assert_eq!((push.title.as_str(), push.note.as_str(), push.sides.len()), ("Push Night Cut", "Only you have this branch", 1));
         assert_eq!(push.button.as_deref(), Some("Push"));
+        branch.two = two(vec![item("Pier", "")]);
+        assert_eq!(said(Way::Push, &branch).note, "1 change");
         assert_eq!(said(Way::of(0, 0), &known).button, None);
         // Offline it still shows, and offers nothing it can't do.
         known.offline = true;
@@ -1008,12 +1042,12 @@ mod tests {
     #[test]
     fn several_peoples_changes_are_each_theirs_and_mine_are_never_counted_as_news() {
         let whose = Whose { by: ["ana", "sam"].map(who).into(), elsewhere: true };
-        let authors = [("comps/main/layers/b.json", "sam"), ("comps/main/layers/a.json", "ana"), ("comps/main/layers/c.json", "robin")];
-        let authors = || authors.map(|(path, by)| (path.to_owned(), by.to_owned())).into();
+        let authors = [("b", "sam"), ("a", "ana"), ("c", "robin")];
+        let authors = || authors.map(|(layer, by)| (format!("comps/main/layers/{layer}.json"), vec![by.to_owned()])).into();
         let items = whose.of(["c", "b", "a", "d"].map(|name| change(name, name, "text")).into(), authors);
-        let by: Vec<_> = items.iter().map(|item| (item.change.name.as_str(), item.by.as_deref())).collect();
+        let by: Vec<_> = items.iter().map(|item| (item.change.name.as_str(), item.by.join(", "))).collect();
         // Nobody is told apart from who made "d": it goes with the newest.
-        assert_eq!(by, [("a", Some("ana")), ("d", Some("ana")), ("b", Some("sam")), ("c", None)]);
+        assert_eq!(by, [("a", "ana"), ("d", "ana"), ("b", "sam"), ("c", "")].map(|(name, by)| (name, by.to_owned())));
         let mut known = Known { by: avatars::people(&whose.by), elsewhere: true, two: two(items), ..Known::default() };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         known.last = [("ana".to_owned(), now - 26 * 60), ("sam".to_owned(), now)].into();
@@ -1027,13 +1061,64 @@ mod tests {
         assert_eq!(said(Way::Pull, &known).title, "You, on another Mac");
     }
     #[test]
+    fn what_several_changed_stands_once_with_all_their_names() {
+        let whose = Whose { by: ["ana", "kit", "sam", "lee"].map(who).into(), elsewhere: true };
+        // Who did last comes first, and this person is never news.
+        let authors = [
+            ("comps/main/comp", "sam"), ("comps/main/layers/a", "ana"), ("comps/main/layers/b", "kit, robin, ana"),
+            ("comps/main/layers/c", "ana, kit"), ("extensions.lock/ext_1", "kit"), ("project", "sam, ana, kit"),
+        ];
+        let authors = || authors.map(|(file, by)| (format!("{file}.json"), by.split(", ").map(Into::into).collect())).into();
+        let mut changes: Vec<Change> = ["a", "b", "c", "d"].map(|name| change(name, name, "text")).into();
+        // Only its place among the others is another: that is the composition's.
+        changes[3].place = Some(pm_kernel::project_changes::Place { composition: "main".into(), composition_name: "Main".into(), from: 0., to: 1., at: 0. });
+        changes.push(Change { about: About::Extensions, id: "ext_1".into(), ..change("Warm Haze", "Warm Haze updated", "text") });
+        changes.push(Change { about: About::Project, id: String::new(), ..change("Project", "Project renamed", "text") });
+        let items = sorted(whose.of(changes, authors));
+        let by: Vec<_> = items.iter().map(|item| (item.change.name.as_str(), item.by.join(", "))).collect();
+        let wanted = [("d", "sam"), ("a", "ana"), ("Warm Haze", "kit"), ("c", "ana, kit"), ("b", "kit, ana"), ("Project", "sam, ana, kit")];
+        assert_eq!(by, wanted.map(|(name, by)| (name, by.to_owned())));
+        // lee's was undone, so there is nothing of it to show a face for.
+        let mut people = avatars::people(&whose.by);
+        first_first(&mut people, &items);
+        assert_eq!(people.iter().map(|one| one.name.as_str()).collect::<Vec<_>>(), ["sam", "ana", "kit"]);
+        let mut known = Known { by: people, two: two(items), ..Known::default() };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        known.last = [("ana".to_owned(), now - 26 * 60), ("kit".to_owned(), now)].into();
+        let pull = said(Way::Pull, &known);
+        let groups: Vec<_> = pull.groups.iter().map(|group| (group.heading.as_deref().unwrap(), group.rows.len())).collect();
+        assert_eq!(groups, [("sam", 1), ("ana · 26 min ago", 1), ("kit · just now", 1), ("ana and kit · just now", 2), ("sam and 2 others · just now", 1)]);
+        assert_eq!((pull.title.as_str(), pull.note.as_str()), ("sam and 2 others", "6 changes"));
+    }
+    #[test]
+    fn an_extension_that_goes_is_named_and_a_guest_hears_who_reviews_it() {
+        let goes = |id: &str, lets_go| {
+            let id = serde_json::from_value(serde_json::json!(id)).unwrap();
+            Goes { cloud_id: pm_cloud_client::wire::ExtensionCloudId::new("ext_7a37bb09-0bbb-404a-ae16-8883a046ebb5").unwrap(), id, lets_go }
+        };
+        // A version that was saved said it too.
+        let mut saved = item("Warm Haze", "");
+        (saved.change.about, saved.change.id) = (About::Extensions, "ext_7a37bb09-0bbb-404a-ae16-8883a046ebb5".into());
+        let rows = |lets_go| {
+            let mut items = vec![saved.clone(), item("Pier", "")];
+            take_along(&mut items, &[goes("warm-haze", lets_go)]);
+            let push = said(Way::Push, &Known { waits: waits(&[goes("warm-haze", lets_go)], "Long Way"), two: two(items), ..Known::default() });
+            (push.note, push.groups[0].rows.iter().map(|row| format!("{}: {}", row.name, row.detail)).collect::<Vec<_>>())
+        };
+        assert_eq!(rows(false), ("2 changes · Someone at Long Way reviews your change to Warm Haze".into(), vec!["Pier: Trimmed".into(), "Warm Haze: Updated".into()]));
+        assert_eq!(rows(true), ("2 changes".into(), vec!["Pier: Trimmed".into(), "Warm Haze: Uses the newest version again".into()]));
+        // What only says who merged what names nothing that changed.
+        let none = said(Way::Push, &Known { two: two(vec![]), ..Known::default() });
+        assert_eq!(none.note, "Nothing looks different");
+    }
+    #[test]
     fn many_changes_of_one_kind_are_one_row_that_steps_through_them() {
         let later = |n: usize| {
             let name = format!("Shot {n}.mov");
-            Item::new(change(&name, &format!("{name} moved {n} s later"), "video"), Some("ana".into()), false)
+            Item::new(change(&name, &format!("{name} moved {n} s later"), "video"), vec!["ana".into()], false)
         };
         let mut theirs: Vec<Item> = (1..=20).map(later).collect();
-        theirs.push(Item::new(change("Title", "Title: new text", "text"), Some("ana".into()), false));
+        theirs.push(Item::new(change("Title", "Title: new text", "text"), vec!["ana".into()], false));
         let mut known = Known { by: people(&["ana"]), two: two(theirs.clone()), ..Known::default() };
         known.two.lit = Some(4);
         let rows = said(Way::Pull, &known).groups.remove(0).rows;
@@ -1047,17 +1132,18 @@ mod tests {
         assert_eq!(said(Way::Pull, &known).groups[0].rows[1].detail, "Moved 2 s later");
     }
     #[test]
-    fn up_to_date_says_who_has_it_and_never_guesses() {
-        let mut known = Known { others: Some(people(&["ana", "kit"])), ..Known::default() };
-        let title = |known: &Known| said(Way::Same, known).title;
-        // Nobody said yet.
-        assert_eq!(title(&known), "You have the newest version");
-        known.have = people(&["ana"]);
-        known.older = people(&["kit"]);
-        let same = said(Way::Same, &known);
-        assert_eq!((same.title.as_str(), same.note.as_str()), ("You and ana have this version", "kit still has an older one."));
-        known.have = known.others.clone().unwrap();
-        assert_eq!(title(&known), "Everyone has this version");
+    fn up_to_date_says_how_many_have_it_and_never_guesses() {
+        let same = |others, have, older| {
+            let same = said(Way::Same, &Known { others, have, older, me: people(&["robin"]).pop(), ..Known::default() });
+            assert!(same.people.is_empty());
+            (same.title, same.note)
+        };
+        let is = |title: &str, note: &str| (title.to_owned(), note.to_owned());
+        // Nobody said yet, nobody else is there, and one of whom nothing is known.
+        assert_eq!([same(0, 0, 0), same(2, 1, 0)], [is("You have the newest version", ""), is("You have the newest version", "")]);
+        assert_eq!(same(2, 1, 1), is("You have the newest version", "1 person still has an older one."));
+        assert_eq!(same(3, 1, 2), is("You have the newest version", "2 people still have an older one."));
+        assert_eq!(same(2, 2, 0), is("Everyone has this version", ""));
     }
     #[test]
     fn a_branch_taken_away_comes_back_with_one_press() {

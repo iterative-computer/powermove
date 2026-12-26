@@ -9216,7 +9216,7 @@ mod review_tests {
             s.surface.read_with(&s.vcx, |t, _| t.skimmer.is_some())
         };
         assert!(skims(&mut s));
-        let ana = By { name: "Ana".into(), avatar: Default::default() };
+        let ana = By { name: "Ana".into(), faces: vec![Default::default()] };
         let main = s.surface.read_with(&s.vcx, |t, _| t.model.index.comp_id.clone().unwrap());
         let stop = |layer: &str| Stop { composition: main.clone(), layer: Some(layer.into()), at: 1., said: format!("{layer} · Added"), by: Some(ana.clone()), ..Default::default() };
         let review = Review { came: Some(Came::Pulled), by: Some(ana.clone()), stops: vec![stop("l0"), stop("l1")], since: Some(0), ..Default::default() };
@@ -10068,10 +10068,10 @@ impl TimelineSurface {
             let mut faces: Vec<&serde_json::Value> = self.review.faces.iter().collect();
             for (n, (_, step)) in steps.iter().enumerate() {
                 let (text, by) = self.review.says(step, name);
-                let face = by.map(|by| &by.avatar).filter(|_| !self.review.faces.is_empty());
-                all.push((face.iter().count(), text, format!("{} of {}", n + 1, steps.len())));
+                let whose: Vec<_> = by.filter(|_| !self.review.faces.is_empty()).iter().flat_map(|by| &by.faces).collect();
+                all.push((whose.len(), text, format!("{} of {}", n + 1, steps.len())));
                 if said == Some(n) {
-                    faces = face.into_iter().collect();
+                    faces = whose;
                 }
             }
             let (_, summary, tail) = all[said.map_or(0, |n| n + 1)].clone();
@@ -11398,10 +11398,10 @@ fn paint_with_controls(
             );
         }
         "avatar" => {
-            let side = area.size.width * window.scale_factor();
-            let avatar = serde_json::from_value(op.detail.clone()).unwrap_or_default();
-            if let Some(face) = pm_shell::avatar::faded(&avatar, f32::from(side) as u32, op.opacity as f32) {
-                let _ = window.paint_image(area, area, Corners::default(), 0., face, 0, false);
+            let side = area.size.height * window.scale_factor();
+            let of: Vec<pm_shell::avatar::Avatar> = serde_json::from_value(op.detail.clone()).unwrap_or_default();
+            if let Some(faces) = pm_shell::avatar::faded(&of, f32::from(side) as u32, op.opacity as f32) {
+                let _ = window.paint_image(area, area, Corners::default(), 0., faces, 0, false);
             }
         }
         "circle" => {
