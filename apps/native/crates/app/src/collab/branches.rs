@@ -51,7 +51,7 @@ struct One {
     /// Nobody else has it until it is pushed.
     only_here: bool,
     /// It was taken away for everyone, and this Mac has work on it: by whom.
-    gone: Option<String>,
+    gone: Option<Removed>,
 }
 impl One {
     /// As it is now: with what isn't saved yet where it is open.
@@ -243,14 +243,14 @@ impl Listed {
     fn say_gone(&mut self, taken: &[Removed]) {
         for one in &mut self.all {
             let taken = taken.iter().find(|gone| gone.id == one.branch.id && gone.by.is_some());
-            one.gone = taken.filter(|_| one.only_here).map(self::gone);
+            one.gone = taken.filter(|_| one.only_here).cloned();
         }
     }
     /// Goes to the `at`th: what it has stands beside the list, but for the open
     /// one with nothing to do about it.
     fn pick(&mut self, at: usize) {
         (self.at, self.naming) = (at, None);
-        self.beside = self.picked().is_none_or(|one| !one.branch.current || one.new > 0 && !one.branch.id.is_main());
+        self.beside = self.picked().is_none_or(|one| !one.branch.current || one.gone.is_some() || one.new > 0 && !one.branch.id.is_main());
     }
     /// Goes to the `at`th for its menu, which has nothing come up beside the
     /// list that doesn't stand there.
@@ -308,7 +308,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
         Entry {
             name: branch.name.clone(),
             about: match (&one.gone, made_by) {
-                (Some(gone), _) => gone.clone(),
+                (Some(gone), _) => self::gone(gone),
                 (None, _) if one.only_here => ONLY_HERE.into(),
                 (None, Some(by)) => format!("Made by {} · {}", pm_project_history::person(by), ago(branch.newest.time)),
                 (None, None) => about(branch),
@@ -362,13 +362,16 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
     };
     let (groups, lit) = one.two.groups(|_| one.branch.name.clone());
     let (asks, settled) = (one.two.asks.is_some(), one.two.settled());
+    // The open one, taken away for everyone, comes back first of all.
+    let back = one.branch.current && one.gone.is_some();
     // What merges it: the button of the branch that is open, or the other one.
-    let merges = if one.branch.current { Waits::Button } else { Waits::Other };
+    let merges = if one.branch.current && !back { Waits::Button } else { Waits::Other };
     Spec {
         people: one.by.iter().map(person).collect(),
         title: one.branch.name.clone(),
         note: match one.two.about() {
             Some(gap) => gap,
+            None if back => one.gone.as_ref().map(self::gone).unwrap_or_default(),
             None if main || new => about(&one.branch),
             None => "Main has all of it".into(),
         },
@@ -383,10 +386,11 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
         lit,
         button: match (one.branch.current, main, new) {
             (false, ..) => Some("Open".into()),
+            _ if back => Some("Bring Back".into()),
             (true, false, true) => Some("Merge into Main".into()),
             _ => None,
         },
-        other: (on_main && !main && new).then(|| "Merge into Main".into()),
+        other: ((on_main || back) && !main && new).then(|| "Merge into Main".into()),
         choices: asks,
         waits: if settled { Waits::No } else { merges },
         // Bringing it into Main is what one is here for, chosen or not yet.
@@ -463,6 +467,7 @@ impl Controller {
         let known = self.sync.branches.as_ref().map(|open| &open.known);
         let picked = known.and_then(Listed::picked).map(|one| (one.branch.clone(), one.new > 0));
         let gone = known.and_then(Listed::picked_gone).map(|gone| gone.branch.clone());
+        let taken = known.and_then(Listed::picked).and_then(|one| one.gone.clone());
         let elsewhere = known.is_some_and(|known| known.at != at);
         match (action, picked) {
             // One is shown and another was picked since: it isn't meant for that.
@@ -478,6 +483,14 @@ impl Controller {
                 if let Some(branch) = gone {
                     self.do_with_branch(Ask::RestoreBranch(branch), cx);
                 }
+            }
+            ("back", Some(_)) => {
+                if let Some(branch) = taken {
+                    self.do_with_branch(Ask::RestoreBranch(branch), cx);
+                }
+            }
+            ("go", Some((Branch { current: true, .. }, _))) if taken.is_some() => {
+                self.do_with_branch(Ask::RestoreBranch(taken.unwrap()), cx);
             }
             ("pick" | "menu", _) => {
                 let Some(open) = self.sync.branches.as_mut().map(|open| &mut open.known).filter(|open| at < open.len()) else { return };
@@ -793,6 +806,9 @@ impl Controller {
         if !current {
             rows.push(MenuEntry::item("Open", "branch.open"));
         }
+        if one.gone.is_some() {
+            rows.push(MenuEntry::item("Bring Back", "branch.back"));
+        }
         if !main && one.new > 0 && one.two.settled() {
             rows.push(MenuEntry::item("Merge into Main", "branch.merge"));
         }
@@ -1043,5 +1059,14 @@ mod tests {
         assert!(!open.lacks(&ana));
         open.say_gone(&[ana]);
         assert_eq!(said(&open).entries[1].about, "Removed by Ana · 2 hr ago");
+        // The open one is one row, and comes back from there.
+        (open.all[0].branch.current, open.all[1].branch.current) = (false, true);
+        open.pick(1);
+        let short = said(&open);
+        assert_eq!((short.entries.len(), short.note.as_str()), (2, "Removed by Ana · 2 hr ago"));
+        assert_eq!((short.button.as_deref(), short.other.as_deref()), (Some("Bring Back"), Some("Merge into Main")));
+        open.all[1].new = 0;
+        open.pick(1);
+        assert_eq!((said(&open).button.as_deref(), said(&open).other), (Some("Bring Back"), None));
     }
 }
