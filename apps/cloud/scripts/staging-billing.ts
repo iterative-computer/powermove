@@ -8,7 +8,8 @@
    bun run staging:billing … sweep                           what the server does by itself every six hours, now
 
    Stripe's own test clocks would move Stripe's time and not the server's, so a renewed period would lie ahead of it. This moves
-   nothing: Stripe does the real thing, now. */
+   nothing: Stripe does the real thing, now. A period can't be told to end, but a trial can, and Stripe goes on from one as from
+   any period: a new one, with a draft invoice. It takes Stripe about a minute to get to it. */
 import { Client } from 'pg';
 import { liveSubscriptions } from '../src/billing/stripe';
 import { seal } from '../src/sealed';
@@ -38,7 +39,16 @@ try {
     const [plan] = found.customer ? await liveSubscriptions(stripe, found.customer) : [];
     if (!plan) throw new Error('Their own workspace has no plan.');
     const pay = async (test: string) => { const { id } = await stripe.paymentMethods.attach(test, { customer: found.customer }); await stripe.subscriptions.update(plan.id, { default_payment_method: id }); };
-    const next = () => stripe.subscriptions.update(plan.id, { billing_cycle_anchor: { type: 'now' }, proration_behavior: 'none' });
+    const next = async () => {
+      await stripe.subscriptions.update(plan.id, { trial_end: Math.floor(Date.now() / 1000) + 5, proration_behavior: 'none' });
+      console.log('Its next period starts. Stripe takes about a minute.');
+      for (const end = Date.now() + 5 * 60_000; Date.now() < end; await Bun.sleep(3000)) {
+        const { latest_invoice: invoice } = await stripe.subscriptions.retrieve(plan.id, { expand: ['latest_invoice'] });
+        // The server has it paid as soon as it hears of it (src/billing/renewal.ts).
+        if (invoice && typeof invoice !== 'string' && invoice.billing_reason === 'subscription_cycle' && invoice.status !== 'draft' && invoice.attempted) { console.log(`Its invoice is ${invoice.status}.`); return; }
+      }
+      throw new Error('Stripe has not renewed it, or the server has not had it paid.');
+    };
     if (act === 'fail') await pay('pm_card_chargeCustomerFail');
     if (act === 'recover') {
       await pay('pm_card_visa');

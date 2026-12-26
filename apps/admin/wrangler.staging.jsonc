@@ -4,7 +4,7 @@
   // Deployed only by scripts/staging at the top of the repository, which fills in API_ORIGIN.
   "name": "powermove-admin-staging",
   "main": ".svelte-kit/cloudflare/_worker.js",
-  "build": { "command": "bun ../cloud/scripts/deploy-guard.ts staging" },
+  "build": { "command": "bun ../cloud/scripts/staging-guard.ts" },
   "compatibility_date": "2026-09-01",
   "compatibility_flags": ["nodejs_compat"],
   "account_id": "98dbb6e46f4901896327e5ff4035d637",

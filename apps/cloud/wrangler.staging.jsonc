@@ -5,13 +5,15 @@
   // added to one of the two files belongs in the other too, under a name and number of its own (test/staging-config.test.ts).
   "name": "powermove-cloud-staging",
   "main": "src/index.ts",
-  "build": { "command": "bun scripts/deploy-guard.ts staging" },
+  "build": { "command": "bun scripts/staging-guard.ts" },
   // On the account's workers.dev host: no route and no cookie on production's domain.
   "workers_dev": true,
   "preview_urls": false,
   "compatibility_date": "2026-09-01",
   "compatibility_flags": ["nodejs_compat", "enable_request_signal", "durable_object_io_tasks_prevent_eviction"],
   "alias": { "@better-auth/kysely-adapter": "./src/kysely-unavailable.ts" },
+  // Beside its database, and not beside whoever asks: a request asks the database many times, one after the other.
+  "placement": { "region": "aws:us-east-2" },
   "account_id": "98dbb6e46f4901896327e5ff4035d637",
   "r2_buckets": [
     { "binding": "OBJECTS", "bucket_name": "powermove-staging-objects" },

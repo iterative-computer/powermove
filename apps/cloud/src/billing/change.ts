@@ -2,8 +2,9 @@
    credits what is left of the old one on the same invoice, the new period has its plan's whole credits, and what was left of
    the old period's ends with it. Moving down, and cancelling, wait for the period's end.
 
-   The exact amount is Stripe's own answer for one moment (`proration_date`), sealed with who asked. The change is made for
-   that moment or not at all, so nobody pays anything but what they were shown. */
+   The exact amount is Stripe's own answer, sealed with who asked. Stripe starts a new period only from this moment, never
+   from the one it was asked about, and what is left of the old one is worth a cent less every 45 minutes or so. So Stripe is
+   asked again right before the change, which is made for the amount that was shown or not at all. */
 import type Stripe from 'stripe';
 import { eq } from 'drizzle-orm';
 import type { Data, Db } from '../db/client';
@@ -30,8 +31,8 @@ async function paidSubscription(db: Db, workspaceId: string): Promise<Sub> {
 }
 const isUp = (from: PlanId, to: PlanId) => planById(to).priceCents > planById(from).priceCents;
 /** A new period from now on the other plan, with what is left of this one credited on the invoice that pays for it. */
-const move = async (env: CloudflareBindings, subscription: string, to: PlanId, at: number) => ({
-  items: [{ id: (await stripeClient(env).subscriptions.retrieve(subscription)).items.data[0]!.id, price: priceFor(env, planById(to)) }], billing_cycle_anchor: { type: 'now' as const }, proration_behavior: 'always_invoice' as const, proration_date: at,
+const move = async (env: CloudflareBindings, subscription: string, to: PlanId) => ({
+  items: [{ id: (await stripeClient(env).subscriptions.retrieve(subscription)).items.data[0]!.id, price: priceFor(env, planById(to)) }], billing_cycle_anchor: { type: 'now' as const }, proration_behavior: 'always_invoice' as const,
 });
 
 /** What a change costs and does, before anyone says yes to it. */
@@ -43,17 +44,17 @@ export async function planQuote(data: Data, env: CloudflareBindings, payer: Paye
     if (!to || !isUp(sub.plan, to)) return { ...what, when: 'period_end' as const, at: sub.currentPeriodEnd.toISOString(), dueCents: 0, creditedCents: 0, taxCents: 0, quote: null };
     if (publicStatus(sub.status) !== 'active') throw new V2Error(409, 'payment_failed');
     if (!isForSale(env, to)) throw new V2Error(400, 'invalid_plan');
-    const at = Math.floor(Date.now() / 1000), invoice = await previewOf(env, customer!, sub.id, to, at);
+    const at = Math.floor(Date.now() / 1000), invoice = await previewOf(env, customer!, sub.id, to);
     const due = { cents: invoice.amount_due, tax: invoice.total - invoice.subtotal, credited: -invoice.lines.data.reduce((sum, line) => sum + Math.min(0, line.amount), 0) };
     const quote = await seal(env, 'plan', { workspaceId: payer.workspaceId, userId: payer.userId, subscription: sub.id, to, at, cents: due.cents, expires: Date.now() + QUOTE_MS } satisfies Quote);
     return { ...what, when: 'now' as const, at: new Date(at * 1000).toISOString(), dueCents: due.cents, creditedCents: due.credited, taxCents: due.tax, quote };
   });
 }
 
-async function previewOf(env: CloudflareBindings, customer: string, subscription: string, to: PlanId, at: number): Promise<Stripe.Invoice> {
-  try { return await stripeClient(env).invoices.createPreview({ customer, subscription, subscription_details: await move(env, subscription, to, at) }); } catch (error) {
-    // Its period ended, or it was moved already.
-    if ((error as Stripe.errors.StripeError).type === 'StripeInvalidRequestError') throw new V2Error(409, 'changed');
+async function previewOf(env: CloudflareBindings, customer: string, subscription: string, to: PlanId): Promise<Stripe.Invoice> {
+  try { return await stripeClient(env).invoices.createPreview({ customer, subscription, subscription_details: await move(env, subscription, to) }); } catch (error) {
+    // Its period ended, or it was moved already. Said, since it could be how we ask.
+    if ((error as Stripe.errors.StripeError).type === 'StripeInvalidRequestError') { console.error('billing: no preview of a plan', (error as Error).message); throw new V2Error(409, 'changed'); }
     throw error;
   }
 }
@@ -72,10 +73,10 @@ export async function moveUp(data: Data, env: CloudflareBindings, payer: Payer, 
     const sub = await paidSubscription(tx, payer.workspaceId);
     if (sub.id !== quote.subscription || !isUp(sub.plan, quote.to) || publicStatus(sub.status) !== 'active' || quote.at * 1000 < Math.floor(sub.currentPeriodStart.getTime() / 1000) * 1000) throw new V2Error(409, 'changed');
     const stripe = stripeClient(env);
-    // Another discount or tax by now is another amount.
-    if ((await previewOf(env, customer!, sub.id, quote.to, quote.at)).amount_due !== quote.cents) throw new V2Error(409, 'changed');
+    // An hour more used, another discount or another tax is another amount.
+    if ((await previewOf(env, customer!, sub.id, quote.to)).amount_due !== quote.cents) throw new V2Error(409, 'changed');
     const changed = await stripe.subscriptions.update(sub.id, {
-      ...await move(env, sub.id, quote.to, quote.at), payment_behavior: 'pending_if_incomplete', cancel_at_period_end: false, expand: ['latest_invoice'],
+      ...await move(env, sub.id, quote.to), payment_behavior: 'pending_if_incomplete', cancel_at_period_end: false, expand: ['latest_invoice'],
     }, { idempotencyKey: `plan:${sub.id}:${quote.to}:${quote.at}` });
     if (!changed.pending_update) return { state: 'done' };
     const url = (changed.latest_invoice as Stripe.Invoice | null)?.hosted_invoice_url;
@@ -102,18 +103,24 @@ export async function atPeriodEnd(data: Data, env: CloudflareBindings, payer: Pa
     await tx.update(subscriptions).set({ nextPlan: to && to !== sub.plan ? to : null }).where(eq(subscriptions.id, sub.id));
   });
 }
+/** A subscription that does nothing else when its period ends: Stripe lets nobody end one, or keep it, while it has a schedule. */
+export async function unscheduled(stripe: Stripe, id: string): Promise<Stripe.Subscription> {
+  const sub = await stripe.subscriptions.retrieve(id), schedule = idOf(sub.schedule as string | { id: string } | null);
+  if (schedule) await stripe.subscriptionSchedules.release(schedule);
+  return sub;
+}
 /** Has Stripe do that when the period ends, whatever it was to do until now. */
 async function arrange(env: CloudflareBindings, sub: Sub, to: PlanId | null): Promise<void> {
-  const stripe = stripeClient(env), now = await stripe.subscriptions.retrieve(sub.id), schedule = idOf(now.schedule as string | { id: string } | null);
-  if (schedule) await stripe.subscriptionSchedules.release(schedule);
+  const stripe = stripeClient(env), now = await unscheduled(stripe, sub.id);
   if (now.cancel_at_period_end !== (to === null)) await stripe.subscriptions.update(sub.id, { cancel_at_period_end: to === null });
   if (to && to !== sub.plan) {
     const made = await stripe.subscriptionSchedules.create({ from_subscription: sub.id }), [phase] = made.phases;
     const discounts = (phase!.discounts ?? []).flatMap(({ coupon, discount, promotion_code }) => discount ? { discount: idOf(discount)! } : coupon ? { coupon: idOf(coupon)! } : promotion_code ? { promotion_code: idOf(promotion_code)! } : []);
     const kept = { ...(discounts.length && { discounts }), proration_behavior: 'none' as const };
+    // The smaller plan's part is over in a minute, and with it the schedule. The plan goes on by itself, and can be changed.
     await stripe.subscriptionSchedules.update(made.id, {
       end_behavior: 'release', proration_behavior: 'none',
-      phases: [{ ...kept, items: [{ price: idOf(phase!.items[0]!.price)!, quantity: 1 }], start_date: phase!.start_date, end_date: phase!.end_date }, { ...kept, items: [{ price: priceFor(env, planById(to)), quantity: 1 }], duration: { interval: 'month', interval_count: 1 } }],
+      phases: [{ ...kept, items: [{ price: idOf(phase!.items[0]!.price)!, quantity: 1 }], start_date: phase!.start_date, end_date: phase!.end_date }, { ...kept, items: [{ price: priceFor(env, planById(to)), quantity: 1 }], start_date: phase!.end_date, end_date: phase!.end_date + 60 }],
     });
   }
 }

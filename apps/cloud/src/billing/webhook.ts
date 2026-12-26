@@ -47,7 +47,8 @@ export async function processEvent(data: Data, env: CloudflareBindings, event: S
   if (result.processed) for (const item of pending) emit?.(item.event, item.who, item.properties);
   if (result.workspaceId) changed({ workspace: result.workspaceId });
   await payBack(data, env, result.owed);
-  if (result.workspaceId) await putBack(data, env, result.workspaceId);
+  // What Stripe is asked is heard piece by piece, and is only true once all of it is: the run that asks looks then.
+  if (result.workspaceId && !asked) await putBack(data, env, result.workspaceId);
   return result.processed;
 }
 
