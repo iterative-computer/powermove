@@ -19,7 +19,7 @@ use crate::{
 };
 use gpui::{AppContext as _, Context, WeakEntity};
 use pm_cloud_client::{
-    shared::{Asked, Behind, Conflicts, Goes, Presence, Question},
+    shared::{Asked, Behind, Conflicts, Goes, Presence, Question, Removed, Sends},
     wire::{Sha1, Uuid, avatar::Who, sync::WhoHas},
 };
 use pm_design::Tokens;
@@ -86,7 +86,7 @@ pub struct Known {
     /// Only this person has it so far.
     pub first: bool,
     /// It was taken away: what it is called, and by whom.
-    pub gone: Option<[String; 2]>,
+    pub gone: Option<Removed>,
     /// The cloud can't be reached, so nothing can go or come.
     pub offline: bool,
     /// The branches of a merge, the one it goes into first.
@@ -235,7 +235,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
             }
         }
         Way::Back => {
-            let [title, note] = known.gone.clone().unwrap_or_default();
+            let [title, note] = known.gone.as_ref().map(|branch| [branch.name.clone(), super::branches::gone(branch)]).unwrap_or_default();
             Spec { title, note, sides: known.two.one("This version", t), button: does("Bring Back"), ..base }
         }
         Way::Same => Spec {
@@ -381,7 +381,11 @@ fn take_along(items: &mut Vec<Item>, going: &[Goes]) {
     items.retain(|item| !item.mine || item.change.about != About::Extensions || going.iter().all(|one| one.cloud_id.as_str() != item.change.id));
     items.extend(going.iter().map(|one| {
         let name = super::extensions::called(one.id.as_str());
-        let done = if one.lets_go { "uses the newest version again" } else { "updated" };
+        let done = match one.what {
+            Sends::Edited => "updated",
+            Sends::Held => "uses an earlier version",
+            Sends::LetGo => "uses the newest version again",
+        };
         let change = Change {
             kind: Kind::Changed,
             about: About::Extensions,
@@ -401,7 +405,7 @@ fn take_along(items: &mut Vec<Item>, going: &[Goes]) {
 /// Who looks at what a guest changed in `going`, of the extensions of
 /// `workspace`.
 fn waits(going: &[Goes], workspace: &str) -> Option<String> {
-    let names: Vec<String> = going.iter().filter(|one| !one.lets_go).map(|one| super::extensions::called(one.id.as_str())).collect();
+    let names: Vec<String> = going.iter().filter(|one| one.what == Sends::Edited).map(|one| super::extensions::called(one.id.as_str())).collect();
     let what = if names.len() == 1 { "change" } else { "changes" };
     (!names.is_empty()).then(|| format!("Someone at {workspace} reviews your {what} to {}", super::share_sheet::listed(&names)))
 }
@@ -589,7 +593,7 @@ impl Controller {
             elsewhere: key.whose.elsewhere,
             me: avatars::me(cx),
             first: key.first,
-            gone: self.gone(cx).map(|branch| [branch.name.clone(), super::branches::gone(&branch)]),
+            gone: self.gone(cx),
             waits: self.sharing_state(cx).filter(|state| state.role.is_guest()).and_then(|_| waits(&key.going, &self.shared_workspace(cx)?)),
             two: Compared::new(self.frame_ratio()),
             ..Known::default()
@@ -1091,21 +1095,23 @@ mod tests {
     }
     #[test]
     fn an_extension_that_goes_is_named_and_a_guest_hears_who_reviews_it() {
-        let goes = |id: &str, lets_go| {
+        let goes = |id: &str, what| {
             let id = serde_json::from_value(serde_json::json!(id)).unwrap();
-            Goes { cloud_id: pm_cloud_client::wire::ExtensionCloudId::new("ext_7a37bb09-0bbb-404a-ae16-8883a046ebb5").unwrap(), id, lets_go }
+            Goes { cloud_id: pm_cloud_client::wire::ExtensionCloudId::new("ext_7a37bb09-0bbb-404a-ae16-8883a046ebb5").unwrap(), id, what }
         };
         // A version that was saved said it too.
         let mut saved = item("Warm Haze", "");
         (saved.change.about, saved.change.id) = (About::Extensions, "ext_7a37bb09-0bbb-404a-ae16-8883a046ebb5".into());
-        let rows = |lets_go| {
+        let rows = |what| {
             let mut items = vec![saved.clone(), item("Pier", "")];
-            take_along(&mut items, &[goes("warm-haze", lets_go)]);
-            let push = said(Way::Push, &Known { waits: waits(&[goes("warm-haze", lets_go)], "Long Way"), two: two(items), ..Known::default() });
+            take_along(&mut items, &[goes("warm-haze", what)]);
+            let push = said(Way::Push, &Known { waits: waits(&[goes("warm-haze", what)], "Long Way"), two: two(items), ..Known::default() });
             (push.note, push.groups[0].rows.iter().map(|row| format!("{}: {}", row.name, row.detail)).collect::<Vec<_>>())
         };
-        assert_eq!(rows(false), ("2 changes · Someone at Long Way reviews your change to Warm Haze".into(), vec!["Pier: Trimmed".into(), "Warm Haze: Updated".into()]));
-        assert_eq!(rows(true), ("2 changes".into(), vec!["Pier: Trimmed".into(), "Warm Haze: Uses the newest version again".into()]));
+        assert_eq!(rows(Sends::Edited), ("2 changes · Someone at Long Way reviews your change to Warm Haze".into(), vec!["Pier: Trimmed".into(), "Warm Haze: Updated".into()]));
+        for (what, done) in [(Sends::LetGo, "Uses the newest version again"), (Sends::Held, "Uses an earlier version")] {
+            assert_eq!(rows(what), ("2 changes".into(), vec!["Pier: Trimmed".into(), format!("Warm Haze: {done}")]));
+        }
         // What only says who merged what names nothing that changed.
         let none = said(Way::Push, &Known { two: two(vec![]), ..Known::default() });
         assert_eq!(none.note, "Nothing looks different");
@@ -1146,7 +1152,7 @@ mod tests {
     }
     #[test]
     fn a_branch_taken_away_comes_back_with_one_press() {
-        let gone = Some(["Night Cut", "Removed by Ana · 2 hr ago"].map(String::from));
+        let gone = Some(super::super::branches::tests::removed("Night Cut", Some("Ana")));
         let mut known = Known { gone, two: two(vec![]), ..Known::default() };
         let back = said(Way::Back, &known);
         assert_eq!((back.title.as_str(), back.note.as_str(), back.button.as_deref()), ("Night Cut", "Removed by Ana · 2 hr ago", Some("Bring Back")));

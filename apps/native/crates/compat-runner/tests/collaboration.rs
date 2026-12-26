@@ -852,8 +852,9 @@ fn an_extension_travels_and_a_guests_change_waits_for_a_member() {
     // Ada changes it: hers is the project's, not Sam's Library's.
     p.two.change_extension("glow", "index.js", "// one, better\n\n\n\n// two, brighter\n");
     p.two.keep_edits();
-    let going = |desk: &Desk| -> Vec<_> { desk.state().going.into_iter().map(|one| (one.id.to_string(), one.lets_go)).collect() };
-    assert_eq!((p.two.state().ahead, going(&p.two)), (1, vec![("glow".to_owned(), false)]));
+    use pm_cloud_client::shared::Sends;
+    let going = |desk: &Desk| -> Vec<_> { desk.state().going.into_iter().map(|one| (one.id.to_string(), one.what)).collect() };
+    assert_eq!((p.two.state().ahead, going(&p.two)), (1, vec![("glow".to_owned(), Sends::Edited)]));
     p.two.push();
     assert_eq!((p.two.state().ahead, going(&p.two)), (0, vec![]));
     p.one.pull();
@@ -890,7 +891,7 @@ fn an_extension_travels_and_a_guests_change_waits_for_a_member() {
     assert_eq!(fs::read_to_string(&library).unwrap(), "// one, better\n\n\n\n// two, brighter\n");
     assert!(!p.one.confined("glow"));
     // The others get it from Sam's library with a push, which the count says.
-    assert_eq!((p.one.state().ahead, going(&p.one)), (1, vec![("glow".to_owned(), true)]));
+    assert_eq!((p.one.state().ahead, going(&p.one)), (1, vec![("glow".to_owned(), Sends::LetGo)]));
     p.one.push();
     p.two.pull();
     assert_eq!((p.one.state().ahead, p.two.state().ahead), (0, 0));
