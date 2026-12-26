@@ -69,16 +69,18 @@ enum Said {
     Open,
     Text(String),
     Pong,
-    /// How it was closed, and what answered in place of a line.
-    Over { code: i64, status: Option<u16> },
+    Closed(i64),
+    /// It broke, or something else answered: with what status, and how many
+    /// seconds to wait.
+    Over(Option<u16>, Option<u64>),
 }
 /// What became of one socket.
 #[derive(Debug, PartialEq)]
 enum Over {
     /// After it was open for this long, if it was.
     Lost(Option<Duration>),
-    /// This cloud has no such line.
-    None,
+    /// There is none for so long.
+    None(Duration),
     SignedOut,
     End,
 }
@@ -138,7 +140,7 @@ impl<F: Fn(Heard)> Keeper<F> {
             let rest = match over {
                 Over::End => return,
                 Over::SignedOut => return (self.heard)(Heard::SignedOut),
-                Over::None => self.waits.longest,
+                Over::None(wait) => wait.min(self.waits.longest).mul_f64(2. - some()),
                 Over::Lost(open) => {
                     if open.is_some() {
                         (self.heard)(Heard::Lost);
@@ -206,9 +208,11 @@ impl<F: Fn(Heard)> Keeper<F> {
                         (self.heard)(heard);
                     }
                 }
-                Said::Over { status: Some(404), .. } => return Over::None,
-                Said::Over { code: 4401, .. } | Said::Over { status: Some(401), .. } => return Over::SignedOut,
-                Said::Over { .. } => return Over::Lost(open.map(|at| at.elapsed())),
+                Said::Closed(4401) | Said::Over(Some(401), _) => return Over::SignedOut,
+                // This cloud has no such line yet.
+                Said::Over(Some(404), _) => return Over::None(self.waits.longest),
+                Said::Over(_, Some(seconds)) => return Over::None(Duration::from_secs(seconds)),
+                Said::Closed(_) | Said::Over(..) => return Over::Lost(open.map(|at| at.elapsed())),
             }
         }
     }
@@ -261,11 +265,14 @@ mod system {
             #[unsafe(method(URLSession:task:didCompleteWithError:))]
             fn completed(&self, _: &NSURLSession, task: &NSURLSessionTask, _: Option<&NSError>) {
                 let response = task.response();
-                let status = response.as_deref().and_then(|response| {
+                let response = response.as_deref().and_then(|response| {
                     let object: &AnyObject = response.as_ref();
-                    Some(object.downcast_ref::<NSHTTPURLResponse>()?.statusCode() as u16)
+                    object.downcast_ref::<NSHTTPURLResponse>()
                 });
-                self.ivars()(Said::Over { code: 0, status });
+                let wait = response.and_then(|response| {
+                    response.valueForHTTPHeaderField(&NSString::from_str("Retry-After"))?.to_string().trim().parse().ok()
+                });
+                self.ivars()(Said::Over(response.map(|response| response.statusCode() as u16), wait));
             }
         }
         unsafe impl NSURLSessionWebSocketDelegate for Delegate {
@@ -282,7 +289,7 @@ mod system {
                 code: NSURLSessionWebSocketCloseCode,
                 _: Option<&NSData>,
             ) {
-                self.ivars()(Said::Over { code: code.0 as i64, status: None });
+                self.ivars()(Said::Closed(code.0 as i64));
             }
         }
     );
@@ -439,9 +446,9 @@ mod tests {
             }
             (stream, head)
         }
-        fn refuses(&self, status: u16) {
+        fn refuses(&self, status: u16, more: &str) {
             let (mut stream, _) = self.asked();
-            write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            write!(stream, "HTTP/1.1 {status} X\r\n{more}Content-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         }
         fn opens(&self) -> End {
             let (mut stream, head) = self.asked();
@@ -541,7 +548,7 @@ mod tests {
                 end
             });
             if !opened {
-                cloud.refuses(401);
+                cloud.refuses(401, "");
             }
             assert_eq!(cloud.hears(), Heard::SignedOut, "opened {opened}");
             assert!(!cloud.tried(), "opened {opened}");
@@ -551,13 +558,15 @@ mod tests {
     #[test]
     fn a_cloud_without_a_line_is_left_alone_and_one_in_trouble_asked_again() {
         let cloud = Cloud::start(waits());
-        cloud.refuses(503);
-        cloud.refuses(503);
-        cloud.refuses(404);
-        assert!(!cloud.tried());
-        cloud.hears_nothing();
-        // On another network there may be one.
-        cloud.line.moved();
+        cloud.refuses(503, "");
+        cloud.refuses(426, "");
+        for (status, more) in [(429, "Retry-After: 60\r\n"), (404, "")] {
+            cloud.refuses(status, more);
+            assert!(!cloud.tried(), "{status}");
+            cloud.hears_nothing();
+            // On another network there may be one.
+            cloud.line.moved();
+        }
         let _end = cloud.opens();
         assert_eq!(cloud.hears(), Heard::Open);
     }

@@ -21,6 +21,8 @@ mod interrupted;
 mod let_go;
 #[path = "collaboration/library.rs"]
 mod library;
+#[path = "collaboration/live.rs"]
+mod live;
 #[path = "collaboration/parted.rs"]
 mod parted;
 #[path = "collaboration/small_only.rs"]
