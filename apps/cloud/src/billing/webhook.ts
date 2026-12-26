@@ -47,8 +47,24 @@ export async function processEvent(data: Data, env: CloudflareBindings, event: S
   if (result.processed) for (const item of pending) emit?.(item.event, item.who, item.properties);
   if (result.workspaceId) changed({ workspace: result.workspaceId });
   await payBack(data, env, result.owed);
+  if (result.workspaceId && event.type === 'customer.subscription.updated') await payRenewal(data.db, env, event);
   if (result.workspaceId) await putBack(data, env, result.workspaceId);
   return result.processed;
+}
+
+/** Pays for a plan's next period now. Stripe leaves a renewal's invoice a draft for about an hour, in which the new period has
+    begun and has no credits. What goes wrong here Stripe does by itself after that hour. */
+async function payRenewal(db: Db, env: CloudflareBindings, event: Stripe.CustomerSubscriptionUpdatedEvent): Promise<void> {
+  const sub = event.data.object, id = idOf(sub.latest_invoice);
+  if (!id || !event.data.previous_attributes?.latest_invoice) return;
+  try {
+    const stripe = stripeClient(env), invoice = await stripe.invoices.retrieve(id);
+    if (invoice.status !== 'draft' || invoice.billing_reason !== 'subscription_cycle' || !planLine(env, invoice, sub.id)) return;
+    if ((await ownerOf(db, idOf(sub.customer)))?.gone ?? true) return;
+    if (await isOwed(db, sub.id)) return;
+    await stripe.invoices.finalizeInvoice(id, {}, { idempotencyKey: `renewal-finalize:${id}` });
+    await stripe.invoices.pay(id, {}, { idempotencyKey: `renewal-pay:${id}` });
+  } catch (error) { console.error('billing: renewal not paid yet', (error as { code?: string })?.code ?? (error as Error)?.name); }
 }
 
 /** What Stripe has of a workspace now, heard as if its webhooks had just come: any of them can be lost for good. Returns why
