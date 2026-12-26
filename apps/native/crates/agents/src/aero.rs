@@ -1361,6 +1361,8 @@ fn drive(
     let mut text = String::new();
     let mut diagnostic = None;
     let mut approval: Option<PendingPrompt> = None;
+    // What the person wrote in place of a yes or a no: said to the turn.
+    let mut wrote: Option<String> = None;
     let mut allowed = HashSet::new();
     let mut opened = HashSet::new();
     let mut stopped = None;
@@ -1385,13 +1387,16 @@ fn drive(
     loop {
         loop {
             let mut disconnected = false;
-            let action = match actions.try_recv() {
-                Ok((action, reply)) => Some((action, reply)),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    None
-                }
+            let action = match wrote.take() {
+                Some(prompt) => Some((Action::Steer { run: run.clone(), prompt, images: vec![] }, None)),
+                None => match actions.try_recv() {
+                    Ok((action, reply)) => Some((action, reply)),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        None
+                    }
+                },
             };
             if disconnected {
                 stopped.get_or_insert("cancelled");
@@ -1447,6 +1452,8 @@ fn drive(
                                 choices.iter().any(|choice| choice == "Allow for this run");
                             let yes =
                                 always || choices.iter().any(|choice| choice == "Allow once");
+                            let note = choices.iter().map(|choice| choice.trim()).find(|choice| !choice.is_empty() && *choice != "Deny");
+                            wrote = note.filter(|_| !yes).map(|note| format!("Asked “{title}”, I say: {note}"));
                             if always {
                                 allowed.insert(title);
                             }
@@ -3608,12 +3615,9 @@ mod limits_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The panel shows a question once, by its id.
-    #[test]
-    fn every_approval_in_a_conversation_is_a_question_of_its_own() {
-        if !pm_aero_core::available() {
-            return;
-        }
+    /// A run in one conversation whose only call asks "Push?" twice, answered
+    /// `answer`: the questions' ids, and everything the model was sent.
+    fn asked_twice(run: &str, dir: &Path, answer: &str) -> (Vec<String>, String) {
         struct AsksTwice;
         impl Session for AsksTwice {
             fn context(&mut self) -> Result<Value, String> {
@@ -3630,40 +3634,70 @@ mod limits_tests {
                 Ok(())
             }
         }
-        let dir = std::env::temp_dir().join(format!("pm-aero-asks-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut seen = HashSet::new();
-        for run in ["run-one", "run-two"] {
-            let step = AtomicUsize::new(0);
-            let options = Options {
-                model: Model::fake(move |_| match step.fetch_add(1, Ordering::SeqCst) {
+        let (step, sent) = (AtomicUsize::new(0), Arc::new(std::sync::Mutex::new(String::new())));
+        let bodies = sent.clone();
+        let options = Options {
+            model: Model::fake(move |body| {
+                bodies.lock().unwrap().push_str(&String::from_utf8_lossy(body));
+                match step.fetch_add(1, Ordering::SeqCst) {
                     0 => Reply::Tool { name: "script".into(), args: json!({"op":"run","args":{"script":"1"}}) },
                     _ => Reply::Text("Done.".into()),
-                }),
-                skip_gate: true,
-                ..Options::development()
-            };
-            let request = aero_request(run, "push", dir.clone());
-            let scope = dir.join("scope");
-            let handle = start(request, "sess-asks".into(), scope, options, |_| Ok(Box::new(AsksTwice)));
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                assert!(Instant::now() < deadline, "timed out");
-                match handle.try_event() {
-                    Ok(Event::Completed { .. }) => break,
-                    Ok(Event::Trace { value, .. }) if value["kind"] == "question" => {
-                        let item = value["itemId"].as_str().unwrap().to_owned();
-                        let answers = BTreeMap::from([("decision".into(), vec!["Allow once".into()])]);
-                        let _ = handle.send(Action::Answer { run: run.into(), item: item.clone(), answers });
-                        assert!(seen.insert(item), "{value} was there already");
-                    }
-                    Ok(_) => {}
-                    Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
-                    Err(mpsc::TryRecvError::Disconnected) => panic!("closed early"),
                 }
+            }),
+            skip_gate: true,
+            ..Options::development()
+        };
+        let request = aero_request(run, "go", dir.to_owned());
+        let handle = start(request, "sess-asks".into(), dir.join("scope"), options, |_| Ok(Box::new(AsksTwice)));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut asked = vec![];
+        loop {
+            assert!(Instant::now() < deadline, "timed out");
+            match handle.try_event() {
+                Ok(Event::Completed { result, .. }) => {
+                    assert!(matches!(result, RunResult::Success { .. }), "{result:?}");
+                    break;
+                }
+                Ok(Event::Trace { value, .. }) if value["kind"] == "question" => {
+                    let item = value["itemId"].as_str().unwrap().to_owned();
+                    let answers = BTreeMap::from([("decision".into(), vec![answer.into()])]);
+                    let _ = handle.send(Action::Answer { run: run.into(), item: item.clone(), answers });
+                    asked.push(item);
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+                Err(mpsc::TryRecvError::Disconnected) => panic!("closed early"),
             }
         }
-        assert_eq!(seen.len(), 4);
+        let sent = sent.lock().unwrap().clone();
+        (asked, sent)
+    }
+
+    /// The panel shows a question once, by its id.
+    #[test]
+    fn every_approval_in_a_conversation_is_a_question_of_its_own() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pm-aero-asks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ids: HashSet<_> = ["run-one", "run-two"].into_iter().flat_map(|run| asked_twice(run, &dir, "Allow once").0).collect();
+        assert_eq!(ids.len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_is_written_in_place_of_a_yes_or_a_no_is_said_to_the_agent() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pm-aero-writes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (run, answer, says) in [("run-writes", "Once the titles are done", true), ("run-denies", "Deny", false)] {
+            let (_, sent) = asked_twice(run, &dir, answer);
+            assert!(sent.contains("[false, false]"), "{answer}: {sent}");
+            assert_eq!(sent.contains(&format!("Asked “Push?”, I say: {answer}")), says, "{answer}: {sent}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
