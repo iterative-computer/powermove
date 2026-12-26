@@ -1047,11 +1047,6 @@ impl EngineJobs {
             })?;
         // Native v4 extensions have their own isolate. Windowless MCP needs
         // those isolates too: validation's temporary mounts are not providers.
-        // The same files start again once they may run another way.
-        let stamp = |surface: &Value| {
-            let graph = &surface["graph"];
-            format!("{} {}", graph["hash"].as_str().unwrap_or_default(), graph["confined"])
-        };
         let wanted = host.surfaces();
         let (runtime, mounts) = {
             let mut hosts = self.extensions.lock().unwrap();
@@ -1082,7 +1077,7 @@ impl EngineJobs {
                 .into_iter()
                 .filter(|surface| {
                     let id = surface["id"].as_str().unwrap_or_default();
-                    entry.surfaces.get(id).is_none_or(|old| *old != stamp(surface))
+                    entry.surfaces.get(id).is_none_or(|old| *old != crate::extensions::runs_as(surface))
                 })
                 .collect();
             (runtime, mounts)
@@ -1105,7 +1100,7 @@ impl EngineJobs {
                     .unwrap()
                     .get_mut(&published.snapshot.doc_id)
                 {
-                    entry.surfaces.insert(id.into(), stamp(&surface));
+                    entry.surfaces.insert(id.into(), crate::extensions::runs_as(&surface));
                 }
             }
         }
