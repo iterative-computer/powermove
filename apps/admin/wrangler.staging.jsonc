@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Staging's admin panel, beside production's (wrangler.jsonc) and sharing nothing with it: it asks staging's cloud alone.
+  // Deployed only by scripts/staging at the top of the repository, which fills in API_ORIGIN.
+  "name": "powermove-admin-staging",
+  "main": ".svelte-kit/cloudflare/_worker.js",
+  "build": { "command": "bun ../cloud/scripts/deploy-guard.ts staging" },
+  "compatibility_date": "2026-09-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "account_id": "98dbb6e46f4901896327e5ff4035d637",
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": { "binding": "ASSETS", "directory": ".svelte-kit/cloudflare" },
+  "services": [{ "binding": "CLOUD", "service": "powermove-cloud-staging" }],
+  "vars": { "API_ORIGIN": "" },
+  "observability": { "enabled": true, "redact_query_string": true }
+}

@@ -7,6 +7,7 @@ import { rateAuth } from './session';
 import { session as sessionTable, user } from '../db/auth-schema';
 import { eq } from 'drizzle-orm';
 import { clientIp, consume, enforce, enforceVerify, limitOf, newAddressLimit, rateLimited } from '../abuse';
+import { letsIn, notOurs } from '../staging';
 import { requireHuman } from '../turnstile';
 const verifyDetail = "Couldn't verify the code. Try again.";
 /** A new session for whoever has the code sent to `email`. */
@@ -40,6 +41,7 @@ export const email = new Hono<Env>()
       await rateAuth(c);
       const { email } = c.req.valid('json');
       const address = email.trim().toLowerCase();
+      if (!letsIn(c.env, address)) throw notOurs();
       await requireHuman(c, 'email_send', address);
       // Budgets per address (an hour's burst and a day) and per IP (likewise).
       await enforce(c, 'email_send_addr', address);

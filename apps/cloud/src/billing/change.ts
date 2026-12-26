@@ -42,7 +42,7 @@ export async function planQuote(data: Data, env: CloudflareBindings, payer: Paye
     const what = { plan: to, monthlyCents: to ? planById(to).priceCents : 0, credits: to ? planById(to).credits : 0, storage: { used: (await usage(tx, payer.workspaceId)).used, limit } };
     if (!to || !isUp(sub.plan, to)) return { ...what, when: 'period_end' as const, at: sub.currentPeriodEnd.toISOString(), dueCents: 0, creditedCents: 0, taxCents: 0, quote: null };
     if (publicStatus(sub.status) !== 'active') throw new V2Error(409, 'payment_failed');
-    if (!isForSale(to)) throw new V2Error(400, 'invalid_plan');
+    if (!isForSale(env, to)) throw new V2Error(400, 'invalid_plan');
     const at = Math.floor(Date.now() / 1000), invoice = await previewOf(env, customer!, sub.id, to, at);
     const due = { cents: invoice.amount_due, tax: invoice.total - invoice.subtotal, credited: -invoice.lines.data.reduce((sum, line) => sum + Math.min(0, line.amount), 0) };
     const quote = await seal(env, 'plan', { workspaceId: payer.workspaceId, userId: payer.userId, subscription: sub.id, to, at, cents: due.cents, expires: Date.now() + QUOTE_MS } satisfies Quote);
@@ -91,7 +91,7 @@ export async function atPeriodEnd(data: Data, env: CloudflareBindings, payer: Pa
     const sub = await paidSubscription(tx, payer.workspaceId);
     if (to && isUp(sub.plan, to)) throw new V2Error(409, 'changed');
     await requireFits(tx, payer.workspaceId, to);
-    if (to && to !== sub.plan && !isForSale(to)) throw new V2Error(400, 'invalid_plan');
+    if (to && to !== sub.plan && !isForSale(env, to)) throw new V2Error(400, 'invalid_plan');
     if (to && to !== sub.plan && publicStatus(sub.status) !== 'active') throw new V2Error(409, 'payment_failed');
     const before = (await stripeClient(env).subscriptions.retrieve(sub.id)).cancel_at_period_end ? null : isPlanId(sub.nextPlan) ? sub.nextPlan : sub.plan;
     try { await arrange(env, sub, to); } catch (error) {
