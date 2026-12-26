@@ -1553,6 +1553,8 @@ pub(crate) fn code_error(code: &str, verifying: bool) -> String {
         (_, "api:rate_limited") => AuthError::RateLimited,
         (_, "api:client_too_old") => AuthError::OldClient,
         (_, "network") => AuthError::Offline,
+        // Only staging turns an address away.
+        (false, "api:forbidden") => AuthError::NotOnStaging,
         (false, _) => AuthError::EmailRejected,
         (true, "api:unauthorized" | "api:bad_request") => AuthError::WrongCode,
         (true, "api:gone") => AuthError::ExpiredCode,

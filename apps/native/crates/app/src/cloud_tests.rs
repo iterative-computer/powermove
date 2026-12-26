@@ -1,7 +1,7 @@
 //! The Powermove Cloud host against the fixture registry, through the same
 //! `pm-services` work the sign-in sheets submit. The session lives in a
 //! memory vault here; the app's is the Keychain.
-use crate::cloud::{Http, Vault};
+use crate::cloud::{Http, Vault, code_error};
 use crate::store_window_tests::{Account as Fixture, CODE, serve_with};
 use pm_services::surfaces::{
     Flight,
@@ -1762,5 +1762,17 @@ fn an_account_unread_at_launch_is_read_again(cx: &mut gpui::TestAppContext) {
     assert_eq!(
         cx.update(|cx| crate::cloud::fact(cx))["email"],
         "person@example.com"
+    );
+}
+
+#[test]
+fn an_address_staging_turns_away_is_told_why() {
+    assert_eq!(
+        code_error("api:forbidden", false),
+        "This address isn’t on the staging list."
+    );
+    assert_eq!(
+        code_error("api:bad_request", false),
+        "Couldn’t send a code to this address."
     );
 }
