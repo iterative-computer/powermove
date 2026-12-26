@@ -52,6 +52,22 @@ test('moving up takes effect now, for exactly the amount shown: a new period, it
   } finally { await s.stop(); }
 })));
 
+test('an amount that is another one by now is not charged: it is shown again', () => withData(async (data) => selling(async () => {
+  const { s, sign, subject } = await opened(data);
+  try {
+    const { subscriptionId } = await subscribe(s), invoices = s.stripe.state.invoices.size;
+    const yes = async (shown: { dueCents: number; quote: string }) => s.request('/v2/billing/plan', { json: { plan: 'aero', quote: shown.quote } }, { ...s.user.headers, ...await sign('change_plan', subject(shown.dueCents)) });
+    const shown = await quote(s, 'aero');
+    await begun(s, data, subscriptionId, 1);
+    expect(await answer(await yes(shown))).toEqual([409, 'changed']);
+    expect([(await billing(s)).plan.id, s.stripe.state.invoices.size]).toEqual(['aerolite', invoices]);
+    const again = await quote(s, 'aero');
+    expect(again.dueCents).toBeGreaterThan(shown.dueCents);
+    expect((await yes(again)).status).toBe(200);
+    expect(s.stripe.state.invoices.get(invoiceOf(s, subscriptionId))!.amount_paid).toBe(again.dueCents);
+  } finally { await s.stop(); }
+})));
+
 test('a payment that needs the bank changes nothing until it is made, and one given up leaves the old plan paid', () => withData(async (data) => selling(async () => {
   const { s, sign, subject } = await opened(data);
   try {

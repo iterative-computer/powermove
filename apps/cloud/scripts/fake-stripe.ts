@@ -234,13 +234,14 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     const subtotal = invoice.lines.data.reduce((sum: number, line: Obj) => sum + line.amount, 0), total = subtotal + Math.round(subtotal * state.tax / 100);
     return Object.assign(invoice, { subtotal, total, amount_due: Math.max(0, total) });
   }
+  const NO_DATE = 'You cannot specify `proration_date` when `billing_cycle_anchor=now`';
   const applyUpdate = (sub: Obj, priceId: string, at: number) => {
     Object.assign(sub, { pending_update: null, cancel_at_period_end: false, cancel_at: null });
     Object.assign(sub.items.data[0], { price: state.prices.get(priceId), current_period_start: at, current_period_end: addMonth(at) });
   };
   /** `items[0].price` with `billing_cycle_anchor=now`, `always_invoice` and `pending_if_incomplete`. */
   function changeNow(sub: Obj, form: Obj): Obj {
-    const priceId = form.items[0].price, at = Number(form.proration_date), invoice = changing(sub, priceId, at), failed = charge(invoice, sub.default_payment_method);
+    const priceId = form.items[0].price, at = now(), invoice = changing(sub, priceId, at), failed = charge(invoice, sub.default_payment_method);
     sub.latest_invoice = invoice.id;
     if (failed) {
       sub.pending_update = { billing_cycle_anchor: at, expires_at: now() + 23 * 3600, subscription_items: [{ price: priceId }] };
@@ -518,8 +519,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         if (!sub) return error(404, 'no such subscription');
         if (form.items) {
           if (sub.status !== 'active' || form.billing_cycle_anchor?.type !== 'now' || form.proration_behavior !== 'always_invoice' || form.payment_behavior !== 'pending_if_incomplete' || !state.prices.has(form.items[0].price)) return error(400, 'the fake changes a plan only this way');
-          const at = Number(form.proration_date), item = sub.items.data[0];
-          if (!(at >= item.current_period_start && at <= item.current_period_end)) return error(400, 'proration_date is outside the period');
+          if (form.proration_date) return error(400, NO_DATE);
           return Response.json(changeNow(sub, form));
         }
         if (form.cancel_at_period_end !== undefined) {
@@ -546,9 +546,8 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
       if (path === '/v1/invoices/create_preview' && method === 'POST') {
         const sub = state.subscriptions.get(form.subscription), details = form.subscription_details;
         if (!sub || details?.billing_cycle_anchor?.type !== 'now' || details.proration_behavior !== 'always_invoice') return error(400, 'the fake previews only a plan changed now');
-        const at = Number(details.proration_date), item = sub.items.data[0];
-        if (!(at >= item.current_period_start && at <= item.current_period_end)) return error(400, 'proration_date is outside the period');
-        const invoice = changing(sub, details.items[0].price, at);
+        if (details.proration_date) return error(400, NO_DATE);
+        const invoice = changing(sub, details.items[0].price, now());
         state.invoices.delete(invoice.id);
         return Response.json({ ...invoice, id: undefined });
       }
