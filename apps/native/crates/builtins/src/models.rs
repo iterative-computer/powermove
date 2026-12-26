@@ -393,6 +393,7 @@ impl Backend {
             Some(TimelineEditor::Property(l, p)) => Some((l.clone(), p.clone())),
             _ => None,
         };
+        let as_drawn;
         // A hosted outline decorates the same immutable model as the canvas.
         let timeline =
             if let Some(outline) = outline.as_deref().filter(|m| m.follows_publication(&p)) {
@@ -411,14 +412,20 @@ impl Backend {
                 }
                 // The canvas shows the mode the person sees: the outline
                 // beside it never lists tracks over a layers canvas (or the
-                // reverse) while this model catches up with its publication.
+                // reverse) while the canvas catches up with the publication.
+                // On a copy: this model's own mode is what its next intent
+                // publishes, and must stay the one chosen.
                 if let Some(canvas) = outline.as_deref()
                     && canvas.mode != client.model.mode
                 {
-                    client.model.mode = canvas.mode;
-                    client.model.rebuild_rows();
+                    let mut model = client.model.clone();
+                    model.mode = canvas.mode;
+                    model.rebuild_rows();
+                    as_drawn = model;
+                    &as_drawn
+                } else {
+                    &client.model
                 }
-                &client.model
             };
         // Retain modest outlines across scrolls. Only the native host mounts rows;
         // wheel input must never wait for another JS publication. Property

@@ -22,8 +22,18 @@ const PLACES: &[(&str, &[(&str, usize)])] = &[
     (
         "shared_builtin_panel_realm(",
         &[
-            ("builtins/src/lib.rs", 2),
+            ("builtins/src/lib.rs", 1),
             ("runtime-v8/src/runtime.rs", 1),
+        ],
+    ),
+    // Its own isolate, with full access too: `runs_freely` stands before it.
+    (
+        "RealmKind::V4Extension(",
+        &[
+            ("acceptance/src/runtime/v8.rs", 1),
+            ("builtins/src/lib.rs", 2),
+            ("runtime-v8/src/confined.rs", 1),
+            ("runtime-v8/src/runtime.rs", 2),
         ],
     ),
     (
@@ -86,7 +96,7 @@ const PLACES: &[(&str, &[(&str, usize)])] = &[
     (
         ".keep_trust(",
         &[
-            ("app/src/collab/held.rs", 1),
+            ("cloud-client/src/shared/loads.rs", 1),
             ("ext-history/src/registry.rs", 1),
         ],
     ),
@@ -156,6 +166,7 @@ fn without_tests(source: &str) -> String {
 fn nothing_starts_an_extension_without_asking_whether_it_may_run() {
     let sources = sources();
     assert!(sources.len() > 200, "the sources moved");
+    let mut wrong = vec![];
     for (what, known) in PLACES {
         let mut found = BTreeMap::new();
         for (file, source) in &sources {
@@ -165,10 +176,14 @@ fn nothing_starts_an_extension_without_asking_whether_it_may_run() {
             }
         }
         let known: BTreeMap<_, _> = known.iter().copied().collect();
-        assert_eq!(
-            found, known,
-            "`{what}` is somewhere new or gone. Whatever starts an extension takes a graph \
-             compiled from its `Origin`, or it runs a guest's code as this person's."
-        );
+        if found != known {
+            wrong.push(format!("`{what}`: {found:?}, not {known:?}"));
+        }
     }
+    assert!(
+        wrong.is_empty(),
+        "Somewhere new or gone. Whatever starts an extension takes a graph compiled from its \
+         `Origin`, or it runs a guest's code as this person's.\n{}",
+        wrong.join("\n")
+    );
 }

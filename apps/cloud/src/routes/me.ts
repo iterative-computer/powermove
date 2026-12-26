@@ -14,6 +14,7 @@ import { callerOf, notFound } from '../access';
 import { requireSession } from './session';
 import { enforce } from '../abuse';
 import { projectGoneEmail } from '../email';
+import { changed } from '../live';
 import { mail, membersOf, named, tell } from '../people';
 import { cardsOf, release } from '../billing/cardholder';
 import { endPlan, existingCustomer, forgetBilling, orUnavailable } from '../billing/checkout';
@@ -160,6 +161,9 @@ export const me = new Hono<Env>()
       const customers = [];
       for (const id of ids) customers.push(await existingCustomer(tx, id));
       const guests = await tellOthers(tx, s.userId, going);
+      // Whoever stays sees one fewer.
+      for (const { id } of await tx.select({ id: workspaceMembers.workspaceId }).from(workspaceMembers).where(eq(workspaceMembers.userId, s.userId))) changed({ workspace: id });
+      for (const { id } of await tx.select({ id: projectGuests.projectId }).from(projectGuests).where(eq(projectGuests.userId, s.userId))) changed({ project: id });
       // What it alone owned goes with it, and what that was billed; the rest stays the others'.
       for (const id of ids) await forgetBilling(tx, id);
       await tx.update(workspaces).set({ deletedAt: new Date() }).where(inArray(workspaces.id, ids));

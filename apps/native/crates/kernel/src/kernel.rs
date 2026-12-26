@@ -1172,6 +1172,7 @@ impl Kernel {
                     ));
                 }
                 crate::state::StateOp::Ui { project, .. }
+                | crate::state::StateOp::UiMerge { project, .. }
                 | crate::state::StateOp::UiDocument { project, .. } => {
                     let slot = self
                         .slots

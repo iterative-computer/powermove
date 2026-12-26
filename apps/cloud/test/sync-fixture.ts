@@ -5,7 +5,7 @@ import { createApp } from '../src/app';
 import type { Data } from '../src/db/client';
 import { user } from '../src/db/auth-schema';
 import { personKeys, projectGuests, projects, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
-import { makeEnv } from './env';
+import { afterwards, makeEnv } from './env';
 import { seedSession } from './helpers';
 import { mac } from './people-helpers';
 
@@ -52,13 +52,13 @@ export async function mediaForm(files: Uint8Array[]): Promise<FormData> {
 
 /** A team on Aero, `owner` and `member`, with two projects; `guest` in the first, `stranger` in nothing. */
 export async function studio(data: Data) {
-  const env = makeEnv(data), app = createApp({ data: () => ({ ...data, end: async () => {} }) }), { db } = data;
+  const env = makeEnv(data), app = createApp({ data: () => ({ ...data, end: async () => {} }) }), { db } = data, { ctx, done } = afterwards();
   const person = async (name: string) => {
     const { id, headers } = await seedSession(data, env, `${name}@example.com`);
     const request = (method: string, path: string, body?: unknown, more: Record<string, string> = {}) => app.request(path, {
       method, headers: { ...headers, ...(body !== undefined && !(body instanceof FormData) && !(body instanceof Uint8Array) && { 'content-type': 'application/json' }), ...more },
       body: body === undefined ? undefined : body instanceof FormData ? body : body instanceof Uint8Array ? new Blob([new Uint8Array(body)]) : JSON.stringify(body),
-    }, env);
+    }, env, ctx);
     const key = await mac();
     const [made] = await db.insert(personKeys).values({ userId: id, name: `${name}'s Mac`, publicKey: key.publicKey, syncKey: key.syncKey, usableAt: new Date(Date.now() - 1000) }).returning();
     /** The answer's status and JSON, for whatever holds the sign-in. */
@@ -90,7 +90,7 @@ export async function studio(data: Data) {
   await db.insert(subscriptions).values({ id: 'sub', userId: owner.id, workspaceId: workspace!.id, stripeCustomerId: 'cus', stripePriceId: 'price', plan: 'aero', status: 'active', currentPeriodStart: new Date(now - day), currentPeriodEnd: new Date(now + day), stripeUpdatedAt: new Date() });
   const [film, other] = await db.insert(projects).values(['film', 'other'].map((name) => ({ documentId: name, name, workspaceId: workspace!.id, createdBy: owner.id }))).returning();
   await db.insert(projectGuests).values({ projectId: film!.id, userId: guest.id });
-  return { env, app, owner, member, guest, stranger, workspace: workspace!.id, film: film!.id, other: other!.id, person };
+  return { env, app, done, owner, member, guest, stranger, workspace: workspace!.id, film: film!.id, other: other!.id, person };
 }
 /** Sends a version's objects and pushes it. */
 export async function pushed(who: Studio['owner'], project: string, from: string | null, made: Made, more: { extensions?: { id: string; extensionId: string; from: string | null; to: string }[]; also?: Obj[]; withhold?: boolean; driveMedia?: { sha256: string; size: number }[] } = {}) {
