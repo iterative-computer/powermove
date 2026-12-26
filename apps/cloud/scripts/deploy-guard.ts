@@ -10,10 +10,11 @@ const read = (...command: string[]) => {
   return exitCode === 0 ? stdout.toString().trim() : null;
 };
 
-/** Whether a wrangler command line only tries a deploy out. A message or a tag may hold any text, so with one it isn't believed. */
+/** Whether a wrangler command line only tries a deploy out: `--dry-run` once, and nothing else about it. A message or a tag may hold any
+    text, so with one it isn't believed. */
 export function isDry(command: string): boolean {
   const words = command.split(/\s+/), at = words.indexOf('--dry-run');
-  return at > 0 && words[at + 1] !== 'false' && !words.some((word) => /^--(message|tag|var|define|no-dry-run)\b/.test(word));
+  return at > 0 && words[at + 1] !== 'false' && words.filter((word) => /^--(no-?)?dry-?run/i.test(word)).length === 1 && !words.some((word) => /^--(message|tag|var|define)\b/.test(word));
 }
 /** The wrangler this runs under. */
 function wrangler(): string {
