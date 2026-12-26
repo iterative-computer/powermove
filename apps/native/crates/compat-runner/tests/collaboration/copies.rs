@@ -658,6 +658,74 @@ fn an_earlier_version_brings_its_extensions_in_the_same_step() {
     assert_eq!(p.two.runs("glow").as_ref(), Some(&main));
 }
 
+/// The library is ahead of the list the project was last saved with, and the
+/// version chosen is the one that list has.
+#[test]
+fn the_version_a_project_was_saved_with_is_held_too() {
+    let p = pair("held", &[layer("a", Some("glow.look")), layer("b", None)], |mac| {
+        mac.extension("glow", &[("index.js", "one")]);
+    });
+    p.one.branch_off("Short");
+    p.sam.extension("glow", &[("index.js", "two")]);
+    p.one.push();
+    p.one.switch("Main");
+    p.one.uses_here(p.one.earlier(false, "one"));
+    assert_eq!(p.one.runs("glow").as_deref(), Some("one"));
+    for (name, says) in [("Short", "two"), ("Main", "one")] {
+        p.one.switch(name);
+        assert_eq!(p.one.runs("glow").as_deref(), Some(says), "{name}");
+    }
+    p.one.push_as(None, yes_to_guests);
+    p.two.pull();
+    assert_eq!(p.two.runs("glow").as_deref(), Some("one"));
+    p.two.state();
+    p.two.switch("Short");
+    assert_eq!(p.two.runs("glow").as_deref(), Some("two"));
+}
+
+/// `one` holds the first version, then uses the library's again, and holds the
+/// first once more. Whoever pulls loads the same every time.
+fn held_again(one: &Desk, two: &Desk) {
+    let id = one.glow_id();
+    for (n, says) in ["one", "two", "one"].into_iter().enumerate() {
+        match says {
+            "one" => assert_eq!(one.uses_here(one.earlier(false, "one")).held.len(), 1),
+            _ => drop(one.shared(|shared| shared.use_newest(&id)).unwrap()),
+        }
+        one.push_as(None, yes_to_all);
+        two.pull();
+        for (who, desk) in [("one", one), ("two", two)] {
+            assert_eq!(desk.runs("glow").as_deref(), Some(says), "{who}, {n}");
+            assert_eq!((desk.state().ahead, desk.state().behind.count()), (0, 0), "{who}, {n}");
+        }
+    }
+}
+#[test]
+fn a_version_held_again_loads_for_a_guest() {
+    let p = pair("held", &[layer("a", Some("glow.look"))], |mac| mac.extension("glow", &[("index.js", "one")]));
+    p.sam.extension("glow", &[("index.js", "two")]);
+    p.one.push();
+    p.two.pull();
+    assert_eq!(p.two.runs("glow").as_deref(), Some("two"));
+    held_again(&p.one, &p.two);
+}
+#[test]
+fn a_version_held_again_loads_for_a_member() {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let bo = MacAt::new(&world, &world.person("Bo", None));
+    let studio = team(&world, &sam, &[&bo]);
+    sam.extension("glow", &[("index.js", "one")]);
+    let one = sam.open(&sam.file("show.pmv", &project("show", &[layer("a", Some("glow.look"))])));
+    join_team(&one, &studio, &["glow"]);
+    let two = bo.receive(&studio, "show");
+    sam.extension("glow", &[("index.js", "two")]);
+    one.push();
+    two.pull();
+    assert_eq!(two.runs("glow").as_deref(), Some("two"));
+    held_again(&one, &two);
+}
+
 /// It was asked for on Main, and the project went to Short before it began.
 #[test]
 fn an_earlier_version_is_never_put_on_another_branch() {

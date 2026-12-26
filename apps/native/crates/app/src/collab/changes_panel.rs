@@ -800,6 +800,13 @@ impl Controller {
             open.name_asks(me);
         }
     }
+    /// The branches `ask` would merge, the one it goes into first.
+    pub(super) fn merges(&self, ask: &Ask) -> Option<[String; 2]> {
+        let Ask::Merge { from, into, .. } = ask else { return None };
+        let history = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published));
+        let all = history.and_then(|history| history.branches().ok()).unwrap_or_default();
+        Some([into, from].map(|id| all.iter().find(|one| one.id == *id).map_or_else(|| "Main".into(), |one| one.name.clone())))
+    }
     /// Puts what `ask` stopped at to the person in the panel. Gives `told` back
     /// where no picture would show any of it.
     pub(super) fn ask_in_panel(&mut self, ask: &Ask, asked: &Asked, told: Told, cx: &mut Context<Self>) -> Result<(), Told> {
@@ -813,13 +820,7 @@ impl Controller {
         }
         let history = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published));
         let whose = self.sharing_state(cx).map(|state| Whose::is(&state.behind)).unwrap_or_default();
-        let branches = match ask {
-            Ask::Merge { from, into, .. } => {
-                let all = history.as_ref().and_then(|history| history.branches().ok()).unwrap_or_default();
-                Some([into, from].map(|id| all.iter().find(|one| one.id == *id).map_or_else(|| "Main".into(), |one| one.name.clone())))
-            }
-            _ => None,
-        };
+        let branches = self.merges(ask);
         let known = Known {
             by: avatars::people(&whose.by),
             elsewhere: whose.elsewhere,

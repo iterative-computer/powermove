@@ -283,7 +283,7 @@ impl Shared<'_> {
         Ok(self.history.change_loads(|loads| loads.keep(says, List { lock: lock.value(), ..known.clone() }))?)
     }
     /// The files in the folder, with what was edited kept as a version.
-    fn record_edits(&self, at: &Loaded) -> Result<Option<ObjectId>> {
+    pub(super) fn record_edits(&self, at: &Loaded) -> Result<Option<ObjectId>> {
         if !at.folder.is_dir() {
             return Ok(None);
         }

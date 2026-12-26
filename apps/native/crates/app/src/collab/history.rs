@@ -344,14 +344,17 @@ pub fn extension_versions(project: &OpenProject, args: &Value) -> Result<Value, 
     let limit = args["limit"].as_u64().unwrap_or(50) as usize;
     let shown = all[from..].iter().take(limit);
     let versions: Vec<Value> = shown
-        .map(|x| json!({"id": x.id, "message": x.what, "author": x.by, "at": pm_mcp::utc(x.at.max(0) as u64)}))
+        .map(|x| {
+            let at = (x.at > 0).then(|| pm_mcp::utc(x.at as u64));
+            json!({"id": x.id, "message": x.what, "author": x.by, "at": at})
+        })
         .collect();
     Ok(json!({"more": all.len() > from + versions.len(), "versions": versions, "note": pm_mcp::sharing::NOTE}))
 }
 fn extension_listed(entries: Vec<Entry>, older: bool) -> Listed {
     Listed {
         title: "Versions of Extensions".into(),
-        text: "Use an earlier version in this project only. Changes to the extension don’t reach the project from then on, until you choose Use the Newest in Settings › Extensions.".into(),
+        text: "Use an earlier version in this project only. Changes to the extension don’t reach the project from then on, until you choose Use the Newest in Settings › Mods & Extensions.".into(),
         entries,
         older,
         back: "Use Here",

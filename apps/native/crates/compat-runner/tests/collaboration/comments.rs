@@ -1,6 +1,6 @@
 //! Files attached to a comment: a picture, a recording, anything. They reach
 //! everyone the comment does.
-use super::{from_here::stored, *};
+use super::{from_here::{linked, stored}, *};
 use pm_cloud_client::shared::kept_files;
 
 impl MacAt {
@@ -37,6 +37,19 @@ impl Desk {
         let project = self.project();
         let all = project["comments"].as_array().unwrap();
         all.iter().find(|thread| thread["id"] == id).unwrap()["files"].as_array().unwrap().clone()
+    }
+    fn wrote(&self, id: &str) -> Vec<String> {
+        let project = self.project();
+        let all = project["comments"].as_array().unwrap();
+        let messages = all.iter().find(|thread| thread["id"] == id).unwrap()["messages"].as_array().unwrap().clone();
+        messages.iter().map(|message| message["name"].as_str().unwrap_or_default().to_owned()).collect()
+    }
+    fn replies(&self, id: &str, message: &str) {
+        self.edit(|project| {
+            let thread = project["comments"].as_array_mut().unwrap().iter_mut().find(|thread| thread["id"] == id).unwrap();
+            let reply = json!({ "id": message, "author": "user", "text": "Yes", "at": 2 });
+            thread["messages"].as_array_mut().unwrap().push(reply);
+        });
     }
     /// What the files of comment `id` say here, by name.
     fn reads(&self, id: &str) -> Vec<(String, Option<String>)> {
@@ -136,6 +149,63 @@ fn files_of_a_comment_on_a_branch_come_once_online() {
     same(&p.one, &p.two);
 }
 
+#[test]
+fn everyone_sees_who_wrote_a_comment() {
+    let p = pair("film", &[layer("a", None)], |_| {});
+    let (sam, ada) = (&p.sam.1.account.name, &p.ada.1.account.name);
+    p.one.comments("one", &[]);
+    p.one.push();
+    p.two.pull();
+    assert_eq!(p.two.wrote("one"), [&**sam]);
+    // Both answer at once.
+    p.two.replies("one", "two-1");
+    p.two.push();
+    p.one.replies("one", "one-2");
+    p.one.pull();
+    p.one.push();
+    p.two.pull();
+    let mut all = p.two.wrote("one");
+    all.sort();
+    let mut said = vec![sam.clone(), sam.clone(), ada.clone()];
+    said.sort();
+    assert_eq!(all, said);
+    same(&p.one, &p.two);
+}
+
+/// One that came without a name is nobody's here to sign.
+#[test]
+fn a_comment_that_came_unsigned_stays_so() {
+    let p = pair("film", &[layer("a", None)], |_| {});
+    p.one.history().update_sidecar(|sidecar| sidecar.me = None).unwrap();
+    p.one.comments("one", &[]);
+    pm_cloud_client::shared::Mac::save(&p.one.here.mac).unwrap();
+    p.one.push();
+    p.two.pull();
+    assert_eq!(p.two.wrote("one"), [""]);
+    p.two.replies("one", "two-1");
+    p.two.push();
+    p.one.pull();
+    assert_eq!(p.one.wrote("one"), ["", &*p.ada.1.account.name]);
+}
+
+/// The same picture with a later comment is there at once, too.
+#[test]
+fn a_file_that_is_here_already_is_found_for_another_comment() {
+    let p = pair("film", &[layer("a", None)], |_| {});
+    for id in ["one", "two"] {
+        p.one.comments(id, &[p.sam.attaches(id, "frame.png", "a frame")]);
+        p.one.push();
+        p.two.pull();
+        assert_eq!(p.two.reads(id), [("frame.png".to_owned(), Some("a frame".to_owned()))]);
+    }
+    // One of Ada's own, written before Sam's came.
+    p.two.comments("mine", &[p.ada.attaches("mine", "still.png", "a still")]);
+    p.one.comments("three", &[p.sam.attaches("three", "frame.png", "a still")]);
+    p.one.push();
+    p.two.pull();
+    assert_eq!(p.two.reads("three"), [("frame.png".to_owned(), Some("a still".to_owned()))]);
+}
+
 /// One an agent, or a project file from elsewhere, put with a comment.
 #[test]
 fn a_file_nobody_here_attached_is_asked_about_once() {
@@ -172,6 +242,43 @@ fn files_of_a_comment_go_whole_where_only_small_copies_do() {
     assert_eq!(p.two.reads("one"), both("a frame", "a take"));
 }
 
+/// There, footage somebody attaches to a comment stays where that footage
+/// does, whether the project still has it or once did, and holds up nothing.
+/// Whoever has that footage has the comment's, too.
+#[test]
+fn footage_attached_to_a_comment_stays_where_only_small_copies_go() {
+    let p = pair("film", &[layer("a", None)], |_| {});
+    p.sam.cloud().set_proxies_only(&p.sam.1.workspace, true).unwrap();
+    let clip = p.sam.0.path().join("clip.mov");
+    fs::write(&clip, "film one, all of it").unwrap();
+    p.one.brings(&[&clip], &[]);
+    p.one.edit(|project| project["assets"]["clip"] = linked("clip", &clip, 19));
+    p.one.push();
+    p.two.pull();
+    let says = |id: &str| p.two.comments(id, &[p.ada.attaches(id, "frame.png", id), p.ada.attaches(id, "clip.mp4", "film one, all of it")]);
+    let there = |id: &str| [("frame.png", id), ("clip.mp4", "film one, all of it")].map(|(name, says)| (name.to_owned(), Some(says.to_owned())));
+    says("now");
+    p.two.push();
+    p.one.pull();
+    assert_eq!(p.one.reads("now"), there("now"));
+    p.one.edit(|project| {
+        project["assets"].as_object_mut().unwrap().remove("clip");
+        project["comments"] = json!([]);
+    });
+    p.one.push();
+    p.two.pull();
+    says("since");
+    p.two.push();
+    p.one.pull();
+    assert_eq!(p.one.reads("since"), there("since"));
+    assert!(!stored(&p.sam, &p.one.link(), "film one, all of it"));
+    same(&p.one, &p.two);
+    // Once the workspace takes everything, it comes too.
+    p.sam.cloud().set_proxies_only(&p.sam.1.workspace, false).unwrap();
+    p.one.push();
+    assert!(stored(&p.sam, &p.one.link(), "film one, all of it"));
+}
+
 /// Those written before the project was shared, or offline, go with it.
 #[test]
 fn files_of_a_comment_from_before_sharing_go_with_the_project() {
@@ -184,5 +291,6 @@ fn files_of_a_comment_from_before_sharing_go_with_the_project() {
     one.share_with(&sam, &ada);
     let two = ada.join("film");
     assert_eq!(two.reads("one"), both("a frame", "a take"));
+    assert_eq!(two.wrote("one"), [&*sam.1.account.name]);
     same(&one, &two);
 }

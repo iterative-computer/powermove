@@ -71,6 +71,12 @@ pub trait EngineHook: Send + Sync {
     ) -> Result<Value> {
         self.capture(request)
     }
+    /// What frames of `project` are drawn with now beside its revision:
+    /// extensions, fonts and media files. The same is the same picture.
+    /// `None`: that can't be told, so no frame is kept.
+    fn drawn_with(&self, _project: &str) -> Option<String> {
+        None
+    }
     /// [`Self::capture_snapshot`] that stops drawing when `stop` says so
     /// (pm.watch: the script's Stop, its time running out, the run ending).
     fn capture_snapshot_until(

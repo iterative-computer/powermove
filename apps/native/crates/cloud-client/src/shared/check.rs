@@ -125,7 +125,11 @@ impl Shared<'_> {
             && !self.has(project.commit.0)?
         {
             lacking = true;
-            let last = self.history.cloud_head()?;
+            // A look from another branch knows newer ones, which aren't here.
+            let last = match (self.history.head()?, self.history.cloud_head()?) {
+                (Some(head), Some(last)) if self.history.holds(head, last)? => Some(last),
+                _ => None,
+            };
             (behind.changes, behind.by, behind.mine) = self.behind(&link, last)?;
         }
         let history = self.extensions();

@@ -116,10 +116,10 @@ fn row(index: usize) -> String {
 #[derive(Debug)]
 pub struct Between {
     text: String,
-    keep: [&'static str; 2],
+    keep: [String; 2],
     sides: [String; 2],
-    /// The other, at the start of a sentence and inside one.
-    other: [String; 2],
+    /// Each, at the start of a sentence and inside one.
+    called: [[String; 2]; 2],
     finish: &'static str,
 }
 impl Between {
@@ -141,10 +141,25 @@ impl Between {
         };
         Self {
             text: format!("{both} changed the same things. Choose what to keep. Everything else is merged."),
-            keep: ["Keep Mine", "Keep Theirs"],
+            keep: ["Keep Mine", "Keep Theirs"].map(Into::into),
             sides: ["Mine".into(), theirs],
-            other,
+            called: [["You".into(), "you".into()], other],
             finish: "Finish Pull",
+        }
+    }
+    /// Two branches, the one that is merged into first.
+    pub fn branches(names: &[String; 2]) -> Self {
+        let [into, from] = names;
+        Self {
+            text: format!("“{into}” and “{from}” changed the same things. Choose what to keep. Everything else is merged."),
+            keep: names.each_ref().map(|name| {
+                // It stands in a button.
+                let short = name.char_indices().nth(16).map(|(end, _)| format!("{}…", name[..end].trim_end()));
+                format!("Keep {}", short.as_ref().unwrap_or(name))
+            }),
+            sides: names.clone(),
+            called: names.each_ref().map(|name| [name.clone(), name.clone()]),
+            finish: "Finish Merge",
         }
     }
     /// The person and whoever made the version they take.
@@ -155,18 +170,18 @@ impl Between {
     pub fn macs() -> Self {
         Self {
             text: "These changed on this Mac and on another one. Choose what to keep. Everything else is merged.".into(),
-            keep: ["Keep This Mac’s", "Keep the Other"],
+            keep: ["Keep This Mac’s", "Keep the Other"].map(Into::into),
             sides: ["This Mac".into(), "The other".into()],
-            other: ["They".into(), "they".into()],
+            called: [["You".into(), "you".into()], ["They".into(), "they".into()]],
             finish: "Finish",
         }
     }
     pub(super) fn about(&self, gap: &Gap) -> String {
         let number = |n: f64| said(&n.into());
-        let [first, inside] = &self.other;
-        let (who, other) = match gap.side {
-            Side::Mine => ("You", inside.as_str()),
-            Side::Theirs => (first.as_str(), "you"),
+        let [mine, theirs] = &self.called;
+        let ([who, _], [_, other]) = match gap.side {
+            Side::Mine => (mine, theirs),
+            Side::Theirs => (theirs, mine),
         };
         let did = if gap.by < 0. { "closed" } else { "opened" };
         let (at, by) = (number(gap.at), number(gap.by.abs()));
@@ -182,14 +197,14 @@ impl Between {
 fn sheet(clashes: &[Clash], between: &Between, tokens: &pm_design::Tokens) -> Sheet {
     let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let c = &tokens.colors;
+    let ([mine, theirs], keep) = (&between.sides, between.keep.each_ref().map(String::as_str));
     let title = counted(clashes.len(), "Conflict");
     let mut sheet = Sheet::new(&title, tokens, true, mtm);
     sheet.line(&between.text, tokens.typography.body.into(), c.secondary);
     if clashes.iter().filter(|c| c.gap.is_none()).count() >= MANY {
-        sheet.choice(ALL, "All of Them", &between.keep);
+        sheet.choice(ALL, "All of Them", &keep);
     }
     sheet.scroll_from_here();
-    let [mine, theirs] = &between.sides;
     let mut place = "";
     for (index, clash) in clashes.iter().enumerate() {
         if index == 0 || clash.place != place {
@@ -202,7 +217,7 @@ fn sheet(clashes: &[Clash], between: &Between, tokens: &pm_design::Tokens) -> Sh
             sheet.note(&about, &about, c.muted);
             continue;
         }
-        sheet.choice(&row(index), &clash.what, &between.keep);
+        sheet.choice(&row(index), &clash.what, &keep);
         for (whose, value) in [(mine, &clash.mine), (theirs, &clash.theirs)] {
             match colour(value) {
                 Some(rgb) => sheet.colour_note(&format!("{whose}: "), rgb, value, c.muted),
@@ -290,6 +305,17 @@ mod tests {
             Between::people(&[]).about(&Gap { gaps: 3, ..gap(Side::Theirs, -1.5) }),
             "They closed 3 gaps from 4 s on, 1.5 s in all. Move what you added after them too?"
         );
+    }
+    #[test]
+    fn a_merge_is_asked_about_as_between_its_branches() {
+        let merge = Between::branches(&["Main".into(), "Blue Hour".into()]);
+        assert!(merge.text.starts_with("“Main” and “Blue Hour” changed the same things."));
+        assert_eq!(merge.keep, ["Keep Main", "Keep Blue Hour"]);
+        assert_eq!((merge.sides[1].as_str(), merge.finish), ("Blue Hour", "Finish Merge"));
+        let gap = Gap { side: Side::Theirs, at: 4., by: -2., gaps: 1 };
+        assert_eq!(merge.about(&gap), "Blue Hour closed a 2-second gap at 4 s. Move what Main added after it too?");
+        let long = Between::branches(&["Main".into(), "Titles for the long version".into()]);
+        assert_eq!(long.keep[1], "Keep Titles for the l…");
     }
     #[test]
     fn a_value_reads_as_the_app_shows_it() {

@@ -406,7 +406,7 @@ pub(super) fn point(
     };
     // The app looks for these among its own.
     let versions = originals(files);
-    let mut sequences = vec![];
+    let (mut sequences, mut footage) = (vec![], HashMap::new());
     for (hash, path) in versions.keys().filter_map(|hash| Some((hash, at(hash)?))) {
         let sha256 = Sha256::new(hash).ok_or_else(unreadable)?;
         // One still on its way is put there when it comes.
@@ -426,27 +426,37 @@ pub(super) fn point(
         };
         let assets = member(project, "assets").and_then(Value::as_object_mut);
         let asset = assets.and_then(|assets| assets.get_mut(&asset)?.as_object_mut());
-        let (Some(asset), Some(path)) = (asset, at(&sha256)) else {
-            continue;
-        };
-        if !versions.contains_key(&sha256) {
+        let Some(asset) = asset else { continue };
+        if let Some(path) = at(&sha256).filter(|_| !versions.contains_key(&sha256)) {
             asset.insert("sourcePath", Value::from(&*path.to_string_lossy()));
+        }
+        if let Some(path) = asset.get("sourcePath").and_then(Value::as_str) {
+            footage.insert(sha256, PathBuf::from(path));
         }
     }
     if !sequences.is_empty() {
         let history = ProjectHistory::open(profile, id)?;
         history.bring(|brought| brought.sequences.extend(sequences))?;
     }
+    // Footage the project had here already is where it was.
+    point_comments(project, |sha256, there| {
+        at(sha256.as_str()).or_else(|| footage.get(sha256.as_str()).filter(|_| !there).cloned())
+    });
+    Ok(())
+}
+/// Says in the comments of `project` where their files are, by hash and
+/// whether that is said already.
+pub(super) fn point_comments(project: &mut Value, at: impl Fn(&Sha256, bool) -> Option<PathBuf>) {
     let threads = member(project, "comments").and_then(Value::as_array_mut);
     for thread in threads.into_iter().flatten() {
         for file in member(thread, "files").and_then(Value::as_array_mut).into_iter().flatten() {
-            let path = file.get("sha256").and_then(Value::as_str).and_then(at);
+            let sha256 = file.get("sha256").and_then(Value::as_str).and_then(Sha256::new);
+            let path = sha256.and_then(|sha256| at(&sha256, file.get("path").is_some()));
             if let (Some(file), Some(path)) = (file.as_object_mut(), path) {
                 file.insert("path", Value::from(&*path.to_string_lossy()));
             }
         }
     }
-    Ok(())
 }
 /// Gives sequence `asset` a folder with exactly its own frames, when any of
 /// them `arrived`, and the file that reads it from there. A folder is never

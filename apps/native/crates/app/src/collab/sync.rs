@@ -133,7 +133,9 @@ fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
     let finishing = share == Some(100);
     let verb = match ask {
         Ask::Push { .. } => "Pushing",
-        Ask::Pull(_) | Ask::Receive(..) | Ask::Finish => "Pulling",
+        Ask::Pull(_) | Ask::Receive(..) => "Pulling",
+        // It may be a pull, a merge or a switch.
+        Ask::Finish => "Finishing",
         Ask::Render(_) => "Asking",
         Ask::Merge { .. } => "Merging",
         Ask::GoBack(to) if to.to.is_some() => "Restoring",
@@ -232,8 +234,8 @@ fn shown(status: &Status, state: Option<&State>, conflicts: bool, edited: bool, 
     }
     if stuck(status).is_some() {
         return Some(SyncStatus {
-            title: "Pull Unfinished".into(),
-            tooltip: "The last pull stopped halfway. Finish it, or leave it out".into(),
+            title: "Unfinished".into(),
+            tooltip: "The last pull, merge or switch of branch stopped halfway".into(),
             symbol: "exclamationmark.triangle.fill",
             moving: None,
         });
@@ -328,6 +330,29 @@ fn stuck(status: &Status) -> Option<&Error> {
         Some((Ask::Finish, Err(why))) => Some(why),
         _ => None,
     }
+}
+
+/// `label` is of a merge or a switch. `there`, the branch a switch has put in
+/// the window already, can't be left out.
+fn didnt_finish(why: &str, label: Option<&str>, there: Option<&str>) -> Words<Goes> {
+    // Nobody can tell what would be left out.
+    let unread = why == pm_project_history::Error::PullUnreadable.to_string();
+    let text = match there {
+        _ if unread => "What is left of it can’t be read. Your file is as you saved it. To go on, save it as another file.".to_owned(),
+        Some(branch) => format!("This window shows “{branch}” already, but it isn’t saved yet. {why}"),
+        None => format!("{why} Try again, or leave it out: the project stays as it was before it."),
+    };
+    let title = label.map_or("The Last Pull Didn’t Finish".into(), |label| format!("“{label}” Didn’t Finish"));
+    let mut words = Words::new(&title, text);
+    let again = ("Try Again", Goes::Again);
+    // What gets the person on is the button that leads.
+    let (yes, other) = match there {
+        _ if unread => (("Save As…", Goes::SaveAs), Some(again)),
+        Some(_) => (again, None),
+        None => (again, Some(("Leave It Out", Goes::Without))),
+    };
+    (words.yes, words.other) = (Some((yes.0, Some(yes.1))), other);
+    words
 }
 
 /// What an agent asks the person for of the open project.
@@ -677,19 +702,11 @@ impl Controller {
         }
         self.show_sync(cx);
     }
-    /// A pull stopped halfway and couldn't be finished either.
+    /// A pull, a merge or a switch stopped halfway.
     fn ask_to_finish(&mut self, why: String, cx: &mut Context<Self>) {
-        // Nobody can tell what would be left out.
-        let unread = why == pm_project_history::Error::PullUnreadable.to_string();
-        let text = match unread {
-            true => "What is left of it can’t be read. Your file is as you saved it. To go on, save it as another file.".to_owned(),
-            false => format!("{why} Try again, or leave it out: the project stays as it was before it."),
-        };
-        let mut words = Words::new("The Last Pull Didn’t Finish", text);
-        let (again, instead) = (("Try Again", Goes::Again), if unread { ("Save As…", Goes::SaveAs) } else { ("Leave It Out", Goes::Without) });
-        // What gets the person on is the button that leads.
-        let (yes, other) = if unread { (instead, again) } else { (again, instead) };
-        (words.yes, words.other) = (Some((yes.0, Some(yes.1))), Some(other));
+        let (pull, there) = self.unfinished().unzip();
+        let label = pull.filter(|pull| pull.brought.changes == 0 && pull.cloud.is_none()).map(|pull| pull.label);
+        let words = didnt_finish(&why, label.as_deref(), there.flatten().as_deref());
         let (at, this, told) = (self.at(), cx.entity().downgrade(), std::mem::take(&mut self.sync.agent));
         cx.defer(move |cx| {
             ask_sheet::open(words, &at, cx, move |said, cx| {
@@ -702,6 +719,18 @@ impl Controller {
                 let _ = this.update(cx, |v, cx| v.telling(told, cx, |v, cx| { let _ = v.share(ask, cx); }));
             });
         });
+    }
+    /// What was cut short, and the branch whose document it put in place
+    /// before that.
+    fn unfinished(&self) -> Option<(pm_project_history::pull::Pull, Option<String>)> {
+        let published = self.published.as_ref()?;
+        let history = super::history::of(&self.profile, published)?;
+        let pull = history.pull().ok()??;
+        let there = published.snapshot.root().is_some_and(|root| pull.crossed(&root.to_value()));
+        let branch = pull.switch.as_ref().filter(|_| there).and_then(|on| {
+            history.branches().ok()?.into_iter().find(|branch| branch.id == *on)
+        });
+        Some((pull, branch.map(|branch| branch.name)))
     }
     /// What came of something asked of the project.
     pub(crate) fn shared_done(&mut self, ask: Ask, done: Result<Done, Error>, cx: &mut Context<Self>) {
@@ -818,6 +847,13 @@ impl Controller {
             // The first thing that needs this Mac's approval.
             Err(error) if error.code() == Some("mac_required") && !std::mem::replace(&mut self.sync.approved, true) => {
                 return self.approve_first(ask, cx);
+            }
+            // It isn't what it was before: what is left has to be done.
+            Err(error) if self.unfinished().is_some_and(|(_, there)| there.is_some()) => {
+                let why = super::why(&error);
+                std::mem::take(&mut self.sync.agent).failed(&why);
+                self.left_unfinished(error, cx);
+                return self.ask_to_finish(why, cx);
             }
             Err(error) => {
                 self.sync.approved = false;
@@ -964,8 +1000,13 @@ impl Controller {
     pub(super) fn ask_in_sheet(&mut self, ask: Ask, asked: Asked, told: Told, cx: &mut Context<Self>) {
         let Question::Conflicts(conflicts) = &asked.question else { return };
         let (at, this, clashes) = (self.at(), cx.entity().downgrade(), asking::clashes(conflicts));
-        let who = self.sharing_state(cx).map(|state| state.behind.by).unwrap_or_default();
-        let between = Between::people(&who.iter().map(|who| who.name.clone()).collect::<Vec<_>>());
+        let between = self.merges(&ask).map_or_else(
+            || {
+                let who = self.sharing_state(cx).map(|state| state.behind.by).unwrap_or_default();
+                Between::people(&who.into_iter().map(|who| who.name).collect::<Vec<_>>())
+            },
+            |branches| Between::branches(&branches),
+        );
         cx.defer(move |cx| {
             conflict_sheet::open(clashes, &between, &at, cx, move |settled, cx| {
                 let _ = this.update(cx, |v, cx| match settled {
@@ -1127,6 +1168,16 @@ fn missing(arrived: &Arrived, fonts: &[FontNotice]) -> Option<Words<()>> {
 mod tests {
     use super::*;
     use pm_cloud_client::{shared::Behind, wire::people::Role};
+    #[test]
+    fn a_switch_that_is_in_the_window_cant_be_left_out() {
+        let label = Some("Switched to High Tide");
+        let before = didnt_finish("The disk is full.", label, None);
+        assert_eq!(before.other, Some(("Leave It Out", Goes::Without)));
+        let there = didnt_finish("The disk is full.", label, Some("High Tide"));
+        assert_eq!((there.yes, there.other), (Some(("Try Again", Some(Goes::Again))), None));
+        assert_eq!(there.title, "“Switched to High Tide” Didn’t Finish");
+        assert_eq!(there.text, "This window shows “High Tide” already, but it isn’t saved yet. The disk is full.");
+    }
     #[test]
     fn a_push_whose_bytes_are_up_says_it_finishes() {
         let ask = Ask::Push { workspace: None, answers: Answers::default() };

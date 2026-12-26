@@ -849,7 +849,7 @@ impl CommentsSurface {
         let (id, time) = (draft.id.clone(), draft.time);
         let write = film.recorder.finish(folder.path.join(RECORDING));
         self.busy = Some("Saving the recording…");
-        pm_shell::typing::expect();
+        self.write_on(cx);
         cx.spawn(async move |this, cx| {
             // Back to the moment the comment is about.
             let _ = this.update(cx, |s, cx| {
@@ -883,11 +883,18 @@ impl CommentsSurface {
         })
         .detach();
     }
+    /// The card is back after a recording: typing goes on in it.
+    fn write_on(&self, cx: &mut Context<Self>) {
+        pm_shell::typing::expect();
+        if let Some((_, field, _)) = &self.field {
+            field.update(cx, |field, cx| field.begin_editing(cx));
+        }
+    }
     pub(crate) fn ask_discard_recording(&mut self, cx: &mut Context<Self>) {
         self.ask("Discard this recording?", "Discard", |s, cx| {
             s.film = None;
             s.pressed = None;
-            pm_shell::typing::expect();
+            s.write_on(cx);
             cx.notify();
         }, cx);
     }
@@ -1594,11 +1601,12 @@ impl CommentsSurface {
             .children(remove)
             .into_any_element()
     }
-    fn message(&self, m: &Message, now: f64) -> Div {
+    fn message(&self, m: &Message, me: Option<&str>, now: f64) -> Div {
         let t = &self.tokens;
         let who = match (m.agent, m.name.as_str()) {
             (true, "") => "Agent",
             (_, "") => "You",
+            (false, name) if Some(name) == me => "You",
             (_, name) => name,
         };
         div()
@@ -1673,6 +1681,7 @@ impl CommentsSurface {
                             })),
                     );
                 let now = millis();
+                let me = crate::cloud::shared_account(cx).map(|me| me.name);
                 let messages = div()
                     .id("comment-messages")
                     .flex()
@@ -1681,7 +1690,7 @@ impl CommentsSurface {
                     .px(px(t.space.xs))
                     .max_h(px((room - 140.).clamp(80., 280.)))
                     .overflow_y_scroll()
-                    .children(thread.messages.iter().map(|m| self.message(m, now)))
+                    .children(thread.messages.iter().map(|m| self.message(m, me.as_deref(), now)))
                     .children((!thread.files.is_empty()).then(|| {
                         div().flex().flex_col().gap(px(t.space.xs)).children(
                             thread.files.iter().enumerate().map(|(i, f)| {

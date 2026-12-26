@@ -726,14 +726,17 @@ impl McpSession {
     /// its arguments and the file's fingerprint. None for anything else.
     pub(crate) fn read_key(&self, name: &str, args: &Value) -> Option<String> {
         // Rendered frames while the project stands as it was (w234: ten
-        // review frames took 7.8 s, every review): the project's revision
-        // and its open composition name the picture.
+        // review frames took 7.8 s, every review): the project's revision,
+        // its open composition and what it is drawn with name the picture.
         if name == "render_frames" {
             let project = self.active.as_ref()?.project.clone()?;
-            let host = self.host.lock().ok()?;
-            let revision = host.revision(&project).ok()?;
-            let open = host.read_document(&project).ok()?["compId"].as_str()?.to_owned();
-            return Some(format!("{name}\n{project}\n{revision}\n{open}\n{args}"));
+            let (revision, open, engine) = {
+                let host = self.host.lock().ok()?;
+                let open = host.read_document(&project).ok()?["compId"].as_str()?.to_owned();
+                (host.revision(&project).ok()?, open, host.engine.clone()?)
+            };
+            let with = engine.drawn_with(&project)?;
+            return Some(format!("{name}\n{project}\n{revision}\n{open}\n{with}\n{args}"));
         }
         if !KEPT_READS.contains(&name)
             || args.get("layerId").is_some()
@@ -5264,6 +5267,41 @@ mod tests {
         let rev = f.revision();
         f.host.lock().unwrap().restore(&f.project, doc, rev, 7).unwrap();
         (f, engine)
+    }
+
+    /// How many pictures it drew, each another one, and what with.
+    struct Drawing(Mutex<(u64, Option<&'static str>)>);
+    impl crate::EngineHook for Drawing {
+        fn capture(&self, request: &crate::CaptureRequest) -> Result<Value> {
+            let mut drawn = self.0.lock().unwrap();
+            drawn.0 += 1;
+            let image = format!("data:image/png;base64,{:08}", drawn.0);
+            Ok(json!({"images": vec![image; request.times.len()]}))
+        }
+        fn drawn_with(&self, _: &str) -> Option<String> {
+            self.0.lock().unwrap().1.map(str::to_owned)
+        }
+    }
+    /// A frame looked at again is the one there was, until an extension it is
+    /// drawn with changes, which the project's revision says nothing of.
+    #[test]
+    fn a_frame_looked_at_is_drawn_again_once_an_extension_changed() {
+        let f = Fixture::new();
+        let engine = Arc::new(Drawing(Mutex::new((0, Some("orange")))));
+        f.host.lock().unwrap().engine = Some(engine.clone());
+        let mut session = f.session("project");
+        let mut look = || {
+            let ran = session.call(script::TOOL, json!({"script":"pm.show(await pm.look.frames([0.5]));"}));
+            ran["content"][1]["data"].as_str().unwrap_or_else(|| panic!("{ran}")).to_owned()
+        };
+        let first = look();
+        assert_eq!(look(), first);
+        engine.0.lock().unwrap().1 = Some("blue");
+        let second = look();
+        assert_ne!(second, first);
+        // While they load nothing is kept.
+        engine.0.lock().unwrap().1 = None;
+        assert_ne!(look(), look());
     }
 
     /// Waveform options outside the measurement's limits clamp and say so,

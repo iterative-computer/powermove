@@ -450,6 +450,10 @@ impl Window for Editor {
         self.media.originals_arrived();
         crate::versions::files_arrived();
     }
+    fn unsaved(&self, detail: String) -> String {
+        eprintln!("[cloud] the project couldn't be saved: {detail}");
+        crate::surfaces::documents::WriteFailure::of(&detail).sentence().into()
+    }
 }
 
 impl Controller {
@@ -770,7 +774,7 @@ impl Controller {
                 // It stays, and says so.
                 Err(why) => return Some(Left { here: true, stuck: Some(why.to_string()) }),
             };
-            let why = pull.failure().unwrap_or("The pull didn’t finish.").to_owned();
+            let why = pull.failure().unwrap_or("Powermove quit while it was being done.").to_owned();
             Some(Left { here: pm_cloud_client::shared::left_here(&pull), stuck: pull.stuck().then_some(why) })
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -788,12 +792,7 @@ impl Controller {
         let signed_in = crate::cloud::shared_account(cx).is_some();
         match (left, self.sharing_name()) {
             // It failed before: the person says whether to try again.
-            (Some(Left { stuck: Some(why), .. }), Some(name)) => {
-                let status = cx.global_mut::<Sharing>().projects.entry(name).or_default();
-                status.last = Some((Ask::Finish, Err(Error::Here(why))));
-                self.show_sync(cx);
-                cx.notify();
-            }
+            (Some(Left { stuck: Some(why), .. }), Some(_)) => self.left_unfinished(Error::Here(why), cx),
             // Signed out, one that needs the cloud waits.
             (Some(left), _) if (signed_in || left.here) && self.share(Ask::Finish, cx) => {}
             (None, _) if receive.is_some_and(|ask| self.share(ask, cx)) => {}
@@ -802,6 +801,14 @@ impl Controller {
         let name = self.sharing_name().filter(|_| arriving);
         self.sync.arriving =
             name.and_then(|name| status(&name, cx)).is_some_and(|status| status.running.is_some());
+    }
+    /// The window says that something stopped halfway, until it is finished.
+    pub(crate) fn left_unfinished(&mut self, why: Error, cx: &mut Context<Self>) {
+        let Some(name) = self.sharing_name() else { return };
+        let status = cx.global_mut::<Sharing>().projects.entry(name).or_default();
+        status.last = Some((Ask::Finish, Err(why)));
+        self.show_sync(cx);
+        cx.notify();
     }
     pub(crate) fn sharing_look(&self, cx: &mut App) -> Option<Box<Look>> {
         #[cfg(debug_assertions)]
@@ -1196,6 +1203,16 @@ fn serve_agents(cx: &mut App) {
     .detach();
 }
 
+/// Whether a quit came in the middle of a pull, a merge or a switch of the
+/// project in the file at `path`. The project was saved before it began: what
+/// isn't saved is the step itself, which goes on once the project is open.
+pub(crate) fn left_halfway(profile: &std::path::Path, path: &std::path::Path) -> bool {
+    pm_project_history::pull::unfinished(profile).iter().any(|history| {
+        let its = history.sidecar().is_ok_and(|kept| kept.file.is_some_and(|file| file.path == path));
+        its && history.pull().is_ok_and(|pull| pull.is_some_and(|pull| !pull.stuck()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1216,6 +1233,19 @@ mod tests {
             guests_changes: vec![],
             blocked: vec![],
         }
+    }
+    #[test]
+    fn a_step_a_quit_cut_short_is_known_by_the_projects_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_actor, versions) = crate::versions::tests::opened(dir.path(), &crate::versions::tests::titles("Hello"));
+        let (profile, file, history) = (dir.path().join("profile"), dir.path().join("Titles.pmv"), versions.history());
+        assert!(!left_halfway(&profile, &file));
+        let head = history.head().unwrap().unwrap();
+        history.stage().unwrap().ready(head, None, "Switched to Main", Default::default(), serde_json::json!({})).unwrap();
+        assert!(left_halfway(&profile, &file));
+        assert!(!left_halfway(&profile, &dir.path().join("Other.pmv")));
+        history.set_aside().unwrap();
+        assert!(!left_halfway(&profile, &file));
     }
     /// An edit is something to push from the moment it is saved, and stays so
     /// when a look that began before it comes back without it.

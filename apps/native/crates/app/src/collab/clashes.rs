@@ -10,7 +10,7 @@ use super::{
     conflict_sheet::{Between, Choices, Clash, Key, Side},
 };
 use crate::versions::{State, Versions};
-use pm_cloud_client::shared::Conflicts;
+use pm_cloud_client::shared::{Conflicts, lock::lists_together};
 use pm_kernel::{
     project_changes::{About, Change, Kind, Shows},
     project_merge::{self, Choice},
@@ -78,7 +78,7 @@ impl Asks {
     pub(super) fn name(&mut self, naming: &Naming) {
         self.whose = self.authors.iter().map(|authors| naming.of(authors)).collect();
         let names: Vec<String> = naming.by.iter().map(|one| one.name.clone()).collect();
-        self.between = Some(Between::people(&names));
+        self.between = Some(naming.branches.as_ref().map_or_else(|| Between::people(&names), Between::branches));
         self.heading = naming.branches.is_some().then_some("Both changed");
     }
     /// The next one nothing was chosen for, from the `at`th on.
@@ -204,7 +204,12 @@ pub(super) fn together(versions: &Versions, history: &ProjectHistory, two: Two, 
     let authors = ids.iter().map(author).collect();
     let all = |choice: &Choice| -> Result<State, String> {
         let choices = conflicts.project.iter().map(|one| (one.id.clone(), choice.clone())).collect();
-        Ok(State::Files(Arc::new(merged(&choices)?.files)))
+        let mut files = merged(&choices)?.files;
+        let [base, ours, theirs] = three.each_ref().map(|files| &**files);
+        // What comes in is the other side's.
+        let sides = if *choice == Choice::Ours { [base, ours, theirs] } else { [base, theirs, ours] };
+        files.extend(lists_together(sides).map_err(|e| e.to_string())?);
+        Ok(State::Files(Arc::new(files)))
     };
     let (with_ours, with_theirs) = (all(&Choice::Ours)?, all(&Choice::Theirs)?);
     let of = [two.ours.0, two.theirs.0];
@@ -315,6 +320,29 @@ pub(super) mod tests {
         asks.name(&Naming { me: Some(person("Robin")), by: &[person("Ana")], branches: None });
         let item = |n| Item::new(Change { name: format!("Layer {n}"), ..said_only(&clash(n)) }, None, false);
         (asks, (0..n).map(item).collect())
+    }
+    /// A branch can differ from Main in nothing but the version of an extension
+    /// it holds.
+    #[test]
+    fn a_version_a_branch_holds_comes_in_like_any_change() {
+        use crate::versions::tests::{opened, titles};
+        let dir = tempfile::tempdir().unwrap();
+        let (_actor, versions) = opened(dir.path(), &titles("Hello"));
+        let head = versions.history().head().unwrap().unwrap();
+        let holds = |tree: u8, held: serde_json::Value| {
+            let entry = serde_json::json!({"id": "deep-glow", "tree": format!("{tree:040x}"), "held": held});
+            let list = serde_json::json!({"extensions": {"ext_0b7d9ad2-58a5-4b9c-8f1a-000000000001": entry}});
+            let mut files = (*versions.files(&State::Version(head)).unwrap()).clone();
+            files.insert("extensions.lock".into(), list.to_string().into_bytes());
+            State::Files(Arc::new(files))
+        };
+        let base = serde_json::json!({"base": null});
+        let come = |ours: State, theirs: State| {
+            let come = together(&versions, versions.history(), Two { base: Some(head), ours: (ours, head), theirs: (theirs, head) }, None).unwrap();
+            [come.theirs, come.ours].map(|changes| changes.into_iter().map(|change| change.line).collect::<Vec<_>>())
+        };
+        assert_eq!(come(State::Version(head), holds(2, base.clone())), [vec!["Deep Glow added".to_owned()], vec![]]);
+        assert_eq!(come(holds(3, base.clone()), holds(2, base)), [["Deep Glow updated"], ["Deep Glow updated"]]);
     }
     #[test]
     fn nothing_is_chosen_until_it_is_pressed_and_every_one_is_asked() {

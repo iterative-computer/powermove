@@ -1148,12 +1148,15 @@ fn drive(
                     .routed(name, input)
                     .map(|tool| (session.label(name, input), tool))
             };
-            let item = format!("aero-approval-{}", tool.call());
+            let mut asked = 0;
             let mut approve_with_detail = |title: &str, detail: &str| {
                 let (answer, rx) = mpsc::sync_channel(1);
+                // Each its own in the whole conversation: the panel shows a
+                // question once, and one call may ask several.
+                asked += 1;
                 question_tx
                     .send(PendingPrompt::Approval {
-                        item: item.clone(),
+                        item: format!("aero-approval-{item_id}-{asked}"),
                         title: title.into(),
                         detail: detail.into(),
                         answer,
@@ -3602,6 +3605,65 @@ mod limits_tests {
             "hello aero\nsecond line\n"
         );
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside-ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The panel shows a question once, by its id.
+    #[test]
+    fn every_approval_in_a_conversation_is_a_question_of_its_own() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        struct AsksTwice;
+        impl Session for AsksTwice {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({"composition":{"revision":1},"layers":[]}))
+            }
+            fn call(&mut self, _: &str, _: &str, approve: &mut dyn FnMut(&str) -> bool) -> Result<ToolResult, String> {
+                let said = [approve("Push?"), approve("Push?")];
+                Ok(ToolResult::text(format!("{said:?}")))
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                Vec::new()
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("pm-aero-asks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seen = HashSet::new();
+        for run in ["run-one", "run-two"] {
+            let step = AtomicUsize::new(0);
+            let options = Options {
+                model: Model::fake(move |_| match step.fetch_add(1, Ordering::SeqCst) {
+                    0 => Reply::Tool { name: "script".into(), args: json!({"op":"run","args":{"script":"1"}}) },
+                    _ => Reply::Text("Done.".into()),
+                }),
+                skip_gate: true,
+                ..Options::development()
+            };
+            let request = aero_request(run, "push", dir.clone());
+            let scope = dir.join("scope");
+            let handle = start(request, "sess-asks".into(), scope, options, |_| Ok(Box::new(AsksTwice)));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                assert!(Instant::now() < deadline, "timed out");
+                match handle.try_event() {
+                    Ok(Event::Completed { .. }) => break,
+                    Ok(Event::Trace { value, .. }) if value["kind"] == "question" => {
+                        let item = value["itemId"].as_str().unwrap().to_owned();
+                        let answers = BTreeMap::from([("decision".into(), vec!["Allow once".into()])]);
+                        let _ = handle.send(Action::Answer { run: run.into(), item: item.clone(), answers });
+                        assert!(seen.insert(item), "{value} was there already");
+                    }
+                    Ok(_) => {}
+                    Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+                    Err(mpsc::TryRecvError::Disconnected) => panic!("closed early"),
+                }
+            }
+        }
+        assert_eq!(seen.len(), 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

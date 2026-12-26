@@ -635,8 +635,21 @@ fn read(
         .filter(|(id, sha256)| brought.embedded(*id, sha256))
         .map(|(_, sha256)| sha256.clone())
         .collect();
-    let shared = history.sidecar()?.cloud_project.is_some();
+    let kept = history.sidecar()?;
+    let shared = kept.cloud_project.is_some();
     if shared {
+        let said = said_of_comments(history, project, head)?;
+        facts.comment_files = shared_tree::comment_files(project, &said);
+        facts.comment_names = shared_tree::comment_names(project, &said);
+        // What no version has was written here, and so was all of it before
+        // anyone else had the project.
+        if let Some(me) = &kept.me {
+            let alone = history.cloud_head()?.is_none();
+            let there: BTreeSet<_> = said.values().flat_map(|thread| shared_tree::message_ids(thread)).collect();
+            for id in comments(project).flat_map(shared_tree::unsigned).filter(|id| alone || !there.contains(*id)) {
+                facts.comment_names.entry(id.to_owned()).or_insert_with(|| me.clone());
+            }
+        }
         if let Some(head) = head {
             let project = history.file(head, shared_tree::PROJECT)?;
             facts.id = project.and_then(|project| shared_tree::id(&project));
@@ -644,7 +657,7 @@ fn read(
         theirs.extend(keep_linked(history, project, &seen.version.path, &mut facts));
         let sequences = sequences(history, project, &seen.version.path, embedded(&file, &read));
         theirs.extend(keep_sequences(history, sequences, &mut facts));
-        theirs.extend(keep_attached(history, project, head, &mut facts)?);
+        theirs.extend(keep_attached(history, project, &mut facts));
         crate::small::name(history, project, &mut facts);
     }
     own(history, theirs)?;
@@ -812,26 +825,19 @@ fn keep_linked(
 /// of: those written on this Mac, and any an agent or a file brought in. What
 /// each is called, and where it is.
 fn attached(project: &Value) -> impl Iterator<Item = (&str, PathBuf)> {
-    let threads = project.get("comments").and_then(Value::as_array).into_iter().flatten();
-    let files = threads.filter_map(|thread| thread.get("files")?.as_array()).flatten();
+    let files = comments(project).filter_map(|thread| thread.get("files")?.as_array()).flatten();
     files.filter(|file| file.get("sha256").is_none()).filter_map(|file| {
         let path = PathBuf::from(file.get("path")?.as_str()?);
         path.is_absolute().then_some((file.get("name")?.as_str()?, path))
     })
 }
-/// Keeps those of theirs no version has named yet, as [`keep_linked`] does.
-fn keep_attached(
-    history: &ProjectHistory,
-    project: &Value,
-    head: Option<ObjectId>,
-    facts: &mut Facts,
-) -> Result<Vec<String>> {
-    if attached(project).next().is_none() {
-        return Ok(vec![]);
-    }
+fn comments(project: &Value) -> impl Iterator<Item = &Value> {
+    project.get("comments").and_then(Value::as_array).into_iter().flatten()
+}
+/// What the version `head` says of the comments `project` has.
+fn said_of_comments(history: &ProjectHistory, project: &Value, head: Option<ObjectId>) -> Result<Files> {
     let mut said = Files::new();
-    let threads = project.get("comments").and_then(Value::as_array).into_iter().flatten();
-    for id in threads.filter_map(|thread| thread.get("id")?.as_js_string()) {
+    for id in comments(project).filter_map(|thread| thread.get("id")?.as_js_string()) {
         let path = shared_tree::comment_path(id);
         if let Some(head) = head
             && let Some(bytes) = history.file(head, &path)?
@@ -839,7 +845,10 @@ fn keep_attached(
             said.insert(path, bytes);
         }
     }
-    facts.comment_files = shared_tree::comment_files(project, &said);
+    Ok(said)
+}
+/// Keeps those of theirs no version has named yet, as [`keep_linked`] does.
+fn keep_attached(history: &ProjectHistory, project: &Value, facts: &mut Facts) -> Vec<String> {
     let (brought, mut kept) = (history.brought(), vec![]);
     for (_, source) in attached(project) {
         let Some(path) = source.to_str().filter(|path| !facts.comment_files.contains_key(*path)) else {
@@ -855,7 +864,7 @@ fn keep_attached(
             facts.comment_files.insert(path.to_owned(), (sha256, length));
         }
     }
-    Ok(kept)
+    kept
 }
 /// The most a file that names a sequence's folder may be.
 const SMALL: usize = 64 << 10;
