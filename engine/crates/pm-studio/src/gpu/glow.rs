@@ -527,7 +527,7 @@ impl Renderer {
         }
         let device = &self.device;
         let (pipeline, layout, params) = self.glow.learn.get_or_insert_with(|| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
                 label: Some("glow learn"),
                 source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/glow-learn.wgsl").into()),
             });
@@ -573,7 +573,7 @@ impl Renderer {
         let group = self.trace_group().clone();
         let (pipeline, layout) = self.glow.pipeline.get_or_insert_with(|| {
             let (types, _) = TRACE_WGSL.split_once("fn imported_defaults(").expect("trace.wgsl record declarations");
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let module = super::own_kernel(&device, wgpu::ShaderModuleDescriptor {
                 label: Some("glow scan"),
                 source: wgpu::ShaderSource::Wgsl(
                     format!("{types}\n{}", include_str!("../shaders/glow-scan.wgsl")).into(),

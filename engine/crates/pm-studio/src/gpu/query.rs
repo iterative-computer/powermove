@@ -32,7 +32,7 @@ impl Query {
         } else {
             trace_source()
         };
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("Studio pick"),
             source: wgpu::ShaderSource::Wgsl(
                 format!("{source}\n{}", include_str!("../shaders/query.wgsl")).into(),

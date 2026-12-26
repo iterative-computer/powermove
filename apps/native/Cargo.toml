@@ -41,6 +41,9 @@ strip = false
 # engine/third_party/wgpu/POWERMOVE.md.
 [patch.crates-io]
 wgpu = { path = "../../engine/third_party/wgpu" }
+# Its Metal ray queries go through one intersector call where they can
+# (engine/third_party/naga/POWERMOVE.md).
+naga = { path = "../../engine/third_party/naga" }
 # GPUI's layout engine with taffy 0.14's measure cache: 0.13's measured every
 # level of nested flex columns again (vendor/taffy/POWERMOVE.md).
 taffy = { path = "vendor/taffy" }

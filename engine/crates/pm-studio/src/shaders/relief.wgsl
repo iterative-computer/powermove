@@ -18,6 +18,10 @@ const GROOVE_RAYS = 64u;
 // The least tilt, in radians, that counts as a groove of the mesh.
 const GROOVE = .006;
 const LAMP_POINTS = 16u;
+// Lamps that bring less than this share of the light are left out, and those
+// that bring less than the second get a quarter of the points.
+const FAINT = .003;
+const DIM = .1;
 // The same for each ray to a groove, and rays along its reflection.
 const SIDE_POINTS = 1u;
 const MIRROR_POINTS = 4u;
@@ -60,7 +64,8 @@ fn normal_beside(at: vec2f, here: Solid) -> vec3f {
 // curve does not swing, and an edge swings once.
 fn has_grooves(middle: vec2f) -> bool {
   let here = solid_at(middle);
-  if (here.material == 0u) { return false; }
+  // Only metal shows them (see light_relief), and a map makes it no more metal.
+  if (here.material == 0u || materials[here.material - 1u].base.base.w < .5) { return false; }
   for (var axis = 0u; axis < 2u; axis++) {
     let step = select(vec2f(1.2, .3), vec2f(-.3, 1.2), axis == 1u);
     var line: array<vec3f, 7>;
@@ -89,6 +94,31 @@ fn has_grooves(middle: vec2f) -> bool {
   return false;
 }
 
+// Whether another lamp's panel stands before a point of a lamp: it hides those
+// behind it from bounced light. See rig_odds().
+fn lamp_hidden(p: vec3f, s: LightSample) -> bool {
+  let limit = s.dist * .999;
+  for (var i = 0u; i < P.counts.x; i++) {
+    if (!light_links_surface(i, shading.prev_light_group)) { continue; }
+    let l = light_at(i);
+    if (light_kind(l) == 0u && hit_light(p, s.dir, l) < limit) { return true; }
+  }
+  return false;
+}
+
+// About how bright a lamp makes a surface, with its relief or without.
+fn lamp_share(i: u32, bumpy: GlowReceiver, flat_r: GlowReceiver) -> f32 {
+  if (!light_links_surface(i, shading.light_group)) { return 0.; }
+  let s = sample_light_uv(light_at(i), bumpy.p, vec2f(.5));
+  if (!(s.pdf > 0.)) { return 0.; }
+  let size = min(inverseSqrt(PI * s.pdf), 1.);
+  let cosine = vec2f(dot(bumpy.n, s.dir), dot(flat_r.n, s.dir)) + size;
+  let light = dot(s.radiance, vec3f(.2126, .7152, .0722)) / s.pdf;
+  return light * max(
+    select(0., glow_response(bumpy, s.dir, min(cosine.x, 1.), size), cosine.x > 0.),
+    select(0., glow_response(flat_r, s.dir, min(cosine.y, 1.), size), cosine.y > 0.));
+}
+
 // The lamps' light off one side of a groove, by points on the lamps and by
 // following the reflection, which in polished metal meets few of those points.
 fn side_light(m: Material, side: vec3f, ng: vec3f, v: vec3f, p: vec3f, turn: u32) -> vec3f {
@@ -99,6 +129,8 @@ fn side_light(m: Material, side: vec3f, ng: vec3f, v: vec3f, p: vec3f, turn: u32
   shading.coat_normal = n;
   receiver_normal = n;
   let mirrors = lobes.spec > .2 && m.spec.x < .35;
+  let guess = glow_receiver(p, n, v, m);
+  var whole = 0.;
   var sum = vec3f(0.);
   for (var i = 0u; i < P.counts.x; i++) {
     if (!light_links_surface(i, shading.light_group)) { continue; }
@@ -106,13 +138,18 @@ fn side_light(m: Material, side: vec3f, ng: vec3f, v: vec3f, p: vec3f, turn: u32
     for (var k = 0u; k < SIDE_POINTS; k++) {
       let s = sample_light_uv(lamp, p, fract((f32(turn * SIDE_POINTS + k) + .5) * vec2f(.75487767, .56984029)));
       if (s.pdf <= 0. || dot(ng, s.dir) <= 0. || dot(n, s.dir) <= 0.) { continue; }
-      if (light_hits(p, s.dir, s.dist * .999).panel.t < s.dist * .999) { continue; }
+      // Few of a rig's lamps show in any one side.
+      let size = min(inverseSqrt(PI * s.pdf), 1.);
+      let about = dot(s.radiance, vec3f(.2126, .7152, .0722)) * glow_response(guess, s.dir, dot(n, s.dir), size) / s.pdf;
+      whole += about;
+      if (about <= FAINT * whole || lamp_hidden(p, s)) { continue; }
+      let light = s.radiance * eval_reflect_pdf(m, lobes, n, v, s.dir).total / (s.pdf * f32(SIDE_POINTS));
       var share = 1.;
       if (mirrors && !shadowless(lamp)) {
         let other = polished_response(m, n, v, s.dir).w;
         share = s.pdf * s.pdf / (s.pdf * s.pdf + other * other);
       }
-      sum += s.radiance * eval_reflect_pdf(m, lobes, n, v, s.dir).total * share / (s.pdf * f32(SIDE_POINTS));
+      sum += light * share;
     }
   }
   if (!mirrors) { return sum; }
@@ -137,7 +174,8 @@ fn side_light(m: Material, side: vec3f, ng: vec3f, v: vec3f, p: vec3f, turn: u32
 }
 
 @compute @workgroup_size(8, 8)
-fn light_relief(@builtin(global_invocation_id) gid: vec3u) {
+fn light_relief(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  load_wg_lights(lane);
   let w = P.dims.x;
   if (gid.x >= w || gid.y >= P.dims.y) { return; }
   let idx = gid.y * w + gid.x;
@@ -254,16 +292,22 @@ fn light_relief(@builtin(global_invocation_id) gid: vec3u) {
     // A large rig shares the points.
     let all_points = max(LAMP_POINTS * 16u / max(P.counts.x, 16u), 1u);
     // And so do the moments of an exposure.
-    let points = max(all_points / moments, 1u);
+    let most = max(all_points / moments, 1u);
+    // Of a rig, a few lamps make nearly all of the light at any one place.
+    let bumpy_r = glow_receiver(p, n, v, m);
+    let flat_r = glow_receiver(p, flat_n, v, m);
+    var whole = 0.;
+    for (var i = 0u; i < P.counts.x; i++) { whole += lamp_share(i, bumpy_r, flat_r); }
     for (var i = 0u; i < P.counts.x; i++) {
-      if (!light_links_surface(i, shading.light_group)) { continue; }
+      let part = lamp_share(i, bumpy_r, flat_r);
+      if (part <= FAINT * whole) { continue; }
+      let points = select(most, max(most / 4u, 1u), part <= DIM * whole);
       let lamp = light_at(i);
       var hidden = false;
       for (var k = 0u; k < points; k++) {
         let s = sample_light_proposal(lamp, p, fract((f32(k * moments + P.dims.z) + .5) * vec2f(.75487767, .56984029)), aim);
         if (s.pdf <= 0. || dot(ng, s.dir) <= 0.) { continue; }
-        // A lamp hides those behind it from bounced light. See rig_odds().
-        if (k % 4u == 0u) { hidden = light_hits(p, s.dir, s.dist * .999).panel.t < s.dist * .999; }
+        if (k % 4u == 0u) { hidden = lamp_hidden(p, s); }
         if (hidden) { continue; }
         let light = s.radiance / (s.pdf * f32(points));
         if (dot(n, s.dir) > 0.) { gain += light * eval_reflect_pdf(m, lobes, n, v, s.dir).total; }

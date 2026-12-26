@@ -998,6 +998,51 @@ fn second_look_steadies_thin_lights_and_leaves_clean_frames_alone() {
     assert!(frames(&matte, false, 1) == frames(&matte, true, 1), "a clean frame changed");
 }
 
+/// The faint reflections in a glazed cup out of focus, which the lighter
+/// filter smears differently in every frame.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn exports_keep_faint_reflections_in_a_glaze() {
+    for lens in [0., 0.12] {
+        let mut s = Scene { camera: Camera::lens(v3(0., 0.5, 5.), Vec3::ZERO, 45., lens), ..base_scene() };
+        let mut add = |mesh, material| {
+            s.materials.push(material);
+            s.objects.push(Object { mesh, material: s.materials.len() - 1 });
+        };
+        let glaze = |c, rough| Material { coat: 1., coat_roughness: 0.03, ..Material::dielectric(c, rough) };
+        add(mesh::sphere(Vec3::ZERO, 1., 64, 128), glaze(Vec3::splat(0.06), 0.3));
+        // Bands on a glazed plate, for the ball to reflect.
+        for i in 0..24 {
+            let blue = i % 2 == 0;
+            add(boxed(v3(-3. + 0.25 * i as f32, -1.05, 0.), v3(0.125, 0.05, 4.)),
+                glaze(if blue { v3(0.02, 0.05, 0.3) } else { Vec3::splat(0.8) }, 0.3));
+        }
+        s.environment = (Vec3::splat(0.5), Vec3::splat(0.3));
+        s.lights.push(Softbox::aimed(Vec3::ZERO, 60., 30., 6., 0.6, 0.6, Vec3::splat(20.)));
+        let mut r = Renderer::new(320, 180).expect("GPU required");
+        let mut frames = |export: bool, scale: u32, seeds: std::ops::Range<u32>| -> Option<Vec<Vec<u8>>> {
+            r.export_temporal = export;
+            seeds.map(|seed| {
+                r.reset_export_temporal();
+                r.set_time_seed(seed);
+                r.set_scene(&s, &s.prepare());
+                r.uses_hardware_rt().then(|| r.render_instant_cycles(scale, 6, pm_studio::oidn::Quality::Balanced).unwrap().0)
+            }).collect()
+        };
+        let Some(long) = frames(false, 128, 0..1) else { return };
+        let mut error = |export| {
+            let f = frames(export, 1, 1..9).unwrap();
+            f.iter().map(|f| {
+                (50..130).flat_map(|y| (120..200).map(move |x| (y * 320 + x) * 4 + 1))
+                    .map(|i| f64::from(f[i].abs_diff(long[0][i]))).sum::<f64>() / 6400.
+            }).sum::<f64>() / 8.
+        };
+        let (light, export) = (error(false), error(true));
+        eprintln!("lens {lens}: error {light}, exported {export}");
+        assert!(export < 0.95 * light, "lens {lens}: error {light}, exported {export}");
+    }
+}
+
 /// A small lamp in a corner of two mirrors lights the same streaks on a rough
 /// floor as real lamps standing where the mirrors show it.
 #[cfg(all(feature = "oidn", target_os = "macos"))]

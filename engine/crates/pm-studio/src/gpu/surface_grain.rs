@@ -18,7 +18,7 @@ pub(super) struct SurfaceGrain {
 impl SurfaceGrain {
     fn new(r: &Renderer) -> Self {
         let device = &r.device;
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("relief"),
             source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", rt_source(), include_str!("../shaders/relief.wgsl")).into()),
         });
@@ -31,7 +31,7 @@ impl SurfaceGrain {
             label: Some("surface grain"),
             entries: &[uniform(0), storage(1, false), storage(2, false)],
         });
-        let grain = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let grain = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("surface-grain"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/surface-grain.wgsl").into()),
         });
@@ -128,7 +128,7 @@ impl Renderer {
         let trace_group = self.trace_group().clone();
         let mut enc = self.device.create_command_encoder(&Default::default());
         for kind in kinds {
-            let mut pass = enc.begin_compute_pass(&named_pass("studio relief"));
+            let mut pass = enc.begin_compute_pass(&named_pass(["studio grooves", "studio relief"][kind]));
             pass.set_pipeline(&grain.light[&(mask, kind)]);
             pass.set_bind_group(0, &trace_group, &[]);
             pass.set_bind_group(1, self.rt.as_ref().unwrap().group.as_ref(), &[]);
@@ -156,7 +156,7 @@ impl Renderer {
         });
         let mut enc = self.device.create_command_encoder(&Default::default());
         for pipeline in &grain.passes {
-            let mut pass = enc.begin_compute_pass(&Default::default());
+            let mut pass = enc.begin_compute_pass(&named_pass("studio surface grain"));
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);

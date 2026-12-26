@@ -88,12 +88,13 @@ struct CachedLight {
   radiance: vec4f,
   extra: vec4f,
 }
-var<workgroup> wg_lights: array<CachedLight, 8>;
+const CACHED_LIGHTS: u32 = 32u;
+var<workgroup> wg_lights: array<CachedLight, CACHED_LIGHTS>;
 var<private> wg_lights_ready: bool = false;
 
 fn load_wg_lights(local_idx: u32) {
   let n = P.counts.x;
-  if (n > 0u && n <= 8u) {
+  if (n > 0u && n <= CACHED_LIGHTS) {
     if (local_idx < n) {
       let o = 4u * local_idx;
       let lp = sdata[o];
@@ -2032,7 +2033,8 @@ fn record_light(h: LightHits, ro: vec3f, rd: vec3f, i: u32) -> LightHits {
 }
 fn light_hits(ro: vec3f, rd: vec3f, limit: f32) -> LightHits {
   var hits = LightHits(EmittingHit(limit, 0u), EmittingHit(BIG, 0u), false, false);
-  if (!spec_on(65536u) || !world_on() || world_row(4u).w <= 0.) {
+  // A tree does not pay for the few lamps that are at hand.
+  if (wg_lights_ready || !spec_on(65536u) || !world_on() || world_row(4u).w <= 0.) {
     for (var i = 0u; i < P.counts.x; i++) {
       hits = record_light(hits, ro, rd, i);
     }

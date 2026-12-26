@@ -402,7 +402,7 @@ impl MetalFX {
         } else {
             super::TRACE_WGSL.into()
         };
-        let guide_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let guide_module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("MetalFX guides"),
             source: wgpu::ShaderSource::Wgsl(
                 format!(
@@ -478,7 +478,7 @@ impl MetalFX {
                 uniform(11),
             ],
         });
-        let distance_source = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let distance_source = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("MetalFX aux unpack"),
             source: wgpu::ShaderSource::Wgsl(r#"
 struct AuxFX {
@@ -655,7 +655,7 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
                 uniform(5),
             ],
         });
-        let stabilize_source = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let stabilize_source = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("MetalFX temporal stabilize"),
             source: wgpu::ShaderSource::Wgsl(concat!(include_str!("../shaders/metalfx-strokes.wgsl"), r#"
 @group(0) @binding(0) var cur_color: texture_2d<f32>;
@@ -806,7 +806,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
                 },
             ],
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("MetalFX pack"),
             source: wgpu::ShaderSource::Wgsl(concat!(
                 include_str!("../shaders/metalfx-strokes.wgsl"),
@@ -1312,7 +1312,7 @@ impl LensPass {
             bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1])],
             immediate_size: 0,
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("MetalFX lens"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/metalfx-lens.wgsl").into()),
         });
@@ -1883,7 +1883,7 @@ mod resize_tests {
         if !renderer.metalfx_enabled { return; }
         let mut fx = MetalFX::new(&renderer, 128, 72).unwrap();
         let device = &renderer.device;
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = crate::gpu::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("specular distance resize fixture"),
             source: wgpu::ShaderSource::Wgsl(r#"
 @group(0) @binding(0) var normal:texture_storage_2d<rgba16float,write>;
