@@ -601,7 +601,7 @@ pub(crate) fn hydrate_archive(
         }
         if let (Finds::OriginalsBut(not), Some(sha256)) =
             (finds, record.get("sha256").and_then(Value::as_str))
-            && not.contains(sha256)
+            && (not.contains(sha256) || !archive.has(sha256))
         {
             continue;
         }

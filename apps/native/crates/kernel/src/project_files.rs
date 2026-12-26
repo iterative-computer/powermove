@@ -88,7 +88,7 @@ pub enum Finds {
     /// Whatever they name, by any of its names.
     #[default]
     All,
-    /// Only originals, by their SHA-256, except these.
+    /// Only originals, by their SHA-256, that are on this Mac, except these.
     OriginalsBut(BTreeSet<String>),
 }
 
