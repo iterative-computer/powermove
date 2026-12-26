@@ -348,7 +348,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
     let (main, new) = (one.branch.id.is_main(), one.new > 0);
     // From another branch than Main it only opens: what it would do to Main
     // isn't what stands there.
-    let on_main = open.all.iter().any(|one| one.branch.current && one.branch.id.is_main());
+    let on_main = !one.branch.current && open.all.iter().any(|one| one.branch.current && one.branch.id.is_main());
     let person = |name: &String| {
         people.get(name).cloned().unwrap_or_else(|| Person { name: name.clone(), avatar: Avatar::Unknown })
     };

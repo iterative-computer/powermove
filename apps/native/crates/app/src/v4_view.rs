@@ -77,6 +77,9 @@ pub struct Outline {
     pub column: Cell<f32>,
     /// The room past the last row, as the tracks have it.
     foot: Cell<f32>,
+    /// Panels that have what they show next ready, and keep it until the
+    /// step the timeline waits for is shown ([`Self::step_shown`]).
+    held: RefCell<Vec<WeakEntity<SurfaceView>>>,
     handle: ScrollHandle,
     rows: Cell<(usize, usize)>,
     scene: RefCell<Option<Arc<pm_panel_timeline::render::Scene>>>,
@@ -97,6 +100,8 @@ pub(crate) struct TimelineOutline {
     total: usize,
     first: usize,
     rows: Vec<SharedString>,
+    /// Which of them it draws selected.
+    selected: Vec<SharedString>,
 }
 
 impl TimelineOutline {
@@ -117,17 +122,23 @@ impl TimelineOutline {
         let total =
             usize::try_from(tree.props.get("metadata")?.get("totalRows")?.as_u64()?).ok()?;
         let (first, count) = prepared.node(tree.id)?.outline_window?;
+        let mut selected = vec![];
         let rows = tree
             .children
             .iter()
             .filter_map(|id| {
                 let row = publication.surface.node(*id)?;
                 let id = row.props.get("metadata")?.get("nativeRow")?.as_str()?;
-                Some(SharedString::from(id.to_owned()))
+                let id = SharedString::from(id.to_owned());
+                if row.props.get("aria-selected").and_then(|on| on.as_bool()) == Some(true) {
+                    selected.push(id.clone());
+                }
+                Some(id)
             })
             .collect::<Vec<_>>();
         (rows.len() == count).then_some(Self {
             document,
+            selected,
             composition,
             mode,
             total,
@@ -158,6 +169,25 @@ impl TimelineOutline {
     pub(crate) fn is_for(&self, snapshot: &pm_kernel::Snapshot) -> bool {
         self.document == snapshot.doc_id && self.composition == snapshot.open_comp()
     }
+}
+
+/// Installs what `view` has ready and kept, before the next frame.
+fn install_waiting(view: Entity<SurfaceView>, cx: &mut App) {
+    cx.defer(move |cx| {
+        let window = view.read(cx).window;
+        let _ = cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                if let Some(compiled) = v.outline_waiting.take() {
+                    v.install(compiled, window, cx);
+                }
+            });
+        });
+    });
+}
+
+/// The panels of what is selected.
+pub(crate) fn follows_selection(panel: &str) -> bool {
+    matches!(panel, "inspector" | "layer-effects" | "color")
 }
 
 fn outline_row_id(node: &NodeView) -> Option<&str> {
@@ -267,18 +297,28 @@ impl Outline {
         let view = view.read(cx);
         view.anchor_bounds(*view.prepared.semantics.get("timeline:mode")?)
     }
+    /// Whether the names have `row` alone selected, shown or about to be.
+    pub(crate) fn has_selected(&self, row: &str, cx: &App) -> bool {
+        let Some(view) = self.view.borrow().as_ref().and_then(WeakEntity::upgrade).filter(|_| self.has_view()) else {
+            return true;
+        };
+        let says = |outline: &TimelineOutline| outline.selected.len() == 1 && outline.selected[0] == row;
+        match &view.read(cx).outline_waiting {
+            Some(compiled) => compiled.outline.as_ref().is_some_and(says),
+            None => self.layout.borrow().as_ref().is_some_and(says),
+        }
+    }
+    /// The timeline shows the step it waited for: what the names and the
+    /// other panels kept comes with it.
+    pub(crate) fn step_shown(&self, cx: &mut App) {
+        self.reconcile_timeline(cx);
+        for view in self.held.take().iter().filter_map(WeakEntity::upgrade) {
+            install_waiting(view, cx);
+        }
+    }
     pub(crate) fn reconcile_timeline(&self, cx: &mut App) {
         if let Some(view) = self.view.borrow().as_ref().and_then(WeakEntity::upgrade) {
-            cx.defer(move |cx| {
-                let window = view.read(cx).window;
-                let _ = cx.update_window(window, |_, window, cx| {
-                    view.update(cx, |v, cx| {
-                        if let Some(compiled) = v.outline_waiting.take() {
-                            v.install(compiled, window, cx);
-                        }
-                    });
-                });
-            });
+            install_waiting(view, cx);
         }
     }
     pub fn bind(&self, view: WeakEntity<SurfaceView>) {
@@ -296,6 +336,10 @@ impl Outline {
                 .as_ref()
                 .and_then(WeakEntity::upgrade)
                 .is_some()
+    }
+    #[cfg(test)]
+    pub fn selected_for_test(&self) -> Vec<SharedString> {
+        self.layout.borrow().as_ref().map_or_else(Vec::new, |layout| layout.selected.clone())
     }
     #[cfg(test)]
     pub fn scroll_for_test(&self) -> f32 { self.scroll_y.get() }
@@ -1510,6 +1554,13 @@ impl SurfaceView {
                 }
                 self.outline_rows(rows, cx);
             }
+            return;
+        }
+        if follows_selection(&compiled.publication.panel)
+            && timeline.as_ref().is_some_and(|t| t.read(cx).awaits_step())
+        {
+            self.outline_waiting = Some(compiled);
+            self.natives.outline.held.borrow_mut().push(cx.weak_entity());
             return;
         }
         self.outline_waiting = None;

@@ -832,6 +832,10 @@ pub struct TimelineSurface {
     /// Since when that waits, and whether the next frame asks for it.
     review_went: Option<std::time::Instant>,
     review_waits: bool,
+    /// Its clip selected, ready and not shown before the rest is; and whether
+    /// that was asked for.
+    review_built: Option<Built>,
+    review_asked: bool,
     /// Where the bar was last drawn, in window points.
     change_bar_at: Drawn,
     review_motion: pm_shell::motion::Motion<u64>,
@@ -1046,6 +1050,8 @@ impl TimelineSurface {
             review_said: None,
             review_went: None,
             review_waits: false,
+            review_built: None,
+            review_asked: false,
             change_bar_at: Default::default(),
             review_motion: Default::default(),
             glass_bar: None,
@@ -2446,6 +2452,14 @@ impl TimelineSurface {
             return;
         }
         let model = built.model.clone();
+        self.review_built = None;
+        if built.selection_only && self.awaits_step() {
+            // The names make themselves ready meanwhile.
+            let delegate = self.delegate.clone();
+            cx.defer(move |cx| delegate.timeline_outline(model, false, cx));
+            self.review_built = Some(built);
+            return;
+        }
         if built.selection_only {
             self.model = model.clone();
             self.expanded_properties
@@ -2588,7 +2602,7 @@ impl TimelineSurface {
     }
 
     pub(crate) fn can_show_outline(&self, outline: &TimelineOutline) -> bool {
-        if self.view.layer_column <= 0.5 {
+        if self.view.layer_column <= 0.5 || self.awaits_step() {
             return false;
         }
         if !self
@@ -9133,6 +9147,10 @@ pub(crate) fn faded_on(ground: u32, text: impl IntoElement) -> Div {
                 )),
         )
 }
+/// How long a step through what came in waits for its picture, and for its
+/// layer's name.
+const STEP_PATIENCE: std::time::Duration = std::time::Duration::from_millis(700);
+const STEP_NAMES: std::time::Duration = std::time::Duration::from_millis(300);
 #[cfg(test)]
 mod review_tests {
     use gpui::TestAppContext;
@@ -9204,14 +9222,15 @@ mod review_tests {
         assert_eq!(s.surface.read_with(&s.vcx, |t, _| (t.skimmer, t.review_said)), (None, None));
         s.surface.update(&mut s.vcx, |t, cx| t.step_review(1, cx));
         s.idle(cx);
+        s.vcx.update(|window, cx| window.simulate_next_frame(cx));
         assert!(!skims(&mut s));
         assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.review_said), Some(0));
         s.surface.update(&mut s.vcx, |t, cx| t.set_review(Arc::default(), Default::default(), cx));
         s.idle(cx);
         assert!(skims(&mut s), "it does again");
     }
-    /// What the bar says, the clip that is selected and the picture are of one
-    /// change, however late that picture is.
+    /// What the bar says, the clip that is selected, its name and the picture
+    /// are of one change, however late that picture is.
     #[gpui::test]
     fn a_step_shows_all_at_once(cx: &mut TestAppContext) {
         use pm_panel_timeline::changes::{Came, Review, Stop};
@@ -9222,19 +9241,27 @@ mod review_tests {
         s.surface.update(&mut s.vcx, |t, cx| t.set_review(Arc::new(review), Default::default(), cx));
         s.idle(cx);
         let shows = |s: &mut crate::timeline_tests::Stage| {
-            s.surface.read_with(&s.vcx, |t, _| (t.review_said, t.model.selection.layers().to_vec()))
+            s.surface.read_with(&s.vcx, |t, _| (t.review_said, t.model.selection.layers().to_vec(), t.outline.selected_for_test()))
         };
+        let of = |step, layer: &str| {
+            let row = pm_panel_timeline::v4::row_id(&pm_panel_timeline::RowId::Layer(layer.into()));
+            (Some(step), vec![layer.to_string()], vec![gpui::SharedString::from(row)])
+        };
+        let before = shows(&mut s);
         s.surface.update(&mut s.vcx, |t, cx| t.step_review(1, cx));
         s.idle(cx);
-        let first = (Some(0), vec!["l0".to_string()]);
+        assert_eq!(shows(&mut s), before, "ready, it waits for the next frame");
+        s.vcx.update(|window, cx| window.simulate_next_frame(cx));
+        let first = of(0, "l0");
         assert_eq!(shows(&mut s), first);
         s.recorder.undrawn.set(true);
         s.surface.update(&mut s.vcx, |t, cx| t.step_review(1, cx));
         s.idle(cx);
+        s.vcx.update(|window, cx| window.simulate_next_frame(cx));
         assert_eq!(shows(&mut s), first, "the last one stays whole");
         s.recorder.undrawn.set(false);
         s.vcx.update(|window, cx| window.simulate_next_frame(cx));
-        let second = (Some(1), vec!["l1".to_string()]);
+        let second = of(1, "l1");
         assert_eq!(shows(&mut s), second, "in the very frame that has the picture");
         s.idle(cx);
         assert_eq!(shows(&mut s), second);
@@ -9253,6 +9280,8 @@ mod review_tests {
         s.idle(cx);
         s.surface.read_with(&s.vcx, |t, _| assert_eq!((t.bounds, t.view.scroll_y), (room, 0.)));
         s.surface.update(&mut s.vcx, |t, cx| t.step_review(1, cx));
+        s.idle(cx);
+        s.vcx.update(|window, cx| window.simulate_next_frame(cx));
         s.idle(cx);
         let last = |t: &super::TimelineSurface| {
             let scene = t.scene.as_ref().unwrap();
@@ -9384,7 +9413,11 @@ impl TimelineSurface {
             self.glass_bar = None;
         }
         if review.is_empty() || another {
-            (self.review_step, self.review_said) = (None, None);
+            let waited = self.awaits_step();
+            (self.review_step, self.review_said, self.review_went) = (None, None, None);
+            if waited {
+                self.show_step(None, cx);
+            }
         }
         if another {
             // None of it is looked at yet, and nothing skims while it is up.
@@ -9543,7 +9576,14 @@ impl TimelineSurface {
             None => n - 1,
         } as usize;
         self.review_step = Some(i);
-        self.review_went = Some(std::time::Instant::now());
+        self.review_went = Some(cx.background_executor().now());
+        self.review_asked = false;
+        // However the frames come, it waits no longer than this.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STEP_PATIENCE).await;
+            let _ = this.update(cx, |s, cx| s.land_step(cx));
+        })
+        .detach();
         let (time, step) = steps[i].clone();
         match step {
             Step::Ghost(id) => self.open_ghost(Some(id), cx),
@@ -9566,43 +9606,76 @@ impl TimelineSurface {
         self.land_step(cx);
         cx.notify();
     }
-    /// Once the picture of the step gone to is there, what the bar says, the
-    /// row, and the selection follow it at once. Until then all of the last
-    /// step stays. Whether nothing waits any more.
+    /// Whether the step gone to is not shown yet: until it is, all of the last
+    /// one stays, whatever is ready before the rest.
+    pub(crate) fn awaits_step(&self) -> bool {
+        self.review_said != self.review_step && self.review_went.is_some() && self.stop_open()
+    }
+    /// The stop gone to, when it is one.
+    fn stop_gone_to(&self) -> Option<&pm_panel_timeline::changes::Stop> {
+        let steps = self.review.steps(|l| self.review_starts.get(l).copied());
+        match steps.get(self.review_step?)?.1 {
+            pm_panel_timeline::changes::Step::Stop(at) => self.review.stops.get(at),
+            _ => None,
+        }
+    }
+    /// Whether the composition of the step gone to is the open one.
+    fn stop_open(&self) -> bool {
+        self.stop_gone_to().is_none_or(|stop| self.model.index.comp_id.as_ref() == Some(&stop.composition))
+    }
+    /// Once the picture of the step gone to is there, and its layer selected
+    /// in the names, what the bar says, the row, and the selection come with
+    /// them at once. Until then all of the last step stays. Whether nothing
+    /// waits any more.
     fn land_step(&mut self, cx: &mut Context<Self>) -> bool {
         use pm_panel_timeline::changes::Step;
-        const PATIENCE: std::time::Duration = std::time::Duration::from_millis(700);
         if self.review_said == self.review_step {
             return true;
         }
         let steps = self.review.steps(|l| self.review_starts.get(l).copied());
         let gone_to = self.review_step.and_then(|at| steps.get(at));
-        let stop = match gone_to {
-            Some((_, Step::Stop(at))) => self.review.stops.get(*at),
-            _ => None,
+        let layer = match gone_to {
+            Some((_, Step::Mark(layer))) => Some(layer.clone()),
+            _ => self.stop_gone_to().and_then(|stop| stop.layer.clone()),
         };
-        let open = stop.is_none_or(|stop| self.model.index.comp_id.as_ref() == Some(&stop.composition));
-        let there = gone_to.is_none_or(|(time, _)| open && self.delegate.pictured(*time, cx));
-        if !there && self.review_went.is_some_and(|went| went.elapsed() < PATIENCE) {
+        let time = gone_to.map(|(time, _)| *time);
+        let open = self.stop_open();
+        if open && !std::mem::replace(&mut self.review_asked, open)
+            && let Some(layer) = &layer
+        {
+            self.queue.push_back(Job::SelectLayer(layer.clone(), Mods::default()));
+            self.pump(cx);
+        }
+        let now = cx.background_executor().now();
+        let went = self.review_went.map_or(STEP_PATIENCE, |went| now.duration_since(went));
+        // A row no name is drawn for never says so.
+        let named = went >= STEP_NAMES || layer.as_ref().is_none_or(|layer| {
+            let row = pm_panel_timeline::v4::row_id(&pm_panel_timeline::RowId::Layer(layer.as_str().into()));
+            self.outline.has_selected(&row, cx)
+        });
+        let there = open && named && time.is_none_or(|time| self.delegate.pictured(time, cx));
+        if !there && went < STEP_PATIENCE {
             return false;
         }
         (self.review_said, self.review_went) = (self.review_step, None);
-        let layer = match gone_to {
-            Some((_, Step::Mark(layer))) => Some(layer.clone()),
-            _ => stop.and_then(|stop| stop.layer.clone()),
-        };
-        let time = gone_to.map(|(time, _)| *time);
-        if let Some(layer) = layer {
-            self.reveal_row(&layer, cx);
-            self.show_selected(&layer, cx);
-            self.queue.push_back(Job::SelectLayer(layer, Mods::default()));
-            self.pump(cx);
+        if let Some(layer) = &layer {
+            self.reveal_row(layer, cx);
         }
+        self.show_step(layer.as_deref(), cx);
         if let Some(time) = time {
             self.follow_playhead(time, cx);
         }
         cx.notify();
         true
+    }
+    /// Shows what was ready and kept while a step waited, `layer` selected.
+    fn show_step(&mut self, layer: Option<&str>, cx: &mut Context<Self>) {
+        match (self.review_built.take(), layer) {
+            (Some(built), _) => self.install(Some(built), false, cx),
+            (None, Some(layer)) => self.show_selected(layer, cx),
+            _ => {}
+        }
+        self.outline.step_shown(cx);
     }
     /// Shows `layer` selected before the project has it so.
     fn show_selected(&mut self, layer: &str, cx: &mut Context<Self>) {

@@ -7758,8 +7758,7 @@ pub const COLUMN_HEADER_BAND: f32 = 20.;
 fn follows_view(panel: &str, selected: bool) -> bool {
     match panel {
         "viewer" | "timeline" | "agent" | "export" => true,
-        "inspector" | "layer-effects" | "color" => selected,
-        _ => false,
+        panel => selected && crate::v4_view::follows_selection(panel),
     }
 }
 
