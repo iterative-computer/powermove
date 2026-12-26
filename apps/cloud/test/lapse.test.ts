@@ -76,7 +76,8 @@ test('paying in time undoes it all, before or just after the footage went, and t
   const files = [await t.footage(100), await t.footage(50)];
   await leave(t); await t.pass(20);
   const again = await pay(t.s, await checkout(t.s, t.as(t.s.user)));
-  expect(await ending(t)).not.toBeNull();
+  // Said as soon as it is paid, not with the next run.
+  expect(await ending(t)).toBeNull();
   await runGc(data, t.s.env);
   expect([await ending(t), ...await fates(t, files)]).toEqual([null, 'stored', 'stored']);
   await t.s.stripe.end(again.subscription); await runGc(data, t.s.env);
@@ -157,8 +158,24 @@ test('storage past the plan lasts as long as what was paid for it; the plan keep
   expect(await fates(t, [kept, past])).toEqual(['stored', 'stored']);
   expect(await ending(t)).toEqual(['extra', 10]);
   expect(await answer(await t.upload(1))).toEqual([402, 'payment_needed']);
+  // Any other word from Stripe leaves the day as it was, and what is written down to go to the scheduled run.
+  const before = await data.db.select().from(storageLapses);
+  await t.s.stripe.renew(t.subscription);
+  expect(await data.db.select().from(storageLapses)).toEqual(before);
   await t.pass(16, { each });
   expect(await fates(t, [kept, past])).toEqual(['stored', 'gone']);
+}));
+
+test('extra storage paid for by hand is said to go on at once', on(async (t) => {
+  removing(t);
+  await t.limit(100); await t.footage(240); await t.pass(0.01);
+  expect((await t.upload(60)).status).toBe(200);
+  await t.footage(60);
+  t.s.stripe.setCard(t.customer, 'declines');
+  await t.pass(110, { each: renews(t) });
+  expect((await ending(t))?.[0]).toBe('extra');
+  await t.s.stripe.payInvoice((await t.payments()).at(-1)!.invoiceId!);
+  expect(await ending(t)).toBeNull();
 }));
 
 test('whatever is unclear keeps it: Stripe says it is paid, or nothing; mail fails; runs stopped for days', on(async (t, data) => {
