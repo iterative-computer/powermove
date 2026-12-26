@@ -313,11 +313,23 @@ impl Shared<'_> {
         let waits = |sha256: &Sha256, file: &Named| {
             waits.contains(&*media::footage(self.profile, sha256, &file.name).to_string_lossy())
         };
+        let versions = media::originals(&files);
+        // Here with something else, such as a comment, and not where its
+        // footage is read.
+        let elsewhere = |sha256: &Sha256, file: &Named| {
+            let missing = match versions.contains_key(sha256.as_str()) {
+                true => !retained(self.profile, sha256).is_file(),
+                false => {
+                    waits(sha256, file) && !media::footage(self.profile, sha256, &file.name).is_file()
+                }
+            };
+            missing && places.own(sha256).is_some()
+        };
         let mut rest: Vec<(Sha256, Named)> = (named(&files)?.into_iter())
             .filter(|(sha256, file)| {
                 (copied.contains(sha256) || waits(sha256, file))
                     && downloaded.contains(sha256.as_str())
-                    && places.outgoing(sha256, file).is_err()
+                    && (places.outgoing(sha256, file).is_err() || elsewhere(sha256, file))
             })
             .collect();
         if rest.is_empty() {
@@ -345,7 +357,6 @@ impl Shared<'_> {
         let incoming = media::incoming(self.profile);
         let (here, own) = (|x: &Sha256| places.whole(x), |x: &Sha256| places.own(x));
         let got = fetch_files(self.cloud, &link.project, &ask, &incoming, &here, &own, self.transfer)?;
-        let versions = media::originals(&files);
         let (mut not_here, mut gave) = (vec![], BTreeSet::new());
         for ((sha256, file), got) in rest.into_iter().zip(got) {
             let path = match got {
