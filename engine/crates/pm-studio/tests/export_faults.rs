@@ -634,3 +634,27 @@ fn a_thin_puff_of_smoke_keeps_its_edge() {
     assert!(whole > 3., "the smoke should show: {whole:.2}");
     assert!(shown > 0.8 * whole, "the smoke's edge is smeared: {shown:.2} levels, not {whole:.2}");
 }
+
+#[test]
+fn a_close_up_is_as_bright_as_its_still() {
+    // So much of it is blurred that a frame takes many more rays at once, and
+    // does without the second look.
+    let mut balls = vec![];
+    for i in 0..24 {
+        let (x, z) = ((i % 6) as f32 * 1.7 - 4.2, (i / 6) as f32 * 2.4 - 3.);
+        balls.push((ball(x, z, 0.6), Material::metal(v3(0.9, 0.6, 0.4), 0.2)));
+    }
+    let mut scene = studio(balls);
+    scene.camera = Camera { focus: Some(v3(0., 0.6, 1.8)), ..Camera::lens(v3(3., 2.6, 9.), v3(0., 0.6, 1.8), 100., 0.3) };
+    let Some(mut r) = renderer() else { return };
+    r.set_scene(&scene, &scene.prepare());
+    let clean = still(&mut r);
+    keep("close-up still", &clean);
+    for seed in [1, 2] {
+        let shown = render(&mut r, EXPORT, seed);
+        keep(&format!("close-up {seed}"), &shown);
+        let off = worst_tile(&shown, &clean);
+        println!("close-up: its worst part is {off:+.2} levels off");
+        assert!(off.abs() < 3., "part of a close-up is {off:.2} levels off");
+    }
+}

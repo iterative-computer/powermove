@@ -2537,6 +2537,8 @@ pub struct Renderer {
     /// Bounces, clamp and caustic map of the native trace that did, for
     /// refine_native() to continue.
     refine_noted: Option<(u32, u32, u32, bool)>,
+    /// The film still has the doubt of its pixels beside their coverage.
+    doubt_in_film: bool,
     readback: wgpu::Buffer,
     f32_readback: std::cell::RefCell<Option<(u64, wgpu::Buffer)>>,
     scene_caps: u32,
@@ -2960,6 +2962,7 @@ impl Renderer {
             #[cfg(all(feature="oidn",target_os="macos"))]
             exposure_photons: 0.,
             refine_noted: None,
+            doubt_in_film: false,
             readback: buf("readback", 64, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             f32_readback: std::cell::RefCell::new(None),
             scene_caps: 0,
@@ -6351,6 +6354,7 @@ impl Renderer {
                             && (reset || self.moment.is_some());
                         if doubt {
                             self.refine_noted = Some((spp, bounces, clamp, mapped));
+                            self.doubt_in_film = true;
                         }
                         match self.moment {
                             Some((moment, moments)) => {

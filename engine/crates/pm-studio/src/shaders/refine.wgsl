@@ -249,3 +249,11 @@ fn mark(@builtin(global_invocation_id) g: vec3u) {
   let w = accum[i].w;
   accum[i].w = w - 2. * floor(w * .5) + 4. * share(g.xy);
 }
+
+// Or leave nothing, where no second look follows.
+@compute @workgroup_size(8, 8)
+fn forget(@builtin(global_invocation_id) g: vec3u) {
+  if (any(g.xy >= Q.dims.xy)) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  accum[i].w -= 2. * floor(accum[i].w * .5);
+}

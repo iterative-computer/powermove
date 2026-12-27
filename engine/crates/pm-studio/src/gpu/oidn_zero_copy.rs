@@ -934,6 +934,8 @@ pub(super) struct ZeroCopyOidn {
     prepare_layout: wgpu::BindGroupLayout,
     /// refine.wgsl: `gather`, `choose`, `fill`, `collect`, `finish`, `mark`, and the tiles counted.
     refine: [wgpu::ComputePipeline; 6],
+    /// In place of all of those: see `forget_doubt`.
+    forget: wgpu::ComputePipeline,
     refine_layout: wgpu::BindGroupLayout,
     pub(super) refine_args: wgpu::Buffer,
     prepare_params: wgpu::Buffer,
@@ -1159,7 +1161,7 @@ impl ZeroCopyOidn {
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let refine = ["gather", "choose", "fill", "collect", "finish", "mark"].map(|entry| {
+        let [refine @ .., forget] = ["gather", "choose", "fill", "collect", "finish", "mark", "forget"].map(|entry| {
             r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("refine"),
                 layout: Some(&refine_pl),
@@ -1285,6 +1287,7 @@ impl ZeroCopyOidn {
             floor,
             prepare_layout,
             refine,
+            forget,
             refine_layout,
             refine_args,
             prepare_params,
@@ -2359,9 +2362,45 @@ impl Renderer {
     /// Give the pixels the denoiser cannot settle by itself more samples. See
     /// refine.wgsl. Costs next to nothing where a frame is already clean.
     fn refine_native(&mut self) {
-        let Some(noted) = self.refine_noted.take() else { return };
-        self.choose_refined(noted.0);
-        self.trace_refined(noted);
+        if let Some(noted) = self.refine_noted.take() {
+            self.choose_refined(noted.0);
+            self.trace_refined(noted);
+        }
+        self.forget_doubt();
+    }
+
+    /// A frame may note its doubt and then do without the second look. What is
+    /// left of it beside the coverage would pass for more floor than there is.
+    fn forget_doubt(&mut self) {
+        if !std::mem::take(&mut self.doubt_in_film) { return }
+        let (w, h) = (self.width, self.height);
+        let zc = self.oidn_zc.as_ref().unwrap();
+        let params = AdaptivePrepare { dims: [w, h, 0, 0], backdrop: [0.; 4], exposure: [0.; 4] };
+        self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
+        let group = self.refine_group();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&zc.forget);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
+    fn refine_group(&self) -> wgpu::BindGroup {
+        let zc = self.oidn_zc.as_ref().unwrap();
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("refine"),
+            layout: &zc.refine_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: zc.output.as_ref().unwrap().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.accum.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.ebuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: zc.refine_args.as_entire_binding() },
+            ],
+        })
     }
 
     /// Whether the frame's exposure so far asks for a second look, given with
@@ -2409,6 +2448,7 @@ impl Renderer {
 
     /// `spp`: how much longer than usual the first look was.
     fn choose_refined(&mut self, spp: u32) {
+        self.doubt_in_film = false;
         let (w, h) = (self.width, self.height);
         let zc = self.oidn_zc.as_ref().unwrap();
         // Only a frame that goes on to the film window gets its detail back. A
@@ -2430,18 +2470,7 @@ impl Renderer {
             exposure: [0.004, 0.006, rays, 0.],
         };
         self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
-        let output = zc.output.as_ref().unwrap();
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("refine"),
-            layout: &zc.refine_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.accum.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.ebuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: zc.refine_args.as_entire_binding() },
-            ],
-        });
+        let group = self.refine_group();
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.clear_buffer(&zc.refine_args, 0, None);
         // One invocation a block, a tile three times, one in all, then one a pixel.
