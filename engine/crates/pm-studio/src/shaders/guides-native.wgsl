@@ -220,7 +220,10 @@ fn guides_native(
   var emit_sum = vec3f(0.0);
   var defocused_emit = vec3f(0.0);
   var hits = 0.0;
-  var lens_blur = 0.;
+  // How blurred the nearest surface is. Below nothing where no ray meets any, which
+  // the tracer's may have: cover_empty() then goes by what is around.
+  var lens_blur = -1e-3;
+  var nearest = BIG;
   var first_obj = 0u;
   var first_n = vec3f(0.0);
   var albedo_min = vec3f(1e9);
@@ -247,7 +250,7 @@ fn guides_native(
       if (hit.tri >= 0 && hit.t <= tf) {
         let depth = dot(ro - P.cam_pos.xyz, P.cam_fwd.xyz) + hit.t * dot(rd, P.cam_fwd.xyz);
         let blur = blur_radius_pixels(depth);
-        if (hits == 0.) { lens_blur = blur; }
+        if (depth < nearest) { nearest = depth; lens_blur = blur; }
         hits += 1.0;
         let sf = guide_surface(hit, rd, blur);
         base = sf.albedo;
@@ -314,7 +317,7 @@ fn guides_native(
     if (hit.tri >= 0 && hit.t <= tf) {
       let depth = dot(ro - P.cam_pos.xyz, P.cam_fwd.xyz) + hit.t * dot(rd, P.cam_fwd.xyz);
       let blur = blur_radius_pixels(depth);
-      if (hits == 0.) { lens_blur = blur; }
+      if (depth < nearest) { nearest = depth; lens_blur = blur; }
       hits += 1.0;
       let sf = guide_surface(hit, rd, blur);
       base = sf.albedo;
@@ -341,13 +344,16 @@ fn guides_native(
     if (P.counts.w == 0u) { accum[idx] = vec4f(color.xyz + defocused_emit * inv_n * P.env_zenith.w, color.w); }
     emit_sum = max(emit_sum - defocused_emit, vec3f(0.0));
   }
-  let cov = clamp(hits * inv_n, 0.0, 1.0);
+  // Where the film holds the floor too, its light is measured against the rays
+  // that drew it. Only in what the lens blurs, and later passes even out, do
+  // more rays tell the two apart any better.
+  var cov = clamp(hits * inv_n, 0.0, 1.0);
+  if (P.backdrop.w >= .5) { cov = mix(ebuf[idx].w, cov, smoothstep(1., 2., lens_blur)); }
   if (P.cam_pos.w > 0. && has_film) {
-    let blur = select(smoothstep(0.35, 1.6, lens_blur),
-                      smoothstep(2., 6., lens_blur), P.backdrop.w > 0.);
-    ebuf[w*h+idx] = vec4f(ebuf[w*h+idx].xy, blur, cov);
+    let drawn = defocused_emit * inv_n * P.env_zenith.w;
+    ebuf[w*h+idx] = vec4f(drawn.xy, smoothstep(0.35, 1.6, lens_blur), drawn.z);
   }
   bgsum[idx] = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), bgsum[idx].w);
-  gbuf[idx] = vec4f(safe_normalize(normal_sum), 0.0);
+  gbuf[idx] = vec4f(safe_normalize(normal_sum), lens_blur * max(1., P.iris.w));
   ebuf[idx] = vec4f(emit_sum * inv_n * P.env_zenith.w, cov);
 }

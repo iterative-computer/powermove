@@ -378,9 +378,9 @@ fn inv_neutral_trace(y0: vec3f) -> vec3f {
 // The curve between them bends upward, so noise in one pixel's shade would come
 // out as a lighter shadow. Keep the shade as plain light, up to FLOOR_MOST times
 // the backdrop, and let finish_floor() in oidn-pack.wgsl bend the clean result.
-// The other films resolve the floor themselves or have rays enough.
+// The other films have rays enough.
 const FLOOR_MOST = 4.;
-fn floor_apart() -> bool { return mode() == 3u && P.backdrop.w >= 0.5 && !native_guides(); }
+fn floor_apart() -> bool { return mode() == 3u && P.backdrop.w >= 0.5; }
 
 // Older WebGPU hosts keep the original 16-byte emission allocation. Rust
 // additionally keeps RGB second moments/edge flags and a 1024-entry film CDF.
@@ -4055,20 +4055,16 @@ fn floor_environment(p:vec3f) -> vec3f {
   return tr * environment(sky.d) * (P.env_horizon.w * mis);
 }
 
-// The native lens pass keeps a second plane for direct and indirect
-// receiver irradiance. Divide only after pooling the light observations.
+// What a point of the floor receives, and would with nothing in the way.
+// Divide only after pooling the light observations.
 var<private> receiver_energy: vec2f;
 var<private> receiver_ray: vec3f;
-fn separate_receiver() -> bool {
-  return native_guides() && P.backdrop.w > 0.0 && film_data();
-}
 
 // A specular object can send light back to the shadow catcher, including
 // light from other diffuse surfaces that the caustic photon pass never sees.
 // Media need their own camera-ray radiance, so keep them on the original path.
 fn bounce_receiver() -> bool {
-  return separate_receiver() ||
-    ((mode() == 0u || mode() == 2u || mode() == 3u) && medium_majorant() <= 0.);
+  return (mode() == 0u || mode() == 2u || mode() == 3u) && medium_majorant() <= 0.;
 }
 
 // Scramble the sample order separately for each light.
@@ -5625,7 +5621,7 @@ fn path(px: vec2f) -> Sample {
   receiver_energy = vec2f(0.);
   receiver_ray = vec3f(0.);
   var s = path_core(px);
-  if (!separate_receiver() && receiver_ray.y > 0. && receiver_energy.y > 0. && s.void_hit > 0.) {
+  if (receiver_ray.y > 0. && receiver_energy.y > 0. && s.void_hit > 0.) {
     // A cosine-sampled return contributes pi * radiance to irradiance.
     // The floor is a matte, so never add it to the foreground HDR layer.
     let bounce = PI * dot(s.radiance, vec3f(.2126, .7152, .0722));
@@ -5984,7 +5980,7 @@ fn path_core(px: vec2f)->Sample {
       // their brightness is part of what covers it, and the share they cover
       // is measured, not left to where each path happens to scatter.
       if (primary && b == 0u && !split_leg && spec2_on(4u) && h.tri < 0 && !(map_count() > 0u && world_row(1u).z > 0.5)
-          && !separate_receiver() && !bounce_receiver() && has_heterogeneous_volumes()) {
+          && !bounce_receiver() && has_heterogeneous_volumes()) {
         let glow = max(s.radiance.x, max(s.radiance.y, s.radiance.z)) * P.env_zenith.w;
         open_sky = 1. - pow(clamp(glow, 0., 1.), 1. / 2.2);
         if (tf >= h.t) {
@@ -6159,7 +6155,7 @@ fn path_core(px: vec2f)->Sample {
         if (mode() == 3u) {
           sample_albedo = decode_srgb(P.backdrop.xyz);
           sample_normal = vec3f(0.0, 1.0, 0.0);
-          hard_pixel_spp = select(2u, 4u, separate_receiver()) * max(P.dims.w, 1u);
+          hard_pixel_spp = 2u * max(P.dims.w, 1u);
         }
         let transmission=clamp(max(tp.x,max(tp.y,tp.z)),0.,1.)*select(1.,open_sky,open_sky>=0.);
         s.bg = P.backdrop.xyz * catcher_ratio(p)*transmission;
@@ -7175,6 +7171,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
         glow_seen = dot(smp.emit, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w;
         if (native_guides()) {
           total_samples = max(1u, hard_pixel_spp);
+          // That pass draws neither what is lit nor the floor behind it.
+          if (dof_inline && floor_apart()) { total_samples = max(total_samples, 6u * max(P.dims.w, 1u)); }
         } else {
           // A miss on the first pair does not rule out a thin foreground
           // feature in the other two quadrants. Depth-of-field without the
@@ -7268,11 +7266,6 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     if(any(smp.emit!=smp.emit) || any(abs(smp.emit)>vec3f(1e20))){smp.emit=vec3f(0.);}
     if(any(smp.bg!=smp.bg) || any(abs(smp.bg)>vec3f(1e20))){smp.bg=vec3f(0.);}
     if(any(smp.normal!=smp.normal) || any(abs(smp.normal)>vec3f(1e20))){smp.normal=vec3f(0.);}
-    if (separate_receiver() && smp.void_hit > 0.) {
-      receiver += receiver_energy;
-      receiver.x += PI * dot(smp.radiance, vec3f(.2126, .7152, .0722));
-      smp.radiance = vec3f(0.);
-    }
     // Clamp fireflies from tiny bright paths. Keep reference mode 0 unclamped;
     // cap extreme single-sample outliers in Live (mode 1) and denoised
     // low-spp paths (modes 2 & 3), tighter when lens bokeh is active so rare
@@ -7304,7 +7297,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     // A fixed photon estimate divided by a different noisy light sum on
     // every camera ray exaggerates caustics. Pool the irradiance pairs
     // within each batch. Sky and foreground samples keep their own weights.
-    if (!separate_receiver() && (P.caustic.z > 1.5 || bounce_receiver()) && receiver_energy.y > 0. && smp.void_hit > 0.) {
+    if ((P.caustic.z > 1.5 || bounce_receiver()) && receiver_energy.y > 0. && smp.void_hit > 0.) {
       receiver += smp.void_hit * receiver_energy;
       receiver_count += smp.void_hit;
       receiver_sum += smp.bg;
@@ -7387,11 +7380,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     }
     let cur_ebuf = vec4f(em * inv_n * P.env_zenith.w, select(coverage, 1., P.backdrop.w >= 0.5 && !floor_apart()));
     var cur_accum: vec4f;
-    if (separate_receiver()) {
-      let cur_recv = vec4f(receiver * inv_n, 0., 0.);
-      ebuf[w*h+idx] = select(mix(ebuf[w*h+idx], cur_recv, blend), cur_recv, prev_steps <= 0.0);
-      cur_accum = vec4f(clamp(scene_lin, vec3f(0.), vec3f(60000.)), coverage);
-    } else if (floor_apart()) {
+    if (floor_apart()) {
       let open = min(max(shade, 0.), FLOOR_MOST) * (1. - coverage);
       let hdr = scene_lin + inv_neutral_trace(decode_srgb(clamp(P.backdrop.xyz, vec3f(0.), vec3f(1.)))) * open;
       cur_accum = vec4f(min(max(hdr, vec3f(0.0)), vec3f(60000.0)), open / FLOOR_MOST);
