@@ -20,7 +20,7 @@ use pm_panel_timeline::{
     graph_render::{self, Graph},
     render::{
         BarState, Edge, Frame, Interpolation, Label, Media, ModelPresenter, Op, Rect, Scene, SceneSelection,
-        Viewport, WaveformCache,
+        SelectedGap, Viewport, WaveformCache,
     },
 };
 use std::{
@@ -692,6 +692,7 @@ pub struct TimelineSurface {
     service_dirty: bool,
     zooming: bool,
     transition_selected: Option<(String, String)>,
+    selected_gap: Option<SelectedGap>,
     /// The rows a viewport past each edge, and while `sideways` the tracks
     /// and the ruler the tracks' width past each side (`Scene::prepare_native`,
     /// that reach), prepared for the view of the `frame` they follow: what
@@ -956,6 +957,7 @@ impl TimelineSurface {
             service_dirty: true,
             zooming: false,
             transition_selected: None,
+            selected_gap: None,
             rows: None,
             rows_handle: ScrollHandle::new(),
             tracks_handle: ScrollHandle::new(),
@@ -1196,6 +1198,7 @@ impl TimelineSurface {
                 let _ = timeline.update(cx, |t, cx| t.cancel_pointer_gesture(cx));
             });
             self.focused_layer = None;
+            self.selected_gap = None;
             self.pending_scene = None;
             self.key_preview = None;
             self.marquee_selection = None;
@@ -1327,6 +1330,13 @@ impl TimelineSurface {
         shift: bool,
         cx: &mut Context<Self>,
     ) {
+        if id == "delete" && let Some(gap) = self.selected_gap.clone() {
+            self.close_gap(&gap, cx);
+            return;
+        }
+        if id == "deselect" {
+            self.select_gap(None, cx);
+        }
         if id == "delete"
             && let Some((layer, edge)) = self.transition_selected.take()
             && self.model.selection.layers().len() == 1
@@ -1598,6 +1608,7 @@ impl TimelineSurface {
 
     fn start_pointer_gesture(&mut self, cx: &mut Context<Self>) {
         self.cancel_pointer_gesture(cx);
+        self.select_gap(None, cx);
         if self.marquee_selection.take().is_some() {
             self.frame = None;
         }
@@ -2420,6 +2431,17 @@ impl TimelineSurface {
             return;
         }
         let model = built.model.clone();
+        // Gap bounds belong to one projection. An edit, mode switch or
+        // selection from another panel retires the local Delete target.
+        if self.selected_gap.is_some()
+            && (!Arc::ptr_eq(&self.model.index, &model.index)
+                || model.mode != TimelineMode::Tracks
+                || self.model.focused_group != model.focused_group
+                || !model.selection.layers().is_empty()
+                || !model.selection.keys().is_empty())
+        {
+            self.select_gap(None, cx);
+        }
         if built.selection_only {
             self.model = model.clone();
             self.expanded_properties
@@ -5649,6 +5671,13 @@ impl TimelineSurface {
                         });
                     }
                 } else {
+                    // Resolve only a click. A drag from the same empty space
+                    // still belongs to the marquee.
+                    if !session.in_graph() && self.model.mode == TimelineMode::Tracks {
+                        let (x, y) = self.local(origin);
+                        let gap = self.gap_at(y, self.time_at(x));
+                        self.select_gap(gap, cx);
+                    }
                     self.queue.push_back(Job::Apply(Plan {
                         calls: vec![SelectionCall::Clear.user().into()],
                         ..Default::default()
@@ -5734,6 +5763,53 @@ impl TimelineSurface {
             self.reskim(x, cx);
         }
     }
+    pub(crate) fn has_selected_gap(&self) -> bool {
+        self.selected_gap.is_some()
+    }
+
+    fn gap_at(&self, y: f64, time: f64) -> Option<SelectedGap> {
+        let row = self.scene.as_ref()?.row_at(
+            y - f64::from(self.tokens.metrics.ruler) + self.view.scroll_y,
+        )?;
+        let (area, lane) = pm_panel_timeline::v4::parse_track_row(&row.id)?;
+        let (start, end) = self.model.track_gap(area, lane, time)?;
+        Some(SelectedGap { row: row.id.clone(), start, end })
+    }
+
+    fn select_gap(&mut self, gap: Option<SelectedGap>, cx: &mut Context<Self>) {
+        if self.selected_gap == gap {
+            return;
+        }
+        self.selected_gap = gap;
+        if let Some(scene) = &mut self.scene {
+            Arc::make_mut(scene).selected_gap = self.selected_gap.clone();
+        }
+        self.frame = None;
+        cx.notify();
+    }
+
+    fn close_gap(&mut self, gap: &SelectedGap, cx: &mut Context<Self>) {
+        self.select_gap(None, cx);
+        let Some((area, lane)) = pm_panel_timeline::v4::parse_track_row(&gap.row) else {
+            return;
+        };
+        let time = gap.start.midpoint(gap.end);
+        if self.model.mode != TimelineMode::Tracks
+            || self.model.track_gap(area, lane, time) != Some((gap.start, gap.end))
+        {
+            return;
+        }
+        match self.model.ripple_delete_gap(area, lane, time) {
+            Ok(mut plan) if !plan.calls.is_empty() => {
+                plan.expected_document = Some(self.model.index.doc_id);
+                self.queue.push_back(Job::Apply(plan));
+                self.pump(cx);
+            }
+            Err(err) => self.delegate.report(err.to_string(), cx),
+            _ => {}
+        }
+    }
+
     fn on_context(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_frame(cx);
         let (x, y) = self.local(event.position);
@@ -5781,7 +5857,7 @@ impl TimelineSurface {
                 serde_json::json!({"kind":kind,"layerId":layer,"time":time}),
             )]
         };
-        let mut track_gap: Option<(pm_panel_timeline::tracks::Area, usize, f64)> = None;
+        let mut track_gap = None;
         let context = if let Some(track) = column_track {
             track
         } else if y < ruler {
@@ -5822,12 +5898,8 @@ impl TimelineSurface {
                 .scene
                 .as_ref()
                 .and_then(|s| s.row_at(y - ruler + self.view.scroll_y));
-            if self.model.mode == TimelineMode::Tracks
-                && let Some(hit) = hit
-                && let Some((area, lane)) = pm_panel_timeline::v4::parse_track_row(&hit.id)
-                && self.model.track_gap(area, lane, time).is_some()
-            {
-                track_gap = Some((area, lane, time));
+            if self.model.mode == TimelineMode::Tracks {
+                track_gap = self.gap_at(y, time);
             }
             let row = hit.and_then(|r| pm_panel_timeline::v4::parse_row(&r.id).ok());
             match row {
@@ -5916,18 +5988,9 @@ impl TimelineSurface {
             Box::new(move |index, cx| {
                 if index.is_some()
                     && index == gap_index
-                    && let Some((area, lane, click_time)) = track_gap
+                    && let Some(gap) = &track_gap
                 {
-                    let _ = weak.update(cx, |s, cx| {
-                        match s.model.ripple_delete_gap(area, lane, click_time) {
-                            Ok(plan) if !plan.calls.is_empty() => {
-                                s.queue.push_back(Job::Apply(plan));
-                                s.pump(cx);
-                            }
-                            Err(err) => s.delegate.report(err.to_string(), cx),
-                            _ => {}
-                        }
-                    });
+                    let _ = weak.update(cx, |s, cx| s.close_gap(gap, cx));
                     return;
                 }
                 if let Some(command) = index.and_then(|i| commands.get(&i)).cloned() {
@@ -6713,6 +6776,9 @@ impl TimelineSurface {
             return false;
         }
         self.focused = focused;
+        if !focused {
+            self.select_gap(None, cx);
+        }
         if let Some(scene) = self.scene.take() {
             let scene = self.with_focus(scene);
             self.outline.set_scene(Some(scene.clone()));
@@ -6737,6 +6803,7 @@ impl TimelineSurface {
     fn with_focus(&self, scene: Arc<Scene>) -> Arc<Scene> {
         let mut next = Scene::clone(&scene);
         next.focused = self.focused;
+        next.selected_gap = self.selected_gap.clone();
         let styles = if self.clip_style_scope.as_ref().is_some_and(|(doc, comp)|
             *doc == self.model.index.doc_id && *comp == self.model.index.comp_id) {
             self.clip_styles.clone()

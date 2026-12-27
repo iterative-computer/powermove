@@ -4689,6 +4689,152 @@ fn properties_omit_3d_scene_for_an_empty_composition() {
     );
 }
 
+#[test]
+fn inspector_anchor_preset_moves_the_pivot_and_position_together() {
+    let actor = actor();
+    let kernel = actor.handle();
+    select_layer(&kernel, "a");
+    let mut presenter = properties::Properties::default();
+    let mut model = pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(),
+        Default::default(),
+    );
+    // Enabling 3D populates the saved layer's missing transform channels.
+    let enable = model
+        .set(
+            Caller::native(),
+            pm_panel_inspector::Binding::Layer {
+                layer: "a".into(),
+                field: "threeD".into(),
+            },
+            true.into(),
+            0.,
+        )
+        .unwrap();
+    kernel.call("synthetic", enable).wait().unwrap().unwrap();
+    model.sync(kernel.published("synthetic").unwrap());
+    presenter.snapshot(&mut model, 0., false).unwrap();
+    let preset = |x| json!({"type":"anchor-preset","row":"anchor","x":x,"y":2});
+    assert!(
+        presenter
+            .intent(&mut model, Caller::native(), &preset(3), 0.)
+            .is_err()
+    );
+    let request = presenter
+        .intent(&mut model, Caller::native(), &preset(2), 0.)
+        .unwrap()
+        .unwrap();
+    let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+    assert!(
+        !matches!(ack.reply, pm_kernel::Reply::Throw(_)),
+        "{:?}",
+        ack.reply
+    );
+    let published = kernel.published("synthetic").unwrap();
+    assert_eq!(
+        published.history.undo_label.as_deref(),
+        Some("Set Anchor Point")
+    );
+    let mut mirror = pm_kernel::QueryMirror::new(&published);
+    let mut value = |path| {
+        mirror
+            .queries()
+            .evaluate(None, "a", path, 0.)
+            .unwrap()
+            .as_f64()
+            .unwrap()
+    };
+    assert_eq!(value("position.x") - value("anchor.x"), 320.);
+    assert_eq!(value("position.y") - value("anchor.y"), 180.);
+}
+
+#[test]
+fn studio_scale_toggle_preserves_xyz_proportions_and_explicit_unlinking() {
+    let actor = actor();
+    let kernel = actor.handle();
+    let caller = Caller::native();
+    let run = |request| {
+        let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+        assert!(
+            !matches!(ack.reply, pm_kernel::Reply::Throw(_)),
+            "{:?}",
+            ack.reply
+        );
+    };
+    run(Request::new(
+        caller,
+        pm_kernel::Call::Transact {
+            label: None,
+            expected_revision: None,
+            body: pm_kernel::WriteBody::Commands(vec![
+                pm_kernel::Scene3dCommand::Apply {
+                    comp: None,
+                    args: data::model(&json!({
+                        "operation":"add_object", "id":"box",
+                        "object":{"source":{"primitive":"box"}}
+                    }))
+                    .unwrap(),
+                    selection: vec![],
+                    time: 0.,
+                    autokey: false,
+                }
+                .into(),
+            ]),
+        },
+    ));
+    select_layer(&kernel, "box");
+    let mut presenter = properties::Properties::default();
+    let mut model = pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(),
+        Default::default(),
+    );
+    let toggle = json!({"type":"row-action","row":"scale","action":"link"});
+    enum Step {
+        Set(usize, f64),
+        Toggle,
+        Done,
+    }
+    for (linked, expected, edit) in [
+        (true, [100.; 3], Step::Set(1, 100.38)),
+        (true, [100.38; 3], Step::Toggle),
+        (false, [100.38; 3], Step::Set(0, 50.19)),
+        (false, [50.19, 100.38, 100.38], Step::Toggle),
+        (true, [50.19, 100.38, 100.38], Step::Set(2, 200.)),
+        (true, [100., 200., 200.], Step::Done),
+    ] {
+        let published = kernel.published("synthetic").unwrap();
+        model.sync(published.clone());
+        let snapshot = presenter.snapshot(&mut model, 0., false).unwrap();
+        let row = snapshot["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s["rows"].as_array().unwrap())
+            .find(|r| r["id"] == "scale")
+            .unwrap();
+        assert_eq!(row["linked"], linked);
+        let timeline = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
+        assert_eq!(timeline.layer("box").unwrap().scale_linked, linked);
+        let axes = &row["control"]["axes"];
+        for (i, value) in expected.iter().enumerate() {
+            assert!((axes[i]["value"].as_f64().unwrap() - value).abs() < 1e-6);
+        }
+        match edit {
+            Step::Set(axis, value) => {
+                let handle = axes[axis]["binding"]["handle"].as_str().unwrap();
+                run(presenter
+                    .write(&mut model, caller, handle, value.into(), 0.)
+                    .unwrap());
+            }
+            Step::Toggle => run(presenter
+                .intent(&mut model, caller, &toggle, 0.)
+                .unwrap()
+                .unwrap()),
+            Step::Done => {}
+        }
+    }
+}
+
 /// 3d-studio.md §8 through the Properties presenter: each role's sections,
 /// a channel row writing like any property, and pop-ups and checkboxes
 /// going through the Studio's typed edits.

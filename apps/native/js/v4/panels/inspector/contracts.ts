@@ -287,6 +287,7 @@ export type Intent =
   | { type: "key"; row: string; removeAnimation: boolean }
   | { type: "row-action"; row: string; action: RowAction }
   | { type: "align"; alignment: Alignment }
+  | { type: "anchor-preset"; row: "anchor"; x: 0 | 1 | 2; y: 0 | 1 | 2 }
   | { type: "distribute"; axis: "horizontal" | "vertical" }
   | { type: "flip"; axis: "horizontal" | "vertical" }
   | { type: "collapse"; section: string; collapsed: boolean }

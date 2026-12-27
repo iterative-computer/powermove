@@ -614,7 +614,7 @@ async fn handle(
         "list_commands" => target.with(cx, |c, _, _, cx| {
             let c = c.read(cx);
             Ok(crate::agent_commands::list(
-                &c.unavailable_commands(),
+                &c.unavailable_commands(cx),
                 &c.checked_commands(cx),
                 args["query"].as_str().unwrap_or_default(),
             ))
@@ -629,7 +629,7 @@ async fn handle(
                     && std::env::var_os("PM_TEST_INTERFACE_MOD").is_some()
                     && command == "modToggle";
                 if !test_toggle {
-                    crate::agent_commands::check(&command, &c.read(cx).unavailable_commands())
+                    crate::agent_commands::check(&command, &c.read(cx).unavailable_commands(cx))
                         .map_err(Error::invalid)?;
                 }
                 if command == crate::extensions::SET_ENABLED
