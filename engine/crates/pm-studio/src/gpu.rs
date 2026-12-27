@@ -168,9 +168,21 @@ fn intersect_masked(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool, ma
 /// second, Metal traces a ray with one intersector call
 /// (`third_party/naga/POWERMOVE.md`).
 fn own_kernel(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
+    unguarded_kernel(device, desc, false)
+}
+
+/// The same, but its rays stay queries with their guard. With intersector calls,
+/// Metal's build of the preview's guides found nothing in the first few blocks of
+/// every picture, where no ray is even traced.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+fn own_query_kernel(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
+    unguarded_kernel(device, desc, true)
+}
+
+fn unguarded_kernel(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor, queries: bool) -> wgpu::ShaderModule {
     let mut checks = wgpu::ShaderRuntimeChecks::checked();
     checks.force_loop_bounding = false;
-    checks.ray_query_initialization_tracking = false;
+    checks.ray_query_initialization_tracking = queries;
     // SAFETY: only Studio's fixed sources come here. Their loops all end, and
     // every ray query is begun and stepped before it is read.
     unsafe { device.create_shader_module_trusted(desc, checks) }

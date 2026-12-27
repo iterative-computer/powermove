@@ -32,6 +32,10 @@ upstream's code, unchanged:
 One difference in meaning: the ray is traced at `rayQueryInitialize`, so a query
 that is read without a `rayQueryProceed` (an error in WGSL) has an answer.
 
+Studio's preview guides (`own_query_kernel` in `pm-studio`) keep their queries:
+on an M5, Metal's build of that one kernel went wrong with intersector calls. A kernel
+that starts to use them should draw one picture twice, byte for byte.
+
 To move to a new wgpu: copy the new release's `src`, `Cargo.toml` and `build.rs`
 here, keep `direct_query.rs`, re-apply the marked lines
 (`grep -rn "Powermove" src`), and refresh both lock files.
