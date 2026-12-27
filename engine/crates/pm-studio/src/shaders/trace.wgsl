@@ -6247,19 +6247,10 @@ fn path_core(px: vec2f)->Sample {
     let volume = select(vec4f(1.,1.,1.,0.), shading.volume, spec_on(131072u));
     var m = sf.m;
     let sharp = m.spec.x;
-    // A sharp lens or mirror behind a blurred reflection focuses a lamp into
-    // specks that a few paths find by luck. Blur it a little as well: the
-    // view cannot show the difference, and lamps can then be aimed at.
-    // Its colours need not part either.
-    if (mode() == 3u && view_blur > 0.) {
-      var least = min(0.35 * view_blur, 0.24);
-      // From here on lamps are sampled at the surface, not only by bounces.
-      if (view_blur > 0.12) { least = max(least, 0.08); }
-      // Photons already bring focused light to matte surfaces.
-      if (m.spec.w > 0.5 && view_blur < 0.9) { least = min(0.8 * view_blur, 0.45); }
-      m.spec.x = max(m.spec.x, least);
-      if (view_blur > 0.15) { m.layers.z = 0.; }
-    }
+    // Behind a blurred bounce the colours of a lens need not part: the view
+    // cannot show it, and a few paths leave coloured specks. Its surface stays as
+    // sharp as it is, or the light it focuses on a floor loses its shape.
+    if (mode() == 3u && view_blur > 0.15) { m.layers.z = 0.; }
     if (spec_on(262144u) || spec2_on(1u)) { shading.tangent = tangent; }
     // Partly transparent surfaces: pass straight through with 1 − opacity.
     let front = dot(rd, sf.ng) < 0.0;
