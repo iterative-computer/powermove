@@ -18,8 +18,8 @@ const NEAR: f32 = 1.8;
 const FAR: f32 = 4.;
 /// Points of the shade nearby stand about this many pixels apart at the
 /// scene's middle, unless a side would hold more than `MOST` of them.
-const SPACING: f32 = 4.5;
-const MOST: f32 = 1200.;
+const SPACING: f32 = 3.;
+const MOST: f32 = 1440.;
 /// Small pictures get this many all the same: cleaning needs some to go by.
 const LEAST: f32 = 450.;
 /// The closest floor in view gets them no further apart than this. See

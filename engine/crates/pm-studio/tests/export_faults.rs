@@ -361,3 +361,80 @@ fn stored_floor_light_is_the_same_light() {
         assert!(held < 0.7 * loose, "{name}: a still floor wanders by {held:.2} levels, {loose:.2} when traced");
     }
 }
+
+#[test]
+fn a_small_lamp_through_glass_leaves_clean_edges() {
+    // A lamp the size of a hand gives a shadow with a narrow border and a tight
+    // focus in its middle. Points of the stored floor and photons that crowd
+    // or leave gaps show there as ragged borders and folds.
+    let mut scene = studio(vec![(ball(0., 0., 1.5), glass())]);
+    scene.lights = vec![Softbox::aimed(v3(0., 1., 0.), 180., 40., 14., 1.2, 1.2, Vec3::splat(160.))];
+    scene.environment = (Vec3::splat(0.05), Vec3::splat(0.05));
+    scene.camera = Camera::lens(v3(0., 9., 9.), v3(0., 0., 2.2), 70., 0.);
+    let Some(mut r) = renderer() else { return };
+    r.set_precomputed_caustics(true);
+    r.set_scene(&scene, &scene.prepare());
+    let shown = render(&mut r, 1, 1);
+    keep("small lamp", &shown);
+    // Left and right mirror each other, so what differs is a fault. Below the
+    // ball there is only floor.
+    let off = (110 * W..W * H).map(|i| (mean(shown[i]) - mean(shown[i / W * W + W - 1 - i % W])).powi(2)).sum::<f32>();
+    let off = (off / (W * (H - 110)) as f32).sqrt();
+    println!("small lamp: {off:.2} levels from one side to the other");
+    assert!(off < 1.7, "the floor is {off:.2} levels off");
+}
+
+/// A block with flat sides.
+fn block(low: Vec3, high: Vec3) -> Mesh {
+    let mut all = Mesh::default();
+    let (middle, half) = ((low + high) * 0.5, (high - low) * 0.5);
+    let (x, y, z) = (v3(1., 0., 0.), Vec3::Y, v3(0., 0., 1.));
+    for (n, u) in [(x, y), (y, z), (z, x)] {
+        for n in [n, -n] {
+            let (base, v) = (all.positions.len() as u32, n.cross(u));
+            for (a, b) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+                let to = n + u * a + v * b;
+                all.positions.push(middle + v3(to.x * half.x, to.y * half.y, to.z * half.z));
+                all.normals.push(n);
+                all.uvs.push([a * 0.5 + 0.5, b * 0.5 + 0.5]);
+            }
+            all.indices.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+        }
+    }
+    all
+}
+
+#[test]
+fn an_edge_out_of_focus_over_the_floor_is_smooth() {
+    // Metal slabs across the frame, one brighter than white where it faces the
+    // lamp, blurred against the floor and their own shadow on it.
+    let mut scene = studio(vec![
+        (block(v3(-9., 0., 3.), v3(9., 0.5, 5.)), Material::metal(Vec3::splat(0.8), 0.35)),
+        (block(v3(-9., 0., -3.), v3(9., 0.5, -1.)), Material::dielectric(Vec3::splat(0.05), 0.4)),
+    ]);
+    scene.camera = Camera { focus: Some(v3(0., 0., 1.)), ..Camera::lens(v3(0., 7., 12.), v3(0., 0., 1.), 60., 0.6) };
+    let Some((_, _)) = faults("out of focus", &scene) else { return };
+    let mut r = renderer().unwrap();
+    r.set_scene(&scene, &scene.prepare());
+    let shown = render(&mut r, 1, 1);
+    let clean = still(&mut r);
+    // Along a row the picture hardly changes, so what does is grain.
+    const FAR: usize = 12;
+    let grain = |row: &[f32]| {
+        let rough = (FAR..W - FAR).map(|x| (row[x] - row[x - FAR..=x + FAR].iter().sum::<f32>() / (2 * FAR + 1) as f32).powi(2));
+        (rough.sum::<f32>() / (W - 2 * FAR) as f32).sqrt()
+    };
+    let [mut moving, mut resting, mut off] = [0f32; 3];
+    for y in 0..H {
+        let row = |p: &Picture| (0..W).map(|x| mean(p[y * W + x])).collect::<Vec<f32>>();
+        let (shown, clean) = (row(&shown), row(&clean));
+        let apart: Vec<f32> = shown.iter().zip(&clean).map(|(a, b)| a - b).collect();
+        moving = moving.max(grain(&apart));
+        resting = resting.max(grain(&clean));
+        off = off.max((apart.iter().sum::<f32>() / W as f32).abs());
+    }
+    println!("out of focus: {moving:.2} levels of grain in the worst row, {resting:.2} in a still, and at most {off:.2} between the two");
+    assert!(moving < 5., "a frame of video has {moving:.2} levels of grain along an edge");
+    assert!(resting < 3., "a still has {resting:.2} levels of grain along an edge");
+    assert!(off < 10., "an edge is {off:.2} levels off");
+}
