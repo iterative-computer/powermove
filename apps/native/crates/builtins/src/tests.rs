@@ -6488,8 +6488,8 @@ fn a_curve_is_added_on_its_channel_in_one_undo_step() {
     assert_eq!(all[1]["p"]["channel"]["v"], 3);
 }
 
-/// Settings › Shortcuts: the app's page reaches the publication with its
-/// preset row, and every action on it goes to the app, which owns the keymap.
+/// Settings offers individual shortcut edits and file actions. Old preset
+/// choices must not reach the app, even from a stale publication.
 #[test]
 fn the_shortcuts_page_publishes_the_apps_page_and_hands_its_actions_to_the_app() {
     let actor = actor();
@@ -6499,8 +6499,9 @@ fn the_shortcuts_page_publishes_the_apps_page_and_hands_its_actions_to_the_app()
         project: "synthetic".into(),
     };
     let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
-    backend.native.facts = json!({"shortcuts":{"preset":"after-effects","changed":false,"stamp":1,
-        "presets":[{"v":"after-effects","label":"After Effects"},{"v":"premiere-pro","label":"Premiere Pro"}],
+    backend.native.facts = json!({
+        "interfaceMods":{"mods":[{"id":"mod.studio","enabled":true}]},
+        "shortcuts":{"changed":false,"stamp":1,
         "rows":[{"id":"rippleTrimIn","menu":"Layer","label":"Ripple Trim In Point to Playhead",
             "keys":["⌥⇧["],"chords":["alt+shift+["],"changed":false,"fixed":false,"recording":false}],
         "conflicts":[]}}).into();
@@ -6515,9 +6516,9 @@ fn the_shortcuts_page_publishes_the_apps_page_and_hands_its_actions_to_the_app()
             .cloned()
             .unwrap_or_else(|| panic!("no {id} row"))
     };
-    assert_eq!(row("shortcuts.preset")["control"], "choice");
-    assert_eq!(row("shortcuts.preset")["value"], "after-effects");
-    assert!(row("shortcuts.preset")["binding"].is_string());
+    assert!(publication["rows"].as_array().unwrap().iter().all(|row| {
+        !matches!(row["id"].as_str(), Some("shortcuts.preset" | "theme.preset" | "workspace.preset"))
+    }));
     assert_eq!(
         row("shortcuts.resetAll")["disabled"],
         true,
@@ -6525,10 +6526,6 @@ fn the_shortcuts_page_publishes_the_apps_page_and_hands_its_actions_to_the_app()
     );
     let revision = publication["revision"].clone();
     for (action, op) in [
-        (
-            json!({"type":"write","id":"shortcuts.preset","value":"premiere-pro"}),
-            "preset",
-        ),
         (
             json!({"type":"row","id":"shortcuts.import","action":"shortcuts.import"}),
             "import",
@@ -6574,23 +6571,32 @@ fn the_shortcuts_page_publishes_the_apps_page_and_hands_its_actions_to_the_app()
             .is_err(),
         "a command the page does not list is refused"
     );
-    // So does a preset chosen on an older publication.
     backend.native.platform.clear();
-    backend
-        .native_command(
-            "panel.settings",
-            &json!({"revision":0,"action":{"type":"write","id":"shortcuts.preset","value":"premiere-pro"}}),
-        )
-        .expect("a stale preset choice applies");
-    // A preset the page does not offer is refused here.
-    assert!(
-        backend
-            .native_command(
-                "panel.settings",
-                &json!({"revision":revision,"action":{"type":"write","id":"shortcuts.preset","value":"avid"}}),
-            )
-            .is_err()
-    );
+    for action in [
+        json!({"type":"write","id":"shortcuts.preset","value":"premiere-pro"}),
+        json!({"type":"write","id":"theme.preset","value":"after-effects"}),
+        json!({"type":"write","id":"workspace.preset","value":"davinci-resolve"}),
+        json!({"type":"shortcut","op":"preset","value":"final-cut-pro","id":"rippleTrimIn"}),
+        json!({"type":"mod.toggle","id":"mod.preset.blender","enabled":true}),
+    ] {
+        for seen in [json!(0), revision.clone()] {
+            assert!(
+                backend.native_command(
+                    "panel.settings",
+                    &json!({"revision":seen,"action":action}),
+                ).is_err(),
+                "accepted {action} at {seen}"
+            );
+        }
+    }
+    assert!(backend.native.platform.is_empty());
+    backend.native_command(
+        "panel.settings",
+        &json!({"revision":revision,"action":{"type":"mod.toggle","id":"mod.studio","enabled":false}}),
+    ).expect("a saved interface can still be turned off");
+    assert!(backend.native.platform.iter().any(|(_, command)|
+        command["name"] == "modToggle" && command["args"] == json!(["mod.studio", false])
+    ));
 }
 
 #[test]

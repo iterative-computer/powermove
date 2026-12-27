@@ -980,7 +980,6 @@ declare namespace pm {
     importJson(json: string | JsonObjectInput, activate?: boolean): Promise<string>;
     export(id?: string): Promise<string>;
     import(json: string | JsonObjectInput, activate?: boolean): Promise<string>;
-    applyPreset(id: string): Promise<JsonObject>;
   };
 
   // #topic theme
@@ -1047,12 +1046,11 @@ declare namespace pm {
   // #topic keymap
   namespace keymap {
     function get(): Promise<JsonObject>;
-    function presets(): Promise<JsonObject[]>;
-    function setPreset(id: "powermove" | "after-effects" | "premiere-pro" | "final-cut-pro" | "davinci-resolve" | (string & {})): Promise<JsonObject>;
     function bind(spec: { command: string; keys: string | readonly string[]; args?: readonly Json[] }): Promise<JsonObject>;
     function unbind(spec: { command: string; keys: string | readonly string[] }): Promise<JsonObject>;
     function conflicts(): Promise<JsonObject[]>;
-    function set(keymap: JsonObject): Promise<JsonObject>;
+    /** Replace custom bindings while retaining the current shortcut scheme. */
+    function set(keymap: { bindings: Json[] }): Promise<JsonObject>;
   }
 
   // #topic viewport
@@ -1084,7 +1082,6 @@ declare namespace pm {
     function get(target?: string): Promise<ControlStyleState>;
     function set(target: string, style: ControlStylePatch): Promise<ControlStyleState>;
     function setMany(styles: Record<string, ControlStylePatch>): Promise<ControlStyleState>;
-    function preset(name: ControlPresetName): Promise<ControlStyleState>;
     function mount(target: string, spec: UiComponentSpec, mode?: UiMountMode): Promise<ControlStyleState>;
     function unmount(target: string): Promise<ControlStyleState>;
     function reset(target?: string): Promise<ControlStyleState>;
@@ -1967,8 +1964,6 @@ type ControlShape = "auto" | "square" | "rounded" | "capsule" | "pill";
 type ControlColor = Color | `0x${string}` | (string & {}) | number;
 /** Semantic style variant for controls and sanctioned components. */
 type ControlVariant = "default" | "primary" | "neutral" | "quiet" | "destructive" | "accent" | "subtle" | "underline" | "tab";
-/** Named control-style presets. */
-type ControlPresetName = "default" | "after-effects" | "davinci-resolve" | "premiere-pro" | "final-cut-pro" | "blender" | "capcut" | "flat-square" | "liquid-glass";
 /** Partial style override applied to a control, class (`class:<kind>`), surface (`surface:<surface>`), prefix glob (`toolbar.*`), or `global`. */
 interface ControlStylePatch {
   material?: ControlMaterial | (string & {});
@@ -2082,7 +2077,6 @@ interface ControlInventory {
   protected: ProtectedSurfaceEntry[];
   validClasses: string[];
   validSurfaces: string[];
-  validPresets: string[];
   validComponentKinds: string[];
   validMountPrefixes: string[];
 }
@@ -2134,8 +2128,6 @@ interface ControlStyleState {
   surfaces?: Record<string, ControlStylePatch>;
   controls?: Record<string, ControlStylePatch>;
   components?: Record<string, UiComponentMount>;
-  preset?: string;
-  registry?: ControlStyleState;
   removed?: boolean;
 }
 // #end-controls-types

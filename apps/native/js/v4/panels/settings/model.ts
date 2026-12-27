@@ -19,7 +19,7 @@ export interface InterfaceModItem {
   id: string;
   name: string;
   subtitle: string;
-  kind: "chrome" | "rail" | "tabs" | "timeline" | "status" | "preset";
+  kind: "chrome" | "rail" | "tabs" | "timeline" | "status";
   enabled: boolean;
   preview?: Record<string, Json>;
 }
@@ -142,7 +142,6 @@ export interface ShortcutRow {
   asked?: { keys: string; other: string; menu: boolean } | null;
 }
 export interface Shortcuts {
-  preset: string;
   rows: ShortcutRow[];
   /** One key, several commands, in the order the key tries them. */
   conflicts: { keys: string; chord: string; labels: string[] }[];

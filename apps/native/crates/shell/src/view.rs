@@ -644,7 +644,7 @@ impl Editor {
                     if let Ok(bundle) = serde_json::from_value::<crate::interface_mod::PersistedInterfaceMod>(
                         saved["bundle"].clone(),
                     ) {
-                        self.apply_persisted_interface_mod(bundle, None, cx)?;
+                        self.apply_persisted_interface_mod(bundle, cx)?;
                         return Ok(());
                     }
                 }
@@ -746,11 +746,10 @@ impl Editor {
         Ok(())
     }
 
-    /// Applies a persisted/blended interface mod bundle (used by Settings Switch & Onboarding).
-    pub fn apply_persisted_interface_mod(
+    /// Restore a saved interface mod without switching workspaces.
+    fn apply_persisted_interface_mod(
         &mut self,
         bundle: crate::interface_mod::PersistedInterfaceMod,
-        workspace_preset: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         bundle.validate()?;
@@ -774,30 +773,11 @@ impl Editor {
         self.controls = bundle.controls;
         self.suspended_mods = bundle.suspended_mods;
         self.studio_name = bundle.studio_name;
-        if let Some(ws) = workspace_preset {
-            let _ = self.apply_workspace_preset(ws);
-        }
         self.sync_chrome_and_host(keymap_table, true);
         cx.notify();
         Ok(())
     }
 
-    fn apply_workspace_preset(&mut self, preset_id: &str) -> Result<(), String> {
-        let target_id = if preset_id == "default" {
-            crate::workspace::FALLBACK
-        } else {
-            preset_id
-        };
-        if let Some(mut rec) = crate::workspace::preset(target_id)
-            .or_else(|| crate::workspace::named_preset_record(target_id))
-        {
-            if !self.chrome.timeline.is_empty() {
-                rec["chrome"] = serde_json::json!({"timeline": self.chrome.timeline.to_camel_json()});
-            }
-            self.activate_record(rec);
-        }
-        Ok(())
-    }
     /// Shows `text` in the status bar for a moment.
     fn notify_status(&mut self, text: String, cx: &mut Context<Self>) {
         let at = std::time::Instant::now();
@@ -13452,13 +13432,11 @@ mod chrome_rail_tests {
                 assert!(v.workspaces.get(&dup_id).is_none());
                 assert!(v.workspaces.trashed.iter().any(|t| t == &dup_id));
 
-                // 4. Onboarding's named preset must write the whole workspace,
-                // not just the shell's theme and controls.
+                // Restoring a saved mod keeps the active workspace.
                 let before = v.control_plane();
-                v.apply_persisted_interface_mod(Default::default(), Some("after-effects"), cx).unwrap();
+                v.apply_persisted_interface_mod(Default::default(), cx).unwrap();
                 v.sync_workspaces(cx);
-                assert_eq!(v.layout.workspace, "after-effects");
-                assert!(v.layout.full_width_bottom);
+                assert_eq!(v.layout.workspace, before.active_workspace_id);
                 assert_eq!(v.interface_baseline.as_ref().unwrap().plane.active_workspace_id,
                     before.active_workspace_id);
                 assert_eq!(v.workspaces.project.as_ref().unwrap()["density"], "compact");

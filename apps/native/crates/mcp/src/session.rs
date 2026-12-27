@@ -1454,6 +1454,20 @@ impl McpSession {
                 crate::extensions::fork(extensions.as_ref(), id, args["forkId"].as_str(), &staging)
             };
         }
+        if name == "run_command" {
+            pm_shell::control_plane::check_interface_commands(args).map_err(Error::invalid)?;
+        }
+        // pm.ui.bind writes the whole stored map via the shortcuts command.
+        // It may edit bindings, never switch the user's base shortcut scheme.
+        if name == "run_command" && args["command"] == "shortcuts" {
+            let action = &args["args"][0];
+            let current = host.state().settings.get("keymap").map(json_value)
+                .and_then(|v| v["preset"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| pm_shell::keymap::Keymap::default().preset);
+            if action["op"] != "set" || action["value"]["preset"] != current {
+                return Err(Error::invalid("Edit individual shortcuts with pm.ui.bind."));
+            }
+        }
         // Every session is an agent's (in-app runs and external MCP clients
         // alike): the user's view, playhead and playback stay theirs. With
         // no window, the capability refusal below still comes first.

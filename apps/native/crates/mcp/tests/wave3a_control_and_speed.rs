@@ -190,8 +190,8 @@ fn full_30_capability_tasks_and_12_control_surfaces_pass() {
             "const id = await pm.workspace.create({ name: 'Bench WS' }); await pm.workspace.activate(id); const dup = await pm.workspace.duplicate(id, 'Bench WS 2'); await pm.workspace.rename(dup, 'Bench WS Renamed'); const raw = await pm.workspace.exportJson(dup); await pm.workspace.importJson(raw); await pm.workspace.delete(dup); await pm.workspace.delete(id); return await pm.workspace.reset('design');",
         ),
         (
-            "12_workspace_apply_ae",
-            "return await pm.workspace.applyPreset('after-effects');",
+            "12_workspace_activate",
+            "return await pm.workspace.activate('edit');",
         ),
         (
             "13_theme_ops",
@@ -207,7 +207,7 @@ fn full_30_capability_tasks_and_12_control_surfaces_pass() {
         ),
         (
             "16_keymap_ops",
-            "await pm.keymap.setPreset('after-effects'); const c = await pm.keymap.conflicts(); await pm.keymap.bind({ command: 'toolText', keys: ['cmd+t'] }); await pm.keymap.unbind({ command: 'toolText', keys: ['cmd+t'] }); return { conflicts: c.length };",
+            "await pm.keymap.get(); const c = await pm.keymap.conflicts(); await pm.keymap.bind({ command: 'toolText', keys: ['cmd+t'] }); await pm.keymap.unbind({ command: 'toolText', keys: ['cmd+t'] }); return { conflicts: c.length };",
         ),
         (
             "17_viewport_set",
@@ -262,8 +262,8 @@ fn full_30_capability_tasks_and_12_control_surfaces_pass() {
             "const txt = pm.help('compact'); if (txt.length >= 1500) throw new Error('compact too big: ' + txt.length); return txt.length;",
         ),
         (
-            "30_ae_preset_wire",
-            "await pm.workspace.applyPreset('after-effects'); await pm.layout.set({ fullWidthBottom: true }); return await pm.tools.setDefaults('text', { font: 'Inter', size: 42 });",
+            "30_workspace_layout_wire",
+            "await pm.workspace.activate('edit'); await pm.layout.set({ fullWidthBottom: true }); return await pm.tools.setDefaults('text', { font: 'Inter', size: 42 });",
         ),
     ];
 

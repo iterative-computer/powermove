@@ -10588,7 +10588,6 @@
         importJson: async (json, activate) => control("workspace.importJson", { json, ...(activate !== undefined ? { activate } : {}) }),
         export: async (id) => control("workspace.export", id ? { id } : {}),
         import: async (json, activate) => control("workspace.import", { json, ...(activate !== undefined ? { activate } : {}) }),
-        applyPreset: async (id) => control("workspace.applyPreset", { id }),
       },
       theme: {
         get: async () => control("theme.get", {}),
@@ -10644,8 +10643,6 @@
       },
       keymap: {
         get: async () => control("keymap.get", {}),
-        presets: async () => control("keymap.presets", {}),
-        setPreset: async (id) => control("keymap.setPreset", { id }),
         bind: async (spec) => control("keymap.bind", spec),
         unbind: async (spec) => control("keymap.unbind", spec),
         conflicts: async () => control("keymap.conflicts", {}),
@@ -10668,7 +10665,6 @@
         get: async (target) => control("controls.get", target !== undefined ? { target } : {}),
         set: async (target, style) => control("controls.set", { target, style }),
         setMany: async (styles) => control("controls.setMany", { styles }),
-        preset: async (name) => control("controls.preset", { name }),
         mount: async (target, spec, mode) => control("controls.mount", { target, spec, ...(mode !== undefined ? { mode } : {}) }),
         unmount: async (target) => control("controls.unmount", { target }),
         reset: async (target) => control("controls.reset", target !== undefined ? { target } : {}),
@@ -10718,7 +10714,7 @@
         const keymap = () => {
           const stored = uiCall({ op: "keymap" });
           const rows = uiCommands(call).filter((c) => (c.keys ?? []).length).map((c) => ({ command: c.command, args: c.args ?? [], label: c.label ?? c.command, keys: c.keys }));
-          return { preset: stored.keymap.preset, presets: stored.presets, own: stored.keymap.bindings ?? [], commands: rows };
+          return { preset: stored.keymap.preset, own: stored.keymap.bindings ?? [], commands: rows };
         };
         const bind = async (keys, command, args) => {
           if (typeof command !== "string" || !command) fail("pm.ui.bind(keys, command): name a command id from pm.ui.read(\"commands\").");
