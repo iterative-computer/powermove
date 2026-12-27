@@ -114,11 +114,11 @@ impl FinalQuality {
     }
 
     /// How many times the few rays of a preview a native video frame takes, a
-    /// scene of this kind needing `least`. At eight, with the second look of
-    /// refine.wgsl and the frames on either side, it is closer to a long render
-    /// than Cycles is at 128 samples.
+    /// scene of this kind needing `least`. Finely textured things in many lamps
+    /// gain from four, and little more from eight. Most shots need fewer, as
+    /// refine.wgsl adds rays where they are missed.
     pub fn video_scale(&self, least: u32) -> u32 {
-        (least * self.video_passes()).max(8)
+        (least * self.video_passes()).max(4)
     }
 
     pub fn validate(self) -> Result<Self, String> {

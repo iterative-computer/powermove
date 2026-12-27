@@ -891,8 +891,10 @@ fn hard_scenarios() {
         ("neon-fog", neon_fog(), 0.5),
         ("neon-wax", neon_wax(), 0.5),
     ]);
-    for name in ["glass", "interior", "interior-night", "interior-white", "skin", "fiber", "smoke", "env-room", "env-street"] {
-        let s = preset(name, "space-gray", 0.).unwrap();
+    for name in ["hero", "back", "macro", "macbook", "glass", "interior", "interior-night", "interior-white", "skin", "fiber", "smoke", "env-room", "env-street"] {
+        let mut s = preset(name, "space-gray", 0.).unwrap();
+        // No composition plays on the screens here: they are plainly lit.
+        s.materials.iter_mut().for_each(|m| m.screen = false);
         list.push((name, s, 0.5));
     }
     // The same rooms with fast cameras and turning objects, where there is
