@@ -9,6 +9,10 @@ use std::{
     time::Instant,
 };
 
+/// Degrees the camera turns between the frames of an `--export` move.
+#[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+const EXPORT_TURN: f32 = 0.25;
+
 fn arg(args: &[String], name: &str, default: &str) -> String {
     args.iter()
         .position(|a| a == name)
@@ -148,6 +152,11 @@ fn main() {
     }
     let camera = s.camera;
     let candidate = args.iter().any(|a| a == "--candidate");
+    // Judge the last frame of a slow camera move, drawn the way a video export
+    // draws it: few samples, new ones each frame, and the frames before it.
+    let export_lead: Option<u32> = args.iter().any(|a| a == "--export")
+        .then(|| arg(&args, "--export", "8").parse().expect("frames before the judged one"));
+    assert!(export_lead.is_none() || (candidate && fiber_layers.is_empty() && !args.iter().any(|a| a == "--diagnose")));
     let poses: Vec<u32> = arg(&args, "--poses", "")
         .split(',')
         .filter(|s| !s.is_empty())
@@ -238,7 +247,38 @@ fn main() {
                 r.set_time_seed(0);
                 let diagnose = args.iter().any(|a| a == "--diagnose");
                 let timer = Instant::now();
+                let mut frame_seconds = vec![];
                 let pixels = match path {
+                    _ if export_lead.is_some() => {
+                        r.resampled_gi = policy.cache_indirect(Strategy::Native, true);
+                        r.watch_caustics = Some(pm_studio::gpu::Cadence::Export);
+                        r.export_temporal = true;
+                        r.reset_export_temporal();
+                        let lead = export_lead.unwrap();
+                        let last = s.camera;
+                        let mut pixels = vec![];
+                        for before in (0..=lead).rev() {
+                            let turn = before as f32 * EXPORT_TURN.to_radians();
+                            s.camera = scene::Camera {
+                                position: last.target + (last.position - last.target).rotate_y(turn),
+                                ..last
+                            };
+                            r.set_camera(&s);
+                            r.set_time_seed((lead - before) * 8);
+                            let timer = Instant::now();
+                            pixels = r
+                                .render_instant_cycles(
+                                    policy.native_scale(spp),
+                                    8,
+                                    pm_studio::oidn::Quality::Balanced,
+                                )
+                                .unwrap()
+                                .0;
+                            frame_seconds.push(timer.elapsed().as_secs_f64());
+                        }
+                        r.export_temporal = false;
+                        pixels
+                    }
                     Strategy::Native => {
                         r.render_instant_cycles(
                             policy.native_scale(spp),
@@ -322,10 +362,20 @@ fn main() {
                         pixels
                     }
                 };
-                let seconds = timer.elapsed().as_secs_f64();
+                let mut seconds = timer.elapsed().as_secs_f64();
+                if export_lead.is_some() {
+                    // The first frame builds what the others reuse.
+                    let mut later = frame_seconds[usize::from(frame_seconds.len() > 1)..].to_vec();
+                    later.sort_by(f64::total_cmp);
+                    seconds = later[later.len() / 2];
+                }
                 let reused = history && path == Strategy::Temporal;
                 history = !independent && path == Strategy::Temporal;
                 measure = serde_json::json!({"strategy":path,"history":reused,"requested_indirect_reuse":r.resampled_gi,"gi_history_available":r.timings.gi_history_available,"features":features,"seconds":seconds,"device_bytes":r.allocated_gpu_bytes()});
+                if export_lead.is_some() {
+                    measure["strategy"] = serde_json::json!("Export");
+                    measure["frame_seconds"] = serde_json::json!(frame_seconds);
+                }
                 write_png(&out.join("candidate.png"), w, h, &pixels).unwrap();
                 if diagnose {
                     measure["diagnostic"] = serde_json::json!(true);

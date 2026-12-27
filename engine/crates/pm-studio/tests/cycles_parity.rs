@@ -835,8 +835,8 @@ fn native_hdri_light_is_even_and_unbiased() {
     let noise = (spread / 256.).sqrt() / mean;
     eprintln!("native {mean} reference {expected} noise {noise}");
     assert!((mean / expected - 1.).abs() < 0.03, "native {mean}, reference {expected}");
-    // Independent picks of the same eight directions scatter by 0.37.
-    assert!(noise < 0.3, "noise {noise} of the mean");
+    // Eight tries a sample, spread evenly. Independent picks scatter by 0.37.
+    assert!(noise < 0.1, "noise {noise} of the mean");
 }
 
 /// Exports a 64-pixel frame sixteen times and holds each patch (name, columns,
