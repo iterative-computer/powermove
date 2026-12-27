@@ -578,6 +578,8 @@ pub(crate) fn put_lock(locks: &mut Files, lock: &str, found: &Value) -> bool {
 }
 /// What follows the person's name in their agent's.
 pub(crate) const S_AGENT: &str = "’s agent";
+/// An agent here, while nobody knows the person by a name.
+pub(crate) const AN_AGENT: &str = "Agent via Powermove";
 /// `me`: who the others know the person here as, once the project is shared.
 fn author(by: Origin, me: Option<&str>) -> Author {
     match (by, me) {
