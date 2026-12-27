@@ -21,8 +21,8 @@ const ALL: f32 = 0.9;
 /// pixel from noise.
 const ALL_HAIR: f32 = 0.75;
 /// Most rays a frame gets, times its first ones. With them a room is as clean
-/// as Cycles leaves it after 128 samples.
-const MOST: u32 = 8;
+/// as Cycles leaves it after 128 samples or more.
+const MOST: u32 = 12;
 /// The most in a frame larger than this. It has more pixels in the same place
 /// for the denoiser to go by, and takes that much longer.
 const MOST_LARGE: u32 = 4;
@@ -118,10 +118,10 @@ mod tests {
     #[test]
     fn a_noisy_frame_gets_more_rays_and_a_clean_one_none() {
         // A laptop, lamps out of focus, a glass ball, then rooms.
-        for (noisy, first, want) in [(0., 4, 0), (0.11, 4, 0), (0.39, 4, 4), (0.74, 4, 16), (0.91, 4, 28), (1., 4, 28), (1., 8, 56)] {
+        for (noisy, first, want) in [(0., 4, 0), (0.11, 4, 0), (0.39, 4, 4), (0.74, 4, 24), (0.91, 4, 44), (1., 4, 44), (1., 8, 88)] {
             assert_eq!(missing(first, noisy, ALL, MOST), want, "{noisy} after {first}");
         }
         assert_eq!(missing(4, 1., ALL, MOST_LARGE), 12);
-        assert_eq!(missing(4, 0.76, ALL_HAIR, MOST), 28);
+        assert_eq!(missing(4, 0.76, ALL_HAIR, MOST), 44);
     }
 }

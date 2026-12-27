@@ -310,6 +310,16 @@ fn tile_block(pixel: vec2u) -> u32 { return pcg(pixel.x | (pixel.y << 16u)); }
 fn tile_rnd(salt: u32) -> f32 {
   return fract(f32(pcg(tile_seed ^ pcg(salt)) >> 8u) / 16777216. + f32(P.dims.z & 1023u) * .61803399);
 }
+// A video frame's rays decide together too: a block follows its paths to the
+// same depth, so none of them waits for another. One number for a ray says how
+// deep it goes, and the rays of a pixel spread those evenly.
+const GO_ON = .7;
+fn block_luck() -> f32 {
+  let block = vec2u(cur_pixel_idx % P.dims.x, cur_pixel_idx / P.dims.x) / 8u;
+  // The root of 3: the lobes and the veils step by other roots.
+  let step = pcg(tile_block(block) ^ frame_turn ^ 0x2545f491u) + qmc_index() * 0xbb67ae85u;
+  return f32(step >> 8u) * (1. / 16777216.);
+}
 fn halton_seq(index_in: u32, base: u32) -> f32 {
   var index = index_in;
   var f = 1.0;
@@ -5282,11 +5292,12 @@ fn sun_seen(d: vec3f) -> vec3f {
 // proportion to what it brings, and trace only that (resampled importance
 // sampling, Talbot 2005). Each try keeps the weight its own way of sampling has
 // against the other, so the light is the same on average.
-const LAMP_TRIES: u32 = 8u;
-const LOBE_TRIES: u32 = 8u;
+// Tries of each kind. A noisy frame gets many more rays after its first ones
+// (frame_doubt.rs), and those even out by themselves what tries are for.
+fn tries() -> u32 { return select(8u, 4u, frame_steps > 0u); }
 const MANY_LAMPS: u32 = 32u;
 // Beside lamps the sky is mostly a soft fill. Alone it is all the light.
-fn sky_tries() -> u32 { return select(1u, 8u, P.counts.x == 0u); }
+fn sky_tries() -> u32 { return select(1u, tries(), P.counts.x == 0u); }
 var<private> lamp_odds: array<f32, MANY_LAMPS>;
 // The first surface already has all the light that reaches it directly.
 var<private> direct_done: bool = false;
@@ -5366,20 +5377,20 @@ fn direct_light(p: vec3f, n: vec3f, ng: vec3f, v: vec3f, m: Material, w: Lobes) 
       lamp_odds[i] = weight;
       total += weight;
     }
-    step = total / f32(LAMP_TRIES);
+    step = total / f32(tries());
     next = fract(f32(pcg(cur_pixel_idx ^ pcg(P.dims.z * 0x9e3779b9u + 0x85ebca6bu)) >> 8u) * (1. / 16777216.) + f32(sequence_index()) * 0.61803399) * step;
   }
   // The first lamp tries take even steps through the lamps, so each lamp gets
   // its share of them. One loop for all kinds: the material is long, and the
   // shader should have it once.
-  let sky_from = select(LAMP_TRIES, 0u, step <= 0.);
+  let sky_from = select(tries(), 0u, step <= 0.);
   let lobe_from = sky_from + select(0u, sky_tries(), map_count() > 0u);
   var lamp = 0xffffffffu;
   var reached = 0.;
   var odds = 0.;
   let was = shading.prev_light_group;
   shading.prev_light_group = shading.light_group;
-  for (var k = 0u; k < lobe_from + LOBE_TRIES; k++) {
+  for (var k = 0u; k < lobe_from + tries(); k++) {
     var dir: vec3f;
     var pdf = 0.;
     var dist = BIG;
@@ -5393,7 +5404,7 @@ fn direct_light(p: vec3f, n: vec3f, ng: vec3f, v: vec3f, m: Material, w: Lobes) 
       }
       next += step;
       let l = light_at(lamp);
-      let s = surface_light(l, p, qmc_point(qmc_pixel(), 5u + lamp, first * LAMP_TRIES + k), n, v, m, w);
+      let s = surface_light(l, p, qmc_point(qmc_pixel(), 5u + lamp, first * tries() + k), n, v, m, w);
       alone = shadowless(l);
       if (lamp_odds[lamp] > 0.) { pdf = s.pdf; }
       dir = s.dir;
@@ -5406,7 +5417,7 @@ fn direct_light(p: vec3f, n: vec3f, ng: vec3f, v: vec3f, m: Material, w: Lobes) 
       light = environment(s.d) * (1. / f32(sky_tries()));
       if (floor_t(p, dir) < BIG) { continue; }
     } else {
-      dir = lobe_try(n, v, m, w, first * LOBE_TRIES + k - lobe_from);
+      dir = lobe_try(n, v, m, w, first * tries() + k - lobe_from);
       if (dot(dir, ng) <= 0.) { continue; }
       pdf = 1.;
     }
@@ -5414,7 +5425,7 @@ fn direct_light(p: vec3f, n: vec3f, ng: vec3f, v: vec3f, m: Material, w: Lobes) 
     let rp = eval_reflect_pdf(m, w, n, v, dir);
     if (k >= lobe_from) {
       if (rp.pdf <= 1e-8) { continue; }
-      let weight = rp.total / (rp.pdf * f32(LOBE_TRIES));
+      let weight = rp.total / (rp.pdf * f32(tries()));
       let floor = floor_t(p, dir);
       let hits = light_hits(p, dir, floor);
       dist = min(hits.panel.t, hits.bulb.t);
@@ -5947,6 +5958,7 @@ fn path_core(px: vec2f)->Sample {
     }
     let leg_max = select(max_b, select(min(max_b, 2u), max_b, mode() != 2u), split_leg);
     var hair_exits = 0u;
+    var went_on = 1.; // the chance that the block came this far
     var clear_passes = 0u;
   // How much of the empty backdrop an uneven haze leaves open (-1: no haze).
   var open_sky = -1.;
@@ -6599,7 +6611,16 @@ fn path_core(px: vec2f)->Sample {
     let in_view = mode() == 2u && view_blur < 0.1 && b <= 3u;
     // Dark strands bounce little light, so an export decides after the first.
     let dim_cloth = mode() == 3u && b == 1u && strand.x != 0u;
-    if ((b >= rr_start || dim_cloth) && !in_view && (mode() != 2u || w.trans > 0. || thin_leaf(m) || m.emit.w > 0.)) {
+    // A stored floor keeps its grain in place, so its points decide alone. So
+    // do strands: neighbours seldom see the same one.
+    let together = mode() == 3u && b >= 2u && view_blur >= .1 && !floor_solve && !is_hair(m);
+    if (together) {
+      // Paths join in at any depth, so go by how often this one was asked.
+      went_on *= GO_ON;
+      if (block_luck() >= went_on) { break; }
+      tp /= GO_ON;
+    }
+    if (!together && (b >= rr_start || dim_cloth) && !in_view && (mode() != 2u || w.trans > 0. || thin_leaf(m) || m.emit.w > 0.)) {
       let q = clamp(max(tp.x, max(tp.y, tp.z)) * select(1., .5, mode() == 2u), select(0.10, 0.05, mode() == 2u), 0.95);
       if (select(rnd(), tile_rnd(b * 4u + 2u), mode() == 2u) > q) { break; }
       tp /= q;
