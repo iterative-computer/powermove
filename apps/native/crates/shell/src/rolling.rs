@@ -267,10 +267,6 @@ impl Pill {
             self.setAction(Some(sel!(drops:)));
         }
     }
-    pub(crate) fn ink(&self, ink: &NSColor, size: f64) {
-        self.state().size.set(size);
-        self.state().words.count(size, ink, true);
-    }
     /// Says `title` after `lead`, rolling over to it and as wide as it needs;
     /// at once where nobody sees it change, or nothing is to move.
     pub(crate) fn say(&self, title: &str, lead: Lead, still: bool) {
