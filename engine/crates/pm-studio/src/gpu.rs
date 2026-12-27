@@ -6361,12 +6361,18 @@ impl Renderer {
             }
 
             let group = self.trace_group().clone();
+            let before = self.timings.gi_history_available;
             let reservoirs = use_reservoirs.then(|| {
                 self.reservoir_group(
                     mode_opt, kernel.di, kernel.gi,
                     resampling::IndirectTransport { bounces, clamp, photons: mapped },
                 )
             });
+            // Later steps of a frame go on from its own first one. Only that
+            // one tells whether the frame before left anything.
+            if mode_opt == 3 && !first {
+                self.timings.gi_history_available = before;
+            }
             let mut enc = self.device.create_command_encoder(&Default::default());
             for (slot, &(use_compact, rebuild)) in steps.iter().enumerate() {
                 if steps.len() > 1 {
