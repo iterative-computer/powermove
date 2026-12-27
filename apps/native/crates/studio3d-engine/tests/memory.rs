@@ -73,7 +73,6 @@ impl SceneSource for Source {
             max_bounces: 8,
             caustics: true,
             denoise: true,
-            fast_denoise: false,
             half_resolution_guides: true,
             custom: false,
         }))

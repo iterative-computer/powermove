@@ -11,6 +11,8 @@ struct Pack {
   // Rays through each pixel where light seen directly has been evened out
   // (`steady_glow`), else 0.
   glow_rays: f32,
+  // 1 where light wanders inside something: see settled().
+  wax: f32,
 }
 @group(0) @binding(0) var<uniform> Q: Pack;
 @group(0) @binding(1) var<storage, read> denoised: array<vec4f>;
@@ -195,6 +197,40 @@ fn over_backdrop(light: vec3f, cover: f32, shade: f32) -> vec3f {
   return display(light / max(1. - open, 1e-3)) * (1. - open) + Q.backdrop.xyz * open;
 }
 
+// What an outline shows of a surface, without the noise that surface has just
+// inside, where the filter has told the two apart. Light that wanders through wax
+// or skin leaves so much that each pixel of its outline is a dot of another shade.
+// Whatever stands out further than that is the outline's own: a rim, say.
+const STANDS_OUT = 2.;
+fn settled(p: vec2i, own: vec3f, cover: f32) -> vec3f {
+  let far = vec2i(Q.dims.xy) - 1;
+  var inside = vec3f(0.);
+  var noise = 0.;
+  var sum = 0.;
+  for (var y = -2; y <= 2; y++) {
+    for (var x = -2; x <= 2; x++) {
+      let q = clamp(p + vec2i(x, y), vec2i(0), far);
+      let j = u32(q.y) * Q.dims.x + u32(q.x);
+      if (emission_cov[j].w < 1.) { continue; }
+      let near = 1. / f32(1 + x * x + y * y);
+      let clean = filtered(q, j);
+      let off = film[j].xyz - clean;
+      inside += near * clean;
+      noise += near * dot(off, off);
+      sum += near;
+    }
+  }
+  if (sum <= 0.) { return own; }
+  inside /= sum;
+  noise /= sum;
+  // Most surfaces come out nearly clean, and what differs there is fine detail.
+  noise *= smoothstep(.0025, .01, noise / max(dot(inside, inside), 1e-8));
+  // Only the rays that met the surface tell of it here.
+  noise *= STANDS_OUT * STANDS_OUT / max(cover, .1);
+  let off = own - inside;
+  return inside + off * max(1. - noise / max(dot(off, off), 1e-12), 0.);
+}
+
 // The film holds the floor as its shade times a light dimmed to suit the shade
 // around it (floor_v() in oidn_zero_copy.rs), which keeps noise from making a
 // shadow lighter. Now that it is clean, take it out from behind what covers it
@@ -228,6 +264,7 @@ fn front_light(p: vec2i, k: u32, full: vec3f, hidden: f32, soft: f32) -> vec3f {
     }
   }
   if (beside > 1) { own = clamp(own, least, most); }
+  if (Q.wax > 0.) { own = settled(p, own, cover); }
   return mix(own * cover + direct(k), clean, soft);
 }
 const FLOOR_REACH = 3;

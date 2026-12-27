@@ -303,7 +303,6 @@ fn preview_reports_scaler_resets_during_continuous_camera_motion() {
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             }))
@@ -995,7 +994,6 @@ fn instant_metalfx_export_is_deterministic_and_fast_across_animated_1080p_frames
                 max_bounces: 8,
                 caustics: true,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             }))
@@ -1135,7 +1133,6 @@ fn production_transitions_and_same_revision_edits_reset_motion() {
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             }))
@@ -1171,7 +1168,7 @@ fn production_transitions_and_same_revision_edits_reset_motion() {
             Ok(input)
         }
     }
-    // Four lamps trace fresh bounces. Nine permit diffuse reuse on motion.
+    // Few lamps or many: the rays of an export gather light on their own.
     // At a stopped playhead an instance drag must discard the previous pose,
     // including its reflection. The moved frame must match a cold render.
     {
@@ -1232,10 +1229,8 @@ fn production_transitions_and_same_revision_edits_reset_motion() {
             let result = service.render(&source, req, tier).unwrap();
             assert_eq!(result.timings.export_path, Some(path), "frame {frame}");
             assert_eq!(result.timings.reused_history, reuse, "frame {frame}");
-            let expect_gi = source.2 == 9 && matches!(frame, 12 | 15) && result.hardware_rt
-                && std::env::var_os("STUDIO_NO_RESTIR_GI").is_none();
-            assert_eq!(result.timings.pipeline.gi_history_available, expect_gi,
-                "unexpected indirect lighting history at frame {frame}");
+            assert!(!result.timings.pipeline.gi_history_available,
+                "frame {frame} of an export shares light with the ones beside it");
             assert!(
                 pixels(&service, &result)[0]
                     .chunks_exact(4)
@@ -1243,7 +1238,7 @@ fn production_transitions_and_same_revision_edits_reset_motion() {
             );
         }
         // Start a new shot, move, hold, then change the material on the same
-        // revision. Test both temporal reconstruction and native diffuse GI.
+        // revision.
         for (start, edit, changed) in [(30, 0, 1), (40, 4, 5)] {
             let mut stopped = None;
             for i in 0..6 {
@@ -1289,7 +1284,6 @@ fn quality_playback_restarts_after_camera_cuts_and_lens_jumps() {
                 max_bounces: 6,
                 caustics: true,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             }))
@@ -1361,7 +1355,6 @@ fn quality_playback_reuses_static_intervals_and_invalidates_on_motion_or_edits()
                 max_bounces: 6,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             }))
@@ -1457,7 +1450,6 @@ fn playback_holds_a_finished_still_of_a_glass_scene() {
                 max_bounces: 6,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             }))
@@ -1521,7 +1513,6 @@ fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() 
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             }))
@@ -1679,7 +1670,6 @@ fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() 
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             }))
@@ -1831,7 +1821,6 @@ fn interactive_focus_cuts_reset_history_but_smooth_pulls_keep_it() {
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             }))
@@ -1900,7 +1889,6 @@ fn quality_live_keeps_history_across_camera_revisions_and_resets_on_edits() {
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             }))
@@ -2026,7 +2014,6 @@ fn export_reprojects_smooth_softbox_motion_but_relights_every_frame() {
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             }))
@@ -2084,7 +2071,7 @@ fn rotating_environment_reuses_only_unchanged_analytic_caustics() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 4, noise_threshold: 0.01, max_bounces: 6,
-                caustics: true, denoise: true, fast_denoise: false, half_resolution_guides: false,
+                caustics: true, denoise: true, half_resolution_guides: false,
                 custom: false,
             }))
         }
@@ -2249,7 +2236,6 @@ fn preview_discards_stale_illumination_on_color_and_position_cuts() {
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             }))
@@ -2339,7 +2325,7 @@ fn preview_forgets_shadows_when_visibility_changes_on_the_timeline() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                caustics: false, denoise: true, half_resolution_guides: true,
                 custom: false,
             }))
         }
@@ -2439,7 +2425,7 @@ fn grouped_models_preserve_separate_world_and_individual_mask_requests() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                caustics: false, denoise: true, half_resolution_guides: true,
                 custom: false,
             }))
         }
@@ -2503,7 +2489,7 @@ fn native_video_hands_over_its_background_without_changing_the_frame() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: if self.strict { 0. } else { 0.1 }, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                caustics: false, denoise: true, half_resolution_guides: true,
                 custom: self.strict,
             }))
         }
@@ -2589,7 +2575,7 @@ fn long_playback_gives_back_the_paused_pictures_scaler() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                caustics: false, denoise: true, half_resolution_guides: true,
                 custom: false,
             }))
         }
@@ -2642,7 +2628,6 @@ fn live_orbit_never_cancels_even_when_preview_cancelled_is_true() {
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             }))
@@ -2697,7 +2682,6 @@ fn a_viewer_at_rest_in_auto_gets_the_picture_of_full_within_a_time_limit() {
         max_bounces: 4,
         caustics: false,
         denoise: true,
-        fast_denoise: false,
         half_resolution_guides: true,
         custom: false,
     };
@@ -2768,7 +2752,6 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             max_bounces: 4,
             caustics: false,
             denoise: true,
-            fast_denoise: false,
             half_resolution_guides: true,
             custom: true,
         },
@@ -2801,7 +2784,6 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             max_bounces: 4,
             caustics: false,
             denoise: true,
-            fast_denoise: false,
             half_resolution_guides: true,
             custom: true,
         },
@@ -2862,7 +2844,6 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             max_bounces: 4,
             caustics: false,
             denoise: true,
-            fast_denoise: false,
             half_resolution_guides: true,
             custom: true,
         },
@@ -2897,7 +2878,6 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             max_bounces: 4,
             caustics: false,
             denoise: true,
-            fast_denoise: false,
             half_resolution_guides: true,
             custom: true,
         },
@@ -2924,11 +2904,11 @@ fn deferred_shutter_samples_keep_their_own_pixels() {
     use pm_studio::strategy::Path;
     use pm_studio3d_engine::extract::FinalQuality;
 
-    struct Motion { inner: Source, fast: bool }
+    struct Motion(Source);
     impl SceneSource for Motion {
         fn is_video_sequence(&self) -> bool { true }
         fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
-            let mut input = self.inner.scene(req)?;
+            let mut input = self.0.scene(req)?;
             input.instances[0].world.0[13] = req.ticks as f32 / FRAME_30 as f32;
             Ok(input)
         }
@@ -2936,39 +2916,34 @@ fn deferred_shutter_samples_keep_their_own_pixels() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: self.fast, half_resolution_guides: true,
+                caustics: false, denoise: true, half_resolution_guides: true,
                 custom: false,
             }))
         }
     }
 
-    let check = |fast, path| {
-        let source = Motion { inner: Source::new(), fast };
-        let mut service = StudioService::for_image_comparison();
-        let mut samples = Vec::new();
-        // Five samples wrap both the three- and four-slot output rings.
-        for i in 0..5 {
-            let req = SceneRequest {
-                ticks: i * FRAME_30 / 5,
-                width: 160,
-                height: 90,
-                ..request()
-            };
-            let tier = Tier::Final { samples: 16, salt: i as u32 + 1, denoise: Denoise::Oidn };
-            let frame = service
-                .render_bottom_up_combined(&source, req, tier, &["left", "right"])
-                .unwrap();
-            assert_eq!(frame.timings.export_path, Some(path));
-            samples.push((pixels(&service, &frame), frame));
-        }
-        assert!(samples.windows(2).all(|pair| pair[0].0 != pair[1].0));
-        for (i, (expected, frame)) in samples.iter().enumerate() {
-            assert!(pixels(&service, frame) == *expected, "{path:?} shutter sample {i} was overwritten");
-        }
-    };
-    check(false, Path::Native);
-    #[cfg(feature = "metalfx")]
-    check(true, Path::Temporal);
+    let source = Motion(Source::new());
+    let mut service = StudioService::for_image_comparison();
+    let mut samples = Vec::new();
+    // Five samples wrap both the three- and four-slot output rings.
+    for i in 0..5 {
+        let req = SceneRequest {
+            ticks: i * FRAME_30 / 5,
+            width: 160,
+            height: 90,
+            ..request()
+        };
+        let tier = Tier::Final { samples: 16, salt: i as u32 + 1, denoise: Denoise::Oidn };
+        let frame = service
+            .render_bottom_up_combined(&source, req, tier, &["left", "right"])
+            .unwrap();
+        assert_eq!(frame.timings.export_path, Some(Path::Native));
+        samples.push((pixels(&service, &frame), frame));
+    }
+    assert!(samples.windows(2).all(|pair| pair[0].0 != pair[1].0));
+    for (i, (expected, frame)) in samples.iter().enumerate() {
+        assert!(pixels(&service, frame) == *expected, "shutter sample {i} was overwritten");
+    }
 }
 
 /// The blur of a frame in which something stops belongs to that frame alone,
@@ -2990,7 +2965,7 @@ fn a_stop_within_the_shutter_does_not_hold_its_blur() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                caustics: false, denoise: true, half_resolution_guides: true,
                 custom: false,
             }))
         }
@@ -3047,7 +3022,7 @@ fn an_export_carries_nothing_across_a_cut() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                caustics: false, denoise: true, half_resolution_guides: true,
                 custom: false,
             }))
         }
@@ -3097,7 +3072,7 @@ fn a_scaler_made_ahead_draws_the_same_frames() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                caustics: false, denoise: true, half_resolution_guides: true,
                 custom: false,
             }))
         }
@@ -3145,7 +3120,7 @@ fn a_scene_released_at_rest_draws_the_same_frames() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                caustics: false, denoise: true, half_resolution_guides: true,
                 custom: false,
             }))
         }
@@ -3202,7 +3177,7 @@ fn a_view_switched_in_play_shows_no_grain() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                caustics: false, denoise: true, half_resolution_guides: true,
                 custom: false,
             }))
         }
@@ -3253,7 +3228,7 @@ fn a_new_size_in_play_shows_no_grain() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                caustics: false, denoise: true, half_resolution_guides: true,
                 custom: false,
             }))
         }

@@ -92,7 +92,8 @@ struct Pack {
     film_mode: u32,
     backdrop: [f32; 4],
     glow_rays: f32,
-    pad: [f32; 3],
+    wax: f32,
+    pad: [f32; 2],
 }
 
 #[repr(C)]
@@ -2880,11 +2881,12 @@ impl Renderer {
             // The few rays of an export leave more in some shots than the lighter
             // filter can tell from detail: it blurs small shapes, and draws the
             // soft reflections of a glaze as streaks, other ones in every frame.
-            // Hair is all thin highlights, which it blurs as well. Clean shots
+            // Hair is all thin highlights, which it blurs as well, and light that
+            // wanders inside wax or skin leaves scratches along its edge. Clean shots
             // look the same with either, and at 4K this one takes a second
             // longer. Keep to it for the whole shot, so that no frame stands out.
             crate::oidn::Quality::Balanced if self.export_temporal
-                && (self.noisy_shot || self.scene_caps & super::SPEC_CLEARCOAT != 0 || self.scene_caps2 & super::SPEC2_HAIR != 0) => 6,
+                && (self.noisy_shot || self.scene_caps & (super::SPEC_CLEARCOAT | super::CAP_SUBSURFACE) != 0 || self.scene_caps2 & super::SPEC2_HAIR != 0) => 6,
             crate::oidn::Quality::Fast => 4,
             crate::oidn::Quality::Balanced => 5,
             crate::oidn::Quality::High => 6,
@@ -3078,7 +3080,8 @@ impl Renderer {
             },
             backdrop,
             glow_rays,
-            pad: [0.0; 3],
+            wax: f32::from(self.scene_caps & super::CAP_SUBSURFACE != 0),
+            pad: [0.0; 2],
         };
         let slot = {
             let zc_mut = self.oidn_zc.as_mut().unwrap();
@@ -3540,7 +3543,8 @@ fn the_edge_of_a_glow_is_even_and_lettering_in_it_stays_sharp() {
         film_mode: 0,
         backdrop: [0.0; 4],
         glow_rays: 16.0,
-        pad: [0.0; 3],
+        wax: 0.0,
+        pad: [0.0; 2],
     };
     r.oidn_zc.as_mut().unwrap().ensure_pack_slot(&r.device, 0, 1, 1, &r.ebuf, &r.packed, [&r.bgsum, &r.accum, &r.gbuf]);
     let zc = r.oidn_zc.as_ref().unwrap();
