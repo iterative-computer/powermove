@@ -1379,6 +1379,13 @@ pub fn has_avatar(now: pm_shell::avatar::Avatar, cx: &mut App) {
     }
     changed(cx);
 }
+/// The person is called something else now.
+pub fn has_name(now: String, cx: &mut App) {
+    if let Some(account) = &mut cx.global_mut::<Cloud>().account {
+        account.name = now;
+    }
+    changed(cx);
+}
 /// Settings › Account reads this through the built-in facts.
 pub fn fact(cx: &App) -> Value {
     let Some(cloud) = cx.try_global::<Cloud>() else {

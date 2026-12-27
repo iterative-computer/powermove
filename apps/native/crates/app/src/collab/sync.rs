@@ -49,7 +49,7 @@ pub struct Sync {
     /// one, and here while something runs. The next step takes it.
     pub(super) agent: Told,
     /// Where it asked for the project to go.
-    into: Option<Uuid>,
+    pub(crate) into: Option<Uuid>,
     /// The extension whose guest's change the person asked to see, and then
     /// that change.
     pub(super) reviewing: Option<pm_cloud_client::wire::ExtensionCloudId>,
@@ -220,7 +220,7 @@ pub(crate) fn took(status: &Status) -> Option<Took> {
 fn shown(status: &Status, state: Option<&State>, conflicts: bool, edited: bool, then_push: bool) -> Option<SyncStatus> {
     if let (Some((ask, _)), Some(progress)) = (&status.running, status.progress())
         // Looking whose project it is comes and goes, and so does a new name.
-        && !matches!(ask, Ask::Find | Ask::NameVersion(..) | Ask::RenameBranch(..))
+        && !matches!(ask, Ask::Find(_) | Ask::NameVersion(..) | Ask::RenameBranch(..))
         && (then_push || took(status).is_none())
     {
         let mut said = moving(ask, &progress);
@@ -321,6 +321,29 @@ fn first_words(project: &str, of: &Workspace, moves: bool, all: &[Workspace]) ->
         }
     }
     words
+}
+/// Asks to move `project` to `workspace`, whose people have it from then on;
+/// `share` once they say yes. False, and nothing is asked, where it can't be.
+pub(crate) fn ask_to_move(project: &str, workspace: &str, at: super::person::At, cx: &mut App, share: impl FnOnce(Uuid, &mut App) + 'static) -> bool {
+    let all = super::lists(cx).map(|l| l.workspaces.as_slice()).unwrap_or_default();
+    let Some(words) = all.iter().find(|w| w.id.as_str() == workspace).and_then(|to| move_words(project, to)) else {
+        return false;
+    };
+    cx.defer(move |cx| {
+        ask_sheet::open(words, &at, cx, move |said, cx| {
+            if let Said::Answer(workspace) = said {
+                share(workspace, cx);
+            }
+        });
+    });
+    true
+}
+fn move_words(project: &str, to: &Workspace) -> Option<Words<Uuid>> {
+    let share = first_words(project, to, false, &[]);
+    let Some((_, Some(First::Share(workspace)))) = share.yes else { return None };
+    let mut words = Words::new(format!("Move “{project}” to {}", to.name), share.text);
+    words.yes = Some(("Move", Some(workspace)));
+    Some(words)
 }
 /// Why a pull that stopped halfway couldn’t be finished either.
 fn stuck(status: &Status) -> Option<&Error> {
@@ -545,7 +568,7 @@ impl Controller {
             return self.save_and_share(cx);
         }
         // Someone may have shared it already, from another Mac.
-        if !self.share(Ask::Find, cx) {
+        if !self.share(Ask::Find(None), cx) {
             let window = self.host.borrow().window.clone();
             refused("This project can’t be shared yet.", "Save it as a file first, then share it.", &window);
         }
@@ -763,7 +786,10 @@ impl Controller {
                 return self.asked(ask, asked, cx);
             }
             Ok(Done::PullFirst) => return self.pull_first(ask, cx),
-            Ok(Done::Found(found)) => return self.found(found, cx),
+            Ok(Done::Found(found)) => match ask {
+                Ask::Find(Some(workspace)) if found.is_empty() => return self.push_project(Some(workspace), cx),
+                _ => return self.found(found, cx),
+            },
             Ok(Done::GuestChanges(changes)) => return self.guest_changes(changes, cx),
             Ok(Done::Reconnected) => return self.pull_project(cx),
             // It stands among the others again; the one that is open never left.
@@ -1238,6 +1264,10 @@ mod tests {
         assert!(words.text.starts_with("Everyone in Studio can open it"));
         assert_eq!(words.yes, Some(("Share", Some(First::Share(all[1].id.clone())))));
         assert!(first_words("X", &all[1], true, &all).text.starts_with("It moves to Studio."));
+        // Moving it there from Home is sharing it; where that can't be, it isn't asked.
+        let moves = move_words("Launch Film", &all[1]).unwrap();
+        assert_eq!((moves.title.as_str(), moves.yes), ("Move “Launch Film” to Studio", Some(("Move", Some(all[1].id.clone())))));
+        assert!(moves.text.starts_with("Everyone in Studio can open it") && move_words("X", &all[0]).is_none());
         // Its own has no plan: the plans, or one that has.
         let words = first_words("X", &all[0], false, &all);
         assert!(words.text.contains("Ana’s Workspace, which has no plan"));

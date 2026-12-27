@@ -474,7 +474,7 @@ impl Made {
             return ask_ana(asked);
         }
         let answers = match ask {
-            Ask::Find => return Ok(Done::Found(vec![])),
+            Ask::Find(_) => return Ok(Done::Found(vec![])),
             Ask::ReadGuestChanges => return Ok(Done::GuestChanges(vec![changed()])),
             Ask::Push { answers, .. } | Ask::Pull(answers) | Ask::AddGuestChange(_, answers) => answers,
             _ => return Ok(Done::Settled),

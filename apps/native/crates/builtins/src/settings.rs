@@ -106,7 +106,10 @@ impl Backend {
             remember["binding"] = fields["account.remember"].clone();
         }
         // Approved Macs stand before the page's last card, Delete Account.
-        let macs = self.workspace_rows("account");
+        let (you, macs): (Vec<_>, Vec<_>) = self.workspace_rows("account").into_iter().partition(|r| r["id"] == "workspaces.you");
+        // The person's name is under who they are signed in as.
+        let first = usize::from(!rows.is_empty());
+        rows.splice(first..first, you);
         let last = rows.iter().position(|r| r["id"] == "account.delete").unwrap_or(rows.len());
         rows.splice(last..last, macs);
         rows.extend(self.workspace_rows("workspaces"));

@@ -101,8 +101,10 @@ export function createApp(deps: {
     const authorization = c.req.header('Authorization');
     if (c.var.data && authorization?.startsWith('Bearer ')) {
       try {
+        // Every call comes through here: over HTTP, a read costs one trip to the database and no connection of its own.
+        const { data } = c.var, auth = createAuth({ ...data, authDb: () => data.db }, c.env);
         // The bearer alone: no cookie (or any other header) can stand in for it, even when the bearer is invalid.
-        const result = await createAuth(c.var.data, c.env).api.getSession({ headers: new Headers({ authorization }) });
+        const result = await auth.api.getSession({ headers: new Headers({ authorization }) });
         c.set('session', result && letsInAccount(c.env, result.user) ? result.session : null);
       } catch (error) {
         // A session that couldn't be checked is not one that ended: a 401 here would sign the app out.

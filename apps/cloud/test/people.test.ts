@@ -292,3 +292,21 @@ test('the log turns its pages without losing or repeating a line', () => withDat
   expect([...first.items, ...rest.items].map((line: any) => line.detail.workspace.name)).toEqual(Array.from({ length: 103 }, (_, i) => `W${102 - i}`));
   expect(code(await jude.call('GET', `${at}/activity?before=x`))).toEqual([400, 'bad_request']);
 }));
+
+test('a person says what they are called, and the workspace they came with follows until it has a name of its own', () => withData(async (data) => {
+  const { someone } = await cloud(data), jo = await someone('jo'), kit = await someone('kit');
+  const call = (body: unknown, who = jo) => who.call('PUT', '/v1/me/name', body), mine = async () => (await jo.call('GET', '/v1/me'))[1].user.name;
+  const at = async () => (await jo.call('GET', `/v2/workspaces/${jo.own}`))[1];
+  // As a mailed code makes an account.
+  await data.db.update(user).set({ name: '' }).where(eq(user.id, jo.id));
+  await jo.call('PATCH', `/v2/workspaces/${jo.own}`, { name: 'jo’s Workspace' });
+  expect(await call({ name: '  Jo Park ' })).toEqual([200, { name: 'Jo Park' }]);
+  expect([await mine(), (await at()).workspace.name, (await at()).people[0].name]).toEqual(['Jo Park', 'Jo Park’s Workspace', 'Jo Park']);
+  expect(await call({ name: 'Jo' })).toEqual([200, { name: 'Jo' }]);
+  expect((await at()).workspace.name).toBe('Jo’s Workspace');
+  await jo.call('PATCH', `/v2/workspaces/${jo.own}`, { name: 'Studio' });
+  await call({ name: 'Jo Park' });
+  expect((await at()).workspace.name).toBe('Studio');
+  for (const wrong of [{}, { name: '' }, { name: '   ' }, { name: 'x'.repeat(81) }, { name: 7 }]) expect((await call(wrong))[0]).toBe(400);
+  expect([await mine(), (await kit.call('GET', '/v1/me'))[1].user.name]).toEqual(['Jo Park', 'kit']);
+}));

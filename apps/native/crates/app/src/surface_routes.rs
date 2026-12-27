@@ -631,6 +631,7 @@ impl Controller {
                     } else {
                         v.focus_project(&id, cx);
                     }
+                    cx.defer(move |cx| crate::sharing::share_if_agreed(&id, cx));
                 }
                 Outbound::HideHome => v.hide_home(cx),
                 Outbound::Share(id) => v.share_sheet(&id, cx),

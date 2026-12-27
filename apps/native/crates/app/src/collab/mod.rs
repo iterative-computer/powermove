@@ -208,7 +208,9 @@ pub fn scope(place: &Place, cx: &App) -> Option<Arc<Scope>> {
     let collab = cx.try_global::<Collab>()?;
     collab.account.as_ref()?;
     // One left or deleted is no place to stand in.
-    Some(Arc::new(Scope { place: collab.scope.at(place), ..collab.scope.clone() }))
+    let all = collab.lists.as_ref().map(|l| l.workspaces.as_slice()).unwrap_or_default();
+    let with_others = all.iter().filter(|w| w.members > 1).map(|w| w.id.to_string()).collect();
+    Some(Arc::new(Scope { place: collab.scope.at(place), with_others, ..collab.scope.clone() }))
 }
 /// Why nothing is known of the account's workspaces, when a read said so.
 fn unread(cx: &App) -> Option<String> {

@@ -64,8 +64,9 @@ pub enum Ask {
     /// Leaves such a pull, for one that keeps failing: the project stays as
     /// it was before it.
     SetAside,
-    /// The shared projects this file belongs to.
-    Find,
+    /// The shared projects this file belongs to. If there is none, it is
+    /// shared in this workspace: the person said so already.
+    Find(Option<Uuid>),
     Reconnect(Found),
     /// Reads the guests' changes nobody added or undid.
     ReadGuestChanges,
@@ -328,6 +329,8 @@ struct Sharing {
     keys: RefCell<BTreeMap<String, Keys>>,
     /// Shared projects being opened here, by their id on this Mac.
     receiving: BTreeMap<String, Project>,
+    /// Projects to share once they are open, and in which workspace.
+    agreed: BTreeMap<String, Uuid>,
     /// Whether the person plays or exports: transfers go slow meanwhile.
     busy: Arc<AtomicBool>,
 }
@@ -341,6 +344,7 @@ pub fn init(cx: &mut App) {
         projects: BTreeMap::new(),
         keys: Default::default(),
         receiving: BTreeMap::new(),
+        agreed: BTreeMap::new(),
         busy: Arc::default(),
     });
     serve_agents(cx);
@@ -382,6 +386,23 @@ pub fn look_at_all(cx: &mut App) {
     }
     for editor in editors {
         editor.update(cx, |c, cx| c.look_at_sharing(cx));
+    }
+}
+/// Shares `project` in `workspace` as soon as a window shows it.
+pub(crate) fn share_once_open(project: &str, workspace: Uuid, cx: &mut App) {
+    cx.global_mut::<Sharing>().agreed.insert(project.to_owned(), workspace);
+}
+/// The same for one a window shows already.
+pub(crate) fn share_if_agreed(project: &str, cx: &mut App) {
+    if !cx.try_global::<Sharing>().is_some_and(|s| s.agreed.contains_key(project)) {
+        return;
+    }
+    for editor in crate::entry::editors(cx) {
+        editor.update(cx, |c, cx| {
+            if c.session.as_ref().is_some_and(|s| s.project == project) {
+                c.share_agreed(cx);
+            }
+        });
     }
 }
 pub fn status<'a>(project: &str, cx: &'a App) -> Option<&'a Status> {
@@ -819,11 +840,23 @@ impl Controller {
             // Signed out, one that needs the cloud waits.
             (Some(left), _) if (signed_in || left.here) && self.share(Ask::Finish, cx) => {}
             (None, _) if receive.is_some_and(|ask| self.share(ask, cx)) => {}
+            (None, _) if self.share_agreed(cx) => {}
             _ => self.look_at_sharing(cx),
         }
         let name = self.sharing_name().filter(|_| arriving);
         self.sync.arriving =
             name.and_then(|name| status(&name, cx)).is_some_and(|status| status.running.is_some());
+    }
+    /// Shares the open project where the person agreed to before it opened.
+    fn share_agreed(&mut self, cx: &mut Context<Self>) -> bool {
+        let agreed = (self.session.as_ref()).and_then(|s| cx.global_mut::<Sharing>().agreed.remove(&s.project));
+        let Some(workspace) = agreed else { return false };
+        if !self.has_file() {
+            self.sync.into = Some(workspace);
+            self.share_project(cx);
+            return true;
+        }
+        self.share(Ask::Find(Some(workspace)), cx)
     }
     /// The window says that something stopped halfway, until it is finished.
     pub(crate) fn left_unfinished(&mut self, why: Error, cx: &mut Context<Self>) {
@@ -964,7 +997,7 @@ fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
             shared.set_aside()?;
             Done::Settled
         }
-        Ask::Find => Done::Found(shared.find()?),
+        Ask::Find(_) => Done::Found(shared.find()?),
         Ask::Reconnect(found) => {
             shared.reconnect(found)?;
             Done::Reconnected

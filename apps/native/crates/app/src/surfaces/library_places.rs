@@ -85,6 +85,8 @@ pub struct Scope {
     /// first. None before they were ever read.
     pub workspaces: Vec<(String, String)>,
     pub shared: Vec<Shared>,
+    /// The workspaces other people are in too.
+    pub with_others: Vec<String>,
 }
 /// The row of a project only the cloud has.
 const ABSENT: &str = "cloud-";
@@ -137,8 +139,10 @@ impl Scope {
     /// The rows of the place chosen: this Mac's, each saying where it is if
     /// that isn't plain, then those only the cloud has.
     pub fn rows(&self, snapshot: &Snapshot) -> Vec<Row> {
-        // Where nothing is shared, that a project isn't goes without saying.
-        let shares = self.shared.iter().any(|s| s.place == self.place && s.deleted_ms.is_none());
+        // With nobody to miss it and nothing shared, that a project isn't goes
+        // without saying.
+        let others = matches!(&self.place, Place::In(id) if self.with_others.contains(id));
+        let shares = others || self.shared.iter().any(|s| s.place == self.place && s.deleted_ms.is_none());
         let mut rows: Vec<Row> = (snapshot.rows.iter())
             .filter(|row| self.place_of(row) == self.place)
             .cloned()
@@ -293,6 +297,10 @@ mod tests {
         // Nothing of the workspace is shared: nothing is said of it.
         scope.shared.clear();
         assert_eq!(listed(place("s"), &scope, &snapshot), [("new-in-studio".into(), None), ("studio".into(), None)]);
+        // But where others are, they don't have it yet.
+        scope.with_others = vec!["s".into()];
+        assert_eq!(listed(place("s"), &scope, &snapshot)[0], ("new-in-studio".into(), only()));
+        assert_eq!(listed(place("a"), &scope, &snapshot)[0], ("from-before".into(), None));
     }
     #[test]
     fn a_project_on_this_mac_is_never_unlisted() {

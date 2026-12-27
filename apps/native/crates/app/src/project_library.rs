@@ -904,9 +904,24 @@ impl ProjectLibrary {
     fn do_with(&mut self, id: &str, choice: RowChoice, cx: &mut Context<Self>) {
         let _ = match choice {
             RowChoice::Do(action) => self.controller.menu(id, action),
+            RowChoice::Move(to) if self.asks_to_move(id, &to, cx) => return,
             RowChoice::Move(to) => self.controller.move_to(id, &to),
         };
         self.pump(cx);
+    }
+    /// A project moved to a workspace is there for everyone in it: once the
+    /// person says so it opens and is shared there, which moves it. False
+    /// where nothing can be shared, and it is only listed there.
+    fn asks_to_move(&mut self, id: &str, to: &str, cx: &mut Context<Self>) -> bool {
+        let (Some(window), Some(row)) = (self.parent(), self.controller.rows.iter().find(|r| r.id == id)) else {
+            return false;
+        };
+        let at = crate::collab::person::At { window, tokens: self.tokens.clone() };
+        let (weak, id) = (cx.entity().downgrade(), id.to_owned());
+        crate::collab::sync::ask_to_move(&row.title(), to, at, cx, move |workspace, cx| {
+            crate::sharing::share_once_open(&id, workspace, cx);
+            let _ = weak.update(cx, |v, cx| v.do_with(&id, RowChoice::Do(MenuAction::Open), cx));
+        })
     }
     fn row_menu(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.controller.rows.iter().find(|r| r.id == id) else {

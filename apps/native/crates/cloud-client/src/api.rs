@@ -103,6 +103,15 @@ impl Cloud {
         self.json::<Now>("PUT", "/v1/me/avatar", body, None).map(|now| now.avatar)
     }
 
+    /// Gives this account another name; what it is then.
+    pub fn set_name(&self, name: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Now {
+            name: String,
+        }
+        self.json::<Now>("PUT", "/v1/me/name", json!({ "name": name }), None).map(|now| now.name)
+    }
+
     // ── Workspaces ──────────────────────────────────────────────────────────
 
     /// The account's own first, then teams by name.

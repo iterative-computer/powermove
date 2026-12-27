@@ -185,7 +185,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   function invoiceFor(sub: Obj, reason: string, period: { start: number; end: number }, amount: number, status: 'paid' | 'open' | 'draft') {
     const item = sub.items.data[0];
     const invoice = {
-      id: id('in'), object: 'invoice', customer: sub.customer, billing_reason: reason, status, currency: 'usd', number: `FAKE-${state.invoices.size + 1}`,
+      id: id('in'), object: 'invoice', customer: sub.customer, billing_reason: reason, status, auto_advance: status === 'draft' || status === 'open', collection_method: 'charge_automatically', currency: 'usd', number: `FAKE-${state.invoices.size + 1}`,
       amount_due: amount, amount_paid: status === 'paid' ? amount : 0, created: now(), livemode: false,
       parent: { type: 'subscription_details', subscription_details: { subscription: sub.id, metadata: sub.metadata } },
       lines: { object: 'list', has_more: false, data: [{ id: id('il'), object: 'line_item', amount, currency: 'usd', period, pricing: { type: 'price_details', price_details: { price: item.price.id, product: item.price.product } }, parent: { type: 'subscription_item_details', subscription_item_details: { subscription: sub.id, subscription_item: item.id, proration: false } } }] },
