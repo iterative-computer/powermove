@@ -4074,7 +4074,69 @@ fn bounce_receiver() -> bool {
 // Scramble the sample order separately for each light.
 // The odd multiplier on reversed bits permutes every power-of-two prefix.
 // A separate digital shift preserves a uniform marginal on each axis.
+// Sobol's sequence beyond its first dimension, which is the index with its bits
+// reversed: what each bit of the index flips in the next four.
+const SOBOL = array<vec4u, 24>(
+  vec4u(0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u),
+  vec4u(0xc0000000u, 0xc0000000u, 0xc0000000u, 0x40000000u),
+  vec4u(0xa0000000u, 0x60000000u, 0x20000000u, 0x20000000u),
+  vec4u(0xf0000000u, 0x90000000u, 0x50000000u, 0xb0000000u),
+  vec4u(0x88000000u, 0xe8000000u, 0xf8000000u, 0xf8000000u),
+  vec4u(0xcc000000u, 0x5c000000u, 0x74000000u, 0xdc000000u),
+  vec4u(0xaa000000u, 0x8e000000u, 0xa2000000u, 0x7a000000u),
+  vec4u(0xff000000u, 0xc5000000u, 0x93000000u, 0x9d000000u),
+  vec4u(0x80800000u, 0x68800000u, 0xd8800000u, 0x5a800000u),
+  vec4u(0xc0c00000u, 0x9cc00000u, 0x25400000u, 0x2fc00000u),
+  vec4u(0xa0a00000u, 0xee600000u, 0x59e00000u, 0xa1600000u),
+  vec4u(0xf0f00000u, 0x55900000u, 0xe6d00000u, 0xf0b00000u),
+  vec4u(0x88880000u, 0x80680000u, 0x78080000u, 0xda880000u),
+  vec4u(0xcccc0000u, 0xc09c0000u, 0xb40c0000u, 0x6fc40000u),
+  vec4u(0xaaaa0000u, 0x60ee0000u, 0x82020000u, 0x81620000u),
+  vec4u(0xffff0000u, 0x90550000u, 0xc3050000u, 0x40bb0000u),
+  vec4u(0x80008000u, 0xe8808000u, 0x208f8000u, 0x22878000u),
+  vec4u(0xc000c000u, 0x5cc0c000u, 0x51474000u, 0xb3c9c000u),
+  vec4u(0xa000a000u, 0x8e606000u, 0xfbea2000u, 0xfb65a000u),
+  vec4u(0xf000f000u, 0xc5909000u, 0x75d93000u, 0xddb2d000u),
+  vec4u(0x88008800u, 0x6868e800u, 0xa0858800u, 0x78022800u),
+  vec4u(0xcc00cc00u, 0x9c9c5c00u, 0x914e5400u, 0x9c0b3c00u),
+  vec4u(0xaa00aa00u, 0xeeee8e00u, 0xdbe79e00u, 0x5a0fb600u),
+  vec4u(0xff00ff00u, 0x5555c500u, 0x25db6d00u, 0x2d0ddb00u),
+);
+// Shuffles the halves of every interval at random. The set stays as even, and
+// has no lattice left that glass could bend into stripes.
+fn owen_scramble(value: u32, key: u32) -> u32 {
+  var x = reverseBits(value);
+  x ^= x * 0x3d20adeau;
+  x += key;
+  x *= (key >> 16u) | 1u;
+  x ^= x * 0x05526c56u;
+  x ^= x * 0x53a22864u;
+  return reverseBits(x);
+}
+// Point `k` of an even set in the square.
+fn even_point(k: u32, stream: u32) -> vec2f {
+  var second = 0u;
+  for (var left = k & 0xffffffu; left != 0u; left &= left - 1u) { second ^= SOBOL[countTrailingZeros(left)].x; }
+  let key = pcg(stream + 0x6b43a9b5u);
+  let point = vec2u(owen_scramble(reverseBits(k), key), owen_scramble(second, pcg(key)));
+  return vec2f(point >> vec2u(8u)) * (1. / 16777216.);
+}
+var<private> floor_rank: u32;
+// The place of a point of the stored floor in an order where every block of
+// 2, 4, 8... by as many points holds successive numbers. The four parts of a
+// block come in a random order, so no pattern shows.
+fn floor_order(at: vec2u) -> u32 {
+  var rank = 0u;
+  for (var bit = 10u; bit > 0u; bit--) {
+    let part = ((at.x >> (bit - 1u)) & 1u) | (((at.y >> (bit - 1u)) & 1u) << 1u);
+    rank = (rank << 2u) | (part ^ (pcg(pcg(rank) + bit) & 3u));
+  }
+  return rank;
+}
 fn light_uv_stratum(stream: u32) -> vec2f {
+  // Neighbours on the stored floor share out one even set of points: what
+  // cleaning averages over is then nearly right before it is cleaned.
+  if (floor_solve) { return even_point(floor_rank + path_sample, stream); }
   let key = pcg(cur_pixel_idx ^ pcg(stream + 0x3217d8adu));
   let permuted = reverseBits(reverseBits(path_sample) * (key | 1u));
   return film_sample(pcg(key ^ 0x7491a52bu), permuted);
@@ -8019,6 +8081,7 @@ fn solve_floor(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id
   seed = pcg(own_idx ^ pcg(P.dims.z * 9781u + 1u));
   tile_seed = tile_block(own);
   cur_pixel_idx = own_idx;
+  floor_rank = floor_order(own) * P.dims.w * select(1u, 3u, wide && !light);
   exposure_moment = 0u;
   exposure_moments = 1u;
   hit_aniso = false;
@@ -8101,6 +8164,20 @@ fn floor_caustic(p: vec3f) -> vec3f {
   }
   let detail = floor_detail(fine.w, medium.w);
   return mix(base, fine.xyz, max(detail, smoothstep(0., enough, fine.w)));
+}
+
+// Launch `k` of a lamp, evenly spread in five dimensions at once.
+fn photon_place(k: u32, light: u32) -> array<f32, 5> {
+  var rest = vec4u(0u);
+  for (var left = k & 0xffffffu; left != 0u; left &= left - 1u) { rest ^= SOBOL[countTrailingZeros(left)]; }
+  let raw = array<u32, 5>(reverseBits(k), rest.x, rest.y, rest.z, rest.w);
+  var place: array<f32, 5>;
+  var key = pcg(P.dims.z ^ pcg(light + 0x2c1b3c6du));
+  for (var i = 0u; i < 5u; i++) {
+    key = pcg(key);
+    place[i] = f32(owen_scramble(raw[i], key) >> 8u) * (1. / 16777216.);
+  }
+  return place;
 }
 
 // One photon per invocation. Only paths that pass through glass or bounce off
@@ -8200,13 +8277,15 @@ fn photons(@builtin(global_invocation_id) gid: vec3u) {
   var u = rnd2();
   if (kind != 0u) { u = qmc_point(P.dims.z, li, launch); }
   if (kind == 0u) {
+    let place = photon_place(launch, li);
+    u = vec2f(place[0], place[1]);
     let uv = box_sample(u);
     ro = l.pos.xyz + l.u.xyz * uv.x + l.v.xyz * uv.y;
     let normal = rect_normal(l);
     let to_center = P.bounds.xyz - ro;
     let d2 = dot(to_center, to_center);
     let sin2 = P.bounds.w * P.bounds.w / max(d2, 1e-18);
-    let sample = rnd2();
+    let sample = vec2f(place[2], place[3]);
     var weight = PI;
     let aims = min(u32(P.iris.x), FOCUS_LIMIT);
     if (aims > 0u && P.iris.y == 0.) {
@@ -8215,8 +8294,8 @@ fn photons(@builtin(global_invocation_id) gid: vec3u) {
       let cone_fraction = 0.9375;
       // Rounding must not drop a direction from the cone it was drawn from.
       var chosen = FOCUS_LIMIT;
-      if (rnd() < cone_fraction) {
-        var left = rnd();
+      if (place[4] < cone_fraction) {
+        var left = place[4] / cone_fraction;
         var k = 0u;
         loop {
           left -= focus_target(k).w * P.iris.z;
@@ -8257,7 +8336,7 @@ fn photons(@builtin(global_invocation_id) gid: vec3u) {
       let keep = clamp(4. * sin2, 0.0625, 1.);
       let roulette = f32(pcg((launch / max(1u, 64u / count)) ^ 0xb8ff32a1u) >> 8u) / 16777216.;
       if (roulette >= keep) { return; }
-      let cone = rnd() < cone_fraction;
+      let cone = place[4] < cone_fraction;
       if (cone) {
         let delta = omc * sample.x;
         let radius = sqrt(delta * (2. - delta));

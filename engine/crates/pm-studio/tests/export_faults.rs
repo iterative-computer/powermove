@@ -359,3 +359,25 @@ fn stored_floor_light_is_the_same_light() {
         assert!(held < 0.7 * loose, "{name}: a still floor wanders by {held:.2} levels, {loose:.2} when traced");
     }
 }
+
+#[test]
+fn a_small_lamp_through_glass_leaves_clean_edges() {
+    // A lamp the size of a hand gives a shadow with a narrow border and a tight
+    // focus in its middle. Points of the stored floor and photons that crowd
+    // or leave gaps show there as ragged borders and folds.
+    let mut scene = studio(vec![(ball(0., 0., 1.5), glass())]);
+    scene.lights = vec![Softbox::aimed(v3(0., 1., 0.), 180., 40., 14., 1.2, 1.2, Vec3::splat(160.))];
+    scene.environment = (Vec3::splat(0.05), Vec3::splat(0.05));
+    scene.camera = Camera::lens(v3(0., 9., 9.), v3(0., 0., 2.2), 70., 0.);
+    let Some(mut r) = renderer() else { return };
+    r.set_precomputed_caustics(true);
+    r.set_scene(&scene, &scene.prepare());
+    let shown = render(&mut r, 1, 1);
+    keep("small lamp", &shown);
+    // Left and right mirror each other, so what differs is a fault. Below the
+    // ball there is only floor.
+    let off = (110 * W..W * H).map(|i| (mean(shown[i]) - mean(shown[i / W * W + W - 1 - i % W])).powi(2)).sum::<f32>();
+    let off = (off / (W * (H - 110)) as f32).sqrt();
+    println!("small lamp: {off:.2} levels from one side to the other");
+    assert!(off < 1.7, "the floor is {off:.2} levels off");
+}
