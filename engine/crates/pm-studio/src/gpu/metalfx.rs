@@ -402,7 +402,7 @@ impl MetalFX {
         } else {
             super::TRACE_WGSL.into()
         };
-        let guide_module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
+        let guide_module = super::own_query_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("MetalFX guides"),
             source: wgpu::ShaderSource::Wgsl(
                 format!(
