@@ -30,7 +30,7 @@ pub(super) struct Window {
     guide: wgpu::ComputePipeline,
     /// `lay`, `compare`, `gather` and `restore`, in this order.
     passes: [wgpu::ComputePipeline; 4],
-    /// Goes after `lay` for the frames next to those.
+    /// Goes after `lay` for frames further off, a pair at a time.
     widen: wgpu::ComputePipeline,
     /// What the passes hand each other, for frames of this size.
     between: Option<([wgpu::Buffer; 3], (u32, u32))>,
@@ -154,13 +154,13 @@ impl Renderer {
     /// `now` with the noise it does not share with the frames before and after
     /// it averaged out, and the fine detail they agree on put back. `None` when
     /// they cannot be laid over each other. With a frame on one side only, just
-    /// the detail comes back. `further`: the frames before and after those,
-    /// which take out more noise.
+    /// the detail comes back. `further`: the frames before and after those, and
+    /// so on, which take out more noise.
     pub fn lay_over(
         &mut self,
         now: (&wgpu::Texture, &FilmGuide),
         beside: [Option<(&wgpu::Texture, &FilmGuide)>; 2],
-        further: [Option<(&wgpu::Texture, &FilmGuide)>; 2],
+        further: &[[Option<(&wgpu::Texture, &FilmGuide)>; 2]],
         flip_y: bool,
     ) -> Option<wgpu::Texture> {
         let (w, h) = now.1.size;
@@ -178,17 +178,18 @@ impl Renderer {
             return None;
         }
         // One side alone would trail, or run ahead.
-        let further = match further.map(|side| side.filter(|side| fits(*side))) {
-            [Some(a), Some(b)] if beside.iter().all(Option::is_some) => Some([a, b]),
-            _ => None,
-        };
+        let further: Vec<_> = further
+            .iter()
+            .take_while(|_| beside.iter().all(Option::is_some))
+            .map_while(|&[a, b]| Some([a.filter(|a| fits(*a))?, b.filter(|b| fits(*b))?]))
+            .collect();
         let there = u32::from(beside[0].is_some()) | u32::from(beside[1].is_some()) << 1;
         // This frame fills the place of one that is not there, and is not read.
         let beside = beside.map(|side| side.unwrap_or(now));
         let window = self.window.get_or_insert_with(|| Window::new(&self.device));
         let eye = now.1.view[0];
         // Where the frames on either side saw things from, and how those moved.
-        let placed = |beside: [(&wgpu::Texture, &FilmGuide); 2], there: u32| {
+        let placed = |beside: [(&wgpu::Texture, &FilmGuide); 2], there: u32, share: f32| {
             let mut moves = Vec::new();
             if beside.iter().any(|(_, guide)| guide.worlds != now.1.worlds) {
                 for (_, guide) in beside {
@@ -199,7 +200,7 @@ impl Renderer {
             }
             let params = WindowParams {
                 dims: [w, h, u32::from(flip_y) | there << 1, now.1.ortho],
-                k: [0.25, 1.5 / 255., 2., 0.],
+                k: [0.25, 1.5 / 255., 2., share],
                 views: [now.1.view, beside[0].1.view, beside[1].1.view],
             };
             let buffer = |label, contents: &[u8], usage| {
@@ -210,7 +211,7 @@ impl Renderer {
                 buffer("film window moves", bytemuck::cast_slice(&moves), wgpu::BufferUsages::STORAGE),
             )
         };
-        let (params, moves) = placed(beside, there);
+        let (params, moves) = placed(beside, there, 2. / 3.);
         let result = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("film window"),
             size: now.0.size(),
@@ -239,17 +240,21 @@ impl Renderer {
         for (i, (pipeline, (used, size))) in window.passes.iter().zip(uses).enumerate() {
             let bound: Vec<_> = used.iter().map(|i| (*i, all[*i as usize].clone())).collect();
             pass(&self.device, &mut enc, pipeline, &bound, size);
-            let Some(further) = further.filter(|_| i == 0) else { continue };
-            let (params, moves) = placed(further, 3);
-            let texture = wgpu::BindingResource::TextureView;
-            let [before, after] = further.map(|(picture, _)| picture.create_view(&Default::default()));
-            let bound = [
-                (0, params.as_entire_binding()), (1, now.1.kept.as_entire_binding()),
-                (2, further[0].1.kept.as_entire_binding()), (3, further[1].1.kept.as_entire_binding()),
-                (4, moves.as_entire_binding()), (5, texture(&own)), (6, texture(&before)), (7, texture(&after)),
-                (9, laid.as_entire_binding()),
-            ];
-            pass(&self.device, &mut enc, &window.widen, &bound, (w, h));
+            if i > 0 {
+                continue;
+            }
+            for (pair, frames) in further.iter().zip((5u8..).step_by(2)) {
+                let (params, moves) = placed(*pair, 3, 2. / f32::from(frames));
+                let texture = wgpu::BindingResource::TextureView;
+                let [before, after] = pair.map(|(picture, _)| picture.create_view(&Default::default()));
+                let bound = [
+                    (0, params.as_entire_binding()), (1, now.1.kept.as_entire_binding()),
+                    (2, pair[0].1.kept.as_entire_binding()), (3, pair[1].1.kept.as_entire_binding()),
+                    (4, moves.as_entire_binding()), (5, texture(&own)), (6, texture(&before)), (7, texture(&after)),
+                    (9, laid.as_entire_binding()),
+                ];
+                pass(&self.device, &mut enc, &window.widen, &bound, (w, h));
+            }
         }
         self.queue.submit([enc.finish()]);
         Some(result)
@@ -351,7 +356,7 @@ mod tests {
         let mut laid = |shades: [u8; 3], distance_before: f32, noise: u32| {
             let [before, now, after] = shades.map(|shade| picture(&r, |_, _| shade));
             let (a, b, c) = (guide(&r, 0., distance_before, noise), guide(&r, 0., 5., noise), guide(&r, 0., 5., noise));
-            let out = r.lay_over((&now, &b), [Some((&before, &a)), Some((&after, &c))], [None; 2], false).unwrap();
+            let out = r.lay_over((&now, &b), [Some((&before, &a)), Some((&after, &c))], &[], false).unwrap();
             i32::from(r.read_picture(&out)[((H / 2 * W + W / 2) * 4) as usize])
         };
         // Noise on both sides is averaged, and light that slides past is not.
@@ -371,7 +376,7 @@ mod tests {
             let pictures = shades.map(|shade| picture(&r, |_, _| shade));
             let guides = [furthest, 5., 5., 5., 5.].map(|distance| guide(&r, 0., distance, noise));
             let side = |k: usize| Some((&pictures[k], &guides[k]));
-            let out = r.lay_over((&pictures[2], &guides[2]), [side(1), side(3)], [side(0), side(4)], false).unwrap();
+            let out = r.lay_over((&pictures[2], &guides[2]), [side(1), side(3)], &[[side(0), side(4)]], false).unwrap();
             i32::from(r.read_picture(&out)[((H / 2 * W + W / 2) * 4) as usize])
         };
         // The mean of five: 100 + (5 + 5 + 10 + 10) / 5.
@@ -387,6 +392,24 @@ mod tests {
     }
 
     #[test]
+    fn every_frame_of_a_long_window_counts_alike() {
+        let mut r = Renderer::new(W, H).expect("GPU");
+        let mut laid = |shades: [u8; 9], noise: u32| {
+            let pictures = shades.map(|shade| picture(&r, |_, _| shade));
+            let kept = guide(&r, 0., 5., noise);
+            let pair = |k: usize| [4 - k, 4 + k].map(|at| Some((&pictures[at], &kept)));
+            let out = r.lay_over((&pictures[4], &kept), pair(1), &[pair(2), pair(3), pair(4)], false).unwrap();
+            i32::from(r.read_picture(&out)[((H / 2 * W + W / 2) * 4) as usize])
+        };
+        assert!((laid([118, 100, 100, 100, 100, 100, 100, 100, 118], ONE) - 104).abs() <= 1);
+        assert!((laid([100, 100, 100, 118, 100, 118, 100, 100, 100], ONE) - 104).abs() <= 1);
+        // Light that slides past at an even pace stays where it is.
+        assert_eq!(laid([60, 70, 80, 90, 100, 110, 120, 130, 140], ONE), 100);
+        // What only the nearer ones still show leaves no trace of the others.
+        assert!((laid([250, 200, 106, 106, 100, 106, 106, 200, 250], HALF) - 105).abs() <= 1);
+    }
+
+    #[test]
     fn frames_follow_the_camera() {
         let mut r = Renderer::new(W, H).expect("GPU");
         // Stripes on the wall, seen from three places.
@@ -394,13 +417,13 @@ mod tests {
         let [before, now, after] = [-2, 0, 2].map(|moved| picture(&r, stripes(moved)));
         let [a, b, c] = [-2., 0., 2.].map(|x| guide(&r, x, 5., ONE));
         for flip in [false, true] {
-            let out = r.lay_over((&now, &b), [Some((&before, &a)), Some((&after, &c))], [None; 2], flip).unwrap();
+            let out = r.lay_over((&now, &b), [Some((&before, &a)), Some((&after, &c))], &[], flip).unwrap();
             let (out, now) = (r.read_picture(&out), r.read_picture(&now));
             assert!(out.iter().zip(&now).all(|(a, b)| a.abs_diff(*b) <= 1));
         }
         // Without the guides' cameras the stripes would run into each other.
         let still = guide(&r, 0., 5., FOUR);
-        let out = r.lay_over((&now, &still), [Some((&before, &still)), Some((&after, &still))], [None; 2], false).unwrap();
+        let out = r.lay_over((&now, &still), [Some((&before, &still)), Some((&after, &still))], &[], false).unwrap();
         assert_ne!(r.read_picture(&out), r.read_picture(&now));
     }
 
@@ -415,7 +438,7 @@ mod tests {
             let [before, now, after] = [-2, 0, 2]
                 .map(|moved: i32| guide_with(&r, moved as f32, 5., ONE, |x, y| of(x, y, (moved + 2) as u32, x as i32 + moved)));
             let after = both.then_some(after);
-            let out = r.lay_over((&grey, &now), [Some((&grey, &before)), after.as_ref().map(|after| (&grey, after))], [None; 2], false).unwrap();
+            let out = r.lay_over((&grey, &now), [Some((&grey, &before)), after.as_ref().map(|after| (&grey, after))], &[], false).unwrap();
             r.read_picture(&out)
         };
         // How much of `detail` a picture shows, and what else.
@@ -464,7 +487,7 @@ mod tests {
         };
         let kept = guide_with(&r, 0., 5., ONE, |x, _| if x % 2 == 0 { 80 } else { -80 });
         let there = Some((&clear, &kept));
-        let out = r.lay_over((&clear, &kept), [there; 2], [None; 2], false).unwrap();
+        let out = r.lay_over((&clear, &kept), [there; 2], &[], false).unwrap();
         let out = r.read_picture(&out);
         let at = |x: u32| out[((H / 2 * W + x) * 4) as usize];
         assert_eq!([at(10), at(11)], [130, 110]);

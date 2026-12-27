@@ -858,8 +858,8 @@ fn export(source: &Source, salt: u32, frames: u32, w: u32, h: u32) -> Run {
     // it, as a delivered video does. It traces one frame past the last.
     service.centred = var("PM_SCENARIO_CENTRED").is_some();
     let mut film = Vec::new();
-    // PM_SCENARIO_WIDE=1 takes two on either side.
-    let ahead = if !service.centred { 0 } else if var("PM_SCENARIO_WIDE").is_some() { 2 } else { 1 };
+    // PM_SCENARIO_WIDE=2 takes two on either side, and so on.
+    let ahead = if !service.centred { 0 } else { var("PM_SCENARIO_WIDE").and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).max(1) };
     for f in 0..frames + ahead {
         let request = SceneRequest {
             composition: "comp".into(),
@@ -882,8 +882,11 @@ fn export(source: &Source, salt: u32, frames: u32, w: u32, h: u32) -> Run {
             let now = (f - ahead) as usize;
             picture = film[now].0.clone();
             if let Some(own) = kept(now)
-                && let Some(laid) = service.lay_over(own, [now.checked_sub(1).and_then(kept), kept(now + 1)],
-                    if ahead > 1 { [now.checked_sub(2).and_then(kept), kept(now + 2)] } else { [None; 2] }, false)
+                && let Some(laid) = {
+                    let pair = |k: usize| [now.checked_sub(k).and_then(kept), kept(now + k)];
+                    let further: Vec<_> = (2..=ahead as usize).map(pair).collect();
+                    service.lay_over(own, pair(1), &further, false)
+                }
             {
                 picture = laid;
             }

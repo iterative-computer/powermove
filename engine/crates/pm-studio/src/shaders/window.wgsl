@@ -1,4 +1,4 @@
-// One picture out of three finished frames of a video export, or five.
+// One picture out of three finished frames of a video export, or more.
 //
 // Each frame is traced and denoised by itself, so what the denoiser leaves
 // behind differs from frame to frame. Laying the frames beside it over this one
@@ -21,7 +21,8 @@ struct Window {
   dims: vec4u,        // width, height, flags: rows run bottom up, there is a frame
                       // before, and one after, orthographic
   k: vec4f,           // x: noise multiple kept, y: smallest band, z: how much
-                      // stronger than chance the frames must agree on detail
+                      // stronger than chance the frames must agree on detail,
+                      // w: what two frames are of all laid so far, these included
   views: array<View, 3>, // this frame's, the one before, the one after
 }
 struct Move { x: vec4f, y: vec4f, z: vec4f }
@@ -196,8 +197,8 @@ fn lay(@builtin(global_invocation_id) g: vec3u) {
   laid[index] = Laid(pack2x16float(out.xy), pack2x16float(out.zw), detail);
 }
 
-// The same with the frames next to those, bound in their place. They only take
-// out noise: a frame of detail comes from the nearest ones.
+// The same with frames further off, bound in their place, from near to far. They
+// only take out noise: a frame of detail comes from the nearest ones.
 @compute @workgroup_size(8, 8)
 fn widen(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= Q.dims.xy)) { return; }
@@ -211,10 +212,8 @@ fn widen(@builtin(global_invocation_id) g: vec3u) {
   if (!a.ok || !b.ok) { return; }
   let own = textureLoad(picture, vec2i(vec2u(g.x, u32(row(i32(g.y))))), 0);
   let had = vec4f(unpack2x16float(laid[index].rg), unpack2x16float(laid[index].ba));
-  // Of five frames two are two fifths. Of three they were two thirds.
-  let near = (had - own) * 0.6;
-  let change = (a.color + b.color) * 0.5 - own;
-  let out = mix(had, own + near + 0.4 * change, settles(own, change, kept));
+  let there = (a.color + b.color) * 0.5;
+  let out = mix(had, there, Q.k.w * settles(own, there - own, kept));
   laid[index].rg = pack2x16float(out.xy);
   laid[index].ba = pack2x16float(out.zw);
 }

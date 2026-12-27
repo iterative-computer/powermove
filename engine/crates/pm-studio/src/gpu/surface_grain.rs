@@ -446,7 +446,7 @@ mod tests {
         let (picture, _) = r.render_instant_cycles_texture(1, 8, Quality::Balanced, false).unwrap();
         let guide = r.take_film_guide().unwrap();
         let there = Some((&picture, &guide));
-        let laid = r.lay_over((&picture, &guide), [there; 2], [None; 2], false).unwrap();
+        let laid = r.lay_over((&picture, &guide), [there; 2], &[], false).unwrap();
         let (before, after) = (r.read_picture(&picture), r.read_picture(&laid));
         let bytes = u64::from(SIZE * SIZE) * 16;
         let (raw, clean, glow) = (r.read_f32(&r.accum, bytes), output(&r), r.read_f32(&r.ebuf, bytes));

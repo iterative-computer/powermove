@@ -18,6 +18,25 @@ fn finished(device: &wgpu::Device) {
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
 }
 
+/// The renderer draws its next frames over the pictures it handed out.
+#[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+fn own_copy(r: &Renderer, picture: &wgpu::Texture) -> wgpu::Texture {
+    let copy = r.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("yardstick frame"),
+        size: picture.size(),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: picture.dimension(),
+        format: picture.format(),
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut encoder = r.device().create_command_encoder(&Default::default());
+    encoder.copy_texture_to_texture(picture.as_image_copy(), copy.as_image_copy(), picture.size());
+    r.queue().submit([encoder.finish()]);
+    copy
+}
+
 fn arg(args: &[String], name: &str, default: &str) -> String {
     args.iter()
         .position(|a| a == name)
@@ -264,9 +283,10 @@ fn main() {
                         let lead = export_lead.unwrap();
                         let last = s.camera;
                         // The app's `Compositor::centred`: a frame is averaged with
-                        // the two on either side, so go on for two more.
+                        // the four on either side, so go on for four more.
                         let mut film = Vec::new();
-                        for step in 0..lead + 3 {
+                        let reach = 4;
+                        for step in 0..lead + 1 + reach as u32 {
                             let turn = (lead as f32 - step as f32) * EXPORT_TURN.to_radians();
                             s.camera = scene::Camera {
                                 position: last.target + (last.position - last.target).rotate_y(turn),
@@ -287,22 +307,24 @@ fn main() {
                             let guide = r.take_film_guide();
                             finished(r.device());
                             frame_seconds.push(timer.elapsed().as_secs_f64());
-                            film.push((picture, guide));
-                            if film.len() > 5 {
+                            film.push((own_copy(&r, &picture), guide));
+                            if film.len() > 2 * reach + 1 {
                                 film.remove(0);
                             }
                         }
                         s.camera = last;
-                        let at = film.len() - 3;
+                        let at = film.len() - 1 - reach;
                         let side = |k: Option<usize>| k.and_then(|k| Some((&film[k].0, film[k].1.as_ref()?)));
+                        let pair = |k: usize| [side(at.checked_sub(k)), side(Some(at + k))];
+                        let further: Vec<_> = (2..=reach).map(pair).collect();
                         let mut laid = None;
                         // The first time builds what the others reuse.
                         for _ in 0..2 {
                             let timer = Instant::now();
                             laid = film[at].1.as_ref().and_then(|guide| r.lay_over(
                                 (&film[at].0, guide),
-                                [side(at.checked_sub(1)), side(Some(at + 1))],
-                                [side(at.checked_sub(2)), side(Some(at + 2))],
+                                pair(1),
+                                &further,
                                 false,
                             ));
                             finished(r.device());

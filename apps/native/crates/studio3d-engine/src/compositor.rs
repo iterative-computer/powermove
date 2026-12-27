@@ -69,10 +69,17 @@ impl KeptScene {
     }
 }
 
-/// Pixels of the largest video whose frames are averaged with two on either
-/// side, and not just one. A frame kept for that takes 16 bytes a pixel.
+/// How many frames on either side a video frame is averaged with. Every one
+/// kept for that takes 16 bytes a pixel, so all of them together about 300 MB.
+/// A larger picture has finer noise to begin with.
 #[cfg(all(feature = "oidn", target_os = "macos"))]
-const WIDEST: u64 = 2560 * 1440;
+fn reach(width: u32, height: u32) -> usize {
+    match u64::from(width) * u64::from(height) {
+        0..=2_088_960 => 4,
+        ..=3_686_400 => 2,
+        _ => 1,
+    }
+}
 
 /// A delivered video frame as it was traced, before its neighbours are laid
 /// over it. See `Pass::centred`.
@@ -87,7 +94,7 @@ struct Shot {
 }
 
 struct Pass {
-    /// The two frames before, this one and the two after.
+    /// Up to [`reach`] frames before this one, it, and as many after.
     #[cfg(all(feature = "oidn", target_os = "macos"))]
     film: std::collections::VecDeque<Shot>,
     source: Arc<dyn Source>,
@@ -339,22 +346,22 @@ impl Pass {
                 return Ok(None);
             }
         }
-        // Five frames of a large picture take more memory than they are worth:
-        // its noise is finer to begin with.
         let request = &requests[0];
-        let wide = u64::from(request.width) * u64::from(request.height) <= WIDEST;
-        let further = [0, 1].map(|side| {
-            let next = shifted[side].as_ref().filter(|_| wide)?;
-            self.beside(next)?[side].take()
+        let reach = reach(request.width, request.height);
+        // The frames before this one, from near to far, and those after it.
+        let shifted = [0, 1].map(|side| {
+            let first = shifted[side].clone();
+            std::iter::successors(first, |last| self.beside(last)?[side].take()).take(reach).collect::<Vec<_>>()
         });
         // What the frames after cannot show is told when they are asked for.
-        for after in [&shifted[1], &further[1]].into_iter().flatten() {
+        for after in &shifted[1] {
             if self.filmed(after, tier, group).is_none() && !matches!(self.shoot(after, tier, group), Ok(true)) {
                 break;
             }
         }
         let now = self.filmed(requests, tier, group).ok_or("Studio lost a frame of the export")?;
-        let [around, further] = [shifted, further].map(|sides| sides.map(|side| self.filmed(&side?, tier, group)));
+        let around: Vec<[Option<usize>; 2]> =
+            (0..reach).map(|k| [0, 1].map(|side| self.filmed(shifted[side].get(k)?, tier, group))).collect();
         let shot = &self.film[now];
         let mut scene = RenderedScene {
             request: requests[requests.len() - 1].clone(),
@@ -368,18 +375,18 @@ impl Pass {
         if let Some(own) = &shot.guide {
             let service = self.service.as_mut().ok_or("Studio service is not attached")?;
             for layer in &mut scene.layers {
-                let [beside, further] = [around, further].map(|sides| sides.map(|side| {
+                let around: Vec<_> = around.iter().map(|sides| sides.map(|side| {
                     let shot = &self.film[side?];
                     let picture = shot.scene.layers.iter().find(|l| l.layer == layer.layer)?;
                     Some((&picture.texture, shot.guide.as_ref()?))
-                }));
-                if let Some(laid) = service.lay_over((&layer.texture, own), beside, further, true) {
+                })).collect();
+                if let Some(laid) = service.lay_over((&layer.texture, own), around[0], &around[1..], true) {
                     layer.texture = laid;
                 }
             }
         }
-        // The next frame still needs this one and the one before.
-        self.film.drain(..if wide { now.saturating_sub(1) } else { now });
+        // The next frame still needs this one, and some before it.
+        self.film.drain(..(now + 1).saturating_sub(reach));
         Ok(Some(scene))
     }
     /// The delivered frames on either side of this one that show the same
