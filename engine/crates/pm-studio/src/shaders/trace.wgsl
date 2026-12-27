@@ -1733,13 +1733,14 @@ fn light_tree_importance(index:u32,p:vec3f)->f32 {
   let base=u32(world_row(4u).w)+3u*index;let a=world_row(base);let b=world_row(base+1u);let power=world_row(base+2u);
   // At a leaf the panel plane determines sidedness for its entire
   // rectangle. Retain the probability floor at each fork for grazing hits.
-  if (b.w < 0.) {
-    let l = light_at(u32(a.w));
-    if (light_kind(l) == 0u) {
-      let delta = p - l.pos.xyz;
-      let facing = dot(delta, rect_normal(l));
-      if (facing <= 0.) { return 1e-20; }
-    }
+  // The leaf holds the panel's direction itself: see facing() in environment.rs.
+  if (b.w < -1.) {
+    let packed = u32(-1. - b.w);
+    let q = (vec2f(vec2u(packed & 4095u, packed >> 12u)) - 2048.) / 2047.;
+    var facing = vec3f(q, 1. - abs(q.x) - abs(q.y));
+    let fold = max(-facing.z, 0.);
+    facing -= vec3f(select(vec2f(-fold), vec2f(fold), q >= vec2f(0.)), 0.);
+    if (dot(p - 0.5 * (a.xyz + b.xyz), facing) <= 0.) { return 1e-20; }
   }
   let d=max(max(a.xyz-p,p-b.xyz),vec3f(0.));let extent=b.xyz-a.xyz;
   return max(1e-20,power.x/max(dot(d,d)+0.25*dot(extent,extent),1e-6)+power.y);
@@ -1839,6 +1840,20 @@ fn light_sample_count()->u32 {
   if((mode()==0u || mode()==2u || mode()==3u) && P.counts.x<=8u){return P.counts.x;}
   return min(P.counts.x,1u);
 }
+// Exports ask for lamps by tables made ahead for blocks of space: see
+// light_table.rs. They follow the tree.
+const LAMP_TABLE_MOST: u32 = 2427u;
+fn lamp_table_on() -> bool {
+  return mode() == 3u && spec_on(65536u) && P.counts.x > 8u && P.counts.x <= LAMP_TABLE_MOST;
+}
+// The first entry of the block around a point.
+fn lamp_table(tree: f32, p: vec3f) -> u32 {
+  let at = u32(tree) + 3u * (2u * P.counts.x - 1u);
+  let corner = world_row(at);
+  let k = u32(corner.w);
+  let block = vec3u(clamp((p - corner.xyz) * world_row(at + 1u).xyz, vec3f(0.), vec3f(corner.w - 1.)));
+  return at + 2u + (block.x + k * (block.y + k * block.z)) * P.counts.x;
+}
 fn light_selection_pdf(i:u32,p:vec3f)->f32 {
   if(rig_lighting && P.counts.x<=8u){return 1.;}
   if(indirect_light_sampling){return indirect_light_pmf(i,p);}
@@ -1846,6 +1861,7 @@ fn light_selection_pdf(i:u32,p:vec3f)->f32 {
   if(!world_on()){return 1./max(f32(P.counts.x),1.);}
   let c=world_row(4u);let leaf=world_row(u32(c.z)+i);
   if(!spec_on(65536u) || c.w<=0.){return leaf.y;}
+  if(lamp_table_on()){return world_row(lamp_table(c.w,p)+i).z;}
   var node=u32(leaf.z);var pdf=1.;
   while(node!=0u){let parent=u32(world_row(u32(c.w)+3u*node+2u).z);let probability=light_tree_left_probability(parent,p);
     let left=u32(world_row(u32(c.w)+3u*parent).w);pdf*=select(1.-probability,probability,node==left);node=parent;}
@@ -1879,6 +1895,14 @@ fn pick_light(p: vec3f, camera: bool) -> LightPick {
     if (!stratified) { u = rnd(); }
     let i = cdf_search(u32(c.z), P.counts.x, u);
     return LightPick(i, world_row(u32(c.z) + i).y);
+  }
+  if (lamp_table_on()) {
+    if (!stratified) { u = rnd(); }
+    let place = u * f32(P.counts.x);
+    let i = min(u32(place), P.counts.x - 1u);
+    let row = world_row(lamp_table(c.w, p) + i);
+    if (place - f32(i) < row.x) { return LightPick(i, row.z); }
+    return LightPick(u32(row.y), row.w);
   }
 
   var node = 0u;
@@ -2067,23 +2091,20 @@ fn light_hits(ro: vec3f, rd: vec3f, limit: f32) -> LightHits {
     return hits;
   }
   let base = u32(world_row(4u).w);
-  var stack: array<u32, 32>;
-  var size = 1u;
-  stack[0] = 0u;
   let inv = 1. / rd;
-  for (var left = 2u * P.counts.x; size > 0u && left > 0u; left--) {
-    size -= 1u;
-    let node = base + 3u * stack[size];
-    let a = world_row(node);
-    let b = world_row(node + 1u);
-    if (world_row(node + 2u).x <= 0. || box_t(ro, inv, a.xyz, b.xyz, hits.panel.t) >= BIG) { continue; }
-    if (b.w < 0.) {
-      hits = record_light(hits, ro, rd, u32(a.w));
-    } else {
-      stack[size] = u32(a.w);
-      stack[size + 1u] = u32(b.w);
-      size += 2u;
+  let nodes = 2u * P.counts.x - 1u;
+  // Each branch is stored in one piece, left child first.
+  for (var node = 0u; node < nodes;) {
+    let at = base + 3u * node;
+    let a = world_row(at);
+    let b = world_row(at + 1u);
+    let c = world_row(at + 2u);
+    if (c.x <= 0. || box_t(ro, inv, a.xyz, b.xyz, hits.panel.t) >= BIG) {
+      node = u32(c.w);
+      continue;
     }
+    if (b.w < 0.) { hits = record_light(hits, ro, rd, u32(a.w)); }
+    node++;
   }
   hits.sun = world_row(base + 2u).y > 0.;
   return hits;
@@ -5255,25 +5276,20 @@ fn other_lights(ro: vec3f, rd: vec3f, pdf: f32, hits: LightHits, absorption: vec
     return e;
   }
   let base = u32(world_row(4u).w);
-  var stack: array<u32, 32>;
-  var size = 1u;
-  stack[0] = 0u;
   let inv = 1. / rd;
-  for (var left = 2u * P.counts.x; size > 0u && left > 0u; left--) {
-    size -= 1u;
-    let node = base + 3u * stack[size];
-    let power = world_row(node + 2u);
-    let a = world_row(node);
-    let b = world_row(node + 1u);
-    if ((hits.panel.t < BIG || power.y <= 0.) &&
-        (!hits.overlap || power.x <= 0. || box_t(ro, inv, a.xyz, b.xyz, hits.panel.t) >= BIG)) { continue; }
-    if (b.w < 0.) {
-      e += other_light(u32(a.w), ro, rd, pdf, hits, absorption);
-    } else {
-      stack[size] = u32(a.w);
-      stack[size + 1u] = u32(b.w);
-      size += 2u;
+  let nodes = 2u * P.counts.x - 1u;
+  for (var node = 0u; node < nodes;) {
+    let at = base + 3u * node;
+    let a = world_row(at);
+    let b = world_row(at + 1u);
+    let c = world_row(at + 2u);
+    if ((hits.panel.t < BIG || c.y <= 0.) &&
+        (!hits.overlap || c.x <= 0. || box_t(ro, inv, a.xyz, b.xyz, hits.panel.t) >= BIG)) {
+      node = u32(c.w);
+      continue;
     }
+    if (b.w < 0.) { e += other_light(u32(a.w), ro, rd, pdf, hits, absorption); }
+    node++;
   }
   return e;
 }
@@ -5803,6 +5819,19 @@ fn motion_lens_budget(px: vec2f) -> u32 {
   return 1u;
 }
 
+// The full lookup of focused light is long. A path needs it once or twice, but
+// inside the loop its code slows down every bounce. So an export notes where the
+// view is sharp, and looks those places up at the end of the path.
+struct SharpCaustic { p: vec3f, n: vec3f, weight: vec3f }
+const SHARP_CAUSTICS: u32 = 2u;
+var<private> sharp_caustics: array<SharpCaustic, SHARP_CAUSTICS>;
+var<private> sharp_met: u32 = 0u;
+// The last places this pixel looked up, with the light there as their weight.
+var<private> caustic_reads: array<SharpCaustic, SHARP_CAUSTICS>;
+const CAUSTIC_REUSE: u32 = 4u;
+// The end of the path no longer knows the light group of each place.
+fn caustics_wait() -> bool { return mode() == 3u && !spec2_on(8u); }
+
 fn path_core(px: vec2f)->Sample {
   near_epsilon = 1e30;
   sampling_lobes=vec2f(1.);
@@ -5813,6 +5842,7 @@ fn path_core(px: vec2f)->Sample {
   direct_done = false;
   rig_lighting=false;
   if (watches_caustics()) { caustic_light=vec3f(0.); }
+  sharp_met = 0u;
   glow_luck = 0.;
   plain_sight=true;
   sees_glass=false;
@@ -6598,9 +6628,18 @@ fn path_core(px: vec2f)->Sample {
     // through glass and mirrors. Each gather costs as much as a ray, and a
     // second-hand focus is far below the noise of one sample.
     if ((plain_sight || mode() != 2u) && photons_on && w.diff > 0.0 && m.emit.w <= 0.0 && !thin_leaf(m) && sampling_lobes.x>0.) {
-      let focus = limit_indirect(tp * matte_weight(m, n, v) * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) / PI * caustic_at(sf.p, n), true);
-      s.radiance += focus;
-      if (watches_caustics()) { caustic_light += focus; }
+      let weight = tp * matte_weight(m, n, v) * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) / PI;
+      if (caustics_wait() && view_blur <= .06 && !gi_open && sharp_met < SHARP_CAUSTICS) {
+        sharp_caustics[sharp_met] = SharpCaustic(sf.p, n, weight);
+        sharp_met++;
+      } else {
+        var light: vec3f;
+        // Behind a blur nobody sees more than the average of a few cells.
+        if (caustics_wait()) { light = gather_one(sf.p, n); } else { light = caustic_at(sf.p, n); }
+        let focus = limit_indirect(weight * light, true);
+        s.radiance += focus;
+        if (watches_caustics()) { caustic_light += focus; }
+      }
     }
     // Russian roulette after the third bounce, the second in fast opaque
     // native and GI candidate paths, or the first in neural frames.
@@ -6966,6 +7005,19 @@ fn path_core(px: vec2f)->Sample {
   if (leg == 0u) { gi_finalize(&s.radiance); }
   }
   // Out here, where the loop above need not make room for it.
+  for (var i = 0u; i < sharp_met; i++) {
+    let at = sharp_caustics[i];
+    // The rays of a pixel share its patch of a surface, each at a random spot.
+    // So what an earlier one found there is as right on average, and one read
+    // in a few is enough. Rays that leave a point of the floor share nothing.
+    let kept = caustic_reads[i];
+    if (floor_solve || s.void_hit > 0. || cur_sample_idx % CAUSTIC_REUSE == 0u || dot(at.n, kept.n) < .99 || abs(dot(at.p - kept.p, at.n)) > cell_size(0)) {
+      caustic_reads[i] = SharpCaustic(at.p, at.n, caustic_at(at.p, at.n));
+    }
+    let focus = limit_indirect(at.weight * caustic_reads[i].weight, true);
+    s.radiance += focus;
+    if (watches_caustics()) { caustic_light += focus; }
+  }
   if (mirror_aiming()) {
     for (var i = 1u; i <= mirrors_met; i++) { s.radiance += limit_indirect(mirrored_lamps(i), true); }
   }
@@ -7924,6 +7976,7 @@ fn gather(p: vec3f, n: vec3f, level: i32) -> vec4f {
 // One column of the coarse level, drawn by the weights that gather() gives
 // all nine of them: the same light on average, for a ninth of the reads.
 fn gather_one(p: vec3f, n: vec3f) -> vec3f {
+  if (P.caustic.y <= 0.0) { return vec3f(0.0); }
   let axis = projection_axis(n);
   let major = abs(n[axis]);
   if (major < 1e-6) { return vec3f(0.); }
@@ -7957,12 +8010,10 @@ fn gather_one(p: vec3f, n: vec3f) -> vec3f {
 // to be smooth, blending to the coarse level where they are sparse.
 fn caustic_at(p: vec3f, n: vec3f) -> vec3f {
   if (P.caustic.y <= 0.0) { return vec3f(0.0); }
-  // Behind a blur nobody sees more than that average.
-  if (mode() == 3u && view_blur > .06 && !spec2_on(8u)) { return gather_one(p, n); }
-  let fine = gather(p, n, 0);
   // 400 effective photons give a 20:1 Poisson signal/noise floor. The former
   // 96-photon transition promoted visibly grainy fine bins in chrome/glass.
   let confidence=400.;
+  let fine = gather(p, n, 0);
   if (fine.w >= confidence) { return fine.xyz; }
   let coarse = gather(p, n, 1);
   // A sparse nonzero estimate still carries energy; dropping bins with

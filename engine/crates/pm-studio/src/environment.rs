@@ -959,9 +959,10 @@ fn color_valid(p: Vec3) -> bool {
         .iter()
         .all(|v| v.is_finite() && (0. ..=1.).contains(v))
 }
-/// CDF entries plus three rows per node in the optional binary light tree.
+/// CDF entries, three rows per node in the optional binary light tree, and
+/// the tables that follow it (light_table.rs).
 pub fn light_distribution_rows(count: usize) -> usize {
-    count + if count > 8 { (2 * count - 1) * 3 } else { 0 }
+    count + if count > 8 { (2 * count - 1) * 3 + crate::light_table::rows(count) } else { 0 }
 }
 
 pub fn light_power(l: &GpuLight) -> f64 {
@@ -1383,12 +1384,7 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
         || data[4][2] != cdf_base as f32
         || data.len()
             != cdf_base
-                + light_count
-                + if data[4][3] > 0. {
-                    3 * (2 * light_count).saturating_sub(1)
-                } else {
-                    0
-                }
+                + if data[4][3] > 0. { light_distribution_rows(light_count) } else { light_count }
     {
         return Err("invalid environment trailer ranges".into());
     }
@@ -1431,6 +1427,9 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
             if c[0] < 0. || c[1] < 0. {
                 return Err("negative light tree power".into());
             }
+            if integer(c[3], nodes)? <= i {
+                return Err("cyclic light tree walk".into());
+            }
             if b[3] < 0. {
                 integer(a[3], light_count - 1)?;
             } else {
@@ -1441,6 +1440,7 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
                 }
             }
         }
+        crate::light_table::validate(&data[base + nodes * 3..], light_count)?;
     }
     for i in 0..volumes {
         let at = data[4][0] as usize + i * 4;
@@ -1459,7 +1459,7 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
     Ok(())
 }
 
-/// The light CDF and optional tree are the last rows of every packed world.
+/// The light CDF, optional tree and tables are the last rows of every packed world.
 /// Node links are relative to the tree, so the same routine can also emit
 /// just the replacement rows when all environment data is already resident.
 pub(crate) fn append_light_distribution(
@@ -1488,7 +1488,8 @@ pub(crate) fn append_light_distribution(
 }
 
 /// Balanced spatial light hierarchy. Each node stores bounds, finite/infinite
-/// power and parent. Leaf indices in the CDF allow O(log N) reverse PMF lookup.
+/// power, parent and the node after its branch. Leaf indices in the CDF allow
+/// O(log N) reverse PMF lookup.
 fn append_light_tree_into(
     data: &mut Vec<[f32; 4]>,
     lights: &[GpuLight],
@@ -1514,6 +1515,22 @@ fn append_light_tree_into(
             Vec3::splat(l.u[0])
         };
         (p - r, p + r)
+    }
+    /// The way a panel shines, in 24 bits that a float holds exactly: an
+    /// octahedron unfolded on a square, 1 to 4095 along each side. Zero for
+    /// every other lamp, and for a panel without an area.
+    fn facing(l: &GpuLight) -> f32 {
+        let n = v3(l.u[0], l.u[1], l.u[2]).cross(v3(l.v[0], l.v[1], l.v[2]));
+        let size = n.x.abs() + n.y.abs() + n.z.abs();
+        if l.pos[3] != 0. || !(size > 1e-30 && size.is_finite()) {
+            return 0.;
+        }
+        let (mut x, mut y) = (n.x / size, n.y / size);
+        if n.z < 0. {
+            (x, y) = ((1. - y.abs()).copysign(x), (1. - x.abs()).copysign(y));
+        }
+        let step = |a: f32| (a * 2047.).round() + 2048.;
+        step(y) * 4096. + step(x)
     }
     fn build(
         data: &mut Vec<[f32; 4]>,
@@ -1541,7 +1558,7 @@ fn append_light_tree_into(
         }
         let (left, right) = if indices.len() == 1 {
             data[cdf + indices[0]][2] = index as f32;
-            (indices[0] as f32, -1.)
+            (indices[0] as f32, -1. - facing(&lights[indices[0]]))
         } else {
             let extent = hi - lo;
             let axis = if extent.x >= extent.y && extent.x >= extent.z {
@@ -1565,7 +1582,10 @@ fn append_light_tree_into(
         let at = base + index * 3;
         data[at] = lo.to4(left);
         data[at + 1] = hi.to4(right);
-        data[at + 2] = [finite as f32, infinite as f32, parent as f32, 0.];
+        // A left child follows its parent, so a walk down needs no stack: it
+        // goes to the next node, or past all of a branch it does not want.
+        let past = index + 2 * indices.len() - 1;
+        data[at + 2] = [finite as f32, infinite as f32, parent as f32, past as f32];
         index
     }
     build(
@@ -1576,6 +1596,7 @@ fn append_light_tree_into(
         cdf,
         0,
     );
+    crate::light_table::append(data, lights);
     Some(trailer_offset + base)
 }
 

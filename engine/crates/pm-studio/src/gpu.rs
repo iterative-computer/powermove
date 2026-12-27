@@ -2445,7 +2445,7 @@ impl WorldUpload<'_> {
         if self.pixels.is_empty() {
             return rows;
         }
-        // At most 5.5 KiB for 32 lights. Fall back to the compact layout
+        // At most 270 KB for 32 lights. Fall back to the compact layout
         // near the binding limit or beyond exact f32 world offsets.
         let capacity = 32.max(count);
         let gap = (capacity - count) * 4;
