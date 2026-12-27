@@ -20,7 +20,9 @@ struct Refine {
   // on strong detail; z: how strong that is; w: most samples a pixel to add for
   // it, on average over the frame, 0 for none.
   detail: vec4f,
-  limits: vec4f,    // doubt times structure: where to start, where to add most
+  // xy: doubt times structure: where to start, where to add most; z: times the
+  // usual rays that fine detail takes, as nothing of it is averaged later.
+  limits: vec4f,
 }
 @group(0) @binding(0) var<uniform> Q: Refine;
 // The filter's output, free until it runs: a row per block, then one per tile.
@@ -133,7 +135,7 @@ fn choose(@builtin(global_invocation_id) tile: vec3u) {
   if (need > Q.limits.x) { extra = min(8. * ceil(saturate((need - Q.limits.x) / (Q.limits.y - Q.limits.x)) * most / 8. + 1e-3), most); }
   // Isolated detail is hard to denoise, and averaged tile contrast misses
   // it. Much of it is clean already: go by the block in most doubt.
-  if (details > 0.) { extra = max(extra, settle(worst, DETAIL_DOUBT, f32(Q.dims.w))); }
+  if (details > 0.) { extra = max(extra, settle(worst * Q.limits.z, DETAIL_DOUBT, 8. * ceil(f32(Q.dims.w) * Q.limits.z / 8.))); }
   var film = 0.;
   if (Q.detail.w > 0. && fine > 0.) {
     let goal = Q.detail.y * sqrt(1. + Q.detail.z * Q.detail.z / fine);
