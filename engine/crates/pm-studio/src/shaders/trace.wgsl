@@ -5615,9 +5615,12 @@ fn glass_branch(random: f32, band: i32, bounce: u32, pick: f32, area: f32) -> f3
 struct Deal { card: u32, low: u32, high: u32, again: bool, weight: f32 }
 
 fn deals_glass() -> bool { return mode() == 3u && !opaque_native && spec_on(131072u); }
+// Every frame moves the cards on: rays that do not fill a round would else give
+// a pixel the same uneven share each time.
+fn first_card(ray: u32) -> u32 { return (ray + (P.dims.z - exposure_moment) + pcg(cur_pixel_idx ^ 0x5bd1e995u)) & 3u; }
 fn deal_glass() -> Deal {
   if (!deals_glass()) { return Deal(0u, 0u, 4u, false, 1.); }
-  return Deal((sequence_index() + pcg(cur_pixel_idx ^ 0x5bd1e995u)) & 3u, 0u, 4u, true, 1.);
+  return Deal(first_card(sequence_index()), 0u, 4u, true, 1.);
 }
 
 // Deal once more, now among two by two pixels.
@@ -5650,8 +5653,8 @@ fn glass_reflects(deal: ptr<function, Deal>, F: f32, random: f32, band: i32) -> 
   // Rays that carry one colour go the same way in threes. That leaves a pixel
   // too few ways to deal out, unless it looks right at such glass.
   if (band >= 0) {
-    if (hard_pixel_spp != 6u * max(P.dims.w, 1u) || !floor_stored()) { return random < F; }
-    if ((*deal).again && (*deal).high - (*deal).low == 4u) { (*deal).card = (cur_sample_idx / 3u + pcg(cur_pixel_idx ^ 0x5bd1e995u)) & 3u; }
+    if (hard_pixel_spp != 6u * max(P.dims.w, 1u)) { return random < F; }
+    if ((*deal).again && (*deal).high - (*deal).low == 4u) { (*deal).card = first_card(cur_sample_idx / 3u); }
   }
   if ((*deal).high - (*deal).low < 3u) {
     if (!(*deal).again) { return random < F; }
@@ -5781,6 +5784,13 @@ fn path_core(px: vec2f)->Sample {
   var split_ro = vec3f(0.0);
   var split_rd = vec3f(0.0);
   var split_lg = 0u;
+  // What turned back inside clear glass, followed as its own path.
+  var inner_tp = vec3f(0.);
+  var inner_ro = vec3f(0.);
+  var inner_rd = vec3f(0.);
+  var inner_lg = 0u;
+  var inner_band = -1;
+  var inner_absorption = vec3f(0.);
   // The haze between the camera and the surface, followed as its own path.
   var fog_tp = vec3f(0.0);
   var fog_ro = vec3f(0.0);
@@ -5800,8 +5810,9 @@ fn path_core(px: vec2f)->Sample {
   var clear_bounces = 0u;
   var deal = deal_glass();
   var frosted = false; // this path has met frosted glass
-  let leg_count = select(select(1u, 2u, ((mode() == 2u || mode() == 3u) && spec_on(134217728u)) || (mode() != 1u && !opaque_native && spec_on(131072u))),
+  var leg_count = select(select(1u, 2u, ((mode() == 2u || mode() == 3u) && spec_on(134217728u)) || (mode() != 1u && !opaque_native && spec_on(131072u))),
       3u, mode() == 3u && cap_on(8u));
+  if (deals_glass()) { leg_count = 4u; }
   for (var leg = 0u; leg < leg_count; leg++) {
     if (leg >= 1u) {
       if (leg == 2u) {
@@ -5809,6 +5820,12 @@ fn path_core(px: vec2f)->Sample {
         split_ro = fog_ro;
         split_rd = fog_rd;
         split_lg = 0xffffffffu;
+      }
+      if (leg == 3u) {
+        split_tp = inner_tp;
+        split_ro = inner_ro;
+        split_rd = inner_rd;
+        split_lg = inner_lg;
       }
       if (defer_aniso && hit_aniso) { break; }
       if (all(split_tp <= vec3f(0.0))) { continue; }
@@ -5830,6 +5847,7 @@ fn path_core(px: vec2f)->Sample {
       chain = 0;
       lamp_share = vec3f(1.0);
       volume_absorption = vec3f(0.0);
+      if (leg == 3u) { band = inner_band; volume_absorption = inner_absorption; }
       used = vec3u(0u);
       minimum = ray_epsilon();
       reflection_detail = 0.0;
@@ -5839,7 +5857,7 @@ fn path_core(px: vec2f)->Sample {
       view_blur = select(0., 1., leg == 2u);
       mirror_open = false;
       mirror_back = 0.;
-      if (mode() == 3u) { plain_sight = leg == 1u; clear_bounces = 0u; }
+      if (mode() == 3u) { plain_sight = leg != 2u; clear_bounces = 0u; }
       if (leg == 2u) {
         // Leaving the fog, not a mirror: the light there is already counted.
         last_pdf = select(0., fog_pdf, map_count() > 0u);
@@ -6580,6 +6598,8 @@ fn path_core(px: vec2f)->Sample {
       if (m.layers.z > 0.0) {
         if (band < 0) {
           band = spectral_band;
+          // Complete sets of colours, for glass seen through other glass too.
+          if (mode() == 3u && plain_sight && leg == 0u && b > 0u) { hard_pixel_spp = max(hard_pixel_spp, 6u * max(P.dims.w, 1u)); }
           if (full_color) {
             reflectance = glass_spectrum(m.extra.x, m.layers.z, cos_h, entering);
           } else {
@@ -6599,6 +6619,10 @@ fn path_core(px: vec2f)->Sample {
       // left to chance is also what adaptive sampling stops too early on: some
       // pixels have yet to meet it, and look finished.
       var trans_pdf = 0.0;
+      // Where a view through clear glass leaves it again, an export follows what
+      // turns back inside as well: lamps seen in there are faint but sharp.
+      let inner_split = deals_glass() && leg == 0u && b == 1u && !front && plain_sight && m.spec.x < .2 && w.trans > .999
+          && !thin_glass(m) && all(inner_tp <= vec3f(0.)) && dot(refr_d, refr_d) >= .5 && F > .001;
       if (!opaque_native && was_primary && front && mode() != 1u && all(split_tp <= vec3f(0.0)) && dot(refr_d, refr_d) >= 0.5 && F > 0.001 && F < 0.999) {
         if (sampling_lobes.y > 0.0) {
           shading.prev_light_group = shading.light_group;
@@ -6616,7 +6640,7 @@ fn path_core(px: vec2f)->Sample {
         if (volume.w > 0.0) {
           volume_absorption = glass_absorption(volume);
         }
-      } else if (glass_reflects(&deal, F, glass_branch(rnd(), band, b, pick, w.trans), band)) {
+      } else if (!inner_split && glass_reflects(&deal, F, glass_branch(rnd(), band, b, pick, w.trans), band)) {
         if(sampling_lobes.y<=0.){break;}
         tp *= deal.weight;
         if (full_color) {
@@ -6627,7 +6651,17 @@ fn path_core(px: vec2f)->Sample {
         rd = reflect(-v, hm);
         ro = sf.p + ng * ray_epsilon();
       } else {
-        tp *= deal.weight;
+        if (inner_split) {
+          inner_tp = tp * F;
+          inner_ro = sf.p + ng * ray_epsilon();
+          inner_rd = reflect(-v, hm);
+          inner_lg = shading.light_group;
+          inner_band = band;
+          inner_absorption = volume_absorption;
+          tp *= 1. - F;
+        } else {
+          tp *= deal.weight;
+        }
         if (full_color) {
           if (reflectance[band] >= 1.) { break; }
           tp *= transmitted_band(reflectance, F, band);
@@ -7778,10 +7812,44 @@ fn gather(p: vec3f, n: vec3f, level: i32) -> vec4f {
   }
   return vec4f(sum * major / (P.caustic.y * size * size), count);
 }
+// One column of the coarse level, drawn by the weights that gather() gives
+// all nine of them: the same light on average, for a ninth of the reads.
+fn gather_one(p: vec3f, n: vec3f) -> vec3f {
+  let axis = projection_axis(n);
+  let major = abs(n[axis]);
+  if (major < 1e-6) { return vec3f(0.); }
+  let size = cell_size(1);
+  let p_scaled = p / size;
+  let point = select(select(p_scaled, p_scaled.xzy, axis == 1u), p_scaled.zyx, axis == 0u);
+  let normal = select(select(n, n.xzy, axis == 1u), n.zyx, axis == 0u);
+  let slope = -normal.xy / normal.z;
+  // Two uniform steps and the cell's own width make the spline.
+  let col = floor(point.xy + rnd2() + rnd2() - 1.);
+  let depth = i32(floor(point.z + dot(slope, col + .5 - point.xy)));
+  var bits = column_mask(bitcast<vec3u>(vec3i(vec2i(col), depth)), axis, 1);
+  var sum = vec3f(0.);
+  while (bits != 0u) {
+    let zi = countTrailingZeros(bits);
+    bits &= bits - 1u;
+    let cell = vec3i(vec2i(col), depth + i32(zi) - 1);
+    let cc = select(select(cell, cell.xzy, axis == 1u), cell.zyx, axis == 0u);
+    let idx = probe_cell_idx(cell_hash(cc, 1, 0u), photon_key(cc, 1, 0u));
+    if (idx < 0) { continue; }
+    let base = u32(idx);
+    let photons = f32(atomicLoad(&grid[base + 4u]));
+    if (photons == 0.) { continue; }
+    let local = vec3f(bitcast<f32>(atomicLoad(&grid[base + 5u])), bitcast<f32>(atomicLoad(&grid[base + 6u])), bitcast<f32>(atomicLoad(&grid[base + 7u])));
+    if (abs(dot((vec3f(cc) + .5 + local / photons) * size - p, n)) > .5 * size) { continue; }
+    sum += vec3f(bitcast<f32>(atomicLoad(&grid[base])), bitcast<f32>(atomicLoad(&grid[base + 1u])), bitcast<f32>(atomicLoad(&grid[base + 2u])));
+  }
+  return sum * major / (P.caustic.y * size * size);
+}
 // Caustic irradiance at `p`: the fine level where photons are dense enough
 // to be smooth, blending to the coarse level where they are sparse.
 fn caustic_at(p: vec3f, n: vec3f) -> vec3f {
   if (P.caustic.y <= 0.0) { return vec3f(0.0); }
+  // Behind a blur nobody sees more than that average.
+  if (mode() == 3u && view_blur > .06 && !spec2_on(8u)) { return gather_one(p, n); }
   let fine = gather(p, n, 0);
   // 400 effective photons give a 20:1 Poisson signal/noise floor. The former
   // 96-photon transition promoted visibly grainy fine bins in chrome/glass.

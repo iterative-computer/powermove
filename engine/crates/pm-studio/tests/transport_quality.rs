@@ -514,6 +514,68 @@ fn an_export_weighs_many_lights_without_changing_how_bright_they_are() {
 }
 
 #[test]
+fn lamps_seen_inside_glass_keep_their_brightness_in_an_export() {
+    // Glass balls before a dark room. What turns back inside them shows the
+    // lamps behind the camera once more, faint and sharp.
+    let mut s = receiver();
+    s.extra_lights.clear();
+    s.lights = vec![
+        Softbox::aimed(Vec3::ZERO, 20., 30., 7., 2., 2., Vec3::splat(30.)),
+        Softbox::aimed(Vec3::ZERO, -150., 15., 7., 2., 1., v3(6., 8., 10.)),
+    ];
+    s.objects.clear();
+    let glass = |roughness, dispersion| Material {
+        transmission: 1.,
+        roughness,
+        dispersion,
+        ..Material::dielectric(Vec3::splat(0.97), roughness)
+    };
+    s.materials = vec![glass(0.01, 0.), glass(0.08, 0.), glass(0.15, 0.), glass(0.05, 0.3), glass(0.15, 0.3)];
+    for i in 0..s.materials.len() {
+        let mesh = pm_studio::mesh::sphere(v3(i as f32 - 2., 0., 0.), 0.42, 96, 192);
+        s.objects.push(Object { mesh, material: i });
+    }
+    s.environment = (Vec3::splat(0.03), Vec3::splat(0.03));
+    s.camera = Camera::lens(v3(0., 0., 9.), Vec3::ZERO, 216., 0.);
+    let (w, h) = (640usize, 128usize);
+    let mut r = Renderer::new(w as u32, h as u32).expect("GPU");
+    r.resampled_gi = false;
+    r.set_scene(&s, &s.prepare());
+    r.trace(1024, 8, true, 1000000);
+    let reference = r.linear_beauty();
+    r.instant_cycles = true;
+    let frames = 64;
+    let mut sum = vec![0f64; w * h * 4];
+    let mut error = [0f64; 5];
+    for frame in 0..frames {
+        r.set_time_seed(frame * 7919);
+        r.trace(4, 8, true, 1000000);
+        for (i, (a, b)) in sum.iter_mut().zip(r.linear_beauty()).enumerate() {
+            *a += f64::from(b) / f64::from(frames);
+            if i % 4 < 3 {
+                error[i / 4 % w * 5 / w] += (f64::from(b) - f64::from(reference[i])).powi(2) / f64::from(frames);
+            }
+        }
+    }
+    for i in 0..5 {
+        let (mut mean, mut expected) = ([0f64; 3], [0f64; 3]);
+        for y in 0..h {
+            for x in w * i / 5..w * (i + 1) / 5 {
+                for c in 0..3 {
+                    mean[c] += sum[(y * w + x) * 4 + c];
+                    expected[c] += f64::from(reference[(y * w + x) * 4 + c]);
+                }
+            }
+        }
+        let gain = [0, 1, 2].map(|c| mean[c] / expected[c]);
+        let noise = (error[i] / (h * w / 5 * 3) as f64).sqrt();
+        eprintln!("ball {i}: {gain:.4?} of the still, noise {noise:.4}");
+        assert!(gain.iter().all(|g| (g - 1.).abs() < 0.015), "ball {i} changed brightness: {gain:?}");
+        assert!(noise < [0.06, 0.08, 0.1, 0.07, 0.12][i], "ball {i} is noisy: {noise}");
+    }
+}
+
+#[test]
 fn focused_light_on_a_glossy_floor_is_neither_lost_nor_counted_twice() {
     // A lamp shines over the camera into a mirror, which throws its light back
     // over the floor, towards the camera. The floor's matte part takes it from
