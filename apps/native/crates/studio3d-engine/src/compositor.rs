@@ -69,6 +69,11 @@ impl KeptScene {
     }
 }
 
+/// Pixels of the largest video whose frames are averaged with two on either
+/// side, and not just one. A frame kept for that takes 16 bytes a pixel.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+const WIDEST: u64 = 2560 * 1440;
+
 /// A delivered video frame as it was traced, before its neighbours are laid
 /// over it. See `Pass::centred`.
 #[cfg(all(feature = "oidn", target_os = "macos"))]
@@ -82,7 +87,7 @@ struct Shot {
 }
 
 struct Pass {
-    /// The frame before, this one and the one after.
+    /// The two frames before, this one and the two after.
     #[cfg(all(feature = "oidn", target_os = "macos"))]
     film: std::collections::VecDeque<Shot>,
     source: Arc<dyn Source>,
@@ -313,10 +318,10 @@ impl Pass {
     fn centred(&mut self, _: &[SceneRequest], _: Tier, _: &[&str]) -> Result<Option<RenderedScene>, String> {
         Ok(None)
     }
-    /// A delivered video frame averaged with the ones before and after it,
-    /// which takes tracing one frame ahead. `None` for anything else.
+    /// A delivered video frame averaged with the two before and the two after it,
+    /// which takes tracing two frames ahead. `None` for anything else.
     ///
-    /// Every frame is traced once: the one after this is the next one asked for.
+    /// Every frame is traced once: the ones after this are asked for next.
     #[cfg(all(feature = "oidn", target_os = "macos"))]
     fn centred(&mut self, requests: &[SceneRequest], tier: Tier, group: &[&str]) -> Result<Option<RenderedScene>, String> {
         if !matches!(tier, Tier::Final { .. })
@@ -334,14 +339,22 @@ impl Pass {
                 return Ok(None);
             }
         }
-        // What the frame after cannot show is told when it is asked for.
-        if let Some(after) = &shifted[1]
-            && self.filmed(after, tier, group).is_none()
-        {
-            let _ = self.shoot(after, tier, group);
+        // Five frames of a large picture take more memory than they are worth:
+        // its noise is finer to begin with.
+        let request = &requests[0];
+        let wide = u64::from(request.width) * u64::from(request.height) <= WIDEST;
+        let further = [0, 1].map(|side| {
+            let next = shifted[side].as_ref().filter(|_| wide)?;
+            self.beside(next)?[side].take()
+        });
+        // What the frames after cannot show is told when they are asked for.
+        for after in [&shifted[1], &further[1]].into_iter().flatten() {
+            if self.filmed(after, tier, group).is_none() && !matches!(self.shoot(after, tier, group), Ok(true)) {
+                break;
+            }
         }
         let now = self.filmed(requests, tier, group).ok_or("Studio lost a frame of the export")?;
-        let around = shifted.map(|side| side.and_then(|side| self.filmed(&side, tier, group)));
+        let [around, further] = [shifted, further].map(|sides| sides.map(|side| self.filmed(&side?, tier, group)));
         let shot = &self.film[now];
         let mut scene = RenderedScene {
             request: requests[requests.len() - 1].clone(),
@@ -355,18 +368,18 @@ impl Pass {
         if let Some(own) = &shot.guide {
             let service = self.service.as_mut().ok_or("Studio service is not attached")?;
             for layer in &mut scene.layers {
-                let beside = around.map(|side| {
+                let [beside, further] = [around, further].map(|sides| sides.map(|side| {
                     let shot = &self.film[side?];
                     let picture = shot.scene.layers.iter().find(|l| l.layer == layer.layer)?;
                     Some((&picture.texture, shot.guide.as_ref()?))
-                });
-                if let Some(laid) = service.lay_over((&layer.texture, own), beside, true) {
+                }));
+                if let Some(laid) = service.lay_over((&layer.texture, own), beside, further, true) {
                     layer.texture = laid;
                 }
             }
         }
-        // The frame before has served both of its neighbours.
-        self.film.drain(..now);
+        // The next frame still needs this one and the one before.
+        self.film.drain(..if wide { now.saturating_sub(1) } else { now });
         Ok(Some(scene))
     }
     /// The delivered frames on either side of this one that show the same

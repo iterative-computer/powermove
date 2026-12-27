@@ -587,9 +587,10 @@ impl StudioService {
         &mut self,
         now: (&wgpu::Texture, &pm_studio::gpu::FilmGuide),
         beside: [Option<(&wgpu::Texture, &pm_studio::gpu::FilmGuide)>; 2],
+        further: [Option<(&wgpu::Texture, &pm_studio::gpu::FilmGuide)>; 2],
         bottom_up: bool,
     ) -> Option<wgpu::Texture> {
-        self.renderer.as_mut()?.lay_over(now, beside, bottom_up)
+        self.renderer.as_mut()?.lay_over(now, beside, further, bottom_up)
     }
 
     /// Precompile the lightweight Fast forward raster pipelines so the first

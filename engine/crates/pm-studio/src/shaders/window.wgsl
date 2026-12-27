@@ -1,4 +1,4 @@
-// One picture out of three finished frames of a video export.
+// One picture out of three finished frames of a video export, or five.
 //
 // Each frame is traced and denoised by itself, so what the denoiser leaves
 // behind differs from frame to frame. Laying the frames beside it over this one
@@ -151,6 +151,26 @@ fn look(side: u32, point: vec3f, object: u32) -> Found {
   return Found(clamp(sum, vec4f(0.0), vec4f(1.0)), detail, true);
 }
 
+// What this frame's pixel shows, `distance` from the eye.
+fn place(p: vec2u, distance: f32) -> vec3f {
+  let view = Q.views[0];
+  let ndc = (vec2f(p) + 0.5) / vec2f(Q.dims.xy) * 2.0 - 1.0;
+  let across = view.right.xyz * ndc.x * view.right.w - view.up.xyz * ndc.y * view.up.w;
+  if (Q.dims.w != 0u) { return view.pos.xyz + across + view.fwd.xyz * distance; }
+  return view.pos.xyz + normalize(view.fwd.xyz + across) * distance;
+}
+
+// Whether `change` from this frame's colour may be noise, from 0 to 1. A
+// picture on a screen or a clear reflection has none, and may change as it likes.
+fn settles(own: vec4f, change: vec4f, kept: Kept) -> f32 {
+  let noise = unpack2x16float(kept.object_noise).y;
+  let band = Q.k.x * noise * dot(own.xyz, LUM) / 2.2 + Q.k.y;
+  // Something seen through glass or in a mirror moves its own way. It
+  // changes by more than the noise, and must leave no trace at all.
+  let most = max(max(abs(change.x), abs(change.y)), max(abs(change.z), abs(change.w)));
+  return 1.0 - smoothstep(1.0, 2.0, most / band);
+}
+
 @compute @workgroup_size(8, 8)
 fn lay(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= Q.dims.xy)) { return; }
@@ -161,16 +181,7 @@ fn lay(@builtin(global_invocation_id) g: vec3u) {
   var out = own;
   var detail = array<u32, 3>(kept.detail, HIDDEN, HIDDEN);
   if (kept.distance > 0.0) {
-    let view = Q.views[0];
-    let ndc = (vec2f(g.xy) + 0.5) / vec2f(Q.dims.xy) * 2.0 - 1.0;
-    let across = view.right.xyz * ndc.x * view.right.w - view.up.xyz * ndc.y * view.up.w;
-    var origin = view.pos.xyz;
-    var direction = normalize(view.fwd.xyz + across);
-    if (Q.dims.w != 0u) {
-      origin += across;
-      direction = view.fwd.xyz;
-    }
-    let point = origin + direction * kept.distance;
+    let point = place(g.xy, kept.distance);
     let object = kept.object_noise & 0xffffu;
     let a = look(1u, point, object);
     let b = look(2u, point, object);
@@ -178,19 +189,34 @@ fn lay(@builtin(global_invocation_id) g: vec3u) {
     if (b.ok) { detail[2] = pack_detail(b.detail); }
     // One side alone would trail, or run ahead.
     if (a.ok && b.ok) {
-      // Only what may be noise is averaged. A picture on a screen or a clear
-      // reflection has none, and may change as it likes.
-      let noise = unpack2x16float(kept.object_noise).y;
-      let light = dot(own.xyz, vec3f(0.2126, 0.7152, 0.0722));
-      let band = Q.k.x * noise * light / 2.2 + Q.k.y;
       let change = (a.color + b.color) * 0.5 - own;
-      // Something seen through glass or in a mirror moves its own way. It
-      // changes by more than the noise, and must leave no trace at all.
-      let most = max(max(abs(change.x), abs(change.y)), max(abs(change.z), abs(change.w)));
-      out = own + change * ((2.0 / 3.0) * (1.0 - smoothstep(1.0, 2.0, most / band)));
+      out = own + change * ((2.0 / 3.0) * settles(own, change, kept));
     }
   }
   laid[index] = Laid(pack2x16float(out.xy), pack2x16float(out.zw), detail);
+}
+
+// The same with the frames next to those, bound in their place. They only take
+// out noise: a frame of detail comes from the nearest ones.
+@compute @workgroup_size(8, 8)
+fn widen(@builtin(global_invocation_id) g: vec3u) {
+  if (any(g.xy >= Q.dims.xy)) { return; }
+  let index = g.y * Q.dims.x + g.x;
+  let kept = now[index];
+  if (kept.distance <= 0.0) { return; }
+  let point = place(g.xy, kept.distance);
+  let object = kept.object_noise & 0xffffu;
+  let a = look(1u, point, object);
+  let b = look(2u, point, object);
+  if (!a.ok || !b.ok) { return; }
+  let own = textureLoad(picture, vec2i(vec2u(g.x, u32(row(i32(g.y))))), 0);
+  let had = vec4f(unpack2x16float(laid[index].rg), unpack2x16float(laid[index].ba));
+  // Of five frames two are two fifths. Of three they were two thirds.
+  let near = (had - own) * 0.6;
+  let change = (a.color + b.color) * 0.5 - own;
+  let out = mix(had, own + near + 0.4 * change, settles(own, change, kept));
+  laid[index].rg = pack2x16float(out.xy);
+  laid[index].ba = pack2x16float(out.zw);
 }
 
 // Of this frame, and the mean of those beside it that show the same.

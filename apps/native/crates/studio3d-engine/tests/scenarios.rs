@@ -75,6 +75,49 @@ fn add(s: &mut Scene, mesh: Mesh, material: Material) {
     s.objects.push(Object { mesh, material: s.materials.len() - 1 });
 }
 
+/// A scene another renderer can read too: `meshes [lamps]`, the camera (eye, target,
+/// up, vertical degrees), the lamps (centre, two edges, radiance; they shine both
+/// ways), then each mesh: `corners triangles r g b roughness metal glass ior`.
+fn shared_scene(path: &str) -> Scene {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut rows = text.lines().map(|l| l.split_whitespace().map(|v| v.parse::<f32>().unwrap()).collect::<Vec<_>>());
+    let head = rows.next().unwrap();
+    let c = rows.next().unwrap();
+    let at = |r: &[f32], i: usize| v3(r[i], r[i + 1], r[i + 2]);
+    let mut camera = Camera::lens(at(&c, 0), at(&c, 3), 50., 0.);
+    camera.fov = c[9];
+    let mut s = empty(camera);
+    s.environment = (Vec3::ZERO, Vec3::ZERO);
+    s.exposure = 1.;
+    for _ in 0..head.get(1).map_or(1, |&n| n as usize) {
+        let l = rows.next().unwrap();
+        let (u, v) = (at(&l, 3) * 0.5, at(&l, 6) * 0.5);
+        // Panels are dark behind, so the two sides stand a hair apart.
+        for (u, v) in [(u, v), (v, u)] {
+            let center = at(&l, 0) + u.cross(v).normalize() * 1e-3;
+            s.lights.push(pm_studio::scene::Softbox { center, u, v, radiance: at(&l, 9) });
+        }
+    }
+    for _ in 0..head[0] as usize {
+        let m = rows.next().unwrap();
+        let mut mesh = Mesh::default();
+        for _ in 0..m[0] as usize {
+            let v = rows.next().unwrap();
+            mesh.positions.push(at(&v, 0));
+            mesh.normals.push(at(&v, 3));
+            mesh.uvs.push([0.; 2]);
+        }
+        for _ in 0..m[1] as usize {
+            let t = rows.next().unwrap();
+            mesh.indices.push([t[0] as u32, t[1] as u32, t[2] as u32]);
+        }
+        let ior = m[8].max(1.001);
+        let look = Material::dielectric(at(&m, 2), m[5]);
+        add(&mut s, mesh, Material { metallic: m[6], transmission: m[7], ior, specular: if m[8] > 1. { 1. } else { 0. }, ..look });
+    }
+    s
+}
+
 fn floor_and_wall(s: &mut Scene, floor: Material, wall: Material) {
     add(s, quad(Vec3::ZERO, v3(6., 0., 0.), v3(0., 0., -6.)), floor);
     add(s, quad(v3(0., 3., -3.), v3(6., 0., 0.), v3(0., 3., 0.)), wall);
@@ -815,7 +858,9 @@ fn export(source: &Source, salt: u32, frames: u32, w: u32, h: u32) -> Run {
     // it, as a delivered video does. It traces one frame past the last.
     service.centred = var("PM_SCENARIO_CENTRED").is_some();
     let mut film = Vec::new();
-    for f in 0..frames + u32::from(service.centred) {
+    // PM_SCENARIO_WIDE=1 takes two on either side.
+    let ahead = if !service.centred { 0 } else if var("PM_SCENARIO_WIDE").is_some() { 2 } else { 1 };
+    for f in 0..frames + ahead {
         let request = SceneRequest {
             composition: "comp".into(),
             revision: 1,
@@ -832,12 +877,13 @@ fn export(source: &Source, salt: u32, frames: u32, w: u32, h: u32) -> Run {
         let mut picture = r.layers[0].texture.clone();
         if service.centred {
             film.push((picture.clone(), service.take_film_guide()));
-            if f == 0 { continue; }
+            if f < ahead { continue; }
             let kept = |i: usize| film[i].1.as_ref().map(|guide| (&film[i].0, guide));
-            let now = f as usize - 1;
+            let now = (f - ahead) as usize;
             picture = film[now].0.clone();
             if let Some(own) = kept(now)
-                && let Some(laid) = service.lay_over(own, [now.checked_sub(1).and_then(kept), kept(now + 1)], false)
+                && let Some(laid) = service.lay_over(own, [now.checked_sub(1).and_then(kept), kept(now + 1)],
+                    if ahead > 1 { [now.checked_sub(2).and_then(kept), kept(now + 2)] } else { [None; 2] }, false)
             {
                 picture = laid;
             }
@@ -866,6 +912,15 @@ fn hard_scenarios() {
         ("mirrors", mirrors(), 0.6),
         ("neon", neon(), 0.5),
     ];
+    // PM_SHARED=<file> renders a scene that other renderers are given as well. The
+    // camera moves, and stands where the file puts it in the last frame.
+    if let Some(path) = var("PM_SHARED") {
+        let mut s = shared_scene(&path);
+        let c = s.camera;
+        let back = -(0.3 * (frames - 1) as f32).to_radians();
+        s.camera.position = c.target + (c.position - c.target).rotate_y(back);
+        list = vec![("shared", s, 0.3)];
+    }
     list.push(("fence", fence(), 0.6));
     list.push(("grazing", grazing(), 0.3));
     list.push(("spinner", spinner(), 0.0));
