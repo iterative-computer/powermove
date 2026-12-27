@@ -437,7 +437,8 @@ def build(out, samples, denoise=False, seed=17, batch=1):
         obj.data.materials.append(fog_material(f'volume-{i}', volume['density'], volume['color'], volume['anisotropy']))
 
     if data['shadow_catcher']:
-        bpy.ops.mesh.primitive_plane_add(size=2000*scale)
+        # Studio's floor has no end. A small one lifts the horizon in glass.
+        bpy.ops.mesh.primitive_plane_add(size=60000*scale)
         floor = bpy.context.object
         floor.name = 'display shadow catcher'
         floor.rotation_euler.x = -math.pi/2

@@ -471,6 +471,11 @@ analytic lights do not do. Panel lighting is unchanged. The two scripts
 cannot share cached references. The regular parity check rejects control
 rows so that changing the reference cannot improve its score.
 
+`--comparable` leaves out what the two renderers define differently: a lamp
+that stands before another lamp, which hides it from some ways of sampling and
+not from others, and metal brushed further than Principled can. Use it for the
+product scenes, whose rig has a large lamp over the small ones.
+
 To isolate emission from occlusion, use `--outward-lamps` instead. This
 applies the panel shader's front-face test to sphere and spot meshes while
 leaving them invisible to shadow rays. Compare the same pose and seed in

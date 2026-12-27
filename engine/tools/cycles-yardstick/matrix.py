@@ -298,6 +298,8 @@ def execute(options, blender, folder, scene, variant, pose):
     fiber_layers = getattr(options, 'fiber_layers', None)
     if fiber_layers:
         command.extend(['--fiber-layers', fiber_layers])
+    if getattr(options, 'comparable', False):
+        command.append('--comparable')
     if getattr(options, 'diagnose', False):
         command.append('--diagnose')
     if getattr(options, 'export', None) is not None:
@@ -392,6 +394,8 @@ def main():
                         help='Separate Cycles reference with the planar wet scene droplet normals')
     parser.add_argument('--fiber-layers', choices=['base', 'sheen', 'anisotropy'],
                         help='Keep neither optional fiber layer or only the selected one in both renderers')
+    parser.add_argument('--comparable', action='store_true',
+                        help='leave out what the renderers define differently: lamps before other lamps, extreme brushing')
     parser.add_argument('--cycles-samples', type=int, default=128)
     parser.add_argument('--scenes', nargs='+', choices=BASES)
     parser.add_argument('--all', action='store_true', help='four lighting/lens variants and four poses per scene')

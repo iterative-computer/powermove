@@ -123,6 +123,23 @@ fn fiber_controls_change_only_the_selected_material_fields() {
     }
 }
 
+/// Leaves out what the two renderers define differently, so that the rest of a
+/// picture can be compared: a lamp in front of another one hides it from some
+/// ways of sampling and not from others, and Cycles brushes metal only so far.
+fn make_comparable(s: &mut scene::Scene) {
+    let large = |l: &scene::Softbox| l.u.length() * l.v.length() > 250_000.;
+    let before = s.lights.len();
+    s.lights.retain(|l| !large(l));
+    if s.lights.len() < before {
+        for light in &mut s.lights {
+            light.radiance = light.radiance * 1.6;
+        }
+    }
+    for material in &mut s.materials {
+        material.anisotropy = material.anisotropy.clamp(-9. / 11., 9. / 11.);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let name = arg(&args, "--scene", "hero");
@@ -155,6 +172,9 @@ fn main() {
     let mut s = source.expanded().expect("expanded geometry");
     if !fiber_layers.is_empty() {
         isolate_fiber_layers(&mut s, &fiber_layers);
+    }
+    if args.iter().any(|a| a == "--comparable") {
+        make_comparable(&mut s);
     }
     s.world.adaptive.enabled = false;
     let frame: u32 = arg(&args, "--orbit-frame", "0").parse().unwrap();
