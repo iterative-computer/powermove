@@ -81,17 +81,15 @@ pub struct FinalQuality {
     pub max_bounces: u32,
     pub caustics: bool,
     pub denoise: bool,
-    /// Draft uses the spatial GPU filter; Final retains OIDN.
-    pub fast_denoise: bool,
+    /// Off for a reference picture, which tests compare a video with.
     pub half_resolution_guides: bool,
-    /// True when authored via the explicit `custom` quality preset (not a
-    /// built-in Draft/Preview/Final/Cinema preset).
+    /// Has sampling bounds of its own instead of the usual ones.
     pub custom: bool,
 }
 impl FinalQuality {
-    /// Explicit Cinema preset: retains full adaptive path tracing.
+    /// A reference picture: retains full adaptive path tracing.
     pub fn unhurried(&self) -> bool {
-        !self.fast_denoise && !self.half_resolution_guides
+        !self.half_resolution_guides
     }
 
     /// Authored custom quality or explicit high-sample / zero-threshold policy
@@ -101,10 +99,9 @@ impl FinalQuality {
         // budget, not a request for a reference render. Treating every custom
         // preset as strict sent whole video exports down the per-frame
         // adaptive path (30+ s a frame at 1080p).
-        !self.fast_denoise
-            && (self.noise_threshold == 0.0
-                || self.min_samples >= 32
-                || (self.max_samples >= 256 && self.noise_threshold <= 0.03))
+        self.noise_threshold == 0.0
+            || self.min_samples >= 32
+            || (self.max_samples >= 256 && self.noise_threshold <= 0.03)
     }
 
     /// How many times Final's sampling an authored ceiling asks of a video

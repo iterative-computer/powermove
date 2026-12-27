@@ -582,7 +582,6 @@ impl Calibration {
                 max_bounces: q["maxBounces"].as_u64().unwrap() as u32,
                 caustics: q["caustics"] == true,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
                 custom: false,
             },

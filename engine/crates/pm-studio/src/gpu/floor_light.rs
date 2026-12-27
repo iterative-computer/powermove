@@ -2,7 +2,7 @@
 //!
 //! Every ray that lands on the floor asks how much light arrives there, and
 //! answers with a noisy guess of its own. Neighbours ask nearly the same thing.
-//! So store the answers in a map instead: a couple of rays per point, cleaned
+//! So store the answers in a map instead: a few rays per point, cleaned
 //! as a picture of the floor, where nothing but light and shadow has an edge.
 //! Then a look at the floor, straight on or in a reflection, is one lookup.
 use super::oidn_zero_copy::{self as oidn, SharedMetalBuffer};
@@ -10,8 +10,9 @@ use super::*;
 use crate::denoise;
 use crate::math::{Vec3, v3};
 
-/// Rays through each point of the map.
-const RAYS: u32 = 2;
+/// Rays through each point of the map. With fewer, cleaning takes the small
+/// dark patch where something stands on the floor for noise.
+const RAYS: u32 = 8;
 /// How far the maps reach from the middle of the scene, in radii of it. The
 /// near ones hold the shadows and lamp images, the far ones what fades out.
 const NEAR: f32 = 1.8;
@@ -75,10 +76,6 @@ impl Map {
         let block = Self::BLOCK * spacing;
         let corner = middle.map(|v| ((v / block - side as f32 / Self::BLOCK / 2.).round()) * block);
         Self { corner, spacing, side }
-    }
-
-    fn points(&self) -> u64 {
-        u64::from(self.side) * u64::from(self.side)
     }
 }
 

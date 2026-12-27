@@ -698,12 +698,12 @@ impl StudioService {
         // Scenes an export upscales take no such denoiser: they are the
         // export's picture in both.
         let settled = matches!(tier, Tier::Final { denoise: Denoise::Guided, .. })
-            && quality.is_some_and(|q| q.denoise && !q.fast_denoise)
+            && quality.is_some_and(|q| q.denoise)
             && source.is_cancellable_preview();
         let denoise = match tier {
             Tier::Final { denoise, .. } => quality.map_or(denoise, |q| {
                 if q.denoise {
-                    if q.fast_denoise || settled {Denoise::Guided}else{Denoise::Oidn}
+                    if settled {Denoise::Guided}else{Denoise::Oidn}
                 } else {
                     Denoise::None
                 }
@@ -810,7 +810,7 @@ impl StudioService {
         let mut instant_cycles = matches!(tier, Tier::Final { .. })
             && !interactive_preview
             && (denoise == Denoise::Oidn || settled)
-            && quality.is_some_and(|q| q.denoise && !q.fast_denoise && q.half_resolution_guides && !q.unhurried())
+            && quality.is_some_and(|q| q.denoise && q.half_resolution_guides)
             && input.view.orthographic_span.is_none()
             && request.width >= 128
             && request.height >= 72
@@ -819,7 +819,7 @@ impl StudioService {
         let instant_cycles = false;
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         let mut instant_export = matches!(tier, Tier::Final { .. })
-            && quality.is_some_and(|q| q.denoise && q.half_resolution_guides && !q.unhurried())
+            && quality.is_some_and(|q| q.denoise && q.half_resolution_guides)
             && (!strict_sampling || interactive_preview || settled)
             && input.view.orthographic_span.is_none()
             && request.width >= 128
@@ -977,12 +977,11 @@ impl StudioService {
                 && (separate_backdrop || outputs.len() == 2);
         }
         if let Some(q) = &mut quality {
-            if !strict_sampling && q.denoise && q.half_resolution_guides && !q.fast_denoise {
+            if !strict_sampling && q.denoise && q.half_resolution_guides {
                 q.min_samples = features.floor(q.min_samples, q.max_samples);
             }
         }
         let path = features.choose(
-            quality.is_some_and(|q| q.fast_denoise),
             instant_cycles,
             instant_export,
             (source.is_video_sequence() || source.is_glance()) && quality.is_some_and(|q| !q.strict_custom()),
@@ -1055,8 +1054,7 @@ impl StudioService {
                 instant_cycles,
                 prefer_native_video,
                 heavy_temporal_candidate,
-                quality.is_some_and(|q| q.fast_denoise)
-                    || (interactive_preview && extracted.triangle_count >= DENSE_TRIANGLES),
+                interactive_preview && extracted.triangle_count >= DENSE_TRIANGLES,
             ),
             _ => (request.width, request.height),
         };
@@ -1531,7 +1529,7 @@ impl StudioService {
         r.resolve_emissive_maps = !live;
         r.other_lens_ahead = tier == Tier::QualityPlayback;
         r.resampled_gi = live
-            && features.cache_indirect(Path::Temporal, true);
+            && features.cache_indirect(Path::Temporal);
         let mut reuse = false;
         let mut moving = false;
         let prior_was_temporal = prior_export.as_ref().is_some_and(|old| old.temporal);
@@ -1601,9 +1599,9 @@ impl StudioService {
         // reconstruction on verified motion; the first temporal frame warms
         // its own history. Thin detail and refractive single layers stay native.
         // Heavy multi-object moving scenes (e.g. 1M-tri cities without glass,
-        // fine textures, or shallow DoF) keep temporal motion on non-unhurried
-        // presets; glass, detailed studio scenes, and shallow DoF stay on
-        // native Metal GPU OIDN for clean bokeh and zero pinhole-guide artifacts.
+        // fine textures, or shallow DoF) keep temporal motion; glass, detailed
+        // studio scenes, and shallow DoF stay on native Metal GPU OIDN for clean
+        // bokeh and zero pinhole-guide artifacts.
         let heavy_temporal = (moving || (sequence_export && prior_was_temporal))
             && heavy
             && preview_camera.focus_blur_px <= SHALLOW_BLUR_PX
@@ -1622,14 +1620,10 @@ impl StudioService {
             && instant_export
             && (features.temporal_motion(request.width, request.height) || heavy_temporal)
             && self.renderer.as_ref().unwrap().metalfx_enabled;
-        // Native OIDN reconstructs each frame independently. On a continuous
-        // camera move it can still reuse diffuse lighting before denoising.
-        let native_gi = instant_cycles && !temporal_motion
-            && features.cache_indirect(Path::Native, moving);
         if matches!(tier, Tier::Final { .. }) {
             let r = self.renderer.as_mut().unwrap();
-            r.resampled_gi = native_gi;
-            if !reuse && !native_gi {
+            r.resampled_gi = false;
+            if !reuse {
                 r.invalidate_history();
             }
         }
@@ -1876,7 +1870,7 @@ impl StudioService {
             } else {
                 reuse
             };
-            self.renderer.as_mut().unwrap().resampled_gi = features.cache_indirect(Path::Temporal, moving);
+            self.renderer.as_mut().unwrap().resampled_gi = features.cache_indirect(Path::Temporal);
             let bounces = q.max_bounces.min(8);
             let salt = match tier {
                 Tier::Final { salt, .. } => salt,
@@ -1908,14 +1902,12 @@ impl StudioService {
                 && matches!(self.previous_tier, Some(Tier::QualityLive | Tier::QualityPlayback))
                 && self.previous.as_ref().is_some_and(|(prev, _)| prev.composition == request.composition);
             let (instant_spp, warmup_passes) = if resized || switched {
-                (features.temporal_samples(q.fast_denoise), 4u32)
+                (features.temporal_samples(), 4u32)
             } else if consecutive || live {
-                (features.temporal_samples(q.fast_denoise), 1u32)
+                (features.temporal_samples(), 1u32)
             } else if preview_final {
                 // Paused viewport previews stay crisp while keeping each GPU
                 // pass short and interruptible so orbiting never stalls.
-                (1u32, 2u32)
-            } else if q.fast_denoise {
                 (1u32, 2u32)
             } else if heavy && !q.unhurried() {
                 (2u32, 2u32)
@@ -1942,20 +1934,15 @@ impl StudioService {
             let instant_spp = if lean || preview_final {
                 1
             } else if let Some(state) = export.as_ref() {
-                if q.fast_denoise {
-                    instant_spp
+                let ceiling = q.max_samples.min(state.samples).max(1);
+                if heavy && !q.unhurried() {
+                    // Heavy scenes (e.g. 1M-tri cities) come out clean with 2.
+                    2u32.min(ceiling)
                 } else {
-                    let ceiling = q.max_samples.min(state.samples).max(1);
-                    if heavy && !q.unhurried() {
-                        // Heavy scenes (e.g. 1M-tri cities) run at 2 spp for
-                        // clean export parity while staying ~600-1000x faster than Cycles.
-                        2u32.min(ceiling)
-                    } else {
-                        let target = 4u32.min(ceiling);
-                        state.lighting_samples(instant_spp).max(target)
-                    }
-                    .saturating_mul(q.video_passes())
+                    let target = 4u32.min(ceiling);
+                    state.lighting_samples(instant_spp).max(target)
                 }
+                .saturating_mul(q.video_passes())
             } else {
                 instant_spp
             };
@@ -1970,7 +1957,7 @@ impl StudioService {
             let r = self.renderer.as_mut().unwrap();
             r.live = false;
             r.lean_paths = lean;
-            // The Final preset always draws its whole map. Interactive
+            // A reference picture always draws its whole map. Interactive
             // playback/scrubbing and non-unhurried exports probe visibility so
             // scenes without visible caustics avoid wasting millions of photons.
             r.watch_caustics = (interactive || !q.unhurried()).then_some(if interactive {
@@ -2849,7 +2836,6 @@ mod tests {
             max_bounces: 16,
             caustics: false,
             denoise: true,
-            fast_denoise: false,
             half_resolution_guides: true,
             custom: true,
         };
@@ -2876,7 +2862,6 @@ mod tests {
             max_bounces: 8,
             caustics: true,
             denoise: true,
-            fast_denoise: false,
             half_resolution_guides: true,
             custom: false,
         };

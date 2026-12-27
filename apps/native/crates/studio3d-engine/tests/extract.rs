@@ -325,7 +325,6 @@ fn an_authored_sample_count_raises_video_sampling() {
             max_bounces: 8,
             caustics: true,
             denoise: true,
-            fast_denoise: false,
             half_resolution_guides: true,
             custom,
         }

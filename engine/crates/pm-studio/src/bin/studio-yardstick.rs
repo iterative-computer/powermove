@@ -260,11 +260,11 @@ fn main() {
                 if !fiber_layers.is_empty() {
                     policy.fiber = true;
                 }
-                let mut path = policy.choose(false, native, temporal, false);
+                let mut path = policy.choose(native, temporal, false);
                 if moving && temporal && policy.temporal_motion(w, h) {
                     path = Strategy::Temporal;
                 }
-                r.resampled_gi = policy.cache_indirect(path, moving);
+                r.resampled_gi = policy.cache_indirect(path);
                 r.set_precomputed_caustics(r.caustics);
                 // Match the exporter's fixed seed. Temporal reconstruction
                 // advances its own jitter sequence across video frames.
@@ -275,7 +275,7 @@ fn main() {
                 let mut join_seconds = 0.;
                 let pixels = match path {
                     _ if export_lead.is_some() => {
-                        r.resampled_gi = policy.cache_indirect(Strategy::Native, true);
+                        r.resampled_gi = policy.cache_indirect(Strategy::Native);
                         r.watch_caustics = Some(pm_studio::gpu::Cadence::Export);
                         r.export_temporal = true;
                         r.centred = true;
@@ -349,7 +349,7 @@ fn main() {
                             w,
                             h,
                             if history {
-                                policy.temporal_samples(false)
+                                policy.temporal_samples()
                             } else if spp > 64 {
                                 2
                             } else {

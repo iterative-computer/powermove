@@ -6177,6 +6177,7 @@ fn path_core(px: vec2f)->Sample {
             sample_normal = vec3f(0., 1., 0.);
             glass_guide_pending = false;
           }
+          if (!split_leg) { gi_record_surface_hit(p, vec3f(0., 1., 0.), true); }
           s.radiance += limit_indirect(tp * stored.xyz, true);
           break;
         }

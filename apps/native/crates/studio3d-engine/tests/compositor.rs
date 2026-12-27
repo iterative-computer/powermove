@@ -320,7 +320,7 @@ impl SceneSource for Video {
         Ok(Some(pm_studio3d_engine::extract::FinalQuality {
             sampling: Default::default(),
             min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
-            caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+            caustics: false, denoise: true, half_resolution_guides: true,
             custom: false,
         }))
     }
