@@ -2882,10 +2882,10 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
         multi.samples
     );
 
-    // 4) When zero-copy adaptive OIDN rejects a configuration (e.g. DoF +
-    //    shadow catcher + opaque backdrop), fallback must route through classic
-    //    adaptive OIDN (Path::Adaptive) and honor [18, 20] instead of MetalFX.
-    let fallback_src = CustomStill {
+    // 4) A lens over a floor that catches shadows, in front of an opaque
+    //    backdrop, was once refused by the zero-copy path. It takes it now, and
+    //    must honor [18, 20] there as well.
+    let floor_src = CustomStill {
         inner: Source::new(),
         preview: false,
         dof_catcher: true,
@@ -2902,19 +2902,19 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             custom: true,
         },
     };
-    let fallback = service
+    let floor = service
         .render_bottom_up_combined(
-            &fallback_src,
+            &floor_src,
             SceneRequest { revision: 4, ..req },
             Tier::Final { samples: 20, salt: 1, denoise: Denoise::Oidn },
             &["left", "right"],
         )
-        .expect("adaptive fallback custom 18..20 still");
-    assert_eq!(fallback.timings.export_path, Some(Path::Adaptive));
+        .expect("blurred floor custom 18..20 still");
+    assert_eq!(floor.timings.export_path, Some(Path::Native));
     assert!(
-        (18..=20).contains(&fallback.samples),
-        "adaptive fallback custom [18, 20] still violated authored bounds: got {}",
-        fallback.samples
+        (18..=20).contains(&floor.samples),
+        "blurred floor custom [18, 20] still violated authored bounds: got {}",
+        floor.samples
     );
 }
 

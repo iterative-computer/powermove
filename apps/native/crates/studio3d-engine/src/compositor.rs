@@ -22,6 +22,11 @@ pub trait Source: SceneSource {
         Ok(request.clone())
     }
 
+    /// How far the delivered frames on either side of the one at `ticks` lie
+    /// from it, or `None` where the export starts or ends, and for whatever is
+    /// not delivered frame after frame.
+    fn frames_beside(&self, _ticks: i64) -> [Option<i64>; 2] { [None; 2] }
+
     fn needs_materials(&self, _request: &SceneRequest) -> Result<bool, String> {
         Ok(false)
     }
@@ -64,7 +69,27 @@ impl KeptScene {
     }
 }
 
+/// Pixels of the largest video whose frames are averaged with two on either
+/// side, and not just one. A frame kept for that takes 16 bytes a pixel.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+const WIDEST: u64 = 2560 * 1440;
+
+/// A delivered video frame as it was traced, before its neighbours are laid
+/// over it. See `Pass::centred`.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+struct Shot {
+    /// One, or every moment of a motion-blurred frame.
+    requests: Vec<SceneRequest>,
+    tier: Tier,
+    group: Vec<String>,
+    scene: RenderedScene,
+    guide: Option<pm_studio::gpu::FilmGuide>,
+}
+
 struct Pass {
+    /// The two frames before, this one and the two after.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    film: std::collections::VecDeque<Shot>,
     source: Arc<dyn Source>,
     service: Option<StudioService>,
     /// The scenes this frame rendered, one per motion-blur sample, so that
@@ -86,6 +111,8 @@ struct Pass {
 impl Pass {
     pub fn new(source: Arc<dyn Source>) -> Self {
         Self {
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            film: Default::default(),
             source,
             service: None,
             scenes: vec![],
@@ -100,6 +127,8 @@ impl Pass {
     }
     pub fn replace_source(&mut self, source: Arc<dyn Source>) {
         self.source = source;
+        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        self.film.clear();
         self.prepared_materials = None;
         self.scenes.clear();
         self.splat_cache = None;
@@ -198,7 +227,14 @@ impl Pass {
     }
     /// Get the materials and splats of `request` ready.
     fn prepare(&mut self, request: &SceneRequest, tier: Tier) -> Result<(), String> {
-        self.prepare_materials(request, tier)?;
+        // A frame traced ahead has had its materials.
+        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        let ahead = self.film.iter().any(|shot| shot.tier == tier && shot.requests == [request.clone()]);
+        #[cfg(not(all(feature = "oidn", target_os = "macos")))]
+        let ahead = false;
+        if !ahead {
+            self.prepare_materials(request, tier)?;
+        }
         if self
             .splat_cache
             .as_ref()
@@ -229,13 +265,13 @@ impl Pass {
         if std::mem::take(&mut self.carried) {
             self.scenes.clear();
         }
-        let service = self.service.as_mut().unwrap();
-        let rendered = if group.is_empty() {
-            service.render_bottom_up(self.source.as_ref(), request.clone(), tier)?
-        } else {
-            service.render_bottom_up_combined(self.source.as_ref(), request.clone(), tier, group)?
+        let rendered = match self.centred(std::slice::from_ref(request), tier, group)? {
+            Some(rendered) => rendered,
+            None => {
+                self.prepare_materials(request, tier)?;
+                self.render_shot(std::slice::from_ref(request), tier, group)?.ok_or("Studio rendered no frame")?
+            }
         };
-        self.report(&rendered, tier);
         let joined = rendered.layers.first().is_some_and(|l| l.layer.is_empty());
         self.keep(KeptScene {
             tier,
@@ -245,6 +281,178 @@ impl Pass {
         });
         self.traces += 1;
         Ok(self.scenes.len() - 1)
+    }
+    /// Trace one frame: one moment of it, or `None` if it cannot be exposed
+    /// over several.
+    fn render_shot(&mut self, requests: &[SceneRequest], tier: Tier, group: &[&str]) -> Result<Option<RenderedScene>, String> {
+        let source = self.source.clone();
+        let rendered = match requests {
+            [request] => {
+                let service = self.service.as_mut().ok_or("Studio service is not attached")?;
+                Some(if group.is_empty() {
+                    service.render_bottom_up(source.as_ref(), request.clone(), tier)?
+                } else {
+                    service.render_bottom_up_combined(source.as_ref(), request.clone(), tier, group)?
+                })
+            }
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            _ => {
+                let mut service = self.service.take().ok_or("Studio service is not attached")?;
+                let gpu = service.device().cloned().zip(service.queue().cloned());
+                let rendered = service.render_exposure(source.as_ref(), requests, tier, group, &mut |request| {
+                    let (device, queue) = gpu.as_ref().ok_or("Studio service is not attached")?;
+                    self.prepare_materials_on(device, queue, request, tier)
+                });
+                self.service = Some(service);
+                rendered?
+            }
+            #[cfg(not(all(feature = "oidn", target_os = "macos")))]
+            _ => None,
+        };
+        if let Some(rendered) = &rendered {
+            self.report(rendered, tier);
+        }
+        Ok(rendered)
+    }
+    #[cfg(not(all(feature = "oidn", target_os = "macos")))]
+    fn centred(&mut self, _: &[SceneRequest], _: Tier, _: &[&str]) -> Result<Option<RenderedScene>, String> {
+        Ok(None)
+    }
+    /// A delivered video frame averaged with the two before and the two after it,
+    /// which takes tracing two frames ahead. `None` for anything else.
+    ///
+    /// Every frame is traced once: the ones after this are asked for next.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    fn centred(&mut self, requests: &[SceneRequest], tier: Tier, group: &[&str]) -> Result<Option<RenderedScene>, String> {
+        if !matches!(tier, Tier::Final { .. })
+            || !self.source.is_video_sequence()
+            || std::env::var_os("STUDIO_NO_EXPORT_TEMPORAL").is_some()
+        {
+            return Ok(None);
+        }
+        let Some(shifted) = self.beside(requests) else {
+            return Ok(None);
+        };
+        if self.filmed(requests, tier, group).is_none() {
+            self.film.clear();
+            if !self.shoot(requests, tier, group)? {
+                return Ok(None);
+            }
+        }
+        // Five frames of a large picture take more memory than they are worth:
+        // its noise is finer to begin with.
+        let request = &requests[0];
+        let wide = u64::from(request.width) * u64::from(request.height) <= WIDEST;
+        let further = [0, 1].map(|side| {
+            let next = shifted[side].as_ref().filter(|_| wide)?;
+            self.beside(next)?[side].take()
+        });
+        // What the frames after cannot show is told when they are asked for.
+        for after in [&shifted[1], &further[1]].into_iter().flatten() {
+            if self.filmed(after, tier, group).is_none() && !matches!(self.shoot(after, tier, group), Ok(true)) {
+                break;
+            }
+        }
+        let now = self.filmed(requests, tier, group).ok_or("Studio lost a frame of the export")?;
+        let [around, further] = [shifted, further].map(|sides| sides.map(|side| self.filmed(&side?, tier, group)));
+        let shot = &self.film[now];
+        let mut scene = RenderedScene {
+            request: requests[requests.len() - 1].clone(),
+            layers: shot.scene.layers.iter().map(|l| crate::service::LayerTexture { layer: l.layer.clone(), texture: l.texture.clone() }).collect(),
+            samples: shot.scene.samples,
+            adapter: shot.scene.adapter.clone(),
+            hardware_rt: shot.scene.hardware_rt,
+            timings: shot.scene.timings.clone(),
+            failures: shot.scene.failures.clone(),
+        };
+        if let Some(own) = &shot.guide {
+            let service = self.service.as_mut().ok_or("Studio service is not attached")?;
+            for layer in &mut scene.layers {
+                let [beside, further] = [around, further].map(|sides| sides.map(|side| {
+                    let shot = &self.film[side?];
+                    let picture = shot.scene.layers.iter().find(|l| l.layer == layer.layer)?;
+                    Some((&picture.texture, shot.guide.as_ref()?))
+                }));
+                if let Some(laid) = service.lay_over((&layer.texture, own), beside, further, true) {
+                    layer.texture = laid;
+                }
+            }
+        }
+        // The next frame still needs this one and the one before.
+        self.film.drain(..if wide { now.saturating_sub(1) } else { now });
+        Ok(Some(scene))
+    }
+    /// The delivered frames on either side of this one that show the same
+    /// shot, or `None` if this is not a delivered frame.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    fn beside(&self, requests: &[SceneRequest]) -> Option<[Option<Vec<SceneRequest>>; 2]> {
+        // The frame's own time. A sample of a frame that is blurred some other
+        // way is not a frame.
+        let own = match requests {
+            [request] if request.still.is_none() => request.ticks,
+            [_] | [] => return None,
+            [first, .., last] => first.ticks + (last.ticks - first.ticks) / 2,
+        };
+        let steps = self.source.frames_beside(own);
+        if steps == [None; 2] {
+            return None;
+        }
+        Some(steps.map(|step| {
+            let moved = requests.iter().map(|request| {
+                let mut moved = request.clone();
+                moved.ticks += step?;
+                if let Some(still) = &mut moved.still {
+                    Arc::make_mut(still).ticks += step?;
+                }
+                Some(moved)
+            });
+            let moved = moved.collect::<Option<Vec<_>>>()?;
+            self.source.same_shot(&moved[moved.len() / 2], &requests[requests.len() / 2]).then_some(moved)
+        }))
+    }
+    /// Trace a frame ahead of its picture, if it can be.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    fn shoot(&mut self, requests: &[SceneRequest], tier: Tier, group: &[&str]) -> Result<bool, String> {
+        if let [request] = requests {
+            self.prepare_materials(request, tier)?;
+        }
+        let alone = self.beside(requests).is_none_or(|sides| sides.iter().any(Option::is_none));
+        let service = self.service.as_mut().ok_or("Studio service is not attached")?;
+        service.centred = true;
+        service.alone = alone;
+        let rendered = self.render_shot(requests, tier, group);
+        let service = self.service.as_mut().unwrap();
+        service.centred = false;
+        let guide = service.take_film_guide();
+        let Some(scene) = rendered? else { return Ok(false) };
+        self.film.push_back(Shot {
+            requests: requests.to_vec(),
+            tier,
+            group: group.iter().map(|id| (*id).to_owned()).collect(),
+            scene,
+            guide,
+        });
+        Ok(true)
+    }
+    /// Where the film holds this frame. Frame times are rounded, so those of
+    /// one worked out from another's may be a tick off.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    fn filmed(&self, requests: &[SceneRequest], tier: Tier, group: &[&str]) -> Option<usize> {
+        let near = |a: &SceneRequest, b: &SceneRequest| {
+            let still = |r: &SceneRequest| r.still.as_ref().map(|s| (s.ticks, s.moving.clone()));
+            let alike = SceneRequest { ticks: b.ticks, still: b.still.clone(), ..a.clone() } == *b;
+            alike && (a.ticks - b.ticks).abs() <= 2 && match (still(a), still(b)) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.1 == b.1 && (a.0 - b.0).abs() <= 2,
+                _ => false,
+            }
+        };
+        self.film.iter().position(|shot| {
+            shot.tier == tier
+                && shot.group.iter().map(String::as_str).eq(group.iter().copied())
+                && shot.requests.len() == requests.len()
+                && shot.requests.iter().zip(requests).all(|(a, b)| near(a, b))
+        })
     }
     fn report(&self, rendered: &RenderedScene, tier: Tier) {
         let request = &rendered.request;
@@ -378,24 +586,17 @@ impl Pass {
         tier: Tier,
     ) -> Result<Option<wgpu::Texture>, String> {
         let requests = requests.iter().map(|r| self.traced(r, tier)).collect::<Result<Vec<_>, _>>()?;
-        let Some(mut service) = self.service.take() else {
-            return Ok(None);
+        let rendered = match self.centred(&requests, tier, layers)? {
+            Some(rendered) => Some(rendered),
+            None => self.render_shot(&requests, tier, layers)?,
         };
-        let source = self.source.clone();
-        let gpu = service.device().cloned().zip(service.queue().cloned());
-        let rendered = service.render_exposure(source.as_ref(), &requests, tier, layers, &mut |request| {
-            let (device, queue) = gpu.as_ref().ok_or("Studio service is not attached")?;
-            self.prepare_materials_on(device, queue, request, tier)
-        });
-        self.service = Some(service);
-        let Some(rendered) = rendered? else {
+        let Some(rendered) = rendered else {
             return Ok(None);
         };
         // Nothing else in the frame asks for this picture.
         self.scenes.clear();
         self.carried = false;
         self.traces += 1;
-        self.report(&rendered, tier);
         Ok(rendered.layers.first().map(|l| l.texture.clone()))
     }
     fn render_layers_texture(
@@ -449,6 +650,8 @@ impl Backend for Pass {
         self.service.as_mut().is_none_or(|s| s.expect_motion(width, height, moving))
     }
     fn release_at_rest(&mut self) {
+        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        self.film.clear();
         self.scenes.drain(..self.scenes.len().saturating_sub(1));
         if let Some(service) = &mut self.service {
             service.release_at_rest();

@@ -262,3 +262,101 @@ fn a_splat_layer_blurs_beside_a_mesh() {
 fn the_first_frame_blurs_within_the_layers_span() {
     assert_eq!(Blurred::frame(false, false, 0), (vec![], 2));
 }
+
+/// A video of `frames` frames, with a cut at the frame `cut`.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+struct Video {
+    meshes: Source,
+    frames: i64,
+    cut: i64,
+    /// Every frame whose materials were got ready.
+    prepared: Arc<std::sync::Mutex<Vec<i64>>>,
+}
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+impl Video {
+    const FRAME: i64 = pm_protocol::common::TICKS_PER_SECOND / 30;
+    /// Its pictures, and the frames in the order they were got ready.
+    fn pictures(frames: i64, cut: i64) -> (Vec<Vec<[f32; 4]>>, Vec<i64>) {
+        let prepared = Arc::<std::sync::Mutex<Vec<i64>>>::default();
+        let meshes = Source(Arc::new(mesh::sphere(Vec3::ZERO, 0.7, 12, 24)), Arc::default());
+        let source = Video { meshes, frames, cut, prepared: prepared.clone() };
+        let ball = |id| object3d(id, "sphere", json!({}), "#FFFFFF", 160, 90, 1.);
+        let layers = vec![camera("camera", [0., 0., 5.], false, 1.), ball("left"), ball("right")];
+        let document = load(&project(160, 90, 1., no_fill(), layers));
+        let mut renderer = Renderer::headless().unwrap();
+        renderer.set_studio_source(
+            Some(Arc::new(pm_studio3d_engine::compositor::Adapter(Arc::new(source)))),
+            pm_render::scene3d::provider::Settings {
+                revision: document.revision(),
+                denoise: Denoise::Oidn,
+                ..Default::default()
+            },
+        );
+        let mut request = RenderRequest::sized(Size::new(160, 90), Precision::Float16);
+        request.output_kind = OutputKind::Final;
+        let pictures = (0..frames.max(1)).map(|i| {
+            let ticks = Ticks::new(i * Self::FRAME).unwrap();
+            let frame = renderer.render(&document, "Ptest-root", ticks, &request, &pm_render::MapResolver::default()).unwrap();
+            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+            renderer.read_rgba(&frame).unwrap().chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect()
+        });
+        let pictures = pictures.collect();
+        let prepared = prepared.lock().unwrap().clone();
+        (pictures, prepared)
+    }
+}
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+impl SceneSource for Video {
+    fn is_video_sequence(&self) -> bool { true }
+    fn same_shot(&self, one: &SceneRequest, other: &SceneRequest) -> bool {
+        (one.ticks < self.cut * Self::FRAME) == (other.ticks < self.cut * Self::FRAME)
+    }
+    fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        let mut input = self.meshes.scene(request)?;
+        input.instances[0].world.0[13] = request.ticks as f32 / (16 * Self::FRAME) as f32;
+        Ok(input)
+    }
+    fn final_quality(&self, _: &SceneRequest) -> Result<Option<pm_studio3d_engine::extract::FinalQuality>, String> {
+        Ok(Some(pm_studio3d_engine::extract::FinalQuality {
+            sampling: Default::default(),
+            min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
+            caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+            custom: false,
+        }))
+    }
+}
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+impl pm_studio3d_engine::compositor::Source for Video {
+    fn frames_beside(&self, ticks: i64) -> [Option<i64>; 2] {
+        [-1, 1].map(|step| (0..self.frames).contains(&(ticks / Self::FRAME + step)).then_some(step * Self::FRAME))
+    }
+    fn needs_materials(&self, _: &SceneRequest) -> Result<bool, String> { Ok(true) }
+    fn prepare_materials(
+        &self,
+        _: &mut Renderer,
+        request: &SceneRequest,
+        _: pm_studio3d_engine::service::Tier,
+    ) -> Result<bool, String> {
+        self.prepared.lock().unwrap().push(request.ticks / Self::FRAME);
+        Ok(false)
+    }
+    fn final_samples(&self, _: &SceneRequest) -> Result<u32, String> { Ok(16) }
+}
+
+/// A delivered frame is averaged with the ones beside it, each of which is
+/// traced only once, and with nothing from beyond a cut.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn video_frames_are_averaged_with_their_neighbours_within_a_shot() {
+    let (whole, prepared) = Video::pictures(4, 100);
+    assert_eq!(prepared, [0, 1, 2, 3], "every frame is traced once, in order");
+    let (cut, prepared) = Video::pictures(4, 2);
+    assert_eq!(prepared, [0, 1, 2, 3]);
+    let (before_the_cut, _) = Video::pictures(2, 100);
+    assert!(cut[..2] == before_the_cut[..], "the next shot shows in the one before");
+    // The two exports trace frame 1 with different numbers of rays, but show
+    // the same scene.
+    assert!(whole[1] != cut[1], "frame 1 has neighbours on both sides in one of them only");
+    let apart = whole[1].iter().zip(&cut[1]).map(|(a, b)| (a[1] - b[1]).abs()).sum::<f32>() / whole[1].len() as f32;
+    assert!(apart < 0.01, "{apart}");
+}

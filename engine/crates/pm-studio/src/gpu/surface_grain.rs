@@ -434,4 +434,37 @@ mod tests {
         let [specks, ..] = against(&wrong, &wrong);
         assert!(specks < 0.03, "specks {specks:.4}");
     }
+
+    #[test]
+    fn what_the_denoiser_took_out_comes_back_if_every_frame_had_it() {
+        let mut r = blasted(1.);
+        // The film as it was denoised, without a second look.
+        r.refine = false;
+        r.export_temporal = true;
+        r.centred = true;
+        r.set_time_seed(100);
+        let (picture, _) = r.render_instant_cycles_texture(1, 8, Quality::Balanced, false).unwrap();
+        let guide = r.take_film_guide().unwrap();
+        let there = Some((&picture, &guide));
+        let laid = r.lay_over((&picture, &guide), [there; 2], [None; 2], false).unwrap();
+        let (before, after) = (r.read_picture(&picture), r.read_picture(&laid));
+        let bytes = u64::from(SIZE * SIZE) * 16;
+        let (raw, clean, glow) = (r.read_f32(&r.accum, bytes), output(&r), r.read_f32(&r.ebuf, bytes));
+        let display = |c: [f32; 3]| {
+            let least = c[0].min(c[1]).min(c[2]);
+            let toe = if least < 0.08 { least - 6.25 * least * least } else { 0.04 };
+            c.map(|c| c - toe).map(|c| if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1. / 2.4) - 0.055 })
+        };
+        // Below the clean picture, and above it.
+        let mut sides = [[0f32; 2]; 2];
+        for i in (0..(SIZE * SIZE) as usize).filter(|i| glow[i * 4 + 3] >= 1.) {
+            let of = |px: &[f32]| std::array::from_fn(|c| px[i * 4 + c].max(0.) + glow[i * 4 + c]);
+            let (raw, clean) = (display(of(&raw))[0], display(of(&clean))[0]);
+            let side = &mut sides[usize::from(raw > clean)];
+            side[0] += (after[i * 4] as f32 - before[i * 4] as f32) * (raw - clean);
+            side[1] += 255. * (raw - clean) * (raw - clean);
+        }
+        let kept = sides.map(|s| s[0] / s[1]);
+        assert!(kept.iter().all(|share| (0.9..1.1).contains(share)), "{kept:?}");
+    }
 }

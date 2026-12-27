@@ -263,6 +263,13 @@ var<private> path_sample: u32;
 var<private> exposure_moment: u32 = 0u;
 var<private> exposure_moments: u32 = 1u;
 fn sequence_index() -> u32 { return cur_sample_idx * exposure_moments + exposure_moment; }
+// A native frame has points of its own: stepping the same ones on from frame to
+// frame would leave much the same noise in each, and the frames beside this one
+// could neither average it out nor tell it from detail (window.wgsl). Which
+// frame, never 0, and how many steps of it came before.
+var<private> frame_turn: u32 = 0u;
+var<private> frame_steps: u32 = 0u;
+fn qmc_pixel() -> u32 { return cur_pixel_idx ^ frame_turn; }
 var<private> sample_material: u32;
 // The instance and material this path sees directly, plus one; 0: nothing.
 var<private> seen_surface: vec2u;
@@ -327,6 +334,7 @@ fn metalfx_jitter(frame: u32) -> vec2f {
 // Integer wrap retains the low bits on long sequences.
 fn qmc_index() -> u32 {
   let stride = select(max(6u, P.dims.w), 128u, mode() == 3u);
+  if (frame_turn != 0u) { return frame_steps * stride + sequence_index(); }
   return (P.dims.z - exposure_moment - 1u) * stride + sequence_index();
 }
 fn qmc_point(pixel: u32, stream: u32, k: u32) -> vec2f {
@@ -339,10 +347,10 @@ fn qmc_point(pixel: u32, stream: u32, k: u32) -> vec2f {
   return vec2f(point >> vec2u(8u)) * (1. / 16777216.);
 }
 fn qmc_rnd2(stream: u32) -> vec2f {
-  return qmc_point(cur_pixel_idx, stream, qmc_index());
+  return qmc_point(qmc_pixel(), stream, qmc_index());
 }
 fn qmc_rnd1(stream: u32) -> f32 {
-  let shift = pcg(cur_pixel_idx ^ (stream * 0x9e3779b9u + 0x6c62272eu));
+  let shift = pcg(qmc_pixel() ^ (stream * 0x9e3779b9u + 0x6c62272eu));
   return f32((shift + qmc_index() * 0x9e3779b9u) >> 8u) * (1. / 16777216.);
 }
 // In a progressive render path_sample is the per-pixel sample count.
@@ -394,7 +402,7 @@ fn native_guides() -> bool {
   return (P.opts.y & 8192u) != 0u;
 }
 fn film_jitter(u:vec2f)->vec2f {
-  if((mode()!=0u && !(native_guides() && mode()==3u)) || !film_data()){return u;}
+  if((mode()!=0u && (mode()!=3u || (opaque_native && !native_guides()))) || !film_data()){return u;}
   return vec2f(0.5)+vec2f(film_offset(u.x),film_offset(u.y));
 }
 struct Hit { t: f32, tri: i32, b: vec2f, inst: u32 }
@@ -4164,7 +4172,7 @@ fn catcher_light(p: vec3f, light: Light, index: u32) -> vec2f {
   var count = 4u;
   var k = 0u;
   while (k < count) {
-    let s = sample_light_uv(light, p, qmc_point(cur_pixel_idx, 5u + index, first + k));
+    let s = sample_light_uv(light, p, qmc_point(qmc_pixel(), 5u + index, first + k));
     k++;
     if (s.pdf > 0.) {
       let e = max(dot(n, s.dir), 0.) * dot(s.radiance, luma) / s.pdf;
@@ -5312,8 +5320,8 @@ fn kept_light(kept: Kept, p: vec3f, m: Material) -> vec3f {
 }
 // A direction the path could leave in, as path_core() picks one.
 fn lobe_try(n: vec3f, v: vec3f, m: Material, w: Lobes, k: u32) -> vec3f {
-  let pick = f32((pcg(cur_pixel_idx ^ 0x3c6ef372u) + k * 0x9e3779b9u) >> 8u) * (1. / 16777216.);
-  let u = qmc_point(cur_pixel_idx, 0x1f83d9abu, k);
+  let pick = f32((pcg(qmc_pixel() ^ 0x3c6ef372u) + k * 0x9e3779b9u) >> 8u) * (1. / 16777216.);
+  let u = qmc_point(qmc_pixel(), 0x1f83d9abu, k);
   if (pick < w.coat) {
     let tb = basis(shading.coat_normal);
     return reflect(-v, tb * sample_vndf(transpose(tb) * v, m.spec.z * m.spec.z, u));
@@ -5385,14 +5393,14 @@ fn direct_light(p: vec3f, n: vec3f, ng: vec3f, v: vec3f, m: Material, w: Lobes) 
       }
       next += step;
       let l = light_at(lamp);
-      let s = surface_light(l, p, qmc_point(cur_pixel_idx, 5u + lamp, first * LAMP_TRIES + k), n, v, m, w);
+      let s = surface_light(l, p, qmc_point(qmc_pixel(), 5u + lamp, first * LAMP_TRIES + k), n, v, m, w);
       alone = shadowless(l);
       if (lamp_odds[lamp] > 0.) { pdf = s.pdf; }
       dir = s.dir;
       dist = s.dist;
       light = s.radiance * (step / max(lamp_odds[lamp], 1e-30));
     } else if (k < lobe_from) {
-      let s = sample_environment_at(qmc_point(cur_pixel_idx, 0x2e9f6a41u, first * sky_tries() + k - sky_from));
+      let s = sample_environment_at(qmc_point(qmc_pixel(), 0x2e9f6a41u, first * sky_tries() + k - sky_from));
       dir = s.d;
       pdf = s.pdf;
       light = environment(s.d) * (1. / f32(sky_tries()));
@@ -6244,19 +6252,10 @@ fn path_core(px: vec2f)->Sample {
     let volume = select(vec4f(1.,1.,1.,0.), shading.volume, spec_on(131072u));
     var m = sf.m;
     let sharp = m.spec.x;
-    // A sharp lens or mirror behind a blurred reflection focuses a lamp into
-    // specks that a few paths find by luck. Blur it a little as well: the
-    // view cannot show the difference, and lamps can then be aimed at.
-    // Its colours need not part either.
-    if (mode() == 3u && view_blur > 0.) {
-      var least = min(0.35 * view_blur, 0.24);
-      // From here on lamps are sampled at the surface, not only by bounces.
-      if (view_blur > 0.12) { least = max(least, 0.08); }
-      // Photons already bring focused light to matte surfaces.
-      if (m.spec.w > 0.5 && view_blur < 0.9) { least = min(0.8 * view_blur, 0.45); }
-      m.spec.x = max(m.spec.x, least);
-      if (view_blur > 0.15) { m.layers.z = 0.; }
-    }
+    // Behind a blurred bounce the colours of a lens need not part: the view
+    // cannot show it, and a few paths leave coloured specks. Its surface stays as
+    // sharp as it is, or the light it focuses on a floor loses its shape.
+    if (mode() == 3u && view_blur > 0.15) { m.layers.z = 0.; }
     if (spec_on(262144u) || spec2_on(1u)) { shading.tangent = tangent; }
     // Partly transparent surfaces: pass straight through with 1 − opacity.
     let front = dot(rd, sf.ng) < 0.0;
@@ -7102,6 +7101,12 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   if (mode() == 3u) { first_sample = 128u * select(shutter.steps, 1u, shutter.second); }
   exposure_moment = shutter.moment;
   exposure_moments = shutter.moments;
+  if (mode() == 3u) {
+    // Each step is a frame to P.dims.z, and a second look has a turn of its own.
+    let before = select(shutter.steps, shutter.moment, shutter.second);
+    frame_turn = pcg(P.dims.z - before) | 1u;
+    frame_steps = before - shutter.moment;
+  }
   hit_aniso = false;
   glow_start();
   var i = 0u;
@@ -7145,8 +7150,13 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
         // stable between frames. Light transport still uses randomized QMC.
         // The moments of an exposure cover the pattern between them.
         let period = select(8u, 16u, opaque_native);
-        let group = f32(place / period);
-        jitter = fract(PIXEL_GRID[place % period] * 0.0625 + group * vec2f(0.381966, 0.754878));
+        // Every step has places of its own, and so has a second look: the same
+        // ones again would settle the light and leave the edges jagged.
+        // The pattern repeats in sixteenths along either side, so go by an even
+        // share of one, besides some whole ones.
+        let step = select(f32(shutter.steps), 0.5, shutter.second);
+        let group = step * vec2f(0.351127, 0.234680) + f32(place / period) * vec2f(0.160615, 0.463388);
+        jitter = film_jitter(fract(PIXEL_GRID[place % period] * 0.0625 + group));
       }
     }
     // Exactly one of each RGB wavelength per three paths. Each stratum gets
@@ -7192,6 +7202,11 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
           // separate guide pass needs more samples to keep shaded bokeh and
           // inline albedo/normal guides clean.
           total_samples = u32(ceil(each * f32(max(select(4u, 6u, dof_inline), hard_pixel_spp))));
+          // What the first ray meets must not decide how well an outline is
+          // seen: with fewer rays for a pixel that starts beside the surface
+          // than for one that starts on it, or the other way round, it would
+          // come out thin or fat. See the edges below.
+          if (smp.object == 0u) { total_samples = max(total_samples, 4u * max(P.dims.w, 1u)); }
           // Light in glass turns back inside at random, and what it then meets
           // is as random. Over a floor without grain each rare path is a dot
           // that cleaning takes for detail, or a faint streak that it makes of
@@ -7249,6 +7264,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
               dof_inline,
             );
             total_samples = max(total_samples, u32(ceil(each * f32(edge_target))));
+            if (first_object == 0u || smp.object == 0u) { total_samples = max(total_samples, 4u * max(P.dims.w, 1u)); }
             // Refine thin, luminous artwork crossing another surface. Ordinary
             // silhouettes, floor pixels and dispersive paths keep their budgets.
             if (opaque_native && !dispersive && first_object != 0u && smp.object != 0u &&
@@ -7372,7 +7388,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     var blend = 1.0 / (prev_steps + 1.0);
     if (refine > 0u) {
       prev_steps = 1.;
-      blend = n / (n * f32(shutter.moment + 1u) + 6.);
+      blend = n / (n * f32(shutter.moment + 1u) + 6. * f32(max(P.dims.w, 1u)));
     }
     // What refine.wgsl put beside the coverage stays until its last use.
     var beside = 0.;
@@ -7414,7 +7430,14 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     // perfect focus need no help: rays spread evenly over a pixel, not a lens.
     var marked = bitcast<u32>(select(-1.0, nd.w, object != 0u)) & ~1u;
     if (outline && mean_blur_px > 0.1 && any(em > vec3f(0.))) { marked |= 1u; }
-    if (prev_steps > 0.) { marked |= bitcast<u32>(bgsum[idx].w) & 1u; }
+    if (prev_steps > 0.) {
+      // The nearest so far: a step whose rays all pass an outline by must not
+      // empty the pixel (split-background.wgsl).
+      let had = bitcast<u32>(bgsum[idx].w);
+      let far = bitcast<f32>(had & ~1u);
+      if (far > 0. && (object == 0u || far < nd.w)) { marked = (had & ~1u) | (marked & 1u); }
+      marked |= had & 1u;
+    }
     let cur_alb = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), bitcast<f32>(marked));
     let cur_nrm = vec4f(safe_normalize(normal_sum), mean_blur_px);
     if (shutter.doubt) {
@@ -7429,9 +7452,9 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       // Their edges alone must not change the lighting sample pattern.
       let detail = (mixed && all(em == vec3f(0.))) || fract(beside * .25) >= .5;
       // Independent moments: the error of their mean.
-      let before = prev_steps * floor(beside * .25) / 255.;
+      let before = prev_steps * floor(beside * .25) / 1020.;
       let joint = sqrt(before * before + doubt * doubt) / (prev_steps + 1.);
-      beside = select(0., 2., detail) + 4. * floor(min(joint, 1.) * 255.);
+      beside = select(0., 2., detail) + 4. * round(min(joint, 1.) * 1020.);
     }
     if (prev_steps > 0.0) {
       ebuf[idx] = mix(ebuf[idx], cur_ebuf, blend);

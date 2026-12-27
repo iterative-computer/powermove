@@ -113,6 +113,14 @@ impl FinalQuality {
         if self.custom { (self.max_samples / 128).clamp(1, 16) } else { 1 }
     }
 
+    /// How many times the few rays of a preview a native video frame takes, a
+    /// scene of this kind needing `least`. Finely textured things in many lamps
+    /// gain from four, and little more from eight. Most shots need fewer, as
+    /// refine.wgsl adds rays where they are missed.
+    pub fn video_scale(&self, least: u32) -> u32 {
+        (least * self.video_passes()).max(4)
+    }
+
     pub fn validate(self) -> Result<Self, String> {
         if self.min_samples == 0
             || self.min_samples > self.max_samples

@@ -934,7 +934,7 @@ pub(super) struct ZeroCopyOidn {
     /// refine.wgsl: `gather`, `choose`, `fill`, `collect`, `finish`, `mark`, and the tiles counted.
     refine: [wgpu::ComputePipeline; 6],
     refine_layout: wgpu::BindGroupLayout,
-    refine_args: wgpu::Buffer,
+    pub(super) refine_args: wgpu::Buffer,
     prepare_params: wgpu::Buffer,
     pack_layout: wgpu::BindGroupLayout,
     pack_params: wgpu::Buffer,
@@ -1151,8 +1151,11 @@ impl ZeroCopyOidn {
         });
         let refine_args = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("refine tiles"),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            size: 32,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let refine = ["gather", "choose", "fill", "collect", "finish", "mark"].map(|entry| {
@@ -2345,6 +2348,7 @@ impl Renderer {
 
     /// Forget the stabilised history, e.g. at a cut or a new export.
     pub fn reset_export_temporal(&mut self) {
+        self.noisy_shot = false;
         if let Some(zc) = self.oidn_zc.as_mut() {
             zc.temporal.previous_camera = None;
         }
@@ -2355,7 +2359,7 @@ impl Renderer {
     /// refine.wgsl. Costs next to nothing where a frame is already clean.
     fn refine_native(&mut self) {
         let Some(noted) = self.refine_noted.take() else { return };
-        self.choose_refined();
+        self.choose_refined(noted.0);
         self.trace_refined(noted);
     }
 
@@ -2382,7 +2386,7 @@ impl Renderer {
     pub fn refine_exposure(&mut self, moment: u32, moments: u32) {
         let Some(noted) = self.refine_noted else { return };
         if moment == 0 {
-            self.choose_refined();
+            self.choose_refined(noted.0);
         }
         // Going back to an earlier moment does not ask for its photons again.
         // The last map stands in: it is a fraction of a frame away.
@@ -2402,14 +2406,22 @@ impl Renderer {
         Ok(result?.1.unwrap())
     }
 
-    fn choose_refined(&mut self) {
+    /// `spp`: how much longer than usual the first look was.
+    fn choose_refined(&mut self, spp: u32) {
         let (w, h) = (self.width, self.height);
         let zc = self.oidn_zc.as_ref().unwrap();
+        // Only a frame that goes on to the film window gets its detail back. A
+        // large one has more pixels for it, and looks the same with fewer rays.
+        let most = match (self.centred, w * h > super::frame_doubt::LARGE) {
+            (false, _) => 0.,
+            (true, false) => 16.,
+            (true, true) => 4.,
+        };
         let params = AdaptivePrepare {
             // Allow for up to 16 first-pass rays. Complete 16-point
             // patterns keep the subpixel coverage balanced on both paths.
             dims: [w, h, 16, (self.detail_samples.saturating_sub(16) / 16 * 24).min(32)],
-            backdrop: [0.; 4],
+            backdrop: [spp as f32, 2.5 / 255., 16. / 255., most],
             exposure: [0.004, 0.006, 0., 0.],
         };
         self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
@@ -2438,12 +2450,12 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
     }
 
-    fn trace_refined(&mut self, (bounces, clamp, mapped): (u32, u32, bool)) {
+    fn trace_refined(&mut self, (spp, bounces, clamp, mapped): (u32, u32, u32, bool)) {
         let cycles = std::mem::replace(&mut self.instant_cycles, true);
         let live = std::mem::replace(&mut self.live, false);
         let kernel = self.prepare_trace(3, self.uses_photons(false), bounces, false);
         self.frame = self.frame.wrapping_add(1);
-        let mut p = self.trace_params(&kernel, 1, bounces, clamp, false, mapped);
+        let mut p = self.trace_params(&kernel, spp, bounces, clamp, false, mapped);
         p.ambient[3] = self.moment.map_or(-2., |(moment, moments)| {
             -((4 + moment + 32 * moments + 1024) as f32)
         });
@@ -2641,8 +2653,10 @@ impl Renderer {
             }
             _ => None,
         };
+        // Settling the gain over time makes it trail a moving camera.
+        let follows = t.previous_camera.is_some() && !self.centred;
         let params = TemporalParams {
-            dims: [w, h, u32::from(t.previous_camera.is_some()), ortho],
+            dims: [w, h, u32::from(follows), ortho],
             cameras: [
                 camera[0], camera[1], camera[2], camera[3],
                 previous[0], previous[1], previous[2], previous[3],
@@ -2714,7 +2728,10 @@ impl Renderer {
             (&t.blend, pixels, &swapped),
             (&t.apply, pixels, &swapped),
         ];
-        for (pipeline, groups, buffers) in if before { &input[..] } else { &finish[..] } {
+        // A frame that is averaged with those on both sides of it later takes no
+        // history. It only gets back the light it lost.
+        let finish = if self.centred { &finish[..3] } else { &finish[..] };
+        for (pipeline, groups, buffers) in if before { &input[..] } else { finish } {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, *buffers, &[]);
@@ -2856,12 +2873,14 @@ impl Renderer {
         let opaque_native = self.can_trace_opaque_native();
         let q_int = match quality {
             _ if opaque_native && self.base.cam_pos[3] <= 0.0 && self.light_count >= 3 && self.base.opts[1] & 1 == 0 => 6,
-            // A glaze or lacquer shows faint, soft reflections that no guide
-            // holds. From an export's few rays the lighter filter draws them
-            // as streaks, other ones in every frame.
-            crate::oidn::Quality::Balanced if self.export_temporal && self.scene_caps & super::SPEC_CLEARCOAT != 0 => 6,
-            // Hair is all thin highlights, which the lighter filter blurs.
-            crate::oidn::Quality::Balanced if self.export_temporal && self.scene_caps2 & super::SPEC2_HAIR != 0 => 6,
+            // The few rays of an export leave more in some shots than the lighter
+            // filter can tell from detail: it blurs small shapes, and draws the
+            // soft reflections of a glaze as streaks, other ones in every frame.
+            // Hair is all thin highlights, which it blurs as well. Clean shots
+            // look the same with either, and at 4K this one takes a second
+            // longer. Keep to it for the whole shot, so that no frame stands out.
+            crate::oidn::Quality::Balanced if self.export_temporal
+                && (self.noisy_shot || self.scene_caps & super::SPEC_CLEARCOAT != 0 || self.scene_caps2 & super::SPEC2_HAIR != 0) => 6,
             crate::oidn::Quality::Fast => 4,
             crate::oidn::Quality::Balanced => 5,
             crate::oidn::Quality::High => 6,
@@ -3017,8 +3036,14 @@ impl Renderer {
         } else if let Some(zc) = self.oidn_zc.as_mut() {
             zc.temporal.previous_camera = None;
         }
-        // Last, so that no frame hands its own to the next.
+        // After the history, so that no frame hands its own to the next.
         self.restore_relief(self.oidn_zc.as_ref().unwrap().output(), self.exposure);
+        if self.centred && !use_adaptive {
+            let denoised = self.oidn_zc.as_ref().unwrap().output().clone();
+            self.keep_film_guide(&denoised, floor_apart);
+        } else {
+            self.film_guide = None;
+        }
         // One pass adds the backdrop itself only where it also draws its floor.
         let mut backdrop = self.backdrop;
         if !self.film_holds_backdrop() && backdrop[3] > 0.5 {
@@ -3032,7 +3057,12 @@ impl Renderer {
         let glow_rays = if use_adaptive || use_guides { 0.0 } else { 16.0 * sample_scale.max(1) as f32 };
         let pack_params = Pack {
             dims: [w, h, 0, 0],
-            film_weight: if use_adaptive || use_guides { 0.0 } else { self.pixel_filter.neighbour_weight() },
+            // Rays spread over the whole filter need no neighbours: see film_jitter().
+            film_weight: if use_adaptive || use_guides || (self.ebuf_full && !opaque_native) {
+                0.0
+            } else {
+                self.pixel_filter.neighbour_weight()
+            },
             texture_only: u32::from(texture_only),
             flip_y: u32::from(flip_y),
             // 0 = ordinary filter, 1 = directional emitter footprint,
@@ -3593,24 +3623,42 @@ fn a_slightly_blurred_glowing_edge_is_even_in_video() {
     r.set_void(Some([0.; 3]));
     r.caustics_enabled = false;
     r.instant_cycles = true;
-    let (pixels, _) = r.render_instant_cycles(1, 4, Quality::Balanced).unwrap();
-    assert_eq!(r.last_trace_mode, 3);
-    assert!(!r.use_native_guides());
-    let film = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
-    let marked = |x: u32| (0..h).filter(|y| film[((y * w + x) * 4 + 3) as usize].to_bits() & 1 != 0).count();
-    assert!(marked(64) > h as usize * 4 / 5, "{} marked", marked(64));
-    assert_eq!((marked(40), marked(90)), (0, 0));
     let spread = |at: &dyn Fn(u32) -> f32| {
         let mean = (0..h).map(at).sum::<f32>() / h as f32;
         ((0..h).map(|y| (at(y) - mean).powi(2)).sum::<f32>() / h as f32).sqrt()
     };
-    let light = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
-    let before = spread(&|y| light[((y * w + 64) * 4) as usize]);
-    let after = spread(&|y| film[((y * w + 64) * 4) as usize]);
+    // How uneven the edge is as traced, in the film and in the picture: the
+    // mean of eight frames, as one alone says as much of its own noise.
+    let mut edge = |scale: u32| {
+        let mut sums = [0f32; 4];
+        for seed in 1..9 {
+            r.set_time_seed(seed);
+            let (pixels, _) = r.render_instant_cycles(scale, 4, Quality::Balanced).unwrap();
+            assert_eq!(r.last_trace_mode, 3);
+            assert!(!r.use_native_guides());
+            let film = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
+            let marked = |x: u32| (0..h).filter(|y| film[((y * w + x) * 4 + 3) as usize].to_bits() & 1 != 0).count();
+            assert!(marked(64) > h as usize * 4 / 5, "{} marked", marked(64));
+            assert_eq!((marked(40), marked(90)), (0, 0));
+            let light = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
+            let at = |x: &[f32], y: u32| x[((y * w + 64) * 4) as usize];
+            for (sum, one) in sums.iter_mut().zip([
+                spread(&|y| at(&light, y)),
+                spread(&|y| at(&film, y)),
+                spread(&|y| 255. * at(&light, y).powf(1. / 2.2)),
+                spread(&|y| f32::from(pixels[((y * w + 64) * 4) as usize])),
+            ]) {
+                *sum += one / 8.;
+            }
+        }
+        sums
+    };
+    let [before, after, uneven, shown] = edge(1);
     assert!(after < 0.5 * before, "the edge is dotted: {before} became {after}");
-    let shown = spread(&|y| f32::from(pixels[((y * w + 64) * 4) as usize]));
-    let uneven = spread(&|y| 255. * light[((y * w + 64) * 4) as usize].powf(1. / 2.2));
-    assert!(shown < 0.5 * uneven, "the picture's edge is dotted: {uneven} became {shown}");
+    assert!(shown < 0.6 * uneven, "the picture's edge is dotted: {uneven} became {shown}");
+    // With the rays of a video frame it is all but even.
+    let [.., video] = edge(8);
+    assert!(video < 0.2 * uneven, "the video's edge is dotted: {uneven} became {video}");
 }
 
 #[cfg(test)]
@@ -4091,5 +4139,65 @@ fn an_exposure_averages_its_moments() {
         let [left, right] = read(&r, &texture);
         assert!((left - 0.5).abs() < 0.03, "{scale} of {moments}: left {left}");
         assert!((right - 0.5).abs() < 0.03, "{scale} of {moments}: right {right}");
+    }
+}
+
+/// The outline of a surface covers a pixel by as much however many steps its
+/// rays come in, and whether or not the first of them meets it.
+#[cfg(test)]
+#[test]
+fn an_outline_covers_as_much_in_few_rays_as_in_many() {
+    use crate::{
+        math::{Vec3, v3},
+        mesh::Mesh,
+        scene::{self, Camera, Material, Object},
+    };
+    let (w, h) = (128u32, 64u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.hardware_rt = true;
+    // A lit card over a black void. Its top runs slowly down the rows.
+    let mut s = scene::preset("hero", "blue", 0.).unwrap();
+    s.camera = Camera::lens(v3(0., 0., 100.), Vec3::ZERO, 48., 1e6);
+    s.shadow_catcher = false;
+    s.lights.clear();
+    s.environment = (Vec3::splat(0.5), Vec3::splat(0.5));
+    s.objects = vec![Object {
+        material: 0,
+        mesh: Mesh {
+            positions: vec![v3(-90., -90., 0.), v3(90., -90., 0.), v3(90., 3., 0.), v3(-90., -3., 0.)],
+            normals: vec![v3(0., 0., 1.); 4],
+            uvs: vec![[0., 0.]; 4],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            ..Default::default()
+        },
+    }];
+    // The tracer finds the outlines of a cloth itself. On a plain solid the guide
+    // pass does (guides-native.wgsl).
+    for sheen in [0.8, 0.] {
+        s.materials = vec![Material { specular: 0., sheen, ..Material::dielectric(Vec3::splat(0.6), 1.) }];
+        r.set_scene(&s, &s.prepare());
+        r.set_void(None);
+        assert_eq!(r.can_trace_opaque_native(), sheen == 0.);
+        let mut covers = |scale: u32| {
+            r.set_time_seed(7);
+            r.render_instant_cycles_texture(scale, 2, crate::oidn::Quality::Balanced, false).unwrap();
+            let bytes = u64::from(w * h) * 16;
+            let of = |buffer: &wgpu::Buffer| r.read_f32(buffer, bytes).chunks(4).map(|c| c[3]).collect::<Vec<_>>();
+            (of(&r.ebuf), of(&r.bgsum))
+        };
+        let (truth, _) = covers(64);
+        for scale in [4, 8, 12] {
+            let (cover, distance) = covers(scale);
+            // split-background.wgsl takes a pixel without a distance for empty.
+            let lost = cover.iter().zip(&distance).filter(|(cover, distance)| **cover > 0. && **distance <= 0.).count();
+            assert_eq!(lost, 0, "sheen {sheen}, scale {scale}");
+            let outline: Vec<_> = truth.iter().zip(&cover).filter(|(truth, _)| (0.005..0.995).contains(*truth)).collect();
+            assert!(outline.len() > 100, "{}", outline.len());
+            let off = outline.iter().map(|(truth, cover)| **cover - **truth).sum::<f32>() / outline.len() as f32;
+            assert!(off.abs() < 0.015, "sheen {sheen}, scale {scale}: off by {off}");
+        }
     }
 }

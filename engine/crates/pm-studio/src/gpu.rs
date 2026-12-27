@@ -15,11 +15,17 @@ mod photon_replay;
 mod solids;
 #[cfg(all(feature="oidn",target_os="macos"))]
 mod floor_light;
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+mod frame_doubt;
 mod focus;
 mod mirrors;
 #[cfg(any(feature = "metalfx", feature = "oidn"))]
 #[cfg(target_os = "macos")]
 mod motion;
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+mod window;
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+pub use window::FilmGuide;
 mod pass_times;
 #[cfg_attr(not(all(feature = "metalfx", target_os = "macos")), allow(dead_code))]
 mod caustic_watch;
@@ -2530,7 +2536,7 @@ pub struct Renderer {
     exposure_photons: f32,
     /// Bounces, clamp and caustic map of the native trace that did, for
     /// refine_native() to continue.
-    refine_noted: Option<(u32, u32, bool)>,
+    refine_noted: Option<(u32, u32, u32, bool)>,
     readback: wgpu::Buffer,
     f32_readback: std::cell::RefCell<Option<(u64, wgpu::Buffer)>>,
     scene_caps: u32,
@@ -2579,6 +2585,12 @@ pub struct Renderer {
     pub samples: u32,
     /// Completed Native dispatches since the last reset (for running-mean accumulation across reset=false continuations).
     native_steps: u32,
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    frame_doubt: Option<frame_doubt::Pass>,
+    /// Rays the moments of this frame each take besides the ones asked for.
+    more_rays: u32,
+    /// Whether a frame of this shot asked for more. See `reset_export_temporal`.
+    noisy_shot: bool,
     // Trace helpers restore caller settings before deferred MetalFX resolves.
     // Keep the mode that actually produced the current accumulation.
     last_trace_mode: u32,
@@ -2590,6 +2602,13 @@ pub struct Renderer {
     /// Stabilise consecutive native (OIDN) video export frames with
     /// reprojected history. See shaders/oidn-temporal.wgsl.
     pub export_temporal: bool,
+    /// This video frame is averaged with the ones on either side of it later,
+    /// so it keeps a [`FilmGuide`] and takes nothing from those before it.
+    pub centred: bool,
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    film_guide: Option<FilmGuide>,
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    window: Option<window::Window>,
     /// Trace photons for caustics (glass or polished metal in the scene; not Live).
     pub caustics: bool,
     sharp_caustics: bool,
@@ -2987,11 +3006,20 @@ impl Renderer {
             bounds: [0.0, 0.0, 0.0, 1.0],
             samples: 0,
             native_steps: 0,
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            frame_doubt: None,
+            more_rays: 0,
+            noisy_shot: false,
             last_trace_mode: 0,
             frame: 0,
             live: false,
             quality_temporal: false,
             export_temporal: false,
+            centred: false,
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            film_guide: None,
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            window: None,
             caustics: false,
             sharp_caustics: false,
             caustics_enabled: true,
@@ -6223,10 +6251,13 @@ impl Renderer {
                 || (kernel.opaque_native && !kernel.native_guides && !use_reservoirs
                     && self.base.cam_pos[3] == 0. && self.base.opts[3] == 0
                     && self.prepare_emitters()));
+        let asked = spp;
+        let mut spp = spp;
         let mut left = spp;
         let mut first = true;
         if reset {
             self.native_steps = 0;
+            self.more_rays = 0;
         }
         let mut staged = [0u8; PARAMS_RING_SLOTS * PARAMS_STRIDE as usize];
 
@@ -6316,16 +6347,18 @@ impl Renderer {
                         self.native_steps += 1;
                         // See refine.wgsl. Longer traces were asked for as they are,
                         // and haze costs far more to look at again than it gains.
-                        let doubt = note_doubt && spp <= 4 && use_rt && clear_air
+                        let doubt = note_doubt && asked <= 16 && use_rt && clear_air
                             && (reset || self.moment.is_some());
                         if doubt {
-                            self.refine_noted = Some((bounces, clamp, mapped));
+                            self.refine_noted = Some((spp, bounces, clamp, mapped));
                         }
                         match self.moment {
                             Some((moment, moments)) => {
                                 -((4 + moment + 32 * moments + 2048 * u32::from(doubt) + 4096 * (self.native_steps - 1)) as f32)
                             }
-                            None if doubt => -1.,
+                            None if doubt && self.native_steps == 1 => -1.,
+                            // As the one moment of an exposure, which counts its steps.
+                            None if doubt => -((4 + 32 + 2048 + 4096 * (self.native_steps - 1)) as f32),
                             None => s,
                         }
                     }
@@ -6355,12 +6388,18 @@ impl Renderer {
             }
 
             let group = self.trace_group().clone();
+            let before = self.timings.gi_history_available;
             let reservoirs = use_reservoirs.then(|| {
                 self.reservoir_group(
                     mode_opt, kernel.di, kernel.gi,
                     resampling::IndirectTransport { bounces, clamp, photons: mapped },
                 )
             });
+            // Later steps of a frame go on from its own first one. Only that
+            // one tells whether the frame before left anything.
+            if mode_opt == 3 && !first {
+                self.timings.gi_history_available = before;
+            }
             let mut enc = self.device.create_command_encoder(&Default::default());
             for (slot, &(use_compact, rebuild)) in steps.iter().enumerate() {
                 if steps.len() > 1 {
@@ -6395,6 +6434,16 @@ impl Renderer {
             if mode_opt == 0 && adaptive && reset && first {
                 self.classify_edges();
             }
+            // The first rays of a video frame tell how many it needs.
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            if first && mode_opt == 3 && self.refine_noted.is_some() {
+                if reset {
+                    self.more_rays = self.missing_rays(asked, self.moment.map_or(1, |(_, moments)| moments));
+                    self.noisy_shot |= self.more_rays > 0;
+                }
+                left += self.more_rays;
+                spp += self.more_rays;
+            }
             first = false;
             if !instant_detail && mode_opt == 0 && adaptive && self.samples >= min_samples && self.samples % 32 == 0 && left > 0 {
                 let probe=Instant::now();let maximum=self.max_sample_count();
@@ -6404,6 +6453,11 @@ impl Renderer {
         }
         if wait && !(step_timings || progress.is_some() || budget_ms > 0) {
             self.wait();
+        }
+        // Once a frame has this many rays everywhere, a second look at some of it
+        // brings less than it costs.
+        if self.refine_noted.is_some() && self.more_rays >= 3 * asked {
+            self.refine_noted = None;
         }
         if let Some(progress)=progress { let _=progress(spp-left,spp); }
         let elapsed=start.elapsed().as_secs_f64()*1000.;

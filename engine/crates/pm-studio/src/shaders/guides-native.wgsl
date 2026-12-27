@@ -223,7 +223,7 @@ fn guides_native(
   // How blurred the nearest surface is. Below nothing where no ray meets any, which
   // the tracer's may have: cover_empty() then goes by what is around.
   var lens_blur = -1e-3;
-  var nearest = BIG;
+  var shallowest = BIG;
   var first_obj = 0u;
   var first_n = vec3f(0.0);
   var albedo_min = vec3f(1e9);
@@ -233,6 +233,7 @@ fn guides_native(
   var normal_min_dot = 1.0;
   var obj_mixed = false;
   var taken = 0u;
+  var nearest = BIG;
 
   // Phase 1: 8 stratified Blackman-Harris + DoF rays for every in-bounds pixel.
   let init_count = min(8u, max_count);
@@ -250,8 +251,9 @@ fn guides_native(
       if (hit.tri >= 0 && hit.t <= tf) {
         let depth = dot(ro - P.cam_pos.xyz, P.cam_fwd.xyz) + hit.t * dot(rd, P.cam_fwd.xyz);
         let blur = blur_radius_pixels(depth);
-        if (depth < nearest) { nearest = depth; lens_blur = blur; }
+        if (depth < shallowest) { shallowest = depth; lens_blur = blur; }
         hits += 1.0;
+        nearest = min(nearest, hit.t);
         let sf = guide_surface(hit, rd, blur);
         base = sf.albedo;
         n = sf.normal;
@@ -317,8 +319,9 @@ fn guides_native(
     if (hit.tri >= 0 && hit.t <= tf) {
       let depth = dot(ro - P.cam_pos.xyz, P.cam_fwd.xyz) + hit.t * dot(rd, P.cam_fwd.xyz);
       let blur = blur_radius_pixels(depth);
-      if (depth < nearest) { nearest = depth; lens_blur = blur; }
+      if (depth < shallowest) { shallowest = depth; lens_blur = blur; }
       hits += 1.0;
+      nearest = min(nearest, hit.t);
       let sf = guide_surface(hit, rd, blur);
       base = sf.albedo;
       n = sf.normal;
@@ -353,7 +356,11 @@ fn guides_native(
     let drawn = defocused_emit * inv_n * P.env_zenith.w;
     ebuf[w*h+idx] = vec4f(drawn.xy, smoothstep(0.35, 1.6, lens_blur), drawn.z);
   }
-  bgsum[idx] = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), bgsum[idx].w);
+  // Where the few traced rays all passed an outline by, one of these did not:
+  // without a distance split-background.wgsl would take the pixel for empty.
+  var distance_away = bgsum[idx].w;
+  if (hits > 0.0 && !(distance_away > 0.0)) { distance_away = bitcast<f32>(bitcast<u32>(nearest) & ~1u); }
+  bgsum[idx] = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), distance_away);
   gbuf[idx] = vec4f(safe_normalize(normal_sum), lens_blur * max(1., P.iris.w));
   ebuf[idx] = vec4f(emit_sum * inv_n * P.env_zenith.w, cov);
 }
