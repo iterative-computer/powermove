@@ -263,6 +263,13 @@ var<private> path_sample: u32;
 var<private> exposure_moment: u32 = 0u;
 var<private> exposure_moments: u32 = 1u;
 fn sequence_index() -> u32 { return cur_sample_idx * exposure_moments + exposure_moment; }
+// A native frame has points of its own: stepping the same ones on from frame to
+// frame would leave much the same noise in each, and the frames beside this one
+// could neither average it out nor tell it from detail (window.wgsl). Which
+// frame, never 0, and how many steps of it came before.
+var<private> frame_turn: u32 = 0u;
+var<private> frame_steps: u32 = 0u;
+fn qmc_pixel() -> u32 { return cur_pixel_idx ^ frame_turn; }
 var<private> sample_material: u32;
 // The instance and material this path sees directly, plus one; 0: nothing.
 var<private> seen_surface: vec2u;
@@ -324,6 +331,7 @@ fn metalfx_jitter(frame: u32) -> vec2f {
 // Integer wrap retains the low bits on long sequences.
 fn qmc_index() -> u32 {
   let stride = select(max(6u, P.dims.w), 128u, mode() == 3u);
+  if (frame_turn != 0u) { return frame_steps * stride + sequence_index(); }
   return (P.dims.z - exposure_moment - 1u) * stride + sequence_index();
 }
 fn qmc_point(pixel: u32, stream: u32, k: u32) -> vec2f {
@@ -336,10 +344,10 @@ fn qmc_point(pixel: u32, stream: u32, k: u32) -> vec2f {
   return vec2f(point >> vec2u(8u)) * (1. / 16777216.);
 }
 fn qmc_rnd2(stream: u32) -> vec2f {
-  return qmc_point(cur_pixel_idx, stream, qmc_index());
+  return qmc_point(qmc_pixel(), stream, qmc_index());
 }
 fn qmc_rnd1(stream: u32) -> f32 {
-  let shift = pcg(cur_pixel_idx ^ (stream * 0x9e3779b9u + 0x6c62272eu));
+  let shift = pcg(qmc_pixel() ^ (stream * 0x9e3779b9u + 0x6c62272eu));
   return f32((shift + qmc_index() * 0x9e3779b9u) >> 8u) * (1. / 16777216.);
 }
 // In a progressive render path_sample is the per-pixel sample count.
@@ -4080,7 +4088,7 @@ fn catcher_light(p: vec3f, light: Light, index: u32) -> vec2f {
   var count = 4u;
   var k = 0u;
   while (k < count) {
-    let s = sample_light_uv(light, p, qmc_point(cur_pixel_idx, 5u + index, first + k));
+    let s = sample_light_uv(light, p, qmc_point(qmc_pixel(), 5u + index, first + k));
     k++;
     if (s.pdf > 0.) {
       let e = max(dot(n, s.dir), 0.) * dot(s.radiance, luma) / s.pdf;
@@ -5228,8 +5236,8 @@ fn kept_light(kept: Kept, p: vec3f, m: Material) -> vec3f {
 }
 // A direction the path could leave in, as path_core() picks one.
 fn lobe_try(n: vec3f, v: vec3f, m: Material, w: Lobes, k: u32) -> vec3f {
-  let pick = f32((pcg(cur_pixel_idx ^ 0x3c6ef372u) + k * 0x9e3779b9u) >> 8u) * (1. / 16777216.);
-  let u = qmc_point(cur_pixel_idx, 0x1f83d9abu, k);
+  let pick = f32((pcg(qmc_pixel() ^ 0x3c6ef372u) + k * 0x9e3779b9u) >> 8u) * (1. / 16777216.);
+  let u = qmc_point(qmc_pixel(), 0x1f83d9abu, k);
   if (pick < w.coat) {
     let tb = basis(shading.coat_normal);
     return reflect(-v, tb * sample_vndf(transpose(tb) * v, m.spec.z * m.spec.z, u));
@@ -5301,14 +5309,14 @@ fn direct_light(p: vec3f, n: vec3f, ng: vec3f, v: vec3f, m: Material, w: Lobes) 
       }
       next += step;
       let l = light_at(lamp);
-      let s = surface_light(l, p, qmc_point(cur_pixel_idx, 5u + lamp, first * LAMP_TRIES + k), n, v, m, w);
+      let s = surface_light(l, p, qmc_point(qmc_pixel(), 5u + lamp, first * LAMP_TRIES + k), n, v, m, w);
       alone = shadowless(l);
       if (lamp_odds[lamp] > 0.) { pdf = s.pdf; }
       dir = s.dir;
       dist = s.dist;
       light = s.radiance * (step / max(lamp_odds[lamp], 1e-30));
     } else if (k < lobe_from) {
-      let s = sample_environment_at(qmc_point(cur_pixel_idx, 0x2e9f6a41u, first * sky_tries() + k - sky_from));
+      let s = sample_environment_at(qmc_point(qmc_pixel(), 0x2e9f6a41u, first * sky_tries() + k - sky_from));
       dir = s.d;
       pdf = s.pdf;
       light = environment(s.d) * (1. / f32(sky_tries()));
@@ -6969,6 +6977,12 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   if (mode() == 3u) { first_sample = 128u * select(shutter.steps, 1u, shutter.second); }
   exposure_moment = shutter.moment;
   exposure_moments = shutter.moments;
+  if (mode() == 3u) {
+    // Each step is a frame to P.dims.z, and a second look has a turn of its own.
+    let before = select(shutter.steps, shutter.moment, shutter.second);
+    frame_turn = pcg(P.dims.z - before) | 1u;
+    frame_steps = before - shutter.moment;
+  }
   hit_aniso = false;
   glow_start();
   var i = 0u;
