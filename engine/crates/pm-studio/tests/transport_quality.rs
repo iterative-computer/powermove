@@ -1368,20 +1368,28 @@ fn distant_panel_photons_preserve_unfocused_irradiance() {
 }
 
 #[test]
-fn receiver_inside_a_sphere_light_sees_the_entire_shell() {
-    // The light centre is below the sheet. The upper hemisphere is still
-    // lit uniformly, so radiance = diffuse albedo times shell radiance.
+fn a_ball_light_leaves_no_edge_where_it_cuts_a_surface() {
+    // The ball reaches through the sheet. Seen from the sheet it fills half of
+    // all directions at its rim, and shrinks towards its centre inside.
     let mut s = receiver();
-    s.extra_lights = vec![GpuLight::sphere(v3(0., -1., 0.), 10., Vec3::splat(1.))];
-    let mut r = Renderer::new(48, 32).expect("GPU");
+    let (height, radius) = (0.15, 0.3);
+    s.extra_lights = vec![GpuLight::sphere(v3(0., height, 0.), radius, Vec3::splat(1.))];
+    s.camera = Camera::lens(v3(0., 2., 0.02), Vec3::ZERO, 60., 0.);
+    let mut r = Renderer::new(96, 64).expect("GPU");
     r.set_scene(&s, &s.prepare());
-    r.trace(64, 3, true, 64);
+    r.trace(512, 3, true, 64);
     let pixels = r.linear_beauty();
-    let mean = (12..24)
-        .flat_map(|y| (8..40).map(move |x| (y * 48 + x) * 4))
-        .map(|i| pixels[i])
-        .sum::<f32>() / (12. * 32.);
-    assert!((mean - 0.7).abs() < 0.02, "inside light radiance {mean}");
+    let row = |x: usize| (30..34).map(|y| pixels[(y * 96 + x) * 4]).sum::<f32>() / 4.;
+    let row: Vec<f32> = (8..88).map(row).collect();
+    let middle = row[39..41].iter().sum::<f32>() / 2.;
+    let brightest = row.iter().copied().fold(0., f32::max);
+    let step = row.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f32::max);
+    println!("ball light through a sheet: {middle:.3} in the middle, {brightest:.3} at most, steps of {step:.3}; {row:.2?}");
+    // Straight above: the sine of the lit cone is height over radius.
+    let expected = 0.7 * (height / radius).powi(2);
+    assert!((middle - expected).abs() < 0.03, "{middle} under the middle of the ball, not {expected}");
+    assert!(brightest > 1.8 * middle, "the ball lights the sheet around it with {brightest} at most");
+    assert!(step < 0.08, "the light jumps by {step} from one pixel to the next");
 }
 
 #[test]

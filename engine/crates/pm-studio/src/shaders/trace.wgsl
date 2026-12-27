@@ -1953,8 +1953,13 @@ fn one_minus_cos(s2: f32) -> f32 {
   return 1.0 - sqrt(max(0.0, 1.0 - s2));
 }
 
-fn sphere_t(ro: vec3f, rd: vec3f, c: vec3f, r: f32) -> f32 {
+// A glowing ball shines outwards. Something inside it, such as the cord a bulb
+// hangs from, sees the ball shrink away towards its centre as it goes deeper:
+// from half of all directions at the surface, as from outside, down to none.
+// sphere_cone() is the same rule for the lit directions.
+fn sphere_t(ro: vec3f, rd: vec3f, c: vec3f, radius: f32) -> f32 {
   let oc = ro - c;
+  let r = min(radius, dot(oc, oc) / max(radius, 1e-20));
   let b = dot(oc, rd);
   // Closest approach avoids subtracting two squared scene distances
   // when a small, distant lamp occupies a fraction of a pixel.
@@ -2211,12 +2216,13 @@ fn incident_light(l: Light, p: vec3f, rd: vec3f, t: f32) -> vec3f {
 
 // Solid-angle pdf of sampling the direction `rd` (which reaches the light
 // at distance t) with light sampling, before dividing by the light count.
-// A shading point inside a luminous shell sees every direction. Use
-// the same solid angle for explicit samples and BSDF-hit MIS weights.
+// Use the same solid angle for explicit samples and BSDF-hit MIS weights,
+// also for a shading point inside the ball (see sphere_t).
 fn sphere_cone(radius: f32, distance_squared: f32) -> f32 {
   let r2 = radius * radius;
-  if (distance_squared < r2) { return 2.; }
-  return one_minus_cos(min(r2 / max(distance_squared, 1e-20), 1.));
+  // At the very centre a sliver is left, so that no density is infinite.
+  let near = max(distance_squared, r2 * 1e-6);
+  return one_minus_cos(min(r2, near) / max(max(r2, near), 1e-20));
 }
 
 // As in Cycles' spherical spotlight sampler, the lit directions lie in
@@ -2224,7 +2230,7 @@ fn sphere_cone(radius: f32, distance_squared: f32) -> f32 {
 // Use the same solid angle for a BSDF hit. The spot axis points towards
 // the source and light_emit tests its original (possibly non-unit) length.
 fn bulb_cone(l: Light, disk: f32) -> f32 {
-  if (light_kind(l) != 2u || disk > 1. || l.v.w <= 0.) { return disk; }
+  if (light_kind(l) != 2u || l.v.w <= 0.) { return disk; }
   let edge = l.v.w * inverseSqrt(max(dot(l.v.xyz, l.v.xyz), 1e-20));
   // Include the rim even when a dot product rounds up by a few ulps.
   return min(disk, max(0., 1. - edge) + 1e-6);
@@ -2324,7 +2330,7 @@ fn sample_light_proposal(l: Light, p: vec3f, u: vec2f, proposal: PanelGlint) -> 
   let omc = bulb_cone(l, disk);
   var axis = vec3f(0., 1., 0.);
   if (omc < disk) { axis = normalize(l.v.xyz); }
-  else if (disk < 2.) { axis = d * inverseSqrt(max(dist2, 1e-20)); }
+  else { axis = d * inverseSqrt(max(dist2, 1e-20)); }
   let dir = cone_dir(axis, omc, u);
   let t = sphere_t(p, dir, l.pos.xyz, l.u.x);
   // A beam sample can miss the actual bulb. Such a direction carries no
@@ -7013,6 +7019,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   // How many samples refine.wgsl asked for, in a second look.
   let shutter = exposure();
   let refine = select(0u, u32(accum[idx].w * 0.25), shutter.second);
+  // A listed tile can hold pixels that keep what they have.
+  if (shutter.second && refine == 0u) { return; }
   // Samples to take for each one: more, where aiming would have calmed them.
   var each = 1.;
   if (mode() == 3u && (watch_flags() & 4u) != 0u) {
