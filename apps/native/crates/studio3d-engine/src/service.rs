@@ -586,7 +586,7 @@ impl StudioService {
     pub fn lay_over(
         &mut self,
         now: (&wgpu::Texture, &pm_studio::gpu::FilmGuide),
-        beside: [(&wgpu::Texture, &pm_studio::gpu::FilmGuide); 2],
+        beside: [Option<(&wgpu::Texture, &pm_studio::gpu::FilmGuide)>; 2],
         bottom_up: bool,
     ) -> Option<wgpu::Texture> {
         self.renderer.as_mut()?.lay_over(now, beside, bottom_up)
@@ -1671,7 +1671,7 @@ impl StudioService {
             } else {
                 features.native_scale(q.max_samples)
             };
-            let scale = if sequence_export { scale * q.video_passes() * self.frames_worth() } else { scale };
+            let scale = if sequence_export { q.video_scale(scale) * self.frames_worth() } else { scale };
             // To tell what more rays would change.
             let scale = std::env::var("STUDIO_NATIVE_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(scale);
             // Cancellation is independent of convergence. Only presets get a

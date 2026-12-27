@@ -882,7 +882,7 @@ pub(super) struct ZeroCopyOidn {
     /// refine.wgsl: `gather`, `choose`, `finish`, `mark`, and the tiles counted.
     refine: [wgpu::ComputePipeline; 4],
     refine_layout: wgpu::BindGroupLayout,
-    refine_args: wgpu::Buffer,
+    pub(super) refine_args: wgpu::Buffer,
     prepare_params: wgpu::Buffer,
     pack_layout: wgpu::BindGroupLayout,
     pack_params: wgpu::Buffer,
@@ -1107,8 +1107,11 @@ impl ZeroCopyOidn {
         });
         let refine_args = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("refine tiles"),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            size: 32,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let refine = ["gather", "choose", "finish", "mark"].map(|entry| {
@@ -2316,7 +2319,7 @@ impl Renderer {
     /// refine.wgsl. Costs next to nothing where a frame is already clean.
     fn refine_native(&mut self) {
         let Some(noted) = self.refine_noted.take() else { return };
-        self.choose_refined();
+        self.choose_refined(noted.0);
         self.trace_refined(noted);
     }
 
@@ -2343,7 +2346,7 @@ impl Renderer {
     pub fn refine_exposure(&mut self, moment: u32, moments: u32) {
         let Some(noted) = self.refine_noted else { return };
         if moment == 0 {
-            self.choose_refined();
+            self.choose_refined(noted.0);
         }
         // Going back to an earlier moment does not ask for its photons again.
         // The last map stands in: it is a fraction of a frame away.
@@ -2363,14 +2366,17 @@ impl Renderer {
         Ok(result?.1.unwrap())
     }
 
-    fn choose_refined(&mut self) {
+    /// `spp`: how much longer than usual the first look was.
+    fn choose_refined(&mut self, spp: u32) {
         let (w, h) = (self.width, self.height);
         let zc = self.oidn_zc.as_ref().unwrap();
+        // Only a frame that goes on to the film window gets its detail back.
+        let most = if self.centred { 16. } else { 0. };
         let params = AdaptivePrepare {
             // Allow for up to 16 first-pass rays. Complete 16-point
             // patterns keep the subpixel coverage balanced on both paths.
             dims: [w, h, 16, (self.detail_samples.saturating_sub(16) / 16 * 24).min(48)],
-            backdrop: [0.; 4],
+            backdrop: [spp as f32, 2.5 / 255., 16. / 255., most],
             exposure: [0.004, 0.006, 0., 0.],
         };
         self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
@@ -2399,12 +2405,12 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
     }
 
-    fn trace_refined(&mut self, (bounces, clamp, mapped): (u32, u32, bool)) {
+    fn trace_refined(&mut self, (spp, bounces, clamp, mapped): (u32, u32, u32, bool)) {
         let cycles = std::mem::replace(&mut self.instant_cycles, true);
         let live = std::mem::replace(&mut self.live, false);
         let kernel = self.prepare_trace(3, self.uses_photons(false), bounces, false);
         self.frame = self.frame.wrapping_add(1);
-        let mut p = self.trace_params(&kernel, 1, bounces, clamp, false, mapped);
+        let mut p = self.trace_params(&kernel, spp, bounces, clamp, false, mapped);
         p.ambient[3] = self.moment.map_or(-2., |(moment, moments)| {
             -((4 + moment + 32 * moments + 1024) as f32)
         });
@@ -2986,14 +2992,14 @@ impl Renderer {
         } else if let Some(zc) = self.oidn_zc.as_mut() {
             zc.temporal.previous_camera = None;
         }
+        // After the history, so that no frame hands its own to the next.
+        self.restore_relief(self.oidn_zc.as_ref().unwrap().output(), self.exposure);
         if self.centred && !use_adaptive {
             let denoised = self.oidn_zc.as_ref().unwrap().output().clone();
-            self.keep_film_guide(&denoised);
+            self.keep_film_guide(&denoised, floor_apart);
         } else {
             self.film_guide = None;
         }
-        // Last, so that no frame hands its own to the next.
-        self.restore_relief(self.oidn_zc.as_ref().unwrap().output(), self.exposure);
         // One pass adds the backdrop itself only where it also draws its floor.
         let mut backdrop = self.backdrop;
         if !self.film_holds_backdrop() && backdrop[3] > 0.5 {

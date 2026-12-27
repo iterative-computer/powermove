@@ -2522,7 +2522,7 @@ pub struct Renderer {
     exposure_photons: f32,
     /// Bounces, clamp and caustic map of the native trace that did, for
     /// refine_native() to continue.
-    refine_noted: Option<(u32, u32, bool)>,
+    refine_noted: Option<(u32, u32, u32, bool)>,
     readback: wgpu::Buffer,
     f32_readback: std::cell::RefCell<Option<(u64, wgpu::Buffer)>>,
     scene_caps: u32,
@@ -6320,16 +6320,18 @@ impl Renderer {
                         self.native_steps += 1;
                         // See refine.wgsl. Longer traces were asked for as they are,
                         // and haze costs far more to look at again than it gains.
-                        let doubt = note_doubt && spp <= 4 && use_rt && clear_air
+                        let doubt = note_doubt && spp <= 16 && use_rt && clear_air
                             && (reset || self.moment.is_some());
                         if doubt {
-                            self.refine_noted = Some((bounces, clamp, mapped));
+                            self.refine_noted = Some((spp, bounces, clamp, mapped));
                         }
                         match self.moment {
                             Some((moment, moments)) => {
                                 -((4 + moment + 32 * moments + 2048 * u32::from(doubt) + 4096 * (self.native_steps - 1)) as f32)
                             }
-                            None if doubt => -1.,
+                            None if doubt && self.native_steps == 1 => -1.,
+                            // As the one moment of an exposure, which counts its steps.
+                            None if doubt => -((4 + 32 + 2048 + 4096 * (self.native_steps - 1)) as f32),
                             None => s,
                         }
                     }

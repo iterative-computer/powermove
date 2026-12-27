@@ -1,10 +1,11 @@
 enable wgpu_ray_query;
 
 // What a finished video frame keeps for the frames beside it (window.wgsl):
-// how far each pixel's surface is, which object it belongs to, and how much
-// noise the denoiser took out of it.
+// how far each pixel's surface is, which object it belongs to, and what the
+// denoiser took out of it. That is mostly noise, but fine detail goes with it.
+// display-tone.wgsl comes first.
 struct Guide {
-  dims: vec4u,        // width, height, 0, orthographic
+  dims: vec4u,        // width, height, partly covered pixels show a floor, orthographic
   pos: vec4f,
   fwd: vec4f,
   right: vec4f,       // w: horizontal tangent scale
@@ -16,10 +17,38 @@ struct Guide {
 @group(0) @binding(2) var<storage, read> raw: array<vec4f>;
 @group(0) @binding(3) var<storage, read> denoised: array<vec4f>;
 @group(0) @binding(4) var<storage, read> emission: array<vec4f>;
-@group(0) @binding(5) var<storage, read_write> kept: array<vec2u>;
+// detail: the change to the finished picture, as sRGB.
+struct Kept { distance: f32, object_noise: u32, detail: u32 }
+@group(0) @binding(5) var<storage, read_write> kept: array<Kept>;
 @group(0) @binding(6) var tlas: acceleration_structure;
-
 const LUM = vec3f(0.2126, 0.7152, 0.0722);
+
+fn display(light: vec3f) -> vec3f { return encode(clamp(neutral(light), vec3f(0.0), vec3f(1.0))); }
+
+// As detail_of() in window.wgsl reads it.
+fn pack_detail(c: vec3f) -> u32 {
+  let most = max(abs(c.x), max(abs(c.y), abs(c.z)));
+  if (!(most > 1e-4)) { return 0u; }
+  let e = clamp(i32(floor(log2(most))) + 1, -14, 16);
+  let q = bitcast<vec3u>(clamp(vec3i(round(c * exp2(f32(8 - e)))), vec3i(-255), vec3i(255))) & vec3u(511u);
+  return q.x | (q.y << 9u) | (q.z << 18u) | (u32(e + 15) << 27u);
+}
+
+// What the denoiser took out, as it would change the finished colour of what
+// the pixel shows, whatever part of the pixel that covers. Noise is
+// even around the truth only in linear light, so follow the slope of the
+// display curve rather than the curve.
+fn removed(i: u32) -> u32 {
+  let cover = clamp(emission[i].w, 0.0, 1.0);
+  if (cover < 0.001 || (cover < 1.0 && Q.dims.z != 0u)) { return 0u; }
+  let clean = max(denoised[i].xyz, vec3f(0.0));
+  let shown = (clean + emission[i].xyz) / cover;
+  let change = (raw[i].xyz - clean) / cover;
+  let most = max(abs(change.x), max(abs(change.y), abs(change.z)));
+  if (!(most > 0.0) || !(most < 1e20)) { return 0u; }
+  let step = min(0.02 * (dot(shown, LUM) + 0.002) / most, 1.0);
+  return pack_detail((display(max(shown + change * step, vec3f(0.0))) - display(shown)) / step);
+}
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) g: vec3u) {
@@ -27,7 +56,7 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   let i = g.y * Q.dims.x + g.x;
   let distance = guide[i].w;
   if (distance <= 0.0 || !(distance < 1e20)) {
-    kept[i] = vec2u(bitcast<u32>(-1.0), 0u);
+    kept[i] = Kept(-1.0, 0u, 0u);
     return;
   }
   var variance = 0.0;
@@ -58,5 +87,5 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   let hit = rayQueryGetCommittedIntersection(&rq);
   var object = 0xffffu;
   if (hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE) { object = min(hit.instance_index, 0xffffu); }
-  kept[i] = vec2u(bitcast<u32>(distance), object | (pack2x16float(vec2f(0.0, min(noise, 100.0))) & 0xffff0000u));
+  kept[i] = Kept(distance, object | (pack2x16float(vec2f(0.0, min(noise, 100.0))) & 0xffff0000u), removed(i));
 }

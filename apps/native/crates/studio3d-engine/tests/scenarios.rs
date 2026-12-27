@@ -836,9 +836,8 @@ fn export(source: &Source, salt: u32, frames: u32, w: u32, h: u32) -> Run {
             let kept = |i: usize| film[i].1.as_ref().map(|guide| (&film[i].0, guide));
             let now = f as usize - 1;
             picture = film[now].0.clone();
-            if now > 0
-                && let (Some(own), Some(before), Some(after)) = (kept(now), kept(now - 1), kept(now + 1))
-                && let Some(laid) = service.lay_over(own, [before, after], false)
+            if let Some(own) = kept(now)
+                && let Some(laid) = service.lay_over(own, [now.checked_sub(1).and_then(kept), kept(now + 1)], false)
             {
                 picture = laid;
             }

@@ -7267,7 +7267,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     var blend = 1.0 / (prev_steps + 1.0);
     if (refine > 0u) {
       prev_steps = 1.;
-      blend = n / (n * f32(shutter.moment + 1u) + 6.);
+      blend = n / (n * f32(shutter.moment + 1u) + 6. * f32(max(P.dims.w, 1u)));
     }
     // What refine.wgsl put beside the coverage stays until its last use.
     var beside = 0.;
@@ -7335,9 +7335,9 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       // Their edges alone must not change the lighting sample pattern.
       let detail = (mixed && all(em == vec3f(0.))) || fract(beside * .25) >= .5;
       // Independent moments: the error of their mean.
-      let before = prev_steps * floor(beside * .25) / 255.;
+      let before = prev_steps * floor(beside * .25) / 1020.;
       let joint = sqrt(before * before + doubt * doubt) / (prev_steps + 1.);
-      beside = select(0., 2., detail) + 4. * floor(min(joint, 1.) * 255.);
+      beside = select(0., 2., detail) + 4. * round(min(joint, 1.) * 1020.);
     }
     if (prev_steps > 0.0) {
       ebuf[idx] = mix(ebuf[idx], cur_ebuf, blend);

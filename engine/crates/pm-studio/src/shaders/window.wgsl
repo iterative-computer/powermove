@@ -6,6 +6,11 @@
 // turns, and a history of earlier frames alone trails behind it. Here one
 // frame lies on either side: what slides one way in the first slides the other
 // way in the second, and their mean stays where this frame has it.
+//
+// The denoiser also takes fine detail for noise: the texture of a metal, small
+// print, the rim of a lens. What it took out of each frame (window-guide.wgsl)
+// tells them apart: detail is the same in all three frames, and noise is not. Put
+// back what is most likely right (a Wiener filter).
 struct View {
   pos: vec4f,
   fwd: vec4f,
@@ -13,15 +18,18 @@ struct View {
   up: vec4f,          // w: vertical tangent scale
 }
 struct Window {
-  dims: vec4u,        // width, height, rows run bottom up, orthographic
-  k: vec4f,           // x: noise multiple kept, y: smallest band
+  dims: vec4u,        // width, height, flags: rows run bottom up, there is a frame
+                      // before, and one after, orthographic
+  k: vec4f,           // x: noise multiple kept, y: smallest band, z: how much
+                      // stronger than chance the frames must agree on detail
   views: array<View, 3>, // this frame's, the one before, the one after
 }
 struct Move { x: vec4f, y: vec4f, z: vec4f }
+struct Kept { distance: f32, object_noise: u32, detail: u32 }
 @group(0) @binding(0) var<uniform> Q: Window;
-@group(0) @binding(1) var<storage, read> now: array<vec2u>;
-@group(0) @binding(2) var<storage, read> before: array<vec2u>;
-@group(0) @binding(3) var<storage, read> after: array<vec2u>;
+@group(0) @binding(1) var<storage, read> now: array<Kept>;
+@group(0) @binding(2) var<storage, read> before: array<Kept>;
+@group(0) @binding(3) var<storage, read> after: array<Kept>;
 // Change of placement of each instance from this frame to the one before, and
 // then to the one after, relative to the eye. One empty entry: nothing moved.
 @group(0) @binding(4) var<storage, read> moves: array<Move>;
@@ -29,8 +37,37 @@ struct Move { x: vec4f, y: vec4f, z: vec4f }
 @group(0) @binding(6) var picture_before: texture_2d<f32>;
 @group(0) @binding(7) var picture_after: texture_2d<f32>;
 @group(0) @binding(8) var result: texture_storage_2d<rgba8unorm, write>;
+// The averaged picture, and what was taken out of each frame at this pixel.
+struct Laid { rg: u32, ba: u32, detail: array<u32, 3> }
+@group(0) @binding(9) var<storage, read_write> laid: array<Laid>;
+// For every TILE x TILE pixels, in the finest detail (x) and the rest (y), what
+// the denoiser took from the luminance, squared: in this frame, in this frame
+// times beside it, the square of that, and beside it. Then how many pixels tell,
+// and how many of them both.
+struct Tile { own: vec2f, agreed: vec2f, spread: vec2f, beside: vec2f, count: vec2f }
+@group(0) @binding(10) var<storage, read_write> tiles: array<Tile>;
+@group(0) @binding(11) var<storage, read_write> around: array<Tile>;
+const LUM = vec3f(0.2126, 0.7152, 0.0722);
 
-fn row(y: i32) -> i32 { return select(y, i32(Q.dims.y) - 1 - y, Q.dims.z != 0u); }
+const TILE = 4u;
+// No detail here: the frame does not show this surface.
+const HIDDEN = 0x400u;
+
+// Signed 9 bits each and a power of two for the three. Cutting off what is far
+// too bright would leave the darkness around it in every frame, for detail.
+fn detail_of(q: u32) -> vec3f {
+  let v = bitcast<i32>(q);
+  return vec3f(f32(extractBits(v, 0u, 9u)), f32(extractBits(v, 9u, 9u)), f32(extractBits(v, 18u, 9u))) * exp2(f32(q >> 27u) - 23.0);
+}
+fn pack_detail(c: vec3f) -> u32 {
+  let most = max(abs(c.x), max(abs(c.y), abs(c.z)));
+  if (!(most > 1e-4)) { return 0u; }
+  let e = clamp(i32(floor(log2(most))) + 1, -14, 16);
+  let q = bitcast<vec3u>(clamp(vec3i(round(c * exp2(f32(8 - e)))), vec3i(-255), vec3i(255))) & vec3u(511u);
+  return q.x | (q.y << 9u) | (q.z << 18u) | (u32(e + 15) << 27u);
+}
+
+fn row(y: i32) -> i32 { return select(y, i32(Q.dims.y) - 1 - y, (Q.dims.z & 1u) != 0u); }
 
 fn shown(side: u32, p: vec2i) -> vec4f {
   let q = vec2i(p.x, row(p.y));
@@ -40,8 +77,8 @@ fn shown(side: u32, p: vec2i) -> vec4f {
 
 fn depth(side: u32, p: vec2i) -> f32 {
   let i = u32(p.y) * Q.dims.x + u32(p.x);
-  if (side == 1u) { return bitcast<f32>(before[i].x); }
-  return bitcast<f32>(after[i].x);
+  if (side == 1u) { return before[i].distance; }
+  return after[i].distance;
 }
 
 fn catmull_rom(t: f32) -> vec4f {
@@ -55,11 +92,18 @@ fn catmull_rom(t: f32) -> vec4f {
   );
 }
 
-struct Found { color: vec4f, ok: bool }
+fn taken(side: u32, p: vec2i) -> vec3f {
+  let i = u32(p.y) * Q.dims.x + u32(p.x);
+  if (side == 1u) { return detail_of(before[i].detail); }
+  return detail_of(after[i].detail);
+}
+
+struct Found { color: vec4f, detail: vec3f, ok: bool }
 
 // The surface at `point` as the frame on that side shows it.
 fn look(side: u32, point: vec3f, object: u32) -> Found {
   var none: Found;
+  if ((Q.dims.z & (1u << side)) == 0u) { return none; }
   var p = point;
   let count = arrayLength(&moves) / 2u;
   if (count > 0u) {
@@ -97,22 +141,26 @@ fn look(side: u32, point: vec3f, object: u32) -> Found {
   let wx = catmull_rom(f.x);
   let wy = catmull_rom(f.y);
   var sum = vec4f(0.0);
+  var detail = vec3f(0.0);
   for (var k = 0; k < 16; k++) {
     let q = clamp(base + vec2i(k % 4, k / 4) - 1, vec2i(0), last);
-    sum += shown(side, q) * (wx[k % 4] * wy[k / 4]);
+    let w = wx[k % 4] * wy[k / 4];
+    sum += shown(side, q) * w;
+    detail += taken(side, q) * w;
   }
-  return Found(clamp(sum, vec4f(0.0), vec4f(1.0)), true);
+  return Found(clamp(sum, vec4f(0.0), vec4f(1.0)), detail, true);
 }
 
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) g: vec3u) {
+fn lay(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= Q.dims.xy)) { return; }
   let at = vec2i(vec2u(g.x, u32(row(i32(g.y)))));
   let own = textureLoad(picture, at, 0);
-  let kept = now[g.y * Q.dims.x + g.x];
-  let distance = bitcast<f32>(kept.x);
+  let index = g.y * Q.dims.x + g.x;
+  let kept = now[index];
   var out = own;
-  if (distance > 0.0) {
+  var detail = array<u32, 3>(kept.detail, HIDDEN, HIDDEN);
+  if (kept.distance > 0.0) {
     let view = Q.views[0];
     let ndc = (vec2f(g.xy) + 0.5) / vec2f(Q.dims.xy) * 2.0 - 1.0;
     let across = view.right.xyz * ndc.x * view.right.w - view.up.xyz * ndc.y * view.up.w;
@@ -122,15 +170,17 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
       origin += across;
       direction = view.fwd.xyz;
     }
-    let point = origin + direction * distance;
-    let object = kept.y & 0xffffu;
+    let point = origin + direction * kept.distance;
+    let object = kept.object_noise & 0xffffu;
     let a = look(1u, point, object);
     let b = look(2u, point, object);
+    if (a.ok) { detail[1] = pack_detail(a.detail); }
+    if (b.ok) { detail[2] = pack_detail(b.detail); }
     // One side alone would trail, or run ahead.
     if (a.ok && b.ok) {
       // Only what may be noise is averaged. A picture on a screen or a clear
       // reflection has none, and may change as it likes.
-      let noise = unpack2x16float(kept.y).y;
+      let noise = unpack2x16float(kept.object_noise).y;
       let light = dot(own.xyz, vec3f(0.2126, 0.7152, 0.0722));
       let band = Q.k.x * noise * light / 2.2 + Q.k.y;
       let change = (a.color + b.color) * 0.5 - own;
@@ -140,5 +190,137 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
       out = own + change * ((2.0 / 3.0) * (1.0 - smoothstep(1.0, 2.0, most / band)));
     }
   }
-  textureStore(result, at, clamp(out, vec4f(0.0), vec4f(1.0)));
+  laid[index] = Laid(pack2x16float(out.xy), pack2x16float(out.zw), detail);
+}
+
+// Of this frame, and the mean of those beside it that show the same.
+struct Taken { fine: array<vec3f, 2>, rest: array<vec3f, 2>, beside: bool }
+
+// What was taken out at a pixel, split in the finest detail and the rest.
+fn split(p: vec2i) -> Taken {
+  var t: Taken;
+  let own = laid[u32(p.y) * Q.dims.x + u32(p.x)].detail;
+  var sums = array<vec3f, 3>();
+  var counts = vec3f(0.0);
+  let last = vec2i(Q.dims.xy) - 1;
+  for (var k = 0; k < 9; k++) {
+    let q = clamp(p + vec2i(k % 3, k / 3) - 1, vec2i(0), last);
+    let there = laid[u32(q.y) * Q.dims.x + u32(q.x)].detail;
+    for (var i = 0; i < 3; i++) {
+      if (there[i] == HIDDEN) { continue; }
+      sums[i] += detail_of(there[i]);
+      counts[i] += 1.0;
+    }
+  }
+  t.rest[0] = sums[0] / max(counts[0], 1.0);
+  t.fine[0] = detail_of(own[0]) - t.rest[0];
+  var n = 0.0;
+  for (var i = 1; i < 3; i++) {
+    if (own[i] == HIDDEN) { continue; }
+    let rest = sums[i] / counts[i];
+    t.rest[1] += rest;
+    t.fine[1] += detail_of(own[i]) - rest;
+    n += 1.0;
+  }
+  t.beside = n > 0.0;
+  t.rest[1] /= max(n, 1.0);
+  t.fine[1] /= max(n, 1.0);
+  return t;
+}
+
+@compute @workgroup_size(8, 8)
+fn compare(@builtin(global_invocation_id) g: vec3u) {
+  let size = (Q.dims.xy + TILE - 1u) / TILE;
+  if (any(g.xy >= size)) { return; }
+  var tile: Tile;
+  for (var k = 0u; k < TILE * TILE; k++) {
+    let p = g.xy * TILE + vec2u(k % TILE, k / TILE);
+    if (any(p >= Q.dims.xy)) { continue; }
+    let t = split(vec2i(p));
+    let own = vec2f(dot(t.fine[0], LUM), dot(t.rest[0], LUM));
+    tile.own += own * own;
+    tile.count.x += 1.0;
+    if (t.beside) {
+      let beside = vec2f(dot(t.fine[1], LUM), dot(t.rest[1], LUM));
+      tile.agreed += own * beside;
+      tile.spread += own * beside * own * beside;
+      tile.beside += beside * beside;
+      tile.count.y += 1.0;
+    }
+  }
+  tiles[g.y * size.x + g.x] = tile;
+}
+
+@compute @workgroup_size(8, 8)
+fn gather(@builtin(global_invocation_id) g: vec3u) {
+  let size = (Q.dims.xy + TILE - 1u) / TILE;
+  if (any(g.xy >= size)) { return; }
+  var sum: Tile;
+  for (var y = -2; y <= 2; y++) {
+    for (var x = -2; x <= 2; x++) {
+      let q = vec2i(g.xy) + vec2i(x, y);
+      if (any(q < vec2i(0)) || any(q >= vec2i(size))) { continue; }
+      let there = tiles[u32(q.y) * size.x + u32(q.x)];
+      let w = f32((3 - abs(x)) * (3 - abs(y)));
+      sum.own += w * there.own;
+      sum.agreed += w * there.agreed;
+      sum.spread += w * w * there.spread;
+      sum.beside += w * there.beside;
+      sum.count += w * there.count;
+    }
+  }
+  sum.own /= max(sum.count.x, 1.0);
+  sum.agreed /= max(sum.count.y, 1.0);
+  sum.beside /= max(sum.count.y, 1.0);
+  // Noise agrees a little too, by chance: the fewer pixels that rests on, the
+  // more. Nine of them share the rest of the detail. What is the same in every
+  // frame is no chance.
+  let chance = Q.k.z * vec2f(1.0, 3.0) * sqrt(sum.spread) / max(sum.count.y, 1.0);
+  let alike = clamp(sum.agreed * sum.agreed / max(sum.own * sum.beside, vec2f(1e-20)), vec2f(0.0), vec2f(1.0));
+  sum.agreed = max(sum.agreed - chance * (1.0 - alike), vec2f(0.0));
+  around[g.y * size.x + g.x] = sum;
+}
+
+// How much of what was taken out of this frame (x) and of those beside it (y)
+// makes the best guess at the detail that was there.
+fn shares(own: f32, agreed: f32, beside: f32, both: bool) -> vec2f {
+  if (own <= 1e-10) { return vec2f(0.0); }
+  if (both) {
+    // No more than either has, which also keeps the shares within one.
+    let detail = min(agreed, min(own, beside));
+    let d = own * beside - detail * detail;
+    if (d > 1e-3 * own * beside) { return vec2f(detail * (beside - detail), detail * (own - detail)) / d; }
+  }
+  return vec2f(min(agreed, own) / own, 0.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn restore(@builtin(global_invocation_id) g: vec3u) {
+  if (any(g.xy >= Q.dims.xy)) { return; }
+  let own = laid[g.y * Q.dims.x + g.x];
+  var out = vec4f(unpack2x16float(own.rg), unpack2x16float(own.ba));
+  if (out.w > 0.0) {
+    let t = split(vec2i(g.xy));
+    let size = vec2i((Q.dims.xy + TILE - 1u) / TILE);
+    let at = (vec2f(g.xy) + 0.5) / f32(TILE) - 0.5;
+    let base = vec2i(floor(at));
+    let f = at - vec2f(base);
+    var near: Tile;
+    for (var k = 0; k < 4; k++) {
+      let step = vec2i(k & 1, k >> 1u);
+      let q = clamp(base + step, vec2i(0), size - 1);
+      let there = around[u32(q.y * size.x + q.x)];
+      let w = mix(1.0 - f.x, f.x, f32(step.x)) * mix(1.0 - f.y, f.y, f32(step.y));
+      near.own += w * there.own;
+      near.agreed += w * there.agreed;
+      near.beside += w * there.beside;
+    }
+    let fine = shares(near.own.x, near.agreed.x, near.beside.x, t.beside);
+    let rest = shares(near.own.y, near.agreed.y, near.beside.y, t.beside);
+    let back = t.fine[0] * fine.x + t.fine[1] * fine.y + t.rest[0] * rest.x + t.rest[1] * rest.y;
+    // Each layer of the scene has a picture of its own, clear where another
+    // one shows.
+    out = vec4f(clamp(out.xyz + back * out.w, vec3f(0.0), vec3f(out.w)), out.w);
+  }
+  textureStore(result, vec2u(g.x, u32(row(i32(g.y)))), clamp(out, vec4f(0.0), vec4f(1.0)));
 }

@@ -120,7 +120,7 @@ impl StudioService {
                     }
                     let bounces = native_bounces(q, false, posed.heavy, false);
                     let scale = if posed.heavy { 1 } else { posed.features.native_scale(q.max_samples) };
-                    if let Err(error) = r.trace_exposure(moment, moments, scale * q.video_passes() * frames_worth, bounces) {
+                    if let Err(error) = r.trace_exposure(moment, moments, q.video_scale(scale) * frames_worth, bounces) {
                         eprintln!("Studio exposure failed; rendering its moments apart: {error}");
                         return Ok(None);
                     }

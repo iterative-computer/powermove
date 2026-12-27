@@ -28,51 +28,83 @@ struct WindowParams {
 /// The passes that make a [`FilmGuide`] and lay three frames over each other.
 pub(super) struct Window {
     guide: wgpu::ComputePipeline,
-    lay: wgpu::ComputePipeline,
+    /// `lay`, `compare`, `gather` and `restore`, in this order.
+    passes: [wgpu::ComputePipeline; 4],
+    /// What the passes hand each other, for frames of this size.
+    between: Option<([wgpu::Buffer; 3], (u32, u32))>,
 }
+
+/// Bytes a pixel of [`FilmGuide::kept`] and of the first buffer between the
+/// passes, and a tile of the other two.
+const KEPT: u64 = 12;
+const LAID: u64 = 20;
+const TILE_BYTES: u64 = 40;
+const TILE: u32 = 4;
 
 impl Window {
     fn new(device: &wgpu::Device) -> Self {
-        let pipeline = |label, source: &'static str| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
+        let module = |label, source: std::borrow::Cow<'static, str>| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source) })
+        };
+        let pipeline = |module: &wgpu::ShaderModule, entry: &'static str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
+                label: Some(entry),
                 layout: None,
-                module: &module,
-                entry_point: Some("main"),
+                module,
+                entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,
             })
         };
+        // The first line of the guide's source has to stay the first.
+        let guide = include_str!("../shaders/window-guide.wgsl").replacen(
+            "enable wgpu_ray_query;", &format!("enable wgpu_ray_query;\n{DISPLAY_TONE_WGSL}"), 1);
+        let guide = module("film guide", guide.into());
+        let window = module("film window", include_str!("../shaders/window.wgsl").into());
         Self {
-            guide: pipeline("film guide", include_str!("../shaders/window-guide.wgsl")),
-            lay: pipeline("film window", include_str!("../shaders/window.wgsl")),
+            guide: pipeline(&guide, "main"),
+            passes: ["lay", "compare", "gather", "restore"].map(|entry| pipeline(&window, entry)),
+            between: None,
         }
+    }
+
+    fn between(&mut self, device: &wgpu::Device, size: (u32, u32)) -> [wgpu::Buffer; 3] {
+        if self.between.as_ref().is_none_or(|(_, had)| *had != size) {
+            self.between = None;
+            let pixels = u64::from(size.0) * u64::from(size.1);
+            let tiles = u64::from(size.0.div_ceil(TILE)) * u64::from(size.1.div_ceil(TILE));
+            let buffers = [pixels * LAID, tiles * TILE_BYTES, tiles * TILE_BYTES].map(|size| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("film window"),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                })
+            });
+            self.between = Some((buffers, size));
+        }
+        self.between.as_ref().unwrap().0.clone()
     }
 }
 
-fn pass(device: &wgpu::Device, queue: &wgpu::Queue, pipeline: &wgpu::ComputePipeline, bound: &[wgpu::BindingResource], (w, h): (u32, u32)) {
-    let entries: Vec<_> = bound
-        .iter()
-        .enumerate()
-        .map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource: resource.clone() })
-        .collect();
+fn pass(
+    device: &wgpu::Device,
+    enc: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::ComputePipeline,
+    bound: &[(u32, wgpu::BindingResource)],
+    (w, h): (u32, u32),
+) {
+    let entries: Vec<_> =
+        bound.iter().map(|(binding, resource)| wgpu::BindGroupEntry { binding: *binding, resource: resource.clone() }).collect();
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("film window"),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &entries,
     });
-    let mut enc = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = enc.begin_compute_pass(&Default::default());
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
-    }
-    queue.submit([enc.finish()]);
+    let mut pass = enc.begin_compute_pass(&named_pass("studio film window"));
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
 }
 
 impl Renderer {
@@ -83,7 +115,8 @@ impl Renderer {
     }
 
     /// Keep what this frame's neighbours need, while the denoised film is there.
-    pub(super) fn keep_film_guide(&mut self, denoised: &wgpu::Buffer) {
+    /// `floor`: partly covered pixels are finished with the floor behind them.
+    pub(super) fn keep_film_guide(&mut self, denoised: &wgpu::Buffer, floor: bool) {
         self.film_guide = None;
         let Some(tlas) = self.rt.as_ref().filter(|rt| rt.group.is_some()).and_then(|rt| rt.tlas.as_ref()) else { return };
         if !self.hardware_rt {
@@ -95,12 +128,12 @@ impl Renderer {
         let ortho = self.base.opts[3] & 1;
         let params = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("film guide params"),
-            contents: bytemuck::bytes_of(&GuideParams { dims: [size.0, size.1, 0, ortho], view }),
+            contents: bytemuck::bytes_of(&GuideParams { dims: [size.0, size.1, u32::from(floor), ortho], view }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let kept = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("film guide"),
-            size: u64::from(size.0) * u64::from(size.1) * 8,
+            size: u64::from(size.0) * u64::from(size.1) * KEPT,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -108,16 +141,21 @@ impl Renderer {
             params.as_entire_binding(), self.bgsum.as_entire_binding(), self.accum.as_entire_binding(),
             denoised.as_entire_binding(), self.ebuf.as_entire_binding(), kept.as_entire_binding(), tlas.as_binding(),
         ];
-        pass(&self.device, &self.queue, &window.guide, &bound, size);
+        let bound: Vec<_> = (0..).zip(bound).collect();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        pass(&self.device, &mut enc, &window.guide, &bound, size);
+        self.queue.submit([enc.finish()]);
         self.film_guide = Some(FilmGuide { kept, size, view, ortho, worlds: self.current_instance_worlds.clone() });
     }
 
     /// `now` with the noise it does not share with the frames before and after
-    /// it averaged out, or `None` when they cannot be laid over each other.
+    /// it averaged out, and the fine detail they agree on put back. `None` when
+    /// they cannot be laid over each other. With a frame on one side only, just
+    /// the detail comes back.
     pub fn lay_over(
         &mut self,
         now: (&wgpu::Texture, &FilmGuide),
-        beside: [(&wgpu::Texture, &FilmGuide); 2],
+        beside: [Option<(&wgpu::Texture, &FilmGuide)>; 2],
         flip_y: bool,
     ) -> Option<wgpu::Texture> {
         let (w, h) = now.1.size;
@@ -130,9 +168,13 @@ impl Renderer {
                 && guide.worlds.len() == now.1.worlds.len()
                 && guide.ortho == now.1.ortho
         };
-        if !fits(now) || !beside.iter().all(|b| fits(*b)) {
+        let beside = beside.map(|side| side.filter(|side| fits(*side)));
+        if !fits(now) || beside.iter().all(Option::is_none) {
             return None;
         }
+        let there = u32::from(beside[0].is_some()) | u32::from(beside[1].is_some()) << 1;
+        // This frame fills the place of one that is not there, and is not read.
+        let beside = beside.map(|side| side.unwrap_or(now));
         let window = self.window.get_or_insert_with(|| Window::new(&self.device));
         let eye = now.1.view[0];
         let mut moves = Vec::new();
@@ -143,10 +185,9 @@ impl Renderer {
         } else {
             moves.push([0.; 12]);
         }
-        let tuning = |name: &str, default: f32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
         let params = WindowParams {
-            dims: [w, h, u32::from(flip_y), now.1.ortho],
-            k: [tuning("STUDIO_WINDOW_BAND", 0.25), tuning("STUDIO_WINDOW_LEAST", 1.5 / 255.), 0., 0.],
+            dims: [w, h, u32::from(flip_y) | there << 1, now.1.ortho],
+            k: [0.25, 1.5 / 255., 2., 0.],
             views: [now.1.view, beside[0].1.view, beside[1].1.view],
         };
         let buffer = |label, contents: &[u8], usage| {
@@ -167,14 +208,52 @@ impl Renderer {
             view_formats: &[],
         });
         let [own, before, after, result_view] = [now.0, beside[0].0, beside[1].0, &result].map(|t| t.create_view(&Default::default()));
-        let bound = [
+        let [laid, tiles, around] = window.between(&self.device, (w, h));
+        let texture = wgpu::BindingResource::TextureView;
+        let all: [_; 12] = [
             params.as_entire_binding(), now.1.kept.as_entire_binding(),
             beside[0].1.kept.as_entire_binding(), beside[1].1.kept.as_entire_binding(), moves.as_entire_binding(),
-            wgpu::BindingResource::TextureView(&own), wgpu::BindingResource::TextureView(&before),
-            wgpu::BindingResource::TextureView(&after), wgpu::BindingResource::TextureView(&result_view),
+            texture(&own), texture(&before), texture(&after), texture(&result_view),
+            laid.as_entire_binding(), tiles.as_entire_binding(), around.as_entire_binding(),
         ];
-        pass(&self.device, &self.queue, &window.lay, &bound, (w, h));
+        let tiled = (w.div_ceil(TILE), h.div_ceil(TILE));
+        let uses: [(&[u32], _); 4] =
+            [(&[0, 1, 2, 3, 4, 5, 6, 7, 9], (w, h)), (&[0, 9, 10], tiled), (&[0, 10, 11], tiled), (&[0, 8, 9, 11], (w, h))];
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (pipeline, (used, size)) in window.passes.iter().zip(uses) {
+            let bound: Vec<_> = used.iter().map(|i| (*i, all[*i as usize].clone())).collect();
+            pass(&self.device, &mut enc, pipeline, &bound, size);
+        }
+        self.queue.submit([enc.finish()]);
         Some(result)
+    }
+}
+
+#[cfg(test)]
+impl Renderer {
+    /// The rows of a picture as large as the frame, top row first.
+    pub(super) fn read_picture(&self, picture: &wgpu::Texture) -> Vec<u8> {
+        let (w, h) = (picture.width(), picture.height());
+        let row = (w * 4).next_multiple_of(256);
+        let bytes = u64::from(row * h);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            picture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
+            },
+            picture.size(),
+        );
+        self.queue.submit([enc.finish()]);
+        let read = self.read_f32(&buffer, bytes as _);
+        bytemuck::cast_slice::<f32, u8>(&read).chunks(row as usize).flat_map(|r| r[..(w * 4) as usize].to_vec()).collect()
     }
 }
 
@@ -196,7 +275,7 @@ mod tests {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
@@ -212,7 +291,20 @@ mod tests {
 
     /// A wall `distance` from an orthographic camera at `x`. A pixel is one wide.
     fn guide(r: &Renderer, x: f32, distance: f32, noise: u32) -> FilmGuide {
-        let kept = [distance.to_bits(), noise << 16].repeat((W * H) as usize);
+        guide_with(r, x, distance, noise, |_, _| 0)
+    }
+
+    /// The same, with what the denoiser took out of each pixel, of 2046.
+    fn guide_with(r: &Renderer, x: f32, distance: f32, noise: u32, taken: impl Fn(u32, u32) -> i32) -> FilmGuide {
+        let kept: Vec<u32> = (0..W * H)
+            .flat_map(|i| {
+                let q = taken(i % W, i / W);
+                // See detail_of() in window.wgsl: of 256 times a power of two.
+                let part = (q / 2 & 511) as u32;
+                let detail = if q == 0 { 0 } else { part | part << 9 | part << 18 | 13 << 27 };
+                [distance.to_bits(), noise << 16, detail]
+            })
+            .collect();
         FilmGuide {
             kept: r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
@@ -226,35 +318,14 @@ mod tests {
         }
     }
 
-    fn read(r: &Renderer, picture: &wgpu::Texture) -> Vec<u8> {
-        let bytes = u64::from(W * H * 4);
-        let buffer = r.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: bytes,
-            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = r.device.create_command_encoder(&Default::default());
-        enc.copy_texture_to_buffer(
-            picture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: Some(H) },
-            },
-            picture.size(),
-        );
-        r.queue.submit([enc.finish()]);
-        bytemuck::cast_slice(&r.read_f32(&buffer, bytes as _)).to_vec()
-    }
-
     #[test]
     fn frames_average_only_within_their_noise_and_from_both_sides() {
         let mut r = Renderer::new(W, H).expect("GPU");
         let mut laid = |shades: [u8; 3], distance_before: f32, noise: u32| {
             let [before, now, after] = shades.map(|shade| picture(&r, |_, _| shade));
             let (a, b, c) = (guide(&r, 0., distance_before, noise), guide(&r, 0., 5., noise), guide(&r, 0., 5., noise));
-            let out = r.lay_over((&now, &b), [(&before, &a), (&after, &c)], false).unwrap();
-            i32::from(read(&r, &out)[((H / 2 * W + W / 2) * 4) as usize])
+            let out = r.lay_over((&now, &b), [Some((&before, &a)), Some((&after, &c))], false).unwrap();
+            i32::from(r.read_picture(&out)[((H / 2 * W + W / 2) * 4) as usize])
         };
         // Noise on both sides is averaged, and light that slides past is not.
         assert!((laid([106, 100, 106], 5., ONE) - 104).abs() <= 1);
@@ -274,13 +345,80 @@ mod tests {
         let [before, now, after] = [-2, 0, 2].map(|moved| picture(&r, stripes(moved)));
         let [a, b, c] = [-2., 0., 2.].map(|x| guide(&r, x, 5., ONE));
         for flip in [false, true] {
-            let out = r.lay_over((&now, &b), [(&before, &a), (&after, &c)], flip).unwrap();
-            let (out, now) = (read(&r, &out), read(&r, &now));
+            let out = r.lay_over((&now, &b), [Some((&before, &a)), Some((&after, &c))], flip).unwrap();
+            let (out, now) = (r.read_picture(&out), r.read_picture(&now));
             assert!(out.iter().zip(&now).all(|(a, b)| a.abs_diff(*b) <= 1));
         }
         // Without the guides' cameras the stripes would run into each other.
         let still = guide(&r, 0., 5., FOUR);
-        let out = r.lay_over((&now, &still), [(&before, &still), (&after, &still)], false).unwrap();
-        assert_ne!(read(&r, &out), read(&r, &now));
+        let out = r.lay_over((&now, &still), [Some((&before, &still)), Some((&after, &still))], false).unwrap();
+        assert_ne!(r.read_picture(&out), r.read_picture(&now));
+    }
+
+    #[test]
+    fn detail_that_the_frames_agree_on_comes_back_and_noise_does_not() {
+        let mut r = Renderer::new(W, H).expect("GPU");
+        let grey = picture(&r, |_, _| 120);
+        let detail = |x: i32| if x.rem_euclid(4) < 2 { 80 } else { -80 };
+        let noise = |x: u32, y: u32, salt: u32| (crate::terrain::hash(x + y * W + salt * W * H) % 161) as i32 - 80;
+        // The camera moves by a pixel or two, and the detail with it.
+        let mut laid = |both: bool, of: &dyn Fn(u32, u32, u32, i32) -> i32| {
+            let [before, now, after] = [-2, 0, 2]
+                .map(|moved: i32| guide_with(&r, moved as f32, 5., ONE, |x, y| of(x, y, (moved + 2) as u32, x as i32 + moved)));
+            let after = both.then_some(after);
+            let out = r.lay_over((&grey, &now), [Some((&grey, &before)), after.as_ref().map(|after| (&grey, after))], false).unwrap();
+            r.read_picture(&out)
+        };
+        // How much of `detail` a picture shows, and what else.
+        let shows = |out: &[u8]| {
+            let inside = (0..W * H).filter(|i| (8..W - 8).contains(&(i % W)));
+            let (mut along, mut all, mut n) = (0., 0., 0.);
+            for i in inside {
+                let change = f64::from(out[(i * 4) as usize]) - 120.;
+                let wanted = f64::from(detail((i % W) as i32)) / 2046. * 255.;
+                along += change * wanted / (wanted * wanted);
+                all += change * change;
+                n += 1.;
+            }
+            (along / n, (all / n).sqrt())
+        };
+        let (kept, _) = shows(&laid(true, &|_, _, _, x| detail(x)));
+        assert!((0.9..1.1).contains(&kept), "{kept}");
+        // At a cut there is a frame on one side only.
+        let (kept, _) = shows(&laid(false, &|_, _, _, x| detail(x)));
+        assert!((0.9..1.1).contains(&kept), "{kept}");
+        let (kept, _) = shows(&laid(true, &|x, y, salt, at| detail(at) + noise(x, y, salt)));
+        assert!((0.7..1.1).contains(&kept), "{kept}");
+        // The mean of the three alone would leave 3.3.
+        let (_, left) = shows(&laid(true, &|x, y, salt, _| noise(x, y, salt)));
+        assert!(left < 1.2, "{left}");
+    }
+
+    #[test]
+    fn a_layer_gets_no_detail_where_it_is_clear() {
+        let mut r = Renderer::new(W, H).expect("GPU");
+        let clear = picture(&r, |_, _| 0);
+        let clear = {
+            // The right half shows another layer of the scene.
+            let rows = r.read_picture(&clear);
+            let bytes: Vec<u8> = rows
+                .chunks(4)
+                .zip(0..)
+                .flat_map(|(_, i)| if i % W < W / 2 { [120, 120, 120, 255] } else { [0; 4] })
+                .collect();
+            r.queue.write_texture(
+                clear.as_image_copy(), &bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: Some(H) },
+                clear.size(),
+            );
+            clear
+        };
+        let kept = guide_with(&r, 0., 5., ONE, |x, _| if x % 2 == 0 { 80 } else { -80 });
+        let there = Some((&clear, &kept));
+        let out = r.lay_over((&clear, &kept), [there; 2], false).unwrap();
+        let out = r.read_picture(&out);
+        let at = |x: u32| out[((H / 2 * W + x) * 4) as usize];
+        assert_eq!([at(10), at(11)], [130, 110]);
+        assert_eq!([at(W - 10), at(W - 11)], [0, 0]);
     }
 }

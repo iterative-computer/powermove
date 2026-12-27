@@ -352,15 +352,15 @@ impl Pass {
             timings: shot.scene.timings.clone(),
             failures: shot.scene.failures.clone(),
         };
-        if let [Some(before), Some(after)] = around
-            && let service = self.service.as_mut().ok_or("Studio service is not attached")?
-            && let (Some(own), Some(before), Some(after)) = (&shot.guide, side(&self.film[before]), side(&self.film[after]))
-        {
+        if let Some(own) = &shot.guide {
+            let service = self.service.as_mut().ok_or("Studio service is not attached")?;
             for layer in &mut scene.layers {
-                let of = |scene: &RenderedScene| scene.layers.iter().find(|l| l.layer == layer.layer).map(|l| l.texture.clone());
-                if let (Some(a), Some(b)) = (of(before.0), of(after.0))
-                    && let Some(laid) = service.lay_over((&layer.texture, own), [(&a, before.1), (&b, after.1)], true)
-                {
+                let beside = around.map(|side| {
+                    let shot = &self.film[side?];
+                    let picture = shot.scene.layers.iter().find(|l| l.layer == layer.layer)?;
+                    Some((&picture.texture, shot.guide.as_ref()?))
+                });
+                if let Some(laid) = service.lay_over((&layer.texture, own), beside, true) {
                     layer.texture = laid;
                 }
             }
@@ -617,10 +617,6 @@ impl Pass {
         }
         Ok(Some(kept.scene.layers[0].texture.clone()))
     }
-}
-#[cfg(all(feature = "oidn", target_os = "macos"))]
-fn side(shot: &Shot) -> Option<(&RenderedScene, &pm_studio::gpu::FilmGuide)> {
-    Some((&shot.scene, shot.guide.as_ref()?))
 }
 /// Keep the first failure of each layer.
 fn note_failures(known: &mut Vec<pm_render::LayerFailure>, failures: &[pm_render::LayerFailure]) {

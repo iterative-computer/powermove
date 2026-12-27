@@ -113,6 +113,14 @@ impl FinalQuality {
         if self.custom { (self.max_samples / 128).clamp(1, 16) } else { 1 }
     }
 
+    /// How many times the few rays of a preview a native video frame takes, a
+    /// scene of this kind needing `least`. At eight, with the second look of
+    /// refine.wgsl and the frames on either side, it is closer to a long render
+    /// than Cycles is at 128 samples.
+    pub fn video_scale(&self, least: u32) -> u32 {
+        (least * self.video_passes()).max(8)
+    }
+
     pub fn validate(self) -> Result<Self, String> {
         if self.min_samples == 0
             || self.min_samples > self.max_samples
