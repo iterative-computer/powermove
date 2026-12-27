@@ -200,6 +200,8 @@ struct State {
     into: Cell<Animated>,
     /// Where the arrows are in it.
     cursor: Cell<Option<usize>>,
+    /// Where they got to in the changes, while the last of them isn't shown yet.
+    ahead: Cell<Option<usize>>,
     /// Where a name is being written.
     field: RefCell<Option<Retained<NSTextField>>>,
     tokens: RefCell<Tokens>,
@@ -262,6 +264,7 @@ define_class!(
         fn whose(&self, sender: &NSControl) {
             let at = sender.tag() as usize;
             let next = (self.ivars().open.get() != Some(at)).then_some(at);
+            self.ivars().ahead.take();
             self.unfold(next);
             // The picture isn't of a change that is folded away.
             let shut = {
@@ -279,6 +282,7 @@ define_class!(
         #[unsafe(method(look:))]
         fn look(&self, sender: &NSControl) {
             let at = sender.tag() as usize;
+            self.ivars().ahead.take();
             // Pressed again, a branch shows as a whole again.
             let again = self.ivars().list.borrow().is_some() && self.ivars().spec.borrow().lit == Some(at);
             self.send(if again { "away" } else { "look" }, at);
@@ -441,17 +445,19 @@ impl View {
             let spec = self.ivars().spec.borrow();
             let Some(last) = spec.rows().checked_sub(1) else { return };
             let open = self.ivars().open.get().is_some() || spec.groups.len() < 2 || self.flat();
-            let next = spec.lit.filter(|_| open).map_or(0, |lit| lit.saturating_add_signed(by).min(last));
+            let from = self.ivars().ahead.get().or(spec.lit).filter(|_| open);
+            let next = from.map_or(0, |from| from.saturating_add_signed(by).min(last));
             let mut before = 0;
             let whose = spec.groups.iter().position(|group| {
                 before += group.rows.len();
                 next < before
             });
-            if spec.lit == Some(next) && open {
+            if from == Some(next) {
                 return;
             }
             (next, whose)
         };
+        self.ivars().ahead.set(Some(next));
         if self.ivars().spec.borrow().groups.len() > 1 && !self.flat() {
             self.unfold(whose);
         }
@@ -470,6 +476,11 @@ impl View {
                 section.open.set(open);
                 section.head.setAccessibilityExpanded(whose == Some(n));
             }
+        }
+        if still {
+            // No frame does it: they are open at once.
+            self.arrange(|section| f64::from(section.open.get().get()), true);
+            self.reveal();
         }
         let high = self.high();
         if let Some(morph) = self.morph() {
@@ -536,6 +547,7 @@ impl View {
         }
         if moved {
             self.arrange(|section| f64::from(section.open.get().get()), true);
+            self.reveal();
         }
         let mut into = self.ivars().into.get();
         if into.moving() {
@@ -961,10 +973,29 @@ impl View {
             }
         }
     }
+    /// Scrolls to the change that shows, clear of the soft ends, and with the
+    /// first one what stands over it. Sections that move are waited for.
+    fn reveal(&self) {
+        let state = self.ivars();
+        let (Some(lit), parts) = (state.spec.borrow().lit, state.parts.borrow()) else { return };
+        let Some(parts) = parts.as_ref().filter(|parts| parts.list.hasVerticalScroller() && !parts.sections.iter().any(|section| section.open.get().moving())) else { return };
+        let whose = parts.sections.iter().filter(|section| section.open.get().get() > 0.);
+        let Some((section, press)) = whose.filter_map(|section| Some((section, section.presses.get(lit.checked_sub(section.first)?)?))).next() else { return };
+        let y = section.rows.frame().origin.y + press.frame().origin.y;
+        let over = if lit == 0 { y } else { 20. };
+        parts.all.scrollRectToVisible(at(0., y - over, WIDE, over + CHANGE + 20.));
+    }
     /// Shows `spec` instead: only the picture where only that is another.
     fn change(&self, spec: Spec) {
         let state = self.ivars();
         let was = state.spec.replace(spec);
+        let another = {
+            let now = state.spec.borrow();
+            if state.ahead.get() == now.lit || (was.at, was.rows()) != (now.at, now.rows()) {
+                state.ahead.take();
+            }
+            was.lit != now.lit
+        };
         let (same, sides) = {
             let now = state.spec.borrow();
             // The list is its own; but a name can be written here too.
@@ -980,12 +1011,18 @@ impl View {
         };
         if !same {
             let high = self.build();
+            if another {
+                self.reveal();
+            }
             if let Some(morph) = self.morph() {
                 morph.fit(high);
             }
             return;
         }
         self.light();
+        if another {
+            self.reveal();
+        }
         if sides {
             return;
         }
@@ -1052,6 +1089,7 @@ impl View {
             list: RefCell::default(),
             into: Cell::new(way(if lists && !page { 0. } else { 1. })),
             cursor: Cell::default(),
+            ahead: Cell::default(),
             field: RefCell::default(),
             tokens: RefCell::new(t.clone()),
             parts: RefCell::default(),
@@ -1217,4 +1255,29 @@ pub fn click_versions_button(mtm: MainThreadMarker) -> Vec<(crate::synthetic_cli
         (clicked, [agents, persons])
     };
     vec![click(pull), click(merge)]
+}
+
+/// Goes through more changes than fit with the arrows, as a person does whose
+/// Mac moves nothing: what was asked for before any of it was shown, whether
+/// the one far down can be seen once it is, and how high the opened person's
+/// changes stand.
+pub fn step_through_changes(mtm: MainThreadMarker) -> (Vec<serde_json::Value>, bool, f64) {
+    let row = |n: usize| Row { icon: "textformat".into(), name: format!("Title {n}"), detail: "Moved".into() };
+    let group = |name: &str| Group { name: name.into(), rows: (0..40).map(row).collect(), ..Group::default() };
+    let spec = Spec { title: "Ana Reyes and Ben Ito".into(), groups: vec![group("Ana Reyes"), group("Ben Ito")], ..Spec::default() };
+    let mut tokens = crate::scale().clone();
+    tokens.accessibility.reduce_motion = true;
+    let (sender, sent) = async_channel::unbounded();
+    let view = View::of(&spec, 400., &tokens, sender, mtm);
+    for _ in 0..3 {
+        view.step(1);
+    }
+    view.step(-1);
+    let asked = std::iter::from_fn(|| sent.try_recv().ok()).map(|command| command.args[1].clone()).collect();
+    view.change(Spec { lit: Some(30), ..spec });
+    let parts = view.ivars().parts.borrow();
+    let section = &parts.as_ref().expect("the changes").sections[0];
+    let press = &section.presses[30];
+    let seen = press.visibleRect().size.height >= press.frame().size.height;
+    (asked, seen, section.rows.frame().size.height)
 }

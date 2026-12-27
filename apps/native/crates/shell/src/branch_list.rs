@@ -185,6 +185,7 @@ impl View {
                 }
             } else {
                 self.land();
+                state.ahead.take();
                 state.after.set(true);
                 state.parts.replace(None);
                 state.spec.replace(spec);
@@ -245,7 +246,8 @@ impl View {
         let (mtm, state) = (self.mtm(), self.ivars());
         let (spec, t) = (state.asked.borrow().clone(), state.tokens.borrow().clone());
         self.land();
-        let kept = state.list.borrow_mut().take().map(|old| {
+        let old = state.list.take();
+        let kept = old.map(|old| {
             old.scroll.removeFromSuperview();
             old.scroll.contentView().bounds().origin
         });
@@ -449,9 +451,11 @@ impl View {
                 None if by > 0 => 0,
                 None => last,
             };
+            // There may be none yet.
+            let Some(row) = list.rows.get(next).filter(|_| !list.of.entries.is_empty()) else { return };
             state.cursor.set(Some(next));
             if let Some(all) = list.scroll.documentView() {
-                all.scrollRectToVisible(at(0., list.rows[next].y - INSET, WIDE, ENTRY + 2. * INSET));
+                all.scrollRectToVisible(at(0., row.y - INSET, WIDE, ENTRY + 2. * INSET));
             }
         }
         for (n, row) in list.rows.iter().enumerate() {
