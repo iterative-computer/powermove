@@ -436,3 +436,40 @@ fn an_edge_out_of_focus_over_the_floor_is_smooth() {
     assert!(resting < 3., "a still has {resting:.2} levels of grain along an edge");
     assert!(off < 10., "an edge is {off:.2} levels off");
 }
+
+#[test]
+fn plain_faces_have_no_marks_beside_a_refined_edge() {
+    // A lamp's edges against a dim wall get more rays than the wall and the
+    // lamp's own faces do. Where those stopped at a line, the denoiser drew
+    // dashes and arcs on the wall and dark spots on the faces.
+    let scene = pm_studio::corpus::scene("interior").unwrap();
+    let (w, h) = (1280, 720);
+    let mut r = Renderer::new(w as u32, h as u32).expect("GPU");
+    if !(r.has_hardware_rt() && r.has_zero_copy_oidn()) { return; }
+    r.set_scene(&scene, &scene.prepare());
+    r.caustics = true;
+    r.set_precomputed_caustics(true);
+    let mut frame = |rays: u32, seed: u32| -> Vec<f32> {
+        r.set_time_seed(seed);
+        let (pixels, _) = r.render_instant_cycles(rays, 8, Quality::Balanced).unwrap();
+        pixels.chunks_exact(4).map(|p| (f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])) / 3.).collect()
+    };
+    let clean = frame(MANY, 99);
+    let mut worst = 0f32;
+    for shot in 1..=6 {
+        let off: Vec<f32> = frame(1, shot * 8).iter().zip(&clean).map(|(a, b)| a - b).collect();
+        let around = |x: usize, y: usize, reach: usize| {
+            let rows = (y - reach..=y + reach).flat_map(|y| (x - reach..=x + reach).map(move |x| y * w + x));
+            rows.map(|i| off[i]).sum::<f32>() / (2 * reach + 1).pow(2) as f32
+        };
+        // The wall left of the lamp, the lamp's front, and its side.
+        let parts = [(380, 135, 95, 45), (492, 152, 42, 20), (556, 156, 14, 18)].map(|(x, y, across, down)| {
+            (y..y + down).flat_map(|y| (x..x + across).map(move |x| (x, y)))
+                .map(|(x, y)| (around(x, y, 1) - around(x, y, 8)).abs())
+                .fold(0., f32::max)
+        });
+        println!("plain faces: marks of {parts:.2?} levels");
+        worst = parts.into_iter().fold(worst, f32::max);
+    }
+    assert!(worst < 2.5, "there is a mark of {worst:.2} levels on a plain face");
+}

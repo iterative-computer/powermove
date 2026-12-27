@@ -101,7 +101,54 @@ fn choose(@builtin(global_invocation_id) tile: vec3u) {
   if (details > 0.) { extra = max(extra, settle(worst, DETAIL_DOUBT, f32(Q.dims.w))); }
   let id = tile.y * tiles().x + tile.x;
   scratch[blocks().x * blocks().y + id] = vec4f(extra, 0., 0., 0.);
-  if (extra > 0.) { ebuf[list() + 1u + atomicAdd(&args.count, 1u)] = vec4f(f32(id), 0., 0., 0.); }
+}
+
+// What choose() gave a tile, or nothing outside the frame.
+fn asked(tile: vec2i) -> f32 {
+  if (any(tile < vec2i(0)) || any(tile >= vec2i(tiles()))) { return 0.; }
+  return scratch[blocks().x * blocks().y + u32(tile.y) * tiles().x + u32(tile.x)].x;
+}
+
+// The same with the gaps filled in.
+fn chosen(tile: vec2i) -> f32 {
+  if (any(tile < vec2i(0)) || any(tile >= vec2i(tiles()))) { return 0.; }
+  let row = scratch[blocks().x * blocks().y + u32(tile.y) * tiles().x + u32(tile.x)];
+  return max(row.x, row.y);
+}
+
+// A gap of up to three tiles between chosen ones is filled in: a small face
+// between its own edges, too small to fade the samples out and in again on.
+@compute @workgroup_size(8, 8)
+fn fill(@builtin(global_invocation_id) tile: vec3u) {
+  if (any(tile.xy >= tiles())) { return; }
+  let id = blocks().x * blocks().y + tile.y * tiles().x + tile.x;
+  if (scratch[id].x > 0.) { return; }
+  var gap = 0.;
+  for (var axis = 0; axis < 2; axis++) {
+    let along = vec2i(1 - axis, axis);
+    var ends = vec2f(0.);
+    var far = vec2i(9);
+    for (var k = 3; k > 0; k--) {
+      let before = asked(vec2i(tile.xy) - along * k);
+      let after = asked(vec2i(tile.xy) + along * k);
+      if (before > 0.) { ends.x = before; far.x = k; }
+      if (after > 0.) { ends.y = after; far.y = k; }
+    }
+    if (far.x + far.y <= 4) { gap = max(gap, min(ends.x, ends.y)); }
+  }
+  scratch[id].y = gap;
+}
+
+// List the chosen tiles and the ones around them, which take some of the
+// samples too (see mark).
+@compute @workgroup_size(8, 8)
+fn collect(@builtin(global_invocation_id) tile: vec3u) {
+  if (any(tile.xy >= tiles())) { return; }
+  var most = 0.;
+  for (var k = 0; k < 9; k++) { most = max(most, chosen(vec2i(tile.xy) + vec2i(k % 3, k / 3) - 1)); }
+  if (most > 0.) {
+    ebuf[list() + 1u + atomicAdd(&args.count, 1u)] = vec4f(f32(tile.y * tiles().x + tile.x), 0., 0., 0.);
+  }
 }
 
 @compute @workgroup_size(1)
@@ -113,12 +160,41 @@ fn finish() {
   args.z = 1u;
 }
 
+// Evenly spread thresholds, so that neighbours differ as much as they can.
+fn dither(p: vec2f) -> f32 { return fract(52.9829189 * fract(dot(p, vec2f(.06711056, .00583715)))); }
+
+// What a pixel adds. Four to ten times the rays on one side of a line only are
+// an edge that the denoiser draws, as a dark dash or an arc on a plain wall. So
+// they thin out over a tile and a half: ever fewer pixels add samples, chosen
+// by where they are and never by what they found, which keeps the brightness.
+fn share(p: vec2u) -> f32 {
+  let at = (vec2f(p) + .5) / 8.;
+  let tile = vec2i(at);
+  let f = at - vec2f(tile) - .5;
+  // Quadratic B-spline weights of the tiles before, at and after the pixel.
+  let before = .5 * (.5 - f) * (.5 - f);
+  let after = .5 * (.5 + f) * (.5 + f);
+  let here = 1. - before - after;
+  var taken = 0.;
+  var sum = 0.;
+  for (var y = 0; y < 3; y++) {
+    for (var x = 0; x < 3; x++) {
+      let extra = chosen(tile + vec2i(x, y) - 1);
+      let w = select(select(after.x, here.x, x == 1), before.x, x == 0)
+            * select(select(after.y, here.y, y == 1), before.y, y == 0);
+      if (extra > 0.) { taken += w; sum += w * extra; }
+    }
+  }
+  // In full on the middle line of a row of single tiles, where its edge is.
+  if (taken * 4. / 3. <= dither(vec2f(p))) { return 0.; }
+  return 8. * floor(sum / taken / 8. + dither(vec2f(p) + vec2f(47., 17.)));
+}
+
 // Leave in accum.w what each pixel is to add, in place of its doubt.
 @compute @workgroup_size(8, 8)
 fn mark(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= Q.dims.xy)) { return; }
   let i = g.y * Q.dims.x + g.x;
-  let tile = g.xy / 8u;
   let w = accum[i].w;
-  accum[i].w = w - 2. * floor(w * .5) + 4. * scratch[blocks().x * blocks().y + tile.y * tiles().x + tile.x].x;
+  accum[i].w = w - 2. * floor(w * .5) + 4. * share(g.xy);
 }

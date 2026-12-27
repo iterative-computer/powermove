@@ -931,8 +931,8 @@ pub(super) struct ZeroCopyOidn {
     /// then `floor_behind` and `floor_back`, which belong before it with a lens.
     floor: [wgpu::ComputePipeline; 6],
     prepare_layout: wgpu::BindGroupLayout,
-    /// refine.wgsl: `gather`, `choose`, `finish`, `mark`, and the tiles counted.
-    refine: [wgpu::ComputePipeline; 4],
+    /// refine.wgsl: `gather`, `choose`, `fill`, `collect`, `finish`, `mark`, and the tiles counted.
+    refine: [wgpu::ComputePipeline; 6],
     refine_layout: wgpu::BindGroupLayout,
     refine_args: wgpu::Buffer,
     prepare_params: wgpu::Buffer,
@@ -1155,7 +1155,7 @@ impl ZeroCopyOidn {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let refine = ["gather", "choose", "finish", "mark"].map(|entry| {
+        let refine = ["gather", "choose", "fill", "collect", "finish", "mark"].map(|entry| {
             r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("refine"),
                 layout: Some(&refine_pl),
@@ -2408,7 +2408,7 @@ impl Renderer {
         let params = AdaptivePrepare {
             // Allow for up to 16 first-pass rays. Complete 16-point
             // patterns keep the subpixel coverage balanced on both paths.
-            dims: [w, h, 16, (self.detail_samples.saturating_sub(16) / 16 * 24).min(48)],
+            dims: [w, h, 16, (self.detail_samples.saturating_sub(16) / 16 * 24).min(32)],
             backdrop: [0.; 4],
             exposure: [0.004, 0.006, 0., 0.],
         };
@@ -2427,8 +2427,8 @@ impl Renderer {
         });
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.clear_buffer(&zc.refine_args, 0, None);
-        // One invocation a block, a tile, one in all, then one a pixel.
-        let sizes = [32, 64, u32::MAX, 8];
+        // One invocation a block, a tile three times, one in all, then one a pixel.
+        let sizes = [32, 64, 64, 64, u32::MAX, 8];
         for (pipeline, size) in zc.refine.iter().zip(sizes) {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
