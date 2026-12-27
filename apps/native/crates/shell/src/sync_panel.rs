@@ -3,8 +3,9 @@
 //! does it. One person's changes are a line that opens; pressing one of them
 //! shows it in the picture.
 //!
-//! The branch's name in the bar becomes the same panel: first the list of
-//! them ([`branch_list`]), and one of them once it is pressed.
+//! The branch's name in the bar opens the same panel, and the project's its
+//! history: first the list of them ([`branch_list`]), and one of them once it
+//! is pressed.
 use super::{
     agent_chooser::{mark, soft_ends},
     morph::{Home, Morph, Within, ease, grows, way},
@@ -188,12 +189,13 @@ struct Parts {
     flight: Option<Flight>,
 }
 struct State {
-    /// What was asked for last, and what stands on `page`: of branches the one
+    /// What was asked for last, and what stands on `page`: of a list the one
     /// that was looked at, while the list is there again.
     asked: RefCell<Spec>,
     spec: RefCell<Spec>,
     page: Retained<Plain>,
-    /// Of branches: the list, and how far one is from it to one of them.
+    /// Of branches and versions: the list, and how far one is from it to one
+    /// of them.
     list: RefCell<Option<List>>,
     into: Cell<Animated>,
     /// Where the arrows are in it.
@@ -412,9 +414,14 @@ impl View {
     fn which(&self) -> usize {
         self.ivars().spec.borrow().at
     }
-    /// It is of branches, and one of them stands on the page.
+    /// It is of a list, and one of that stands on the page.
     fn of_one(&self) -> bool {
-        self.ivars().spec.borrow().kind == Kind::Branches
+        self.ivars().spec.borrow().kind.listed()
+    }
+    /// All of its changes are there, under what each few of them are: one that
+    /// is asked can't be folded away.
+    fn flat(&self) -> bool {
+        self.of_one() || self.ivars().spec.borrow().choices
     }
     /// Where the picture begins.
     fn top(&self) -> f64 {
@@ -433,7 +440,7 @@ impl View {
         let (next, whose) = {
             let spec = self.ivars().spec.borrow();
             let Some(last) = spec.rows().checked_sub(1) else { return };
-            let open = self.ivars().open.get().is_some() || spec.groups.len() < 2 || self.of_one();
+            let open = self.ivars().open.get().is_some() || spec.groups.len() < 2 || self.flat();
             let next = spec.lit.filter(|_| open).map_or(0, |lit| lit.saturating_add_signed(by).min(last));
             let mut before = 0;
             let whose = spec.groups.iter().position(|group| {
@@ -445,7 +452,7 @@ impl View {
             }
             (next, whose)
         };
-        if self.ivars().spec.borrow().groups.len() > 1 && !self.of_one() {
+        if self.ivars().spec.borrow().groups.len() > 1 && !self.flat() {
             self.unfold(whose);
         }
         self.send("look", next);
@@ -582,7 +589,7 @@ impl View {
         let mtm = self.mtm();
         let all = Plain::new(NSRect::new(NSPoint::ZERO, size), mtm);
         match &side.shown {
-            Shown::Picture(picture, _) => {
+            Shown::Picture(picture) => {
                 if let Some(view) = self.drawn(picture, size) {
                     all.addSubview(&filled_box(mtm, all.bounds(), &self.behind()));
                     all.addSubview(&view);
@@ -651,7 +658,12 @@ impl View {
         let holder = Plain::new(at(INSET, self.top(), size.width, size.height), mtm);
         round(&holder, ROUND);
         holder.addSubview(&filled_box(mtm, holder.bounds(), &self.behind()));
-        let said = spec.sides.iter().map(|side| side.caption.as_str()).collect::<Vec<_>>().join(", ");
+        let said = |side: &Side| if side.note.is_empty() { side.caption.clone() } else { format!("{} {}", side.caption, side.note) };
+        // What a picture lacks is said where one wonders at it.
+        if let Some(side) = spec.sides.iter().find(|side| !side.note.is_empty()) {
+            holder.setToolTip(Some(&NSString::from_str(&said(side))));
+        }
+        let said = spec.sides.iter().map(said).collect::<Vec<_>>().join(", ");
         holder.setAccessibilityElement(true);
         holder.setAccessibilityRole(Some(unsafe { NSAccessibilityImageRole }));
         holder.setAccessibilityLabel(Some(&NSString::from_str(&said)));
@@ -766,6 +778,16 @@ impl View {
         line_of(&name, x, top, line, room);
         line_of(&when, x + room + 6., top + 0.5, line, (after - 6.).max(0.));
         line_of(&about, x, top + line, 16., right - x);
+        // One that has the place says all of it.
+        if !opens && long(&about) > right - x {
+            about.setMaximumNumberOfLines(2);
+            about.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+            about.setPreferredMaxLayoutWidth(about.frame().size.width);
+            crate::glass_bar::fade_end(&about, false);
+            let high = about.fittingSize().height.ceil();
+            about.setFrameSize(NSSize::new(about.frame().size.width, high));
+            head.setFrameSize(NSSize::new(WIDE, PERSON - 16. + high));
+        }
         for label in [&name, &when, &about] {
             head.addSubview(label);
         }
@@ -773,6 +795,15 @@ impl View {
             head.addSubview(&press);
         }
         (head, chevron)
+    }
+    /// What is to be chosen, over the changes that are.
+    fn asks(&self, spec: &Spec, heading: Retained<Plain>, t: &Tokens) -> Retained<Plain> {
+        let (head, _) = self.head(0, (&spec.people, &spec.title, "", &spec.note), false, t);
+        let high = head.frame().size.height;
+        heading.setFrameOrigin(NSPoint::new(0., high));
+        head.setFrameSize(NSSize::new(WIDE, high + heading.frame().size.height));
+        head.addSubview(&heading);
+        head
     }
     fn changes(&self, group: &Group, first: usize, lead: f64, t: &Tokens) -> (Retained<Plain>, f64, Vec<Retained<Press>>) {
         let mtm = self.mtm();
@@ -823,7 +854,7 @@ impl View {
     fn foot(&self, spec: &Spec, t: &Tokens) -> Option<Retained<NSView>> {
         let mtm = self.mtm();
         let w = WIDE - 2. * INSET;
-        if spec.kind == Kind::Branches {
+        if self.flat() {
             return self.buttons(spec, w, t);
         }
         let Some(title) = &spec.button else {
@@ -862,14 +893,15 @@ impl View {
             page.addSubview(toggle);
         }
         let all = Plain::new(at(0., 0., WIDE, 1.), mtm);
-        let several = spec.groups.len() > 1 && !self.of_one();
+        let several = spec.groups.len() > 1 && !self.flat();
         let mut first = 0;
         let mut sections = vec![];
         let none = Group::default();
         let groups = if spec.groups.is_empty() { std::slice::from_ref(&none) } else { &spec.groups };
         for (n, group) in groups.iter().enumerate() {
-            if self.of_one() {
+            if self.flat() {
                 let head = self.kind_of(group, &t);
+                let head = if n > 0 || self.of_one() { head } else { self.asks(&spec, head, &t) };
                 let (rows, tall, presses) = self.changes(group, first, INSET + PAD, &t);
                 all.addSubview(&rows);
                 all.addSubview(&head);
@@ -996,32 +1028,64 @@ impl SyncPanel {
     pub(super) fn owns(&self, event: &NSEvent) -> bool {
         self.morph.owns(event)
     }
-    pub(super) fn close(&self) {
-        self.morph.close();
-    }
-    /// Somebody's photo came.
-    pub(super) fn draw_again(&self) {
+    fn draw_again(&self) {
         let state = self.view.ivars();
         if self.is_open() && state.field.borrow().is_none() && state.parts.borrow().is_some() {
             self.view.build();
         }
     }
-    fn kind(&self) -> Kind {
-        self.view.ivars().asked.borrow().kind
-    }
-    /// Shows that one of the two is to be chosen.
-    pub(super) fn point_at_choice(&self) {
-        self.view.point_at_choice();
-    }
     /// The button says something else now: it does once this is back in it.
     pub(super) fn said(&self) {
-        if self.kind() == Kind::Sync {
-            self.morph.say();
+        self.morph.say();
+    }
+}
+impl View {
+    /// The panel for `spec`, on nothing yet, never higher than `most`.
+    fn of(spec: &Spec, most: f64, t: &Tokens, sender: async_channel::Sender<Command>, mtm: MainThreadMarker) -> Retained<Self> {
+        let whole = at(0., 0., WIDE, most);
+        // Of a list one of them, once it is picked.
+        let (lists, page) = (spec.kind.listed(), !spec.title.is_empty());
+        let state = Rc::new(State {
+            asked: RefCell::new(spec.clone()),
+            spec: RefCell::new(spec.clone()),
+            page: Plain::new(whole, mtm),
+            list: RefCell::default(),
+            into: Cell::new(way(if lists && !page { 0. } else { 1. })),
+            cursor: Cell::default(),
+            field: RefCell::default(),
+            tokens: RefCell::new(t.clone()),
+            parts: RefCell::default(),
+            morph: RefCell::default(),
+            after: Cell::new(true),
+            open: Cell::default(),
+            most,
+            sender,
+        });
+        let view: Retained<Self> = unsafe { msg_send![super(Self::alloc(mtm).set_ivars(state.clone())), initWithFrame: whole] };
+        view.addSubview(&state.page);
+        if lists {
+            view.build_list();
         }
+        if page || !lists {
+            view.build();
+        }
+        view.cross();
+        view.setAccessibilityElement(true);
+        view.setAccessibilityRole(Some(unsafe { NSAccessibilityPopoverRole }));
+        view.setAccessibilityLabel(Some(&NSString::from_str(if lists { spec.kind.said() } else { &spec.title })));
+        view
     }
 }
 impl Host {
-    /// The glass the titlebar's button stands on.
+    /// The titlebar's button for push and pull, where it can be seen.
+    pub(super) fn sync_there(&self) -> Option<Retained<NSView>> {
+        fn find(view: &NSView) -> Option<Retained<NSView>> {
+            if view.downcast_ref::<NSButton>().is_some() { Some(view.retain()) } else { view.subviews().iter().find_map(|view| find(&view)) }
+        }
+        let item = self._toolbar.items().iter().find(|item| item.itemIdentifier().to_string() == "sync")?;
+        find(&*item.view()?).filter(|view| view.window().is_some() && !view.isHiddenOrHasHiddenAncestor())
+    }
+    /// The glass it stands on.
     fn sync_glass(&self) -> Option<Retained<NSView>> {
         let mut view = self.sync_there()?;
         loop {
@@ -1031,93 +1095,126 @@ impl Host {
             view = unsafe { view.superview() }?;
         }
     }
-    /// The branch in the bar, all of it.
-    fn branch_there(&self) -> Option<Retained<NSView>> {
-        fn find(view: &NSView) -> Option<Retained<NSView>> {
-            if view.identifier().is_some_and(|id| &*id == ns_string!("shell.toolbar.branch")) {
+    /// A name in the bar, all of it: the project's, or the branch's.
+    fn name_there(&self, of: &str) -> Option<Retained<NSView>> {
+        fn find(view: &NSView, of: &str) -> Option<Retained<NSView>> {
+            let own = view.identifier().or_else(|| NSAccessibility::accessibilityIdentifier(view));
+            if own.is_some_and(|id| id.to_string() == of) {
                 return unsafe { view.superview() };
             }
-            view.subviews().iter().find_map(|view| find(&view))
+            view.subviews().iter().find_map(|view| find(&view, of))
         }
-        find(&self.tabs).filter(|cell| cell.window().is_some())
+        find(&self.tabs, of).filter(|cell| cell.window().is_some() && !cell.isHiddenOrHasHiddenAncestor())
     }
-    /// Has the titlebar's button become `spec`, or the branch's name the list
-    /// of them, or shows it where that is open; `false` where it has to hang
-    /// from something ([`Host::show_versions`]): what both sides of a pull
-    /// changed is chosen in a wider one.
-    pub(super) fn show_sync_panel(&mut self, spec: &Spec) -> bool {
-        let open = self.sync_panel.as_ref().is_some_and(SyncPanel::is_open);
-        let branches = spec.kind == Kind::Branches;
-        if !branches && (spec.kind != Kind::Sync || spec.of_branch || spec.choices) {
-            if open {
-                self.close_versions();
+    /// What the panel for `spec` comes out of. While its button is in the
+    /// toolbar's overflow that is a name in the bar, or the bar.
+    fn home(&self, spec: &Spec) -> (Retained<NSView>, Home) {
+        let branch = || Some((self.name_there("shell.toolbar.branch")?, Home::Words { turns: true }));
+        let own = match spec.kind {
+            Kind::History => None,
+            Kind::Sync if !spec.of_branch => self.sync_glass().map(|glass| (glass, Home::Glass)).or_else(branch),
+            _ => branch(),
+        };
+        own.unwrap_or_else(|| {
+            let name = self.name_there("shell.toolbar.project");
+            (name.unwrap_or_else(|| self.tabs.clone()), Home::Words { turns: false })
+        })
+    }
+    /// Opens the panel for `spec`, or has the one that is open show it.
+    pub fn show_versions(&mut self, spec: Spec) {
+        if let Some(panel) = self.sync_panel.as_ref().filter(|panel| panel.is_open()) {
+            let same = {
+                let asked = panel.view.ivars().asked.borrow();
+                if *asked == spec {
+                    return;
+                }
+                (asked.kind, asked.of_branch) == (spec.kind, spec.of_branch)
+            };
+            if same {
+                return panel.view.show(spec);
             }
-            return false;
-        }
-        if let Some(panel) = self.sync_panel.as_ref().filter(|panel| open && panel.kind() == spec.kind) {
-            if *panel.view.ivars().asked.borrow() != *spec {
-                panel.view.show(spec.clone());
-            }
-            return true;
         }
         self.close_versions();
         // One that is still on its way back is there at once.
         if let Some(old) = self.sync_panel.take() {
             old.morph.gone();
         }
-        let (button, home) = if branches { (self.branch_there(), Home::Words) } else { (self.sync_glass(), Home::Glass) };
-        let Some(button) = button else { return false };
-        let t = self.tokens.clone();
+        let (button, home) = self.home(&spec);
         let most = (self.window.frame().size.height * 0.8).round();
-        let mtm = self.window.mtm();
-        let whole = at(0., 0., WIDE, most);
-        let state = Rc::new(State {
-            asked: RefCell::new(spec.clone()),
-            spec: RefCell::new(spec.clone()),
-            page: Plain::new(whole, mtm),
-            list: RefCell::default(),
-            into: Cell::new(way(if branches && spec.title.is_empty() { 0. } else { 1. })),
-            cursor: Cell::default(),
-            field: RefCell::default(),
-            tokens: RefCell::new(t.clone()),
-            parts: RefCell::default(),
-            morph: RefCell::default(),
-            after: Cell::new(true),
-            open: Cell::default(),
-            most,
-            sender: self.sender.clone(),
-        });
-        let view: Retained<View> = unsafe { msg_send![super(View::alloc(mtm).set_ivars(state.clone())), initWithFrame: whole] };
-        view.addSubview(&state.page);
-        if branches {
-            view.build_list();
-        }
-        if !spec.title.is_empty() || !branches {
-            view.build();
-        }
-        view.cross();
-        let high = view.high();
-        view.setAccessibilityElement(true);
-        view.setAccessibilityRole(Some(unsafe { NSAccessibilityPopoverRole }));
-        view.setAccessibilityLabel(Some(&NSString::from_str(if branches { spec.kind.said() } else { &spec.title })));
-        let (weak, view_weak) = (Rc::downgrade(&state), objc2::rc::Weak::from_retained(&view));
+        let view = View::of(&spec, most, &self.tokens, self.sender.clone(), self.window.mtm());
+        let (inside, state) = (objc2::rc::Weak::from_retained(&view), Rc::downgrade(view.ivars()));
         let morph = Morph::open(
-            &self.window, (&button, home), spec.kind.said(), &view, (NSSize::new(WIDE, high), most), ROUND + INSET, &t,
-            move |dt| view_weak.load().is_some_and(|view| view.follow(dt)),
+            &self.window, (&button, home), spec.kind.said(), &view, (NSSize::new(WIDE, view.high()), most), ROUND + INSET, &self.tokens,
+            move |dt| inside.load().is_some_and(|view| view.follow(dt)),
             move || {
-                if let Some(state) = weak.upgrade() {
+                if let Some(state) = state.upgrade() {
                     let name = state.asked.borrow().kind.command().into();
                     let _ = state.sender.try_send(Command { name, args: vec!["closed".into(), 0.into()], token: None });
                 }
             },
         );
-        *state.morph.borrow_mut() = Some(morph.within());
-        if !branches {
-            morph.say();
-        }
+        *view.ivars().morph.borrow_mut() = Some(morph.within());
+        morph.say();
         morph.show();
         view.write_name();
         self.sync_panel = Some(SyncPanel { view, morph });
-        true
     }
+    /// Shows that one of the two is to be chosen: both are ringed for a moment.
+    pub fn point_at_choice(&self) {
+        if let Some(open) = self.sync_panel.as_ref().filter(|open| open.is_open()) {
+            open.view.point_at_choice();
+        }
+    }
+    /// Draws what is open again: somebody's photo came.
+    pub fn draw_versions_again(&self) {
+        if let Some(open) = &self.sync_panel {
+            open.draw_again();
+        }
+    }
+    pub fn versions_open(&self) -> bool {
+        self.sync_panel.as_ref().is_some_and(SyncPanel::is_open)
+    }
+    pub fn close_versions(&mut self) {
+        if let Some(open) = &self.sync_panel {
+            open.morph.close();
+        }
+    }
+}
+
+/// Clicks the panel's button as `computer_use_panel` does, then as a person,
+/// for a pull and for a merge that stopped: what the first found, and how many
+/// commands each sent.
+pub fn click_versions_button(mtm: MainThreadMarker) -> Vec<(crate::synthetic_click::Clicked, [usize; 2])> {
+    fn find(view: &NSView) -> Option<Retained<NSButton>> {
+        let own = view.retain().downcast::<NSButton>().ok().filter(|button| button.action() == Some(sel!(go:)));
+        own.or_else(|| view.subviews().iter().find_map(|view| find(&view)))
+    }
+    let sides = ["Now", "After"].map(|caption| Side { caption: caption.into(), ..Side::default() }).to_vec();
+    let pull = Spec { title: "Ana Reyes".into(), button: Some("Pull".into()), sides, ..Spec::default() };
+    let merge = Spec { button: Some("Merge into Main".into()), choices: true, of_branch: true, ..pull.clone() };
+    let click = |spec: Spec| {
+        let (sender, sent) = async_channel::unbounded();
+        let view = View::of(&spec, 600., crate::scale(), sender, mtm);
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                NSRect::new(NSPoint::new(-20000., -20000.), view.frame().size),
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                true,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setContentView(Some(&view));
+        let button = find(&view).expect("the button");
+        let on = view.convertRect_fromView(button.bounds(), Some(&button));
+        let clicked = crate::synthetic_click::click(&window, on.origin.x + on.size.width / 2., on.origin.y + on.size.height / 2.);
+        let agents = std::iter::from_fn(|| sent.try_recv().ok()).count();
+        unsafe { button.performClick(None) };
+        let persons = std::iter::from_fn(|| sent.try_recv().ok()).count();
+        window.setContentView(None);
+        window.close();
+        (clicked, [agents, persons])
+    };
+    vec![click(pull), click(merge)]
 }

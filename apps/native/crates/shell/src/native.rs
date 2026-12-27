@@ -3,12 +3,11 @@
 pub mod agent_chooser;
 #[path = "coedit_presence.rs"]
 mod coedit_presence;
-#[path = "floating.rs"]
-mod floating;
 #[path = "morph.rs"]
 mod morph;
 #[path = "sync_panel.rs"]
 mod sync_panel;
+pub use sync_panel::click_versions_button;
 #[path = "flowchart.rs"]
 mod flowchart;
 #[path = "spotlight.rs"]
@@ -8803,9 +8802,8 @@ pub struct Host {
     timeline_tool: RefCell<(&'static str, String)>,
     pub studio_flying: Rc<Cell<bool>>,
     flowchart: Option<flowchart::Popover>,
-    /// What a push sends or a pull brings, while it shows.
-    versions: Option<versions::Versions>,
-    /// What a push sends or a pull brings, grown out of its button.
+    /// What a push sends or a pull brings, the branches or the history, while
+    /// it shows.
     sync_panel: Option<sync_panel::SyncPanel>,
     /// The Agent composer's chooser while it is open (PM-727).
     chooser: Option<agent_chooser::Chooser>,
@@ -9097,7 +9095,6 @@ impl Host {
             timeline_tool: RefCell::new((TOOLS[0].1, TOOLS[0].2.to_owned())),
             studio_flying: Rc::new(Cell::new(false)),
             flowchart: None,
-            versions: None,
             sync_panel: None,
             chooser: None,
             layer,
@@ -9408,7 +9405,7 @@ impl Host {
                             }
                             return event.as_ptr();
                         }
-                        if h.versions.as_ref().is_some_and(|open| open.owns(e)) || h.sync_panel.as_ref().is_some_and(|open| open.owns(e)) {
+                        if h.sync_panel.as_ref().is_some_and(|open| open.owns(e)) {
                             return event.as_ptr();
                         }
                         if h.flowchart.as_ref().is_some_and(|p| {

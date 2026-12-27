@@ -285,7 +285,7 @@ impl Capsule {
         // Words that were cut go as cut as they were, if the new ones are clear
         // of that end.
         let line = &self.said[0];
-        let ends = line.layer().and_then(|layer| unsafe { layer.mask() }).map(|mask| mask.frame().origin.x + mask.frame().size.width - FADE);
+        let ends = line.layer().and_then(|layer| layer.mask()).map(|mask| mask.frame().origin.x + mask.frame().size.width - FADE);
         if cut || !rolls || ends.is_none_or(|ends| line.frame().size.width > ends) {
             fade_end(line, cut);
         }

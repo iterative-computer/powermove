@@ -410,26 +410,17 @@ pub fn pair(shown: Option<&Item>, (w, _): (f64, f64)) -> Pair {
         let [before, after] = item.change.spans.map(|span| Frame::Clip(of(span)));
         return Pair { before, after, lacks: None };
     }
-    let around = |of: Option<[f64; 2]>| {
-        of?;
-        let [x, y, w, h] = match shown?.change.layer_type.as_deref()? {
-            "text" => [0.24, 0.31, 0.58, 0.16],
-            _ => return None,
-        };
-        Some([[x, y], [x + w, y], [x + w, y + h], [x, y + h]])
-    };
-    let of = |side: &str, span| {
+    let of = |side: &str| {
         let tall = if state == "long" { "tall-" } else { "" };
         let folder = std::env::var_os("PM_REVIEW_FRAMES")?;
         let file = std::path::Path::new(&folder).join(format!("{tall}{side}.png"));
-        Some(Frame::Drawn(Picture(Arc::new(std::fs::read(file).ok()?)), around(span)))
+        Some(Frame::Drawn(Picture(Arc::new(std::fs::read(file).ok()?))))
     };
-    let [was, is] = shown.map_or([None; 2], |item| item.change.spans);
-    let before = of("before", was).unwrap_or_default();
+    let before = of("before").unwrap_or_default();
     let after = match state.as_str() {
         "loading" => Frame::Drawing,
         "missing" => Frame::Missing("No picture of this version".into()),
-        _ => of("after", is).unwrap_or_default(),
+        _ => of("after").unwrap_or_default(),
     };
     Pair { before, after, lacks: None }
 }

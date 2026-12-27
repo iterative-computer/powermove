@@ -32,8 +32,15 @@ type Follows = Box<dyn Fn(f32) -> bool>;
 pub(super) enum Home {
     /// A button of the toolbar, on glass of its own.
     Glass,
-    /// Words in the bar, which stay: it hangs under them.
-    Words,
+    /// Words in the bar, which stay: it hangs under them. The branch's own
+    /// arrow `turns`, and a press on it puts the panel away; the project's
+    /// name is for its menu.
+    Words { turns: bool },
+}
+impl Home {
+    fn under(self) -> bool {
+        self != Self::Glass
+    }
 }
 /// How long a window that is new takes to be on the screen.
 const SHOWN: f64 = 0.05;
@@ -224,7 +231,7 @@ impl Morph {
         let room = NSSize::new(to.width.max(from.width) + 2. * ROOM, most + OVER + ROOM);
         let (left, top) = match home {
             Home::Glass => (stands.origin.x + stands.size.width + ROOM - room.width, stands.origin.y + stands.size.height),
-            Home::Words => (stands.origin.x - ROOM, stands.origin.y - UNDER),
+            Home::Words { .. } => (stands.origin.x - ROOM, stands.origin.y - UNDER),
         };
         let top = top + OVER;
         let frame = NSRect::new(NSPoint::new(left, top - room.height), room);
@@ -305,6 +312,9 @@ impl Morph {
         fn control(view: &NSView) -> Option<Retained<NSButton>> {
             view.subviews().iter().find_map(|view| view.clone().downcast::<NSButton>().ok().or_else(|| control(&view)))
         }
+        if self.0.home.under() {
+            return;
+        }
         let words = &self.0.words;
         if let Some(pill) = crate::rolling::pill_in(&self.0.button) {
             let mut said = self.0.said.borrow_mut();
@@ -381,7 +391,7 @@ impl Morph {
             let mut shape = inner.shape.borrow_mut();
             shape.opens = opens;
             let to = if opens { 1. } else { 0. };
-            let under = inner.home == Home::Words;
+            let under = inner.home.under();
             shape.there.to(to, if inner.still { Spring::SNAP } else { appears(opens) });
             shape.grown.to(to, match (inner.still, under) {
                 (true, _) => Spring::SNAP,
@@ -440,7 +450,7 @@ impl Morph {
         let (grown, w, h) = {
             let shape = inner.shape.borrow();
             let (grown, tall) = (f64::from(shape.grown.get()), f64::from(shape.tall.get()));
-            if inner.home == Home::Words {
+            if inner.home.under() {
                 let [w, h] = SPOUT;
                 (grown, to.width * between(w, 1., grown), tall * between(h, 1., grown))
             } else {
@@ -451,13 +461,15 @@ impl Morph {
         let way = grown.clamp(0., 1.);
         let all = inner.canvas.frame().size;
         let start = from.height / 2.;
-        let under = inner.home == Home::Words;
+        let under = inner.home.under();
         let radius = if under { inner.radius * between(0.6, 1., way) } else { start + (inner.radius - start) * way }.min(w.min(h) / 2.);
         // From the middle of the words, or their corner.
         let stands = at(if under { ROOM + from.width / 2. * (1. - w / to.width) } else { all.width - ROOM - w }, OVER, w, h);
         inner.glass.setFrame(stands);
         if under {
             inner.window.setAlphaValue(f64::from(inner.shape.borrow().there.get()).clamp(0., 1.));
+        }
+        if inner.home == (Home::Words { turns: true }) {
             turn_branch(&inner.parent, way);
         }
         inner.glass.setCornerRadius(radius);
@@ -523,7 +535,7 @@ impl Morph {
                 }
             }
             // A second press on the words puts it away, and doesn't open it again.
-            let again = inner.home == Home::Words
+            let again = inner.home == (Home::Words { turns: true })
                 && sent.windowNumber() == inner.parent.windowNumber()
                 && inner.button.window().is_some()
                 && inner.button.mouse_inRect(inner.button.convertPoint_fromView(sent.locationInWindow(), None), inner.button.bounds());
@@ -569,7 +581,7 @@ impl Morph {
             link.invalidate();
         }
         inner.button.setHidden(false);
-        if inner.home == Home::Words {
+        if inner.home == (Home::Words { turns: true }) {
             turn_branch(&inner.parent, 0.);
         }
         inner.parent.removeChildWindow(&inner.window);

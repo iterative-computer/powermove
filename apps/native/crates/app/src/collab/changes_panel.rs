@@ -299,11 +299,6 @@ impl Panel {
     pub(super) fn is_open(&self) -> bool {
         self.open
     }
-    /// It is the titlebar's button grown, and not a panel hung from it: what
-    /// that shows is drawn to fit.
-    pub(super) fn in_glass(&self) -> bool {
-        self.key.way != Way::Merge && self.known.two.asks.is_none()
-    }
     /// It was closed in the middle of choosing.
     pub(super) fn half(&self) -> bool {
         !self.open && self.known.two.asks.as_ref().is_some_and(Asks::any_chosen)

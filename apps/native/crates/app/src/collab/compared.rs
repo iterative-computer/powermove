@@ -29,7 +29,7 @@ pub enum Frame {
     #[default]
     Drawing,
     /// And where the change shown stands in it.
-    Drawn(Picture, Option<[[f64; 2]; 4]>),
+    Drawn(Picture),
     /// The layer in the timeline; `None` where it isn't in this version.
     Clip(Option<Clip>),
     /// What it is, where no picture shows it.
@@ -49,7 +49,7 @@ impl Pair {
     /// Something is different to look at.
     fn differs(&self) -> bool {
         match (&self.before, &self.after) {
-            (Frame::Drawn(was, _), Frame::Drawn(is, _)) => was.0 != is.0,
+            (Frame::Drawn(was), Frame::Drawn(is)) => was.0 != is.0,
             _ => true,
         }
     }
@@ -224,7 +224,7 @@ pub fn row(change: &Change) -> Row {
 pub fn side_of(caption: &str, frame: &Frame, t: &Tokens) -> Side {
     let shown = match frame {
         Frame::Drawing => Shown::Nothing,
-        Frame::Drawn(picture, outline) => Shown::Picture(picture.clone(), *outline),
+        Frame::Drawn(picture) => Shown::Picture(picture.clone()),
         Frame::Clip(clip) => Shown::Strip(clip.as_ref().map(|clip| {
             let mut strip = clip.strip.clone();
             strip.fill = clip.label.color(t);
@@ -410,7 +410,7 @@ impl Compared {
         let (at, wants) = self.small()?;
         let [before, after] = wants.map(|want| match want {
             None => Some(Frame::Drawing),
-            Some(want) => Some(Frame::Drawn(Picture(versions.kept_frame(&want)?.png), None)),
+            Some(want) => Some(Frame::Drawn(Picture(versions.kept_frame(&want)?.png))),
         });
         let pair = Pair { before: before?, after: after?, lacks: None };
         self.stands_in = pair.differs().then_some((at, pair));
@@ -527,7 +527,7 @@ impl Compared {
         if self.pair_of(self.lit).is_some() {
             (self.drawn, self.late) = (self.lit, false);
         }
-        if let Some(Pair { after: Frame::Drawn(picture, _), .. }) = self.pair_of(self.drawn) {
+        if let Some(Pair { after: Frame::Drawn(picture), .. }) = self.pair_of(self.drawn) {
             self.ratio = picture.ratio().unwrap_or(self.ratio);
         }
     }
@@ -679,19 +679,12 @@ impl Controller {
     /// Draws what isn't yet, the picked change first, one pair after another.
     pub(super) fn draw_compared(&mut self, place: Place, cx: &mut Context<Self>) {
         let now = self.time();
-        let glass = match place {
-            Place::Branch(_) => true,
-            Place::Sync => self.sync.panel.as_ref().is_some_and(|panel| panel.in_glass()),
-            Place::Version(_) => false,
-        };
-        let (t, beside) = (self.host.borrow().tokens.clone(), matches!(place, Place::Branch(_) | Place::Version(_)));
         let waits = self.sync.held.is_some() || self.host.borrow().versions_open();
         let Some((of, versions, ahead)) = self.compared(place) else { return };
         #[cfg(debug_assertions)]
         if versions.is_none() {
             let shown = of.lit.and_then(|lit| of.items().get(lit));
-            let room = if glass { pm_shell::versions::room_in_glass(0.) } else { pm_shell::versions::room(&t, 0., true, beside) };
-            let pair = super::fake_project::pair(shown, room.0);
+            let pair = super::fake_project::pair(shown, pm_shell::versions::room(0.).0);
             of.pairs.insert(of.lit, pair);
             return self.show_compared(place);
         }
@@ -708,7 +701,7 @@ impl Controller {
         let stop = Arc::new(AtomicBool::new(false));
         of.drawing = Some(Drawing { of: next, stop: stop.clone() });
         let shown = next.and_then(|at| of.items().get(at)).cloned();
-        let room = if glass { pm_shell::versions::room_in_glass(of.ratio) } else { pm_shell::versions::room(&t, of.ratio, states[0].is_some(), beside) };
+        let room = pm_shell::versions::room(of.ratio);
         let now = (of.whole.clone(), now);
         let ends = stop.clone();
         // What stands there waits for no small picture of a list.
@@ -730,7 +723,7 @@ impl Controller {
 }
 
 /// The picture `want` asks for, where `shown` stands in it, and what it lacks.
-pub(super) fn draw(versions: &Versions, want: &Want, shown: Option<&Item>, stop: &(dyn Fn() -> bool + Sync)) -> (Frame, Option<String>) {
+pub(super) fn draw(versions: &Versions, want: &Want, stop: &(dyn Fn() -> bool + Sync)) -> (Frame, Option<String>) {
     let missing = |why: &str| (Frame::Missing(why.into()), None);
     let frame = match versions.frame(want, stop) {
         Ok(frame) => frame,
@@ -746,9 +739,7 @@ pub(super) fn draw(versions: &Versions, want: &Want, shown: Option<&Item>, stop:
         (None, [], [one]) => Some(format!("without its own {}", super::extensions::called(one))),
         (None, [], _) => Some("without some of its extensions".into()),
     };
-    let stands = shown.filter(|item| item.change.about == About::Layer && item.change.shows == Shows::Picture);
-    let outline = stands.and_then(|item| versions.outline(want, &item.change.id));
-    (Frame::Drawn(Picture(frame.png), outline), lacks)
+    (Frame::Drawn(Picture(frame.png)), lacks)
 }
 /// What a pair is drawn for: how wide a clip's stretch is and a frame in it, in
 /// points, and the longer side of a picture, in pixels.
@@ -778,8 +769,8 @@ fn pair(versions: &Versions, [was, is]: [Option<State>; 2], shown: Option<&Item>
             }
         };
     }
-    let (after, lacks) = is.map(|is| draw(versions, &want(is), shown, stop)).unwrap_or_default();
-    let (before, less) = was.map(|was| draw(versions, &want(was), shown, stop)).unwrap_or_default();
+    let (after, lacks) = is.map(|is| draw(versions, &want(is), stop)).unwrap_or_default();
+    let (before, less) = was.map(|was| draw(versions, &want(was), stop)).unwrap_or_default();
     Pair { before, after, lacks: lacks.or(less) }
 }
 /// How loud each is shows where they aren't the same: by the line of it, and
@@ -827,8 +818,8 @@ pub mod tests {
             Item::new(change, vec![], false)
         };
         let drawn = |after: u8| Pair {
-            before: Frame::Drawn(Picture(Arc::new(vec![1])), None),
-            after: Frame::Drawn(Picture(Arc::new(vec![after])), None),
+            before: Frame::Drawn(Picture(Arc::new(vec![1]))),
+            after: Frame::Drawn(Picture(Arc::new(vec![after]))),
             lacks: None,
         };
         let mut two = Compared::default();

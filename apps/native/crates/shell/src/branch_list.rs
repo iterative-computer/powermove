@@ -1,14 +1,14 @@
-//! The branches, as the one in the titlebar becomes them: a list of what each
-//! looks like, and one of them once it is pressed. Its small picture becomes
+//! The branches, or the project's versions: a list of what each looks like,
+//! and one of them once it is pressed. Its small picture becomes
 //! the large one then, and goes back into its row: one page, seen from
 //! further off or from close by.
-use super::{super::{morph::between, versions::wide}, *};
+use super::{super::{morph::between, versions::{say, wide}}, *};
 use crate::rolling::{Lead, Rolling};
 use objc2_quartz_core::{CALayer, kCAFilterTrilinear, kCAGravityResize, kCAGravityResizeAspect};
 
 const ENTRY: f64 = 52.;
 const SMALL: NSSize = NSSize::new(64., 36.);
-/// Where every name begins, in the list and over one branch.
+/// Where every name begins, in the list and over one of it.
 const NAME: f64 = INSET + PAD + SMALL.width + 10.;
 /// How round what stands `PAD` within a row is.
 const WITHIN: f64 = ROUND - PAD;
@@ -24,7 +24,7 @@ struct Entry {
 }
 pub(super) struct List {
     pub(super) scroll: Retained<NSScrollView>,
-    /// The entries, and last the row for a new one.
+    /// The entries, and last the row that is none.
     rows: Vec<Entry>,
     /// How high the panel is with it.
     pub(super) high: f64,
@@ -122,10 +122,21 @@ fn drawn_in(picture: &Picture, shape: f64) -> Option<Retained<CALayer>> {
     }
     Some(layer)
 }
-/// What the list says, but for the pictures in it.
+/// What the list is made of, but for the names and pictures put in it.
 fn says(spec: &Spec) -> (Vec<crate::versions::Entry>, Option<String>, Option<usize>) {
-    let bare = |entry: &crate::versions::Entry| crate::versions::Entry { picture: None, ..entry.clone() };
+    let bare = |entry: &crate::versions::Entry| crate::versions::Entry {
+        heading: entry.heading.clone(),
+        aside: entry.aside.clone(),
+        current: entry.current,
+        ..Default::default()
+    };
     (spec.entries.iter().map(bare).collect(), spec.more.clone(), spec.naming)
+}
+/// A row as it is read out.
+fn spoken(entry: &crate::versions::Entry) -> String {
+    let here = if entry.current { ", open" } else { "" };
+    let aside = if entry.aside.is_empty() { String::new() } else { format!(", {}", entry.aside) };
+    format!("{}{here}, {}{aside}", entry.name, entry.about)
 }
 
 fn set(view: &NSView, x: f64, y: f64) {
@@ -141,7 +152,7 @@ impl View {
     pub(super) fn lists(&self) -> bool {
         self.ivars().list.borrow().is_some() && self.ivars().into.get().target[0] == 0.
     }
-    /// What stands for the branch on the page in the list.
+    /// What stands for the one on the page in the list.
     pub(super) fn small(&self) -> Option<Picture> {
         let spec = self.ivars().spec.borrow();
         spec.entries.get(spec.at)?.picture.clone()
@@ -149,7 +160,7 @@ impl View {
     /// Shows `spec`: the list, or the one of them that is picked.
     pub(super) fn show(&self, spec: Spec) {
         let state = self.ivars();
-        if spec.kind != Kind::Branches {
+        if !spec.kind.listed() {
             state.asked.replace(spec.clone());
             return self.change(spec);
         }
@@ -197,8 +208,8 @@ impl View {
         }
         self.write_name();
     }
-    /// Has the list say what was asked for last: only its pictures are put in
-    /// where only those are others.
+    /// Has the list say what was asked for last: only its names and pictures
+    /// are put in where only those are others.
     fn list_again(&self) {
         let state = self.ivars();
         let asked = state.asked.borrow().clone();
@@ -206,6 +217,13 @@ impl View {
             let mut list = state.list.borrow_mut();
             if let Some(list) = list.as_mut().filter(|list| says(&list.of) == says(&asked)) {
                 for ((row, entry), was) in list.rows.iter().zip(&asked.entries).zip(&list.of.entries) {
+                    if (&entry.name, &entry.about) != (&was.name, &was.about)
+                        && let (Some(lines), Some(press)) = (&row.lines, &row.press)
+                    {
+                        say(&lines[0], &entry.name);
+                        say(&lines[1], &entry.about);
+                        press.setAccessibilityLabel(Some(&NSString::from_str(&spoken(entry))));
+                    }
                     let Some(picture) = entry.picture.as_ref().filter(|_| entry.picture != was.picture) else { continue };
                     if let (Some(frame), Some(view)) = (&row.picture, self.drawn(picture, SMALL)) {
                         let old = frame.subviews().iter().skip(1).collect::<Vec<_>>();
@@ -304,9 +322,7 @@ impl View {
     }
     fn entry(&self, on: &Plain, n: usize, entry: &crate::versions::Entry, y: f64, spec: &Spec, t: &Tokens) -> Entry {
         let mtm = self.mtm();
-        let here = if entry.current { ", open" } else { "" };
-        let aside = if entry.aside.is_empty() { String::new() } else { format!(", {}", entry.aside) };
-        let press = self.row(on, y, n, sel!(pick:), &format!("{}{here}, {}{aside}", entry.name, entry.about), t);
+        let press = self.row(on, y, n, sel!(pick:), &spoken(entry), t);
         let frame = self.frame(y);
         if let Some(view) = entry.picture.as_ref().and_then(|picture| self.drawn(picture, SMALL)) {
             frame.addSubview(&view);
@@ -332,28 +348,32 @@ impl View {
         on.addSubview(&about);
         on.addSubview(&press);
         if written {
-            self.field(on, &entry.name, "Rename", (NAME, y), WIDE - INSET - PAD, t);
+            self.field(on, &entry.name, spec.kind.names(), (NAME, y), WIDE - INSET - PAD, t);
             return Entry { y, picture: Some(frame), press: None, lines: None };
         }
         on.addSubview(&name);
         Entry { y, picture: Some(frame), press: Some(press), lines: Some([name, about]) }
     }
-    /// The last row: a place that is still empty.
+    /// The last row: a place that is still empty, or the way to other versions.
     fn new_one(&self, on: &Plain, more: &str, y: f64, spec: &Spec, t: &Tokens) -> Entry {
         let mtm = self.mtm();
         // "New Branch from Main…" says both of its lines.
         let (name, from) = more.trim_end_matches('…').split_once(" from ").unwrap_or((more, ""));
         let press = self.row(on, y, 0, sel!(more:), more, t);
         let frame = self.frame(y);
-        let plus = glyph("plus", 13., &self.quiet(), mtm);
-        plus.setFrame(at((SMALL.width - 13.) / 2., (SMALL.height - 13.) / 2., 13., 13.));
-        frame.addSubview(&plus);
+        let (icon, side) = if spec.kind == Kind::History { ("square.stack.3d.up", 16.) } else { ("plus", 13.) };
+        let icon = glyph(icon, side, &self.quiet(), mtm);
+        icon.setFrame(at((SMALL.width - side) / 2., (SMALL.height - side) / 2., side, side));
+        frame.addSubview(&icon);
         on.addSubview(&frame);
         let from = if from.is_empty() { String::new() } else { format!("From {from}") };
         let [name, about] = self.lines([name, &from], NAME, y + first(ENTRY), WIDE - INSET - PAD, t);
         if spec.naming == Some(spec.entries.len()) {
             self.field(on, "", "Create", (NAME, y), WIDE - INSET - PAD, t);
             return Entry { y, picture: None, press: None, lines: None };
+        }
+        if from.is_empty() {
+            line_of(&name, NAME, y, ENTRY, WIDE - INSET - PAD - NAME);
         }
         on.addSubview(&name);
         on.addSubview(&about);
@@ -422,7 +442,7 @@ impl View {
         let state = self.ivars();
         let list = state.list.borrow();
         let Some(list) = &*list else { return };
-        let last = list.rows.len().saturating_sub(2);
+        let last = list.of.entries.len().saturating_sub(1);
         if by != 0 {
             let next = match state.cursor.get() {
                 Some(at) => at.saturating_add_signed(by).min(last),
@@ -448,10 +468,10 @@ impl View {
         let list = self.ivars().list.borrow();
         let list = list.as_ref()?;
         let y = list.scroll.documentView()?.convertPoint_fromView(event.locationInWindow(), None).y;
-        list.rows.iter().take(list.rows.len().saturating_sub(1)).position(|row| (row.y..row.y + ENTRY).contains(&y))
+        list.rows.iter().take(list.of.entries.len()).position(|row| (row.y..row.y + ENTRY).contains(&y))
     }
 
-    /// Over one branch: back to the others, whose it is, and its menu.
+    /// Over one of them: back to the others, whose it is, and its menu.
     pub(super) fn bar(&self, spec: &Spec, t: &Tokens) {
         let (mtm, page) = (self.mtm(), &self.ivars().page);
         let button = |name: &str, points: f64, x: f64, action: objc2::runtime::Sel, says: &str| {
@@ -467,7 +487,7 @@ impl View {
             button.setFrame(at(x, INSET + (BAR - ROUND_BUTTON) / 2., ROUND_BUTTON, ROUND_BUTTON));
             page.addSubview(&button);
         };
-        button("chevron.left", 12., INSET, sel!(list:), "All Branches");
+        button("chevron.left", 12., INSET, sel!(list:), spec.kind.all());
         let mut right = WIDE - INSET;
         if spec.menu {
             button("ellipsis", 14., right - ROUND_BUTTON, sel!(menu:), "More");
@@ -490,7 +510,7 @@ impl View {
         if spec.naming == Some(spec.at) {
             name.setHidden(true);
             note.setHidden(true);
-            self.field(page, &spec.title, "Rename", (x, INSET + (BAR - ENTRY) / 2.), right, t);
+            self.field(page, &spec.title, spec.kind.names(), (x, INSET + (BAR - ENTRY) / 2.), right, t);
         }
     }
     /// Said over the changes of one kind.
@@ -527,6 +547,9 @@ impl View {
                 button.setAlphaValue(0.45);
                 button.setAccessibilityEnabled(false);
                 button.setToolTip(Some(ns_string!("First choose which to keep")));
+            }
+            if which == Waits::Other && !waits && !spec.other_help.is_empty() {
+                button.setToolTip(Some(&NSString::from_str(&spec.other_help)));
             }
             let high = button.fittingSize().height;
             button.setFrame(at(n as f64 * (each + 8.), 0., each, high));
@@ -766,7 +789,7 @@ impl View {
             let shape = to.size.width / to.size.height.max(1.);
             let own = self.small();
             let shows = match &side.shown {
-                Shown::Picture(picture, _) => Some(picture.clone()),
+                Shown::Picture(picture) => Some(picture.clone()),
                 _ => own.clone(),
             };
             let other = own.filter(|own| shows.as_ref() != Some(own));
@@ -827,14 +850,17 @@ impl View {
         let all = changes.documentView().is_none_or(|all| bounds.origin.y + own >= all.frame().size.height - 0.5);
         Some(Flight { list: if picture.is_some() { rows } else { vec![] }, picture, page, first, bar, title, all })
     }
-    /// The bar's lines as the first row's become them, where both begin at the
+    /// The bar's lines as the first row's become them, where both stand at the
     /// same place; else they come out of nothing.
     fn title(&self, list: &List, paged: bool) -> Option<Title> {
         let state = self.ivars();
         let find = |id: &NSString| state.page.subviews().iter().find(|view| view.identifier().is_some_and(|own| &*own == id) && !view.isHidden())?.downcast::<NSTextField>().ok();
         let page = [find(ns_string!("bar.name"))?, find(ns_string!("bar.note"))?];
         let unscrolled = list.scroll.contentView().bounds().origin.y.abs() < 0.5;
-        let row = list.rows.first().and_then(|row| row.lines.clone()).filter(|lines| unscrolled && (lines[0].frame().origin.x - page[0].frame().origin.x).abs() < 0.5);
+        let row = list.rows.first().and_then(|row| row.lines.clone()).filter(|lines| {
+            let (row, bar) = (lines[0].frame().origin, page[0].frame().origin);
+            unscrolled && (row.x - bar.x).abs() < 0.5 && (row.y - bar.y).abs() < 6.
+        });
         let t = state.tokens.borrow();
         let looks = [(t.typography.body.into(), unsafe { NSFontWeightMedium }, NSColor::labelColor()), (t.text(pm_design::Text::Caption).size.into(), regular(), self.quiet())];
         let lines = [0, 1].map(|n| {
@@ -901,7 +927,8 @@ impl Title {
             let to = self.page[n].frame().origin;
             let from = self.row.as_ref().map_or(to, |row| row[n].frame().origin);
             line.setFrameOrigin(NSPoint::new(line.frame().origin.x, between(from.y, to.y, far)));
-            line.setAlphaValue(1.);
+            // Those of no row are gone before the list's are there.
+            line.setAlphaValue(if self.row.is_some() { 1. } else { ease(far, 0.3, 0.75) });
         }
     }
 }

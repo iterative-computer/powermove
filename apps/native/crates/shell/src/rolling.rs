@@ -86,8 +86,8 @@ impl Rolling {
         let Some(layer) = self.0.layer() else { return };
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        // SAFETY: a mask of this view's own; its colours are what it wants.
-        let mask = unsafe { layer.mask() }.unwrap_or_else(|| {
+        // A mask of this view's own.
+        let mask = layer.mask().unwrap_or_else(|| {
             let mask = CAGradientLayer::new();
             let ink = crate::native::mask_stop(&NSColor::blackColor());
             unsafe { mask.setColors(Some(&NSArray::from_retained_slice(&[ink.clone(), ink, crate::native::mask_stop(&NSColor::clearColor())]))) };

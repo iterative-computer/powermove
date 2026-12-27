@@ -7,7 +7,7 @@ use super::{
     asking, avatars,
     changes_panel::{Whose, ago},
     clashes::{self, Asks, Naming, Two},
-    compared::{self, Compared, Item, Place, Room, best_seen, small, sorted},
+    compared::{Compared, Item, Place, Room, best_seen, small, sorted},
     conflict_sheet::counted,
 };
 use crate::{
@@ -406,9 +406,8 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
     }
 }
 
-/// Draws the list, and what stands beside it for each; `rooms` are those of a
-/// picture alone and of two.
-pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f64, [now, stands]: [f64; 2], rooms: [Room; 2], stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
+/// Draws the list, and what each of it opens on in `room`.
+pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f64, [now, stands]: [f64; 2], room: Room, stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
     let all = history.branches().map_err(|e| e.to_string())?;
     if all.len() < 2 {
         return Ok(());
@@ -420,7 +419,7 @@ pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f
         one.two.draw_small(versions, stop);
     }
     for one in &all {
-        one.two.keep(versions, now, rooms[usize::from(one.two.has_two())], stop);
+        one.two.keep(versions, now, room, stop);
         if stop() {
             return Ok(());
         }
