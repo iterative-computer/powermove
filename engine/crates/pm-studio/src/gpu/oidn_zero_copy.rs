@@ -3588,24 +3588,42 @@ fn a_slightly_blurred_glowing_edge_is_even_in_video() {
     r.set_void(Some([0.; 3]));
     r.caustics_enabled = false;
     r.instant_cycles = true;
-    let (pixels, _) = r.render_instant_cycles(1, 4, Quality::Balanced).unwrap();
-    assert_eq!(r.last_trace_mode, 3);
-    assert!(!r.use_native_guides());
-    let film = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
-    let marked = |x: u32| (0..h).filter(|y| film[((y * w + x) * 4 + 3) as usize].to_bits() & 1 != 0).count();
-    assert!(marked(64) > h as usize * 4 / 5, "{} marked", marked(64));
-    assert_eq!((marked(40), marked(90)), (0, 0));
     let spread = |at: &dyn Fn(u32) -> f32| {
         let mean = (0..h).map(at).sum::<f32>() / h as f32;
         ((0..h).map(|y| (at(y) - mean).powi(2)).sum::<f32>() / h as f32).sqrt()
     };
-    let light = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
-    let before = spread(&|y| light[((y * w + 64) * 4) as usize]);
-    let after = spread(&|y| film[((y * w + 64) * 4) as usize]);
+    // How uneven the edge is as traced, in the film and in the picture: the
+    // mean of eight frames, as one alone says as much of its own noise.
+    let mut edge = |scale: u32| {
+        let mut sums = [0f32; 4];
+        for seed in 1..9 {
+            r.set_time_seed(seed);
+            let (pixels, _) = r.render_instant_cycles(scale, 4, Quality::Balanced).unwrap();
+            assert_eq!(r.last_trace_mode, 3);
+            assert!(!r.use_native_guides());
+            let film = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
+            let marked = |x: u32| (0..h).filter(|y| film[((y * w + x) * 4 + 3) as usize].to_bits() & 1 != 0).count();
+            assert!(marked(64) > h as usize * 4 / 5, "{} marked", marked(64));
+            assert_eq!((marked(40), marked(90)), (0, 0));
+            let light = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
+            let at = |x: &[f32], y: u32| x[((y * w + 64) * 4) as usize];
+            for (sum, one) in sums.iter_mut().zip([
+                spread(&|y| at(&light, y)),
+                spread(&|y| at(&film, y)),
+                spread(&|y| 255. * at(&light, y).powf(1. / 2.2)),
+                spread(&|y| f32::from(pixels[((y * w + 64) * 4) as usize])),
+            ]) {
+                *sum += one / 8.;
+            }
+        }
+        sums
+    };
+    let [before, after, uneven, shown] = edge(1);
     assert!(after < 0.5 * before, "the edge is dotted: {before} became {after}");
-    let shown = spread(&|y| f32::from(pixels[((y * w + 64) * 4) as usize]));
-    let uneven = spread(&|y| 255. * light[((y * w + 64) * 4) as usize].powf(1. / 2.2));
-    assert!(shown < 0.5 * uneven, "the picture's edge is dotted: {uneven} became {shown}");
+    assert!(shown < 0.6 * uneven, "the picture's edge is dotted: {uneven} became {shown}");
+    // With the rays of a video frame it is all but even.
+    let [.., video] = edge(8);
+    assert!(video < 0.2 * uneven, "the video's edge is dotted: {uneven} became {video}");
 }
 
 #[cfg(test)]

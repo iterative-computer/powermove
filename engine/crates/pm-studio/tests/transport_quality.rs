@@ -477,7 +477,7 @@ fn an_export_weighs_many_lights_without_changing_how_bright_they_are() {
     r.instant_cycles = true;
     let frames = 256;
     let mut sum = vec![0f64; w * h * 4];
-    let mut first = vec![];
+    let mut shots = vec![];
     for frame in 0..frames {
         r.set_time_seed(frame * 7919);
         r.trace(4, 3, true, 1000000);
@@ -485,9 +485,7 @@ fn an_export_weighs_many_lights_without_changing_how_bright_they_are() {
         for (a, b) in sum.iter_mut().zip(&pixels) {
             *a += f64::from(*b) / f64::from(frames);
         }
-        if frame == 0 {
-            first = pixels;
-        }
+        shots.push(pixels);
     }
     for (i, name) in ["plastic", "metal", "brushed", "coated", "cloth"].into_iter().enumerate() {
         let (mut mean, mut expected, mut error, mut count) = (0., 0., 0., 0.);
@@ -501,15 +499,16 @@ fn an_export_weighs_many_lights_without_changing_how_bright_they_are() {
                 let at = (y * w + x) * 4 + 1;
                 mean += sum[at];
                 expected += f64::from(reference[at]);
-                error += (f64::from(first[at]) - sum[at]).powi(2);
+                // One rare speck would outweigh all else in a square.
+                error += shots.iter().map(|s| (f64::from(s[at]) - sum[at]).abs()).sum::<f64>() / f64::from(frames);
                 count += 1.;
             }
         }
         let gain = mean / expected;
-        let noise = (error / count).sqrt();
-        eprintln!("{name}: {:.4} of light, {gain:.4} of the still, one frame's noise {noise:.4}", mean / count);
+        let noise = error / count;
+        eprintln!("{name}: {:.4} of light, {gain:.4} of the still, a frame's noise {noise:.4}", mean / count);
         assert!((gain - 1.).abs() < 0.01, "{name} changed brightness: {gain}");
-        assert!(noise < 0.035, "{name} is noisy: {noise}");
+        assert!(noise < 0.025, "{name} is noisy: {noise}");
     }
 }
 

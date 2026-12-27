@@ -15,7 +15,9 @@ use pm_studio::{
 
 const W: usize = 480;
 const H: usize = 270;
-const MANY: u32 = 32;
+/// What a video frame gets: FinalQuality::video_scale() in pm-studio3d-engine.
+const EXPORT: u32 = 8;
+const MANY: u32 = 64;
 
 type Picture = Vec<[f32; 3]>;
 
@@ -106,7 +108,7 @@ fn worst_tile(a: &Picture, b: &Picture) -> f32 {
 fn faults(name: &str, scene: &Scene) -> Option<(Faults, Picture)> {
     let mut r = renderer()?;
     r.set_scene(scene, &scene.prepare());
-    let shots = [1, 2, 3, 4].map(|seed| render(&mut r, 1, seed));
+    let shots = [1, 2, 3, 4].map(|seed| render(&mut r, EXPORT, seed));
     let clean = render(&mut r, MANY, 9);
     for (i, shot) in shots.iter().enumerate() { keep(&format!("{name} {i}"), shot); }
     keep(&format!("{name} clean"), &clean);
@@ -215,7 +217,7 @@ fn chrome_and_glass_on_a_white_floor() {
         (ball(1.7, 0.6, 1.1), glass()),
         (sheet(v3(-4., 0., -2.), v3(4., 2.6, -2.)), Material::dielectric(v3(0.6, 0.03, 0.05), 0.4)),
     ]);
-    let Some(shown) = check("chrome and glass", scene, Faults { drift: 0.3, tile: 1.5, route: 2., strays: 40, flicker: 0.8 }) else { return };
+    let Some(shown) = check("chrome and glass", scene, Faults { drift: 0.3, tile: 1.5, route: 2., strays: 25, flicker: 0.8 }) else { return };
     // Shadows were once too light at any number of rays, because the floor's
     // curve bent each noisy share of the light before they were averaged. This
     // is the level of the averaged share; the fault made it 228.
@@ -242,7 +244,7 @@ fn glowing_bars_out_of_focus() {
     ]);
     scene.backdrop = Vec3::splat(0.05);
     scene.camera = Camera { focus: Some(v3(0., 1.4, 1.)), ..Camera::lens(v3(0., 4., 14.), v3(0., 1.4, 0.), 50., 0.4) };
-    check("glowing bars", scene, Faults { drift: 0.3, tile: 1.5, route: 2., strays: 120, flicker: 0.4 });
+    check("glowing bars", scene, Faults { drift: 0.3, tile: 1.5, route: 2., strays: 25, flicker: 0.4 });
 }
 
 #[test]
@@ -270,7 +272,7 @@ fn a_lens_leaves_the_light_alone() {
         scene.camera.f_stop = f_stop;
         let mut r = renderer()?;
         r.set_scene(&scene, &scene.prepare());
-        let shots = [1, 2, 3].map(|seed| render(&mut r, 1, seed));
+        let shots = [1, 2, 3].map(|seed| render(&mut r, EXPORT, seed));
         keep(&format!("wall at f {f_stop}"), &shots[0]);
         Some(shots.iter().flatten().map(|p| mean(*p)).sum::<f32>() / (3 * W * H) as f32)
     };
@@ -296,7 +298,7 @@ fn strands_catch_light_from_behind() {
         scene.backdrop = Vec3::ZERO;
         let mut r = renderer()?;
         r.set_scene(&scene, &scene.prepare());
-        let shown = render(&mut r, 1, 1);
+        let shown = render(&mut r, EXPORT, 1);
         keep(&format!("strands of {sides} sides"), &shown);
         Some((90..170).flat_map(|y| (0..W).map(move |x| y * W + x)).map(|i| mean(shown[i])).sum::<f32>() / (80 * W) as f32)
     };
@@ -330,10 +332,10 @@ fn stored_floor_light_is_the_same_light() {
         r.set_scene(&scene, &scene.prepare());
         r.store_floor_light = false;
         let traced = render(&mut r, MANY, 9);
-        let loose = [1, 2].map(|seed| render(&mut r, 1, seed));
+        let loose = [1, 2].map(|seed| render(&mut r, EXPORT, seed));
         r.store_floor_light = true;
         let stored = render(&mut r, MANY, 9);
-        let held = [1, 2].map(|seed| render(&mut r, 1, seed));
+        let held = [1, 2].map(|seed| render(&mut r, EXPORT, seed));
         keep(&format!("floor {name} traced"), &traced);
         keep(&format!("floor {name} stored"), &stored);
         keep(&format!("floor {name} one"), &held[0]);
