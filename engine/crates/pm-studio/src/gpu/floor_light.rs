@@ -39,7 +39,7 @@ const LIGHT_KEPT: [f32; 2] = [280., 640.];
 const COARSER: f32 = 11.;
 /// Aimed at what focuses light, this share of the photons draws it finer than
 /// all of them do when launched at the whole scene.
-pub(super) const PHOTON_SHARE: u32 = 8;
+pub(super) const PHOTON_SHARE: u32 = 4;
 /// Points along a side that room to grow does not go past.
 const LARGEST: u32 = 2048;
 /// Tiles of 8 x 8 points in one row of the dispatch. Must match solve_floor.

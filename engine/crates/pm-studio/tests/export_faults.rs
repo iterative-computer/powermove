@@ -308,6 +308,32 @@ fn strands_catch_light_from_behind() {
     assert!((more / round - 1.).abs() < 0.15, "24 sides give {more:.2}, a round strand {round:.2}");
 }
 
+/// A tuft of tapered, leaning hairs.
+fn tuft(x: f32) -> Mesh {
+    let mut all = Mesh::default();
+    for i in 0..160 {
+        let (row, column) = ((i / 16) as f32, (i % 16) as f32);
+        let root = v3(x + column * 0.16 + (row * 2.4).sin() * 0.07, 0., row * 0.12 - 0.6);
+        let lean = v3((i as f32 * 1.7).sin() * 0.5, 0., (i as f32 * 2.3).cos() * 0.3);
+        let points: Vec<_> = (0..9).map(|k| k as f32 / 8.).map(|t| (root + Vec3::Y * (3. * t) + lean * (t * t), 0.045 - 0.03 * t)).collect();
+        all.add_strand(&points, 8).unwrap();
+    }
+    all
+}
+
+#[test]
+fn hair_lit_from_both_sides() {
+    let mut scene = studio(vec![
+        (tuft(-3.2), Material::hair(v3(0.4, 0.22, 0.1), 0.3)),
+        (tuft(0.8), Material::hair(v3(0.08, 0.05, 0.03), 0.3)),
+    ]);
+    // The lamp behind shines through the hairs, not only off them.
+    scene.lights.push(Softbox::aimed(v3(0., 1., 0.), 200., 30., 9., 3., 3., Vec3::splat(9.)));
+    // Light goes on from hair to hair for longer than a still follows it, which
+    // leaves the light tuft's foot a little darker there than in video.
+    check("hair", scene, Faults { drift: 0.3, tile: 2., route: 7., strays: 250, flicker: 1.2 });
+}
+
 #[test]
 fn colour_splitting_droplets() {
     let mut wet = Material { dispersion: 1., ..glass() };

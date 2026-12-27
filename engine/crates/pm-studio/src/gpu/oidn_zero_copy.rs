@@ -2876,9 +2876,9 @@ impl Renderer {
             // The few rays of an export leave more in some shots than the lighter
             // filter can tell from detail: it blurs small shapes, and draws the
             // soft reflections of a glaze as streaks, other ones in every frame.
-            // Clean shots look the same with either, and at 4K this one takes a
-            // second longer. Keep to it for the whole shot, so that no frame
-            // stands out.
+            // Hair is all thin highlights, which it blurs as well. Clean shots
+            // look the same with either, and at 4K this one takes a second
+            // longer. Keep to it for the whole shot, so that no frame stands out.
             crate::oidn::Quality::Balanced if self.export_temporal
                 && (self.noisy_shot || self.scene_caps & super::SPEC_CLEARCOAT != 0 || self.scene_caps2 & super::SPEC2_HAIR != 0) => 6,
             crate::oidn::Quality::Fast => 4,
