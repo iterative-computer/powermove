@@ -268,6 +268,9 @@ var<private> sample_material: u32;
 var<private> seen_surface: vec2u;
 var<private> sample_albedo:vec3f=vec3f(0.);
 var<private> sample_normal:vec3f=vec3f(0.);
+// The colour of the haze before what the camera sees, and how much it covers.
+// Without it in the guides, cleaning spreads thin smoke over what is behind.
+var<private> sample_haze: vec4f;
 var<private> glass_guide_pending:bool=false;
 var<private> primary_unshadowed:f32=0.;
 var<private> primary_shadowed:f32=0.;
@@ -5802,6 +5805,7 @@ fn path_core(px: vec2f)->Sample {
   }
   var gi_open = false;
   sample_albedo=vec3f(0.);
+  sample_haze=vec4f(0.);
   seen_surface=vec2u(0u);
   sample_normal=vec3f(0.);
   glass_guide_pending=false;
@@ -6025,6 +6029,7 @@ fn path_core(px: vec2f)->Sample {
           }
           // The sky behind costs little; the haze before it needs the rays.
           hard_pixel_spp = max(hard_pixel_spp, 8u * max(P.dims.w, 1u));
+          sample_haze = vec4f(med.albedo, hazy);
           let seen = tp * share;
           let scattered = seen * med.albedo;
           s.radiance += scattered * medium_direct(point, rd, med.g, true);
@@ -7255,8 +7260,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       }
       if (veiled) { total_samples = max(total_samples, u32(ceil(each * 12.))); }
       if (refine > 0u) { total_samples = select(refine, max(16u, refine), opaque_native); }
-      albedo_sum += sample_albedo;
-      normal_sum += sample_normal;
+      albedo_sum += mix(sample_albedo, sample_haze.xyz, sample_haze.w);
+      normal_sum += sample_normal * (1. - sample_haze.w);
       if (i == 0u) { first_seen = seen_surface; }
       outline = outline || any(seen_surface != first_seen);
     }

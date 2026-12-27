@@ -499,3 +499,47 @@ fn plain_faces_have_no_marks_beside_a_refined_edge() {
     }
     assert!(worst < 2.5, "there is a mark of {worst:.2} levels on a plain face");
 }
+
+#[test]
+fn a_thin_puff_of_smoke_keeps_its_edge() {
+    // Puffs hardly lighter than the lamplit wall behind them, which a few rays
+    // leave grainy: cleaning ran them together into one smear.
+    let mut scene = pm_studio::corpus::scene("smoke").expect("the smoke scene");
+    let Some(mut r) = renderer() else { return };
+    r.set_scene(&scene, &scene.prepare());
+    let shots = [1, 2, 3, 4].map(|seed| render(&mut r, 1, seed));
+    let clean = render(&mut r, 8 * MANY, 9);
+    keep("puff 0", &shots[0]);
+    keep("puff clean", &clean);
+    let top = scene.world.volumes.last().expect("smoke").clone();
+    scene.world.volumes.clear();
+    r.set_scene(&scene, &scene.prepare());
+    let bare = render(&mut r, 8 * MANY, 9);
+    // Where the highest puff is in the picture.
+    let (eye, up) = (scene.camera.position, 0.5 * H as f32);
+    let pixels = up / (scene.camera.fov * 0.5).to_radians().tan();
+    let (ahead, to) = ((scene.camera.target - eye).normalize(), top.center - eye);
+    let right = ahead.cross(Vec3::Y).normalize();
+    let depth = to.dot(ahead);
+    let (x0, y0) = (0.5 * W as f32 + pixels * to.dot(right) / depth, up - pixels * to.dot(right.cross(ahead)) / depth);
+    let rim = pixels * top.size.x / depth;
+    // How much less orange the smoke makes the picture just inside the puff's
+    // upper rim than just outside it.
+    let step = |p: &Picture| {
+        let mut sides = [[0f32; 2]; 2];
+        for y in 0..y0 as usize {
+            for x in 0..W {
+                let away = (x as f32 + 0.5 - x0).hypot(y as f32 + 0.5 - y0) / rim;
+                let side = if (0.7..0.92).contains(&away) { 0 } else if (1.08..1.3).contains(&away) { 1 } else { continue };
+                let blue = |p: &Picture| p[y * W + x][2] - p[y * W + x][0];
+                sides[side][0] += blue(p) - blue(&bare);
+                sides[side][1] += 1.;
+            }
+        }
+        sides[0][0] / sides[0][1] - sides[1][0] / sides[1][1]
+    };
+    let (shown, whole) = (shots.iter().map(step).sum::<f32>() / 4., step(&clean));
+    println!("puff: {shown:.2} levels at its edge, {whole:.2} with many rays (rim {rim:.0} px around {x0:.0}, {y0:.0})");
+    assert!(whole > 3., "the smoke should show: {whole:.2}");
+    assert!(shown > 0.8 * whole, "the smoke's edge is smeared: {shown:.2} levels, not {whole:.2}");
+}
