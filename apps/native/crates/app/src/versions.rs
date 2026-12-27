@@ -256,15 +256,6 @@ impl Versions {
         Ok(frame)
     }
 
-    /// Where the layer `id` stands in the picture `want` asks for, its corners
-    /// in parts of the frame; `None` where it doesn't show.
-    pub(crate) fn outline(&self, want: &Want, id: &str) -> Option<[[f64; 2]; 4]> {
-        let drawable = self.drawable(&self.open().ok()?, want).ok()?;
-        let ((w, h), duration) = crate::poster::frame_of(&drawable.published);
-        let last = duration.map_or(f64::MAX, |d| (d - 1. / fps(&drawable.published)).max(0.));
-        let corners = crate::gizmo::outline(&drawable.published, id, want.time.clamp(0., last))?;
-        Some(corners.map(|[x, y]| [x / f64::from(w), y / f64::from(h)]))
-    }
     /// The layer `id` as the timeline has it, from `from` to `to` in its
     /// composition, over `w` points with frames `slot` points wide; `None`
     /// where it isn't in this version.

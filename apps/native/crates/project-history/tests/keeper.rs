@@ -156,6 +156,8 @@ fn every_save_is_a_version_and_an_earlier_one_comes_back_as_an_edit() {
     let you = |m: &str| ("You".to_owned(), m.to_owned());
     let agent = ("Agent via Powermove".to_owned(), SAVED.to_owned());
     assert_eq!(app.said("p"), [agent.clone(), you(SAVED)]);
+    // To the person it is their own.
+    assert_eq!(pm_project_history::person(&agent.0), "You");
 
     // Another project, saved beside it.
     let other = open(

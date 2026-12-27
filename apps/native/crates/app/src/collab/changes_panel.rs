@@ -148,7 +148,15 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
         };
         let own = own_name.filter(|_| part.by.is_empty() && !part.mine);
         let last = part.by.iter().chain(own).filter_map(|name| known.last.get(name)).max();
-        last.map_or(name.clone(), |at| format!("{name} · {}", ago(*at)))
+        let when = last.map(|at| ago(*at)).unwrap_or_default();
+        let known_as = |by: &String| known.by.iter().find(|one| one.name == *by).cloned();
+        versions::Group {
+            heading: Some(if when.is_empty() { name.clone() } else { format!("{name} · {when}") }),
+            people: if part.by.is_empty() { known.me.iter().cloned().collect() } else { part.by.iter().filter_map(known_as).collect() },
+            name,
+            when,
+            ..Default::default()
+        }
     });
     // A press takes all of it, whichever is looked at.
     let many = Some(known.two.items().len()).filter(|n| *n > 1).map(|n| counted(n, "change"));
@@ -937,6 +945,7 @@ impl Controller {
         let at = args.get(1).and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
         match args.first().and_then(|action| action.as_str()) {
             Some("look") => self.look_in(Place::Sync, at, cx),
+            Some("away") => self.look_away(Place::Sync, cx),
             Some("keep") => {
                 let branch = self.sync.panel.as_ref().and_then(Panel::branch);
                 self.keep_in(Place::Sync, at == 1, branch, cx);

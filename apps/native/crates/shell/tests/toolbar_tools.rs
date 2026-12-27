@@ -90,7 +90,7 @@ fn verify_shared_project_is_the_persons(mtm: objc2::MainThreadMarker) {
         assert!(matches!(clicked, Clicked::Control { kind: "button", .. }), "{style}: {clicked:?}");
         assert_eq!(agents, ["panelLibrary"], "{style}");
     }
-    let clicked = pm_shell::versions::click_versions_button(mtm);
+    let clicked = pm_shell::click_versions_button(mtm);
     assert_eq!(clicked, ["Pull", "Merge into Main"].map(|title| (Clicked::Persons(title.into()), [0, 1])));
 }
 #[cfg(target_os = "macos")]

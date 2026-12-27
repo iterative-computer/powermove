@@ -19,12 +19,6 @@ use pm_project_history::{BranchId, Files, ObjectId, ProjectHistory};
 use pm_shell::{avatar::Person, versions::Row};
 use std::{collections::BTreeMap, sync::Arc};
 
-/// Whose one side of a clash is, and what it goes by.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Whose {
-    people: Vec<Person>,
-    called: String,
-}
 /// Who may have made what, and what the two sides are called.
 pub(super) struct Naming<'a> {
     pub me: Option<Person>,
@@ -36,23 +30,20 @@ pub(super) struct Naming<'a> {
 impl Naming<'_> {
     /// Both sides of a clash in a file that `authors` changed: branches are
     /// nobody's.
-    fn of(&self, authors: &[Vec<String>; 2]) -> [Whose; 2] {
+    fn of(&self, authors: &[Vec<String>; 2]) -> [String; 2] {
         if let Some(branches) = &self.branches {
-            return branches.clone().map(|called| Whose { people: vec![], called });
+            return branches.clone();
         }
-        let me: Vec<Person> = self.me.iter().cloned().collect();
-        let own = Whose { people: me.clone(), called: "You".into() };
+        let you = "You".to_owned();
         let theirs = &authors[1];
         let people: Vec<Person> = theirs.iter().filter_map(|name| self.by.iter().find(|one| one.name == *name)).cloned().collect();
         if !people.is_empty() {
-            return [own, Whose { called: called(&people), people }];
+            return [you, called(&people)];
         }
-        let mine = self.me.as_ref().is_some_and(|me| theirs.contains(&me.name));
-        if mine {
-            return [Whose { called: "This Mac".into(), ..own }, Whose { people: me, called: "Your Other Mac".into() }];
+        if self.me.as_ref().is_some_and(|me| theirs.contains(&me.name)) {
+            return ["This Mac".into(), "Your Other Mac".into()];
         }
-        let called = if self.by.is_empty() { "Someone".into() } else { called(self.by) };
-        [own, Whose { people: self.by.to_vec(), called }]
+        [you, if self.by.is_empty() { "Someone".into() } else { called(self.by) }]
     }
 }
 
@@ -62,7 +53,8 @@ pub struct Asks {
     clashes: Vec<Clash>,
     /// Who changed the file of each last, on either side.
     authors: Vec<[Vec<String>; 2]>,
-    whose: Vec<[Whose; 2]>,
+    /// Whose each side is.
+    whose: Vec<[String; 2]>,
     chosen: Vec<Option<Side>>,
     between: Option<Between>,
     /// Over their rows, where the panel's own title says something else.
@@ -118,7 +110,7 @@ impl Asks {
                 side.caption = value;
                 continue;
             }
-            (side.people, side.caption) = (whose.people.clone(), whose.called.clone());
+            side.caption = whose.clone();
             // A text can be read in the pictures, and where something stands seen.
             let read = matches!(&*clash.what, "Text" | "Position" | "Anchor") || matches!(side.shown, pm_shell::versions::Shown::Words(_));
             if values[0] != values[1] && !read {
@@ -133,7 +125,7 @@ impl Asks {
         let side = self.chosen[at].map(|side| usize::from(side == Side::Theirs));
         let said = side.map(|side| match clash.gap {
             Some(_) => [&clash.mine, &clash.theirs][side].clone(),
-            None => self.whose[at][side].called.clone(),
+            None => self.whose[at][side].clone(),
         });
         if clash.gap.is_some() {
             return Row { icon: "film.stack".into(), name: clash.what.clone(), detail: said.unwrap_or_default() };
@@ -387,14 +379,13 @@ pub(super) mod tests {
         let by = [ana, kit];
         let mut naming = Naming { me: Some(robin), by: &by, branches: None };
         let called = |naming: &Naming, ours: &[&str], theirs: &[&str]| {
-            naming.of(&[ours, theirs].map(|names| names.iter().map(|name| name.to_string()).collect())).map(|whose| (whose.called, whose.people.len()))
+            naming.of(&[ours, theirs].map(|names| names.iter().map(|name| name.to_string()).collect()))
         };
-        let is = |a: &str, n, b: &str, m| [(a.to_owned(), n), (b.to_owned(), m)];
-        assert_eq!(called(&naming, &[], &["Kit"]), is("You", 1, "Kit", 1));
-        assert_eq!(called(&naming, &[], &["Kit", "Robin", "Ana"]), is("You", 1, "Kit and Ana", 2));
-        assert_eq!(called(&naming, &[], &["Robin"]), is("This Mac", 1, "Your Other Mac", 1));
-        assert_eq!(called(&naming, &[], &[]), is("You", 1, "Ana and Kit", 2));
+        assert_eq!(called(&naming, &[], &["Kit"]), ["You", "Kit"]);
+        assert_eq!(called(&naming, &[], &["Kit", "Robin", "Ana"]), ["You", "Kit and Ana"]);
+        assert_eq!(called(&naming, &[], &["Robin"]), ["This Mac", "Your Other Mac"]);
+        assert_eq!(called(&naming, &[], &[]), ["You", "Ana and Kit"]);
         naming.branches = Some(["Main".into(), "Warm Evening".into()]);
-        assert_eq!(called(&naming, &["Ana"], &["Nobody"]), is("Main", 0, "Warm Evening", 0));
+        assert_eq!(called(&naming, &["Ana"], &["Nobody"]), ["Main", "Warm Evening"]);
     }
 }

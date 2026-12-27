@@ -18,6 +18,9 @@ pub struct Touched {
 
 /// Whose doing a version by `author` is: an agent's is the person's it works for.
 pub fn person(author: &str) -> &str {
+    if author == crate::keeper::AN_AGENT {
+        return "You";
+    }
     author.strip_suffix(crate::keeper::S_AGENT).unwrap_or(author)
 }
 

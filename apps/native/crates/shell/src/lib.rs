@@ -65,6 +65,8 @@ pub mod native_control;
 #[cfg(target_os = "macos")]
 pub mod glass_bar;
 #[cfg(target_os = "macos")]
+mod rolling;
+#[cfg(target_os = "macos")]
 pub mod scopes;
 pub mod session;
 #[cfg(target_os = "macos")]
@@ -96,7 +98,7 @@ pub use native::{
 };
 #[cfg(target_os = "macos")]
 pub use native::agent_chooser::Spec as ChooserSpec;
-pub use native::versions;
+pub use native::{click_versions_button, versions};
 #[cfg(target_os = "macos")]
 pub use native::{
     ExtensionAddMenuItem, ExtensionMenuItem, ExtensionMenuSection, ExtensionToolbarItem,
