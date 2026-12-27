@@ -1031,8 +1031,9 @@ fn exports_keep_faint_reflections_in_a_glaze() {
         };
         let Some(long) = frames(false, 128, 0..1) else { return };
         let mut error = |export| {
-            // Eight frames can differ from the next eight by more than this gains.
-            let f = frames(export, 1, 1..49).unwrap();
+            // The least rays an export gets. Eight frames can differ from the
+            // next eight by more than this gains.
+            let f = frames(export, 2, 1..49).unwrap();
             f.iter().map(|f| {
                 (50..130).flat_map(|y| (120..200).map(move |x| (y * 320 + x) * 4 + 1))
                     .map(|i| f64::from(f[i].abs_diff(long[0][i]))).sum::<f64>() / 6400.

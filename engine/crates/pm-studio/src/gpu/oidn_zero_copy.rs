@@ -2348,6 +2348,7 @@ impl Renderer {
 
     /// Forget the stabilised history, e.g. at a cut or a new export.
     pub fn reset_export_temporal(&mut self) {
+        self.noisy_shot = false;
         if let Some(zc) = self.oidn_zc.as_mut() {
             zc.temporal.previous_camera = None;
         }
@@ -2409,8 +2410,13 @@ impl Renderer {
     fn choose_refined(&mut self, spp: u32) {
         let (w, h) = (self.width, self.height);
         let zc = self.oidn_zc.as_ref().unwrap();
-        // Only a frame that goes on to the film window gets its detail back.
-        let most = if self.centred { 16. } else { 0. };
+        // Only a frame that goes on to the film window gets its detail back. A
+        // large one has more pixels for it, and looks the same with fewer rays.
+        let most = match (self.centred, w * h > super::frame_doubt::LARGE) {
+            (false, _) => 0.,
+            (true, false) => 16.,
+            (true, true) => 4.,
+        };
         let params = AdaptivePrepare {
             // Allow for up to 16 first-pass rays. Complete 16-point
             // patterns keep the subpixel coverage balanced on both paths.
@@ -2867,10 +2873,14 @@ impl Renderer {
         let opaque_native = self.can_trace_opaque_native();
         let q_int = match quality {
             _ if opaque_native && self.base.cam_pos[3] <= 0.0 && self.light_count >= 3 && self.base.opts[1] & 1 == 0 => 6,
-            // A glaze or lacquer shows faint, soft reflections that no guide
-            // holds. From an export's few rays the lighter filter draws them
-            // as streaks, other ones in every frame.
-            crate::oidn::Quality::Balanced if self.export_temporal && self.scene_caps & super::SPEC_CLEARCOAT != 0 => 6,
+            // The few rays of an export leave more in some shots than the lighter
+            // filter can tell from detail: it blurs small shapes, and draws the
+            // soft reflections of a glaze as streaks, other ones in every frame.
+            // Clean shots look the same with either, and at 4K this one takes a
+            // second longer. Keep to it for the whole shot, so that no frame
+            // stands out.
+            crate::oidn::Quality::Balanced if self.export_temporal
+                && (self.noisy_shot || self.scene_caps & super::SPEC_CLEARCOAT != 0 || self.scene_caps2 & super::SPEC2_HAIR != 0) => 6,
             crate::oidn::Quality::Fast => 4,
             crate::oidn::Quality::Balanced => 5,
             crate::oidn::Quality::High => 6,
