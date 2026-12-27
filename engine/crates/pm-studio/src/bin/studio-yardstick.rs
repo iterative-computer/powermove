@@ -13,6 +13,11 @@ use std::{
 #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
 const EXPORT_TURN: f32 = 0.25;
 
+#[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+fn finished(device: &wgpu::Device) {
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+}
+
 fn arg(args: &[String], name: &str, default: &str) -> String {
     args.iter()
         .position(|a| a == name)
@@ -152,8 +157,8 @@ fn main() {
     }
     let camera = s.camera;
     let candidate = args.iter().any(|a| a == "--candidate");
-    // Judge the last frame of a slow camera move, drawn the way a video export
-    // draws it: few samples, new ones each frame, and the frames before it.
+    // Judge a frame of a slow camera move, drawn the way a video export draws
+    // it: few samples, new ones each frame, averaged with the frames beside it.
     let export_lead: Option<u32> = args.iter().any(|a| a == "--export")
         .then(|| arg(&args, "--export", "8").parse().expect("frames before the judged one"));
     assert!(export_lead.is_none() || (candidate && fiber_layers.is_empty() && !args.iter().any(|a| a == "--diagnose")));
@@ -248,34 +253,63 @@ fn main() {
                 let diagnose = args.iter().any(|a| a == "--diagnose");
                 let timer = Instant::now();
                 let mut frame_seconds = vec![];
+                let mut join_seconds = 0.;
                 let pixels = match path {
                     _ if export_lead.is_some() => {
                         r.resampled_gi = policy.cache_indirect(Strategy::Native, true);
                         r.watch_caustics = Some(pm_studio::gpu::Cadence::Export);
                         r.export_temporal = true;
+                        r.centred = true;
                         r.reset_export_temporal();
                         let lead = export_lead.unwrap();
                         let last = s.camera;
-                        let mut pixels = vec![];
-                        for before in (0..=lead).rev() {
-                            let turn = before as f32 * EXPORT_TURN.to_radians();
+                        // The app's `Compositor::centred`: a frame is averaged with
+                        // the two on either side, so go on for two more.
+                        let mut film = Vec::new();
+                        for step in 0..lead + 3 {
+                            let turn = (lead as f32 - step as f32) * EXPORT_TURN.to_radians();
                             s.camera = scene::Camera {
                                 position: last.target + (last.position - last.target).rotate_y(turn),
                                 ..last
                             };
                             r.set_camera(&s);
-                            r.set_time_seed((lead - before) * 8);
+                            r.set_time_seed(step * 8);
                             let timer = Instant::now();
-                            pixels = r
-                                .render_instant_cycles(
-                                    policy.native_scale(spp),
+                            // As many rays as `FinalQuality::video_scale` asks for.
+                            let (picture, _) = r
+                                .render_instant_cycles_texture(
+                                    policy.native_scale(spp).max(4),
                                     8,
                                     pm_studio::oidn::Quality::Balanced,
+                                    false,
                                 )
-                                .unwrap()
-                                .0;
+                                .unwrap();
+                            let guide = r.take_film_guide();
+                            finished(r.device());
                             frame_seconds.push(timer.elapsed().as_secs_f64());
+                            film.push((picture, guide));
+                            if film.len() > 5 {
+                                film.remove(0);
+                            }
                         }
+                        s.camera = last;
+                        let at = film.len() - 3;
+                        let side = |k: Option<usize>| k.and_then(|k| Some((&film[k].0, film[k].1.as_ref()?)));
+                        let mut laid = None;
+                        // The first time builds what the others reuse.
+                        for _ in 0..2 {
+                            let timer = Instant::now();
+                            laid = film[at].1.as_ref().and_then(|guide| r.lay_over(
+                                (&film[at].0, guide),
+                                [side(at.checked_sub(1)), side(Some(at + 1))],
+                                [side(at.checked_sub(2)), side(Some(at + 2))],
+                                false,
+                            ));
+                            finished(r.device());
+                            join_seconds = timer.elapsed().as_secs_f64();
+                        }
+                        let pixels = r.read_picture(laid.as_ref().unwrap_or(&film[at].0));
+                        r.centred = false;
                         r.export_temporal = false;
                         pixels
                     }
@@ -367,7 +401,7 @@ fn main() {
                     // The first frame builds what the others reuse.
                     let mut later = frame_seconds[usize::from(frame_seconds.len() > 1)..].to_vec();
                     later.sort_by(f64::total_cmp);
-                    seconds = later[later.len() / 2];
+                    seconds = later[later.len() / 2] + join_seconds;
                 }
                 let reused = history && path == Strategy::Temporal;
                 history = !independent && path == Strategy::Temporal;

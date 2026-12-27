@@ -400,7 +400,7 @@ def main():
     parser.add_argument('--diagnose', action='store_true',
                         help='retain per-stage Studio output diagnostics, excluding this run from timing comparisons')
     parser.add_argument('--export', type=int, nargs='?', const=8, metavar='FRAMES',
-                        help='judge the last frame of a slow camera move drawn as a video export, after this many others')
+                        help='judge a frame of a slow camera move drawn as a video export, after this many others')
     parser.add_argument('--keep', action='store_true', help='retain all intermediate geometry and frames')
     parser.add_argument('--baseline', type=Path,
                         help='check this run against matched baseline results.jsonl')
