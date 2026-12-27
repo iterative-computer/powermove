@@ -3007,7 +3007,12 @@ impl Renderer {
         let glow_rays = if use_adaptive || use_guides { 0.0 } else { 16.0 * sample_scale.max(1) as f32 };
         let pack_params = Pack {
             dims: [w, h, contact_radius, shadow_radius],
-            film_weight: if use_adaptive || use_guides { 0.0 } else { self.pixel_filter.neighbour_weight() },
+            // Rays spread over the whole filter need no neighbours: see film_jitter().
+            film_weight: if use_adaptive || use_guides || (self.ebuf_full && !opaque_native) {
+                0.0
+            } else {
+                self.pixel_filter.neighbour_weight()
+            },
             texture_only: u32::from(texture_only),
             flip_y: u32::from(flip_y),
             // 0 = ordinary filter, 1 = directional emitter footprint,
@@ -4075,5 +4080,65 @@ fn an_exposure_averages_its_moments() {
         let [left, right] = read(&r, &texture);
         assert!((left - 0.5).abs() < 0.03, "{scale} of {moments}: left {left}");
         assert!((right - 0.5).abs() < 0.03, "{scale} of {moments}: right {right}");
+    }
+}
+
+/// The outline of a surface covers a pixel by as much however many steps its
+/// rays come in, and whether or not the first of them meets it.
+#[cfg(test)]
+#[test]
+fn an_outline_covers_as_much_in_few_rays_as_in_many() {
+    use crate::{
+        math::{Vec3, v3},
+        mesh::Mesh,
+        scene::{self, Camera, Material, Object},
+    };
+    let (w, h) = (128u32, 64u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.hardware_rt = true;
+    // A lit card over a black void. Its top runs slowly down the rows.
+    let mut s = scene::preset("hero", "blue", 0.).unwrap();
+    s.camera = Camera::lens(v3(0., 0., 100.), Vec3::ZERO, 48., 1e6);
+    s.shadow_catcher = false;
+    s.lights.clear();
+    s.environment = (Vec3::splat(0.5), Vec3::splat(0.5));
+    s.objects = vec![Object {
+        material: 0,
+        mesh: Mesh {
+            positions: vec![v3(-90., -90., 0.), v3(90., -90., 0.), v3(90., 3., 0.), v3(-90., -3., 0.)],
+            normals: vec![v3(0., 0., 1.); 4],
+            uvs: vec![[0., 0.]; 4],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            ..Default::default()
+        },
+    }];
+    // The tracer finds the outlines of a cloth itself. On a plain solid the guide
+    // pass does (guides-native.wgsl).
+    for sheen in [0.8, 0.] {
+        s.materials = vec![Material { specular: 0., sheen, ..Material::dielectric(Vec3::splat(0.6), 1.) }];
+        r.set_scene(&s, &s.prepare());
+        r.set_void(None);
+        assert_eq!(r.can_trace_opaque_native(), sheen == 0.);
+        let mut covers = |scale: u32| {
+            r.set_time_seed(7);
+            r.render_instant_cycles_texture(scale, 2, crate::oidn::Quality::Balanced, false).unwrap();
+            let bytes = u64::from(w * h) * 16;
+            let of = |buffer: &wgpu::Buffer| r.read_f32(buffer, bytes).chunks(4).map(|c| c[3]).collect::<Vec<_>>();
+            (of(&r.ebuf), of(&r.bgsum))
+        };
+        let (truth, _) = covers(64);
+        for scale in [4, 8, 12] {
+            let (cover, distance) = covers(scale);
+            // split-background.wgsl takes a pixel without a distance for empty.
+            let lost = cover.iter().zip(&distance).filter(|(cover, distance)| **cover > 0. && **distance <= 0.).count();
+            assert_eq!(lost, 0, "sheen {sheen}, scale {scale}");
+            let outline: Vec<_> = truth.iter().zip(&cover).filter(|(truth, _)| (0.005..0.995).contains(*truth)).collect();
+            assert!(outline.len() > 100, "{}", outline.len());
+            let off = outline.iter().map(|(truth, cover)| **cover - **truth).sum::<f32>() / outline.len() as f32;
+            assert!(off.abs() < 0.015, "sheen {sheen}, scale {scale}: off by {off}");
+        }
     }
 }

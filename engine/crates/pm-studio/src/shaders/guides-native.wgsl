@@ -230,6 +230,7 @@ fn guides_native(
   var normal_min_dot = 1.0;
   var obj_mixed = false;
   var taken = 0u;
+  var nearest = BIG;
 
   // Phase 1: 8 stratified Blackman-Harris + DoF rays for every in-bounds pixel.
   let init_count = min(8u, max_count);
@@ -249,6 +250,7 @@ fn guides_native(
         let blur = blur_radius_pixels(depth);
         if (hits == 0.) { lens_blur = blur; }
         hits += 1.0;
+        nearest = min(nearest, hit.t);
         let sf = guide_surface(hit, rd, blur);
         base = sf.albedo;
         n = sf.normal;
@@ -316,6 +318,7 @@ fn guides_native(
       let blur = blur_radius_pixels(depth);
       if (hits == 0.) { lens_blur = blur; }
       hits += 1.0;
+      nearest = min(nearest, hit.t);
       let sf = guide_surface(hit, rd, blur);
       base = sf.albedo;
       n = sf.normal;
@@ -347,7 +350,11 @@ fn guides_native(
                       smoothstep(2., 6., lens_blur), P.backdrop.w > 0.);
     ebuf[w*h+idx] = vec4f(ebuf[w*h+idx].xy, blur, cov);
   }
-  bgsum[idx] = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), bgsum[idx].w);
+  // Where the few traced rays all passed an outline by, one of these did not:
+  // without a distance split-background.wgsl would take the pixel for empty.
+  var distance_away = bgsum[idx].w;
+  if (hits > 0.0 && !(distance_away > 0.0)) { distance_away = bitcast<f32>(bitcast<u32>(nearest) & ~1u); }
+  bgsum[idx] = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), distance_away);
   gbuf[idx] = vec4f(safe_normalize(normal_sum), 0.0);
   ebuf[idx] = vec4f(emit_sum * inv_n * P.env_zenith.w, cov);
 }

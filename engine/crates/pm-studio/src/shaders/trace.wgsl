@@ -391,7 +391,7 @@ fn native_guides() -> bool {
   return (P.opts.y & 8192u) != 0u;
 }
 fn film_jitter(u:vec2f)->vec2f {
-  if((mode()!=0u && !(native_guides() && mode()==3u)) || !film_data()){return u;}
+  if((mode()!=0u && (mode()!=3u || (opaque_native && !native_guides()))) || !film_data()){return u;}
   return vec2f(0.5)+vec2f(film_offset(u.x),film_offset(u.y));
 }
 struct Hit { t: f32, tri: i32, b: vec2f, inst: u32 }
@@ -7012,8 +7012,13 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
         // stable between frames. Light transport still uses randomized QMC.
         // The moments of an exposure cover the pattern between them.
         let period = select(8u, 16u, opaque_native);
-        let group = f32(place / period);
-        jitter = fract(PIXEL_GRID[place % period] * 0.0625 + group * vec2f(0.381966, 0.754878));
+        // Every step has places of its own, and so has a second look: the same
+        // ones again would settle the light and leave the edges jagged.
+        // The pattern repeats in sixteenths along either side, so go by an even
+        // share of one, besides some whole ones.
+        let step = select(f32(shutter.steps), 0.5, shutter.second);
+        let group = step * vec2f(0.351127, 0.234680) + f32(place / period) * vec2f(0.160615, 0.463388);
+        jitter = film_jitter(fract(PIXEL_GRID[place % period] * 0.0625 + group));
       }
     }
     // Exactly one of each RGB wavelength per three paths. Each stratum gets
@@ -7057,6 +7062,11 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
           // separate guide pass needs more samples to keep shaded bokeh and
           // inline albedo/normal guides clean.
           total_samples = u32(ceil(each * f32(max(select(4u, 6u, dof_inline), hard_pixel_spp))));
+          // What the first ray meets must not decide how well an outline is
+          // seen: with fewer rays for a pixel that starts beside the surface
+          // than for one that starts on it, or the other way round, it would
+          // come out thin or fat. See the edges below.
+          if (smp.object == 0u) { total_samples = max(total_samples, 4u * max(P.dims.w, 1u)); }
           // Light in glass turns back inside at random, and what it then meets
           // is as random. Over a floor without grain each rare path is a dot
           // that cleaning takes for detail, or a faint streak that it makes of
@@ -7114,6 +7124,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
               dof_inline,
             );
             total_samples = max(total_samples, u32(ceil(each * f32(edge_target))));
+            if (first_object == 0u || smp.object == 0u) { total_samples = max(total_samples, 4u * max(P.dims.w, 1u)); }
             // Refine thin, luminous artwork crossing another surface. Ordinary
             // silhouettes, floor pixels and dispersive paths keep their budgets.
             if (opaque_native && !dispersive && first_object != 0u && smp.object != 0u &&
@@ -7288,7 +7299,14 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     // perfect focus need no help: rays spread evenly over a pixel, not a lens.
     var marked = bitcast<u32>(select(-1.0, nd.w, object != 0u)) & ~1u;
     if (outline && mean_blur_px > 0.1 && any(em > vec3f(0.))) { marked |= 1u; }
-    if (prev_steps > 0.) { marked |= bitcast<u32>(bgsum[idx].w) & 1u; }
+    if (prev_steps > 0.) {
+      // The nearest so far: a step whose rays all pass an outline by must not
+      // empty the pixel (split-background.wgsl).
+      let had = bitcast<u32>(bgsum[idx].w);
+      let far = bitcast<f32>(had & ~1u);
+      if (far > 0. && (object == 0u || far < nd.w)) { marked = (had & ~1u) | (marked & 1u); }
+      marked |= had & 1u;
+    }
     let cur_alb = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), bitcast<f32>(marked));
     let cur_nrm = vec4f(safe_normalize(normal_sum), mean_blur_px);
     if (shutter.doubt) {
