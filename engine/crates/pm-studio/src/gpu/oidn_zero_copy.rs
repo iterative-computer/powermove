@@ -2860,6 +2860,8 @@ impl Renderer {
             // holds. From an export's few rays the lighter filter draws them
             // as streaks, other ones in every frame.
             crate::oidn::Quality::Balanced if self.export_temporal && self.scene_caps & super::SPEC_CLEARCOAT != 0 => 6,
+            // Hair is all thin highlights, which the lighter filter blurs.
+            crate::oidn::Quality::Balanced if self.export_temporal && self.scene_caps2 & super::SPEC2_HAIR != 0 => 6,
             crate::oidn::Quality::Fast => 4,
             crate::oidn::Quality::Balanced => 5,
             crate::oidn::Quality::High => 6,

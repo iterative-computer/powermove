@@ -181,6 +181,19 @@ def build(out, samples, denoise=False, seed=17, batch=1):
                 mat.node_tree.links.new(mix.outputs[0], mat.node_tree.nodes.get('Material Output').inputs['Surface'])
             if m.get('procedural'):
                 warnings.append(f'material {i}: shared vertex tint and thin leaves; Studio procedural grain/bark/vein detail is not baked into the reference')
+        if m.get('procedural') == 7:
+            # Studio's strands use the same model (Chiang 2016).
+            hair = mat.node_tree.nodes.new('ShaderNodeBsdfHairPrincipled')
+            hair.model = 'CHIANG'
+            hair.parametrization = 'COLOR'
+            hair.inputs['Color'].default_value = (*vector(m['base']), 1)
+            hair.inputs['Roughness'].default_value = m['roughness']
+            hair.inputs['Radial Roughness'].default_value = m['roughness']
+            hair.inputs['Coat'].default_value = 0
+            hair.inputs['IOR'].default_value = m['ior']
+            hair.inputs['Offset'].default_value = math.radians(2)
+            hair.inputs['Random Roughness'].default_value = 0
+            mat.node_tree.links.new(hair.outputs[0], mat.node_tree.nodes.get('Material Output').inputs['Surface'])
         materials.append(mat)
 
     meshes = []
@@ -213,6 +226,21 @@ def build(out, samples, denoise=False, seed=17, batch=1):
             mesh.polygons.foreach_set('material_index', m['triangle_materials'])
         else:
             mesh.materials.append(materials[obj['material']])
+        if data['materials'][obj['material']].get('procedural') == 7:
+            # Cycles draws hair as curves: each ring of a strand's tube (its
+            # second UV runs around, its first along) becomes one round point.
+            uv = np.array(m['uvs']); pos = np.array([vector(p) for p in m['positions']]) * scale
+            sides = int(np.argmax(uv[:, 1] >= .999)) + 1
+            rings = pos.reshape(-1, sides, 3)[:, :-1]
+            centre = rings.mean(1); radius = np.linalg.norm(rings - centre[:, None], axis=2).mean(1)
+            starts = np.flatnonzero(uv[::sides, 0] <= 0); sizes = np.diff([*starts, len(centre)])
+            mesh = bpy.data.hair_curves.new(f'hair-{i}')
+            mesh.add_curves([int(q) for q in sizes])
+            mesh.set_types(type='POLY')
+            mesh.position_data.foreach_set('vector', centre.astype(np.float32).ravel())
+            mesh.points.foreach_set('radius', radius.astype(np.float32))
+            mesh.materials.append(materials[obj['material']])
+            scene.render.hair_type = 'CYLINDER'
         meshes.append(mesh)
 
     instances = data.get('instances') or [dict(object=i) for i in range(len(meshes))]
