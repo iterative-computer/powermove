@@ -27,6 +27,15 @@ impl PixelFilter {
         }
     }
 
+    /// How many times the rays a pixel takes to be as clean with rays spread over
+    /// the whole filter as with ones inside it and a share of its neighbours'.
+    /// Averaging five pixels takes some of the noise with it.
+    #[cfg(any(test, all(feature = "oidn", target_os = "macos")))]
+    pub(crate) fn spread_rays(self) -> f32 {
+        let w = self.neighbour_weight();
+        1. / ((1. - 4. * w).powi(2) + 4. * w * w)
+    }
+
     /// Inverse CDF in pixel offsets; uniform samples have equal radiance weight.
     /// Accumulation, emission, coverage and guides share this footprint before
     /// denoising or tone mapping. Live retains its temporal frame jitter.
@@ -86,6 +95,8 @@ mod tests {
         let native = 1. / 12. + 2. * filter.neighbour_weight();
         assert!((native - variance).abs() < 0.005);
         assert_eq!(PixelFilter::Box.neighbour_weight(), 0.);
+        assert_eq!(PixelFilter::Box.spread_rays(), 1.);
+        assert!((1.4..1.5).contains(&filter.spread_rays()));
         for width in [0.25, 1., 1.5, 2., 4.] {
             let weight = PixelFilter::BlackmanHarris { width }.neighbour_weight();
             assert!(weight >= 0. && 1. - 4. * weight > 0.);

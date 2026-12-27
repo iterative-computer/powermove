@@ -2417,12 +2417,16 @@ impl Renderer {
             (true, false) => 16.,
             (true, true) => 4.,
         };
+        // Rays spread over the whole filter borrow nothing from the pixels
+        // around them, which hid part of their noise: see the film's weight below.
+        let spread = self.ebuf_full && !self.can_trace_opaque_native() && !self.use_native_guides();
+        let rays = if spread { self.pixel_filter.spread_rays() } else { 1. };
         let params = AdaptivePrepare {
             // Allow for up to 16 first-pass rays. Complete 16-point
             // patterns keep the subpixel coverage balanced on both paths.
             dims: [w, h, 16, (self.detail_samples.saturating_sub(16) / 16 * 24).min(32)],
             backdrop: [spp as f32, 2.5 / 255., 16. / 255., most],
-            exposure: [0.004, 0.006, 0., 0.],
+            exposure: [0.004, 0.006, rays, 0.],
         };
         self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
         let output = zc.output.as_ref().unwrap();

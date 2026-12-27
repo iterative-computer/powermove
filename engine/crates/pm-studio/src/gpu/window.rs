@@ -256,10 +256,10 @@ impl Renderer {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "yardstick"))]
 impl Renderer {
     /// The rows of a picture as large as the frame, top row first.
-    pub(super) fn read_picture(&self, picture: &wgpu::Texture) -> Vec<u8> {
+    pub fn read_picture(&self, picture: &wgpu::Texture) -> Vec<u8> {
         let (w, h) = (picture.width(), picture.height());
         let row = (w * 4).next_multiple_of(256);
         let bytes = u64::from(row * h);
