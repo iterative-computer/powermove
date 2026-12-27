@@ -65,6 +65,8 @@ pub mod native_control;
 #[cfg(target_os = "macos")]
 pub mod glass_bar;
 #[cfg(target_os = "macos")]
+mod rolling;
+#[cfg(target_os = "macos")]
 pub mod scopes;
 pub mod session;
 #[cfg(target_os = "macos")]

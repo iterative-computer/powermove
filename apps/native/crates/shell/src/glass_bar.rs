@@ -10,6 +10,7 @@
 //! buttons under its two lines when something needs the person. The system
 //! draws, tracks and focuses it; GPUI only places it (`NativeControlSlot`).
 use crate::appkit::{gpui_view, native_color, native_color_alpha};
+use crate::rolling::{Lead as Before, Rolling, TAKES, glide};
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
@@ -121,6 +122,10 @@ pub(crate) struct Capsule {
     pub(crate) root: Retained<NSView>,
     glass: Retained<NSGlassEffectView>,
     pub(crate) label: Retained<NSTextField>,
+    /// The words one sees of it and of `tail`: those are what they are laid
+    /// out by, and read out as.
+    said: [Rolling; 2],
+    still: bool,
     /// The quieter second line (hidden while empty).
     detail: Retained<NSTextField>,
     pub(crate) controls: Retained<NSView>,
@@ -236,6 +241,16 @@ impl Capsule {
         tail.setTextColor(Some(&NSColor::secondaryLabelColor()));
         tail.setHidden(true);
         body.addSubview(&tail);
+        let size = t.typography.body as f64;
+        let said = [NSColor::labelColor(), NSColor::secondaryLabelColor()].map(|ink| {
+            let line = Rolling::new(size, unsafe { NSFontWeightRegular }, &ink, mtm);
+            body.addSubview(&line);
+            line
+        });
+        said[1].count(size, &NSColor::secondaryLabelColor(), false);
+        for hidden in [&label, &tail] {
+            hidden.setAlphaValue(0.);
+        }
         body.addSubview(&controls);
         let root = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         root.addSubview(&glass);
@@ -251,6 +266,28 @@ impl Capsule {
             body_size: t.typography.body as f64,
             tail,
             hold: 0.,
+            said,
+            still: t.accessibility.reduce_motion,
+        }
+    }
+    /// Has what is seen say what the labels do, where they are.
+    fn follow(&self, cut: bool) {
+        let rolls = !self.still && self.root.window().is_some_and(|window| window.isVisible());
+        for (line, label) in self.said.iter().zip([&self.label, &self.tail]) {
+            let was = line.frame();
+            line.stand_for(label);
+            if rolls && was.size.width > 0. {
+                glide(line, was.origin.x - line.frame().origin.x);
+            }
+            let says = if label.isHidden() { String::new() } else { label.stringValue().to_string() };
+            line.say(&says, &Before::None, rolls);
+        }
+        // Words that were cut go as cut as they were, if the new ones are clear
+        // of that end.
+        let line = &self.said[0];
+        let ends = line.layer().and_then(|layer| unsafe { layer.mask() }).map(|mask| mask.frame().origin.x + mask.frame().size.width - FADE);
+        if cut || !rolls || ends.is_none_or(|ends| line.frame().size.width > ends) {
+            fade_end(line, cut);
         }
     }
     /// How wide all but the text stands, led by faces.
@@ -280,8 +317,15 @@ impl Capsule {
         )));
         let ink = tone.map_or_else(NSColor::labelColor, native_color);
         self.label.setTextColor(Some(&ink));
+        self.said[0].count(self.body_size, &ink, false);
         if self.lead.as_ref().map(|(l, _)| l) != Some(lead) {
-            if let Some((_, view)) = self.lead.take() {
+            let was = self.lead.take();
+            let fades = !self.still
+                && matches!((&was, lead), (Some((Lead::Faces(_), _)), Lead::Faces(_)))
+                && self.root.window().is_some_and(|window| window.isVisible());
+            if let Some((_, view)) = &was
+                && !fades
+            {
                 view.removeFromSuperview();
             }
             let view: Option<Retained<NSView>> = match lead {
@@ -322,7 +366,22 @@ impl Capsule {
                 _ => None,
             });
             if let Some(view) = view {
-                crate::native::contents(&self.glass).addSubview(&view);
+                let into = crate::native::contents(&self.glass);
+                match was {
+                    // The face both have stays as it is: more of them come over
+                    // it, and what is too many goes from over it.
+                    Some((_, old)) if fades => {
+                        let more = view.frame().size.width > old.frame().size.width;
+                        let order = if more { NSWindowOrderingMode::Above } else { NSWindowOrderingMode::Below };
+                        into.addSubview_positioned_relativeTo(&view, order, Some(&old));
+                        crate::rolling::fade(if more { &view } else { &old }, more);
+                        // SAFETY: every view has it, and the run loop keeps the view till then.
+                        unsafe {
+                            let _: () = msg_send![&*old, performSelector: sel!(removeFromSuperview), withObject: None::<&AnyObject>, afterDelay: TAKES + 0.05];
+                        }
+                    }
+                    _ => into.addSubview(&view),
+                }
                 self.lead = Some((lead.clone(), view));
             }
         }
@@ -426,9 +485,13 @@ impl Capsule {
             (width, height, height / 2.)
         };
         let glass = NSRect::new(NSPoint::new(MARGIN, MARGIN), NSSize::new(width, height));
+        let was = self.glass.frame().size;
         self.root
             .setFrameSize(NSSize::new(width + 2. * MARGIN, height + 2. * MARGIN));
         self.glass.setFrame(glass);
+        // It gets longer or shorter as its words change; as high as before.
+        let grows = !self.still && was.width > 0. && was.height == height && (was.width - width).abs() > 0.5
+            && self.root.window().is_some_and(|window| window.isVisible());
         self.glass.setCornerRadius(radius);
         let body = crate::native::contents(&self.glass);
         body.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, height)));
@@ -458,6 +521,7 @@ impl Capsule {
             let size = NSSize::new(after, self.tail.fittingSize().height);
             self.tail.setFrame(NSRect::new(NSPoint::new(text_x + held - after, y), size));
         }
+        self.follow(sizes[0].width > room + 0.5);
         // Beside the label the buttons centre by what they draw, not their
         // frames: a toolbar bezel keeps more room under it than over it.
         let mut below = 0.;
@@ -474,6 +538,18 @@ impl Capsule {
         } else {
             NSPoint::new(width - INSET - seg.width, (height - seg.height) / 2. - below)
         });
+        if grows {
+            let ends = self.controls.frame().origin;
+            self.glass.setFrameSize(was);
+            self.controls.setFrameOrigin(NSPoint::new(ends.x + was.width - width, ends.y));
+            NSAnimationContext::beginGrouping();
+            NSAnimationContext::currentContext().setDuration(TAKES);
+            let (glass_goes, controls_go): (Retained<NSView>, Retained<NSView>) =
+                unsafe { (msg_send![&*self.glass, animator], msg_send![&*self.controls, animator]) };
+            glass_goes.setFrame(glass);
+            controls_go.setFrameOrigin(ends);
+            NSAnimationContext::endGrouping();
+        }
         (width, height)
     }
 
@@ -631,6 +707,7 @@ impl GlassBar {
         if self.tail.0 != tail || self.tail.1 != Some(ink) {
             self.tail = (tail.to_owned(), Some(ink));
             self.capsule.tail.setTextColor(Some(&native_color(ink)));
+            self.capsule.said[1].count(self.capsule.body_size, &native_color(ink), false);
             self.capsule.tail.setStringValue(&NSString::from_str(tail));
             self.capsule.tail.setHidden(tail.is_empty());
             self.size = self.capsule.layout(!self.text.1.is_empty(), self.room);
@@ -719,7 +796,7 @@ impl Render for GlassBar {
 
 /// Fades `line`'s last [`FADE`] points out when it is cut (a mask: the text
 /// never moves), or shows it whole.
-pub(crate) fn fade_end(line: &NSTextField, cut: bool) {
+pub(crate) fn fade_end(line: &NSView, cut: bool) {
     line.setWantsLayer(true);
     let Some(layer) = line.layer() else { return };
     if !cut {
@@ -740,12 +817,14 @@ pub(crate) fn fade_end(line: &NSTextField, cut: bool) {
             clear,
         ])));
     }
-    let from = ((size.width - FADE) / size.width.max(1.)).clamp(0., 1.);
+    const REACH: f64 = 4.;
+    let from = ((size.width + REACH - FADE) / (size.width + REACH)).clamp(0., 1.);
     fade.setLocations(Some(&NSArray::from_retained_slice(
         &[0., from, 1., 1.].map(NSNumber::new_f64),
     )));
     fade.setStartPoint(NSPoint::new(0., 0.5));
     fade.setEndPoint(NSPoint::new(1., 0.5));
-    fade.setFrame(NSRect::new(NSPoint::ZERO, size));
+    // A letter may reach out a little before its line and over it.
+    fade.setFrame(NSRect::new(NSPoint::new(-REACH, -REACH), NSSize::new(size.width + REACH, size.height + 2. * REACH)));
     unsafe { layer.setMask(Some(&fade)) };
 }

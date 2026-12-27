@@ -3,7 +3,7 @@
 use super::{branches, history, history_panel};
 use crate::session::Controller;
 use gpui::{AppContext as _, Context, Task, WeakEntity};
-use pm_shell::versions::room;
+use pm_shell::versions::{room, room_in_glass};
 use std::{
     sync::{
         Arc,
@@ -42,12 +42,13 @@ impl Controller {
                 let versions = v.versions()?;
                 let (ratio, times, seen, t) = (v.frame_ratio(), [v.time(), v.stands()], v.sync.drawn.clone(), v.host.borrow().tokens.clone());
                 let beside = [false, true].map(|two| room(&t, ratio, two, true));
+                let glass = [room_in_glass(ratio); 2];
                 Some(cx.background_spawn(async move {
                     let newest: Vec<_> = history.branches().ok()?.into_iter().map(|branch| branch.newest.id).collect();
                     let stop = || ends.load(Ordering::Relaxed);
                     if newest != seen {
                         // What can't be read now is said when it is opened.
-                        let _ = branches::draw_first(&history, &versions, ratio, times, beside, &stop);
+                        let _ = branches::draw_first(&history, &versions, ratio, times, glass, &stop);
                         let _ = history_panel::draw_first(&history, &versions, ratio, times, beside, &stop);
                     }
                     (!stop()).then_some(newest)

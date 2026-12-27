@@ -165,7 +165,7 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
         None => history.side(branch.newest.id).map_err(said),
     };
     let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item::new(change, vec![], true)).collect::<Vec<_>>();
-    let one = |branch: Branch| {
+    let one = |branch: Branch| -> Result<One, String> {
         let by = vec![pm_project_history::person(&branch.newest.author).to_owned()];
         let only_here = shared && branch.cloud.is_none() && !branch.id.is_main();
         let mut one = One { by, new: 0, small: None, two: Compared::new(ratio), against: None, seen: None, branch, only_here, gone: None };
@@ -213,7 +213,13 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
         one.two.read([was, Some(is)], items);
         Ok(one)
     };
-    all.into_iter().map(one).collect()
+    all.into_iter()
+        .map(|branch| {
+            let mut one: One = one(branch)?;
+            one.two.open_whole();
+            Ok(one)
+        })
+        .collect()
 }
 impl Listed {
     /// Which one is picked, coming from what the list showed: the same one, or
@@ -360,7 +366,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
     let person = |name: &String| {
         people.get(name).cloned().unwrap_or_else(|| Person { name: name.clone(), avatar: Avatar::Unknown })
     };
-    let (groups, lit) = one.two.groups(|_| one.branch.name.clone());
+    let (groups, lit) = one.two.groups(|_| pm_shell::versions::Group { heading: Some(one.branch.name.clone()), ..Default::default() });
     let (asks, settled) = (one.two.asks.is_some(), one.two.settled());
     // The open one, taken away for everyone, comes back first of all.
     let back = one.branch.current && one.gone.is_some();
@@ -395,6 +401,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
         waits: if settled { Waits::No } else { merges },
         // Bringing it into Main is what one is here for, chosen or not yet.
         other_leads: on_main && !main && new,
+        menu: !main,
         ..base
     }
 }
@@ -495,15 +502,33 @@ impl Controller {
             ("pick" | "menu", _) => {
                 let Some(open) = self.sync.branches.as_mut().map(|open| &mut open.known).filter(|open| at < open.len()) else { return };
                 if action == "menu" { open.point_at(at) } else { open.pick(at) }
+                let beside = open.beside;
+                if let Some(two) = open.two_mut(at).filter(|_| beside && action == "pick") {
+                    two.afresh();
+                    two.at_once();
+                }
                 self.sync.next = None;
-                if open.beside {
-                    self.show_with_pictures(Place::Branch(at), compared::Waits::Picked, cx);
+                if action == "menu" {
+                    self.show_branches();
+                    self.branch_menu();
+                } else if beside {
+                    self.show_branches();
+                    self.draw_compared(Place::Branch(at), cx);
                 } else {
+                    // It is open already.
+                    self.host.borrow_mut().close_versions();
+                }
+            }
+            ("list", _) => {
+                if let Some(open) = &mut self.sync.branches {
+                    (open.known.beside, open.known.naming) = (false, None);
+                    self.sync.next = None;
                     self.show_branches();
                 }
-                if action == "menu" {
-                    self.branch_menu();
-                }
+            }
+            ("away", Some(_)) => {
+                let place = Place::Branch(known.map_or(0, |known| known.at));
+                self.look_away(place, cx);
             }
             ("look", Some(_)) => {
                 let place = Place::Branch(known.map_or(0, |known| known.at));
@@ -740,8 +765,12 @@ impl Controller {
         let gone = open.known.gone.iter().map(|gone| gone.stands_for(stands));
         let wants: Vec<Option<Want>> = there.chain(gone).collect();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            for (n, want) in wants.into_iter().enumerate().skip(first) {
-                let Some(want) = want else { continue };
+            let mut wants: Vec<_> = wants.into_iter().enumerate().skip(first).filter_map(|(n, want)| Some((n, want?))).collect();
+            while !wants.is_empty() {
+                // What is looked at comes before the others.
+                let Ok(at) = this.update(cx, |v, _| v.sync.branches.as_ref().map(|open| open.known.at)) else { return };
+                let next = wants.iter().position(|(n, _)| Some(*n) == at).unwrap_or(0);
+                let (n, want) = wants.remove(next);
                 let (versions, ends) = (versions.clone(), stop.clone());
                 let drawn = cx.background_spawn(async move { versions.frame(&want, &|| ends.load(Ordering::Relaxed)) }).await;
                 let shown = this.update(cx, |v, _| {

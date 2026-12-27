@@ -5,6 +5,10 @@ pub mod agent_chooser;
 mod coedit_presence;
 #[path = "floating.rs"]
 mod floating;
+#[path = "morph.rs"]
+mod morph;
+#[path = "sync_panel.rs"]
+mod sync_panel;
 #[path = "flowchart.rs"]
 mod flowchart;
 #[path = "spotlight.rs"]
@@ -24,6 +28,7 @@ pub use probes::{
     ToolbarControlProbe, ToolsGeometry, capture_agent_picker, check_palette_typing,
     click_toolbar_item, glass_bar_centring, glass_bar_retitled, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
 };
+use crate::rolling::{Lead, Pill, Rolling, pill_in};
 use coedit_presence::CoeditPresence;
 pub use flowchart::FlowchartRow;
 use tab_scroll::{TabLayout, TabScroll};
@@ -455,15 +460,42 @@ fn consumes_dismissed_gesture(event: &NSEvent) -> bool {
     })
 }
 
+/// The one line everything in the bar's title stands on, whatever its size.
+#[derive(Clone, Copy)]
+struct TitleLine {
+    /// From the bottom of a cell.
+    base: f64,
+    /// The middle of the project's capitals, where glyphs have theirs.
+    middle: f64,
+}
+impl TitleLine {
+    /// Has the project's name stand in the middle of `height`.
+    fn new(name: &NSTextField, height: f64) -> Self {
+        let bottom = height - ((height - name.fittingSize().height) / 2.).floor() - name.fittingSize().height;
+        let base = bottom + name.baselineOffsetFromBottom();
+        Self { base, middle: base + name.font().map_or(0., |font| font.capHeight()) / 2. }
+    }
+    fn stand(self, label: &NSTextField, x: f64, width: f64) {
+        let y = self.base - label.baselineOffsetFromBottom();
+        label.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(width, label.fittingSize().height)));
+    }
+    /// Where a glyph `side` high begins, on a whole pixel.
+    fn under(self, side: f64) -> f64 {
+        ((self.middle - side / 2.) * 2.).round() / 2.
+    }
+}
+/// Between two parts of the bar's title, as one sees them.
+const TITLE_JOIN: f64 = 12.;
+
 /// The branch in the bar: its glyph, its name and a chevron, one button.
-fn branch_cell(name: &str, room: f64, height: f64, target: &AnyObject, t: &Tokens, mtm: MainThreadMarker) -> Retained<NSView> {
+fn branch_cell(name: &str, said: &Rolling, room: f64, height: f64, line: TitleLine, target: &AnyObject, t: &Tokens, mtm: MainThreadMarker) -> Retained<NSView> {
     const GLYPH: f64 = 12.;
     const CHEVRON: f64 = 9.;
     let quiet = NSColor::secondaryLabelColor();
     let picture = |name: &str, side: f64, x: f64| {
         let view = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
-            NSRect::new(NSPoint::new(x, ((height - side) / 2.).floor()), NSSize::new(side, side)),
+            NSRect::new(NSPoint::new(x, line.under(side)), NSSize::new(side, side)),
         );
         view.setImage(crate::icons::glyph(name).and_then(|g| glyph_image(g, side, "")).as_deref());
         view.setContentTintColor(Some(&quiet));
@@ -484,11 +516,21 @@ fn branch_cell(name: &str, room: f64, height: f64, target: &AnyObject, t: &Token
         NSView::alloc(mtm),
         NSRect::new(NSPoint::ZERO, NSSize::new(width, height)),
     );
-    label.setFrame(NSRect::new(NSPoint::new(lead, ((height - size.height) / 2.).floor()), NSSize::new(text, size.height)));
-    crate::glass_bar::fade_end(&label, size.width.ceil() > text);
+    line.stand(&label, lead, text);
     cell.addSubview(&picture("arrow.triangle.branch", GLYPH, TAB_PAD));
-    cell.addSubview(&label);
-    cell.addSubview(&picture("chevron.down", CHEVRON, width - TAB_PAD - CHEVRON));
+    said.stand_for(&label);
+    crate::glass_bar::fade_end(said, size.width.ceil() > text);
+    said.say(name, &Lead::None, !t.accessibility.reduce_motion);
+    cell.addSubview(said);
+    let chevron = picture("chevron.down", CHEVRON, width - TAB_PAD - CHEVRON);
+    chevron.setIdentifier(Some(&NSString::from_str("shell.toolbar.branch.chevron")));
+    // It turns in a place that moves: one view can't do both.
+    let place = NSView::initWithFrame(NSView::alloc(mtm), chevron.frame());
+    place.setIdentifier(Some(&NSString::from_str("shell.toolbar.branch.end")));
+    chevron.setFrameOrigin(NSPoint::ZERO);
+    place.addSubview(&chevron);
+    cell.addSubview(&place);
+    chevron.setFrameCenterRotation(180. * BRANCH_TURN.get());
     let button = unsafe {
         NSButton::buttonWithTitle_target_action(&NSString::from_str(""), Some(target), Some(sel!(showBranches:)), mtm)
     };
@@ -502,6 +544,28 @@ fn branch_cell(name: &str, room: f64, height: f64, target: &AnyObject, t: &Token
     button.setIdentifier(Some(&NSString::from_str("shell.toolbar.branch")));
     cell.addSubview(&button);
     cell
+}
+
+thread_local! {
+    /// How far the branch's arrow is turned over: the
+    /// bar may be made anew while its panel is open.
+    static BRANCH_TURN: Cell<f64> = const { Cell::new(0.) };
+}
+/// Turns the arrow after the branch's name in `window`, 1 where its panel is open.
+fn turn_branch(window: &NSWindow, way: f64) {
+    fn find(view: &NSView) -> Option<Retained<NSView>> {
+        if view.identifier().is_some_and(|id| id.to_string() == "shell.toolbar.branch.chevron") {
+            return Some(objc2::Message::retain(view));
+        }
+        view.subviews().iter().find_map(|view| find(&view))
+    }
+    if BRANCH_TURN.get() == way {
+        return;
+    }
+    BRANCH_TURN.set(way);
+    if let Some(arrow) = window.contentView().and_then(|view| unsafe { view.superview() }).and_then(|all| find(&all)) {
+        arrow.setFrameCenterRotation(180. * way);
+    }
 }
 
 fn native_menu_trigger(view: &NSView) -> bool {
@@ -5536,8 +5600,8 @@ fn apply_toolbar_controls_on_delegate(
                 item.setView(Some(&mounted));
             } else if let Some(b) = &base {
                 if b.bordered {
-                    if item.view().is_some() {
-                        item.setView(None);
+                    if item.view() != b.view {
+                        item.setView(b.view.as_deref());
                     }
                     item.setBordered(true);
                     // The stock Add and Tasks items are menu-only. Giving
@@ -5557,6 +5621,12 @@ fn apply_toolbar_controls_on_delegate(
                         item.setTag(tag as isize);
                     }
                     item.setEnabled(!resolved.disabled);
+                    if let Some(pill) = b.view.as_deref().and_then(pill_in) {
+                        pill.enable(!resolved.disabled);
+                        if name == "tasks" && let Some(menu) = &*delegate.ivars().tasks_menu.borrow() {
+                            pill.drop_menu(menu);
+                        }
+                    }
                 } else {
                     item.setView(b.view.as_deref());
                     item.setBordered(false);
@@ -5929,6 +5999,10 @@ impl ToolbarDelegate {
             item.setImage(Some(&task_toolbar_image(&TaskStatus::default(), 0., t)));
             item.setBordered(true);
             item.setLabel(&NSString::from_str("Tasks"));
+            let pill = Pill::new(&NSColor::labelColor(), NSFont::systemFontSize(), mtm);
+            pill.drop_menu(&menu);
+            pill.setImage(item.image().as_deref());
+            item.setView(Some(&pill));
             item.setHidden(true);
             *self.ivars().tasks_menu.borrow_mut() = Some(menu);
             let item: Retained<NSToolbarItem> = Retained::into_super(item);
@@ -5980,6 +6054,32 @@ impl ToolbarDelegate {
             item.setTitle(&NSString::from_str(label));
             item.setStyle(NSToolbarItemStyle::Prominent);
             item.setBackgroundTintColor(Some(&native_color(t.colors.accent)));
+        }
+        if name == "sync" || name == "export" {
+            // What it says changes while one looks: the system fades between
+            // the two in place, and has the pill leap to its width.
+            let ink = if name == "export" { NSColor::whiteColor() } else { NSColor::labelColor() };
+            let pill = Pill::new(&ink, NSFont::systemFontSize(), mtm);
+            let tag = item.tag();
+            pill.setTag(tag);
+            pill.setAccessibilityIdentifier(Some(&NSString::from_str(&format!("shell.toolbar.{name}"))));
+            unsafe {
+                pill.setTarget(Some(target));
+                pill.setAction(Some(sel!(act:)));
+            }
+            pill.say(&item.title().to_string(), item.image().map_or(Lead::None, |image| Lead::Picture(image, sym.into())), true);
+            // From now on the item asks its view what it is called.
+            let (title, image) = (item.title(), item.image());
+            pill.setTitle(&title);
+            pill.setImage(image.as_deref());
+            item.setView(Some(&pill));
+            // Where the bar has no room for it: as if the pill were pressed.
+            let row = named_item(mtm, label, "");
+            unsafe {
+                row.setTarget(Some(&pill));
+                row.setAction(Some(sel!(performClick:)));
+            }
+            item.setMenuFormRepresentation(Some(&row));
         }
         Some(item)
     }
@@ -6209,6 +6309,15 @@ impl Host {
             if previous.map(|state| state.percent) != Some(activity.percent) {
                 item.setImage(Some(&export_progress_image(activity.percent)));
             }
+            if let Some(pill) = item.view().as_deref().and_then(pill_in) {
+                let lead = match activity.percent {
+                    Some(share) => Lead::Ring(f64::from(share) / 100.),
+                    None => Lead::Picture(export_progress_image(None), "ring".into()),
+                };
+                pill.say(&title, lead, self.tokens.accessibility.reduce_motion);
+                pill.setToolTip(item.toolTip().as_deref());
+                pill.setAccessibilityLabel(Some(&NSString::from_str(&title)));
+            }
             if let Some(btn) = self._delegate.ivars().flat_items.borrow().get("export").cloned() {
                 let base = self._delegate.ivars().baselines.borrow().get("export").cloned();
                 sync_flat_button_from_toolbar_item(
@@ -6235,6 +6344,9 @@ impl Host {
         self.sync = status;
         if let Some(item) = self._delegate.make_cached(objc2_foundation::ns_string!("sync")) {
             self.apply_toolbar_appearance(&item);
+        }
+        if let Some(open) = &self.sync_panel {
+            open.said();
         }
     }
 
@@ -7089,6 +7201,23 @@ impl Host {
                 .or(task_image.as_deref())
                 .or(base.image.as_deref()),
         );
+        if let Some(pill) = item.view().as_deref().and_then(pill_in) {
+            let named = |image: Option<Retained<NSImage>>, name: &str| image.map_or(Lead::None, |image| Lead::Picture(image, name.into()));
+            let lead = match (patch.and_then(|p| p.icon.as_deref()).filter(|_| icon.is_some()), task, sync) {
+                (Some(own), ..) => named(icon.clone(), own),
+                (_, Some(task), _) => named(task_image.clone(), if task.finished { "done" } else { "ring" }),
+                (.., Some(SyncStatus { moving: Some(Some(share)), .. })) => Lead::Ring(f64::from(*share) / 100.),
+                (.., Some(sync)) => named(task_image.clone(), if sync.moving.is_some() { "ring" } else { sync.symbol }),
+                _ => named(base.image.clone(), &target),
+            };
+            // The ring of a task is drawn with its share.
+            if let (Some(_), Some(image)) = (task, &task_image) {
+                pill.redraw(image);
+            }
+            pill.say(&item.title().to_string(), lead, self.tokens.accessibility.reduce_motion);
+            pill.setToolTip(item.toolTip().as_deref());
+            pill.setAccessibilityLabel(Some(&item.label()));
+        }
         if target == "tools"
             && let Some((control, _)) = self.tool_groups()
             && let Some(select) = tool_segment(&control, SELECT_SEGMENT)
@@ -8500,6 +8629,9 @@ impl Host {
                     } else {
                         item.setImage(Some(&img));
                     }
+                    if let Some(pill) = item.view().as_deref().and_then(pill_in) {
+                        pill.redraw(&img);
+                    }
                     if let Some(btn) = delegate.ivars().flat_items.borrow().get("tasks").cloned() {
                         btn.setImage(Some(&img));
                     }
@@ -8673,6 +8805,8 @@ pub struct Host {
     flowchart: Option<flowchart::Popover>,
     /// What a push sends or a pull brings, while it shows.
     versions: Option<versions::Versions>,
+    /// What a push sends or a pull brings, grown out of its button.
+    sync_panel: Option<sync_panel::SyncPanel>,
     /// The Agent composer's chooser while it is open (PM-727).
     chooser: Option<agent_chooser::Chooser>,
     layer: metal::MetalLayer,
@@ -8694,6 +8828,9 @@ pub struct Host {
     sync: Option<SyncStatus>,
     /// The branch of a shared project, beside its name.
     branch: RefCell<Option<String>>,
+    /// The branch's name and the state in the bar, and where the branch ended.
+    title_words: RefCell<Option<[Rolling; 2]>>,
+    title_ends: Cell<[f64; 2]>,
     /// What the toolbar's Agent item shows, and the timer that turns its
     /// working ring.
     agent_status: AgentStatus,
@@ -8961,6 +9098,7 @@ impl Host {
             studio_flying: Rc::new(Cell::new(false)),
             flowchart: None,
             versions: None,
+            sync_panel: None,
             chooser: None,
             layer,
             viewer_transform: None,
@@ -8974,6 +9112,8 @@ impl Host {
             export_activity: None,
             sync: None,
             branch: RefCell::default(),
+            title_words: RefCell::default(),
+            title_ends: Cell::default(),
             agent_status: AgentStatus::default(),
             task_status: None,
             shown_task_status: None,
@@ -9268,7 +9408,7 @@ impl Host {
                             }
                             return event.as_ptr();
                         }
-                        if h.versions.as_ref().is_some_and(|open| open.owns(e)) {
+                        if h.versions.as_ref().is_some_and(|open| open.owns(e)) || h.sync_panel.as_ref().is_some_and(|open| open.owns(e)) {
                             return event.as_ptr();
                         }
                         if h.flowchart.as_ref().is_some_and(|p| {
@@ -10524,8 +10664,9 @@ impl Host {
         };
         let pages = self.pages.borrow().clone();
         // One project per window, no tabs (owner decision, 2026-11-14): the
-        // bar names what the window shows. The project, with its state
-        // (“Edited”, “Saving…”) under it and one menu for every project job;
+        // bar names what the window shows. The project, with one menu for every
+        // project job, its branch, and its state (“Edited”, “Saving…”) last, so
+        // that neither name moves as that comes and goes, all on one line;
         // a page (Settings, the Store) by its own name; nothing on Home,
         // whose button is lit.
         let page = pages.1.and_then(|i| pages.0.get(i)).map(|(_, t)| t.clone());
@@ -10603,8 +10744,8 @@ impl Host {
             holder(0., home_width).addSubview(&self._delegate.ivars().home);
         }
         let mut x = home_width + TAB_GAP;
-        let branch = branch.map(|name| branch_cell(&name, room, height, target, t, mtm));
-        let room = room - branch.as_ref().map_or(0., |cell| cell.frame().size.width + TAB_GAP);
+        // What lies between two cells beside the clear ends of both.
+        let join = TITLE_JOIN - 2. * TAB_PAD;
         if let Some((name, sub, menu)) = title {
             let agent = name.starts_with("● ");
             let name = name.strip_prefix("● ").unwrap_or(&name).to_owned();
@@ -10620,45 +10761,42 @@ impl Host {
             name_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
             name_label.setAccessibilityElement(false);
             let name_size = name_label.fittingSize();
+            let line = TitleLine::new(&name_label, height);
             // Unsaved is said calmly: “Edited” in the secondary ink (and the
             // dot AppKit puts in the close button), never a warning colour.
             let sub_label = (!sub.is_empty()).then(|| {
                 let label = NSTextField::labelWithString(&NSString::from_str(&sub), mtm);
                 label.setFont(Some(&NSFont::systemFontOfSize_weight(
-                    t.typography.minimum as f64,
+                    t.typography.label as f64,
                     unsafe { NSFontWeightRegular },
                 )));
                 label.setTextColor(Some(&NSColor::secondaryLabelColor()));
                 label.setAccessibilityElement(false);
                 label
             });
-            let sub_size = sub_label
-                .as_ref()
-                .map_or(NSSize::new(0., 0.), |l| l.fittingSize());
+            // They stay while the bar is made anew, for what they say to become
+            // what they will.
+            let quiet = NSColor::secondaryLabelColor();
+            let mut said = self.title_words.borrow_mut();
+            let [branch_said, state_said] = &*said.get_or_insert_with(|| {
+                [unsafe { NSFontWeightMedium }, unsafe { NSFontWeightRegular }]
+                    .map(|weight| Rolling::new(t.typography.label.into(), weight, &quiet, mtm))
+            });
+            let branch = branch.map(|name| branch_cell(&name, branch_said, room, height, line, target, t, mtm));
+            let state_wide = sub_label.as_ref().map_or(0., |label| label.fittingSize().width.ceil() + 2. * TAB_PAD);
+            let room = room
+                - branch.as_ref().map_or(0., |cell| cell.frame().size.width + join)
+                - if sub_label.is_some() { state_wide + join } else { 0. };
             let show_chevron = menu && project_cfg.show_chevron != Some(false);
             let chevron_room = if show_chevron { CHEVRON + TAB_DOT_GAP } else { 0. };
-            let text = name_size.width.max(sub_size.width) - 2. * LABEL_PAD + dot_room;
+            let text = name_size.width - 2. * LABEL_PAD + dot_room;
             // The name truncates before it would reach the tools.
             let width = (TAB_PAD + text + chevron_room + TAB_PAD)
                 .ceil()
                 .min(room.max(TAB_MIN));
             let text_room =
                 (width - 2. * TAB_PAD - chevron_room + 2. * LABEL_PAD - dot_room).max(0.);
-            // One line centred; two lines (name, state) share the height.
-            let lines = name_size.height + sub_size.height;
-            let top = ((height - lines) / 2.).floor();
-            let flipped = self.tabs.isFlipped();
-            let at = |y_from_top: f64, h: f64| {
-                if flipped {
-                    y_from_top
-                } else {
-                    height - y_from_top - h
-                }
-            };
-            name_label.setFrame(NSRect::new(
-                NSPoint::new(TAB_PAD - LABEL_PAD + dot_room, at(top, name_size.height)),
-                NSSize::new(text_room.min(name_size.width), name_size.height),
-            ));
+            line.stand(&name_label, TAB_PAD - LABEL_PAD + dot_room, text_room.min(name_size.width));
             let cell = NSView::initWithFrame(
                 NSView::alloc(mtm),
                 NSRect::new(NSPoint::ZERO, NSSize::new(width, height)),
@@ -10679,21 +10817,11 @@ impl Host {
             if agent {
                 let dot = NSImageView::imageViewWithImage(&title_agent_dot(t), mtm);
                 dot.setFrame(NSRect::new(
-                    NSPoint::new(TAB_PAD - 2., at(top + (name_size.height - 8.) / 2., 8.)),
+                    NSPoint::new(TAB_PAD - 2., line.under(8.)),
                     NSSize::new(8., 8.),
                 ));
                 dot.setAccessibilityLabel(Some(&NSString::from_str("Agent running")));
                 cell.addSubview(&dot);
-            }
-            if let Some(label) = &sub_label {
-                label.setFrame(NSRect::new(
-                    NSPoint::new(
-                        TAB_PAD - LABEL_PAD + dot_room,
-                        at(top + name_size.height, sub_size.height),
-                    ),
-                    NSSize::new(text_room.min(sub_size.width), sub_size.height),
-                ));
-                cell.addSubview(label);
             }
             let spoken = if sub.is_empty() {
                 name.clone()
@@ -10708,7 +10836,7 @@ impl Host {
                     );
                     chevron.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
                     chevron.setFrame(NSRect::new(
-                        NSPoint::new(width - TAB_PAD - CHEVRON, ((height - CHEVRON) / 2.).floor()),
+                        NSPoint::new(width - TAB_PAD - CHEVRON, line.under(CHEVRON)),
                         NSSize::new(CHEVRON, CHEVRON),
                     ));
                     cell.addSubview(&chevron);
@@ -10752,12 +10880,41 @@ impl Host {
                 cell.setAccessibilityLabel(Some(&NSString::from_str(&spoken)));
             }
             holder(x, width).addSubview(&cell);
-            x += width + TAB_GAP;
-        }
-        if let Some(cell) = branch {
-            let width = cell.frame().size.width;
-            holder(x, width).addSubview(&cell);
-            x += width + TAB_GAP;
+            x += width;
+            let was = self.title_ends.get();
+            let mut ends = [x; 2];
+            let glides = !t.accessibility.reduce_motion && was[0] > 0. && self.window.isVisible();
+            if let Some(cell) = branch {
+                let width = cell.frame().size.width;
+                holder(x + join, width).addSubview(&cell);
+                x += join + width;
+                ends = [x; 2];
+                let end = cell.subviews().iter().find(|view| view.identifier().is_some_and(|id| id.to_string() == "shell.toolbar.branch.end"));
+                if let Some(end) = end.filter(|_| glides) {
+                    crate::rolling::glide(&end, was[0] - x);
+                }
+            }
+            // It says nothing once there is nothing to say, and goes as it came.
+            let label = sub_label.unwrap_or_else(|| {
+                let label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+                label.setFont(Some(&NSFont::systemFontOfSize_weight(t.typography.label.into(), unsafe { NSFontWeightRegular })));
+                label
+            });
+            line.stand(&label, TAB_PAD, state_wide.max(2. * TAB_PAD) - 2. * TAB_PAD);
+            state_said.stand_for(&label);
+            let ink = label.textColor().filter(|_| state_wide > 0.);
+            state_said.look(t.typography.label.into(), unsafe { NSFontWeightRegular }, ink.as_deref().unwrap_or(&quiet));
+            state_said.say(&label.stringValue().to_string(), &Lead::None, !t.accessibility.reduce_motion);
+            let state_holder = holder(x + join, state_wide);
+            state_holder.addSubview(state_said);
+            if glides {
+                crate::rolling::glide(&state_holder, was[1] - x);
+            }
+            if state_wide > 0. {
+                x += join + state_wide;
+            }
+            self.title_ends.set(ends);
+            x += TAB_GAP;
         }
         self.tabs_width.setConstant(x);
         *self.tabs_shown.borrow_mut() = (marked, room, marks);

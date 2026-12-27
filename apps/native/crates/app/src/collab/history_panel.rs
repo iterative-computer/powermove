@@ -221,7 +221,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, more: Option<String>, 
     }
     let ((time, day), by) = (when(one.time), &one.by);
     let person = people.get(by).cloned().unwrap_or_else(|| Person { name: by.clone(), avatar: Avatar::Unknown });
-    let (groups, lit) = one.two.groups(|_| String::new());
+    let (groups, lit) = one.two.groups(|_| pm_shell::versions::Group { heading: Some(String::new()), ..Default::default() });
     let caption = if one.now { "Now" } else { "This version" };
     Spec {
         people: vec![person],

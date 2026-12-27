@@ -98,6 +98,12 @@ pub struct Row {
 pub struct Group {
     /// Said where there are more people than one.
     pub heading: Option<String>,
+    /// Whose it is, that in words, and when they did the last of it.
+    pub people: Vec<Person>,
+    pub name: String,
+    pub when: String,
+    /// What all of it comes to: "6 clips, 3 titles".
+    pub about: String,
     pub rows: Vec<Row>,
 }
 
@@ -124,14 +130,14 @@ pub enum Kind {
     History,
 }
 impl Kind {
-    fn command(self) -> &'static str {
+    pub(super) fn command(self) -> &'static str {
         match self {
             Self::Sync => "sync.panel",
             Self::Branches => "sync.branches",
             Self::History => "sync.history",
         }
     }
-    fn said(self) -> &'static str {
+    pub(super) fn said(self) -> &'static str {
         match self {
             Self::Sync => "Versions",
             Self::Branches => "Branches",
@@ -184,12 +190,14 @@ pub struct Spec {
     pub naming: Option<usize>,
     /// It hangs from the branch's name, where it was asked for.
     pub of_branch: bool,
+    /// The picked entry has a menu of what else can be done with it.
+    pub menu: bool,
 }
 impl Spec {
-    fn rows(&self) -> usize {
+    pub(super) fn rows(&self) -> usize {
         self.groups.iter().map(|group| group.rows.len()).sum()
     }
-    fn ratio(&self) -> f64 {
+    pub(super) fn ratio(&self) -> f64 {
         if self.ratio > 0. { self.ratio.clamp(0.4, 2.4) } else { 16. / 9. }
     }
     /// There is only the list so far.
@@ -405,11 +413,11 @@ impl View {
     }
 }
 
-fn at(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+pub(super) fn at(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w.max(0.), h))
 }
 /// `view` centred in the band `y..y+height`.
-fn place(view: &NSView, x: f64, y: f64, height: f64, width: f64) {
+pub(super) fn place(view: &NSView, x: f64, y: f64, height: f64, width: f64) {
     let h = view.fittingSize().height.ceil();
     view.setFrame(at(x, y + ((height - h) / 2.).floor(), width, h));
 }
@@ -417,22 +425,35 @@ fn place(view: &NSView, x: f64, y: f64, height: f64, width: f64) {
 const ROUND: f64 = 2.;
 /// `words` in the band `y..y+height`, their first letter at `x`, faded out
 /// where they are longer than `width`, and said in full under the pointer.
-fn line_of(words: &NSTextField, x: f64, y: f64, height: f64, width: f64) {
+pub(super) fn line_of(words: &NSTextField, x: f64, y: f64, height: f64, width: f64) {
     let cut = long(words) > width + 0.5;
     words.setLineBreakMode(NSLineBreakMode::ByClipping);
     place(words, x - ROUND, y, height, width + 2. * ROUND);
     crate::glass_bar::fade_end(words, cut);
     words.setToolTip(cut.then(|| words.stringValue()).as_deref());
 }
-fn wide(view: &NSView) -> f64 {
+pub(super) fn wide(view: &NSView) -> f64 {
     view.fittingSize().width.ceil()
 }
 /// How long a label's words are.
-fn long(words: &NSTextField) -> f64 {
+pub(super) fn long(words: &NSTextField) -> f64 {
     wide(words) - 2. * ROUND
 }
-fn image(picture: &Picture) -> Option<Retained<NSImage>> {
-    NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&picture.0))
+/// The last few are kept, for one that is shown again not to be read again.
+pub(super) fn image(picture: &Picture) -> Option<Retained<NSImage>> {
+    thread_local!(static READ: RefCell<Vec<(Picture, Retained<NSImage>)>> = const { RefCell::new(vec![]) });
+    if let Some(image) = READ.with(|read| read.borrow().iter().find(|(one, _)| one == picture).map(|(_, image)| image.clone())) {
+        return Some(image);
+    }
+    let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&picture.0))?;
+    READ.with(|read| {
+        let mut read = read.borrow_mut();
+        read.push((picture.clone(), image.clone()));
+        if read.len() > 24 {
+            read.remove(0);
+        }
+    });
+    Some(image)
 }
 
 define_class!(
@@ -530,7 +551,7 @@ fn drawn(draw: impl FnOnce()) {
     NSGraphicsContext::restoreGraphicsState_class();
 }
 
-struct LaneState {
+pub(super) struct LaneState {
     strip: Option<Strip>,
     /// The layer in the other version: where only that one runs is what goes
     /// away, or comes.
@@ -551,7 +572,7 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[name = "PMVersionsLane"]
     #[ivars = LaneState]
-    struct LaneView;
+    pub(super) struct LaneView;
     impl LaneView {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
@@ -703,7 +724,7 @@ define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "PMVersionsPlain"]
-    struct Plain;
+    pub(super) struct Plain;
     impl Plain {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
@@ -713,7 +734,7 @@ define_class!(
     unsafe impl NSObjectProtocol for Plain {}
 );
 impl Plain {
-    fn new(frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
+    pub(super) fn new(frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
         let view: Retained<Self> = unsafe { msg_send![super(Self::alloc(mtm).set_ivars(())), initWithFrame: frame] };
         view.setClipsToBounds(true);
         view
@@ -1049,12 +1070,8 @@ impl Card<'_> {
             let track = tile(at(x, y, w, tall), t.colors.window, radius, self.mtm);
             self.view.addSubview(&track);
             let name = strip.as_ref().or(other.as_ref()).map_or_else(String::new, |strip| strip.name.clone());
-            let label = strip.as_ref().filter(|strip| strip.wave.is_none()).cloned();
             let inside = at(x + s.lane, y + s.lane, w - 2. * s.lane, tall - 2. * s.lane);
-            let lane = LaneView::new(LaneState { strip, other, tokens: t.clone() }, inside, self.mtm);
-            if let Some(strip) = label {
-                self.name(&lane, &strip);
-            }
+            let lane = lane(strip, other, t, inside, self.mtm);
             self.said(&lane, &format!("{}: {name}", spec.sides[n].caption));
             if came(n) {
                 come_up(&lane, t);
@@ -1065,25 +1082,35 @@ impl Card<'_> {
         }
         end
     }
-    /// The strip's name where the timeline has it: in the middle, or over the
-    /// frames of a video.
-    fn name(&self, lane: &LaneView, strip: &Strip) {
-        let t = self.t;
-        let on = lane.span(strip.runs);
-        let material = t.strip(strip.fill, if strip.muted { StripState::Disabled } else { StripState::Rest });
-        let label = popup_label(&strip.name, t.typography.body, material.foreground, self.mtm);
-        label.setFont(Some(&NSFont::systemFontOfSize_weight(t.typography.body.into(), unsafe { NSFontWeightSemibold })));
-        label.setAccessibilityElement(false);
-        let grip = t.trim_grip();
-        let lead = f64::from(grip.inset + grip.width + t.space.xs);
-        let from = on.origin.x.max(0.) + lead;
-        let to = (on.origin.x + on.size.width).min(lane.bounds().size.width) - lead;
-        let band = if strip.film.is_empty() { on.size.height } else { f64::from(t.typography.body) + 6. };
-        if to - from > lead {
-            line_of(&label, from, 0., band, to - from);
-            lane.addSubview(&label);
-        }
+}
+/// `strip` on a track `frame` large, over where `other` has it.
+pub(super) fn lane(strip: Option<Strip>, other: Option<Strip>, t: &Tokens, frame: NSRect, mtm: MainThreadMarker) -> Retained<LaneView> {
+    let label = strip.as_ref().filter(|strip| strip.wave.is_none()).cloned();
+    let lane = LaneView::new(LaneState { strip, other, tokens: t.clone() }, frame, mtm);
+    if let Some(strip) = label {
+        name_on(&lane, &strip, t, mtm);
     }
+    lane
+}
+/// The strip's name where the timeline has it: in the middle, or over the
+/// frames of a video.
+fn name_on(lane: &LaneView, strip: &Strip, t: &Tokens, mtm: MainThreadMarker) {
+    let on = lane.span(strip.runs);
+    let material = t.strip(strip.fill, if strip.muted { StripState::Disabled } else { StripState::Rest });
+    let label = popup_label(&strip.name, t.typography.body, material.foreground, mtm);
+    label.setFont(Some(&NSFont::systemFontOfSize_weight(t.typography.body.into(), unsafe { NSFontWeightSemibold })));
+    label.setAccessibilityElement(false);
+    let grip = t.trim_grip();
+    let lead = f64::from(grip.inset + grip.width + t.space.xs);
+    let from = on.origin.x.max(0.) + lead;
+    let to = (on.origin.x + on.size.width).min(lane.bounds().size.width) - lead;
+    let band = if strip.film.is_empty() { on.size.height } else { f64::from(t.typography.body) + 6. };
+    if to - from > lead {
+        line_of(&label, from, 0., band, to - from);
+        lane.addSubview(&label);
+    }
+}
+impl Card<'_> {
     /// What changed, by layer, in the room up to `most`; where it ends.
     fn list(&self, y: f64, most: f64, kept: Option<NSPoint>) -> f64 {
         let (spec, t, s, state) = (self.spec, self.t, &self.s, self.view.ivars());
@@ -1336,7 +1363,7 @@ impl Card<'_> {
     }
 }
 /// Has `view` come up in a place that was empty.
-fn come_up(view: &NSView, t: &Tokens) {
+pub(super) fn come_up(view: &NSView, t: &Tokens) {
     use objc2_quartz_core::{CABasicAnimation, CAMediaTiming};
     view.setWantsLayer(true);
     let Some(layer) = view.layer() else { return };
@@ -1346,7 +1373,7 @@ fn come_up(view: &NSView, t: &Tokens) {
     layer.addAnimation_forKey(&fade, Some(&NSString::from_str("fade")));
 }
 /// Has `view`, which isn't seen, be there for a moment.
-fn go_out(view: &NSView) {
+pub(super) fn go_out(view: &NSView) {
     use objc2_quartz_core::{CAKeyframeAnimation, CAMediaTiming};
     view.setWantsLayer(true);
     let Some(layer) = view.layer() else { return };
@@ -1385,6 +1412,11 @@ pub fn room(t: &Tokens, ratio: f64, two: bool, beside: bool) -> ((f64, f64), u32
     let tall = (half(w, t).0 * 9. / 16. - s.heading - s.lane) / 2. - 2. * s.lane;
     let film = (tall - f64::from(t.typography.body) - 6.) * 16. / 9.;
     ((w - 2. * s.lane, film.max(16.)), longest as u32)
+}
+
+/// The same for the panel the titlebar's button or the branch becomes.
+pub fn room_in_glass(ratio: f64) -> ((f64, f64), u32) {
+    super::sync_panel::room(&Spec { ratio, ..Spec::default() })
 }
 
 /// Has the name that is to be written written, all of it picked.
@@ -1515,17 +1547,16 @@ pub fn click_versions_button(mtm: MainThreadMarker) -> Vec<(crate::synthetic_cli
 impl Host {
     /// Where the titlebar's button stands, in screen points.
     fn sync_button(&self) -> Option<NSRect> {
-        fn find(view: &NSView, title: &str, inside: bool) -> Option<Retained<NSView>> {
-            let inside = inside || view.class().name().to_string_lossy() == "NSToolbarView";
-            let found = view.downcast_ref::<NSButton>().filter(|b| inside && b.title().to_string() == title);
-            if found.is_some() && !view.isHiddenOrHasHiddenAncestor() {
-                return Some(view.retain());
-            }
-            view.subviews().iter().find_map(|view| find(&view, title, inside))
-        }
-        let frame = unsafe { self.content.superview() }?;
-        let button = find(&frame, &self.sync.as_ref()?.title, false)?;
+        let button = self.sync_there()?;
         Some(self.window.convertRectToScreen(button.convertRect_toView(button.bounds(), None)))
+    }
+    /// The titlebar's button for push and pull, where it can be seen.
+    pub(super) fn sync_there(&self) -> Option<Retained<NSView>> {
+        fn find(view: &NSView) -> Option<Retained<NSView>> {
+            if view.downcast_ref::<NSButton>().is_some() { Some(view.retain()) } else { view.subviews().iter().find_map(|view| find(&view)) }
+        }
+        let item = self._toolbar.items().iter().find(|item| item.itemIdentifier().to_string() == "sync")?;
+        find(&*item.view()?).filter(|view| view.window().is_some() && !view.isHiddenOrHasHiddenAncestor())
     }
     /// Where the project's name stands, and beside it the branch's.
     fn name_button(&self, of: &str) -> Option<NSRect> {
@@ -1541,6 +1572,9 @@ impl Host {
     /// history from the project's.
     pub fn show_versions(&mut self, spec: Spec) {
         let mtm = self.window.mtm();
+        if self.show_sync_panel(&spec) {
+            return;
+        }
         if self.versions.as_ref().is_some_and(|open| open.view.ivars().spec.borrow().kind != spec.kind) {
             self.close_versions();
         }
@@ -1606,6 +1640,9 @@ impl Host {
     }
     /// Shows that one of the two is to be chosen: both are ringed for a moment.
     pub fn point_at_choice(&self) {
+        if let Some(open) = self.sync_panel.as_ref().filter(|open| open.is_open()) {
+            return open.point_at_choice();
+        }
         let Some(open) = self.versions.as_ref().filter(|open| open.floating.is_open()) else { return };
         let views = open.view.subviews();
         let presses = views.iter().filter_map(|view| view.downcast::<RowPress>().ok());
@@ -1622,15 +1659,21 @@ impl Host {
     }
     /// Draws what is open again: somebody's photo came.
     pub fn draw_versions_again(&self) {
+        if let Some(open) = &self.sync_panel {
+            open.draw_again();
+        }
         let written = |open: &&Versions| open.view.ivars().field.borrow().is_none();
         if let Some(open) = self.versions.as_ref().filter(|open| open.floating.is_open()).filter(written) {
             build(&open.view, &self.tokens);
         }
     }
     pub fn versions_open(&self) -> bool {
-        self.versions.as_ref().is_some_and(|open| open.floating.is_open())
+        self.sync_panel.as_ref().is_some_and(|open| open.is_open()) || self.versions.as_ref().is_some_and(|open| open.floating.is_open())
     }
     pub fn close_versions(&mut self) {
+        if let Some(open) = &self.sync_panel {
+            open.close();
+        }
         if let Some(open) = self.versions.take() {
             open.floating.close();
         }
@@ -1648,8 +1691,8 @@ mod tests {
     fn the_arrows_step_through_both_peoples_changes_and_stop_at_the_ends() {
         let mut spec = Spec {
             groups: vec![
-                Group { heading: Some("Ana".into()), rows: vec![row("Title"), row("Pier")] },
-                Group { heading: Some("You".into()), rows: vec![row("Cranes")] },
+                Group { heading: Some("Ana".into()), rows: vec![row("Title"), row("Pier")], ..Group::default() },
+                Group { heading: Some("You".into()), rows: vec![row("Cranes")], ..Group::default() },
             ],
             ..Spec::default()
         };
