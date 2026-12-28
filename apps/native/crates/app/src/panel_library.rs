@@ -1755,6 +1755,7 @@ impl Controller {
         let (replacements, wanted) = editor.read_with(cx, |e, _| {
             let mut wanted: std::collections::BTreeSet<String> = e.chrome.extensions.clone();
             wanted.extend(e.chrome.panel_replacements.values().cloned());
+            wanted.extend(e.chrome.window.iter().map(|window| window.panel.clone()));
             (e.chrome.panel_replacements.clone(), wanted)
         });
         // Which built-in each mod panel stood in for, before this pass.

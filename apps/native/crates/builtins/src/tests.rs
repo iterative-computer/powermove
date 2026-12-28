@@ -3012,6 +3012,7 @@ mod effect_delta;
 mod effect_registry;
 mod expressions;
 mod text_animators;
+mod live_panels;
 mod vector_panels;
 mod trim_paths;
 
@@ -9806,6 +9807,8 @@ const REFUSED_PLATFORM: &[&str] = &[
     "ext.chrome.toolbar",
     "ext.chrome.toolbar.get",
     "ext.chrome.toolbar.set",
+    "ext.chrome.window.get",
+    "ext.chrome.window.set",
     "ext.controls.get",
     "ext.controls.inventory",
     "ext.controls.mount",

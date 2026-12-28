@@ -3647,7 +3647,8 @@ pub const PANELS: [&str; 19] = {
 pub fn empty_state(id: &str) -> EmptyState {
     BUILTINS.iter().find(|row| row.0 == id).map_or(NOTHING, |row| row.2)
 }
-fn builtin_title(id: &str) -> &str {
+/// A built-in panel's title; anything else's own id.
+pub fn builtin_title(id: &str) -> &str {
     BUILTINS.iter().find(|row| row.0 == id).map_or(id, |row| row.1)
 }
 /// Window edges that can receive a docked panel.

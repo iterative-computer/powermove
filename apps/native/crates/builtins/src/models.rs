@@ -35,12 +35,16 @@ type TimelineJob = Pin<
             > + Send,
     >,
 >;
+/// The window's playhead in seconds and whether it plays, shared by its
+/// extensions' panels. `None` until the host says where it is.
+pub(crate) type Playhead = std::sync::Arc<std::sync::Mutex<Option<(f64, bool)>>>;
 pub(crate) struct Models {
     pub properties: Properties,
     pub timeline: Option<TimelineClient>,
     /// The window's `timeline.chrome` contributions, shown over the stored
     /// workspace in every publication this panel reads.
     pub(crate) timeline_chrome: std::sync::Arc<crate::chrome::Contributions>,
+    pub(crate) playhead: Playhead,
     pub(crate) timeline_view:
         std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<pm_panel_timeline::TimelineModel>>>>,
     pub(crate) timeline_outline:
@@ -188,6 +192,7 @@ impl Models {
             timeline: None,
             timeline_view: Default::default(),
             timeline_chrome: Default::default(),
+            playhead: Default::default(),
             timeline_outline: Default::default(),
             timeline_source,
             viewer: Default::default(),
@@ -281,7 +286,16 @@ impl pm_agents::persistence::Store for KernelStore {
 
 impl Backend {
     pub(crate) fn time(&self) -> f64 {
-        self.native.facts["time"].as_f64().unwrap_or(0.)
+        self.playhead().0
+    }
+    /// Where the playhead is and whether it plays. An extension's panel reads
+    /// the window's own; a built-in one the facts it is published with.
+    pub(crate) fn playhead(&self) -> (f64, bool) {
+        let own = crate::builtin_panel(&self.panel_id).is_none();
+        own.then(|| *self.native.playhead.shared()).flatten().unwrap_or_else(|| {
+            let facts = &self.native.facts;
+            (facts["time"].as_f64().unwrap_or(0.), facts["playing"].as_bool().unwrap_or(false))
+        })
     }
     fn field(&self, name: &str) -> String {
         format!(
@@ -953,6 +967,14 @@ impl Backend {
                     item["value"]["subjectName"] = json!(found);
                 }
             }
+        }
+        // Threads stay with the person: the ones begun in other projects are
+        // in the list too, and go on here when chosen.
+        if !self.application {
+            let here = panel.summaries();
+            snapshot["elsewhere"] = json!(link.elsewhere().iter()
+                .filter(|t| t["project"] != panel.project() && !here.iter().any(|h| t["id"] == h.id))
+                .take(60).collect::<Vec<_>>());
         }
         // The page's own starting suggestions (`agentStarters` on the
         // active workspace), set by an agent that shaped the interface.
@@ -2864,6 +2886,22 @@ impl Backend {
                         drop(state);
                         link.touch();
                         link.publish_now();
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
+                    if action["type"] == "bringThread" {
+                        let (Some(project), Some(id)) = (action["project"].as_str(), action["id"].as_str()) else {
+                            return Err("Which thread?".into());
+                        };
+                        let mut store = KernelStore::new(self.kernel.clone(), self.application);
+                        let archive = pm_agents::persistence::Store::get(&mut store, &format!("agentThreads.{project}"))
+                            .map_err(|e| e.to_string())?.unwrap_or_default();
+                        let record = archive["threads"].as_array().into_iter().flatten()
+                            .find(|t| t["id"] == id).ok_or("That thread was deleted")?;
+                        let now = crate::agent_host::now_ms();
+                        state.panel.bring(record, now).map_err(|e| format!("{e:?}"))?;
+                        state.panel.save(&mut store, now).map_err(|e| format!("{e:?}"))?;
+                        drop(state);
+                        link.touch();
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
                     if action["type"] == "connect" {

@@ -941,8 +941,9 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
   const q = (model.extensionQuery || model.query).trim().toLocaleLowerCase();
   const interfaceMods = modState.mods.filter(
     (m) =>
-      !q ||
-      `${m.name} ${m.subtitle} ${m.id} ${m.kind}`.toLocaleLowerCase().includes(q),
+      (model.extensionFilter === "all" || m.enabled === (model.extensionFilter === "enabled")) &&
+      (!q ||
+      `${m.name} ${m.subtitle} ${m.id} ${m.kind}`.toLocaleLowerCase().includes(q)),
   );
   const visibleCategories = model.categories;
   const showInterfaceModsList = interfaceMods.length > 0;
@@ -997,7 +998,7 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
         ) : null}
       </div>
       {/* Nothing installed: nothing to filter. */}
-      {counts.all > 0 || model.extensionFilter !== "all" ? (
+      {counts.all + modState.mods.length > 0 || model.extensionFilter !== "all" ? (
         <div metadata={{ settingsLayout: "line" }}>
           <UI.SegmentedControl
             label="Extension status"
@@ -1040,7 +1041,7 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
                 {`Interface Mods · ${interfaceMods.length}`}
               </UI.PushButton>
               {modsOpen
-                ? interfaceMods.map((mod) => (
+                ? interfaceMods.flatMap((mod) => [
                     <div
                       key={`mod:${mod.id}`}
                       id={`settings.modrow.${mod.id}`}
@@ -1064,8 +1065,41 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
                           }
                         }}
                       />
-                    </div>
-                  ))
+                    </div>,
+                    mod.enabled && typeof mod.everywhere === "boolean" ? (
+                      <div
+                        key={`mod-everywhere:${mod.id}`}
+                        id={`settings.modrow.${mod.id}.everywhere`}
+                        role="group"
+                        label="Use in All Projects"
+                        metadata={{ settingsLayout: "row" }}
+                      >
+                        <RowCopy
+                          title="Use in All Projects"
+                          detail={
+                            mod.everywhere
+                              ? "On in every project, except one with an interface of its own."
+                              : "On in this project only."
+                          }
+                        />
+                        <UI.Switch
+                          binding={`settings.mods.everywhere.${mod.id}`}
+                          disabled={!model.services || model.pending.has(mod.id)}
+                          label="Use in All Projects"
+                          value={mod.everywhere}
+                          onChange={(event) => {
+                            if (typeof event.value === "boolean") {
+                              void model.perform({
+                                type: "mod.everywhere",
+                                id: mod.id,
+                                on: event.value,
+                              });
+                            }
+                          }}
+                        />
+                      </div>
+                    ) : null,
+                  ])
                 : null}
             </UI.FormGroup>
           </div>

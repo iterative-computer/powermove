@@ -73,7 +73,11 @@ pub fn picture(number: u32, area: Option<Area>, nominal: bool) -> Option<Picture
 
 /// [`picture`]'s pixels, un-premultiplied RGBA.
 pub fn capture(number: u32, area: Option<Area>, nominal: bool) -> Option<image::RgbaImage> {
-    let picture = picture(number, area, nominal)?;
+    pixels(&picture(number, area, nominal)?)
+}
+/// A picture's pixels, un-premultiplied RGBA. Slow for a whole window: off
+/// the main thread.
+pub fn pixels(picture: &Picture) -> Option<image::RgbaImage> {
     let image: *const c_void = CFRetained::as_ptr(&picture.0).as_ptr().cast();
     let result = unsafe {
         let (w, h, row) = (

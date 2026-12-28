@@ -1283,6 +1283,14 @@ export function threadSections<T extends { thread: { busy: boolean }; depth: num
     ({ f, working }) => f.map((r) => ({ ...r, working })),
   );
 }
+/** The other projects' threads, a project's together: the project last
+ * worked in first. */
+function elsewhere(s: Snapshot) {
+  const projects = new Map<string, NonNullable<Snapshot["elsewhere"]>>();
+  for (const thread of s.elsewhere ?? [])
+    projects.set(thread.project, [...(projects.get(thread.project) ?? []), thread]);
+  return [...projects.values()].flat();
+}
 function Header({
   s,
   n,
@@ -1349,11 +1357,20 @@ function Header({
                 category: working ? "Working" : "Earlier",
                 deleteValue: `delete:${t.id}`,
               })),
+              // The other projects', each under its project's name.
+              ...(blocked ? [] : elsewhere(s)).map((t) => ({
+                label: threadName(t.title),
+                value: `bring:${t.project}:${t.id}`,
+                category: t.projectName || "Other Projects",
+              })),
             ],
           }).then((choice) => {
             if (typeof choice !== "string") return;
             if (choice === "new") send({ type: "newThread" });
-            else if (choice.startsWith("thread:")) {
+            else if (choice.startsWith("bring:")) {
+              const [, project, ...id] = choice.split(":");
+              send({ type: "bringThread", project: project!, id: id.join(":") });
+            } else if (choice.startsWith("thread:")) {
               const id = choice.slice(7);
               if (id !== s.threadId && !blocked)
                 send({ type: "switchThread", id });
@@ -5243,8 +5260,8 @@ function Composer({
             />
           )}
         </button>}
-        {/* The viewer's Comment tool: a click or a drag there opens a
-            comment to write, draw, attach and record on; posted, it is
+        {/* The Comment tool: a click or a drag on the picture or anything
+            else in the window opens a comment to write, draw, attach and record on; posted, it is
             attached to this message. It is the project's either way, so it
             needs no agent signed in and no room in the message. */}
         <button
@@ -5255,7 +5272,7 @@ function Composer({
           title={
             n.commenting
               ? "Commenting is on. Click to turn it off"
-              : "Click or drag on the picture to comment, draw or record (⇧C)"
+              : "Click or drag anything to comment, draw or record (⇧C)"
           }
           aria-pressed={n.commenting === true}
           preventDefault={{ keydown: ["Enter", " "] }}

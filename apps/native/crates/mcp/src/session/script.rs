@@ -111,6 +111,32 @@ const SCRIPT_COMMAND_LABELS: &[(&str, &str, &str)] = &[
     ("extension.setEnabled", "Turn an Extension Off or On", "Extensions"),
 ];
 
+/// Each extension's state after it was published: "ok", "off" or what is wrong.
+fn live_health(published: &Value, ids: &[String]) -> Value {
+    let rows = published["health"].as_array().map_or(&[][..], Vec::as_slice);
+    ids.iter()
+        .filter_map(|id| {
+            let row = rows.iter().find(|row| row["id"] == id.as_str())?;
+            let wrong: Vec<&str> = row["health"]
+                .as_object()
+                .into_iter()
+                .flat_map(|states| states.values())
+                .filter(|state| state.is_object() && state["state"] != "ok")
+                .map(|state| {
+                    ["error", "message", "state"].iter().find_map(|key| state[*key].as_str()).unwrap_or("not running")
+                })
+                .collect();
+            let said = match (row["enabled"] == false, wrong.is_empty()) {
+                (true, _) => "off".to_owned(),
+                (_, true) => "ok".to_owned(),
+                _ => wrong.join("; "),
+            };
+            Some((id.clone(), Value::String(said)))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 /// `list_commands` on a host with no window: the commands a script runs
 /// (pm.commands.run), in the shape the window's list has.
 pub(crate) fn headless_commands(query: &str) -> Value {
@@ -378,7 +404,7 @@ pub(crate) fn validate_script_args(args: &Value) -> Result<()> {
     };
     for (k, v) in obj {
         let ok = match k.as_str() {
-            "script" => v.as_str().is_some_and(|s| s.len() <= 65536),
+            "script" => v.as_str().is_some_and(|s| s.len() <= script::SOURCE_BYTES),
             "fix" => v.as_array().is_some_and(|a| {
                 (1..=40).contains(&a.len())
                     && a.iter().all(|f| {
@@ -1171,13 +1197,15 @@ impl McpSession {
             .active
             .as_ref()
             .ok_or_else(|| Error::invalid("No MCP session is active."))?;
-        if session.access == "editor" && op == "write" {
+        if session.access == "editor" && !matches!(op, "read" | "list" | "map" | "search") {
             return Err(Error::invalid("This session can only plan: it can't write extensions."));
         }
         let stage = session.stage.as_ref().ok_or_else(|| {
             Error::unavailable("this session has no extension staging folder")
         })?;
-        super::aero_tools::staged_file(stage, op, args)
+        let done = super::aero_tools::staged_file(stage, op, args);
+        self.script_wrote |= matches!(op, "write" | "edit");
+        done
     }
 
     /// `pm.ui`'s reads no tool answers, and `present`.
@@ -1405,6 +1433,38 @@ impl McpSession {
         }
     }
 
+    /// An extension that runs already shows what a script changed in it as
+    /// soon as the script ends (`live` in its result): the person watches the
+    /// interface change as it is worked on. What does not compile is said,
+    /// and what ran before goes on running.
+    fn extensions_after(
+        &mut self,
+        result: &mut Value,
+        call: &mut dyn FnMut(&mut Self, &str, Value) -> Result<Value>,
+    ) {
+        if !std::mem::take(&mut self.script_wrote) || !result.is_object() {
+            return;
+        }
+        let changed = self
+            .active
+            .as_ref()
+            .and_then(|session| session.stage.as_ref())
+            .and_then(|stage| crate::extensions::requested(stage, &[]).ok());
+        let updated: Vec<Value> = changed
+            .into_iter()
+            .flat_map(|(changes, _)| changes)
+            .filter(|change| change["action"] == "updated")
+            .collect();
+        if updated.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = updated.iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect();
+        result["live"] = match call(self, "publish_extensions", json!({"extensions": updated})) {
+            Ok(published) => json!({"updated": ids, "health": live_health(&published, &ids)}),
+            Err(error) => json!({"error": error.message, "note": "The version before this still runs. Mend it with pm.extensions.edit."}),
+        };
+    }
+
     /// `frames`: the composition as the finished script leaves it, rendered at
     /// these times and handed back with its result, so an edit and the look at
     /// it are one call. A frame that can't be rendered is said, and the edit
@@ -1415,6 +1475,7 @@ impl McpSession {
         result: &mut Value,
         call: &mut dyn FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Vec<Value> {
+        self.extensions_after(result, call);
         let Some(times) = args["frames"].as_array() else {
             return vec![];
         };

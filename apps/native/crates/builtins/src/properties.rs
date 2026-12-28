@@ -4538,6 +4538,11 @@ impl Properties {
                 "rotation3d" => "rotation.x",
                 _ => row,
             });
+        // The rows as they are now, for a panel that draws its own
+        // (`powermove/live`): the reply is the snapshot.
+        if intent["type"] == "read" {
+            return Ok(None);
+        }
         if intent["type"] == "collapse" {
             self.collapsed.insert(
                 intent["section"].as_str().ok_or("section")?.into(),

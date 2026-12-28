@@ -67,6 +67,7 @@ mod generated_panel;
 mod comment_attach;
 mod comment_controls;
 mod comment_recording;
+mod comment_layer;
 mod comments;
 mod gizmo;
 mod gizmo_layer;
@@ -77,6 +78,8 @@ mod interface_motion;
 mod interpret_sheet;
 mod interaction_work;
 mod keyframe_sheets;
+mod panel_slot;
+mod picture_slot;
 mod poster;
 mod preview;
 

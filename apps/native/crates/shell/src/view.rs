@@ -204,6 +204,9 @@ pub struct Editor {
     #[cfg(test)]
     native_ground_holes: Rc<RefCell<Vec<Rect>>>,
     maximized_panel: Option<String>,
+    /// The extension panel the host's title bar was last set for
+    /// (`Self::window_panel`), `None` in the standard interface.
+    window_owned: Option<String>,
     /// Restore shortcut and the time its fade begins.
     maximize_hint: Option<(SharedString, std::time::Instant)>,
     /// Tabs of panels whose owner went away for a moment (an extension
@@ -302,9 +305,27 @@ pub struct Editor {
     pub suspended_mods: std::collections::BTreeMap<String, serde_json::Value>,
     pub studio_name: Option<String>,
     pub interface_baseline: Option<crate::interface_mod::InterfaceBaseline>,
+    /// The project the interface belongs to; `None` for one used in every
+    /// project (Settings ▸ Mods & Extensions, Use in All Projects).
+    pub interface_project: Option<String>,
+    /// What the interface is called, when it was given a name.
+    pub interface_title: Option<String>,
+    /// The interface it is a copy of (`PersistedInterfaceMod::origin`).
+    pub interface_origin: Option<String>,
+    /// The interface's page (`layout`, `id`, `record`) as it was last seen in
+    /// a project it is used in. Pages are each project's own: this one goes
+    /// with the interface into the next.
+    pub interface_page: Option<serde_json::Value>,
+    /// The project this window shows, whose own interface it can have.
+    pub open_project: Option<String>,
+    /// The theme and shortcuts of this window's interface while a window
+    /// with another interface is in front: both are the whole app's.
+    aside_look: Option<(pm_design::ThemeOverride, crate::keymap::Keymap)>,
     /// Derived app-side difference labels, not an additional source of truth.
     pub interface_app_changes: Vec<String>,
     interface_mod_revision: std::cell::Cell<u64>,
+    /// The revision whose project copy is on the shelf.
+    shelved_revision: std::cell::Cell<u64>,
     component_cmd_tx: Option<async_channel::Sender<Command>>,
     component_notify_tx: Option<async_channel::Sender<bool>>,
     mounted_values: Rc<RefCell<serde_json::Map<String, serde_json::Value>>>,
@@ -430,6 +451,7 @@ impl Editor {
             #[cfg(test)]
             native_ground_holes: Rc::default(),
             maximized_panel: None,
+            window_owned: None,
             maximize_hint: None,
             parked: HashMap::new(),
             awaiting_panels: true,
@@ -482,9 +504,16 @@ impl Editor {
             controls: Default::default(),
             suspended_mods: Default::default(),
             studio_name: None,
+            interface_project: None,
+            interface_title: None,
+            interface_origin: None,
+            interface_page: None,
+            open_project: None,
+            aside_look: None,
             interface_baseline: None,
             interface_app_changes: Vec::new(),
             interface_mod_revision: std::cell::Cell::new(1),
+            shelved_revision: std::cell::Cell::new(0),
             component_cmd_tx: None,
             component_notify_tx: None,
             mounted_values: Rc::default(),
@@ -515,6 +544,9 @@ impl Editor {
             h.apply_control_styles(&self.controls);
             h.apply_toolbar_override(&self.chrome.toolbar);
         }
+        // The toolbar is as `chrome.toolbar` says again: the next frame
+        // takes it away for an interface that has the window.
+        self.window_owned = None;
         if persist {
             self.persist_interface_mod();
         }
@@ -540,6 +572,10 @@ impl Editor {
         self.suspended_mods = persisted.suspended_mods;
         self.interface_baseline = persisted.baseline;
         self.studio_name = persisted.studio_name;
+        self.interface_project = persisted.project;
+        self.interface_title = persisted.title;
+        self.interface_origin = persisted.origin;
+        self.interface_page = persisted.page;
         let keymap_table = persisted.keymap.and_then(|km_val| {
             match crate::keymap::parse(&km_val).and_then(crate::keymap::set_active_keymap) {
                 Ok(table) => Some(table),
@@ -565,9 +601,56 @@ impl Editor {
         bundle.suspended_mods = self.suspended_mods.clone();
         bundle.studio_name = self.studio_name.clone();
         bundle.baseline = self.interface_baseline.clone();
+        bundle.project = self.interface_project.clone();
+        bundle.title = self.interface_title.clone();
+        bundle.origin = self.interface_origin.clone();
+        bundle.page = self.interface_page.clone();
         if let Err(err) = bundle.save_atomic(&mod_path) {
             eprintln!("Warning: could not persist interface-mod.json: {err}");
         }
+    }
+
+    /// Whether the open project's own interface changed since it was last put
+    /// on the shelf; asking answers for that change once. Every window writes
+    /// the one live file, so a project's interface is safe only on the shelf.
+    /// One for every project stands there only while another window's covers it.
+    pub fn interface_to_shelve(&self) -> bool {
+        let Some(project) = &self.open_project else { return false };
+        let theirs = match &self.interface_project {
+            Some(owner) => owner == project,
+            None => self.interface_shelf().is_some_and(|shelf| shelf.read(None).is_some()),
+        };
+        let now = self.interface_mod_revision.get();
+        theirs && self.shelved_revision.replace(now) != now
+    }
+
+    /// The interfaces of the projects not on screen (`None` without a profile).
+    pub fn interface_shelf(&self) -> Option<crate::interface_mod::InterfaceShelf> {
+        self.session_path.as_deref().map(crate::interface_mod::InterfaceShelf::beside)
+    }
+
+    /// Another window's interface takes the app's theme and shortcuts: this
+    /// one keeps its own for when it is in front again.
+    pub fn set_look_aside(&mut self) {
+        if self.aside_look.is_none() {
+            self.aside_look = Some((crate::theme::current_override(), crate::keymap::active_keymap()));
+        }
+    }
+    /// Whether `take_look_back` has something to do.
+    pub fn look_is_aside(&self) -> bool {
+        self.aside_look.is_some()
+    }
+    /// This window is in front with its own theme and shortcuts again. A
+    /// window of the same interface just forgets its copy (`apply: false`):
+    /// they share what the app shows.
+    pub fn take_look_back(&mut self, apply: bool, cx: &mut Context<Self>) {
+        let Some((theme, keymap)) = self.aside_look.take().filter(|_| apply) else { return };
+        if let Err(err) = crate::theme::set_override(theme) {
+            eprintln!("Warning: could not return to this window's theme: {}", err.0);
+        }
+        let table = crate::keymap::set_active_keymap(keymap).ok();
+        self.sync_chrome_and_host(table, false);
+        cx.notify();
     }
 
     /// Returns the live Settings › Mods & Extensions snapshot for this editor window.
@@ -590,6 +673,34 @@ impl Editor {
             && let Some(map) = fact.as_object_mut()
         {
             map.insert("agentStarters".into(), starters.clone());
+        }
+        // Whose it is matters only with a project to compare it with.
+        if self.open_project.is_some()
+            && let Some(card) = fact["mods"].as_array_mut().and_then(|mods| mods.first_mut())
+        {
+            card["everywhere"] = self.interface_project.is_none().into();
+        }
+        // What the app names it by, and tells it apart from the others by.
+        if let Some(card) = fact["mods"].as_array_mut().and_then(|mods| mods.first_mut()) {
+            let off = self.suspended_mods.get("mod.studio").filter(|_| card["enabled"] == false);
+            card["title"] = match off {
+                Some(saved) => saved["title"].clone(),
+                None => self.interface_title.clone().into(),
+            };
+            card["origin"] = match off {
+                Some(saved) => saved["origin"].clone(),
+                None => self.interface_origin.clone().into(),
+            };
+            if off.is_none() {
+                let mut drawn: std::collections::BTreeSet<_> = self.chrome.extensions.clone();
+                drawn.extend(self.chrome.panel_replacements.values().cloned());
+                card["window"] = self.chrome.window.as_ref().map(|window| window.panel.clone()).into();
+                card["extensions"] = drawn.into_iter().collect::<Vec<_>>().into();
+            } else if let Some(saved) = off {
+                card["window"] = saved["state"]["plane"]["chrome"]["window"]["panel"].clone();
+                card["extensions"] = saved["extensions"].clone();
+            }
+            card["place"] = crate::interface_mod::place::of(self.interface_project.as_deref()).into();
         }
         fact
     }
@@ -758,6 +869,8 @@ impl Editor {
             self.interface_baseline = Some(crate::interface_mod::InterfaceBaseline::new(
                 self.control_plane(), serde_json::Value::Null, self.studio_name.clone(),
             ));
+            // Chosen by the person, not made in a project: every project's.
+            self.interface_project = None;
         }
         if let Some(theme) = bundle.theme {
             crate::theme::set_override(theme).map_err(|e| e.0)?;
@@ -1046,14 +1159,18 @@ impl Editor {
 
     /// The UI on screen this frame.
     fn shown_control_plane(&self) -> crate::control_plane::EditorControlPlane {
+        let (theme, keymap) = self
+            .aside_look
+            .clone()
+            .unwrap_or_else(|| (crate::theme::current_override(), crate::keymap::active_keymap()));
         crate::control_plane::EditorControlPlane {
             layout: self.kept_layout().clone(),
             maximized_panel: self.maximized_panel.clone(),
             active_tool: self.tool.clone(),
             active_shape_variant: "rect".into(),
             chrome: self.chrome.clone(),
-            theme: crate::theme::current_override(),
-            keymap: crate::keymap::active_keymap(),
+            theme,
+            keymap,
             workspaces: self.workspaces.records.clone(),
             active_workspace_id: self.layout.workspace.clone(),
             default_workspace_id: self.workspaces.default.clone(),
@@ -1385,6 +1502,9 @@ impl Editor {
         for chrome in std::iter::once(&mut self.chrome)
             .chain(self.ink.pending.as_mut().map(|pending| &mut pending.chrome))
         {
+            if before.window != next.window {
+                chrome.window = next.window.clone();
+            }
             if before.toolbar != next.toolbar {
                 chrome.toolbar = next.toolbar.clone();
             }
@@ -1418,6 +1538,7 @@ impl Editor {
         if let Some(h) = &self.host {
             h.borrow_mut().apply_toolbar_override(&self.chrome.toolbar);
         }
+        self.window_owned = None;
         self.sync_hidden_panel_headers_from_chrome();
         self.save();
         cx.notify();
@@ -3684,7 +3805,17 @@ impl Editor {
     }
     /// The window-point rect of the stack showing panel `id` (tab strip
     /// included) in the last layout pass; `None` when it isn't on screen.
+    /// An interface that has the whole window is the only panel on screen,
+    /// with those it has placed in itself.
     pub fn panel_rect(&self, id: &str) -> Option<Rect> {
+        if let Some(owner) = &self.window_owned {
+            let placed = || {
+                let host = self.host.as_ref()?.borrow();
+                let slots = host.panel_slots.borrow();
+                slots.iter().find(|slot| slot.id == id && slot.owner == *owner).map(|slot| slot.bounds.get())
+            };
+            return if owner == id { Some(self.dock_bounds) } else { placed() };
+        }
         self.geometry
             .panels
             .iter()
@@ -3699,6 +3830,56 @@ impl Editor {
                         .is_none_or(|maximized| maximized == id)
             })
             .map(|p| p.rect)
+    }
+    /// The part of the window called `id`: a panel on screen, or `toolbar`,
+    /// `statusBar`, `window`.
+    pub fn region(&self, id: &str) -> Option<Rect> {
+        let (w, h, top) = {
+            let host = self.host.as_ref()?.try_borrow().ok()?;
+            let size = host.gpui.bounds().size;
+            (size.width as f32, size.height as f32, host.toolbar_inset())
+        };
+        let docks = self.dock_bounds.y + self.dock_bounds.h;
+        match id {
+            "window" => Some(Rect { x: 0., y: 0., w, h }),
+            "toolbar" => (top > 0.).then_some(Rect { x: 0., y: 0., w, h: top }),
+            "statusBar" => {
+                (h - docks >= 12. && self.window_owned.is_none()).then_some(Rect { x: 0., y: docks, w, h: h - docks })
+            }
+            _ => self.panel_rect(id),
+        }
+    }
+    /// What of the window a point is on: its id, what it is called and where
+    /// it is.
+    pub fn region_at(&self, at: [f32; 2], cx: &App) -> Option<(String, String, Rect)> {
+        let on = |r: Rect| (r.x..r.x + r.w).contains(&at[0]) && (r.y..r.y + r.h).contains(&at[1]);
+        let mut panels: Vec<String> = match &self.window_owned {
+            Some(owner) => {
+                let host = self.host.as_ref()?.try_borrow().ok()?;
+                let slots = host.panel_slots.borrow();
+                slots.iter().filter(|s| s.owner == *owner).map(|s| s.id.clone()).chain([owner.clone()]).collect()
+            }
+            None => self
+                .geometry
+                .panels
+                .iter()
+                .filter_map(|p| {
+                    let group = self.layout.placed(p)?;
+                    group.tabs.get(group.active).map(|tab| tab.to_string())
+                })
+                .collect(),
+        };
+        panels.extend(["toolbar", "statusBar", "window"].map(str::to_owned));
+        panels.into_iter().find_map(|id| {
+            let rect = self.region(&id).filter(|r| on(*r))?;
+            let name = match id.as_str() {
+                "toolbar" => "Toolbar".to_owned(),
+                "statusBar" => "Status Bar".to_owned(),
+                "window" => "Window".to_owned(),
+                _ => self.panels(cx).title(&id).to_owned(),
+            };
+            Some((id, name, rect))
+        })
     }
     pub fn interface_dock_bounds(&self) -> BTreeMap<String, Rect> {
         self.geometry.side_docks.iter().filter_map(|(index, rect)|
@@ -3746,7 +3927,7 @@ impl Editor {
         if !studio.is_empty() {
             workspace["extensions"] = studio.into();
         }
-        serde_json::json!({"workspace":workspace,"docks":docks})
+        serde_json::json!({"workspace":workspace,"docks":docks,"window":self.window_owned})
     }
     /// How the last drawn layout fits the window, for an agent checking
     /// its own interface: every shown panel's size, the ones too small to
@@ -4355,6 +4536,188 @@ impl Editor {
             .children(self.integration.as_ref().and_then(|i| i.action_toast(cx)))
     }
 }
+impl Editor {
+    /// The extension panel that is the window's interface now
+    /// (`pm.chrome.window`): `None` in the standard interface, and when
+    /// nothing provides the panel (its extension was removed,
+    /// turned off or failed to load), so a broken interface never leaves an
+    /// empty window.
+    pub fn window_panel(&self, cx: &App) -> Option<String> {
+        let window = self.chrome.window.as_ref()?;
+        let integration = self.integration.as_ref()?;
+        // A web page's body stands in a dock (extension formats 1 to 3).
+        (integration.contributed_panels(cx).iter().any(|(id, _)| *id == window.panel)
+            && !integration.native_panel(&window.panel, cx)
+            || integration.panels_loading(cx))
+        .then(|| window.panel.clone())
+    }
+
+    /// Puts the native title bar in step with who has the window, once per
+    /// change and after this frame: AppKit lays the window out again.
+    fn settle_window_owned(&mut self, panel: Option<&str>, cx: &mut Context<Self>) {
+        if let Some(host) = &self.host {
+            *host.borrow().window_panel.borrow_mut() = panel.map(str::to_owned);
+        }
+        if self.window_owned.as_deref() == panel {
+            return;
+        }
+        self.window_owned = panel.map(str::to_owned);
+        let owned = panel.is_some();
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| {
+                if let Some(host) = &this.host {
+                    let toolbar = match this.chrome.window.as_ref().filter(|_| owned) {
+                        Some(window) => window.toolbar(&this.chrome.toolbar),
+                        None => this.chrome.toolbar.clone(),
+                    };
+                    host.borrow_mut().apply_toolbar_override(&toolbar);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The last child of the window's content: every `<Viewer>` has been laid
+    /// out, so the picture's place for this frame is known.
+    fn settle_picture(&self, built_in: Option<Rect>) -> Option<impl IntoElement + use<>> {
+        let host = self.host.clone()?;
+        Some(
+            canvas(
+                move |_, _, _| {
+                    let h = host.borrow();
+                    let slot = h.picture_slot.get().filter(|_| built_in.is_none());
+                    if slot.is_some() {
+                        h.viewer_corners.set([false, false]);
+                    }
+                    h.viewer_rect.set(built_in.or(slot));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_0(),
+        )
+    }
+
+    /// One extension panel as the whole window (`pm.chrome.window`): no
+    /// docks, headers or status bar. The window controls, the way around the
+    /// app and Settings stay in the title bar (`WindowInterface::toolbar`),
+    /// which AppKit draws above this content, and an empty part of its strip still moves the window.
+    fn render_window_interface(
+        &mut self,
+        panel: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.settle_window_owned(Some(panel), cx);
+        self.painted_header_tabs.borrow_mut().clear();
+        let t = self.tokens.clone();
+        let m = t.metrics;
+        let viewport = w.viewport_size();
+        let bounds = Rect { x: 0., y: 0., w: viewport.width.into(), h: viewport.height.into() };
+        self.dock_bounds = bounds;
+        self.geometry = Geometry::default();
+        // The editor's panels it has placed in itself.
+        let slots: Vec<(String, FocusHandle, Rect)> = self.host.as_ref().map_or(vec![], |h| {
+            let slots = h.borrow();
+            let slots = slots.panel_slots.borrow();
+            slots.iter().filter(|slot| slot.owner == panel)
+                .map(|slot| (slot.id.clone(), slot.focus.clone(), slot.bounds.get())).collect()
+        });
+        self.panel_order = std::iter::once(panel.to_owned()).chain(slots.iter().map(|(id, ..)| id.clone())).collect();
+        for (id, focus, _) in &slots {
+            self.panel_focus.insert(id.clone(), focus.clone());
+        }
+        let focus = self
+            .panel_focus
+            .entry(panel.to_owned())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true).tab_index(0))
+            .clone();
+        if let Some(h) = &self.host {
+            let h = h.borrow();
+            h.viewer_tiles.borrow_mut().clear();
+            let slot = h.picture_slot.take();
+            h.picture_in_slot.set(slot.is_some());
+            h.viewer_rect.set(slot);
+            let in_panel = focus.contains_focused(w, cx);
+            h.canvas_focus.set(slot.is_some() && w.focused(cx).is_none_or(|f| f == self.focus || f == focus));
+            h.publish_menu_state(&self.menu_state_with_focus(w, cx));
+            h.keyboard_control_focus.set(control_has_keyboard(
+                w.focused(cx).is_some_and(|f| {
+                    f != self.focus && f != focus && !slots.iter().any(|(_, slot, _)| *slot == f)
+                }),
+                !in_panel,
+            ));
+        }
+        let content = self.integration.clone().and_then(|i| {
+            i.publish_panel_header_regions(vec![], cx);
+            // The docked panels stay open behind it, but the Agent goes to
+            // its popover, unless the interface has a place for it: docked, it
+            // could not be seen.
+            let shown: Vec<&str> =
+                std::iter::once(panel).chain(slots.iter().map(|(id, ..)| id.as_str())).collect();
+            let mut open = self.open_panels();
+            open.retain(|id| *id != "agent" && !shown.contains(id));
+            open.extend(&shown);
+            i.open_panels(&open, cx);
+            i.shown_panels(&shown, cx);
+            let widths: Vec<(&str, f32)> = std::iter::once((panel, bounds.w))
+                .chain(slots.iter().map(|(id, _, at)| (id.as_str(), at.w))).collect();
+            i.shown_widths(&widths, cx);
+            let within = slots.iter().any(|(_, slot, _)| slot.contains_focused(w, cx));
+            i.panel_focused(panel, !within && focus.contains_focused(w, cx), cx);
+            for (id, slot, _) in &slots {
+                i.panel_focused(id, slot.contains_focused(w, cx), cx);
+            }
+            i.panel(panel, bounds, w, cx)
+        });
+        let (ground, ground_alpha) = t.ground();
+        let host = self.host.clone();
+        div()
+            .id("editor")
+            .role(Role::Group)
+            .accessibility_id("shell.editor")
+            .aria_label("Powermove editor")
+            .size_full()
+            .relative()
+            .font_family(pm_design::TEXT_FONT)
+            .text_size(px(t.typography.body))
+            .text_color(rgb(t.colors.text))
+            .track_focus(&self.focus)
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        if let Some(host) = &host {
+                            host.borrow().stage_native_panels(&NativePanelGeometry::default());
+                        }
+                        window.paint_quad(PaintQuad::new(bounds).background(tint(ground, ground_alpha)));
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                if let Some(i) = &this.integration {
+                    i.drop_paths(paths.paths().to_vec(), cx);
+                }
+            }))
+            .child(Self::titlebar_band(m.titlebar))
+            .child(
+                div()
+                    .id(SharedString::from(format!("group-{panel}")))
+                    .role(Role::Group)
+                    .accessibility_id(format!("shell.panel.{panel}"))
+                    .track_focus(&focus)
+                    .absolute()
+                    .size_full()
+                    .overflow_hidden()
+                    .children(content),
+            )
+            .children(self.integration.as_ref().and_then(|i| i.action_toast(cx)))
+            .children(self.settle_picture(None))
+    }
+}
 /// Whether a control (a button, field or list) has the keyboard, so Return
 /// and the arrows are its own. The viewer's canvas is not a control: after a
 /// click on a layer there, Return edits a text layer and the arrows nudge
@@ -4433,7 +4796,18 @@ impl Render for Editor {
             .absolute()
             .size_0()
         });
-        div().relative().size_full().child(scene).children(keep).children(self.drag_overlay(w, cx))
+        // The Comment tool marks anything in the window.
+        let commenting = self.host.as_ref().is_some_and(|h| h.try_borrow().is_ok_and(|h| h.commenting()));
+        let pointer = commenting.then(|| {
+            canvas(|_, _, _| (), |_, _, w, _| w.set_window_cursor_style(CursorStyle::Crosshair)).absolute().size_0()
+        });
+        div()
+            .relative()
+            .size_full()
+            .child(scene)
+            .children(keep)
+            .children(pointer)
+            .children(self.drag_overlay(w, cx))
     }
 }
 
@@ -4570,6 +4944,10 @@ impl Editor {
                 .children(toolbar_strip)
                 .into_any_element();
         }
+        if let Some(panel) = self.window_panel(cx) {
+            return self.render_window_interface(&panel, w, cx).into_any_element();
+        }
+        self.settle_window_owned(None, cx);
         let mut header_patches = self
             .integration
             .as_ref()
@@ -4992,7 +5370,11 @@ impl Editor {
         };
         if let Some(h) = &self.host {
             let h = h.borrow();
-            h.viewer_rect.set(viewer);
+            // A custom panel's `<Viewer>` claims the picture as it is laid out
+            // (`settle_picture`); until then it stays where it was.
+            let slot = h.picture_slot.take();
+            h.picture_in_slot.set(viewer.is_none() && slot.is_some());
+            h.viewer_rect.set(viewer.or(slot));
             // The canvas inside the viewer (its gizmos) has a focus handle of
             // its own: a click on a layer there leaves the keyboard with the
             // canvas, not with a control (PM-480).
@@ -7756,6 +8138,7 @@ impl Editor {
         let status_surface = self.integration.as_ref().and_then(|i| {
             i.status_bar_surface(status_state, status_bounds, &self.workspace_focus, chrome_mounts, w, cx)
         });
+        let root = root.children(self.settle_picture(viewer));
         if !status_visible {
             return root.into_any_element();
         }

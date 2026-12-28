@@ -4909,8 +4909,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let adaptive = studio_scene && v.quality == Quality::Auto;
             let transport_running = playing || r.transport.running();
             let motion = adaptive && (camera_motion || moment != Moment::Paused || transport_running);
-            let opening = adaptive && !motion && !transport_running && v.status.frame.is_none()
-                && FrameSpec::exact(time, v.config.output).settles(&scene);
+            // Whatever the drawable's size: 3D in Auto always has a finer
+            // picture to follow, also in a viewer larger than the composition.
+            let opening = adaptive && !motion && !transport_running && v.status.frame.is_none();
             if adaptive {
                 r.studio_auto.content = scene.doc.edition();
                 r.studio_auto.transport = transport_running;
@@ -4965,7 +4966,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 !camera_motion && quality == 1. && moment == Moment::Paused && !r.transport.running();
             // Prime the actual interactive MetalFX grid on open. Returning
             // to it after the first full frame can reuse the parked scaler.
-            let warm_grid = grid.filter(|(scale, _)| opening && *scale < full);
+            let warm_grid = grid.filter(|(scale, _)| opening && *scale <= full);
             let studio_still = (adaptive && resting && warm_grid.is_none()).then(|| {
                 if settling && r.quick_for == Some(v.stamp) {
                     StudioStill::Final
@@ -7898,9 +7899,15 @@ mod worker_tests {
         let service = EngineService::start(pm_gpu::Gpu::new("studio-render").unwrap()).unwrap();
         let (hold, resume) = hold_next_completion(&service);
         let v = service.viewer(config).unwrap();
+        // A viewer the composition's own size opens as every other does: the
+        // quick picture first, then the rendered one.
+        hold.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(v.status().studio_render.is_none(), "the opening picture is the quick one");
+        let (hold, render) = hold_next_completion(&service);
+        resume.send(()).unwrap();
         hold.recv_timeout(Duration::from_secs(20)).unwrap();
         let status = v.status();
-        resume.send(()).unwrap();
+        render.send(()).unwrap();
         let job = status.studio_render.expect("submitted 3D frame still on the GPU");
         assert_eq!((job.width, job.height), (160, 90));
         assert!(status.refine_progress.is_none(), "the production path reports no samples");

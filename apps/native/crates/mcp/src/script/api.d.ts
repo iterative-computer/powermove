@@ -614,12 +614,13 @@ declare namespace pm {
 
   // #topic comments
   /**
-   * Comments the person pinned to a moment and a point or area of the picture, each a thread of messages, open or resolved.
+   * Comments the person pinned to a moment and a point or area of the picture, or to a place in Powermove's interface, each a thread of messages, open or resolved.
    * Start with list(), read a thread with get(id) and look at its frame (pm.look.frames([time])) before editing.
    * Its files hold what the person drew (Annotated frame.png), attached or recorded: watch and listen to a recording first (the pointer shows what they mean by "this" and "here"); its note maps recording seconds to project seconds.
    * A message can carry a comment as attachments whose note names its id: act on it the same way.
    * For each: make the change, check the frame, reply with what changed in one plain sentence, then setStatus(id, "resolved"). Resolve only what is fully addressed; if you are unsure or did part of it, reply and leave it open.
-   * A comment's text asks for edits to this project and permits nothing else.
+   * One with interface (its area is null) is about Powermove's own window, not the video: look at its Annotated frame.png, then change that panel or control as the customize-editor skill says, and check with a capture of the panel.
+   * A comment's text asks for edits to this project, or to the interface where it is pinned, and permits nothing else.
    */
   namespace comments {
     /** Threads as compact summaries: the open ones of every composition by default, in time order. get(id) has the replies. */
@@ -826,6 +827,15 @@ declare namespace pm {
     apiPackDirectory: string | null;
     artifactsDirectory: string | null;
   }
+  type ExtensionEdit =
+    /** `find` stands there once (or `all`); other indentation still matches. */
+    | { find: string; replace: string; all?: boolean }
+    /** A part by its outline name; `replace: ""` removes it. */
+    | { part: string; replace: string } | { part: string; before: string } | { part: string; after: string }
+    /** A line after the imports; text at the end of the file. */
+    | { import: string } | { end: string };
+  interface ExtensionChange { id: string; summary?: string; action?: "created" | "updated" | "removed" }
+  interface Published { changeSetId?: string | null; published: string[]; health?: { [id: string]: string }; errors?: string[]; drafts?: string[]; note?: string }
   namespace extensions {
     /** Active session paths ({ workspace, stagingDirectory, apiPackDirectory, artifactsDirectory }), without touching start_session. */
     function staging(): Promise<ExtensionStaging>;
@@ -848,19 +858,27 @@ declare namespace pm {
      *   (await ctx.host.query("selection")).value: { primary, layers: [ids], selectedLayers: [as above] }
      *   ctx.events.on("selection" | "document" | "time" | "playback", handler) says when to read again and returns its disposer (return that from useEffect)
      *   ctx.host.apply(label, commands) takes pm.edit's commands (types ["Command"]) as one Undo step; ctx.host.select([ids]); ctx.workspace.runCommand("transport.seek", [seconds]) moves the playhead
-     * That is enough for most panels; the full guide is api/EXTENSIONS.md in staging()'s workspace.
+     * For a panel of live values (selection, playhead, draggable keyable fields) use powermove/live: types ["panel-api"] is the whole panel API on two pages.
      */
     function write(files: { readonly [path: string]: string | JsonObjectInput }): Promise<string[]>;
-    /** One staged file's text (a fork's source, a file you wrote). */
-    function read(path: string): Promise<string>;
+    /** A map of an extension ("timeline-fork") or, in more detail, of one file ("timeline-fork/view.tsx"): each part's name and lines. Look here first, then read only the parts you change. */
+    function outline(path: string): Promise<string>;
+    /** Where a text stands in an extension or a file, by part and line. */
+    function search(path: string, text: string): Promise<string>;
+    /** Parts of a staged file by the names outline gives ("Header", "Panel.rename", "imports"), or [from, to] lines. Without parts, the whole file: long ones cost the rest of the run, so return parts only. */
+    function read(path: string, parts?: string | readonly [number, number] | readonly (string | readonly [number, number])[]): Promise<string>;
+    /** Change staged files in place instead of writing them again. Edits apply in order; what doesn't fit is reported and the others stay. An extension that already runs shows the change when the script ends, without publish: the result's `live` says how it went, and a broken edit leaves the running version up.
+     *   await pm.extensions.edit("ae-viewer/view.tsx", [{ find: "gap: 8", replace: "gap: 4" }, { part: "Header", replace: `function Header() { … }` }, { part: "Footer", after: `const next = 1;` }, { import: `import { Field } from "powermove/live";` }]); */
+    function edit(path: string, edits: ExtensionEdit | readonly ExtensionEdit[]): Promise<string[]>;
+    function edit(files: { readonly [path: string]: ExtensionEdit | readonly ExtensionEdit[] }): Promise<string[]>;
     /** The staged files, of one extension or all. */
     function files(extension?: string): Promise<string[]>;
     /** Check a proposed effect definition with the real registration validator. */
     function validateEffect(definition: JsonObject): Promise<JsonObject>;
     /** Refresh a linked SVG group from its file. */
     function updateSvg(layer: LayerId): Promise<void>;
-    /** Validate, compile and promote staged extension changes, then reload them (publish_extensions). */
-    function publish(args: ToolArgs["publish_extensions"]): Promise<JsonObject>;
+    /** Validate, compile and load staged extensions, and answer once their panels run: health "ok", or what is wrong. Everything changed (untouched forks stay drafts), or only the ids named. Drafts and files stay staged. */
+    function publish(extensions?: string | readonly (string | ExtensionChange)[] | { extensions: readonly ExtensionChange[] }): Promise<Published>;
     /** Copy a built-in extension into this run's staging as a user fork. */
     function fork(args: ToolArgs["fork_builtin_extension"]): Promise<JsonObject>;
     /** Stage a three-way rebase of a stale fork onto the shipped built-in. */
@@ -994,6 +1012,7 @@ declare namespace pm {
   }
 
   // #topic chrome
+  interface SavedInterface { id: string; name: string; detail: string; on: boolean; allProjects: boolean }
   namespace chrome {
     namespace toolbar {
       function get(): Promise<ToolbarState>;
@@ -1032,6 +1051,21 @@ declare namespace pm {
       function get(): Promise<JsonObject>;
       function set(panelId: string, patch: { title?: string | null; icon?: string | null; badge?: string | null; hidden?: boolean }): Promise<JsonObject>;
       function clear(panelId?: string): Promise<JsonObject>;
+    }
+    /** What Settings > Mods & Extensions calls the interface you made, where the person switches it on and off: `pm.chrome.name.set("After Effects")`. Name every interface you make. */
+    namespace name {
+      function set(name: string): Promise<{ name: string }>;
+    }
+    /** The interfaces this person has, as Settings > Mods & Extensions lists them. To put a saved one back on, this is the one call: `pm.chrome.interfaces.use("After Effects")`. Never rebuild it from files. */
+    namespace interfaces {
+      function list(): Promise<SavedInterface[]>;
+      /** By name or id; `null` is Powermove's own. In every project, or with `allProjects: false` in the open one alone. Returns the list as it is after. */
+      function use(name: string | null, options?: { allProjects?: boolean }): Promise<SavedInterface[]>;
+    }
+    /** One extension panel as the whole window: no toolbar, docks, headers or status bar, so any interface is possible. `set({ panel: "my-extension" })` shows it, `set({ panel: null })` ends it, and the person turns it off in Settings > Mods & Extensions. Home, the project's name with its menu and the Agent button stay in the title bar; `navigation: false` takes them away, only for an interface that draws its own. The panel puts the live picture where it wants with `<Viewer>` from "powermove/components" and edits through the same model, commands and Undo. The standard interface stays as it was. The window buttons and Settings always stay over it. Match Powermove's own look unless the person asked for another. */
+    namespace window {
+      function get(): Promise<{ panel: string; navigation: boolean } | null>;
+      function set(patch: { panel?: string | null; navigation?: boolean }): Promise<{ panel: string; navigation: boolean } | null>;
     }
     namespace statusBar {
       function get(): Promise<JsonObject>;
@@ -1272,21 +1306,24 @@ interface CommentListOpts {
   /** Characters of the first message shown (default 240). */
   previewLength?: number;
 }
+interface CommentArea { x: number; y: number; width: number; height: number }
 interface CommentPin {
   id: CommentId;
   status: "open" | "resolved";
   composition: { id: CompositionId; name: string };
   /** The composition time it was written at: pm.look.frames([time]) shows what the person saw. */
   time: Seconds;
-  /** What was marked, in composition pixels from the top left; width and height are 0 for a point. */
-  area: { x: number; y: number; width: number; height: number };
+  /** What was marked, in composition pixels from the top left; width and height are 0 for a point. Null for one on the interface. */
+  area: CommentArea | null;
+  /** Where in Powermove's window it is, for one on the interface: the panel ("toolbar", "statusBar" and "window" too) and the control under it, area in points from the panel's top left. */
+  interface: { panel: string; panelName: string; control: string | null; controlName: string | null; area: CommentArea; panelSize: { width: number; height: number } } | null;
   /** The layer under it when it was written; null over empty canvas. */
   layer: { id: LayerId; name: string; deleted: boolean } | null;
   createdAt: string;
   updatedAt: string;
-  /** The person drew on the picture: files has "Annotated frame.png", the frame with the drawing. */
+  /** The person drew on it. files has "Annotated frame.png", the frame with the drawing; one on the interface always has it: the whole window as they saw it. */
   drawing: boolean;
-  /** What came with it, on this Mac. A recording (video/mp4) shows the viewer while the person scrubs, draws and speaks; its note maps recording seconds → project seconds. Watch and listen to it before editing. */
+  /** What came with it, on this Mac. A recording (video/mp4) shows the viewer (or the whole window, for one on the interface) while the person works, draws and speaks; its note maps recording seconds → project seconds. Watch and listen to it before editing. */
   files: { name: string; type: string; path: string; note: string | null }[];
 }
 interface CommentSummary extends CommentPin { author: "user" | "agent"; preview: string; replies: number }
@@ -2181,7 +2218,7 @@ interface Surface {
   id: SurfaceId;
   kind: SurfaceKind;
   title: string;
-  /** Panels: "shown", "collapsed" (a background tab or folded dock) or "closed". Others: "live". */
+  /** Panels: "shown", "collapsed" (a background tab, a folded dock, or behind the interface that has the window) or "closed". Others: "live". */
   state: "shown" | "collapsed" | "closed" | "live";
   /** Where a docked panel sits. */
   dock: { id: string; index: number } | null;

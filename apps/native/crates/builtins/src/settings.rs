@@ -848,7 +848,7 @@ impl Backend {
         // page showed: it stands while the extension is listed. (Turning one
         // off moves the page on at once, as its host unloads it; the next
         // switch was refused as stale.)
-        if action["type"] == "mod.toggle" {
+        if action["type"] == "mod.toggle" || action["type"] == "mod.everywhere" {
             return Ok(true);
         }
         if action["type"] == "extension.enabled" {
@@ -1270,6 +1270,14 @@ impl Backend {
                 self.native.platform.push((
                     "command".into(),
                     json!({"name": "modToggle", "args": [id, enabled]}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("mod.everywhere") => {
+                let on = action["on"].as_bool().ok_or("Use the interface in all projects, or not")?;
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": "modScope", "args": [on]}),
                 ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }

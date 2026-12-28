@@ -3466,6 +3466,12 @@ export function InspectorPanel({
     event.drag?.types.includes("application/x-powermove-effect") &&
     event.drag.data !== undefined;
   const locked = target.kind === "layers" && target.first.locked;
+  // The Comment tool's list stands in for Properties until it is put away;
+  // picking the tool up again brings it back.
+  const [putAway, setPutAway] = useState(false);
+  const inHand = commenting(toolState?.tool);
+  if (putAway && !inHand) setPutAway(false);
+  const listing = inHand && !putAway && session.comments().length > 0;
   const content: ComponentChildren =
     target.kind === "no-project" ? (
       <EmptyState
@@ -3474,8 +3480,9 @@ export function InspectorPanel({
         attr={{ symbol: "sidebar.trailing" }}
         action={null}
       />
-    ) : commenting(toolState?.tool) && session.comments().length > 0 ? (
+    ) : listing ? (
       <CommentsList
+        onProperties={() => setPutAway(true)}
         threads={session.comments()}
         command={(name, ...args) => command?.(name, args)}
       />

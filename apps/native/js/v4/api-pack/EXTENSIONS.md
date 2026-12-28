@@ -3,6 +3,10 @@
 You can add a panel or replace a built-in panel by writing and publishing an
 extension. Powermove loads the extension while it runs.
 
+Writing a panel? [PANEL-API.md](PANEL-API.md) is all of it on two pages (also
+`types: ["panel-api"]` in `run_script`). This guide is the reference behind
+it: search it for what you need instead of reading it through.
+
 For composition work, see [Leave the project ready for hand editing](HANDOFF.md).
 
 ## Start a new panel in its workspace slot
@@ -135,6 +139,43 @@ Built-in forks (`replaces: [...]`) are also automatically 3-way rebased on app u
 against `.forked-from/` when upstream changes do not overlap your edits; if a true
 conflict exists, your working fork is preserved untouched.
 
+### Take the whole window
+
+`pm.chrome.window.set({ panel: "<your extension id>" })` draws one extension
+panel as the entire window: no docks, tools or status bar. The person's own
+layout waits untouched. In Settings > Mods & Extensions the person turns yours
+off, on in every project, or on in this one alone (the one place to roll back;
+don't add your own).
+
+```tsx
+import { Viewer } from "powermove/components";
+
+<div style={{ display: "flex", flexGrow: 1, minHeight: 0, paddingTop: 52 }}>
+  <Viewer fit="contain" inset={24} style={{ borderRadius: { token: "metrics.panel_radius" } }} />
+  <div style={{ width: 280 }}>{/* controls that run real commands */}</div>
+</div>
+```
+
+- `Viewer` is the live composition, drawn and played by the engine, with the
+  viewer's handles (`tools={false}` for the picture alone). The panel's
+  background shows around it and children draw over it. `fit="cover"` fills the
+  slot and crops. A window has one picture: the first `Viewer` has it, and in a
+  docked panel only while the built-in viewer is closed.
+- `<Panel id="timeline" style={{ height: 300 }} />` is one of Powermove's own
+  panels (`timeline`, `inspector`, `assets`, `fxbrowser`, `mixer`, `scopes`,
+  `agent`…) or another extension's, wherever you put it and as large: the same
+  one as in the docks, with its keys, menus and drags. `header={false}` leaves
+  its title row out. Each once per window; the timeline wants 700 points or
+  more across. Settings keeps its own window.
+- What you change in an extension that already runs shows when your script
+  ends. A change that does not compile leaves the version before it running.
+- Keep Powermove's style: `powermove/ui`, `powermove/components` and tokens.
+- The top 52 points are the title bar. The app keeps Home and the project's
+  name with its menu at the left, the Agent and Settings at the right. Put
+  the interface's own pages and its one main action between them.
+  `navigation: false` removes Home and the project's name for an interface that
+  draws both itself.
+
 ### Build a whole panel of your own: draw, edit, skim
 
 Nothing stops an extension from replacing a built-in panel with one that
@@ -186,6 +227,11 @@ puts yours in its place). The pieces:
   returns each layer's `ext`, `start`, `end`, `track`, `sourceIn`, `speed`,
   `content.asset` and `effects` (each with `params`: its settings as stored,
   each a value `v` and keyframes `kf`).
+- **Read any value.** `host.values([id, …], { paths?, time? })` gives layers'
+  properties as they are at the playhead, by the paths `set_property` writes,
+  3D ones included (`camera.fov`, `light.intensity`, `position.z`):
+  `{ layers: { id: { path: { value, keyframes? } } } }`. Read again on
+  `events.on("document" | "time", …)` so your sliders show what is true.
 - **Waveforms.** `host.waveform(asset, from, to, count)` gives an asset's
   sound as `count` peaks (0–1) across media seconds `from`–`to` (a clip's
   `sourceIn` to `sourceIn + duration × speed`): draw them as a `path`. It

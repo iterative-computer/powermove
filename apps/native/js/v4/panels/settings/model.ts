@@ -21,6 +21,8 @@ export interface InterfaceModItem {
   subtitle: string;
   kind: "chrome" | "rail" | "tabs" | "timeline" | "status" | "preset";
   enabled: boolean;
+  /** Used in every project, not only the open one. Absent without a project. */
+  everywhere?: boolean;
   preview?: Record<string, Json>;
 }
 
@@ -189,6 +191,7 @@ export type Action =
   | { type: "extension.allow"; id: string }
   | { type: "store.open" }
   | { type: "mod.toggle"; id: string; enabled: boolean }
+  | { type: "mod.everywhere"; id: string; on: boolean }
   | {
       type: "speech";
       id: string;
@@ -375,9 +378,9 @@ export class SettingsModel {
     this.changed();
   }
   interfaceModsGroupOpen() {
-    return this.openExtensionGroups.has("Interface Mods") ||
-      ((this.searchingExtensions || this.modTab === "mods") &&
-        !this.closedSearchGroups.has("Interface Mods"));
+    // Open until the person closes it: this is where an interface that took
+    // the window is turned off.
+    return !this.closedSearchGroups.has("Interface Mods");
   }
   setInterfaceModsGroupOpen(open: boolean) {
     if (open) {

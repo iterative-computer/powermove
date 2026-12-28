@@ -3,6 +3,8 @@
 pub mod agent_chooser;
 #[path = "coedit_presence.rs"]
 mod coedit_presence;
+#[path = "comment_press.rs"]
+mod comment_press;
 #[path = "flowchart.rs"]
 mod flowchart;
 #[path = "spotlight.rs"]
@@ -21,6 +23,7 @@ pub use probes::{
     glass_bar_centring, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
 };
 use coedit_presence::CoeditPresence;
+pub use comment_press::click_through;
 pub use flowchart::FlowchartRow;
 use tab_scroll::{TabLayout, TabScroll};
 
@@ -8490,6 +8493,16 @@ pub(crate) struct NativePanelGeometry {
     pub fades: Vec<(String, [f64; 2])>,
 }
 
+/// One of the editor's panels inside the extension panel that has the window.
+pub struct PanelSlot {
+    pub id: String,
+    /// The extension panel it is in.
+    pub owner: String,
+    pub focus: gpui::FocusHandle,
+    /// Where it was last laid out, in window points.
+    pub bounds: Rc<Cell<crate::layout::Rect>>,
+}
+
 pub struct Host {
     pub window: Retained<NSWindow>,
     pub gpui: Retained<NSView>,
@@ -8497,6 +8510,16 @@ pub struct Host {
     backdrop: Retained<NSVisualEffectView>,
     viewer: Retained<NSView>,
     pub viewer_rect: Rc<Cell<Option<crate::layout::Rect>>>,
+    /// Where a custom interface's `<Viewer>` asks for the picture, claimed as
+    /// the frame lays out: the built-in viewer has it while that shows.
+    pub picture_slot: Cell<Option<crate::layout::Rect>>,
+    /// Whether the last frame's picture stood in such a slot.
+    pub picture_in_slot: Cell<bool>,
+    /// The extension panel drawn as the whole window this frame.
+    pub window_panel: RefCell<Option<String>>,
+    /// The panels a custom interface has placed in itself (`<Panel>`).
+    pub panel_slots: RefCell<Vec<PanelSlot>>,
+    comment_press: comment_press::CommentPress,
     /// Studio 3D views: 1, 2 or 4 panes. With more than one, `viewer_rect`
     /// is the first pane and `viewer_tiles` holds every pane (the host
     /// places the others' views), in content coordinates, top-left origin.
@@ -8791,6 +8814,11 @@ impl Host {
             backdrop,
             viewer,
             viewer_rect: Rc::new(Cell::new(None)),
+            picture_slot: Cell::new(None),
+            picture_in_slot: Cell::new(false),
+            window_panel: RefCell::new(None),
+            panel_slots: RefCell::new(vec![]),
+            comment_press: Default::default(),
             viewer_split: Cell::new(1),
             viewer_tiles: Rc::default(),
             viewer_corners: Cell::new([true, true]),
@@ -8965,6 +8993,9 @@ impl Host {
                             h.effects(effects);
                             return std::ptr::null_mut();
                         }
+                    }
+                    if host.borrow().takes_comment(event) {
+                        return std::ptr::null_mut();
                     }
                     // Drags and the right button's release only take a turn.
                     if matches!(

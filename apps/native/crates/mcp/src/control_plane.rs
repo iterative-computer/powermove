@@ -1623,6 +1623,7 @@ pub(crate) fn is_visible_ui_op(op: &str) -> bool {
             "workspace.",
             "panels.",
             "timelineUi.",
+            "interfaceMod.",
         ]
         .iter()
         .any(|prefix| op.starts_with(prefix))

@@ -144,6 +144,8 @@ pub struct ViewPlacement {
     /// Looking through a 3D composition's Free View: the image covers the
     /// whole viewer body, centred, whatever the zoom and pan (3d-studio.md §4).
     pub fill: Cell<bool>,
+    /// A custom panel's `<Viewer fit="cover">` has the picture: it fills too.
+    pub cover: bool,
     local: bool,
 }
 impl Default for ViewPlacement {
@@ -155,6 +157,7 @@ impl Default for ViewPlacement {
             stage: [640., 360.],
             margin: 0.,
             fill: Cell::new(false),
+            cover: false,
             local: false,
         }
     }
@@ -334,6 +337,25 @@ pub trait Host: 'static {
     /// The composition's frame at `time` as the viewer shows it, read off
     /// the main thread; `None` while the viewer has not settled on it.
     fn still(&self, _time: f64, _: &App) -> Option<Still> {
+        None
+    }
+    /// The window as it is now, toolbar and all.
+    fn window_still(&self, _: &App) -> Option<Still> {
+        None
+    }
+    /// What of the interface `area` (window points) is on, and the area a
+    /// comment there marks: for a click, the control under it. `native` is
+    /// a control of AppKit's own there, by its name and bounds.
+    fn place_at(
+        &self,
+        _area: [f64; 4],
+        _native: Option<(String, [f64; 4])>,
+        _: &App,
+    ) -> Option<(pm_kernel::CommentPlace, [f64; 4])> {
+        None
+    }
+    /// Where that place is now, in window points; `None` off screen.
+    fn placed(&self, _: &pm_kernel::CommentPlace, _: &App) -> Option<[f64; 4]> {
         None
     }
     /// Where the files of comment `id` are kept.

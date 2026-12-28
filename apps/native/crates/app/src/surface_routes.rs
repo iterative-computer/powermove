@@ -955,6 +955,9 @@ impl Controller {
         {
             let _ = wake.try_send(());
         }
+        if shown != self.home_visible && self.tool == "toolComment" {
+            self.sync_comment_layer(cx);
+        }
         self.home_visible = shown;
         self.host.borrow().set_home(shown);
         if !shown {

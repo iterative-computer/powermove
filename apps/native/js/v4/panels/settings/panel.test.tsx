@@ -1089,3 +1089,50 @@ test("General lets the user choose GPT Sol on Aero for imported parts", async ()
   root.dispose();
   f.model.dispose();
 });
+
+test("Mods & Extensions: the interface is turned off, or used in all projects, here", async () => {
+  const card = {
+    id: "mod.studio",
+    name: "After Effects",
+    subtitle: "Whole window",
+    kind: "chrome" as const,
+    enabled: true,
+  };
+  // Made in another project: listed by its name, to switch on here too.
+  const other = {
+    id: "mod.shelf:project-61",
+    name: "Mockup Studio",
+    subtitle: "Made in Phone Ad",
+    kind: "chrome" as const,
+    enabled: false,
+  };
+  const switches = async (mod: object, ...others: object[]) =>
+    (
+      await show("extensions", {
+        interfaceMods: {
+          revision: 1,
+          activeName: "After Effects",
+          activeSubtitle: "Whole window",
+          hasMods: true,
+          accent: "#FF7614",
+          windowBg: "#161618",
+          panelBg: "#242428",
+          flatChrome: false,
+          mods: [{ ...card, ...mod }, ...others] as never,
+        },
+      })
+    ).lines.filter((line) => /^Switch "(After Effects|Mockup Studio|Use in All Projects)"/.test(line));
+  expect(await switches({ everywhere: false })).toEqual([
+    'Switch "After Effects" on',
+    'Switch "Use in All Projects" off',
+  ]);
+  expect(await switches({ everywhere: true })).toContain('Switch "Use in All Projects" on');
+  expect(await switches({ everywhere: false }, other)).toEqual([
+    'Switch "After Effects" on',
+    'Switch "Use in All Projects" off',
+    'Switch "Mockup Studio" off',
+  ]);
+  // Off, or with no project open: nothing to choose.
+  expect(await switches({ enabled: false, everywhere: false })).toEqual(['Switch "After Effects" off']);
+  expect(await switches({})).toEqual(['Switch "After Effects" on']);
+});

@@ -15,6 +15,7 @@ import * as memo from "../src/memo";
 import * as clock from "../src/clock";
 import * as renderer from "../src/renderer";
 import * as builtin from "../src/builtin";
+import * as live from "../src/live";
 import {
   HostClient,
   type HostIdentity,
@@ -200,6 +201,7 @@ const RUNTIME: Record<string, any> = {
   "preact/hooks": preactHooks,
   "powermove/ui": ui,
   "powermove/hooks": hooks,
+  "powermove/live": live,
   "powermove/jsx-runtime": jsxRuntime,
   "powermove/jsx-dev-runtime": jsxRuntime,
   "powermove/runtime": runtimeModule,
@@ -902,6 +904,12 @@ async function mountExtension(
   };
   const baseEnv = environment(replaces ?? id);
   envRootOptions = baseEnv.rootOptions;
+  live.connectLive({
+    host: baseEnv.host,
+    on: eventsApi.on,
+    platform: baseEnv.platform,
+    report,
+  });
   const overlays = overlaysFor(baseEnv);
   const slots = slotsFor(baseEnv);
   const env: BuiltinEnv = {

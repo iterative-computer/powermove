@@ -3567,6 +3567,36 @@ test("the thread list puts what's working first, each thread with its subthreads
   root.dispose();
 });
 
+test("threads begun in other projects are listed under them, and go on here", async () => {
+  const { root } = mount();
+  const p = fixture();
+  p.snapshot.threads = [{ id: "a", title: "New thread", busy: false, updatedAt: 9 }];
+  p.snapshot.elsewhere = [
+    { project: "P1", projectName: "Phone Ad", id: "x", title: "Copy After Effects", updatedAt: 8 },
+    { project: "P2", id: "y", title: "Grade it", updatedAt: 7 },
+    { project: "P1", projectName: "Phone Ad", id: "z", title: "Captions", updatedAt: 6 },
+  ];
+  const requests: Parameters<Menu>[0][] = [];
+  const sent: unknown[] = [];
+  await root.render(
+    <AgentView
+      publication={p}
+      menu={async (r) => { requests.push(r); return "bring:P1:x"; }}
+      send={(action) => { sent.push(action); }}
+    />,
+  );
+  await root.drive(byId(root, "agent-threads").id, "click");
+  await Promise.resolve();
+  expect(requests[0]!.options.slice(1).map((o) => [o.label, o.category, o.value])).toEqual([
+    ["New thread", "Earlier", "thread:a"],
+    ["Copy After Effects", "Phone Ad", "bring:P1:x"],
+    ["Captions", "Phone Ad", "bring:P1:z"],
+    ["Grade it", "Other Projects", "bring:P2:y"],
+  ]);
+  expect(sent).toContainEqual({ type: "bringThread", project: "P1", id: "x" });
+  root.dispose();
+});
+
 test("the composer's row fits the panel's measured width without clipping a control (PMV-11)", async () => {
   const { root } = mount();
   await root.render(<AgentView publication={fixture()} send={() => {}} />);

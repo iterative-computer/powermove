@@ -24,6 +24,8 @@ type SurfacePick = async_channel::Receiver<Result<pm_engine_service::SurfaceRepl
 #[derive(Default)]
 struct Recorder {
     canvas_focuses: Cell<usize>,
+    /// How far the interface's one panel has moved.
+    panel_shift: Cell<f64>,
     surface_pick: Cell<Option<SurfacePick>>,
     studio_view: Cell<Option<pm_engine_service::studio::FreeView>>,
     /// Every look handed to the viewer: `true` for the editor view.
@@ -168,6 +170,27 @@ impl Host for Recording {
     }
     fn comment_folder(&self, id: &str, _: &App) -> Option<std::path::PathBuf> {
         Some(self.0.folder.borrow().as_ref()?.join(id))
+    }
+    // One panel at 100, 300 with one control in it.
+    fn window_still(&self, _: &App) -> Option<crate::gizmo::Still> {
+        Some(std::sync::Arc::new(|| Some(image::RgbaImage::from_pixel(800, 600, image::Rgba([0, 0, 0, 255])))))
+    }
+    fn place_at(&self, area: [f64; 4], _: Option<(String, [f64; 4])>, _: &App) -> Option<(pm_kernel::CommentPlace, [f64; 4])> {
+        let click = area[2] == 0.;
+        let marked = if click { [120., 340., 40., 20.] } else { area };
+        let place = pm_kernel::CommentPlace {
+            panel: "timeline".into(),
+            panel_name: "Timeline".into(),
+            control: click.then(|| "add-key".into()),
+            control_name: click.then(|| "Add Keyframe".into()),
+            area: [marked[0] - 100., marked[1] - 300., marked[2], marked[3]],
+            size: [400., 200.],
+        };
+        Some((place, marked))
+    }
+    fn placed(&self, place: &pm_kernel::CommentPlace, _: &App) -> Option<[f64; 4]> {
+        let [x, y, w, h] = place.area;
+        Some([x + 100. + self.0.panel_shift.get(), y + 300., w, h])
     }
     fn comment_posted(&self, _: &mut App) {
         self.0.posted.set(self.0.posted.get() + 1);
@@ -5691,6 +5714,59 @@ fn a_canceled_or_empty_comment_writes_nothing(cx: &mut TestAppContext) {
     assert!(!s.comments.read_with(&s.vcx, |c, _| c.drafting()));
     s.vcx.run_until_parked();
     assert_eq!(revision(&s), before);
+}
+/// A comment on the interface belongs to the control clicked, follows its
+/// panel, carries a picture of the window, and is none of the picture's.
+#[gpui::test]
+fn a_comment_on_the_interface_follows_its_panel(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    let kept = tempfile::tempdir().unwrap();
+    *s.recorder.folder.borrow_mut() = Some(kept.path().to_owned());
+    s.recorder.tool.set(Some(Tool::Comment));
+    let (kernel, host) = (s.rig.kernel.clone(), Rc::new(Recording(s.recorder.clone())));
+    let over = cx.new(|_| CommentsSurface::new(kernel, PROJECT.into(), tokens(), host).over_interface());
+    struct Root(Entity<CommentsSurface>);
+    impl gpui::Render for Root {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            use gpui::{ParentElement as _, Styled as _};
+            gpui::div().size_full().child(self.0.clone())
+        }
+    }
+    let shown = over.clone();
+    let (_, vcx) = cx.add_window_view(move |_, _| Root(shown));
+    vcx.run_until_parked();
+    assert!(over.read_with(vcx, |c, _| c.lets_through()), "the window works as ever");
+    over.update(vcx, |c, cx| c.begin_at([130., 345., 0., 0.], None, cx));
+    vcx.run_until_parked();
+    assert!(over.read_with(vcx, |c, _| c.drafting() && c.engaged() && !c.lets_through()));
+    over.update(vcx, |c, cx| c.submit("Make this blue", cx));
+    let mine = over.clone();
+    settle(vcx, move |cx| mine.read_with(cx, |c, _| c.idle() && c.threads().len() == 1));
+    let thread = over.read_with(vcx, |c, _| c.threads()[0].clone());
+    let place = thread.place.clone().unwrap();
+    assert_eq!((place.panel.as_str(), place.control_name.as_deref()), ("timeline", Some("Add Keyframe")));
+    assert_eq!(thread.area, [20., 40., 40., 20.]);
+    assert_eq!(thread.files.len(), 1, "the window as it was: {:?}", thread.files);
+    assert!(std::path::Path::new(&thread.files[0].path).is_file());
+    // Its pin is where the panel is now.
+    s.recorder.panel_shift.set(50.);
+    over.update(vcx, |_, cx| cx.notify());
+    vcx.run_until_parked();
+    assert_eq!(over.read_with(vcx, |c, cx| c.pin_at([175., 320.], cx)), Some(thread.id.clone()));
+    assert_eq!(over.read_with(vcx, |c, cx| c.pin_at([125., 320.], cx)), None);
+    // Asked for by name it opens with any tool, and the playhead stays.
+    s.recorder.tool.set(Some(Tool::Select));
+    over.update(vcx, |c, cx| c.show(thread.id.clone(), cx));
+    vcx.run_until_parked();
+    assert!(over.read_with(vcx, |c, _| c.opened() == Some(thread.id.as_str()) && c.engaged()));
+    assert!(s.recorder.seeks.borrow().is_empty());
+    over.update(vcx, |c, cx| c.close(cx));
+    assert!(over.read_with(vcx, |c, _| c.lets_through()));
+    // The picture has no such comment.
+    s.comments.update(&mut s.vcx, |c, cx| c.refresh(cx));
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle()));
+    assert!(s.comments.read_with(&s.vcx, |c, _| c.threads().is_empty()));
 }
 /// The marked area shows while it is dragged out and stays while the comment
 /// is written.

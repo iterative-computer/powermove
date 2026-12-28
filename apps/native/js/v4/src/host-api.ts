@@ -6,6 +6,15 @@ export interface EditCommand {
   command: string;
   args: Json;
 }
+export interface PropertyValue {
+  value: Json;
+  keyframes?: { time: number; value: Json }[];
+}
+export interface LayerValues {
+  time: number;
+  /** By layer id, then by property path. */
+  layers: Record<string, Record<string, PropertyValue>>;
+}
 export interface HostIdentity {
   realm: string;
   generation: number;
@@ -208,6 +217,17 @@ export class HostClient {
       count,
     });
     return ack.value as { peaks?: number[]; pending?: boolean };
+  }
+  /** What layers' properties are at `time` (the playhead when left out), by
+   * the same paths `set_property` writes, 3D layers' own included:
+   * `camera.fov`, `light.intensity`, `position.z`. `paths` reads only those.
+   * Keyframe times are composition seconds; an unkeyed property lists none. */
+  async values(
+    layers: string[],
+    options: { paths?: string[]; time?: number } = {},
+  ): Promise<LayerValues> {
+    const ack = await this.command("layer.values", { layers, ...options });
+    return ack.value as unknown as LayerValues;
   }
   /** Selects clips by id (`add` keeps the rest selected), as clicking them does. */
   select(ids: string[], add = false) {
