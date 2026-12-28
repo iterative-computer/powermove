@@ -5285,9 +5285,9 @@ function Composer({
           style={{
             ...hitBox,
             flexShrink: 0,
-            // On, it looks held down, in the accent of the comment pins.
-            ...(n.commenting ? { background: t("colors.selected_fill") } : {}),
-            color: t(n.commenting ? "colors.accent_text" : "colors.muted"),
+            // On, it is filled with the accent of the comment pins.
+            ...(n.commenting ? { background: t("colors.accent_text") } : {}),
+            color: t(n.commenting ? "colors.floating" : "colors.muted"),
             symbolSize: t("metrics.composer_symbol"),
           }}
         />

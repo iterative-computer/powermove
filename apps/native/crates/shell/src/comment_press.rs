@@ -6,6 +6,10 @@ use super::*;
 
 /// A press that moved less than this (points) is a click.
 const SLOP: f64 = 3.;
+/// How to stop, beside the pointer while the tool is in hand.
+const TIP: &str = "Press Esc to leave comment mode";
+/// The tip's corner from the pointer: clear of the crosshair.
+const BESIDE: f64 = 14.;
 
 /// A control of AppKit's own: what it calls it, and where it is in window
 /// points.
@@ -26,6 +30,85 @@ pub(super) struct CommentPress {
     press: RefCell<Option<Press>>,
     /// The last click's events, in case it was for the control under it.
     click: RefCell<Option<[Retained<NSEvent>; 2]>>,
+    /// A comment is open: the pointer and Escape are its.
+    writing: Cell<bool>,
+    tip: RefCell<Option<Tip>>,
+}
+/// [`TIP`] in a help tag's look. A window of its own, so that following the
+/// pointer draws nothing and it stands over the toolbar and the comments.
+struct Tip(Retained<NSWindow>);
+impl Tip {
+    fn over(parent: &NSWindow, tokens: &pm_design::Tokens) -> Self {
+        let mtm = parent.mtm();
+        let label = NSTextField::labelWithString(&NSString::from_str(TIP), mtm);
+        label.setFont(Some(&NSFont::systemFontOfSize(tokens.typography.minimum as f64)));
+        label.setTextColor(Some(&native_color(tokens.colors.text)));
+        let (text, side, above) = (label.fittingSize(), tokens.space.md as f64, tokens.space.xs as f64);
+        let size = NSSize::new((text.width + 2. * side).ceil(), (text.height + 2. * above).ceil());
+        label.setFrame(NSRect::new(NSPoint::new(side, above), NSSize::new(size.width - 2. * side, text.height)));
+        let ground = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, size));
+        ground.setWantsLayer(true);
+        if let Some(layer) = ground.layer() {
+            layer.setBackgroundColor(Some(&native_color(tokens.colors.floating).CGColor()));
+            layer.setBorderColor(Some(&native_color(tokens.colors.hairline).CGColor()));
+            layer.setBorderWidth(tokens.metrics.border as f64);
+            layer.setCornerRadius(tokens.radius.sm as f64);
+        }
+        ground.addSubview(&label);
+        // SAFETY: a borderless window this struct keeps; it is only ordered
+        // out, never closed.
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                NSRect::new(NSPoint::ZERO, size),
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setHasShadow(true);
+        window.setIgnoresMouseEvents(true);
+        window.setHidesOnDeactivate(true);
+        window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+        window.setContentView(Some(&ground));
+        Self(window)
+    }
+    /// Beside the pointer, or out of sight.
+    fn show(&self, parent: &NSWindow, shown: bool) {
+        let own = &self.0;
+        if !shown {
+            if own.isVisible() {
+                parent.removeChildWindow(own);
+                own.orderOut(None);
+            }
+            return;
+        }
+        own.setFrameOrigin(tip_corner(NSEvent::mouseLocation(), own.frame().size, parent.frame()));
+        if !own.isVisible() {
+            // SAFETY: both windows are alive, and this one is out of the
+            // list before it goes (`Drop`).
+            unsafe { parent.addChildWindow_ordered(own, NSWindowOrderingMode::Above) };
+        }
+    }
+}
+impl Drop for Tip {
+    fn drop(&mut self) {
+        if let Some(parent) = self.0.parentWindow() {
+            parent.removeChildWindow(&self.0);
+        }
+        self.0.orderOut(None);
+    }
+}
+/// Where a tip of `size` stands for the pointer at `at`: below it and to the
+/// right, on the other side where the window ends (screen points, up).
+fn tip_corner(at: NSPoint, size: NSSize, window: NSRect) -> NSPoint {
+    let right = window.origin.x + window.size.width;
+    let x = if at.x + BESIDE + size.width <= right { at.x + BESIDE } else { at.x - BESIDE - size.width };
+    let below = at.y - BESIDE - size.height;
+    NSPoint::new(x.max(window.origin.x), if below >= window.origin.y { below } else { at.y + BESIDE })
 }
 /// `[x, y, w, h]` between two points.
 fn area(a: [f64; 2], b: [f64; 2]) -> [f64; 4] {
@@ -33,12 +116,54 @@ fn area(a: [f64; 2], b: [f64; 2]) -> [f64; 4] {
 }
 
 impl Host {
-    /// The Comment tool was picked up or put down.
-    pub fn set_commenting(&self, on: bool) {
-        self.comment_press.on.set(on);
+    /// The Comment tool is in hand or not, and whether a comment is open.
+    /// Told again as long as it is, which puts the tip away when the pointer
+    /// left the window without a word.
+    pub fn set_commenting(&self, on: bool, writing: bool) {
+        let own = &self.comment_press;
+        own.on.set(on);
+        own.writing.set(writing);
         if !on {
-            *self.comment_press.press.borrow_mut() = None;
+            *own.press.borrow_mut() = None;
+            *own.tip.borrow_mut() = None;
+            return;
         }
+        let at = NSEvent::mouseLocation();
+        // The window a press there would reach: another one can lie over ours.
+        let here = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(at, 0, self.window.mtm());
+        self.show_comment_tip(here == self.window.windowNumber());
+    }
+    fn show_comment_tip(&self, here: bool) {
+        let own = &self.comment_press;
+        let shown = here && !own.writing.get() && NSApplication::sharedApplication(self.window.mtm()).isActive();
+        let mut tip = own.tip.borrow_mut();
+        if shown || tip.is_some() {
+            tip.get_or_insert_with(|| Tip::over(&self.window, &self.tokens)).show(&self.window, shown);
+        }
+    }
+    /// The Comment tool has the window: nothing else is open over it.
+    fn comment_free(&self) -> bool {
+        self.comment_press.on.get()
+            && self.window.attachedSheet().is_none()
+            && ![&self.palette, &self.fields].iter().any(|p| p.try_borrow().map_or(true, |p| p.model.open))
+            && !self.chooser.as_ref().is_some_and(|c| c.is_open())
+            && !self.flowchart_open()
+    }
+    /// Escape puts the tool down as the tip says, also while a field has the
+    /// keyboard; with a comment open it is the comment's.
+    pub(super) fn leaves_comments(&self, e: &NSEvent) -> bool {
+        const ESCAPE: u16 = 53;
+        let held = NSEventModifierFlags::Command | NSEventModifierFlags::Option | NSEventModifierFlags::Control | NSEventModifierFlags::Shift;
+        let leaves = e.r#type() == NSEventType::KeyDown
+            && e.keyCode() == ESCAPE
+            && !e.modifierFlags().intersects(held)
+            && e.windowNumber() == self.window.windowNumber()
+            && !self.comment_press.writing.get()
+            && self.comment_free();
+        if leaves {
+            self.send_command("cancel", vec![]);
+        }
+        leaves
     }
     pub fn commenting(&self) -> bool {
         self.comment_press.on.get()
@@ -85,6 +210,12 @@ impl Host {
         }
         Ok(control)
     }
+    /// The pointer moved, pressed or not.
+    pub(super) fn comment_pointer(&self, e: &NSEvent) {
+        if self.comment_press.on.get() {
+            self.show_comment_tip(e.windowNumber() == self.window.windowNumber());
+        }
+    }
     /// Whether the event was the Comment tool's.
     pub(super) fn takes_comment(&self, event: std::ptr::NonNull<NSEvent>) -> bool {
         let own = &self.comment_press;
@@ -97,13 +228,9 @@ impl Host {
         match e.r#type() {
             NSEventType::LeftMouseDown => {
                 *own.press.borrow_mut() = None;
-                if !own.on.get()
-                    || e.windowNumber() != self.window.windowNumber()
+                if e.windowNumber() != self.window.windowNumber()
                     || e.modifierFlags().contains(NSEventModifierFlags::Command)
-                    || self.window.attachedSheet().is_some()
-                    || [&self.palette, &self.fields].iter().any(|p| p.try_borrow().map_or(true, |p| p.model.open))
-                    || self.chooser.as_ref().is_some_and(|c| c.is_open())
-                    || self.flowchart_open()
+                    || !self.comment_free()
                 {
                     return false;
                 }
@@ -158,6 +285,20 @@ pub fn click_through(window: &NSWindow, click: &[Retained<NSEvent>; 2]) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tip_stands_beside_the_pointer_inside_the_window() {
+        let (size, window) = (NSSize::new(200., 24.), NSRect::new(NSPoint::new(100., 100.), NSSize::new(1000., 700.)));
+        let corner = |x, y| {
+            let p = tip_corner(NSPoint::new(x, y), size, window);
+            (p.x, p.y)
+        };
+        assert_eq!(corner(500., 500.), (514., 462.));
+        // At the right edge it is on the left, at the bottom above.
+        assert_eq!(corner(1090., 500.), (876., 462.));
+        assert_eq!(corner(500., 110.), (514., 124.));
+    }
     #[test]
     fn a_drag_marks_the_same_area_from_any_corner() {
         assert_eq!(super::area([10., 40.], [30., 20.]), [10., 20., 20., 20.]);

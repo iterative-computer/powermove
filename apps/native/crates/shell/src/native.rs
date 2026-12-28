@@ -8993,6 +8993,18 @@ impl Host {
                     return event.as_ptr();
                 }
                 if let Some(host) = weak.upgrade() {
+                    // Moving is only the Comment tool's tip; a drag goes on.
+                    if matches!(e.r#type(), NSEventType::MouseMoved | NSEventType::LeftMouseDragged)
+                        && let Ok(h) = host.try_borrow()
+                    {
+                        h.comment_pointer(e);
+                    }
+                    if e.r#type() == NSEventType::MouseMoved {
+                        return event.as_ptr();
+                    }
+                    if host.try_borrow().is_ok_and(|h| h.leaves_comments(e)) {
+                        return std::ptr::null_mut();
+                    }
                     if e.r#type() == NSEventType::FlagsChanged {
                         if let Ok(h) = host.try_borrow()
                             && let Ok(mut palette) = h.palette.try_borrow_mut()
@@ -9459,7 +9471,8 @@ impl Host {
                     | NSEventMask::LeftMouseDragged
                     | NSEventMask::RightMouseDown
                     | NSEventMask::RightMouseUp
-                    | NSEventMask::RightMouseDragged,
+                    | NSEventMask::RightMouseDragged
+                    | NSEventMask::MouseMoved,
                 &handler,
             )
         };

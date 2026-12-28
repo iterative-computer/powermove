@@ -59,10 +59,12 @@ fn sync(controller: &WeakEntity<Controller>, cx: &mut App) {
     let Some(controller) = controller.upgrade() else { return };
     let c = controller.read(cx);
     let commenting = c.tool == "toolComment" && !c.home_shown() && c.session.is_some();
+    let writing = [&c.builtins.interface_comments, &c.builtins.comments].into_iter().flatten()
+        .any(|comments| comments.read(cx).engaged());
     let (was, tokens) = {
         let host = c.host.borrow();
         let was = host.commenting();
-        host.set_commenting(commenting);
+        host.set_commenting(commenting, writing);
         (was, host.tokens.clone())
     };
     let (parent, layer, shell) = (c.builtins.comment_parent, c.builtins.comment_layer, c.shell.clone());

@@ -480,8 +480,8 @@ test("provider and model share one menu; effort and approvals each have their ow
   p.native.commenting = true;
   await root.render(<AgentView publication={p} menu={menu} send={(a) => actions.push(a)} />);
   expect(byId(root, "agent-comment").props["aria-pressed"]).toBe(true);
-  expect(style().color).toEqual({ token: "colors.accent_text" });
-  expect(style().background).toEqual({ token: "colors.selected_fill" });
+  expect(style().color).toEqual({ token: "colors.floating" });
+  expect(style().background).toEqual({ token: "colors.accent_text" });
   p.native.commenting = false;
   // Full access highlights the composer's Approvals button in warning ink.
   p.snapshot.settings.access = "full";
