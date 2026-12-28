@@ -210,11 +210,22 @@ fn apply(path: &str, source: &str, edit: &Value) -> std::result::Result<String, 
     if let Some(name) = text("part") {
         let part = find(&found, name)?;
         let comment = line_start(source, part.comment);
-        let after = source[part.end..].find('\n').map_or(source.len(), |n| part.end + n + 1);
+        // Code beside it on its line is another part's, and stays.
+        let beside = !source[..comment].is_empty() && !source[..comment].ends_with('\n');
+        let follows = code_after(source, part.end);
+        let after = match follows {
+            Some(next) => next,
+            None => source[part.end..].find('\n').map_or(source.len(), |n| part.end + n + 1),
+        };
         if let Some(with) = text("replace") {
             let with = with.trim_end_matches('\n');
             if with.is_empty() {
-                return Ok(splice(comment, after, ""));
+                return Ok(match (beside, follows) {
+                    // The last one on a line: the line goes on ending there.
+                    (true, None) => splice(source[..comment].trim_end_matches([' ', '\t']).len(), part.end, ""),
+                    (_, Some(next)) => splice(part.comment, next, ""),
+                    (false, None) => splice(comment, after, ""),
+                });
             }
             // Its comment stays unless the new text brings one.
             let start = if with.trim_start().starts_with("/*") || with.trim_start().starts_with("//") {
@@ -225,11 +236,15 @@ fn apply(path: &str, source: &str, edit: &Value) -> std::result::Result<String, 
             let first = with.trim_start();
             return Ok(splice(start, part.end, first));
         }
+        let own_line = |at: usize, with: &str| {
+            let gap = if source[..at].is_empty() || source[..at].ends_with('\n') { "" } else { "\n" };
+            splice(at, at, &format!("{gap}{}\n", with.trim_end_matches('\n')))
+        };
         if let Some(with) = text("before") {
-            return Ok(splice(comment, comment, &format!("{}\n", with.trim_end_matches('\n'))));
+            return Ok(own_line(comment, with));
         }
         if let Some(with) = text("after") {
-            return Ok(splice(after, after, &format!("{}\n", with.trim_end_matches('\n'))));
+            return Ok(own_line(after, with));
         }
         return Err("with part, pass replace, before or after".into());
     }
@@ -241,6 +256,14 @@ fn apply(path: &str, source: &str, edit: &Value) -> std::result::Result<String, 
         return Ok(format!("{source}{gap}{}\n", with.trim_end_matches('\n')));
     }
     Err("an edit is { find, replace, all? }, { part, replace | before | after }, { import } or { end }".into())
+}
+/// Where other code goes on in the line a part ends on; a comment there is
+/// the part's own.
+fn code_after(source: &str, end: usize) -> Option<usize> {
+    let line = source[end..].split('\n').next().unwrap_or_default();
+    let rest = line.trim_start_matches([';', ',', ' ', '\t', '\r']);
+    let comment = rest.starts_with("//") || (rest.starts_with("/*") && rest.trim_end().find("*/") == Some(rest.trim_end().len() - 2));
+    (!rest.is_empty() && !comment).then(|| end + line.len() - rest.len())
 }
 fn short(text: &str) -> String {
     let line = text.trim().lines().next().unwrap_or_default().trim();
@@ -366,5 +389,32 @@ mod tests {
         assert_eq!(failed.len(), 1);
         assert!(failed[0].starts_with("edit 6 of 6: \"const GAP = 8;\" is not there; nearest, line 4:"), "{failed:?}");
         assert!(report("p/index.tsx", "const a = ;").get("problems").is_some());
+    }
+    #[test]
+    fn a_part_that_shares_its_line_leaves_its_neighbours() {
+        let line = "// Both.\nexport const a = 1; export const b = 2; export const c = 3;\nconst last = 4; // four";
+        let one = |edit: Value| {
+            let (text, failed) = super::edit("p/index.tsx", line, &[edit]);
+            assert!(failed.is_empty(), "{failed:?}");
+            assert!(report("p/index.tsx", &text).get("problems").is_none(), "{text}");
+            text
+        };
+        let last = "\nconst last = 4; // four";
+        let gone = |part: &str| one(json!({"part": part, "replace": ""}));
+        assert_eq!(gone("a"), format!("export const b = 2; export const c = 3;{last}"));
+        assert_eq!(gone("b"), format!("// Both.\nexport const a = 1; export const c = 3;{last}"));
+        assert_eq!(gone("c"), format!("// Both.\nexport const a = 1; export const b = 2;{last}"));
+        // Alone on its line, the comment beside it goes too.
+        assert_eq!(gone("last"), line.strip_suffix("const last = 4; // four").unwrap());
+        let new = "const x = 0;";
+        assert_eq!(
+            one(json!({"part": "a", "after": new})),
+            format!("// Both.\nexport const a = 1; \n{new}\nexport const b = 2; export const c = 3;{last}")
+        );
+        assert_eq!(
+            one(json!({"part": "b", "before": new})),
+            format!("// Both.\nexport const a = 1; \n{new}\nexport const b = 2; export const c = 3;{last}")
+        );
+        assert_eq!(one(json!({"part": "last", "after": new})), format!("{line}\n{new}\n"));
     }
 }

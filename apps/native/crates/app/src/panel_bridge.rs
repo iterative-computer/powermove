@@ -5054,13 +5054,31 @@ pub(crate) fn begin_agent_interface(ctrl: &mut Controller, cx: &mut Context<Cont
     begin_interface_mod(ctrl, cx);
 }
 
+/// Whether `other` brings back everything `kept` would, under its name: when
+/// in doubt it does not, as one version too many can be deleted and a lost one
+/// cannot be brought back.
+fn stands_for(other: &Value, kept: &Value) -> bool {
+    let restores = |saved: &Value| {
+        let mut state = saved["state"].clone();
+        // What the app had installed or thrown away then is not the interface's.
+        if let Some(app) = state["app"].as_object_mut() {
+            app.remove("enabled_extensions");
+            app.remove("registered_extension_panels");
+        }
+        if let Some(plane) = state["plane"].as_object_mut() {
+            plane.remove("workspace_trash");
+        }
+        (state, saved["extensions"].clone())
+    };
+    (kept["title"].is_null() || kept["title"] == other["title"]) && restores(other) == restores(kept)
+}
+
 /// Puts an interface its project has no place for any more among the spares,
 /// unless the same one still stands somewhere else than `place`.
 fn keep_spare(
     shelf: &pm_shell::interface_mod::InterfaceShelf, place: Option<&str>, kept: &ShelvedInterface,
 ) -> std::io::Result<()> {
-    let shows = |saved: &Value| (saved["state"]["plane"]["chrome"].clone(), saved["extensions"].clone());
-    let known = shelf.all().iter().any(|(at, other)| Some(at.as_str()) != place && shows(&other.saved) == shows(&kept.saved));
+    let known = shelf.all().iter().any(|(at, other)| Some(at.as_str()) != place && stands_for(&other.saved, &kept.saved));
     if known {
         return Ok(());
     }
@@ -6355,6 +6373,43 @@ fn restore_live_snapshot(
 #[cfg(test)]
 mod interface_mod_revert_tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn only_the_same_interface_stands_for_one_that_leaves_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = pm_shell::interface_mod::InterfaceShelf::beside(&dir.path().join("session.json"));
+        let kept = ShelvedInterface { on: true, saved: json!({
+            "name": "One", "title": "Paper", "origin": "p:a", "extensions": ["a"],
+            "state": {
+                "plane": {"chrome": {"window": "a"}, "theme": {"accent": "#111111"}, "keymap": {}, "controls": {}, "layout": {}, "workspace_trash": []},
+                "app": {"keymap_setting": null, "enabled_extensions": ["a"], "registered_extension_panels": []},
+            },
+        }) };
+        let spares = || shelf.all().len();
+        keep_spare(&shelf, None, &kept).unwrap();
+        assert_eq!(spares(), 1);
+        // The same again, whatever was installed or labelled since.
+        let mut same = kept.clone();
+        same.saved["name"] = json!("Two");
+        same.saved["picture"] = json!("two.png");
+        same.saved["state"]["app"]["enabled_extensions"] = json!(["a", "b"]);
+        keep_spare(&shelf, None, &same).unwrap();
+        assert_eq!(spares(), 1);
+        // Any part of it that differs would be lost with it.
+        for (n, (path, value)) in [
+            ("/state/plane/theme", json!({"accent": "#222222"})),
+            ("/state/plane/keymap", json!({"split": "s"})),
+            ("/state/plane/controls", json!({"slider": {}})),
+            ("/state/plane/layout", json!({"root": 1})),
+            ("/state/app/keymap_setting", json!("after-effects")),
+            ("/title", json!("Ink")),
+        ].into_iter().enumerate() {
+            let mut other = kept.clone();
+            *other.saved.pointer_mut(path).unwrap() = value;
+            keep_spare(&shelf, None, &other).unwrap();
+            assert_eq!(spares(), n + 2, "{path}");
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn a_project_shows_its_own_interface_then_every_projects_then_powermoves() {

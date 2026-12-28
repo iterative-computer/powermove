@@ -10,6 +10,8 @@ export interface PropertyValue {
   value: Json;
   keyframes?: { time: number; value: Json }[];
 }
+/** The most layers the host reads in one `layer.values`. */
+const VALUE_LAYERS = 64;
 export interface LayerValues {
   time: number;
   /** By layer id, then by property path. */
@@ -226,8 +228,19 @@ export class HostClient {
     layers: string[],
     options: { paths?: string[]; time?: number } = {},
   ): Promise<LayerValues> {
-    const ack = await this.command("layer.values", { layers, ...options });
-    return ack.value as unknown as LayerValues;
+    const read = async (from: number, time = options.time) => {
+      const ack = await this.command("layer.values", {
+        ...options,
+        layers: layers.slice(from, from + VALUE_LAYERS),
+        ...(time === undefined ? {} : { time }),
+      });
+      return ack.value as unknown as LayerValues;
+    };
+    // The host reads so many at a time; all of them at the first ones' time.
+    const values = await read(0);
+    for (let from = VALUE_LAYERS; from < layers.length; from += VALUE_LAYERS)
+      Object.assign(values.layers, (await read(from, values.time)).layers);
+    return values;
   }
   /** Selects clips by id (`add` keeps the rest selected), as clicking them does. */
   select(ids: string[], add = false) {
