@@ -127,6 +127,11 @@ pub struct Request {
     pub expected_document: Option<u64>,
     /// Outside-history workers must not race a newer revision or an open edit.
     pub outside_revision: Option<u64>,
+    /// The caller answers a change it was told of (an extension keeping
+    /// something in step with the project): the edit joins the step it
+    /// follows instead of becoming one. As its own step it would trap Undo:
+    /// taking it back is a change too, and the answer puts it back.
+    pub follows: bool,
     pub call: Call,
 }
 
@@ -137,8 +142,14 @@ impl Request {
             txid: None,
             expected_document: None,
             outside_revision: None,
+            follows: false,
             call: call.into(),
         }
+    }
+
+    pub fn following(mut self, follows: bool) -> Request {
+        self.follows = follows;
+        self
     }
 
     pub fn outside_revision(mut self, revision: u64) -> Request {
@@ -750,6 +761,8 @@ struct OpenEntry {
     ops: Vec<EntryOp>,
     leases: Vec<Lease>,
     rebased: bool,
+    /// Opened by a follow-up ([`Request::follows`]).
+    follows: bool,
 }
 
 /// What a selective cancel reverts.
@@ -797,6 +810,8 @@ pub struct Project {
     mutation_serial: u64,
     mutations: VecDeque<(u64, Writer)>,
     record_writers: HashMap<u64, Writer>,
+    /// The running call's [`Request::follows`].
+    follows: bool,
     /// Every writer that ran an agent turn (each turn has its own). Undo and
     /// Redo by anyone else step over a run of one turn's steps as one step.
     turn_writers: HashSet<Writer>,
@@ -874,6 +889,7 @@ impl Project {
             mutation_serial: 0,
             mutations: VecDeque::new(),
             record_writers: HashMap::new(),
+            follows: false,
             turn_writers: HashSet::new(),
             pending_squashes: HashMap::new(),
             waiting: VecDeque::new(),
@@ -950,8 +966,10 @@ impl Project {
             txid,
             expected_document,
             outside_revision,
+            follows,
             call,
         } = request;
+        self.follows = follows && caller.origin == Origin::Extension;
         if outside_revision.is_some_and(|r| r != self.revision() || (self.entry.is_some() && !matches!(&call, Call::Transact {body,..} if self.independent_composition(body)))) {
             return Handled::reply(self.ack(
                 None,
@@ -1610,7 +1628,7 @@ impl Project {
             self.fold(writer, origin, label, applied, false);
             return Ok((true, entry_id));
         }
-        if record {
+        if record && !(self.follows && !self.store.kernel_follows_a_step()) {
             self.store.kernel_record(
                 label.to_owned(),
                 origin,
@@ -1622,11 +1640,24 @@ impl Project {
             if origin == Origin::Interface {
                 self.store.kernel_document_selection(before_selection);
             }
+            if self.follows {
+                self.join_follow_up();
+            }
             crate::fault_injection::hit(crate::fault_injection::Stage::AfterRecord);
         } else {
             self.store.kernel_outside_write();
         }
         Ok((true, None))
+    }
+
+    /// The follow-up just recorded becomes part of the step it follows,
+    /// which stays its writer's.
+    fn join_follow_up(&mut self) {
+        if let Some((old, new)) = self.store.kernel_join_follow_up()
+            && let Some(owner) = self.record_writers.remove(&old)
+        {
+            self.record_writers.insert(new, owner);
+        }
     }
 
     fn fold(
@@ -1669,6 +1700,7 @@ impl Project {
             ops: Vec::new(),
             leases: Vec::new(),
             rebased: false,
+            follows: self.follows,
         });
         id
     }
@@ -1732,10 +1764,22 @@ impl Project {
         };
         let has_navigation = entry.ops.iter().any(|op| op.navigation);
         let label = label.unwrap_or(entry.label);
+        // Only the follow-up's own writes join: an edit someone else made
+        // meanwhile keeps a step.
+        let follows = entry.follows && entry.ops.iter().all(|op| op.writer == entry.owner);
+        if follows && !self.store.kernel_follows_a_step() {
+            if !entry.ops.is_empty() {
+                self.store.kernel_outside_write();
+            }
+            return false;
+        }
         let recorded =
             self.record_ops(label, entry.origin, &entry.before, entry.ops, entry.rebased);
         if recorded && entry.origin == Origin::Interface {
             self.store.kernel_document_selection(entry.before_selection);
+        }
+        if recorded && follows {
+            self.join_follow_up();
         }
         if !recorded
             && !has_navigation
@@ -2067,7 +2111,9 @@ impl Project {
             }
             HistoryCall::Redo => return self.step(caller, txid, Direction::Redo),
             HistoryCall::UndoIfTop { entry } => {
-                if self.store.history().peek_undo().map(|r| r.id) != Some(entry) {
+                if self.store.history().peek_undo().map(|r| r.id)
+                    != Some(self.store.history().current_id(entry))
+                {
                     Reply::Bool(false)
                 } else {
                     return self.step(caller, txid, Direction::Undo);
