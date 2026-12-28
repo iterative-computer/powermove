@@ -90,6 +90,7 @@ pub mod workspace;
 #[cfg(target_os = "macos")]
 pub use macos::open_editor_tab;
 pub use native::{
+    PanelSlot, click_through,
     composer_passes, front_restoring, restore_arranging, set_front_restoring, window_shown,
 };
 #[cfg(target_os = "macos")]

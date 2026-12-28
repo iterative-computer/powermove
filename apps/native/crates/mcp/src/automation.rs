@@ -556,6 +556,7 @@ impl Automation {
             options,
             directory: self.exports.clone(),
             cancel: Arc::default(),
+            by: "Agent".into(),
         })
     }
     pub(crate) fn original_view(&self, id: &str) -> Result<ProjectView> {
@@ -695,7 +696,7 @@ impl Automation {
         }
         Ok(project)
     }
-    fn project_identity(&self, id: &str) -> Result<Value> {
+    pub(crate) fn project_identity(&self, id: &str) -> Result<Value> {
         // Only the response metadata needs a Unicode projection. An unrelated
         // opaque authored field may contain any JavaScript UTF-16 code units.
         let view = self.view(id)?;
@@ -2128,6 +2129,54 @@ mod retired_archive_projection_tests {
     }
 }
 
+#[cfg(test)]
+mod export_projection_tests {
+    use serde_json::{Value, json};
+    fn part(span: Option<(f64, f64)>, layers: &[&str]) -> crate::Result<Value> {
+        let project = json!({"id":"P","compId":"main","comps":{"main":{"id":"main","dur":10,"work":[0,10],"layers":[
+            {"id":"title","type":"text","on":true},
+            {"id":"off","type":"solid","on":false,"solo":true},
+            {"id":"card","type":"group","on":true,"group":"outer"},
+            {"id":"in-card","type":"solid","on":true,"group":"card"},
+            {"id":"outer","type":"group","on":true},
+            {"id":"cam","type":"camera","on":true},
+            {"id":"clip","type":"video","on":true,"parent":"title"}
+        ]}}});
+        let snapshot = pm_kernel::Snapshot {
+            doc_id: 0,
+            revision: 7,
+            document: std::sync::Arc::new(pm_model::Document::new(Some(pm_model::json::parse(&project.to_string()).unwrap()), 7)),
+        };
+        let layers: Vec<String> = layers.iter().map(|s| (*s).to_owned()).collect();
+        let part = super::export_projection(&snapshot, span, &layers)?;
+        assert_eq!(part.revision, 7);
+        super::document_json(&part)
+    }
+    fn on(p: &Value) -> Vec<&str> {
+        p["layers"].as_array().unwrap().iter().filter(|l| l["on"] == true).map(|l| l["id"].as_str().unwrap()).collect()
+    }
+    #[test]
+    fn a_part_holds_the_layers_named_and_what_they_need() {
+        // A layer in a group keeps its groups, not its neighbours; 3D keeps its
+        // camera; one switched off shows when it is asked for by name.
+        assert_eq!(on(&part(None, &["in-card"]).unwrap()), ["card", "in-card", "outer", "cam"]);
+        // A group brings what it holds.
+        assert_eq!(on(&part(None, &["outer"]).unwrap()), ["card", "in-card", "outer", "cam"]);
+        let one = part(None, &["off"]).unwrap();
+        assert_eq!(on(&one), ["off", "cam"]);
+        // Another layer's solo would silence the ones asked for.
+        assert!(on(&part(None, &["title"]).unwrap()).starts_with(&["title"]));
+        assert_eq!(part(None, &["title"]).unwrap()["layers"][1]["solo"], false);
+        assert!(part(None, &["gone"]).unwrap_err().message.contains("No layer gone"));
+    }
+    #[test]
+    fn a_part_ends_with_the_composition() {
+        assert_eq!(part(Some((2., 4.5)), &[]).unwrap()["work"].to_string(), "[2,4.5]");
+        assert_eq!(part(Some((8., 20.)), &[]).unwrap()["work"].to_string(), "[8,10]");
+        assert!(part(Some((12., 20.)), &[]).unwrap_err().message.contains("past its end"));
+    }
+}
+
 /// Change only a private snapshot's projection; never publish navigation.
 pub fn composition_snapshot(snapshot: &Snapshot, comp: &str) -> Result<Snapshot> {
     let root = snapshot
@@ -2153,6 +2202,90 @@ pub fn composition_snapshot(snapshot: &Snapshot, comp: &str) -> Result<Snapshot>
             document.root().cloned(),
             snapshot.revision,
         )),
+        ..snapshot.clone()
+    })
+}
+
+/// `snapshot` as a file of only part of it needs it: `span` its work area (the
+/// range "work" then renders), and every layer but `layers` switched off. What
+/// those layers need stays: the groups holding them, a named group's own
+/// layers, and the 3D scene's cameras and lights. The project is not edited.
+pub fn export_projection(
+    snapshot: &Snapshot,
+    span: Option<(f64, f64)>,
+    layers: &[String],
+) -> Result<Snapshot> {
+    use pm_kernel::model::{comp_node, comp_path, layers_of};
+    if span.is_none() && layers.is_empty() {
+        return Ok(snapshot.clone());
+    }
+    let root = snapshot.root().ok_or_else(|| Error::invalid("Missing document"))?;
+    let open = snapshot.open_comp();
+    let comp = comp_node(root, open.as_deref()).ok_or_else(|| Error::invalid("Composition closed"))?;
+    let base = comp_path(open.as_deref());
+    let at = |rest: &[pm_model::patch::PathPart]| {
+        base.iter().cloned().chain(rest.iter().cloned()).collect::<Vec<_>>()
+    };
+    let mut ops = vec![];
+    let mut set = |path: Vec<pm_model::patch::PathPart>, value: pm_model::Value| {
+        ops.push(pm_model::Op::Leaf(pm_model::patch::Patch::set(path, value)));
+    };
+    if let Some((start, end)) = span {
+        let duration = comp.get("dur").and_then(|n| n.to_value().as_f64()).unwrap_or(0.);
+        if start >= duration {
+            return Err(Error::invalid(format!(
+                "The composition is {duration} s long: start at {start} s is past its end."
+            )));
+        }
+        let work = json!([start, end.min(duration)]);
+        set(at(&["work".into()]), pm_model::json::parse(&work.to_string()).map_err(|e| Error::invalid(format!("{e:?}")))?);
+    }
+    if !layers.is_empty() {
+        let text = |layer: &pm_model::Node, key: &str| match layer.get(key).map(pm_model::Node::kind) {
+            Some(pm_model::NodeKind::String(s)) => s.as_str().map(str::to_owned),
+            _ => None,
+        };
+        let rows: Vec<(String, Option<String>, bool, bool)> = layers_of(comp)
+            .map(|layer| {
+                let kind = text(layer, "type").unwrap_or_default();
+                let role = layer.get("d").and_then(|d| text(d, "definition")).unwrap_or_default();
+                let scene = matches!(kind.as_str(), "camera" | "light")
+                    || [pm_scene3d::schema::CAMERA, pm_scene3d::schema::LIGHT].contains(&role.as_str());
+                (text(layer, "id").unwrap_or_default(), text(layer, "group"), kind == "group", scene)
+            })
+            .collect();
+        if let Some(missing) = layers.iter().find(|id| !rows.iter().any(|row| row.0 == **id)) {
+            return Err(Error::invalid(format!("No layer {missing} in this composition.")));
+        }
+        // The groups a layer sits in, innermost first; a loop ends the walk.
+        let groups = |id: &str| {
+            let mut chain: Vec<&str> = vec![];
+            let mut next = rows.iter().find(|r| r.0 == id).and_then(|r| r.1.as_deref());
+            while let Some(group) = next.filter(|g| !chain.contains(g)) {
+                let Some(row) = rows.iter().find(|r| r.0 == group && r.2) else { break };
+                chain.push(&row.0);
+                next = row.1.as_deref();
+            }
+            chain
+        };
+        let named = |id: &str| layers.iter().any(|l| l == id);
+        let holds: Vec<&str> = layers.iter().flat_map(|id| groups(id)).collect();
+        for (index, (id, _, _, scene)) in rows.iter().enumerate() {
+            let layer = |key: &str| at(&["layers".into(), index.into(), key.into()]);
+            if named(id) || holds.contains(&id.as_str()) {
+                // A layer asked for by name shows, switched off or not.
+                set(layer("on"), pm_model::Value::from(true));
+            } else if !scene && !groups(id).iter().any(|g| named(g)) {
+                set(layer("on"), pm_model::Value::from(false));
+            }
+            // Solo is a way to look at the edit; the list says what is in.
+            set(layer("solo"), pm_model::Value::from(false));
+        }
+    }
+    let mut document = (*snapshot.document).clone();
+    document.apply_ops(&ops).map_err(Error::kernel)?;
+    Ok(Snapshot {
+        document: Arc::new(pm_model::Document::from_root(document.root().cloned(), snapshot.revision)),
         ..snapshot.clone()
     })
 }

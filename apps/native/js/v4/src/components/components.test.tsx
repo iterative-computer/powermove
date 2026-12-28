@@ -585,3 +585,35 @@ test("inspector leading and trailing actions stay outside the shared value colum
   expect(replay(commits).at(-1).diagnostics).toEqual([]);
   root.dispose();
 });
+
+test("a Viewer asks for the live picture and lays its tools and children over it", async () => {
+  const { root, commits } = recorder();
+  await root.render(
+    <UI.Viewer
+      fit="cover"
+      inset={12}
+      style={{ borderRadius: UI.token("metrics.panel_radius") }}
+    >
+      <text>Over it</text>
+    </UI.Viewer>,
+  );
+  const surfaces = () =>
+    [...root.host.nodes.values()]
+      .filter((n) => n.props.surface)
+      .map((n) => n.props.surface);
+  expect(surfaces()).toEqual([
+    "viewer.picture",
+    "viewer.overlays",
+    "viewer.gizmos",
+    "viewer.comments",
+  ]);
+  const picture = [...root.host.nodes.values()].find(
+    (n) => n.props.surface === "viewer.picture",
+  )!;
+  expect(picture.props.metadata).toEqual({ fit: "cover", inset: 12 });
+  expect(replay(commits).at(-1).diagnostics).toEqual([]);
+  await root.render(<UI.Viewer tools={false} />);
+  expect(surfaces()).toEqual(["viewer.picture"]);
+  expect(() => UI.Viewer({ inset: -1 })).toThrow(RangeError);
+  root.dispose();
+});

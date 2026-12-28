@@ -391,7 +391,9 @@ mod tests {
                 // Every route to an interface change, once in every prompt.
                 "customize-editor" => 5 * 1024,
                 // Timing, look and the calls; and every kind of extension.
-                "motion" | "build-extensions" => 4608,
+                "motion" => 4608,
+                // Effects, panels and whole-window interfaces.
+                "build-extensions" => 5632,
                 _ => 2560,
             };
             assert!(

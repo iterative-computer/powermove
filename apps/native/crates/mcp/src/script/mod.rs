@@ -559,6 +559,9 @@ fn dts_block(start_marker: &str, end_marker: &str) -> &'static str {
     rest[..end].trim_matches('\n')
 }
 
+/// What it takes to write a panel, on one page.
+pub const PANEL_API: &str = include_str!("panel-api.md");
+
 /// The text of one `types` topic, or why there is none.
 pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
     match name {
@@ -566,6 +569,7 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
         "overview" => return Ok(overview(registry)),
         "all" => return Ok(declarations(registry)),
         "roadmap" => return Ok(roadmap()),
+        "panel-api" | "panels-api" | "powermove/live" | "panel" => return Ok(PANEL_API.into()),
         "control" => {
             let secs = sections();
             let layout_types = dts_block("// #layout-types", "// #end-layout-types");
@@ -1034,6 +1038,7 @@ pub fn topics() -> Vec<&'static str> {
     let mut out: Vec<&str> = sections().into_iter().map(|(n, _)| n).collect();
     out.push("compact");
     out.push("control");
+    out.push("panel-api");
     out.push("roadmap");
     out.push("toolargs");
     out
@@ -1132,6 +1137,7 @@ pub fn spec_for(registry: &Registry) -> Value {
             .join(", ")
     };
     let output_kb = pm_runtime_v8::OUTPUT_BYTES / 1024;
+    let source_kb = SOURCE_BYTES / 1024;
     json!({
         "name": TOOL,
         "description": format!(
@@ -1139,7 +1145,7 @@ pub fn spec_for(registry: &Registry) -> Value {
              Pass frames: [seconds] to get the changed composition back as pictures in the same reply. \
              The script is type-checked first: a wrong name or parameter runs nothing and comes back with the right declarations. Each script is one Undo step; one that fails rolls back whole, and `fix` repairs it without sending it again. \
              Reads run together with Promise.all; `pm.show(...)` returns images; `pm.state` keeps values between scripts; `text(...)` logs; `return` a small value. No network, files, timers or modules. \
-             Limits: {DEFAULT_SECONDS}s by default (timeoutSeconds up to {MAX_SECONDS}), 64 KB of source, 2000 calls, {output_kb} KB of output."
+             Limits: {DEFAULT_SECONDS}s by default (timeoutSeconds up to {MAX_SECONDS}), {source_kb} KB of source, 2000 calls, {output_kb} KB of output."
         ),
         // Claude Code defers tools it finds by search; this one is in every
         // run, so it is there from the first request.
@@ -1148,7 +1154,7 @@ pub fn spec_for(registry: &Registry) -> Value {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "script": {"type": "string", "maxLength": 65536, "description": format!(
+                "script": {"type": "string", "maxLength": SOURCE_BYTES, "description": format!(
                     "The body of an async TypeScript function: await and return work at the top level. The usual calls:\n{}Installed effects: {}. Transitions: {}.",
                     pm_agents::AGENT_CALLS, ids("effects"), ids("transitions")
                 )},
@@ -1184,6 +1190,8 @@ pub fn listing() -> Value {
     listing_for(&registry(&StateSnapshot::seeded(), None))
 }
 pub const DEFAULT_SECONDS: u64 = 300;
+/// How much one script may hold.
+pub use pm_runtime_v8::SOURCE_BYTES;
 pub const MAX_SECONDS: u64 = 1800;
 
 /// A property name as a TypeScript key.

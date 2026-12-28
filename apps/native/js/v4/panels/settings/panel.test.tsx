@@ -1086,3 +1086,57 @@ test("General lets the user choose GPT Sol on Aero for imported parts", async ()
   root.dispose();
   f.model.dispose();
 });
+
+test("Mods & Extensions: an interface is chosen by its picture, and where it is used, here", async () => {
+  const card = (patch: object = {}) => ({
+    id: "mod.studio",
+    name: "After Effects",
+    subtitle: "Whole window",
+    detail: "Made in Untitled 13",
+    picture: "/tmp/ae.jpg",
+    kind: "chrome" as const,
+    enabled: true,
+    versions: [{ id: "mod.shelf:spare-3", name: "Today at 1:43 PM" }],
+    ...patch,
+  });
+  const other = card({ id: "mod.shelf:project-61", name: "Mockup Studio", detail: "Made in Phone Ad", enabled: false, versions: [] });
+  const seen = async (mods: object[], press?: string) => {
+    const { model, actions } = fixture();
+    model.show("extensions");
+    model.publish({ ...model.publication, revision: 2, interfaceMods: { mods, used: "On in every project." } as never });
+    const { root } = recorder();
+    await root.render(<SettingsPanel model={model} bindings={bindings} />);
+    const nodes = root.inspect().nodes;
+    const meta = (node: SnapshotNode) => (node.props.metadata ?? {}) as { settingsLayout?: string; on?: boolean };
+    const out = {
+      cards: nodes.filter((node) => meta(node).settingsLayout === "interface").map((node) => [node.props.label, meta(node).on]),
+      scope: nodes.some((node) => node.props.id === "settings.interface.used"),
+    };
+    if (press) await event(root, find(root, press).id, "click");
+    root.dispose();
+    model.dispose();
+    return press ? actions.filter((action) => action.type.startsWith("mod.")) : out;
+  };
+  // Powermove's own first, one chosen, and where only while one is on.
+  expect(await seen([card({ everywhere: true }), other])).toEqual({
+    cards: [["Powermove", false], ["After Effects", true], ["Mockup Studio", false]],
+    scope: true,
+  });
+  expect(await seen([card({ enabled: false, everywhere: true }), other])).toEqual({
+    cards: [["Powermove", true], ["After Effects", false], ["Mockup Studio", false]],
+    scope: false,
+  });
+  // With no project open there is nowhere else to use it.
+  expect(await seen([card()])).toMatchObject({ scope: false });
+  // None made: nothing to choose.
+  expect(await seen([])).toEqual({ cards: [], scope: false });
+  // Another one is used where the one in use was; with none on, the app says.
+  const here = [card({ everywhere: false }), other];
+  expect(await seen(here, "Use Mockup Studio")).toEqual([{ type: "mod.use", id: other.id, everywhere: false }]);
+  expect(await seen(here, "Today at 1:43 PM")).toEqual([{ type: "mod.use", id: "mod.shelf:spare-3", everywhere: false }]);
+  expect(await seen(here, "Use Powermove")).toEqual([{ type: "mod.use", id: "standard" }]);
+  expect(await seen([other], "Use Mockup Studio")).toEqual([{ type: "mod.use", id: other.id }]);
+  expect(await seen([other], "Rename…")).toEqual([{ type: "mod.rename", id: other.id }]);
+  expect(await seen([other], "Delete…")).toEqual([{ type: "mod.delete", id: other.id }]);
+  expect(await seen(here, "All Projects")).toEqual([{ type: "mod.everywhere", id: "mod.studio", on: true }]);
+});

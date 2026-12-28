@@ -121,7 +121,7 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
             "render_frames" => &["measure"],
             "probe_media" | "media_contact_sheet" => &["path"],
             "media_waveform" => &["path", "spans", "beats", "align"],
-            "export_video" => &["stems", "bitrateKbps", "targetMegabytes", "at"],
+            "export_video" => &["stems", "bitrateKbps", "targetMegabytes", "at", "start", "end", "layers"],
             "export_captions" => &["sentences", "translate", "rules", "path", "replace", "returnCues"],
             _ => &[],
         };

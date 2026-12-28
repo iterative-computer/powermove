@@ -1094,7 +1094,7 @@ impl MacWindowState {
         // Core Animation follows the layer/view's display and refresh timing.
         // Metal updates also provide a drawable and a CPU submission deadline.
         unsafe {
-            if !draws_occluded()
+            if !draws_occluded(self.native_window)
                 && !self
                     .native_window
                     .occlusionState()
@@ -3293,6 +3293,52 @@ pub fn release_held_windows() {
         unsafe { present(window as ObjcId, false) };
     }
 }
+/// Windows that draw while they are covered: one entry per [`DrawUnseen`].
+static UNSEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Keeps a covered window drawing until it is dropped, on the main thread:
+/// a capture reads the window server's picture, which stands still while
+/// nothing of the window can be seen.
+pub struct DrawUnseen(usize, std::marker::PhantomData<*const ()>);
+/// `None` when some of the window can be seen: it draws by itself.
+pub fn draw_unseen(window: &objc2_app_kit::NSWindow) -> Option<DrawUnseen> {
+    let native = window as *const objc2_app_kit::NSWindow as ObjcId;
+    if window.occlusionState().contains(objc2_app_kit::NSWindowOcclusionState::Visible) {
+        return None;
+    }
+    UNSEEN.lock().unwrap_or_else(|p| p.into_inner()).push(native as usize);
+    unsafe { get_window_state(&*native) }.lock().request_surface_frame();
+    Some(DrawUnseen(native as usize, std::marker::PhantomData))
+}
+impl Drop for DrawUnseen {
+    fn drop(&mut self) {
+        {
+            let mut unseen = UNSEEN.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(at) = unseen.iter().position(|w| *w == self.0) {
+                unseen.remove(at);
+            }
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        // It may have closed meanwhile.
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        let open = app
+            .windows()
+            .iter()
+            .any(|w| &*w as *const objc2_app_kit::NSWindow as usize == self.0);
+        if !open {
+            return;
+        }
+        let native = self.0 as ObjcId;
+        let state = unsafe { get_window_state(&*native) };
+        let mut lock = state.lock();
+        let seen = unsafe { lock.native_window.occlusionState() }
+            .contains(NSWindowOcclusionState::Visible);
+        if !seen && !draws_occluded(native) {
+            lock.stop_display_link();
+        }
+    }
+}
 pub fn allow_offscreen_windows() {
     OFFSCREEN_CAPTURE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
@@ -4032,7 +4078,7 @@ unsafe extern "C" fn window_did_change_occlusion_state(this: &Objc2Object, _: Se
         {
             lock.move_traffic_light();
             lock.request_surface_frame();
-        } else if !draws_occluded() {
+        } else if !draws_occluded(lock.native_window) {
             lock.stop_display_link();
         }
     }
@@ -4042,9 +4088,10 @@ unsafe extern "C" fn window_did_change_occlusion_state(this: &Objc2Object, _: Se
 /// (`PM_NATIVE_DRAW_OCCLUDED=1`, the app's `--draw-occluded`) so background
 /// review checks see live frames without raising anything. Release builds
 /// always pause an occluded window's display link.
-fn draws_occluded() -> bool {
+fn draws_occluded(window: ObjcId) -> bool {
     // Held windows work unseen behind the first run (the Agent captures them).
     !HELD.lock().map(|h| h.is_empty()).unwrap_or(true)
+        || UNSEEN.lock().is_ok_and(|w| w.contains(&(window as usize)))
         || cfg!(debug_assertions) && std::env::var_os("PM_NATIVE_DRAW_OCCLUDED").is_some()
 }
 

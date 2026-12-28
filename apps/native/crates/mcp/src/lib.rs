@@ -21,6 +21,7 @@ pub mod cut_review;
 pub mod effect;
 pub mod effect_lab;
 pub mod export_jobs;
+pub mod extension_exports;
 pub mod extensions;
 pub mod inspection;
 pub mod integrity;

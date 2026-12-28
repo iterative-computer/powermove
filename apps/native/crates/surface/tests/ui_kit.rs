@@ -344,6 +344,19 @@ fn accessibility_tree_formats_numeric_units_and_disabled_focus_order() {
     assert!(focus_order(&s).is_empty());
 }
 #[test]
+fn a_slider_a_panel_draws_itself_reads_as_one() {
+    let mut s = surface(Component::Checkbox);
+    patch(&mut s, json!({"data-pm-component":null,"value":null,"role":"slider","label":"Lid",
+        "aria-valuenow":98.25,"aria-valuemin":0,"aria-valuemax":130}));
+    let tree = accessibility_tree(&s, &Layout::new(), None);
+    let node = &tree.nodes[1].1;
+    assert_eq!((node.role(), node.label(), node.value()), (accesskit::Role::Slider, Some("Lid"), Some("98.25")));
+    assert_eq!(
+        (node.numeric_value(), node.min_numeric_value(), node.max_numeric_value()),
+        (Some(98.25), Some(0.), Some(130.))
+    );
+}
+#[test]
 fn accessibility_states_units_and_descendants_are_preserved() {
     let mut s = surface(Component::Checkbox);
     patch(&mut s, json!({"mixed":true}));

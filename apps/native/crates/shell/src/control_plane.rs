@@ -1188,6 +1188,65 @@ pub struct EditorChromeState {
     /// shown.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub extensions: std::collections::BTreeSet<String>,
+    /// The custom interface that has the whole window (`pm.chrome.window`):
+    /// one extension panel instead of the toolbar, docks and status bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowInterface>,
+}
+
+/// An extension panel drawn as the whole window. The standard interface stays
+/// as it was underneath: Settings and the window controls always show over it,
+/// and Settings ▸ Mods & Extensions turns it off.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInterface {
+    pub panel: String,
+    /// Home, the project's name with its menu and the Agent stay in the title
+    /// bar. Off for an interface that draws its own way to them.
+    #[serde(default = "on_by_default")]
+    pub navigation: bool,
+}
+fn on_by_default() -> bool {
+    true
+}
+impl WindowInterface {
+    /// The title bar over a custom interface: Home, the project's name, the
+    /// Agent and Settings, looking as in the person's `standard` toolbar, and
+    /// none of the standard interface's tools and panel buttons.
+    pub fn toolbar(&self, standard: &ToolbarOverride) -> ToolbarOverride {
+        let mut home = standard.home.clone();
+        if let Some(home) = &mut home {
+            home.visible = None;
+        }
+        let mut project_title = standard.project_title.clone();
+        if let Some(title) = &mut project_title {
+            title.visible = None;
+        }
+        ToolbarOverride {
+            visible: Some(self.navigation),
+            hidden: ["tools", "add", "tasks", "export", "panelLibrary"].map(str::to_owned).to_vec(),
+            hide_extension_items: Some(true),
+            home,
+            project_title,
+            project_menu: standard.project_menu.clone(),
+            settings: standard.settings.clone(),
+            ..Default::default()
+        }
+    }
+    fn validate(&self) -> Result<(), String> {
+        let id = self.panel.trim();
+        if id.is_empty() {
+            return Err("The window's interface needs a panel id".into());
+        }
+        if is_protected_ui_target(id).is_some() {
+            return Err(format!("Panel {id:?} is protected and cannot be the window's interface"));
+        }
+        if crate::layout::PANELS.contains(&id) {
+            return Err(format!(
+                "{id:?} is a built-in panel. The window's interface is an extension panel: put the picture in it with <Viewer> from powermove/components"
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl EditorChromeState {
@@ -1211,6 +1270,9 @@ impl EditorChromeState {
         }
         for (panel_id, rect) in &self.floating_panels {
             validate_floating_target(panel_id, rect)?;
+        }
+        if let Some(window) = &self.window {
+            window.validate()?;
         }
         Ok(())
     }
@@ -2694,6 +2756,8 @@ impl EditorControlPlane {
                 | "chrome.statusBar.set"
                 | "chrome.timeline.get"
                 | "chrome.timeline.set"
+                | "chrome.window.get"
+                | "chrome.window.set"
                 | "keymap.get"
                 | "keymap.presets"
                 | "keymap.setPreset"
@@ -3634,6 +3698,31 @@ impl EditorControlPlane {
                     self.chrome.status_bar.to_camel_json()
                 };
                 Ok(ExecuteOutput::chrome(val))
+            }
+            "chrome.window.get" => Ok(ExecuteOutput::read_only(json!(self.chrome.window))),
+            "chrome.window.set" => {
+                let p = args.get("patch").unwrap_or(args);
+                let panel = match p.get("panel") {
+                    Some(Value::Null) => None,
+                    Some(Value::String(id)) => Some(id.trim().to_owned()),
+                    Some(_) => return Err("panel is an extension panel's id, or null for the standard interface".into()),
+                    None => match &self.chrome.window {
+                        Some(window) => Some(window.panel.clone()),
+                        None => return Err("Name the panel that takes the window: { panel: \"my-interface\" }".into()),
+                    },
+                };
+                let navigation = match p.get("navigation") {
+                    None => self.chrome.window.as_ref().is_none_or(|window| window.navigation),
+                    Some(Value::Null) => true,
+                    Some(Value::Bool(navigation)) => *navigation,
+                    Some(_) => return Err("navigation is true or false".into()),
+                };
+                let next = panel.map(|panel| WindowInterface { panel, navigation });
+                if let Some(next) = &next {
+                    next.validate()?;
+                }
+                self.chrome.window = next;
+                Ok(ExecuteOutput::chrome(json!(self.chrome.window)))
             }
             "chrome.timeline.get" => Ok(ExecuteOutput::read_only(
                 self.chrome.timeline.to_camel_json(),
@@ -4959,6 +5048,39 @@ mod title_chrome_checks {
         // Persisted form round-trips.
         let back: ToolbarOverride = serde_json::from_value(serde_json::to_value(&tb).unwrap()).unwrap();
         assert_eq!(back, tb);
+    }
+
+    #[test]
+    fn a_custom_interface_takes_an_extension_panel_and_keeps_the_way_around() {
+        let mut plane = EditorControlPlane::default();
+        let ctx = ExecuteContext::default();
+        let mut run = |op: &str, args: Value| plane.execute(op, &args, &ctx, HostProfile::LIVE_MCP).map(|out| out.value);
+        assert_eq!(run("chrome.window.get", json!({})).unwrap(), Value::Null);
+        assert!(run("chrome.window.set", json!({"patch": {"navigation": false}})).is_err(), "no panel named");
+        for bad in ["", "viewer", "timeline", "settings"] {
+            assert!(run("chrome.window.set", json!({"patch": {"panel": bad}})).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            run("chrome.window.set", json!({"patch": {"panel": "shot-desk"}})).unwrap(),
+            json!({"panel": "shot-desk", "navigation": true})
+        );
+        run("chrome.window.set", json!({"patch": {"navigation": false}})).unwrap();
+        assert_eq!(run("chrome.window.get", json!({})).unwrap(), json!({"panel": "shot-desk", "navigation": false}));
+        assert_eq!(run("chrome.window.set", json!({"patch": {"panel": null}})).unwrap(), Value::Null);
+
+        // Whatever the person hid in their own bar, a custom interface has
+        // Home, the project's name and the Agent.
+        let mut standard = ToolbarOverride::default();
+        standard.apply_patch(&json!({"hidden": ["agent"], "home": {"visible": false, "icon": "star"},
+            "projectTitle": {"visible": false}, "customItems": []})).unwrap();
+        let bar = WindowInterface { panel: "shot-desk".into(), navigation: true }.toolbar(&standard);
+        assert_eq!(bar.visible, Some(true));
+        assert_eq!(bar.hidden, ["tools", "add", "tasks", "export", "panelLibrary"]);
+        let home = bar.home.unwrap();
+        assert_eq!((home.visible, home.icon.as_deref()), (None, Some("star")));
+        assert_eq!(bar.project_title.unwrap().visible, None);
+        let bare = WindowInterface { panel: "shot-desk".into(), navigation: false }.toolbar(&standard);
+        assert_eq!(bare.visible, Some(false));
     }
 
     #[test]

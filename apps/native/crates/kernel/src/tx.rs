@@ -455,6 +455,15 @@ pub enum GestureCall {
     Cancel {
         gesture: u64,
     },
+    /// Ends the gestures panels left open: those with no step for `idle`,
+    /// kept as letting go keeps them. An open gesture holds back imports and
+    /// project-wide edits, and a panel whose release never arrived (its
+    /// pointer left the window, its code was replaced) holds one for good.
+    /// The app's own gestures and a [`Preview`](Self::Preview) stay.
+    /// [`Reply::Bool`]: whether any ended.
+    Settle {
+        idle: std::time::Duration,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -716,7 +725,12 @@ struct Lease {
     selection: Selection,
     /// The previous provisional step (index into `ops`), for `replace`.
     last_step: Option<usize>,
+    /// When it began or last took a step ([`GestureCall::Settle`]).
+    touched: std::time::Instant,
 }
+
+/// How long a panel's gesture goes without a step before its next one ends it.
+const LEFT_OPEN: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 struct OpenEntry {
@@ -2541,6 +2555,7 @@ impl Project {
             start: entry.ops.len(),
             selection,
             last_step: None,
+            touched: std::time::Instant::now(),
         });
         id
     }
@@ -2755,6 +2770,9 @@ impl Project {
                 ack
             }
             GestureCall::Begin { label } => {
+                // A panel's new drag means its last one is over, even if
+                // its release never arrived.
+                self.settle_gestures(LEFT_OPEN, Some(caller.writer));
                 let id = self.open_lease(caller, LeaseKind::Gesture, &label);
                 self.ack(
                     txid,
@@ -2798,7 +2816,33 @@ impl Project {
                 let notice = self.cancel_scope(Scope::Lease(lease.id));
                 self.ack(txid, None, notice, Reply::Bool(true))
             }
+            GestureCall::Settle { idle } => {
+                let ended = self.settle_gestures(idle, None);
+                self.ack(txid, None, None, Reply::Bool(ended))
+            }
         }
+    }
+
+    /// Ends panels' gestures that took no step for `idle` (`of`: only this
+    /// writer's), each kept. Whether any ended.
+    fn settle_gestures(&mut self, idle: std::time::Duration, of: Option<Writer>) -> bool {
+        let left: Vec<u64> = self
+            .entry
+            .iter()
+            .flat_map(|e| e.leases.iter())
+            .filter(|l| {
+                l.kind == LeaseKind::Gesture
+                    && l.owner.realm != NATIVE_REALM
+                    && of.is_none_or(|writer| l.owner == writer)
+                    && self.preview != Some(l.id)
+                    && l.touched.elapsed() >= idle
+            })
+            .map(|l| l.id)
+            .collect();
+        for id in left.iter().rev() {
+            self.end_lease(*id, None);
+        }
+        !left.is_empty()
     }
 
     /// Whether what the project shows is a [`GestureCall::Preview`].
@@ -2861,6 +2905,7 @@ impl Project {
         let entry = self.entry.as_mut().expect("open");
         if let Some(l) = entry.leases.iter_mut().find(|l| l.id == lease.id) {
             l.last_step = index;
+            l.touched = std::time::Instant::now();
         }
         Ok(())
     }

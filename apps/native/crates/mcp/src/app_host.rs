@@ -27,6 +27,9 @@ pub struct Host {
     >,
     /// 0 = idle, > 0 = active shared read/panel operations, -1 = exclusive session transition.
     operations: Arc<AtomicIsize>,
+    /// Until when new shared operations wait, so that an import gets its turn
+    /// between an agent's calls (`request_turn`).
+    turn: Mutex<Option<std::time::Instant>>,
     /// The tool that last took the exclusive fence, and when: named when
     /// another call is turned away while it holds it.
     exclusive_by: Mutex<Option<(String, std::time::Instant)>>,
@@ -274,6 +277,7 @@ impl Host {
             windows: Mutex::new(windows),
             presence: Mutex::default(),
             operations: Arc::new(AtomicIsize::new(0)),
+            turn: Mutex::new(None),
             exclusive_by: Mutex::new(None),
             deciding: Mutex::new(None),
             pending_opens: Mutex::default(),
@@ -746,16 +750,29 @@ impl Host {
         self.operations
             .compare_exchange(0, EXCLUSIVE_OPERATION, Ordering::AcqRel, Ordering::Acquire)
             .ok()
-            .map(|_| Operation {
-                counter: self.operations.clone(),
-                exclusive: true,
+            .map(|_| {
+                *self.turn.lock().unwrap() = None;
+                Operation {
+                    counter: self.operations.clone(),
+                    exclusive: true,
+                }
             })
+    }
+    /// Asks for the exclusive fence's next free moment: for `hold`, shared
+    /// operations that have not started wait (an agent's calls retry for
+    /// longer than that), while those running finish. Without it an agent
+    /// calling back to back never leaves the fence free.
+    pub fn request_turn(&self, hold: std::time::Duration) {
+        *self.turn.lock().unwrap() = Some(std::time::Instant::now() + hold);
     }
     /// Shared fence for non-transition MCP tools (reads, panel inspection,
     /// captures, extension publishes). Unlimited shared callers can run
     /// concurrently, while exclusive session transitions (open/close/import)
     /// still fence them out cleanly.
     pub fn try_shared_operation(&self) -> Option<Operation> {
+        if self.turn.lock().unwrap().is_some_and(|until| std::time::Instant::now() < until) {
+            return None;
+        }
         let mut current = self.operations.load(Ordering::Acquire);
         loop {
             if current < 0 {

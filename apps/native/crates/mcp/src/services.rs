@@ -116,9 +116,15 @@ pub struct VideoOptions {
     pub target_megabytes: Option<f64>,
     /// A still (png, jpeg): the composition time it shows.
     pub at: Option<f64>,
+    /// Only these seconds of the composition (`start`, `end`).
+    pub span: Option<(f64, f64)>,
+    /// Only these layers: every other one is left out of the file.
+    pub layers: Vec<String>,
 }
 /// Sound-only export formats.
 pub const AUDIO_FORMATS: [&str; 3] = ["wav", "m4a", "mp3"];
+/// Formats that can leave the background out (`alpha`).
+const ALPHA_FORMATS: [&str; 4] = ["prores", "png", "png-sequence", "gif"];
 /// The Export sheet's options an agent gives under the sheet's own names.
 pub const SHEET_OPTIONS: [&str; 15] = [
     "profile",
@@ -152,10 +158,12 @@ impl VideoOptions {
             return Err(Error::invalid("at is the time of a still: pass format png or jpeg."));
         }
         let alpha = a["alpha"].as_bool().unwrap_or(false);
-        if alpha && format != "prores" {
-            return Err(Error::invalid("Transparent video requires ProRes."));
+        if alpha && !ALPHA_FORMATS.contains(&format.as_str()) {
+            return Err(Error::invalid(
+                "Transparent video requires ProRes. Pictures can be transparent as png, png-sequence or gif.",
+            ));
         }
-        if alpha && !a["profile"].as_str().unwrap_or("4444").starts_with("4444") {
+        if alpha && format == "prores" && !a["profile"].as_str().unwrap_or("4444").starts_with("4444") {
             return Err(Error::invalid(
                 "Transparent video requires ProRes 4444 or 4444 XQ.",
             ));
@@ -174,6 +182,24 @@ impl VideoOptions {
                 "A custom size takes scale \"custom\" with both width and height.",
             ));
         }
+        let span = match (a["start"].as_f64(), a["end"].as_f64()) {
+            (None, None) => None,
+            (Some(start), Some(end)) if start >= 0. && end > start => Some((start, end)),
+            _ => {
+                return Err(Error::invalid(
+                    "A part of the composition takes both start and end, in seconds, end after start.",
+                ));
+            }
+        };
+        if span.is_some() && matches!(format.as_str(), "png" | "jpeg") {
+            return Err(Error::invalid("A still takes at, not start and end. For every frame of a part, use png-sequence."));
+        }
+        let layers: Vec<String> = a["layers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
         let studio_render_scale = a
             .get("studioRenderScale")
             .map(|v| {
@@ -203,6 +229,8 @@ impl VideoOptions {
             bitrate_kbps: a["bitrateKbps"].as_f64().filter(|v| *v > 0.).map(|v| v.round() as u32),
             target_megabytes: a["targetMegabytes"].as_f64().filter(|v| *v > 0.),
             at: a["at"].as_f64().filter(|v| v.is_finite() && *v >= 0.),
+            span,
+            layers,
         })
     }
 }
@@ -217,6 +245,8 @@ pub struct VideoExportRequest {
     /// Explicit isolated destination. Host must use atomic no-clobber publish,
     /// originals-only media (unless separately authorized), and reap its child.
     pub directory: PathBuf,
+    /// Who asked, as Background Tasks shows it after the file's name.
+    pub by: String,
 }
 /// Runs on the MCP worker, never the UI thread. Video adapters own child
 /// cancellation/draining. Caption export is pure text and needs no subprocess.
@@ -807,6 +837,8 @@ pub fn delivered(
 /// name can't hold — a slash, a colon, control characters, a leading dot —
 /// becomes "_"), unless a file of that name is there and `replace` is off:
 /// then the name with a fresh suffix, so nothing already there is replaced.
+///
+/// An empty `extension` names a folder (an image sequence's).
 pub fn export_file_name(directory: &std::path::Path, name: &str, extension: &str, replace: bool) -> String {
     let cleaned: String = name
         .trim()
@@ -818,13 +850,14 @@ pub fn export_file_name(directory: &std::path::Path, name: &str, extension: &str
     if stem.is_empty() {
         stem = "Untitled".into();
     }
-    let exact = format!("{stem}.{extension}");
+    let dot = if extension.is_empty() { "" } else { "." };
+    let exact = format!("{stem}{dot}{extension}");
     if replace || !directory.join(&exact).exists() {
         return exact;
     }
     let mut n = 2;
     loop {
-        let next = format!("{stem} {n}.{extension}");
+        let next = format!("{stem} {n}{dot}{extension}");
         if !directory.join(&next).exists() {
             return next;
         }
@@ -974,10 +1007,22 @@ pub(crate) fn run_video(child: &dyn ExportChild, request: &VideoExportRequest) -
     let path = &delivered.path;
     let canonical = std::fs::canonicalize(&path)?;
     let directory = std::fs::canonicalize(&request.directory)?;
-    if !canonical.starts_with(directory)
-        || !std::fs::metadata(&canonical)?.is_file()
-        || std::fs::metadata(&canonical)?.len() == 0
-    {
+    // An image sequence is a folder of its frames; everything else one file.
+    let sequence = request.options.format == "png-sequence";
+    let (bytes, files) = if sequence {
+        let mut total = (0, 0);
+        for entry in std::fs::read_dir(&canonical)? {
+            let meta = entry?.metadata()?;
+            if meta.is_file() {
+                total = (total.0 + meta.len(), total.1 + 1);
+            }
+        }
+        total
+    } else {
+        let meta = std::fs::metadata(&canonical)?;
+        (if meta.is_file() { meta.len() } else { 0 }, 1)
+    };
+    if !canonical.starts_with(directory) || bytes == 0 {
         return Err(Error::invalid(
             "Export produced no saved file in the explicit export directory.",
         ));
@@ -998,7 +1043,9 @@ pub(crate) fn run_video(child: &dyn ExportChild, request: &VideoExportRequest) -
     }
     // What the file is: its codec, size and data rate (w244: an agent
     // couldn't say what it delivered).
-    let bytes = std::fs::metadata(&canonical)?.len();
+    if sequence {
+        result["files"] = json!(files);
+    }
     result["bytes"] = json!(bytes);
     result["megabytes"] = json!((bytes as f64 / 1e4).round() / 100.);
     if let Some(codec) = &delivered.codec {

@@ -53,7 +53,7 @@ impl Default for ScriptLimits {
             heap_bytes: 128 * MIB,
             output_bytes: OUTPUT_BYTES,
             max_calls: 2000,
-            max_source_bytes: 64 * 1024,
+            max_source_bytes: SOURCE_BYTES,
             external_bytes: 64 * MIB,
             clock: None,
         }
@@ -435,9 +435,13 @@ struct Guard {
 const WATCH: Duration = Duration::from_millis(5);
 /// The deepest bracket nesting a script may have, and the compiler's stack:
 /// measured to hold this nesting and every bracket-free chain (`!!…`, `a ? b
-/// : …`, `else if …`, `x => …`, `**`) a 64 KB script can write.
+/// : …`, `else if …`, `x => …`, `**`) a script can write: a KB for each byte of it.
+/// It is address space: only the pages a script reaches are memory.
 const MAX_NESTING: usize = 256;
-const SCRIPT_STACK: usize = 64 * MIB;
+const SCRIPT_STACK: usize = SOURCE_BYTES * 1024;
+/// The longest script. A whole-window interface is written in one, about
+/// 90 KB for a full editor's; refused, it would all be written again.
+pub const SOURCE_BYTES: usize = 256 * 1024;
 
 struct InternedLib {
     id: u64,
@@ -2448,7 +2452,7 @@ mod tests {
             .spawn(|| {
                 let parens = format!("return {}1{};", "(".repeat(30_000), ")".repeat(30_000));
                 let (deep, _) = go(&parens, &ScriptLimits::default());
-                let nots = format!("return {}1;", "!".repeat(60_000));
+                let nots = format!("return {}1;", "!".repeat(SOURCE_BYTES - 100));
                 let (chain, _) = go(&nots, &ScriptLimits::default());
                 let fine = format!("return {}1;", "!".repeat(2000));
                 let (fine, _) = go(&fine, &ScriptLimits::default());
@@ -2474,10 +2478,10 @@ mod tests {
         assert_eq!(result.3.as_deref(), Some("true"));
         // Brackets inside strings are text, not nesting.
         assert_eq!(result.2.as_deref(), Some("1000"));
-        let long = "x".repeat(70 * 1024);
+        let long = "x".repeat(SOURCE_BYTES + 1);
         let (run, _) = go(&long, &ScriptLimits::default());
         assert!(
-            matches!(run.failure, Some(ScriptFailure::Compile(ref m)) if m.contains("longer than 64 KB"))
+            matches!(run.failure, Some(ScriptFailure::Compile(ref m)) if m.contains("longer than 256 KB"))
         );
     }
 

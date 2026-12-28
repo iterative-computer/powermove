@@ -401,6 +401,9 @@ export interface CommentRow {
   text: string;
   /** The layer it is pinned to, or "". */
   layer: string;
+  /** Where in the interface it is ("Timeline · Add Keyframe"), or "" for one
+   * on the picture. */
+  place?: string;
   /** The composition it is in when that is not the open one, or "". */
   composition: string;
   replies: number;

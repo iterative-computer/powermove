@@ -43,6 +43,7 @@ mod entry;
 mod effect_lab;
 mod error_log;
 mod export_coordinator;
+mod extension_exports;
 mod render_queue;
 mod expression_sheet;
 mod extension_authoring;
@@ -67,16 +68,20 @@ mod generated_panel;
 mod comment_attach;
 mod comment_controls;
 mod comment_recording;
+mod comment_layer;
 mod comments;
 mod gizmo;
 mod gizmo_layer;
 #[cfg(all(test, target_os = "macos"))]
 mod gpui_memory_tests;
 mod infinite_drag;
+mod interface_library;
 mod interface_motion;
 mod interpret_sheet;
 mod interaction_work;
 mod keyframe_sheets;
+mod panel_slot;
+mod picture_slot;
 mod poster;
 mod preview;
 
