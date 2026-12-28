@@ -1205,6 +1205,15 @@ define_class!(
                 OPEN_MENU.with(|m| m.borrow_mut().take());
             }
         }
+        #[unsafe(method(backToProject:))]
+        fn back_to_project(&self, _: &NSButton) {
+            self.send(Command { name: "leaveHome".into(), args: vec![], token: None });
+        }
+        #[unsafe(method(closeHomeProject:))]
+        fn close_home_project(&self, _: &NSButton) {
+            // Close the document through the normal save guard, keeping Home open.
+            self.send(Command { name: "closeProject".into(), args: vec![], token: None });
+        }
         /// A project tab in the toolbar: its window comes forward in the group.
         #[unsafe(method(selectTab:))]
         fn select_tab(&self, sender: &AnyObject) {
@@ -3684,6 +3693,18 @@ define_class!(
     struct PMFlatToolbarButton;
 
     impl PMFlatToolbarButton {
+        // The icon, label and chevron only draw the button. Clicks on their
+        // ink must reach the same tracking code as clicks on the padding.
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> *mut NSView {
+            let hit: *mut NSView = unsafe { msg_send![super(self), hitTest: point] };
+            if hit.is_null() {
+                hit
+            } else {
+                std::ptr::from_ref::<NSView>(self).cast_mut()
+            }
+        }
+
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
@@ -8640,9 +8661,8 @@ pub struct Host {
     tabs: Retained<NSView>,
     tabs_width: Retained<NSLayoutConstraint>,
     /// The tabs last drawn and the room they were laid out in.
-    /// What the strip last drew: its tabs and pages, its room, and which tabs
-    /// carried the attention mark (a mark alone redraws it).
-    tabs_shown: RefCell<(Vec<Tab>, f64, Vec<isize>)>,
+    /// The attention marks and Home's return destination can change independently.
+    tabs_shown: RefCell<(Vec<Tab>, f64, Vec<isize>, Option<String>)>,
     /// The Home button, project name and project menu settings
     /// (`chrome.toolbar` home / projectTitle / projectMenu).
     title_override: RefCell<crate::control_plane::ToolbarOverride>,
@@ -9696,9 +9716,18 @@ impl Host {
     /// The window shows no project (Home alone): titled Home, and never a
     /// project tab. A project's own metadata (`set_document_metadata`) ends it.
     pub fn set_home_title(&self) {
+        let own = self.window.windowNumber();
+        if HOME_WINDOWS.with(|h| h.borrow().contains(&own)) {
+            return;
+        }
         self.set_document_metadata("Home", "", false, None);
-        HOME_WINDOWS.with(|h| h.borrow_mut().insert(self.window.windowNumber()));
+        HOME_WINDOWS.with(|h| h.borrow_mut().insert(own));
         self.sync_tabs();
+        for tab in tab_windows(&self.window) {
+            if tab.windowNumber() != own {
+                route(tab.windowNumber(), "syncTabs".into());
+            }
+        }
     }
     /// The project name the window shows, if it shows one (not Home, nor
     /// the untitled window before a project).
@@ -9771,11 +9800,82 @@ impl Host {
     /// The bar's leading strip, by the "Open projects in" setting: project
     /// tabs (`sync_tab_strip`) or the one project's name (`sync_project_bar`).
     pub fn sync_tabs(&self) {
+        // Use the window's actual document state. A project can itself be
+        // called "Home" or "Untitled", and a page can be showing over Home.
+        let back = (self.home.get()
+            && self.pages.borrow().1.is_none()
+            && self.title_override.borrow().home.as_ref().and_then(|h| h.visible) != Some(false)
+            && !HOME_WINDOWS.with(|h| h.borrow().contains(&self.window.windowNumber())))
+            .then(|| self.document.borrow().0.clone());
         if crate::tabs_mode() {
-            self.sync_tab_strip()
+            self.sync_tab_strip(back)
         } else {
-            self.sync_project_bar()
+            self.sync_project_bar(back)
         }
+    }
+    /// Keep the return target at the same leading edge as Home, outside
+    /// the scrolling tabs. Close is a separate, always visible hit target.
+    fn mount_home_controls(&self, project: Option<&str>, home_hidden: bool) -> f64 {
+        if home_hidden {
+            return -TAB_GAP;
+        }
+        let mtm = self.window.mtm();
+        let t = &self.tokens;
+        let height = f64::from(t.metrics.control);
+        let holder = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+        let width = if let Some(name) = project {
+            let style = ResolvedControlStyle {
+                fill: Some(t.colors.accent_wash),
+                text_color: Some(t.colors.accent_text),
+                hover_fill: Some(t.colors.hover),
+                active_fill: Some(t.colors.fill_strong),
+                font_weight: Some(600.),
+                ..ResolvedControlStyle::unmodified(t)
+            };
+            let back = PMFlatToolbarButton::new(mtm, t, &style);
+            let label = format!("Back to {name}");
+            back.setImage(Some(&toolbar_symbol("chevron.left", "Back", t)));
+            back.setImagePosition(NSCellImagePosition::ImageLeading);
+            back.setTitle(&NSString::from_str(&format!("{label}   Esc")));
+            back.ivars()
+                .label_field
+                .setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+            back.set_fixed_width(back.frame().size.width.min(TAB_MAX + height));
+            back.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.backToProject")));
+            back.setAccessibilityLabel(Some(&NSString::from_str(&label)));
+            back.setToolTip(Some(&NSString::from_str(&format!("{label} (Esc)"))));
+            let close = PMFlatToolbarButton::new(
+                mtm,
+                t,
+                &ResolvedControlStyle {
+                    text_color: Some(t.colors.muted),
+                    active_fill: Some(t.colors.fill_strong),
+                    ..ResolvedControlStyle::unmodified(t)
+                },
+            );
+            close.setImage(Some(&toolbar_symbol("xmark", "Close Project", t)));
+            close.setFrameOrigin(NSPoint::new(back.frame().size.width + TAB_GAP, 0.));
+            close.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.closeProject")));
+            let close_label = NSString::from_str(&format!("Close Project “{name}”"));
+            close.setAccessibilityLabel(Some(&close_label));
+            close.setToolTip(Some(&close_label));
+            unsafe {
+                back.setTarget(Some(&self._target));
+                back.setAction(Some(sel!(backToProject:)));
+                close.setTarget(Some(&self._target));
+                close.setAction(Some(sel!(closeHomeProject:)));
+            }
+            holder.addSubview(&back);
+            holder.addSubview(&close);
+            close.frame().origin.x + close.frame().size.width
+        } else {
+            let home = &self._delegate.ivars().home;
+            holder.addSubview(home);
+            home.frame().size.width
+        };
+        holder.setFrameSize(NSSize::new(width, height));
+        self.tabs.addSubview(&holder);
+        width
     }
     /// In Tabs mode, the toolbar's tabs are the windows of this
     /// window's tab group (a lone window is one tab), then New Project.
@@ -9783,7 +9883,7 @@ impl Host {
     /// tab is selected, closed and moved to its own window exactly as before.
     /// Rebuilt only when the group, a title, an edited state or the selection
     /// changes.
-    fn sync_tab_strip(&self) {
+    fn sync_tab_strip(&self, back: Option<String>) {
         let own = self.window.windowNumber();
         let group = tab_windows(&self.window);
         // Every tab's open pages, this window's first: Settings or the Store
@@ -9891,7 +9991,7 @@ impl Host {
             file: None,
         }));
         let marks = attention_marks(&marked);
-        if *self.tabs_shown.borrow() == (marked.clone(), room, marks.clone()) {
+        if *self.tabs_shown.borrow() == (marked.clone(), room, marks.clone(), back.clone()) {
             if let Some(scroll) = TabScroll::find(&self.tabs) {
                 scroll.restore(strip_group, false);
             }
@@ -9938,10 +10038,14 @@ impl Host {
             self.tabs.addSubview(&view);
             view
         };
-        // Home, the strip's first cell: a quiet glyph.
-        if !home_hidden {
-            holder(0., home_width).addSubview(&self._delegate.ivars().home);
-        }
+        let home_width = self.mount_home_controls(back.as_deref(), home_hidden);
+        // A lone tab would repeat the return button. Keep a multi-tab group
+        // intact so every drag index still maps to its AppKit window.
+        let tabs = if back.is_some() && tabs.len() == 1 && tabs[0].window == own {
+            Vec::new()
+        } else {
+            tabs
+        };
         // A title in one size and weight whatever its state, so a tab is as
         // wide showing as not. A label keeps `LABEL_PAD` clear inside each
         // end of its frame.
@@ -10273,13 +10377,13 @@ impl Host {
         add.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.newProject")));
         tool(&add, x);
         self.tabs_width.setConstant(x + height);
-        *self.tabs_shown.borrow_mut() = (marked, room, marks);
+        *self.tabs_shown.borrow_mut() = (marked, room, marks, back);
     }
     /// The bar's leading strip: Home, then the name of what the window shows
     /// (Separate windows: one project per window): the project with its menu and its
     /// state under it, or a page's name. Rebuilt only when the name, the
     /// state, Recent or the room beside the tools change.
-    fn sync_project_bar(&self) {
+    fn sync_project_bar(&self, back: Option<String>) {
         let own = self.window.windowNumber();
         let group = tab_windows(&self.window);
         if group.len() > 1 {
@@ -10363,8 +10467,8 @@ impl Host {
         // One project per window, no tabs (owner decision, 2026-11-14): the
         // bar names what the window shows. The project, with its state
         // (“Edited”, “Saving…”) under it and one menu for every project job;
-        // a page (Settings, the Store) by its own name; nothing on Home,
-        // whose button is lit.
+        // a page (Settings, the Store) by its own name. Home's leading
+        // controls already name the project, if any.
         let page = pages.1.and_then(|i| pages.0.get(i)).map(|(_, t)| t.clone());
         let project = tabs
             .iter()
@@ -10407,7 +10511,7 @@ impl Host {
             file: None,
         }));
         let marks = attention_marks(&marked);
-        if *self.tabs_shown.borrow() == (marked.clone(), room, marks.clone()) {
+        if *self.tabs_shown.borrow() == (marked.clone(), room, marks.clone(), back.clone()) {
             return;
         }
         for view in self.tabs.subviews().to_vec() {
@@ -10434,10 +10538,7 @@ impl Host {
             self.tabs.addSubview(&view);
             view
         };
-        // Home, the strip's first cell: a quiet glyph.
-        if !home_hidden {
-            holder(0., home_width).addSubview(&self._delegate.ivars().home);
-        }
+        let home_width = self.mount_home_controls(back.as_deref(), home_hidden);
         let mut x = home_width + TAB_GAP;
         if let Some((name, sub, menu)) = title {
             let agent = name.starts_with("● ");
@@ -10589,7 +10690,7 @@ impl Host {
             x += width + TAB_GAP;
         }
         self.tabs_width.setConstant(x);
-        *self.tabs_shown.borrow_mut() = (marked, room, marks);
+        *self.tabs_shown.borrow_mut() = (marked, room, marks, back);
         if self.is_fullscreen() {
             style_fullscreen_toolbar(&self.window, &self.tabs, &self.tokens, true);
         }

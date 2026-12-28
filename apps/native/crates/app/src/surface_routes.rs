@@ -956,6 +956,11 @@ impl Controller {
             let _ = wake.try_send(());
         }
         self.home_visible = shown;
+        // Close Project can finish while Home is already visible. Retire the
+        // project from the strip even when there is no new appearance.
+        if shown && self.session.is_none() {
+            self.host.borrow().set_home_title();
+        }
         self.host.borrow().set_home(shown);
         if !shown {
             return None;
@@ -1013,10 +1018,6 @@ impl Controller {
         if appeared {
             let focus = library.read(cx).focus_handle();
             window.focus(&focus, cx);
-            // A window with no project is Home (its tab's name too).
-            if self.session.is_none() {
-                self.host.borrow().set_home_title();
-            }
         }
         Some(library.into_any_element())
     }
