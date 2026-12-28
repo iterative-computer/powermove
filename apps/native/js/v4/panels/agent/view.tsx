@@ -2959,8 +2959,7 @@ function Trail({
           s={s}
           send={send}
           local={local}
-          live={running && i === rows.length - 1}
-          aside={r.kind === "text" && rows.slice(i + 1).some((later) => later.kind === "tools")}
+          live={running && i === rows.length - 1 && r.kind === "tools" && r.status === "running"}
         />
       ))}
     </div>
@@ -2972,7 +2971,6 @@ function Step({
   send,
   local,
   live,
-  aside = false,
   only,
 }: {
   key?: string | number;
@@ -2981,9 +2979,6 @@ function Step({
   send: Send;
   local: Local;
   live: boolean;
-  /** Words between the turn's steps ("Clip 4 is fine; moving on."): a note
-   * in the steps' voice, quieter than the reply. */
-  aside?: boolean;
   /** Which of a run of tool calls to show (a running turn's latest). */
   only?: Set<number>;
 }) {
@@ -2996,7 +2991,7 @@ function Step({
           metadata={{ rowId: r.key }}
         >
           <div style={{ ...column, gap: t("metrics.text_padding") }}>
-            <QuoteSource id={r.row.id} text={r.text} {...(aside ? { style: quiet } : {})} />
+            <QuoteSource id={r.row.id} text={r.text} />
             <ReplyCards
               value={r.row.value as Obj}
               rowId={r.row.id}
@@ -3049,8 +3044,7 @@ function Chevron({ open }: { open: boolean }) {
   );
 }
 /** A run of tool calls: what they did, counted ("Ran 3 commands · edited 2
- * files · 1 failed"); open, a row each. While the turn works the group is
- * open and its newest row runs; done, it folds to its summary. */
+ * files · 1 failed"). Opening the summary reveals individual calls. */
 function Tools({
   r,
   send,
@@ -3136,19 +3130,23 @@ function Tools({
         }}
       >
         <div style={glyphColumn}>
-          <Chevron open={open} />
+          <div
+            metadata={{ symbol: FAMILY_SYMBOL[r.details[0]?.family ?? "tool"] }}
+            style={{ color: t("colors.muted"), symbolSize: t("metrics.symbol_inline") }}
+          />
         </div>
         <text
           style={{
-            ...quiet,
+            ...faint,
             ...shrink,
             whiteSpace: "nowrap",
             textOverflow: "ellipsis",
-            color: t("colors.secondary"),
+            paddingRight: t("metrics.gap"),
           }}
         >
           {heading}
         </text>
+        <Chevron open={open} />
         <div style={{ flexGrow: 1 }} />
         {word && (
           <text
@@ -3217,9 +3215,7 @@ function ToolLine({
         ? "circle.dashed"
         : failed
           ? "exclamationmark.circle"
-          : thought
-            ? FAMILY_SYMBOL[d.family]
-            : "checkmark";
+          : FAMILY_SYMBOL[d.family];
   const exit = failed && !recovered && d.exitCode !== undefined && d.exitCode !== 0
     ? `exit ${d.exitCode}`
     : "";
@@ -3252,16 +3248,8 @@ function ToolLine({
       </div>
       <text
         style={{
-          ...quiet,
-          color: t(
-            recovered
-              ? "colors.faint"
-              : failed
-                ? "colors.muted"
-                : running
-                  ? "colors.text"
-                  : "colors.secondary",
-          ),
+          ...faint,
+          ...(recovered ? { color: t("colors.faint") } : {}),
           flexShrink: 0,
           paddingRight: t("space.xs"),
         }}
@@ -3273,9 +3261,7 @@ function ToolLine({
           {...(code ? { "data-pm-variant": "code" } : {})}
           style={{
             ...(code ? codeText : faint),
-            ...(failed
-              ? { color: t(recovered ? "colors.faint" : "colors.muted") }
-              : {}),
+            color: t(recovered ? "colors.faint" : "colors.muted"),
             ...shrink,
             whiteSpace: "nowrap",
             textOverflow: code && d.family !== "run" ? "middle" : "ellipsis",
@@ -3866,7 +3852,7 @@ function Conversation({
             </div>
             <text
               style={{
-                ...quiet,
+                ...faint,
                 flexShrink: 0,
                 fontVariantNumeric: "tabular-nums",
               }}
@@ -3905,10 +3891,10 @@ function Conversation({
                   {item(part.message, e.live!.unanswered.has(part.message.key))}
                 </div>
               ) : part.row.kind === "tools" ? (
-                <Step key={part.row.key} r={part.row} s={s} send={send} local={local} live only={part.only} />
+                <Step key={part.row.key} r={part.row} s={s} send={send} local={local} live={!!part.only} only={part.only} />
               ) : (
-                <div key={part.row.key} style={{ ...column, paddingTop: t("metrics.gap"), paddingBottom: t("metrics.gap") }}>
-                  <Step r={part.row} s={s} send={send} local={local} live aside={part.aside} />
+                <div key={part.row.key} style={{ ...column, paddingTop: t("metrics.inset"), paddingBottom: t("metrics.inset") }}>
+                  <Step r={part.row} s={s} send={send} local={local} live />
                 </div>
               ))}
             </div>
@@ -4142,10 +4128,8 @@ function LiveLine({
       </div>
       <text
         style={{
-          ...quiet,
+          ...faint,
           ...shrink,
-          color: t("colors.text"),
-          fontWeight: t("typography.medium_weight"),
           whiteSpace: "nowrap",
           textOverflow: "ellipsis",
         }}
