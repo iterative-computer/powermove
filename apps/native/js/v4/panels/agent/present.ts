@@ -271,7 +271,7 @@ const NAMED: Record<string, string> = {
   list_effects: "listed effects",
   list_extensions: "listed extensions",
   check_extension: "checked an extension",
-  publish_extensions: "published extensions",
+  publish_extensions: "saved to Powermove",
   fork_builtin_extension: "forked a built-in extension",
   stage_fork_rebase: "rebased an extension",
   read_docs: "read the docs",

@@ -838,7 +838,7 @@ declare namespace pm {
      *       params: [{ k: "amount", label: "Amount", def: 12, min: -100, max: 100, step: 0.5, unit: "px" }], viewportPadding: ["amount"],
      *       frag: "vec2 px = u_effectScale * u_texel; o = texture(u_tex, v_st + vec2(sin(v_st.y / px.y * 0.05) * u_amount * px.x, 0.0));" }); }` });
      *   return await pm.extensions.publish({ extensions: [{ id: "ripple-wave", action: "created", summary: "Rows swing sideways" }] });
-     * GLSL body: u_tex premultiplied input, v_st its coordinate, u_texel one pixel, u_<param> each parameter, o the output; viewportPadding names parameters that reach outside the layer. In the next script it is an effect like any other: pm.effects.add(layer, "ripple-wave", { amount: 20 }), keyframes included.
+     * GLSL body: u_tex premultiplied input, v_st its coordinate, u_texel one pixel, u_<param> each parameter, o the output; viewportPadding names parameters that reach outside the layer. Screen a colour over it: vec4 s = texture(u_tex, v_st); o = vec4(s.rgb + light * (s.a - s.rgb), s.a); a clip or picture over another is a layer above with blend: "screen". In the next script it is an effect like any other: pm.effects.add(layer, "ripple-wave", { amount: 20 }), keyframes included.
      * A panel exports view() instead (entry index.tsx, listed in the Window menu; native div, text, button, input, no DOM):
      *   import { useState } from "powermove/hooks"; let host; export function activate(ctx) { host = ctx.host; }
      *   export function view() { const turn = async (value) => { const { value: picked } = await host.query("selection"); await host.apply("Rotate", picked.layers.map((target) => ({ type: "set_property", target, path: "rotation", value }))); };

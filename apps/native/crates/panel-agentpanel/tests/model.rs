@@ -90,7 +90,7 @@ fn persisted_thread_without_access_starts_on_auto() {
 }
 
 #[test]
-fn saved_access_choices_survive_reload_and_blank_chat_reuse() {
+fn saved_access_choices_survive_reload_and_a_new_chat_starts_on_auto() {
     for (mode, access, approval) in [
         ("editor", Access::Editor, ApprovalMode::Auto),
         ("supervised", Access::Project, ApprovalMode::Supervised),
@@ -101,10 +101,18 @@ fn saved_access_choices_survive_reload_and_blank_chat_reuse() {
         let mut store = Memory::default();
         p.save(&mut store, 1).unwrap();
         let mut restored = Panel::load(&mut store, "p", "unused", 2).unwrap();
-        assert_eq!(restored.new_thread("unused", 3).unwrap(), "t");
         let settings = &restored.session("t").unwrap().settings;
         assert_eq!(settings.access, access, "{mode}");
         assert_eq!(settings.approval, approval, "{mode}");
+        // New Chat reuses the blank one, on Auto, and saves it so.
+        assert_eq!(restored.new_thread("unused", 3).unwrap(), "t");
+        restored.save(&mut store, 4).unwrap();
+        let again = Panel::load(&mut store, "p", "unused", 5).unwrap();
+        for panel in [&restored, &again] {
+            let settings = &panel.session("t").unwrap().settings;
+            assert_eq!(settings.access, Access::Project, "{mode}");
+            assert_eq!(settings.approval, ApprovalMode::Auto, "{mode}");
+        }
     }
 }
 
