@@ -213,6 +213,7 @@
     if (!item) return parts.join(" | ");
     const props = item.properties ?? [];
     const effects = item.effects ?? [];
+    const expressed = (p) => `expression ${outlineValue(p.expression)}${p.error ? ` (fails: ${p.error})` : ""}`;
     const keyed = (p) => {
       const keys = p.keyframes ?? [];
       const at = (k) => `${num3(k.compositionTime ?? k.time)}s ${outlineValue(k.value)}`;
@@ -236,14 +237,14 @@
       if (studio && !(p.keyframes ?? []).length && !p.expression && (p.value === OUTLINE_3D[p.path.replace(/^m\./, "")]
         || p.path.startsWith("camera.target") && item.content.data?.camera?.autoOrient === "off")) continue;
       if ((p.keyframes ?? []).length) changed.push(`${p.path} ${keyed(p)}`);
-      else if (p.expression) changed.push(`${p.path} expression ${outlineValue(p.expression)}`);
+      else if (p.expression) changed.push(`${p.path} ${expressed(p)}`);
       else if (p.value !== (OUTLINE_DEFAULTS[p.path] ?? 0) && p.value !== null && p.value !== undefined) changed.push(`${p.path} ${outlineValue(p.value)}`);
     }
     if (changed.length) parts.push(changed.join(", "));
     for (const e of effects) {
       const info = effectInfo(e.type);
       const set = props.filter((p) => p.path.startsWith(`${e.id}.`)).filter((p) => (p.keyframes ?? []).length || p.expression || p.value !== info?.params.find((q) => q.key === p.path.slice(e.id.length + 1))?.default)
-        .map((p) => `${p.path.slice(e.id.length + 1)} ${(p.keyframes ?? []).length ? keyed(p) : p.expression ? `expression ${outlineValue(p.expression)}` : outlineValue(p.value)}`);
+        .map((p) => `${p.path.slice(e.id.length + 1)} ${(p.keyframes ?? []).length ? keyed(p) : p.expression ? expressed(p) : outlineValue(p.value)}`);
       parts.push(`effect ${e.type} (${e.id}${e.enabled === false ? ", off" : ""})${set.length ? `: ${set.join(", ")}` : ""}`);
     }
     for (const edge of ["in", "out"]) if (item.transitions?.[edge]) parts.push(`transition ${edge} ${item.transitions[edge].type ?? ""} ${num3(item.transitions[edge].dur ?? 0)} s`);
@@ -1678,7 +1679,7 @@
       return {
         ...layer(s),
         // A list, and each property under its own path too.
-        properties: ((all) => Object.assign(all, Object.fromEntries(all.map((p) => [p.path, p]))))(props.map((p) => ({ path: p.path, value: p.value, keyframes: (p.keyframes ?? []).map((k) => ({ time: k.compositionTime ?? k.time, value: k.value })), expression: p.expression ?? null }))),
+        properties: ((all) => Object.assign(all, Object.fromEntries(all.map((p) => [p.path, p]))))(props.map((p) => ({ path: p.path, value: p.value, keyframes: (p.keyframes ?? []).map((k) => ({ time: k.compositionTime ?? k.time, value: k.value })), expression: p.expression ?? null, ...(p.error ? { error: p.error } : {}) }))),
         // Each effect's parameters as set now (w259: an agent could change
         // a look but not read what it was): keyed ones say so in `animated`.
         effects: (item.effects ?? []).map((e) => {
@@ -9700,7 +9701,12 @@
         get: async (layerId, path) => (await getLayers(layerId)).properties[path] ?? fail(`Layer "${layerId}" has no property "${path}".`),
         set: async (layerId, path, value, o = {}) =>
           void (await one({ type: "set_property", target: layerId, path, value, ...(o.time !== undefined ? { time: o.time } : {}), ...(o.mode ? { mode: o.mode } : {}), ...(o.ease !== undefined ? { ease: ease(o.ease) } : {}), ...(o.hold !== undefined ? { hold: o.hold } : {}), ...(o.preserveHandEdits !== undefined ? { preserveHandEdits: o.preserveHandEdits } : {}) })),
-        expression: async (layerId, path, expression) => void (await one({ type: "set_expression", target: layerId, path, expression })),
+        expression: async (layerId, path, expression) => {
+          await one({ type: "set_expression", target: layerId, path, expression });
+          // One that fails leaves the property as it was: say so, don't pass it off as set.
+          const { error } = (expression && (await getLayers(layerId)).properties[path]) || {};
+          if (error) fail(`The expression ${JSON.stringify(expression)} doesn't work on ${path}, which would keep its old value: ${error}`);
+        },
       },
       keyframes: {
         set: async (layerId, path, keys, o) =>

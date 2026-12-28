@@ -448,7 +448,7 @@ fn run_shell(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<O
         .stderr(Stdio::piped())
         .process_group(0);
 
-    let mut child = cmd
+    let mut child = crate::child::own_signals(&mut cmd)
         .spawn()
         .map_err(|e| format!("Failed to start shell command: {e}"))?;
     let pgid = child.id() as i32;
@@ -1425,7 +1425,7 @@ fn run_mcp(args: &Value, access: Access, loaded: &crate::user_mcp::Loaded) -> Re
             }
         }
     }
-    let mut child = cmd
+    let mut child = crate::child::own_signals(&mut cmd)
         .spawn()
         .map_err(|e| format!("Failed to start MCP server '{server_name}': {e}"))?;
     let mut stdin = child.stdin.take().ok_or("MCP server stdin unavailable")?;

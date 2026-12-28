@@ -1895,6 +1895,22 @@ impl McpSession {
             host.composition = composition;
             assert_project(session, &host, &id)?;
         }
+        // The person goes on editing while an agent runs in the app. Its media
+        // edits start from the project as it is now, as its other edits do
+        // (`defer_if_touched`): they read it fresh, and refused here they
+        // failed until the agent happened to read something. Deleting keeps
+        // the strict check: it could take a layer the agent never saw.
+        if self.agent_token.is_some()
+            && self.aero_revision.is_none()
+            && match name {
+                "import_media" | "replace_media" | "import_media_to_timeline"
+                | "update_svg_from_file" => true,
+                "manage_media" => args["operation"] != "delete",
+                _ => false,
+            }
+        {
+            refresh(session, &mut host, &id, self.writer)?;
+        }
         if ["get_project_state", "get_timeline", "list_media"].contains(&name) {
             let mut result = if name == "get_project_state" {
                 views::project_state_at(

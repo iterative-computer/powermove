@@ -343,7 +343,12 @@ declare namespace pm {
     function get(layer: LayerId, path: PropertyPath | EffectParamPath): Promise<PropertyState>;
     /** Set a property now (static) or as a keyframe at `time`. A four-number ease requires a following keyframe. Use pm.keyframes.set to create both together. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". Keyframes on unlocked layers can be edited directly, including manually adjusted camera tracks. */
     function set(layer: LayerId, path: PropertyPath | EffectParamPath, value: number | string | boolean, options?: PropertySetOptions): Promise<void>;
-    /** Drive a property with an expression (null removes it). */
+    /**
+     * Drive a property with an expression (null removes it): one JS-like formula, no statements. One that fails at the playhead (or where the layer is nearest it) throws.
+     * Names: time (composition seconds), t (the layer's own), frame, fps, value (its keyed value), idx, layer, comp, PI, Math.
+     * Functions: sin cos abs min max floor round pow sqrt…, clamp(v,lo,hi) lerp(a,b,k) linear(v,a,b,from,to) ease(…the same) wiggle(perSecond,amount) (around 0: `value + wiggle(2, 10)`) loop pingpong bounce random(seed), param("name"),
+     * sample(layerId, "position.x", t) = another layer's property, in that layer's own time: to follow a layer, `sample("${id}", "position.x", t) + 40`. For a whole move, a parent is simpler: pm.layers.set(id, { parent }).
+     */
     function expression(layer: LayerId, path: PropertyPath | EffectParamPath, expression: string | null): Promise<void>;
   }
 
@@ -740,7 +745,17 @@ declare namespace pm {
     function extrude(layer: LayerId, options?: ExtrudeOptions): Promise<{ layer: LayerId; lights: LayerId[] }>;
     /** 3D model, light and camera layers with geometry and materials. */
     function get(): Promise<JsonObject>;
-    /** Create and edit 3D model, light and camera layers (the edit_3d operations). */
+    /**
+     * Create and edit 3D model, light and camera layers (the edit_3d operations). An update (`update_object`, `update_light`, `set_camera`, `set_environment`) takes its settings in `patch`: `{ operation: "set_camera", target, patch: { p: { x, y, z, targetX, targetY, targetZ, fov } } }`.
+     * Studio lighting, where a glossy model shows what it reflects:
+     * - `{ operation: "set_world", world: { mode: "sky", preset: "studio", p: { visible: false, intensity: 0.5, rotation: 30 } } }`: soft boxes all around, unseen but reflected. Other presets are skies: clear-noon golden-hour overcast blue-hour night. mode "none" turns it off.
+     * - `{ operation: "light_highlight", at: [x,y,z], normal: [x,y,z], size, intensity, distance, color, name }`: a soft box placed so its reflection lands on that point of the surface as the camera sees it now.
+     * - `{ operation: "light_preset", target: modelId, preset: "rim_left" | "rim_right" | "top" | "edge_card" | "strip", intensity, temperature (K) or color, name }`: placed for the present camera.
+     * - `{ operation: "aim_light", target: lightId, at: [x,y,z] }`; `{ operation: "soften", target: lightId, amount: 1.5 }` scales a soft box: a bigger one is softer; for a thin streak set its light.width and light.height.
+     * - `{ operation: "auto_studio", target: modelId }`: camera, floor and three soft boxes to start from. It moves the camera. `{ operation: "set_studio", on: false }` takes the floor away.
+     * - `{ operation: "apply_material", target: modelId, preset }`: anodized brushed polished gold glass frosted lacquer soft-touch ceramic rubber screen.
+     * An area light is `{ operation: "add_light", light: { type: "area", p: { x, y, z, targetX, targetY, targetZ, width, height, intensity, color } } }`. pm.layers.set(lightId, { parent: cameraId }) makes it travel with the camera, so highlights stay put from every angle; its position and target are then measured from the camera. pm.layers.set(lightId, { start, duration }) gives a shot its own light.
+     */
     function edit(args: ToolArgs["edit_3d"]): Promise<JsonObject>;
   }
 
@@ -1343,7 +1358,7 @@ type ClipType = "video" | "audio";
 type ClipFilter = (LayerFilter & { type: ClipType | readonly ClipType[] }) | (LayerFilter & { clips: true });
 /** A clip: a video or audio layer playing media, where it plays in it always known. */
 interface ClipLayer extends Layer { type: ClipType; asset: MediaId; sourceIn: Seconds; sourceOut: Seconds; speed: number }
-interface PropertyState { path: string; value: Json; keyframes: { time: Seconds; value: Json }[]; expression: string | null }
+interface PropertyState { path: string; value: Json; keyframes: { time: Seconds; value: Json }[]; expression: string | null; /** why the expression fails at the playhead: the property keeps its keyed value */ error?: string }
 /** pm.fonts.measure. */
 interface TextSize { width: number; height: number; lines: number; ascent: number; descent: number; lineHeight: number; font: string; size: number }
 /** Composition pixels, from the frame's top-left. */
