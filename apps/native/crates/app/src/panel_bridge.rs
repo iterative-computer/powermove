@@ -5046,6 +5046,7 @@ pub(crate) fn begin_agent_interface(ctrl: &mut Controller, cx: &mut Context<Cont
         editor.update(cx, |e, _| {
             e.interface_title = None;
             e.interface_origin = None;
+            e.interface_picture = None;
         });
     } else if editor.read(cx).interface_origin.is_some() {
         editor.update(cx, |e, _| e.interface_origin = None);
@@ -5081,7 +5082,8 @@ impl Controller {
         let state = self.kernel.state();
         let name = |id: &str| state.extensions.get(id).and_then(pm_builtins::extension_name);
         if let Some(name) = window.as_str().and_then(name) {
-            return name;
+            // The panel is the window; the interface is what it shows.
+            return name.strip_suffix(" Window").map(str::to_owned).unwrap_or(name);
         }
         let names: Vec<String> = extensions.as_array().into_iter().flatten()
             .filter_map(|id| name(id.as_str()?)).collect();
@@ -5101,8 +5103,9 @@ impl Controller {
             .collect()
     }
 
-    /// Settings' list of interfaces: the window's own card by its name, then
-    /// every other one the person has, each with the project it was made in.
+    /// Settings' list of interfaces, a card each (`interface_library`): the
+    /// window's own by its name and every other one the person has, each with
+    /// the project it was made in.
     pub(crate) fn listed_interfaces(&mut self, mut fact: Value) -> Value {
         use pm_shell::interface_mod::{InterfaceShelf, place};
         if !fact.is_object() {
@@ -5113,7 +5116,7 @@ impl Controller {
             let shelf = InterfaceShelf::beside(&self.profile.join("session.json"));
             let shelved = shelf.all();
             let projects = if shelved.is_empty() { HashMap::new() } else { self.project_names() };
-            let rows = shelved.into_iter().map(|(at, ShelvedInterface { saved, .. })| {
+            let rows = shelved.into_iter().map(|(at, ShelvedInterface { saved, on })| {
                 let project = place::project(&at).and_then(|id| projects.get(&id).cloned())
                     .or_else(|| saved["madeIn"].as_str().map(str::to_owned));
                 let made = match &project {
@@ -5125,9 +5128,12 @@ impl Controller {
                     &saved["title"], &saved["state"]["plane"]["chrome"]["window"]["panel"],
                     &saved["extensions"], project.as_deref(),
                 );
+                let since = shelf.since(&at).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
                 json!({
                     "id": format!("{SHELVED}{at}"), "name": name, "subtitle": made, "kind": "chrome",
-                    "enabled": false, "place": at, "origin": saved["origin"],
+                    "enabled": false, "place": at, "origin": saved["origin"], "project": project,
+                    "picture": saved["picture"], "since": since.map(|t| t.as_secs()), "used": on,
+                    "unnamed": project.is_some_and(|project| name == format!("{project} interface")),
                 })
             }).collect();
             self.builtins.shelved_interfaces = (changes, rows);
@@ -5138,7 +5144,8 @@ impl Controller {
         // Made in this project, and every other one has a copy.
         let copied = own.is_some() && self.builtins.shelved_interfaces.1.iter()
             .any(|row| row["place"] == place::EVERYWHERE && row["origin"].as_str() == own.as_deref());
-        if let Some(card) = fact["mods"].as_array_mut().and_then(|mods| mods.first_mut()) {
+        let mut named = None;
+        if let Some(card) = pm_shell::interface_mod::own_card(&mut fact) {
             let drawn: std::collections::BTreeSet<&str> = card["extensions"].as_array().into_iter().flatten()
                 .filter_map(Value::as_str)
                 .chain(self.extensions.panel_replacements.values().map(String::as_str)).collect();
@@ -5156,10 +5163,18 @@ impl Controller {
                 _ if everywhere => "Off".to_owned(),
                 _ => "Off in this project".to_owned(),
             });
-            if card["enabled"] == true {
-                fact["activeName"] = json!(name);
-            }
-            fact["mods"][0]["name"] = json!(name);
+            card["unnamed"] = json!(project.as_ref().is_some_and(|project| name == format!("{project} interface")));
+            card["project"] = match card["origin"].as_str() {
+                Some(origin) => self.builtins.shelved_interfaces.1.iter()
+                    .find(|row| row["place"] == origin).map(|row| row["project"].clone()).unwrap_or_default(),
+                None if own.is_some() && card["place"].as_str() == own.as_deref() => json!(project),
+                None => Value::Null,
+            };
+            named = (card["enabled"] == true).then(|| name.clone());
+            card["name"] = json!(name);
+        }
+        if let Some(name) = named {
+            fact["activeName"] = json!(name);
         }
         let mut rows = Vec::new();
         for row in &self.builtins.shelved_interfaces.1 {
@@ -5178,6 +5193,7 @@ impl Controller {
         if let Some(mods) = fact["mods"].as_array_mut() {
             mods.extend(rows);
         }
+        self.interface_cards(&mut fact);
         fact
     }
 
@@ -5189,7 +5205,7 @@ impl Controller {
 
 /// A Settings card of an interface that is not the window's: its place on the
 /// shelf follows.
-const SHELVED: &str = "mod.shelf:";
+pub(crate) const SHELVED: &str = "mod.shelf:";
 
 /// Settings' list of interfaces, as an agent reads it.
 fn saved_interfaces(c: &Entity<Controller>, cx: &mut App) -> Value {
@@ -5217,16 +5233,22 @@ fn use_saved_interface(c: &Entity<Controller>, editor: &Entity<Editor>, args: &V
         return Err(Error::invalid(format!("No saved interface is called \"{wanted}\". Saved: {}.",
             if names.is_empty() { "none".into() } else { names.join(", ") })));
     };
-    let id = row["id"].as_str().unwrap_or_default();
-    let everywhere = args["allProjects"] != false;
+    use_interface(c, editor, row["id"].as_str().unwrap_or_default(), row["on"] == true, args["allProjects"].as_bool(), cx)
+}
+
+/// Shows the interface `id` of Settings' list in every project, or in the
+/// open one alone. Not said which (`everywhere`), the window's own (`on` or
+/// off now) stays where it is used and another one is for every project.
+pub(crate) fn use_interface(
+    c: &Entity<Controller>, editor: &Entity<Editor>, id: &str, on: bool, everywhere: Option<bool>, cx: &mut App,
+) -> Result<()> {
     if let Some(at) = id.strip_prefix(SHELVED) {
-        return show_shelved(c, editor, at, everywhere, cx);
+        return show_shelved(c, editor, at, everywhere != Some(false), cx);
     }
-    if row["on"] != true {
+    if !on {
         toggle_interface_mod_live(c, editor, id, true, cx)?;
     }
-    // Asked for nothing about where, one that is on stays where it is.
-    match args["allProjects"].as_bool() {
+    match everywhere {
         Some(everywhere) if editor.read(cx).open_project.is_some() => use_interface_everywhere(c, editor, everywhere, cx),
         _ => Ok(()),
     }
@@ -5413,6 +5435,7 @@ fn kept_interface(
 fn sign_interface(ctrl: &Controller, e: &Editor, saved: &mut Value) {
     saved["title"] = json!(e.interface_title);
     saved["origin"] = json!(e.interface_origin);
+    saved["picture"] = json!(e.interface_picture);
     if ctrl.published.is_some() {
         saved["madeIn"] = json!(ctrl.project_name());
     }
@@ -5657,7 +5680,7 @@ fn other_windows_follow(c: &Entity<Controller>, editor: &Entity<Editor>, cx: &mu
 }
 
 /// The app's other windows and their shells.
-fn other_windows(c: &Entity<Controller>, cx: &App) -> Vec<(Entity<Controller>, Entity<Editor>)> {
+pub(crate) fn other_windows(c: &Entity<Controller>, cx: &App) -> Vec<(Entity<Controller>, Entity<Editor>)> {
     let Some(windows) = c.read(cx).bridge_windows.clone() else { return vec![]; };
     windows.borrow().list.iter()
         .filter_map(|(other, _)| other.upgrade())
@@ -5733,6 +5756,9 @@ pub(crate) fn refresh_interface_mod(ctrl: &mut Controller, cx: &mut Context<Cont
     }
     let fact = ctrl.listed_interfaces(fact);
     if ctrl.builtins.interface_mods != fact {
+        if crate::interface_library::looks_changed(&ctrl.builtins.interface_mods, &fact) {
+            ctrl.picture_interface(crate::interface_library::SETTLED, cx);
+        }
         ctrl.builtins.interface_mods = fact;
         cx.notify();
     }
@@ -6021,6 +6047,7 @@ fn switch_interface_mod(
                 let was = e.suspended_mods.remove(id).unwrap_or_default();
                 e.interface_title = was["title"].as_str().map(str::to_owned);
                 e.interface_origin = was["origin"].as_str().map(str::to_owned);
+                e.interface_picture = was["picture"].as_str().map(str::to_owned);
             }
         }
         e.persist_interface_mod();

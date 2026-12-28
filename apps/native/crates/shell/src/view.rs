@@ -312,6 +312,8 @@ pub struct Editor {
     pub interface_title: Option<String>,
     /// The interface it is a copy of (`PersistedInterfaceMod::origin`).
     pub interface_origin: Option<String>,
+    /// Its picture in Settings (`InterfaceShelf::picture`).
+    pub interface_picture: Option<String>,
     /// The interface's page (`layout`, `id`, `record`) as it was last seen in
     /// a project it is used in. Pages are each project's own: this one goes
     /// with the interface into the next.
@@ -507,6 +509,7 @@ impl Editor {
             interface_project: None,
             interface_title: None,
             interface_origin: None,
+            interface_picture: None,
             interface_page: None,
             open_project: None,
             aside_look: None,
@@ -577,6 +580,7 @@ impl Editor {
         self.interface_project = persisted.project;
         self.interface_title = persisted.title;
         self.interface_origin = persisted.origin;
+        self.interface_picture = persisted.picture;
         self.interface_page = persisted.page;
         let keymap_table = persisted.keymap.and_then(|km_val| {
             match crate::keymap::parse(&km_val).and_then(crate::keymap::set_active_keymap) {
@@ -606,6 +610,7 @@ impl Editor {
         bundle.project = self.interface_project.clone();
         bundle.title = self.interface_title.clone();
         bundle.origin = self.interface_origin.clone();
+        bundle.picture = self.interface_picture.clone();
         bundle.page = self.interface_page.clone();
         if let Err(err) = bundle.save_atomic(&mod_path) {
             eprintln!("Warning: could not persist interface-mod.json: {err}");
@@ -678,12 +683,12 @@ impl Editor {
         }
         // Whose it is matters only with a project to compare it with.
         if self.open_project.is_some()
-            && let Some(card) = fact["mods"].as_array_mut().and_then(|mods| mods.first_mut())
+            && let Some(card) = crate::interface_mod::own_card(&mut fact)
         {
             card["everywhere"] = self.interface_project.is_none().into();
         }
         // What the app names it by, and tells it apart from the others by.
-        if let Some(card) = fact["mods"].as_array_mut().and_then(|mods| mods.first_mut()) {
+        if let Some(card) = crate::interface_mod::own_card(&mut fact) {
             let off = self.suspended_mods.get("mod.studio").filter(|_| card["enabled"] == false);
             card["title"] = match off {
                 Some(saved) => saved["title"].clone(),
@@ -692,6 +697,10 @@ impl Editor {
             card["origin"] = match off {
                 Some(saved) => saved["origin"].clone(),
                 None => self.interface_origin.clone().into(),
+            };
+            card["picture"] = match off {
+                Some(saved) => saved["picture"].clone(),
+                None => self.interface_picture.clone().into(),
             };
             if off.is_none() {
                 let mut drawn: std::collections::BTreeSet<_> = self.chrome.extensions.clone();

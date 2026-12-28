@@ -6233,6 +6233,7 @@ impl Controller {
                     });
                 }
             }
+            "modUse" | "modRename" | "modDelete" => self.interface_command(&cmd.name, &cmd.args, cx),
             "modToggle" => {
                 if let (Some(id), Some(enabled)) = (
                     cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned),

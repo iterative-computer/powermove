@@ -23,7 +23,12 @@ export interface InterfaceModItem {
   enabled: boolean;
   /** Used in every project, not only the open one. Absent without a project. */
   everywhere?: boolean;
-  preview?: Record<string, Json>;
+  /** Where it was made, for its card. */
+  detail?: string;
+  /** Its window's picture: a file. */
+  picture?: string | null;
+  /** The states it was in before, latest first, each by its time. */
+  versions?: readonly { id: string; name: string }[];
 }
 
 export interface InterfaceModsSnapshot {
@@ -35,6 +40,10 @@ export interface InterfaceModsSnapshot {
   windowBg: string;
   panelBg: string;
   flatChrome: boolean;
+  /** Powermove's own interface's picture: a file. */
+  standardPicture?: string | null;
+  /** Who else uses the one that is on, or keeps another. */
+  used?: string;
   mods: readonly InterfaceModItem[];
 }
 
@@ -189,7 +198,8 @@ export type Action =
   | { type: "extension.restore"; id: string; version: string }
   | { type: "extension.allow"; id: string }
   | { type: "store.open" }
-  | { type: "mod.toggle"; id: string; enabled: boolean }
+  | { type: "mod.use"; id: string; everywhere?: boolean }
+  | { type: "mod.rename" | "mod.delete"; id: string }
   | { type: "mod.everywhere"; id: string; on: boolean }
   | {
       type: "speech";
@@ -373,21 +383,6 @@ export class SettingsModel {
     } else {
       this.openExtensionGroups.delete(category);
       this.closedSearchGroups.add(category);
-    }
-    this.changed();
-  }
-  interfaceModsGroupOpen() {
-    // Open until the person closes it: this is where an interface that took
-    // the window is turned off.
-    return !this.closedSearchGroups.has("Interface Mods");
-  }
-  setInterfaceModsGroupOpen(open: boolean) {
-    if (open) {
-      this.openExtensionGroups.add("Interface Mods");
-      this.closedSearchGroups.delete("Interface Mods");
-    } else {
-      this.openExtensionGroups.delete("Interface Mods");
-      this.closedSearchGroups.add("Interface Mods");
     }
     this.changed();
   }

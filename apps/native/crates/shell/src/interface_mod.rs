@@ -58,6 +58,9 @@ pub struct PersistedInterfaceMod {
     /// was made); `None` for one made where it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Its picture in Settings (`InterfaceShelf::picture`), once it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
     /// The page it was last on (`Editor::interface_page`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<Value>,
@@ -102,6 +105,7 @@ pub mod place {
         format!("{SPARE}{n}")
     }
 }
+const STANDARD_PICTURE: &str = "standard-";
 /// Counts the shelf's changes, so a list of what stands on it is read again
 /// only after one.
 static SHELF_CHANGES: AtomicU64 = AtomicU64::new(1);
@@ -148,6 +152,55 @@ impl InterfaceShelf {
             .collect();
         places.sort();
         places.into_iter().filter_map(|(_, place)| Some((place.clone(), self.at(&place)?))).collect()
+    }
+    /// When the one at `place` was last put there.
+    pub fn since(&self, place: &str) -> Option<std::time::SystemTime> {
+        std::fs::metadata(self.file(place)).and_then(|m| m.modified()).ok()
+    }
+    /// Names the one at `place`. It is no later a version for that.
+    pub fn name(&self, place: &str, title: &str) -> std::io::Result<()> {
+        let Some(mut interface) = self.at(place) else { return Ok(()) };
+        let since = self.since(place);
+        interface.saved["title"] = title.into();
+        self.put(place, Some(&interface))?;
+        match since {
+            Some(since) => std::fs::File::options().write(true).open(self.file(place))?.set_modified(since),
+            None => Ok(()),
+        }
+    }
+    /// Where an interface's picture is: a file named by what it shows.
+    pub fn picture(&self, name: &str) -> Option<PathBuf> {
+        (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .then(|| self.0.join("pictures").join(format!("{name}.jpg")))
+    }
+    /// Keeps a picture and returns its name.
+    pub fn keep_picture(&self, jpeg: &[u8], standard: bool) -> std::io::Result<String> {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::hash::DefaultHasher::new();
+        jpeg.hash(&mut hash);
+        let name = format!("{}{:016x}", if standard { STANDARD_PICTURE } else { "" }, hash.finish());
+        write_atomic(&self.0.join("pictures").join(format!("{name}.jpg")), jpeg)?;
+        Ok(name)
+    }
+    /// The name of the last picture of Powermove's own interface.
+    pub fn standard_picture(&self) -> Option<String> {
+        std::fs::read_dir(self.0.join("pictures")).ok()?.flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.strip_suffix(".jpg")?.to_owned();
+                name.starts_with(STANDARD_PICTURE).then_some((entry.metadata().and_then(|m| m.modified()).ok()?, name))
+            })
+            .max().map(|(_, name)| name)
+    }
+    /// Deletes the pictures `used` doesn't name.
+    pub fn drop_pictures_but(&self, used: &std::collections::BTreeSet<String>) {
+        for entry in std::fs::read_dir(self.0.join("pictures")).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "jpg")
+                && path.file_stem().and_then(|s| s.to_str()).is_some_and(|name| !used.contains(name))
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
     /// Keeps an interface no project has now, at a place of its own.
     pub fn spare(&self, interface: &ShelvedInterface) -> std::io::Result<String> {
@@ -264,6 +317,7 @@ impl Default for PersistedInterfaceMod {
             project: None,
             title: None,
             origin: None,
+            picture: None,
             page: None,
             presets_retired: true,
         }
@@ -294,6 +348,7 @@ impl PersistedInterfaceMod {
             project: None,
             title: None,
             origin: None,
+            picture: None,
             page: None,
             presets_retired: true,
         }
@@ -314,6 +369,7 @@ impl PersistedInterfaceMod {
             project: None,
             title: None,
             origin: None,
+            picture: None,
             page: None,
             presets_retired: true,
         }
@@ -502,6 +558,12 @@ pub(crate) fn subtract<T: Serialize + DeserializeOwned>(value: &mut T, base: &T)
     if let Ok(left) = serde_json::from_value(without(own, &base).unwrap_or_else(|| json!({}))) {
         *value = left;
     }
+}
+
+/// The window's own interface in the Settings snapshot (`mod.studio`), on or
+/// off. "Previous look" can stand there alone.
+pub fn own_card(fact: &mut Value) -> Option<&mut Value> {
+    fact["mods"].as_array_mut()?.iter_mut().find(|card| card["id"] == "mod.studio")
 }
 
 /// The interface's name in Settings › Mods & Extensions: what the person
@@ -896,6 +958,19 @@ mod tests {
         assert_eq!(place::project(&place::of(Some("../a"))).as_deref(), Some("../a"));
         assert_eq!(shelf.at(&first), Some(one("x")));
         assert_eq!(shelf.at("../session"), None);
+        // A name is not a later version: the date stays, and so do pictures
+        // something still uses.
+        let since = shelf.since(&first);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let picture = shelf.keep_picture(b"one", false).unwrap();
+        let standard = shelf.keep_picture(b"one", true).unwrap();
+        shelf.name(&first, "Edit Desk").unwrap();
+        assert_eq!(shelf.at(&first).unwrap().saved["title"], "Edit Desk");
+        assert_eq!(shelf.since(&first), since);
+        assert_eq!(shelf.standard_picture().as_deref(), Some(standard.as_str()));
+        shelf.drop_pictures_but(&[standard.clone()].into());
+        assert!(!shelf.picture(&picture).unwrap().exists() && shelf.picture(&standard).unwrap().exists());
+        assert!(shelf.picture("../session").is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

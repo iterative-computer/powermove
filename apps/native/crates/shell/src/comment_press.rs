@@ -102,7 +102,7 @@ impl Host {
                     || e.modifierFlags().contains(NSEventModifierFlags::Command)
                     || self.window.attachedSheet().is_some()
                     || [&self.palette, &self.fields].iter().any(|p| p.try_borrow().map_or(true, |p| p.model.open))
-                    || self.chooser.is_some()
+                    || self.chooser.as_ref().is_some_and(|c| c.is_open())
                     || self.flowchart_open()
                 {
                     return false;

@@ -6651,7 +6651,7 @@ fn the_shortcuts_page_publishes_the_apps_page_and_hands_its_actions_to_the_app()
     };
     let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
     backend.native.facts = json!({
-        "interfaceMods":{"mods":[{"id":"mod.studio","enabled":true}]},
+        "interfaceMods":{"mods":[{"id":"mod.studio","enabled":true,"versions":[{"id":"mod.shelf:spare-1","name":"Today"}]}]},
         "shortcuts":{"changed":false,"stamp":1,
         "rows":[{"id":"rippleTrimIn","menu":"Layer","label":"Ripple Trim In Point to Playhead",
             "keys":["⌥⇧["],"chords":["alt+shift+["],"changed":false,"fixed":false,"recording":false}],
@@ -6748,6 +6748,26 @@ fn the_shortcuts_page_publishes_the_apps_page_and_hands_its_actions_to_the_app()
     assert!(backend.native.platform.iter().any(|(_, command)|
         command["name"] == "modToggle" && command["args"] == json!(["mod.studio", false])
     ));
+    // The cards: any listed one or a version of it, from whatever page the
+    // person saw, and Powermove's own; nothing else.
+    for (action, name, args) in [
+        (json!({"type":"mod.use","id":"standard"}), "modUse", json!(["standard", null])),
+        (json!({"type":"mod.use","id":"mod.shelf:spare-1","everywhere":false}), "modUse", json!(["mod.shelf:spare-1", false])),
+        (json!({"type":"mod.rename","id":"mod.studio"}), "modRename", json!(["mod.studio"])),
+        (json!({"type":"mod.delete","id":"mod.studio"}), "modDelete", json!(["mod.studio"])),
+    ] {
+        backend.native.platform.clear();
+        backend.native_command("panel.settings", &json!({"revision":0,"action":action})).unwrap();
+        assert!(backend.native.platform.iter().any(|(_, c)| c["name"] == name && c["args"] == args), "{action}");
+    }
+    for action in [
+        json!({"type":"mod.delete","id":"standard"}),
+        json!({"type":"mod.use","id":"mod.shelf:project-61"}),
+    ] {
+        backend.native.platform.clear();
+        assert!(backend.native_command("panel.settings", &json!({"revision":0,"action":action})).is_err(), "{action}");
+        assert!(backend.native.platform.is_empty());
+    }
 }
 
 #[test]

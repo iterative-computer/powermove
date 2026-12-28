@@ -601,6 +601,8 @@ pub struct Host {
     /// The interfaces on the shelf as Settings lists them, and the shelf's
     /// change they were read at.
     pub(crate) shelved_interfaces: (u64, Vec<Value>),
+    /// The picture of the interface about to be taken for Settings.
+    pub(crate) interface_picture: Option<Task<()>>,
     /// Cached copy of `Editor::hidden_panel_headers()` synced from the shell so render-time
     /// panel mounting never re-entrantly reads `Editor` while it is already being updated.
     pub(crate) hidden_panel_headers: std::collections::BTreeSet<String>,
@@ -3915,6 +3917,8 @@ impl Controller {
             // and Settings › Storage what both folders take now.
             self.refresh_waiting_folders(cx);
             self.refresh_storage(cx);
+            // Settings › Mods & Extensions: the interface as it looks now.
+            self.picture_interface(std::time::Duration::ZERO, cx);
             // Settings › Account shows the plan and credits as they are now:
             // an Aero turn since the last read spent some.
             cx.defer(crate::cloud::refresh_billing);
@@ -6163,7 +6167,11 @@ impl Controller {
             runtime.set_window_timeline_chrome(&Value::Object(window));
         }
         self.builtins.timeline_chrome = next_timeline_chrome;
-        self.builtins.interface_mods = self.listed_interfaces(next_interface_mods);
+        let interfaces = self.listed_interfaces(next_interface_mods);
+        if crate::interface_library::looks_changed(&self.builtins.interface_mods, &interfaces) {
+            self.picture_interface(crate::interface_library::SETTLED, cx);
+        }
+        self.builtins.interface_mods = interfaces;
         self.builtins.hidden_panel_headers = next_hidden_panel_headers;
         self.host.borrow_mut().tokens = next_tokens.clone();
         self.sync_extension_control_styles(&next_controls);
