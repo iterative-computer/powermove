@@ -200,6 +200,8 @@ impl McpSession {
             aero_captions: false,
             rolled_back: false,
             script_deadline: None,
+            script_clock: None,
+            script_published: Vec::new(),
             script_halt: None,
             script_live: None,
             connection_lost: Arc::default(),

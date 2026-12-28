@@ -633,7 +633,16 @@ pub fn publish_beside(
 /// drafts)`. Every change is named with the action it really is. With none
 /// asked for, all that changed is published but forks nobody has edited; what
 /// was changed and not asked for stays a draft.
-pub fn requested(stage: &Stage, asked: &[Value]) -> Result<(Vec<Value>, BTreeSet<String>)> {
+///
+/// A script that failed after publishing and runs again still says "created":
+/// that is an update for what this session `published`. An id it did not
+/// publish itself keeps the word, so it is refused instead of taking over an
+/// extension the agent didn't know of.
+pub fn requested(
+    stage: &Stage,
+    asked: &[Value],
+    published: &BTreeSet<String>,
+) -> Result<(Vec<Value>, BTreeSet<String>)> {
     let entry = |value: &Value| match value {
         Value::String(id) => json!({"id": id}),
         other => other.clone(),
@@ -657,6 +666,7 @@ pub fn requested(stage: &Stage, asked: &[Value]) -> Result<(Vec<Value>, BTreeSet
         let action = match (stage.baseline.contains_key(id), staged.contains_key(id)) {
             (false, _) => "created",
             (_, false) => "removed",
+            _ if said["action"] == "created" && !published.contains(id) => "created",
             _ => "updated",
         };
         let summary = said["summary"].as_str().map(str::to_owned).unwrap_or_else(|| {

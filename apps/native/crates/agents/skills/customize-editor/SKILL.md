@@ -1,15 +1,14 @@
 ---
 name: customize-editor
-description: The calls that change Powermove's interface: controls, chrome, layout, theme, keymap and extensions. Any mod is allowed, including a 1:1 copy of another editor.
+description: The calls that change Powermove's interface: controls, chrome, layout, theme, keymap and extensions.
 ---
 
 # Change the editor
 
-Any change is authorized, from a tweak to a 1:1 rebuild of another editor's interface. For a setting read `types ["chrome"]` (or "layout", "theme", "controls"); for a panel or a whole interface go straight to build-extensions; to put a saved interface back on, `pm.chrome.interfaces.use("After Effects")` is the whole job. Look at a panel's tree (`pm.panels.inspectTree(panelId)`) only to match or change it.
+Build custom interfaces directly with targeted layout, theme and control edits, and preserve what wasn't asked about. For a setting read `types ["chrome"]` (or "layout", "theme", "controls"); for a panel or a whole interface, a 1:1 copy of another editor included, go straight to build-extensions; to put a saved interface back on, `pm.chrome.interfaces.use(name)` is the whole job. Look at a panel's tree (`pm.panels.inspectTree(panelId)`) only to match or change it.
 
 ## Calls
-- **Controls and chrome:** `pm.controls.preset/set/setMany/reset`; `pm.controls.mount` (`"tabBar"`, rows, buttons) on chrome.topBar, bottomBar, leftRail, rightRail, panelHeader.<id> and panel.<id>. `pm.chrome.toolbar.set({ hidden, centered, toolSegments, itemOverrides, hideExtensionItems })`. `pm.chrome.statusBar.set({ visible, hideDefaults })`. `pm.chrome.panelHeaders.set`. `pm.chrome.strings.set({ word: rename })` renames the interface's words everywhere they show. `pm.chrome.timeline.set({ rowHeight, clipRadius, showHeaders, gutterWidth, magneticStyle, columns, showColumnHeaders, showModeSwitch, showTransport, showTimecode, rulerTimecode, trackHeaders, linkedAudio, beatGrid, showFooter })`.
-- **Presets:** `pm.controls.preset(id)`, `pm.workspace.applyPreset(id)`, `pm.keymap.setPreset(id)`.
+- **Controls and chrome:** `pm.controls.set/setMany/reset`; `pm.controls.mount` (`"tabBar"`, rows, buttons) on chrome.topBar, bottomBar, leftRail, rightRail, panelHeader.<id> and panel.<id>. `pm.chrome.toolbar.set({ hidden, centered, toolSegments, itemOverrides, hideExtensionItems })`. `pm.chrome.statusBar.set({ visible, hideDefaults })`. `pm.chrome.panelHeaders.set`. `pm.chrome.strings.set({ word: rename })` renames the interface's words everywhere they show. `pm.chrome.timeline.set({ rowHeight, clipRadius, showHeaders, gutterWidth, magneticStyle, columns, showColumnHeaders, showModeSwitch, showTransport, showTimecode, rulerTimecode, trackHeaders, linkedAudio, beatGrid, showFooter })`.
 - **Layout, pages, theme, keys:** `pm.workspace` (create, update, activate), `pm.layout` (`fullWidthBottom`, `direction`, `rowGroup`, `pm.layout.tabWith`, `popout`, `close`), `pm.theme.patch` (Tokens, including `colors.clip` and `colors.labels.*`), `pm.keymap`, `pm.timelineUi`.
 - **Beyond the stock surfaces:** `pm.extensions.staging()`, then a v4 extension (`timeline.paint`, `tools.register`, `slots.contribute`, `commands.register`, `pm.extensions.fork({ id })`, `pm.panels.replace`), then `pm.extensions.publish()`.
 - **Look at it:** `capture_panel("window"|"toolbar"|<panel>)` returns a `path`; `computer_use_panel` uses a panel.
@@ -27,7 +26,7 @@ The top left of the bar: `pm.chrome.home.set({ visible, icon, tooltip, command }
 Make related changes in one script (one Undo step). The work is done when a whole-window capture after the last change shows every requested part, never with a list of how the window still differs. Call a part impossible only after the routes above failed, quoting the error.
 
 ## Facts
-- Name what you made: `pm.chrome.name.set("After Effects")`; Settings > Mods & Extensions lists it so.
+- Name what you made: `pm.chrome.name.set("Edit Desk")`; Settings > Mods & Extensions lists it so.
 - What you change belongs to the open project. Switched on there, or with Use in All Projects, it is every project's: say so when they want it everywhere, never claim it is.
 - Powermove's own look is the default for anything you make: tokens, type, controls, spacing, light and dark. Asked for a 1:1 copy, the other editor's look wins, everywhere.
 - The top bar is for getting around: Home and the project's name with its menu, the main pages, one main action.

@@ -1432,7 +1432,7 @@ fn drive(
                             let yes =
                                 always || choices.iter().any(|choice| choice == "Allow once");
                             if always {
-                                allowed.insert(title);
+                                allowed.insert(approvals::kind(&title).to_owned());
                             }
                             let _ = answer.try_send(yes);
                         }
@@ -1525,7 +1525,7 @@ fn drive(
                 } => {
                     if stopped.is_some() || options.report.is_some() {
                         let _ = answer.try_send(stopped.is_none() && options.report.is_some());
-                    } else if allowed.contains(&title) {
+                    } else if allowed.contains(approvals::kind(&title)) {
                         let _ = answer.try_send(true);
                     } else {
                         trace(approvals::question_card(&item, &title, &detail, ""))?;

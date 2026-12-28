@@ -25,10 +25,17 @@ const UNCHECKED: &str = "The project check couldn't run for this edit, so it was
 /// ops, PM-734) is never refused; what it introduced is the model's.
 const KEPT_WITH_PROBLEMS: &str = "This edit introduced the problems listed in problems. It is applied (one Undo takes it back): fix them, or undo the edit, before finishing.";
 
+#[path = "aero_tools/consent.rs"]
+mod consent;
 #[path = "aero_tools/files.rs"]
 mod files;
 /// A script's work on its session's staged extension files.
-pub(crate) fn staged_file(stage: &crate::extensions::Stage, op: &str, args: &Value) -> Result<Value> {
+pub(crate) fn staged_file(
+    stage: &crate::extensions::Stage,
+    published: &std::collections::BTreeSet<String>,
+    op: &str,
+    args: &Value,
+) -> Result<Value> {
     use crate::extensions::parts;
     let path = args["path"].as_str().unwrap_or("");
     let source = |path: &str| -> Result<String> {
@@ -96,7 +103,7 @@ pub(crate) fn staged_file(stage: &crate::extensions::Stage, op: &str, args: &Val
         }
         "changes" => {
             let asked = args["extensions"].as_array().cloned().unwrap_or_default();
-            let (changes, drafts) = crate::extensions::requested(stage, &asked)?;
+            let (changes, drafts) = crate::extensions::requested(stage, &asked, published)?;
             Ok(json!({"changes": changes, "drafts": drafts}))
         }
         _ => Err(Error::invalid("Choose read, write, edit, map, search or list.")),
@@ -392,7 +399,16 @@ impl Tools {
         use pm_agents::aero::Permission;
         match pm_agents::aero::permission(self.access, tool, input.op) {
             Permission::Allow => {}
-            Permission::Approve if approve(&format!("Allow Aero to {tool} {}?", input.op)) => {}
+            Permission::Approve
+                if {
+                    let question = consent::question(
+                        tool,
+                        input.op,
+                        &input.args,
+                        self.stage().ok().map(|stage| stage.staging.as_path()),
+                    );
+                    self.session.ask(|| approve(&question))
+                } => {}
             Permission::Approve => {
                 return Err(Error::invalid(
                     "This change needs approval. Ask the user to approve it in the Agent panel.",

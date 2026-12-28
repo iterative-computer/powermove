@@ -355,7 +355,6 @@ const EXTEND = "Extend Edit to Playhead";
 test("Shortcuts: a changed command, one taking a key, a menu bar key, one with no key, and a key two commands share", async () => {
   const shortcuts = await show("shortcuts", {
     shortcuts: {
-      preset: "premiere-pro",
       changed: true,
       rows: [
         shortcut("rippleTrimIn", TRIM, ["Q"], { changed: true }),
@@ -400,7 +399,6 @@ test("Shortcuts: a changed command, one taking a key, a menu bar key, one with n
 test("Shortcuts: a command given another's key asks before moving it", async () => {
   const shortcuts = await show("shortcuts", {
     shortcuts: {
-      preset: "premiere-pro",
       changed: false,
       rows: [
         shortcut("rippleTrimIn", TRIM, ["Q"]),
@@ -810,7 +808,6 @@ const keys = {
     }),
   ),
   shortcuts: {
-    preset: "premiere-pro" as const,
     changed: true,
     rows: [shortcut("split", "Split", ["S"], { changed: true })],
     conflicts: [],
@@ -922,7 +919,7 @@ test("a search matching hundreds of commands lists a page the host takes: forty 
   model.publish({
     ...model.publication,
     revision: 2,
-    shortcuts: { preset: "after-effects", changed: true, rows, conflicts: [] },
+    shortcuts: { changed: true, rows, conflicts: [] },
   });
   const { root, commits } = recorder();
   await root.render(<SettingsPanel model={model} bindings={bindings} />);
@@ -984,7 +981,7 @@ test("every command on Shortcuts arrives in commits the host's 1 MiB argument qu
   model.publish({
     ...model.publication,
     revision: 2,
-    shortcuts: { preset: "premiere-pro", changed: false, rows, conflicts: [] },
+    shortcuts: { changed: false, rows, conflicts: [] },
   });
   model.show("shortcuts");
   const { root, commits } = recorder();
@@ -1028,7 +1025,7 @@ test("opening Shortcuts with 260 commands sends one commit, not five", async () 
   model.publish({
     ...model.publication,
     revision: 2,
-    shortcuts: { preset: "premiere-pro", changed: false, rows, conflicts: [] },
+    shortcuts: { changed: false, rows, conflicts: [] },
   });
   const { root, commits } = recorder();
   await root.render(<SettingsPanel model={model} bindings={bindings} />);

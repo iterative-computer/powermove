@@ -6,8 +6,8 @@ use crate::{
     control_plane::{EditorChromeState, EditorControlPlane},
     keymap::{self, Keymap},
 };
-use pm_design::{Accessibility, ControlStyleRegistry, Scheme, ThemeOverride};
-use serde::{Deserialize, Serialize};
+use pm_design::{Accessibility, ControlStyleRegistry, Scheme, ThemeOverride, presets};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -61,6 +61,10 @@ pub struct PersistedInterfaceMod {
     /// The page it was last on (`Editor::interface_page`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<Value>,
+    /// Set once this interface has been through [`Self::retire_editor_preset`].
+    /// A file from before Powermove dropped its editor presets has none.
+    #[serde(default)]
+    pub presets_retired: bool,
 }
 
 /// Interfaces not on screen now: each project's own, the one used in every
@@ -173,6 +177,9 @@ impl InterfaceShelf {
     }
 }
 
+/// The Settings › Mods card that brings back the look an update took off.
+pub const PREVIOUS_LOOK: &str = "mod.previous";
+
 /// Only interface state, never the person's editing tool or viewer/playhead.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InterfaceBaseline {
@@ -258,6 +265,7 @@ impl Default for PersistedInterfaceMod {
             title: None,
             origin: None,
             page: None,
+            presets_retired: true,
         }
     }
 }
@@ -287,6 +295,7 @@ impl PersistedInterfaceMod {
             title: None,
             origin: None,
             page: None,
+            presets_retired: true,
         }
     }
 
@@ -306,7 +315,30 @@ impl PersistedInterfaceMod {
             title: None,
             origin: None,
             page: None,
+            presets_retired: true,
         }
+    }
+
+    /// Takes off, once, the editor preset an interface from an earlier version
+    /// wears, for Powermove's own look with what the person changed themselves
+    /// left on it. The look as it was stays in Settings › Mods, turned off.
+    /// Shortcuts are untouched ([`Keymap`] reads a preset's keys as the
+    /// person's own). True when something changed.
+    pub fn retire_editor_preset(&mut self) -> bool {
+        if std::mem::replace(&mut self.presets_retired, true) {
+            return false;
+        }
+        if let Some(plane) = self.baseline.as_mut().map(|b| &mut b.plane) {
+            take_off_preset(&mut plane.theme, &mut plane.chrome, &mut plane.controls);
+        }
+        let before = Self { baseline: None, suspended_mods: BTreeMap::new(), ..self.clone() };
+        let mut theme = self.theme.take().unwrap_or_default();
+        let worn = take_off_preset(&mut theme, &mut self.chrome, &mut self.controls);
+        self.theme = (theme != ThemeOverride::default()).then_some(theme);
+        if worn {
+            self.suspended_mods.insert(PREVIOUS_LOOK.into(), json!({ "bundle": before }));
+        }
+        worn
     }
 
     /// Validates version, theme tokens, chrome overrides, control styles /
@@ -421,6 +453,59 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// The interface's name in Settings › Mods & Extensions before the app says
 /// what it is called (`Controller::listed_interfaces`).
+/// Removes the editor preset a look wears (most of its colours), leaving
+/// every value the person set differently or added.
+fn take_off_preset(
+    theme: &mut ThemeOverride,
+    chrome: &mut ChromeOverrides,
+    controls: &mut ControlStyleRegistry,
+) -> bool {
+    let worn = presets::EDITORS.into_iter().find_map(|id| {
+        let preset = ThemeOverride::preset(id)?;
+        let same = preset.dark_tokens.iter().filter(|(k, v)| theme.dark_tokens.get(*k) == Some(v));
+        (same.count() * 2 > preset.dark_tokens.len()).then_some((id, preset))
+    });
+    let Some((id, preset)) = worn else { return false };
+    let mut styles = ControlStyleRegistry::default();
+    let _ = styles.apply_preset(id);
+    subtract(theme, &preset);
+    subtract(controls, &styles);
+    subtract(&mut chrome.panel_headers, &presets::section(id, "headers").unwrap_or_default());
+    subtract(&mut chrome.toolbar, &presets::section(id, "toolbar").unwrap_or_default());
+    subtract(&mut chrome.timeline, &presets::section(id, "timeline").unwrap_or_default());
+    true
+}
+/// `value` without what it has exactly as `base` has it.
+pub(crate) fn subtract<T: Serialize + DeserializeOwned>(value: &mut T, base: &T) {
+    fn without(value: Value, base: &Value) -> Option<Value> {
+        match (value, base) {
+            (value, base) if value == *base => None,
+            (Value::Object(fields), Value::Object(base)) => {
+                let left: serde_json::Map<_, _> = fields
+                    .into_iter()
+                    .filter_map(|(k, v)| {
+                        let left = match base.get(&k) {
+                            Some(base) => without(v, base)?,
+                            None => v,
+                        };
+                        Some((k, left))
+                    })
+                    .collect();
+                (!left.is_empty()).then_some(Value::Object(left))
+            }
+            (value, _) => Some(value),
+        }
+    }
+    let (Ok(own), Ok(base)) = (serde_json::to_value(&*value), serde_json::to_value(base)) else {
+        return;
+    };
+    if let Ok(left) = serde_json::from_value(without(own, &base).unwrap_or_else(|| json!({}))) {
+        *value = left;
+    }
+}
+
+/// The interface's name in Settings › Mods & Extensions: what the person
+/// was given ("Your interface") while one is on, Powermove's own otherwise.
 pub fn interface_name(active: bool) -> String {
     if active { "Interface changes" } else { "Default Powermove" }.into()
 }
@@ -551,6 +636,16 @@ pub fn build_interface_mods_fact(
         }));
     }
 
+    if suspended.contains_key(PREVIOUS_LOOK) {
+        mods.push(json!({
+            "id": PREVIOUS_LOOK,
+            "name": "Previous look",
+            "subtitle": "The editor look you had before Powermove went back to its own",
+            "kind": "chrome",
+            "enabled": false,
+        }));
+    }
+
     let has_mods = studio_active;
     let active_subtitle = if studio_active {
         summary
@@ -589,6 +684,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// An interface from before the editor presets went, as its file reads.
+    fn from_before(plane: &EditorControlPlane) -> PersistedInterfaceMod {
+        let mut old = json!(PersistedInterfaceMod::from_control_plane(plane));
+        old.as_object_mut().unwrap().remove("presetsRetired");
+        serde_json::from_value(old).unwrap()
+    }
+
+    #[test]
+    fn a_worn_editor_preset_comes_off_once_and_leaves_the_persons_changes() {
+        for id in presets::EDITORS {
+            let mut plane = EditorControlPlane::default();
+            plane.apply_named_preset(id).unwrap();
+            plane.chrome.floating_panels.clear();
+            let mut plain = from_before(&plane);
+            let was = plain.clone();
+            assert!(plain.retire_editor_preset(), "{id}");
+            assert_eq!(plain.theme, None, "{id}");
+            assert_eq!(plain.chrome, ChromeOverrides::default(), "{id}");
+            assert!(plain.controls.is_empty(), "{id}");
+            assert_eq!(plain.keymap, was.keymap, "{id} keeps its keys");
+            assert!(!plain.clone().retire_editor_preset(), "{id}: once");
+            let kept: PersistedInterfaceMod =
+                serde_json::from_value(plain.suspended_mods[PREVIOUS_LOOK]["bundle"].clone()).unwrap();
+            assert_eq!((kept.theme, kept.chrome, kept.controls), (was.theme, was.chrome, was.controls));
+
+            // Their own accent, renamed panel, row height and button stay.
+            plane.theme.dark_tokens.insert("colors.accent".into(), "#12AB34".into());
+            plane.chrome.panel_headers.insert(
+                "inspector".into(),
+                PanelHeaderOverride { title: Some("Knobs".into()), ..Default::default() },
+            );
+            plane.chrome.timeline.row_height = Some(41.);
+            let mine = ControlStyle { radius: Some(11.), ..Default::default() };
+            plane.controls.controls.insert("toolbar:export".into(), mine.clone());
+            let mut changed = from_before(&plane);
+            assert!(changed.retire_editor_preset(), "{id}");
+            let theme = changed.theme.as_ref().unwrap();
+            assert_eq!(json!(theme), json!({"dark_tokens": {"colors.accent": "#12AB34"}}), "{id}");
+            assert_eq!(changed.chrome.panel_headers.len(), 1, "{id}");
+            assert_eq!(changed.chrome.panel_headers["inspector"].title.as_deref(), Some("Knobs"));
+            assert_eq!(changed.chrome.timeline.row_height, Some(41.));
+            assert_eq!(changed.controls.controls["toolbar:export"], mine);
+            assert_eq!(changed.controls.controls.len(), 1, "{id}");
+            changed.validate().unwrap();
+        }
+        // A look of their own is not a preset, and one put on since stays.
+        let mut own = EditorControlPlane::default();
+        own.theme.dark_tokens.insert("colors.panel".into(), "#101418".into());
+        let mut own = from_before(&own);
+        let was = own.clone();
+        assert!(!own.retire_editor_preset());
+        assert_eq!((own.theme, own.suspended_mods.len()), (was.theme, 0));
+        let mut since = EditorControlPlane::default();
+        since.apply_named_preset("premiere-pro").unwrap();
+        assert!(!PersistedInterfaceMod::from_control_plane(&since).retire_editor_preset());
     }
 
     #[test]

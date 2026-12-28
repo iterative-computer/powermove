@@ -3340,6 +3340,59 @@ fn stage_with_studio_layers(cx: &mut TestAppContext, with_model: bool) -> Stage 
     s
 }
 #[gpui::test]
+fn studio_text_accepts_clicks_between_glyphs_and_double_clicks_to_edit(cx: &mut TestAppContext) {
+    let project = project_of("text")
+        .replace(r#""type":"text""#, r#""type":"text","threeD":true"#)
+        .replace(
+            r#""w":100,"h":100"#,
+            r#""text":"A B","size":40,"extrusion":{"enabled":true}"#,
+        );
+    let mut s = unposed(cx, &project);
+    select(&s, &[]);
+    s.refresh(cx);
+    // Supply measured bounds only. Headless tests have no font registry.
+    let p = s.rig.kernel.published(PROJECT).unwrap();
+    let scene = pm_panel_studio3d::viewport::scene_with_bounds(&p, 0.5, |_| {
+        Some(pm_kernel::Bounds {
+            x0: 0.,
+            y0: 0.,
+            x1: 80.,
+            y1: 40.,
+            w: 80.,
+            h: 40.,
+            ax: 0.,
+            ay: 0.,
+        })
+    })
+    .unwrap();
+    let title = &scene.items[0];
+    let at = scene.eye(None).project(title.pivot).unwrap().0;
+    s.surface
+        .update(&mut s.vcx, |g, _| g.set_measured_scene(scene));
+    let (sender, reply) = async_channel::bounded(1);
+    s.recorder.surface_pick.set(Some(reply));
+    let between = [at[0] + 30., at[1] + 15.];
+    click(&mut s, cx, between, Modifiers::none(), 1);
+    assert!(s.recorder.surface_pick.take().is_none());
+    sender
+        .try_send(Ok(pm_engine_service::SurfaceReply {
+            stamp: pm_engine_service::Stamp {
+                generation: 1,
+                doc_id: 1,
+                revision: 1,
+                sequence: 1,
+            },
+            time: pm_protocol::common::Ticks::ZERO,
+            hit: None,
+            grid: None,
+        }))
+        .unwrap();
+    settle(cx, |_| selected(&s) == ["l0"]);
+    click(&mut s, cx, between, Modifiers::none(), 2);
+    settle(cx, |_| s.recorder.input.borrow().is_some());
+}
+
+#[gpui::test]
 fn selected_2d_layer_drags_without_waiting_for_a_3d_surface(cx: &mut TestAppContext) {
     let mut s = studio_stage(cx);
     select_ids(&mut s, cx, &["l0"]);

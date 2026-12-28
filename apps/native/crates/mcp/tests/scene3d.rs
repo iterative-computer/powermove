@@ -907,3 +907,36 @@ fn procedural_geometry_invalid_color_or_track_cannot_partially_edit_a_scene() {
     }}}});
     assert_eq!(s.call("edit_3d", bad)["isError"], true);
 }
+/// The studio lighting calls `pm.scene3d.edit`'s declaration writes out are
+/// taken as written there.
+#[test]
+fn the_documented_lighting_calls_work() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    let mut edit = |args: Value| ok(s.call("edit_3d", args));
+    edit(json!({"operation":"add_object","id":"model","object":{"source":{"primitive":"sphere"}}}));
+    edit(json!({"operation":"add_camera","id":"cam","camera":{"camera":{"p":{"z":6}}}}));
+    edit(json!({"operation":"set_camera","target":"cam","patch":{"p":{"x":1,"y":2,"z":6,"targetX":0,"targetY":0,"targetZ":0,"fov":30}}}));
+    edit(json!({"operation":"set_world","world":{"mode":"sky","preset":"studio","p":{"visible":false,"intensity":0.5,"rotation":30}}}));
+    for preset in ["clear-noon", "golden-hour", "overcast", "blue-hour", "night"] {
+        edit(json!({"operation":"set_world","world":{"mode":"sky","preset":preset}}));
+    }
+    edit(json!({"operation":"set_world","world":{"mode":"none"}}));
+    edit(json!({"operation":"light_highlight","at":[0,0,1],"normal":[0,0,1],"size":1,"intensity":4,"distance":3,"color":"#FFFFFF","name":"Streak"}));
+    for preset in ["rim_left", "rim_right", "top", "edge_card", "strip"] {
+        edit(json!({"operation":"light_preset","target":"model","preset":preset,"intensity":5,"temperature":5600,"name":preset}));
+    }
+    edit(json!({"operation":"add_light","id":"key","light":{"type":"area","p":{"x":1,"y":2,"z":3,"targetX":0,"targetY":0,"targetZ":0,"width":0.2,"height":2,"intensity":5,"color":"#FFFFFF"}}}));
+    edit(json!({"operation":"aim_light","target":"key","at":[0,1,0]}));
+    edit(json!({"operation":"soften","target":"key","amount":1.5}));
+    for preset in ["anodized", "brushed", "polished", "gold", "glass", "frosted", "lacquer", "soft-touch", "ceramic", "rubber", "screen"] {
+        edit(json!({"operation":"apply_material","target":"model","preset":preset}));
+    }
+    edit(json!({"operation":"auto_studio","target":"model"}));
+    edit(json!({"operation":"set_studio","on":false}));
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_layer","target":"key","patch":{"parent":"cam"}}]})));
+    let doc = f.read();
+    let key = doc["layers"].as_array().unwrap().iter().find(|l| l["id"] == "key").unwrap();
+    assert_eq!(key["parent"], "cam");
+    assert_eq!(key["d"]["data"]["light"]["p"]["width"]["v"].as_f64().map(|w| (w * 100.).round()), Some(30.));
+}

@@ -343,7 +343,12 @@ declare namespace pm {
     function get(layer: LayerId, path: PropertyPath | EffectParamPath): Promise<PropertyState>;
     /** Set a property now (static) or as a keyframe at `time`. A four-number ease requires a following keyframe. Use pm.keyframes.set to create both together. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". Keyframes on unlocked layers can be edited directly, including manually adjusted camera tracks. */
     function set(layer: LayerId, path: PropertyPath | EffectParamPath, value: number | string | boolean, options?: PropertySetOptions): Promise<void>;
-    /** Drive a property with an expression (null removes it). */
+    /**
+     * Drive a property with an expression (null removes it): one JS-like formula, no statements. One that fails at the playhead (or where the layer is nearest it) throws.
+     * Names: time (composition seconds), t (the layer's own), frame, fps, value (its keyed value), idx, layer, comp, PI, Math.
+     * Functions: sin cos abs min max floor round pow sqrt…, clamp(v,lo,hi) lerp(a,b,k) linear(v,a,b,from,to) ease(…the same) wiggle(perSecond,amount) (around 0: `value + wiggle(2, 10)`) loop pingpong bounce random(seed), param("name"),
+     * sample(layerId, "position.x", t) = another layer's property, in that layer's own time: to follow a layer, `sample("${id}", "position.x", t) + 40`. For a whole move, a parent is simpler: pm.layers.set(id, { parent }).
+     */
     function expression(layer: LayerId, path: PropertyPath | EffectParamPath, expression: string | null): Promise<void>;
   }
 
@@ -741,7 +746,17 @@ declare namespace pm {
     function extrude(layer: LayerId, options?: ExtrudeOptions): Promise<{ layer: LayerId; lights: LayerId[] }>;
     /** 3D model, light and camera layers with geometry and materials. */
     function get(): Promise<JsonObject>;
-    /** Create and edit 3D model, light and camera layers (the edit_3d operations). */
+    /**
+     * Create and edit 3D model, light and camera layers (the edit_3d operations). An update (`update_object`, `update_light`, `set_camera`, `set_environment`) takes its settings in `patch`: `{ operation: "set_camera", target, patch: { p: { x, y, z, targetX, targetY, targetZ, fov } } }`.
+     * Studio lighting, where a glossy model shows what it reflects:
+     * - `{ operation: "set_world", world: { mode: "sky", preset: "studio", p: { visible: false, intensity: 0.5, rotation: 30 } } }`: soft boxes all around, unseen but reflected. Other presets are skies: clear-noon golden-hour overcast blue-hour night. mode "none" turns it off.
+     * - `{ operation: "light_highlight", at: [x,y,z], normal: [x,y,z], size, intensity, distance, color, name }`: a soft box placed so its reflection lands on that point of the surface as the camera sees it now.
+     * - `{ operation: "light_preset", target: modelId, preset: "rim_left" | "rim_right" | "top" | "edge_card" | "strip", intensity, temperature (K) or color, name }`: placed for the present camera.
+     * - `{ operation: "aim_light", target: lightId, at: [x,y,z] }`; `{ operation: "soften", target: lightId, amount: 1.5 }` scales a soft box: a bigger one is softer; for a thin streak set its light.width and light.height.
+     * - `{ operation: "auto_studio", target: modelId }`: camera, floor and three soft boxes to start from. It moves the camera. `{ operation: "set_studio", on: false }` takes the floor away.
+     * - `{ operation: "apply_material", target: modelId, preset }`: anodized brushed polished gold glass frosted lacquer soft-touch ceramic rubber screen.
+     * An area light is `{ operation: "add_light", light: { type: "area", p: { x, y, z, targetX, targetY, targetZ, width, height, intensity, color } } }`. pm.layers.set(lightId, { parent: cameraId }) makes it travel with the camera, so highlights stay put from every angle; its position and target are then measured from the camera. pm.layers.set(lightId, { start, duration }) gives a shot its own light.
+     */
     function edit(args: ToolArgs["edit_3d"]): Promise<JsonObject>;
   }
 
@@ -848,7 +863,7 @@ declare namespace pm {
      *       params: [{ k: "amount", label: "Amount", def: 12, min: -100, max: 100, step: 0.5, unit: "px" }], viewportPadding: ["amount"],
      *       frag: "vec2 px = u_effectScale * u_texel; o = texture(u_tex, v_st + vec2(sin(v_st.y / px.y * 0.05) * u_amount * px.x, 0.0));" }); }` });
      *   return await pm.extensions.publish({ extensions: [{ id: "ripple-wave", action: "created", summary: "Rows swing sideways" }] });
-     * GLSL body: u_tex premultiplied input, v_st its coordinate, u_texel one pixel, u_<param> each parameter, o the output; viewportPadding names parameters that reach outside the layer. In the next script it is an effect like any other: pm.effects.add(layer, "ripple-wave", { amount: 20 }), keyframes included.
+     * GLSL body: u_tex premultiplied input, v_st its coordinate, u_texel one pixel, u_<param> each parameter, o the output; viewportPadding names parameters that reach outside the layer. Screen a colour over it: vec4 s = texture(u_tex, v_st); o = vec4(s.rgb + light * (s.a - s.rgb), s.a); a clip or picture over another is a layer above with blend: "screen". In the next script it is an effect like any other: pm.effects.add(layer, "ripple-wave", { amount: 20 }), keyframes included.
      * A panel exports view() instead (entry index.tsx, listed in the Window menu; native div, text, button, input, no DOM):
      *   import { useState } from "powermove/hooks"; let host; export function activate(ctx) { host = ctx.host; }
      *   export function view() { const turn = async (value) => { const { value: picked } = await host.query("selection"); await host.apply("Rotate", picked.layers.map((target) => ({ type: "set_property", target, path: "rotation", value }))); };
@@ -998,7 +1013,6 @@ declare namespace pm {
     importJson(json: string | JsonObjectInput, activate?: boolean): Promise<string>;
     export(id?: string): Promise<string>;
     import(json: string | JsonObjectInput, activate?: boolean): Promise<string>;
-    applyPreset(id: string): Promise<JsonObject>;
   };
 
   // #topic theme
@@ -1081,12 +1095,11 @@ declare namespace pm {
   // #topic keymap
   namespace keymap {
     function get(): Promise<JsonObject>;
-    function presets(): Promise<JsonObject[]>;
-    function setPreset(id: "powermove" | "after-effects" | "premiere-pro" | "final-cut-pro" | "davinci-resolve" | (string & {})): Promise<JsonObject>;
     function bind(spec: { command: string; keys: string | readonly string[]; args?: readonly Json[] }): Promise<JsonObject>;
     function unbind(spec: { command: string; keys: string | readonly string[] }): Promise<JsonObject>;
     function conflicts(): Promise<JsonObject[]>;
-    function set(keymap: JsonObject): Promise<JsonObject>;
+    /** Replace custom bindings while retaining the current shortcut scheme. */
+    function set(keymap: { bindings: Json[] }): Promise<JsonObject>;
   }
 
   // #topic viewport
@@ -1118,7 +1131,6 @@ declare namespace pm {
     function get(target?: string): Promise<ControlStyleState>;
     function set(target: string, style: ControlStylePatch): Promise<ControlStyleState>;
     function setMany(styles: Record<string, ControlStylePatch>): Promise<ControlStyleState>;
-    function preset(name: ControlPresetName): Promise<ControlStyleState>;
     function mount(target: string, spec: UiComponentSpec, mode?: UiMountMode): Promise<ControlStyleState>;
     function unmount(target: string): Promise<ControlStyleState>;
     function reset(target?: string): Promise<ControlStyleState>;
@@ -1380,7 +1392,7 @@ type ClipType = "video" | "audio";
 type ClipFilter = (LayerFilter & { type: ClipType | readonly ClipType[] }) | (LayerFilter & { clips: true });
 /** A clip: a video or audio layer playing media, where it plays in it always known. */
 interface ClipLayer extends Layer { type: ClipType; asset: MediaId; sourceIn: Seconds; sourceOut: Seconds; speed: number }
-interface PropertyState { path: string; value: Json; keyframes: { time: Seconds; value: Json }[]; expression: string | null }
+interface PropertyState { path: string; value: Json; keyframes: { time: Seconds; value: Json }[]; expression: string | null; /** why the expression fails at the playhead: the property keeps its keyed value */ error?: string }
 /** pm.fonts.measure. */
 interface TextSize { width: number; height: number; lines: number; ascent: number; descent: number; lineHeight: number; font: string; size: number }
 /** Composition pixels, from the frame's top-left. */
@@ -2004,8 +2016,6 @@ type ControlShape = "auto" | "square" | "rounded" | "capsule" | "pill";
 type ControlColor = Color | `0x${string}` | (string & {}) | number;
 /** Semantic style variant for controls and sanctioned components. */
 type ControlVariant = "default" | "primary" | "neutral" | "quiet" | "destructive" | "accent" | "subtle" | "underline" | "tab";
-/** Named control-style presets. */
-type ControlPresetName = "default" | "after-effects" | "davinci-resolve" | "premiere-pro" | "final-cut-pro" | "blender" | "capcut" | "flat-square" | "liquid-glass";
 /** Partial style override applied to a control, class (`class:<kind>`), surface (`surface:<surface>`), prefix glob (`toolbar.*`), or `global`. */
 interface ControlStylePatch {
   material?: ControlMaterial | (string & {});
@@ -2119,7 +2129,6 @@ interface ControlInventory {
   protected: ProtectedSurfaceEntry[];
   validClasses: string[];
   validSurfaces: string[];
-  validPresets: string[];
   validComponentKinds: string[];
   validMountPrefixes: string[];
 }
@@ -2171,8 +2180,6 @@ interface ControlStyleState {
   surfaces?: Record<string, ControlStylePatch>;
   controls?: Record<string, ControlStylePatch>;
   components?: Record<string, UiComponentMount>;
-  preset?: string;
-  registry?: ControlStyleState;
   removed?: boolean;
 }
 // #end-controls-types

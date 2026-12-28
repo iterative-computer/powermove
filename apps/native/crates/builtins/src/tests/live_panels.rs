@@ -148,7 +148,7 @@ fn a_list_reads_values_opens_a_menu_and_drags_in_one_undo_step() {
         }
     });
     finish(panels.mount_extension("props", &graph, None).unwrap());
-    let shown = publication(&panels, |p| has(p, "id", "values") && said(p, "values").contains("a=100"));
+    publication(&panels, |p| has(p, "id", "values") && said(p, "values").contains("a=100"));
     let press = |p: &Publication, name: &str| {
         let nodes = p.surface.nodes();
         let node = nodes.values().find(|n| n.props.get("id") == Some(&json!(name))).unwrap();

@@ -60,15 +60,15 @@ the extension API that reaches it (`extend`). Use the lightest change:
    - **Tools & creation defaults**: `pm.tools.get()`, `pm.tools.set(tool, opts?)`,
      `pm.tools.getDefaults(kind)`, `pm.tools.setDefaults("text" | "shape" | "pen", defaults)`
      for pre-placement settings. Never tell the user tool creation settings are internal or require a native change.
-   - **Workspaces & presets**: `pm.workspace` (`list`, `get`, `activate`, `create`,
-     `update`, `rename`, `duplicate`, `delete`, `reset`, `exportJson`, `importJson`,
-     `applyPreset("after-effects" | "premiere-pro" | "davinci-resolve" | "powermove")`).
+   - **Workspaces**: `pm.workspace` (`list`, `get`, `activate`, `create`,
+     `update`, `rename`, `duplicate`, `delete`, `reset`, `exportJson`, `importJson`).
+     Build custom interfaces with targeted layout, theme and control edits.
    - **Dock & floating layout**: `pm.layout` (`get`, `set` including `fullWidthBottom`,
      `movePanel`, `tabWith`, `setSizes`, `collapse`, `maximize`, `open`, `close`,
      `popout`, `dockFloating`), or `pm.ui.place("workspace", layout)` / `pm.ui.place(panelId, placement)`.
    - **Theme, chrome & keymap**: `pm.theme` (`get`, `setMode`, `patch`, `applyCss`, `reset`),
      `pm.chrome` (`toolbar`, `panelHeaders`, `statusBar`, `timeline`),
-     `pm.keymap` (`get`, `presets`, `setPreset`, `bind`, `unbind`, `conflicts`, `set`) or `pm.ui.bind("shift+b", commandId)`.
+     `pm.keymap` (`get`, `bind`, `unbind`, `conflicts`, `set`) or `pm.ui.bind("shift+b", commandId)`.
    - **Viewport, timeline UI & fonts**: `pm.viewport.get/set`, `pm.timelineUi.get/set`, `pm.fonts.list()`.
    - **Panels & slots**: `pm.panels` (`listRegistered`, `replace`, `restore`, `slots`, `state`, `interact`, `pointer`).
 2. A new extension beside the surface: `toolbar.contribute({ id, label, icon,

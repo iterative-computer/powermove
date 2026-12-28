@@ -1203,7 +1203,7 @@ impl McpSession {
         let stage = session.stage.as_ref().ok_or_else(|| {
             Error::unavailable("this session has no extension staging folder")
         })?;
-        let done = super::aero_tools::staged_file(stage, op, args);
+        let done = super::aero_tools::staged_file(stage, &session.published, op, args);
         self.script_wrote |= matches!(op, "write" | "edit");
         done
     }
@@ -1223,9 +1223,8 @@ impl McpSession {
                     .get("keymap")
                     .map(json_value)
                     .filter(Value::is_object)
-                    .unwrap_or_else(|| json!({"preset":"after-effects","bindings":[]}));
-                Ok(json!({"keymap": stored,
-                    "presets": pm_design::presets::EDITORS}))
+                    .unwrap_or_else(|| pm_shell::keymap::to_value(&pm_shell::keymap::Keymap::default()));
+                Ok(json!({"keymap": stored}))
             }
             // The app's settings as data, without anything that reads as a
             // credential. Settings is the person's: the agent writes the
@@ -1448,8 +1447,8 @@ impl McpSession {
         let changed = self
             .active
             .as_ref()
-            .and_then(|session| session.stage.as_ref())
-            .and_then(|stage| crate::extensions::requested(stage, &[]).ok());
+            .and_then(|session| Some((session.stage.as_ref()?, &session.published)))
+            .and_then(|(stage, published)| crate::extensions::requested(stage, &[], published).ok());
         let updated: Vec<Value> = changed
             .into_iter()
             .flat_map(|(changes, _)| changes)
@@ -1734,6 +1733,20 @@ impl McpSession {
                 .is_some_and(|live| live.dropped() || live.deadline().is_some_and(late))
     }
 
+    /// Asks the person something. None of a running script's time passes
+    /// while they decide, so a late yes is not followed by a time out.
+    pub(crate) fn ask(&mut self, ask: impl FnOnce() -> bool) -> bool {
+        let Some(clock) = self.script_clock.clone() else {
+            return ask();
+        };
+        let asked = Instant::now();
+        let yes = clock.hold(ask);
+        if let Some(deadline) = self.script_deadline.as_mut() {
+            *deadline += asked.elapsed();
+        }
+        yes
+    }
+
     /// A speech call's arguments inside a script: it waits at most a few
     /// seconds, and never past the script's deadline.
     pub(crate) fn script_wait(&self, args: &Value) -> Value {
@@ -1997,6 +2010,7 @@ impl McpSession {
         let keep_partial = args["keepPartial"] == true;
         let before_state = self.script_state.clone();
         self.script_ui = None;
+        self.script_published.clear();
         {
             let mut frames = self.script_frames.lock().unwrap();
             frames.clear();
@@ -2058,6 +2072,11 @@ impl McpSession {
             self.script_deadline = Some(Instant::now() + LIVE);
             self.script_live = Some(live.clone());
         }
+        let clock = match &source {
+            Source::Live(live) => live.clock(),
+            Source::Whole(_) => pm_runtime_v8::Clock::new(remaining),
+        };
+        self.script_clock = Some(clock.clone());
         self.script_halt = halt;
         Ok(Plan::Run(Box::new(Script {
             source,
@@ -2080,6 +2099,7 @@ impl McpSession {
             frames: self.script_frames.clone(),
             limits: ScriptLimits {
                 wall: remaining,
+                clock: Some(clock),
                 ..ScriptLimits::default()
             },
             stop: Some(stop),
@@ -2198,6 +2218,7 @@ impl McpSession {
         self.script_deadline = Some(Instant::now());
         self.settle_hold();
         self.script_deadline = None;
+        self.script_clock = None;
         self.script_halt = None;
         self.script_live = None;
         self.script_frames.lock().unwrap().clear();
@@ -2368,6 +2389,12 @@ impl McpSession {
             grouping,
             &script.label,
         );
+        if failed && !self.script_published.is_empty() {
+            let ids = self.script_published.join(", ");
+            let note = result["note"].as_str().unwrap_or_default();
+            result["note"] = json!(format!("{note} What it published stays installed: {ids}. Don't create it again; change its staged files and publish it with action \"updated\".").trim());
+            result["published"] = json!(self.script_published);
+        }
         self.failed_script = (failed && !changed).then_some(source);
         if failed && let Some(errors) = script.checked.lock().unwrap().take() {
             result["typeErrors"] = errors["error"].clone();

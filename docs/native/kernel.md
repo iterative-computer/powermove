@@ -198,7 +198,7 @@ only): 466 files (29 static keys; 47 `project`, 51 `projectHistory`, 10
 rows + trash 2, 0 orphan or missing slots, 0 quarantined. All **47 project
 slots load and open in the kernel; 45 histories import, 0 rejected; 10
 legacy journal entries applied; 0 failures.** Run it with
-`PM_KERNEL_STORE_COPY=<copy> cargo test -p pm-kernel --test library -- --ignored --nocapture`.
+`PM_KERNEL_STORE_COPY=<copy> cargo test -p pm-kernel --test all library:: -- --ignored --nocapture`.
 
 ## Behaviour oracle: golden trace replay
 

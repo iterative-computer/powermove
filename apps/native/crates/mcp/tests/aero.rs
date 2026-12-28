@@ -1535,6 +1535,33 @@ fn undoing_a_publication_keeps_unrelated_drafts() {
     );
 }
 
+/// Someone who takes longer to approve a publish than the script has time
+/// left still gets it: the wait isn't the script's, so it doesn't publish
+/// and then fail as timed out.
+#[test]
+fn a_late_approval_does_not_run_the_script_out_of_time() {
+    let fixture = Fixture::new().with_extensions();
+    let scope = fixture.profile.path().join("aero/sessions/thread");
+    let mut tools = fixture.tools_at(&scope, Access::Project);
+    write_extension(&mut tools, "one", "export const one = 1;");
+    let body = r#"const done = await pm.extensions.publish({ extensions: [{ id: "one", action: "created", summary: "One" }] });
+await pm.project.state();
+return done;"#;
+    let mut asked = 0;
+    let published = tools.call(
+        "script",
+        &args("run", None, json!({"script": body, "timeoutSeconds": 5})),
+        &mut |_| {
+            asked += 1;
+            std::thread::sleep(Duration::from_secs(6));
+            true
+        },
+    );
+    let published = published.unwrap_or_else(|error| panic!("{}", error.message));
+    assert_eq!(asked, 1);
+    assert!(published["value"]["changeSetId"].is_string(), "{published}");
+}
+
 /// P1-4: Sol's sequence: a good edit, a rejected batch, then session Undo.
 #[test]
 fn session_undo_works_after_a_rejected_batch() {

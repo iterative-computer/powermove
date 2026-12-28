@@ -1659,7 +1659,6 @@ impl EditorControlPlane {
                 self.chrome.floating_panels = workspace::floating_panels(&record);
             }
         } else {
-            let snap = self.capture_ui_snapshot();
             // Leaving a page whose mod set the keys: Powermove's own keys
             // come back with Powermove's own interface.
             let leaving_mod = self
@@ -1668,24 +1667,12 @@ impl EditorControlPlane {
             if leaving_mod {
                 self.keymap = keymap::Keymap::default();
             }
-            let reset_result = (|| -> Result<(), String> {
-                if presets::EDITORS.contains(&resolved_id.as_str()) {
-                    self.wear_preset(&resolved_id)?;
-                    self.chrome.floating_panels = workspace::floating_panels(&record);
-                } else {
-                    self.theme = ThemeOverride::default();
-                    self.controls = ControlStyleRegistry::default();
-                    self.chrome = EditorChromeState {
-                        floating_panels: workspace::floating_panels(&record),
-                        ..EditorChromeState::default()
-                    };
-                }
-                Ok(())
-            })();
-            if let Err(err) = reset_result {
-                let _ = self.restore_ui_snapshot(&snap);
-                return Err(err);
-            }
+            self.theme = ThemeOverride::default();
+            self.controls = ControlStyleRegistry::default();
+            self.chrome = EditorChromeState {
+                floating_panels: workspace::floating_panels(&record),
+                ..EditorChromeState::default()
+            };
         }
         if let Some(timeline) = record.pointer("/chrome/timeline") {
             self.chrome.timeline.apply_patch(timeline);
@@ -2413,6 +2400,67 @@ pub enum ThemeReplyShape {
     HeadlessMcp,
 }
 
+fn editor_template(id: &str) -> bool {
+    presets::EDITORS.contains(&presets::canonical(id.trim()))
+}
+
+// A mounted button or shortcut can dispatch a shell command later, outside
+// the script. Check nested children and tab options as well as the root.
+pub fn check_interface_commands(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Array(items) => items.iter().try_for_each(check_interface_commands),
+        Value::Object(fields) => {
+            match value["command"].as_str().map(str::trim) {
+                Some("workspace.applyPreset" | "layout.applyPreset" | "controls.preset" | "keymap.setPreset") => {
+                    return Err("Use targeted layout and control edits.".into());
+                }
+                Some("workspace.activate" | "workspace.switch") => {
+                    for key in ["commandArgs", "command_args", "args", "id", "value"] {
+                        let arg = &value[key];
+                        let arg = arg.as_array().and_then(|a| a.first()).unwrap_or(arg);
+                        if let Some(id) = arg.as_str() {
+                            check_workspace_id(id)?;
+                        }
+                        for field in ["id", "workspace", "preset", "mode", "name", "value"] {
+                            if let Some(id) = arg[field].as_str() {
+                                check_workspace_id(id)?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            fields.values().try_for_each(check_interface_commands)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_workspace_id(id: &str) -> Result<(), String> {
+    if editor_template(id) {
+        return Err("Use a saved workspace or build the layout with pm.layout.".into());
+    }
+    Ok(())
+}
+
+/// A workspace imported by an agent can carry custom bindings, but cannot
+/// select a different base shortcut scheme.
+fn check_workspace_import(record: &Value, current: &Keymap) -> Result<(), String> {
+    if let Some(id) = workspace::record_id(record) {
+        check_workspace_id(id)?;
+    }
+    check_interface_commands(&record["interfaceMod"])?;
+    let map = &record["interfaceMod"]["keymap"];
+    if !map.is_null() {
+        keymap::parse(map)?;
+        // As written: once read, every keymap is on Powermove's own preset.
+        if map["preset"].as_str().is_some_and(|preset| preset != current.preset) {
+            return Err("Workspace import cannot change the shortcut scheme.".into());
+        }
+    }
+    Ok(())
+}
+
 /// Explicit host-visible defaults and reply-shape differences between the three
 /// control-plane hosts (`Extension`, `LiveMcp`, `HeadlessMcp`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2429,14 +2477,11 @@ pub struct HostProfile {
     pub workspace_return_id: bool,
     pub workspace_export_string: bool,
     pub workspace_delete_bool: bool,
-    pub preset_include_active_id: bool,
-    pub preset_include_workspace_id: bool,
-    pub preset_include_theme: bool,
+    pub allow_editor_presets: bool,
     pub theme_shape: ThemeReplyShape,
     pub chrome_replace_overrides: bool,
     pub preserve_raw_tool_segments: bool,
     pub unwrap_keymap_collections: bool,
-    pub keymap_preset_fields: (bool, bool),
 }
 
 impl HostProfile {
@@ -2451,14 +2496,11 @@ impl HostProfile {
         workspace_return_id: false,
         workspace_export_string: false,
         workspace_delete_bool: false,
-        preset_include_active_id: false,
-        preset_include_workspace_id: true,
-        preset_include_theme: false,
+        allow_editor_presets: true,
         theme_shape: ThemeReplyShape::Extension,
         chrome_replace_overrides: true,
         preserve_raw_tool_segments: true,
         unwrap_keymap_collections: false,
-        keymap_preset_fields: (true, false),
     };
 
     pub const LIVE_MCP: Self = Self {
@@ -2472,14 +2514,11 @@ impl HostProfile {
         workspace_return_id: true,
         workspace_export_string: true,
         workspace_delete_bool: true,
-        preset_include_active_id: true,
-        preset_include_workspace_id: true,
-        preset_include_theme: true,
+        allow_editor_presets: false,
         theme_shape: ThemeReplyShape::LiveMcp,
         chrome_replace_overrides: false,
         preserve_raw_tool_segments: false,
         unwrap_keymap_collections: true,
-        keymap_preset_fields: (true, true),
     };
 
     pub const HEADLESS_MCP: Self = Self {
@@ -2493,14 +2532,11 @@ impl HostProfile {
         workspace_return_id: true,
         workspace_export_string: true,
         workspace_delete_bool: true,
-        preset_include_active_id: true,
-        preset_include_workspace_id: false,
-        preset_include_theme: true,
+        allow_editor_presets: false,
         theme_shape: ThemeReplyShape::HeadlessMcp,
         chrome_replace_overrides: false,
         preserve_raw_tool_segments: false,
         unwrap_keymap_collections: true,
-        keymap_preset_fields: (false, true),
     };
 }
 
@@ -2862,6 +2898,17 @@ impl EditorControlPlane {
         host: HostProfile,
     ) -> Result<ExecuteOutput, String> {
         let op = raw_op.strip_prefix("ext.").unwrap_or(raw_op);
+        // Extensions retain their existing contract. Both agent hosts allow
+        // individual edits without access to editor templates.
+        let agent = !host.allow_editor_presets;
+        if agent {
+            if op.starts_with("workspace.") && let Some(id) = args["id"].as_str() {
+                check_workspace_id(id)?;
+            }
+            if matches!(op, "controls.mount" | "keymap.bind" | "keymap.set") || op.starts_with("chrome.") {
+                check_interface_commands(args)?;
+            }
+        }
         match op {
             "layout.get" => Ok(ExecuteOutput::read_only(self.layout_reply(host))),
             "layout.set" => {
@@ -3217,7 +3264,10 @@ impl EditorControlPlane {
             }
 
             "workspace.list" => {
-                let list = self.list_workspaces();
+                let mut list = self.list_workspaces();
+                if agent {
+                    list.retain(|row| !editor_template(&row.id));
+                }
                 let val = if host.wrap_workspace_list {
                     json!({
                         "activeWorkspaceId": self.active_workspace_id,
@@ -3344,6 +3394,9 @@ impl EditorControlPlane {
                     .and_then(Value::as_str)
                     .unwrap_or(&self.active_workspace_id)
                     .to_owned();
+                if agent {
+                    check_workspace_id(&target)?;
+                }
                 let reset = self.reset_workspace(&target)?;
                 Ok(ExecuteOutput::mutated(reset))
             }
@@ -3372,6 +3425,9 @@ impl EditorControlPlane {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let prev_km = self.keymap.clone();
+                if agent {
+                    check_workspace_import(&parsed, &self.keymap)?;
+                }
                 let imported = self.import_workspace_json(&parsed, activate)?;
                 let val = if host.workspace_return_id {
                     json!(imported["id"].as_str().unwrap_or_default())
@@ -3382,26 +3438,17 @@ impl EditorControlPlane {
                 out.keymap_changed = self.keymap != prev_km;
                 Ok(out)
             }
-            "workspace.applyPreset" => {
+            "workspace.applyPreset" if host.allow_editor_presets => {
                 let preset_id = req_str_any(args, &["id", "presetId", "preset"])?.to_owned();
                 let prev_km = self.keymap.clone();
                 if self.apply_named_preset(&preset_id).is_err() {
                     self.activate_workspace(&preset_id)?;
                 }
-                let mut obj = serde_json::Map::new();
-                obj.insert("preset".into(), json!(preset_id));
-                if host.preset_include_active_id {
-                    obj.insert("activeWorkspaceId".into(), json!(self.active_workspace_id));
-                }
-                if host.preset_include_workspace_id {
-                    obj.insert("workspaceId".into(), json!(self.active_workspace_id));
-                }
-                obj.insert("layout".into(), self.layout_reply(host));
-                if host.preset_include_theme {
-                    obj.insert("keymapPreset".into(), json!(self.keymap.preset));
-                    obj.insert("theme".into(), self.theme_reply("theme.get", ctx, host)?);
-                }
-                let mut out = ExecuteOutput::mutated(Value::Object(obj));
+                let mut out = ExecuteOutput::mutated(json!({
+                    "preset": preset_id,
+                    "workspaceId": self.active_workspace_id,
+                    "layout": self.layout_reply(host),
+                }));
                 out.keymap_changed = self.keymap != prev_km;
                 Ok(out)
             }
@@ -3697,30 +3744,14 @@ impl EditorControlPlane {
                 }
                 Ok(ExecuteOutput::read_only(val))
             }
-            "keymap.presets" => {
-                let (inc_label, inc_name) = host.keymap_preset_fields;
+            "keymap.presets" if host.allow_editor_presets => {
                 let presets: Vec<Value> = crate::keymap::list_presets()
                     .into_iter()
-                    .map(|(id, label)| {
-                        let mut obj = serde_json::Map::new();
-                        obj.insert("id".into(), json!(id));
-                        if inc_label {
-                            obj.insert("label".into(), json!(label));
-                        }
-                        if inc_name {
-                            obj.insert("name".into(), json!(label));
-                        }
-                        Value::Object(obj)
-                    })
+                    .map(|(id, label)| json!({"id": id, "label": label}))
                     .collect();
-                let val = if host.unwrap_keymap_collections {
-                    json!(presets)
-                } else {
-                    json!({ "presets": presets })
-                };
-                Ok(ExecuteOutput::read_only(val))
+                Ok(ExecuteOutput::read_only(json!({ "presets": presets })))
             }
-            "keymap.setPreset" => {
+            "keymap.setPreset" if host.allow_editor_presets => {
                 let preset = req_str_any(args, &["id", "presetId", "preset"])?.to_owned();
                 let km = self.apply_keymap_preset(&preset)?;
                 let mut out = ExecuteOutput::mutated(crate::keymap::to_value(&km));
@@ -3762,13 +3793,26 @@ impl EditorControlPlane {
                     .get("keymap")
                     .or_else(|| args.get("value"))
                     .unwrap_or(args);
-                let km = self.import_keymap_json(val)?;
+                let km = if agent {
+                    if val.get("preset").is_some() || !val["bindings"].is_array() {
+                        return Err("pm.keymap.set takes only a bindings array in {bindings}.".into());
+                    }
+                    self.import_keymap_json(&json!({"preset": self.keymap.preset, "bindings": val["bindings"]}))?
+                } else {
+                    self.import_keymap_json(val)?
+                };
                 let mut out = ExecuteOutput::mutated(crate::keymap::to_value(&km));
                 out.keymap_changed = true;
                 Ok(out)
             }
 
-            "controls.inventory" => Ok(ExecuteOutput::read_only(self.controls_inventory())),
+            "controls.inventory" => {
+                let mut inventory = self.controls_inventory();
+                if agent && let Some(fields) = inventory.as_object_mut() {
+                    fields.remove("validPresets");
+                }
+                Ok(ExecuteOutput::read_only(inventory))
+            }
             "controls.get" => {
                 let target = args.get("target").and_then(Value::as_str);
                 Ok(ExecuteOutput::read_only(self.controls_get(target)))
@@ -3795,7 +3839,7 @@ impl EditorControlPlane {
                     .unwrap_or(args);
                 Ok(ExecuteOutput::mutated(self.controls_set_many(map)?))
             }
-            "controls.preset" => {
+            "controls.preset" if host.allow_editor_presets => {
                 let name = req_str_any(args, &["name", "preset", "id"])?.to_owned();
                 Ok(ExecuteOutput::mutated(self.controls_preset(&name)?))
             }
@@ -4565,7 +4609,9 @@ mod tests {
         plane.apply_named_preset("davinci-resolve").unwrap();
         assert_eq!(plane.active_workspace_id, "davinci-resolve");
         assert!(plane.layout.full_width_bottom);
-        assert_eq!(plane.keymap.preset, "davinci-resolve");
+        // The preset's keys, as changes over Powermove's own.
+        assert_eq!(plane.keymap, keymap::from_preset("davinci-resolve").unwrap());
+        assert_eq!(plane.keymap.preset, Keymap::default().preset);
         assert_eq!(plane.chrome.toolbar.style.as_deref(), Some("unifiedCompact"));
         assert_eq!(plane.chrome.toolbar.centered, Some(Vec::new()));
 
@@ -4576,7 +4622,7 @@ mod tests {
             .expect("davinci-resolve must appear in workspace list");
         assert!(active_ws.active);
         assert_eq!(active_ws.name, "DaVinci Resolve");
-        assert!(active_ws.builtin);
+        assert!(!active_ws.builtin);
         assert!(
             list.iter().filter(|w| w.active).count() == 1,
             "exactly one workspace must be active: {list:?}"

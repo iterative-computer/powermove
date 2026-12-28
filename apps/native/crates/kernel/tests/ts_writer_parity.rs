@@ -1,7 +1,7 @@
 //! The Rust PMV4 writer against files written by the OLD TypeScript writer
 //! (`ProjectSave`, `main:apps/desktop/src/main/project-save.ts`). Same inputs, same bytes.
 
-mod common;
+use crate::common;
 
 use common::*;
 use pm_kernel::project_io::save::SaveLayout;
