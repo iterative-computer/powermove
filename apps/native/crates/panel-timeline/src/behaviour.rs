@@ -155,6 +155,26 @@ impl TimelineModel {
         }
         Ok(Plan::edit(commands, self.index.revision))
     }
+    /// Turn the entire vector on or off in one undoable edit. When some
+    /// dimensions already have keys, leave static dimensions untouched.
+    pub fn property_stopwatch(&self, targets: &[(String, String)], time: f64) -> Result<Plan, ModelError> {
+        finite(time)?;
+        let mut animated = vec![];
+        for (layer, path) in targets {
+            self.require_channel(layer, path)?;
+            if self.index.channel(layer, path).is_some_and(|c| !c.keys.is_empty()) {
+                animated.push(PropertyCommand::ToggleStopwatch {
+                    layer_id: layer.clone(), channel: path.clone(), time,
+                }.into());
+            }
+        }
+        if animated.is_empty() {
+            self.property_diamond(targets, time)
+        } else {
+            Ok(Plan::edit(animated, self.index.revision))
+        }
+    }
+
     pub fn stopwatch(&self, layer: &str, channel: &str, time: f64) -> Result<Plan, ModelError> {
         self.require_channel(layer, channel)?;
         finite(time)?;
@@ -204,6 +224,32 @@ impl TimelineModel {
             self.index.revision,
         ))
     }
+    pub fn toggle_effects(&self, layer: &str, time: f64) -> Result<Plan, ModelError> {
+        use pm_kernel::commands::{EffectCommand, effects::EffectPatch};
+        let l = self.index.layer(layer).ok_or_else(|| ModelError::UnknownId(layer.into()))?;
+        if l.effectively_locked || l.effects.is_empty() {
+            return Ok(Plan::default());
+        }
+        let enabled = !self.index.effects_enabled(layer);
+        let edits = l.effects.iter().map(|(id, _)| EffectCommand::Set {
+            layer_id: layer.into(),
+            effect: id.clone(),
+            patch: EffectPatch { enabled: Some(enabled), time, ..Default::default() },
+        }.into()).collect();
+        Ok(Plan::edit(edits, self.index.revision))
+    }
+
+    pub fn set_matte_source(&self, layer: &str, source: Option<String>, time: f64) -> Result<Plan, ModelError> {
+        let l = self.index.layer(layer).ok_or_else(|| ModelError::UnknownId(layer.into()))?;
+        if l.effectively_locked || l.kind == "audio" {
+            return Ok(Plan::default());
+        }
+        Ok(Plan::edit(vec![LayerCommand::Set {
+            layer_id: layer.into(),
+            patch: LayerPatch { matte_source: Some(source), time, ..Default::default() },
+        }.into()], self.index.revision))
+    }
+
     pub fn toggle_motion_blur(&self, layer: &str, time: f64) -> Result<Plan, ModelError> {
         let l = self
             .index

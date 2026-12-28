@@ -298,7 +298,7 @@ impl TransformBox {
 enum Job {
     Sync,
     RebuildPresentation,
-    Disclosure(String),
+    Disclosure(RowId),
     SelectLayer(String, Mods),
     /// A layer picked in the viewer comes into view.
     ScrollToLayer(String),
@@ -1237,8 +1237,8 @@ impl TimelineSurface {
         true
     }
 
-    pub(crate) fn toggle_disclosure(&mut self, layer: String, cx: &mut Context<Self>) {
-        self.queue.push_back(Job::Disclosure(layer));
+    pub(crate) fn toggle_disclosure(&mut self, row: RowId, cx: &mut Context<Self>) {
+        self.queue.push_back(Job::Disclosure(row));
         self.pump(cx);
     }
     pub fn set_offline_media(&mut self, offline: BTreeSet<String>, cx: &mut Context<Self>) {
@@ -2937,7 +2937,7 @@ impl TimelineSurface {
                     break;
                 };
                 let layer = match parse_row(&row.id) {
-                    Ok(RowId::Layer(id)) => id,
+                    Ok(RowId::Layer(id) | RowId::Animator { layer_id: id, .. } | RowId::Text(id) | RowId::Transform(id) | RowId::Section { layer_id: id, .. }) => id,
                     Ok(
                         RowId::Property { layer_id, .. }
                         | RowId::Effect { layer_id, .. }
@@ -3252,7 +3252,7 @@ impl TimelineSurface {
         let scene = self.scene.as_ref()?;
         let row = scene.row_at(y - ruler + self.view.scroll_y)?;
         let layer = match v4::parse_row(&row.id).ok()? {
-            RowId::Layer(id) => id,
+            RowId::Layer(id) | RowId::Animator { layer_id: id, .. } | RowId::Text(id) | RowId::Transform(id) | RowId::Section { layer_id: id, .. } => id,
             RowId::Property { layer_id, .. }
             | RowId::Effect { layer_id, .. }
             | RowId::Path { layer_id, .. } => layer_id,
@@ -3481,11 +3481,12 @@ impl TimelineSurface {
             }
         }
     }
-    /// The work-area handle under a point of the ruler (panel space): its
-    /// grab zone is `WORK_HANDLE_REACH` either side of the edge, the ruler's
-    /// full height; when both edges are that close, the nearer one (v1's
-    /// workAreaHit).
+    /// Leave the time labels and ticks available for scrubbing below the
+    /// compact work-area brackets. The closer handle wins.
     fn work_handle_at(&self, x: f64, y: f64) -> Option<Spec> {
+        if self.tokens.compact_timeline_ruler() && y > WORK_BAR_STRIP {
+            return None;
+        }
         let frame = self.frame.as_ref()?;
         if y < 0. || y >= self.tokens.metrics.ruler as f64 || x < self.view.layer_column {
             return None;
@@ -3516,7 +3517,7 @@ impl TimelineSurface {
     fn on_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         let (x, _) = self.local(event.position);
         // The outline can arm a gesture before this same press bubbles to
-        // the canvas. Only the divider owns presses on the name side here.
+        // the canvas. Let the outline finish gestures it already owns.
         if x < self.view.layer_column
             && matches!(
                 self.gesture,
@@ -3735,6 +3736,25 @@ impl TimelineSurface {
             return;
         }
         if x < column && !self.key_at(x, y) {
+            // Below the last row there is no outline item to take a click.
+            // Use the same content coordinates as paint, including expanded
+            // property rows. A drag cancels this release without seeking.
+            let row_y = y - m.ruler as f64 + self.view.scroll_y;
+            if event.button == MouseButton::Left
+                && event.modifiers == Modifiers::none()
+                && x >= 0.
+                && y >= m.ruler as f64
+                && self.scene.as_ref().is_some_and(|scene| row_y >= scene.content_height())
+            {
+                self.gesture = Gesture::Pressed(Press {
+                    origin: event.position,
+                    spec: None,
+                    release: Some(Job::Apply(Plan {
+                        calls: vec![SelectionCall::Clear.user().into()],
+                        ..Default::default()
+                    })),
+                });
+            }
             return;
         }
         if self.tool.get() == pm_panel_timeline::EditTool::Split
@@ -3866,7 +3886,7 @@ impl TimelineSurface {
         if clip_hit.is_none_or(|(_, edge)| edge.is_none())
             && let Some(op) = frame.ops.iter().rev().find(|op| {
                 let right = op.bounds.x + op.bounds.width;
-                op.shape == "stagger"
+                (op.shape == "stagger" || op.id.starts_with("timing:"))
                     && y >= op.detail["hitTop"].as_f64().unwrap_or(f64::INFINITY)
                     && y <= op.detail["hitBottom"].as_f64().unwrap_or(f64::NEG_INFINITY)
                     && ((x - right).abs() < 5. || (op.bounds.x - 2. ..=right).contains(&x))
@@ -4067,7 +4087,7 @@ impl TimelineSurface {
             if y >= ruler && row_at >= 0. {
                 let mut cursor = 0.;
                 for row in self.model.rows() {
-                    let h = if matches!(row.id, RowId::Property { .. } | RowId::Effect { .. } | RowId::Path { .. }) {
+                    let h = if matches!(row.id, RowId::Property { .. } | RowId::Animator { .. } | RowId::Text(_) | RowId::Transform(_) | RowId::Section { .. } | RowId::Effect { .. } | RowId::Path { .. }) {
                         self.tokens.metrics.property_row as f64
                     } else {
                         self.tokens.metrics.track_row as f64
@@ -4312,7 +4332,10 @@ impl TimelineSurface {
                 vec![pressed.clone()]
             };
         let multi = initial_ids.len() > 1;
-        let patch = TimelineModel::switch_patch(switch, target);
+        let mut patch = TimelineModel::switch_patch(switch, target);
+        if switch == pm_panel_timeline::LayerSwitch::MotionBlur {
+            patch.time = self.delegate.time(cx);
+        }
         let mut applied = BTreeSet::new();
         applied.insert(layer.clone());
         applied.insert(pressed.clone());
@@ -4354,6 +4377,7 @@ impl TimelineSurface {
             .iter()
             .position(|row| matches!(&row.id, RowId::Layer(id) if id.as_str() == layer.as_str()));
         let label = match switch {
+            LayerSwitch::MotionBlur => if target { "Enable Motion Blur" } else { "Disable Motion Blur" },
             LayerSwitch::ThreeD => if target { "Enable 3D" } else { "Disable 3D" },
             LayerSwitch::Visible => if target { "Show Layers" } else { "Hide Layers" },
             LayerSwitch::Locked => if target { "Lock Layers" } else { "Unlock Layers" },
@@ -4845,7 +4869,10 @@ impl TimelineSurface {
                         }
                     }
                 }
-                let patch = TimelineModel::switch_patch(switch, target);
+                let mut patch = TimelineModel::switch_patch(switch, target);
+                if switch == pm_panel_timeline::LayerSwitch::MotionBlur {
+                    patch.time = self.delegate.time(cx);
+                }
                 let mut commands = Vec::new();
                 for id in swept {
                     if self.model.switch_eligible(&id, switch)
@@ -6924,11 +6951,11 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             client.adopt_view().map_err(text)?;
             Ok(vec![])
         }
-        Job::Disclosure(layer) => {
+        Job::Disclosure(row) => {
             client.sync().map_err(text)?;
             client
                 .model
-                .toggle_disclosure(&layer)
+                .toggle_row_disclosure(&row)
                 .map_err(|error| error.to_string())?;
             client.publish_view().await.map_err(text)?;
             Ok(vec![])
@@ -7528,6 +7555,10 @@ impl ModelPresenter for Presenter<'_> {
         match row {
             RowId::Layer(id) => id.clone(),
             RowId::Property { channel, .. } => channel.clone(),
+            RowId::Animator { animator, .. } => animator.clone(),
+            RowId::Text(_) => "Text".into(),
+            RowId::Transform(_) => "Transform".into(),
+            RowId::Section { section, .. } => section.clone(),
             RowId::Effect { effect, .. } => effect.clone(),
             RowId::Path { path, .. } => path.clone(),
         }
@@ -7650,7 +7681,7 @@ impl ModelPresenter for Presenter<'_> {
                         return Ok(0.);
                     }
                     Ok(
-                        q.evaluate(None, &layer.id, &format!("ta.{id}.{key}"), time)?
+                        q.evaluate_property(None, &layer.id, &format!("ta.{id}.{key}"), time)?
                             .as_f64()
                             .filter(|v| v.is_finite())
                             .unwrap_or(0.),
@@ -7804,6 +7835,7 @@ fn same_timeline_layout(old: &TimelineModel, next: &TimelineModel) -> bool {
         && std::ptr::eq(old.rows(), next.rows())
         && old.mode == next.mode
         && old.chrome == next.chrome
+        && old.visible_columns == next.visible_columns
         && old.graph_display == next.graph_display
         && old.graph_mode == next.graph_mode
         && old.graph_focus == next.graph_focus
@@ -8101,10 +8133,10 @@ impl Render for TimelineSurface {
         let rows_ruler = ruler;
         let layout_bar = Self::bar_of(self.body, &self.tokens, self.dock(), self.show_footer, self.header_band);
         {
-            // The layer names stop above the change bar's band, as the rows do.
-            let docked = (layout_bar - ruler).max(0.);
+            // Share the complete measured inset, including a visible footer
+            // or docked change bar. A hidden footer consumes no rows.
             let outline = self.outline.clone();
-            cx.defer(move |cx| outline.set_dock(docked, cx));
+            cx.defer(move |cx| outline.set_dock(layout_bar, cx));
         }
         let fixed_tokens = self.tokens.clone();
         let fixed_controls = self.controls.clone();
@@ -10898,6 +10930,30 @@ fn paint_with_controls(
                 None => diamond(area, color, window),
             }
         }
+        // An eased key: two triangles meeting at its middle.
+        "hourglass" => {
+            let glass = |area: Bounds<Pixels>, ink: Rgba, window: &mut Window| {
+                let (l, r) = (area.origin.x + area.size.width * 0.06, area.right() - area.size.width * 0.06);
+                let waist = area.size.width * 0.1;
+                let c = area.center();
+                let mut path = PathBuilder::fill();
+                path.move_to(point(l, area.origin.y));
+                path.line_to(point(r, area.origin.y));
+                path.line_to(point(c.x + waist, c.y));
+                path.line_to(point(r, area.bottom()));
+                path.line_to(point(l, area.bottom()));
+                path.line_to(point(c.x - waist, c.y));
+                path.close();
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, ink);
+                }
+            };
+            if let Some(keyline) = op.detail["keyline"].as_u64() {
+                let w = px(op.detail["keylineWidth"].as_f64().unwrap_or(1.) as f32);
+                glass(area.dilate(w), rgb(keyline as u32), window);
+            }
+            glass(area, color, window);
+        }
         // Snap guide pin with a flat top and pointed foot.
         "snap-pin" => {
             let (l, r) = (area.origin.x, area.origin.x + area.size.width);
@@ -11173,6 +11229,29 @@ fn paint_with_controls(
                 };
                 let lane_h = (floor - inner_top) / peaks.len().max(1) as f32;
                 let mask = window.content_mask().bounds;
+                let bars = d["bars"] == true;
+                // The bars begin where the clip's name ends.
+                let named = d["nameX"].as_f64().filter(|_| bars).map_or(f32::MIN, |x| {
+                    let name = op.text.clone().unwrap_or_default();
+                    let run = TextRun {
+                        len: name.len(),
+                        font: Font {
+                            family: pm_design::TEXT_FONT.into(),
+                            weight: FontWeight(t.strip_name_weight() as f32),
+                            ..window.text_style().font()
+                        },
+                        color: rgb_to_hsla(color),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                        letter_spacing: None,
+                    };
+                    let width = window
+                        .text_system()
+                        .shape_line(name.into(), px(t.typography.body), &[run])
+                        .width;
+                    f32::from(origin.x) + x as f32 + f32::from(width).min(b.width as f32 * 0.4) + 12.
+                });
                 let first = (((f32::from(mask.left()) - x0) * per).floor().max(0.) as usize)
                     .saturating_sub(1);
                 let last = (((f32::from(mask.right()) - x0) * per).ceil().max(0.) as usize) + 2;
@@ -11181,6 +11260,13 @@ fn paint_with_controls(
                     let lane_floor = inner_top + (lane + 1) as f32 * lane_h;
                     let end_at = last.min(values.len());
                     if first >= end_at {
+                        continue;
+                    }
+                    if bars {
+                        let area = (lane_floor - lane_h, lane_floor);
+                        if let Some(path) = wave_bars(values, first, end_at, x0, per, named, area, &inside) {
+                            window.paint_path(path, shade(tone, strength));
+                        }
                         continue;
                     }
                     let values = &values[first..end_at];
@@ -11314,6 +11400,9 @@ fn paint_with_controls(
             };
             if let Some(weight) = op.detail["weight"].as_f64() {
                 font.weight = FontWeight(weight as f32);
+            }
+            if op.detail["mono"] == true {
+                font.family = pm_design::VALUE_FONT.into();
             }
             let text_color = if !controls.is_empty()
                 && (op.id.starts_with("clip-content:") || op.id.starts_with("clip-negative:"))
@@ -12049,6 +12138,47 @@ mod wave_cache_tests {
         timeline_closed();
         WAVE_CACHE.with(|c| assert_eq!((c.borrow().entries.len(), c.borrow().bytes), (0, 0)));
     }
+}
+
+/// Bars two points apart, as tall either side of the lane's middle: a bar is
+/// the loudest of the columns it stands for.
+#[allow(clippy::too_many_arguments)]
+fn wave_bars(
+    values: &[f32],
+    first: usize,
+    end: usize,
+    x0: f32,
+    per: f32,
+    from: f32,
+    (top, floor): (f32, f32),
+    inside: &dyn Fn(f32) -> (f32, f32),
+) -> Option<Path<Pixels>> {
+    const PITCH: f32 = 3.;
+    const WIDTH: f32 = 1.6;
+    let step = ((PITCH * per).round() as usize).max(1);
+    let middle = (top + floor) / 2.;
+    let reach = ((floor - top) / 2. - 3.).max(1.);
+    let fill = (point(0., 1.), point(0., 1.), point(0., 1.));
+    let mut path = Path::new(point(px(x0), px(middle)));
+    let mut at = first - first % step;
+    while at < end {
+        let x = x0 + at as f32 / per;
+        let loud = values[at..(at + step).min(end)].iter().copied().fold(0., f32::max);
+        at += step;
+        let (ceiling, ground) = inside(x);
+        if x < from || ground <= ceiling {
+            continue;
+        }
+        let half = (loud.clamp(0., 1.) * reach).max(0.75);
+        let (a, b) = ((middle - half).max(ceiling), (middle + half).min(ground));
+        if a >= b {
+            continue;
+        }
+        let corner = |x: f32, y: f32| point(px(x), px(y));
+        path.push_triangle((corner(x, a), corner(x, b), corner(x + WIDTH, a)), fill);
+        path.push_triangle((corner(x + WIDTH, a), corner(x, b), corner(x + WIDTH, b)), fill);
+    }
+    (!path.vertices.is_empty()).then_some(path)
 }
 
 /// Fill between the rounded strip floor and the softened heights. The

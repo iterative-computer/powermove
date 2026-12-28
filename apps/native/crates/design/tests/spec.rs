@@ -467,6 +467,10 @@ const ROLES: &[(&str, &str)] = &[
         "The curve editor's least graph height",
     ),
     (
+        "metrics.curve_strip",
+        "The Easing curve's height before its controls are opened",
+    ),
+    (
         "metrics.curve_editor_max",
         "The curve editor's greatest graph height in a wide panel",
     ),

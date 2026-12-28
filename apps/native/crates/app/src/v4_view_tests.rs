@@ -1043,41 +1043,39 @@ fn a_real_control_click_edits_the_document_and_undo_reverts(cx: &mut TestAppCont
         .unwrap();
     assert!(visible(&rig.kernel));
 }
-/// Layers / Tracks keeps one control across a switch (w201): the same node,
-/// lease and options (`reconcile` would make a new AppKit control otherwise),
-/// the same layout, and no tree after the click shows the old mode, which put
-/// the native selection back mid-glide.
+/// List / Grid keeps one control across a switch (w201): the same node,
+/// lease and options (`reconcile` would make a new AppKit control otherwise).
 #[gpui::test]
-fn the_timeline_mode_switch_keeps_its_control_and_shows_the_choice_at_once(
+fn the_project_view_switch_keeps_its_control_across_a_choice(
     cx: &mut TestAppContext,
 ) {
-    let rig = rig("timeline", 2);
+    let rig = rig("assets", 1);
     let first = publication(&rig);
     let (view, mut vcx) = window(cx, &rig, first, Default::default());
     vcx.run_until_parked();
-    let key = view.read_with(&vcx, |v, _| v.control_key("timeline:mode"));
-    assert!(key.is_some(), "the mode switch is a kit control");
-    let tracks = view
+    let key = view.read_with(&vcx, |v, _| v.control_key("media:view"));
+    assert!(key.is_some(), "the view switch is a kit control");
+    let list = view
         .read_with(&vcx, |v, _| {
             v.semantic_ids()
                 .into_iter()
-                .find(|id| id.ends_with(":Tracks"))
+                .find(|id| id.ends_with(":list"))
         })
-        .expect("the Tracks segment");
-    // The mode each publication's switch shows.
+        .expect("the List segment");
+    // The view each publication's switch shows.
     let checked = |p: &Publication| {
         let surface = &p.surface;
         let switch = surface
             .nodes()
             .values()
-            .find(|n| n.props.get("id") == Some(&json!("timeline:mode")))?;
+            .find(|n| n.props.get("id") == Some(&json!("media:view")))?;
         switch.children.iter().find_map(|id| {
             let segment = surface.node(*id)?;
             (segment.props.get("aria-checked") == Some(&json!(true)))
                 .then(|| segment.props["label"].as_str().unwrap_or("").to_owned())
         })
     };
-    view.update(&mut vcx, |v, cx| v.click_semantic(&tracks, cx));
+    view.update(&mut vcx, |v, cx| v.click_semantic(&list, cx));
     let shown = std::cell::RefCell::new(vec![]);
     settle(cx, |_| {
         let mut context = vcx.clone();
@@ -1085,16 +1083,11 @@ fn the_timeline_mode_switch_keeps_its_control_and_shows_the_choice_at_once(
             shown.borrow_mut().extend(checked(&p));
             view.update(&mut context, |v, cx| v.publish(p, cx));
         }
-        shown.borrow().last().is_some_and(|m| m == "Tracks")
+        shown.borrow().last().is_some_and(|m| m == "List")
     });
     vcx.run_until_parked();
-    assert!(
-        shown.borrow().iter().all(|m| m == "Tracks"),
-        "a tree after the click showed the old mode: {:?}",
-        shown.borrow()
-    );
     assert_eq!(
-        view.read_with(&vcx, |v, _| v.control_key("timeline:mode")),
+        view.read_with(&vcx, |v, _| v.control_key("media:view")),
         key
     );
 }
@@ -1970,9 +1963,18 @@ fn focus_text_waits_for_the_text_row_of_its_own_layer(cx: &mut TestAppContext) {
         }
     };
     publish(&view, &mut vcx);
+    // Character starts closed: the request opens it, and the row comes with
+    // the tree that follows.
     let check = view.clone();
-    settle(cx, move |cx| {
-        check.read_with(cx, |v, _| v.focus_text_row().is_some())
+    settle(cx, |cx| {
+        rig.runtime.publish();
+        for p in rig.runtime.take_publications() {
+            check.update(cx, |v, cx| v.publish(p, cx));
+        }
+        check.read_with(cx, |v, _| {
+            v.focus_text_row().is_some()
+                || v.semantic_ids().iter().any(|id| id == "value:content.text")
+        })
     });
     // Asked and never shown: forgotten after a moment, not applied later.
     select("l0");
@@ -2923,7 +2925,7 @@ fn a_header_beside_tabs_is_as_wide_as_its_tools(cx: &mut TestAppContext) {
             )
         }
     }
-    let rig = rig("assets", 1);
+    let rig = rig("easing", 1);
     let first = publication(&rig);
     cx.executor().allow_parking();
     let runtime = rig.runtime.clone();
@@ -2941,9 +2943,9 @@ fn a_header_beside_tabs_is_as_wide_as_its_tools(cx: &mut TestAppContext) {
     vcx.simulate_resize(size(px(800.), px(200.)));
     vcx.run_until_parked();
     // The tools stand flush with both ends of the width the dock measures.
-    let first = bounds(&mut vcx, "media:view");
+    let first = bounds(&mut vcx, "easing:details");
     assert_eq!(first.origin.x, px(600. - width.get()));
-    assert!(width.get() > 90., "{}", width.get());
+    assert!(width.get() >= f32::from(first.size.width), "{}", width.get());
 }
 
 /// A side panel whose content grows or shrinks after it is shown (a grade
@@ -3132,6 +3134,16 @@ fn easing_selection_and_preset_preserve_height_and_body_offset(cx: &mut TestAppC
         repaint(vcx);
     }
     repaint(&mut vcx);
+    // The presets and the taller curve stand behind the header's button.
+    view.update(vcx, |v, cx| v.click_semantic("easing:details", cx));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !current.surface.nodes().values().any(|n| {
+        n.props.get("id").and_then(Value::as_str) == Some("easing:more")
+    }) {
+        assert!(Instant::now() < deadline, "the curve controls did not open");
+        std::thread::sleep(Duration::from_millis(1));
+        receive(&rig, &view, &mut current, vcx);
+    }
     let height = bounds(&mut vcx, "easing").size.height;
     assert!(scroll.max_offset().y > px(100.));
     scroll.set_offset(point(px(0.), px(-80.)));

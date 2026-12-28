@@ -107,7 +107,8 @@ impl Showing {
     /// The panel stack that makes room for it.
     fn panel(&self) -> Option<Key> {
         self.joins.or(match self.near? {
-            Near::Tab(dock, group) | Near::Above(dock, group) | Near::Below(dock, group) => {
+            Near::Tab(dock, group) | Near::Above(dock, group) | Near::Below(dock, group)
+            | Near::Side(dock, group, _) => {
                 Some((dock, group))
             }
             _ => None,
@@ -255,6 +256,11 @@ impl Editor {
         if let Some(near @ (Near::Above(dock, group) | Near::Below(dock, group))) = showing.near {
             let across = d.base.horizontal_docks.contains(&d.base.docks.get(dock)?.id);
             let half = at((dock, group))?.half(near == Near::Below(dock, group), across, self.tokens.metrics.dock_gap);
+            return Some(Place { rect: half, parts: true });
+        }
+        // Beside it in its row: the half of it on that side.
+        if let Some(Near::Side(dock, group, right)) = showing.near {
+            let half = at((dock, group))?.half(right, true, self.tokens.metrics.dock_gap);
             return Some(Place { rect: half, parts: true });
         }
         // A dock of its own at an edge.

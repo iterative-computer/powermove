@@ -624,7 +624,7 @@ impl Properties {
                 }
             }
             if !content.is_empty() && !vector_shape {
-                let mut section = json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(false),"rows":content});
+                let mut section = json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(kind == "text"),"rows":content});
                 // The picture placed in the frame, beside the box it fills
                 // (Layer ▸ Transform's three).
                 if matches!(kind, "image" | "video" | "precomp") {
@@ -1513,7 +1513,7 @@ impl Properties {
                 }
             }
             sections.push(
-                json!({"id":"composition","title":"Composition","collapsed":false,"rows":rows}),
+                json!({"id":"composition","title":"Composition","collapsed":self.collapsed.get("composition").copied().unwrap_or(false),"rows":rows}),
             );
             if let Some(section) = self.scene_section(model)? {
                 sections.push(section);
@@ -1544,6 +1544,13 @@ impl Properties {
             })
             .collect();
         let mut snapshot = json!({"target":target,"sections":sections,"playing":playing,"time":time});
+        // The parts the panel cuts out of a section fold on their own.
+        let folds: serde_json::Map<String, Value> = self.collapsed.iter()
+            .filter_map(|(id, folded)| Some((id.strip_prefix("part:")?.to_owned(), json!(folded))))
+            .collect();
+        if !folds.is_empty() {
+            snapshot["folds"] = folds.into();
+        }
         if let Some(items) = self.vector_picker.take() {
             snapshot["vectorPicker"] = json!(items);
         }
@@ -4402,6 +4409,9 @@ impl Properties {
             // Fonts installed since are read again on the next publication.
             self.fonts.clear();
             return Ok(None);
+        }
+        if intent["type"] == "section-action" && intent["action"] == "reset-transform" {
+            return model.reset_transform(caller, time).map(Some).map_err(|e| e.to_string());
         }
         if intent["type"] == "section-action" && intent["action"] == "release-precomp" {
             let layer_id = model.primary().ok_or("No selected layer")?.to_owned();

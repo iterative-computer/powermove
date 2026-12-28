@@ -152,15 +152,21 @@ pub fn paint_grid(graph: Graph, t: &Tokens, window: &mut Window) {
     let w = t.metrics.border;
     let pad = px(t.metrics.keyframe / 2. + w);
     let a = graph.area;
+    let quiet = t.aqua();
+    let ground = match (quiet, t.carbon()) {
+        (true, true) => 0x191615,
+        (true, false) => 0xf4f4f6,
+        _ => c.field,
+    };
     let well = Bounds::new(
         a.origin - point(pad, pad),
         size(a.size.width + pad * 2., a.size.height + pad * 2.),
     );
     window.paint_quad(
         PaintQuad::new(well)
-            .background(crate::kit::ink(c.field, 1.))
+            .background(crate::kit::ink(ground, 1.))
             .corner_radii(Corners::all(px(t.metrics.control_radius)))
-            .border_widths(px(w))
+            .border_widths(px(if quiet { 0. } else { w }))
             .border_color(crate::kit::ink(c.text, t.translucency.grid)),
     );
     let contrast = if t.accessibility.increase_contrast {
@@ -168,6 +174,17 @@ pub fn paint_grid(graph: Graph, t: &Tokens, window: &mut Window) {
     } else {
         1.
     };
+    if quiet {
+        // Five columns and three lines, inside the graph.
+        let faint = crate::kit::ink(if t.carbon() { 0x333337 } else { 0xe4e4e8 }, 1.);
+        for n in [1. / 6., 1. / 3., 0.5, 2. / 3., 5. / 6.] {
+            line(graph.to_point((n, 0.)), graph.to_point((n, 1.)), w, faint, window);
+        }
+        for n in [1. / 6., 0.5, 5. / 6.] {
+            line(graph.to_point((0., n)), graph.to_point((1., n)), w, faint, window);
+        }
+        return;
+    }
     let faint = crate::kit::ink(c.text, t.translucency.grid * contrast);
     for n in [0., 0.25, 0.5, 0.75, 1.] {
         line(
@@ -199,8 +216,14 @@ pub fn paint_segment(
 ) {
     let c = &t.colors;
     let alpha = if look.disabled { 0.45 } else { 1. };
-    let accent = crate::kit::ink(c.accent, alpha);
-    let text = crate::kit::ink(c.text, alpha);
+    let quiet = t.aqua();
+    let (arm, dot, curve_ink) = match (quiet, t.carbon()) {
+        (true, true) => (0xf87d27, 0xff700b, 0xffffff),
+        (true, false) => (0xbb4a06, 0xc54d00, 0x28282c),
+        _ => (c.accent, c.accent, c.text),
+    };
+    let accent = crate::kit::ink(arm, alpha);
+    let text = crate::kit::ink(curve_ink, alpha);
     let handles = curve
         .map(|[x1, y1, x2, y2]| [(x1, y1), (x2, y2)])
         .unwrap_or(ends);
@@ -211,7 +234,11 @@ pub fn paint_segment(
         let from = graph.to_point(end);
         let to = graph.to_point(handle);
         if from != to {
-            let mut path = PathBuilder::stroke(px(1.)).dash_array(&[px(3.), px(3.)]);
+            let mut path = if quiet {
+                PathBuilder::stroke(px(1.3))
+            } else {
+                PathBuilder::stroke(px(1.)).dash_array(&[px(3.), px(3.)])
+            };
             path.move_to(from);
             path.line_to(to);
             if let Ok(path) = path.build() {
@@ -240,6 +267,16 @@ pub fn paint_segment(
         } else {
             crate::kit::ink(c.secondary, alpha)
         };
+        if quiet {
+            let b = marker(graph.to_point(end), if active { 7. } else { 5. });
+            let ink = if active { crate::kit::ink(dot, alpha) } else { ink };
+            window.paint_quad(
+                PaintQuad::new(b)
+                    .corner_radii(Corners::all(b.size.width / 2.))
+                    .background(ink),
+            );
+            continue;
+        }
         window.paint_quad(
             PaintQuad::new(marker(graph.to_point(end), if active { 5. } else { 3. }))
                 .background(ink),
@@ -256,6 +293,16 @@ pub fn paint_segment(
         let held = look.held == Some(i);
         let b = marker(graph.to_point(*h), if held { 9. } else { 7. });
         let corners = Corners::all(b.size.width / 2.);
+        if quiet {
+            window.paint_quad(
+                PaintQuad::new(b)
+                    .corner_radii(corners)
+                    .background(crate::kit::ink(0xffffff, alpha))
+                    .border_widths(px(1.5))
+                    .border_color(accent),
+            );
+            continue;
+        }
         window.paint_drop_shadows(
             b,
             corners,

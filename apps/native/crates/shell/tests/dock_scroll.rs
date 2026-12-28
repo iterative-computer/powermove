@@ -83,16 +83,23 @@ fn overflowing_dock_reaches_last_panel_and_captures_three_positions() {
             let metrics = Tokens::new(Scheme::Dark, Accessibility::default()).metrics;
             let scale = image.width() / 1000;
             let x = image.width() - (metrics.dock_gap as u32 + 4) * scale;
-            let panels = window
+            let (dock, panels) = window
                 .update(&mut cx, |editor, _, _| {
-                    ["inspector", "easing", "fxbrowser"].map(|id| editor.panel_rect(id).unwrap())
+                    let dock = editor.interface_dock_bounds()["right"];
+                    let panels = ["inspector", "easing", "fxbrowser"]
+                        .map(|id| editor.panel_rect(id).unwrap());
+                    (dock, panels)
                 })
                 .unwrap();
-            for y in (100..550).step_by(20) {
+            // Offscreen rows extend behind the full-width timeline. Inspect
+            // the visible column only, keeping clear of its rounded corners.
+            let mut sampled = 0;
+            for y in ((dock.y + 20.) as u32..(dock.y + dock.h - 20.) as u32).step_by(20) {
                 if panels
                     .iter()
                     .any(|p| y as f32 > p.y + metrics.header + 20. && (y as f32) < p.y + p.h - 20.)
                 {
+                    sampled += 1;
                     assert_eq!(
                         image.get_pixel(x, y * scale),
                         image.get_pixel(x - 8 * scale, y * scale),
@@ -100,6 +107,7 @@ fn overflowing_dock_reaches_last_panel_and_captures_three_positions() {
                     );
                 }
             }
+            assert!(sampled > 0, "no visible panel body at {name}");
             image
                 .save(dir.join(format!("dark-right-{name}.png")))
                 .unwrap();
@@ -108,7 +116,11 @@ fn overflowing_dock_reaches_last_panel_and_captures_three_positions() {
             .update(&mut cx, |editor, _, _| {
                 assert!(!editor.scroll_dock("right", 100.));
                 let last = editor.panel_rect("fxbrowser").unwrap();
-                assert!(last.y >= 0. && last.y + last.h <= 600.);
+                let dock = editor.interface_dock_bounds()["right"];
+                // A 400-point panel can be taller than the viewport. Its
+                // bottom edge must still reach the bottom of the dock.
+                assert!(last.y < dock.y + dock.h);
+                assert!((last.y + last.h - (dock.y + dock.h)).abs() <= 0.5);
             })
             .unwrap();
     });
@@ -389,6 +401,9 @@ fn normal_height_content_floors_capture_before_and_after() {
                 cx.new(|cx| {
                     let mut editor = Editor::new(tokens, None, cx);
                     editor.layout = Layout::preset("design");
+                    // Recreate the original full-height column so the three
+                    // 200-point panels fit before content measurement.
+                    editor.layout.full_width_bottom = false;
                     let right = editor
                         .layout
                         .docks
@@ -939,5 +954,43 @@ fn library_show_expands_selects_and_reveals_existing_tab() {
                 );
             })
             .unwrap();
+    });
+}
+
+#[test]
+fn design_workspace_at_reference_width_uses_the_same_gutters_on_both_axes() {
+    objc2::rc::autoreleasepool(|_| {
+        let mut cx = context();
+        let window = cx
+            .open_window(size(px(1440.), px(900.)), |_, cx| {
+                cx.new(|cx| {
+                    let tokens = pm_shell::theme::tokens(Scheme::Dark, Accessibility::default());
+                    let mut editor = Editor::new(tokens, None, cx);
+                    editor.layout = Layout::preset("design");
+                    editor
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        if let Ok(dir) = std::env::var("PM_DOCK_CAPTURE_DIR") {
+            std::fs::create_dir_all(&dir).unwrap();
+            cx.capture_screenshot(window.into()).unwrap()
+                .save(std::path::Path::new(&dir).join("workspace.png")).unwrap();
+        }
+        window.update(&mut cx, |editor, _, _| {
+            let panel = |id| editor.panel_rect(id).unwrap();
+            let gap = editor.tokens.metrics.dock_gap;
+            let (project, viewer, timeline) = (panel("assets"), panel("viewer"), panel("timeline"));
+            let (properties, effects, agent) = (panel("inspector"), panel("fxbrowser"), panel("agent"));
+            assert_eq!((project.x, project.w, properties.w), (gap, 286., 322.));
+            assert_eq!(viewer.x, project.x + project.w + gap);
+            assert_eq!(properties.x, viewer.x + viewer.w + gap);
+            assert_eq!(properties.x + properties.w, 1440. - gap);
+            assert_eq!((timeline.x, timeline.w), (gap, project.w + gap + viewer.w));
+            assert_eq!((viewer.y, properties.y), (project.y, project.y));
+            for (above, below) in [(project, timeline), (viewer, timeline), (properties, effects), (effects, agent)] {
+                assert!((below.y - above.y - above.h - gap).abs() < 0.5);
+            }
+        }).unwrap();
     });
 }

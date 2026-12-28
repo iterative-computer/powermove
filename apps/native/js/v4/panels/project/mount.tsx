@@ -27,7 +27,7 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
       (mode) => (mode === "list" ? "list" : "grid"),
       () => "grid",
     );
-  // The panel draws at once as a grid (v1.2.0's view); the project's own
+  // The panel draws at once as a grid; the project's own
   // choice follows when the host answers (never waited for: a host that
   // answers late, or not at all, must not hold the panel's first frame).
   const viewMode: ViewMode = "grid";

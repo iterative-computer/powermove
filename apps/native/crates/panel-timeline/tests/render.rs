@@ -111,6 +111,32 @@ fn a_beat_grid_draws_beats_and_stronger_bar_lines_through_the_tracks() {
 }
 
 #[test]
+fn compact_ruler_keeps_work_area_edits_without_a_visible_rail() {
+    let t = Tokens::editor(Scheme::Dark, Accessibility::default());
+    let mut s = scene(&t);
+    let mut v = viewport(&t);
+    v.scroll_time = 0.;
+    v.pps = 40.;
+    for range in [(0., s.duration), (2., 8.)] {
+        s.work_area = range;
+        let f = s.prepare(v, &t).unwrap();
+        assert!(!f.ops.iter().any(|op| matches!(op.id.as_str(), "work-rail" | "work-span")));
+        for id in ["work-in", "work-out"] {
+            assert!(f.ops.iter().any(|op| op.id == id));
+        }
+        let label = f.ops.iter().find(|op| op.id == "time:0").unwrap();
+        let tick = f.ops.iter().find(|op| op.id == "major:0").unwrap();
+        assert!(label.bounds.y + label.bounds.height <= tick.bounds.y);
+        assert_eq!(tick.bounds.y + tick.bounds.height, f64::from(t.metrics.ruler));
+        if range != (0., s.duration) {
+            let area = f.hit_op("work-area", v.layer_column + 4. * v.pps, 3., 0.).unwrap();
+            assert_eq!(area.id, "work-area");
+            assert_eq!(area.opacity, 0.);
+        }
+    }
+}
+
+#[test]
 fn ruler_scissors_work_area_render_states_and_three_diamonds_are_explicit() {
     let t = tokens();
     let f = scene(&t).prepare(viewport(&t), &t).unwrap();
@@ -1324,6 +1350,29 @@ fn a_look_playhead_draws_the_shared_geometry() {
     // Stock tokens draw stock (the reviewed snapshot above holds the pixels).
     let f = scene(&stock).prepare(viewport(&stock), &stock).unwrap();
     assert!(f.playhead(3.12345, &stock).unwrap().iter().all(|o| o.color == stock.colors.accent));
+}
+
+#[test]
+fn editor_distinguishes_audio_and_respects_explicit_colors() {
+    let t = Tokens::editor(Scheme::Dark, Accessibility::default());
+    let mut scene = scene(&t);
+    let v = viewport(&t);
+    let frame = scene.prepare(v, &t).unwrap();
+    let op = |id: &str| frame.ops.iter().find(|op| op.id == id).unwrap();
+    assert_eq!(op("clip:selected").detail["top"], 0x535251);
+    assert_eq!(op("clip:selected").detail["ringWidth"], 2.);
+    assert_eq!(op("clip:locked").detail["bottom"], 0x706f6e);
+    assert_eq!(op("clip:audio").detail["top"], 0x08a06b);
+    assert_eq!(op("clip-content:audio").detail["wave"], 0x6ae3b9);
+    assert_eq!(op("clip-content:selected").color, 0xffffff);
+    assert_eq!(op("clip-audio-name:audio").color, 0x021f16);
+    assert_ne!(op("time-band").color, op("gutter").color);
+
+    let styles = read_clip_styles(&json!({"locked":{"fill":"#123456","fillMode":"exact"}}));
+    scene.set_clip_appearance(styles.into(), false);
+    let frame = scene.prepare(v, &t).unwrap();
+    let locked = frame.ops.iter().find(|op| op.id == "clip:locked").unwrap();
+    assert_eq!(locked.detail["top"], 0x123456);
 }
 
 #[test]

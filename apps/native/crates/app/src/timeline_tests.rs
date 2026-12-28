@@ -921,7 +921,7 @@ fn a_property_rows_name_offers_its_lane_menu(cx: &mut TestAppContext) {
         t.command("timeline.revealProperty:p", 0., None, false, cx)
     });
     s.idle(cx);
-    let row = bounds(&mut s.vcx, r#"timeline:row:["property","l0","position.x"]"#);
+    let row = bounds(&mut s.vcx, r#"timeline:row:["property","l0","position"]"#);
     s.vcx.simulate_event(MouseDownEvent {
         button: MouseButton::Right,
         position: row.center(),
@@ -1048,21 +1048,19 @@ fn row_drop_hit_testing_survives_an_invalidated_paint_frame(cx: &mut TestAppCont
 
 /// Whole-row input must reach the reorder gesture through the mounted outline.
 #[gpui::test]
-fn row_drag_index_and_empty_space_reorder_with_one_undo(cx: &mut TestAppContext) {
-    for source in ["index", "space", "name", "badge"] {
+fn row_drag_name_badge_and_empty_space_reorder_with_one_undo(cx: &mut TestAppContext) {
+    for source in ["space", "name", "badge"] {
         let mut s = stage(cx, 3);
         let row = bounds(&mut s.vcx, r#"timeline:row:["layer","l2"]"#);
         // Jude's quiet switches are painted after the pointer enters the row.
         s.vcx.simulate_mouse_move(row.center(), None, Modifiers::none());
         s.idle(cx);
         let name = bounds(&mut s.vcx, r#"timeline:name:["layer","l2"]"#);
-        // The first switch column after the name (Shy left the row, PM-293).
-        let parent = bounds(&mut s.vcx, r#"timeline:parent:["layer","l2"]"#);
+        let effects = bounds(&mut s.vcx, r#"timeline:effects:["layer","l2"]"#);
         let before_history = s.rig.kernel.published(PROJECT).unwrap().history.entries;
         let from = match source {
-            "index" => point(row.origin.x + px(12.), row.center().y),
             "space" => point(
-                (name.origin.x + name.size.width + parent.origin.x) / 2.,
+                (name.origin.x + name.size.width + effects.origin.x) / 2.,
                 row.center().y,
             ),
             "badge" => point(
@@ -1089,7 +1087,7 @@ fn row_drag_index_and_empty_space_reorder_with_one_undo(cx: &mut TestAppContext)
 fn row_drag_under_threshold_selects_and_escape_cancels(cx: &mut TestAppContext) {
     let mut s = stage(cx, 3);
     let row = bounds(&mut s.vcx, r#"timeline:row:["layer","l2"]"#);
-    let from = point(row.origin.x + px(12.), row.center().y);
+    let from = row.center();
     s.drag(cx, from, from + point(px(2.), px(0.)), Modifiers::none());
     assert_eq!(ids(&s), ["l0", "l1", "l2"]);
     assert!(
@@ -1158,7 +1156,7 @@ fn row_click_modifiers_select_without_reorder(cx: &mut TestAppContext) {
         ("l1", command, vec!["l0", "l2"]),
     ] {
         let row = bounds(&mut s.vcx, &format!(r#"timeline:row:["layer","{id}"]"#));
-        let at = point(row.origin.x + px(12.), row.center().y);
+        let at = row.center();
         s.drag(cx, at, at + point(px(2.), px(0.)), mods);
         assert_eq!(
             s.rig.kernel.published(PROJECT).unwrap().selection.layers(),
@@ -3660,25 +3658,25 @@ fn the_reveal_shortcut_shows_property_rows(cx: &mut TestAppContext) {
         t.command("timeline.revealProperty:p", 0., None, false, cx)
     });
     s.idle(cx);
-    assert_eq!(rows(&s), 3, "Position X and Y rows in the native tracks");
-    bounds(&mut s.vcx, r#"timeline:row:["property","l0","position.x"]"#);
+    assert_eq!(rows(&s), 2, "Position's one row of X and Y in the native tracks");
+    bounds(&mut s.vcx, r#"timeline:row:["property","l0","position"]"#);
 }
-/// Hovering a layer row shows its switches; leaving hides them again.
+/// The switch column stays visible and aligned while the pointer crosses a layer.
 #[gpui::test]
-fn hovering_a_layer_row_shows_its_switches(cx: &mut TestAppContext) {
+fn hovering_a_layer_row_keeps_switches_in_their_columns(cx: &mut TestAppContext) {
     let mut s = stage(cx, 2);
     let lock = r#"timeline:lock:["layer","l1"]"#;
-    let painted = |s: &mut Stage| s.vcx.debug_bounds(lock).is_some();
-    assert!(!painted(&mut s), "switches stay hidden at rest");
+    let resting = bounds(&mut s.vcx, lock);
     let row = bounds(&mut s.vcx, r#"timeline:row:["layer","l1"]"#);
+    assert!(row.contains(&resting.center()));
     s.vcx
         .simulate_mouse_move(row.center(), None, Modifiers::none());
     s.idle(cx);
-    assert!(painted(&mut s), "hover reveals the lock switch");
+    assert_eq!(bounds(&mut s.vcx, lock), resting);
     s.vcx
         .simulate_mouse_move(point(px(2.), px(2.)), None, Modifiers::none());
     s.idle(cx);
-    assert!(!painted(&mut s), "leaving hides it");
+    assert_eq!(bounds(&mut s.vcx, lock), resting);
 }
 /// The row's hover is the host's (PM-698): the pointer crossing rows
 /// publishes nothing, and the lock and the hovered fill still show.
@@ -3717,7 +3715,7 @@ fn a_row_hover_is_no_publication_of_the_panel(cx: &mut TestAppContext) {
 }
 /// PM-698 review: a row's hover is the pointer's, found again every render.
 /// A hovered row scrolled out of the rows drawn gets no leave; scrolled back
-/// with the pointer elsewhere it shows neither the hover fill nor its lock.
+/// with the pointer elsewhere it is not the hovered row.
 #[gpui::test]
 fn a_hovered_row_scrolled_out_and_back_is_not_hovered_away_from_the_pointer(
     cx: &mut TestAppContext,
@@ -3757,9 +3755,11 @@ fn a_hovered_row_scrolled_out_and_back_is_not_hovered_away_from_the_pointer(
     }
     assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.scroll_y()), 0.);
     assert!(s.vcx.debug_bounds(r#"timeline:row:["layer","l1"]"#).is_some());
-    assert!(
-        s.vcx.debug_bounds(lock).is_none(),
-        "l1 is not under the pointer: no lock"
+    let hovered = s.view.read_with(&s.vcx, |v, _| v.hovered_row_for_test());
+    assert_ne!(
+        hovered.as_deref(),
+        Some(r#"timeline:row:["layer","l1"]"#),
+        "l1 is not under the pointer"
     );
     let hovered = s.view.read_with(&s.vcx, |v, _| v.hovered_row_for_test());
     assert_ne!(hovered.as_deref(), Some(r#"timeline:row:["layer","l1"]"#));
@@ -3783,6 +3783,21 @@ fn clicking_a_layer_row_selects_it(cx: &mut TestAppContext) {
         .layers()
         .to_vec();
     assert_eq!(selected, ["l1".to_string()]);
+}
+#[gpui::test]
+fn clicking_below_the_last_layer_clears_selection_without_seeking(cx: &mut TestAppContext) {
+    let mut s = stage(cx, 2);
+    let row = bounds(&mut s.vcx, r#"timeline:row:["layer","l1"]"#);
+    let blank = row.center() + point(px(0.), row.size.height * 2.);
+    s.vcx.simulate_click(row.center(), Modifiers::none());
+    s.idle(cx);
+    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().selection.layers(), ["l1"]);
+    s.drag(cx, blank, blank + point(px(20.), px(0.)), Modifiers::none());
+    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().selection.layers(), ["l1"]);
+    s.vcx.simulate_click(blank, Modifiers::none());
+    s.idle(cx);
+    assert!(s.rig.kernel.published(PROJECT).unwrap().selection.layers().is_empty());
+    assert!(s.recorder.seeks.borrow().is_empty());
 }
 /// A click on a layer's name selects the layer, as anywhere on its header;
 /// a double-click on the name still renames it (v1's timeline).
@@ -4981,7 +4996,8 @@ fn timeline_scroll_436_rows_benchmark(cx: &mut TestAppContext) {
     let full_height = s
         .surface
         .read_with(&s.vcx, |t, _| t.scene().unwrap().content_height());
-    for (closed, expected) in [(true, 1), (false, 436)] {
+    // Open, the group also lists its own Transform and Opacity.
+    for (closed, expected) in [(true, 1), (false, 438)] {
         let published = s.rig.kernel.published(PROJECT).unwrap();
         let mut model = s.surface.read_with(&s.vcx, |t, _| (*t.model()).clone());
         model.reveal.layers.insert(
@@ -5009,7 +5025,8 @@ fn timeline_scroll_436_rows_benchmark(cx: &mut TestAppContext) {
         s.idle(cx);
         s.surface.read_with(&s.vcx, |t, _| {
             let scene = t.scene().unwrap();
-            assert_eq!(scene.total(), expected);
+            assert_eq!(scene.total(), expected, "{:?}",
+                t.model().rows().iter().take(4).map(|r| &r.id).collect::<Vec<_>>());
             if closed {
                 assert!(scene.content_height() < full_height);
                 assert_eq!(t.scroll_y(), 0.);
@@ -5928,6 +5945,71 @@ fn the_split_preview_line_stands_where_the_click_cuts(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn text_animator_and_transform_headings_toggle_in_the_mounted_timeline(cx: &mut TestAppContext) {
+    use pm_panel_timeline::RowId;
+
+    let mut project: serde_json::Value =
+        serde_json::from_str(&crate::v4_view_tests::project_json(1)).unwrap();
+    let layer = &mut project["layers"][0];
+    layer["collapsed"] = true.into();
+    layer["type"] = "text".into();
+    layer["p"] = serde_json::json!({
+        "anchor.x":{"v":0,"kf":[]}, "anchor.y":{"v":0,"kf":[]},
+        "position.x":{"v":320,"kf":[]}, "position.y":{"v":180,"kf":[]},
+        "scale.x":{"v":100,"kf":[]}, "scale.y":{"v":100,"kf":[]},
+        "rotation":{"v":0,"kf":[]}, "opacity":{"v":100,"kf":[]}
+    });
+    layer["d"] = serde_json::json!({
+        "text": "Headline", "size": 72,
+        "animators": [{"id":"a","name":"Typewriter","mode":"stagger",
+            "p":{"duration":{"v":0,"kf":[]},"stagger":{"v":0.03,"kf":[]}}}]
+    });
+    let mut s = stage_with(cx, project.to_string(), true);
+    s.idle(cx);
+    let click = |s: &mut Stage, cx: &mut TestAppContext, id: &str| {
+        let at = bounds(&mut s.vcx, id).center();
+        s.vcx.simulate_mouse_move(at, None, Modifiers::none());
+        s.idle(cx);
+        s.vcx.simulate_click(at, Modifiers::none());
+        s.idle(cx);
+    };
+    let visible = |s: &Stage, channel: &str| {
+        s.surface.read_with(&s.vcx, |t, _| {
+            t.model().row_position(&RowId::Property {
+                layer_id: "l0".into(), channel: channel.into(),
+            }).is_some()
+        })
+    };
+    click(&mut s, cx, r#"timeline:row:["layer","l0"]"#);
+    click(&mut s, cx, r#"timeline:disclosure:["layer","l0"]"#);
+    click(&mut s, cx, r#"timeline:text:["text","l0"]"#);
+    assert!(visible(&s, "c.text"), "Text opens");
+    let animator = r#"timeline:animator:["animator","l0","a"]"#;
+    let transform = r#"timeline:transform:["transform","l0"]"#;
+    assert!(!visible(&s, "ta.a.duration"));
+    assert!(!visible(&s, "opacity"));
+    click(&mut s, cx, animator);
+    assert!(visible(&s, "ta.a.duration"), "Typewriter opens");
+    let duration_row = r#"timeline:row:["property","l0","ta.a.duration"]"#;
+    let opacity_row = r#"timeline:row:["property","l0","opacity"]"#;
+    bounds(&mut s.vcx, duration_row);
+    click(&mut s, cx, transform);
+    assert!(visible(&s, "opacity"), "Transform opens");
+    bounds(&mut s.vcx, opacity_row);
+    // The chevron and label are parts of the same control.
+    for (heading, hidden) in [(animator, duration_row), (transform, opacity_row)] {
+        let button = bounds(&mut s.vcx, heading);
+        let at = point(button.left() + px(7.), button.center().y);
+        s.vcx.simulate_click(at, Modifiers::none());
+        s.idle(cx);
+        assert!(s.vcx.debug_bounds(hidden).is_none(), "{heading} closes");
+        assert_eq!(visible(&s, "opacity"), heading == animator);
+    }
+    assert!(!visible(&s, "ta.a.duration"));
+    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().selection.layers(), ["l0"]);
+}
+
+#[gpui::test]
 fn vector_live_animator_heading_paints_in_the_retained_outline(cx: &mut TestAppContext) {
     let mut project: serde_json::Value =
         serde_json::from_str(&crate::v4_view_tests::project_json(1)).unwrap();
@@ -5959,13 +6041,10 @@ fn timeline_header_starts_with_play_in_both_modes(cx: &mut TestAppContext) {
             mode == "tracks",
         );
         let origin = stage.origin();
-        let (inset, gap) = stage.view.read_with(&stage.vcx, |view, _| {
-            let m = &view.tokens().metrics;
-            (m.inset, m.gap)
-        });
+        let gap = stage.view.read_with(&stage.vcx, |view, _| view.tokens().metrics.gap);
         let play = bounds(&mut stage.vcx, "timeline:play");
         let time = bounds(&mut stage.vcx, "timeline:time");
-        assert_eq!(play.left(), origin.x + px(inset), "{mode}");
+        assert_eq!(play.left(), origin.x + px(gap), "{mode}");
         assert_eq!(time.left(), play.right() + px(gap), "{mode}");
     }
 }
@@ -6325,20 +6404,19 @@ fn overlap_timeline_clock_follows_a_hidden_shown_or_removed_transport(cx: &mut T
     assert_eq!(clock(&mut stage), None, "hidden transport keeps no clock");
     publish(&mut stage, restyle(None));
     assert_eq!(clock(&mut stage), Some(shown), "shown again, at the transport");
-    // An extension hides the panel's header (its composition tabs): the
-    // header's nodes count as hidden, the transport row is the body's.
+    // The compact ruler owns the clock even if a dock header is toggled.
+    // Composition tabs live in the viewer.
     let header = |stage: &mut Stage, hidden| {
         let view = stage.view.clone();
         stage.vcx.update(|window, cx| view.update(cx, |v, cx| v.set_header_hidden(hidden, window, cx)));
         frame(stage);
         let tabs = stage.view.read_with(&stage.vcx, |v, _| {
-            let id = v.prepared.semantics["timeline:tabs"];
-            (v.node_shown(id), v.node_shown(transport))
+            (v.prepared.semantics.contains_key("timeline:tabs"), v.node_shown(transport))
         });
         (tabs, clock(stage))
     };
     assert_eq!(header(&mut stage, true), ((false, true), Some(shown)), "hidden header");
-    assert_eq!(header(&mut stage, false), ((true, true), Some(shown)), "header shown again");
+    assert_eq!(header(&mut stage, false), ((false, true), Some(shown)), "header shown again");
     publish(&mut stage, Op::Remove { id: transport });
     assert_eq!(clock(&mut stage), None, "a removed transport keeps no clock");
 }
@@ -6353,8 +6431,8 @@ fn three_d_switch_toggles_all_selected_layers_and_supports_vertical_drag_paint(
     shift.shift = true;
     let r0 = bounds(&mut s.vcx, r#"timeline:row:["layer","l0"]"#);
     let r2 = bounds(&mut s.vcx, r#"timeline:row:["layer","l2"]"#);
-    let p0 = point(r0.origin.x + px(12.), r0.center().y);
-    let p2 = point(r2.origin.x + px(12.), r2.center().y);
+    let p0 = r0.center();
+    let p2 = r2.center();
     s.drag(cx, p0, p0 + point(px(2.), px(0.)), Modifiers::none());
     s.drag(cx, p2, p2 + point(px(2.), px(0.)), shift);
     assert_eq!(
@@ -6484,28 +6562,12 @@ fn double_clicking_precomp_and_group_in_timeline_focuses_like_a_composition(
             .collect()
     });
     assert_eq!(visible_layers, vec!["c1".to_string()]);
-    // Focused group tab is published in timeline:tabs (header slot) as active.
-    let (group_tab_selected, root_tab_id) = s.view.read_with(&s.vcx, |v, _| {
-        let nodes = v.publication.surface.nodes();
-        let group_tab = nodes
-            .values()
-            .find(|n| n.props.get("id").and_then(|v| v.as_str()) == Some("timeline:tab:group:g1"))
-            .expect("focused group tab should be published in timeline:tabs");
-        let root_tab = nodes
-            .values()
-            .find(|n| n.props.get("id").and_then(|v| v.as_str()) == Some("timeline:tab:main"))
-            .expect("root composition tab should be published in timeline:tabs");
-        (
-            group_tab.props.get("aria-selected").and_then(|v| v.as_bool()),
-            root_tab.id,
-        )
-    });
-    assert_eq!(group_tab_selected, Some(true));
-
-    // 3. Clicking the parent composition tab exits group focus back to all root layers.
-    s.view.update(&mut s.vcx, |v, cx| {
-        v.send(root_tab_id, "click", Default::default(), cx);
-    });
+    // The viewer owns the tabs. Navigating to the parent composition
+    // should restore all timeline rows without reopening the document.
+    assert!(s.view.read_with(&s.vcx, |v, _| !v.prepared.semantics.contains_key("timeline:tabs")));
+    let _ticket = s.rig.runtime.timeline_action(
+        serde_json::json!({"type":"tab","id":"main","close":false})
+    ).unwrap();
     s.idle(cx);
     s.surface.update(&mut s.vcx, |t, cx| t.published(cx));
     s.idle(cx);

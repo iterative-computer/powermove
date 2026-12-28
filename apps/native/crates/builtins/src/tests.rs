@@ -2691,6 +2691,73 @@ fn collapsed_properties_dispose_native_binding_capabilities() {
     assert_eq!(kernel.published("synthetic").unwrap().revision(), before);
 }
 
+/// Composition and the parts the panel cuts out of a section (Background,
+/// Stroke) stay closed however often Properties is read or drawn again.
+#[test]
+fn closed_property_sections_stay_closed() {
+    let actor = actor();
+    let published = actor.handle().published("synthetic").unwrap();
+    let mut model = pm_panel_inspector::Inspector::new(published, Default::default());
+    let mut presenter = properties::Properties::default();
+    let first = presenter.snapshot(&mut model, 0., false).unwrap();
+    assert_eq!(first["sections"][0]["id"], "composition");
+    assert_eq!(first["sections"][0]["collapsed"], false);
+    assert!(first.get("folds").is_none());
+    for section in ["composition", "part:background"] {
+        let closed = json!({"type":"collapse","section":section,"collapsed":true});
+        assert!(presenter.intent(&mut model, pm_kernel::Caller::native(), &closed, 0.).unwrap().is_none());
+    }
+    for _ in 0..2 {
+        let next = presenter.snapshot(&mut model, 0., false).unwrap();
+        assert_eq!(next["sections"][0]["collapsed"], true);
+        assert_eq!(next["folds"], json!({"background": true}));
+    }
+}
+
+/// An opened sound shows its gain and fades, an effect its registered name
+/// and settings: rows with a value to edit, though nothing has keys yet.
+#[test]
+fn timeline_groups_name_and_bind_what_they_hold() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let project = pm_model::json::parse(&json!({
+        "id": "P", "name": "Groups", "w": 32, "h": 18, "fps": 30, "dur": 4, "comps": {},
+        "assets": {"s": {"id":"s","type":"audio","name":"Song.wav","duration":4}},
+        "layers": [
+            {"id":"song","type":"audio","name":"Song","from":0,"dur":4,"d":{"asset":"s"}},
+            {"id":"plate","type":"solid","name":"Plate","from":0,"dur":4,"d":{"w":8,"h":8,"color":"#ff0000"},
+             "p":{"opacity":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]}},
+             "fx":[{"id":"f1","type":"blur","on":true,"p":{"amount":{"v":4,"kf":[]}}}]}]
+    }).to_string()).unwrap();
+    kernel.open("P", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    let identity = pm_surface::host_api::Identity {
+        realm: "groups-timeline".into(), generation: 1, project: "P".into(),
+    };
+    let mut backend = data::Backend::new(kernel, identity, "timeline", false).unwrap();
+    let request = json!({"first": 0, "visible": 40});
+    backend.timeline_frame(&request).unwrap();
+    {
+        let model = &mut backend.native.timeline.as_mut().unwrap().model;
+        for (layer, sections) in [("song", vec!["audio"]), ("plate", vec!["effects", "fx:f1"])] {
+            model.toggle_disclosure(layer).unwrap();
+            for section in sections {
+                model.set_section_open(layer, section, true).unwrap();
+            }
+        }
+    }
+    let frame = backend.timeline_frame(&request).unwrap();
+    let rows = frame["window"]["rows"].as_array().unwrap();
+    let row = |label: &str| rows.iter().find(|r| r["label"] == label)
+        .unwrap_or_else(|| panic!("no {label}: {rows:?}"));
+    for (label, section) in [("Audio", "audio"), ("Effects", "effects"), ("Gaussian Blur", "fx:f1")] {
+        assert_eq!(row(label)["section"], section);
+    }
+    for label in ["Gain", "Fade In", "Fade Out", "Blurriness"] {
+        assert!(row(label)["axes"][0]["numeric"]["value"].is_number(), "{label}: {}", row(label));
+    }
+    actor.shutdown();
+}
+
 #[test]
 fn legacy_project_notes_are_neither_published_nor_editable_in_settings() {
     let dir = tempfile::tempdir().unwrap();
@@ -7004,7 +7071,7 @@ fn timeline_expanded_properties_follow_the_playhead_during_scrub() {
             .values()
             .find(|n| {
                 n.props.get("id").and_then(Value::as_str)
-                    == Some(&format!("timeline:diamond:{row_id}"))
+                    == Some(&format!("timeline:key:{row_id}"))
             })
             .map(|n| Value::Object(n.props.clone()).to_string())
             .ok_or_else(|| format!("missing diamond node; ids={ids:?}"))?;
@@ -7360,6 +7427,27 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
     let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":0,"playing":false,"stage":[640.,360.]}));
     finish(panels.mount("easing").unwrap());
+    // The controls stand behind the header's button.
+    let closed = publication(&panels, |p| has(p, "id", "easing:details"));
+    let details = closed
+        .surface
+        .nodes()
+        .values()
+        .find(|n| n.props.get("id").and_then(Value::as_str) == Some("easing:details"))
+        .unwrap()
+        .id;
+    finish(
+        panels
+            .event(
+                "easing",
+                closed.generation,
+                closed.surface.revision(),
+                details,
+                "click",
+                Default::default(),
+            )
+            .unwrap(),
+    );
     let mounted = publication(&panels, |p| has(p, "id", "easing:save-preset"));
     let publication = &mounted;
     let components: Vec<(String, String)> = publication

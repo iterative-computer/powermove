@@ -83,7 +83,7 @@ test("each axis of Point Position has a diamond, and either drives the Path key 
     expect(slot?.props["data-pm-slot"]).toBe("cell");
     // Out of the way until the pointer is on its well.
     expect(mark.props.metadata).toMatchObject({
-      symbol: "diamond",
+      symbol: "stopwatch",
       hoverOnly: true,
     });
     expect(p.node("value:vector-point.position:X").props.mixed).toBe(true);

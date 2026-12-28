@@ -617,6 +617,7 @@ pub struct Scene {
 
 #[derive(Clone, Debug)]
 enum VectorRow {
+    Animator { layer: String, animator: String, from: f64, active: bool, locked: bool },
     MorphPairs(Vec<MorphSpan>),
     Live { from: f64, to: f64 },
 }
@@ -710,7 +711,13 @@ impl Scene {
         self.clip_styles.get(&clip.id).and_then(|s| s.fill)
             .or_else(|| self.label_mode.then(|| self.label_colors.get(&clip.id)).flatten()
                 .and_then(|s| label_color(s, t)))
-            .unwrap_or_else(|| clip.label.color(t))
+            .unwrap_or_else(|| {
+                if t.aqua() && clip.label != Label::Green {
+                    t.colors.labels.gray
+                } else {
+                    clip.label.color(t)
+                }
+            })
     }
     fn clip_material(&self, clip: &Clip, state: pm_design::StripState, t: &Tokens) -> pm_design::Strip {
         let fill = self.clip_fill(clip, t);
@@ -998,7 +1005,17 @@ impl Scene {
                             selected.contains(id.as_str()),
                         )
                     }
-                    RowId::Effect { .. } | RowId::Path { .. } => (
+                    RowId::Animator { layer_id, animator } => {
+                        let layer = model.index.layer(layer_id).ok_or(Error::DuplicateId)?;
+                        let active = model.reveal.active_animator.as_ref()
+                            .is_some_and(|(l, a)| l == layer_id && a == animator);
+                        vector_rows.insert(id.to_string(), VectorRow::Animator {
+                            layer: layer_id.clone(), animator: animator.clone(), from: layer.from, active,
+                            locked: layer.effectively_locked,
+                        });
+                        (RowContent::Property { state: KeyState::Static, keys: vec![] }, false)
+                    }
+                    RowId::Text(_) | RowId::Transform(_) | RowId::Section { .. } | RowId::Effect { .. } | RowId::Path { .. } => (
                         RowContent::Property {
                             state: KeyState::Static,
                             keys: vec![],
@@ -1863,7 +1880,8 @@ impl Scene {
         if ops.len() > names {
             let named = |o: &Op| {
                 o.shape == "text"
-                    && (o.id.starts_with("clip-content:") || o.id.starts_with("cue-text:"))
+                    && (o.id.starts_with("clip-content:") || o.id.starts_with("clip-audio-name:")
+                        || o.id.starts_with("cue-text:"))
             };
             let (over, mut under): (Vec<Op>, Vec<Op>) =
                 std::mem::take(&mut ops).into_iter().partition(named);
@@ -2015,7 +2033,7 @@ impl Scene {
     /// Trim or move clip names so a transition never paints across them.
     fn keep_names_clear(ops: &mut [Op], bounds: Rect) {
         for name in ops.iter_mut().filter(|op| {
-            op.id.starts_with("clip-content:")
+            (op.id.starts_with("clip-content:") || op.id.starts_with("clip-audio-name:"))
                 && op.shape == "text"
                 && op.bounds.y < bounds.y + bounds.height
                 && op.bounds.y + op.bounds.height > bounds.y
@@ -2226,6 +2244,20 @@ impl Scene {
                 },
             ));
         }
+        if t.aqua() && !t.carbon() {
+            // Properties stand on a lighter ground than the layers they
+            // belong to; a selected layer tints its own track.
+            if matches!(row.content, RowContent::Property { .. }) && !selected && !row.hovered {
+                ops.push(Op::new(format!("property-ground:{}", row.id), "rect", rect, 0xfafafb));
+            } else if selected && matches!(row.content, RowContent::Layer { .. }) {
+                ops.push(Op::new(
+                    format!("lane:selected:{}", row.id),
+                    "rect",
+                    Rect::new(v.layer_column, y, (v.width - v.layer_column).max(0.), h),
+                    0xf2f5fa,
+                ));
+            }
+        }
         if row.focused {
             let mut o = Op::new(
                 format!("focus:{}", row.id),
@@ -2344,6 +2376,33 @@ impl Scene {
                 let keys = preview.as_deref().unwrap_or(keys);
                 if let Some(decoration) = self.vector_rows.get(&row.id) {
                     match decoration {
+                        VectorRow::Animator { layer, animator, from, active, locked } => {
+                            if let Some(band) = self.stagger.get(layer).and_then(|bands|
+                                bands.iter().find(|b| b.animator == *animator)) {
+                                let tint = if *active { t.colors.accent } else { t.colors.secondary };
+                                let start = v.x(*from + band.start);
+                                let width = (v.x(*from + band.end) - start).max(3.);
+                                let top = y + (h - 18.) / 2.;
+                                let mut body = Op::new(format!("timing:{}", row.id), "rounded-rect",
+                                    Rect::new(start, top, width, 18.), tint);
+                                body.opacity = 0.16;
+                                body.radius = 4.;
+                                // Dragged as the clip's own timing marks are.
+                                body.detail = json!({"band":band,"hitTop":top,"hitBottom":top + 18.,
+                                    "locked":locked});
+                                ops.push(body);
+                                let inset = 4_f64.min(width / 4.);
+                                let trail = (v.x(*from + band.cascade) - v.x(*from)).clamp(0., width - 2. * inset);
+                                for n in 0..5 {
+                                    let x = start + inset + trail * n as f64 / 4.;
+                                    let mut line = Op::new(format!("timing:{}:{n}", row.id), "rect",
+                                        Rect::new(x, top + 4. + 2.5 * n as f64, (width - 2. * inset - trail).max(1.), 1.), tint);
+                                    line.opacity = 0.8;
+                                    ops.push(line);
+                                }
+                            }
+                            return;
+                        }
                         VectorRow::MorphPairs(pairs) => {
                             paint_morph_bands(&row.id, preview.as_deref(), pairs, y + h / 2., v, t, ops);
                         }
@@ -2382,7 +2441,7 @@ impl Scene {
                 }
                 ops.push(o);
                 // The lane the keys sit on (v1): a faint line across the tracks.
-                if !keys.is_empty() {
+                if !keys.is_empty() && !t.aqua() {
                     let mut lane = Op::new(
                         format!("lane:{}", row.id),
                         "rect",
@@ -2423,6 +2482,12 @@ impl Scene {
     fn ruler(&self, v: Viewport, t: &Tokens, ops: &mut Vec<Op>, seen: Seen) {
         let (m, c) = (t.metrics, &t.colors);
         let h = m.ruler as f64;
+        let compact = t.compact_timeline_ruler();
+        if compact {
+            let bg = Rect::new(v.layer_column, 0., (v.width - v.layer_column).max(0.), h);
+            let band = if t.carbon() { 0x292625 } else if t.aqua() { c.panel } else { c.panel_secondary };
+            ops.push(Op::new("time-band", "rect", bg, band));
+        }
         // The ruler and the band over the layer column are one piece: its
         // foot is one hairline across the panel.
         let (edge, edge_alpha) = t.line();
@@ -2441,7 +2506,7 @@ impl Scene {
             && let Some(r) = span(v.x(self.work_area.0), v.x(self.work_area.1), 0., h, v)
         {
             let mut o = Op::new("work-area", "rect", r, c.text);
-            o.opacity = WORK_AREA_WASH;
+            o.opacity = if compact { 0. } else { WORK_AREA_WASH };
             ops.push(o);
         }
         // Its two handles always stand at its edges, as v1's brackets: a
@@ -2462,8 +2527,8 @@ impl Scene {
             o.detail = json!({"outerEdge":edge});
             ops.push(o);
             // Inward: right of the in point, left of the out point.
-            let top = h / 2.;
-            let foot = h - m.border as f64;
+            let top = if compact { 1. } else { h / 2. };
+            let foot = if compact { 7. } else { h - m.border as f64 };
             let stem = Rect::new(
                 if edge == "in" { x } else { x - WORK_AREA_BAR },
                 top,
@@ -2487,6 +2552,8 @@ impl Scene {
         // tracks; no tick marks. Increase Contrast makes the dot solid.
         let major = if t.accessibility.increase_contrast {
             (c.secondary, 1.)
+        } else if t.aqua() {
+            (if t.carbon() { 0x94949d } else { 0x535353 }, 1.)
         } else {
             (c.text, t.translucency.tick_major as f64)
         };
@@ -2500,13 +2567,15 @@ impl Scene {
             while i as f64 * minor <= right && ops.len() < 10_000 {
                 if !i.is_multiple_of(every) {
                     let x = v.x(i as f64 * minor);
+                    // Halfway between two labels a mark stands taller.
+                    let tall = if t.aqua() && every.is_multiple_of(2) && i.is_multiple_of(every / 2) { 8. } else { 4. };
                     let mut o = Op::new(
                         format!("minor:{i}"),
-                        "circle",
-                        Rect::new(x - 1., h - 6.5, 2., 2.),
+                        if compact { "rect" } else { "circle" },
+                        if compact { Rect::new(x, h - tall, 1., tall) } else { Rect::new(x - 1., h - 6.5, 2., 2.) },
                         major.0,
                     );
-                    o.opacity = major.1 * MINOR_DOT;
+                    o.opacity = major.1 * if t.aqua() { 0.8 } else { MINOR_DOT };
                     ops.push(o);
                 }
                 i += 1;
@@ -2518,8 +2587,8 @@ impl Scene {
             let x = v.x(time);
             let mut o = Op::new(
                 format!("major:{i}"),
-                "circle",
-                Rect::new(x - 1.5, h - 7., 3., 3.),
+                if compact { "rect" } else { "circle" },
+                if compact { Rect::new(x, h - 15., 1., 15.) } else { Rect::new(x - 1.5, h - 7., 3., 3.) },
                 major.0,
             );
             o.opacity = major.1;
@@ -2533,6 +2602,10 @@ impl Scene {
                     c.text,
                 );
                 o.opacity = t.translucency.grid as f64;
+                if t.aqua() {
+                    o.color = if t.carbon() { 0x302e2d } else { 0xd0cdcb };
+                    o.opacity = 1.;
+                }
                 ops.push(o);
             }
             // The label centres over its tick, so the numbers read as a
@@ -2541,8 +2614,8 @@ impl Scene {
             let mut o = Op::new(
                 format!("time:{i}"),
                 "text",
-                Rect::new(x - width / 2., 2., width, t.typography.minimum as f64),
-                c.muted,
+                Rect::new(x - width / 2., if compact { 5. } else { 2. }, width, t.typography.minimum as f64),
+                if compact { c.secondary } else { c.muted },
             );
             let seconds = time.floor() as u64;
             o.text = Some(if self.timecode {
@@ -2560,6 +2633,13 @@ impl Scene {
             o.font_size = t.typography.minimum as f64;
             o.detail =
                 json!({"tabular":true,"align":"center","minX":seen.left + m.gap as f64});
+            if compact && t.aqua() {
+                // Beside its mark, in the ruler's fixed-width figures.
+                o.bounds.x = x + 5.;
+                o.bounds.width = (width - 8.).max(0.);
+                o.bounds.y = 6.;
+                o.detail = json!({"tabular":true,"mono":true});
+            }
             ops.push(o);
             let Some(next) = i.checked_add(1) else {
                 break;
@@ -2872,7 +2952,7 @@ fn paint_clip(
             body,
             colors.muted,
         );
-        o.opacity = t.translucency.offline_hatch as f64 * strength;
+        o.opacity = t.translucency.offline_hatch as f64 * strength * if t.aqua() { 0.3 } else { 1. };
         o.radius = radius;
         o.detail = json!({"period": (h * 0.45).max(6.), "stripe": (h * 0.18).max(2.)});
         ops.push(o);
@@ -2930,9 +3010,8 @@ fn paint_clip(
     } else {
         material.foreground
     };
-    // A readable audio clip shows its waveform in place of the name (v1): the
-    // bars stand on the clip's floor in the body's bright tint, one column per
-    // point summarising every peak under it.
+    // The audio waveform stays time-aligned with the full strip, including
+    // under its name on the dark desktop timeline.
     if !c.cues.is_empty() {
         // Captions (S089): each cue a quiet chip with its text, in place of
         // the clip's name; a cue is clicked, double-clicked and read by itself.
@@ -2994,6 +3073,14 @@ fn paint_clip(
             "wave": material.wave.0,
             "waveAlpha": material.wave.1,
         });
+        let named = t.aqua() && !c.hidden && n.width - 2. * lead - reserve >= 48.;
+        if t.aqua() {
+            // Bars either side of the strip's middle, clear of the name.
+            detail["bars"] = json!(true);
+            if named {
+                detail["nameX"] = json!(n.x + lead);
+            }
+        }
         if let Some(w) = audio {
             let per = crate::waveform::COLUMNS_PER_POINT;
             let count = (r.width * per).ceil().max(0.) as usize;
@@ -3053,6 +3140,20 @@ fn paint_clip(
         }
         o.detail = detail;
         ops.push(o);
+        let available = n.width - 2. * lead - reserve;
+        if named {
+            let mut name = Op::new(
+                format!("clip-audio-name:{}", c.id),
+                "text",
+                Rect::new(n.x + lead, n.y, available.min(n.width * 0.4), n.height),
+                ink,
+            );
+            name.text = Some(style.and_then(|s| s.label.clone()).unwrap_or_else(|| c.name.clone()));
+            name.font_size = t.typography.body as f64;
+            name.opacity = strength;
+            name.detail = json!({"truncate":"tail","weight":t.strip_name_weight()});
+            ops.push(name);
+        }
         if let Some(level) = c.level {
             ops.push(level_line(c, selected, level, r, v, inset, material.level, strength));
         }
@@ -3123,7 +3224,7 @@ fn paint_clip(
         } as f64;
         o.opacity = strength * if c.media == Media::Loading { 0.7 } else { 1. };
         // Names are semibold (pm-design: large-bold text against the slab).
-        o.detail = json!({"truncate":"tail","weight":600,"offlineSymbol":if offline {Some("exclamationmark.triangle.fill")}else{None},"lockSymbol":if c.locked {Some("lock")}else{None}});
+        o.detail = json!({"truncate":"tail","weight":t.strip_name_weight(),"offlineSymbol":if offline {Some("exclamationmark.triangle.fill")}else{None},"lockSymbol":if c.locked {Some("lock")}else{None}});
         ops.push(o);
     }
     if let Some(symbol) = custom_badge {
@@ -3325,6 +3426,8 @@ fn paint_keys(
         } else {
             match key.interpolation {
                 Interpolation::Linear => "diamond",
+                // An eased key is After Effects' hourglass.
+                Interpolation::Ease if t.aqua() => "hourglass",
                 Interpolation::Ease => "circle",
                 Interpolation::Hold => "square",
             }
@@ -3334,6 +3437,8 @@ fn paint_keys(
         let color = match summary {
             Some(ink) => ink,
             None if selected => t.colors.accent,
+            None if t.carbon() => 0xc6d5ed,
+            None if t.aqua() => 0x55617a,
             None => t.colors.text,
         };
         let mut id = prefix.clone();
@@ -3347,11 +3452,11 @@ fn paint_keys(
         );
         o.opacity = match summary {
             Some(_) => 0.8,
-            None if selected => 1.,
+            None if selected || t.aqua() => 1.,
             None => 0.85,
         };
         // A lone key is solid; the ends of a span are half filled toward it.
-        let half = (summary.is_none() && first != last && shape == "diamond")
+        let half = (summary.is_none() && !t.aqua() && first != last && shape == "diamond")
             .then(|| {
                 if Some(key.seconds) == first {
                     Some("right")
@@ -3395,6 +3500,10 @@ fn paint_keys(
 fn on_layer((row, key): (String, String)) -> Option<(String, String)> {
     match crate::v4::parse_row(&row).ok()? {
         crate::RowId::Layer(layer)
+        | crate::RowId::Animator { layer_id: layer, .. }
+        | crate::RowId::Text(layer)
+        | crate::RowId::Transform(layer)
+        | crate::RowId::Section { layer_id: layer, .. }
         | crate::RowId::Effect {
             layer_id: layer, ..
         }
@@ -3572,10 +3681,29 @@ impl Frame {
         let ([hx, hy, hw, hh], [lx, ly, lw, lh]) = p.geometry(x, t.metrics.ruler as f64, v.height);
         let mut head = Op::new("playhead-head", "ph-head", Rect::new(hx, hy, hw, hh), p.color);
         head.detail = json!({"pin":true});
-        Ok(vec![
+        let mut ops = vec![
             Op::new("playhead-line", "rect", Rect::new(lx, ly, lw, lh), p.color),
             head,
-        ])
+        ];
+        if t.aqua() {
+            // The keys the playhead stands on light up over its line.
+            ops.extend(
+                self.ops
+                    .iter()
+                    .filter(|op| {
+                        !op.decorative
+                            && op.id.starts_with("key:")
+                            && (op.bounds.x + op.bounds.width / 2. - x).abs() < 0.5
+                    })
+                    .map(|op| {
+                        let mut lit = op.clone();
+                        lit.id = format!("at-playhead:{}", op.id);
+                        lit.color = t.colors.accent_text;
+                        lit
+                    }),
+            );
+        }
+        Ok(ops)
     }
     /// Topmost op of a family under the point. Native hit testing follows paint order.
     /// The tooltip of a clip badge under the point.
@@ -4061,7 +4189,7 @@ mod drop_tests {
                 clip: None,
                 summary: std::sync::Arc::from([]),
             },
-            RowId::Property { .. } | RowId::Effect { .. } | RowId::Path { .. } => RowContent::Property {
+            RowId::Property { .. } | RowId::Animator { .. } | RowId::Text(_) | RowId::Transform(_) | RowId::Section { .. } | RowId::Effect { .. } | RowId::Path { .. } => RowContent::Property {
                 state: KeyState::Static,
                 keys: vec![],
             },

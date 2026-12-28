@@ -96,7 +96,7 @@ export function renditions(runtime: {
     .filter(Boolean)
     .join(" · ");
 }
-export function meta(row: Row): string {
+export function meta(row: Row, durationOnTile = false): string {
   if ("Folder" in row.data) {
     const n = row.data.Folder.items;
     return `${n} ${n === 1 ? "item" : "items"}`;
@@ -106,7 +106,7 @@ export function meta(row: Row): string {
     return [
       dimensions(c),
       c.fps === null ? null : `${c.fps} fps`,
-      c.duration === null ? null : clock(c.duration),
+      durationOnTile || c.duration === null ? null : clock(c.duration),
     ]
       .filter(Boolean)
       .join(" · ");

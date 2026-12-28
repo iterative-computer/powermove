@@ -4,7 +4,7 @@ import { recorder } from "../../test/helpers";
 import { EasingModel, type EasingState } from "./model";
 import { EasingPanel, type MenuItem } from "./panel";
 
-async function fixture(count = 0) {
+async function fixture(count = 0, detailed = true) {
   let state: EasingState = {
     open: true,
     count,
@@ -55,6 +55,8 @@ async function fixture(count = 0) {
     );
     await root.flush();
   };
+  // The curve alone by default; its controls and presets on request.
+  if (detailed) await fire("easing:details", "click");
   return {
     root,
     commits,
@@ -82,6 +84,18 @@ async function fixture(count = 0) {
     settle: () => model.settled(),
   };
 }
+test("the panel shows the curve alone until its controls are asked for", async () => {
+  const f = await fixture(1, false);
+  expect(f.node("easing:curve")).toBeDefined();
+  for (const id of ["more", "group", "preset:easeOut", "influence:outgoing"])
+    expect(f.node(`easing:${id}`)).toBeUndefined();
+  expect(f.node("easing:details").props["aria-expanded"]).toBe(false);
+  await f.fire("easing:details", "click");
+  expect(f.node("easing:details").props["aria-expanded"]).toBe(true);
+  expect(f.node("easing:preset:easeOut")).toBeDefined();
+  await f.root.dispose();
+});
+
 test("the header and the headings publish symbols the native renderer reads", async () => {
   const f = await fixture(1);
   await f.fire("easing:curve", "input", { value: [0.2, 0.1, 0.8, 0.9] });

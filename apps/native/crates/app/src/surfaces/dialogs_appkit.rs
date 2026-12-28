@@ -86,6 +86,7 @@ pub fn precompose_sheet(
 ) -> PrecomposeSheet {
     let surface = draft.surface(DialogId("precompose".into()), WindowId("editor".into()));
     let field = |id: &str| surface.fields.iter().find(|f| f.id == id).expect("field");
+    let tokens = &pm_shell::theme::window_tokens(tokens);
     let mut sheet = Sheet::new(&surface.title, tokens, true, mtm);
     sheet.text("name", &field("name").label, &draft.name, false, true);
     let on = |value: bool| {

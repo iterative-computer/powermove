@@ -355,6 +355,7 @@ fn sheet(
     use objc2_foundation::NSString;
     let mtm = objc2::MainThreadMarker::new().expect("sheets open on the main thread");
     let warning = choice.warning();
+    let tokens = &pm_shell::theme::window_tokens(tokens);
     let mut sheet = Sheet::new(TITLE, tokens, false, mtm);
     let (body, minimum) = (
         f64::from(tokens.typography.body),

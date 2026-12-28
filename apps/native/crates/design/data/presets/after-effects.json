@@ -72,7 +72,7 @@
     "agent": {"title": "Agent"},
     "assets": {"title": "Project"},
     "easing": {"title": "Graph Editor"},
-    "fxbrowser": {"title": "Effects & Presets"},
+    "fxbrowser": {"title": "Effects"},
     "inspector": {"title": "Properties / Info"},
     "layer-effects": {"title": "Effect Controls"},
     "media": {"title": "Project"},

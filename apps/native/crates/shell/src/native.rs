@@ -10771,7 +10771,7 @@ impl Host {
         }
         let view = sidebar_material(
             self.window.mtm(),
-            &self.tokens,
+            &crate::theme::window_tokens(&self.tokens),
             self.sidebar_width(),
             self.content.bounds().size.height,
             &self.control_styles,

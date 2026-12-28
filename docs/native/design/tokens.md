@@ -140,6 +140,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.curve_editor` | The curve editor's least graph height | 200 | 200 | 200 | 200 |
 | `metrics.curve_editor_max` | The curve editor's greatest graph height in a wide panel | 360 | 360 | 360 | 360 |
 | `metrics.curve_editor_wide` | The curve editor's greatest width in a wide panel | 640 | 640 | 640 | 640 |
+| `metrics.curve_strip` | The Easing curve's height before its controls are opened | 83 | 83 | 83 | 83 |
 | `metrics.dock_gap` | Space between docked panels and to the window edge | 8 | 8 | 8 | 8 |
 | `metrics.dock_reach` | How far outside a dock a dragged panel still drops into it | 28 | 28 | 28 | 28 |
 | `metrics.drag_opacity` | Opacity of a drag source left in place | 0.5 | 0.5 | 0.5 | 0.5 |

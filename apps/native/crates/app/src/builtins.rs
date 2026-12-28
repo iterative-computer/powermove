@@ -688,7 +688,7 @@ impl Controller {
                     offline,
                     cx,
                 );
-                let show_footer = self.builtins.timeline_chrome.show_footer.unwrap_or(true);
+                let show_footer = self.builtins.timeline_chrome.show_footer.unwrap_or(false);
                 let show_zoom = self
                     .builtins
                     .timeline_chrome
@@ -2417,6 +2417,16 @@ impl Controller {
         cx.notify();
     }
 
+    /// The tokens a panel draws with: the editor's, or in a window of its own
+    /// (Export) the ones every other window has. The Agent popover is the
+    /// editor's.
+    fn surface_tokens(&self, id: &str) -> pm_design::Tokens {
+        let host = self.host.borrow();
+        let windowed = id != "agent"
+            && (self.builtins.windows.contains_key(id) || self.builtins.opening_windows.contains(id));
+        if windowed { pm_shell::theme::window_tokens(&host.tokens) } else { host.tokens.clone() }
+    }
+
     fn memory_status_panel(&self, id: &str, retry: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.host.borrow().tokens.clone();
         let panel = id.to_owned();
@@ -2682,7 +2692,7 @@ impl Controller {
                 form.show_memory_status(
                     &panel_recovery_message("settings", retry),
                     retry,
-                    &self.host.borrow().tokens,
+                    &crate::settings_window::base_tokens(&self.host.borrow().tokens),
                     cx,
                 );
             }
@@ -2950,7 +2960,7 @@ impl Controller {
         let t = if id == "timeline" {
             self.timeline_panel_tokens()
         } else {
-            self.host.borrow().tokens.panel(id)
+            self.surface_tokens(id).panel(id)
         };
         let controls = if id == "timeline" {
             Self::apply_timeline_chrome_to_controls(
@@ -3102,7 +3112,10 @@ impl Controller {
                 }
                 // Shown rulers take a band along the top and the leading edge;
                 // the composition fits inside them (the first pane with 3D views).
-                let inset = t.metrics.inset
+                // Reserve a pasteboard for handles in Fit. Keep the smaller
+                // inset in short split views, where every point matters.
+                let inset = (body_w.min(body_h) * 0.058)
+                    .clamp(t.metrics.inset, t.metrics.inset * 2. + t.space.hair)
                     + if self.rulers {
                         t.metrics.viewer_ruler
                     } else {
@@ -3135,6 +3148,7 @@ impl Controller {
                 self.builtins.frame_outline.show(
                     &self.host.borrow(),
                     !cropped
+                        && !t.aqua()
                         && crate::panels::needs_frame_outline(self.background, t.viewer_surround()),
                     t.colors.separator,
                     t.metrics.border,
@@ -3522,7 +3536,7 @@ impl Controller {
         self.builtins.timeline_place = place;
         self.builtins.viewer_place = viewer_place;
         let view = self.builtins.views.get(id)?.clone();
-        if !view.read(cx).has_header() {
+        if !view.read(cx).has_header() || tabbed && view.read(cx).header_is_title() {
             return None;
         }
         let header = self
@@ -5237,8 +5251,7 @@ impl Controller {
                 // The Project panel's list/grid choice, kept per project in
                 // the profile (`Project/view.json`: project id to view):
                 // `{view}` saves the open project's; without one, its saved
-                // choice, a grid until the person chooses (v1.2.0's panel was
-                // a grid).
+                // choice, a list until the person chooses.
                 "project.view" => {
                     let path = self.profile.join("Project").join("view.json");
                     let project = self.session.as_ref().map(|s| s.project.clone());
@@ -5966,7 +5979,7 @@ impl Controller {
     ) {
         self.builtins.controls = controls.clone();
         let tl = self.builtins.timeline_chrome.clone();
-        let show_footer = tl.show_footer.unwrap_or(true);
+        let show_footer = tl.show_footer.unwrap_or(false);
         let show_zoom = tl.show_zoom_slider.unwrap_or(true);
         let timeline_tokens = self.timeline_panel_tokens();
         let timeline_controls = Self::apply_timeline_chrome_to_controls(controls, &tl);
@@ -7198,7 +7211,7 @@ impl Render for SurfaceWindow {
         let (mut fill, mut band, mut head_h) = (0, 0., 0.);
         let (head, body) = self.owner.update(cx, |v, cx| {
             let (header, colour, titlebar) = {
-                let t = &v.host.borrow().tokens;
+                let t = v.surface_tokens(&panel);
                 // The popover's content, its header too, is on solid
                 // `floating` inside the glass frame (agent-panel.md §8).
                 let colour = if popover {
@@ -7947,7 +7960,7 @@ mod project_view_tests {
         assert!(!super::answers_before_ready("project.effect"));
     }
     /// Each project keeps its own list/grid choice; one never chosen opens
-    /// as a grid, as v1.2.0's Project panel was.
+    /// as a grid of thumbnails.
     #[test]
     fn each_project_keeps_its_own_view() {
         let dir = tempfile::tempdir().unwrap();
@@ -7960,6 +7973,7 @@ mod project_view_tests {
         assert_eq!(view("b", None), "grid");
         assert_eq!(view("a", None), "list");
         assert_eq!(view("b", Some("grid")), "grid");
+        assert_eq!(view("b", None), "grid");
         assert_eq!(view("a", None), "list");
         assert!(super::project_view(&path, Some("a"), Some("tiles".into())).is_err());
     }

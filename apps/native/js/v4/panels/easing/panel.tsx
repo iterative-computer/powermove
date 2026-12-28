@@ -73,6 +73,7 @@ export function EasingPanel({ model, menu, bindings }: EasingProps) {
       else next.delete(id);
       return next;
     });
+  const [detailed, setDetailed] = useState(false);
   const [editor, showEditor] = useState<"preset" | "group">();
   const [name, setName] = useState("");
   const [activeGroup, setActiveGroup] = useState<string>();
@@ -360,6 +361,44 @@ export function EasingPanel({ model, menu, bindings }: EasingProps) {
     </div>
   );
 
+  // The curve alone is the panel; what tunes it opens under it.
+  const graph = (
+          <div
+            style={{
+              paddingLeft: t("metrics.inset"),
+              paddingRight: t("metrics.inset"),
+              paddingBottom: t(detailed ? "space.xs" : "metrics.inset"),
+            }}
+          >
+            <UI.EaseCurve
+              id="easing:curve"
+              label="Easing curve"
+              binding={bindings.curve}
+              value={curve}
+              metadata={{
+                commitOnRelease: true,
+                pmKit: hover ? { preview: hover.curve } : {},
+              }}
+              onKeyDown={stop}
+              onInput={(e) => {
+                const next = curveValue(e.value);
+                if (next) sample(next);
+              }}
+              onChange={(e) => {
+                const next = curveValue(e.value);
+                if (next) edit(next);
+              }}
+              style={{
+                height: t(detailed ? "metrics.curve_editor" : "metrics.curve_strip"),
+                minHeight: t(detailed ? "metrics.curve_editor" : "metrics.curve_strip"),
+                maxHeight: t(detailed ? "metrics.curve_editor" : "metrics.curve_strip"),
+                minWidth: t("metrics.hit"),
+                flexShrink: 0,
+              }}
+            />
+          </div>
+  );
+
   return (
     <div
       id={PANEL_ID}
@@ -397,18 +436,27 @@ export function EasingPanel({ model, menu, bindings }: EasingProps) {
           {PANEL_TITLE}
         </text>
         <div style={{ display: "flex", flexDirection: "row" }}>
-          <UI.ToolbarItem
-            id="easing:copy"
-            label={
-              clipboard ? "Copy easing (clipboard has a curve)" : "Copy easing"
-            }
-            title="Copy Easing"
-            disabled={!ready || !s.curve}
-            metadata={{ symbol: "square.on.square" }}
+          {/* A curve that waits to be applied says so without the controls. */}
+          {waiting && !detailed && <UI.ToolbarItem
+            id="easing:apply"
+            label="Apply curve"
+            title="Apply to Keyframes"
+            metadata={{ symbol: "return" }}
             onKeyDown={stop}
-            onClick={copyCurve}
-          />
+            onClick={() => apply(curve)}
+          />}
           <UI.ToolbarItem
+            id="easing:details"
+            label={detailed ? "Hide Curve Controls" : "Show Curve Controls"}
+            title={detailed ? "Hide Curve Controls" : "Show Curve Controls"}
+            aria-expanded={detailed}
+            metadata={{ symbol: "slider.horizontal.3" }}
+            style={{ color: t(detailed ? "colors.accent_text" : "colors.secondary") }}
+            onKeyDown={stop}
+            onClick={() => setDetailed(!detailed)}
+          />
+          {/* The panel's own menu stands beside these. */}
+          {detailed && <UI.ToolbarItem
             id="easing:more"
             label="More easing tools"
             title="More Easing Tools"
@@ -416,7 +464,7 @@ export function EasingPanel({ model, menu, bindings }: EasingProps) {
             metadata={{ symbol: "ellipsis" }}
             onKeyDown={stop}
             onClick={() => void more()}
-          />
+          />}
         </div>
       </div>
       <div
@@ -429,10 +477,11 @@ export function EasingPanel({ model, menu, bindings }: EasingProps) {
           // The dock scrolls this body at its full content height.
           flexGrow: 1,
           flexShrink: 0,
-          paddingBottom: t("metrics.inset"),
+          ...(detailed ? { paddingBottom: t("metrics.inset") } : {}),
         }}
       >
-        <UI.Section
+        {graph}
+        {detailed && <><UI.Section
           id="easing:section:curve"
           label="Curve"
           open={!folded.has("curve")}
@@ -450,6 +499,17 @@ export function EasingPanel({ model, menu, bindings }: EasingProps) {
                   />,
                 ]
               : []),
+            <UI.SectionAction
+              key="copy"
+              id="easing:copy"
+              label={
+                clipboard ? "Copy easing (clipboard has a curve)" : "Copy easing"
+              }
+              title="Copy Easing"
+              symbol="square.on.square"
+              disabled={!ready || !s.curve}
+              onActivate={copyCurve}
+            />,
             <UI.SectionAction
               key="mirror"
               id="easing:mirror"
@@ -480,40 +540,6 @@ export function EasingPanel({ model, menu, bindings }: EasingProps) {
             />,
           ]}
         >
-          <div
-            style={{
-              paddingLeft: t("metrics.inset"),
-              paddingRight: t("metrics.inset"),
-              paddingBottom: t("space.xs"),
-            }}
-          >
-            <UI.EaseCurve
-              id="easing:curve"
-              label="Easing curve"
-              binding={bindings.curve}
-              value={curve}
-              metadata={{
-                commitOnRelease: true,
-                pmKit: hover ? { preview: hover.curve } : {},
-              }}
-              onKeyDown={stop}
-              onInput={(e) => {
-                const next = curveValue(e.value);
-                if (next) sample(next);
-              }}
-              onChange={(e) => {
-                const next = curveValue(e.value);
-                if (next) edit(next);
-              }}
-              style={{
-                height: t("metrics.curve_editor"),
-                minHeight: t("metrics.curve_editor"),
-                maxHeight: t("metrics.curve_editor"),
-                minWidth: t("metrics.hit"),
-                flexShrink: 0,
-              }}
-            />
-          </div>
           <UI.Columns>
             {influence(true)}
             {influence(false)}
@@ -646,8 +672,8 @@ export function EasingPanel({ model, menu, bindings }: EasingProps) {
               </div>
             ))}
           </div>
-        </UI.Section>
-        <text
+        </UI.Section></>}
+        {(detailed || message) && <text
           id="easing:status"
           role="status"
           label={caption}
@@ -663,7 +689,7 @@ export function EasingPanel({ model, menu, bindings }: EasingProps) {
           }}
         >
           {caption}
-        </text>
+        </text>}
       </div>
     </div>
   );

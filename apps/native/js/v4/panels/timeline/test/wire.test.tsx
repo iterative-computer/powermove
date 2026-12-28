@@ -63,40 +63,33 @@ async function show(value: TimelineFrame) {
   return { reading, props, nodes };
 }
 const usual = (await show(frame())).reading;
+const LEADING = ['Button "Toggle Visibility"', 'Button "Toggle Solo" off', 'Button "Toggle Lock"'];
 const HEADLINE = [
   '"Headline"',
-  'Button "Parent: None · Drag to a layer" off',
+  'Button "Toggle Effects" disabled',
+  '"fx"',
+  'Button "Toggle Motion Blur" off',
   'Button "Toggle 3D Layer" off',
-  'Button "Toggle Lock"',
-  'Button "Toggle Visibility"',
+  'Button "Parent: None · Click to choose or drag to a layer"',
 ];
-/** The one layer's row, gone. */
 const NO_HEADLINE = [
   '- TreeItem "Headline, text layer, 0:00 to 0:10"',
-  '- "01"',
-  '- Button "Expand Headline"',
-  '- "Headline"',
-  '- Button "Parent: None · Drag to a layer"',
-  '- Button "Toggle 3D Layer"',
-  '- Button "Toggle Lock"',
-  '- Button "Toggle Visibility"',
+  '- Button "Toggle Visibility"', '- Button "Toggle Solo"', '- Button "Toggle Lock"',
+  '- Button "Expand Headline"', '- "Headline"',
+  '- Button "Toggle Effects"', '- "fx"', '- Button "Toggle Motion Blur"',
+  '- Button "Toggle 3D Layer"', '- Button "Parent: None · Click to choose or drag to a layer"',
 ];
 
 test("a composition with one layer", () => {
   expect(usual.lines).toEqual([
     'Group "Timeline"',
-    'GenericContainer "Open compositions"',
-    'GenericContainer "Launch Film" selected',
-    'RadioGroup "Timeline mode"',
-    'RadioButton "Layers" on',
-    'RadioButton "Tracks" off',
     'GenericContainer "Timeline tracks"',
     'Button "Play" (Play / Pause (Space))',
     'Button "Current time" = "0 hours 0 minutes 4 seconds 15 frames" (Current time (30 fps))',
-    'Button "Snapping" on',
+    'Button "Timeline Options" off closed',
     'Tree "Layers"',
     'TreeItem "Headline, text layer, 0:00 to 0:10" closed',
-    '"01"',
+    ...LEADING,
     'Button "Expand Headline"',
     ...HEADLINE,
     '"Rendered 0:00 to 0:12, rendering 0:12 to 0:14"',
@@ -107,7 +100,6 @@ test("without a project, only the way to open one", async () => {
   const { reading } = await show(states["empty-no-project"]());
   expect(reading.lines).toEqual([
     'Group "Timeline"',
-    'GenericContainer "Open compositions"',
     'Group "No Composition"',
     '"Open a project to start editing."',
     'Button "Open…"',
@@ -135,12 +127,15 @@ test.each<[keyof typeof states, string[]]>([
   [
     "disabled",
     [
+      '~ Button "Toggle Solo" off disabled',
+      '~ Button "Toggle Motion Blur" off disabled',
       '~ Button "Toggle 3D Layer" off disabled',
       '+ TreeItem "Opacity, 100 percent"',
-      '+ Button "Previous Keyframe (⇧J)" disabled',
+      '+ Button "Previous Keyframe" disabled',
       '+ Button "Remove Keyframe" disabled',
-      '+ Button "Next Keyframe (⇧K)"',
-      '+ "Opacity" (opacity)',
+      '+ Button "Next Keyframe"',
+      '+ Button "Disable Animation" disabled',
+      '+ "Opacity"',
       '+ NumberInput "Opacity" = "100 percent" disabled',
     ],
   ],
@@ -150,7 +145,7 @@ test.each<[keyof typeof states, string[]]>([
     [
       '~ TreeItem "Headline, text layer, 0:00 to 0:10" selected closed',
       '+ TreeItem "Headline, text layer, 0:00 to 0:10" selected closed',
-      '+ "02"',
+      ...LEADING.map(line => `+ ${line}`),
       '+ Button "Expand Headline"',
       ...HEADLINE.map((line) => `+ ${line}`),
       '+ Status "2 layers selected"',
@@ -169,8 +164,6 @@ test.each<[keyof typeof states, string[]]>([
   [
     "tracks",
     [
-      '~ RadioButton "Layers" off',
-      '~ RadioButton "Tracks" on',
       '- Tree "Layers"',
       ...NO_HEADLINE,
       '+ Tree "Tracks"',
@@ -187,9 +180,6 @@ test.each<[keyof typeof states, string[]]>([
   [
     "rename-and-tabs",
     [
-      '+ Button "Close Launch Film"',
-      '+ GenericContainer "Endcard"',
-      '+ Button "Close Endcard"',
       '- "Headline"',
       '+ TextInput "Headline" = "Headline"',
     ],
@@ -199,15 +189,16 @@ test.each<[keyof typeof states, string[]]>([
     [
       ...NO_HEADLINE,
       '+ TreeItem "Scale, 100 by 100 percent, animated, keyframe at playhead"',
-      '+ Button "Previous Keyframe (⇧J)"',
+      '+ Button "Previous Keyframe"',
       '+ Button "Remove Keyframe"',
-      '+ Button "Next Keyframe (⇧K)"',
-      '+ "Scale" (scale)',
-      '+ Button "Unlock Aspect Ratio"',
+      '+ Button "Next Keyframe"',
+      '+ Button "Disable Animation"',
+      '+ "Scale"',
       '+ "Scale x, 100"',
       '+ "100"',
       '+ "Scale y, 100"',
       '+ "100"',
+      '+ Button "Unlock Aspect Ratio"',
     ],
   ],
 ])("%s changes only what it must", async (state, expected) => {
@@ -216,10 +207,10 @@ test.each<[keyof typeof states, string[]]>([
   );
 });
 
-test("the head's own controls come before Snapping; a track's name after its chevron's place", async () => {
+test("the graph controls come before the menu; a track's name after its chevron's place", async () => {
   const graph = (await show(states["graph-empty"]())).reading.lines;
   expect(graph[graph.indexOf('Button "Graph Options"') + 1]).toBe(
-    'Button "Snapping" on',
+    'Button "Timeline Options" off closed',
   );
   const { nodes } = await show(states.tracks());
   const around = (id: number) => nodes.find((n) => n.children.includes(id))!;
@@ -288,14 +279,16 @@ test.each<[keyof typeof states, string, object]>([
   },
 );
 
-test("60,000 layers draw only the rows in view, numbered from where they are", async () => {
-  const { reading } = await show(states["60k-rows"]());
-  expect(reading.lines.filter((line) => /^"\d+"$/.test(line))).toEqual(
-    Array.from({ length: 30 }, (_, i) => `"${29_991 + i}"`),
+test("60,000 layers draw only the visible window without an index column", async () => {
+  const { reading, nodes } = await show(states["60k-rows"]());
+  const rows = nodes.filter(n => n.props["data-pm-component"] === "tree-item");
+  expect(rows.map(n => n.props.metadata.nativeRow)).toEqual(
+    Array.from({ length: 30 }, (_, i) => `layer:row-${29_990 + i}`),
   );
+  expect(reading.lines.filter(line => /^"\d+"$/.test(line))).toEqual([]);
 });
 
-test("Scale is one well cut in two, in the column every property's well stands in", async () => {
+test("Scale uses the Properties row with two labelled wells and a trailing link", async () => {
   const { root, commits } = recorder();
   const f = states["scale-compound"]();
   const row = f.window.rows[0] as PropertyRow;
@@ -310,23 +303,15 @@ test("Scale is one well cut in two, in the column every property's well stands i
   const link = byId(root, "timeline:scale-link:property:scale");
   expect(x.props).toMatchObject({ value: 100, unit: "%", precision: 1 });
   expect(y.props).toMatchObject({ value: 200, unit: "%", precision: 1 });
-  // The row is named, so its values take no marks.
-  expect(x.props.metadata?.prefix).toBeUndefined();
-  // One well, cut between its two values.
-  const cell = x.parent!;
-  expect(cell).toBe(y.parent!);
-  expect(cell.props["data-pm-slot"]).toBe("cell");
-  expect(cell.children).toHaveLength(3);
-  // The link stands before the column, so the well keeps the column's place.
-  const column = cell.parent!;
-  expect(column.props.style).toMatchObject({
-    width: { token: "metrics.timeline_value_column" },
-    flexShrink: 0,
-  });
-  expect(column.parent).toBe(link.parent);
-  expect(link.parent!.children.indexOf(link)).toBeLessThan(
-    link.parent!.children.indexOf(column),
-  );
+  expect(x.props.metadata?.prefix).toEqual({ text: "X" });
+  expect(y.props.metadata?.prefix).toEqual({ text: "Y" });
+  expect(x.parent).not.toBe(y.parent);
+  for (const field of [x, y]) {
+    expect(field.parent!.props["data-pm-slot"]).toBe("cell");
+    expect(field.parent!.props.metadata?.plain).toBeUndefined();
+  }
+  expect(link.parent!.props["data-pm-slot"]).toBe("trailing");
+  expect(link.parent!.parent!.props["data-pm-component"]).toBe("inspector-row");
   const accepted = replay(commits).at(-1);
   expect(accepted.accepted).toBe(true);
   expect(accepted.diagnostics).toEqual([]);
@@ -336,14 +321,11 @@ test("Scale is one well cut in two, in the column every property's well stands i
 test("one track-area focus stop, non-focusable rows, conditional graph menu and tabs", async () => {
   const { root, commits } = recorder();
   await root.render(<TimelinePanel frame={frame()} send={() => {}} />);
-  // The tab row has tabs and their menus, then Layers / Tracks; the head over
-  // the layer column (play, time, magnet), then the tracks.
+  expect(byId(root, "timeline:header")).toBeUndefined();
   expect(focusIds(root, replay(commits).at(-1).focusOrder)).toEqual([
-    "timeline:tab:launch",
-    "P0-0:Layers",
     "timeline:play",
     "timeline:time",
-    "timeline:snap",
+    "timeline:options",
     "timeline:tracks",
   ]);
   await root.render(
@@ -360,7 +342,7 @@ test("one track-area focus stop, non-focusable rows, conditional graph menu and 
   await root.dispose();
 });
 
-test("header actions preserve model enums and composition identity", async () => {
+test("header actions dispatch playback and time editing", async () => {
   const { root } = recorder();
   const actions: Intent[] = [];
   await root.render(
@@ -372,80 +354,22 @@ test("header actions preserve model enums and composition identity", async () =>
   for (const id of [
     "timeline:play",
     "timeline:time",
-    "timeline:tab:end",
-    "timeline:tab-close:launch",
   ])
     await drive(root, id);
-  const tracks = [...root.host.nodes.values()].find(
-    (n) => n.props.role === "radio" && n.props.label === "Tracks",
-  )!;
-  await root.drive(tracks.id, "click");
   expect(actions).toEqual([
     { type: "play" },
     { type: "timeEdit" },
-    { type: "tab", id: "end", close: false },
-    { type: "tab", id: "launch", close: true },
-    { type: "mode", mode: "Tracks" },
   ]);
   await root.dispose();
 });
 
-test("Layers / Tracks shows a choice in the tree its click draws and never goes back through an earlier one", async () => {
-  // The native switch takes the tree's value on every publication: a tree
-  // still holding the old mode put the glass back mid-glide (w201).
-  const { root, commits } = recorder();
-  const base = states["rename-and-tabs"]();
-  const sent: { mode: string; applied: () => void }[] = [];
-  const send = (intent: Intent) =>
-    intent.type === "mode"
-      ? new Promise<void>((applied) =>
-          sent.push({ mode: intent.mode, applied }),
-        )
-      : undefined;
-  const at = (mode: "Layers" | "Tracks") =>
-    root.render(<TimelinePanel frame={{ ...base, mode }} send={send} />);
-  const segment = (label: string) =>
-    [...root.host.nodes.values()].find(
-      (n) => n.props.role === "radio" && n.props.label === label,
-    )!;
-  await at("Layers");
-  const seen = commits.length;
-  const checked = () =>
-    segment("Layers").props["aria-checked"] ? "Layers" : "Tracks";
-  // One click: the tree it draws already shows Tracks.
-  await root.drive(segment("Tracks").id, "click");
-  expect(commits.length).toBeGreaterThan(seen);
-  expect(checked()).toBe("Tracks");
-  sent[0].applied();
-  await at("Tracks");
-  await root.flush();
-  expect(checked()).toBe("Tracks");
-  // A quick Tracks then Layers: the host's frame for the first (Tracks)
-  // comes after the second click, and the switch stays on Layers.
-  await root.drive(segment("Layers").id, "click");
-  await root.drive(segment("Tracks").id, "click");
-  await root.drive(segment("Layers").id, "click");
-  expect(checked()).toBe("Layers");
-  sent[1].applied();
-  await at("Layers");
-  sent[2].applied();
-  await at("Tracks");
-  await root.flush();
-  expect(checked()).toBe("Layers");
-  sent[3].applied();
-  await at("Layers");
-  await root.flush();
-  expect(checked()).toBe("Layers");
-  // Set elsewhere (the View menu), the frame leads.
-  await at("Tracks");
-  await root.flush();
-  expect(checked()).toBe("Tracks");
-  expect(sent.map((s) => s.mode)).toEqual([
-    "Tracks",
-    "Layers",
-    "Tracks",
-    "Layers",
-  ]);
+test("the shell owns mode selection and the outline follows its current choice", async () => {
+  const { root } = recorder();
+  for (const mode of ["Layers", "Tracks", "Layers"] as const) {
+    await root.render(<TimelinePanel frame={{ ...frame(), mode }} send={() => {}} />);
+    expect(byId(root, "timeline:tracks").props.label).toBe(mode);
+    expect(root.inspect().nodes.some(n => n.props.id === "timeline:mode")).toBe(false);
+  }
   await root.dispose();
 });
 
@@ -467,90 +391,53 @@ test("the header only shows graph options while the full editor is open", async 
   await root.dispose();
 });
 
-test("the magnet stays available in both modes, lit while snapping", async () => {
-  const { root } = recorder();
+test("the single ruler row opens Columns, switches modes and toggles snapping", async () => {
+  const { root, commits } = recorder();
   const actions: Intent[] = [];
-  for (const mode of ["Layers", "Tracks"] as const)
-    for (const snapping of [true, false]) {
-      await root.render(
-        <TimelinePanel
-          frame={{ ...frame(), mode, snapping, shyLayers: true }}
-          send={(a) => actions.push(a)}
-        />,
-      );
-      const controls = byId(root, "timeline:snap").parent!;
-      expect(controls.children.map((node) => node.props.id)).toEqual([
-        "timeline:snap",
-        "timeline:hide-shy",
-      ]);
-      const magnet = byId(root, "timeline:snap")!;
-      expect(magnet.props["aria-pressed"]).toBe(snapping);
-      expect(magnet.props.metadata).toMatchObject({ requiredSymbol: "magnet" });
-      await drive(root, "timeline:snap");
-    }
-  expect(actions).toEqual(Array(4).fill({ type: "snap" }));
+  await root.render(<TimelinePanel frame={frame()} send={a => actions.push(a)} />);
+  expect(byId(root, "timeline:snap")).toBeUndefined();
+  expect(byId(root, "timeline:tabs")).toBeUndefined();
+  expect(byId(root, "timeline:search")).toBeUndefined();
+  expect(byId(root, "timeline:column-headers")).toBeUndefined();
+  await drive(root, "timeline:options");
+  await drive(root, "timeline:option:columns", "pointerenter");
+  expect(byId(root, "timeline:option:effects").props["aria-pressed"]).toBe(true);
+  expect(byId(root, "timeline:option:matte").props["aria-pressed"]).toBe(false);
+  expect(byId(root, "timeline:option:shy")).toBeUndefined();
+  await drive(root, "timeline:option:matte");
+  expect(byId(root, "timeline:options-menu")).toBeUndefined();
+  for (const id of ["snap", "tracks", "graph", "reset"]) {
+    await drive(root, "timeline:options");
+    await drive(root, "timeline:option:" + id);
+  }
+  expect(actions).toEqual([
+    {type:"columns", columns:["visibility","solo","lock","effects","motionBlur","threeD","parent","matte"]},
+    {type:"snap"}, {type:"mode",mode:"Tracks"}, {type:"graph",shown:true}, {type:"columns",columns:null},
+  ]);
+  for (const result of replay(commits)) {
+    expect(result.diagnostics).toEqual([]);
+    expect(result.accepted).toBe(true);
+  }
   await root.dispose();
 });
 
-test("a layer row's switches keep fixed columns at its trailing edge; the name gives way", async () => {
+test("layer switches stay in fixed lanes on both sides of the name", async () => {
   const { root } = recorder();
   await root.render(<TimelinePanel frame={frame()} send={() => {}} />);
   const row = byId(root, "timeline:row:layer:headline");
-  const [name, switches] = row.children;
-  // The name side shrinks (and clips) first; the switches never shrink.
-  expect(name.props.style).toMatchObject({
-    flexShrink: 1,
-    overflow: "hidden",
-  });
-  expect(switches.props.style).toMatchObject({ flexShrink: 0 });
-  // The whole header is a source; interactive children keep their own pointer handlers.
-  expect(row.props.metadata).toMatchObject({ nativeRow: "layer:headline" });
-  expect(
-    byId(root, "timeline:name:layer:headline").props.metadata,
-  ).toMatchObject({
-    timelineLayerDrag: { layer: "headline" },
-  });
-  // Parent, cube and visibility are visible at rest. Lock keeps its space:
-  // the host draws its blank until the pointer is over the row, then the
-  // switch in that column (`hoverOnly` / `hoverHide`, no publication).
-  expect(switches.children.length).toBe(5);
-  expect(byId(root, "timeline:parent:layer:headline")).toBeDefined();
-  expect(byId(root, "timeline:visibility:layer:headline")).toBeDefined();
-  for (const name of ["shy", "solo"])
-    expect(byId(root, `timeline:${name}:layer:headline`)).toBeUndefined();
-  const lock = byId(root, "timeline:lock:layer:headline");
-  expect(lock.props.metadata).toMatchObject({ hoverOnly: true });
-  const at = switches.children.indexOf(lock);
-  expect(switches.children[at + 1].props.metadata).toEqual({ hoverHide: true });
-  for (const slot of switches.children)
-    if (slot !== lock && slot !== switches.children[at + 1])
-      expect(hoverOnly(slot)).toBeUndefined();
-  // The row is the hover group, with its hovered fill.
-  expect(row.props.metadata).toMatchObject({
-    hoverGroup: true,
-    hoverStyle: { background: { token: "colors.hover" } },
-  });
-  // Every column holds a switch's width (a hit target), drawn or not.
-  for (const slot of switches.children)
-    expect(slot.props.style).toMatchObject({
-      minWidth: { token: "metrics.hit" },
-    });
-  // Hovered: every switch, in the same four columns.
-  await root.render(
-    <TimelinePanel
-      frame={frame({
-        window: { total: 1, first: 0, rows: [{ ...layer(), hovered: true }] },
-      })}
-      send={() => {}}
-    />,
-  );
-  const hovered = byId(root, "timeline:row:layer:headline").children[1];
-  expect(hovered.children.length).toBe(4);
-  for (const name of ["parent", "threeD", "lock", "visibility"])
-    expect(byId(root, `timeline:${name}:layer:headline`)).toBeDefined();
-  expect(
-    hoverOnly(byId(root, "timeline:lock:layer:headline")),
-  ).toBeUndefined();
+  const [leading, name, switches] = row.children;
+  expect(name.props.style).toMatchObject({flexShrink: 1, overflow: "hidden"});
+  expect(switches.props.style).toMatchObject({flexShrink: 0});
+  expect(leading.children.map(c => c.props.id)).toEqual(["visibility","solo","lock"].map(id => "timeline:" + id + ":layer:headline"));
+  expect(row.props.metadata).toMatchObject({ nativeRow: "layer:headline", hoverGroup: true });
+  expect(byId(root, "timeline:name:layer:headline").props.metadata).toMatchObject({timelineLayerDrag:{layer:"headline"}});
+  for (const id of ["effects", "motionBlur", "parent"])
+    expect(byId(root, "timeline:" + id + ":layer:headline")).toBeDefined();
+  expect(byId(root, "timeline:link-field:parent:layer:headline")).toBeUndefined();
+  const pick = byId(root, "timeline:parent:layer:headline");
+  expect(pick.props.metadata).toMatchObject({ timelineParentPick: { layer: "headline" } });
+  expect(pick.children.map(child => child.props.attr)).toEqual([{ symbol: "pick.whip" }, { symbol: "chevron.down" }]);
+  expect(byId(root, "timeline:shy:layer:headline")).toBeUndefined();
   await root.dispose();
 });
 
@@ -636,13 +523,7 @@ test("an empty composition: the layer area holds a centred, inset invitation; th
   ]);
   // The empty block is not a row of the outline.
   expect(byId(root, "timeline:tracks").children.length).toBe(0);
-  // The composition tab: centred in the bar at its dedicated pill height.
-  expect(byId(root, "timeline:tabs").props.style).toMatchObject({
-    alignItems: "center",
-  });
-  expect(byId(root, "timeline:tab:launch").props.style).toMatchObject({
-    height: { token: "metrics.comp_tab_height" },
-  });
+  expect(byId(root, "timeline:tabs")).toBeUndefined();
   await root.dispose();
 });
 
@@ -755,7 +636,7 @@ test("locked key/value controls are disabled, layer selection remains available"
   await root.dispose();
 });
 
-test("property navigation, key toggle and linked scale keep original native IDs", async () => {
+test("the Properties stopwatch and linked scale keep their native actions", async () => {
   const { root } = recorder();
   const actions: Intent[] = [];
   await root.render(
@@ -764,22 +645,13 @@ test("property navigation, key toggle and linked scale keep original native IDs"
       send={(a) => actions.push(a)}
     />,
   );
-  for (const name of ["previous", "diamond", "next", "scale-link"])
+  expect(byId(root, "timeline:diamond:property:scale").props.metadata)
+    .toMatchObject({ requiredSymbol: "stopwatch.fill" });
+  for (const name of ["diamond", "key", "scale-link"])
     await drive(root, `timeline:${name}:property:scale`);
   expect(actions).toEqual([
-    {
-      type: "adjacentKey",
-      layer: "headline",
-      path: "scale",
-      direction: "previous",
-    },
+    { type: "stopwatch", layer: "headline", path: "scale" },
     { type: "keyToggle", layer: "headline", path: "scale" },
-    {
-      type: "adjacentKey",
-      layer: "headline",
-      path: "scale",
-      direction: "next",
-    },
     { type: "scaleLink", layer: "headline" },
   ]);
   await root.dispose();
@@ -856,9 +728,8 @@ test("60k projection mounts only the bounded native window and exposes full coun
     firstRow: 29990,
     indexDigits: 5,
   });
-  // Bounded by the visible window, not the 60k rows (each row now holds
-  // its four switch columns, drawn or held open).
-  expect(root.host.nodes.size).toBeLessThan(500);
+  // At most 26 nodes per visible row including the parent picker and field.
+  expect(root.host.nodes.size).toBeLessThan(30 * 26 + 20);
   expect(replay(commits).at(-1).accessibility).toHaveLength(root.host.nodes.size);
   await root.dispose();
 });
@@ -963,7 +834,7 @@ test("joined property values expose separate native axis scrub targets", async (
   await root.dispose();
 });
 
-test("group children retain the number column and shift right at depths 0/1/2", async () => {
+test("group children shift right at depths 0/1/2", async () => {
   const { root } = recorder();
   for (const depth of [0, 1, 2]) {
     const row = { ...layer(), depth };
@@ -986,7 +857,70 @@ test("group children retain the number column and shift right at depths 0/1/2", 
     );
     expect(spacers.length).toBe(depth);
     expect(spacers.length * 12).toBe([0, 12, 24][depth]);
-    expect(root.inspect().nodes.some((n) => n.text === "01")).toBe(true);
+    expect(root.inspect().nodes.some((n) => n.text === "01")).toBe(false);
+  }
+  await root.dispose();
+});
+
+test("a row shows its number only where the workspace asks for one", async () => {
+  const { root } = recorder();
+  for (const index of [1, null]) {
+    await root.render(
+      <TimelinePanel
+        frame={{ ...frame(), window: { total: 1, first: 0, rows: [{ ...layer(), index }] } }}
+        send={() => {}}
+      />,
+    );
+    expect(root.inspect().nodes.some((n) => n.text === "01")).toBe(index === 1);
+  }
+  await root.dispose();
+});
+
+test("Text and Animate target their own layer independently of Transform", async () => {
+  const { root, commits } = recorder();
+  const actions: Intent[] = [];
+  const heading = { ...layer(), kind: "heading" as const, id: "type", label: "Text", textOpen: false, depth: 1 };
+  await root.render(
+    <TimelinePanel frame={frame({ window: { total: 2, first: 0, rows: [layer(), heading] } })}
+      send={(intent) => actions.push(intent)} />,
+  );
+  expect(byId(root, "timeline:text:type").props["aria-expanded"]).toBe(false);
+  await drive(root, "timeline:text:type");
+  await drive(root, "timeline:animate:type");
+  await drive(root, "timeline:preset:rise");
+  expect(actions).toEqual([
+    { type: "textDisclosure", layer: "headline", open: true },
+    { type: "addTextAnimator", layer: "headline", preset: "rise" },
+  ]);
+  for (const result of replay(commits)) expect(result.diagnostics).toEqual([]);
+  await root.dispose();
+});
+
+test("Transform uses one button for its chevron and label, nested under the layer", async () => {
+  const { root, commits } = recorder();
+  const actions: Intent[] = [];
+  for (const open of [false, true]) {
+    const heading = {
+      ...layer(), id: "transform", layer: "headline", kind: "heading" as const,
+      label: "Transform", transformOpen: open, depth: 1,
+    };
+    await root.render(
+      <TimelinePanel
+        frame={frame({ window: { total: 2, first: 0, rows: [layer(), heading] } })}
+        send={(intent) => actions.push(intent)}
+      />,
+    );
+    const button = byId(root, "timeline:transform:transform");
+    expect(button.props["aria-expanded"]).toBe(open);
+    expect(button.children.length).toBe(2);
+    await drive(root, "timeline:transform:transform");
+    expect(actions.at(-1)).toEqual({ type: "transformDisclosure", layer: "headline", open: !open });
+    await drive(root, "timeline:reset:transform");
+    expect(actions.at(-1)).toEqual({ type: "resetTransform", layer: "headline" });
+  }
+  for (const result of replay(commits)) {
+    expect(result.accepted).toBe(true);
+    expect(result.diagnostics).toEqual([]);
   }
   await root.dispose();
 });
@@ -1144,7 +1078,7 @@ test("a row's lock keeps its native button through a lock toggle", async () => {
     frame({ window: { total: 1, first: 0, rows: [{ ...layer(), locked }] } });
   await root.render(<TimelinePanel frame={row(false)} send={send} />);
   const first = byId(root, "timeline:lock:layer:headline");
-  expect(first.props.metadata).toMatchObject({ hoverOnly: true });
+  expect(hoverOnly(first)).toBeUndefined();
   const id = first.id;
   await root.render(<TimelinePanel frame={row(true)} send={send} />);
   const locked = byId(root, "timeline:lock:layer:headline");

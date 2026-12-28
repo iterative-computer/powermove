@@ -152,6 +152,43 @@ export function InspectorRow(
     },
   );
 }
+/** Properties and the timeline use the same row, including one editable
+ * well per axis. The surrounding panel owns the bindings and key actions. */
+export function PropertyFields({
+  fields,
+  ...props
+}: Parameters<typeof InspectorRow>[0] & { fields: ComponentChildren[] }) {
+  return h(
+    InspectorRow,
+    {
+      ...props,
+      columns: false,
+      metadata: { ...props.metadata, propertyFields: true },
+      // The picker and aspect lock share a column. Position reserves the
+      // same space so both axes line up down the entire stack.
+      trailing: props.trailing ?? (fields.length === 2 ? h("div", {}) : null),
+    },
+    h(
+      "div",
+      {
+        style: {
+          display: "flex",
+          flexDirection: "row",
+          alignItems: "center",
+          flexGrow: 1,
+          gap: token("metrics.gap"),
+        },
+      },
+      fields.map((field, i) =>
+        h(Cell, {
+          key: i,
+          plain: isValidElement(field) && field.type === Slider,
+          style: { flexBasis: token("metrics.hit"), flexGrow: 1 },
+        }, field),
+      ),
+    ),
+  );
+}
 /** One property's well. What it is edited with stands in it side by side:
  * its axes (parted by a cut), its menu, its marks. None draws its own well.
  * `plain`: a check or a track of segments, which needs none, with its marks
@@ -388,9 +425,11 @@ export function Values({
 }
 const lineTaken = ({ wide, check, label }: ValueProps) =>
   wide || (check && label.length > LONG_CHECK);
-/** A value's keyframe mark, at its well's end: outline = still, half =
- * animated, filled = a key at the playhead. It shows under the pointer until
- * the value is animated. */
+/** An outline between keys, a solid face on a key. The ink shows whether
+ * animation is enabled. Timeline keyframes themselves remain diamonds. */
+export function keyframeSymbol(atKey: boolean) {
+  return atKey ? "stopwatch.fill" : "stopwatch";
+}
 export function KeyMark({
   label,
   state,
@@ -418,12 +457,7 @@ export function KeyMark({
       ...(state === "still" ? { hoverOnly: true } : {}),
     },
     attr: {
-      symbol:
-        state === "key"
-          ? "diamond.fill"
-          : state === "animated"
-            ? "diamond.lefthalf.filled"
-            : "diamond",
+      symbol: keyframeSymbol(state === "key"),
       value: says,
     },
     onClick: (event: SurfaceEvent) => {
@@ -433,7 +467,7 @@ export function KeyMark({
     style: {
       ...target,
       color: token(state === "still" ? "colors.muted" : "colors.accent"),
-      symbolSize: token("metrics.symbol_inline"),
+      symbolSize: token("metrics.symbol_panel"),
       ...props.style,
     },
   });

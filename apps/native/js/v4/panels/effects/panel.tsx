@@ -24,7 +24,7 @@ const textStyle = {
 const groupTextStyle = {
   color: token("colors.text"),
   fontSize: token("typography.body"),
-  fontWeight: token("typography.semibold_weight"),
+  fontWeight: token("typography.medium_weight"),
   overflow: "hidden",
   textOverflow: "ellipsis",
   whiteSpace: "nowrap",
@@ -110,7 +110,7 @@ export function EffectsPanel({
           display: "flex",
           flexDirection: "row",
           alignItems: "center",
-          height: token("metrics.row"),
+          height: token("metrics.header"),
           paddingLeft: token("metrics.inset"),
           paddingRight: token("metrics.inset"),
           gap: token("metrics.gap"),
@@ -119,8 +119,7 @@ export function EffectsPanel({
         <TextField
           id={ids.search}
           label="Search effects"
-          title="Search effects"
-          metadata={{ placeholder: "Search effects and presets", search: true }}
+          metadata={{ placeholder: "Search effects", search: true }}
           attr={{ symbol: "magnifyingglass" }}
           binding={bindings.search}
           value={model.query}
@@ -137,7 +136,10 @@ export function EffectsPanel({
             void model.key(event.key ?? "", event);
           }}
         />
-        <PopUpButton
+        {/* The list already stands under its categories. The filter shows
+            while searching and while it narrows the list. */}
+        {model.scope !== "all" || model.focus === "search" ||
+          model.focus === "scope" || model.query ? <PopUpButton
           id={ids.scope}
           data-pm-variant="quiet"
           label={`Category, ${active.label}`}
@@ -159,7 +161,7 @@ export function EffectsPanel({
             const option = scopes.find((scope) => scope.value === value);
             if (option) model.pickScope(option.value);
           }}
-        />
+        /> : null}
       </div>
       {model.deletedPresetName ? (
         <div
@@ -209,7 +211,7 @@ export function EffectsPanel({
         {model.installedCount() === 0 ? (
           <EmptyState
             label="No Effects"
-            explanation="Installed effects and presets appear here."
+            explanation="Installed effects appear here."
             attr={{ symbol: "wand.and.rays" }}
             action={null}
           />
@@ -264,6 +266,8 @@ export function EffectsPanel({
               const focused = focus(row);
               const style = {
                 ...textStyle,
+                // A long list scrolls; its rows keep their height.
+                flexShrink: 0,
                 borderRadius: token("metrics.inner_radius"),
                 ...(selected
                   ? { background: token("colors.selected_fill") }
@@ -311,7 +315,7 @@ export function EffectsPanel({
                         display: "flex",
                         flexDirection: "row",
                         alignItems: "center",
-                        gap: token("metrics.gap"),
+                        gap: token("space.md"),
                         flexGrow: 1,
                         minWidth: 0,
                       }}
@@ -323,8 +327,16 @@ export function EffectsPanel({
                             : "chevron.right",
                         }}
                         style={{
-                          color: token("colors.muted"),
+                          color: token("colors.secondary"),
                           symbolSize: token("metrics.symbol_inline"),
+                          flexShrink: 0,
+                        }}
+                      />
+                      <text
+                        attr={{ symbol: "folder.fill" }}
+                        style={{
+                          color: token("colors.secondary"),
+                          symbolSize: token("metrics.symbol_panel"),
                           flexShrink: 0,
                         }}
                       />
@@ -335,7 +347,7 @@ export function EffectsPanel({
                 );
               const { item } = row;
               const parts = labelParts(item.label, model.query);
-              const showAdd = selected || hovered || focused;
+              const showAdd = !!model.target || selected || hovered || focused;
               return (
                 <TreeItem
                   key={row.key}
@@ -368,7 +380,7 @@ export function EffectsPanel({
                     alignItems: "center",
                     justifyContent: "space-between",
                     ...(row.parent !== null
-                      ? { paddingLeft: token("metrics.tree_indent") }
+                      ? { paddingLeft: token("metrics.inspector_row") }
                       : {}),
                   }}
                   metadata={{
@@ -386,7 +398,7 @@ export function EffectsPanel({
                       display: "flex",
                       flexDirection: "row",
                       alignItems: "center",
-                      gap: token("metrics.gap"),
+                      gap: token("space.md"),
                       flexGrow: 1,
                       minWidth: 0,
                     }}
@@ -397,7 +409,14 @@ export function EffectsPanel({
                         disabled
                         attr={{ symbol: "square.stack" }}
                       />
-                    ) : null}
+                    ) : (
+                      <text metadata={{ recipe: "fx-mark" }} style={{
+                        color: token("colors.secondary"),
+                        fontSize: token("typography.body"),
+                        fontWeight: token("typography.semibold_weight"),
+                        flexShrink: 0,
+                      }}>fx</text>
+                    )}
                     {item.kind === "preset" &&
                     model.renamingPreset === item.id ? (
                       <TextField
@@ -465,11 +484,15 @@ export function EffectsPanel({
                         }}
                       />
                     )}
-                    {model.query.trim() && (
+                    {(model.query.trim() || model.scope === "recent") && (
                       <text
                         style={{
                           fontSize: token("typography.minimum"),
                           color: token("colors.muted"),
+                          maxWidth: token("metrics.label_column"),
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
                         }}
                       >
                         {item.group}

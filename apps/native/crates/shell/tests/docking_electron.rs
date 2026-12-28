@@ -51,19 +51,32 @@ fn a_body_docks_above_in_its_top_30_below_in_its_bottom_30_and_tabs_between() {
 }
 
 #[test]
-fn no_side_by_side_column_from_a_panel_edge() {
+fn a_side_split_stays_in_its_row_instead_of_adding_a_window_column() {
     let (l, t) = (Layout::preset("design"), tokens());
     let g = l.geometry(BOUNDS, &t);
     for id in ["viewer", "inspector", "timeline"] {
-        let (.., r) = placed(&l, &g, id);
-        for x in [r.x + r.w * 0.05, r.x + r.w * 0.95] {
-            for f in [0.1, 0.5, 0.9] {
-                let p = l.drop_target(&g, BOUNDS, x, body_at(r, &t, f), &t);
-                assert!(
-                    !p.is_some_and(|p| matches!(p.target, DropTarget::Beside { .. })),
-                    "{id}: {p:?}"
-                );
-            }
+        let (d, gi, r) = placed(&l, &g, id);
+        for right in [false, true] {
+            let x = r.x + r.w * if right { 0.95 } else { 0.05 };
+            let at = (x, body_at(r, &t, 0.5));
+            let p = l.drop_target_for(&g, BOUNDS, at, &t, "agent", false).unwrap();
+            assert_eq!(p.near, Near::Side(d, gi, right));
+            let mut next = l.clone();
+            next.drop_in("agent", &p, false, &g, &t).unwrap();
+            assert_eq!(next.docks.len(), l.docks.len());
+            let geometry = next.geometry(BOUNDS, &t);
+            let (_, _, moved) = placed(&next, &geometry, "agent");
+            let (_, _, other) = placed(&next, &geometry, id);
+            assert_eq!(moved, p.rect);
+            assert_eq!(moved.y, other.y);
+            assert_eq!(moved.x > other.x, right);
+            let split = geometry.dividers.iter().find(|s| s.dock == d && !s.horizontal && s.group.is_some()).unwrap();
+            next.resize(split, 12., BOUNDS, &t);
+            let resized = placed(&next, &next.geometry(BOUNDS, &t), "agent").2;
+            assert!((resized.w - moved.w).abs() > 1.);
+            let record = pm_shell::workspace::write(&next, &pm_shell::workspace::preset("design").unwrap());
+            let saved = pm_shell::workspace::layout(&record);
+            assert_eq!(placed(&saved, &saved.geometry(BOUNDS, &t), "agent").2, resized);
         }
     }
 }
@@ -116,6 +129,7 @@ fn edge_strips_only_where_a_dock_is_missing_and_no_top_band() {
     let mut bare = l.clone();
     bare.close_panel("assets").unwrap();
     bare.close_panel("layer-effects").unwrap();
+    bare.close_panel("agent").unwrap();
     let g2 = bare.geometry(BOUNDS, &t);
     let p = bare.drop_target(&g2, BOUNDS, BOUNDS.x - 10., mid, &t).unwrap();
     assert_eq!(p.target, DropTarget::Edge(Edge::Left));
@@ -230,4 +244,41 @@ fn a_floating_panel_docks_only_at_side_column_edges_and_seams() {
     assert!(l
         .floating_drop_target(&g, BOUNDS, fx.x + fx.w / 2., fx.y + fx.h / 2., &t)
         .is_none());
+}
+
+#[test]
+fn resizing_a_dock_with_a_split_first_row_tracks_the_pointer() {
+    let t = tokens();
+    let bounds = Rect { w: 2544., h: 1260., ..BOUNDS };
+    let mut l = Layout::preset("design");
+    l.docks[3].size = Some(412.);
+    let g = l.geometry(bounds, &t);
+    let (dock, _, r) = placed(&l, &g, "inspector");
+    let split = l.drop_target_for(&g, bounds, (r.x + 8., r.y + r.h / 2.), &t, "layer-effects", false).unwrap();
+    l.drop_in("layer-effects", &split, false, &g, &t).unwrap();
+    let natural = Default::default();
+    let g = l.geometry_with_panel_heights(bounds, &t, &natural);
+    let inner = g.dividers.iter().find(|d| d.dock == dock && d.group == Some(0)).unwrap();
+    l.resize_with_panel_heights(inner, 38., bounds, &t, &natural);
+    let outer = |g: &Geometry| g.dividers.iter().find(|d| d.dock == dock && d.group.is_none()).unwrap().clone();
+    for delta in [0., -1., -205., 1., 205.] {
+        let g = l.geometry_with_panel_heights(bounds, &t, &natural);
+        let start = outer(&g);
+        let left = placed(&l, &g, "assets").2;
+        l.resize_with_panel_heights(&start, delta, bounds, &t, &natural);
+        let after = l.geometry_with_panel_heights(bounds, &t, &natural);
+        assert!((outer(&after).rect.x - start.rect.x - delta).abs() < 0.01);
+        assert_eq!(placed(&l, &after, "assets").2, left);
+        let a = placed(&l, &after, "layer-effects").2;
+        let b = placed(&l, &after, "inspector").2;
+        assert!((a.x + a.w + t.metrics.dock_gap - b.x).abs() < 0.01);
+        assert!((b.x + b.w - bounds.x - bounds.w).abs() < 0.01);
+    }
+    let g = l.geometry_with_panel_heights(bounds, &t, &natural);
+    let between = g.dividers.iter().find(|d| d.dock == dock && d.group.is_some() && d.horizontal).unwrap();
+    l.resize_with_panel_heights(between, 26., bounds, &t, &natural);
+    let after = l.geometry_with_panel_heights(bounds, &t, &natural);
+    for id in ["layer-effects", "inspector"] {
+        assert!((placed(&l, &after, id).2.h - placed(&l, &g, id).2.h - 26.).abs() < 0.01);
+    }
 }

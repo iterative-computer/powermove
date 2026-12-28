@@ -217,6 +217,17 @@ impl Session {
             "selectionCount",
             Value::Number(model.selection.layers().len() as f64),
         );
+        // One selected layer ends the viewer's path.
+        if let [selected] = model.selection.layers() {
+            let name = pm_kernel::model::list_layers(root, model.composition.as_deref())
+                .iter()
+                .find(|l| &l.id == selected)
+                .map(|l| l.name.clone())
+                .filter(|name| !name.is_empty());
+            if let Some(name) = name {
+                value.insert("selectedName", Value::from(name.as_str()));
+            }
+        }
         self.ticket = ticket;
         self.stamp = Some(model.stamp.clone());
         self.viewport = Some(viewport);

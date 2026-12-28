@@ -258,6 +258,7 @@ const PROSE_LINES: usize = 5;
 /// A multi-value number field makes one well per value: `{id}.0`, `{id}.1`.
 /// Returns the sheet and its fields' description lines.
 pub fn from_surface(surface: &Surface, tokens: &pm_design::Tokens) -> SheetParts {
+    let tokens = &pm_shell::theme::window_tokens(tokens);
     let mtm = MainThreadMarker::new().unwrap();
     let mut descriptions = BTreeMap::new();
     // An expression editor is the wide sheet: its field holds a line of source.

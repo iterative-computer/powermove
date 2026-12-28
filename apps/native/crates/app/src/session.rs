@@ -3904,7 +3904,7 @@ impl Controller {
                                 project_id.clone(),
                                 name.clone(),
                             );
-                            (v.close_window, v.host.borrow().tokens.clone())
+                            (v.close_window, pm_shell::theme::window_tokens(&v.host.borrow().tokens))
                         })
                         .ok();
                     let _ = operation.take();
@@ -7058,7 +7058,7 @@ mod save_note_tests {
         assert_eq!(frame(&kernel), [1080., 1920.]);
         assert_eq!(
             panels::format_facts(frame(&kernel), 30.),
-            "1080×1920 · 30 fps"
+            "1080 × 1920 · 30 fps"
         );
         kernel
             .call("p", Request::new(Caller::native(), HistoryCall::Undo))

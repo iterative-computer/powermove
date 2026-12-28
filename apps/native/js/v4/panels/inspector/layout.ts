@@ -42,6 +42,7 @@ export interface Part {
   actions: SectionAction[];
   /** What acts on several of its values, from its heading. */
   tools?: LineAction[];
+  alignAcross?: boolean;
   /** Shows and hides what the part does, from its heading. */
   eye?: Row;
   /** Turns the part on (a plus) and off (a minus), from its heading. */
@@ -53,12 +54,12 @@ const xyz: Mark[] = [MARKS.x, MARKS.y, MARKS.z];
  * marks (`MARKS`), and a few only a shape's own settings need. */
 const marks: Record<string, Mark | Mark[]> = {
   position: xyz,
-  scale: [MARKS.scaleX, MARKS.scaleY, MARKS.scaleZ],
+  scale: xyz,
   rotation: MARKS.angle,
   rotation3d: xyz,
   orientation: xyz,
   target: xyz,
-  anchor: MARKS.anchor,
+  anchor: xyz,
   skew: MARKS.skew,
   perspective: MARKS.perspective,
   opacity: MARKS.opacity,
@@ -346,39 +347,50 @@ export function compose(sections: Section[], type = "", align = 0): Part[] {
     const rows = new Rows(transform.rows);
     const opacity = rows.take("opacity");
     const scale = rows.take("scale");
-    const turns = rows.has("rotation");
-    const where = placed(rows, scale);
-    const large = [...(inside?.size ?? []), ...sized(rows, scale, !turns)];
-    const lined = lines(
-      align
-        ? [
-            { align: "x" },
-            { align: "y" },
-            ...(align > 2 ? [{ distribute: true } as Slot] : []),
-          ]
-        : [],
-    );
-    // A sound stands nowhere in the frame.
-    if (type !== "audio" || where.length)
+    // Spatial layers expose the same transform stack as the timeline.
+    // Keep the model's rows so expressions, resets and keyframes still bind.
+    const spatial =
+      !!scale ||
+      rows.has("position") ||
+      rows.has("anchor") ||
+      rows.has("rotation");
+    const stack = [
+      rows.take("anchor"),
+      rows.take("position"),
+      rows.take("target"),
+      scale,
+      rows.take("rotation"),
+      rows.take("rotation3d"),
+      ...(spatial ? [opacity] : []),
+    ].flatMap((row): Line[] => (row ? [{ labelled: row }] : []));
+    const tools: Slot[] = [];
+    if (align) tools.push({ align: "y" });
+    if (align > 2) tools.push({ distribute: true });
+    if (scale) tools.push({ flips: scale });
+    const skew = rows.slots("skew");
+    if (tools.length + skew.length <= 3) tools.push(...skew.splice(0));
+    if (type !== "audio" || spatial)
       first.push(
         part(
           transform.id,
-          "Position",
-          [...lined, ...where, ...(large.length ? [] : rows.rest())],
+          spatial ? "Transform" : "Position",
+          [
+            ...stack,
+            ...lines(tools, skew),
+            ...rows.rest(),
+          ],
           {
             section: transform,
+            alignAcross: !!align,
             actions:
               transform.actions ?? (transform.action ? [transform.action] : []),
           },
         ),
       );
-    if (large.length)
-      first.push(
-        part("layout", "Layout", [...large, ...rows.rest()], {
-          tools: linked(scale),
-        }),
-      );
-    const looks = [opacity, blend].flatMap((row) => (row ? [{ row }] : []));
+    if (inside?.size.length) first.push(part("layout", "Layout", inside.size));
+    const looks = [spatial ? undefined : opacity, blend].flatMap((row) =>
+      row ? [{ row }] : [],
+    );
     if (looks.length || eye || inside?.corners.length)
       first.push(
         part(

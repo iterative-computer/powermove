@@ -315,6 +315,7 @@ fn open_editor_window(
     // this can run inside that editor's own update.
     let cascade = native::editor_frame();
     let t = tokens();
+    let t = theme::editor_tokens(t.scheme, t.accessibility);
     let m = t.metrics;
     let focus = visible && restore.is_none();
     let result = cx.open_window(

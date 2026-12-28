@@ -41,6 +41,7 @@ pub fn new_project_sheet(
     use super::{form::*, sheet_layout::native::Sheet};
     use objc2_app_kit::*;
     let errors = form.validation();
+    let tokens = &pm_shell::theme::window_tokens(tokens);
     let mut sheet = Sheet::new(SHEET_TITLE, tokens, false, mtm);
     sheet.text("name", "Name", &form.name, false, !form.submitting);
     if let Some(error) = errors.name {

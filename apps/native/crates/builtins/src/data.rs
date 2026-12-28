@@ -112,6 +112,11 @@ pub(crate) struct Backend {
     last_registries: Option<Arc<BTreeMap<String, Vec<state::Registration>>>>,
     timeline_waiter: Option<(HostRequest, SyncSender<HostAck>)>,
 }
+/// The settings key a built-in panel keeps its own values under. A store key
+/// takes no second dot.
+pub fn panel_storage(panel: &str) -> String {
+    format!("ext.builtin-{panel}")
+}
 impl Backend {
     #[cfg(test)]
     pub fn new(
@@ -190,7 +195,7 @@ impl Backend {
             .folding_grades(panel == "layer-effects")
             .grouping_points(panel == "inspector")
             .adding_to_selection(panel == "inspector"),
-            extension: format!("ext.builtin.{panel}"),
+            extension: panel_storage(panel),
             native,
             panel_id: panel.into(),
             service_revision: 0,
@@ -1635,6 +1640,17 @@ mod tests {
 
         let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
         finish(panels.mount("inspector").unwrap());
+        // Character starts closed.
+        finish(
+            panels
+                .realms
+                .lock()
+                .unwrap()
+                .get("inspector")
+                .unwrap()
+                .eval("__pmBuiltin.command('panel.inspector',{\"type\":\"collapse\",\"section\":\"content\",\"collapsed\":false})")
+                .unwrap(),
+        );
         let publish = |selection, visible: &str| {
             kernel
                 .call("synthetic", Request::new(Caller::native(), selection))
