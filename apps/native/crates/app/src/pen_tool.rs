@@ -1538,7 +1538,10 @@ impl GizmoSurface {
         let mut commands = vec![];
         let select = add_layer.as_ref().map(|layer| layer.id.clone());
         if let Some(layer) = add_layer {
+            let id = layer.id.clone();
             commands.push(LayerCommand::Add(Box::new(layer)).into());
+            let published = self.kernel.published(&self.project);
+            commands.extend(published.and_then(|p| pm_panel_timeline::into_open_group(&p, &[id], time)));
         }
         if let Some(path_id) = preset {
             commands.push(
