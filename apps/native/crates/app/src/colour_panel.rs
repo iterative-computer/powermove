@@ -15,9 +15,11 @@ pub fn hex(colour: &NSColor) -> Option<String> {
 /// Installed families, for the font menu.
 pub fn font_families() -> Vec<String> {
     let mtm = MainThreadMarker::new().unwrap();
-    objc2_app_kit::NSFontManager::sharedFontManager(mtm)
+    let mut families: Vec<String> = objc2_app_kit::NSFontManager::sharedFontManager(mtm)
         .availableFontFamilies()
         .iter()
         .map(|name| name.to_string())
-        .collect()
+        .collect();
+    pm_text::san_francisco::list(&mut families);
+    families
 }

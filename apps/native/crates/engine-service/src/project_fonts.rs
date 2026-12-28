@@ -27,6 +27,7 @@ use pm_text::compat::canvas::{CanvasFont, canvas_font};
 use pm_text::font::{FaceId, FaceInfo, FontBytes, FontDesc, FontResolver};
 use pm_text::host::{FontBroker, FontOrigin};
 use pm_text::new_text::PREFERRED;
+use pm_text::san_francisco::Cut;
 use pm_text::project_fonts::{
     Asked, Descriptors, Fallback, FileFace, FontNotice, FontReport, FontSet, FontsLock, LockedFace,
     MAX_FONT_BYTES, Problem, Refused, add_fallback, is_apples, sha256_hex, system_font,
@@ -1026,8 +1027,12 @@ impl Found {
                     LockedFace::System { system: made_with, .. },
                     Some(LockedFace::System { system, fallback, postscript_name }),
                 ) if made_with != system => {
-                    // A version that draws the same is nothing to say.
-                    if made_with.fingerprint != system.fingerprint {
+                    // A version that draws the same is nothing to say, and
+                    // neither is SF Pro: Apple's download on one Mac is the
+                    // San Francisco that comes with another.
+                    if made_with.fingerprint != system.fingerprint
+                        && Cut::of(family).is_none()
+                    {
                         notices.push(FontNotice {
                             family: family.to_owned(),
                             style: style.to_owned(),
@@ -1524,6 +1529,11 @@ mod tests {
         assert!(report.fonts.is_empty());
         let (lock, report) = here.settle(&project("Avenir", "400", system("14.0")));
         assert_eq!(lock.get("Avenir", "400"), Some(&system("14.0")));
+        assert!(report.fonts.is_empty());
+        // SF Pro installed on one Mac, and drawn with San Francisco on another.
+        let here = found("SF Pro Display", "400", Some(system("22.0d5e1")));
+        let (lock, report) = here.settle(&project("SF Pro Display", "400", system("21.1d1e1")));
+        assert_eq!(lock.get("SF Pro Display", "400"), Some(&system("21.1d1e1")));
         assert!(report.fonts.is_empty());
     }
 

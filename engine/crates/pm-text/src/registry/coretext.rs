@@ -5,6 +5,7 @@ use super::{
 use crate::font::{FaceFacts, FaceId, FaceInfo, FontBytes, FontDesc, FontResolver, WebDescriptors};
 use crate::host::FontOrigin;
 use crate::project_fonts::{FontSet, SetAnswer};
+use crate::san_francisco::{self, Cut};
 use crate::sfnt::build_sfnt;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
@@ -24,7 +25,7 @@ use objc2_core_text::{
 };
 use objc2_foundation::{NSArray, NSNumber, NSString};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const TRAIT_ITALIC: u32 = 1 << 0;
@@ -229,6 +230,8 @@ pub struct CoreTextRegistry {
     faces: Vec<Option<Face>>,
     by_key: HashMap<String, FaceId>,
     unavailable: HashSet<String>,
+    /// Without SF Pro and SF Mono where they are not installed, as Chrome is.
+    like_chrome: bool,
     family_cache: HashMap<(String, u32, bool, u32), Option<FaceId>>,
     /// Installed font files read so far, with their blob keys.
     files: HashMap<PathBuf, (FontBytes, String)>,
@@ -308,6 +311,7 @@ impl CoreTextRegistry {
             faces: Vec::new(),
             by_key: HashMap::new(),
             unavailable: HashSet::new(),
+            like_chrome: false,
             family_cache: HashMap::new(),
             files: HashMap::new(),
             table_fonts: HashMap::new(),
@@ -329,6 +333,13 @@ impl CoreTextRegistry {
                 crate::system_fonts::epoch()
             },
         })
+    }
+
+    /// Finds SF Pro and SF Mono only where they are installed, as Chrome
+    /// does: for what v1 drew and measured.
+    pub fn like_chrome(mut self) -> Self {
+        self.like_chrome = true;
+        self
     }
 
     /// Installed font files read so far, with their sizes.
@@ -538,6 +549,7 @@ impl CoreTextRegistry {
             fallback_key: (!ps.is_empty()).then(|| ps.clone()),
             postscript_name: ps,
             coords,
+            cut: None,
             facts: FaceFacts::of(data.as_slice(), index),
             data: data.clone(),
         };
@@ -705,6 +717,7 @@ impl CoreTextRegistry {
         let families: CFRetained<CFArray<CFString>> =
             unsafe { CFRetained::cast_unchecked(families) };
         let mut out: Vec<String> = families.iter().map(|s| s.to_string()).collect();
+        san_francisco::list(&mut out);
         let mut seen: HashSet<String> = out.iter().map(|s| s.to_lowercase()).collect();
         let carried = self.current_set().map(|s| s.set.faces());
         let families = (self.project.iter().map(|p| &p.family))
@@ -1068,8 +1081,22 @@ impl CoreTextRegistry {
         synthetic_italic: bool,
         custom: Option<Custom>,
     ) -> FaceId {
+        self.intern_cut(ct, synthetic_bold, synthetic_italic, custom, None)
+    }
+
+    fn intern_cut(
+        &mut self,
+        ct: CFRetained<CTFont>,
+        synthetic_bold: bool,
+        synthetic_italic: bool,
+        custom: Option<Custom>,
+        cut: Option<Cut>,
+    ) -> FaceId {
         let (ps, coords) = (unsafe { ct.post_script_name() }.to_string(), variation(&ct));
-        let custom_key = custom.as_ref().map(Custom::key).unwrap_or_default();
+        let mut custom_key = custom.as_ref().map(Custom::key).unwrap_or_default();
+        if let Some(cut) = cut {
+            custom_key += &format!("{cut:?}");
+        }
         let typeface_key = format!("{ps}|{coords:?}{custom_key}");
         let key = format!("{typeface_key}|{synthetic_bold}|{synthetic_italic}");
         if let Some(&id) = self.by_key.get(&key) {
@@ -1097,6 +1124,7 @@ impl CoreTextRegistry {
             synthetic_bold,
             synthetic_italic,
             typeface_key,
+            cut,
             ..info
         };
         let id = self.faces.len() as FaceId;
@@ -1116,9 +1144,10 @@ impl CoreTextRegistry {
             self.match_font_family(family, desc)
         }?;
         let traits = symbolic(&ct);
-        let synthetic_bold = desc.weight > 500.0 && traits & TRAIT_BOLD == 0;
+        let cut = cut(family, &ct);
+        let synthetic_bold = desc.weight > 500.0 && traits & TRAIT_BOLD == 0 && cut.is_none();
         let synthetic_italic = desc.italic && traits & TRAIT_ITALIC == 0;
-        Some(self.intern(ct, synthetic_bold, synthetic_italic, None))
+        Some(self.intern_cut(ct, synthetic_bold, synthetic_italic, None, cut))
     }
 
     /// `FontPlatformDataCache::GetOrCreateFontPlatformData` with alternates.
@@ -1163,6 +1192,9 @@ impl CoreTextRegistry {
         family: &str,
     ) -> Option<(FontBytes, String, CFRetained<CTFont>)> {
         for path in installed_family_files(family) {
+            if self.like_chrome && path == Path::new(san_francisco::FILE) {
+                continue;
+            }
             let Some((whole, whole_blob)) = self.file_bytes(&path) else {
                 continue;
             };
@@ -1327,10 +1359,21 @@ impl CoreTextRegistry {
 
     fn match_font_family(&mut self, family: &str, desc: &FontDesc) -> Option<CFRetained<CTFont>> {
         self.match_installed_family(family, desc).or_else(|| {
+            if self.like_chrome {
+                return None;
+            }
             // AppKit excludes its UI monospaced font from available families.
             // An installed SF Mono family takes precedence over this alias.
-            (family.eq_ignore_ascii_case("SF Mono") || family.eq_ignore_ascii_case("ui-monospace"))
-                .then(|| system_monospace(desc))
+            if family.eq_ignore_ascii_case("SF Mono") || family.eq_ignore_ascii_case("ui-monospace") {
+                return Some(system_monospace(desc));
+            }
+            Cut::of(family)?;
+            let wanted = desc.weight as i32;
+            let nearer = |a: (i32, f32), b: (i32, f32)| {
+                if better_weight_match(wanted, a.0, b.0, 400, 500) { b } else { a }
+            };
+            let (_, weight) = san_francisco::STYLES.into_iter().reduce(nearer)?;
+            self.match_system_ui(&FontDesc { weight, ..*desc })
         })
     }
 
@@ -1551,6 +1594,7 @@ fn face_info(ct: &CTFont, from: Custom) -> FaceInfo {
         web: from.web,
         postscript_name: ps,
         typeface_key,
+        cut: None,
     }
 }
 
@@ -1763,17 +1807,14 @@ impl FontResolver for CoreTextRegistry {
         };
         let face = source.map(|(data, blob, ct)| {
             self.blobs.insert(blob.clone(), data.clone());
-            self.intern(
-                ct,
-                false,
-                false,
-                Some(Custom {
-                    data,
-                    index: 0,
-                    blob,
-                    web: None,
-                }),
-            )
+            let cut = cut(family, &ct);
+            let custom = Custom {
+                data,
+                index: 0,
+                blob,
+                web: None,
+            };
+            self.intern_cut(ct, false, false, Some(custom), cut)
         });
         self.variable.insert(family.to_string(), face);
         face
@@ -1902,6 +1943,12 @@ fn skia_exact_copy(ct: &CTFont, size: f32) -> CFRetained<CTFont> {
     );
     let desc = unsafe { CTFontDescriptor::with_attributes(attrs.as_opaque()) };
     unsafe { base.copy_with_attributes(size as f64, std::ptr::null(), Some(&desc)) }
+}
+
+/// The SF Pro family `ct` stands for: none when an installed one answered.
+fn cut(family: &str, ct: &CTFont) -> Option<Cut> {
+    let name = unsafe { ct.post_script_name() }.to_string();
+    Cut::of(family).filter(|_| name.starts_with('.'))
 }
 
 fn system_monospace(desc: &FontDesc) -> CFRetained<CTFont> {
@@ -2152,6 +2199,9 @@ fn installed_family_files(family: &str) -> Vec<PathBuf> {
         }
         candidates.sort_by(|a, b| a.0.cmp(&b.0));
         candidates.sort_by_key(|c| !c.1);
+        if candidates.is_empty() && Cut::of(&key) == Some(Cut::Pro) {
+            return vec![san_francisco::FILE.into()];
+        }
         candidates.into_iter().map(|(_, _, path)| path).collect()
     })
 }
@@ -2162,7 +2212,9 @@ fn installed_family_files(family: &str) -> Vec<PathBuf> {
 pub fn installed_family_axes(family: &str) -> Option<Vec<crate::font::Axis>> {
     let files = installed_family_files(family);
     if files.is_empty() {
-        return None;
+        // Styles of the Mac's own, each of them fixed.
+        let system = Cut::of(family).is_some() || family.trim().eq_ignore_ascii_case("SF Mono");
+        return system.then(Vec::new);
     }
     for path in files {
         let Ok(data) = std::fs::read(&path) else {
@@ -2174,7 +2226,11 @@ pub fn installed_family_axes(family: &str) -> Option<Vec<crate::font::Axis>> {
         for i in 0..file.fonts().count() {
             let axes = crate::font::axes(data.as_slice(), i as u32);
             if !axes.is_empty() {
-                return Some(axes);
+                return Some(if path == Path::new(san_francisco::FILE) {
+                    Cut::Pro.axes(axes)
+                } else {
+                    axes
+                });
             }
         }
     }
@@ -2191,5 +2247,13 @@ mod family_axes_tests {
         assert!(tags.contains(&crate::font::WGHT), "{tags:x?}");
         assert!(super::installed_family_axes("Helvetica").is_some_and(|a| a.is_empty()));
         assert!(super::installed_family_axes("No Such Family 7f3a").is_none());
+        // Apple's own are here whether or not its download was installed.
+        let tags = |family: &str| {
+            let axes = super::installed_family_axes(family).expect(family);
+            axes.iter().map(|a| (a.tag, a.max)).collect::<Vec<_>>()
+        };
+        assert!(tags("SF Pro").contains(&(crate::font::OPSZ, 28.0)), "{:?}", tags("SF Pro"));
+        assert_eq!(tags("SF Pro").len(), 3);
+        assert!(tags("SF Pro Display").is_empty() && tags("SF Mono").is_empty());
     }
 }

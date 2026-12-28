@@ -38,6 +38,7 @@ pub mod project_fonts;
 pub mod registry;
 #[cfg(feature = "ink")]
 pub mod render;
+pub mod san_francisco;
 pub mod sanitize;
 pub mod served;
 pub mod sfnt;

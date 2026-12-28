@@ -1,9 +1,10 @@
 //! The font new text is set in: the one place that decides it.
 //!
 //! Text that names no font is drawn in the first family of the canvas's list
-//! this Mac has ([`canvas_font`]). New text names that family: SF Pro Display
-//! where it is installed, and elsewhere what is drawn in its place, so a new
-//! project looks as it always did and has no missing font to report.
+//! this Mac has ([`canvas_font`]). New text names that family: SF Pro Display,
+//! which is the Mac's own San Francisco where Apple's download is not
+//! installed, and without either what is drawn in its place, so a new project
+//! has no missing font to report.
 //!
 //! The registry settles it ([`crate::host::FontService`]). A process without
 //! one, which draws no text either, has [`PREFERRED`].

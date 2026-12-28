@@ -191,6 +191,7 @@ fn main() {
     );
 
     check("SF Mono resolves and shapes", sf_mono(), String::new());
+    check("SF Pro is the Mac's own", sf_pro(), String::new());
 
     // Subsets carry the amended table list and nothing else.
     let allowed = pm_text::subset::TABLES;
@@ -324,6 +325,48 @@ fn main() {
         );
     }
     println!("{checks} checks passed");
+}
+
+/// SF Pro where Apple's download was never installed: the Mac's own San
+/// Francisco, in the styles the download has.
+#[cfg(all(target_os = "macos", feature = "system"))]
+fn sf_pro() -> bool {
+    use pm_text::font::{FontDesc, FontResolver, OPSZ, WGHT, platform_coords};
+    use pm_text::san_francisco::Cut;
+
+    let mut r = pm_text::registry::CoreTextRegistry::new();
+    let mut face = |family: &str, weight: f32, italic: bool| {
+        let desc = FontDesc { weight, italic, size: 40. };
+        let id = r.family(family, &desc).expect(family);
+        r.face(id).clone()
+    };
+    if !face("SF Pro Display", 400., false).postscript_name.starts_with('.') {
+        return true;
+    }
+    for (family, cut, sizes) in [
+        ("SF Pro", Cut::Pro, [17., 20., 28.]),
+        ("sf pro display", Cut::Display, [28.; 3]),
+        ("SF Pro Text", Cut::Text, [17.; 3]),
+    ] {
+        for (css, on_axis) in [(400., 400.), (500., 510.), (600., 590.), (650., 700.), (900., 1000.)] {
+            for italic in [false, true] {
+                let info = face(family, css, italic);
+                assert_eq!(info.cut, Some(cut));
+                assert!(!info.synthetic_bold && !info.synthetic_italic, "{family} {css} {italic}");
+                assert_eq!(info.postscript_name.contains("Italic"), italic, "{}", info.postscript_name);
+                for (size, optical) in [12., 20., 200.].into_iter().zip(sizes) {
+                    let coords = platform_coords(&info, size);
+                    let at = |tag| coords.iter().find(|(t, _)| *t == tag).unwrap().1;
+                    assert_eq!((at(WGHT), at(OPSZ)), (on_axis, optical), "{family} {css} at {size}");
+                }
+            }
+        }
+    }
+    assert_eq!(face("system-ui", 500., false).cut, None);
+    let variable = r.variable_face("SF Pro").expect("a variable SF Pro");
+    assert_eq!(r.face(variable).cut, Some(Cut::Pro));
+    assert!(r.variable_face("SF Pro Display").is_none());
+    true
 }
 
 // AppKit's shared font manager requires the main thread.

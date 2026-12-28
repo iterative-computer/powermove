@@ -678,7 +678,7 @@ impl<'r> Shaper<'r> {
         features.push(Feature::new(Tag::new(b"chws"), 1, ..));
         let options = ShapeOptions::new()
             .features(&features)
-            .point_size(Some(self.setup.specified));
+            .point_size(face.is_tracked.then_some(self.setup.specified));
         harfrust::shape(&shaper_font, &mut buffer, options).expect("direction is set");
         buffer
     }

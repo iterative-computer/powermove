@@ -1115,6 +1115,7 @@ mod tests {
             postscript_name: "None".into(),
             typeface_key: String::new(),
             fallback_key: None,
+            cut: None,
             facts: Default::default(),
         }
     }

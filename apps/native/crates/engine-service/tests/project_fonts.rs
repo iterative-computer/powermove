@@ -357,8 +357,8 @@ fn new_text_looks_as_it_did_and_misses_nothing(broker: FontBroker) {
         std::fs::write(Path::new(&keep).join("new-text.png"), &frame).unwrap();
     }
     assert_eq!(app.fonts.look(new.doc_id, &new.document).unwrap(), Default::default());
-    // An older project is as it was: SF Pro Display is named, and missing
-    // where this Mac does not have it.
+    // In an older project SF Pro Display is named, and missing only where
+    // this Mac has no San Francisco either.
     let report = app.fonts.look(before.doc_id, &before.document).unwrap();
     let missing: Vec<_> = report.fonts.iter().map(|f| (&*f.family, &*f.drawn)).collect();
     let expected = [(PREFERRED, &*family())];

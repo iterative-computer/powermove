@@ -171,6 +171,8 @@ pub struct FaceRecord {
     pub typeface_key: String,
     #[serde(default)]
     pub fallback_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<crate::san_francisco::Cut>,
     pub facts: FaceFacts,
 }
 
@@ -189,6 +191,7 @@ impl FaceRecord {
             postscript_name: info.postscript_name.clone(),
             typeface_key: info.typeface_key.clone(),
             fallback_key: info.fallback_key.clone(),
+            cut: info.cut,
             facts: info.facts,
         }
     }
@@ -207,6 +210,7 @@ impl FaceRecord {
             postscript_name: self.postscript_name.clone(),
             typeface_key: self.typeface_key.clone(),
             fallback_key: self.fallback_key.clone(),
+            cut: self.cut,
             facts: self.facts,
         }
     }
@@ -621,6 +625,7 @@ mod tests {
             postscript_name: format!("Face{id}"),
             typeface_key: format!("Face{id}"),
             fallback_key: None,
+            cut: None,
             facts: FaceFacts::default(),
         }
     }

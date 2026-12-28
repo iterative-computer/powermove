@@ -2645,6 +2645,7 @@ fn extrusion_test_fonts() -> Box<dyn pm_render::text::TextFonts> {
         postscript_name: "Geist".into(),
         typeface_key: "Geist".into(),
         fallback_key: None,
+        cut: None,
         facts,
     };
     Box::new(pm_eval::text_measure::CompatMeasure::new(Face(face)))

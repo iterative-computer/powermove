@@ -21,6 +21,7 @@ pub fn engine() -> TextEngine<Fonts> {
             postscript_name: "RecorderTest".into(),
             typeface_key: "synthetic".into(),
             fallback_key: None,
+            cut: None,
             facts,
         },
     })
