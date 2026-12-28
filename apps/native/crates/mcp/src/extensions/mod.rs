@@ -411,9 +411,14 @@ pub fn is_interface_manifest(manifest: &Value) -> bool {
             matches!(kind.as_str(), Some(
                 "themes" | "looks" | "toolbar" | "status" | "statusBar" | "menus"
                 | "palette" | "keybindings" | "panelHeaders" | "timelineChrome"
-                | "commands" | "panels" | "inspector"
+                | "commands" | "panels" | "inspector" | "window"
             ))
         }))
+}
+
+/// Whether an extension declares that its view is a whole-window interface.
+pub fn is_window_manifest(manifest: &Value) -> bool {
+    manifest["contributes"].as_array().is_some_and(|kinds| kinds.iter().any(|kind| kind == "window"))
 }
 
 /// A run's private copy of the user's extensions and the hashes it started from.

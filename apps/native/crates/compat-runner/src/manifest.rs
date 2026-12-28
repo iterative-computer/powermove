@@ -13,7 +13,7 @@ const LIST_ITEMS: usize = 32;
 const FORKED_FROM_CHARS: usize = 160;
 const LINKS: usize = 5;
 const LINK_CHARS: usize = 200;
-const KINDS: [&str; 16] = [
+const KINDS: [&str; 17] = [
     "panels",
     "inspector",
     "media",
@@ -30,9 +30,11 @@ const KINDS: [&str; 16] = [
     "toolbar",
     "tools",
     "slots",
+    // Its view is a whole-window interface, offered in Settings.
+    "window",
 ];
 /// The apiVersion 4 surface API's contributions.
-const SURFACE_KINDS: [&str; 3] = ["toolbar", "tools", "slots"];
+const SURFACE_KINDS: [&str; 4] = ["toolbar", "tools", "slots", "window"];
 const PERMISSIONS: [&str; 8] = [
     "network",
     "clipboard",
@@ -328,6 +330,15 @@ mod tests {
             let mut value = base(); value["nativeStyle"] = mode;
             assert!(parse(&value).is_err());
         }
+    }
+    #[test]
+    fn a_whole_window_interface_is_declared_from_api_version_4() {
+        let mut value = base();
+        value["contributes"] = json!(["window"]);
+        assert_eq!(parse(&value).unwrap_err(), "\"contributes\": \"window\" requires apiVersion 4");
+        value["apiVersion"] = json!(4);
+        value["entry"] = json!("index.tsx");
+        assert_eq!(parse(&value).unwrap()["contributes"], json!(["window"]));
     }
     #[test]
     fn defaults_and_refusals_match_the_frozen_parser() {

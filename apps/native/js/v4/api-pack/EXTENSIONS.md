@@ -111,6 +111,8 @@ the shader authoring contract. The Effects browser panel's fork id is `fxbrowser
   radii and rectangles. See **Viewer handles** in `v3/EXTENSIONS.md` for
   bindings and shader-layer examples.
 - `replaces`: built-in ids this extension draws in place of (forks).
+- `contributes`: what it brings, for Settings and the Store. `["window"]` says
+  its view is a whole-window interface: see **Take the whole window**.
 - Credentials never go in source: declare `vars` and read them at runtime.
 
 ## A v4 extension
@@ -146,6 +148,12 @@ panel as the entire window: no docks, tools or status bar. The person's own
 layout waits untouched. In Settings > Mods & Extensions the person turns yours
 off, on in every project, or on in this one alone (the one place to roll back;
 don't add your own).
+
+Declare it in the manifest with `"contributes": ["window"]`. Wherever the
+extension is installed, Settings then offers it beside the person's other
+interfaces, under the extension's name and without a script; it takes the window
+only when they choose it. An interface that is not declared works as well, but
+only the script that made it can show it first.
 
 ```tsx
 import { Viewer } from "powermove/components";

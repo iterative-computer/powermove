@@ -4805,7 +4805,7 @@ fn legacy_interface_extension(ctrl: &Controller, id: &str, live_owner: bool) -> 
     // A creative effect with a settings panel or a command is not a legacy
     // interface mod. Require actual chrome/looks, not generic panel metadata.
     let chrome = |m: &Value| m["contributes"].as_array().is_some_and(|kinds| kinds.iter().any(|kind|
-        matches!(kind.as_str(), Some("themes" | "looks" | "toolbar" | "status" | "statusBar" |
+        matches!(kind.as_str(), Some("window" | "themes" | "looks" | "toolbar" | "status" | "statusBar" |
             "menus" | "palette" | "keybindings" | "panelHeaders" | "timelineChrome"))));
     if !live_owner && !record.as_ref().is_some_and(chrome) && !manifest.as_ref().is_some_and(chrome) {
         return false;
@@ -4830,8 +4830,14 @@ fn capture_interface_app(ctrl: &Controller, cx: &mut Context<Controller>) -> Int
         .filter(|(_, entry)| entry.enabled && entry.installed)
         .map(|(id, _)| id.clone()).collect();
     let live_owners = live_interface_owners(ctrl);
+    // One that waits in Settings to be chosen is no part of what shows now.
+    let window = ctrl.shell.as_ref().and_then(WeakEntity::upgrade)
+        .and_then(|editor| editor.read(cx).chrome.window.as_ref().map(|window| window.panel.clone()));
+    let unused: std::collections::BTreeSet<String> = ctrl.window_extensions().into_keys()
+        .filter(|id| window.as_ref() != Some(id)).collect();
     let interface_extensions: std::collections::BTreeSet<String> = enabled_extensions.iter()
         .filter(|id| interface_extension(ctrl, id) || live_owners.contains(*id))
+        .filter(|id| !unused.contains(*id))
         .cloned().collect();
     let extra = ctrl.bridge_windows.as_ref().and_then(|windows|
         windows.borrow().extra_ui.get(&cx.entity_id()).cloned()
@@ -5151,6 +5157,7 @@ impl Controller {
                     "id": format!("{SHELVED}{at}"), "name": name, "subtitle": made, "kind": "chrome",
                     "enabled": false, "place": at, "origin": saved["origin"], "project": project,
                     "picture": saved["picture"], "since": since.map(|t| t.as_secs()), "used": on,
+                    "window": saved["state"]["plane"]["chrome"]["window"]["panel"],
                     "unnamed": project.is_some_and(|project| name == format!("{project} interface")),
                 })
             }).collect();
@@ -5210,9 +5217,28 @@ impl Controller {
         }
         if let Some(mods) = fact["mods"].as_array_mut() {
             mods.extend(rows);
+            // Installed ones no interface of the person's is made of yet.
+            let used: std::collections::BTreeSet<String> = mods.iter()
+                .chain(&self.builtins.shelved_interfaces.1)
+                .filter_map(|row| row["window"].as_str().map(str::to_owned)).collect();
+            mods.extend(self.window_extensions().into_iter().filter(|(id, _)| !used.contains(id)).map(|(id, name)| json!({
+                "id": format!("{WINDOW}{id}"), "name": name, "subtitle": "Installed", "kind": "chrome",
+                "enabled": false, "installed": true,
+            })));
         }
         self.interface_cards(&mut fact);
         fact
+    }
+
+    /// The extensions that are on and declare a whole-window interface, by
+    /// id, each with what its interface is called.
+    pub(crate) fn window_extensions(&self) -> std::collections::BTreeMap<String, String> {
+        self.kernel.state().extensions.iter()
+            .filter(|(_, entry)| entry.installed && entry.enabled)
+            .filter(|(_, entry)| entry.source.get("hostRecord").map(model_to_json)
+                .is_some_and(|record| pm_mcp::extensions::is_window_manifest(&record)))
+            .map(|(id, _)| (id.clone(), self.interface_called(&Value::Null, &json!(id), &Value::Null, None)))
+            .collect()
     }
 
     /// The place on the shelf of the open project's own interface.
@@ -5224,6 +5250,8 @@ impl Controller {
 /// A Settings card of an interface that is not the window's: its place on the
 /// shelf follows.
 pub(crate) const SHELVED: &str = "mod.shelf:";
+/// One an installed extension declares and nobody used yet: its id follows.
+pub(crate) const WINDOW: &str = "mod.window:";
 
 /// Settings' list of interfaces, as an agent reads it.
 fn saved_interfaces(c: &Entity<Controller>, cx: &mut App) -> Value {
@@ -5263,6 +5291,9 @@ pub(crate) fn use_interface(
     if let Some(at) = id.strip_prefix(SHELVED) {
         return show_shelved(c, editor, at, everywhere != Some(false), cx);
     }
+    if let Some(extension) = id.strip_prefix(WINDOW) {
+        return show_window_extension(c, editor, extension, everywhere != Some(false), cx);
+    }
     if !on {
         toggle_interface_mod_live(c, editor, id, true, cx)?;
     }
@@ -5270,6 +5301,76 @@ pub(crate) fn use_interface(
         Some(everywhere) if editor.read(cx).open_project.is_some() => use_interface_everywhere(c, editor, everywhere, cx),
         _ => Ok(()),
     }
+}
+
+/// Another interface comes in place of `kept`, `owner`'s: that one, and the one
+/// every project has when the next is for all (`replaces_all`), stay in the list.
+fn make_way(
+    shelf: &pm_shell::interface_mod::InterfaceShelf, project: Option<&str>, owner: Option<&str>,
+    kept: Option<&ShelvedInterface>, replaces_all: bool, everywhere: bool,
+) -> std::io::Result<()> {
+    use pm_shell::interface_mod::place;
+    if owner == project || (everywhere && owner.is_none()) {
+        if let Some(kept) = kept {
+            keep_spare(shelf, Some(&place::of(owner)), kept)?;
+        }
+        shelf.write(owner, None)?;
+    } else {
+        shelf.write(owner, kept)?;
+    }
+    if replaces_all && let Some(all) = shelf.read(None) {
+        keep_spare(shelf, Some(place::EVERYWHERE), &all)?;
+    }
+    Ok(())
+}
+
+/// An installed extension's interface takes the window for the first time:
+/// a new interface begins on Powermove's own, with nothing of the one before.
+fn show_window_extension(
+    c: &Entity<Controller>, editor: &Entity<Editor>, id: &str, everywhere: bool, cx: &mut App,
+) -> Result<()> {
+    let (shelf, project, owner) = {
+        let e = editor.read(cx);
+        (e.interface_shelf(), e.open_project.clone(), e.interface_project.clone())
+    };
+    let Some(shelf) = shelf else { return Err(Error::invalid("This window keeps no interfaces.")); };
+    let Some(name) = c.read(cx).window_extensions().remove(id) else {
+        return Err(Error::invalid("That interface's extension is not installed or is off."));
+    };
+    if !everywhere && project.is_none() {
+        return Err(Error::invalid("Open a project first."));
+    }
+    let kept = c.update(cx, |ctrl, cx| kept_interface(ctrl, editor, cx));
+    make_way(&shelf, project.as_deref(), owner.as_deref(), kept.as_ref(), everywhere, everywhere)
+        .map_err(|e| Error::invalid(format!("Could not keep this project's interface: {e}")))?;
+    for other in other_editors(c, cx) {
+        other.update(cx, |e, _| e.set_look_aside());
+    }
+    if kept.is_some_and(|kept| kept.on) {
+        switch_interface_mod(c, editor, "mod.studio", false, true, cx)?;
+    }
+    editor.update(cx, |e, _| {
+        e.suspended_mods.remove("mod.studio");
+        e.interface_project = project.filter(|_| !everywhere);
+        (e.interface_title, e.interface_origin, e.interface_picture) = (Some(name), None, None);
+    });
+    c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
+    let mut plane = editor.read(cx).control_plane();
+    plane.chrome.window = Some(pm_shell::control_plane::WindowInterface { panel: id.to_owned(), navigation: true });
+    editor.update(cx, |e, cx| e.apply_control_plane(&plane, cx)).map_err(Error::invalid)?;
+    editor.update(cx, |e, _| e.persist_interface_mod());
+    c.update(cx, |ctrl, cx| {
+        ctrl.sync_shell_after_control_plane(editor, cx);
+        refresh_interface_mod(ctrl, cx);
+    });
+    if !everywhere {
+        return Ok(());
+    }
+    // The live one's file counts now, as in `put_on`.
+    let _ = shelf.write(None, None);
+    let result = other_windows_follow(c, editor, cx);
+    interface_window_activated(c, true, cx);
+    result
 }
 
 /// Settings switched another interface on: every project has it now, but one
@@ -5292,17 +5393,8 @@ fn show_shelved(
     }
     let failed = |e: std::io::Error| Error::invalid(format!("Could not keep this project's interface: {e}"));
     let kept = c.update(cx, |ctrl, cx| kept_interface(ctrl, editor, cx));
-    if owner == project || (everywhere && owner.is_none()) {
-        if let Some(kept) = &kept {
-            keep_spare(&shelf, Some(&place::of(owner.as_deref())), kept).map_err(failed)?;
-        }
-        shelf.write(owner.as_deref(), None).map_err(failed)?;
-    } else {
-        shelf.write(owner.as_deref(), kept.as_ref()).map_err(failed)?;
-    }
-    if everywhere && at != place::EVERYWHERE && let Some(all) = shelf.read(None) {
-        keep_spare(&shelf, Some(place::EVERYWHERE), &all).map_err(failed)?;
-    }
+    make_way(&shelf, project.as_deref(), owner.as_deref(), kept.as_ref(), everywhere && at != place::EVERYWHERE, everywhere)
+        .map_err(failed)?;
     next.on = true;
     if next.saved["title"].is_null() {
         // It keeps the name it was chosen by.
@@ -5945,6 +6037,9 @@ fn switch_interface_mod(
         // Off is what it is while another stands in the window.
         return if enabled { show_shelved(c, editor, at, true, cx) } else { Ok(()) };
     }
+    if let Some(extension) = id.strip_prefix(WINDOW) {
+        return if enabled { show_window_extension(c, editor, extension, true, cx) } else { Ok(()) };
+    }
     if id != "mod.studio" {
         editor.update(cx, |e, cx| e.toggle_interface_mod(id, enabled, cx)).map_err(Error::invalid)?;
         c.update(cx, |ctrl, cx| ctrl.sync_shell_after_control_plane(editor, cx));
@@ -6412,6 +6507,38 @@ mod interface_mod_revert_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn the_interface_another_one_replaces_stays_in_the_list() {
+        use pm_shell::interface_mod::place;
+        let one = |name: &str| ShelvedInterface { on: true, saved: json!({"title": name, "state": {}}) };
+        let titles = |shelf: &pm_shell::interface_mod::InterfaceShelf| {
+            let mut titles: Vec<_> = shelf.all().into_iter()
+                .map(|(at, it)| (place::project(&at).is_some() || at == place::EVERYWHERE, it.saved["title"].as_str().unwrap().to_owned(), it.on)).collect();
+            titles.sort();
+            titles
+        };
+        let fresh = || {
+            let dir = tempfile::tempdir().unwrap();
+            let shelf = pm_shell::interface_mod::InterfaceShelf::beside(&dir.path().join("session.json"));
+            (dir, shelf)
+        };
+        // The project's own makes way: off, but still there to choose.
+        let (_dir, shelf) = fresh();
+        shelf.write(None, Some(&one("All"))).unwrap();
+        make_way(&shelf, Some("a"), Some("a"), Some(&one("Own")), false, false).unwrap();
+        assert_eq!(titles(&shelf), [(false, "Own".into(), false), (true, "All".into(), true)]);
+        // For this project alone: every other one keeps the one they share.
+        let (_dir, shelf) = fresh();
+        make_way(&shelf, Some("a"), None, Some(&one("All")), false, false).unwrap();
+        assert_eq!(titles(&shelf), [(true, "All".into(), true)]);
+        // For all of them: the shared one and the project's own both stay.
+        let (_dir, shelf) = fresh();
+        shelf.write(None, Some(&one("All"))).unwrap();
+        make_way(&shelf, Some("a"), Some("a"), Some(&one("Own")), true, true).unwrap();
+        assert!(titles(&shelf).contains(&(false, "All".into(), false)));
+        assert!(titles(&shelf).contains(&(false, "Own".into(), false)));
+    }
+
+    #[::core::prelude::v1::test]
     fn a_project_shows_its_own_interface_then_every_projects_then_powermoves() {
         let one = |name: &str| ShelvedInterface { on: true, saved: json!({"name": name}) };
         let none = |_: Option<&str>| None;
@@ -6458,6 +6585,10 @@ mod interface_mod_revert_tests {
         assert!(!legacy_fork_manifest(&json!({"replaces":["not-a-builtin"]})));
         assert!(!pm_mcp::extensions::is_interface_manifest(&json!({"replaces":["old-effect"],"contributes":["effects"]})));
         assert!(pm_mcp::extensions::is_interface_manifest(&json!({"contributes":["themes"]})));
+        assert!(pm_mcp::extensions::is_interface_manifest(&json!({"contributes":["window"]})));
+        assert!(pm_mcp::extensions::is_window_manifest(&json!({"contributes":["commands","window"]})));
+        assert!(!pm_mcp::extensions::is_window_manifest(&json!({"contributes":["panels"]})));
+        assert_eq!(crate::publish::category(&json!({"contributes":["window"]})), "panels");
         assert!(!pm_mcp::extensions::is_interface_manifest(&json!({"contributes":["effects","transitions","layers","media"]})));
     }
 

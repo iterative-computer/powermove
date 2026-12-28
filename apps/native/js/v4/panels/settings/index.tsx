@@ -772,7 +772,8 @@ function Interfaces({ model, mods }: { model: SettingsModel; mods: readonly Inte
         <div role="radiogroup" label="Interface" metadata={{ settingsLayout: "interfaces" }}>
           {card("standard", "Powermove", !on, "The standard interface", facts?.standardPicture)}
           {mods.map((mod) =>
-            card(mod.id, mod.name, mod.enabled, mod.detail ?? "", mod.picture, [
+            // An installed one nobody used yet is its extension's to manage.
+            card(mod.id, mod.name, mod.enabled, mod.detail ?? "", mod.picture, mod.installed ? undefined : [
               mod.id === "mod.previous" ? null : (
                 <UI.PushButton
                   key="rename"

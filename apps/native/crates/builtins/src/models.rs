@@ -3742,7 +3742,7 @@ pub(crate) fn extension_kind(contributes: &[String]) -> &'static str {
     let has = |kinds: &[&str]| contributes.iter().any(|c| kinds.contains(&c.as_str()));
     if has(&["effects", "transitions"]) {
         "Effects"
-    } else if has(&["themes"]) {
+    } else if has(&["themes", "window"]) {
         "Appearance"
     } else if has(&["layers"]) {
         "Layer Types"

@@ -21,6 +21,7 @@ describe('manifest frozen errors', () => {
     ['contributes non-string', { ...valid, contributes: [{ toString: () => 'panels' }] }, 'invalid "contributes"'],
     ['surface contribution below apiVersion 4', { ...valid, apiVersion: 3, contributes: ['panels', 'slots'] }, '"contributes": "slots" requires apiVersion 4'],
     ['toolbar below apiVersion 4', { ...valid, contributes: ['toolbar'] }, '"contributes": "toolbar" requires apiVersion 4'],
+    ['window below apiVersion 4', { ...valid, apiVersion: 3, contributes: ['window'] }, '"contributes": "window" requires apiVersion 4'],
     ['replaces', { ...valid, replaces: ['Bad'] }, 'invalid "replaces"'],
     ['dependsOn', { ...valid, dependsOn: ['Bad'] }, 'invalid "dependsOn"'],
     ['self reference', { ...valid, dependsOn: ['my-extension'] }, 'extension cannot reference itself'],
@@ -32,8 +33,8 @@ describe('manifest frozen errors', () => {
   for (const [name, input, error] of cases) test(name, () => expect(parseManifest(input)).toEqual({ ok: false, error }));
 });
 test('apiVersion 4: the native surface API with a TSX entry and its contributions', () => {
-  expect(bad({ apiVersion: 4, entry: 'index.tsx', contributes: ['panels', 'toolbar', 'tools', 'slots'], permissions: ['network'] })).toMatchObject({
-    ok: true, manifest: { apiVersion: 4, entry: 'index.tsx', contributes: ['panels', 'toolbar', 'tools', 'slots'], permissions: ['network'] }
+  expect(bad({ apiVersion: 4, entry: 'index.tsx', contributes: ['panels', 'toolbar', 'tools', 'slots', 'window'], permissions: ['network'] })).toMatchObject({
+    ok: true, manifest: { apiVersion: 4, entry: 'index.tsx', contributes: ['panels', 'toolbar', 'tools', 'slots', 'window'], permissions: ['network'] }
   });
   expect(bad({ apiVersion: 4, entry: 'src/panel.ts' }).ok).toBe(true);
 });
