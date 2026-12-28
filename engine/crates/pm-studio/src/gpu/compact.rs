@@ -685,7 +685,7 @@ mod tests {
         // turns differs with the GPU: at 16 samples one path is worth 24
         // levels. Compare converged pictures, where only a real difference
         // between the kernels is left.
-        const SAMPLES: u32 = 1024;
+        const SAMPLES: u32 = 2048;
         r.set_scene(&scene, &prepared);
         assert!(r.uses_hardware_rt());
         r.set_adaptive_sampling(adaptive);

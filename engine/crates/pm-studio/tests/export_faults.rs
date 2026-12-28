@@ -220,10 +220,12 @@ fn chrome_and_glass_on_a_white_floor() {
     let Some(shown) = check("chrome and glass", scene, Faults { drift: 0.3, tile: 1.5, route: 2., strays: 25, flicker: 0.8 }) else { return };
     // Shadows were once too light at any number of rays, because the floor's
     // curve bent each noisy share of the light before they were averaged. This
-    // is the level of the averaged share; the fault made it 228.
+    // is the level of the averaged share; the fault made it 4 lighter. The red
+    // wall lights this shadow as a grey one of its mean colour does (228.4): the
+    // shadow is grey, and all colours count alike in it, as in Cycles.
     let level = (174..182).flat_map(|y| (360..380).map(move |x| y * W + x)).map(|i| mean(shown[i])).sum::<f32>() / 160.;
     println!("floor in the shadow: {level:.1}");
-    assert!((level - 224.).abs() < 2., "the shadow is at {level:.1}, not 224");
+    assert!((level - 228.4).abs() < 2., "the shadow is at {level:.1}, not 228.4");
 }
 
 #[test]

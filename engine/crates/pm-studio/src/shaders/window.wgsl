@@ -197,8 +197,8 @@ fn lay(@builtin(global_invocation_id) g: vec3u) {
   laid[index] = Laid(pack2x16float(out.xy), pack2x16float(out.zw), detail);
 }
 
-// The same with frames further off, bound in their place, from near to far. They
-// only take out noise: a frame of detail comes from the nearest ones.
+// The same with frames further off, bound in their place, from near to far. What
+// the denoiser took out of them joins that of the nearest one on their side.
 @compute @workgroup_size(8, 8)
 fn widen(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= Q.dims.xy)) { return; }
@@ -216,6 +216,14 @@ fn widen(@builtin(global_invocation_id) g: vec3u) {
   let out = mix(had, there, Q.k.w * settles(own, there - own, kept));
   laid[index].rg = pack2x16float(out.xy);
   laid[index].ba = pack2x16float(out.zw);
+  let share = 1.0 / max(1.0 / Q.k.w - 0.5, 1.0);
+  laid[index].detail[1] = join(laid[index].detail[1], a.detail, share);
+  laid[index].detail[2] = join(laid[index].detail[2], b.detail, share);
+}
+
+fn join(had: u32, more: vec3f, share: f32) -> u32 {
+  if (had == HIDDEN) { return HIDDEN; }
+  return pack_detail(mix(detail_of(had), more, share));
 }
 
 // Of this frame, and the mean of those beside it that show the same.

@@ -449,12 +449,27 @@ fn floor_shade(at: vec2i) -> f32 {
   let whole = inv_neutral(decode_srgb(clamp(Q.backdrop.xyz, vec3f(0.), vec3f(1.))));
   return dot(aov[i].xyz, vec3f(1.)) / max(dot(whole, vec3f(1.)) * dim, 1e-6);
 }
-fn floor_step(p: vec2i, across: bool) -> f32 {
+// The filter draws the edge of a soft shadow a little too early or too late, the
+// same in every frame. The rays around a point tell its shade almost exactly, for
+// they share one even set (floor_pixel_point() in trace.wgsl): give back what the
+// filter changed on average among those that ended up alike.
+const FLOOR_ALIKE = .06;
+const FLOOR_LUCK = 1.;
+fn floor_change(at: vec2i, across: bool) -> vec2f {
+  let i = u32(at.y) * Q.dims.x + u32(at.x);
+  if (!across) { return unpack2x16float(bitcast<u32>(accum[i].z)).yx; }
+  let change = floor_share(accum[i].w).light - floor_shade(at);
+  return vec2f(change, change * change);
+}
+// The shade, the change, and by how much that may be off, squared.
+fn floor_step(p: vec2i, across: bool) -> vec3f {
   let i = u32(p.y) * Q.dims.x + u32(p.x);
   var own = accum[i].x;
   if (across) { own = floor_shade(p); }
   var sum = own;
   var total = 1.;
+  var changed = floor_change(p, across);
+  var among = 1.;
   let axis = select(vec2i(0, 1), vec2i(1, 0), across);
   for (var side = -1; side <= 1; side += 2) {
     for (var d = 1; d <= FLOOR_EVEN; d++) {
@@ -468,9 +483,12 @@ fn floor_step(p: vec2i, across: bool) -> f32 {
       let weight = f32(FLOOR_EVEN + 1 - d) / f32(FLOOR_EVEN + 1) * exp(-.5 * apart * apart);
       sum += weight * there;
       total += weight;
+      let like = f32(FLOOR_EVEN + 1 - d) * exp(-.5 * pow((min(there, 1.) - min(own, 1.)) / FLOOR_ALIKE, 2.)) / f32(FLOOR_EVEN + 1);
+      changed += vec2f(like, like * like) * floor_change(q, across);
+      among += like;
     }
   }
-  return sum / total;
+  return vec3f(sum / total, changed / vec2f(among, among * among));
 }
 
 // Both read the filter's output as aov, and keep the shade beside the film's
@@ -479,14 +497,21 @@ fn floor_step(p: vec2i, across: bool) -> f32 {
 fn floor_even_h(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let i = g.y * Q.dims.x + g.x;
-  if (ebuf[i].w <= 0.) { accum[i].x = floor_step(vec2i(g.xy), true); }
+  if (ebuf[i].w <= 0.) {
+    let row = floor_step(vec2i(g.xy), true);
+    accum[i].x = row.x;
+    accum[i].z = bitcast<f32>(pack2x16float(row.zy));
+  }
 }
 
 @compute @workgroup_size(8, 8)
 fn floor_even_v(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let i = g.y * Q.dims.x + g.x;
-  if (ebuf[i].w <= 0.) { accum[i].y = floor_step(vec2i(g.xy), false); }
+  if (ebuf[i].w <= 0.) {
+    let column = floor_step(vec2i(g.xy), false);
+    accum[i].y = max(column.x + column.y * max(1. - FLOOR_LUCK * column.z / max(column.y * column.y, 1e-12), 0.), 0.);
+  }
 }
 
 // The filter copies its guides, so what a handful of lens samples leaves in

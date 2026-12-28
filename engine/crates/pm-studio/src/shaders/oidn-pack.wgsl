@@ -170,6 +170,7 @@ fn film_color(xy: vec2i, idx: u32) -> vec3f {
   if (Q.film_mode == 2u) { weight = 0.075 * emission_cov[plane + idx].z; }
   if (weight == 0.0 || emission_cov[idx].w < 1.0) { return center; }
   var result = center;
+  if (Q.film_mode == 3u) { result -= print_luck(xy, idx); }
   for (var i = 0u; i < 4u; i++) {
     let p = clamp(xy + FILM_SIDES[i], vec2i(0), vec2i(Q.dims.xy) - 1);
     let k = u32(p.y) * Q.dims.x + u32(p.x);
@@ -177,7 +178,81 @@ fn film_color(xy: vec2i, idx: u32) -> vec3f {
       result += film_amount(i, idx, k, weight) * (filtered(p, k) + direct(k) - center - apart(k) + apart(idx));
     }
   }
-  return result;
+  return max(result, vec3f(0.));
+}
+
+// The colour of the surfaces under the whole footprint: see pack_colour() in
+// guides-native.wgsl.
+fn surface_colour(k: u32) -> vec3f {
+  let v = bitcast<u32>(emission_cov[Q.dims.x * Q.dims.y + k].z);
+  let c = vec3f(vec3u(v >> 19u, v >> 9u, v) & vec3u(1023u, 1023u, 511u)) / vec3f(1023., 1023., 511.);
+  return c * c;
+}
+
+// Print finer than a pixel, or its edge, is as uneven as the few rays that drew
+// it. Rays that only look tell its colour much better, and so what luck did to the
+// colour the filter had to go by. How much of that it believed shows in the
+// pixels around here: what they are beyond what their true colours explain.
+const PRINT_REACH = 2;
+// What the rays that drew the picture saw, spread as film_color() spreads it,
+// beyond what there is.
+fn colour_luck(xy: vec2i, idx: u32) -> vec3f {
+  let far = vec2i(Q.dims.xy) - 1;
+  var drawn = seen[idx].xyz;
+  for (var i = 0u; i < 4u; i++) {
+    let p = clamp(xy + FILM_SIDES[i], vec2i(0), far);
+    drawn += Q.film_weight * (seen[u32(p.y) * Q.dims.x + u32(p.x)].xyz - seen[idx].xyz);
+  }
+  return drawn - surface_colour(idx);
+}
+fn print_luck(xy: vec2i, idx: u32) -> vec3f {
+  let far = vec2i(Q.dims.xy) - 1;
+  for (var i = 0u; i < 4u; i++) {
+    let p = clamp(xy + FILM_SIDES[i], vec2i(0), far);
+    if (emission_cov[u32(p.y) * Q.dims.x + u32(p.x)].w < 1.) { return vec3f(0.); }
+  }
+  let luck = colour_luck(xy, idx);
+  if (all(abs(luck) < vec3f(.002))) { return vec3f(0.); }
+  // The light as a sum of a constant, a share of the colour and one of the luck.
+  var sum = 0.;
+  var c = vec3f(0.);
+  var u = vec3f(0.);
+  var l = vec3f(0.);
+  var cc = vec3f(0.);
+  var uu = vec3f(0.);
+  var cu = vec3f(0.);
+  var cl = vec3f(0.);
+  var ul = vec3f(0.);
+  for (var y = -PRINT_REACH; y <= PRINT_REACH; y++) {
+    for (var x = -PRINT_REACH; x <= PRINT_REACH; x++) {
+      let p = clamp(xy + vec2i(x, y), vec2i(0), far);
+      let k = u32(p.y) * Q.dims.x + u32(p.x);
+      if (emission_cov[k].w < 1.) { continue; }
+      let near = 1. / f32(1 + x * x + y * y);
+      let colour = surface_colour(k);
+      let off = colour_luck(p, k);
+      let light = filtered(p, k);
+      sum += near;
+      c += near * colour;
+      u += near * off;
+      l += near * light;
+      cc += near * colour * colour;
+      uu += near * off * off;
+      cu += near * colour * off;
+      cl += near * colour * light;
+      ul += near * off * light;
+    }
+  }
+  let vc = cc / sum - c * c / (sum * sum) + 1e-4;
+  let vu = uu / sum - u * u / (sum * sum) + 1e-5;
+  let vcu = cu / sum - c * u / (sum * sum);
+  let vcl = cl / sum - c * l / (sum * sum);
+  let vul = ul / sum - u * l / (sum * sum);
+  let d = max(vc * vu - vcu * vcu, vec3f(1e-12));
+  let share = (vul * vc - vcl * vcu) / d;
+  // It cannot have believed more than all of it.
+  let whole = max(vcl / vc, vec3f(0.));
+  return .5 * (whole + clamp(share, vec3f(0.), whole)) * luck;
 }
 
 fn floor_blur(k: u32) -> f32 { return abs(normals[k].w); }
@@ -247,6 +322,33 @@ fn settled(p: vec2i, own: vec3f, cover: f32) -> vec3f {
 // a trace of that shows in a shadow. How much of each pixel the surface covers is
 // known far better: share out by it what the filter left around here.
 const COVER_REACH = 2;
+// In the shadow at the foot of something the floor is darker than all around, and
+// taking away too much of a backdrop with most of it blue leaves a yellow line.
+// Of what is further in, that is a small part. Go by the tint there.
+fn tinted(p: vec2i, k: u32, own: vec3f, full: vec3f, cover: f32) -> vec3f {
+  let far = vec2i(Q.dims.xy) - 1;
+  let step = clamp(i32(round(.6 * floor_blur(k))), 1, 6);
+  var tint = vec3f(0.);
+  for (var y = -2; y <= 2; y++) {
+    for (var x = -2; x <= 2; x++) {
+      let q = clamp(p + step * vec2i(x, y), vec2i(0), far);
+      let j = u32(q.y) * Q.dims.x + u32(q.x);
+      let c = clamp(emission_cov[j].w, 0., 1.);
+      if (c <= .5) { continue; }
+      let floor = floor_share(film[j].w);
+      let light = film[j].xyz + direct(j) - full * (floor.dim * floor.light * select(1., 1. - c, floor_blur(j) > 1.));
+      tint += (c - .5) / f32(1 + x * x + y * y) * light;
+    }
+  }
+  tint = max(tint, vec3f(0.));
+  let all = dot(tint, vec3f(1.));
+  if (all <= 1e-6) { return own; }
+  // Where the surface shows most, that part is the smallest.
+  let most = tint / max(tint.x, max(tint.y, tint.z));
+  let trust = pow(most, vec3f(8.));
+  let light = dot(trust, own / max(tint, vec3f(1e-3 * all))) / dot(trust, vec3f(1.));
+  return mix(own, tint * light, 1. - smoothstep(.6, .9, cover));
+}
 fn by_cover(p: vec2i, k: u32, clean: vec3f, full: vec3f, hidden: f32) -> vec3f {
   let far = vec2i(Q.dims.xy) - 1;
   let cover = clamp(emission_cov[k].w, 0., 1.);
@@ -267,7 +369,8 @@ fn by_cover(p: vec2i, k: u32, clean: vec3f, full: vec3f, hidden: f32) -> vec3f {
   // The coverage is a count of rays. Against a backdrop much darker than the
   // surface one more or less shows, and what the filter spreads is the lesser evil.
   let behind = dot(full, vec3f(1.)) * shade / max(dot(surface, vec3f(1.)), 1e-6);
-  return mix(clean, surface * cover, smoothstep(.05, .5, behind) * (1. - smoothstep(.8, 1., cover)));
+  let own = mix(clean, surface * cover, smoothstep(.05, .5, behind) * (1. - smoothstep(.8, 1., cover)));
+  return tinted(p, k, own, full, cover);
 }
 
 // What a partly covered pixel shows in front of the floor. In focus take what

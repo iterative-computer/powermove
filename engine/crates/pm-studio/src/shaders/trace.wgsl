@@ -3998,6 +3998,10 @@ fn floor_environment(p:vec3f) -> vec3f {
   return tr * environment(sky.d) * (P.env_horizon.w * mis);
 }
 
+// A shadow on the backdrop is grey. Whatever tints it counts as in Cycles' shadow
+// catcher, all colours alike: by how bright they look, the glow of a blue screen
+// would all but vanish.
+const CATCHER = vec3f(1. / 3.);
 // What a point of the floor receives, and would with nothing in the way.
 // Divide only after pooling the light observations.
 var<private> receiver_energy: vec2f;
@@ -4081,6 +4085,20 @@ fn light_uv_stratum(stream: u32) -> vec2f {
   return film_sample(pcg(key ^ 0x7491a52bu), permuted);
 }
 
+// In a video the same goes for the pixels that see the floor: with points of
+// their own they clump, and cleaning makes blotches of the clumps. Every ray
+// takes `each` of the set, and a frame has a set of its own. Rays past the
+// usual few start another one, or they would take their neighbours' points.
+fn floor_pixel_point(stream: u32, each: u32, k: u32) -> vec2f {
+  let rays = 4u * max(P.dims.w, 1u);
+  let at = vec2u(cur_pixel_idx % P.dims.x, cur_pixel_idx / P.dims.x);
+  let ray = qmc_index();
+  // Which ray gets which point is up to each pixel: a ray goes through its own
+  // corner of the pixel, and at an outline only some of those see the floor.
+  let turn = pcg(qmc_pixel() ^ 0x5bd1e995u);
+  return even_point((floor_order(at) * rays + (ray + (turn & 0xffffu)) % rays) * each + k, pcg(stream ^ frame_turn) + ray / rays);
+}
+
 // One lamp's light on the studio floor, with and without the objects. The
 // temporal resolve works on the inverse of a steep display curve, where a
 // single shadow ray turns a penumbra into bright and dark specks and pulls
@@ -4089,7 +4107,6 @@ fn light_uv_stratum(stream: u32) -> vec2f {
 // penumbra, pays for the rest.
 fn catcher_light(p: vec3f, light: Light, index: u32) -> vec2f {
   let n = vec3f(0., 1., 0.);
-  let luma = vec3f(0.2126, 0.7152, 0.0722);
   let casts = shadows_on() && !shadowless(light);
   let first = (P.dims.z * max(P.dims.w, 1u) + cur_sample_idx) * 16u;
   var sum = vec2f(0.);
@@ -4101,9 +4118,9 @@ fn catcher_light(p: vec3f, light: Light, index: u32) -> vec2f {
     let s = sample_light_uv(light, p, qmc_point(qmc_pixel(), 5u + index, first + k));
     k++;
     if (s.pdf > 0.) {
-      let e = max(dot(n, s.dir), 0.) * dot(s.radiance, luma) / s.pdf;
+      let e = max(dot(n, s.dir), 0.) * dot(s.radiance, CATCHER) / s.pdf;
       var seen = 1.;
-      if (e > 0. && casts) { seen = dot(transmittance(p, s.dir, s.dist), luma); }
+      if (e > 0. && casts) { seen = dot(transmittance(p, s.dir, s.dist), CATCHER); }
       low = min(low, seen);
       high = max(high, seen);
       sum += e * vec2f(seen, 1.);
@@ -4150,21 +4167,19 @@ fn catcher_ratio(p: vec3f) -> f32 {
       continue;
     }
     var uv = rnd2();
-    if (bounce_receiver() && mode() == 3u) { uv = qmc_rnd2(5u + i); }
+    if (bounce_receiver() && mode() == 3u) { uv = floor_pixel_point(5u + i, 1u, 0u); }
     if (mode() == 0u && bounce_receiver()) { uv = light_uv_stratum(2u + i); }
     let s = sample_light_uv(light, p, uv);
     if (s.pdf <= 0.0) { continue; }
-    let e = max(dot(n, s.dir), 0.0) * dot(s.radiance, vec3f(0.2126, 0.7152, 0.0722)) / s.pdf;
+    let e = max(dot(n, s.dir), 0.0) * dot(s.radiance, CATCHER) / s.pdf;
     free += e;
     if (e > 0.0) {
       if (catcher_miss(p, s.dir)) { lit += e; continue; }
-      lit += e * select(1.0, dot(transmittance(p, s.dir, s.dist), vec3f(0.2126, 0.7152, 0.0722)), shadows_on() && !shadowless(light));
+      lit += e * select(1.0, dot(transmittance(p, s.dir, s.dist), CATCHER), shadows_on() && !shadowless(light));
     }
   }
   if (live) { free *= f32(P.counts.x); lit *= f32(P.counts.x); }
   // Cosine-weighted dome samples: soft contact occlusion.
-  // Native export takes at least four primary samples. Split the dome
-  // grid over opposite pairs of rays instead of repeating it for each one.
   let native = mode() == 3u;
   let dome = select(select(2, 1, live), 4, mode() == 2u);
   for (var k = 0; k < dome; k++) {
@@ -4174,14 +4189,16 @@ fn catcher_ratio(p: vec3f) -> f32 {
       // covers the full hemisphere for indirect return.
       u = light_uv_stratum(0u);
       if (k == 1) { u = fract(u + vec2f(0.5)); }
-    } else if (mode() == 2u || native) {
-      let cell = select(k, 3 * k ^ i32(cur_sample_idx & 1u), native);
+    } else if (native) {
+      u = floor_pixel_point(4u, 2u, u32(k));
+    } else if (mode() == 2u) {
+      let cell = k;
       u = (vec2f(f32(cell & 1), f32((cell >> 1) & 1)) + u) * 0.5;
     }
     let dir = cosine_dir(n, u);
     // A cosine-weighted sample estimates irradiance as pi times radiance.
     // Use the authored sky for analytic gradients as well as HDR maps.
-    let e = PI * dot(environment(dir), vec3f(0.2126, 0.7152, 0.0722)) / f32(dome);
+    let e = PI * dot(environment(dir), CATCHER) / f32(dome);
     free += e;
     var visible = 1.;
     if (!catcher_miss(p, dir)) {
@@ -4202,7 +4219,7 @@ fn catcher_ratio(p: vec3f) -> f32 {
   if (free <= 0.0) { return 1.0; }
   // Retain full energy until the final display matte is resolved. A
   // physical receiver or reflected floor uses the unclamped irradiance.
-  if (spec_on(8192u) && P.caustic.z > 0.5 && mode() != 1u) { lit += dot(floor_caustic(p), vec3f(0.2126, 0.7152, 0.0722)); }
+  if (spec_on(8192u) && P.caustic.z > 0.5 && mode() != 1u) { lit += dot(floor_caustic(p), CATCHER); }
   if (bounce_receiver() || (mode() == 0u && P.caustic.z > 1.5)) {
     receiver_energy = vec2f(lit, free);
   }
@@ -5547,7 +5564,7 @@ fn path(px: vec2f) -> Sample {
   if (receiver_ray.y > 0. && receiver_energy.y > 0. && s.void_hit > 0.) {
     // A cosine-sampled return contributes pi * radiance to irradiance.
     // The floor is a matte, so never add it to the foreground HDR layer.
-    let bounce = PI * dot(s.radiance, vec3f(.2126, .7152, .0722));
+    let bounce = PI * dot(s.radiance, CATCHER);
     receiver_energy.x += bounce;
     s.bg += P.backdrop.xyz * (bounce / receiver_energy.y);
     s.radiance = vec3f(0.);

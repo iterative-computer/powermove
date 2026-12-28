@@ -190,6 +190,12 @@ fn guide_surface(hit: Hit, rd: vec3f, blur: f32) -> GuideSurface {
 const LUMA = vec3f(0.2126, 0.7152, 0.0722);
 // Draw only the light seen directly, for a film whose tracer kept all else.
 override light_only = false;
+// The colour of the surfaces in a pixel, for surface_colour() in oidn-pack.wgsl.
+// Bits that make an ordinary number.
+fn pack_colour(c: vec3f) -> f32 {
+  let q = vec3u(round(sqrt(clamp(c, vec3f(0.), vec3f(1.))) * vec3f(1023., 1023., 511.)));
+  return bitcast<f32>(0x40000000u | (q.x << 19u) | (q.y << 9u) | q.z);
+}
 const RIM_COUNT = 256u;
 const OUTLINE_COUNT = 128u;
 
@@ -308,7 +314,9 @@ fn guides_native(
       any(albedo_max - albedo_min >= vec3f(0.05)) ||
       any(emit_max - emit_min >= vec3f(0.05));
   let base_target = select(select(init_count, tex_count, pixel_detail), edge_count, tile_edge);
-  var target_count = select(base_target, max_count, dense_micro);
+  // The finished picture is put right by the colours that this pass finds, and
+  // one ray too many beside a blazing rim shows: see print_luck() in oidn-pack.wgsl.
+  var target_count = select(base_target, max_count, dense_micro || (light_only && base_target > init_count));
   // Along the rim of a light far brighter than white, one stray ray still
   // shows as a grey dot, and nothing smooths direct light later.
   var glow_min = dot(emit_min, LUMA);
@@ -348,6 +356,7 @@ fn guides_native(
 
   if (light_only) {
     ebuf[idx] = vec4f(emit_sum / f32(taken) * P.env_zenith.w, ebuf[idx].w);
+    let seen = f32(taken);
     // And how much of the pixel anything covers under the whole footprint: see
     // finish_floor() in oidn-pack.wgsl.
     if ((atomicLoad(&wg_outline) & 3u) == 3u) {
@@ -360,7 +369,7 @@ fn guides_native(
     if (has_film) {
       let shares = select(ebuf[w * h + idx], vec4f(0.), P.caustic.w > 0.);
       // A tenth keeps the bits those of an ordinary number.
-      ebuf[w * h + idx] = vec4f(bitcast<f32>(pack2x16unorm(shares.xy + .1)), bitcast<f32>(pack2x16unorm(shares.zw + .1)), 0., hits / f32(taken));
+      ebuf[w * h + idx] = vec4f(bitcast<f32>(pack2x16unorm(shares.xy + .1)), bitcast<f32>(pack2x16unorm(shares.zw + .1)), pack_colour(albedo_sum / seen), hits / f32(taken));
     }
     return;
   }
