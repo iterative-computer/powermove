@@ -231,16 +231,39 @@ fn settled(p: vec2i, own: vec3f, cover: f32) -> vec3f {
   return inside + off * max(1. - noise / max(dot(off, off), 1e-12), 0.);
 }
 
-// The film holds the floor as its shade times a light dimmed to suit the shade
-// around it (floor_v() in oidn_zero_copy.rs), which keeps noise from making a
-// shadow lighter. Now that it is clean, take it out from behind what covers it
-// and show the backdrop under that very shade instead.
+// Out of focus the filter carries some of a bright surface past its outline, and
+// a trace of that shows in a shadow. How much of each pixel the surface covers is
+// known far better: share out by it what the filter left around here.
+const COVER_REACH = 2;
+fn by_cover(p: vec2i, k: u32, clean: vec3f, full: vec3f, hidden: f32) -> vec3f {
+  let far = vec2i(Q.dims.xy) - 1;
+  let cover = clamp(emission_cov[k].w, 0., 1.);
+  let shade = hidden / max(1. - cover, 1e-3);
+  var light = vec3f(0.);
+  var sum = 0.;
+  for (var y = -COVER_REACH; y <= COVER_REACH; y++) {
+    for (var x = -COVER_REACH; x <= COVER_REACH; x++) {
+      let q = clamp(p + vec2i(x, y), vec2i(0), far);
+      let j = u32(q.y) * Q.dims.x + u32(q.x);
+      let kernel = f32((COVER_REACH + 1 - abs(x)) * (COVER_REACH + 1 - abs(y)));
+      let c = clamp(emission_cov[j].w, 0., 1.);
+      light += kernel * (filtered(q, j) + direct(j) - full * (floor_share(film[j].w).dim * shade * (1. - c)));
+      sum += kernel * c;
+    }
+  }
+  let surface = max(light, vec3f(0.)) / max(sum, 1e-3);
+  // The coverage is a count of rays. Against a backdrop much darker than the
+  // surface one more or less shows, and what the filter spreads is the lesser evil.
+  let behind = dot(full, vec3f(1.)) * shade / max(dot(surface, vec3f(1.)), 1e-6);
+  return mix(clean, surface * cover, smoothstep(.05, .5, behind) * (1. - smoothstep(.8, 1., cover)));
+}
+
 // What a partly covered pixel shows in front of the floor. In focus take what
 // was traced: the filter mixes in the far brighter floor, and an outline can be
 // much lighter than the surface beside it. Out of focus that is too noisy.
 fn front_light(p: vec2i, k: u32, full: vec3f, hidden: f32, soft: f32) -> vec3f {
   let clean = max(filtered(p, k) + direct(k) - full * (floor_share(film[k].w).dim * hidden), vec3f(0.));
-  if (soft >= 1.) { return clean; }
+  if (soft >= 1.) { return by_cover(p, k, clean, full, hidden); }
   // Few rays land on the sliver a pixel shows. Keep a stray one from standing
   // out from the rest of the outline.
   let far = vec2i(Q.dims.xy) - 1;
@@ -265,9 +288,13 @@ fn front_light(p: vec2i, k: u32, full: vec3f, hidden: f32, soft: f32) -> vec3f {
   }
   if (beside > 1) { own = clamp(own, least, most); }
   if (Q.wax > 0.) { own = settled(p, own, cover); }
-  return mix(own * cover + direct(k), clean, soft);
+  return mix(own * cover + direct(k), select(clean, by_cover(p, k, clean, full, hidden), soft > 0.), soft);
 }
 const FLOOR_REACH = 3;
+// The film holds the floor as its shade times a light dimmed to suit the shade
+// around it (floor_v() in oidn_zero_copy.rs), which keeps noise from making a
+// shadow lighter. Now that it is clean, take it out from behind what covers it
+// and show the backdrop under that very shade instead.
 fn finish_floor(xy: vec2i, idx: u32, light: vec3f) -> vec3f {
   let far = vec2i(Q.dims.xy) - 1;
   let cover = clamp(emission_cov[idx].w, 0., 1.);

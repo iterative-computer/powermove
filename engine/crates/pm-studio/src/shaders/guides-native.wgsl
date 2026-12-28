@@ -189,10 +189,13 @@ fn guide_surface(hit: Hit, rd: vec3f, blur: f32) -> GuideSurface {
 
 const LUMA = vec3f(0.2126, 0.7152, 0.0722);
 const RIM_COUNT = 256u;
+const OUTLINE_COUNT = 128u;
 
 var<workgroup> wg_obj_min: atomic<u32>;
 var<workgroup> wg_obj_max: atomic<u32>;
 var<workgroup> wg_obj_mixed: atomic<u32>;
+// Whether rays of the tile met something, passed it by, and met it out of focus.
+var<workgroup> wg_outline: atomic<u32>;
 
 @compute @workgroup_size(8, 8)
 fn guides_native(
@@ -206,6 +209,7 @@ fn guides_native(
     atomicStore(&wg_obj_min, 0xffffffffu);
     atomicStore(&wg_obj_max, 0u);
     atomicStore(&wg_obj_mixed, 0u);
+    atomicStore(&wg_outline, 0u);
   }
   workgroupBarrier();
 
@@ -277,6 +281,7 @@ fn guides_native(
       emit_max = max(emit_max, emitted);
       normal_min_dot = min(normal_min_dot, dot(first_n, n));
     }
+    atomicOr(&wg_outline, select(0u, 1u, hits > 0.) | select(0u, 2u, hits < f32(init_count)) | select(0u, 4u, lens_blur > 1.));
     atomicMin(&wg_obj_min, first_obj);
     atomicMax(&wg_obj_max, first_obj);
     // Multiple key walls or embossed marks can share a single mesh ID.
@@ -351,6 +356,17 @@ fn guides_native(
   // that drew it. Only in what the lens blurs, and later passes even out, do
   // more rays tell the two apart any better.
   var cov = clamp(hits * inv_n, 0.0, 1.0);
+  // Out of focus an outline is as wide as the blur, and too few rays leave it
+  // grainy. Ones that only ask whether something is there cost next to nothing.
+  // The whole tile takes them, or what the first ones found would decide.
+  if (atomicLoad(&wg_outline) == 7u) {
+    for (var k = taken; k < OUTLINE_COUNT; k++) {
+      let ray = guide_ray(idx, k, vec2f(gid.xy), has_film);
+      let hit = trace_primary(ray[0], ray[1]);
+      if (hit.tri >= 0 && hit.t <= floor_t(ray[0], ray[1])) { hits += 1.; }
+    }
+    cov = clamp(hits / f32(max(taken, OUTLINE_COUNT)), 0., 1.);
+  }
   if (P.backdrop.w >= .5) { cov = mix(ebuf[idx].w, cov, smoothstep(1., 2., lens_blur)); }
   if (P.cam_pos.w > 0. && has_film) {
     let drawn = defocused_emit * inv_n * P.env_zenith.w;

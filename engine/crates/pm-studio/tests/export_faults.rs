@@ -658,3 +658,30 @@ fn a_close_up_is_as_bright_as_its_still() {
         assert!(off.abs() < 3., "part of a close-up is {off:.2} levels off");
     }
 }
+
+#[test]
+fn a_blurred_outline_is_as_wide_as_the_lens_makes_it() {
+    // The edge of a wall, seen side on, far behind what is in focus.
+    let mut scene = studio(vec![(block(v3(-40., -40., -0.1), v3(0., 40., 0.)), Material::dielectric(Vec3::splat(0.7), 0.6))]);
+    let (far, near) = (14f32, 7f32);
+    scene.camera = Camera { focus: Some(v3(0., 0., far - near)), ..Camera::lens(v3(0., 0., far), Vec3::ZERO, 50., 2.5) };
+    scene.shadow_catcher = false;
+    let Some(mut r) = renderer() else { return };
+    r.set_scene(&scene, &scene.prepare());
+    r.set_void(None);
+    r.set_time_seed(1);
+    let (pixels, _) = r.render_instant_cycles(EXPORT, 8, Quality::Balanced).unwrap();
+    // How much of each column the wall covers, and from that how far the step
+    // from all to nothing is spread.
+    let cover: Vec<f32> = (0..W).map(|x| (0..H).map(|y| f32::from(pixels[(y * W + x) * 4 + 3])).sum::<f32>() / (255 * H) as f32).collect();
+    assert!(cover[W / 2 - 40] > 0.99 && cover[W / 2 + 40] < 0.01);
+    let steps = || cover.windows(2).enumerate().map(|(x, c)| (x as f32 + 1., c[0] - c[1]));
+    let middle = steps().map(|(x, s)| x * s).sum::<f32>();
+    let spread = steps().map(|(x, s)| (x - middle).powi(2) * s).sum::<f32>().sqrt();
+    // An even disc spreads it by half its radius. The pixel adds a little.
+    let lens = 50. / (2. * 2.5) / 1000. / scene.meters_per_unit;
+    let radius = lens * (1. - far / near).abs() / far * H as f32 / 2. * 50. / 12.;
+    let right = (radius * radius / 4. + 0.17).sqrt();
+    println!("blurred outline: spread by {spread:.2} pixels at {middle:.1}, and by {right:.2} with a blur of {radius:.1}");
+    assert!((spread - right).abs() < 0.12, "a blurred outline is spread by {spread:.2} pixels, not {right:.2}");
+}

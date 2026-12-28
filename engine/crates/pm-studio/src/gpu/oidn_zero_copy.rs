@@ -295,7 +295,7 @@ fn cover_sum(p: vec2i, across: bool) -> f32 {
   let blur = abs(gbuf[i].w) - MIXED;
   let soft = smoothstep(1., 2., blur);
   if (soft <= 0.) { return own; }
-  let sigma = clamp(0.3 * blur, 0.5, 6.);
+  let sigma = clamp(Q.exposure.x * blur, 0.5, 6.);
   let axis = select(vec2i(0, 1), vec2i(1, 0), across);
   var sum = own;
   var total = 1.;
@@ -2574,10 +2574,11 @@ impl Renderer {
     /// With `floor` the film's spare channel is taken (see `floor_v`), so that the
     /// filter's output stands in for it, and what is in the film goes by the result:
     /// see `floor_behind`. It says whether the guide pass drew blurred light there.
-    fn smooth_coverage(&self, w: u32, h: u32, floor: Option<bool>) {
+    /// `reach`: how far to average, in shares of the blur.
+    fn smooth_coverage(&self, w: u32, h: u32, reach: f32, floor: Option<bool>) {
         let zc = self.oidn_zc.as_ref().unwrap();
         let scratch = zc.output.as_ref().unwrap();
-        let params = AdaptivePrepare { dims: [w, h, 0, 0], backdrop: [0.0; 4], exposure: [0.0; 4] };
+        let params = AdaptivePrepare { dims: [w, h, 0, 0], backdrop: [0.0; 4], exposure: [reach, 0., 0., 0.] };
         self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
         let [tiles, pixels] = [[scratch, &self.aov], [&self.accum, scratch]].map(|[written, read]| self.prepare_group(written, read));
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -3010,7 +3011,10 @@ impl Renderer {
         if self.base.cam_pos[3] > 0.0
             && (floor_apart || self.backdrop[3] < 0.5 || !self.film_holds_backdrop())
         {
-            self.smooth_coverage(w, h, floor_apart.then_some(use_guides && !use_adaptive));
+            // The guide pass counts it with many rays (OUTLINE_COUNT), which leave
+            // little to even out, and averaging makes every outline wider.
+            let reach = if use_guides { 0.1 } else { 0.3 };
+            self.smooth_coverage(w, h, reach, floor_apart.then_some(use_guides && !use_adaptive));
         }
         let use_neural_aux = !use_guides && q_int >= 6;
         if !use_neural_aux && self.base.cam_pos[3] > 0.0 {
@@ -3499,7 +3503,7 @@ fn blurred_coverage_loses_its_grain_and_sharp_coverage_stays_exact() {
     }
     r.queue.write_buffer(&r.ebuf, 0, bytemuck::cast_slice(&emission));
     r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&guide));
-    r.smooth_coverage(w, h, None);
+    r.smooth_coverage(w, h, 0.3, None);
     let out = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
     for y in 14..h - 14 {
         for x in 0..40 {

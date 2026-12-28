@@ -6348,9 +6348,8 @@ impl Renderer {
                     3 => {
                         let s = self.native_steps as f32;
                         self.native_steps += 1;
-                        // See refine.wgsl. Longer traces were asked for as they are,
-                        // and haze costs far more to look at again than it gains.
-                        let doubt = note_doubt && asked <= 16 && use_rt && clear_air
+                        // See refine.wgsl. Longer traces were asked for as they are.
+                        let doubt = note_doubt && asked <= 16 && use_rt
                             && (reset || self.moment.is_some());
                         if doubt {
                             self.refine_noted = Some((spp, bounces, clamp, mapped));
@@ -6459,8 +6458,9 @@ impl Renderer {
             self.wait();
         }
         // Once a frame has this many rays everywhere, a second look at some of it
-        // brings less than it costs.
-        if self.refine_noted.is_some() && self.more_rays >= 3 * asked {
+        // brings less than it costs. Haze always costs far more to look at again
+        // than it gains.
+        if self.refine_noted.is_some() && (self.more_rays >= 3 * asked || !clear_air) {
             self.refine_noted = None;
         }
         if let Some(progress)=progress { let _=progress(spp-left,spp); }
