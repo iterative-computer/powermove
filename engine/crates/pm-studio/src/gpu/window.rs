@@ -15,6 +15,8 @@ pub struct FilmGuide {
 struct GuideParams {
     dims: [u32; 4],
     view: [[f32; 4]; 4],
+    /// How high the floor lies.
+    ground: [f32; 4],
 }
 
 #[repr(C)]
@@ -28,8 +30,8 @@ struct WindowParams {
 /// The passes that make a [`FilmGuide`] and lay frames over each other.
 pub(super) struct Window {
     guide: wgpu::ComputePipeline,
-    /// `lay`, `compare`, `gather` and `restore`, in this order.
-    passes: [wgpu::ComputePipeline; 4],
+    /// `lay`, `compare`, `gather`, `restore`, `weigh` and `calm`, in this order.
+    passes: [wgpu::ComputePipeline; 6],
     /// Goes after `lay` for frames further off, a pair at a time.
     widen: wgpu::ComputePipeline,
     /// What the passes hand each other, for frames of this size.
@@ -39,7 +41,7 @@ pub(super) struct Window {
 /// Bytes a pixel of [`FilmGuide::kept`] and of the first buffer between the
 /// passes, and a tile of the other two.
 const KEPT: u64 = 12;
-const LAID: u64 = 20;
+const LAID: u64 = 24;
 const TILE_BYTES: u64 = 40;
 const TILE: u32 = 4;
 
@@ -65,7 +67,7 @@ impl Window {
         let window = module("film window", include_str!("../shaders/window.wgsl").into());
         Self {
             guide: pipeline(&guide, "main"),
-            passes: ["lay", "compare", "gather", "restore"].map(|entry| pipeline(&window, entry)),
+            passes: ["lay", "compare", "gather", "restore", "weigh", "calm"].map(|entry| pipeline(&window, entry)),
             widen: pipeline(&window, "widen"),
             between: None,
         }
@@ -132,7 +134,7 @@ impl Renderer {
         let ortho = self.base.opts[3] & 1;
         let params = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("film guide params"),
-            contents: bytemuck::bytes_of(&GuideParams { dims: [size.0, size.1, floor, ortho], view }),
+            contents: bytemuck::bytes_of(&GuideParams { dims: [size.0, size.1, floor, ortho], view, ground: [self.base.ground[3], 0., 0., 0.] }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let kept = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -235,8 +237,10 @@ impl Renderer {
             laid.as_entire_binding(), tiles.as_entire_binding(), around.as_entire_binding(),
         ];
         let tiled = (w.div_ceil(TILE), h.div_ceil(TILE));
-        let uses: [(&[u32], _); 4] =
-            [(&[0, 1, 2, 3, 4, 5, 6, 7, 9], (w, h)), (&[0, 9, 10], tiled), (&[0, 10, 11], tiled), (&[0, 8, 9, 11], (w, h))];
+        let uses: [(&[u32], _); 6] = [
+            (&[0, 1, 2, 3, 4, 5, 6, 7, 9], (w, h)), (&[0, 9, 10], tiled), (&[0, 10, 11], tiled),
+            (&[0, 9, 11], (w, h)), (&[0, 9], (w, h)), (&[0, 8, 9], (w, h)),
+        ];
         let mut enc = self.device.create_command_encoder(&Default::default());
         for (i, (pipeline, (used, size))) in window.passes.iter().zip(uses).enumerate() {
             let bound: Vec<_> = used.iter().map(|i| (*i, all[*i as usize].clone())).collect();
@@ -465,6 +469,59 @@ mod tests {
         // The mean of the three alone would leave 3.3.
         let (_, left) = shows(&laid(true, &|x, y, salt, _| noise(x, y, salt)));
         assert!(left < 1.2, "{left}");
+    }
+
+    #[test]
+    fn a_floor_keeps_still_while_things_move_over_it() {
+        let mut r = Renderer::new(W, H).expect("GPU");
+        let pictures = [106, 100, 106].map(|shade| picture(&r, |_, _| shade));
+        let placed = |x: f32| vec![[1., 0., 0., x, 0., 1., 0., 0., 0., 0., 1., 0.]];
+        let mut laid = |object: u32| {
+            let guides = [-3., 0., 3.].map(|x| {
+                let kept: Vec<u32> = (0..W * H).flat_map(|_| [5f32.to_bits(), object | ONE << 16, 0]).collect();
+                let kept = r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: None, contents: bytemuck::cast_slice(&kept), usage: wgpu::BufferUsages::STORAGE,
+                });
+                FilmGuide { kept, worlds: placed(x), ..guide(&r, 0., 5., ONE) }
+            });
+            let side = |k: usize| Some((&pictures[k], &guides[k]));
+            let out = r.lay_over((&pictures[1], &guides[1]), [side(0), side(2)], &[], false).unwrap();
+            i32::from(r.read_picture(&out)[((H / 2 * W + W / 2) * 4) as usize])
+        };
+        // Its shadow has noise too. See FLOOR in window-guide.wgsl.
+        assert!((laid(0xfffe) - 104).abs() <= 1);
+        // Where something else went that no one knows is not known either.
+        assert_eq!(laid(0xffff), 100);
+    }
+
+    #[test]
+    fn what_is_left_of_the_noise_goes_and_small_print_stays() {
+        let mut r = Renderer::new(W, H).expect("GPU");
+        // Strokes a pixel wide on a plain wall, the same in every frame.
+        let print = |x: u32, y: u32| if x % 9 == 4 && y % 8 > 1 { 130 } else { 90 };
+        let mut left = |noise: u32| {
+            let pictures: [_; 9] = std::array::from_fn(|frame| {
+                picture(&r, |x, y| {
+                    let luck = crate::terrain::hash(x + y * W + frame as u32 * W * H) % (2 * noise + 1);
+                    (print(x, y) + luck - noise) as u8
+                })
+            });
+            let kept = guide(&r, 0., 5., FOUR);
+            let pair = |k: usize| [4 - k, 4 + k].map(|at| Some((&pictures[at], &kept)));
+            let out = r.lay_over((&pictures[4], &kept), pair(1), &[pair(2), pair(3), pair(4)], false).unwrap();
+            let out = r.read_picture(&out);
+            let off = |i: u32| f64::from(out[(i * 4) as usize]) - f64::from(print(i % W, i / W));
+            let rms = |stroke: bool| {
+                let of: Vec<_> = (0..W * H).filter(|i| (print(i % W, i / W) > 90) == stroke).map(off).collect();
+                (of.iter().map(|d| d * d).sum::<f64>() / of.len() as f64).sqrt()
+            };
+            [rms(false), rms(true)]
+        };
+        // The mean of the nine alone leaves 2.
+        let [wall, stroke] = left(10);
+        assert!(wall < 1.1, "{wall}");
+        assert!(stroke < 1.8, "{stroke}");
+        assert_eq!(left(0), [0., 0.]);
     }
 
     #[test]

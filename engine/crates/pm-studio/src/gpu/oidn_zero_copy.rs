@@ -2480,7 +2480,7 @@ impl Renderer {
         // large one has more pixels for it, and looks the same with fewer rays.
         let most = match (self.centred, w * h > super::frame_doubt::LARGE) {
             (false, _) => 0.,
-            (true, false) => 16.,
+            (true, false) => 48.,
             (true, true) => 4.,
         };
         // Rays spread over the whole filter borrow nothing from the pixels
@@ -2491,7 +2491,7 @@ impl Renderer {
             // Allow for up to 16 first-pass rays. Complete 16-point
             // patterns keep the subpixel coverage balanced on both paths.
             dims: [w, h, 16, (self.detail_samples.saturating_sub(16) / 16 * 24).min(32)],
-            backdrop: [spp as f32, 2.5 / 255., 16. / 255., most],
+            backdrop: [spp as f32, 1.5 / 255., 16. / 255., most],
             exposure: [0.004, 0.006, rays, 0.],
         };
         self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));

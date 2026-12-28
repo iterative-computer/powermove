@@ -417,8 +417,9 @@ impl Renderer {
         }
         p.opts[0] = 0;
         p.opts[1] = (self.base.opts[1] & 1) | self.effective_scene_caps();
-        // Not the frame: see solve_floor.
-        p.dims[2] = 1;
+        // Not the frame, so that no grain moves: see solve_floor. A frame that is
+        // averaged with those around it has grain of its own, or it would stay.
+        p.dims[2] = if self.centred { 1 + (self.frame & 0xffff) } else { 1 };
         p.dims[3] = RAYS;
         p.caustic[3] = 0.;
         let maps = self.ebuf.size() - plan.bytes();

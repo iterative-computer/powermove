@@ -345,7 +345,7 @@ fn tinted(p: vec2i, k: u32, own: vec3f, full: vec3f, cover: f32) -> vec3f {
   if (all <= 1e-6) { return own; }
   // Where the surface shows most, that part is the smallest.
   let most = tint / max(tint.x, max(tint.y, tint.z));
-  let trust = pow(most, vec3f(8.));
+  let trust = pow(most, vec3f(40.));
   let light = dot(trust, own / max(tint, vec3f(1e-3 * all))) / dot(trust, vec3f(1.));
   return mix(own, tint * light, 1. - smoothstep(.6, .9, cover));
 }

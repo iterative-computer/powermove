@@ -4079,7 +4079,7 @@ fn floor_order(at: vec2u) -> u32 {
 fn light_uv_stratum(stream: u32) -> vec2f {
   // Neighbours on the stored floor share out one even set of points: what
   // cleaning averages over is then nearly right before it is cleaned.
-  if (floor_solve) { return even_point(floor_rank + path_sample, stream); }
+  if (floor_solve) { return even_point(floor_rank + path_sample, stream ^ ((P.dims.z - 1u) * 0x9e3779b9u)); }
   let key = pcg(cur_pixel_idx ^ pcg(stream + 0x3217d8adu));
   let permuted = reverseBits(reverseBits(path_sample) * (key | 1u));
   return film_sample(pcg(key ^ 0x7491a52bu), permuted);

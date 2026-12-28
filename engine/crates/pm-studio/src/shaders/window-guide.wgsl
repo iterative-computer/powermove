@@ -11,6 +11,7 @@ struct Guide {
   fwd: vec4f,
   right: vec4f,       // w: horizontal tangent scale
   up: vec4f,          // w: vertical tangent scale
+  ground: vec4f,      // x: how high the floor lies
 }
 @group(0) @binding(0) var<uniform> Q: Guide;
 // w: first-hit distance (negative for the void).
@@ -18,7 +19,10 @@ struct Guide {
 @group(0) @binding(2) var<storage, read> raw: array<vec4f>;
 @group(0) @binding(3) var<storage, read> denoised: array<vec4f>;
 @group(0) @binding(4) var<storage, read> emission: array<vec4f>;
-// detail: the change to the finished picture, as sRGB.
+// detail: the change to the finished picture, as sRGB. The floor is object
+// FLOOR, and what keeps still.
+const FLOOR = 0xfffeu;
+const FLOOR_NOISE = 0.25;
 struct Kept { distance: f32, object_noise: u32, detail: u32 }
 @group(0) @binding(5) var<storage, read_write> kept: array<Kept>;
 @group(0) @binding(6) var tlas: acceleration_structure;
@@ -63,7 +67,18 @@ fn removed(i: u32) -> u32 {
 fn main(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= Q.dims.xy)) { return; }
   let i = g.y * Q.dims.x + g.x;
-  let distance = guide[i].w;
+  let ndc = (vec2f(g.xy) + 0.5) / vec2f(Q.dims.xy) * 2.0 - 1.0;
+  let across = Q.right.xyz * ndc.x * Q.right.w - Q.up.xyz * ndc.y * Q.up.w;
+  var origin = Q.pos.xyz;
+  var direction = normalize(Q.fwd.xyz + across);
+  if (Q.dims.w != 0u) {
+    origin += across;
+    direction = Q.fwd.xyz;
+  }
+  var distance = guide[i].w;
+  // The shadows on the floor have noise like everything else.
+  let bare = Q.dims.z != 0u && distance <= 0.0;
+  if (bare) { distance = (Q.ground.x - origin.y) / direction.y; }
   if (distance <= 0.0 || !(distance < 1e20)) {
     kept[i] = Kept(-1.0, 0u, 0u);
     return;
@@ -79,15 +94,14 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     variance += r * r;
     light += seen + dot(emission[j].xyz, LUM);
   }
-  let noise = sqrt(variance / 25.0) / max(light / 25.0, 1e-4);
+  var noise = sqrt(variance / 25.0) / max(light / 25.0, 1e-4);
+  // A stored floor is off by blotches (floor_light.rs), which show in no pixel.
+  if (bare) { noise = max(noise, FLOOR_NOISE); }
 
-  let ndc = (vec2f(g.xy) + 0.5) / vec2f(Q.dims.xy) * 2.0 - 1.0;
-  let across = Q.right.xyz * ndc.x * Q.right.w - Q.up.xyz * ndc.y * Q.up.w;
-  var origin = Q.pos.xyz;
-  var direction = normalize(Q.fwd.xyz + across);
-  if (Q.dims.w != 0u) {
-    origin += across;
-    direction = Q.fwd.xyz;
+  let spread = pack2x16float(vec2f(0.0, min(noise, 100.0))) & 0xffff0000u;
+  if (bare) {
+    kept[i] = Kept(distance, FLOOR | spread, 0u);
+    return;
   }
   // Only the object at the stored distance is the one this pixel shows.
   var rq: ray_query;
@@ -96,5 +110,5 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   let hit = rayQueryGetCommittedIntersection(&rq);
   var object = 0xffffu;
   if (hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE) { object = min(hit.instance_index, 0xffffu); }
-  kept[i] = Kept(distance, object | (pack2x16float(vec2f(0.0, min(noise, 100.0))) & 0xffff0000u), removed(i));
+  kept[i] = Kept(distance, object | spread, removed(i));
 }

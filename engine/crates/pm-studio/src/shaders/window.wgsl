@@ -38,8 +38,9 @@ struct Kept { distance: f32, object_noise: u32, detail: u32 }
 @group(0) @binding(6) var picture_before: texture_2d<f32>;
 @group(0) @binding(7) var picture_after: texture_2d<f32>;
 @group(0) @binding(8) var result: texture_storage_2d<rgba8unorm, write>;
-// The averaged picture, and what was taken out of each frame at this pixel.
-struct Laid { rg: u32, ba: u32, detail: array<u32, 3> }
+// The averaged picture, how far the frames were from it, squared and summed, with
+// how many of them count, and what was taken out of each frame at this pixel.
+struct Laid { rg: u32, ba: u32, spread: u32, detail: array<u32, 3> }
 @group(0) @binding(9) var<storage, read_write> laid: array<Laid>;
 // For every TILE x TILE pixels, in the finest detail (x) and the rest (y), what
 // the denoiser took from the luminance, squared: in this frame, in this frame
@@ -50,6 +51,8 @@ struct Tile { own: vec2f, agreed: vec2f, spread: vec2f, beside: vec2f, count: ve
 @group(0) @binding(11) var<storage, read_write> around: array<Tile>;
 const LUM = vec3f(0.2126, 0.7152, 0.0722);
 
+// See window-guide.wgsl.
+const FLOOR = 0xfffeu;
 const TILE = 4u;
 // No detail here: the frame does not show this surface.
 const HIDDEN = 0x400u;
@@ -107,7 +110,7 @@ fn look(side: u32, point: vec3f, object: u32) -> Found {
   if ((Q.dims.z & (1u << side)) == 0u) { return none; }
   var p = point;
   let count = arrayLength(&moves) / 2u;
-  if (count > 0u) {
+  if (count > 0u && object != FLOOR) {
     // Which way an unknown object went is unknown too.
     if (object >= count) { return none; }
     let m = moves[(side - 1u) * count + object];
@@ -180,6 +183,7 @@ fn lay(@builtin(global_invocation_id) g: vec3u) {
   let index = g.y * Q.dims.x + g.x;
   let kept = now[index];
   var out = own;
+  var spread = vec2f(0.0, 1.0);
   var detail = array<u32, 3>(kept.detail, HIDDEN, HIDDEN);
   if (kept.distance > 0.0) {
     let point = place(g.xy, kept.distance);
@@ -191,10 +195,11 @@ fn lay(@builtin(global_invocation_id) g: vec3u) {
     // One side alone would trail, or run ahead.
     if (a.ok && b.ok) {
       let change = (a.color + b.color) * 0.5 - own;
-      out = own + change * ((2.0 / 3.0) * settles(own, change, kept));
+      out = own;
+      spread = add(&out, spread, own + change, settles(own, change, kept));
     }
   }
-  laid[index] = Laid(pack2x16float(out.xy), pack2x16float(out.zw), detail);
+  laid[index] = Laid(pack2x16float(out.xy), pack2x16float(out.zw), pack2x16float(spread), detail);
 }
 
 // The same with frames further off, bound in their place, from near to far. What
@@ -211,14 +216,23 @@ fn widen(@builtin(global_invocation_id) g: vec3u) {
   let b = look(2u, point, object);
   if (!a.ok || !b.ok) { return; }
   let own = textureLoad(picture, vec2i(vec2u(g.x, u32(row(i32(g.y))))), 0);
-  let had = vec4f(unpack2x16float(laid[index].rg), unpack2x16float(laid[index].ba));
+  var out = vec4f(unpack2x16float(laid[index].rg), unpack2x16float(laid[index].ba));
   let there = (a.color + b.color) * 0.5;
-  let out = mix(had, there, Q.k.w * settles(own, there - own, kept));
+  laid[index].spread = pack2x16float(add(&out, unpack2x16float(laid[index].spread), there, settles(own, there - own, kept)));
   laid[index].rg = pack2x16float(out.xy);
   laid[index].ba = pack2x16float(out.zw);
   let share = 1.0 / max(1.0 / Q.k.w - 0.5, 1.0);
   laid[index].detail[1] = join(laid[index].detail[1], a.detail, share);
   laid[index].detail[2] = join(laid[index].detail[2], b.detail, share);
+}
+
+// Lay the mean of two more frames over what there is, for as much as they count.
+fn add(out: ptr<function, vec4f>, spread: vec2f, there: vec4f, counts: f32) -> vec2f {
+  let weight = 2.0 * counts;
+  let away = (there - *out) * UNIT;
+  let all = spread.y + weight;
+  *out += (there - *out) * (weight / all);
+  return vec2f(spread.x + weight * (1.0 - weight / all) * dot(away.xyz, away.xyz) / 3.0, all);
 }
 
 fn join(had: u32, more: vec3f, share: f32) -> u32 {
@@ -355,5 +369,74 @@ fn restore(@builtin(global_invocation_id) g: vec3u) {
     // one shows.
     out = vec4f(clamp(out.xyz + back * out.w, vec3f(0.0), vec3f(out.w)), out.w);
   }
-  textureStore(result, vec2u(g.x, u32(row(i32(g.y)))), clamp(out, vec4f(0.0), vec4f(1.0)));
+  let i = g.y * Q.dims.x + g.x;
+  laid[i].rg = pack2x16float(out.xy);
+  laid[i].ba = pack2x16float(out.zw);
+}
+
+// The denoiser takes noise on a thin or busy thing for a part of it, and nine
+// frames leave a third of that. How far they were from each other tells how much
+// it is. So average every pixel with those around it that differ from it, and
+// whose neighbours differ from its own, by no more than chance: detail does.
+const REACH = 3;
+// A step of an 8-bit picture. Less than a fifth of one is nothing.
+const UNIT = 255.0;
+const STEP = 0.05;
+
+fn laid_at(p: vec2i) -> u32 {
+  let q = clamp(p, vec2i(0), vec2i(Q.dims.xy) - 1);
+  return u32(q.y) * Q.dims.x + u32(q.x);
+}
+fn color_at(i: u32) -> vec4f { return vec4f(unpack2x16float(laid[i].rg), unpack2x16float(laid[i].ba)) * UNIT; }
+
+// How far the mean of the frames may be off, squared.
+@compute @workgroup_size(8, 8)
+fn weigh(@builtin(global_invocation_id) g: vec3u) {
+  if (any(g.xy >= Q.dims.xy)) { return; }
+  var sum = 0.0;
+  for (var k = 0; k < 9; k++) {
+    let spread = unpack2x16float(laid[laid_at(vec2i(g.xy) + vec2i(k % 3, k / 3) - 1)].spread);
+    // Pairs of frames: that many sums of two, and this frame, less their mean.
+    let free = (spread.y - 1.0) * 0.5;
+    if (free > 0.5) { sum += spread.x / (free * spread.y); }
+  }
+  laid[g.y * Q.dims.x + g.x].detail[0] = bitcast<u32>(sum / 9.0);
+}
+fn chance(i: u32) -> f32 { return bitcast<f32>(laid[i].detail[0]); }
+
+@compute @workgroup_size(8, 8)
+fn calm(@builtin(global_invocation_id) g: vec3u) {
+  if (any(g.xy >= Q.dims.xy)) { return; }
+  let at = vec2i(g.xy);
+  let i = g.y * Q.dims.x + g.x;
+  let own = color_at(i);
+  var out = own;
+  if (chance(i) > STEP) {
+    var colors: array<vec4f, 9>;
+    var chances: array<f32, 9>;
+    for (var k = 0; k < 9; k++) {
+      let j = laid_at(at + vec2i(k % 3, k / 3) - 1);
+      colors[k] = color_at(j);
+      chances[k] = chance(j);
+    }
+    var sum = own;
+    var total = 1.0;
+    for (var y = -REACH; y <= REACH; y++) {
+      for (var x = -REACH; x <= REACH; x++) {
+        if (x == 0 && y == 0) { continue; }
+        var apart = 0.0;
+        for (var k = 0; k < 9; k++) {
+          let j = laid_at(at + vec2i(x, y) + vec2i(k % 3, k / 3) - 1);
+          let d = color_at(j) - colors[k];
+          let there = chance(j);
+          apart += (dot(d.xyz, d.xyz) / 3.0 + d.w * d.w - chances[k] - min(chances[k], there)) / (STEP + chances[k] + there);
+        }
+        let w = exp(-max(apart / 9.0, 0.0));
+        sum += w * color_at(laid_at(at + vec2i(x, y)));
+        total += w;
+      }
+    }
+    out = sum / total;
+  }
+  textureStore(result, vec2u(g.x, u32(row(i32(g.y)))), clamp(out / UNIT, vec4f(0.0), vec4f(1.0)));
 }
