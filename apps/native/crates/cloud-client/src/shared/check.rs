@@ -2,7 +2,7 @@
 //! now and then. It changes nothing but what this Mac knows of the others:
 //! their branches and newest versions, which can be shown before a pull, and
 //! the list of blocked versions.
-use super::{Link, Removed, Shared, ask::Extension, lock::Lock};
+use super::{EXTENSIONS, Link, Removed, Shared, ask::Extension, lock::Lock};
 use crate::{
     Error, Result,
     wire::{
@@ -67,6 +67,9 @@ pub struct Goes {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sends {
+    /// The project uses it, and no version says so yet: it was installed
+    /// after the last one.
+    Added,
     /// It was edited.
     Edited,
     /// The project has a version of its own from now on.
@@ -209,6 +212,14 @@ impl Shared<'_> {
                 let what = if gone { Sends::LetGo } else { Sends::Edited };
                 going.push(Goes { cloud_id: id.clone(), id: entry.id.clone(), what });
             }
+        }
+        if !arriving && let Some(head) = self.history.head()? {
+            let before = self.history.file(head, EXTENSIONS)?;
+            let before = before.and_then(|said| serde_json::from_slice(&said).ok()).unwrap_or_default();
+            // A window that is closing has nothing to add.
+            let now = self.mac.uses(&before).map(|uses| Lock::of(&uses.lock)).unwrap_or_else(|_| Ok(Lock::default()))?;
+            let added = now.entries.into_iter().filter(|(id, _)| !lock.entries.contains_key(id));
+            going.extend(added.map(|(cloud_id, entry)| Goes { cloud_id, id: entry.id, what: Sends::Added }));
         }
         // What only joins versions still has to go.
         let ahead = (made + going.len()).max(usize::from(unsent));

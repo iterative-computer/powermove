@@ -1889,6 +1889,27 @@ fn a_history_started_again_leaves_nobodys_work_behind() {
     assert!(history().iter().all(|version| version.commit != old));
 }
 
+/// Shared from a Mac that didn't have its extension yet: once it does, the
+/// extension is something to push, and goes without an edit.
+#[test]
+fn an_extension_installed_after_its_project_was_pushed_goes_with_the_next_push() {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let bo = MacAt::new(&world, &world.person("Bo", None));
+    let studio = team(&world, &sam, &[&bo]);
+    let one = sam.open(&sam.file("early.pmv", &project("early", &[layer("a", Some("glow.look"))])));
+    join_team(&one, &studio, &[]);
+    let two = bo.receive(&studio, "early");
+    assert_eq!(one.state().ahead, 0);
+
+    sam.extension("glow", &[("index.js", "// one")]);
+    assert_ne!(one.state().ahead, 0);
+    one.push_as(None, yes_to_all);
+    two.pull();
+    assert_eq!(two.extension("glow", "index.js"), "// one");
+    same(&one, &two);
+}
+
 /// What a project gets after it was shared, with versions saved in between.
 #[test]
 fn an_extension_added_to_a_teams_project_joins_with_the_next_push() {

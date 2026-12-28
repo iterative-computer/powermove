@@ -390,6 +390,7 @@ fn take_along(items: &mut Vec<Item>, going: &[Goes]) {
     items.extend(going.iter().map(|one| {
         let name = super::extensions::called(one.id.as_str());
         let done = match one.what {
+            Sends::Added => "added",
             Sends::Edited => "updated",
             Sends::Held => "uses an earlier version",
             Sends::LetGo => "uses the newest version again",
