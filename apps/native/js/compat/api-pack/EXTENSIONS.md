@@ -281,6 +281,14 @@ flush. Within one flush, `time` and `selection` deliver only their latest value,
 repeated `project:changed` of the same `kind` arrive once, and other events keep
 their order. The synchronous reads return the state as of the latest delivery.
 
+An extension that keeps something in step with the project (it edits in answer
+to `project:changed`) edits right away or after a short `setTimeout`, within two
+seconds of the event. In the editor (local and full-access extensions) that edit
+joins the undo step of the change it answers, so one Undo takes back both; write
+only when something differs. Later edits, and all edits from a sandbox, are undo
+steps of their own: there, skip events whose `kind` is `'history'` (Undo or Redo
+made the change), or Undo is answered by putting the change back.
+
 Each extension is limited to 200 registrations, 2,000 live callback handles, 50 open panel views, 200 RPC messages/s, 1 MiB per RPC payload (a file passed to `assets.import` is not counted; imports, including `assets.importUrl` downloads, are capped at 512 MiB per file and 2 GiB a minute), 256 KiB of storage with keys at most 128 characters, and 50 logs/s. These limits apply to messages from the extension; data the host sends, such as project snapshots, is not limited by them.
 
 ### Trusted-only APIs and publishing
