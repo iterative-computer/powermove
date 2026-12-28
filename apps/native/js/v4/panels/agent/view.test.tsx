@@ -864,6 +864,45 @@ const turn = (): Row[] => [
     },
   },
 ];
+test("agent updates keep their reading style between compact tool summaries", async () => {
+  const { root, commits } = mount();
+  const step = (id: string, value: Row["value"]): Row => ({
+    id: `live:${id}`, commandId: id, chosen: {}, open: false, value: { id, ...value },
+  });
+  const command = { kind: "tool", toolName: "bash", label: "Run", status: "done" };
+  const p = withRows([
+    turn()[0]!,
+    step("note", { kind: "text", text: "I found the timeline." }),
+    step("a", { ...command, detail: "ls" }),
+    step("b", { ...command, detail: "pwd" }),
+    step("reply", { kind: "text", text: "The **cut** is ready." }),
+  ]);
+  p.snapshot.runId = "run";
+  try {
+    await root.render(<AgentView publication={p} send={() => {}} />);
+    const prose = (text: string) => node(root, (n) => n.props.metadata?.quoteText === text);
+    const style = {
+      color: { token: "colors.text" },
+      fontSize: { token: "typography.reading" },
+      lineHeight: { token: "typography.reading_leading" },
+    };
+    expect(prose("I found the timeline.").props.style).toMatchObject(style);
+    expect(prose("The cut is ready.").props.style).toMatchObject(style);
+    const summary = byLabel(root, "Listed files · checked working folder");
+    const title = node(root, (n) => summary.children.includes(n.id) && n.type === "text");
+    expect(title.props.style).toMatchObject({
+      color: { token: "colors.muted" },
+      fontSize: { token: "typography.body" },
+    });
+    expect(has(root, "Tool activity details")).toBe(false);
+    await root.drive(summary.id, "click");
+    expect(has(root, "Tool activity details")).toBe(true);
+    expect(prose("I found the timeline.").props.style).toMatchObject(style);
+    assertWire(commits);
+  } finally {
+    root.dispose();
+  }
+});
 test("a finished turn folds its work behind “Worked for”, and its tool group discloses each call", async () => {
   const { root, commits } = mount();
   await root.render(
