@@ -277,6 +277,40 @@ fn home_menus_are_system_menus_whose_items_run_their_commands() {
         ["command store", "command settings", "command cloudSignOut"]
     );
 }
+/// One nobody shared can be shared from its card: it opens, and its window
+/// asks. Signed out there is nowhere to share it.
+#[::core::prelude::v1::test]
+fn a_project_only_on_this_mac_is_shared_from_its_card() {
+    let fixture = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open(&mut cx, &fixture);
+    let shares = |v: &ProjectLibrary, cloud: Option<&str>| {
+        let mut row = v.controller.rows.iter().find(|r| r.id == "first").unwrap().clone();
+        row.kept.cloud = cloud.map(Into::into);
+        [false, true].map(|brief| {
+            let (options, chosen) = v.row_options(&row, brief);
+            let said = options.iter().filter(|o| o["label"] == "Share…").count();
+            (said, chosen.contains(&Some(RowChoice::Share)))
+        })
+    };
+    view.update(cx, |v, _| {
+        assert_eq!(shares(v, None), [(0, false); 2]);
+        let workspaces = vec![("own".into(), "Mine".into())];
+        v.controller.query.scope = Some(Arc::new(crate::library_surface::places::Scope { workspaces, ..Default::default() }));
+        assert_eq!(shares(v, None), [(1, true); 2]);
+        // Who has one that is shared, instead.
+        assert_eq!(shares(v, Some("c1")), [(1, false); 2]);
+    });
+    cx.update(|_, cx| crate::sharing::init(cx));
+    view.update(cx, |v, cx| v.do_with("first", RowChoice::Share, cx));
+    let start = Instant::now();
+    while !log.borrow().iter().any(|l| l.starts_with("opened")) {
+        view.update(cx, |v, cx| v.pump(cx));
+        cx.run_until_parked();
+        assert!(start.elapsed() < Duration::from_secs(10), "never opened");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 #[::core::prelude::v1::test]
 fn newer_work_in_the_original_app_is_one_line_that_offers_to_bring_it_in() {
     let fixture = fixture();

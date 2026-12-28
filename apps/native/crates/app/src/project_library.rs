@@ -66,6 +66,8 @@ enum RowChoice {
     Do(MenuAction),
     /// To the workspace of this id.
     Move(String),
+    /// For the first time.
+    Share,
 }
 enum PlaceChoice {
     Go(Place),
@@ -885,12 +887,17 @@ impl ProjectLibrary {
         let (mut options, mut chosen) = (vec![], vec![]);
         let scope = self.controller.query.scope.as_ref();
         let moves = scope.map(|scope| scope.moves(row)).unwrap_or_default();
+        let shares = scope.is_some_and(|scope| scope.shares(row));
         for action in context_menu(row) {
-            if action == Some(MenuAction::Trash) && !moves.is_empty() {
-                let to: Vec<_> = moves.iter().map(|(_, name)| json!({"label": name})).collect();
-                options.push(json!({"label": "Move to Workspace", "children": to}));
-                chosen.push(None);
-                chosen.extend(moves.iter().map(|(id, _)| Some(RowChoice::Move(id.clone()))));
+            if action == Some(MenuAction::Trash) && shares {
+                options.push(json!({"label": MenuAction::Share.label()}));
+                chosen.push(Some(RowChoice::Share));
+                if !moves.is_empty() {
+                    let to: Vec<_> = moves.iter().map(|(_, name)| json!({"label": name})).collect();
+                    options.push(json!({"label": "Move to Workspace", "children": to}));
+                    chosen.push(None);
+                    chosen.extend(moves.iter().map(|(id, _)| Some(RowChoice::Move(id.clone()))));
+                }
                 if !brief {
                     options.push(json!({"separator": true}));
                     chosen.push(None);
@@ -921,6 +928,11 @@ impl ProjectLibrary {
             RowChoice::Do(action) => self.controller.menu(id, action),
             RowChoice::Move(to) if self.asks_to_move(id, &to, cx) => return,
             RowChoice::Move(to) => self.controller.move_to(id, &to),
+            // Its window asks, as File ▸ Share… does there.
+            RowChoice::Share => {
+                crate::sharing::share_once_open(id, None, cx);
+                self.controller.menu(id, MenuAction::Open)
+            }
         };
         self.pump(cx);
     }
@@ -934,7 +946,7 @@ impl ProjectLibrary {
         let at = crate::collab::person::At { window, tokens: self.tokens.clone() };
         let (weak, id) = (cx.entity().downgrade(), id.to_owned());
         crate::collab::sync::ask_to_move(&row.title(), to, at, cx, move |workspace, cx| {
-            crate::sharing::share_once_open(&id, workspace, cx);
+            crate::sharing::share_once_open(&id, Some(workspace), cx);
             let _ = weak.update(cx, |v, cx| v.do_with(&id, RowChoice::Do(MenuAction::Open), cx));
         })
     }

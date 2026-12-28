@@ -330,7 +330,7 @@ struct Sharing {
     /// Shared projects being opened here, by their id on this Mac.
     receiving: BTreeMap<String, Project>,
     /// Projects to share once they are open, and in which workspace.
-    agreed: BTreeMap<String, Uuid>,
+    agreed: BTreeMap<String, Option<Uuid>>,
     /// Whether the person plays or exports: transfers go slow meanwhile.
     busy: Arc<AtomicBool>,
 }
@@ -388,8 +388,9 @@ pub fn look_at_all(cx: &mut App) {
         editor.update(cx, |c, cx| c.look_at_sharing(cx));
     }
 }
-/// Shares `project` in `workspace` as soon as a window shows it.
-pub(crate) fn share_once_open(project: &str, workspace: Uuid, cx: &mut App) {
+/// Shares `project` in `workspace` as soon as a window shows it; without one
+/// that window asks first.
+pub(crate) fn share_once_open(project: &str, workspace: Option<Uuid>, cx: &mut App) {
     cx.global_mut::<Sharing>().agreed.insert(project.to_owned(), workspace);
 }
 /// The same for one a window shows already.
@@ -851,12 +852,12 @@ impl Controller {
     fn share_agreed(&mut self, cx: &mut Context<Self>) -> bool {
         let agreed = (self.session.as_ref()).and_then(|s| cx.global_mut::<Sharing>().agreed.remove(&s.project));
         let Some(workspace) = agreed else { return false };
-        if !self.has_file() {
-            self.sync.into = Some(workspace);
+        if workspace.is_none() || !self.has_file() {
+            self.sync.into = workspace;
             self.share_project(cx);
             return true;
         }
-        self.share(Ask::Find(Some(workspace)), cx)
+        self.share(Ask::Find(workspace), cx)
     }
     /// The window says that something stopped halfway, until it is finished.
     pub(crate) fn left_unfinished(&mut self, why: Error, cx: &mut Context<Self>) {

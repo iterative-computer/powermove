@@ -123,10 +123,14 @@ impl Scope {
         let own = || Place::In(self.workspace_of(row.kept.workspace.as_deref()).unwrap_or_default().to_owned());
         self.shared_of(row).map_or_else(own, |shared| shared.place.clone())
     }
+    /// Whether a project is on this Mac alone, for the person to share.
+    pub fn shares(&self, row: &Row) -> bool {
+        !row.trashed && row.kept.cloud.is_none() && absent(&row.id).is_none()
+    }
     /// The workspaces a project on this Mac can be moved to: any other, while
     /// it isn't shared.
     pub fn moves(&self, row: &Row) -> Vec<(String, String)> {
-        if row.trashed || row.kept.cloud.is_some() || absent(&row.id).is_some() {
+        if !self.shares(row) {
             return vec![];
         }
         let now = self.workspace_of(row.kept.workspace.as_deref());
