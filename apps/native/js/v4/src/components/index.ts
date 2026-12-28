@@ -1258,7 +1258,9 @@ export function Viewer({
   ...props
 }: ViewerProps) {
   if (!Number.isFinite(inset) || inset < 0)
-    throw new RangeError("Viewer inset must be a finite number of points, 0 or more");
+    throw new RangeError(
+      "Viewer inset must be a finite number of points, 0 or more",
+    );
   const fill = { position: "absolute", inset: "fill" } as const;
   const surface = (id: string, label: string) =>
     h("canvas", { id, key: id, surface: id, label, style: fill });
@@ -1266,7 +1268,13 @@ export function Viewer({
     "div",
     {
       ...props,
-      style: { position: "relative", flexGrow: 1, minHeight: 0, overflow: "hidden", ...style },
+      style: {
+        position: "relative",
+        flexGrow: 1,
+        minHeight: 0,
+        overflow: "hidden",
+        ...style,
+      },
     },
     h("canvas", {
       key: "viewer.picture",
@@ -1295,11 +1303,26 @@ export interface PanelProps extends Omit<SurfaceProps, "id"> {
  * the same timeline, Properties or Agent as in the docks, wherever and as
  * large as `style` puts it. Each once per window. "viewer" is `Viewer`;
  * Settings has a window of its own. */
-export function Panel({ id, header = true, style, children, ...props }: PanelProps) {
-  const place = { position: "relative", flexGrow: 1, minWidth: 0, minHeight: 0, overflow: "hidden", ...style } as const;
+export function Panel({
+  id,
+  header = true,
+  style,
+  children,
+  ...props
+}: PanelProps) {
+  const place = {
+    position: "relative",
+    flexGrow: 1,
+    minWidth: 0,
+    minHeight: 0,
+    overflow: "hidden",
+    ...style,
+  } as const;
   if (id === "viewer") return h(Viewer, { ...props, style: place }, children);
   if (id.toLowerCase() === "settings")
-    throw new RangeError("Settings opens in its own window: run the command \"settings\"");
+    throw new RangeError(
+      'Settings opens in its own window: run the command "settings"',
+    );
   return h(
     "div",
     { ...props, id: `slot:${id}`, style: place },

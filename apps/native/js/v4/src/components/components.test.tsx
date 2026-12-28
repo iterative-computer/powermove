@@ -589,7 +589,11 @@ test("inspector leading and trailing actions stay outside the shared value colum
 test("a Viewer asks for the live picture and lays its tools and children over it", async () => {
   const { root, commits } = recorder();
   await root.render(
-    <UI.Viewer fit="cover" inset={12} style={{ borderRadius: UI.token("metrics.panel_radius") }}>
+    <UI.Viewer
+      fit="cover"
+      inset={12}
+      style={{ borderRadius: UI.token("metrics.panel_radius") }}
+    >
       <text>Over it</text>
     </UI.Viewer>,
   );

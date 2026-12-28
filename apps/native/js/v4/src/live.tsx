@@ -49,9 +49,19 @@ export interface Axis extends Bound<number> {
 export type FieldControl =
   | { kind: "number" | "point"; axes: Axis[] }
   | ({ kind: "text"; multiline?: boolean } & Bound<string>)
-  | ({ kind: "choice" | "font"; options: (string | Option)[]; rows?: HostRows } & Bound<Json>)
+  | ({
+      kind: "choice" | "font";
+      options: (string | Option)[];
+      rows?: HostRows;
+    } & Bound<Json>)
   | ({ kind: "toggle" } & Bound<boolean>)
-  | ({ kind: "colour"; hex?: string; opacity?: number; hexBinding?: Binding; opacityBinding?: Binding } & Bound<string>)
+  | ({
+      kind: "colour";
+      hex?: string;
+      opacity?: number;
+      hexBinding?: Binding;
+      opacityBinding?: Binding;
+    } & Bound<string>)
   | ({ kind: "fill"; description: string } & Bound<Json>)
   | { kind: "gradient"; start: string; end: string }
   | ({ kind: "segmented"; options: SegmentOption[] } & Bound<string>)
@@ -95,7 +105,14 @@ export interface LiveLayer {
   [key: string]: any;
 }
 export interface LiveProject {
-  composition: { name?: string; fps: number; duration: number; width?: number; height?: number; [key: string]: any };
+  composition: {
+    name?: string;
+    fps: number;
+    duration: number;
+    width?: number;
+    height?: number;
+    [key: string]: any;
+  };
   /** The open composition's layers, top first. */
   layers: LiveLayer[];
   [key: string]: any;
@@ -103,7 +120,10 @@ export interface LiveProject {
 
 interface Connection {
   host: HostClient;
-  on(event: "selection" | "document" | "time" | "playback" | "tool", handler: (payload: any) => unknown): () => void;
+  on(
+    event: "selection" | "document" | "time" | "playback" | "tool",
+    handler: (payload: any) => unknown,
+  ): () => void;
   platform(operation: string, input?: unknown): Promise<any>;
   report(error: unknown): void;
 }
@@ -123,7 +143,10 @@ function shared<T>(
   first: T,
   events: ("selection" | "document" | "time" | "playback" | "tool")[],
   read: (last: T) => Promise<T>,
-  options: { skip?: (event: string, payload: any, last: T) => boolean; left?: () => Promise<void> } = {},
+  options: {
+    skip?: (event: string, payload: any, last: T) => boolean;
+    left?: () => Promise<void>;
+  } = {},
 ) {
   let value = first;
   let busy = false;
@@ -179,19 +202,28 @@ function shared<T>(
   };
 }
 
-const NO_PROJECT: LiveProject = { composition: { fps: 30, duration: 0 }, layers: [] };
+const NO_PROJECT: LiveProject = {
+  composition: { fps: 30, duration: 0 },
+  layers: [],
+};
 const project = shared<LiveProject>(NO_PROJECT, ["document"], async () => {
   const value = (await connection().host.query("project")).value as any;
-  return value?.composition ? { ...value, layers: value.layers ?? [] } : NO_PROJECT;
+  return value?.composition
+    ? { ...value, layers: value.layers ?? [] }
+    : NO_PROJECT;
 });
 /** The open composition and its layers, as they change. */
 export function useProject(): LiveProject {
   return project.use();
 }
-const selection = shared<LiveLayer[]>([], ["selection", "document"], async () => {
-  const value = (await connection().host.query("selection")).value as any;
-  return value?.selectedLayers ?? [];
-});
+const selection = shared<LiveLayer[]>(
+  [],
+  ["selection", "document"],
+  async () => {
+    const value = (await connection().host.query("selection")).value as any;
+    return value?.selectedLayers ?? [];
+  },
+);
 /** The selected layers, as they change. */
 export function useSelection(): LiveLayer[] {
   return selection.use();
@@ -201,7 +233,8 @@ const playhead = shared(clock, ["time", "playback"], async () => clock, {
   skip(event, payload) {
     clock = {
       time: typeof payload?.time === "number" ? payload.time : clock.time,
-      playing: typeof payload?.playing === "boolean" ? payload.playing : clock.playing,
+      playing:
+        typeof payload?.playing === "boolean" ? payload.playing : clock.playing,
     };
     return false;
   },
@@ -217,7 +250,11 @@ export function usePlayhead(): { time: number; playing: boolean } {
       .then((ack) => {
         const now = ack.value as any;
         if (typeof now === "number") clock = { ...clock, time: now };
-        else if (now) clock = { time: now.time ?? clock.time, playing: now.playing ?? clock.playing };
+        else if (now)
+          clock = {
+            time: now.time ?? clock.time,
+            playing: now.playing ?? clock.playing,
+          };
         void playhead.refresh();
         started((n) => n + 1);
       })
@@ -231,10 +268,16 @@ let held: string | undefined;
 const tool = shared(
   "select",
   ["tool"],
-  async () => held ?? ((await connection().host.query("project", ["tool"])).value as any)?.tool ?? "select",
+  async () =>
+    held ??
+    ((await connection().host.query("project", ["tool"])).value as any)?.tool ??
+    "select",
   {
     skip(_event, payload) {
-      if (typeof payload?.tool === "string") held = payload.tool.replace(/^tool(.)/, (_: string, c: string) => c.toLowerCase());
+      if (typeof payload?.tool === "string")
+        held = payload.tool.replace(/^tool(.)/, (_: string, c: string) =>
+          c.toLowerCase(),
+        );
       return false;
     },
     // Nobody listens now: ask again next time.
@@ -269,11 +312,18 @@ export function useValues(ids: string[], paths?: string[]): LayerValues {
       busy = true;
       again = false;
       try {
-        const next = await connection().host.values(ids, paths ? { paths } : {});
+        const next = await connection().host.values(
+          ids,
+          paths ? { paths } : {},
+        );
         if (live) set(next);
       } catch (error) {
         // A layer removed a moment ago: the next project names the ones left.
-        if (live && !/no such layer|unknown layer|not found/i.test(String(error))) app?.report(error);
+        if (
+          live &&
+          !/no such layer|unknown layer|not found/i.test(String(error))
+        )
+          app?.report(error);
       } finally {
         busy = false;
       }
@@ -283,7 +333,9 @@ export function useValues(ids: string[], paths?: string[]): LayerValues {
         if (again && live) void read();
       }, 100);
     };
-    const stops = (["document", "time"] as const).map((event) => connection().on(event, () => void read()));
+    const stops = (["document", "time"] as const).map((event) =>
+      connection().on(event, () => void read()),
+    );
     void read();
     return () => {
       live = false;
@@ -299,12 +351,15 @@ function bindings(row: FieldRow): Binding[] {
   const c = row.control;
   if (c.kind === "status" || c.kind === "gradient") return [];
   if ("axes" in c) return c.axes.map((axis) => axis.binding);
-  return [c.binding, ...(c.kind === "colour" ? [c.hexBinding, c.opacityBinding] : [])].filter((b): b is Binding => !!b);
+  return [
+    c.binding,
+    ...(c.kind === "colour" ? [c.hexBinding, c.opacityBinding] : []),
+  ].filter((b): b is Binding => !!b);
 }
 const every = (section: any): FieldRow[] => [
   ...(section.rows ?? []),
-  ...[section.animators, section.vectorAnimators, section.masks].flatMap((group) =>
-    (group ?? []).flatMap((item: any) => item.rows ?? []),
+  ...[section.animators, section.vectorAnimators, section.masks].flatMap(
+    (group) => (group ?? []).flatMap((item: any) => item.rows ?? []),
   ),
   ...(section.vectorDisclosure ? every(section.vectorDisclosure) : []),
 ];
@@ -317,24 +372,35 @@ interface FieldState {
   moves: boolean;
   at: number;
 }
-const NO_FIELDS: Fields = { layer: null, count: 0, sections: [], get: () => undefined };
+const NO_FIELDS: Fields = {
+  layer: null,
+  count: 0,
+  sections: [],
+  get: () => undefined,
+};
 const fields = shared<FieldState>(
   { fields: NO_FIELDS, rows: new Map(), moves: false, at: 0 },
   ["selection", "document", "time", "playback"],
   async () => {
     const { host } = connection();
-    const shot = ((await host.command("panel.inspector", { type: "read" })).value ?? {}) as any;
-    const sections: FieldSection[] = (shot.sections ?? []).map((section: any) => ({
-      id: section.id,
-      title: section.title,
-      rows: every(section).filter((row) => !row.hidden),
-    }));
+    const shot = ((await host.command("panel.inspector", { type: "read" }))
+      .value ?? {}) as any;
+    const sections: FieldSection[] = (shot.sections ?? []).map(
+      (section: any) => ({
+        id: section.id,
+        title: section.title,
+        rows: every(section).filter((row) => !row.hidden),
+      }),
+    );
     const rows = new Map<string, FieldRow>();
-    for (const section of shot.sections ?? []) for (const row of every(section)) rows.set(row.id, row);
+    for (const section of shot.sections ?? [])
+      for (const row of every(section)) rows.set(row.id, row);
     const want = new Map<string, string[]>();
     for (const id of shown.keys()) {
       const row = rows.get(id);
-      if (row) for (const { handle, channels } of bindings(row)) want.set(handle, channels);
+      if (row)
+        for (const { handle, channels } of bindings(row))
+          want.set(handle, channels);
     }
     for (const [handle, channels] of want) {
       const key = JSON.stringify(channels);
@@ -353,9 +419,19 @@ const fields = shared<FieldState>(
     return {
       rows,
       at: Date.now(),
-      moves: [...rows.values()].some((row) => !!row.animation && row.animation !== "static") || !first,
+      moves:
+        [...rows.values()].some(
+          (row) => !!row.animation && row.animation !== "static",
+        ) || !first,
       fields: {
-        layer: first ? { id: first.id, name: first.name, type: first.type, locked: !!first.locked } : null,
+        layer: first
+          ? {
+              id: first.id,
+              name: first.name,
+              type: first.type,
+              locked: !!first.locked,
+            }
+          : null,
         count: first ? target.count : 0,
         sections,
         get: (id) => rows.get(id),
@@ -366,11 +442,15 @@ const fields = shared<FieldState>(
     // The time changes only keyed values; ten times a second is enough to
     // follow them while it plays.
     skip: (event, payload, last) =>
-      event === "time" && (!last.moves || (payload?.playing === true && Date.now() - last.at < 100)),
+      event === "time" &&
+      (!last.moves ||
+        (payload?.playing === true && Date.now() - last.at < 100)),
     async left() {
       for (const handle of [...bound.keys()]) {
         bound.delete(handle);
-        await connection().host.disposeBinding(handle).catch(() => {});
+        await connection()
+          .host.disposeBinding(handle)
+          .catch(() => {});
       }
     },
   },
@@ -392,7 +472,10 @@ function useRow(id: string): { row?: FieldRow; ready: boolean } {
     };
   }, [id]);
   const row = state.rows.get(id);
-  return { row, ready: !!row && bindings(row).every((b) => bound.has(b.handle)) };
+  return {
+    row,
+    ready: !!row && bindings(row).every((b) => bound.has(b.handle)),
+  };
 }
 async function send(intent: Json) {
   try {
@@ -432,7 +515,12 @@ export function Field({ row: id, axis: only, label, style }: FieldProps) {
   const control = row.control;
   const name = label ?? row.label;
   const off = !!row.disabled || !!row.locked || !ready;
-  if (control.kind === "status") return <text style={{ color: token("colors.muted"), ...style }}>{control.value}</text>;
+  if (control.kind === "status")
+    return (
+      <text style={{ color: token("colors.muted"), ...style }}>
+        {control.value}
+      </text>
+    );
   if (control.kind === "gradient") return null;
   if ("axes" in control)
     return (
@@ -468,13 +556,32 @@ export function Field({ row: id, axis: only, label, style }: FieldProps) {
   };
   switch (control.kind) {
     case "text":
-      return <TextField {...common} value={control.value} multiline={control.multiline} />;
+      return (
+        <TextField
+          {...common}
+          value={control.value}
+          multiline={control.multiline}
+        />
+      );
     case "toggle":
-      return <Checkbox {...common} label={named ? undefined : name} value={control.value} />;
+      return (
+        <Checkbox
+          {...common}
+          label={named ? undefined : name}
+          value={control.value}
+        />
+      );
     case "colour":
       return <ColourWell {...common} value={control.value} />;
     case "choice":
-      return <PopUpButton {...common} value={control.value} options={control.options} rows={control.rows} />;
+      return (
+        <PopUpButton
+          {...common}
+          value={control.value}
+          options={control.options}
+          rows={control.rows}
+        />
+      );
     case "segmented":
       return (
         <SegmentedControl
@@ -496,8 +603,12 @@ export function Field({ row: id, axis: only, label, style }: FieldProps) {
           disabled={common.disabled}
           aria-haspopup="menu"
           onClick={async (event) => {
-            const current = typeof control.value === "string" ? control.value : undefined;
-            const choice = await connection().platform("fontMenu", { anchor: event.currentTarget, current });
+            const current =
+              typeof control.value === "string" ? control.value : undefined;
+            const choice = await connection().platform("fontMenu", {
+              anchor: event.currentTarget,
+              current,
+            });
             if (typeof choice === "string") await setField(id, choice);
           }}
           style={{
@@ -518,7 +629,11 @@ export function Field({ row: id, axis: only, label, style }: FieldProps) {
         </button>
       );
     case "fill":
-      return <text style={{ color: token("colors.secondary"), ...style }}>{control.description}</text>;
+      return (
+        <text style={{ color: token("colors.secondary"), ...style }}>
+          {control.description}
+        </text>
+      );
   }
 }
 /** A property's keyframe mark: outline when still, half when animated, full
@@ -553,23 +668,51 @@ export function KeyButton({
   );
 }
 /** A property on a line of its own: its name, its control, its key mark. */
-export function PropertyRow({ row: id, label, style }: { row: string; label?: string; style?: Style; key?: string | number }) {
+export function PropertyRow({
+  row: id,
+  label,
+  style,
+}: {
+  row: string;
+  label?: string;
+  style?: Style;
+  key?: string | number;
+}) {
   const row = fields.use().rows.get(id);
   if (!row) return null;
   return (
-    <InspectorRow label={label ?? row.label} trailing={<KeyButton row={id} />} style={style}>
+    <InspectorRow
+      label={label ?? row.label}
+      trailing={<KeyButton row={id} />}
+      style={style}
+    >
       <Field row={id} />
     </InspectorRow>
   );
 }
 /** A whole group under its heading: `<PropertySection id="transform" />`. */
-export function PropertySection({ id, title, open: first = true }: { id: string; title?: string; open?: boolean; key?: string | number }) {
+export function PropertySection({
+  id,
+  title,
+  open: first = true,
+}: {
+  id: string;
+  title?: string;
+  open?: boolean;
+  key?: string | number;
+}) {
   const section = useFields().sections.find((s) => s.id === id);
   const [open, setOpen] = useState(first);
   if (!section?.rows.length) return null;
   return (
-    <DisclosureGroup label={title ?? section.title} open={open} onChange={setOpen}>
-      {open ? section.rows.map((row) => <PropertyRow key={row.id} row={row.id} />) : null}
+    <DisclosureGroup
+      label={title ?? section.title}
+      open={open}
+      onChange={setOpen}
+    >
+      {open
+        ? section.rows.map((row) => <PropertyRow key={row.id} row={row.id} />)
+        : null}
     </DisclosureGroup>
   );
 }
@@ -578,7 +721,10 @@ export function PropertySection({ id, title, open: first = true }: { id: string;
  * (`pm.commands.list()` names them). A failure is reported, not thrown. */
 export async function run(command: string, ...args: Json[]) {
   try {
-    return await connection().platform("ext.workspace.runCommand", { name: command, args });
+    return await connection().platform("ext.workspace.runCommand", {
+      name: command,
+      args,
+    });
   } catch (error) {
     connection().report(error);
   }
@@ -616,9 +762,14 @@ export async function openMenu(rows: MenuRow[]) {
     if (row === "-") return { separator: true };
     const { label, checked = false, disabled = false } = row;
     if (row.header) return { label, header: true };
-    const action = row.run ?? (row.command ? () => run(row.command!, ...(row.args ?? [])) : undefined);
+    const action =
+      row.run ??
+      (row.command ? () => run(row.command!, ...(row.args ?? [])) : undefined);
     // The host shows the key of the command a row is named after.
-    const id = row.command && !chosen.has(row.command) ? row.command : `row:${chosen.size}`;
+    const id =
+      row.command && !chosen.has(row.command)
+        ? row.command
+        : `row:${chosen.size}`;
     if (action) chosen.set(id, action);
     return {
       id,
