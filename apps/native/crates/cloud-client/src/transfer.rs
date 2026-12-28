@@ -9,7 +9,7 @@ use crate::{
         Sha1, Sha256, Uuid,
         sync::{
             self, DOWNLOADS, Download, FRAMES, Finish, INFLATED_BYTES, LARGE_OBJECT_BYTES,
-            MEDIA_BYTES, MISSING, Missing, OBJECT_BYTES, OBJECTS, REQUEST_BYTES, Upload, UploadOf,
+            MEDIA_BYTES, MISSING, Missing, OBJECT_BYTES, REQUEST_BYTES, Upload, UploadOf,
             WANTS,
         },
     },
@@ -40,6 +40,9 @@ const LARGE: usize = AT_ONCE / 3;
 /// What a small one carries at most, unless a single thing is larger.
 const PIECE: usize = 48;
 const PIECE_BYTES: u64 = 2 << 20;
+/// How many objects go in one: each is tiny, and each request costs the cloud
+/// a turn at its workspace's storage.
+const OBJECT_PIECE: usize = 128;
 /// What one download request asks for.
 const STRETCH: u64 = 8 << 20;
 
@@ -679,34 +682,41 @@ pub fn send_objects(
     }
     let mut lacking = VecDeque::from(lacking);
     let mut tries = 0;
-    // So many at a time are held here, and go side by side.
+    // So many bytes at a time are held here, and go side by side.
     while !lacking.is_empty() {
-        let (mut batch, mut sent, mut inflated) = (vec![], 0, 0);
-        while let Some(&sha) = lacking.front() {
+        let (mut batch, mut held) = (Vec::<(Vec<_>, u64)>::new(), 0);
+        let mut inflated = 0;
+        while held < REQUEST_BYTES
+            && let Some(sha) = lacking.pop_front()
+        {
             let loose = load(sha.0)?;
             let size = loose_size(&loose).map_err(|e| Error::Here(e.to_string()))? as usize;
             if loose.len().max(size) > OBJECT_BYTES {
-                lacking.pop_front();
                 send_large(cloud, whose, sha, loose, transfer)?;
                 continue;
             }
-            let takes = loose.len() + 400;
-            if batch.len() == OBJECTS
-                || sent + takes > REQUEST_BYTES - 1000
-                || inflated + size > INFLATED_BYTES
-            {
-                break;
+            held += loose.len();
+            let bytes = loose.len() as u64;
+            match batch.last_mut() {
+                Some((piece, of))
+                    if piece.len() < OBJECT_PIECE
+                        && *of + bytes <= PIECE_BYTES
+                        && inflated + size <= INFLATED_BYTES =>
+                {
+                    piece.push((sha, loose));
+                    *of += bytes;
+                    inflated += size;
+                }
+                _ => {
+                    batch.push((vec![(sha, loose)], bytes));
+                    inflated = size;
+                }
             }
-            lacking.pop_front();
-            sent += takes;
-            inflated += size;
-            batch.push((sha, loose));
         }
         if batch.is_empty() {
             continue;
         }
         let again = Mutex::new(vec![]);
-        let batch = pieces(batch, |(_, loose)| loose.len() as u64);
         work(transfer, batch.into(), |(_, bytes)| places(*bytes), |(piece, _)| {
             let answer = transfer.ask(|watch| cloud.send_objects(whose, &piece, watch))?;
             for rejected in &answer.rejected {

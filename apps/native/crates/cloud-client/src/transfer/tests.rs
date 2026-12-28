@@ -447,7 +447,7 @@ fn many_small_objects_go_up_side_by_side_and_no_more_is_under_way_than_one_reque
     push_objects(&line, &[900; 1200], &Transfer::default()).unwrap();
     assert_eq!(line.held.lock().unwrap().len(), 1200);
     let asked = line.asked.lock().unwrap();
-    assert!(asked.iter().all(|one| one.len() <= PIECE));
+    assert!(asked.iter().all(|one| one.len() <= OBJECT_PIECE));
     assert_eq!(asked.iter().map(Vec::len).sum::<usize>(), 1202, "only what was refused goes twice");
     let [most, _] = *line.most.lock().unwrap();
     assert!((9..=AT_ONCE as u64).contains(&most), "{most}");
@@ -479,7 +479,7 @@ fn many_small_objects_come_side_by_side_and_are_kept_in_their_order() {
     let (done, kept) = pull_objects(&line, &Transfer::default());
     assert_eq!(done.unwrap().len(), 1100);
     assert_eq!(order(&kept), (0..1100).rev().collect::<Vec<_>>(), "versions, listed first, come last");
-    assert!(line.asked.lock().unwrap().iter().all(|one| one.len() <= PIECE));
+    assert!(line.asked.lock().unwrap().iter().all(|one| one.len() <= OBJECT_PIECE));
     assert!((9..=AT_ONCE as u64).contains(&line.most.lock().unwrap()[0]));
     // Stopped while one never came: what came before it is kept.
     let line = there(Some(object(500).to_string()));
