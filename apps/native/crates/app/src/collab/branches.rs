@@ -399,8 +399,6 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
         other: ((on_main || back) && !main && new).then(|| "Merge into Main".into()),
         choices: asks,
         waits: if settled { Waits::No } else { merges },
-        // Bringing it into Main is what one is here for, chosen or not yet.
-        other_leads: on_main && !main && new,
         menu: !main,
         ..base
     }
@@ -942,7 +940,6 @@ pub(super) mod tests {
         let red = said(&listed(1, all()));
         assert_eq!(red.title, "Red Titles");
         assert!(red.note.starts_with("Ana · "));
-        assert!(red.other_leads, "bringing it into Main is what one is here for");
         assert_eq!(red.more.as_deref(), Some("New Branch from Main…"));
         assert_eq!((red.button.as_deref(), red.other.as_deref()), (Some("Open"), Some("Merge into Main")));
         assert_eq!(red.entries[1].aside, "3 changes");
@@ -1024,16 +1021,13 @@ pub(super) mod tests {
         all[1].two.read_asked([None, None], asked, items, rest);
         let mut open = listed(1, all);
         let waits = said(&open);
-        // The one that merges leads from the start, and waits.
-        assert_eq!((waits.waits, waits.other_leads, waits.choices), (Waits::Other, true, true));
+        assert_eq!((waits.waits, waits.choices), (Waits::Other, true));
         assert_eq!(waits.note, "Choose which to keep.");
         assert_eq!(waits.sides.iter().map(|side| side.kept).collect::<Vec<_>>(), [Some(false); 2]);
         let headings: Vec<_> = waits.groups.iter().filter_map(|group| group.heading.as_deref()).collect();
         assert_eq!(headings, ["Both changed", "Red Titles"]);
         open.all[1].two.asks.as_mut().unwrap().choose(0, Side::Theirs);
-        assert_eq!((said(&open).waits, said(&open).other_leads), (Waits::No, true));
-        open.all[1].branch.current = true;
-        assert!(!said(&open).other_leads, "the button itself merges the open one");
+        assert_eq!(said(&open).waits, Waits::No);
     }
     #[test]
     fn removing_one_says_for_whom_and_until_when() {

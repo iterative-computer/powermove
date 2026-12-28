@@ -534,16 +534,13 @@ impl View {
     }
     /// What can be done with it, side by side, the likely one last.
     pub(super) fn buttons(&self, spec: &Spec, w: f64, t: &Tokens) -> Option<Retained<NSView>> {
-        let mut all = vec![(&spec.button, sel!(go:), Waits::Button), (&spec.other, sel!(other:), Waits::Other)];
-        if !spec.other_leads {
-            all.reverse();
-        }
+        let mut all = vec![(&spec.other, sel!(other:), Waits::Other), (&spec.button, sel!(go:), Waits::Button)];
         all.retain(|(title, ..)| title.is_some());
         let count = all.len() as f64;
         let each = (w - 8. * (count - 1.)) / count;
         let foot = Plain::new(at(INSET, 0., w, 0.), self.mtm());
         for (n, (title, action, which)) in all.into_iter().enumerate() {
-            let (leads, waits) = ((which == Waits::Other) == spec.other_leads, spec.waits == which);
+            let (leads, waits) = (which == Waits::Button, spec.waits == which);
             // Pressed too early it shows what it waits for.
             let action = if waits { sel!(undecided:) } else { action };
             let button = self.button(title.as_deref()?, action, leads, t);

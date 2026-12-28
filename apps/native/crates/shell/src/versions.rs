@@ -181,8 +181,6 @@ pub struct Spec {
     /// Some of it is chosen by its pictures, and one of the two waits for that.
     pub choices: bool,
     pub waits: Waits,
-    /// The other one is the one to press now.
-    pub other_leads: bool,
     /// What there is to pick from: a list, until one of them is picked.
     pub entries: Vec<Entry>,
     pub at: usize,
