@@ -193,6 +193,53 @@ fn notices_that_come_in_while_they_are_shown_are_read() {
     until(cx, false, 7, 1);
 }
 
+/// A project that isn't on this Mac shows the picture that was sent with it.
+#[::core::prelude::v1::test]
+fn a_project_only_the_cloud_has_shows_its_picture() {
+    use crate::collab::{self, fake::{Fake, id}};
+    let fixture = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx, _) = open(&mut cx, &fixture);
+    let fake = Arc::new(Fake::studio());
+    fake.set("projects", 21, "picture", json!(id(91)));
+    let dir = fixture.profile.join("caches").join("thumbnails");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut jpeg = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_fn(90, 160, |x, _| image::Rgb([x as u8; 3])).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+    std::fs::write(dir.join(format!("cloud-{}-{}.jpg", id(21), id(91))), jpeg.into_inner()).unwrap();
+    cx.update(|_, cx| {
+        collab::signed_in_to(pm_cloud_client::Cloud::new(fake.clone()), cx);
+        collab::refresh(cx);
+    });
+    view.update(cx, |v, cx| {
+        v.show_posters(ThumbnailSource { dir, profile: fixture.profile.clone(), factory: None, published: None, renderer: None });
+        v.set_place(Place::In(id(2)), cx);
+    });
+    let row = |v: &ProjectLibrary, n: u32| {
+        v.controller.rows.iter().find(|row| crate::library_surface::places::absent(&row.id) == Some(&*id(n))).cloned()
+    };
+    let start = Instant::now();
+    loop {
+        view.update(cx, |v, cx| {
+            v.workspaces_changed(true, cx);
+            v.pump(cx);
+        });
+        cx.run_until_parked();
+        let shown = view.update(cx, |v, cx| {
+            let row = row(v, 21)?;
+            v.thumbnail(&row, cx).and_then(|_| v.shape_of(&row))
+        });
+        if let Some(shape) = shown {
+            assert_eq!(shape, (90, 160));
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "the picture never came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // One nobody sent a picture of keeps its cloud.
+    assert!(view.update(cx, |v, cx| { let row = row(v, 22).unwrap(); v.thumbnail(&row, cx) }).is_none());
+}
+
 #[::core::prelude::v1::test]
 fn lists_the_library_filters_by_search_and_escape_clears_then_leaves() {
     let fixture = fixture();
@@ -304,7 +351,7 @@ fn a_project_only_on_this_mac_is_shared_from_its_card() {
         use crate::library_surface::places::{Place, Scope, Shared};
         let one = Shared {
             id: "c1".into(), name: "Film".into(), place: Place::In("own".into()), workspace: "Mine".into(),
-            owner: true, updated_ms: 0, deleted_ms: None,
+            owner: true, updated_ms: 0, deleted_ms: None, picture: None,
         };
         let workspaces = vec![("own".into(), "Mine".into()), ("studio".into(), "Studio".into())];
         let scope = Scope { place: Place::In("own".into()), workspaces, shared: vec![one], ..Default::default() };

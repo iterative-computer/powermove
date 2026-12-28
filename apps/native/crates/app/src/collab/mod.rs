@@ -52,6 +52,7 @@ pub mod notices;
 pub mod payer;
 mod paying;
 pub mod person;
+pub(crate) mod picture;
 pub mod picture_sheet;
 pub mod render_sheet;
 pub mod renders;
@@ -387,6 +388,7 @@ fn listed(project: &Project) -> Shared {
         owner: project.role == Role::Owner,
         updated_ms: project.updated_at.0,
         deleted_ms: project.deleted_at.map(|at| at.0),
+        picture: project.picture.as_ref().map(Uuid::to_string),
     }
 }
 /// What was read, or the person, changed: every Home and Settings follow.
@@ -400,6 +402,7 @@ fn changed(cx: &mut App) {
             }
             editor.update(cx, |editor, cx| {
                 editor.tell_payer(cx);
+                editor.send_first_picture(cx);
                 editor.update_builtins(cx);
             });
         }

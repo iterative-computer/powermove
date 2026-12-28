@@ -940,6 +940,7 @@ impl Controller {
                     this.look_again(cx);
                 }
                 this.sharing_changed(cx);
+                this.send_first_picture(cx);
                 if this.sharing_name().as_deref() == Some(&*name) {
                     if let Some(blocked) = this.newly_blocked(cx) {
                         this.say(blocked, cx);

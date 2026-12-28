@@ -223,6 +223,11 @@ pub(crate) fn decode(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     };
     Some((info.width, info.height, rgba))
 }
+/// The size of a stored picture, a PNG or a JPEG.
+pub(crate) fn size_of(picture: &[u8]) -> Option<(u32, u32)> {
+    let picture = image::ImageReader::new(std::io::Cursor::new(picture)).with_guessed_format().ok()?;
+    picture.into_dimensions().ok()
+}
 /// Whether a frame shows anything: a flat frame (all black, or one colour
 /// from edge to edge) does not.
 pub(crate) fn has_content(png: &[u8]) -> bool {

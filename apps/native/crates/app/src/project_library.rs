@@ -148,6 +148,8 @@ pub struct ProjectLibrary {
     /// Decoded thumbnails by project id, with the length of the source they
     /// were read from (a new save replaces it).
     thumbs: HashMap<String, (usize, Option<Arc<Image>>)>,
+    /// The shape of the pictures of projects that aren't here.
+    sent_sizes: HashMap<String, (u32, u32)>,
     /// Home's thumbnail cache and renderer (set by the window that shows it).
     pub thumbnails: Option<ThumbnailSource>,
     /// Projects whose cached poster has been read, and renders started
@@ -303,6 +305,7 @@ impl ProjectLibrary {
             sheet: Rc::default(),
             motion: Default::default(),
             thumbs: HashMap::new(),
+            sent_sizes: HashMap::new(),
             thumbnails: None,
             posters_read: Default::default(),
             posters_started: Default::default(),
@@ -1460,7 +1463,7 @@ impl ProjectLibrary {
     pub fn show_posters(&mut self, source: ThumbnailSource) {
         self.thumbnails = Some(source);
         self.posters_read.clear();
-        self.posters_started.retain(|(_, stamp)| *stamp != i64::MIN);
+        self.posters_started.retain(|(id, stamp)| *stamp != i64::MIN && absent(id).is_none());
         self.idle_posters.clear();
         self.idle_tried.clear();
         self.idle_failed.clear();
@@ -1472,9 +1475,9 @@ impl ProjectLibrary {
     /// one. Until it arrives the card shows its placeholder, then the image
     /// fades in.
     fn thumbnail(&mut self, row: &Row, cx: &mut Context<Self>) -> Option<Arc<Image>> {
-        // Only the cloud has it: there is nothing here to draw.
+        // Only the cloud has it: the picture that was sent with it.
         if absent(&row.id).is_some() {
-            return None;
+            return self.sent_picture(row, cx);
         }
         if let Some(source) = row.summary.as_ref().and_then(|s| s.thumbnail.as_deref()) {
             if let Some((length, Some(image))) = self.thumbs.get(&row.id)
@@ -1609,6 +1612,36 @@ impl ProjectLibrary {
         }
         image
     }
+    fn shape_of(&self, row: &Row) -> Option<(u32, u32)> {
+        row.dimensions().or_else(|| self.sent_sizes.get(&row.id).copied())
+    }
+    /// The picture the cloud has of a project that isn't here; the one before,
+    /// while a newer one comes.
+    fn sent_picture(&mut self, row: &Row, cx: &mut Context<Self>) -> Option<Arc<Image>> {
+        let shown = self.thumbs.get(&row.id).cloned();
+        let image = shown.as_ref().and_then(|(_, image)| image.clone());
+        let scope = self.controller.query.scope.as_ref();
+        let of = scope.and_then(|scope| scope.shared.iter().find(|one| Some(one.id.as_str()) == absent(&row.id)));
+        let sent = of.and_then(|one| Some((one.picture.clone()?, pm_cloud_client::wire::Uuid::new(&*one.id)?)));
+        let (Some((picture, project)), Some(source)) = (sent, &self.thumbnails) else {
+            return image;
+        };
+        let stamp = kit::key(&picture) as usize;
+        if shown.is_none_or(|(at, _)| at != stamp) && self.posters_started.insert((row.id.clone(), stamp as i64)) {
+            let (this, id, dir) = (cx.entity().downgrade(), row.id.clone(), source.dir.clone());
+            cx.defer(move |cx| {
+                crate::collab::picture::read(dir, project, picture, cx, move |jpeg, cx| {
+                    let _ = this.update(cx, |v, cx| {
+                        if let Some(jpeg) = jpeg {
+                            v.take_poster(id, stamp as i64, jpeg, None);
+                            cx.notify();
+                        }
+                    });
+                });
+            });
+        }
+        image
+    }
     /// Shows `png` as `id`'s card picture (stamped `stamp`), fading in, with
     /// what it is: a flat one says why on it only when the project has no
     /// layer that can show (`blank`) or its media is missing.
@@ -1624,13 +1657,15 @@ impl ProjectLibrary {
             self.blank.remove(&id);
         }
         let fade = kit::key(&format!("poster-{id}"));
-        self.thumbs.insert(
-            id,
-            (
-                stamp as usize,
-                Some(Arc::new(Image::from_bytes(ImageFormat::Png, png))),
-            ),
-        );
+        let format = match png.starts_with(&[0xff, 0xd8]) {
+            true => ImageFormat::Jpeg,
+            false => ImageFormat::Png,
+        };
+        // Nothing else here says what shape one the cloud alone has is.
+        if absent(&id).is_some() && let Some(size) = crate::poster::size_of(&png) {
+            self.sent_sizes.insert(id.clone(), size);
+        }
+        self.thumbs.insert(id, (stamp as usize, Some(Arc::new(Image::from_bytes(format, png)))));
         self.motion
             .values
             .borrow_mut()
@@ -1994,7 +2029,7 @@ impl ProjectLibrary {
         // off the sheet; selected, the edge is a ring of ink.
         let inner = t.radius.lg;
         let place = (width, (width * 9. / 16.).round());
-        let (w, h) = row.dimensions().unwrap_or((16, 9));
+        let (w, h) = self.shape_of(row).unwrap_or((16, 9));
         let aspect = w.max(1) as f32 / h.max(1) as f32;
         // A picture in the frame's own shape fills it; any other stands
         // whole on the viewer's ground.
@@ -2215,7 +2250,7 @@ impl ProjectLibrary {
             .child(self.frame(
                 kit,
                 thumbnail,
-                row.dimensions(),
+                self.shape_of(row),
                 t.radius.xs,
                 1.,
                 (

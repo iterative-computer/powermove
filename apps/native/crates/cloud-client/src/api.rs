@@ -89,6 +89,14 @@ impl Cloud {
     pub fn photo(&self, id: &Uuid) -> Result<Vec<u8>> {
         self.ask(request("GET", format!("/v2/photos/{id}")), &mut |_| true).map(|reply| reply.body)
     }
+    /// What a project looks like, a JPEG.
+    pub fn picture(&self, project: &Uuid) -> Result<Vec<u8>> {
+        self.ask(request("GET", format!("/v2/projects/{project}/picture")), &mut |_| true).map(|reply| reply.body)
+    }
+    pub fn set_picture(&self, project: &Uuid, jpeg: &[u8]) -> Result<()> {
+        let jpeg = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        self.done("PUT", &format!("/v2/projects/{project}/picture"), json!({ "jpeg": jpeg }), None)
+    }
     /// Gives this account another picture; what it is then.
     pub fn set_avatar(&self, new: NewAvatar) -> Result<Avatar> {
         #[derive(Deserialize)]

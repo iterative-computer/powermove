@@ -77,6 +77,11 @@ fn a_project_moved_to_another_workspace_goes_on_there_for_both() {
     p.two.push();
     p.one.pull();
     assert_eq!(layers(&mut p.one.project())[0]["name"], json!("Ada's"));
+    // What one says it looks like is there for whoever hasn't got it.
+    let jpeg = [0xff, 0xd8, 7, 0xff, 0xd9];
+    p.sam.cloud().set_picture(&p.one.link(), &jpeg).unwrap();
+    assert_eq!(p.ada.cloud().picture(&p.one.link()).unwrap(), jpeg);
+    assert!(p.ada.cloud().project(&p.one.link()).unwrap().picture.is_some());
     // Whoever opens it there first has all of it, the clip too.
     let new = p.ada.cloud().workspace_projects(&studio, false).unwrap();
     assert_eq!(new.iter().map(|project| project.id.clone()).collect::<Vec<_>>(), [p.one.link()]);

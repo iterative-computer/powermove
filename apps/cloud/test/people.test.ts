@@ -201,6 +201,24 @@ test('a project moves to another workspace, for its people there and no longer f
   expect((await max.call('GET', `/v2/projects/${film}`))[0]).toBe(200);
 }));
 
+test('a project has the picture its people last gave it, for its people', () => withData(async (data) => {
+  const { someone } = await cloud(data), jude = await someone('jude', { plan: 'aero' }), gil = await someone('gil'), sly = await someone('sly');
+  const film = await jude.project('film'), at = `/v2/projects/${film}/picture`, jpeg = (...middle: number[]) => btoa(String.fromCharCode(0xff, 0xd8, ...middle, 0xff, 0xd9));
+  const now = async () => (await jude.call('GET', `/v2/projects/${film}`))[1].picture;
+  await join(jude, gil, { projectId: film });
+  expect([await now(), code(await jude.call('GET', at))]).toEqual([null, [404, 'not_found']]);
+  expect((await jude.call('PUT', at, { jpeg: jpeg(1) }))[0]).toBe(204);
+  const first = await now();
+  expect(first).toBeTruthy();
+  expect((await gil.call('PUT', at, { jpeg: jpeg(2) }))[0]).toBe(204);
+  expect(await now()).not.toBe(first);
+  expect((await jude.call('GET', `/v2/workspaces/${jude.own}/projects`))[1].items[0].picture).toBe(await now());
+  expect((await gil.call('GET', '/v2/projects/shared'))[1].items[0].picture).toBe(await now());
+  for (const method of ['GET', 'PUT']) expect(code(await sly.call(method, at, method === 'PUT' ? { jpeg: jpeg(3) } : undefined))).toEqual([404, 'not_found']);
+  for (const wrong of [btoa('GIF89a'), btoa(''), 'no', jpeg(...Array(200 * 1024).fill(0))]) expect((await jude.call('PUT', at, { jpeg: wrong }))[0]).toBeGreaterThanOrEqual(400);
+  expect((await gil.call('GET', '/v2/projects/shared'))[1].items[0].picture).toBe(await now());
+}));
+
 test('a deleted workspace or project is gone for everyone, comes back within 30 days, and then goes for good', () => withData(async (data) => {
   const { env, someone } = await cloud(data);
   const jude = await someone('jude', { plan: 'aero' }), gil = await someone('gil');

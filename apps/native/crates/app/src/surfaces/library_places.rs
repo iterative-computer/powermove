@@ -76,6 +76,9 @@ pub struct Shared {
     pub owner: bool,
     pub updated_ms: i64,
     pub deleted_ms: Option<i64>,
+    /// The picture the cloud has of it, by its id.
+    #[serde(default)]
+    pub picture: Option<String>,
 }
 /// The place chosen, and what tells which project is where.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -233,6 +236,7 @@ mod tests {
             owner: false,
             updated_ms: 9,
             deleted_ms: None,
+            picture: None,
         }
     }
     fn listed(place: Place, scope: &Scope, snapshot: &Snapshot) -> Vec<(String, Option<String>)> {

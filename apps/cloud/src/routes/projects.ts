@@ -1,11 +1,12 @@
 import { Hono } from 'hono';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
-import { Projects } from '@powermove/registry/wire';
+import { PICTURE_BYTES, Projects } from '@powermove/registry/wire';
 import { callerOf, lockProject, memberOf, notFound, ownerOf, projectAccess, requireHosting, type Caller, type ProjectAccess } from '../access';
 import type { Db } from '../db/client';
 import { user } from '../db/auth-schema';
-import { projectGuests, projects, publishers, workspaceMembers } from '../db/schema';
+import { projectGuests, projectPictures, projects, publishers, workspaceMembers } from '../db/schema';
 import type { Env } from '../env';
+import { readJsonLimited } from '../body';
 import { closeInvitesFor, sentInvites } from '../invites';
 import { moveProject } from '../moving';
 import { guestsOf, limited, membersOf, named, ownersOf, personColumns, record, stillHeld, tell, toPerson, within } from '../people';
@@ -123,6 +124,24 @@ export const projectRoutes = new Hono<Env>()
     const caller = callerOf(c), id = idOf(c), { workspaceId } = await bodyOf(c, Projects.Move.Req.shape.body);
     await c.var.data.tx((tx) => moveProject(tx, caller, id, workspaceId));
     return c.json(await projectDto(c.var.data.db, caller, id));
+  })
+  .get('/:projectId/picture', async (c) => {
+    const { db } = c.var.data, { projectId } = await projectAccess(db, callerOf(c), idOf(c));
+    const [picture] = await db.select({ jpeg: projectPictures.jpeg }).from(projectPictures).where(eq(projectPictures.projectId, projectId));
+    if (!picture) throw notFound();
+    return c.body(picture.jpeg, 200, { 'Content-Type': 'image/jpeg', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store' });
+  })
+  .put('/:projectId/picture', async (c) => {
+    const caller = callerOf(c), id = idOf(c);
+    await limited(c, 'picture_user', caller.userId);
+    const asked = Projects.SetPicture.Req.shape.body.parse(await readJsonLimited(c, PICTURE_BYTES * 4 / 3 + 1024));
+    const jpeg = Uint8Array.from(atob(asked.jpeg), (char) => char.charCodeAt(0)), end = jpeg.length - 2;
+    if (jpeg.length > PICTURE_BYTES || jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg[end] !== 0xff || jpeg[end + 1] !== 0xd9) throw new V2Error(400, 'bad_request');
+    await c.var.data.tx(async (tx) => {
+      await projectAccess(tx, caller, id, { hold: true });
+      await tx.insert(projectPictures).values({ projectId: id, jpeg }).onConflictDoUpdate({ target: projectPictures.projectId, set: { id: crypto.randomUUID(), jpeg } });
+    });
+    return c.body(null, 204);
   })
   .post('/:projectId/leave', async (c) => {
     const caller = callerOf(c), id = idOf(c);

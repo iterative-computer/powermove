@@ -100,6 +100,8 @@ pub struct Sync {
     /// The project itself is on its way: its file is empty until it is here,
     /// and the panels stay as they are while a project opens.
     pub(crate) arriving: bool,
+    /// Its picture was sent since it opened (`collab::picture`).
+    pub(crate) pictured: bool,
 }
 /// What of a shared project's footage this Mac doesn't have yet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -775,8 +777,10 @@ impl Controller {
         if matches!(done, Ok(Done::Pushed(_) | Done::Pulled(_))) {
             crate::library_sync::moved(cx);
         }
-        if matches!(done, Ok(Done::Pulled(_))) {
-            self.tell_version(cx);
+        match done {
+            Ok(Done::Pushed(_)) => self.send_picture(cx),
+            Ok(Done::Pulled(_)) => self.tell_version(cx),
+            _ => {}
         }
         // A question is answered first, and the pull goes on.
         let pushes = !matches!(done, Ok(Done::Question(_))) && std::mem::take(&mut self.sync.then_push);
