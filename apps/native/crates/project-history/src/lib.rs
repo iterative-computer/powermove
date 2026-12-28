@@ -247,6 +247,21 @@ pub fn usable_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// The name a project still named "Untitled" ("Untitled 2", …) shows once
+/// it is kept in a file: the file's (`RC Edit.pmv` reads "RC Edit"), as a Mac
+/// document does. `None` for any other name, or with no file.
+pub fn file_title(name: &str, file: Option<&std::path::Path>) -> Option<String> {
+    let default = name == "Untitled"
+        || name
+            .strip_prefix("Untitled ")
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    if !default {
+        return None;
+    }
+    let stem = file?.file_stem()?.to_string_lossy().into_owned();
+    (!stem.is_empty()).then_some(stem)
+}
+
 impl ProjectHistory {
     /// The project of this Mac's that is the cloud's `project`, if one is.
     /// `likely` is what it is called unless that was taken.

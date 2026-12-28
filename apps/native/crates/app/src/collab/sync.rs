@@ -131,8 +131,10 @@ fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
     let (done, total) = (progress.done(), progress.total());
     let share = (total > 0 && progress.phase != Phase::Preparing).then(|| (done.min(total) * 100 / total) as u8);
     // All of it went over, and is still checked, put together and taken in.
-    let finishing = share == Some(100);
+    let finishing = share == Some(100) && progress.phase != Phase::Copying;
     let verb = match ask {
+        // Nothing of it moves yet.
+        Ask::Push { .. } if progress.phase == Phase::Copying => "Preparing",
         Ask::Push { .. } => "Pushing",
         Ask::Pull(_) | Ask::Receive(..) => "Pulling",
         // It may be a pull, a merge or a switch.
@@ -656,7 +658,7 @@ impl Controller {
         let Some(published) = &self.published else { return };
         let kept = super::history::of(&self.profile, published).and_then(|h| h.sidecar().ok()).unwrap_or_default();
         let name = published.snapshot.root().and_then(|r| Some(crate::node_string(r.get("name")?)?.to_owned()));
-        let name = name.unwrap_or_else(|| "Untitled".into());
+        let name = crate::library_surface::model::shown_name(name.as_deref().unwrap_or("Untitled"), self.path.as_deref());
         let own = super::scope(&Default::default(), cx).and_then(|s| Some(s.workspace_of(kept.workspace.as_deref())?.to_owned()));
         let (at, this) = (self.at(), cx.entity().downgrade());
         let (told, into) = (std::mem::take(&mut self.sync.agent), self.sync.into.take());
@@ -1309,6 +1311,8 @@ mod tests {
         assert_eq!(at(Phase::Sending, 96_000_000), said("Pushing 98%", "1 file, 96 MB of 97 MB", Some(98)));
         assert_eq!(at(Phase::Sending, 97_000_000), said("Finishing…", "1 file, 97 MB. Almost done", None));
         assert_eq!(at(Phase::Preparing, 97_000_000), said("Pushing…", "Getting ready", None));
+        assert_eq!(at(Phase::Copying, 9_700_000), said("Preparing 10%", "Making small copies of footage", Some(10)));
+        assert_eq!(at(Phase::Copying, 97_000_000), said("Preparing 100%", "Making small copies of footage", Some(100)));
     }
     #[test]
     fn sharing_that_was_stopped_comes_back_where_it_was() {

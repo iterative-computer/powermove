@@ -1956,3 +1956,47 @@ fn a_real_project_comes_back_the_same() {
     one.pull();
     same(&one, &two);
 }
+
+#[test]
+fn one_opened_before_its_first_push_arrived_fills_once_it_has() {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let bo = MacAt::new(&world, &world.person("Bo", None));
+    let studio = team(&world, &sam, &[&bo]);
+    let one = sam.open(&sam.file("show.pmv", &project("show", &[layer("a", None)])));
+    let document = one.here.mac.project.clone();
+    let made = sam.cloud().create_project(&studio, &document, "show").unwrap();
+    // Sam's Mac is still getting it ready.
+    let folder = bo.0.path().join("Projects");
+    let file = receive(&bo.cloud(), &bo.profile(), &made, &folder).unwrap().0;
+    let two = bo.open(&file);
+    let answers = Answers::default();
+    let early = two.here.shared(By::Person, |shared| shared.receive(&made, Pull { answers: &answers }));
+    let Err(pm_cloud_client::Error::Here(why)) = early else { panic!("{early:?}") };
+    assert_eq!(why, "Nothing was pushed to this project yet.");
+    assert!(two.state().arriving);
+
+    let found = pm_cloud_client::shared::Found { same: None, project: sam.cloud().find_projects(&document).unwrap().remove(0) };
+    one.here.shared(By::Person, |shared| shared.reconnect(&found)).unwrap();
+    one.push();
+    // What the app asks when that file is opened again.
+    drop(two);
+    let two = bo.open(&file);
+    assert!(two.state().arriving);
+    two.pull();
+    assert!(!two.state().arriving);
+    assert_eq!(two.project()["layers"], one.project()["layers"]);
+}
+
+#[test]
+fn an_untitled_project_is_shared_by_the_name_of_its_file() {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let studio = team(&world, &sam, &[]);
+    let mut film = project("film", &[layer("a", None)]);
+    film["name"] = "Untitled 6".into();
+    let one = sam.open(&sam.file("Launch Film.pmv", &film));
+    join_team(&one, &studio, &[]);
+    let there = sam.cloud().workspace_projects(&studio, false).unwrap();
+    assert_eq!(there.iter().map(|project| &*project.name).collect::<Vec<_>>(), ["Launch Film"]);
+}

@@ -22,7 +22,7 @@ use pm_model::{
     json::{parse_bytes, to_canonical_string},
     shared_tree,
 };
-use pm_project_history::{ProjectHistory, SavedFile, Sidecar, new_project_id};
+use pm_project_history::{ProjectHistory, SavedFile, Sidecar, file_title, new_project_id};
 use sha2::Digest as _;
 use std::{
     fs,
@@ -214,6 +214,9 @@ impl Shared<'_> {
         self.not_elsewhere()?;
         let open = self.mac.open().map_err(Error::Here)?;
         let name = open.project.get("name").and_then(|name| name.as_str()).unwrap_or("Untitled");
+        // What its person sees it called.
+        let file = self.history.sidecar()?.file.map(|file| file.path);
+        let name = &file_title(name, file.as_deref()).unwrap_or_else(|| name.to_owned());
         // Never a second one for a project that is there already.
         let found = self.transfer.ask(|_| self.cloud.find_projects(self.id()))?;
         if !found.is_empty() {
