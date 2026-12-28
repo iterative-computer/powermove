@@ -1195,9 +1195,8 @@ impl McpSession {
                     .get("keymap")
                     .map(json_value)
                     .filter(Value::is_object)
-                    .unwrap_or_else(|| json!({"preset":"after-effects","bindings":[]}));
-                Ok(json!({"keymap": stored,
-                    "presets": pm_design::presets::EDITORS}))
+                    .unwrap_or_else(|| pm_shell::keymap::to_value(&pm_shell::keymap::Keymap::default()));
+                Ok(json!({"keymap": stored}))
             }
             // The app's settings as data, without anything that reads as a
             // credential. Settings is the person's: the agent writes the

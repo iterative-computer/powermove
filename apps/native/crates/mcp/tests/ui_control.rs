@@ -330,6 +330,15 @@ fn an_in_app_agent_binds_keys_and_keeps_the_persons_other_keys() {
     let keymap = script(&mut s, "return await pm.ui.read('keymap');");
     assert_eq!(keymap["preset"], "premiere-pro");
     assert_eq!(keymap["own"].as_array().unwrap().len(), 3);
+    assert!(keymap.get("presets").is_none());
+    for change in [
+        "await pm.commands.run('shortcuts' as never, [{op:'preset',value:'final-cut-pro'}]);",
+        "await pm.commands.run('shortcuts' as never, [{op:'set',value:{preset:'after-effects',bindings:[]}}]);",
+    ] {
+        let error = script_error(&mut s, change);
+        assert!(error.contains("pm.ui.bind"), "{error}");
+    }
+    assert_eq!(script(&mut s, "return await pm.ui.read('keymap');"), keymap);
     // The same through act.
     script(&mut s, "return await pm.ui.act('keymap', 'bind', { keys: ['alt+b'], command: 'split' });");
     s.finish(true).unwrap();

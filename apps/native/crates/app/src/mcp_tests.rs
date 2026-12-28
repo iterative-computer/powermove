@@ -3936,7 +3936,7 @@ fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
                 }
                 "workspace.list" => json!([{ "id": "editing", "name": "Editing" }]),
                 "workspace.get" => json!({ "id": s.layout_preset }),
-                "workspace.applyPreset" => {
+                "workspace.activate" => {
                     s.layout_preset = args["id"].as_str().unwrap_or("editing").to_string();
                     json!({ "id": s.layout_preset })
                 }
@@ -3987,10 +3987,7 @@ fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
                     }
                     s.timeline_chrome.clone()
                 }
-                "keymap.get" | "keymap.setPreset" => {
-                    if let Some(p) = args.get("preset").or_else(|| args.get("id")).and_then(Value::as_str) {
-                        s.keymap_preset = p.to_string();
-                    }
+                "keymap.get" => {
                     json!({ "preset": s.keymap_preset, "bindings": s.bindings })
                 }
                 "keymap.bind" => {
@@ -4129,14 +4126,14 @@ fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
                 await pm.tools.set("pen");
                 await pm.tools.setDefaults("shape", { cornerRadius: 12 });
                 await pm.layout.set({ preset: "color" });
-                await pm.workspace.applyPreset("animation");
+                await pm.workspace.activate("animation");
                 await pm.theme.setMode("light");
                 await pm.theme.patch({ accent: "#33aaee" });
                 await pm.chrome.toolbar.set({ hidden: ["share"] });
                 await pm.chrome.panelHeaders.set("timeline", { hidden: true });
                 await pm.chrome.statusBar.set({ visible: false });
                 await pm.chrome.timeline.set({ rowHeight: 32, clipRadius: 6 });
-                await pm.keymap.setPreset("ae");
+                await pm.keymap.get();
                 await pm.keymap.bind({ command: "play", keys: "k" });
                 await pm.viewport.set({ zoom: 2.5, channels: "alpha" });
                 await pm.timelineUi.set({ pps: 180, mode: "tracks", snapping: true, shy: true, graph: true });
@@ -4245,14 +4242,14 @@ fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
         "tools.set",
         "tools.setDefaults",
         "layout.set",
-        "workspace.applyPreset",
+        "workspace.activate",
         "theme.setMode",
         "theme.patch",
         "chrome.toolbar.set",
         "chrome.panelHeaders.set",
         "chrome.statusBar.set",
         "chrome.timeline.set",
-        "keymap.setPreset",
+        "keymap.get",
         "keymap.bind",
         "viewport.set",
         "timelineUi.set",
@@ -4451,15 +4448,18 @@ async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
     assert_eq!(live_del, json!({ "deleted": true, "id": live_dup_id }));
     assert_eq!(head_del, json!({ "deleted": true, "id": head_dup_id }));
 
-    let ext_ap = call_ext(cx, "ext.workspace.applyPreset", json!({ "presetId": "after-effects" })).unwrap();
-    let live_ap = call_live(cx, "workspace.applyPreset", json!({ "id": "after-effects" })).unwrap();
-    let head_ap = call_headless(&mut headless, "workspace.applyPreset", json!({ "id": "after-effects" })).unwrap();
-    assert_eq!(ext_ap["preset"], "after-effects");
-    assert!(ext_ap.get("workspaceId").is_some() && ext_ap.get("theme").is_none());
-    assert_eq!(live_ap["preset"], "after-effects");
-    assert!(live_ap.get("activeWorkspaceId").is_some() && live_ap.get("workspaceId").is_some() && live_ap.get("theme").is_some());
-    assert_eq!(head_ap["preset"], "after-effects");
-    assert!(head_ap.get("activeWorkspaceId").is_some() && head_ap.get("workspaceId").is_none() && head_ap.get("theme").is_some());
+    // Preset selectors are available only to the extension host.
+    for (op, args) in [
+        ("workspace.applyPreset", json!({"id":"after-effects"})),
+        ("workspace.activate", json!({"id":"fcpx"})),
+        ("keymap.presets", json!({})),
+        ("keymap.setPreset", json!({"id":"after-effects"})),
+        ("keymap.set", json!({"keymap":{"preset":"premiere-pro","bindings":[]}})),
+        ("controls.preset", json!({"name":"flat-square"})),
+    ] {
+        assert!(call_live(cx, op, args.clone()).is_err(), "{op}");
+        assert!(call_headless(&mut headless, op, args).is_err(), "{op}");
+    }
 
     assert!(call_ext(cx, "ext.workspace.reset", json!({ "id": "design" })).is_ok());
     assert!(call_live(cx, "workspace.reset", json!({ "id": "design" })).is_ok());
@@ -4502,6 +4502,11 @@ async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
     assert!(call_live(cx, "theme.schema", json!({})).unwrap().is_array());
 
     // --- 7. chrome.* ---
+    // Give each host the same explicit order before patching visibility.
+    let toolbar = json!({ "order": ["tools", "add", "title"] });
+    call_ext(cx, "ext.chrome.toolbar.set", toolbar.clone()).unwrap();
+    call_live(cx, "chrome.toolbar.set", toolbar.clone()).unwrap();
+    call_headless(&mut headless, "chrome.toolbar.set", toolbar.clone()).unwrap();
     let ext_tb = call_ext(cx, "ext.chrome.toolbar.set", json!({ "hidden": ["share"] })).unwrap();
     let live_tb = call_live(cx, "chrome.toolbar.set", json!({ "hidden": ["share"] })).unwrap();
     let head_tb = call_headless(&mut headless, "chrome.toolbar.set", json!({ "hidden": ["share"] })).unwrap();
@@ -4519,7 +4524,7 @@ async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
     assert_eq!(ext_tbg["hidden"], json!(["share"]));
     assert!(ext_tbg["order"].is_null());
     assert_eq!(live_tbg, head_tbg);
-    assert!(live_tbg["order"].is_array());
+    assert_eq!(live_tbg["order"], toolbar["order"]);
 
     assert!(call_ext(cx, "ext.chrome.panelHeaders", json!({ "panelId": "timeline", "title": "Tracks" })).is_ok());
     let live_ph = call_live(cx, "chrome.panelHeaders.set", json!({ "panelId": "timeline", "title": "Tracks" })).unwrap();
@@ -4557,15 +4562,9 @@ async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
     assert!(head_kg.get("conflicts").is_some());
 
     let ext_kp = call_ext(cx, "ext.keymap.presets", json!({})).unwrap();
-    let live_kp = call_live(cx, "keymap.presets", json!({})).unwrap();
-    let head_kp = call_headless(&mut headless, "keymap.presets", json!({})).unwrap();
     assert!(ext_kp["presets"].is_array() && ext_kp["presets"][0].get("label").is_some());
-    assert!(live_kp.is_array() && live_kp[0].get("label").is_some() && live_kp[0].get("name").is_some());
-    assert!(head_kp.is_array() && head_kp[0].get("name").is_some() && head_kp[0].get("label").is_none());
 
     assert!(call_ext(cx, "ext.keymap.setPreset", json!({ "presetId": "after-effects" })).is_ok());
-    assert!(call_live(cx, "keymap.setPreset", json!({ "id": "after-effects" })).is_ok());
-    assert!(call_headless(&mut headless, "keymap.setPreset", json!({ "id": "after-effects" })).is_ok());
 
     assert!(call_ext(cx, "ext.keymap.bind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
     assert!(call_live(cx, "keymap.bind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
@@ -4580,9 +4579,10 @@ async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
     assert!(call_headless(&mut headless, "keymap.conflicts", json!({})).unwrap().is_array());
 
     // --- 9. controls.* ---
-    let ext_ci = call_ext(cx, "ext.controls.inventory", json!({})).unwrap();
+    let mut ext_ci = call_ext(cx, "ext.controls.inventory", json!({})).unwrap();
     let live_ci = call_live(cx, "controls.inventory", json!({})).unwrap();
     let head_ci = call_headless(&mut headless, "controls.inventory", json!({})).unwrap();
+    assert!(ext_ci.as_object_mut().unwrap().remove("validPresets").is_some());
     assert_eq!(ext_ci, live_ci);
     assert_eq!(live_ci, head_ci);
 
@@ -4602,9 +4602,11 @@ async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
     assert!(call_ext(cx, "ext.controls.setMany", json!({ "styles": { "toolbar.tools": { "radius": 6 } } })).is_ok());
     assert!(call_live(cx, "controls.setMany", json!({ "styles": { "toolbar.tools": { "radius": 6 } } })).is_ok());
     assert!(call_headless(&mut headless, "controls.setMany", json!({ "styles": { "toolbar.tools": { "radius": 6 } } })).is_ok());
+    // Apply the extension-only presets after comparing the three hosts.
+    let ext_ap = call_ext(cx, "ext.workspace.applyPreset", json!({ "presetId": "after-effects" })).unwrap();
+    assert_eq!(ext_ap["preset"], "after-effects");
+    assert!(ext_ap.get("workspaceId").is_some() && ext_ap.get("theme").is_none());
     assert!(call_ext(cx, "ext.controls.preset", json!({ "name": "flat-square" })).is_ok());
-    assert!(call_live(cx, "controls.preset", json!({ "name": "flat-square" })).is_ok());
-    assert!(call_headless(&mut headless, "controls.preset", json!({ "name": "flat-square" })).is_ok());
     let mount_args = json!({
         "target": "chrome.topBar",
         "spec": { "id": "test-btn", "kind": "button", "label": "Hi" },

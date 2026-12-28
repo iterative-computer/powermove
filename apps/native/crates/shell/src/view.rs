@@ -525,9 +525,11 @@ impl Editor {
             return;
         };
         let mod_path = crate::interface_mod::PersistedInterfaceMod::path_for_session(session_path);
-        let Some(persisted) = crate::interface_mod::PersistedInterfaceMod::load(&mod_path) else {
+        let Some(mut persisted) = crate::interface_mod::PersistedInterfaceMod::load(&mod_path)
+        else {
             return;
         };
+        let retired = persisted.retire_editor_preset();
         if let Some(theme_override) = persisted.theme {
             if let Err(err) = crate::theme::set_override(theme_override) {
                 eprintln!("Warning: could not apply persisted theme override: {}", err.0);
@@ -549,7 +551,7 @@ impl Editor {
                 }
             }
         });
-        self.sync_chrome_and_host(keymap_table, false);
+        self.sync_chrome_and_host(keymap_table, retired);
     }
 
     /// Persists the live interface mod bundle beside `session.json` when `session_path` is set.
@@ -644,10 +646,24 @@ impl Editor {
                     if let Ok(bundle) = serde_json::from_value::<crate::interface_mod::PersistedInterfaceMod>(
                         saved["bundle"].clone(),
                     ) {
-                        self.apply_persisted_interface_mod(bundle, None, cx)?;
+                        self.apply_persisted_interface_mod(bundle, cx)?;
                         return Ok(());
                     }
                 }
+            }
+            crate::interface_mod::PREVIOUS_LOOK => {
+                // Only the look comes back; the keys stay as they are now.
+                if enabled && let Some(saved) = self.suspended_mods.get(id) {
+                    let mut bundle: crate::interface_mod::PersistedInterfaceMod =
+                        serde_json::from_value(saved["bundle"].clone())
+                            .map_err(|e| e.to_string())?;
+                    let plane = self.control_plane();
+                    bundle.keymap = Some(crate::keymap::to_value(&plane.keymap));
+                    bundle.suspended_mods = self.suspended_mods.clone();
+                    bundle.suspended_mods.remove(id);
+                    return self.apply_persisted_interface_mod(bundle, cx);
+                }
+                return Ok(());
             }
             "mod.flat-chrome" => {
                 if !enabled {
@@ -746,11 +762,10 @@ impl Editor {
         Ok(())
     }
 
-    /// Applies a persisted/blended interface mod bundle (used by Settings Switch & Onboarding).
-    pub fn apply_persisted_interface_mod(
+    /// Restore a saved interface mod without switching workspaces.
+    fn apply_persisted_interface_mod(
         &mut self,
         bundle: crate::interface_mod::PersistedInterfaceMod,
-        workspace_preset: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         bundle.validate()?;
@@ -774,30 +789,11 @@ impl Editor {
         self.controls = bundle.controls;
         self.suspended_mods = bundle.suspended_mods;
         self.studio_name = bundle.studio_name;
-        if let Some(ws) = workspace_preset {
-            let _ = self.apply_workspace_preset(ws);
-        }
         self.sync_chrome_and_host(keymap_table, true);
         cx.notify();
         Ok(())
     }
 
-    fn apply_workspace_preset(&mut self, preset_id: &str) -> Result<(), String> {
-        let target_id = if preset_id == "default" {
-            crate::workspace::FALLBACK
-        } else {
-            preset_id
-        };
-        if let Some(mut rec) = crate::workspace::preset(target_id)
-            .or_else(|| crate::workspace::named_preset_record(target_id))
-        {
-            if !self.chrome.timeline.is_empty() {
-                rec["chrome"] = serde_json::json!({"timeline": self.chrome.timeline.to_camel_json()});
-            }
-            self.activate_record(rec);
-        }
-        Ok(())
-    }
     /// Shows `text` in the status bar for a moment.
     fn notify_status(&mut self, text: String, cx: &mut Context<Self>) {
         let at = std::time::Instant::now();
@@ -1727,16 +1723,14 @@ impl Editor {
             self.pending.drain(..=i);
             return;
         }
-        if target != self.record {
+        let replaced = self.workspaces.project.as_ref().is_some_and(|p| {
+            self.workspaces.deleted(p) || workspace::kept(p.clone()).as_ref() != Some(p)
+        });
+        if target != self.record || replaced {
             self.pending.clear();
-            if self
-                .workspaces
-                .project
-                .as_ref()
-                .is_some_and(|p| self.workspaces.deleted(p))
-            {
-                // Another window deleted this project's workspace: it moves
-                // to the fallback, and the project keeps that one.
+            if replaced {
+                // Another window deleted this project's workspace, or it was
+                // an editor preset's: the project keeps what stands in for it.
                 self.activate_record(target);
                 return;
             }
@@ -9228,6 +9222,82 @@ mod tests {
             .unwrap();
     }
 
+    /// A project saved on an editor preset's workspace from an earlier
+    /// version opens on Design, and keeps it. The preset's look comes off
+    /// once, with its keys left; Settings can put the look back on.
+    #[gpui::test]
+    fn an_editor_preset_from_an_earlier_version_gives_way_to_powermoves_look(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::interface_mod::{PREVIOUS_LOOK, PersistedInterfaceMod};
+        let mut old = crate::control_plane::EditorControlPlane::default();
+        old.apply_named_preset("premiere-pro").unwrap();
+        let mut stored = serde_json::json!(PersistedInterfaceMod::from_control_plane(&old));
+        stored.as_object_mut().unwrap().remove("presetsRetired");
+        stored["keymap"] = serde_json::json!({"preset": "premiere-pro", "bindings": []});
+        let dir = std::env::temp_dir().join(format!("pm-preset-retired-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("interface-mod.json");
+        std::fs::write(&file, stored.to_string()).unwrap();
+
+        let mut record = workspace::named_preset_record("premiere-pro").unwrap();
+        record["builtin"] = true.into();
+        let kernel = Rc::new(Kernel::default());
+        *kernel.store.borrow_mut() = Rc::new(workspace::Store {
+            records: workspace::seeded(std::slice::from_ref(&record)),
+            current: Some("premiere-pro".into()),
+            project: Some(record.clone()),
+            project_id: Some("p".into()),
+            ..Default::default()
+        });
+        let (stub, session) = (kernel.clone(), dir.join("session.json"));
+        let window = cx.add_window(|_, cx| {
+            let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
+            let mut e = Editor::new(tokens, None, cx);
+            e.integration = Some(Rc::new(Stub(stub)));
+            e.session_path = Some(session);
+            e.hydrate_interface_mod();
+            e
+        });
+        window
+            .update(cx, |v, _, cx| {
+                let stock = pm_design::ThemeOverride::default();
+                assert_eq!(crate::theme::current_override(), stock);
+                assert!(v.controls.is_empty() && v.chrome.panel_headers.is_empty());
+                let q = |v: &Editor| {
+                    let table = crate::keymap::effective(&v.control_plane().keymap);
+                    table.into_iter().find(|b| b.chord == "q").map(|b| b.command)
+                };
+                assert_eq!(q(v).as_deref(), Some("rippleTrimIn"));
+                assert!(PersistedInterfaceMod::load(&file).unwrap().presets_retired);
+
+                v.sync_workspaces(cx);
+                v.sync_workspaces(cx);
+                assert_eq!(v.layout.workspace, "design");
+                assert!(matches!(kernel.writes.borrow().as_slice(), [
+                    workspace::Write::Active { before, after }
+                ] if *before == record && workspace::record_id(after) == Some("design")));
+
+                let card = |v: &Editor| {
+                    let mods = v.interface_mods_fact()["mods"].clone();
+                    mods.as_array().unwrap().iter().any(|m| m["id"] == PREVIOUS_LOOK)
+                };
+                assert!(card(v));
+                v.toggle_interface_mod(PREVIOUS_LOOK, true, cx).unwrap();
+                assert_eq!(crate::theme::current_override(), old.theme);
+                assert_eq!(v.controls, old.controls);
+                assert_eq!(q(v).as_deref(), Some("rippleTrimIn"));
+                assert_eq!(v.layout.workspace, "design");
+                assert!(!card(v), "it is Your interface now");
+                let mut again = PersistedInterfaceMod::load(&file).unwrap();
+                assert!(!again.retire_editor_preset(), "asked for, so it stays");
+                let _ = crate::theme::set_override(stock);
+                let _ = crate::keymap::set_active_keymap(Default::default());
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Acceptance run 24: a new tab (Home until its project opens) shows the
     /// last used workspace, an edited Design with its timeline collapsed. A
     /// layout write it queued then, or one made before the store hears of
@@ -13518,13 +13588,11 @@ mod chrome_rail_tests {
                 assert!(v.workspaces.get(&dup_id).is_none());
                 assert!(v.workspaces.trashed.iter().any(|t| t == &dup_id));
 
-                // 4. Onboarding's named preset must write the whole workspace,
-                // not just the shell's theme and controls.
+                // Restoring a saved mod keeps the active workspace.
                 let before = v.control_plane();
-                v.apply_persisted_interface_mod(Default::default(), Some("after-effects"), cx).unwrap();
+                v.apply_persisted_interface_mod(Default::default(), cx).unwrap();
                 v.sync_workspaces(cx);
-                assert_eq!(v.layout.workspace, "after-effects");
-                assert!(v.layout.full_width_bottom);
+                assert_eq!(v.layout.workspace, before.active_workspace_id);
                 assert_eq!(v.interface_baseline.as_ref().unwrap().plane.active_workspace_id,
                     before.active_workspace_id);
                 assert_eq!(v.workspaces.project.as_ref().unwrap()["density"], "compact");

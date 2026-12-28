@@ -5082,18 +5082,7 @@ pub(crate) fn toggle_interface_mod_live(
     c: &Entity<Controller>, editor: &Entity<Editor>, id: &str, enabled: bool, cx: &mut App,
 ) -> Result<()> {
     if id != "mod.studio" {
-        let preset = id.starts_with("mod.preset.");
-        if preset && !enabled {
-            return toggle_interface_mod_live(c, editor, "mod.studio", false, cx);
-        }
-        if preset && enabled {
-            c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
-        }
         editor.update(cx, |e, cx| e.toggle_interface_mod(id, enabled, cx)).map_err(Error::invalid)?;
-        if preset {
-            let keymap = editor.read(cx).control_plane().keymap;
-            persist_keymap_sync(c, &keymap, cx);
-        }
         c.update(cx, |ctrl, cx| ctrl.sync_shell_after_control_plane(editor, cx));
         return Ok(());
     }
@@ -5680,7 +5669,7 @@ mod interface_mod_revert_tests {
 
     #[::core::prelude::v1::test]
     fn tracks_interface_changes_but_not_editing_or_readonly_ops() {
-        for op in ["layout.movePanel", "workspace.import", "workspace.applyPreset", "workspace.activate", "theme.patch", "chrome.statusBar.set",
+        for op in ["layout.movePanel", "workspace.import", "workspace.activate", "theme.patch", "chrome.statusBar.set",
             "keymap.bind", "panels.replace", "controls.mount", "ext.theme.patch"] {
             assert!(is_interface_mutation(op), "{op}");
         }
