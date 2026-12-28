@@ -118,8 +118,9 @@ impl Renderer {
     }
 
     /// Keep what this frame's neighbours need, while the denoised film is there.
-    /// `floor`: partly covered pixels are finished with the floor behind them.
-    pub(super) fn keep_film_guide(&mut self, denoised: &wgpu::Buffer, floor: bool) {
+    /// `floor`: 1 where partly covered pixels are finished with the floor behind
+    /// them, 2 where the full ones beside them show the light they traced.
+    pub(super) fn keep_film_guide(&mut self, denoised: &wgpu::Buffer, floor: u32) {
         self.film_guide = None;
         let Some(tlas) = self.rt.as_ref().filter(|rt| rt.group.is_some()).and_then(|rt| rt.tlas.as_ref()) else { return };
         if !self.hardware_rt {
@@ -131,7 +132,7 @@ impl Renderer {
         let ortho = self.base.opts[3] & 1;
         let params = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("film guide params"),
-            contents: bytemuck::bytes_of(&GuideParams { dims: [size.0, size.1, u32::from(floor), ortho], view }),
+            contents: bytemuck::bytes_of(&GuideParams { dims: [size.0, size.1, floor, ortho], view }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let kept = self.device.create_buffer(&wgpu::BufferDescriptor {

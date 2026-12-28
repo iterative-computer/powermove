@@ -163,12 +163,21 @@ fn shared_blas_and_displacement_render_in_both_traversal_paths() {
     ];
     let prepared = s.prepare();
     r.set_scene(&s, &prepared);
-    r.hardware_rt = true;
-    r.trace(256, 3, true, 1000000);
-    let native = r.radiance();
-    r.hardware_rt = false;
-    r.trace(256, 3, true, 1000000);
-    let portable = r.radiance();
+    // Along an edge the two may round a ray to either side, and a single one can
+    // be bright. What they truly disagree on is there in every round.
+    let mut mean = |hardware: bool| {
+        r.hardware_rt = hardware;
+        let mut sum = vec![0.; 32 * 32 * 4];
+        for seed in 0..6 {
+            r.set_time_seed(seed);
+            r.trace(256, 3, true, 1000000);
+            for (sum, v) in sum.iter_mut().zip(r.radiance()) {
+                *sum += v / 6.;
+            }
+        }
+        sum
+    };
+    let (native, portable) = (mean(true), mean(false));
     let max = native
         .iter()
         .zip(portable)

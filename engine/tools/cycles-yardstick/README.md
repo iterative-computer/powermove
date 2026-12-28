@@ -44,6 +44,19 @@ when a temporal filter could hide the noise.
   The harness converts both widths and connects the UV tangent explicitly.
   Principled caps the aspect ratio at 10, while Studio's `k=.85` requests 12.33;
   the remaining cap is reported. Negative anisotropy rotates the tangent.
+- **Light between the facets of rough metal was a renderer difference.** Studio
+  returned it as a lobe of its own, spread evenly, which veiled metal seen from
+  low down (a phone's side was up to 25% too bright). It now scales the one
+  reflection, as Cycles does. The two still differ on strongly brushed metal:
+  Cycles takes the loss of an evenly rough one there, and a white metal can come
+  out half as bright as it should. Studio uses the loss of the brush itself.
+- **Lamps are solid to a plain gradient world.** They cast no shadows, so Cycles
+  would aim rays at the world through them while its bounces stop at them, and
+  some of the light behind every softbox would count. The harness turns that
+  sampling off where the world has neither a map nor a sky.
+- **Normals and faces follow the renderer.** A face turns its three normals
+  together, by their blend. Faces of no size, at the poles of a sphere, are left
+  out: Blender lets their empty normal into those beside them.
 - **Glass tint is a mapping difference.** Principled applies the square root of
   Base Color at each interface. Its input is squared for fully transmissive
   Studio glass, whose tint applies at each interface.

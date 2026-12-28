@@ -2926,6 +2926,7 @@ impl Renderer {
             self.ensure_packed_buffer();
             self.ensure_readback_buffer();
         }
+        let light_apart = !use_adaptive && self.draws_light_apart();
         let directional_film = !use_adaptive
             && opaque_native
             && !use_guides
@@ -3005,7 +3006,12 @@ impl Renderer {
             let mut enc = self.device.create_command_encoder(&Default::default());
             // Only the densest tiles use this ceiling. Keep lower tiers
             // unchanged for flat surfaces, textures and ordinary edges.
-            self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 }, use_adaptive);
+            self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 }, use_adaptive, false);
+            self.queue.submit([enc.finish()]);
+        }
+        if light_apart {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            self.encode_guides_native(&mut enc, 128, false, true);
             self.queue.submit([enc.finish()]);
         }
         if self.base.cam_pos[3] > 0.0
@@ -3079,7 +3085,7 @@ impl Renderer {
         self.restore_relief(self.oidn_zc.as_ref().unwrap().output(), self.exposure);
         if self.centred && !use_adaptive {
             let denoised = self.oidn_zc.as_ref().unwrap().output().clone();
-            self.keep_film_guide(&denoised, floor_apart);
+            self.keep_film_guide(&denoised, if floor_apart { 1 + u32::from(light_apart) } else { 0 });
         } else {
             self.film_guide = None;
         }
@@ -3093,7 +3099,7 @@ impl Renderer {
         }
         // Where the guide pass draws the light seen directly it has rays of its
         // own, and stills have many more. This path spends about 16 a pixel.
-        let glow_rays = if use_adaptive || use_guides { 0.0 } else { 16.0 * sample_scale.max(1) as f32 };
+        let glow_rays = if use_adaptive || use_guides || light_apart { 0.0 } else { 16.0 * sample_scale.max(1) as f32 };
         let pack_params = Pack {
             dims: [w, h, 0, 0],
             // Rays spread over the whole filter need no neighbours: see film_jitter().
@@ -3105,9 +3111,12 @@ impl Renderer {
             texture_only: u32::from(texture_only),
             flip_y: u32::from(flip_y),
             // 0 = ordinary filter, 1 = directional emitter footprint,
-            // 2 = residual lens sampling noise on opaque interiors.
+            // 2 = residual lens sampling noise on opaque interiors,
+            // 3 = all but the light seen directly, which has the whole footprint.
             film_mode: if use_guides && self.base.cam_pos[3] > 0.0 {
                 2
+            } else if light_apart {
+                3
             } else {
                 u32::from(directional_film)
             },
@@ -3213,7 +3222,7 @@ fn native_guides_match_mapped_normals_and_instance_tint() {
     r.set_maps(&[255, 128, 255, 255], 1, 1, 1);
     assert!(r.use_native_guides());
     let mut encoder = r.device.create_command_encoder(&Default::default());
-    r.encode_guides_native(&mut encoder, 64, false);
+    r.encode_guides_native(&mut encoder, 64, false, false);
     r.queue.submit([encoder.finish()]);
     let center = (16 * 32 + 16) * 4;
     let diagonal = std::f32::consts::FRAC_1_SQRT_2;
@@ -3299,7 +3308,7 @@ fn reflected_instances_preserve_normal_map_axes() {
             if !imported {
                 assert!(r.use_native_guides());
                 let mut enc = r.device.create_command_encoder(&Default::default());
-                r.encode_guides_native(&mut enc, 64, false);
+                r.encode_guides_native(&mut enc, 64, false, false);
                 r.queue.submit([enc.finish()]);
                 let guide = r.read_f32(&r.gbuf, 32 * 32 * 16);
                 let n = &guide[center..center + 3];

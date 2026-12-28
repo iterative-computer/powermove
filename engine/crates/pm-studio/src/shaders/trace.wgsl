@@ -402,6 +402,10 @@ fn inv_neutral_trace(y0: vec3f) -> vec3f {
 // The other films have rays enough.
 const FLOOR_MOST = 4.;
 fn floor_apart() -> bool { return mode() == 3u && P.backdrop.w >= 0.5; }
+// As draws_light_apart() in gpu.rs has it.
+fn glow_drawn_apart() -> bool {
+  return floor_apart() && opaque_native && !native_guides() && P.cam_pos.w <= 0. && exposure_moments == 1u;
+}
 
 // Older WebGPU hosts keep the original 16-byte emission allocation. Rust
 // additionally keeps RGB second moments/edge flags and a 1024-entry film CDF.
@@ -2479,13 +2483,15 @@ fn fabric_fit(m:Material) -> vec4f {
 // The visible strand: its smooth normal, its flat side, and how far the round
 // surface stands above that side. Packed, since every path carries it.
 var<private> strand: vec3u;
+// In place of that height: no strand, but a smooth surface settled in the same way.
+const TURNED_AWAY = 1u;
 fn on_strand(m:Material) -> bool {
   return cap_on(2048u) && path_depth == 0u && (u32(m.policy.y) & NATIVE_FIBER) != 0u;
 }
 // Cloth keeps its smooth normal for the sheen and the matte layer, as Cycles
 // does. Only the mirror layer needs the one settled by strand_normal().
 fn cloth_normal(m:Material, n:vec3f) -> vec3f {
-  if (!on_strand(m)) { return n; }
+  if (!on_strand(m) && (path_depth != 0u || strand.z != TURNED_AWAY)) { return n; }
   return oct_decode(unpack2x16snorm(strand.x));
 }
 // A strand has few sides, and light from behind it would stop at the flat side
@@ -3000,23 +3006,6 @@ fn brushed_albedo(m:Material, ax:vec2f, dir:vec3f, escape:f32) -> f32 {
   return escape * fresnel_dielectric_base(m, saturate(cosine));
 }
 
-fn brushed_diffuse_weight(m:Material, ax:vec2f, view:vec3f, light:vec3f,
-                          escape:vec2f, average:f32) -> f32 {
-  // Match Cycles Principled BSDF view-side layering weight on brushed dielectrics.
-  let outgoing = brushed_albedo(m, ax, view, escape.x);
-  return 1. - outgoing;
-}
-
-// Reciprocal Kulla-Conty lobe. The cosine-weighted mean of the same
-// directional loss normalizes the lobe. Favg accounts for absorption
-// between microfacet reflections. Thin film needs separate integrals.
-fn ggx_multiscatter(m:Material, nl:f32, average:f32, loss:vec2f)->vec3f {
-  let favg=m.base.xyz+(vec3f(1.)-m.base.xyz)/21.;
-  let color=favg*favg*average/max(vec3f(1.)-favg*(1.-average),vec3f(1e-6));
-  let shape=loss.x*loss.y/max(1.-average,1e-6);
-  return color*(m.base.w*shape*nl/PI);
-}
-
 // BEGIN SHEEN ENERGY LUT (generate_sheen_lut.py, 128x128 Gauss-Legendre)
 const SHEEN_ENERGY = array<f32,256>(
   1.58544378, 1.44953501, 1.27984080, 1.09674696, 0.91376993, 0.73948240, 0.57963187, 0.43805803, 0.31710102, 0.21779212, 0.13996593, 0.08236696, 0.04279038, 0.01827632, 0.00536232, 0.00038697,
@@ -3122,40 +3111,6 @@ fn sheen_exit_energy(m:Material, nv:f32) -> f32 {
   return (1. - fit.w)*charlie + fit.z;
 }
 
-// Successive reflections in parallel grooves retain the component of
-// propagation along the grooves (the narrow slope axis). Fade the model
-// out near the mirror limit and bound its sharpness at full anisotropy.
-fn brush_correlation(m:Material) -> f32 {
-  return .95 * smoothstep(.05, .25, m.spec.x) * saturate(abs(m.extra.w));
-}
-
-// Symmetric Poisson kernel for the projected disk. Both directions point
-// away from the hit, so the peak is at v + l = 0. The fitted even factors
-// normalize the kernel against the directional loss on each side.
-fn brush_kernel(rho:f32, vl:vec2f, scale:vec4f) -> f32 {
-  let q = vl * vl;
-  let norm = scale.x + scale.y*q + scale.z*q*q + scale.w*q*q*q*q;
-  let width = (1. - rho) * (1. - rho);
-  let offset = 2. * rho * (vl.x + vl.y);
-  let den = width * (width + 4. * rho * (1. + vl.x*vl.y)) + offset*offset;
-  return norm.x * norm.y * (1. - rho*rho) / den;
-}
-
-// Multiple reflections also retain some direction across the grooves.
-// Approximate the first angular moment of a Smith GGX height walk with
-// two linear ramps in the wider slope. Fade to the isotropic model as
-// the axes become indistinguishable. The correction is reciprocal and
-// nonnegative. Its odd part integrates to zero by reflection symmetry
-// across the narrow axis, so it leaves the furnace integral unchanged.
-fn brush_cross_factor(k:f32, ax:vec2f, v:vec2f, l:vec2f) -> f32 {
-  let width = max(ax.x, ax.y);
-  let polished = 1.2 - 3.5 * width;
-  let rough = abs(k) * min(0.8, 1.2 * (width - 0.65));
-  let weight = smoothstep(0., 0.25, abs(k)) * saturate(max(polished, rough));
-  let across = select(v.y * l.y, v.x * l.x, k > 0.);
-  return max(0., 1. - weight * across);
-}
-
 // Only the first GGX reflection is traced by metal photons. The coating,
 // diffuse substrate, sheen and recovered multiple scattering still need
 // both ordinary light sampling and the matching BSDF-hit estimate.
@@ -3164,12 +3119,21 @@ var<private> photon_lighting: bool = false;
 // path: what the last matte surface does with it beyond scattering it evenly.
 var<private> photon_owed: vec3f = vec3f(1.);
 
-fn isotropic_multiple_scattering(m: Material, nv: f32, nl: f32) -> vec3f {
+// What reflects between the facets of a rough metal before it leaves, in shares
+// of what leaves at once. Like Cycles, let it follow the one reflection: spread
+// evenly instead it veils whatever is seen from low down.
+// escape: how much of the light seen from this angle leaves at once, and from all.
+fn recovered(m: Material, escape: f32, average: f32) -> vec3f {
+  let favg = m.base.xyz + (vec3f(1.) - m.base.xyz) / 21.;
+  return favg * average / max(vec3f(1.) - favg * (1. - average), vec3f(1e-6)) * (1. / max(escape, 1e-3) - 1.);
+}
+fn recovered_evenly(m: Material, nv: f32) -> vec3f {
   let q = clamp(m.spec.x, 0., 1.) * 15.;
   let index = u32(floor(q));
-  let average = mix(GGX_ENERGY_AVG[index], GGX_ENERGY_AVG[min(index + 1u, 15u)], fract(q));
-  let loss = vec2f(1. - ggx_energy(m.spec.x, nv), 1. - ggx_energy(m.spec.x, nl));
-  return ggx_multiscatter(m, nl, average, loss);
+  return recovered(m, ggx_energy(m.spec.x, nv), mix(GGX_ENERGY_AVG[index], GGX_ENERGY_AVG[min(index + 1u, 15u)], fract(q)));
+}
+fn metal_fresnel(m: Material, vh: f32) -> vec3f {
+  return m.base.w * (m.base.xyz + (vec3f(1.) - m.base.xyz) * pow(1. - saturate(vh), 5.));
 }
 
 // The single bare GGX lobe uses one distribution for both estimates.
@@ -3187,7 +3151,7 @@ fn polished_response(m: Material, n: vec3f, v: vec3f, l: vec3f) -> vec4f {
   let ndf_factor = a * a / (4. * PI * nv * denom * denom);
   var f = thin_film(m, max(dot(v, h), 0.)) * (ndf_factor * smith_g2(nv, nl, a));
   if (m.layers.y <= 0.) {
-    f += isotropic_multiple_scattering(m, nv, nl);
+    f += metal_fresnel(m, dot(v, h)) * recovered_evenly(m, nv) * (ndf_factor * smith_g2(nv, nl, a));
   }
   return vec4f(f, ndf_factor * smith_g1(nv, a)) * sampling_lobes.y;
 }
@@ -3304,42 +3268,6 @@ fn sheen(m: Material, n: vec3f, v: vec3f, l: vec3f, nh: f32, nl: f32, nv: f32) -
   return fiber + (1. - fit.w)*charlie;
 }
 
-// A VNDF sample alone can almost never reach the broad multiple-scatter
-// lobe of a strongly brushed conductor. Reserve part of the same specular
-// sample for it. These estimates affect variance only: both proposals use
-// the complete BRDF and the same mixture PDF, including emitter MIS.
-fn aniso_broad_probability(m:Material, nv:f32) -> f32 {
-  if (m.base.w <= 0. || m.layers.y > 0.) { return 0.; }
-  let ax = aniso_alpha(m.spec.x * m.spec.x, m.extra.w);
-  let spread = 0.5 * dot(ax, ax);
-  let tint = max(m.base.x, max(m.base.y, m.base.z));
-  let rough = 0.75 * spread / (spread + 0.5);
-  let grazing = 0.125 * spread / (spread + nv * nv);
-  return saturate(m.base.w * (tint + (1. - tint)/21.)) * (rough + grazing);
-}
-
-// For a strong brush, sample across the narrow slope axis y with a
-// truncated density proportional to 1 / (scale + abs(view.y + light.y))².
-// Then sample the projected disk chord uniformly along the other axis.
-fn brush_strip(v:f32, rho:f32) -> vec3f {
-  let scale = (1. - rho) * sqrt(max(1. - rho*(2. - rho)*v*v, 1e-6));
-  let ends = vec2f(-1., 1.) + v;
-  return vec3f(ends / (abs(ends) + scale), scale);
-}
-
-fn brush_dir(m:Material, n:vec3f, v:vec3f, rho:f32, u:vec2f) -> vec3f {
-  let frame = aniso_frame(n);
-  let narrow = select(frame[0], frame[1], m.extra.w > 0.);
-  let wide = select(frame[1], frame[0], m.extra.w > 0.);
-  let view = dot(narrow, v);
-  let strip = brush_strip(view, rho);
-  let t = mix(strip.x, strip.y, u.x);
-  let y = clamp(strip.z*t / (1. - abs(t)) - view, -1., 1.);
-  let r2 = max(1. - y*y, 0.);
-  let x = (2.*u.y - 1.) * sqrt(r2);
-  return x*wide + y*narrow + sqrt(max(0., r2 - x*x))*n;
-}
-
 fn pdf_reflect(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> f32 {
   if(thin_leaf(m)){return sampling_lobes.x*abs(dot(n,l))/PI * select(0.35,0.65,dot(n,l)>=0.);}
   if(is_hair(m)){return eval_hair_pdf(m, n, v, l).pdf;}
@@ -3364,21 +3292,6 @@ fn pdf_reflect(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> f32 {
     let vl = transpose(fr) * v;
     let hl = transpose(fr) * h;
     sp = aniso_g1(vl, ax) * aniso_d(hl, ax) / (4.0 * max(vl.z, 1e-4));
-    let broad = aniso_broad_probability(m, nv);
-    if (broad > 0.) {
-      let rho = brush_correlation(m);
-      let narrow = select(fr[0], fr[1], m.extra.w > 0.);
-      let vy = select(vl.x, vl.y, m.extra.w > 0.);
-      let ly = dot(l, narrow);
-      let strip = brush_strip(vy, rho);
-      let dist = abs(vy + ly) + strip.z;
-      let strip_pdf = 0.5 * nl * strip.z * inverseSqrt(max(1. - ly*ly, 1e-8)) /
-                      ((strip.y - strip.x) * dist*dist);
-      // Outside the strip proposal, interpolate between uniform (smooth
-      // metals lose most near grazing) and cosine (rough metals).
-      let broad_pdf = mix(0.5, nl, saturate(2. * a)) / PI;
-      sp = mix(sp, mix(broad_pdf, strip_pdf, rho), broad);
-    }
   }
   if (!lit) { sp = 0.; }
   let diff_pdf = select(sampling_lobes.x * w.diff * guide_diffuse_pdf(guide_pos, soft, l, max(soft_nl, 0.)), 0.0, m.emit.w > 0.0);
@@ -3442,35 +3355,17 @@ fn eval_reflect_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> Refl
     let dg = d_aniso / (1. + lambda_v + lambda_l);
     spec = F * dg / (4.0 * nv);
     sp = (d_aniso / (1.0 + lambda_v)) / (4.0 * max(view.z, 1e-4));
-    let broad = aniso_broad_probability(m, nv);
-    if (broad > 0.) {
-      let rho = brush_correlation(m);
-      let vy = select(view.x, view.y, m.extra.w > 0.);
-      let ly = select(light.x, light.y, m.extra.w > 0.);
-      let strip = brush_strip(vy, rho);
-      let dist = abs(vy + ly) + strip.z;
-      let strip_pdf = 0.5 * nl * strip.z * inverseSqrt(max(1. - ly * ly, 1e-8)) /
-                      ((strip.y - strip.x) * dist * dist);
-      let broad_pdf = mix(0.5, nl, saturate(2. * a)) / PI;
-      sp = mix(sp, mix(broad_pdf, strip_pdf, rho), broad);
-    }
     if (recover || blend > 0.) {
       let q_fit = saturate(vec2f(m.spec.x, abs(m.extra.w))) * vec2f(10., 5.);
       let p_fit = min(vec2u(q_fit), vec2u(9u, 4u));
       let f_fit = q_fit - vec2f(p_fit);
       let i_fit = p_fit.x * 6u + p_fit.y;
-      let loss = vec2f(aniso_loss_at(i_fit, f_fit, view.xy * ax, lambda_v, m.extra.w < 0.),
-                       aniso_loss_at(i_fit, f_fit, light.xy * ax, lambda_l, m.extra.w < 0.));
+      let loss = aniso_loss_at(i_fit, f_fit, view.xy * ax, lambda_v, m.extra.w < 0.);
       let c2_fit = aniso_loss_col(i_fit, f_fit, 2u);
       let mean_loss = c2_fit.z + c2_fit.w * dot(ax, ax);
-      if (recover) {
-        let narrow = select(vec2f(view.x, light.x), vec2f(view.y, light.y), m.extra.w > 0.);
-        let angular = brush_kernel(brush_correlation(m), narrow, aniso_loss_col(i_fit, f_fit, 3u));
-        let across = brush_cross_factor(m.extra.w, ax, view.xy, light.xy);
-        multi = ggx_multiscatter(m, nl, 1. - mean_loss, loss) * (angular * across);
-      }
+      if (recover) { multi = metal_fresnel(m, vh) * recovered(m, 1. - loss, 1. - mean_loss) * (dg / (4. * nv)); }
       if (blend > 0.) {
-        let weight = brushed_diffuse_weight(m, ax, view, light, 1. - loss, 1. - mean_loss);
+        let weight = 1. - brushed_albedo(m, ax, view, 1. - loss);
         diffuse_weight = mix(diffuse_weight, weight, blend);
       }
     }
@@ -3483,7 +3378,7 @@ fn eval_reflect_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> Refl
     spec = F * (d_iso * g2_over_4nv);
     sp = (0.5 * d_iso) / (nv + sv);
     if (recover) {
-      multi = isotropic_multiple_scattering(m, nv, nl);
+      multi = metal_fresnel(m, vh) * recovered_evenly(m, nv) * (d_iso * g2_over_4nv);
     }
   }
   if (!lit) { spec = vec3f(0.); multi = vec3f(0.); sp = 0.; }
@@ -4379,21 +4274,7 @@ fn hit_object(h:Hit)->u32 {
 // Keep perturbed/smooth normals from reflecting rays below the geometric face
 // (matching Cycles' ensure_valid_reflection), eliminating grazing dark fringes.
 fn ensure_valid_reflection(ng: vec3f, v: vec3f, n: vec3f) -> vec3f {
-  let nv = dot(n, v);
-  let ngv = dot(ng, v);
-  if (ngv <= 1e-6) { return select(n, ng, nv <= 0.); }
-  let threshold = min(0.9 * ngv, 0.01);
-  if (nv > 0.) {
-    let r = 2. * nv * n - v;
-    if (dot(ng, r) >= threshold) { return n; }
-  }
-  let r_raw = select(reflect(-v, ng), 2. * nv * n - v, nv > 0.);
-  let r_tan = r_raw - dot(ng, r_raw) * ng;
-  let t2 = dot(r_tan, r_tan);
-  if (t2 <= 1e-12) { return ng; }
-  let r_new = r_tan * (sqrt(max(1. - threshold * threshold, 0.)) * inverseSqrt(t2)) + ng * threshold;
-  let fixed = v + r_new;
-  return select(ng, safe_normalize(fixed), dot(fixed, fixed) > 1e-12);
+  return strand_normal(ng, v, n);
 }
 
 // Cycles' own form of the same limit, for fabric: a strand has few sides, so
@@ -5015,8 +4896,16 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
       strand_nv = dot(n, -rd) * facing;
     }
     n = strand_normal(ng, -rd * facing, n);
-  } else if (dot(n, -rd) * facing <= 0.) { n = ng; }
-  if (spec_on(134217728u) && dot(coat_normal, -rd) * facing <= 0.) { coat_normal = ng; }
+  } else {
+    let settled = strand_normal(ng, -rd * facing, n);
+    if (path_depth == 0u) {
+      strand = select(vec3u(0u), vec3u(pack2x16snorm(oct_encode(n * facing)), 0u, TURNED_AWAY), any(settled != n));
+    }
+    if (dot(n, -rd) * facing <= 0.) { n = settled; }
+  }
+  if (spec_on(134217728u) && (m.spec.y > 0. || dot(coat_normal, -rd) * facing <= 0.)) {
+    coat_normal = strand_normal(ng, -rd * facing, coat_normal);
+  }
   m.spec.x = max(m.spec.x, 0.002);
   if(!is_imported){spec_color.w=m.spec.x;}
   m.maps=spec_color;
@@ -5354,16 +5243,6 @@ fn lobe_try(n: vec3f, v: vec3f, m: Material, w: Lobes, k: u32) -> vec3f {
     return reflect(-v, tb * sample_vndf(transpose(tb) * v, m.spec.z * m.spec.z, u));
   }
   if (pick < w.coat + w.spec) {
-    let within = pick - w.coat;
-    var broad = 0.;
-    if (spec_on(262144u) && m.extra.w != 0.) { broad = w.spec * aniso_broad_probability(m, dot(n, v)); }
-    if (within < broad) {
-      let rho = brush_correlation(m);
-      let strip = rho * broad;
-      if (within < strip) { return brush_dir(m, n, v, rho, u); }
-      let cosine = within - strip < (broad - strip) * saturate(2. * m.spec.x * m.spec.x);
-      return cosine_dir(n, vec2f(select(1. - u.x * u.x, u.x, cosine), u.y));
-    }
     return reflect(-v, interface_normal(m, n, v, m.spec.x * m.spec.x, u));
   }
   if (w.fiber > 0. && pick < w.coat + w.spec + w.fiber) { return microfiber_dir(fabric_fit(m), cloth_normal(m, n), v, u); }
@@ -6650,7 +6529,7 @@ fn path_core(px: vec2f)->Sample {
     // darkness with a few white dots.
     let in_view = mode() == 2u && view_blur < 0.1 && b <= 3u;
     // Dark strands bounce little light, so an export decides after the first.
-    let dim_cloth = mode() == 3u && b == 1u && strand.x != 0u;
+    let dim_cloth = mode() == 3u && b == 1u && strand.x != 0u && strand.z != TURNED_AWAY;
     // A stored floor keeps its grain in place, so its points decide alone. So
     // do strands: neighbours seldom see the same one.
     let together = mode() == 3u && b >= 2u && view_blur >= .1 && !floor_solve && !is_hair(m);
@@ -6832,24 +6711,7 @@ fn path_core(px: vec2f)->Sample {
       if(sampling_lobes.y<=0.){break;}
       used.y++;
       let u_spec = select(select(rnd2(), camera_direction(2u), use_qmc), light_uv_stratum(0x591558edu ^ P.dims.z), split_glint);
-      var broad = 0.;
-      if (spec_on(262144u) && m.extra.w != 0.) {
-        broad = w.spec * aniso_broad_probability(m, dot(n, v));
-      }
-      let within_spec = r * wr - w.coat;
-      if (broad > 0. && within_spec < broad) {
-        let rho = brush_correlation(m);
-        let strip = rho * broad;
-        if (within_spec < strip) {
-          l = brush_dir(m, n, v, rho, u_spec);
-        } else {
-          let cosine = within_spec - strip < (broad - strip) * saturate(2. * m.spec.x * m.spec.x);
-          let radial = select(1. - u_spec.x * u_spec.x, u_spec.x, cosine);
-          l = cosine_dir(n, vec2f(radial, u_spec.y));
-        }
-      } else {
-        l = reflect(-v, interface_normal(m, n, v, m.spec.x * m.spec.x, u_spec));
-      }
+      l = reflect(-v, interface_normal(m, n, v, m.spec.x * m.spec.x, u_spec));
       view_blur = max(view_blur, m.spec.x);
     } else if (w.fiber > 0. && r < (w.coat + w.spec + w.fiber) / wr) {
       if (sampling_lobes.x <= 0.) { break; }
@@ -7392,7 +7254,9 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       mixed=mixed || smp.object!=first_object;
     }
     if (mode() == 3u && opaque_native && place < 16u) {
-      let light = dot(smp.emit, vec3f(.2126, .7152, .0722));
+      // Before a stored floor the guide pass draws what glows. What lies along
+      // an outline goes by its own place there: see finish_floor().
+      let light = dot(select(smp.emit, smp.radiance, glow_drawn_apart()), vec3f(.2126, .7152, .0722));
       footprint += PIXEL_OFFSETS[place & 15u] * light;
       footprint_light += light;
     }
@@ -7411,7 +7275,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     // An outline against a plain backdrop is as even as the count of rays that
     // drew it, and few pixels hold one. Out of focus there are many, all soft.
     if (smp.object == 0u) { misses++; }
-    if (floor_apart() && misses > 0u && misses <= i && blur_sum <= blur_n) { total_samples = max(total_samples, 24u); }
+    if (floor_apart() && misses > 0u && misses <= i && blur_sum <= blur_n) { total_samples = max(total_samples, 48u); }
     if (i == 0u && object == 0u) { nd = vec4f(smp.normal,smp.depth); }
     if (smp.object != 0u && (object == 0u || smp.depth < nd.w)) { nd = vec4f(smp.normal,smp.depth); object = smp.object; }
     i++;
@@ -7455,7 +7319,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     if (opaque_native && film_data()) {
       let light = footprint_light;
       var transfer = vec4f(0.);
-      if (light > 1e-8 && (total_samples <= 16u || refine > 0u)) { transfer = footprint / light; }
+      if (light > 1e-8 && (total_samples <= 16u || refine > 0u || glow_drawn_apart())) { transfer = footprint / light; }
       if (light > 1e-8 || shutter.steps == 0u) { ebuf[w*h+idx] = transfer; }
     }
     var prev_steps = f32(shutter.steps);

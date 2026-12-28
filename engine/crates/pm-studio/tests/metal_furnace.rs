@@ -195,13 +195,13 @@ fn colored_brush_absorbs_energy_between_reflections() {
     let mut scene = furnace();
     let mut r = Renderer::new(16, 16).expect("GPU");
     scene.materials[0].base = v3(0.92, 0.54, 0.17);
-    // Independent 256×512 projected GGX slope quadrature with Schlick
-    // single scattering and Favg² Eavg / (1 - Favg (1 - Eavg)) times the
-    // missing white energy. Eavg integrates over the incident hemisphere.
+    // Independent integrals of one Smith GGX reflection with Schlick's Fresnel,
+    // over two million visible normals each, times what Cycles scales it by:
+    // 1 + Fms (1 - E) / E, with Fms = Favg Eavg / (1 - Favg (1 - Eavg)).
     for (rough, k, mu, angle, target) in [
-        (0.539, 0.935, 0.076, 97., [0.93623, 0.68192, 0.49780]),
-        (0.784, -0.75, 0.32, 43., [0.87927, 0.43664, 0.13109]),
-        (0.921, 0.867, 0.58, 165., [0.83136, 0.34167, 0.08610]),
+        (0.539, 0.935, 0.076, 97., [0.94407, 0.70690, 0.51324]),
+        (0.784, -0.75, 0.32, 43., [0.87855, 0.43482, 0.13014]),
+        (0.921, 0.867, 0.58, 165., [0.82954, 0.33760, 0.08407]),
     ] {
         scene.materials[0].roughness = rough;
         scene.materials[0].anisotropy = k;
@@ -218,47 +218,62 @@ fn colored_brush_absorbs_energy_between_reflections() {
 }
 
 #[test]
-fn swapping_eye_and_sun_preserves_brushed_metal_brdf() {
+fn light_that_bounces_between_facets_follows_the_reflection() {
+    // Spread evenly over every direction instead, it veils metal seen from low
+    // down: the side of a phone came out a quarter brighter than in Cycles.
     let mut scene = furnace();
     scene.world.hdri = None;
-    scene.materials[0] = Material::metal(v3(0.92, 0.54, 0.17), 0.784);
-    scene.materials[0].anisotropy = -0.75;
     let mut r = Renderer::new(16, 16).expect("GPU");
-    let mut brdf = |eye: Vec3, sun: Vec3| {
-        scene.camera = Camera::lens(eye, Vec3::ZERO, 24000., 0.);
+    // The formula of the test above for one pair of directions, by itself.
+    for (rough, k, eye, sun, target) in [
+        (0.34, 0., (0.06, 90.), (0.29, 150.), [0.04127, 0.02339, 0.00712]),
+        (0.34, 0., (0.20, 0.), (0.60, 120.), [0.02615, 0.01485, 0.00467]),
+        (0.784, -0.75, (0.14, 90.), (0.625, 125.), [0.12103, 0.06492, 0.01923]),
+    ] {
+        scene.materials[0] = Material::metal(v3(0.92, 0.54, 0.17), rough);
+        scene.materials[0].anisotropy = k;
+        scene.camera = Camera::lens(direction(eye.0, eye.1), Vec3::ZERO, 24000., 0.);
+        let sun = direction(sun.0, sun.1);
         scene.extra_lights = vec![GpuLight::sun(sun, 0.003, Vec3::splat(10000.))];
-        // Common incident power cancels. Remove the projected area factor.
-        trace_rgb(&mut r, &scene).map(|value| value / f64::from(sun.y))
-    };
-    let a = direction(0.14, 90.);
-    let b = direction(0.625, 125.);
-    let forward = brdf(a, b);
-    let reverse = brdf(b, a);
-    for c in 0..3 {
-        assert!(
-            forward[c] > 0. && (forward[c] - reverse[c]).abs() < 0.01 * forward[c],
-            "forward {forward:?}, reverse {reverse:?}"
-        );
+        let power = std::f64::consts::PI * 0.003 * 0.003 * 10000. * f64::from(sun.y);
+        let brdf = trace_rgb(&mut r, &scene).map(|value| value / power);
+        eprintln!("r={rough} k={k} got {brdf:?} vs {target:?}");
+        for c in 0..3 {
+            assert!((brdf[c] - target[c]).abs() < 0.02 * target[c], "r={rough} k={k} {brdf:?} vs {target:?}");
+        }
     }
 }
 
 #[test]
-fn multiple_reflections_retain_direction_across_the_brush() {
-    // Integrating the 1 + Z sky measures the first moment of the
-    // reflected direction. Negative anisotropy places the broad slope
-    // on Z. Reference means use 2^20 independent height-correlated
-    // Smith GGX random walks per view, including all scattering orders.
-    let mut scene = gradient_furnace();
-    let mut r = Renderer::new(16, 16).expect("GPU");
-    for (rough, k, cosine, expected) in [
-        (0.23, -0.70, 0.20, 0.14882),
-        (0.30, -0.85, 0.10, 0.36173),
-        (0.90, -0.85, 0.25, 1.17765),
-    ] {
-        let mean = reflected(&mut r, &mut scene, rough, k, cosine, v3(0., 0., 1.));
-        eprintln!("across grooves r={rough} k={k} got {mean} vs {expected}");
-        assert!((mean - expected).abs() < 0.024, "{mean} vs {expected}");
+fn a_surface_smoothed_past_the_horizon_has_no_seam() {
+    // The flat end of a pencil shares its rim with the round side, and there its
+    // smooth normal turns away from the eye. Going over to the flat face's own
+    // drew a crescent on it, and a dark arc where only the coat did.
+    let mut scene = furnace();
+    let mesh = &mut scene.objects[0].mesh;
+    for (normal, at) in mesh.normals.iter_mut().zip(&mesh.positions) {
+        if at.x > 0. { *normal = v3(1., 0.02, 0.).normalize(); }
     }
+    // Light from above, so that every tilt of the matte layer shows.
+    let map = scene.world.hdri.as_mut().unwrap();
+    for (i, pixel) in map.pixels.iter_mut().enumerate() {
+        *pixel = Vec3::splat([2., 1., 0.3, 0.1][i / 8]);
+    }
+    scene.materials[0] = Material { specular: 1., coat: 0.6, coat_roughness: 0.04, ..Material::dielectric(Vec3::splat(0.9), 0.32) };
+    scene.camera = Camera::lens(v3(-8., 6., 0.), Vec3::ZERO, 220., 0.);
+    let mut r = Renderer::new(64, 64).expect("GPU");
+    r.set_scene(&scene, &scene.prepare());
+    r.caustics = false;
+    r.trace(1024, 4, true, 1_000_000);
+    let image = r.linear_beauty();
+    // The view is along the tilt: every row has one normal.
+    let rows: Vec<f32> = image.chunks_exact(64 * 4)
+        .filter(|row| row.chunks_exact(4).all(|p| p[3] >= 1.))
+        .map(|row| row.chunks_exact(4).map(|p| p[1]).sum::<f32>() / 64.).collect();
+    assert!(rows.len() > 30, "only {} rows are full", rows.len());
+    let bend = rows.windows(3).map(|r| (r[0] + r[2] - 2. * r[1]).abs() / r[1]).fold(0., f32::max);
+    eprintln!("{} rows, sharpest bend {bend:.4}: {rows:.3?}", rows.len());
+    assert!(bend < 0.04, "the shading jumps by {:.1}% from one row to the next", bend * 100.);
 }
 
 fn upright_metal() -> Scene {

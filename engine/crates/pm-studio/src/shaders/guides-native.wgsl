@@ -188,6 +188,8 @@ fn guide_surface(hit: Hit, rd: vec3f, blur: f32) -> GuideSurface {
 }
 
 const LUMA = vec3f(0.2126, 0.7152, 0.0722);
+// Draw only the light seen directly, for a film whose tracer kept all else.
+override light_only = false;
 const RIM_COUNT = 256u;
 const OUTLINE_COUNT = 128u;
 
@@ -344,6 +346,24 @@ fn guides_native(
     }
   }
 
+  if (light_only) {
+    ebuf[idx] = vec4f(emit_sum / f32(taken) * P.env_zenith.w, ebuf[idx].w);
+    // And how much of the pixel anything covers under the whole footprint: see
+    // finish_floor() in oidn-pack.wgsl.
+    if ((atomicLoad(&wg_outline) & 3u) == 3u) {
+      for (; taken < OUTLINE_COUNT; taken++) {
+        let ray = guide_ray(idx, taken, vec2f(gid.xy), has_film);
+        let hit = trace_primary(ray[0], ray[1]);
+        if (hit.tri >= 0 && hit.t <= floor_t(ray[0], ray[1])) { hits += 1.; }
+      }
+    }
+    if (has_film) {
+      let shares = select(ebuf[w * h + idx], vec4f(0.), P.caustic.w > 0.);
+      // A tenth keeps the bits those of an ordinary number.
+      ebuf[w * h + idx] = vec4f(bitcast<f32>(pack2x16unorm(shares.xy + .1)), bitcast<f32>(pack2x16unorm(shares.zw + .1)), 0., hits / f32(taken));
+    }
+    return;
+  }
   // Focused emission stays exact. A large lens footprint can cross many
   // texels, so send the noisy out-of-focus portion through the HDR filter.
   let inv_n = 1.0 / f32(taken);

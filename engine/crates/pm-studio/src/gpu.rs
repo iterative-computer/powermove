@@ -322,7 +322,7 @@ struct Rt {
     /// Without and with lamps in mirrors (`SPEC2_MIRRORS`).
     opaque_native: [Option<wgpu::ComputePipeline>; 2],
     #[cfg(all(feature = "oidn", target_os = "macos"))]
-    guides_native: Option<wgpu::ComputePipeline>,
+    guides_native: [Option<wgpu::ComputePipeline>; 2],
     aovs_src: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
     aovs: std::collections::HashMap<Option<u32>, wgpu::ComputePipeline>,
     resampled_src: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
@@ -1553,9 +1553,9 @@ mod native_shadow_tests {
             module: &rt.module,
             entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions {
-                // The scenes here have no mirrors. Unused code for them may
-                // still round an edge ray the other way.
-                constants: &[("opaque_native", 1.0), ("cap_mask2", f64::from(!SPEC2_MIRRORS))],
+                // The scenes here have no mirrors and nothing guides their paths.
+                // Unused code for those may still round a ray the other way.
+                constants: &[("opaque_native", 1.0), ("cap_mask2", f64::from(!(SPEC2_MIRRORS | SPEC2_PATH_GUIDING)))],
                 ..Default::default()
             },
             cache: None,
@@ -2859,7 +2859,7 @@ impl Renderer {
                 floor_cache: None,
                 layout, module, pl, trace: None, trace_specialized: std::collections::HashMap::new(), aniso_split: None, opaque_native: [None, None],
                 #[cfg(all(feature = "oidn", target_os = "macos"))]
-                guides_native: None,
+                guides_native: [None, None],
                 aovs_src: None, aovs: std::collections::HashMap::new(), resampled_src: None, resampled: Default::default(),
                 photons: Default::default(), group: None, tlas: None, blas: Vec::new(), parts: Vec::new(), instance_geometry: Vec::new(),
             }
@@ -5232,6 +5232,14 @@ impl Renderer {
             && self.light_count >= 3
     }
 
+    /// A lit screen or key is as sharp as the rays that drew it, for nothing
+    /// cleans light seen directly. An export traces few to a pixel. Ones that
+    /// only look cost next to nothing, so it draws that light with many.
+    fn draws_light_apart(&self) -> bool {
+        cfg!(all(feature = "oidn", target_os = "macos")) && self.can_trace_opaque_native()
+            && !self.use_native_guides() && self.base.cam_pos[3] <= 0. && self.moment.is_none()
+    }
+
     fn ensure_rt_trace(&mut self) {
         let Some(rt) = self.rt.as_mut() else { return };
         if rt.trace.is_none() {
@@ -5583,11 +5591,12 @@ impl Renderer {
     #[cfg(all(feature = "oidn", target_os = "macos"))]
     /// `has_glow`: the traced film already holds the light of blurred lamps, as
     /// adaptive tracing leaves it, so only the sharp part is taken from here.
-    pub(super) fn encode_guides_native(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32, has_glow: bool) {
+    /// `light_only`: draw nothing but the light seen directly.
+    pub(super) fn encode_guides_native(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32, has_glow: bool, light_only: bool) {
         if self.rt.is_none() { return; }
         {
             let rt = self.rt.as_mut().unwrap();
-            if rt.guides_native.is_none() {
+            if rt.guides_native[usize::from(light_only)].is_none() {
                 let module = own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
                     label: Some("guides-native.wgsl"),
                     source: wgpu::ShaderSource::Wgsl(concat!(
@@ -5596,12 +5605,15 @@ impl Renderer {
                         include_str!("shaders/droplets.wgsl"),
                     ).into()),
                 });
-                rt.guides_native = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                rt.guides_native[usize::from(light_only)] = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("guides_native"),
                     layout: Some(&rt.pl),
                     module: &module,
                     entry_point: Some("guides_native"),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[("light_only", f64::from(u8::from(light_only)))],
+                        ..Default::default()
+                    },
                     cache: None,
                 }));
             }
@@ -5615,7 +5627,7 @@ impl Renderer {
         let group = self.trace_group().clone();
         let rt = self.rt.as_ref().unwrap();
         let mut pass = enc.begin_compute_pass(&named_pass("studio guides"));
-        pass.set_pipeline(rt.guides_native.as_ref().unwrap());
+        pass.set_pipeline(rt.guides_native[usize::from(light_only)].as_ref().unwrap());
         pass.set_bind_group(0, &group, &[]);
         pass.set_bind_group(1, rt.group.as_ref(), &[]);
         pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
@@ -6251,7 +6263,8 @@ impl Renderer {
         // dispatch. Never touch progressive accumulation or a separate guide pass.
         let project_emitters = reset && (1..=4).contains(&spp) && budget_ms == 0
             && (self.prepare_motion_emitters(mode_opt, use_reservoirs)
-                || (kernel.opaque_native && !kernel.native_guides && !use_reservoirs
+                // Before a floor the guide pass counts what covers a pixel, too.
+                || (kernel.opaque_native && !kernel.native_guides && !(self.draws_light_apart() && self.base.backdrop[3] >= 0.5) && !use_reservoirs
                     && self.base.cam_pos[3] == 0. && self.base.opts[3] == 0
                     && self.prepare_emitters()));
         let asked = spp;

@@ -24,19 +24,18 @@ fn cycles_corpus_stays_within_scene_tolerances_when_blender_is_present() {
         return;
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let out = std::env::var_os("PM_STUDIO_YARDSTICK_OUT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!(
-                "pm-shots/studio3d/cycles-regression-{}",
-                std::process::id()
-            ))
-        });
+    let asked = std::env::var_os("PM_STUDIO_YARDSTICK_OUT").map(PathBuf::from);
+    let out = asked.clone().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!(
+            "pm-shots/studio3d/cycles-regression-{}",
+            std::process::id()
+        ))
+    });
     let mut command = Command::new("python3");
     command
         .arg(root.join("engine/tools/cycles-yardstick/run.py"))
         .args(["--regression", "--out"])
-        .arg(out)
+        .arg(&out)
         .arg("--blender")
         .arg(blender);
     // Reuse an explicitly built matching exporter on disk-constrained Macs.
@@ -55,4 +54,8 @@ fn cycles_corpus_stays_within_scene_tolerances_when_blender_is_present() {
         status.success(),
         "optional Cycles regression failed; inspect the report above"
     );
+    // The pictures take 80 MB, and only a failure needs them.
+    if asked.is_none() {
+        let _ = std::fs::remove_dir_all(&out);
+    }
 }

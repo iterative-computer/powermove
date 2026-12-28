@@ -153,6 +153,9 @@ fn film_amount(i: u32, idx: u32, k: u32, weight: f32) -> f32 {
 }
 const FILM_SIDES = array<vec2i, 4>(vec2i(-1,0), vec2i(1,0), vec2i(0,-1), vec2i(0,1));
 
+// Light seen directly that already has the whole footprint.
+fn apart(k: u32) -> vec3f { return select(vec3f(0.), direct(k), Q.film_mode == 3u); }
+
 // Complete the film footprint in linear light. The native subpixel rays
 // already integrate the centre pixel. Only exchange energy between opaque
 // neighbours, keeping coverage and premultiplied silhouettes intact:
@@ -171,7 +174,7 @@ fn film_color(xy: vec2i, idx: u32) -> vec3f {
     let p = clamp(xy + FILM_SIDES[i], vec2i(0), vec2i(Q.dims.xy) - 1);
     let k = u32(p.y) * Q.dims.x + u32(p.x);
     if (emission_cov[k].w == 1.0) {
-      result += film_amount(i, idx, k, weight) * (filtered(p, k) + direct(k) - center);
+      result += film_amount(i, idx, k, weight) * (filtered(p, k) + direct(k) - center - apart(k) + apart(idx));
     }
   }
   return result;
@@ -202,6 +205,14 @@ fn over_backdrop(light: vec3f, cover: f32, shade: f32) -> vec3f {
 // or skin leaves so much that each pixel of its outline is a dot of another shade.
 // Whatever stands out further than that is the outline's own: a rim, say.
 const STANDS_OUT = 2.;
+fn beside_floor(p: vec2i) -> bool {
+  let far = vec2i(Q.dims.xy) - 1;
+  for (var i = 0u; i < 4u; i++) {
+    let q = clamp(p + FILM_SIDES[i], vec2i(0), far);
+    if (emission_cov[u32(q.y) * Q.dims.x + u32(q.x)].w < 1.) { return true; }
+  }
+  return false;
+}
 fn settled(p: vec2i, own: vec3f, cover: f32) -> vec3f {
   let far = vec2i(Q.dims.xy) - 1;
   var inside = vec3f(0.);
@@ -211,7 +222,8 @@ fn settled(p: vec2i, own: vec3f, cover: f32) -> vec3f {
     for (var x = -2; x <= 2; x++) {
       let q = clamp(p + vec2i(x, y), vec2i(0), far);
       let j = u32(q.y) * Q.dims.x + u32(q.x);
-      if (emission_cov[j].w < 1.) { continue; }
+      // Nor from where the filter has let the floor in: see finish_floor().
+      if (emission_cov[j].w < 1. || (Q.film_mode == 3u && beside_floor(q))) { continue; }
       let near = 1. / f32(1 + x * x + y * y);
       let clean = filtered(q, j);
       let off = film[j].xyz - clean;
@@ -287,8 +299,13 @@ fn front_light(p: vec2i, k: u32, full: vec3f, hidden: f32, soft: f32) -> vec3f {
     }
   }
   if (beside > 1) { own = clamp(own, least, most); }
-  if (Q.wax > 0.) { own = settled(p, own, cover); }
+  if (Q.wax > 0. || (Q.film_mode == 3u && cover >= 1.)) { own = settled(p, own, cover); }
   return mix(own * cover + direct(k), select(clean, by_cover(p, k, clean, full, hidden), soft > 0.), soft);
+}
+// The shares of its light a pixel gives the ones on its sides.
+fn shares(k: u32) -> vec4f {
+  let v = emission_cov[Q.dims.x * Q.dims.y + k].xy;
+  return max(vec4f(unpack2x16unorm(bitcast<u32>(v.x)), unpack2x16unorm(bitcast<u32>(v.y))) - .1, vec4f(0.));
 }
 const FLOOR_REACH = 3;
 // The film holds the floor as its shade times a light dimmed to suit the shade
@@ -342,6 +359,8 @@ fn finish_floor(xy: vec2i, idx: u32, light: vec3f) -> vec3f {
     var near = sum.x / max(sum.y, 1e-6);
     if (clear.y > 0.) { near = clear.x / clear.y; }
     near = mix(near, beneath.x / max(beneath.y, 1e-6), smoothstep(.02, .15, beneath.y / 16.));
+    // In focus that edge can be sharper than a pixel, and its own rays know best.
+    near = mix(near, floor.light / max(floor.open, 1e-3), smoothstep(.1, .4, floor.open) * (1. - smoothstep(1., 2., floor_blur(idx))));
     // floor_behind() has done so where a lens mixes the two.
     // There is no more floor than all the light allows.
     near = mix(near, min(floor.light, plain / max(1. - cover, 1e-3)), smoothstep(1., 2., floor_blur(idx)));
@@ -352,7 +371,28 @@ fn finish_floor(xy: vec2i, idx: u32, light: vec3f) -> vec3f {
   // What stands before the floor, by itself, and how much of the pixel it
   // covers. The film's footprint spreads the two alike.
   var front = direct(idx);
-  if (cover >= 1.) { front = own; } else if (cover > 0.) { front = front_light(xy, idx, full, shade * share, soft); }
+  let sharp = Q.film_mode == 3u;
+  // So does one it only just fills: the filter spreads the floor that far.
+  // removed() in window-guide.wgsl knows of these.
+  if (cover >= 1. && !sharp) { front = own; } else if (cover > 0.) { front = front_light(xy, idx, full, shade * share, soft); }
+  if (sharp) {
+    // Even shares of the neighbours only come near the footprint, and a rim is
+    // thinner than a pixel. Go by where in theirs the light was, and by what the
+    // guide pass counted under the real one.
+    let mine = shares(idx);
+    let glow = direct(idx);
+    // A few rays tell the shares. Give out the coverage by the same ones, and
+    // what they are off by cancels wherever the surface is even.
+    var lit = vec4f(front - glow, cover) * (1. - dot(mine, vec4f(1.)));
+    for (var i = 0u; i < 4u; i++) {
+      if (beside[i] <= 0.) { continue; }
+      let p = clamp(xy + FILM_SIDES[i], vec2i(0), far);
+      let k = u32(p.y) * Q.dims.x + u32(p.x);
+      lit += shares(k)[i ^ 1u] * vec4f(front_light(p, k, full, shade * (1. - beside[i]), soft) - direct(k), beside[i]);
+    }
+    let covered = emission_cov[Q.dims.x * Q.dims.y + idx].w;
+    return over_backdrop(lit.xyz * (covered / max(lit.w, 1e-3)) + glow, covered, shade);
+  }
   let whole = vec4f(front, 1. - share);
   var spread = whole;
   if (Q.film_weight > 0.) {
@@ -364,7 +404,7 @@ fn finish_floor(xy: vec2i, idx: u32, light: vec3f) -> vec3f {
         there = vec4f(filtered(p, k) + direct(k), beside[i]);
         if (beside[i] < 1.) { there = vec4f(front_light(p, k, full, shade * (1. - beside[i]), soft), beside[i]); }
       }
-      spread += film_amount(i, idx, k, Q.film_weight) * (there - whole);
+      spread += film_amount(i, idx, k, Q.film_weight) * (there - whole - vec4f(apart(k) - apart(idx), 0.));
     }
   }
   return over_backdrop(spread.xyz, spread.w, shade);

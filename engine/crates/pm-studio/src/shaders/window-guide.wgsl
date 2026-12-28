@@ -5,7 +5,8 @@ enable wgpu_ray_query;
 // denoiser took out of it. That is mostly noise, but fine detail goes with it.
 // display-tone.wgsl comes first.
 struct Guide {
-  dims: vec4u,        // width, height, partly covered pixels show a floor, orthographic
+  dims: vec4u,        // width, height, partly covered pixels show a floor (2: and
+                      // the full ones beside them their own light), orthographic
   pos: vec4f,
   fwd: vec4f,
   right: vec4f,       // w: horizontal tangent scale
@@ -34,13 +35,21 @@ fn pack_detail(c: vec3f) -> u32 {
   return q.x | (q.y << 9u) | (q.z << 18u) | (u32(e + 15) << 27u);
 }
 
+// See finish_floor() in oidn-pack.wgsl: the denoiser has no say in these.
+fn beside_floor(i: u32) -> bool {
+  if (Q.dims.z < 2u) { return false; }
+  let x = i % Q.dims.x;
+  return (x > 0u && emission[i - 1u].w < 1.) || (x + 1u < Q.dims.x && emission[i + 1u].w < 1.)
+    || (i >= Q.dims.x && emission[i - Q.dims.x].w < 1.) || (i + Q.dims.x < Q.dims.x * Q.dims.y && emission[i + Q.dims.x].w < 1.);
+}
+
 // What the denoiser took out, as it would change the finished colour of what
 // the pixel shows, whatever part of the pixel that covers. Noise is
 // even around the truth only in linear light, so follow the slope of the
 // display curve rather than the curve.
 fn removed(i: u32) -> u32 {
   let cover = clamp(emission[i].w, 0.0, 1.0);
-  if (cover < 0.001 || (cover < 1.0 && Q.dims.z != 0u)) { return 0u; }
+  if (cover < 0.001 || ((cover < 1.0 || beside_floor(i)) && Q.dims.z != 0u)) { return 0u; }
   let clean = max(denoised[i].xyz, vec3f(0.0));
   let shown = (clean + emission[i].xyz) / cover;
   let change = (raw[i].xyz - clean) / cover;
