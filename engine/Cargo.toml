@@ -25,6 +25,15 @@ lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
 
+# Optimised code without the release profile's whole-program pass, which every
+# test program repeats: for release-speed tests while working on the engine.
+# Timings that will be quoted still need --release.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = false
+
 [profile.dev.package."*"]
 opt-level = 2
 
