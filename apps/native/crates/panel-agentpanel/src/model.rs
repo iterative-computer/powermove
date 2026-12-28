@@ -1198,9 +1198,15 @@ impl Panel {
         }
         let record = self.archive.create(id, now).map_err(host)?.clone();
         let actual = record["id"].as_str().expect("validated").to_owned();
-        if !self.sessions.contains_key(&actual) {
+        if let Some(s) = self.sessions.get(&actual) {
+            // A blank chat reused as the new one starts on Auto as well,
+            // whatever it was on: Full access goes with its consent.
+            if s.run.is_none() {
+                self.set_access(&actual, "auto")?;
+            }
+        } else {
             let mut session = Session::from_record(&record)?;
-            // New chats start on Auto; saved/reused chats keep their choice.
+            // New chats start on Auto; a chat with words in it keeps its choice.
             settings.access = Access::Project;
             settings.approval = ApprovalMode::Auto;
             session.settings = settings;

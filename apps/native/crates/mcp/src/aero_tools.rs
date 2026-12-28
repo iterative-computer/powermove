@@ -25,6 +25,8 @@ const UNCHECKED: &str = "The project check couldn't run for this edit, so it was
 /// ops, PM-734) is never refused; what it introduced is the model's.
 const KEPT_WITH_PROBLEMS: &str = "This edit introduced the problems listed in problems. It is applied (one Undo takes it back): fix them, or undo the edit, before finishing.";
 
+#[path = "aero_tools/consent.rs"]
+mod consent;
 #[path = "aero_tools/files.rs"]
 mod files;
 /// A read, write or list of a session's staged extension files.
@@ -325,9 +327,15 @@ impl Tools {
         match pm_agents::aero::permission(self.access, tool, input.op) {
             Permission::Allow => {}
             Permission::Approve
-                if self
-                    .session
-                    .ask(|| approve(&format!("Allow Aero to {tool} {}?", input.op))) => {}
+                if {
+                    let question = consent::question(
+                        tool,
+                        input.op,
+                        &input.args,
+                        self.stage().ok().map(|stage| stage.staging.as_path()),
+                    );
+                    self.session.ask(|| approve(&question))
+                } => {}
             Permission::Approve => {
                 return Err(Error::invalid(
                     "This change needs approval. Ask the user to approve it in the Agent panel.",

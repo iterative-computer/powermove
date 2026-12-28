@@ -354,8 +354,7 @@ fn require_write_permission(ctx: &mut Context<'_>, target: &Path, verb: &str) ->
         return Ok(());
     }
     let detail = target.display().to_string();
-    let title = format!("{verb} outside workspace");
-    if !(ctx.approve)(&title, &detail) {
+    if !(ctx.approve)("Change a file outside this project?", &detail) {
         return Err(format!("User declined {verb} for {detail}."));
     }
     Ok(())
@@ -423,7 +422,7 @@ fn run_shell(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<O
     // Same approval rules as Claude Code / Codex:
     // Computer -> allow; Project Auto -> allow; Project Supervised -> ask approval card.
     if ctx.access == Access::Project && ctx.approval == crate::ApprovalMode::Supervised {
-        if !(ctx.approve)("Run shell command", command) {
+        if !(ctx.approve)("Run this command?", command) {
             return Err("User declined running this shell command.".into());
         }
     }
