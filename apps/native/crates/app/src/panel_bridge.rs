@@ -769,7 +769,8 @@ async fn handle(
                         } else { e.release_agent_panel(&id); cx.notify(); }
                     });
                     c.update(cx, |v, cx| {
-                        v.forget_agent_build(&id); cx.notify();
+                        if event == "ready" { v.forget_agent_build(&id) } else { v.close_unfinished_build(&id, cx) }
+                        cx.notify();
                     });
                     Ok(())
                 })?;
@@ -2854,6 +2855,14 @@ async fn handle_capture_ui_snapshot(
     }))
 }
 
+/// Those of `ids` that are open in the window now.
+fn panels_shown(editor: &Editor, ids: &[String]) -> Vec<String> {
+    ids.iter()
+        .filter(|id| editor.layout.find(id).is_some())
+        .cloned()
+        .collect()
+}
+
 async fn handle_restore_ui_snapshot(
     call: &Call,
     snapshot: &Value,
@@ -2866,8 +2875,23 @@ async fn handle_restore_ui_snapshot(
         Ok(s) => s,
         Err(e) => return Some(Err(Error::invalid(format!("Invalid UI snapshot: {e}")))),
     };
+    // Panels of extensions the failed script published: those stay installed,
+    // so one that was already on screen stays there too.
+    let keep: Vec<String> = snapshot["keepPanels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
     let res = target.with(cx, |c, editor, _, cx| {
-        restore_live_snapshot(windows, c, editor, &parsed, cx)
+        let shown = panels_shown(editor.read(cx), &keep);
+        restore_live_snapshot(windows, c, editor, &parsed, cx)?;
+        editor.update(cx, |e, cx| {
+            for id in shown {
+                e.run_shell_command(&format!("panel:restore:{id}"), cx);
+            }
+        });
+        Ok(())
     });
     if res.is_ok() {
         let _ = settle(call, &target, cx).await;

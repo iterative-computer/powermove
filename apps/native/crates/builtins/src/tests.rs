@@ -5455,10 +5455,14 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
     assert_ne!(menu["revision"], latest["revision"]);
     assert_eq!(skim(&menu)["value"], true);
 }
-/// Settings › General › Interface › Reduce Interface Motion: off until
-/// turned on, shown without a project, written through the app.
+/// Settings › General › Interface's switches: off until turned on, shown
+/// without a project, written through the app.
 #[test]
-fn reduce_interface_motion_is_a_general_switch_the_app_saves() {
+fn interface_choices_are_general_switches_the_app_saves() {
+    interface_switch("interface.reduceMotion", "Reduce Interface Motion", ["reduceMotionOn", "reduceMotionOff"]);
+    interface_switch("interface.evenSidePanels", "Split Side Panels Evenly", ["evenSidePanelsOn", "evenSidePanelsOff"]);
+}
+fn interface_switch(id: &str, label: &str, [turn_on, turn_off]: [&str; 2]) {
     let actor = actor();
     let identity = pm_surface::host_api::Identity {
         realm: "settings".into(),
@@ -5471,23 +5475,23 @@ fn reduce_interface_motion_is_a_general_switch_the_app_saves() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|r| r["id"] == "interface.reduceMotion")
+            .find(|r| r["id"] == id)
             .cloned()
             .unwrap()
     };
     let first = backend.settings_snapshot().unwrap();
     assert_eq!(row(&first)["section"], "general");
-    assert_eq!(row(&first)["label"], "Reduce Interface Motion");
+    assert_eq!(row(&first)["label"], label);
     assert_eq!(row(&first)["control"], "switch");
     assert_eq!(row(&first)["value"], false);
     assert!(row(&first)["binding"].as_str().is_some_and(|b| !b.is_empty()));
     let mut latest = first;
-    for (on, command) in [(true, "reduceMotionOn"), (false, "reduceMotionOff")] {
+    for (on, command) in [(true, turn_on), (false, turn_off)] {
         backend.native.platform.clear();
         let models::NativeCommand::Value(after) = backend
             .native_command(
                 "panel.settings",
-                &json!({"revision":latest["revision"],"action":{"type":"write","id":"interface.reduceMotion","value":on}}),
+                &json!({"revision":latest["revision"],"action":{"type":"write","id":id,"value":on}}),
             )
             .unwrap()
         else {
@@ -5505,7 +5509,7 @@ fn reduce_interface_motion_is_a_general_switch_the_app_saves() {
         backend
             .native_command(
                 "panel.settings",
-                &json!({"revision":latest["revision"],"action":{"type":"write","id":"interface.reduceMotion","value":"yes"}}),
+                &json!({"revision":latest["revision"],"action":{"type":"write","id":id,"value":"yes"}}),
             )
             .is_err()
     );

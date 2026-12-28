@@ -747,6 +747,10 @@ pub struct Tokens {
     pub welcome: Welcome,
     #[serde(skip)]
     viewer_patched: bool,
+    /// Settings › General › Interface › Split Side Panels Evenly. This Mac's
+    /// choice, not a token: never serialized or themed.
+    #[serde(skip)]
+    pub even_side_panels: bool,
     /// The theme's control recipes, resolved for these tokens' scope
     /// ([`look`]). Not a token: never serialized, stock by default.
     #[serde(skip)]
@@ -1359,6 +1363,7 @@ impl Tokens {
                 }
             },
             viewer_patched: false,
+            even_side_panels: false,
         };
         tokens.enforce_accessibility();
         tokens.derive_fills();

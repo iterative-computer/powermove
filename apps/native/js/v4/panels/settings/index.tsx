@@ -114,6 +114,7 @@ const EXPLAINED = new Set([
   "media.backgroundDelay",
   "timeline.skimming",
   "interface.reduceMotion",
+  "interface.evenSidePanels",
   "modelPartOrganizer",
   "speech.onImport",
   "cloud-media",

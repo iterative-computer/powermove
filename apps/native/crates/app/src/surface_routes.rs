@@ -281,6 +281,9 @@ impl Controller {
             // Settings › General › Interface › Reduce Interface Motion.
             "reduceMotionOn" => crate::interface_motion::set(true, cx),
             "reduceMotionOff" => crate::interface_motion::set(false, cx),
+            // Settings › General › Interface › Split Side Panels Evenly.
+            "evenSidePanelsOn" => crate::interface_motion::split_evenly(true, cx),
+            "evenSidePanelsOff" => crate::interface_motion::split_evenly(false, cx),
             "cloudRememberOn" => crate::cloud::set_remember(true, cx),
             "cloudRememberOff" => crate::cloud::set_remember(false, cx),
             "cloudDeleteAccount" => {

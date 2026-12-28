@@ -324,7 +324,10 @@ impl Tools {
         use pm_agents::aero::Permission;
         match pm_agents::aero::permission(self.access, tool, input.op) {
             Permission::Allow => {}
-            Permission::Approve if approve(&format!("Allow Aero to {tool} {}?", input.op)) => {}
+            Permission::Approve
+                if self
+                    .session
+                    .ask(|| approve(&format!("Allow Aero to {tool} {}?", input.op))) => {}
             Permission::Approve => {
                 return Err(Error::invalid(
                     "This change needs approval. Ask the user to approve it in the Agent panel.",

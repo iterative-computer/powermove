@@ -555,6 +555,21 @@ pub fn set_reduce_interface_motion(on: bool) {
     interface_motion_choice().store(on, std::sync::atomic::Ordering::Relaxed);
     set_viewer_preference(REDUCE_INTERFACE_MOTION, on);
 }
+/// Settings › General › Interface › Split Side Panels Evenly: this Mac's
+/// choice, off until turned on. The layout reads it from its tokens.
+const EVEN_SIDE_PANELS: &str = "PowermoveEvenSidePanels";
+fn even_side_panels_choice() -> &'static std::sync::atomic::AtomicBool {
+    static CHOICE: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    CHOICE.get_or_init(|| viewer_preference(EVEN_SIDE_PANELS, false).into())
+}
+pub fn even_side_panels() -> bool {
+    even_side_panels_choice().load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Saves the choice. Open windows follow once their tokens are rebuilt.
+pub fn set_even_side_panels(on: bool) {
+    even_side_panels_choice().store(on, std::sync::atomic::Ordering::Relaxed);
+    set_viewer_preference(EVEN_SIDE_PANELS, on);
+}
 /// Whether the interface holds still: the person's choice or the system's.
 pub fn motion_reduced() -> bool {
     settings().reduce_motion
