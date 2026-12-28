@@ -1672,6 +1672,20 @@ impl McpSession {
                 .is_some_and(|live| live.dropped() || live.deadline().is_some_and(late))
     }
 
+    /// Asks the person something. None of a running script's time passes
+    /// while they decide, so a late yes is not followed by a time out.
+    pub(crate) fn ask(&mut self, ask: impl FnOnce() -> bool) -> bool {
+        let Some(clock) = self.script_clock.clone() else {
+            return ask();
+        };
+        let asked = Instant::now();
+        let yes = clock.hold(ask);
+        if let Some(deadline) = self.script_deadline.as_mut() {
+            *deadline += asked.elapsed();
+        }
+        yes
+    }
+
     /// A speech call's arguments inside a script: it waits at most a few
     /// seconds, and never past the script's deadline.
     pub(crate) fn script_wait(&self, args: &Value) -> Value {
@@ -1935,6 +1949,7 @@ impl McpSession {
         let keep_partial = args["keepPartial"] == true;
         let before_state = self.script_state.clone();
         self.script_ui = None;
+        self.script_published.clear();
         {
             let mut frames = self.script_frames.lock().unwrap();
             frames.clear();
@@ -1996,6 +2011,11 @@ impl McpSession {
             self.script_deadline = Some(Instant::now() + LIVE);
             self.script_live = Some(live.clone());
         }
+        let clock = match &source {
+            Source::Live(live) => live.clock(),
+            Source::Whole(_) => pm_runtime_v8::Clock::new(remaining),
+        };
+        self.script_clock = Some(clock.clone());
         self.script_halt = halt;
         Ok(Plan::Run(Box::new(Script {
             source,
@@ -2018,6 +2038,7 @@ impl McpSession {
             frames: self.script_frames.clone(),
             limits: ScriptLimits {
                 wall: remaining,
+                clock: Some(clock),
                 ..ScriptLimits::default()
             },
             stop: Some(stop),
@@ -2136,6 +2157,7 @@ impl McpSession {
         self.script_deadline = Some(Instant::now());
         self.settle_hold();
         self.script_deadline = None;
+        self.script_clock = None;
         self.script_halt = None;
         self.script_live = None;
         self.script_frames.lock().unwrap().clear();
@@ -2306,6 +2328,12 @@ impl McpSession {
             grouping,
             &script.label,
         );
+        if failed && !self.script_published.is_empty() {
+            let ids = self.script_published.join(", ");
+            let note = result["note"].as_str().unwrap_or_default();
+            result["note"] = json!(format!("{note} What it published stays installed: {ids}. Don't create it again; change its staged files and publish it with action \"updated\".").trim());
+            result["published"] = json!(self.script_published);
+        }
         self.failed_script = (failed && !changed).then_some(source);
         if failed && let Some(errors) = script.checked.lock().unwrap().take() {
             result["typeErrors"] = errors["error"].clone();

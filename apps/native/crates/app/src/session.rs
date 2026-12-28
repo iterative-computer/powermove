@@ -754,7 +754,7 @@ impl pm_shell::integration::Integration for Bridge {
         self.0.read(cx).recent.clone()
     }
     fn disabled(&self, cx: &App) -> std::collections::BTreeSet<String> {
-        self.0.read(cx).unavailable_commands()
+        self.0.read(cx).unavailable_commands(cx)
     }
     fn transition_refusal(&self, cx: &App) -> Option<String> {
         self.0.read(cx).transition_refusal().map(str::to_owned)
@@ -1300,9 +1300,12 @@ impl Controller {
             self.time(),
         )
     }
-    pub(crate) fn unavailable_commands(&self) -> std::collections::BTreeSet<String> {
+    pub(crate) fn unavailable_commands(&self, cx: &App) -> std::collections::BTreeSet<String> {
         let v = self;
         let mut off = v.disabled.clone();
+        if v.builtins.timeline.as_ref().is_some_and(|t| t.read(cx).has_selected_gap()) {
+            off.remove("delete");
+        }
         // Read at menu time so copies and pasteboard changes in another
         // window are visible without a fresh project publication here.
         if v.published.is_some() && crate::layer_commands::can_paste_per_frame() {

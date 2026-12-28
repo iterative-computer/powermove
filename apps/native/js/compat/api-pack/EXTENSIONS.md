@@ -494,6 +494,10 @@ in-realm API after the person installing the extension accepts the trust dialog.
   `bd(v_st)` (or `texture(u_backdrop, v_st)`) to sample the corresponding
   pixel. For offsets measured in backdrop texels, use
   `1.0 / vec2(textureSize(u_backdrop, 0))`.
+  Colours are premultiplied. To Screen a colour `light` over the layer:
+  `vec4 s = texture(u_tex, v_st); o = vec4(s.rgb + light * (s.a - s.rgb), s.a);`.
+  To Screen a whole layer or clip over another, set the upper layer's blend mode
+  to `screen` instead; an effect you write can't read another layer.
   Params are keyframable automatically and appear in the Effects browser + inspector.
 - **transitions** — `register({ id, label, params, frag })`. Inputs `u_from` (frame so far), `u_to` (incoming layer), `u_prog` 0→1. Output `o`. Applied on a layer via its `transition` property (inspector or `set_layer` command with `{ transition: { type, dur, p } }`).
 - **layers** — `register({ id, label, version, params, defaults?, renderer })` adds a programmable renderer with structured project instances. Fragment renderers use `{ kind:'fragment', fragment }`; mesh renderers use `{ kind:'mesh', assetField:'assetId' }` and resolve a durable OBJ model id from layer data. Projects store only the definition id, version, JSON data, and keyframe channels—not renderer code or expanded vertex arrays. Missing definitions/assets keep their data and show a placeholder.

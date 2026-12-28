@@ -148,6 +148,8 @@ pub(crate) struct Active {
     stage: Option<crate::extensions::Stage>,
     run: String,
     publications: u32,
+    /// What it published and has not removed since.
+    published: std::collections::BTreeSet<String>,
     owner: Option<String>,
     committed: bool,
     external_actions: bool,
@@ -215,6 +217,11 @@ pub struct McpSession {
     /// While a script runs: when its time is up. Its calls wait at most
     /// until then, and nothing it asked for lands after.
     script_deadline: Option<std::time::Instant>,
+    /// While a script runs: the clock its own time is counted on.
+    script_clock: Option<Arc<pm_runtime_v8::Clock>>,
+    /// The extensions a running script published. They stay installed when
+    /// it fails, so the interface it goes back to keeps their panels.
+    pub(crate) script_published: Vec<String>,
     /// While a script runs: Aero's Stop flag (if any), polled alongside
     /// `script_deadline` and `run_revoked()` during waits (pause, exports).
     script_halt: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -412,6 +419,8 @@ impl McpSession {
             aero_captions: false,
             rolled_back: false,
             script_deadline: None,
+            script_clock: None,
+            script_published: Vec::new(),
             script_halt: None,
             script_live: None,
             connection_lost: Arc::default(),
@@ -1296,7 +1305,16 @@ impl McpSession {
                 .ok_or_else(|| Error::unavailable(catalog::backing(name)))?;
             drop(host);
             let agent = agent_name(self.agent_token.as_deref());
-            return publish(session, extensions.as_ref(), args, &self.host, agent);
+            let published = publish(session, extensions.as_ref(), args, &self.host, agent)?;
+            if self.script_deadline.is_some() && published["changeSetId"].is_string() {
+                let ids = published["extensions"].as_array().into_iter().flatten()
+                    .filter_map(|change| Some((change["id"].as_str()?, change["action"] == "removed")));
+                for (id, removed) in ids {
+                    self.script_published.retain(|old| old != id);
+                    if !removed { self.script_published.push(id.to_owned()); }
+                }
+            }
+            return Ok(published);
         }
         if matches!(name, "import_media_to_timeline" | "update_svg_from_file")
             && (session.access == "editor" || session.project.is_none())
@@ -1908,6 +1926,22 @@ impl McpSession {
             host = Automation::fenced(&shared, session.document)?;
             host.composition = composition;
             assert_project(session, &host, &id)?;
+        }
+        // The person goes on editing while an agent runs in the app. Its media
+        // edits start from the project as it is now, as its other edits do
+        // (`defer_if_touched`): they read it fresh, and refused here they
+        // failed until the agent happened to read something. Deleting keeps
+        // the strict check: it could take a layer the agent never saw.
+        if self.agent_token.is_some()
+            && self.aero_revision.is_none()
+            && match name {
+                "import_media" | "replace_media" | "import_media_to_timeline"
+                | "update_svg_from_file" => true,
+                "manage_media" => args["operation"] != "delete",
+                _ => false,
+            }
+        {
+            refresh(session, &mut host, &id, self.writer)?;
         }
         if ["get_project_state", "get_timeline", "list_media"].contains(&name) {
             let mut result = if name == "get_project_state" {
@@ -3085,6 +3119,7 @@ impl McpSession {
             owner: agent(self.agent_token.as_deref(), &host).map(|(run, _)| run),
             run: run_id,
             publications: 1,
+            published: Default::default(),
             committed: false,
             external_actions: false,
             panel_actions: false,
@@ -3521,7 +3556,11 @@ fn publish(
         .stage
         .as_ref()
         .ok_or_else(|| Error::invalid("Extension staging requires project access"))?;
-    let declared = args["extensions"].as_array().cloned().unwrap_or_default();
+    let declared = crate::extensions::restated(
+        stage,
+        args["extensions"].as_array().cloned().unwrap_or_default(),
+        &session.published,
+    );
     // Capture the window before promotion can make a new fork or look live.
     // Headless services have no window and simply return None.
     let interface_change = declared.iter().filter(|change| change["action"] != "removed")
@@ -3553,6 +3592,14 @@ fn publish(
         }
     };
     if let Some(record) = &record {
+        for change in &declared {
+            let id = change["id"].as_str().unwrap_or_default();
+            if change["action"] == "removed" {
+                session.published.remove(id);
+            } else {
+                session.published.insert(id.to_owned());
+            }
+        }
         crate::extensions::record_publication(extensions, &declared, record["id"].as_str(), agent);
         // What an agent publishes belongs to the interface mod it builds:
         // the app turns it off with the mod (`mod-extensions.json`).
@@ -3595,6 +3642,9 @@ fn publish(
     let staging = next.staging.clone();
     session.stage = Some(next);
     let mut out = json!({"changeSetId":record.as_ref().map(|r| r["id"].clone()),"extensions":declared,"stagingDirectory":staging});
+    if record.is_none() && declared.is_empty() {
+        out["note"] = json!("Already published with these files: nothing to change.");
+    }
     if record.is_some() {
         let ids: Vec<String> = declared
             .iter()

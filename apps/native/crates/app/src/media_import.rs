@@ -178,8 +178,7 @@ impl Controller {
                 && !paths.is_empty()
             {
                 let _ = this.update(cx, |v, cx| {
-                    // v1: the folder's media are imported (copied into the
-                    // library) as media folders that keep its structure.
+                    // The folder is linked: it stays in sync with Finder.
                     v.import(
                         ImportRequest {
                             paths,

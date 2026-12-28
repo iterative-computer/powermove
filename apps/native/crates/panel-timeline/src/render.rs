@@ -575,6 +575,13 @@ impl SceneSelection {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectedGap {
+    pub row: String,
+    pub start: f64,
+    pub end: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Scene {
     rows: std::sync::Arc<Vec<std::sync::Arc<PaintRow>>>,
@@ -610,6 +617,7 @@ pub struct Scene {
     clip_selection: std::sync::Arc<HashSet<String>>,
     selection: Option<std::sync::Arc<SceneSelection>>,
     transition_selection: Option<Option<(String, String)>>,
+    pub selected_gap: Option<SelectedGap>,
     /// The timeline holds the keyboard: selected rows take the accent tint
     /// then, the neutral selection fill otherwise (the Mac convention, PM-367).
     pub focused: bool,
@@ -1486,6 +1494,7 @@ impl Scene {
             clip_selection,
             selection: None,
             transition_selection: None,
+            selected_gap: None,
             focused: true,
         })
     }
@@ -2258,7 +2267,7 @@ impl Scene {
                         v,
                         self.label_step(v).0,
                         seen,
-                        true,
+                        None,
                         t,
                         ops,
                         waveforms.as_deref_mut(),
@@ -2312,12 +2321,31 @@ impl Scene {
                     divider.opacity = alpha as f64;
                     ops.push(divider);
                 }
-                let first = self.track_ends[&row.id].partition_point(|end| *end < v.scroll_time);
+                if let Some(gap) = &self.selected_gap
+                    && gap.row == row.id
+                {
+                    let pad = f64::from(t.strip_gap());
+                    if let Some(bounds) = span(v.x(gap.start), v.x(gap.end), y + pad, h - 2. * pad, v) {
+                        let radius = f64::from(t.strip_radius(bounds.height as f32)).min(bounds.width / 2.);
+                        let mut fill = Op::new("lane:gap", "rounded-rect", bounds, c.timeline_selected);
+                        fill.radius = radius;
+                        ops.push(fill);
+                        let mut ring = Op::new("lane:gap-ring", "ring", bounds, c.accent);
+                        ring.radius = radius;
+                        ring.stroke = f64::from(m.border);
+                        ops.push(ring);
+                    }
+                }
+                let ends = &self.track_ends[&row.id];
+                let first = ends.partition_point(|end| *end < v.scroll_time);
                 let last = clips.partition_point(|clip| {
                     clip.from <= v.scroll_time + (v.width - v.layer_column) / v.pps
                 });
                 let grid = self.label_step(v).0;
-                for clip in &clips[first.min(last)..last] {
+                for i in first..last {
+                    let clip = &clips[i];
+                    let previous = if i == 0 { 0. } else { ends[i - 1] };
+                    let next = clips.get(i + 1).map_or(f64::INFINITY, |c| c.from);
                     if let Some(strip) = paint_clip(
                         clip,
                         self.clip_selected(clip),
@@ -2328,7 +2356,7 @@ impl Scene {
                         v,
                         grid,
                         seen,
-                        false,
+                        Some((previous, next)),
                         t,
                         ops,
                         waveforms.as_deref_mut(),
@@ -2797,7 +2825,7 @@ fn paint_clip(
     v: Viewport,
     grid: f64,
     seen: Seen,
-    layers: bool,
+    track_neighbors: Option<(f64, f64)>,
     t: &Tokens,
     ops: &mut Vec<Op>,
     waveforms: Option<&mut WaveformCache>,
@@ -2850,6 +2878,18 @@ fn paint_clip(
         "shadow":material.shadow.0,"shadowAlpha":material.shadow.1,
         "shadowY":material.shadow.2,"shadowBlur":material.shadow.3,
     });
+    // Reserve the middle third of short gaps for selection. Long gaps
+    // and adjoining cuts keep the usual trim reach.
+    if let Some((previous, next)) = track_neighbors {
+        let before = (c.from - previous) * v.pps;
+        let after = (next - (c.from + c.duration)) * v.pps;
+        if before > 0. && before < 3. * TRIM_REACH {
+            o.detail["inReach"] = json!(before / 3.);
+        }
+        if after > 0. && after < 3. * TRIM_REACH {
+            o.detail["outReach"] = json!(after / 3.);
+        }
+    }
     ops.push(o);
     if offline {
         let mut o = Op::new(
@@ -2881,7 +2921,7 @@ fn paint_clip(
     // The name starts clear of the trim grip that stands inside a hovered
     // strip's edge.
     let grip = t.trim_grip();
-    let negative_start = layers && c.from < 0. && n.width > 20.;
+    let negative_start = track_neighbors.is_none() && c.from < 0. && n.width > 20.;
     if negative_start {
         let mut marker = Op::new(
             format!("clip-negative:{}", c.id), "text",
@@ -3733,8 +3773,10 @@ impl Frame {
             // v1's reach at both ends: `TRIM_INSIDE` inside the strip as
             // drawn and `TRIM_REACH` past the layer's edge; a strip too short
             // for both trims the end nearer the point.
-            let near_in = x >= a - TRIM_REACH && x <= da + TRIM_INSIDE;
-            let near_out = x >= db - TRIM_INSIDE && x <= b + TRIM_REACH;
+            let near_in = x >= a - o.detail["inReach"].as_f64().unwrap_or(TRIM_REACH)
+                && x <= da + TRIM_INSIDE;
+            let near_out = x >= db - TRIM_INSIDE
+                && x <= b + o.detail["outReach"].as_f64().unwrap_or(TRIM_REACH);
             let edge = match (near_in, near_out) {
                 (true, true) if (x - da).abs() <= (x - db).abs() => Some(Edge::In),
                 (true, true) => Some(Edge::Out),

@@ -18,6 +18,13 @@ Read the types of "extensions" first: they have a working effect and panel to st
 - Draft with the render_effect_lab tool, check the whole definition with `pm.extensions.validateEffect`.
 - backdrop: true reads u_backdrop. Offsets are u_effectScale * u_texel, noise uses effectPixel(), never screen coordinates, so the preview, zoom and export match. Declare viewportPadding before viewportSafe.
 
+## Blending in an effect
+Colours are premultiplied, so keep the alpha. light is the colour to lay over (0-1), u_amount its strength (your own parameter):
+- Screen: `vec4 s = texture(u_tex, v_st); vec3 l = light * u_amount; o = vec4(s.rgb + l * (s.a - s.rgb), s.a);`
+- Add: `o = vec4(min(s.rgb + l * s.a, vec3(s.a)), s.a);` Multiply: `o = vec4(s.rgb * mix(vec3(1.0), light, u_amount), s.a);`
+- Screen the layer onto what is below it: backdrop: true, then `vec4 s = texture(u_tex, v_st); vec4 b = bd(v_st); o = vec4(s.rgb + b.rgb * (s.a - s.rgb), s.a);`
+- A written effect draws its light itself; it can't take another layer as input. To screen footage or a picture, put it on a layer above with `blend: "screen"`, or use the installed `calculations` effect: `{ map: otherLayer, mode: 2 }` is Screen. The installed Blend effect has no Screen.
+
 ## Panels
 - Unless the person asked for another style, it looks as if it shipped with the app. The host draws the frame, header and scrolling: no second card or title bar. Use `powermove/ui` (Row, Section, NumField, SliderField, SelectField, ToggleField), the design tokens, light and dark. No own palette, gradients, big headings or raised buttons.
 - About five main controls, the rest under More. Controls edit the real layers, with keyframes and Undo.

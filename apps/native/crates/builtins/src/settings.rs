@@ -12,6 +12,7 @@ use pm_kernel::{
 use serde_json::{Value, json};
 
 const REDUCE_MOTION: &str = "interface.reduceMotion";
+const EVEN_PANELS: &str = "interface.evenSidePanels";
 
 /// The shipped composition size presets (v1.2.0 `RESOLUTION_PRESETS`).
 /// Settings ▸ Project ▸ Export defaults: (row id, field, label, detail).
@@ -505,17 +506,28 @@ impl Backend {
         }
         vec![row]
     }
-    /// Settings › General › Interface: this Mac's choice, shown with or
+    /// Settings › General › Interface: this Mac's choices, shown with or
     /// without a project. Off until turned on.
     pub(crate) fn interface_rows(&mut self) -> Vec<Value> {
-        let on = self.native.facts["reduceInterfaceMotion"] == true;
-        let mut row = json!({"id":REDUCE_MOTION,"section":"general","group":"Interface",
-            "label":"Reduce Interface Motion","control":"switch","value":on,
-            "detail":"Turn off animations in Powermove’s interface. Your projects and their playback don’t change."});
-        if let Ok(fields) = self.fields(&json!([REDUCE_MOTION])) {
-            row["binding"] = fields[REDUCE_MOTION].clone();
-        }
-        vec![row]
+        let switches = [
+            (EVEN_PANELS, "evenSidePanels", "Split Side Panels Evenly",
+                "Panels stacked in a side column share its height equally, so you don’t scroll the column to reach them."),
+            (REDUCE_MOTION, "reduceInterfaceMotion", "Reduce Interface Motion",
+                "Turn off animations in Powermove’s interface. Your projects and their playback don’t change."),
+        ];
+        let fields = self.fields(&json!([EVEN_PANELS, REDUCE_MOTION])).ok();
+        switches
+            .into_iter()
+            .map(|(id, fact, label, detail)| {
+                let mut row = json!({"id":id,"section":"general","group":"Interface",
+                    "label":label,"control":"switch","value":self.native.facts[fact] == true,
+                    "detail":detail});
+                if let Some(fields) = &fields {
+                    row["binding"] = fields[id].clone();
+                }
+                row
+            })
+            .collect()
     }
     /// Settings › Media: proxy preferences and storage, from the host's
     /// `mediaSettings` fact (this Mac's, so shown without a project).
@@ -1032,12 +1044,13 @@ impl Backend {
             Some("write")
                 if matches!(
                     action["id"].as_str(),
-                    Some("timeline.skimming" | REDUCE_MOTION | "account.remember")
+                    Some("timeline.skimming" | REDUCE_MOTION | EVEN_PANELS | "account.remember")
                 ) =>
             {
                 let (label, fact_key, on_cmd, off_cmd) = match action["id"].as_str().unwrap_or_default() {
                     "timeline.skimming" => ("Hover to Scrub", Some("skimming"), "skimmingOn", "skimmingOff"),
                     REDUCE_MOTION => ("Reduce Interface Motion", Some("reduceInterfaceMotion"), "reduceMotionOn", "reduceMotionOff"),
+                    EVEN_PANELS => ("Split Side Panels Evenly", Some("evenSidePanels"), "evenSidePanelsOn", "evenSidePanelsOff"),
                     _ => ("Remember Installs", None, "cloudRememberOn", "cloudRememberOff"),
                 };
                 let on = action["value"]

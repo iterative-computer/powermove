@@ -2199,6 +2199,7 @@ impl Driver {
                 })
                 .unwrap_or(false),
             None if visible => {
+                crate::telemetry::welcome_shown();
                 let on_action: pm_shell::welcome_view::OnAction = Rc::new({
                     let driver = self.clone();
                     move |id, cx| driver.step(|flow| flow.action(id), cx)
@@ -2482,6 +2483,7 @@ impl Driver {
         // Before anything else can call `show`: the first run never opens a
         // window again (the stage came back on a billing change).
         self.flow.borrow_mut().entered();
+        crate::telemetry::welcome_finished();
         (self.finish)(cx);
         match self.window.borrow_mut().take() {
             Some(GateWindow::Welcome(handle)) => {

@@ -42,6 +42,9 @@ pub struct ScriptLimits {
     pub max_source_bytes: usize,
     /// ArrayBuffer and other memory outside the V8 heap.
     pub external_bytes: usize,
+    /// The clock `wall` is counted on, for a caller that holds it while the
+    /// person is asked something. It starts when the script does.
+    pub clock: Option<Arc<Clock>>,
 }
 impl Default for ScriptLimits {
     fn default() -> Self {
@@ -52,6 +55,7 @@ impl Default for ScriptLimits {
             max_calls: 2000,
             max_source_bytes: 64 * 1024,
             external_bytes: 64 * MIB,
+            clock: None,
         }
     }
 }
@@ -1356,7 +1360,13 @@ fn execute_on_worker(
     let timed_out = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
     let clock = match &job.source {
-        Source::Whole(_) => Clock::new(job.limits.wall),
+        Source::Whole(_) => match &job.limits.clock {
+            Some(clock) => {
+                clock.restart(job.limits.wall);
+                clock.clone()
+            }
+            None => Clock::new(job.limits.wall),
+        },
         Source::Live(live) => live.clock.clone(),
     };
     let guard_ptr = &*w.guard as *const Guard as usize;
@@ -2252,6 +2262,40 @@ mod tests {
         assert_eq!(run.failure, Some(ScriptFailure::Timeout));
         assert_eq!(run.logs, ["looping"]);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A person who takes longer to answer a question than the script has
+    /// left doesn't end it: its time stands still while it waits for them.
+    #[test]
+    fn no_time_passes_while_the_person_is_asked() {
+        let clock = Clock::new(Duration::ZERO);
+        let limits = ScriptLimits {
+            wall: Duration::from_millis(400),
+            clock: Some(clock.clone()),
+            ..Default::default()
+        };
+        let api = ScriptApi {
+            library: "globalThis.ask = () => __call('ask', '{}');".into(),
+            tools: vec!["ask".into()],
+        };
+        let wait = Duration::from_millis(900);
+        let mut held = |_: &str, _: Value| {
+            clock.hold(|| std::thread::sleep(wait));
+            Ok(json!(true))
+        };
+        let run = run_script("ask(); return 'published';", &api, &limits, &mut held, None, None);
+        assert_eq!(run.failure, None);
+        assert_eq!(run.value.as_deref(), Some("\"published\""));
+        // What it had left still runs out.
+        let run = run_script("ask(); while (true) {}", &api, &limits, &mut held, None, None);
+        assert_eq!(run.failure, Some(ScriptFailure::Timeout));
+        // The same wait counts when nobody is being asked.
+        let mut slow = |_: &str, _: Value| {
+            std::thread::sleep(wait);
+            Ok(json!(true))
+        };
+        let run = run_script("ask(); return 1;", &api, &limits, &mut slow, None, None);
+        assert_eq!(run.failure, Some(ScriptFailure::Timeout));
     }
 
     /// Parallel reads finish together, and Stop ends a script waiting on

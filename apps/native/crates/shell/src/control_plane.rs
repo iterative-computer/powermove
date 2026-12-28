@@ -1597,7 +1597,6 @@ impl EditorControlPlane {
                 self.chrome.floating_panels = workspace::floating_panels(&record);
             }
         } else {
-            let snap = self.capture_ui_snapshot();
             // Leaving a page whose mod set the keys: Powermove's own keys
             // come back with Powermove's own interface.
             let leaving_mod = self
@@ -1606,24 +1605,12 @@ impl EditorControlPlane {
             if leaving_mod {
                 self.keymap = keymap::Keymap::default();
             }
-            let reset_result = (|| -> Result<(), String> {
-                if presets::EDITORS.contains(&resolved_id.as_str()) {
-                    self.wear_preset(&resolved_id)?;
-                    self.chrome.floating_panels = workspace::floating_panels(&record);
-                } else {
-                    self.theme = ThemeOverride::default();
-                    self.controls = ControlStyleRegistry::default();
-                    self.chrome = EditorChromeState {
-                        floating_panels: workspace::floating_panels(&record),
-                        ..EditorChromeState::default()
-                    };
-                }
-                Ok(())
-            })();
-            if let Err(err) = reset_result {
-                let _ = self.restore_ui_snapshot(&snap);
-                return Err(err);
-            }
+            self.theme = ThemeOverride::default();
+            self.controls = ControlStyleRegistry::default();
+            self.chrome = EditorChromeState {
+                floating_panels: workspace::floating_panels(&record),
+                ..EditorChromeState::default()
+            };
         }
         if let Some(timeline) = record.pointer("/chrome/timeline") {
             self.chrome.timeline.apply_patch(timeline);
@@ -2402,8 +2389,12 @@ fn check_workspace_import(record: &Value, current: &Keymap) -> Result<(), String
     }
     check_interface_commands(&record["interfaceMod"])?;
     let map = &record["interfaceMod"]["keymap"];
-    if !map.is_null() && keymap::parse(map)?.preset != current.preset {
-        return Err("Workspace import cannot change the shortcut scheme.".into());
+    if !map.is_null() {
+        keymap::parse(map)?;
+        // As written: once read, every keymap is on Powermove's own preset.
+        if map["preset"].as_str().is_some_and(|preset| preset != current.preset) {
+            return Err("Workspace import cannot change the shortcut scheme.".into());
+        }
     }
     Ok(())
 }
@@ -4529,7 +4520,9 @@ mod tests {
         plane.apply_named_preset("davinci-resolve").unwrap();
         assert_eq!(plane.active_workspace_id, "davinci-resolve");
         assert!(plane.layout.full_width_bottom);
-        assert_eq!(plane.keymap.preset, "davinci-resolve");
+        // The preset's keys, as changes over Powermove's own.
+        assert_eq!(plane.keymap, keymap::from_preset("davinci-resolve").unwrap());
+        assert_eq!(plane.keymap.preset, Keymap::default().preset);
         assert_eq!(plane.chrome.toolbar.style.as_deref(), Some("unifiedCompact"));
         assert_eq!(plane.chrome.toolbar.centered, Some(Vec::new()));
 
@@ -4540,7 +4533,7 @@ mod tests {
             .expect("davinci-resolve must appear in workspace list");
         assert!(active_ws.active);
         assert_eq!(active_ws.name, "DaVinci Resolve");
-        assert!(active_ws.builtin);
+        assert!(!active_ws.builtin);
         assert!(
             list.iter().filter(|w| w.active).count() == 1,
             "exactly one workspace must be active: {list:?}"
