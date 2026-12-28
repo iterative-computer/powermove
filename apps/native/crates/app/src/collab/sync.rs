@@ -12,6 +12,7 @@ use super::{changes_panel::Whose,
     told::Told,
 };
 use crate::{
+    library_surface::places::Shared,
     session::Controller,
     sharing::{Ask, Done, Status},
 };
@@ -29,7 +30,7 @@ use pm_cloud_client::{
 use pm_kernel::{ChangeCause, SWITCHED, project_fonts::{FontNotice, Problem}};
 use pm_project_history::undone::pulled_in;
 use pm_shell::SyncStatus;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 /// What the person said so far, and what they put off, about one project.
@@ -349,6 +350,19 @@ pub(crate) fn ask_to_move(project: &str, workspace: &str, shared: bool, at: supe
     });
     true
 }
+/// A project whose sharing was stopped, for an owner while it can come back.
+fn stopped(project: &str, cx: &App) -> Option<Shared> {
+    let shared = &super::lists(cx)?.shared;
+    shared.iter().find(|one| one.id == project && one.owner && one.deleted_ms.is_some()).cloned()
+}
+fn again_words(one: &Shared) -> Words<Uuid> {
+    let mut words = Words::new(
+        format!("Share “{}” Again", one.name),
+        format!("Its sharing was stopped. It comes back to {} as it was, for everyone who had it, and what you changed since goes there with your next push.", one.workspace),
+    );
+    words.yes = Uuid::new(one.id.as_str()).map(|id| ("Share Again", Some(id)));
+    words
+}
 fn move_words(project: &str, to: &Workspace, shared: bool) -> Option<Words<Uuid>> {
     let title = format!("Move “{project}” to {}", to.name);
     let share = first_words(project, to, false, &[]);
@@ -579,7 +593,11 @@ impl Controller {
         }
         let kept = super::history::of(&self.profile, published).and_then(|h| h.sidecar().ok()).unwrap_or_default();
         if let Some(project) = kept.cloud_project {
-            return self.share_sheet(&project, cx);
+            let closed = self.sharing_status(cx).is_some_and(|status| status.closed);
+            return match closed || stopped(&project, cx).is_some() {
+                true => self.not_shared(&project, cx),
+                false => self.share_sheet(&project, cx),
+            };
         }
         if !self.has_file() {
             return self.save_and_share(cx);
@@ -589,6 +607,33 @@ impl Controller {
             let window = self.host.borrow().window.clone();
             refused("This project can’t be shared yet.", "Save it as a file first, then share it.", &window);
         }
+    }
+    /// The cloud no longer has it for this person: who can share it again is
+    /// asked, and anyone else is told what is left.
+    fn not_shared(&mut self, project: &str, cx: &mut Context<Self>) {
+        let Some(one) = stopped(project, cx) else {
+            let why = "Your copy stays on this Mac. If someone lets you in again, it goes on from here. To share it yourself, duplicate it and share the copy.";
+            std::mem::take(&mut self.sync.agent).failed(why);
+            return refused("This project isn’t shared with you any more.", why, &self.host.borrow().window);
+        };
+        let (at, this, told) = (self.at(), cx.entity().downgrade(), std::mem::take(&mut self.sync.agent));
+        cx.defer(move |cx| {
+            let sheet = at.clone();
+            ask_sheet::open(again_words(&one), &sheet, cx, move |said, cx| {
+                let Said::Answer(project) = said else { return };
+                super::run(cx, move |cloud| cloud.restore_project(&project), move |answer, cx| {
+                    match answer {
+                        Ok(_) => told.done(Value::Null),
+                        Err(error) => {
+                            told.failed(&super::why(&error));
+                            refused("The project isn’t shared yet.", &super::why(&error), &at.window);
+                        }
+                    }
+                    super::refresh(cx);
+                    let _ = this.update(cx, |v, cx| v.look_at_sharing(cx));
+                });
+            });
+        });
     }
     /// What others get is what its file holds, so it has to have one.
     fn save_and_share(&mut self, cx: &mut Context<Self>) {
@@ -691,11 +736,9 @@ impl Controller {
             return self.ask_to_finish(why, cx);
         }
         if status.closed {
-            refused(
-                "This project isn’t shared with you any more.",
-                "Your copy stays on this Mac. If someone lets you in again, it goes on from here.",
-                &self.host.borrow().window,
-            );
+            if let Some(project) = self.cloud_link().project {
+                self.not_shared(project.as_str(), cx);
+            }
             return self.look_at_sharing(cx);
         }
         if let Some(branch) = self.gone(cx) {
@@ -1266,6 +1309,18 @@ mod tests {
         assert_eq!(at(Phase::Sending, 96_000_000), said("Pushing 98%", "1 file, 96 MB of 97 MB", Some(98)));
         assert_eq!(at(Phase::Sending, 97_000_000), said("Finishing…", "1 file, 97 MB. Almost done", None));
         assert_eq!(at(Phase::Preparing, 97_000_000), said("Pushing…", "Getting ready", None));
+    }
+    #[test]
+    fn sharing_that_was_stopped_comes_back_where_it_was() {
+        let id = "00000000-0000-4000-8000-000000000021";
+        let one: Shared = serde_json::from_value(json!({
+            "id": id, "name": "Launch Film", "place": {"In": "studio"}, "workspace": "Studio",
+            "owner": true, "updated_ms": 1, "deleted_ms": 2,
+        }))
+        .unwrap();
+        let words = again_words(&one);
+        assert_eq!((words.title.as_str(), words.yes), ("Share “Launch Film” Again", Some(("Share Again", Uuid::new(id)))));
+        assert!(words.text.contains("comes back to Studio"));
     }
     #[test]
     fn a_project_is_shared_where_it_belongs_or_where_the_person_says() {
