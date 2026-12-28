@@ -869,6 +869,9 @@ const ADMIT_ATTEMPTS: usize = 8;
 /// it out on this worker: 10 seconds, in steps.
 const EDIT_WAITS: usize = 100;
 const EDIT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+/// A panel's drag that took no step for this long was left open: it is kept as
+/// it stands and the import goes on.
+const EDIT_LEFT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Builtins {
     /// Blocks the caller for probing, copying and the actor's reply. Run it on
@@ -1456,6 +1459,14 @@ impl Builtins {
                         outcome.cancelled = true;
                         return Ok(outcome);
                     }
+                    // A panel's drag whose release never arrived would hold
+                    // every import back for good.
+                    let settle = pm_kernel::GestureCall::Settle { idle: EDIT_LEFT };
+                    let _ = self
+                        .broker
+                        .kernel
+                        .call(&project, Request::new(Caller::native(), settle))
+                        .wait();
                     if waits >= EDIT_WAITS {
                         return Err(EDIT_OPEN.into());
                     }
@@ -2745,6 +2756,28 @@ mod tests {
             runtime,
         };
         (fixture, session)
+    }
+    /// A panel's live edit that was never let go (its release went missing)
+    /// refused every import after ten seconds, for as long as the app ran.
+    #[test]
+    fn an_import_ends_a_drag_a_panel_left_open_and_comes_in() {
+        let f = fixture();
+        let kernel = f.actor.handle();
+        let panel = Caller::realm(7, 1, pm_kernel::Origin::Interface);
+        let begin = pm_kernel::GestureCall::Begin { label: "Tilt".into() };
+        let left = kernel.call("p", Request::new(panel, begin)).wait().unwrap().unwrap();
+        assert!(matches!(left.reply, Reply::Gesture(_)));
+        let request = ImportRequest {
+            paths: vec![write(&f.root, "Screen.png", PNG)],
+            ..Default::default()
+        };
+        let document = kernel.published("p").unwrap().snapshot.doc_id;
+        let outcome = f
+            .runtime
+            .import_media(document, &f.root, request, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(outcome.assets.len(), 1, "{}", outcome.summary());
+        f.actor.shutdown();
     }
     /// Projects opened in turn keep their own items: media imported into
     /// one, and the archive and library stores it fills, never show up in

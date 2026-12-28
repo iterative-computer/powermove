@@ -43,6 +43,7 @@ mod entry;
 mod effect_lab;
 mod error_log;
 mod export_coordinator;
+mod extension_exports;
 mod render_queue;
 mod expression_sheet;
 mod extension_authoring;

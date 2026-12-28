@@ -207,6 +207,43 @@ fn stale_and_open_gesture_completions_refuse_without_losing_retained_bytes() {
     f.call(pm_kernel::GestureCall::Cancel { gesture: id });
     assert_eq!(f.bytes(), b"winner");
 }
+/// A panel's drag whose release never arrived held imports back for good.
+#[test]
+fn a_gesture_a_panel_left_open_ends_and_the_app_s_own_stays() {
+    use pm_kernel::GestureCall;
+    use std::time::Duration;
+    let mut f = Fixture::new();
+    let begin = |f: &mut Fixture, caller: Caller| {
+        let begin = GestureCall::Begin { label: "Drag".into() };
+        match f.kernel.handle("P", Request::new(caller, begin)).unwrap().reply.unwrap().reply {
+            Reply::Gesture(id) => id,
+            other => panic!("{other:?}"),
+        }
+    };
+    let settle = |f: &mut Fixture, idle: Duration| {
+        matches!(f.call(GestureCall::Settle { idle }).reply, Reply::Bool(true))
+    };
+    let admitted = |f: &mut Fixture, bytes: &[u8]| {
+        let original = f.original(bytes);
+        let request = f.request(original);
+        let ack = f.kernel.handle("P", request).unwrap().reply.unwrap();
+        matches!(ack.reply, Reply::Applied { .. })
+    };
+    let panel = Caller::realm(7, 1, pm_kernel::Origin::Interface);
+    let id = begin(&mut f, panel);
+    assert!(!admitted(&mut f, b"held back"));
+    // Still being dragged: it stays.
+    assert!(!settle(&mut f, Duration::from_secs(60)));
+    assert!(settle(&mut f, Duration::ZERO));
+    assert!(admitted(&mut f, b"let in"));
+    // Its late release finds nothing to end.
+    let late = Request::new(panel, GestureCall::Commit { gesture: id });
+    assert!(matches!(f.kernel.handle("P", late).unwrap().reply.unwrap().reply, Reply::Throw(_)));
+    // The app's own drag ends by its release only.
+    let own = begin(&mut f, Caller::native());
+    assert!(!settle(&mut f, Duration::ZERO));
+    f.call(GestureCall::Cancel { gesture: own });
+}
 #[test]
 fn crash_recovery_before_save_restores_both_original_versions() {
     let mut f = Fixture::new();

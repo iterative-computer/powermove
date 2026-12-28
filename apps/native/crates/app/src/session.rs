@@ -494,8 +494,11 @@ pub struct Controller {
     /// Queued batches and the cancel flag of the running one.
     pub(crate) imports: std::collections::VecDeque<(
         pm_builtins::media_import::ImportRequest,
-        Option<crate::media_import::ExtensionImport>,
+        Option<crate::media_import::ImportCaller>,
     )>,
+    /// The next batch waits for a project operation to end (an agent's
+    /// call): since when, and the document it is for.
+    pub(crate) import_wait: Option<(std::time::Instant, u64)>,
     pub(crate) importing: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Extension imports done, each answered with its asset once the media
     /// catalog holds it (`answer_cataloged_imports`).
@@ -2003,6 +2006,7 @@ impl Controller {
             choosing_save_path: false,
             close_after_save: None,
             imports: Default::default(),
+            import_wait: None,
             importing: None,
             import_answers: Vec::new(),
             shortcut_recording: None,

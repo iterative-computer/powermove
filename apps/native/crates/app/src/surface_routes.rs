@@ -315,7 +315,7 @@ impl Controller {
     /// Extension `id`'s name as people see it, for the alerts that name it:
     /// as the app knows it, else as its folder's manifest says, never the
     /// bare id while either has one.
-    fn extension_name(&self, id: &str) -> String {
+    pub(crate) fn extension_name(&self, id: &str) -> String {
         let known = self
             .kernel
             .state()

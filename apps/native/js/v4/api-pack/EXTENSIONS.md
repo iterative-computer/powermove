@@ -395,7 +395,7 @@ appears when the native renderer for its surface supports it.
 
 ### Events, workspace, dialogs & native OS capabilities (Layers 5–6)
 
-- **Events**: `events.on(event, handler)` for `"selection"`, `"document"`, `"playback"`, `"layout"`, `"tool"`, `"command"`, `"time"`. Returns disposer.
+- **Events**: `events.on(event, handler)` for `"selection"`, `"document"`, `"playback"`, `"layout"`, `"tool"`, `"command"`, `"time"`, `"export"` (with `"exportStart"` and `"exportComplete"`). Returns disposer.
 - **Workspace**. Use `workspace.openPanel(id)`, `workspace.closePanel(id)`,
   `workspace.focusPanel(id)`, or `workspace.togglePanel(id)` to control panels.
   `workspace.getLayout()` reports open and visible panels, contributed panels,
@@ -412,7 +412,11 @@ appears when the native renderer for its surface supports it.
 - **Networking, clipboard, media, shell**:
   - `net.fetch(url, { method?, headers?, body?, timeoutMs? })`
   - `clipboard.readText()`, `clipboard.writeText(text)`
-  - `media.importFiles(paths)` (imports local files into the open project's media pool)
+  - `media.importFiles(paths, { folder?, addToTimeline? })` brings local files into the
+    project and answers once they are in: `{ assets: [{ id, name, kind, duration, width, height }], failed: [{ name, error }] }`.
+    Use `assets[0].id` straight away; never poll the media list for it. It rejects with the
+    reason when nothing came in, so show that. It waits for an agent's running call and
+    for an open drag by itself.
   - `shell.revealInFinder(path)`, `shell.openPath(path)`, `shell.openUrl(url)`, `shell.exec(program, args?, { cwd?, timeoutMs? })`
 
 Example — native File Browser panel using `fs`, `dialogs`, `storage`, `media`, and `shell`:
@@ -431,6 +435,41 @@ export function mount(env: BuiltinEnv) {
 
 State survives a hot-reload publish through `hot` (`hot.dispose` / `hot.data`), and
 persists across restarts through `storage`.
+
+### Exports
+
+`exports` renders anything the project holds to files, with the engine that
+draws the viewer. It is on `ctx` and `env`; in a panel use `useExports()`,
+`startExport(options)` and `cancelExport(id)` from `powermove/live`.
+
+```ts
+const file = await exports.run(
+  { path: "~/Desktop/Teaser.mov", alpha: true, layers: [titleId], start: 2, end: 6 },
+  (job) => draw(job.progress?.fraction ?? 0),
+);
+shell.revealInFinder(file.path);
+```
+
+- `exports.start(options)` answers at once with a job; `exports.run` with the
+  finished file, and throws if it fails. Several started together line up. The
+  project is taken as it is at that moment, so editing can go on.
+- **What**: `mp4`, `prores`, `webm`, `gif`, `png-sequence`, `png`, `jpeg`,
+  `wav`, `m4a` (`stems: true` for a file per track), `srt`, `vtt`, `pmv`. `path`'s
+  ending says it, or `format`. `composition` for another one than the open.
+- **Which part**: `range: "work"`, or `start` and `end`; `at` for a still;
+  `layers: [ids]` for those alone, with `alpha: true` for no background.
+- **How**: `scale` (or `"custom"` with `width`, `height`), `fps`, `quality`,
+  `bitrateKbps`, `targetMegabytes`, `codec`, `profile`, `dynamicRange`, `audio`,
+  `motionBlur`, `captionsBurn`, `captionsSidecar`: the Export sheet's own.
+- **Where**: `path` is a file or a folder; without it, the project's export
+  folder. A taken name gets a number unless `replace: true`.
+- **Follow**: `exports.on((job) => …)` hears every export of the project, the
+  person's and agents' too; `exports.list()`, `status(id)`, `wait(id)`,
+  `cancel(id)`. `workspace.runCommand("export")` opens the standard sheet.
+- **Any other file**: data (a shot list, an EDL, JSON, SVG) is `host.query` and
+  `fs.writeText`. For a format of your own, export a `png-sequence` or a `wav`,
+  read it with `fs.readBytes` and write yours with `fs.writeBytes`, or hand it to
+  a tool on this Mac with `shell.exec`.
 
 ### Permissions, the Store and confinement
 
@@ -462,7 +501,7 @@ or `tally.glow` for the extension `tally`. Any other id is refused.
   nudges, keyframes, new layers, selection, arrange) and your own
   commands. Any other command, another extension's included, needs full
   access.
-- `full-access`: `fs`, `shell`, `dialogs` and `media.importFiles`. A Store
+- `full-access`: `fs`, `shell`, `dialogs`, `exports` and `media.importFiles`. A Store
   extension that declares it does not run confined: it waits until the
   person trusts it, then runs like a local one.
 

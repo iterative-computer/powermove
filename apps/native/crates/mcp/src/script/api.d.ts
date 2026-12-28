@@ -850,7 +850,7 @@ declare namespace pm {
     /** A line after the imports; text at the end of the file. */
     | { import: string } | { end: string };
   interface ExtensionChange { id: string; summary?: string; action?: "created" | "updated" | "removed" }
-  interface Published { changeSetId?: string | null; published: string[]; health?: { [id: string]: string }; errors?: string[]; drafts?: string[]; note?: string }
+  interface Published { changeSetId?: string | null; published: string[]; health?: { [id: string]: string }; /** each new effect drawn over a reference clip: whether it changed the picture, or left it black or broken */ probes?: Json; errors?: string[]; drafts?: string[]; note?: string }
   namespace extensions {
     /** Active session paths ({ workspace, stagingDirectory, apiPackDirectory, artifactsDirectory }), without touching start_session. */
     function staging(): Promise<ExtensionStaging>;
@@ -1384,7 +1384,7 @@ interface Layer {
   hasAudio?: boolean;
 }
 /** `path`: the file's name ("Reel 1.mp4"; .mp4/.mov/.webm sets the format): files land in the project's export folder, and the result's `path` is the whole path. */
-type ExportVideoOpts = Omit<ToolArgs["export_video"], "jobId" | "compositionId" | "wait" | "background"> & { composition?: CompositionId; /** with captionsSidecar: the caption files re-cut to these delivery rules (CaptionRules) */ captionRules?: CaptionRules; /** keep the words heard back from the file in verified.words.text */ readback?: boolean; /** the file's name (and format, from .mp4/.mov/.webm): written as that name in the project's export folder, with a suffix only when a file of that name is there (replace: true replaces it) */ path?: string; /** false starts the export and returns its jobId at once: read it with pm.exports.status(jobId) */ wait?: boolean };
+type ExportVideoOpts = Omit<ToolArgs["export_video"], "jobId" | "compositionId" | "wait" | "background"> & { composition?: CompositionId; /** with captionsSidecar: the caption files re-cut to these delivery rules (CaptionRules) */ captionRules?: CaptionRules; /** keep the words heard back from the file in verified.words.text */ readback?: boolean; /** the file's name (and format, from .mp4/.mov/.webm/.gif): written as that name in the project's export folder, with a suffix only when a file of that name is there (replace: true replaces it) */ path?: string; /** false starts the export and returns its jobId at once: read it with pm.exports.status(jobId) */ wait?: boolean };
 /** `corrections`: respellings this edit kept for later generates (a rewording stays in its cue). */
 type CaptionEdited = { corrections?: Replace } | undefined;
 type ClipType = "video" | "audio";

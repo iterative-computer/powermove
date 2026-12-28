@@ -24,6 +24,11 @@ pub(crate) async fn take_fence(host: &Host, executor: &gpui::BackgroundExecutor)
 
 /// The running app's tool host, for Aero's runs and completion checks.
 static AUTOMATION: std::sync::OnceLock<Arc<Mutex<Automation>>> = std::sync::OnceLock::new();
+/// The tool host, once it runs. Locking it may wait for an agent's call: never
+/// on the main thread.
+pub(crate) fn automation() -> Option<Arc<Mutex<Automation>>> {
+    AUTOMATION.get().cloned()
+}
 static COMPLETION_HOST: std::sync::OnceLock<Arc<Host>> = std::sync::OnceLock::new();
 pub(crate) fn aero_launcher() -> pm_agents::aero::Launcher {
     pm_agents::aero::Launcher(Arc::new(|request, scope, token| {

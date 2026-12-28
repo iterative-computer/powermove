@@ -190,3 +190,197 @@ fn a_list_reads_values_opens_a_menu_and_drags_in_one_undo_step() {
     panels.close();
     actor.shutdown();
 }
+
+/// An export button of an extension's own: `startExport` and `useExports` in
+/// its panel, `ctx.exports.run` in its code.
+const EXPORTER: &str = "import { jsx, jsxs } from 'powermove/jsx-runtime';
+    import { startExport, useExports } from 'powermove/live';
+    let exports, ran = 'idle', told = [];
+    export function activate(ctx) { exports = ctx.exports; }
+    export function view() {
+        const [job] = useExports();
+        return jsxs('div', { children: [
+            jsx('text', { id: 'job', children: job ? job.name + ' ' + job.status + ' ' + Math.round((job.progress?.fraction ?? 1) * 100) : 'none' }),
+            jsx('text', { id: 'ran', children: ran + ' ' + told.join(',') }),
+            jsx('button', { id: 'gif', label: 'GIF', onClick: () => startExport({ format: 'gif', layers: ['a'] }) }),
+            jsx('button', { id: 'film', label: 'Film', onClick: () => {
+                exports.run({ path: '~/Film.mov' }, (job) => told.push(job.status)).then((job) => { ran = job.path; }, (error) => { ran = error.message; });
+            } }),
+        ] });
+    }";
+
+#[test]
+fn an_extension_starts_and_follows_exports() {
+    let actor = actor();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let graph = json!({
+        "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": EXPORTER},
+        "edges": {
+            "powermove:bundle": {"./index.tsx":"index.tsx"},
+            "index.tsx": {
+                "powermove/jsx-runtime":"runtime:powermove/jsx-runtime",
+                "powermove/live":"runtime:powermove/live"
+            }
+        }
+    });
+    finish(panels.mount_extension("exporter", &graph, None).unwrap());
+    // The app's side: what it is asked, and what every list answers.
+    let rows = std::cell::RefCell::new(json!([]));
+    let asked = |operation: &str| {
+        (0..400)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let mut found = None;
+                for request in panels.take_platform_requests() {
+                    if request.operation == "ext.exports.list" {
+                        panels.platform_reply(request.id, Ok(rows.borrow().clone()));
+                    } else if request.operation == operation {
+                        found = Some(request);
+                    }
+                }
+                found
+            })
+            .unwrap_or_else(|| panic!("{operation} was not asked"))
+    };
+    // What is on screen: a publication is only handed out once.
+    let shown = std::cell::RefCell::new(publication(&panels, |p| has(p, "id", "gif")));
+    let press = |name: &str| {
+        let p = shown.borrow();
+        let node = p.surface.nodes().values().find(|n| n.props.get("id") == Some(&json!(name))).unwrap().id;
+        finish(panels.activate("exporter", p.generation, p.surface.revision(), node, Some(name), "click", EventDetail::default()).unwrap());
+    };
+
+    press("gif");
+    let start = asked("ext.exports.start");
+    assert_eq!(start.input, json!({"format": "gif", "layers": ["a"]}));
+    let going = json!({"id": "export-1", "name": "Loop", "status": "running", "progress": {"frames": 5, "totalFrames": 10, "fraction": 0.5}});
+    *rows.borrow_mut() = json!([going]);
+    panels.platform_reply(start.id, Ok(going.clone()));
+    let follow = |event: &Value, wanted: &str| {
+        for _ in 0..400 {
+            panels.emit_event("export", event);
+            for request in panels.take_platform_requests() {
+                assert_eq!(request.operation, "ext.exports.list");
+                panels.platform_reply(request.id, Ok(rows.borrow().clone()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if let Some(p) = panels.take_publications().into_iter().rfind(|p| p.panel == "exporter") {
+                *shown.borrow_mut() = p;
+            }
+            if said(&shown.borrow(), "job") == wanted {
+                return;
+            }
+        }
+        panic!("the panel never said {wanted}: {:?}", panels.take_errors());
+    };
+    follow(&going, "Loop running 50");
+    let done = json!({"id": "export-1", "name": "Loop", "status": "done", "path": "/tmp/Loop.gif"});
+    *rows.borrow_mut() = json!([done]);
+    follow(&done, "Loop done 100");
+
+    // `run` hears its own export's progress alone, and answers with the file.
+    press("film");
+    let start = asked("ext.exports.start");
+    assert_eq!(start.input, json!({"path": "~/Film.mov"}));
+    panels.platform_reply(start.id, Ok(json!({"id": "export-2", "status": "queued"})));
+    let wait = asked("ext.exports.wait");
+    assert_eq!(wait.input, json!({"id": "export-2"}));
+    // Redrawn by a list that moves, so the text shows what `run` has heard.
+    let ran = |wanted: &str| {
+        for turn in 0..400 {
+            *rows.borrow_mut() = json!([done, {"id": format!("turn-{turn}"), "status": "done"}]);
+            panels.emit_event("export", &json!({"id": "export-9", "status": "failed"}));
+            for request in panels.take_platform_requests() {
+                panels.platform_reply(request.id, Ok(rows.borrow().clone()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if let Some(p) = panels.take_publications().into_iter().rfind(|p| p.panel == "exporter") {
+                *shown.borrow_mut() = p;
+            }
+            if said(&shown.borrow(), "ran") == wanted {
+                return;
+            }
+        }
+        panic!("wanted {wanted}, shown {}", said(&shown.borrow(), "ran"));
+    };
+    panels.emit_event("export", &json!({"id": "export-2", "status": "running"}));
+    ran("idle queued,running");
+    panels.platform_reply(wait.id, Ok(json!({"id": "export-2", "status": "done", "path": "/tmp/Film.mov"})));
+    ran("/tmp/Film.mov queued,running");
+    assert!(panels.take_errors().is_empty());
+    panels.close();
+    actor.shutdown();
+}
+
+/// A panel that brings files in: its picker, and a drop's paths.
+const IMPORTER: &str = "import { jsx, jsxs } from 'powermove/jsx-runtime';
+    import { useState } from 'powermove/hooks';
+    import { importMedia } from 'powermove/live';
+    export function view() {
+        const [got, setGot] = useState('none');
+        const bring = async (paths, options) => setGot((await importMedia(paths, options)).map((a) => a.id).join() || 'nothing');
+        return jsxs('div', { children: [
+            jsx('text', { id: 'got', children: got }),
+            jsx('button', { id: 'pick', label: 'Pick', onClick: () => bring() }),
+            jsx('button', { id: 'drop', label: 'Drop', onClick: () => bring(['/b.mov'], { addToTimeline: true }) }),
+        ] });
+    }";
+
+#[test]
+fn a_panel_imports_media_and_gets_it_back_or_the_reason() {
+    let actor = actor();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let graph = json!({
+        "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": IMPORTER},
+        "edges": {
+            "powermove:bundle": {"./index.tsx":"index.tsx"},
+            "index.tsx": {
+                "powermove/jsx-runtime":"runtime:powermove/jsx-runtime",
+                "powermove/hooks":"runtime:powermove/hooks",
+                "powermove/live":"runtime:powermove/live"
+            }
+        }
+    });
+    finish(panels.mount_extension("importer", &graph, None).unwrap());
+    // What is on screen: a publication is only handed out once.
+    let shown = std::cell::RefCell::new(publication(&panels, |p| has(p, "id", "pick")));
+    let press = |name: &str| {
+        let p = shown.borrow();
+        let node = p.surface.nodes().values().find(|n| n.props.get("id") == Some(&json!(name))).unwrap().id;
+        finish(panels.activate("importer", p.generation, p.surface.revision(), node, Some(name), "click", EventDetail::default()).unwrap());
+    };
+    let answer = |operation: &str, result: std::result::Result<Value, String>| {
+        let request = (0..400)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                panels.take_platform_requests().into_iter().find(|r| r.operation == operation)
+            })
+            .unwrap_or_else(|| panic!("{operation} was not asked"));
+        panels.platform_reply(request.id, result);
+        request.input
+    };
+    press("pick");
+    let asked = answer("ext.dialogs.openFiles", Ok(json!(["/a.png"])));
+    assert_eq!(asked["multiple"], true);
+    let asked = answer(
+        "ext.media.importFiles",
+        Ok(json!({"assets": [{"id": "asset-1", "name": "a.png", "kind": "image"}], "failed": []})),
+    );
+    assert_eq!(asked, json!({"paths": ["/a.png"]}));
+    let got = |wanted: &str| {
+        let p = publication(&panels, |p| has(p, "id", "got") && said(p, "got") == wanted);
+        *shown.borrow_mut() = p;
+    };
+    got("asset-1");
+    assert!(panels.take_errors().is_empty());
+
+    press("drop");
+    let asked = answer("ext.media.importFiles", Err("b.mov: no picture in it".into()));
+    assert_eq!(asked, json!({"paths": ["/b.mov"], "addToTimeline": true}));
+    got("nothing");
+    // The person is told why nothing came.
+    let told = format!("{:?}", panels.take_errors());
+    assert!(told.contains("no picture in it"), "{told}");
+    panels.close();
+    actor.shutdown();
+}

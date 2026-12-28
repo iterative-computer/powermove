@@ -563,6 +563,8 @@ pub struct Host {
     pub export_job: Option<crate::export_coordinator::Job>,
     pub export_retry: Option<crate::export_coordinator::Frozen>,
     pub export_destination: Option<crate::export_coordinator::Destination>,
+    /// What the extensions following exports were told.
+    pub(crate) exports: crate::extension_exports::Following,
     /// Projects whose offline clips the person chose to export without, this
     /// session: their later exports go without them and say so, not asking again.
     pub export_without_offline: BTreeSet<String>,
@@ -5685,14 +5687,22 @@ impl Controller {
                         .collect();
                     let folder = request.input["folder"].as_str().map(str::to_owned);
                     let add_to_timeline = request.input["addToTimeline"] == true;
-                    if !paths.is_empty() {
-                        if add_to_timeline {
-                            self.drop_on_viewer(paths, false, cx);
-                        } else {
-                            self.import_to_panel(paths, folder, false, cx);
-                        }
-                    }
-                    Ok(Value::Null)
+                    let (runtime, id) = (runtime.clone(), request.id);
+                    self.import_files_for_panel(
+                        paths, folder, add_to_timeline,
+                        move |result| runtime.platform_reply(id, result), cx,
+                    );
+                    continue;
+                }
+                "ext.exports.start" | "ext.exports.status" | "ext.exports.list"
+                | "ext.exports.wait" | "ext.exports.cancel" => {
+                    let runtime = runtime.clone();
+                    let (id, panel, operation) = (request.id, request.panel.clone(), request.operation.clone());
+                    self.extension_export(
+                        &panel, &operation, request.input,
+                        move |result| runtime.platform_reply(id, result), cx,
+                    );
+                    continue;
                 }
                 "ext.shell.revealInFinder" => {
                     crate::ext_capabilities::expand_path(

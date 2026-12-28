@@ -535,6 +535,9 @@
       changeSetId: r.changeSetId ?? null,
       published: changes.map((c) => `${c.id} ${c.action}`),
       health,
+      // Each new effect drawn over a reference clip: whether it changed the
+      // picture, or left it black or broken.
+      ...(r.probes ? { probes: r.probes } : {}),
       ...(errors.length ? { errors: [...new Set(errors)].slice(0, 5) } : {}),
     };
   };
@@ -10494,9 +10497,9 @@
           const { composition, path, readback, captionRules, ...rest } = o;
           if (path !== undefined) {
             if (typeof path !== "string" || !path.trim()) fail("pm.exports.video({ path }): a file name such as \"Reel 1.mp4\".");
-            const m = /^(.*?)(?:\.(mp4|mov|webm|wav|m4a|mp3|png|jpe?g))?$/i.exec(path.trim().split("/").pop());
+            const m = /^(.*?)(?:\.(mp4|mov|webm|gif|wav|m4a|mp3|png|jpe?g))?$/i.exec(path.trim().split("/").pop());
             if (m[1] && rest.name === undefined) rest.name = m[1].slice(0, 120);
-            if (m[2] && rest.format === undefined) rest.format = { mp4: "mp4", mov: "prores", webm: "webm", wav: "wav", m4a: "m4a", mp3: "mp3", png: "png", jpg: "jpeg", jpeg: "jpeg" }[m[2].toLowerCase()];
+            if (m[2] && rest.format === undefined) rest.format = { mp4: "mp4", mov: "prores", webm: "webm", gif: "gif", wav: "wav", m4a: "m4a", mp3: "mp3", png: "png", jpg: "jpeg", jpeg: "jpeg" }[m[2].toLowerCase()];
           }
           // Caption files re-cut to delivery rules: written beside the file
           // by export_captions once it exists.

@@ -20,6 +20,7 @@ import {
   type Option,
   type SegmentOption,
 } from "./components/index";
+import type { ExportJob, ExportOptions, ImportedAsset } from "./builtin";
 import type { HostClient, LayerValues } from "./host-api";
 import type { SurfaceProps } from "./jsx-runtime";
 import { Label } from "./label";
@@ -118,12 +119,16 @@ export interface LiveProject {
   [key: string]: any;
 }
 
+type LiveEvent =
+  | "selection"
+  | "document"
+  | "time"
+  | "playback"
+  | "tool"
+  | "export";
 interface Connection {
   host: HostClient;
-  on(
-    event: "selection" | "document" | "time" | "playback" | "tool",
-    handler: (payload: any) => unknown,
-  ): () => void;
+  on(event: LiveEvent, handler: (payload: any) => unknown): () => void;
   platform(operation: string, input?: unknown): Promise<any>;
   report(error: unknown): void;
 }
@@ -141,7 +146,7 @@ export function connectLive(next: Connection) {
  * component that uses it. Reads never overlap. */
 function shared<T>(
   first: T,
-  events: ("selection" | "document" | "time" | "playback" | "tool")[],
+  events: LiveEvent[],
   read: (last: T) => Promise<T>,
   options: {
     skip?: (event: string, payload: any, last: T) => boolean;
@@ -287,6 +292,68 @@ const tool = shared(
 /** The tool in hand, as it changes: `run("toolPen")` and its key switch it. */
 export function useTool(): string {
   return tool.use();
+}
+const exported = shared<ExportJob[]>([], ["export"], async () =>
+  ((await connection().platform("ext.exports.list", {})) as ExportJob[])
+    .slice()
+    .reverse(),
+);
+/** This project's exports, newest first, as they go: `{ id, name, format,
+ * status, progress: { fraction }, path, error }`. The person's own and an
+ * agent's too. */
+export function useExports(): ExportJob[] {
+  return exported.use();
+}
+/** Renders to a file: `startExport({ format: "gif", path: "~/Desktop/Loop.gif" })`.
+ * It shows in `useExports` at once. */
+export async function startExport(
+  options: ExportOptions = {},
+): Promise<ExportJob | undefined> {
+  try {
+    const job = await connection().platform("ext.exports.start", options);
+    void exported.refresh();
+    return job;
+  } catch (error) {
+    connection().report(error);
+  }
+}
+/** Stops an export, or takes it out of the line. */
+export async function cancelExport(id: string) {
+  try {
+    await connection().platform("ext.exports.cancel", { id });
+    void exported.refresh();
+  } catch (error) {
+    connection().report(error);
+  }
+}
+/** Brings files into the project: `const [shot] = await importMedia()` opens
+ * the system's picker and answers with the new media once it is in the
+ * project, ready to use by its `id`; `importMedia(paths)` takes files already
+ * known (a drop). Empty when the person cancelled or nothing could be read,
+ * and then the person is told why. */
+export async function importMedia(
+  paths?: string[] | null,
+  options: { addToTimeline?: boolean; folder?: string; title?: string } = {},
+): Promise<ImportedAsset[]> {
+  const { title, ...into } = options;
+  try {
+    paths ??= await connection().platform("ext.dialogs.openFiles", {
+      title: title ?? "Import Media",
+      multiple: true,
+    });
+    if (!paths?.length) return [];
+    const { assets, failed } = await connection().platform(
+      "ext.media.importFiles",
+      { paths, ...into },
+    );
+    for (const { name, error } of failed) {
+      connection().report(new Error(name ? `${name}: ${error}` : error));
+    }
+    return assets;
+  } catch (error) {
+    connection().report(error);
+    return [];
+  }
 }
 const NO_VALUES: LayerValues = { time: 0, layers: {} };
 /** Several layers' properties at the playhead, with their keyframes, as they
