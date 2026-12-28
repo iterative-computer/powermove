@@ -1138,5 +1138,9 @@ test("Mods & Extensions: an interface is chosen by its picture, and where it is 
   expect(await seen([other], "Use Mockup Studio")).toEqual([{ type: "mod.use", id: other.id }]);
   expect(await seen([other], "Rename…")).toEqual([{ type: "mod.rename", id: other.id }]);
   expect(await seen([other], "Delete…")).toEqual([{ type: "mod.delete", id: other.id }]);
+  // One an extension brings is used like the others; its extension manages it.
+  const brought = card({ id: "mod.window:edit-desk", name: "Edit Desk", detail: "From an extension", enabled: false, versions: undefined, installed: true });
+  expect(await seen([brought], "Use Edit Desk")).toEqual([{ type: "mod.use", id: brought.id }]);
+  await expect(seen([brought], "Delete…")).rejects.toThrow();
   expect(await seen(here, "All Projects")).toEqual([{ type: "mod.everywhere", id: "mod.studio", on: true }]);
 });

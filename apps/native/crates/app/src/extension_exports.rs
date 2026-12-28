@@ -1,9 +1,9 @@
 //! `ctx.exports`: an extension starts, follows and stops exports. Renders run
-//! as an agent's do (`pm_mcp::extension_exports`); the person's own, from the
+//! in the export service, in line with agents' own; the person's, from the
 //! Export sheet and the render queue, are listed and followed beside them.
 use crate::session::Controller;
 use gpui::{Context, WeakEntity};
-use pm_mcp::Automation;
+use pm_exports::Service;
 use pm_promedia::tasks::{Task, TaskId, TaskKind, TaskState};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Mutex, time::Duration};
@@ -109,32 +109,34 @@ fn ended(row: &Value) -> bool {
 fn task_id(id: &str) -> Option<TaskId> {
     id.strip_prefix("task-")?.parse().ok().map(TaskId)
 }
-fn list(host: &Mutex<Automation>, project: &str) -> Result<Vec<Value>, String> {
+fn list(exports: &Service, project: &str) -> Result<Vec<Value>, String> {
     let mut rows = persons(project);
     rows.extend(
-        pm_mcp::extension_exports::list(host, project)
+        exports
+            .list(project)
             .map_err(|e| e.message)?
             .into_iter()
             .map(job),
     );
     Ok(rows)
 }
-fn status(host: &Mutex<Automation>, project: &str, id: &str) -> Result<Value, String> {
+fn status(exports: &Service, project: &str, id: &str) -> Result<Value, String> {
     if task_id(id).is_some() {
         return persons(project)
             .into_iter()
             .find(|row| row["id"] == id)
             .ok_or_else(|| "No such export.".into());
     }
-    pm_mcp::extension_exports::find(host, id)
+    exports
+        .find(id)
         .and_then(|pending| pending.described())
         .map(job)
         .map_err(|_| "No such export.".into())
 }
 
 impl Controller {
-    /// Answers one `ext.exports.*` call. The work is off the main thread: the
-    /// tool host's lock is held by agents' calls, which may wait for a window.
+    /// Answers one `ext.exports.*` call, off the main thread: starting one
+    /// reads the whole project.
     pub(crate) fn extension_export(
         &mut self,
         panel: &str,
@@ -143,7 +145,7 @@ impl Controller {
         reply: impl FnOnce(Result<Value, String>) + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        let (Some(host), Some(published)) = (crate::mcp::automation(), self.published.clone())
+        let (Some(exports), Some(published)) = (crate::mcp::exports(), self.published.clone())
         else {
             return reply(Err("Open a project to export.".into()));
         };
@@ -160,7 +162,7 @@ impl Controller {
                     },
                     None => None,
                 };
-                let ask = pm_mcp::extension_exports::Ask {
+                let ask = pm_exports::Ask {
                     project,
                     document,
                     options: input,
@@ -170,7 +172,8 @@ impl Controller {
                 cx.spawn(async move |this, cx| {
                     let started = executor
                         .spawn(async move {
-                            pm_mcp::extension_exports::start(&host, ask)
+                            exports
+                                .start(ask)
                                 .map(job)
                                 .map_err(|e| e.message)
                         })
@@ -184,18 +187,18 @@ impl Controller {
             }
             "ext.exports.list" => executor
                 .clone()
-                .spawn(async move { reply(list(&host, &project).map(Value::Array)) })
+                .spawn(async move { reply(list(&exports, &project).map(Value::Array)) })
                 .detach(),
             "ext.exports.status" => executor
                 .clone()
-                .spawn(async move { reply(status(&host, &project, &id)) })
+                .spawn(async move { reply(status(&exports, &project, &id)) })
                 .detach(),
             // Answers once the export has ended, however it ended.
             "ext.exports.wait" => executor
                 .clone()
                 .spawn(async move {
                     let last = loop {
-                        match status(&host, &project, &id) {
+                        match status(&exports, &project, &id) {
                             Ok(row) if !ended(&row) => executor.timer(LOOK).await,
                             last => break last,
                         }
@@ -211,12 +214,13 @@ impl Controller {
                             crate::export_coordinator::cancel_export(task);
                             Ok(())
                         }
-                        None => pm_mcp::extension_exports::find(&host, &id)
+                        None => exports
+                            .find(&id)
                             .and_then(|pending| pending.cancel())
                             .map(|_| ())
                             .map_err(|_| "No such export.".to_owned()),
                     };
-                    reply(stopped.and_then(|()| status(&host, &project, &id)));
+                    reply(stopped.and_then(|()| status(&exports, &project, &id)));
                 })
                 .detach(),
             _ => reply(Err(format!("Native service unavailable: {operation}"))),
@@ -233,10 +237,10 @@ impl Controller {
         }
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             loop {
-                let Ok(Some((host, project))) = this.update(cx, |v, _| {
+                let Ok(Some((exports, project))) = this.update(cx, |v, _| {
                     v.builtins.exports.again = false;
                     Some((
-                        crate::mcp::automation()?,
+                        crate::mcp::exports()?,
                         v.published.as_ref()?.project.clone(),
                     ))
                 }) else {
@@ -244,7 +248,7 @@ impl Controller {
                 };
                 let rows = cx
                     .background_executor()
-                    .spawn(async move { list(&host, &project).unwrap_or_default() })
+                    .spawn(async move { list(&exports, &project).unwrap_or_default() })
                     .await;
                 let going = this
                     .update(cx, |v, _| v.tell_exports(rows))

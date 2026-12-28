@@ -4702,11 +4702,14 @@ fn extension_exports_write_every_format() {
     let folder = f._root.path().join("Desktop");
     std::fs::create_dir_all(&folder).unwrap();
     let document = f.host.kernel.published("test").unwrap().snapshot.doc_id;
+    let exports = f.tools.exports.get().unwrap().clone();
+    // An agent's call holds the tool host all the while: nothing here waits.
+    let _call = f.tools.automation.lock().unwrap();
     let begin = |file: &str, options: Value| {
-        let ask = pm_mcp::extension_exports::Ask {
+        let ask = pm_exports::Ask {
             project: "test".into(), document, options, path: Some(folder.join(file)), by: "Test".into(),
         };
-        pm_mcp::extension_exports::start(&f.tools.automation, ask).unwrap_or_else(|e| panic!("{file}: {e:?}"))["jobId"]
+        exports.start(ask).unwrap_or_else(|e| panic!("{file}: {e:?}"))["jobId"]
             .as_str().unwrap().to_owned()
     };
     // All started together: they line up.
@@ -4732,7 +4735,7 @@ fn extension_exports_write_every_format() {
     let mut done = std::collections::HashMap::new();
     for (file, id) in ids {
         let result = loop {
-            let status = pm_mcp::extension_exports::find(&f.tools.automation, &id).unwrap().described().unwrap();
+            let status = exports.find(&id).unwrap().described().unwrap();
             match status["status"].as_str().unwrap() {
                 "done" => break status,
                 "queued" | "running" if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),

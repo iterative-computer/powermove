@@ -106,6 +106,9 @@ fn cards(
             contributed.push((id.clone(), title.clone()));
         }
     }
+    // A whole window's interface is chosen in Settings, not docked.
+    let windows = v.window_extensions();
+    contributed.retain(|(id, _)| !windows.contains_key(id));
     let from_store = |id: &str| v.extensions.stores.contains_key(id);
     let stored = workspace::layout(&record);
     let shown = shown.unwrap_or(&stored);

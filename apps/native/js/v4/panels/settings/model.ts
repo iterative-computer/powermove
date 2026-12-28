@@ -25,6 +25,8 @@ export interface InterfaceModItem {
   everywhere?: boolean;
   /** Where it was made, for its card. */
   detail?: string;
+  /** An installed extension not used yet: its row under Extensions manages it. */
+  installed?: boolean;
   /** Its window's picture: a file. */
   picture?: string | null;
   /** The states it was in before, latest first, each by its time. */
@@ -51,7 +53,7 @@ const capabilities: Record<ExtensionCategory, string[]> = {
   "Built-in Forks": [],
   Effects: ["effects", "transitions"],
   Panels: ["panels"],
-  Appearance: ["themes"],
+  Appearance: ["themes", "window"],
   "Layer Types": ["layers"],
   Media: ["media"],
   "Editor Tools": ["commands", "inspector", "keybindings", "palette", "menus", "status", "hooks"],

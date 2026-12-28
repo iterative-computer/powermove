@@ -34,7 +34,7 @@ Colours are premultiplied, so keep the alpha. light is the colour to lay over (0
 - Add rather than replace where that does it: slots, toolbar, panelHeader, menuBar, tools, menus, commands, themes.
 
 ## Whole-window interfaces
-- Asked for an interface ("like After Effects", "a mockup tool"), make one extension that is the whole window, its files one per area. Parts swapped into Powermove's docks and toolbar still look like Powermove: only for a change to the standard interface.
+- Asked for an interface ("like After Effects", "a mockup tool"), make one extension that is the whole window, its files one per area, `"apiVersion": 4, "contributes": ["window"]` in its manifest: declared so, anyone who installs it finds it in Settings beside the other interfaces. Parts swapped into Powermove's docks and toolbar still look like Powermove: only for a change to the standard interface.
 - Asked for a copy ("1:1"), that editor's look wins over Powermove's: its colours, type, icons, tabs, columns, menus and name in every panel, drawn by you, since a `<Panel>` looks like Powermove. Compare the capture with the real one part by part.
 - `pm.chrome.window.set({ panel: id })` makes it the window; the person's layout waits, and Settings > Mods & Extensions turns yours off (add no rollback of your own).
 - `<Viewer fit="contain" inset={24} />` is the live composition with its handles, one per window. Put panels beside or over it; never rebuild the picture.

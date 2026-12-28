@@ -1057,6 +1057,7 @@ fn an_extension_is_placed_by_what_it_contributes() {
     assert_eq!(kind(&["effects", "hooks"]), "Effects");
     assert_eq!(kind(&["panels", "commands"]), "Panels");
     assert_eq!(kind(&["themes", "panels", "commands"]), "Appearance");
+    assert_eq!(kind(&["window", "commands"]), "Appearance");
     assert_eq!(kind(&["layers", "commands"]), "Layer Types");
     assert_eq!(kind(&["panels", "hooks"]), "Panels");
     assert_eq!(kind(&["hooks"]), "Editor Tools");

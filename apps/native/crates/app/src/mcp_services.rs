@@ -207,6 +207,12 @@ pub(crate) fn connect_engine_with_executable(
     let _ = jobs.app_host.set(Arc::downgrade(&tools.host));
     let mut automation = tools.automation.lock().unwrap();
     automation.export_child = jobs.clone();
+    let _ = tools.exports.set(Arc::new(pm_exports::Service::new(
+        automation.export_jobs.clone(),
+        jobs.clone(),
+        tools.host.clone(),
+        automation.exports.clone(),
+    )));
     automation.media_importer = Some(jobs.clone());
     automation.speech = Some(crate::agent_speech::AgentSpeech::new(
         tools.host.kernel.clone(),

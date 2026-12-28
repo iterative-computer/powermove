@@ -33,12 +33,14 @@ pub(crate) fn looks_changed(before: &Value, now: &Value) -> bool {
 
 /// `rows` (each interface, the window's own among them, latest first) as
 /// cards: the ones that share a name are one card's versions, and so is one
-/// nobody named beside a named one of the same project. The card is the one
-/// in use, else the latest. By name, so choosing one moves none.
+/// nobody named beside a named one of the same project. One an extension
+/// brings is a card of its own until it is used. The card is the one in use,
+/// else the latest. By name, so choosing one moves none.
 fn cards(rows: Vec<Value>, when: impl Fn(u64) -> String) -> Vec<Value> {
     let name = |row: &Value| row["name"].as_str().unwrap_or_default().to_lowercase();
     // "After Effects Window" is what an agent calls the panel it draws in.
     let same = |row: &Value| name(row).trim_end_matches(" window").to_owned();
+    let (installed, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row["installed"] == true);
     let (unnamed, named): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row["unnamed"] == true);
     let mut groups: Vec<Vec<Value>> = Vec::new();
     for row in named {
@@ -69,7 +71,7 @@ fn cards(rows: Vec<Value>, when: impl Fn(u64) -> String) -> Vec<Value> {
             json!({"id": row["id"], "name": label})
         }).collect();
         card
-    }).collect();
+    }).chain(installed).collect();
     cards.sort_by_key(|card| (card["id"] == PREVIOUS_LOOK, name(card)));
     cards
 }
@@ -135,6 +137,7 @@ impl Controller {
             card["detail"] = json!(match card["project"].as_str() {
                 _ if card["id"] == PREVIOUS_LOOK => "Before the last update".to_owned(),
                 Some(project) => format!("Made in {project}"),
+                None if card["installed"] == true => "From an extension".to_owned(),
                 None if card["everywhere"] == true => "Used in all projects".to_owned(),
                 None => String::new(),
             });
@@ -311,9 +314,15 @@ impl Controller {
             1 => " Its earlier version is deleted too.",
             _ => " Its earlier versions are deleted too.",
         };
+        let drawn = self.builtins.interface_mods["mods"].as_array().into_iter().flatten()
+            .find(|card| ids.iter().any(|id| card["id"] == id.as_str())).and_then(|card| card["window"].as_str());
+        let extension = match drawn.is_some_and(|id| self.window_extensions().contains_key(id)) {
+            true => " Its extension is turned off.",
+            false => "",
+        };
         let answer = Alert::new(
             format!("Delete “{name}”?"),
-            format!("A project that uses it goes back to Powermove’s own interface.{versions} You can’t undo this."),
+            format!("A project that uses it goes back to Powermove’s own interface.{versions}{extension} You can’t undo this."),
             vec![Button::new("Cancel", false).default().cancel(), Button::new("Delete", true).destructive()],
         ).sheet(&self.settings_owner(cx));
         cx.spawn(async move |this, cx| {
@@ -386,7 +395,10 @@ fn name_interfaces(c: &Entity<Controller>, ids: &[String], name: &str, cx: &mut 
 
 fn delete_interfaces(c: &Entity<Controller>, ids: &[String], cx: &mut App) -> pm_mcp::Result<()> {
     let (shelf, places) = (c.read(cx).interface_shelf(), places(c, ids, cx));
+    let mut drew: BTreeSet<String> = shelved_at(&shelf, &places).iter()
+        .filter_map(|at| window_of(&shelf.at(at)?.saved)).collect();
     for (window, editor) in windows_with(c, &places, cx) {
+        drew.extend(windows_drawn(&editor, cx));
         if editor.read(cx).interface_mods_fact()["hasMods"] == true {
             toggle_interface_mod_live(&window, &editor, OWN, false, cx)?;
         }
@@ -409,8 +421,33 @@ fn delete_interfaces(c: &Entity<Controller>, ids: &[String], cx: &mut App) -> pm
         });
     }
     drop_interface_pictures(c, String::new(), cx);
+    // An extension that was the whole of it goes off with it, or it would be
+    // offered again at once. Its switch in the list of extensions brings it back.
+    let still: BTreeSet<String> = shelf.all().iter().filter_map(|(_, it)| window_of(&it.saved))
+        .chain(other_windows(c, cx).into_iter().map(|(_, editor)| editor)
+            .chain(c.read(cx).shell.as_ref().and_then(WeakEntity::upgrade))
+            .flat_map(|editor| windows_drawn(&editor, cx)))
+        .collect();
+    let ctrl = c.read(cx);
+    let declared = ctrl.window_extensions();
+    let state = ctrl.kernel.state();
+    for id in drew.difference(&still).filter(|id| declared.contains_key(*id)) {
+        if let Some(off) = pm_kernel::state::switch_extension(&state, id, false) {
+            let _ = ctrl.kernel.state_transaction(off);
+        }
+    }
     c.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
     Ok(())
+}
+/// The extension a kept interface gives the whole window to.
+fn window_of(saved: &Value) -> Option<String> {
+    saved["state"]["plane"]["chrome"]["window"]["panel"].as_str().map(str::to_owned)
+}
+/// The same for what a window shows, and for what is switched off there.
+fn windows_drawn(editor: &Entity<pm_shell::view::Editor>, cx: &App) -> Vec<String> {
+    let e = editor.read(cx);
+    e.chrome.window.iter().map(|window| window.panel.clone())
+        .chain(e.suspended_mods.values().filter_map(window_of)).collect()
 }
 
 #[cfg(test)]
@@ -447,6 +484,12 @@ mod tests {
         let on = rows("mod.shelf:spare-2");
         assert_eq!(shown(&on)[0], ("mod.shelf:spare-2".into(), "After Effects".into()));
         assert_eq!(on[1]["name"], "Mockup Studio");
+        // One an extension brings is no version of another by the same name.
+        let mut brought = row("mod.window:ae", "After Effects", None, None);
+        brought["installed"] = json!(true);
+        let beside = cards(vec![row("mod.shelf:spare-3", "After Effects", Some("Untitled 13"), Some(30)), brought], |_| String::new());
+        assert_eq!(beside.iter().map(|card| card["id"].clone()).collect::<Vec<_>>(), ["mod.shelf:spare-3", "mod.window:ae"]);
+        assert!(beside.iter().all(|card| card["versions"].as_array().is_none_or(Vec::is_empty)));
         // Nobody named either: each project's stays its own.
         let two = cards(vec![row("a", "A interface", Some("A"), Some(1)), row("b", "B interface", Some("B"), Some(2))], |_| String::new());
         assert_eq!(two.len(), 2);
