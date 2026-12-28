@@ -327,12 +327,15 @@ impl Tools {
         match pm_agents::aero::permission(self.access, tool, input.op) {
             Permission::Allow => {}
             Permission::Approve
-                if approve(&consent::question(
-                    tool,
-                    input.op,
-                    &input.args,
-                    self.stage().ok().map(|stage| stage.staging.as_path()),
-                )) => {}
+                if {
+                    let question = consent::question(
+                        tool,
+                        input.op,
+                        &input.args,
+                        self.stage().ok().map(|stage| stage.staging.as_path()),
+                    );
+                    self.session.ask(|| approve(&question))
+                } => {}
             Permission::Approve => {
                 return Err(Error::invalid(
                     "This change needs approval. Ask the user to approve it in the Agent panel.",

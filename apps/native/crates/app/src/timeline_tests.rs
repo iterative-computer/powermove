@@ -2069,6 +2069,117 @@ fn each_timeline_draws_its_own_editors_offline_media(cx: &mut TestAppContext) {
     assert!(offline(&s.surface, &s.vcx).is_empty());
 }
 #[gpui::test]
+fn track_gap_click_highlights_the_interval_and_delete_closes_it_in_one_undo(cx: &mut TestAppContext) {
+    let mut project: serde_json::Value =
+        serde_json::from_str(&crate::v4_view_tests::strips_json()).unwrap();
+    project["layers"][1]["from"] = serde_json::json!(4.);
+    project["layers"][2]["from"] = serde_json::json!(7.);
+    let mut s = stage_project(cx, project.to_string());
+    s.surface.update(&mut s.vcx, |t, cx| {
+        t.command("timeline.mode:tracks", 0., None, false, cx)
+    });
+    s.idle(cx);
+    let clip = s.at(0, 1.);
+    let gap = s.at(0, 3.);
+    s.vcx.simulate_click(clip, Modifiers::none());
+    s.idle(cx);
+    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().selection.layers(), ["a"]);
+    s.vcx.simulate_click(gap, Modifiers::none());
+    s.idle(cx);
+    assert!(s.rig.kernel.published(PROJECT).unwrap().selection.layers().is_empty());
+    s.surface.read_with(&s.vcx, |t, _| {
+        let frame = t.frame().unwrap();
+        let fill = frame.ops.iter().find(|op| op.id == "lane:gap").unwrap();
+        let v = frame.viewport;
+        assert!((fill.bounds.x - (v.layer_column + (2. - v.scroll_time) * v.pps)).abs() < 1e-6);
+        assert!((fill.bounds.width - 2. * frame.viewport.pps).abs() < 1e-6);
+    });
+    s.surface.update(&mut s.vcx, |t, cx| t.command("delete", 0., None, false, cx));
+    s.idle(cx);
+    assert!(s.recorder.reports.borrow().is_empty(), "{:?}", s.recorder.reports.borrow());
+    assert_eq!((s.start_of("a"), s.start_of("b"), s.start_of("c")), (0., 2., 5.));
+    assert!(!s.surface.read_with(&s.vcx, |t, _| t.has_selected_gap()));
+    s.undo(cx);
+    assert_eq!((s.start_of("b"), s.start_of("c")), (4., 7.));
+}
+
+#[gpui::test]
+fn track_gap_leading_space_marquee_and_deselect(cx: &mut TestAppContext) {
+    let mut project: serde_json::Value =
+        serde_json::from_str(&crate::v4_view_tests::strips_json()).unwrap();
+    project["layers"].as_array_mut().unwrap().remove(0);
+    let mut s = stage_project(cx, project.to_string());
+    let selected = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.has_selected_gap());
+    let leading = s.at(0, 1.);
+    s.vcx.simulate_click(leading, Modifiers::none());
+    s.idle(cx);
+    assert!(!selected(&s), "Layers mode has no selectable gaps");
+    s.surface.update(&mut s.vcx, |t, cx| {
+        t.command("timeline.mode:tracks", 0., None, false, cx)
+    });
+    s.idle(cx);
+    let leading = s.at(0, 1.);
+    let clip = s.at(0, 3.);
+    let trailing = s.at(0, 8.);
+    s.drag(cx, leading, clip + point(px(0.), px(5.)), Modifiers::none());
+    assert!(!selected(&s));
+    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().selection.layers(), ["b"]);
+    s.vcx.simulate_click(leading, Modifiers::none());
+    s.idle(cx);
+    assert!(selected(&s));
+    s.surface.update(&mut s.vcx, |t, cx| t.command("deselect", 0., None, false, cx));
+    s.idle(cx);
+    assert!(!selected(&s));
+    s.vcx.simulate_click(trailing, Modifiers::none());
+    s.idle(cx);
+    assert!(!selected(&s), "the open space past the last clip cannot close");
+    s.vcx.simulate_click(leading, Modifiers::none());
+    s.surface.update(&mut s.vcx, |t, cx| t.command("delete", 0., None, false, cx));
+    s.idle(cx);
+    assert_eq!((s.start_of("b"), s.start_of("c")), (0., 2.));
+}
+
+#[gpui::test]
+fn track_gap_one_frame_wide_keeps_trim_edges_and_stops_at_locks(cx: &mut TestAppContext) {
+    let mut project: serde_json::Value =
+        serde_json::from_str(&crate::v4_view_tests::strips_json()).unwrap();
+    let frame = 1. / 30.;
+    project["layers"][1]["from"] = serde_json::json!(2. + frame);
+    project["layers"][2]["from"] = serde_json::json!(5.);
+    project["layers"][2]["lock"] = serde_json::json!(true);
+    let mut last = project["layers"][2].clone();
+    last["id"] = serde_json::json!("last");
+    last["from"] = serde_json::json!(7.);
+    last["lock"] = serde_json::json!(false);
+    project["layers"].as_array_mut().unwrap().push(last);
+    let mut s = stage_project(cx, project.to_string());
+    s.surface.update(&mut s.vcx, |t, cx| {
+        t.command("timeline.mode:tracks", 0., None, false, cx)
+    });
+    s.idle(cx);
+    let blocked = s.at(0, 4.5);
+    s.vcx.simulate_click(blocked, Modifiers::none());
+    s.idle(cx);
+    assert!(!s.surface.read_with(&s.vcx, |t, _| t.has_selected_gap()));
+    let gap = s.at(0, 2. + frame / 2.);
+    let local = gap - s.origin();
+    s.surface.read_with(&s.vcx, |t, _| {
+        let f = t.frame().unwrap();
+        let offset = frame * f.viewport.pps / 2.;
+        let (x, y) = (f64::from(local.x), f64::from(local.y));
+        assert_eq!(f.hit_clip(x - offset, y), Some(("a", Some(pm_panel_timeline::render::Edge::Out))));
+        assert_eq!(f.hit_clip(x + offset, y), Some(("b", Some(pm_panel_timeline::render::Edge::In))));
+    });
+    s.vcx.simulate_click(gap, Modifiers::none());
+    s.idle(cx);
+    assert!(s.surface.read_with(&s.vcx, |t, _| t.has_selected_gap()));
+    let (command, _) = crate::layer_commands::commands_tests::dispatch("backspace");
+    s.surface.update(&mut s.vcx, |t, cx| t.command(&command, 0., None, false, cx));
+    s.idle(cx);
+    assert_eq!((s.start_of("b"), s.start_of("c"), s.start_of("last")), (2., 5., 7.));
+}
+
+#[gpui::test]
 fn tracks_mode_ripple_roll_and_slide_edit_through_the_kernel(cx: &mut TestAppContext) {
     let mut s = stage_project(cx, crate::v4_view_tests::strips_json());
     s.surface.update(&mut s.vcx, |t, cx| {

@@ -117,6 +117,23 @@ fn saved_access_choices_survive_reload_and_a_new_chat_starts_on_auto() {
 }
 
 #[test]
+fn a_new_chat_that_reuses_a_full_access_one_starts_on_auto_without_its_consent() {
+    let mut p = panel();
+    let ask = p.set_access("t", "full").unwrap().unwrap();
+    p.acknowledge(ask.id, true).unwrap();
+    assert_eq!(p.new_thread("unused", 1).unwrap(), "t");
+    let s = p.session("t").unwrap();
+    assert_eq!(s.settings.access, Access::Project);
+    assert_eq!(s.settings.approval, ApprovalMode::Auto);
+    assert!(!s.computer_consent);
+    // A card still open from before the new chat no longer grants it.
+    let ask = p.set_access("t", "full").unwrap().unwrap();
+    assert_eq!(p.new_thread("unused", 2).unwrap(), "t");
+    assert!(p.acknowledge(ask.id, true).is_err());
+    assert_eq!(p.session("t").unwrap().settings.access, Access::Project);
+}
+
+#[test]
 fn background_thread_preserves_drafts_run_and_streaming_without_switching_focus() {
     let mut p = panel();
     start(&mut p);

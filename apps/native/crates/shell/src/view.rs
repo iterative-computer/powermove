@@ -1021,6 +1021,14 @@ impl Editor {
         }
     }
 
+    /// Split Side Panels Evenly was turned on: the side columns start out even.
+    pub fn even_out_sides(&mut self, cx: &mut Context<Self>) {
+        if self.layout.even_out_sides() {
+            self.save();
+        }
+        cx.notify();
+    }
+
     /// Snapshots host facts needed by [`crate::control_plane::EditorControlPlane::execute`].
     pub fn execute_context(
         &self,
@@ -2151,6 +2159,22 @@ impl Editor {
         }
         if kind == "panel" && matches!(verb, "toggle" | "show" | "activate") {
             crate::telemetry::panel_requested(rest);
+        }
+        // An agent's layout that is still inking in replaces the one shown.
+        // It takes this panel's coming or going too: one published meanwhile
+        // would otherwise show for that moment and vanish at the swap.
+        if kind == "panel"
+            && let Some(pending) = self.ink.pending.as_mut()
+        {
+            let _ = match verb {
+                "restore" if panels.contains(rest) => pending.layout.restore_panel(rest, &panels),
+                "show" if panels.contains(rest) => pending.layout.show_panel(rest, &panels),
+                "toggle" if panels.contains(rest) && !self.layout.open_panels().contains(&rest) => {
+                    pending.layout.show_panel(rest, &panels)
+                }
+                "close" | "remove" => pending.layout.close_panel(rest),
+                _ => Ok(()),
+            };
         }
         let result = match (kind, verb) {
             ("panel", "toggle") => {
@@ -9469,6 +9493,48 @@ mod tests {
                     v.apply_control_plane_now(&pending, cx).unwrap();
                     assert!(v.layout.full_width_bottom);
                 }
+            })
+            .unwrap();
+    }
+
+    /// A panel published while an agent's new layout is still inking in stays
+    /// open when that layout lands, and one closed meanwhile stays closed.
+    #[gpui::test]
+    fn a_panel_opened_during_a_layouts_swap_outlives_it(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| {
+            Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx)
+        });
+        window
+            .update(cx, |v, _, cx| {
+                let host = crate::control_plane::HostProfile::LIVE_MCP;
+                let known = v.panels(cx);
+                let closed = crate::layout::PANELS
+                    .iter()
+                    .find(|id| known.contains(id) && v.layout.find(id).is_none());
+                let new = closed.expect("a panel that is not open").to_string();
+                let mut plane = v.control_plane();
+                let ctx = v.execute_context(cx);
+                let wide = serde_json::json!({"spec": {"fullWidthBottom": true}});
+                plane.execute("layout.set", &wide, &ctx, host).unwrap();
+                v.ink.edit(plane, crate::ui_ink::Regions::All, std::time::Instant::now());
+
+                assert!(v.shell_command(&format!("panel:restore:{new}"), cx));
+                assert!(v.shell_command("panel:close:inspector", cx));
+                let pending = v.ink.pending.take().unwrap();
+                v.apply_control_plane_now(&pending, cx).unwrap();
+                assert!(v.layout.full_width_bottom, "the agent's layout landed");
+                assert!(v.layout.find(&new).is_some(), "{new} vanished at the swap");
+                assert!(v.layout.find("inspector").is_none());
+
+                // Going back to a layout without it, still wanting it: the
+                // window shows it, so only the layout on its way needs it.
+                let mut before = v.control_plane();
+                before.layout.close_panel(&new).unwrap();
+                v.ink.edit(before, crate::ui_ink::Regions::All, std::time::Instant::now());
+                assert!(v.shell_command(&format!("panel:restore:{new}"), cx));
+                let pending = v.ink.pending.take().unwrap();
+                v.apply_control_plane_now(&pending, cx).unwrap();
+                assert!(v.layout.find(&new).is_some());
             })
             .unwrap();
     }

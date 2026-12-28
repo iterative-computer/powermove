@@ -828,15 +828,17 @@ pub fn archive_size(headers: &str) -> Option<u64> {
 pub struct NativeProbe;
 impl Probe for NativeProbe {
     fn version(&mut self, binary: &Path) -> io::Result<String> {
-        let mut child = std::process::Command::new(binary)
-            .arg("--version")
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("LANG", "C")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
+        let mut child = crate::child::own_signals(
+            std::process::Command::new(binary)
+                .arg("--version")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("LANG", "C")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null()),
+        )
+        .spawn()?;
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {

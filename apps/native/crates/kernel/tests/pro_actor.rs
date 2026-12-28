@@ -1,5 +1,5 @@
-mod common;
-mod pro_fixture;
+use crate::common;
+use crate::pro_fixture;
 use pm_kernel::pro_editing::{ProAction, ProReply, ProRequest};
 use pm_kernel::{
     Call, Caller, GestureCall, HistoryCall, KernelActor, KernelHandle, OpenSource, Reply, Request,

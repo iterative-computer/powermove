@@ -1198,18 +1198,11 @@ impl Panel {
         }
         let record = self.archive.create(id, now).map_err(host)?.clone();
         let actual = record["id"].as_str().expect("validated").to_owned();
-        if let Some(s) = self.sessions.get_mut(&actual) {
-            // A blank chat reused as the new one starts on Auto as well.
-            // Full access stays: it has its own consent and its own way out.
-            if s.run.is_none()
-                && (s.settings.access == Access::Editor
-                    || s.settings.access == Access::Project
-                        && s.settings.approval == ApprovalMode::Supervised)
-            {
-                s.settings.access = Access::Project;
-                s.settings.approval = ApprovalMode::Auto;
-                s.settings_dirty = true;
-                s.access_dirty = true;
+        if let Some(s) = self.sessions.get(&actual) {
+            // A blank chat reused as the new one starts on Auto as well,
+            // whatever it was on: Full access goes with its consent.
+            if s.run.is_none() {
+                self.set_access(&actual, "auto")?;
             }
         } else {
             let mut session = Session::from_record(&record)?;
