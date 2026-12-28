@@ -196,7 +196,7 @@ export const workspaceRoutes = new Hono<Env>()
   .get('/:workspaceId/projects', async (c) => {
     const caller = callerOf(c), { db } = c.var.data, { deleted } = Workspaces.Projects.Req.shape.query.parse(c.req.query());
     const member = deleted ? await ownerOf(db, caller, idOf(c)) : await memberOf(db, caller, idOf(c));
-    return c.json({ items: await projectsIn(db, member, deleted === '1') });
+    return c.json({ items: await projectsIn(db, caller, member, deleted === '1') });
   })
   .get('/:workspaceId/activity', async (c) => {
     const { db } = c.var.data, { workspaceId } = await ownerOf(db, callerOf(c), idOf(c));

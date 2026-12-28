@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import { Admin, ApiErrorBody, Notices, Projects, Workspaces } from '@powermove/registry/wire';
 import { sweepStorage } from '../src/sweep';
 import { user } from '../src/db/auth-schema';
-import { projects, publishers, workspaceMembers, workspaces } from '../src/db/schema';
+import { projectRefs, projects, publishers, workspaceMembers, workspaces } from '../src/db/schema';
 import { withData } from './db';
 import { seedAdmin } from './helpers';
 import { cloud, code, each, join } from './people-helpers';
@@ -15,6 +15,11 @@ test('a guest sees their project and nothing else of the workspace', () => withD
   const film = await jude.project('film', team.id), secret = await jude.project('secret', team.id);
   await join(jude, max, { workspaceId: team.id, role: 'member' });
   await join(jude, gil, { projectId: film });
+  // Nobody but who shares it hears of one that is still on its way.
+  const listed = async (who: typeof max) => (await who.call('GET', `/v2/workspaces/${team.id}/projects`))[1].items.length;
+  expect([await listed(jude), await listed(max), (await gil.call('GET', '/v2/projects/shared'))[1].items]).toEqual([2, 0, []]);
+  await data.db.insert(projectRefs).values({ projectId: film, commit: 'a'.repeat(40) });
+  expect([await listed(jude), await listed(max)]).toEqual([2, 1]);
   const shared = Projects.Shared.Res.parse((await gil.call('GET', '/v2/projects/shared'))[1]).items;
   expect(shared.map((one) => [one.id, one.as, one.workspace.name, one.owners.map((owner) => [owner.name, owner.email])])).toEqual([[film, 'guest', 'Studio', [['jude', null]]]]);
   expect((await max.call('GET', '/v2/projects/shared'))[1].items).toEqual([]);
@@ -206,6 +211,7 @@ test('a project has the picture its people last gave it, for its people', () => 
   const film = await jude.project('film'), at = `/v2/projects/${film}/picture`, jpeg = (...middle: number[]) => btoa(String.fromCharCode(0xff, 0xd8, ...middle, 0xff, 0xd9));
   const now = async () => (await jude.call('GET', `/v2/projects/${film}`))[1].picture;
   await join(jude, gil, { projectId: film });
+  await data.db.insert(projectRefs).values({ projectId: film, commit: 'a'.repeat(40) });
   expect([await now(), code(await jude.call('GET', at))]).toEqual([null, [404, 'not_found']]);
   expect((await jude.call('PUT', at, { jpeg: jpeg(1) }))[0]).toBe(204);
   const first = await now();

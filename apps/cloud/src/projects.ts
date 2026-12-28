@@ -19,10 +19,13 @@ const toProject = ({ project, workspace, guests, picture }: Row, as: Role | 'gue
   deletedAt: project.deletedAt?.toISOString() ?? null, goneAt: goneAt(project.deletedAt), picture,
 });
 
+/** Its first push is still on its way: there is nothing in it yet for anyone but the person who shares it. */
+const begun = ({ userId }: Caller) => or(eq(projects.createdBy, userId), sql`exists (select 1 from project_refs r where r.project_id = ${outer(projects.id)})`);
+
 /** A workspace's projects, for one of its members: live ones, or those deleted and still held. */
-export async function projectsIn(db: Db, member: Member, deleted: boolean): Promise<ProjectDto[]> {
+export async function projectsIn(db: Db, caller: Caller, member: Member, deleted: boolean): Promise<ProjectDto[]> {
   const rows = await db.select(columns).from(projects).innerJoin(workspaces, eq(workspaces.id, projects.workspaceId))
-    .where(and(eq(projects.workspaceId, member.workspaceId), deleted ? stillHeld(projects.deletedAt) : isNull(projects.deletedAt)))
+    .where(and(eq(projects.workspaceId, member.workspaceId), deleted ? stillHeld(projects.deletedAt) : and(isNull(projects.deletedAt), begun(caller))))
     .orderBy(desc(projects.updatedAt), desc(projects.id));
   return rows.map((row) => toProject(row, member.role));
 }
@@ -37,7 +40,7 @@ export async function projectsFor(db: Db, caller: Caller, where?: SQL): Promise<
   const owners = await ownersOf(db, [...new Set(rows.map((row) => row.workspace.id))]);
   return rows.map((row) => ({ ...toProject(row, row.role ?? 'guest'), owners: owners.get(row.workspace.id)! }));
 }
-export const sharedWith = (db: Db, caller: Caller) => projectsFor(db, caller, isNull(workspaceMembers.userId));
+export const sharedWith = (db: Db, caller: Caller) => projectsFor(db, caller, and(isNull(workspaceMembers.userId), begun(caller)));
 export const withDocument = (db: Db, caller: Caller, documentId: string) => projectsFor(db, caller, eq(projects.documentId, documentId));
 export async function projectDto(db: Db, caller: Caller, projectId: string): Promise<ProjectDto> {
   const [found] = await projectsFor(db, caller, inArray(projects.id, [projectId]));
