@@ -154,16 +154,30 @@ impl Controller {
     }
 
     /// Takes the window's picture for its interface's card, `wait` from now;
-    /// asked again before then, only once.
+    /// asked again before then, only once. A window behind others is not
+    /// drawn and still shows what it did before: its picture waits until it
+    /// has been in sight for as long.
     pub(crate) fn picture_interface(&mut self, wait: Duration, cx: &mut Context<Self>) {
         self.builtins.interface_picture = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(wait).await;
+            let mut wait = wait;
+            loop {
+                let Ok(before) = this.read_with(cx, |c, _| c.in_sight()) else { return };
+                cx.background_executor().timer(wait).await;
+                let Ok(now) = this.read_with(cx, |c, _| c.in_sight()) else { return };
+                if before && now {
+                    break;
+                }
+                wait = SETTLED;
+            }
             let Ok(Some((still, of))) = this.update(cx, |c, cx| c.interface_still(cx)) else { return };
             let jpeg = cx.background_executor()
                 .spawn(async move { card_picture(&pm_shell::window_capture::pixels(&still)?) }).await;
             let Some(jpeg) = jpeg else { return };
             let _ = this.update(cx, |c, cx| c.keep_interface_picture(&jpeg, of, cx));
         }));
+    }
+    fn in_sight(&self) -> bool {
+        self.host.borrow().window.occlusionState().contains(objc2_app_kit::NSWindowOcclusionState::Visible)
     }
     /// The window as it is on screen, and which interface that shows.
     fn interface_still(&self, cx: &App) -> Option<(pm_shell::window_capture::Picture, Value)> {
@@ -197,23 +211,14 @@ impl Controller {
                 e.persist_interface_mod();
             });
         }
-        self.drop_interface_pictures(name, cx);
         refresh_interface_mod(self, cx);
-    }
-    /// Deletes the pictures no interface has any more, but `new`.
-    fn drop_interface_pictures(&self, new: String, cx: &Context<Self>) {
-        let shelf = self.interface_shelf();
-        let mut used = BTreeSet::from([new.clone()]);
-        used.extend(shelf.standard_picture().filter(|_| !new.starts_with("standard-")));
-        used.extend(shelf.all().into_iter().filter_map(|(_, it)| it.saved["picture"].as_str().map(str::to_owned)));
-        let editors = other_windows(&cx.entity(), cx).into_iter().map(|(_, editor)| editor)
-            .chain(self.shell.as_ref().and_then(WeakEntity::upgrade));
-        for editor in editors {
-            let e = editor.read(cx);
-            used.extend(e.interface_picture.clone());
-            used.extend(e.suspended_mods.values().filter_map(|saved| saved["picture"].as_str().map(str::to_owned)));
-        }
-        shelf.drop_pictures_but(&used);
+        // It reads every window, this one too.
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            if let Some(c) = this.upgrade() {
+                drop_interface_pictures(&c, name, cx);
+            }
+        });
     }
 
     /// The card `id` belongs to: its name and every interface in it.
@@ -321,6 +326,22 @@ impl Controller {
     }
 }
 
+/// Deletes the pictures no interface has any more, but `new`.
+fn drop_interface_pictures(c: &Entity<Controller>, new: String, cx: &App) {
+    let shelf = c.read(cx).interface_shelf();
+    let mut used = BTreeSet::from([new.clone()]);
+    used.extend(shelf.standard_picture().filter(|_| !new.starts_with("standard-")));
+    used.extend(shelf.all().into_iter().filter_map(|(_, it)| it.saved["picture"].as_str().map(str::to_owned)));
+    let editors = other_windows(c, cx).into_iter().map(|(_, editor)| editor)
+        .chain(c.read(cx).shell.as_ref().and_then(WeakEntity::upgrade));
+    for editor in editors {
+        let e = editor.read(cx);
+        used.extend(e.interface_picture.clone());
+        used.extend(e.suspended_mods.values().filter_map(|saved| saved["picture"].as_str().map(str::to_owned)));
+    }
+    shelf.drop_pictures_but(&used);
+}
+
 /// This window and the others, whose interface is one of `places`.
 fn windows_with(
     c: &Entity<Controller>, places: &BTreeSet<String>, cx: &App,
@@ -387,10 +408,8 @@ fn delete_interfaces(c: &Entity<Controller>, ids: &[String], cx: &mut App) -> pm
             e.persist_interface_mod();
         });
     }
-    c.update(cx, |ctrl, cx| {
-        ctrl.drop_interface_pictures(String::new(), cx);
-        refresh_interface_mod(ctrl, cx);
-    });
+    drop_interface_pictures(c, String::new(), cx);
+    c.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
     Ok(())
 }
 
