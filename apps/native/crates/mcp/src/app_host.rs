@@ -1177,3 +1177,26 @@ fn identity(p: &Published) -> Value {
         });
     json!({"projectId":p.project,"name":name})
 }
+
+/// The projects the export service reads and writes: the app's own.
+impl pm_exports::Projects for Host {
+    fn published(&self, project: &str) -> Option<Arc<Published>> {
+        self.kernel.published(project)
+    }
+    fn write_file(&self, project: &str, document: u64, path: &std::path::Path) -> Result<Value> {
+        let session = self
+            .session_of(project)
+            .ok_or_else(|| Error::invalid("No shell session"))?;
+        let plan = self
+            .kernel
+            .prepare_export(session, document, path.to_owned())
+            .wait()
+            .ok_or_else(stopped)?
+            .map_err(Error::kernel)?;
+        let scope = self.project_extensions(plan.doc_id);
+        crate::automation::write_project_file(plan, project, path, &self.kernel.state(), &self.profile, &scope)
+    }
+    fn check(&self, options: &Value) -> Result<()> {
+        crate::catalog::validate("export_video", options)
+    }
+}

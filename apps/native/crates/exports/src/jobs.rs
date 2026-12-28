@@ -1,9 +1,6 @@
 //! Resumable exports belong to a native document owner, not a requesting run.
-//! Waiting is on MCP workers after releasing the kernel-host mutex.
-use crate::{
-    Error, Result,
-    services::{ExportChild, VideoExportRequest},
-};
+//! Waiting is on workers, after releasing any host's lock.
+use crate::{Error, ExportChild, Result, VideoExportRequest};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -209,7 +206,7 @@ impl ExportJobs {
                         }
                     }
                     worker.waiting.store(false, Ordering::Release);
-                    crate::services::run_video(child.as_ref(), &request)
+                    crate::run_video(child.as_ref(), &request)
                 }))
                 .unwrap_or_else(|_| {
                     Err(Error::unavailable(
