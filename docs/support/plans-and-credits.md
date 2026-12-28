@@ -56,24 +56,24 @@ Extra usage is a second set of credits, kept apart from your plan's monthly cred
 - It never expires. It stays on your account from month to month, and stays even if you cancel Aerolite.
 - Aero uses it only after the month's plan credits run out.
 - Aero can use it only while you have an active, paid Aerolite plan. Without a plan, while a payment has failed, or for a month whose payment was refunded, it waits on your account until Aerolite is active and paid again.
-- If a payment for extra usage is refunded or disputed, your extra usage is paused until the team has looked at it. Settings › Account says "Extra usage is paused while we look at a payment. Contact support."
+- If a payment for extra usage is refunded or disputed, your extra usage is paused until the team has looked at it. Settings › Workspaces says "Paused while we look at a payment. Contact support."
 
 Extra usage comes from two places: credits you buy (see "How do I add extra usage?"), and credits the support team gives you, for example after a run that failed.
 
 ## How do I add extra usage?
 
-1. Open Settings › Account. You need an active Aerolite plan.
+1. Open Settings › Workspaces. You need an active Aerolite plan.
 2. Under Extra Usage, choose Add Extra Usage….
 3. Stripe Checkout opens in your browser. Extra usage comes in packs of 1,000 credits for $10 (plus any tax). Choose how many packs you want there, from 1 to 20.
 4. Pay. The page says "Extra usage purchased" and sends you back to Powermove.
 
-The credits usually show in Settings › Account within a few seconds. If they don't, open Settings › Account again after a moment.
+The credits usually show in Settings › Workspaces within a few seconds. If they don't, open Settings › Workspaces again after a moment.
 
 Extra usage is a one-time purchase, not a subscription. It is never charged again on its own.
 
 ## Where do I see my credits?
 
-Open Settings › Account. With Aerolite you see:
+Open Settings › Workspaces. With Aerolite you see:
 
 - your plan and price, with Manage Billing…,
 - "N of 1,000 left" and the day your credits reset,
@@ -84,9 +84,9 @@ The agent panel also shows a notice when you are low: "Low on credits" after 80%
 
 ## What happens when I run out?
 
-When the month's plan credits run out, Aero carries on with your extra usage, if you have some. Settings › Account then shows your extra usage as "In use".
+When the month's plan credits run out, Aero carries on with your extra usage, if you have some. Settings › Workspaces then shows your extra usage as "In use".
 
-When both are gone, Aero stops with "You're out of Aerolite credits and extra usage. Your credits come back when your plan resets, or add more in Settings › Account › Add Extra Usage…" (earlier versions of the app say "You're out of Aerolite credits. They come back when your plan resets."). Settings › Account says "You're out of credits until" your reset date. If Settings › Account shows "Payment failed" instead, the credits aren't spent: the renewal payment failed. See "Billing".
+When both are gone, Aero stops with "You're out of Aerolite credits and extra usage. Your credits come back when your plan resets, or add more in Settings › Workspaces › Add Extra Usage…" (earlier versions of the app say "You're out of Aerolite credits. They come back when your plan resets."). Settings › Workspaces says "Out of credits until" your reset date. If Settings › Workspaces shows "Payment failed" instead, the credits aren't spent: the renewal payment failed. See "Billing".
 
 You can add extra usage right away (see "How do I add extra usage?"), keep using the whole editor, or switch the agent panel to Claude Code or Codex if you have them. Your plan credits come back at the start of your next monthly period.
 

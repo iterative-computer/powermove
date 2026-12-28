@@ -93,9 +93,7 @@ export type Control =
   | "secure"
   | "colour"
   | "action"
-  | "status"
-  /** Settings › Account's plan picker (Free): the plans, then Continue…. */
-  | "plans";
+  | "status";
 export interface Row {
   id: string;
   section: Section;
@@ -131,7 +129,7 @@ export interface Row {
   profileKey?: string;
   // Native Bindings leases are supplied by the host, never invented by a panel.
   binding?: string;
-  /** This month's credits as a meter (Settings › Account). */
+  /** This month's credits as a meter (Settings › Workspaces). */
   meter?: { used: number; included: number };
   /** Credits spent each day of the period so far: [day, credits]. */
   days?: [string, number][];

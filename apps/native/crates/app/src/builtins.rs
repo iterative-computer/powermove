@@ -3863,14 +3863,13 @@ impl Controller {
             // Settings › Account shows the plan and credits as they are now:
             // an Aero turn since the last read spent some.
             cx.defer(crate::cloud::refresh_billing);
-            // And Settings › Workspaces who is in one and what it has: the
-            // open project's, where Home isn't what one looks at.
-            let new = !self.builtins.windows.contains_key(id) && !self.home_shown();
-            if let Some(workspace) = new.then(|| self.cloud_link().workspace).flatten() {
-                let place = crate::library_surface::places::Place::In(workspace.to_string());
-                cx.defer(move |cx| crate::collab::settings::stand_on(&place, cx));
-            }
-            cx.defer(crate::collab::settings::refresh_if_old);
+            // And Settings › Workspaces the workspace they are in.
+            let new = !self.builtins.windows.contains_key(id);
+            let this = cx.entity();
+            cx.defer(move |cx| {
+                let place = this.read(cx).place(cx);
+                crate::collab::settings::opened(place, new, cx);
+            });
             // Settings is a window of its own, one for the app (PM-375): an
             // open one comes forward on the page asked for; one another
             // editor hosts closes, and this editor's opens in its place.

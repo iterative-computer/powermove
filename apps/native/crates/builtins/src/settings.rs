@@ -509,13 +509,13 @@ impl Backend {
         };
         r["disabled"] = json!(cloud["busy"] == true);
         let mut rows = vec![r];
-        // On Free: the plans are on Settings › Account.
+        // On Free: the plans are on Settings › Workspaces.
         if cloud["signedIn"] == true && matches!(standing, Some(Standing::Free(_))) {
             rows.push(action(
                 row("aero-plan", GROUP, "Aerolite"),
-                "settings.show-account",
+                "settings.show-workspaces",
                 "Choose a Plan…",
-                "Aerolite, on your Powermove account.".into(),
+                "A plan is for a workspace, and everyone in it.".into(),
             ));
         }
         rows
@@ -1353,8 +1353,8 @@ impl Backend {
                 ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
-            // The Powermove account's sheets, Keychain, registry and billing
-            // calls are the app's.
+            // The Powermove account's sheets, Keychain and registry calls are
+            // the app's.
             Some("row")
                 if matches!(
                     action["action"].as_str(),
@@ -1363,11 +1363,6 @@ impl Backend {
                             | "account.sign-out"
                             | "account.picture"
                             | "account.delete"
-                            | "account.subscribe"
-                            | "account.portal"
-                            | "account.checkout-cancel"
-                            | "account.billing-refresh"
-                            | "account.extra-usage"
                     )
                 ) =>
             {
@@ -1375,27 +1370,6 @@ impl Backend {
                     Some("account.sign-in") => "cloudSignIn".to_owned(),
                     Some("account.sign-out") => "cloudSignOut".to_owned(),
                     Some("account.picture") => "accountPicture".to_owned(),
-                    Some("account.portal") => "cloudPortal".to_owned(),
-                    Some("account.checkout-cancel") => "cloudCheckoutCancel".to_owned(),
-                    Some("account.billing-refresh") => "cloudBilling".to_owned(),
-                    // Only when the account's billing offers extra usage.
-                    Some("account.extra-usage") => {
-                        if !self.native.facts["cloud"]["billing"]["extraPack"].is_object() {
-                            return Err("Extra usage isn’t offered.".into());
-                        }
-                        "cloudExtraUsage".to_owned()
-                    }
-                    // Only a plan the account's billing offers is checked out.
-                    Some("account.subscribe") => {
-                        let plan = action["plan"].as_str().unwrap_or_default();
-                        let offered = self.native.facts["cloud"]["billing"]["plans"]
-                            .as_array()
-                            .is_some_and(|p| p.iter().any(|o| o["id"] == plan));
-                        if !offered {
-                            return Err("That plan isn’t offered.".into());
-                        }
-                        format!("cloudCheckout.{plan}")
-                    }
                     _ => "cloudDeleteAccount".to_owned(),
                 };
                 self.native
@@ -1631,257 +1605,9 @@ pub(crate) fn cloud_rows(cloud: &Value) -> Vec<Value> {
     delete["action"] = json!("account.delete");
     delete["actionLabel"] = json!("Delete Account…");
     delete["detail"] = json!("Your published extensions stay on the Store under your handle.");
-    // Deleting the account is the page's last card, after the plan.
+    // Deleting the account is the page's last card.
     delete["group"] = json!("Delete Account");
-    let mut rows = vec![account, remember];
-    rows.extend(billing_rows(&cloud["billing"], busy));
-    rows.push(delete);
-    rows
-}
-/// Settings › Account's plan card and this month's credits, from the
-/// account's billing (`GET /v2/billing`, the app's `cloud.billing` fact).
-/// Nothing before it is read, or when the backend has no billing.
-pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
-    const PLAN: &str = "Plan";
-    const CREDITS: &str = "Credits This Month";
-    const EXTRA: &str = "Extra Usage";
-    let row = |id: &str, group: &str, label: &str, control: &str| {
-        json!({"id":format!("account.{id}"),"section":"account","group":group,
-            "label":label,"control":control,"disabled":busy})
-    };
-    let action = |mut r: Value, action: &str, label: &str| {
-        r["action"] = json!(action);
-        r["actionLabel"] = json!(label);
-        r
-    };
-    match billing["state"].as_str() {
-        Some("ready") => {}
-        Some("error") => {
-            let mut r = action(
-                row("plan", PLAN, "Plan", "action"),
-                "account.billing-refresh",
-                "Try Again",
-            );
-            r["value"] = json!("Couldn’t load your plan.");
-            return vec![r];
-        }
-        _ => return vec![],
-    }
-    let dollars = |cents: u64| {
-        if cents.is_multiple_of(100) {
-            format!("${}", cents / 100)
-        } else {
-            format!("${}.{:02}", cents / 100, cents % 100)
-        }
-    };
-    let resets = billing["resets"].as_str().unwrap_or_default();
-    let subscribed = billing["subscribed"] == true;
-    let mut rows = vec![];
-    if !subscribed {
-        if billing["waiting"] == "checkout" {
-            let mut free = row("plan", PLAN, "Free", "status");
-            free["value"] = json!(pm_agents::inference::NEEDS_PLAN);
-            rows.push(free);
-            rows.push(action(
-                row(
-                    "waiting",
-                    PLAN,
-                    "Waiting for checkout in your browser…",
-                    "action",
-                ),
-                "account.checkout-cancel",
-                "Cancel",
-            ));
-        } else {
-            // The website's cards: Free, the plan the account is on, then
-            // each plan the backend offers (only those), with its own
-            // button to Checkout. Lines: name, price, period, note, action
-            // (`=` a quiet status), then features (`title\tdetail`).
-            let plans = billing["plans"].as_array().cloned().unwrap_or_default();
-            let mut choose = action(
-                row("choose", PLAN, "Plans", "plans"),
-                "account.subscribe",
-                "",
-            );
-            let price = |p: &Value| p["priceCents"].as_u64().unwrap_or(0);
-            let credits = |p: &Value| p["credits"].as_u64().unwrap_or(0);
-            let free = [
-                "Free",
-                "$0",
-                "",
-                "The whole editor, with your own agent.",
-                "=Current plan",
-                "The whole editor\tEvery tool, effect and export",
-                "Extensions\tInstall from the Store, or have the agent build one",
-                "Your own agent\tBring your Claude Code or Codex subscription",
-            ];
-            let mut options = vec![json!({"v": "free", "label": free.join("\n")})];
-            options.extend(plans.iter().map(|p| {
-                let name = p["name"].as_str().unwrap_or_default();
-                let note = match p["id"].as_str() {
-                    Some("aerolite") => "Your editing agent, with inference included.",
-                    Some("aero") => "More inference, and more room for shared projects.",
-                    _ => "",
-                };
-                let lines = [
-                    name.to_owned(),
-                    dollars(price(p)),
-                    "per month".to_owned(),
-                    note.to_owned(),
-                    format!("Get {name}"),
-                    format!(
-                        "{} credits a month\tInference for Aero, run by Powermove",
-                        pm_agents::inference::grouped(credits(p))
-                    ),
-                ];
-                json!({"v": p["id"], "label": lines.join("\n")})
-            }));
-            choose["options"] = json!(options);
-            choose["detail"] = json!("Credits reset each month and don’t roll over.");
-            if let Some(error) = billing["error"].as_str() {
-                choose["error"] = json!(error);
-            }
-            rows.push(choose);
-        }
-        // Extra usage kept from before (it never expires): it waits for a plan.
-        let extra = billing["extra"]["remaining"].as_u64().unwrap_or(0);
-        if extra > 0 {
-            let mut kept = row("extra", EXTRA, &credits_left(extra), "status");
-            kept["detail"] =
-                json!("Extra usage never expires. Aero uses it while you have an Aerolite plan.");
-            kept["reading"] = json!(true);
-            rows.push(kept);
-        }
-        return rows;
-    }
-    let plan = &billing["plan"];
-    let name = plan["name"].as_str().unwrap_or_default();
-    let mut card = action(
-        row("plan", PLAN, name, "action"),
-        "account.portal",
-        "Manage Billing…",
-    );
-    card["value"] = json!(match () {
-        _ if billing["status"] == "past_due" => "Payment failed".to_owned(),
-        _ if billing["cancelAtPeriodEnd"] == true => format!("Cancels {resets}"),
-        _ => format!(
-            "{} a month",
-            dollars(plan["priceCents"].as_u64().unwrap_or(0))
-        ),
-    });
-    if billing["status"] == "past_due" {
-        card["error"] = json!("Update your payment method to keep Aerolite running.");
-    }
-    if let Some(error) = billing["error"].as_str() {
-        card["error"] = json!(error);
-    }
-    rows.push(card);
-    let credits = &billing["credits"];
-    let count = |k: &str| credits[k].as_u64().unwrap_or(0);
-    let mut left = row(
-        "credits",
-        CREDITS,
-        &format!(
-            "{} of {} left",
-            pm_agents::inference::grouped(count("remaining")),
-            pm_agents::inference::grouped(count("included"))
-        ),
-        "status",
-    );
-    left["value"] = json!(format!("Resets {resets}"));
-    left["meter"] = json!({"used": count("used"), "included": count("included")});
-    // Extra usage Aero can spend now carries on after this month's credits.
-    let extra = &billing["extra"];
-    let extra_left = extra["remaining"].as_u64().unwrap_or(0);
-    let extra_usable = extra["usable"] == true && extra_left > 0;
-    let out = count("remaining") == 0 && !extra_usable;
-    if out {
-        left["error"] = json!(format!("You’re out of credits until {resets}."));
-    }
-    rows.push(left);
-    let mut daily = row("daily", CREDITS, "Daily Use", "status");
-    daily["value"] = json!(format!(
-        "{} used",
-        pm_agents::inference::grouped(count("used"))
-    ));
-    daily["days"] = billing["daily"].clone();
-    daily["slots"] = billing["periodDays"].clone();
-    // One pool: transcription's share beside inference's, once it used some.
-    let transcription = billing["usage"]["transcription"].as_u64().unwrap_or(0);
-    if transcription > 0 {
-        daily["detail"] = json!(format!(
-            "Inference {} · Transcription {}",
-            pm_agents::inference::grouped(billing["usage"]["inference"].as_u64().unwrap_or(0)),
-            pm_agents::inference::grouped(transcription)
-        ));
-        daily["reading"] = json!(true);
-    }
-    rows.push(daily);
-    if out && let Some(upgrade) = billing["upgrade"].as_object() {
-        let label = format!(
-            "{} · {} credits a month",
-            upgrade["name"].as_str().unwrap_or_default(),
-            pm_agents::inference::grouped(upgrade["credits"].as_u64().unwrap_or(0))
-        );
-        rows.push(action(
-            row("upgrade", CREDITS, &label, "action"),
-            "account.portal",
-            "Upgrade…",
-        ));
-    }
-    // Extra Usage: what is left (it never expires) and Add Extra Usage…,
-    // Stripe Checkout for packs (only on an active plan; the backend says).
-    if extra.is_object() {
-        let pack = &billing["extraPack"];
-        let mut balance = row("extra", EXTRA, &credits_left(extra_left), "status");
-        let price = pack["priceCents"].as_u64().zip(pack["credits"].as_u64());
-        balance["detail"] = json!(match price {
-            Some((cents, credits)) => format!(
-                "Never expires. Aero uses it after this month’s credits. {} for {} credits.",
-                dollars(cents),
-                pm_agents::inference::grouped(credits)
-            ),
-            None => "Never expires. Aero uses it after this month’s credits.".to_owned(),
-        });
-        balance["reading"] = json!(true);
-        if extra["paused"] == true {
-            balance["error"] =
-                json!("Extra usage is paused while we look at a payment. Contact support.");
-        } else if extra_left > 0 && extra["usable"] != true {
-            balance["error"] = json!(if billing["status"] == "past_due" {
-                "Aero can use extra usage again once your payment goes through."
-            } else {
-                "Aero can use extra usage again once your plan is paid."
-            });
-        } else if count("remaining") == 0 && extra_usable {
-            balance["value"] = json!("In use");
-        }
-        if billing["waiting"] == "extra-usage/checkout" {
-            rows.push(balance);
-            rows.push(action(
-                row(
-                    "extra-waiting",
-                    EXTRA,
-                    "Waiting for checkout in your browser…",
-                    "action",
-                ),
-                "account.checkout-cancel",
-                "Cancel",
-            ));
-        } else if pack.is_object() {
-            let mut add = action(balance, "account.extra-usage", "Add Extra Usage…");
-            add["control"] = json!("action");
-            rows.push(add);
-        } else {
-            rows.push(balance);
-        }
-    }
-    rows
-}
-/// `1,250 credits left`.
-fn credits_left(credits: u64) -> String {
-    let noun = if credits == 1 { "credit" } else { "credits" };
-    format!("{} {noun} left", pm_agents::inference::grouped(credits))
+    vec![account, remember, delete]
 }
 /// Settings › Providers: one quiet "Remove connection" row when a migrated
 /// v1 compatible connection (`agent-provider.json`) is present.
@@ -2247,262 +1973,15 @@ mod cloud_tests {
         assert_eq!(out[2]["action"], "account.delete");
         assert_eq!(out[2]["group"], "Delete Account");
     }
-    fn ready(extra: serde_json::Value) -> serde_json::Value {
-        let mut billing = json!({"state":"ready","subscribed":true,
-            "plan":{"id":"aerolite","name":"Aerolite","priceCents":999},
-            "status":"active","cancelAtPeriodEnd":false,
-            "credits":{"included":1000,"used":188,"remaining":812},"resets":"Dec 25",
-            "periodDays":30,"daily":[["Nov 25",40],["Nov 26",0]],
-            "plans":[{"id":"aerolite","name":"Aerolite","priceCents":999,"credits":1000},
-                     {"id":"aero","name":"Aero","priceCents":1999,"credits":2500}],
-            "upgrade":{"id":"aero","name":"Aero","credits":2500},"waiting":null,"error":null});
-        for (k, v) in extra.as_object().unwrap() {
-            billing[k] = v.clone();
-        }
-        billing
-    }
-    /// Settings › Account in each billing state: what a person reads and
-    /// the one action each card offers.
+    /// A plan is a workspace's: Settings › Workspaces has it, and nothing of it
+    /// is on the account's page.
     #[test]
-    fn the_plan_card_and_credits_follow_the_accounts_billing() {
-        use super::billing_rows;
-        let ids = |rows: &[serde_json::Value]| {
-            rows.iter()
-                .map(|r| r["id"].as_str().unwrap().to_owned())
-                .collect::<Vec<_>>()
-        };
-        // Before it is read, or a backend without billing: nothing.
-        assert!(billing_rows(&json!({"state":"loading"}), false).is_empty());
-        assert!(billing_rows(&json!({"state":"missing"}), false).is_empty());
-        let error = billing_rows(&json!({"state":"error"}), false);
-        assert_eq!(error[0]["action"], "account.billing-refresh");
-        // Free: says Aero needs a plan, then the plans and Continue…; no chart.
-        let free = billing_rows(
-            &ready(
-                json!({"subscribed":false,"plan":null,"status":null,"resets":null,
-                "credits":{"included":0,"used":0,"remaining":0},"daily":[]}),
-            ),
-            false,
-        );
-        // Free: the website's cards, Free and each plan the backend offers
-        // (the fixture offers Aerolite and Aero; both come through), each
-        // with its own action.
-        assert_eq!(ids(&free), ["account.choose"]);
-        assert_eq!(free[0]["control"], "plans");
-        assert_eq!(free[0]["action"], "account.subscribe");
-        let options = free[0]["options"].as_array().unwrap();
-        assert_eq!(options[0]["v"], "free");
-        assert!(
-            options[0]["label"]
-                .as_str()
-                .unwrap()
-                .contains("\n=Current plan\n")
-        );
-        assert_eq!(
-            options[1]["label"],
-            "Aerolite\n$9.99\nper month\nYour editing agent, with inference included.\n\
-             Get Aerolite\n1,000 credits a month\tInference for Aero, run by Powermove"
-        );
-        assert_eq!(options.len(), 3);
-        // Only the plans the backend lists: Aerolite alone, no Aero anywhere.
-        let only = billing_rows(
-            &ready(json!({"subscribed":false,"plan":null,"upgrade":null,
-                "plans":[{"id":"aerolite","name":"Aerolite","priceCents":999,"credits":1000}]})),
-            false,
-        );
-        let labels: Vec<&str> = only[0]["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|o| o["label"].as_str().unwrap())
-            .collect();
-        assert_eq!(labels.len(), 2);
-        assert!(
-            labels.iter().all(|l| !l.contains("Get Aero\n")),
-            "{labels:?}"
-        );
-        // Waiting for Checkout: a quiet line with Cancel instead.
-        let waiting = billing_rows(
-            &ready(json!({"subscribed":false,"plan":null,"waiting":"checkout"})),
-            false,
-        );
-        assert_eq!(waiting[0]["value"], "Subscribe to Aerolite.");
-        assert_eq!(waiting[1]["label"], "Waiting for checkout in your browser…");
-        assert_eq!(waiting[1]["action"], "account.checkout-cancel");
-        // Aerolite mid-period: the plan, Manage Billing…, the meter and the days.
-        let lite = billing_rows(&ready(json!({})), false);
-        assert_eq!(
-            ids(&lite),
-            ["account.plan", "account.credits", "account.daily"]
-        );
-        assert_eq!(lite[0]["label"], "Aerolite");
-        assert_eq!(lite[0]["value"], "$9.99 a month");
-        assert_eq!(lite[0]["action"], "account.portal");
-        assert_eq!(lite[1]["label"], "812 of 1,000 left");
-        assert_eq!(lite[1]["value"], "Resets Dec 25");
-        assert_eq!(lite[1]["meter"], json!({"used":188,"included":1000}));
-        assert_eq!(lite[2]["value"], "188 used");
-        assert_eq!(lite[2]["slots"], 30);
-        assert!(lite[2]["detail"].is_null(), "no transcription yet: no split");
-        // One pool: transcription beside inference once it used some.
-        let split = billing_rows(&ready(json!({"usage":{"inference":150,"transcription":38}})), false);
-        assert_eq!(split[2]["value"], "188 used");
-        assert_eq!(split[2]["detail"], "Inference 150 · Transcription 38");
-        // Cancelling, past due.
-        let cancelling = billing_rows(&ready(json!({"cancelAtPeriodEnd":true})), false);
-        assert_eq!(cancelling[0]["value"], "Cancels Dec 25");
-        let due = billing_rows(&ready(json!({"status":"past_due"})), false);
-        assert_eq!(due[0]["value"], "Payment failed");
-        assert!(due[0]["error"].as_str().unwrap().contains("payment method"));
-        // Out of credits on Aerolite: until when, and the bigger plan.
-        let out = billing_rows(
-            &ready(json!({"credits":{"included":1000,"used":1000,"remaining":0}})),
-            false,
-        );
-        assert_eq!(out[1]["error"], "You’re out of credits until Dec 25.");
-        assert_eq!(out[3]["id"], "account.upgrade");
-        assert_eq!(out[3]["action"], "account.portal");
-        // On Aero, out of credits has no bigger plan.
-        let top = billing_rows(
-            &ready(json!({"upgrade":null,"credits":{"included":2500,"used":2500,"remaining":0}})),
-            false,
-        );
-        // A new period with nothing spent still shows its days (all ticks).
-        let fresh = billing_rows(
-            &ready(
-                json!({"credits":{"included":1000,"used":0,"remaining":1000},
-                "daily":[["Nov 25",0]]}),
-            ),
-            false,
-        );
-        assert_eq!(fresh[2]["days"], json!([["Nov 25", 0]]));
-        assert_eq!(
-            ids(&top),
-            ["account.plan", "account.credits", "account.daily"]
-        );
-    }
-    /// Settings › Account's Extra Usage: what is left, that it never
-    /// expires, Add Extra Usage… while a pack is offered, and that it waits
-    /// for a plan without one.
-    #[test]
-    fn extra_usage_shows_its_balance_and_add_extra_usage() {
-        use super::billing_rows;
-        let pack = json!({"credits":1000,"priceCents":500,"maxQuantity":20});
-        // On Aerolite: its own group under the month's credits, with the button.
-        let lite = billing_rows(
-            &ready(
-                json!({"extra":{"remaining":1250,"usable":true,"paused":false},"extraPack":pack}),
-            ),
-            false,
-        );
-        let extra = &lite[3];
-        assert_eq!(extra["id"], "account.extra");
-        assert_eq!(extra["group"], "Extra Usage");
-        assert_eq!(extra["label"], "1,250 credits left");
-        assert_eq!(extra["control"], "action");
-        assert_eq!(extra["action"], "account.extra-usage");
-        assert_eq!(extra["actionLabel"], "Add Extra Usage…");
-        assert_eq!(
-            extra["detail"],
-            "Never expires. Aero uses it after this month’s credits. $5 for 1,000 credits."
-        );
-        assert_eq!(extra["reading"], true);
-        // None yet: still offered.
-        let none = billing_rows(
-            &ready(json!({"extra":{"remaining":0,"usable":true,"paused":false},"extraPack":pack})),
-            false,
-        );
-        assert_eq!(none[3]["label"], "0 credits left");
-        assert_eq!(none[3]["actionLabel"], "Add Extra Usage…");
-        // The month's credits gone but extra usage left: not out (no error,
-        // no upgrade), and the extra usage is in use.
-        let on_extra = billing_rows(
-            &ready(
-                json!({"credits":{"included":1000,"used":1000,"remaining":0},
-                "extra":{"remaining":1250,"usable":true,"paused":false},"extraPack":pack}),
-            ),
-            false,
-        );
-        assert!(on_extra[1].get("error").is_none());
-        assert!(on_extra.iter().all(|r| r["id"] != "account.upgrade"));
-        assert_eq!(on_extra[3]["value"], "In use");
-        // Both gone: out until the reset, the upgrade, and Add Extra Usage….
-        let out = billing_rows(
-            &ready(
-                json!({"credits":{"included":1000,"used":1000,"remaining":0},
-                "extra":{"remaining":0,"usable":true,"paused":false},"extraPack":pack}),
-            ),
-            false,
-        );
-        assert_eq!(out[1]["error"], "You’re out of credits until Dec 25.");
-        assert_eq!(out[3]["id"], "account.upgrade");
-        assert_eq!(out[4]["action"], "account.extra-usage");
-        // A failed payment: it waits, and nothing can be bought.
-        let due = billing_rows(
-            &ready(
-                json!({"status":"past_due","extra":{"remaining":1250,"usable":false,"paused":false},"extraPack":null}),
-            ),
-            false,
-        );
-        assert_eq!(due[3]["control"], "status");
-        assert!(due[3].get("action").is_none());
-        assert_eq!(
-            due[3]["error"],
-            "Aero can use extra usage again once your payment goes through."
-        );
-        // A refunded or disputed payment paused it: support resolves it, and
-        // nothing can be bought meanwhile (the app offers no pack).
-        let paused = billing_rows(
-            &ready(
-                json!({"extra":{"remaining":1250,"usable":false,"paused":true},"extraPack":null}),
-            ),
-            false,
-        );
-        assert_eq!(paused[3]["control"], "status");
-        assert_eq!(
-            paused[3]["error"],
-            "Extra usage is paused while we look at a payment. Contact support."
-        );
-        // An active plan whose period isn't paid (its invoice refunded).
-        let unpaid = billing_rows(
-            &ready(
-                json!({"extra":{"remaining":1250,"usable":false,"paused":false},"extraPack":null}),
-            ),
-            false,
-        );
-        assert_eq!(
-            unpaid[3]["error"],
-            "Aero can use extra usage again once your plan is paid."
-        );
-        // Checkout open in the browser: a quiet line with Cancel.
-        let waiting = billing_rows(
-            &ready(
-                json!({"extra":{"remaining":0,"usable":true,"paused":false},"extraPack":pack,
-                "waiting":"extra-usage/checkout"}),
-            ),
-            false,
-        );
-        assert_eq!(waiting[3]["control"], "status");
-        assert_eq!(waiting[4]["label"], "Waiting for checkout in your browser…");
-        assert_eq!(waiting[4]["action"], "account.checkout-cancel");
-        // A backend before extra usage: no group at all.
-        assert!(
-            billing_rows(&ready(json!({})), false)
-                .iter()
-                .all(|r| r["group"] != "Extra Usage")
-        );
-        // Without a plan, kept extra usage waits for one.
-        let free = billing_rows(
-            &ready(json!({"subscribed":false,"plan":null,"status":"canceled",
-                "extra":{"remaining":1250,"usable":false,"paused":false},"extraPack":null})),
-            false,
-        );
-        assert_eq!(free[1]["label"], "1,250 credits left");
-        assert_eq!(free[1]["control"], "status");
-        assert_eq!(
-            free[1]["detail"],
-            "Extra usage never expires. Aero uses it while you have an Aerolite plan."
-        );
+    fn the_account_has_no_plan() {
+        let rows = cloud_rows(&json!({"revision":3,"signedIn":true,"identity":"@maker","email":"person@example.com",
+            "billing":{"state":"ready","subscribed":false,"plan":null,
+                "plans":[{"id":"aerolite","name":"Aerolite","priceCents":999,"credits":1000}]}}));
+        let ids: Vec<_> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["account.sign-in", "account.remember", "account.delete"]);
     }
 }
 #[cfg(test)]

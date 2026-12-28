@@ -190,30 +190,3 @@ pub fn app_icon(side: f32, dark: bool, scale: f32) -> AnyElement {
         div().into_any_element()
     }
 }
-
-/// Official Powermove Aerolite wordmark as a cached AppKit `NSImage` at
-/// `height` points (1× and 2× representations), for Settings › Account cards.
-pub fn aerolite_wordmark_ns(
-    height: f64,
-) -> Option<(objc2::rc::Retained<objc2_app_kit::NSImage>, f64)> {
-    thread_local! {
-        static CACHE: RefCell<HashMap<u32, Option<(objc2::rc::Retained<objc2_app_kit::NSImage>, f64)>>> =
-            RefCell::default();
-    }
-    let key = (height * 10.).round() as u32;
-    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
-        return hit;
-    }
-    let built = (|| {
-        let tree = usvg::Tree::from_str(AEROLITE_WORDMARK_SVG, &usvg::Options::default()).ok()?;
-        let size = tree.size();
-        let width = height * (size.width() as f64 / size.height().max(1.) as f64);
-        let image = crate::settings_window::svg_image(
-            AEROLITE_WORDMARK_SVG,
-            objc2_foundation::NSSize::new(width, height),
-        )?;
-        Some((image, width))
-    })();
-    CACHE.with(|c| c.borrow_mut().insert(key, built.clone()));
-    built
-}

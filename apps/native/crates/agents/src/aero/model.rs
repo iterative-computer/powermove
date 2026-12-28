@@ -697,9 +697,9 @@ pub(crate) fn unpaid_words(body: &[u8]) -> &'static str {
     if value["error"]["code"] == "extra_usage_paused" {
         "Extra usage is paused while we look at a payment. Contact support."
     } else if value["error"]["code"] == "payment_failed" {
-        "Your Aerolite payment didn’t go through, so Aero can’t run. Update your card in Settings › Account › Manage Billing…"
+        "Your Aerolite payment didn’t go through, so Aero can’t run. Update your card in Settings › Workspaces › Manage Billing…"
     } else {
-        "You’re out of Aerolite credits and extra usage. Your credits come back when your plan resets, or add more in Settings › Account › Add Extra Usage…"
+        "You’re out of Aerolite credits and extra usage. Your credits come back when your plan resets, or add more in Settings › Workspaces › Add Extra Usage…"
     }
 }
 
@@ -710,8 +710,8 @@ pub(crate) fn unpaid_words(body: &[u8]) -> &'static str {
 pub(crate) fn refused_words(code: u16, body: &[u8], sent: &[&str]) -> String {
     let value: Value = serde_json::from_slice(body).unwrap_or_default();
     match (code, value["error"]["code"].as_str()) {
-        (402, Some("request_exceeds_balance")) => "The remaining credits won’t cover this request. Try a shorter thread, a less expensive model, or add extra usage in Settings › Account.".into(),
-        (402, Some("plan_required")) => "Subscribe to Aerolite in Settings › Account to use Aero.".into(),
+        (402, Some("request_exceeds_balance")) => "The remaining credits won’t cover this request. Try a shorter thread, a less expensive model, or add extra usage in Settings › Workspaces.".into(),
+        (402, Some("plan_required")) => "Choose a plan in Settings › Workspaces to use Aero.".into(),
         (403, Some("account_review")) => "Your account is under review. Contact Powermove support.".into(),
         (413, _) => "This request is too large. Remove some attachments or start a new thread.".into(),
         (429, Some("too_many_calls")) => "You have several Aero calls running. Wait for one to finish and try again.".into(),
@@ -1163,7 +1163,7 @@ mod tests {
         let failed = super::unpaid_words(br#"{"error":{"code":"payment_failed"}}"#);
         assert_eq!(
             failed,
-            "Your Aerolite payment didn’t go through, so Aero can’t run. Update your card in Settings › Account › Manage Billing…"
+            "Your Aerolite payment didn’t go through, so Aero can’t run. Update your card in Settings › Workspaces › Manage Billing…"
         );
         for body in [
             &br#"{"error":{"code":"credits_exhausted"}}"#[..],
@@ -1172,7 +1172,7 @@ mod tests {
         ] {
             assert_eq!(
                 super::unpaid_words(body),
-                "You’re out of Aerolite credits and extra usage. Your credits come back when your plan resets, or add more in Settings › Account › Add Extra Usage…"
+                "You’re out of Aerolite credits and extra usage. Your credits come back when your plan resets, or add more in Settings › Workspaces › Add Extra Usage…"
             );
         }
     }

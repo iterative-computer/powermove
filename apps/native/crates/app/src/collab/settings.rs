@@ -63,6 +63,10 @@ pub struct Blocked {
 pub struct Page {
     /// The workspace chosen on the page; the first until they choose.
     at: Option<String>,
+    /// Where the person was in the app when the page last followed them.
+    from: Option<Place>,
+    /// Something opens Settings for the workspace in `at`.
+    asked: bool,
     /// The one last read, or being read.
     about: Option<String>,
     read: Option<Read>,
@@ -105,6 +109,22 @@ pub fn stand_on(place: &Place, cx: &mut App) {
         _ => None,
     };
     choose(at, cx);
+}
+/// Settings is opened, or comes forward, by someone who is in `place`: the page
+/// is about that workspace. In a window that was open (`new` is false) one
+/// chosen there stays, until they are somewhere else.
+pub fn opened(place: Place, new: bool, cx: &mut App) {
+    if !cx.has_global::<super::Collab>() {
+        return;
+    }
+    let page = page(cx);
+    let moved = page.from.as_ref() != Some(&place) && matches!(place, Place::In(_));
+    page.from = Some(place.clone());
+    if !std::mem::take(&mut page.asked) && (new || moved) {
+        stand_on(&place, cx);
+    } else {
+        refresh_if_old(cx);
+    }
 }
 pub(super) fn choose(at: Option<String>, cx: &mut App) {
     let page = page(cx);
@@ -499,7 +519,7 @@ impl Shown<'_> {
         rows.extend(self.invites(read));
         rows.extend(self.storage(read));
         rows.extend(self.plan(read));
-        if let Some(billing) = read.billing.as_ref().filter(|b| b.subscribed()) {
+        if let Some(billing) = &read.billing {
             rows.extend(paying::credit_rows(billing, self.owner()));
         }
         rows.extend(self.extensions(read));
@@ -672,6 +692,9 @@ impl Shown<'_> {
                 Some(Status::PastDue) => "Payment failed".to_owned(),
                 _ => self.coming(read).unwrap_or_else(|| format!("{} a month", dollars(plan.price_cents))),
             });
+            if self.owner() && billing.status == Some(Status::PastDue) {
+                one["error"] = json!("Update how it is paid to keep the plan.");
+            }
             if !self.owner() {
                 return vec![one];
             }
@@ -683,25 +706,21 @@ impl Shown<'_> {
             let waiting = row("waiting", PLAN, "Waiting for checkout in your browser…", "action");
             return vec![button(waiting, "stop-paying", "Cancel", Value::Null)];
         }
-        // What the cloud sells, at the price it says; to more than one person
-        // only what is for that many.
-        let alone = read.detail.people.len() < 2;
-        let mut rows: Vec<Value> = (billing.plans.iter())
-            .filter(|plan| self.owner() && (alone || plan.id == super::AERO))
-            .map(|plan| {
-                let mut one = row(&format!("buy.{}", plan.id), PLAN, &plan.name, "action");
-                one["value"] = json!(format!("{} a month", dollars(plan.price_cents)));
-                button(one, "buy", &format!("Get {}", plan.name), plan.id.as_str())
-            })
-            .collect();
-        if rows.is_empty() {
-            let line = match self.owner() {
-                true => "There is no plan for this workspace yet. Its projects stay on this Mac.",
-                false => "An owner has to choose one before projects can be shared.",
-            };
-            rows.push(said(row("plan", PLAN, "No Plan", "status"), line));
-        }
-        rows
+        let line = match self.owner() {
+            // What the cloud sells, at the price it says; to more than one
+            // person only what is for that many.
+            true => {
+                let alone = read.detail.people.len() < 2;
+                let sold = billing.plans.iter().filter(|plan| alone || plan.id == super::AERO);
+                let rows: Vec<Value> = sold.map(paying::offer).collect();
+                if !rows.is_empty() {
+                    return rows;
+                }
+                "There is no plan for this workspace yet. Its projects stay on this Mac."
+            }
+            false => "An owner has to choose one before projects can be shared.",
+        };
+        vec![said(row("plan", PLAN, "No Plan", "status"), line)]
     }
     fn blocked(&self, read: &Read) -> Vec<Value> {
         (read.blocked.iter())
@@ -1071,6 +1090,7 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
         "extra-usage" => pay(row, workspace, Buying::Credits, cx),
         "stop-paying" => {
             stop_waiting(cx);
+            crate::cloud::forget_checkout(cx);
             super::changed(cx);
         }
         "unblock" => {
@@ -1297,9 +1317,35 @@ pub(crate) fn look_for_plan(cx: &mut App) -> bool {
 /// Settings › Workspaces at workspace `id`.
 pub(super) fn show(id: String, cx: &mut App) {
     choose(Some(id), cx);
+    page(cx).asked = true;
     crate::settings_window::show_page("workspaces", cx);
 }
-/// Another payment page was opened: the next return isn't this page's.
+/// Somebody in several workspaces sees the page of the first, before they buy
+/// anything for it; false for anybody else.
+pub(crate) fn show_first(cx: &mut App) -> bool {
+    let Some(lists) = super::lists(cx).filter(|l| l.workspaces.len() > 1) else {
+        return false;
+    };
+    let first = lists.workspaces.iter().find(|w| w.default).map(|w| w.id.to_string());
+    first.map(|id| show(id, cx)).is_some()
+}
+/// A checkout for the account's first workspace was opened from outside the
+/// page (Home's offer, onboarding): the page waits for it, or says `failed`,
+/// why it couldn't open.
+pub(crate) fn checkout(plan: &str, failed: Option<&str>, cx: &mut App) {
+    let first = super::lists(cx).and_then(|l| l.workspaces.iter().find(|w| w.default));
+    match (first.map(|w| w.id.to_string()), failed) {
+        (Some(id), None) => page(cx).paying = Some((id, true)),
+        (Some(id), Some(why)) => {
+            show(id, cx);
+            page(cx).failed = Some((format!("workspaces.buy.{plan}"), why.into()));
+        }
+        (None, Some(_)) => return crate::settings_window::show_page("workspaces", cx),
+        (None, None) => return,
+    }
+    super::changed(cx);
+}
+/// The checkout isn't waited for any more.
 pub(crate) fn stop_waiting(cx: &mut App) {
     if cx.has_global::<super::Collab>() {
         page(cx).paying = None;
@@ -1369,7 +1415,7 @@ mod tests {
         let me = find(&rows, &format!("person.{ME}")).unwrap();
         assert_eq!((&me["control"], me["label"].as_str().unwrap().ends_with("(you)")), (&json!("status"), true));
         assert_eq!(find(&rows, "person.sam").unwrap()["options"].as_array().unwrap().len(), 3);
-        for id in ["invite", "used", "old", "credits", "extra-usage", "leave", "delete"] {
+        for id in ["invite", "used", "old", "credits", "daily", "extra-usage", "leave", "delete"] {
             assert!(find(&rows, id).is_some(), "{id}");
         }
         let plan = find(&rows, "plan").unwrap();
@@ -1399,6 +1445,35 @@ mod tests {
             let page = self::page(cx);
             assert_eq!((&page.at, &page.about, page.all), (&first, &first, false));
             assert_ne!(page.error.as_deref(), Some("Not shared."));
+        });
+    }
+    #[test]
+    fn the_page_is_about_the_workspace_the_person_is_in() {
+        let all = Cloud::new(Arc::new(Fake::studio())).workspaces().unwrap();
+        let of = |n: u32| fake::id(n).to_string();
+        let place = |n: u32| Place::In(of(n));
+        let cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            crate::collab::stand_in(all, Page::default(), cx);
+            let about = |cx: &mut App| chosen(cx).map(|w| w.id.to_string());
+            opened(place(STUDIO), true, cx);
+            assert_eq!(about(cx), Some(of(STUDIO)));
+            // Another chosen on the page stays while it is open.
+            choose(Some(of(OWN)), cx);
+            opened(place(STUDIO), false, cx);
+            assert_eq!(about(cx), Some(of(OWN)));
+            opened(place(STUDIO), true, cx);
+            assert_eq!(about(cx), Some(of(STUDIO)));
+            // They went to another workspace, with Settings open.
+            opened(place(OWN), false, cx);
+            assert_eq!(about(cx), Some(of(OWN)));
+            // Opened for one: that one, this once.
+            choose(Some(of(STUDIO)), cx);
+            self::page(cx).asked = true;
+            opened(place(OWN), true, cx);
+            assert_eq!(about(cx), Some(of(STUDIO)));
+            opened(place(OWN), true, cx);
+            assert_eq!(about(cx), Some(of(OWN)));
         });
     }
     #[test]
@@ -1497,6 +1572,26 @@ mod tests {
         };
         assert_eq!(invite(true), (json!("workspaces.plan"), json!("Change Plan…")));
         assert_eq!(invite(false), (json!("workspaces.buy"), json!("Get Aero")));
+    }
+    #[test]
+    fn plans_are_rows_with_a_button_each() {
+        let free = |alone: bool| {
+            rows(OWN, |fake, _, at| {
+                at.plan = None;
+                fake.no_plan();
+                if !alone {
+                    *at = Cloud::new(Arc::new(Fake::studio())).workspaces().unwrap().iter().find(|w| w.id.as_str() == fake::id(STUDIO)).unwrap().clone();
+                }
+            })
+        };
+        let all = free(true);
+        let lite = find(&all, "buy.aerolite").unwrap();
+        assert_eq!((&lite["control"], &lite["value"], &lite["actionLabel"]), (&json!("action"), &json!("$9.99 a month"), &json!("Get Aerolite")));
+        assert_eq!(lite["detail"], "1,000 credits a month for the agent.");
+        assert!(find(&all, "buy.aero").is_some() && find(&all, "credits").is_none());
+        // What Aerolite is for is one person.
+        let several = free(false);
+        assert!(find(&several, "buy.aero").is_some() && find(&several, "buy.aerolite").is_none());
     }
     #[test]
     fn a_deleted_workspace_only_says_so() {

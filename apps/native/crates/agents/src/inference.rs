@@ -151,7 +151,7 @@ pub struct Plan {
     pub name: String,
     pub price_cents: u64,
 }
-/// A plan that can be bought (Settings › Account's Subscribe).
+/// A plan that can be bought (Settings › Workspaces).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanOffer {
     pub id: String,
@@ -170,7 +170,7 @@ pub struct Extra {
     pub usable: bool,
     pub paused: bool,
 }
-/// The extra usage pack Settings › Account's Add Extra Usage… buys: Stripe
+/// The extra usage pack Settings › Workspaces' Add Extra Usage… buys: Stripe
 /// Checkout lets the person take 1 to `max_quantity` of it. (`u32`s keep
 /// [`BillingAnswer`] small.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

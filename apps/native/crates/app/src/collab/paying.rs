@@ -6,7 +6,7 @@ use super::{
     settings::{For, PAYMENT_PAGE, begin, button, bytes, doing, dollars, finished, row, said, show_failure},
 };
 use gpui::App;
-use pm_agents::inference::{Billing, Status, grouped, short_day};
+use pm_agents::inference::{Billing, PlanOffer, Status, grouped, short_day};
 use pm_cloud_client::{
     person::Action,
     wire::{
@@ -20,12 +20,30 @@ use serde_json::{Value, json};
 
 const GROUP: &str = "Cloud Storage";
 
+/// A plan on sale: what it is for, its price, and its button.
+pub fn offer(plan: &PlanOffer) -> Value {
+    let mut one = row(&format!("buy.{}", plan.id), "Plan", &plan.name, "action");
+    one["value"] = json!(format!("{} a month", dollars(plan.price_cents)));
+    let with = if plan.id == super::AERO { " Invite people and share projects." } else { "" };
+    one = said(one, format!("{} credits a month for the agent.{with}", grouped(plan.credits)));
+    one["reading"] = json!(true);
+    button(one, "buy", &format!("Get {}", plan.name), plan.id.as_str())
+}
 /// The credits a plan gives everyone in the workspace, and what an owner bought
 /// past them.
 pub fn credit_rows(billing: &Billing, owner: bool) -> Vec<Value> {
     const CREDITS: &str = "Credits";
-    let resets = billing.period.map(|(_, end)| short_day(end)).unwrap_or_default();
     let extra = billing.extra.filter(|extra| extra.remaining > 0);
+    if !billing.subscribed() {
+        // Bought before, and kept for when there is a plan again.
+        let kept = extra.map(|extra| {
+            let mut kept = row("extra-usage", CREDITS, "Extra Usage", "status");
+            kept["value"] = json!(format!("{} left", grouped(extra.remaining)));
+            said(kept, "Never expires. It can be used while the workspace has a plan.")
+        });
+        return kept.into_iter().collect();
+    }
+    let resets = billing.period.map(|(_, end)| short_day(end)).unwrap_or_default();
     let usable = extra.is_some_and(|extra| extra.usable);
     let left = format!("{} of {} left", grouped(billing.remaining), grouped(billing.included));
     let mut left = row("credits", CREDITS, &left, "status");
@@ -34,7 +52,21 @@ pub fn credit_rows(billing: &Billing, owner: bool) -> Vec<Value> {
     if billing.remaining == 0 && !usable {
         left["error"] = json!(format!("Out of credits until {resets}."));
     }
-    let mut rows = vec![left];
+    let mut daily = row("daily", CREDITS, "Daily Use", "status");
+    daily["value"] = json!(format!("{} used", grouped(billing.used)));
+    daily["days"] = billing.daily.iter().map(|(day, credits)| json!([short_day(*day), credits])).collect();
+    // The period's length in days: the chart's slots.
+    daily["slots"] = json!(billing.period.map(|(start, end)| {
+        let days = pm_services::surfaces::store::civil_days;
+        (days(end) - days(start)).max(0)
+    }));
+    // One pool: transcription's share beside inference's, once it used some.
+    if billing.transcription > 0 {
+        let speech = billing.transcription.min(billing.used);
+        daily = said(daily, format!("Inference {} · Transcription {}", grouped(billing.used - speech), grouped(speech)));
+        daily["reading"] = json!(true);
+    }
+    let mut rows = vec![left, daily];
     let pack = billing.extra_pack.filter(|_| owner);
     if extra.is_none() && pack.is_none() {
         return rows;

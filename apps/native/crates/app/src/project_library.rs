@@ -51,6 +51,12 @@ const HOME_AEROLITE_OFFER_DISMISSED: &str = "homeAeroliteOfferDismissed";
 
 /// Profile setting key: the workspace Home lists.
 const HOME_PLACE: &str = "projectsWorkspace";
+/// Where Home was left.
+pub(crate) fn place(kernel: &KernelHandle) -> Place {
+    let state = kernel.state();
+    let key = state.settings.get(HOME_PLACE).and_then(pm_model::Value::as_str);
+    Place::from_key(key.unwrap_or_default())
+}
 const WITH_ME: &str = "Shared with You";
 /// The first workspace, before its name was ever read.
 const UNREAD: &str = "My Workspace";
@@ -281,7 +287,7 @@ impl ProjectLibrary {
             .settings
             .get(HOME_AEROLITE_OFFER_DISMISSED)
             == Some(&pm_model::Value::Bool(true));
-        let place = Place::from_key(&setting(HOME_PLACE));
+        let place = place(&kernel);
         controller.query.scope = crate::collab::scope(&place, cx);
         Self {
             slot_owner: None,
@@ -661,10 +667,19 @@ impl ProjectLibrary {
         let _ = self.controller.set_query(query);
         self.pump(cx);
     }
+    pub(crate) fn place(&self) -> &Place {
+        &self.place
+    }
     /// Lists `place`'s projects. Nothing else in the app follows it.
     pub(crate) fn set_place(&mut self, place: Place, cx: &mut Context<Self>) {
         self.persist(HOME_PLACE, place.key());
-        self.place = place;
+        self.place = place.clone();
+        // An open Settings goes along.
+        cx.defer(move |cx| {
+            if crate::settings_window::is_open(cx) {
+                crate::collab::settings::opened(place, false, cx);
+            }
+        });
         self.notices = false;
         self.follow_place(cx);
         cx.notify();

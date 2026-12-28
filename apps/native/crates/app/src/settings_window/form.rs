@@ -3,7 +3,6 @@
 mod agent_app_icons;
 mod credits;
 mod mod_cards;
-mod plans;
 mod previews;
 mod ring;
 
@@ -2890,9 +2889,7 @@ enum Widget {
     /// in a popover.
     Help(Retained<NSButton>),
     Picker(Picker),
-    /// Settings › Account's plan cards (Free).
-    Plans(plans::Plans),
-    /// Settings › Account's credits: the meter and the daily chart.
+    /// Settings › Workspaces' credits: the meter and the daily chart.
     Meter(Retained<credits::Meter>),
     Chart(Retained<credits::Chart>),
     /// Settings › Mods & Extensions visual studio banner & 3x2 preview grid.
@@ -2920,7 +2917,6 @@ impl Widget {
             Self::Secure(value) => value,
             Self::Help(value) => value,
             Self::Picker(value) => &value.stack,
-            Self::Plans(value) => &value.stack,
             Self::Meter(value) => value,
             Self::Chart(value) => value,
             Self::ModBanner(value) => &value.box_view,
@@ -3240,7 +3236,6 @@ impl Render<'_, '_> {
                 let (_, value, _) = control_value(self.surface, node, component);
                 picker.update(value.as_u64().map(|v| v as usize), disabled(node));
             }
-            Widget::Plans(plans) => plans.update(disabled(node)),
             Widget::Meter(meter) => {
                 let m = metadata(node);
                 let count = |k: &str| m[k].as_u64().unwrap_or(0);
@@ -4376,23 +4371,6 @@ impl Render<'_, '_> {
             })
             .detach();
         };
-        // Plans are cards in the Settings card anatomy, not picture tiles.
-        if kind == "plans" {
-            let options = node
-                .children
-                .iter()
-                .filter_map(|id| self.surface.node(*id))
-                .map(|child| label(child).to_owned())
-                .collect();
-            // Nested inside the group card by the row's inset.
-            let radius = self.tokens.radius.nested(st().group_radius, st().row_inset) as f64;
-            let plans = plans::Plans::new(mtm, label(node), options, radius, tx);
-            if let Some(cx) = self.cx.as_deref_mut() {
-                forward(rx, cx);
-            }
-            plans.update(disabled(node));
-            return Widget::Plans(plans);
-        }
         let target: Retained<PickerTarget> =
             unsafe { msg_send![super(PickerTarget::alloc(mtm).set_ivars(tx)), init] };
         let stack = NSStackView::new(mtm);

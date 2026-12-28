@@ -1,4 +1,4 @@
-//! Settings › Account's credits this month: a quiet meter of what is left
+//! Settings › Workspaces' credits this month: a quiet meter of what is left
 //! (the accent on a faint track, the warning colour under a tenth) and the period's daily use as thin bars,
 //! one slot per day of the period so the month's shape reads at a glance.
 //! Hovering a day names it and its credits above its bar. No axes. Every

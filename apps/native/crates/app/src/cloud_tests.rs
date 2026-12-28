@@ -1507,7 +1507,7 @@ fn a_click_starts_exactly_one_checkout(cx: &mut gpui::TestAppContext) {
     cx.update(crate::cloud::subscribe_offered);
     cx.update(crate::cloud::subscribe_offered);
     settle(cx, |cx| {
-        crate::cloud::fact(cx)["billing"]["waiting"] == "checkout"
+        crate::cloud::fact(cx)["billing"]["waiting"] == true
     });
     assert_eq!(checkouts(), 1);
     // A click later, while Checkout is open in the browser: the same page.

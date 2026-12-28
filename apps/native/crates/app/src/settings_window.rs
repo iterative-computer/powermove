@@ -545,6 +545,10 @@ mod tests {
     }
 }
 
+pub(crate) fn is_open(cx: &App) -> bool {
+    let host = HOST.with(|h| h.borrow().clone()).and_then(|w| w.upgrade());
+    host.is_some_and(|host| host.read(cx).builtins.windows.contains_key("settings"))
+}
 /// Settings comes forward on `page` (the billing return link brings
 /// Settings › Account): in the editor hosting it, else the first one.
 pub(crate) fn show_page(page: impl Into<String>, cx: &mut App) {
