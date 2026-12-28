@@ -1,6 +1,6 @@
 //! Commands ported from `origin/main`, against values worked out by hand from
 //! the pinned sources. Every case goes through `execute`, undo and redo.
-mod common;
+use crate::common;
 use std::sync::Arc;
 
 use pm_kernel::commands::comps::PrecomposeMode;

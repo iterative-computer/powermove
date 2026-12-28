@@ -4,7 +4,7 @@
 //! reopen with every other field preserved: effect revisions and inputs,
 //! Figma fields, timing/3D/blend versions, memory, workspace, unknown fields,
 //! linked and owned media, and main's own undo history.
-mod common;
+use crate::common;
 use common::TempDir;
 use pm_kernel::commands::layers::LayerPatch;
 use pm_kernel::{DocumentStore, LayerCommand, OpenOptions, Origin, open_project};

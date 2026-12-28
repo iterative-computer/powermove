@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use pm_kernel::tx::{Call, Caller, HistoryCall, Reply, Request, SelectionCall};
 use pm_kernel::{Command, Kernel, OpenSource, WriteBody};

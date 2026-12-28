@@ -1,5 +1,5 @@
 //! Every user save keeps the file it replaces (`ProjectFiles.commit`).
-mod common;
+use crate::common;
 use common::*;
 use pm_kernel::project_io::{BackupPolicy, list_backups};
 use pm_kernel::session::*;
