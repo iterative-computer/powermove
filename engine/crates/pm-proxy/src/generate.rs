@@ -180,6 +180,8 @@ pub(crate) fn room_for(
         if !low_disk_reported {
             (request.control.on_pause)(Some(PauseReason::LowDisk));
             low_disk_reported = true;
+            // Told of it, the host may not want to wait.
+            continue;
         }
         thread::sleep(Duration::from_secs(2));
     }

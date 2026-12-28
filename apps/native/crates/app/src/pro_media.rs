@@ -2381,7 +2381,8 @@ impl ProMedia {
 
     /// The small copy of the video or sound `source` a shared project sends
     /// ahead of it, made now, on this thread, or found from before. `None` for
-    /// what gets none. It waits while the person plays or exports.
+    /// what gets none. It waits while the person plays or exports, and never
+    /// for room on the disk: that may take forever, and nobody sees why.
     pub(crate) fn small_copy(
         &self,
         source: &Path,
@@ -2426,7 +2427,11 @@ impl ProMedia {
             control: pm_proxy::GenerationControl {
                 cancel: &stop,
                 pause: &pause,
-                on_pause: &|_| {},
+                on_pause: &|why| {
+                    if why == Some(pm_proxy::PauseReason::LowDisk) {
+                        stop.store(true, Ordering::Release);
+                    }
+                },
                 on_progress: &on_progress,
             },
         };
