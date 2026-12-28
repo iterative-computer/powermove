@@ -614,7 +614,7 @@ async fn handle(
         "list_commands" => target.with(cx, |c, _, _, cx| {
             let c = c.read(cx);
             Ok(crate::agent_commands::list(
-                &c.unavailable_commands(),
+                &c.unavailable_commands(cx),
                 &c.checked_commands(cx),
                 args["query"].as_str().unwrap_or_default(),
             ))
@@ -629,7 +629,7 @@ async fn handle(
                     && std::env::var_os("PM_TEST_INTERFACE_MOD").is_some()
                     && command == "modToggle";
                 if !test_toggle {
-                    crate::agent_commands::check(&command, &c.read(cx).unavailable_commands())
+                    crate::agent_commands::check(&command, &c.read(cx).unavailable_commands(cx))
                         .map_err(Error::invalid)?;
                 }
                 if command == crate::extensions::SET_ENABLED
@@ -769,7 +769,8 @@ async fn handle(
                         } else { e.release_agent_panel(&id); cx.notify(); }
                     });
                     c.update(cx, |v, cx| {
-                        v.forget_agent_build(&id); cx.notify();
+                        if event == "ready" { v.forget_agent_build(&id) } else { v.close_unfinished_build(&id, cx) }
+                        cx.notify();
                     });
                     Ok(())
                 })?;
@@ -2854,6 +2855,14 @@ async fn handle_capture_ui_snapshot(
     }))
 }
 
+/// Those of `ids` that are open in the window now.
+fn panels_shown(editor: &Editor, ids: &[String]) -> Vec<String> {
+    ids.iter()
+        .filter(|id| editor.layout.find(id).is_some())
+        .cloned()
+        .collect()
+}
+
 async fn handle_restore_ui_snapshot(
     call: &Call,
     snapshot: &Value,
@@ -2866,8 +2875,23 @@ async fn handle_restore_ui_snapshot(
         Ok(s) => s,
         Err(e) => return Some(Err(Error::invalid(format!("Invalid UI snapshot: {e}")))),
     };
+    // Panels of extensions the failed script published: those stay installed,
+    // so one that was already on screen stays there too.
+    let keep: Vec<String> = snapshot["keepPanels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
     let res = target.with(cx, |c, editor, _, cx| {
-        restore_live_snapshot(windows, c, editor, &parsed, cx)
+        let shown = panels_shown(editor.read(cx), &keep);
+        restore_live_snapshot(windows, c, editor, &parsed, cx)?;
+        editor.update(cx, |e, cx| {
+            for id in shown {
+                e.run_shell_command(&format!("panel:restore:{id}"), cx);
+            }
+        });
+        Ok(())
     });
     if res.is_ok() {
         let _ = settle(call, &target, cx).await;
@@ -5058,18 +5082,7 @@ pub(crate) fn toggle_interface_mod_live(
     c: &Entity<Controller>, editor: &Entity<Editor>, id: &str, enabled: bool, cx: &mut App,
 ) -> Result<()> {
     if id != "mod.studio" {
-        let preset = id.starts_with("mod.preset.");
-        if preset && !enabled {
-            return toggle_interface_mod_live(c, editor, "mod.studio", false, cx);
-        }
-        if preset && enabled {
-            c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
-        }
         editor.update(cx, |e, cx| e.toggle_interface_mod(id, enabled, cx)).map_err(Error::invalid)?;
-        if preset {
-            let keymap = editor.read(cx).control_plane().keymap;
-            persist_keymap_sync(c, &keymap, cx);
-        }
         c.update(cx, |ctrl, cx| ctrl.sync_shell_after_control_plane(editor, cx));
         return Ok(());
     }
@@ -5656,7 +5669,7 @@ mod interface_mod_revert_tests {
 
     #[::core::prelude::v1::test]
     fn tracks_interface_changes_but_not_editing_or_readonly_ops() {
-        for op in ["layout.movePanel", "workspace.import", "workspace.applyPreset", "workspace.activate", "theme.patch", "chrome.statusBar.set",
+        for op in ["layout.movePanel", "workspace.import", "workspace.activate", "theme.patch", "chrome.statusBar.set",
             "keymap.bind", "panels.replace", "controls.mount", "ext.theme.patch"] {
             assert!(is_interface_mutation(op), "{op}");
         }

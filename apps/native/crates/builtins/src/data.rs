@@ -1599,6 +1599,8 @@ fn media_stamp(facts: &Value) -> u64 {
     facts["skimming"].as_bool().hash(&mut hash);
     // Settings › General › Interface › Reduce Interface Motion.
     facts["reduceInterfaceMotion"].as_bool().hash(&mut hash);
+    // Settings › General › Interface › Split Side Panels Evenly.
+    facts["evenSidePanels"].as_bool().hash(&mut hash);
     // Settings › Shortcuts: its page is rebuilt with a new stamp.
     facts["shortcuts"]["stamp"].as_u64().hash(&mut hash);
     // Settings › Project's header: the poster, the path, the open projects.
@@ -1640,17 +1642,6 @@ mod tests {
 
         let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
         finish(panels.mount("inspector").unwrap());
-        // Character starts closed.
-        finish(
-            panels
-                .realms
-                .lock()
-                .unwrap()
-                .get("inspector")
-                .unwrap()
-                .eval("__pmBuiltin.command('panel.inspector',{\"type\":\"collapse\",\"section\":\"content\",\"collapsed\":false})")
-                .unwrap(),
-        );
         let publish = |selection, visible: &str| {
             kernel
                 .call("synthetic", Request::new(Caller::native(), selection))

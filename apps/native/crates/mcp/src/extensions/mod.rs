@@ -613,6 +613,34 @@ pub fn publish(
     let _ = fs::remove_dir_all(&snapshot);
     result
 }
+/// What the agent says it changed, as it is now for the extensions it already
+/// published in this session: a script that failed after publishing one and
+/// runs again still says "created", and may not have touched its files since.
+/// An id it did not publish itself keeps its words, so it can't take over an
+/// extension it didn't know of.
+pub(crate) fn restated(
+    stage: &Stage,
+    declared: Vec<Value>,
+    published: &BTreeSet<String>,
+) -> Vec<Value> {
+    declared
+        .into_iter()
+        .filter_map(|mut change| {
+            let id = change["id"].as_str().unwrap_or_default().to_owned();
+            if change["action"] == "created"
+                && extension_id(&id)
+                && published.contains(&id)
+                && let Some(installed) = stage.baseline.get(&id)
+            {
+                if tree_hash(&stage.staging.join(&id)).ok().as_ref() == Some(installed) {
+                    return None;
+                }
+                change["action"] = json!("updated");
+            }
+            Some(change)
+        })
+        .collect()
+}
 fn validate(host: &dyn ExtensionHost, copy: &Path, declared: &[Value]) -> Result<()> {
     for change in declared {
         let id = change["id"].as_str().unwrap_or_default();

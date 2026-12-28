@@ -169,8 +169,7 @@ export type SectionAction =
   | "remove-transition"
   | "fit-frame"
   | "fill-frame"
-  | "centre-frame"
-  | "reset-transform";
+  | "centre-frame";
 export interface AnimatorPreset {
   id: string | null;
   label: string;
@@ -261,8 +260,6 @@ export interface InspectorSnapshot {
   sections: Section[];
   sectionSlots?: InspectorSectionSlot[];
   vectorPicker?: AnimatorAddItem[];
-  /** Which parts the view cuts out of a section are folded, by part id. */
-  folds?: Record<string, boolean>;
   playing: boolean;
   time: number;
 }
@@ -290,6 +287,7 @@ export type Intent =
   | { type: "key"; row: string; removeAnimation: boolean }
   | { type: "row-action"; row: string; action: RowAction }
   | { type: "align"; alignment: Alignment }
+  | { type: "anchor-preset"; row: "anchor"; x: 0 | 1 | 2; y: 0 | 1 | 2 }
   | { type: "distribute"; axis: "horizontal" | "vertical" }
   | { type: "flip"; axis: "horizontal" | "vertical" }
   | { type: "collapse"; section: string; collapsed: boolean }

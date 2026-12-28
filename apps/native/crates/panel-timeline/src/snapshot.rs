@@ -9,7 +9,7 @@ pub enum RowId {
     Text(String),
     Animator { layer_id: String, animator: String },
     Transform(String),
-    /// A twirl-down group of a layer's rows, After Effects' way: `controls`,
+    /// A group of a layer's rows that opens and closes: `controls`,
     /// `masks`, `effects`, `audio`, or one mask or effect in them
     /// (`mask:<id>`, `fx:<id>`).
     Section { layer_id: String, section: String },
@@ -966,7 +966,7 @@ impl TimelineIndex {
                 layer.get("collapsed").map(Node::kind),
                 Some(NodeKind::Bool(false))
             ),
-            scale_linked: boolean(layer.get("scaleLinked")),
+            scale_linked: pm_kernel::model::scale_linked(layer),
             scale_unlinked: matches!(
                 layer.get("scaleLinked").map(Node::kind),
                 Some(NodeKind::Bool(false))

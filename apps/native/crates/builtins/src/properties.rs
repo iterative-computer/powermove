@@ -624,7 +624,7 @@ impl Properties {
                 }
             }
             if !content.is_empty() && !vector_shape {
-                let mut section = json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(kind == "text"),"rows":content});
+                let mut section = json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(false),"rows":content});
                 // The picture placed in the frame, beside the box it fills
                 // (Layer ▸ Transform's three).
                 if matches!(kind, "image" | "video" | "precomp") {
@@ -1513,7 +1513,7 @@ impl Properties {
                 }
             }
             sections.push(
-                json!({"id":"composition","title":"Composition","collapsed":self.collapsed.get("composition").copied().unwrap_or(false),"rows":rows}),
+                json!({"id":"composition","title":"Composition","collapsed":false,"rows":rows}),
             );
             if let Some(section) = self.scene_section(model)? {
                 sections.push(section);
@@ -1544,13 +1544,6 @@ impl Properties {
             })
             .collect();
         let mut snapshot = json!({"target":target,"sections":sections,"playing":playing,"time":time});
-        // The parts the panel cuts out of a section fold on their own.
-        let folds: serde_json::Map<String, Value> = self.collapsed.iter()
-            .filter_map(|(id, folded)| Some((id.strip_prefix("part:")?.to_owned(), json!(folded))))
-            .collect();
-        if !folds.is_empty() {
-            snapshot["folds"] = folds.into();
-        }
         if let Some(items) = self.vector_picker.take() {
             snapshot["vectorPicker"] = json!(items);
         }
@@ -1652,9 +1645,9 @@ impl Properties {
                     bound.push(binding.clone());
                     expression = expression.or(state.expression);
                 }
-                // Use the shared field's precision for camera framing. Keep
-                // the compact values used by the other Studio transforms.
-                let shown = if role == Role::Camera {
+                // Keep fractional percentages visible when comparing linked
+                // axes. The field handles precision, as it does for cameras.
+                let shown = if role == Role::Camera || id == "scale" {
                     value
                 } else if value.abs() >= 10. {
                     value.round()
@@ -1686,6 +1679,10 @@ impl Properties {
                     self.row_channels.remove(id);
                 }
                 let mut row = json!({"id":id,"label":label,"locked":!model.editable(layer),"animation":animation,"control":{"kind":"number","axes":axes}});
+                if id == "scale" {
+                    let layer_node = model.layer_node(layer).map_err(|e| e.to_string())?;
+                    row["linked"] = json!(pm_kernel::model::scale_linked(layer_node));
+                }
                 if let Some(record) = &camera {
                     if id == "position" {
                         row["separateDimensions"] =
@@ -4410,9 +4407,6 @@ impl Properties {
             self.fonts.clear();
             return Ok(None);
         }
-        if intent["type"] == "section-action" && intent["action"] == "reset-transform" {
-            return model.reset_transform(caller, time).map(Some).map_err(|e| e.to_string());
-        }
         if intent["type"] == "section-action" && intent["action"] == "release-precomp" {
             let layer_id = model.primary().ok_or("No selected layer")?.to_owned();
             return Ok(Some(Request::new(
@@ -4446,6 +4440,29 @@ impl Properties {
                             time,
                         },
                     )]),
+                },
+            )));
+        }
+        if intent["type"] == "anchor-preset" {
+            use pm_kernel::commands::transform::{AnchorAlignment, TransformCommand};
+            let axis = |key: &str| match intent[key].as_u64() {
+                Some(0) => Ok(AnchorAlignment::Start),
+                Some(1) => Ok(AnchorAlignment::Center),
+                Some(2) => Ok(AnchorAlignment::End),
+                _ => Err("Invalid anchor preset"),
+            };
+            let command = TransformCommand::SetAnchor {
+                layer_ids: model.selected_layers().to_vec(),
+                x: axis("x")?,
+                y: axis("y")?,
+                time,
+            };
+            return Ok(Some(Request::new(
+                caller,
+                pm_kernel::Call::Transact {
+                    label: Some(command.label()),
+                    expected_revision: Some(model.revision()),
+                    body: pm_kernel::WriteBody::Commands(vec![command.into()]),
                 },
             )));
         }

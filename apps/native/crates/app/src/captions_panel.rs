@@ -12,7 +12,6 @@ use pm_kernel::commands::captions::{
 };
 use pm_kernel::{Call, Caller, Command, Reply, Request, SelectionCall, WriteBody};
 use pm_services::surfaces::captions::{self as backing, Layer, Selection, SelectionMode};
-use pm_shell::kit::Recipes as _;
 use pm_shell::MenuEntry;
 use pm_shell::text::{TextEvent, TextField, TextKind};
 use serde_json::{Value, json};
@@ -1068,11 +1067,22 @@ fn render(
         backing::choose_layer(&doc.layers, &selected, v.captions.chosen.as_deref()).cloned()
     else {
         let button = |label: &'static str, command: &'static str| {
-            pm_shell::kit::well_button(&t, command, label, true).on_click(cx.listener(
-                move |v, _, window, cx| {
+            div()
+                .id(command)
+                .role(Role::Button)
+                .aria_label(label)
+                .h(px(m.control))
+                .px(px(m.inset))
+                .flex()
+                .items_center()
+                .rounded(px(m.control_radius))
+                .bg(rgb(c.field))
+                .text_size(px(ty.reading))
+                .text_color(rgb(c.text))
+                .child(label)
+                .on_click(cx.listener(move |v, _, window, cx| {
                     v.captions_command(command, window, cx);
-                },
-            ))
+                }))
         };
         return pm_shell::view::empty_state(
             &t,
@@ -1335,7 +1345,6 @@ fn render(
                     .checked(l.id == layer.id)
             })
             .collect();
-        let over = pm_shell::kit::ink(c.text, t.translucency.selected);
         div()
             .id("captions-layer")
             .role(Role::ComboBox)
@@ -1345,8 +1354,10 @@ fn render(
             .px(px(m.gap))
             .flex()
             .items_center()
-            .well(&t, m.inner_radius)
-            .hover_style(move |s| s.bg(over))
+            .rounded(px(m.control_radius))
+            // The well recipe: the ink at the wash step (an opaque field
+            // colour nearly vanishes on the panel).
+            .bg(pm_shell::kit::ink(c.text, t.translucency.hover))
             .text_size(px(ty.body))
             .text_color(rgb(c.text))
             .child(div().flex_1().truncate().child(name))
@@ -1450,10 +1461,19 @@ fn render(
                 .flex()
                 .items_center()
                 .gap(px(m.gap))
+                // The kit's search field (`Kit::search`): the wash with no
+                // edge, a magnifier, the native field.
                 .child(
-                    pm_shell::kit::search_well(&t)
+                    div()
                         .flex_1()
                         .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .gap(px(t.space.sm))
+                        .h(px(m.control))
+                        .px(px(t.space.md))
+                        .rounded(px(m.control_radius))
+                        .bg(pm_shell::kit::ink(c.text, t.translucency.hover))
                         .child(pm_shell::symbol::symbol(
                             "magnifyingglass",
                             m.symbol_inline,

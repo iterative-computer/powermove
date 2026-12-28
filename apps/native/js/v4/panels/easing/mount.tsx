@@ -10,16 +10,7 @@ import {
 import { EasingPanel } from "./panel";
 
 export async function mount(env: BuiltinEnv): Promise<Mounted> {
-  const {
-    native,
-    platform,
-    host,
-    transport,
-    rootOptions,
-    command,
-    fields,
-    report,
-  } = env;
+  const { native, host, transport, rootOptions, command, fields, report } = env;
   const model: EasingModel = new EasingModel(
     () => native("easing.state") as EasingState,
     (action) =>
@@ -54,7 +45,6 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
     await root.render(
       <EasingPanel
         model={model}
-        menu={(items) => platform("contextMenu", items)}
         bindings={fields([
           "curve",
           "outX",
@@ -62,7 +52,6 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
           "interpolation",
           "name",
           "groupName",
-          "group",
         ])}
       />,
     );

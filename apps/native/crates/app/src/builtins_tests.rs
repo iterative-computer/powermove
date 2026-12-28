@@ -370,7 +370,7 @@ fn extension_ui_surfaces_mount_collect_menus_and_revert_timeline_chrome() {
                         .find(|node| {
                             node.props
                                 .get("id")
-                                .is_some_and(|id| id == "timeline:head")
+                                .is_some_and(|id| id == "timeline:header")
                         })
                         .and_then(|header| header.props.get("style"))
                         .map(|style| style["paddingLeft"].clone());

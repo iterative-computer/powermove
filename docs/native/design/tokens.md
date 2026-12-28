@@ -140,7 +140,6 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.curve_editor` | The curve editor's least graph height | 200 | 200 | 200 | 200 |
 | `metrics.curve_editor_max` | The curve editor's greatest graph height in a wide panel | 360 | 360 | 360 | 360 |
 | `metrics.curve_editor_wide` | The curve editor's greatest width in a wide panel | 640 | 640 | 640 | 640 |
-| `metrics.curve_strip` | The Easing curve's height before its controls are opened | 83 | 83 | 83 | 83 |
 | `metrics.dock_gap` | Space between docked panels and to the window edge | 8 | 8 | 8 | 8 |
 | `metrics.dock_reach` | How far outside a dock a dragged panel still drops into it | 28 | 28 | 28 | 28 |
 | `metrics.drag_opacity` | Opacity of a drag source left in place | 0.5 | 0.5 | 0.5 | 0.5 |
@@ -180,7 +179,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.keyframe` | Keyframe diamond size | 9 | 9 | 9 | 9 |
 | `metrics.kind_badge` | Layer-kind badge square in the timeline and Project list | 18 | 18 | 18 | 18 |
 | `metrics.label_column` | Most an inspector row's label takes before its value | 120 | 120 | 120 | 120 |
-| `metrics.layer_column` | Timeline layer list column width | 320 | 320 | 320 | 320 |
+| `metrics.layer_column` | Timeline layer list column width | 368 | 368 | 368 | 368 |
 | `metrics.list_gap` | Space between adjacent hoverable or selectable list rows: highlights never touch | 2 | 2 | 2 | 2 |
 | `metrics.mark_bracket` | Width of In and Out brackets on rulers and scrubbers | 6 | 6 | 6 | 6 |
 | `metrics.media_badge_height` | Height of a Project tile's duration and status badges | 16 | 16 | 16 | 16 |
@@ -257,7 +256,6 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.text_padding` | Vertical text padding in bubbles, the composer and code blocks | 8 | 8 | 8 | 8 |
 | `metrics.thumbnail_min` | Minimum Project grid thumbnail width | 120 | 120 | 120 | 120 |
 | `metrics.timeline_indent` | Timeline layer nesting indent per depth, capped at four levels | 12 | 12 | 12 | 12 |
-| `metrics.timeline_value_column` | Width of a timeline property row's values | 152 | 152 | 152 | 152 |
 | `metrics.titlebar` | Title bar band of a plain panel window; content starts below it | 28 | 28 | 28 | 28 |
 | `metrics.toolbar` | Unified toolbar height | 52 | 52 | 52 | 52 |
 | `metrics.toolbar_title_line` | Document title line height | 14 | 14 | 14 | 14 |

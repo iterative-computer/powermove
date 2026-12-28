@@ -12,7 +12,7 @@ mod checker;
 mod live;
 mod script;
 pub use checker::{Diagnostic, StopCheck, check_declarations, type_check, type_check_with, warm_checker};
-pub use live::{Live, LiveCheck};
+pub use live::{Clock, Live, LiveCheck};
 pub use script::*;
 mod vm;
 pub use cache::{CacheKey, CodeCache, SnapshotKind};

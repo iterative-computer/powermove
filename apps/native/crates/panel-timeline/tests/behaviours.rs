@@ -6115,7 +6115,7 @@ fn transform_disclosure_groups_axes_and_respects_separate_dimensions() {
 }
 
 #[test]
-fn every_layer_opens_into_after_effects_groups() {
+fn every_layer_opens_into_the_groups_it_has() {
     let (_actor, mut c) = client_with(parse(r#"{"id":"P","compId":"C","fps":30,"dur":9,"layers":[
         {"id":"g","type":"group","name":"Card","from":0,"dur":9,"collapsed":true,
          "smartControls":[{"layer":"s","path":"opacity","label":"Fade"}],
@@ -6175,17 +6175,4 @@ fn a_text_animator_shows_in_a_layer_the_document_stored_open() {
     published.snapshot.revision += 1;
     m.sync(&published);
     assert!(m.row_position(&RowId::Animator { layer_id: "t".into(), animator: "n".into() }).is_some());
-}
-
-#[test]
-fn vector_stopwatch_toggles_all_axes_as_one_history_entry() {
-    let (_actor, mut c) = client();
-    let axes = vec![("a".into(), "scale.x".into()), ("a".into(), "scale.y".into())];
-    for expected in [0, 1] {
-        let edit = c.model.property_stopwatch(&axes, 1.5).unwrap();
-        run(&mut c, edit);
-        for (_, axis) in &axes {
-            assert_eq!(c.model.index.channel("a", axis).unwrap().keys.len(), expected);
-        }
-    }
 }

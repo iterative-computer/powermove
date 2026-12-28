@@ -971,7 +971,7 @@ impl TimelineModel {
                             }
                         }
                     }
-                    // Masks, Effects, Transform and Audio, After Effects' order,
+                    // Masks, Effects, Transform and Audio, in that order,
                     // under whatever else of the layer has keys.
                     let mut transforms = Vec::new();
                     if sectioned {
@@ -1577,7 +1577,7 @@ impl TimelineModel {
             | "rotation.y" | "opacity" | "anchor.x" | "anchor.y" | "anchor.z")
     }
 
-    /// The layer is open the After Effects way: every group of its rows is
+    /// The layer is open by its groups: every group of its rows is
     /// listed, each with its own chevron. A property shortcut (P, S, U) shows
     /// just the rows it names instead.
     pub(crate) fn sectioned(&self, layer: &Layer) -> bool {

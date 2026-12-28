@@ -1417,7 +1417,8 @@ impl CommentsSurface {
                     words
                         .flex_1()
                         .min_w_0()
-                        .well(&t, t.radius.nested(t.metrics.popover_radius, t.space.sm)),
+                        .corner(&t, t.radius.nested(t.metrics.popover_radius, t.space.sm))
+                        .bg(rgb(t.colors.field)),
                 )
                 .child(send);
         }
@@ -1553,7 +1554,8 @@ impl CommentsSurface {
             .flex()
             .items_center()
             .h(px(t.metrics.control))
-            .well(t, t.radius.nested(t.metrics.popover_radius, t.space.sm))
+            .corner(t, t.radius.nested(t.metrics.popover_radius, t.space.sm))
+            .bg(rgb(t.colors.field))
             .child(
                 div()
                     .id(SharedString::from(id))

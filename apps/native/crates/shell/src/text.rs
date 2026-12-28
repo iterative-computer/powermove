@@ -77,12 +77,6 @@ impl FieldPrefix {
             .items_center()
             .justify_center();
         match self {
-            Self::Text(text) if t.aqua() => square
-                .font_family(pm_design::TEXT_FONT)
-                .font_weight(gpui::FontWeight::NORMAL)
-                .text_size(px(t.typography.minimum))
-                .text_color(rgb(t.colors.secondary))
-                .child(text.clone()),
             Self::Text(text) => square
                 .text_size(px(t.typography.label))
                 .text_color(rgb(t.colors.muted))
@@ -756,7 +750,8 @@ impl Render for TextField {
                     t.metrics.control_radius
                 }))
                 .when(!segment, |d| {
-                    d.bg(crate::kit::well_fill(t)).shadow(crate::kit::well_edge(t))
+                    d.bg(crate::kit::ink(t.colors.text, t.translucency.hover))
+                        .shadow(crate::kit::well_edge(t))
                 })
                 // A step deeper under the pointer: the well takes input.
                 .when(!editing && !segment, |d| {
@@ -770,9 +765,6 @@ impl Render for TextField {
             .text_color(rgb(self.ink.unwrap_or(self.tokens.colors.text)))
             .text_size(px(self.tokens.typography.body))
             .font_family(pm_design::TEXT_FONT)
-            .when(self.kind == TextKind::DenseNumber && t.aqua() && !editing, |d| {
-                d.font_family(pm_design::VALUE_FONT).font_weight(gpui::FontWeight::NORMAL)
-            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
@@ -838,9 +830,7 @@ impl Render for TextField {
                         div()
                             .flex_none()
                             .ml(px(unit_gap(&unit, self.tokens.space.hair)))
-                            .when(!self.tokens.aqua(), |d| {
-                                d.text_color(rgb(self.tokens.colors.muted))
-                            })
+                            .text_color(rgb(self.tokens.colors.muted))
                             .child(unit)
                     }))
             })

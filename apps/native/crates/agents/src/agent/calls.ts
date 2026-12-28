@@ -27,7 +27,7 @@ await pm.timeline.sequence([clip, next], { at: 0 }); // end to end in this order
 await pm.compositions.set({ duration: 8, background: "#101820" });
 const tall = await pm.compositions.variant({ name: "Vertical", width: 1080, height: 1920 }); await pm.compositions.with(tall, async (pm) => { await pm.layers.list(); }); await pm.compositions.open(tall); // a copy in another shape, work inside it, and show it
 await pm.audio.set(clip, { gain: 0.5, fadeIn: 0.2, fadeOut: 1 });
-await pm.workspace.applyPreset("davinci-resolve"); // the interface: also pm.keymap.setPreset(id), pm.chrome (toolbar, statusBar, home: get and set), pm.theme, pm.layout
+await pm.ui.tree(); // inspect the interface, then make targeted edits with pm.keymap.bind, pm.chrome (toolbar, statusBar, home: get and set), pm.theme, pm.layout
 // 3D: one pm.make3d call makes any model, effect or simulation, its camera and its lights; no reading first. It returns the size and any mistake's line.
 await pm.make3d("Fox", `len = 0.3
 b = solid(p => smin(length(p) - 1, length(p - [0, .9, .5]) - .55, .3))

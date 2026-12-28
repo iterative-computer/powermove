@@ -546,7 +546,22 @@ fn render(
         .map(|(i, p)| MenuEntry::item(p.name.clone(), format!("shader.preset:{i}")))
         .collect();
     let button = |id: &'static str, label: &'static str| {
-        pm_shell::kit::well_button(&t, id, label, true)
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .flex_none()
+            .h(px(m.control))
+            .px(px(m.gap * 1.5))
+            .flex()
+            .items_center()
+            .rounded(px(m.control_radius))
+            .bg(rgb(c.field))
+            .border_1()
+            .border_color(rgb(c.hairline))
+            .text_size(px(ty.body))
+            .text_color(rgb(c.text))
+            .child(label)
     };
     let bar = div()
         .flex_none()

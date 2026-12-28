@@ -23,9 +23,7 @@ import {
   accessibleName,
   cardActions,
   clock,
-  mediaSize,
   meta,
-  renditions,
   status,
   menuEntries,
   type NativeMenuEntry,
@@ -440,7 +438,9 @@ export function ProjectView(props: ProjectViewProps) {
           alignItems: "center",
           justifyContent: "center",
           borderRadius: token(small ? "radius.xs" : "metrics.control_radius"),
-          background: token(dropTarget ? "colors.accent_wash" : "colors.fill"),
+          background: token(
+            dropTarget ? "colors.accent_wash" : "colors.fill",
+          ),
           ...(small
             ? {
                 width: token("metrics.media_row_thumb_width"),
@@ -479,9 +479,7 @@ export function ProjectView(props: ProjectViewProps) {
               position: "absolute",
               inset: small ? "fill" : token("metrics.media_comp_inset"),
               overflow: "hidden",
-              borderRadius: token(
-                small ? "radius.xs" : "metrics.media_frame_radius",
-              ),
+              borderRadius: token(small ? "radius.xs" : "metrics.media_frame_radius"),
               // A readiness refresh keeps the last good picture unchanged.
               opacity: f.attention
                 ? token("metrics.media_offline_opacity")
@@ -510,9 +508,7 @@ export function ProjectView(props: ProjectViewProps) {
             style={{
               position: "absolute",
               inset: "fill",
-              borderRadius: token(
-                small ? "radius.xs" : "metrics.control_radius",
-              ),
+              borderRadius: token(small ? "radius.xs" : "metrics.control_radius"),
               borderWidth: token(
                 small ? "metrics.border" : "metrics.media_ring",
               ),
@@ -522,6 +518,28 @@ export function ProjectView(props: ProjectViewProps) {
         ) : null}
         {small ? null : (
           <>
+            {f.duration !== null &&
+            f.duration !== undefined &&
+            !f.state?.overlay &&
+            !hover ? (
+              <text
+                style={{
+                  position: "absolute",
+                  left: token("metrics.media_inset"),
+                  top: token("metrics.media_inset"),
+                  paddingLeft: token("metrics.media_inset"),
+                  paddingRight: token("metrics.media_inset"),
+                  height: token("metrics.media_badge_height"),
+                  background: token("colors.media_badge"),
+                  borderRadius: token("metrics.media_small_radius"),
+                  fontSize: token("typography.minimum"),
+                  color: token("colors.selected_text"),
+                  fontVariantNumeric: "tabular-nums",
+                }}
+              >
+                {clock(f.duration)}
+              </text>
+            ) : null}
             {f.state?.overlay ? (
               <text
                 label={f.state.overlay}
@@ -569,24 +587,6 @@ export function ProjectView(props: ProjectViewProps) {
       </div>
     );
   };
-  /** A card says its size and how long it runs; everything else about the
-   * file is in its tooltip and its menu. */
-  const cardMeta = (row: Row) => {
-    const f = facts(row);
-    // A file that moved, changed or failed says so instead.
-    if (f.attention || f.asset?.[0].kind === "model" ||
-      (f.asset && (!f.asset[1] || typeof f.asset[1].availability === "object")))
-      return meta(row, false);
-    const size = f.comp ?? (f.asset?.[0].kind === "audio" ? null : f.asset?.[0]);
-    const seconds = f.duration === null || f.duration === undefined ? null
-      : f.duration < 60 ? `${Math.round(f.duration)} s` : clock(f.duration);
-    return [
-      size && size.width !== null && size.height !== null ? `${size.width} × ${size.height}` : null,
-      seconds,
-      size && seconds ? null : f.asset?.[0].bytes ? mediaSize(f.asset[0].bytes) : null,
-      f.asset ? renditions(f.asset[1]) : null,
-    ].filter(Boolean).join(" · ") || meta(row, false);
-  };
   /** The quiet line under a name: what the item is, or what it needs. */
   const detailLine = (row: Row) => {
     const f = facts(row);
@@ -598,7 +598,7 @@ export function ProjectView(props: ProjectViewProps) {
       return count;
     }
     if (f.state?.overlay === "Loading…") return "Loading media…";
-    return [cardMeta(row), row.folder_path?.join(" / ")]
+    return [meta(row), row.folder_path?.join(" / ")]
       .filter(Boolean)
       .join(" · ");
   };
@@ -702,13 +702,11 @@ export function ProjectView(props: ProjectViewProps) {
           display: "flex",
           flexDirection: "row",
           alignItems: "center",
-          height: token("metrics.inspector_row"),
-          marginTop: token("metrics.border"),
-          marginBottom: token("metrics.border"),
-          gap: token("space.md"),
-          paddingLeft: token(grouped ? "metrics.inspector_row" : "metrics.gap"),
-          paddingRight: token(grouped ? "metrics.inset" : "metrics.gap"),
-          ...(!grouped ? {borderRadius: token("metrics.control_radius")} : {}),
+          height: token("metrics.row"),
+          gap: token("metrics.gap"),
+          paddingLeft: token("metrics.gap"),
+          paddingRight: token("metrics.gap"),
+          borderRadius: token("metrics.control_radius"),
           background: row.selected ? token("colors.selected_fill") : null,
         }}
         {...rowHandlers(row)}
@@ -778,16 +776,10 @@ export function ProjectView(props: ProjectViewProps) {
         {...rowHandlers(row)}
       >
         {tile(row, false)}
-        <div style={{
-          display: "flex",
-          flexDirection: "column",
-          height: token("metrics.inspector_row"),
-          flexShrink: 0,
-          minWidth: 0,
-        }}>
+        <div style={{ display: "flex", flexDirection: "column" }}>
           {nameText(row)}
           <text
-            title={f.folder ? null : meta(row, false)}
+            title={detailLine(row)}
             metadata={{ tooltipWhenTruncated: true }}
             style={{
               ...muted,
@@ -808,32 +800,9 @@ export function ProjectView(props: ProjectViewProps) {
     );
   };
   const crumbItems = [{ id: null, name: "Media" }, ...(view?.crumbs ?? [])];
-  const [folded, setFolded] = useState<ReadonlySet<string>>(new Set());
-  // Only group complete roots. Search, folders and partial pages keep their
-  // native offsets so a range request always addresses the underlying items.
-  const grouped = props.viewMode === "list" && !!props.onViewMode && !!view && !view.folder && !query
-    && !view.missing_only && view.page.offset === 0 && view.page.rows.length === view.page.total;
-  const outline: (Row | { group: string; count: number })[] = [];
-  if (grouped) {
-    const buckets = new Map<string, Row[]>();
-    for (const row of view.page.rows) {
-      const key = "Composition" in row.data ? "Compositions" :
-        "Folder" in row.data ? "Folders" : row.data.Asset[0].kind === "audio" ? "Audio" : "Footage";
-      const items = buckets.get(key) ?? [];
-      items.push(row);
-      buckets.set(key, items);
-    }
-    for (const group of ["Compositions", "Folders", "Footage", "Audio"]) {
-      const rows = buckets.get(group);
-      if (!rows) continue;
-      outline.push({group, count: rows.length});
-      if (!folded.has(group) || rows.some(row => view.renaming && sameItem(view.renaming, row.id)))
-        outline.push(...rows);
-    }
-  }
-  const count = grouped ? outline.length : Math.ceil((view?.page.total ?? 0) / layout.columns);
+  const count = Math.ceil((view?.page.total ?? 0) / layout.columns);
   const start = Math.floor((view?.page.offset ?? 0) / layout.columns);
-  const end = grouped ? count : Math.min(
+  const end = Math.min(
     count,
     Math.ceil(
       ((view?.page.offset ?? 0) + (view?.page.rows.length ?? 0)) /
@@ -864,46 +833,6 @@ export function ProjectView(props: ProjectViewProps) {
       },
     });
   };
-  // Embedded media pickers use a compact header; the editor has a row of tools.
-  const workspace = !!(props.viewMode && props.onViewMode);
-  const addMenu = (
-    <ToolbarItem
-      label="Add"
-      title="Add"
-      attr={{ symbol: "plus" }}
-      disabled={!view || props.transportFailed}
-      onClick={(e) => {
-        if (!props.transportFailed) props.menu(null, e.currentTarget);
-      }}
-      id="media-add"
-      style={{ symbolSize: token("metrics.symbol_panel") }}
-    />
-  );
-  const searchField = view ? (
-    <TextField
-      style={{ flexGrow: 1, flexShrink: 1 }}
-      label="Search media"
-      title="Search media"
-      value={query}
-      metadata={{
-        hostValue:
-          Math.max(hostFilter.current, view.host_filter) * 65536 + clears,
-        placeholder: "Search project",
-        search: true,
-      }}
-      id="media-search"
-      binding={native.searchBinding}
-      focusRequest={searchOpen ? "media-search" : undefined}
-      onInput={(e) => {
-        if (typeof e.value === "string" && !e.composing) filter(e.value);
-      }}
-      onKeyDown={searchEscape}
-      onBlur={() => {
-        if (workspace && !query) setSearchOpen(false);
-      }}
-      preventDefault={{ keydown: ["Escape"] }}
-    />
-  ) : null;
   return (
     <div
       role="group"
@@ -931,58 +860,32 @@ export function ProjectView(props: ProjectViewProps) {
         }
       }}
     >
-      {!workspace ? (
-        <div
-          data-pm-slot="header"
+      <div
+        data-pm-slot="header"
+        style={{
+          display: "flex",
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          height: token("metrics.header"),
+          paddingLeft: token("metrics.inset"),
+          paddingRight: token("metrics.inset"),
+        }}
+      >
+        <text
           style={{
-            display: "flex",
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            height: token("metrics.header"),
-            paddingLeft: token("metrics.inset"),
-            paddingRight: token("metrics.inset"),
+            color: token("colors.text"),
+            fontSize: token("typography.title"),
+            fontWeight: token("typography.semibold_weight"),
           }}
         >
-          <text
-            style={{
-              color: token("colors.text"),
-              fontSize: token("typography.title"),
-              fontWeight: token("typography.semibold_weight"),
-            }}
-          >
-            Project
-          </text>
-          <div style={{ display: "flex", flexDirection: "row", alignItems: "center" }}>
-            <ToolbarItem
-              label="Search Media"
-              attr={{ symbol: "magnifyingglass" }}
-              title="Search Media"
-              disabled={!view}
-              active={searchOpen}
-              onClick={() => setSearchOpen(!searchOpen)}
-              style={{ symbolSize: token("metrics.symbol_panel") }}
-            />
-            {addMenu}
-          </div>
-        </div>
-      ) : null}
-      {workspace ? (
-        // One quiet row of tools. The filter takes the row's spare width when
-        // it is asked for, and stays while it narrows the list.
+          Project
+        </text>
         <div
-          role="toolbar"
-          id="media-tools"
-          label="Project actions"
           style={{
             display: "flex",
             flexDirection: "row",
             alignItems: "center",
-            flexShrink: 0,
-            gap: token("space.xs"),
-            height: token("metrics.header"),
-            paddingLeft: token("metrics.inset"),
-            paddingRight: token("metrics.gap"),
           }}
         >
           {props.viewMode && props.onViewMode ? (
@@ -997,33 +900,28 @@ export function ProjectView(props: ProjectViewProps) {
               onChange={(mode) => props.onViewMode?.(mode as ViewMode)}
             />
           ) : null}
-          {view && (searchOpen || query) ? (
-            <div
-              style={{
-                flexGrow: 1,
-                flexShrink: 1,
-                width: token("metrics.timeline_value_column"),
-                minWidth: token("metrics.hit"),
-                marginLeft: token("space.xs"),
-              }}
-            >
-              {searchField}
-            </div>
-          ) : (
-            <ToolbarItem
-              id="media-find"
-              label="Search Media"
-              title="Search Media"
-              attr={{ symbol: "magnifyingglass" }}
-              disabled={!view}
-              onClick={() => setSearchOpen(true)}
-              style={{ symbolSize: token("metrics.symbol_panel"), color: token("colors.secondary") }}
-            />
-          )}
-          {addMenu}
+          <ToolbarItem
+            label="Search Media"
+            attr={{ symbol: "magnifyingglass" }}
+            title="Search Media"
+            disabled={!view}
+            active={searchOpen}
+            onClick={() => setSearchOpen(!searchOpen)}
+            style={{ symbolSize: token("metrics.symbol_panel") }}
+          />
+          <ToolbarItem
+            label="Add"
+            title="Add"
+            attr={{ symbol: "plus" }}
+            disabled={!view || props.transportFailed}
+            onClick={(e) => {
+              if (!props.transportFailed) props.menu(null, e.currentTarget);
+            }}
+            style={{ symbolSize: token("metrics.symbol_panel") }}
+          />
         </div>
-      ) : null}
-      {!workspace && searchOpen && view ? (
+      </div>
+      {searchOpen && view ? (
         <div
           style={{
             height: token("metrics.row"),
@@ -1031,7 +929,25 @@ export function ProjectView(props: ProjectViewProps) {
             paddingRight: token("metrics.inset"),
           }}
         >
-          {searchField}
+          <TextField
+            label="Search media"
+            title="Search media"
+            value={query}
+            metadata={{
+              hostValue:
+                Math.max(hostFilter.current, view.host_filter) * 65536 + clears,
+              placeholder: "Search",
+              search: true,
+            }}
+            id="media-search"
+            binding={native.searchBinding}
+            focusRequest="media-search"
+            onInput={(e) => {
+              if (typeof e.value === "string" && !e.composing) filter(e.value);
+            }}
+            onKeyDown={searchEscape}
+            preventDefault={{ keydown: ["Escape"] }}
+          />
         </div>
       ) : null}
       {view?.missing_only ? (
@@ -1148,11 +1064,9 @@ export function ProjectView(props: ProjectViewProps) {
         style={{
           ...target,
           // List rows inset their own selection by `gap`; grid cards sit at `inset`.
-          ...(!grouped ? {
-            paddingLeft: token(asList ? "metrics.gap" : "metrics.inset"),
-            paddingRight: token(asList ? "metrics.gap" : "metrics.inset"),
-            paddingTop: token("metrics.gap"),
-          } : {}),
+          paddingLeft: token(asList ? "metrics.gap" : "metrics.inset"),
+          paddingRight: token(asList ? "metrics.gap" : "metrics.inset"),
+          paddingTop: token("metrics.gap"),
         }}
         preventDefault={{ keydown: [...gridKeys, "F2"] }}
         onKeyDown={gridKey}
@@ -1219,7 +1133,7 @@ export function ProjectView(props: ProjectViewProps) {
             metadata={{ fixedItems: !asList }}
             onRangeChange={(e) => {
               if (typeof e.width === "number") props.onWidth?.(e.width);
-              if (grouped || !e.range) return;
+              if (!e.range) return;
               const [from, to] = e.range;
               if (
                 from < 0 ||
@@ -1254,28 +1168,7 @@ export function ProjectView(props: ProjectViewProps) {
             }}
           >
             {Array.from({ length: end - start }, (_, index) => {
-              const entry = outline[index];
-              if (entry && "group" in entry) {
-                const open = !folded.has(entry.group);
-                return <div key={entry.group} style={{display:"flex",flexDirection:"column"}}>
-                  <ToolbarItem id={"media-group:"+entry.group} label={entry.group} aria-expanded={open}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const next = new Set(folded);
-                      if (open) next.add(entry.group); else next.delete(entry.group);
-                      setFolded(next);
-                    }}
-                    style={{display:"flex",flexDirection:"row",alignItems:"center",height:token("metrics.inspector_row"),
-                      paddingLeft:token("metrics.inset"),paddingRight:token("metrics.inset"),gap:token("space.md"),
-                      marginTop:token("metrics.border"),marginBottom:token("metrics.border")}}>
-                    <text attr={{symbol:open ? "chevron.down" : "chevron.right"}} style={{symbolSize:token("metrics.symbol_inline"),color:token("colors.secondary")}}/>
-                    <text attr={{symbol:"folder.fill"}} style={{symbolSize:token("metrics.symbol_panel"),color:token("colors.secondary")}}/>
-                    <text style={{...text,flexGrow:1,fontWeight:token("typography.medium_weight")}}>{entry.group}</text>
-                    <text style={muted}>{String(entry.count)}</text>
-                  </ToolbarItem>
-                </div>;
-              }
-              const rows = entry ? [entry] : view.page.rows.slice(
+              const rows = view.page.rows.slice(
                 index * layout.columns,
                 (index + 1) * layout.columns,
               );

@@ -47,7 +47,6 @@ const align = (to: string, state = "") =>
 const aligns = (to: string) => [
   'Group "Align Across"',
   ...align(to).slice(0, 3),
-  'Button "Reset Transform"',
   'Group "Align Down"',
   ...align(to).slice(3),
 ];
@@ -61,10 +60,10 @@ const changed = (lines: string[]) => lines.map((line) => `~ ${line}`);
 test("one text layer: who it is, how to align it, then its values", () => {
   expect(usual.lines).toEqual([
     'Group "Properties"',
-    'Heading "Headline, text layer"',
-    "(Text)",
-    '"Headline"',
     'Button "Add Effect"',
+    'Heading "Headline, text layer"',
+    '"Headline"',
+    '"· Text"',
     'DisclosureTriangle "Position" open',
     ...aligns("composition"),
     'DisclosureTriangle "Appearance" open',
@@ -75,35 +74,11 @@ test("one text layer: who it is, how to align it, then its values", () => {
     "Add Effect",
     "Position",
     "Align Left",
-    "Reset Transform",
     "Align Top",
     "Appearance",
     "Opacity",
     "Keyframe, Opacity",
   ]);
-});
-
-test("text properties put Character and Text Animators above secondary transform tools", async () => {
-  const panel = await show(value => {
-    value.sections[0].rows.unshift(numberRow("scale", "Scale"));
-    value.sections.push(
-      {
-        id: "content",
-        title: "Content",
-        collapsed: true,
-        rows: [{
-          id: "content.font",
-          label: "Font",
-          control: { kind: "font", options: ["Inter"], value: "Inter", binding: binding("font") },
-        }],
-      },
-      { id: "animators", title: "Text Animators", rows: [], collapsed: false, action: "animator", animators: [] },
-      { id: "layer", title: "Layer", collapsed: false, rows: [numberRow("layer.blend", "Blend")] },
-    );
-  });
-  const order = ["Transform", "Opacity", "Character", "Add Text Animator", "Appearance", "Align Top"];
-  expect(panel.tabStops.filter(name => order.includes(name))).toEqual(order);
-  expect(panel.tabStops).not.toContain("Font");
 });
 
 test("without a project it says what to do", async () => {
@@ -170,9 +145,11 @@ test("several layers say how many, align to each other and can be spread out", a
     const many = await show(several(count));
     expect(changes(usual, many)).toEqual([
       '- Heading "Headline, text layer"',
-      `+ Heading "${count} layers selected"`,
       '- "Headline"',
+      '- "· Text"',
+      `+ Heading "${count} layers selected"`,
       `+ "${count} Layers" (Headline)`,
+      '+ "· Mixed"',
       ...changed(align("selection")),
       '+ Group "Distribute"',
       ...distribute().map((line) => `+ ${line}`),
@@ -187,11 +164,9 @@ test("a locked layer shows its values and changes nothing", async () => {
     if (value.target.kind === "layers") value.target.first.locked = true;
   });
   expect(changes(usual, locked)).toEqual([
-    "+ (Locked layers can’t be edited.)",
     '~ Button "Add Effect" disabled',
-    ...changed(align("composition", " disabled").slice(0, 3)),
-    '~ Button "Reset Transform" disabled',
-    ...changed(align("composition", " disabled").slice(3)),
+    "+ (Locked layers can’t be edited.)",
+    ...changed(align("composition", " disabled")),
     '+ Group "Opacity" (Locked layers can’t be edited.)',
     '~ NumberInput "Opacity" = "100 percent" disabled',
     '~ Button "Keyframe, Opacity" = "not animated" disabled',
@@ -212,8 +187,8 @@ test("an audio layer has nothing to align and takes no effects", async () => {
   expect(audio.lines).toEqual([
     'Group "Properties"',
     'Heading "Headline, audio layer"',
-    "(Audio)",
     '"Headline"',
+    '"· Audio"',
     'DisclosureTriangle "Appearance" open',
     'NumberInput "Opacity" = "100 percent"',
     'Button "Keyframe, Opacity" = "not animated"',
@@ -258,8 +233,8 @@ test.each<[string, (value: InspectorSnapshot, row: Row) => void, string[]]>([
     "Position closed: what blends the layer has its own section",
     (value) => (value.sections[0].collapsed = true),
     [
+      ...aligns("composition").map((line) => `- ${line.split(" (")[0]}`),
       '~ DisclosureTriangle "Position" closed',
-      ...aligns("composition").slice(5).map((line) => `- ${line.split(" (")[0]}`),
     ],
   ],
   ["playback leaves the fields as they are", (v) => (v.playing = true), []],
@@ -375,10 +350,9 @@ test("Camera headings show the layer type when it adds context", async () => {
       const text = heading.children.flatMap((id) =>
         p.result.nodes[id].children.map((child) => p.result.nodes[child].text),
       );
-      expect(text).toEqual([name]);
-      expect(heading.children.some((id) =>
-        p.result.nodes[id].props.title === "Camera",
-      )).toBe(true);
+      expect(text).toEqual(
+        name === "Camera" ? ["Camera"] : ["Main Cam", "· Camera"],
+      );
       expect(heading.props.label).toBe(
         name === "Camera" ? "Camera layer" : "Main Cam, camera layer",
       );
@@ -453,16 +427,17 @@ test("selection identity, axes, order, unit actions and checkbox AX semantics", 
     );
     expect(focus).toEqual([
       "inspector:add-effect",
-      "Transform",
+      "Position",
       "align:left",
-      "section-action:transform:reset",
-      "key:position",
-      "value:position:X",
-      "value:position:Y",
-      "key:scale",
-      "value:scale:0",
-      "link:scale",
       "align:top",
+      "value:position:X",
+      "key:position",
+      "value:position:Y",
+      "key:position:1",
+      "Layout",
+      "link:scale",
+      "value:scale:0",
+      "key:scale",
       "flip:horizontal",
       "flip:vertical",
       "value:visible",
@@ -481,6 +456,105 @@ test("selection identity, axes, order, unit actions and checkbox AX semantics", 
   } finally {
     await p.dispose();
     await f.session.dispose();
+  }
+});
+
+test("the anchor grid cancels on Escape and places a 3D layer's pivot", async () => {
+  const s = snapshot();
+  s.sections[0].rows = [
+    {
+      id: "anchor",
+      label: "Anchor Point",
+      control: {
+        kind: "number",
+        axes: ["X", "Y", "Z"].map((axis) => ({
+          axis,
+          binding: binding(`anchor.${axis.toLowerCase()}`),
+          value: 0,
+          step: 1,
+          precision: 2,
+        })),
+      },
+    },
+  ];
+  const f = fixture(s),
+    p = new Probe();
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    await p.drive("anchor-presets:0", "click");
+    expect(p.node("anchor-grid").props.anchor).toBe(
+      p.node("anchor-presets:0").id,
+    );
+    expect(
+      p.result.focusOrder.filter((id) =>
+        String(p.result.nodes[id].props.id).startsWith("anchor-preset:"),
+      ),
+    ).toHaveLength(9);
+    await p.drive("anchor-grid", "keydown", { key: "Escape" });
+    expect(f.model.intents).toEqual([]);
+    await p.drive("anchor-presets:0", "keydown", { key: "Enter" });
+    await p.drive("anchor-preset:2:2", "click");
+    expect(f.model.intents).toEqual([
+      { type: "anchor-preset", row: "anchor", x: 2, y: 2 },
+    ]);
+    expect(
+      Object.values(p.result.nodes).some((n) => n.props.id === "anchor-grid"),
+    ).toBe(false);
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
+});
+
+test("Studio scale keeps its link button in the Layout header", async () => {
+  for (const linked of [true, false]) {
+    const s = snapshot();
+    if (s.target.kind !== "layers") throw new Error("Expected a layer");
+    s.target.first.studio = true;
+    s.sections[0].rows = [
+      {
+        id: "scale",
+        label: "Scale %",
+        linked,
+        animation: "static",
+        control: {
+          kind: "number",
+          axes: ["X", "Y", "Z"].map((axis) => ({
+            axis,
+            binding: binding(`scale.${axis.toLowerCase()}`),
+            value: 100,
+            step: 1,
+            precision: 2,
+          })),
+        },
+      },
+    ];
+    const f = fixture(s),
+      p = new Probe();
+    await f.session.start();
+    try {
+      await p.render(<InspectorPanel session={f.session} />);
+      const controls = p.result.focusOrder.map(
+        (id) => p.result.nodes[id].props.id,
+      );
+      expect(controls.filter((id) => typeof id === "string" && (id.startsWith("value:scale:") || id === "link:scale"))).toEqual([
+        "link:scale",
+        "value:scale:X",
+        "value:scale:Y",
+        "value:scale:Z",
+      ]);
+      expect(p.node("link:scale").props.value).toBe(
+        linked ? "linked" : "not linked",
+      );
+      await p.drive("link:scale", "click");
+      expect(f.model.intents).toEqual([
+        { type: "row-action", row: "scale", action: "link" },
+      ]);
+    } finally {
+      await p.dispose();
+      await f.session.dispose();
+    }
   }
 });
 
@@ -949,7 +1023,7 @@ test("Stagger edits the curve directly without displaying coordinate fields", as
       type: "stagger-curve",
       curve: [0.33, 1, 0.68, 1],
     });
-    await p.drive(p.named("Advanced").id, "click");
+    await p.drive(p.named("More options").id, "click");
     expect(p.node("value:ta.a.amount:0")).toBeDefined();
     await p.drive(p.named("Stagger").id, "click");
     expect(() => p.node(id)).toThrow();
@@ -1055,7 +1129,7 @@ test("Custom Spring previews Bounce and Speed and edits the existing tracks only
       type: "key",
       row: "ta.a.springDamping",
     });
-    await p.drive(p.named("Advanced").id, "click");
+    await p.drive(p.named("More options").id, "click");
     for (const row of rows)
       expect(p.node(`value:${row.id}:0`).props.binding).toBe(row.id);
     expect(f.errors).toEqual([]);

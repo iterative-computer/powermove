@@ -206,7 +206,8 @@ export interface SegmentOption {
   id: string;
   label: string;
 }
-/** Short exclusive choices: the segmented well every built-in panel uses. */
+/** Short exclusive choices: the app's one segmented control, the Liquid Glass
+ * capsule every built-in panel uses (PM-409). */
 export function Segmented(props: {
   options: SegmentOption[];
   value: string;

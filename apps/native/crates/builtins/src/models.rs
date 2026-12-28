@@ -1281,7 +1281,7 @@ impl Backend {
             "shortcuts":self.native.facts["shortcuts"],
             // Settings › Project's header (poster, path, the projects open).
             "header":self.native.facts["settingsHeader"]});
-        let shortcut_rows = self.shortcut_rows()?;
+        let shortcut_rows = self.shortcut_rows();
         if let Some(rows) = publication["rows"].as_array_mut() {
             rows.extend(speech_rows.iter().cloned());
         }
@@ -2006,6 +2006,22 @@ impl Backend {
                     rows.push(Value::Null);
                 }
             }
+            return Ok(Value::Array(rows));
+        }
+        if args["type"] == "columnsMenu" {
+            let shown: Vec<&str> = args["columns"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).collect();
+            let mut rows: Vec<Value> = TIMELINE_COLUMNS.iter().map(|(id, label)| {
+                let on = shown.contains(id);
+                // Turned on, a column takes its usual place among the others.
+                let columns: Vec<&str> = TIMELINE_COLUMNS.iter().map(|(c, _)| *c)
+                    .filter(|c| if c == id { !on } else { shown.contains(c) }).collect();
+                json!({"id": id, "label": label, "checked": on,
+                    "intent": {"type": "columns", "columns": columns}})
+            }).collect();
+            rows.push(Value::Null);
+            rows.push(json!({"id": "default", "label": "Default Columns",
+                "intent": {"type": "columns", "columns": null}}));
             return Ok(Value::Array(rows));
         }
         if args["type"] == "tabContext" {
@@ -3738,6 +3754,14 @@ fn readout(value: f64) -> String {
         text.into()
     }
 }
+
+/// The columns a layer's row can show, in the order they stand.
+const TIMELINE_COLUMNS: [(&str, &str); 14] = [
+    ("visibility", "Visibility"), ("solo", "Solo"), ("lock", "Lock"), ("label", "Label Color"),
+    ("audio", "Audio"), ("shy", "Shy"), ("effects", "Effects"), ("motionBlur", "Motion Blur"),
+    ("threeD", "3D Layer"), ("blendMode", "Blending Mode"), ("matte", "Track Matte"),
+    ("parent", "Parent"), ("inOut", "In and Out"), ("duration", "Duration"),
+];
 
 /// `workspace.chrome.timeline.showLayerNumbers` (v1–3 and v4
 /// `timeline.chrome`): the timeline's layer numbers stand in its rows only

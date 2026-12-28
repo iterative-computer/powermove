@@ -48,9 +48,6 @@ const HEADER = [
 ];
 const A = "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes";
 const DETAIL = "MOV · 1920×1080 · 0:12 · 48 MB";
-/** A card's caption: its size and length, the rest in its tip. */
-const CARD = `"1920 × 1080 · 12 s" (${DETAIL})`;
-const LOADING = `"Loading media…" (${DETAIL})`;
 const item = (name: string, ...rest: string[]) => [
   `GenericContainer ${name}`,
   ...rest,
@@ -60,17 +57,18 @@ test.each<[string, Projection, string[], Partial<ProjectViewProps>?]>([
   [
     "a video",
     projection([asset()]),
-    item(`"${A}"`, '"a.mov"', CARD),
+    item(`"${A}"`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
   ],
   [
     "two selected videos, with what can be done to both",
     projection(multi),
     [
-      ...item(`"${A}, selected" selected`, '"a.mov"', CARD),
+      ...item(`"${A}, selected" selected`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
       ...item(
         `"${A.replace("a.mov", "b.mov")}, selected" selected`,
+        '"0:12"',
         '"b.mov"',
-        CARD,
+        `"${DETAIL}"`,
       ),
       'Group "2 selected"',
       'Button "Delete selected media" (Delete Selected Media…)',
@@ -85,7 +83,7 @@ test.each<[string, Projection, string[], Partial<ProjectViewProps>?]>([
       'Button "Add Layer from Asset"',
       'Button "Delete Media"',
       '"a.mov"',
-      CARD,
+      `"${DETAIL}"`,
     ),
   ],
   [
@@ -97,36 +95,36 @@ test.each<[string, Projection, string[], Partial<ProjectViewProps>?]>([
       'Button "Add Composition to Timeline" disabled',
       'Button "Delete Composition…" disabled',
       '"Launch Film"',
-      '"1920 × 1080 · 20 s" (1920×1080 · 30 fps · 0:20)',
+      '"1920×1080 · 30 fps · 0:20"',
     ),
   ],
   [
     "a video still loading",
     projection([asset("a", "Loading")]),
-    item(`"${A}, loading"`, '"Loading…"', '"a.mov"', LOADING),
+    item(`"${A}, loading"`, '"Loading…"', '"a.mov"', '"Loading media…"'),
   ],
   [
     "an import beside ready media",
     projection([asset(), asset("b", "Loading")]),
     [
-      ...item(`"${A}"`, '"a.mov"', CARD),
+      ...item(`"${A}"`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
       ...item(
         `"${A.replace("a.mov", "b.mov")}, loading"`,
         '"Loading…"',
         '"b.mov"',
-        LOADING,
+        '"Loading media…"',
       ),
     ],
   ],
   [
     "an original not yet checked reads as ready",
     projection([asset("a", "Unknown")]),
-    item(`"${A}"`, '"a.mov"', CARD),
+    item(`"${A}"`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
   ],
   [
     "and as loading once checking takes long",
     projection([asset("a", "Unknown")]),
-    item(`"${A}"`, '"Loading…"', '"a.mov"', LOADING),
+    item(`"${A}"`, '"Loading…"', '"a.mov"', '"Loading media…"'),
     { unknownLoading: new Set(["a"]) },
   ],
   [
@@ -154,6 +152,7 @@ test.each<[string, Projection, string[], Partial<ProjectViewProps>?]>([
     projection([asset("a", { Changed: { source: "/synthetic/changed.mov" } })]),
     item(
       `"${A}, changed"`,
+      '"0:12"',
       '"a.mov"',
       '"Changed · /synthetic/changed.mov"',
     ),
@@ -211,7 +210,7 @@ test.each<[string, Projection, string[], Partial<ProjectViewProps>?]>([
     { ...projection([folder(), asset()]), external_drag: true },
     [
       ...item('"Shots, folder, 4 items"', '"Shots"', '"4 items"'),
-      ...item(`"${A}"`, '"a.mov"', CARD),
+      ...item(`"${A}"`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
       'Group "Add to Project Media"',
       '"Drops here don’t touch the timeline."',
     ],
@@ -311,7 +310,7 @@ test("when the panel stops hearing from the host, it says so and locks changes",
       'Button "Add Layer from Asset" disabled',
       'Button "Delete Media" disabled',
       '"a.mov"',
-      CARD,
+      `"${DETAIL}"`,
     ),
   ]);
 });
@@ -380,7 +379,7 @@ test("hover actions appear, never become Tab stops and disappear during a drag",
       'Button "Add Layer from Asset"',
       'Button "Delete Media"',
       '"a.mov"',
-      CARD,
+      `"${DETAIL}"`,
     ),
   ]);
   expect(hovered.tabStops).toEqual(["Search Media", "Add", "Project media"]);
@@ -541,7 +540,6 @@ test("exact asset, composition and folder spoken values", () => {
     ", selected",
   );
   expect(meta(asset())).toBe("MOV · 1920×1080 · 0:12 · 48 MB");
-  expect(meta(comp(), true)).toBe("1920×1080 · 30 fps");
   // A still shows no running time, as its tile's badge.
   const still = asset("s");
   if ("Asset" in still.data) {
@@ -847,7 +845,6 @@ test("the search field never shows its placeholder over a filtered list", async 
 test("the header chooses list or grid; the grid's rows are a column wide each", async () => {
   const { root, commits } = recorder();
   const chosen: string[] = [];
-  const menus: unknown[] = [];
   const widths: number[] = [];
   const view = projection([asset("a"), asset("b"), asset("c")]);
   const render = (mode: "list" | "grid") =>
@@ -855,7 +852,7 @@ test("the header chooses list or grid; the grid's rows are a column wide each", 
       <ProjectView
         view={view}
         input={() => {}}
-        menu={(id) => menus.push(id)}
+        menu={() => {}}
         page={() => {}}
         native={native}
         layout={
@@ -869,11 +866,6 @@ test("the header chooses list or grid; the grid's rows are a column wide each", 
       />,
     );
   await render("list");
-  // One row of tools: the view, search and Add, whose menu imports and makes.
-  expect(root.inspect().nodes.some(n => n.props["data-pm-slot"] === "header")).toBe(false);
-  expect(find(root, "Search Media").parent).toBe(find(root, "Add").parent);
-  await event(root, find(root, "Add").id, "click");
-  expect(menus).toEqual([null]);
   expect(find(root, "List").props["aria-checked"]).toBe(true);
   // In a list each row leads with its thumbnail; its name stands beside it.
   const said = (id: number): string => {

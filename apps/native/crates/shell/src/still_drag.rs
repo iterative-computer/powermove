@@ -98,9 +98,9 @@ impl Strip {
     fn rect(&self, header: Rect, t: &Tokens) -> Rect {
         Rect {
             x: header.x + self.left,
-            y: header.y + (header.h - t.metrics.hit) / 2.,
+            y: header.y + (header.h - t.metrics.control) / 2.,
             w: self.viewport,
-            h: t.metrics.hit,
+            h: t.metrics.control,
         }
     }
     /// The widths of the tabs other than `moving`, then `moving`'s own, with
@@ -238,7 +238,7 @@ impl PanelDrag {
             title: face.title.to_string(),
             width: face.width(),
             size: face.size,
-            radius: t.radius.nested(t.metrics.panel_radius, (t.metrics.header - t.metrics.hit) / 2.),
+            radius: t.radius.nested(t.metrics.panel_radius, (t.metrics.header - t.metrics.control) / 2.),
             ground: pm_design::color::mix(strip.ground, tab::ink(t.scheme), tab::FILL),
             ink: t.colors.text,
         })
@@ -423,7 +423,7 @@ impl PanelDrag {
         let most = (face.width() - GRAB_END).max(0.);
         let grab = (
             (f32::from(self.start.x) - x).clamp(GRAB_END.min(most), most),
-            (f32::from(self.start.y) - y).clamp(0., t.metrics.hit),
+            (f32::from(self.start.y) - y).clamp(0., t.metrics.control),
         );
         Some(Carry::new(face, grab, Some((x, y))))
     }
@@ -435,7 +435,7 @@ impl Editor {
     fn named_pill(&self, drag: &PanelDrag, w: &Window, cx: &App) -> Carry {
         let t = &self.tokens;
         let title = self.moving_name(&drag.original, &drag.id, drag.stack, &self.panels(cx));
-        let size = t.typography.body;
+        let size = t.typography.title;
         let face = TabFace {
             id: drag.id.clone(),
             content: super::measure_tab_text(&title, size, FontWeight::NORMAL, w),
@@ -446,7 +446,7 @@ impl Editor {
             size,
             weight: FontWeight::NORMAL,
         };
-        Carry::new(face, (tab::PANEL_PAD, t.metrics.hit / 2.), None)
+        Carry::new(face, (tab::PAD, t.metrics.control / 2.), None)
     }
 
     pub(super) fn drag_overlay(&mut self, w: &mut Window, cx: &App) -> Option<Div> {
@@ -459,7 +459,7 @@ impl Editor {
         };
         let t = &self.tokens;
         let (m, c) = (&t.metrics, &t.colors);
-        let radius = t.radius.nested(m.panel_radius, (m.header - m.hit) / 2.);
+        let radius = t.radius.nested(m.panel_radius, (m.header - m.control) / 2.);
         let Some(Gesture::Panel(d)) = &mut self.gesture else {
             return None;
         };
@@ -529,12 +529,12 @@ impl Editor {
                         .top_0()
                         .left(px(x - lane.offset))
                         .w(px(width))
-                        .h(px(m.hit))
+                        .h(px(m.control))
                         .rounded(px(radius))
                         .when(active == Some(face.id.as_str()), |d| {
                             d.bg(tint(tab::ink(t.scheme), tab::FILL))
                         })
-                        .child(face.inside(width, t, w)),
+                        .child(face.inside(width, 0., t, w)),
                 );
             }
             strip = strip.child(row);
@@ -574,7 +574,7 @@ impl Editor {
         let to = strip.map_or_else(
             || {
                 let place = (at.0 - carry.grab.0.min(own - GRAB_END), at.1 - carry.grab.1);
-                drag::chip_origin(place, (own, m.hit), window)
+                drag::chip_origin(place, (own, m.control), window)
             },
             |(to, ..)| to,
         );
@@ -608,7 +608,7 @@ impl Editor {
             x: place.0,
             y: place.1,
             w: width,
-            h: m.hit,
+            h: m.control,
         })
         .id("drag-ghost")
         .rounded(px(radius))
@@ -627,7 +627,7 @@ impl Editor {
         .child(
             carry
                 .face
-                .inside(width, t, w)
+                .inside(width, 0., t, w)
                 .opacity(if idle { 0.55 } else { 1. }),
         );
         if moving {

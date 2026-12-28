@@ -137,7 +137,7 @@ Control mapping (`GeneratedPanel.svelte`, `workspace.ts`):
 
 | Schema | Kit component |
 |---|---|
-| `slider` | A well lit to its value (`kit::level`), its number over it; alone on a line it takes the whole line |
+| `slider` | `NumberField` with `NSSlider` beneath in the value column at `m.field` height |
 | `number` | `NumberField` |
 | `color` | `ColourWell` |
 | `select` | `PopUpButton` |

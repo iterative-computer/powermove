@@ -336,7 +336,9 @@ pub struct ImportRequest {
     /// Layer ▸ Add 3D Layer ▸ Import 3D Model…: each imported model becomes
     /// a 3D layer once its asset lands.
     pub add_3d: bool,
-    /// Import Folder: chosen folders stay folders in the Project panel.
+    /// Import Folder: chosen folders stay folders in the Project panel, in
+    /// sync with the ones in Finder ([`crate::linked_folders`]). Folders
+    /// another app handed over as temporary files are copied instead.
     pub keep_folders: bool,
     /// How far the import has come, for the toolbar's task pill.
     pub progress: ImportProgress,
@@ -372,7 +374,7 @@ impl ImportProgress {
     pub fn read(&self) -> (usize, usize, String) {
         self.0.lock().map(|p| p.clone()).unwrap_or_default()
     }
-    fn set(&self, done: usize, total: usize, file: &str) {
+    pub(crate) fn set(&self, done: usize, total: usize, file: &str) {
         if let Ok(mut p) = self.0.lock() {
             *p = (done, total, file.to_owned());
         }
@@ -893,6 +895,15 @@ impl Builtins {
                 .map(|a| a.to_value())
                 .unwrap_or(Value::Null))
         };
+        if request.keep_folders
+            && request.received.is_none()
+            && request.replace.is_none()
+            && !request.paths.is_empty()
+            && request.paths.iter().all(|path| path.is_dir())
+        {
+            let into = request.folder.as_deref();
+            return self.link_folders(document, &request.paths, into, &request.progress, cancel);
+        }
         let originals = request.originals.clone();
         if let Some(replaced) = request.replace.clone() {
             let chosen = request.paths.first().cloned();
@@ -4787,8 +4798,12 @@ mod tests {
     }
 }
 
-/// Probe a linked original without retaining or copying its bytes.
-pub fn probe(path: &Path) -> Result<serde_json::Value, String> {
+/// Probe a linked original without retaining or copying its bytes. Lengths
+/// are measured as an asset with `timing` reads the file.
+pub fn probe(
+    path: &Path,
+    timing: pm_media::clip::ClipTiming,
+) -> Result<serde_json::Value, String> {
     let (kind, _) = classify(path).ok_or("Unsupported media")?;
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     if kind == "model" {
@@ -4799,7 +4814,7 @@ pub fn probe(path: &Path) -> Result<serde_json::Value, String> {
             "native3dSourceFormat":extension(path),"size":size,"sourcePath":path,"persisted":true}),
         );
     }
-    let (record, _) = metadata(path, kind, size, Default::default())?;
+    let (record, _) = metadata(path, kind, size, timing)?;
     Ok(crate::data::wire(&record))
 }
 

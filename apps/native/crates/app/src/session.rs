@@ -321,8 +321,6 @@ pub struct Controller {
     pub workspaces_status: String,
     /// The layer a generated select's open menu edits, bound when it opened.
     pub(crate) generated_menu_layer: Option<String>,
-    /// The pointer on a generated slider's well.
-    pub(crate) generated_slide: Option<crate::generated_panel::Slide>,
     pub(crate) agent_panel_sweep: bool,
     pub(crate) agent_panel_builds:
         std::collections::HashMap<String, crate::generated_panel::AgentBuild>,
@@ -334,6 +332,10 @@ pub struct Controller {
         std::collections::HashMap<String, Entity<crate::generated_panel::BuildAuroraView>>,
     /// The workspace `panel_builds` last followed, as JSON (`refresh`).
     pub(crate) workspace_json: crate::generated_panel::WorkspaceJson,
+    /// Generated panels' Off/On toggles: the system's segmented control per
+    /// `panel#index`, kept while the control is shown.
+    pub(crate) generated_switches:
+        std::collections::HashMap<String, Entity<pm_shell::native_control::NativeControl>>,
     /// This window's shell view (its live layout).
     pub(crate) shell: Option<gpui::WeakEntity<pm_shell::view::Editor>>,
     /// Cloud media offered and downloading in this window.
@@ -752,7 +754,7 @@ impl pm_shell::integration::Integration for Bridge {
         self.0.read(cx).recent.clone()
     }
     fn disabled(&self, cx: &App) -> std::collections::BTreeSet<String> {
-        self.0.read(cx).unavailable_commands()
+        self.0.read(cx).unavailable_commands(cx)
     }
     fn transition_refusal(&self, cx: &App) -> Option<String> {
         self.0.read(cx).transition_refusal().map(str::to_owned)
@@ -1298,9 +1300,12 @@ impl Controller {
             self.time(),
         )
     }
-    pub(crate) fn unavailable_commands(&self) -> std::collections::BTreeSet<String> {
+    pub(crate) fn unavailable_commands(&self, cx: &App) -> std::collections::BTreeSet<String> {
         let v = self;
         let mut off = v.disabled.clone();
+        if v.builtins.timeline.as_ref().is_some_and(|t| t.read(cx).has_selected_gap()) {
+            off.remove("delete");
+        }
         // Read at menu time so copies and pasteboard changes in another
         // window are visible without a fresh project publication here.
         if v.published.is_some() && crate::layer_commands::can_paste_per_frame() {
@@ -1890,12 +1895,12 @@ impl Controller {
             workspace_store: Default::default(),
             workspaces_status: String::new(),
             generated_menu_layer: None,
-            generated_slide: None,
             agent_panel_sweep: false,
             agent_panel_builds: Default::default(),
             panel_builds: Default::default(),
             panel_build_views: Default::default(),
             workspace_json: Default::default(),
+            generated_switches: Default::default(),
             shell: None,
             cloud: Default::default(),
             captions: Default::default(),
@@ -3904,7 +3909,7 @@ impl Controller {
                                 project_id.clone(),
                                 name.clone(),
                             );
-                            (v.close_window, pm_shell::theme::window_tokens(&v.host.borrow().tokens))
+                            (v.close_window, v.host.borrow().tokens.clone())
                         })
                         .ok();
                     let _ = operation.take();
@@ -7058,7 +7063,7 @@ mod save_note_tests {
         assert_eq!(frame(&kernel), [1080., 1920.]);
         assert_eq!(
             panels::format_facts(frame(&kernel), 30.),
-            "1080 × 1920 · 30 fps"
+            "1080×1920 · 30 fps"
         );
         kernel
             .call("p", Request::new(Caller::native(), HistoryCall::Undo))

@@ -228,7 +228,7 @@ export type Intent =
   | { type: "view"; view: View }
   | { type: "snap" }
   | { type: "columns"; columns: string[] | null }
-  | { type: "graph"; shown: boolean }
+  | { type: "columnsMenu"; columns: string[] }
   | { type: "hideShy" }
   | { type: "graphOptions" }
   | { type: "timeEdit" }
@@ -258,7 +258,7 @@ export type Intent =
         | "parent"
         | "mute";
     }
-  | { type: "keyToggle" | "stopwatch"; layer: string; path: string }
+  | { type: "keyToggle"; layer: string; path: string }
   | { type: "animatorDisclosure"; layer: string; animator: string; open: boolean }
   | { type: "addTextAnimator"; layer: string; preset: string }
   | { type: "textDisclosure"; layer: string; open: boolean }

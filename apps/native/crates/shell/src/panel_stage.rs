@@ -545,7 +545,7 @@ impl Tab {
         pill.setFrame(cg(Rect { x: 0., y: 0., w, h }));
         let font = NSFont::systemFontOfSize(self.size.into());
         let line = (font.ascender() - font.descender() + font.leading()) as f32;
-        let pad = pm_design::tab::PANEL_PAD;
+        let pad = pm_design::tab::PAD;
         // SAFETY: an NSFont is what a text layer's font takes, and a string
         // its text.
         unsafe {

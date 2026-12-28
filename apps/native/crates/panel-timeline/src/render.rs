@@ -575,6 +575,13 @@ impl SceneSelection {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectedGap {
+    pub row: String,
+    pub start: f64,
+    pub end: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Scene {
     rows: std::sync::Arc<Vec<std::sync::Arc<PaintRow>>>,
@@ -610,6 +617,7 @@ pub struct Scene {
     clip_selection: std::sync::Arc<HashSet<String>>,
     selection: Option<std::sync::Arc<SceneSelection>>,
     transition_selection: Option<Option<(String, String)>>,
+    pub selected_gap: Option<SelectedGap>,
     /// The timeline holds the keyboard: selected rows take the accent tint
     /// then, the neutral selection fill otherwise (the Mac convention, PM-367).
     pub focused: bool,
@@ -711,13 +719,7 @@ impl Scene {
         self.clip_styles.get(&clip.id).and_then(|s| s.fill)
             .or_else(|| self.label_mode.then(|| self.label_colors.get(&clip.id)).flatten()
                 .and_then(|s| label_color(s, t)))
-            .unwrap_or_else(|| {
-                if t.aqua() && clip.label != Label::Green {
-                    t.colors.labels.gray
-                } else {
-                    clip.label.color(t)
-                }
-            })
+            .unwrap_or_else(|| clip.label.color(t))
     }
     fn clip_material(&self, clip: &Clip, state: pm_design::StripState, t: &Tokens) -> pm_design::Strip {
         let fill = self.clip_fill(clip, t);
@@ -1503,6 +1505,7 @@ impl Scene {
             clip_selection,
             selection: None,
             transition_selection: None,
+            selected_gap: None,
             focused: true,
         })
     }
@@ -1880,8 +1883,7 @@ impl Scene {
         if ops.len() > names {
             let named = |o: &Op| {
                 o.shape == "text"
-                    && (o.id.starts_with("clip-content:") || o.id.starts_with("clip-audio-name:")
-                        || o.id.starts_with("cue-text:"))
+                    && (o.id.starts_with("clip-content:") || o.id.starts_with("cue-text:"))
             };
             let (over, mut under): (Vec<Op>, Vec<Op>) =
                 std::mem::take(&mut ops).into_iter().partition(named);
@@ -2033,7 +2035,7 @@ impl Scene {
     /// Trim or move clip names so a transition never paints across them.
     fn keep_names_clear(ops: &mut [Op], bounds: Rect) {
         for name in ops.iter_mut().filter(|op| {
-            (op.id.starts_with("clip-content:") || op.id.starts_with("clip-audio-name:"))
+            op.id.starts_with("clip-content:")
                 && op.shape == "text"
                 && op.bounds.y < bounds.y + bounds.height
                 && op.bounds.y + op.bounds.height > bounds.y
@@ -2244,20 +2246,6 @@ impl Scene {
                 },
             ));
         }
-        if t.aqua() && !t.carbon() {
-            // Properties stand on a lighter ground than the layers they
-            // belong to; a selected layer tints its own track.
-            if matches!(row.content, RowContent::Property { .. }) && !selected && !row.hovered {
-                ops.push(Op::new(format!("property-ground:{}", row.id), "rect", rect, 0xfafafb));
-            } else if selected && matches!(row.content, RowContent::Layer { .. }) {
-                ops.push(Op::new(
-                    format!("lane:selected:{}", row.id),
-                    "rect",
-                    Rect::new(v.layer_column, y, (v.width - v.layer_column).max(0.), h),
-                    0xf2f5fa,
-                ));
-            }
-        }
         if row.focused {
             let mut o = Op::new(
                 format!("focus:{}", row.id),
@@ -2290,7 +2278,7 @@ impl Scene {
                         v,
                         self.label_step(v).0,
                         seen,
-                        true,
+                        None,
                         t,
                         ops,
                         waveforms.as_deref_mut(),
@@ -2344,12 +2332,31 @@ impl Scene {
                     divider.opacity = alpha as f64;
                     ops.push(divider);
                 }
-                let first = self.track_ends[&row.id].partition_point(|end| *end < v.scroll_time);
+                if let Some(gap) = &self.selected_gap
+                    && gap.row == row.id
+                {
+                    let pad = f64::from(t.strip_gap());
+                    if let Some(bounds) = span(v.x(gap.start), v.x(gap.end), y + pad, h - 2. * pad, v) {
+                        let radius = f64::from(t.strip_radius(bounds.height as f32)).min(bounds.width / 2.);
+                        let mut fill = Op::new("lane:gap", "rounded-rect", bounds, c.timeline_selected);
+                        fill.radius = radius;
+                        ops.push(fill);
+                        let mut ring = Op::new("lane:gap-ring", "ring", bounds, c.accent);
+                        ring.radius = radius;
+                        ring.stroke = f64::from(m.border);
+                        ops.push(ring);
+                    }
+                }
+                let ends = &self.track_ends[&row.id];
+                let first = ends.partition_point(|end| *end < v.scroll_time);
                 let last = clips.partition_point(|clip| {
                     clip.from <= v.scroll_time + (v.width - v.layer_column) / v.pps
                 });
                 let grid = self.label_step(v).0;
-                for clip in &clips[first.min(last)..last] {
+                for i in first..last {
+                    let clip = &clips[i];
+                    let previous = if i == 0 { 0. } else { ends[i - 1] };
+                    let next = clips.get(i + 1).map_or(f64::INFINITY, |c| c.from);
                     if let Some(strip) = paint_clip(
                         clip,
                         self.clip_selected(clip),
@@ -2360,7 +2367,7 @@ impl Scene {
                         v,
                         grid,
                         seen,
-                        false,
+                        Some((previous, next)),
                         t,
                         ops,
                         waveforms.as_deref_mut(),
@@ -2441,7 +2448,7 @@ impl Scene {
                 }
                 ops.push(o);
                 // The lane the keys sit on (v1): a faint line across the tracks.
-                if !keys.is_empty() && !t.aqua() {
+                if !keys.is_empty() {
                     let mut lane = Op::new(
                         format!("lane:{}", row.id),
                         "rect",
@@ -2482,12 +2489,6 @@ impl Scene {
     fn ruler(&self, v: Viewport, t: &Tokens, ops: &mut Vec<Op>, seen: Seen) {
         let (m, c) = (t.metrics, &t.colors);
         let h = m.ruler as f64;
-        let compact = t.compact_timeline_ruler();
-        if compact {
-            let bg = Rect::new(v.layer_column, 0., (v.width - v.layer_column).max(0.), h);
-            let band = if t.carbon() { 0x292625 } else if t.aqua() { c.panel } else { c.panel_secondary };
-            ops.push(Op::new("time-band", "rect", bg, band));
-        }
         // The ruler and the band over the layer column are one piece: its
         // foot is one hairline across the panel.
         let (edge, edge_alpha) = t.line();
@@ -2506,7 +2507,7 @@ impl Scene {
             && let Some(r) = span(v.x(self.work_area.0), v.x(self.work_area.1), 0., h, v)
         {
             let mut o = Op::new("work-area", "rect", r, c.text);
-            o.opacity = if compact { 0. } else { WORK_AREA_WASH };
+            o.opacity = WORK_AREA_WASH;
             ops.push(o);
         }
         // Its two handles always stand at its edges, as v1's brackets: a
@@ -2527,8 +2528,8 @@ impl Scene {
             o.detail = json!({"outerEdge":edge});
             ops.push(o);
             // Inward: right of the in point, left of the out point.
-            let top = if compact { 1. } else { h / 2. };
-            let foot = if compact { 7. } else { h - m.border as f64 };
+            let top = h / 2.;
+            let foot = h - m.border as f64;
             let stem = Rect::new(
                 if edge == "in" { x } else { x - WORK_AREA_BAR },
                 top,
@@ -2552,8 +2553,6 @@ impl Scene {
         // tracks; no tick marks. Increase Contrast makes the dot solid.
         let major = if t.accessibility.increase_contrast {
             (c.secondary, 1.)
-        } else if t.aqua() {
-            (if t.carbon() { 0x94949d } else { 0x535353 }, 1.)
         } else {
             (c.text, t.translucency.tick_major as f64)
         };
@@ -2568,14 +2567,15 @@ impl Scene {
                 if !i.is_multiple_of(every) {
                     let x = v.x(i as f64 * minor);
                     // Halfway between two labels a mark stands taller.
-                    let tall = if t.aqua() && every.is_multiple_of(2) && i.is_multiple_of(every / 2) { 8. } else { 4. };
+                    let half = every.is_multiple_of(2) && i.is_multiple_of(every / 2);
+                    let tall = h * if half { 0.3 } else { 0.18 };
                     let mut o = Op::new(
                         format!("minor:{i}"),
-                        if compact { "rect" } else { "circle" },
-                        if compact { Rect::new(x, h - tall, 1., tall) } else { Rect::new(x - 1., h - 6.5, 2., 2.) },
+                        "rect",
+                        Rect::new(x, h - tall, 1., tall),
                         major.0,
                     );
-                    o.opacity = major.1 * if t.aqua() { 0.8 } else { MINOR_DOT };
+                    o.opacity = major.1 * MINOR_TICK;
                     ops.push(o);
                 }
                 i += 1;
@@ -2587,8 +2587,8 @@ impl Scene {
             let x = v.x(time);
             let mut o = Op::new(
                 format!("major:{i}"),
-                if compact { "rect" } else { "circle" },
-                if compact { Rect::new(x, h - 15., 1., 15.) } else { Rect::new(x - 1.5, h - 7., 3., 3.) },
+                "rect",
+                Rect::new(x, h / 2., 1., h / 2.),
                 major.0,
             );
             o.opacity = major.1;
@@ -2602,20 +2602,16 @@ impl Scene {
                     c.text,
                 );
                 o.opacity = t.translucency.grid as f64;
-                if t.aqua() {
-                    o.color = if t.carbon() { 0x302e2d } else { 0xd0cdcb };
-                    o.opacity = 1.;
-                }
                 ops.push(o);
             }
-            // The label centres over its tick, so the numbers read as a
-            // scale; one that would cross the layer column slides right.
+            // The label stands beside its tick, clear of a playhead on it; one
+            // that would cross the layer column slides right.
             let width = label_step * v.pps;
             let mut o = Op::new(
                 format!("time:{i}"),
                 "text",
-                Rect::new(x - width / 2., if compact { 5. } else { 2. }, width, t.typography.minimum as f64),
-                if compact { c.secondary } else { c.muted },
+                Rect::new(x + 8., 2., (width - 12.).max(0.), t.typography.minimum as f64),
+                c.muted,
             );
             let seconds = time.floor() as u64;
             o.text = Some(if self.timecode {
@@ -2631,15 +2627,7 @@ impl Scene {
                 format!("{}:{:02}", seconds / 60, seconds % 60)
             });
             o.font_size = t.typography.minimum as f64;
-            o.detail =
-                json!({"tabular":true,"align":"center","minX":seen.left + m.gap as f64});
-            if compact && t.aqua() {
-                // Beside its mark, in the ruler's fixed-width figures.
-                o.bounds.x = x + 5.;
-                o.bounds.width = (width - 8.).max(0.);
-                o.bounds.y = 6.;
-                o.detail = json!({"tabular":true,"mono":true});
-            }
+            o.detail = json!({"tabular":true,"minX":seen.left + m.gap as f64});
             ops.push(o);
             let Some(next) = i.checked_add(1) else {
                 break;
@@ -2715,11 +2703,11 @@ const WORK_AREA_BAR: f64 = 2.;
 /// v1's bracket: a wing 6 pt long, 3 pt deep, on a 2 pt stem.
 const WORK_HANDLE: f64 = 6.;
 const WORK_AREA_WING: f64 = 3.;
-/// A minor dot's ink against a label's dot, and the least room between two.
-const MINOR_DOT: f64 = 0.55;
+/// A minor tick's ink against a label's tick, and the least room between two.
+const MINOR_TICK: f64 = 0.55;
 const MINOR_ROOM: f64 = 7.;
-/// Seconds between the ruler's minor dots: the finest whole division of the
-/// label step that leaves `MINOR_ROOM` between dots; none when even halves
+/// Seconds between the ruler's minor ticks: the finest whole division of the
+/// label step that leaves `MINOR_ROOM` between ticks; none when even halves
 /// would crowd.
 fn minor_step(label_step: f64, pps: f64, fps: f64, frames: bool) -> Option<f64> {
     if frames {
@@ -2877,7 +2865,7 @@ fn paint_clip(
     v: Viewport,
     grid: f64,
     seen: Seen,
-    layers: bool,
+    track_neighbors: Option<(f64, f64)>,
     t: &Tokens,
     ops: &mut Vec<Op>,
     waveforms: Option<&mut WaveformCache>,
@@ -2930,6 +2918,18 @@ fn paint_clip(
         "shadow":material.shadow.0,"shadowAlpha":material.shadow.1,
         "shadowY":material.shadow.2,"shadowBlur":material.shadow.3,
     });
+    // Reserve the middle third of short gaps for selection. Long gaps
+    // and adjoining cuts keep the usual trim reach.
+    if let Some((previous, next)) = track_neighbors {
+        let before = (c.from - previous) * v.pps;
+        let after = (next - (c.from + c.duration)) * v.pps;
+        if before > 0. && before < 3. * TRIM_REACH {
+            o.detail["inReach"] = json!(before / 3.);
+        }
+        if after > 0. && after < 3. * TRIM_REACH {
+            o.detail["outReach"] = json!(after / 3.);
+        }
+    }
     ops.push(o);
     if offline {
         let mut o = Op::new(
@@ -2952,7 +2952,7 @@ fn paint_clip(
             body,
             colors.muted,
         );
-        o.opacity = t.translucency.offline_hatch as f64 * strength * if t.aqua() { 0.3 } else { 1. };
+        o.opacity = t.translucency.offline_hatch as f64 * strength;
         o.radius = radius;
         o.detail = json!({"period": (h * 0.45).max(6.), "stripe": (h * 0.18).max(2.)});
         ops.push(o);
@@ -2961,7 +2961,7 @@ fn paint_clip(
     // The name starts clear of the trim grip that stands inside a hovered
     // strip's edge.
     let grip = t.trim_grip();
-    let negative_start = layers && c.from < 0. && n.width > 20.;
+    let negative_start = track_neighbors.is_none() && c.from < 0. && n.width > 20.;
     if negative_start {
         let mut marker = Op::new(
             format!("clip-negative:{}", c.id), "text",
@@ -3010,8 +3010,9 @@ fn paint_clip(
     } else {
         material.foreground
     };
-    // The audio waveform stays time-aligned with the full strip, including
-    // under its name on the dark desktop timeline.
+    // A readable audio clip shows its waveform in place of the name (v1): the
+    // bars stand on the clip's floor in the body's bright tint, one column per
+    // point summarising every peak under it.
     if !c.cues.is_empty() {
         // Captions (S089): each cue a quiet chip with its text, in place of
         // the clip's name; a cue is clicked, double-clicked and read by itself.
@@ -3073,14 +3074,6 @@ fn paint_clip(
             "wave": material.wave.0,
             "waveAlpha": material.wave.1,
         });
-        let named = t.aqua() && !c.hidden && n.width - 2. * lead - reserve >= 48.;
-        if t.aqua() {
-            // Bars either side of the strip's middle, clear of the name.
-            detail["bars"] = json!(true);
-            if named {
-                detail["nameX"] = json!(n.x + lead);
-            }
-        }
         if let Some(w) = audio {
             let per = crate::waveform::COLUMNS_PER_POINT;
             let count = (r.width * per).ceil().max(0.) as usize;
@@ -3140,20 +3133,6 @@ fn paint_clip(
         }
         o.detail = detail;
         ops.push(o);
-        let available = n.width - 2. * lead - reserve;
-        if named {
-            let mut name = Op::new(
-                format!("clip-audio-name:{}", c.id),
-                "text",
-                Rect::new(n.x + lead, n.y, available.min(n.width * 0.4), n.height),
-                ink,
-            );
-            name.text = Some(style.and_then(|s| s.label.clone()).unwrap_or_else(|| c.name.clone()));
-            name.font_size = t.typography.body as f64;
-            name.opacity = strength;
-            name.detail = json!({"truncate":"tail","weight":t.strip_name_weight()});
-            ops.push(name);
-        }
         if let Some(level) = c.level {
             ops.push(level_line(c, selected, level, r, v, inset, material.level, strength));
         }
@@ -3224,7 +3203,7 @@ fn paint_clip(
         } as f64;
         o.opacity = strength * if c.media == Media::Loading { 0.7 } else { 1. };
         // Names are semibold (pm-design: large-bold text against the slab).
-        o.detail = json!({"truncate":"tail","weight":t.strip_name_weight(),"offlineSymbol":if offline {Some("exclamationmark.triangle.fill")}else{None},"lockSymbol":if c.locked {Some("lock")}else{None}});
+        o.detail = json!({"truncate":"tail","weight":600,"offlineSymbol":if offline {Some("exclamationmark.triangle.fill")}else{None},"lockSymbol":if c.locked {Some("lock")}else{None}});
         ops.push(o);
     }
     if let Some(symbol) = custom_badge {
@@ -3426,8 +3405,6 @@ fn paint_keys(
         } else {
             match key.interpolation {
                 Interpolation::Linear => "diamond",
-                // An eased key is After Effects' hourglass.
-                Interpolation::Ease if t.aqua() => "hourglass",
                 Interpolation::Ease => "circle",
                 Interpolation::Hold => "square",
             }
@@ -3437,8 +3414,6 @@ fn paint_keys(
         let color = match summary {
             Some(ink) => ink,
             None if selected => t.colors.accent,
-            None if t.carbon() => 0xc6d5ed,
-            None if t.aqua() => 0x55617a,
             None => t.colors.text,
         };
         let mut id = prefix.clone();
@@ -3452,11 +3427,11 @@ fn paint_keys(
         );
         o.opacity = match summary {
             Some(_) => 0.8,
-            None if selected || t.aqua() => 1.,
+            None if selected => 1.,
             None => 0.85,
         };
         // A lone key is solid; the ends of a span are half filled toward it.
-        let half = (summary.is_none() && !t.aqua() && first != last && shape == "diamond")
+        let half = (summary.is_none() && first != last && shape == "diamond")
             .then(|| {
                 if Some(key.seconds) == first {
                     Some("right")
@@ -3681,29 +3656,10 @@ impl Frame {
         let ([hx, hy, hw, hh], [lx, ly, lw, lh]) = p.geometry(x, t.metrics.ruler as f64, v.height);
         let mut head = Op::new("playhead-head", "ph-head", Rect::new(hx, hy, hw, hh), p.color);
         head.detail = json!({"pin":true});
-        let mut ops = vec![
+        Ok(vec![
             Op::new("playhead-line", "rect", Rect::new(lx, ly, lw, lh), p.color),
             head,
-        ];
-        if t.aqua() {
-            // The keys the playhead stands on light up over its line.
-            ops.extend(
-                self.ops
-                    .iter()
-                    .filter(|op| {
-                        !op.decorative
-                            && op.id.starts_with("key:")
-                            && (op.bounds.x + op.bounds.width / 2. - x).abs() < 0.5
-                    })
-                    .map(|op| {
-                        let mut lit = op.clone();
-                        lit.id = format!("at-playhead:{}", op.id);
-                        lit.color = t.colors.accent_text;
-                        lit
-                    }),
-            );
-        }
-        Ok(ops)
+        ])
     }
     /// Topmost op of a family under the point. Native hit testing follows paint order.
     /// The tooltip of a clip badge under the point.
@@ -3861,8 +3817,10 @@ impl Frame {
             // v1's reach at both ends: `TRIM_INSIDE` inside the strip as
             // drawn and `TRIM_REACH` past the layer's edge; a strip too short
             // for both trims the end nearer the point.
-            let near_in = x >= a - TRIM_REACH && x <= da + TRIM_INSIDE;
-            let near_out = x >= db - TRIM_INSIDE && x <= b + TRIM_REACH;
+            let near_in = x >= a - o.detail["inReach"].as_f64().unwrap_or(TRIM_REACH)
+                && x <= da + TRIM_INSIDE;
+            let near_out = x >= db - TRIM_INSIDE
+                && x <= b + o.detail["outReach"].as_f64().unwrap_or(TRIM_REACH);
             let edge = match (near_in, near_out) {
                 (true, true) if (x - da).abs() <= (x - db).abs() => Some(Edge::In),
                 (true, true) => Some(Edge::Out),

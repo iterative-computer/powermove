@@ -525,9 +525,11 @@ impl Editor {
             return;
         };
         let mod_path = crate::interface_mod::PersistedInterfaceMod::path_for_session(session_path);
-        let Some(persisted) = crate::interface_mod::PersistedInterfaceMod::load(&mod_path) else {
+        let Some(mut persisted) = crate::interface_mod::PersistedInterfaceMod::load(&mod_path)
+        else {
             return;
         };
+        let retired = persisted.retire_editor_preset();
         if let Some(theme_override) = persisted.theme {
             if let Err(err) = crate::theme::set_override(theme_override) {
                 eprintln!("Warning: could not apply persisted theme override: {}", err.0);
@@ -549,7 +551,7 @@ impl Editor {
                 }
             }
         });
-        self.sync_chrome_and_host(keymap_table, false);
+        self.sync_chrome_and_host(keymap_table, retired);
     }
 
     /// Persists the live interface mod bundle beside `session.json` when `session_path` is set.
@@ -644,10 +646,24 @@ impl Editor {
                     if let Ok(bundle) = serde_json::from_value::<crate::interface_mod::PersistedInterfaceMod>(
                         saved["bundle"].clone(),
                     ) {
-                        self.apply_persisted_interface_mod(bundle, None, cx)?;
+                        self.apply_persisted_interface_mod(bundle, cx)?;
                         return Ok(());
                     }
                 }
+            }
+            crate::interface_mod::PREVIOUS_LOOK => {
+                // Only the look comes back; the keys stay as they are now.
+                if enabled && let Some(saved) = self.suspended_mods.get(id) {
+                    let mut bundle: crate::interface_mod::PersistedInterfaceMod =
+                        serde_json::from_value(saved["bundle"].clone())
+                            .map_err(|e| e.to_string())?;
+                    let plane = self.control_plane();
+                    bundle.keymap = Some(crate::keymap::to_value(&plane.keymap));
+                    bundle.suspended_mods = self.suspended_mods.clone();
+                    bundle.suspended_mods.remove(id);
+                    return self.apply_persisted_interface_mod(bundle, cx);
+                }
+                return Ok(());
             }
             "mod.flat-chrome" => {
                 if !enabled {
@@ -746,11 +762,10 @@ impl Editor {
         Ok(())
     }
 
-    /// Applies a persisted/blended interface mod bundle (used by Settings Switch & Onboarding).
-    pub fn apply_persisted_interface_mod(
+    /// Restore a saved interface mod without switching workspaces.
+    fn apply_persisted_interface_mod(
         &mut self,
         bundle: crate::interface_mod::PersistedInterfaceMod,
-        workspace_preset: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         bundle.validate()?;
@@ -774,30 +789,11 @@ impl Editor {
         self.controls = bundle.controls;
         self.suspended_mods = bundle.suspended_mods;
         self.studio_name = bundle.studio_name;
-        if let Some(ws) = workspace_preset {
-            let _ = self.apply_workspace_preset(ws);
-        }
         self.sync_chrome_and_host(keymap_table, true);
         cx.notify();
         Ok(())
     }
 
-    fn apply_workspace_preset(&mut self, preset_id: &str) -> Result<(), String> {
-        let target_id = if preset_id == "default" {
-            crate::workspace::FALLBACK
-        } else {
-            preset_id
-        };
-        if let Some(mut rec) = crate::workspace::preset(target_id)
-            .or_else(|| crate::workspace::named_preset_record(target_id))
-        {
-            if !self.chrome.timeline.is_empty() {
-                rec["chrome"] = serde_json::json!({"timeline": self.chrome.timeline.to_camel_json()});
-            }
-            self.activate_record(rec);
-        }
-        Ok(())
-    }
     /// Shows `text` in the status bar for a moment.
     fn notify_status(&mut self, text: String, cx: &mut Context<Self>) {
         let at = std::time::Instant::now();
@@ -923,7 +919,6 @@ impl Editor {
             layout::Near::Tab(d, g) => (title(d, g), "tab"),
             layout::Near::Above(d, g) => (title(d, g), "above"),
             layout::Near::Below(d, g) => (title(d, g), "below"),
-            layout::Near::Side(d, g, right) => (title(d, g), if right { "right" } else { "left" }),
             layout::Near::Dock(d) => (
                 dock_label(drag.original.docks.get(d).map_or("", |d| d.id.as_str())),
                 "dock",
@@ -1020,6 +1015,14 @@ impl Editor {
             h.update_tokens(self.tokens.clone());
             h.apply_control_styles(&self.controls);
         }
+    }
+
+    /// Split Side Panels Evenly was turned on: the side columns start out even.
+    pub fn even_out_sides(&mut self, cx: &mut Context<Self>) {
+        if self.layout.even_out_sides() {
+            self.save();
+        }
+        cx.notify();
     }
 
     /// Snapshots host facts needed by [`crate::control_plane::EditorControlPlane::execute`].
@@ -1720,16 +1723,14 @@ impl Editor {
             self.pending.drain(..=i);
             return;
         }
-        if target != self.record {
+        let replaced = self.workspaces.project.as_ref().is_some_and(|p| {
+            self.workspaces.deleted(p) || workspace::kept(p.clone()).as_ref() != Some(p)
+        });
+        if target != self.record || replaced {
             self.pending.clear();
-            if self
-                .workspaces
-                .project
-                .as_ref()
-                .is_some_and(|p| self.workspaces.deleted(p))
-            {
-                // Another window deleted this project's workspace: it moves
-                // to the fallback, and the project keeps that one.
+            if replaced {
+                // Another window deleted this project's workspace, or it was
+                // an editor preset's: the project keeps what stands in for it.
                 self.activate_record(target);
                 return;
             }
@@ -2001,10 +2002,7 @@ impl Editor {
     /// Collapse a dock group's tab/header strip when its lone panel is marked
     /// hidden, or when every panel in a multi-tab group is explicitly marked hidden.
     fn group_header_hidden(&self, group: &crate::layout::Group) -> bool {
-        // A standalone timeline owns the ruler strip. Keep the dock tabs
-        // when another panel shares its group so either can be selected.
-        (group.tabs.len() == 1 && group.active() == "timeline" && !group.collapsed)
-            || (group.tabs.len() == 1 && self.hidden_panel_headers.contains(group.active()))
+        (group.tabs.len() == 1 && self.hidden_panel_headers.contains(group.active()))
             || (!group.tabs.is_empty()
                 && group
                     .tabs
@@ -2155,6 +2153,22 @@ impl Editor {
         }
         if kind == "panel" && matches!(verb, "toggle" | "show" | "activate") {
             crate::telemetry::panel_requested(rest);
+        }
+        // An agent's layout that is still inking in replaces the one shown.
+        // It takes this panel's coming or going too: one published meanwhile
+        // would otherwise show for that moment and vanish at the swap.
+        if kind == "panel"
+            && let Some(pending) = self.ink.pending.as_mut()
+        {
+            let _ = match verb {
+                "restore" if panels.contains(rest) => pending.layout.restore_panel(rest, &panels),
+                "show" if panels.contains(rest) => pending.layout.show_panel(rest, &panels),
+                "toggle" if panels.contains(rest) && !self.layout.open_panels().contains(&rest) => {
+                    pending.layout.show_panel(rest, &panels)
+                }
+                "close" | "remove" => pending.layout.close_panel(rest),
+                _ => Ok(()),
+            };
         }
         let result = match (kind, verb) {
             ("panel", "toggle") => {
@@ -3421,7 +3435,7 @@ impl Editor {
             // reports no leaving.
             self.split_hover = None;
             if resized && self.layout != *original {
-                if !d.horizontal && d.group.is_none() {
+                if !d.horizontal {
                     let draft = self.layout.clone();
                     self.sync_workspaces(cx);
                     if self.layout.workspace == draft.workspace {
@@ -3546,7 +3560,6 @@ impl Editor {
             "tab" => format!("{name} tabbed with {near}"),
             "above" => format!("Moved {name} above {near}"),
             "below" => format!("Moved {name} below {near}"),
-            "left" | "right" => format!("Moved {name} to the {kind} of {near}"),
             _ => format!("Moved {name} → {near}"),
         };
         self.notify_status(message, cx);
@@ -3850,7 +3863,6 @@ impl Editor {
             full_width_bottom: self.layout.full_width_bottom,
             horizontal_docks: self.layout.horizontal_docks.clone(),
             row_groups: self.layout.row_groups.clone(),
-            row_widths: self.layout.row_widths.clone(),
             closed: Default::default(),
         };
         layout.validate()?;
@@ -3927,11 +3939,6 @@ impl Editor {
             },
             format!("panel:maximize:{id}"),
         )];
-        if id == "timeline" {
-            let tracks = self.integration.as_ref()
-                .is_some_and(|integration| integration.checked(cx).contains("timeline.toggleMode"));
-            items.splice(0..0, timeline_mode_entries(tracks));
-        }
         // Any panel can join this one as a tab: a closed one opens here, an
         // open one moves here. The viewer takes no tabs.
         if layout::stacks(id) {
@@ -4037,34 +4044,11 @@ impl Editor {
             .context_menu(&items, f32::from(position.x), f32::from(position.y));
     }
 }
-fn timeline_mode_entries(tracks: bool) -> [MenuEntry; 3] {
-    // The View menu and panel menu share one command. Only the other
-    // mode can dispatch it, so selecting the current mode never flips it.
-    let choice = |label, current| MenuEntry {
-        checked: current,
-        enabled: !current,
-        ..MenuEntry::item(label, "timeline.toggleMode")
-    };
-    [choice("Layers", !tracks), choice("Tracks", tracks), MenuEntry::separator()]
-}
-
-#[cfg(test)]
-#[test]
-fn timeline_menu_marks_the_active_mode_and_only_switches_to_the_other() {
-    for tracks in [false, true] {
-        let items = timeline_mode_entries(tracks);
-        for (item, current) in items.iter().zip([!tracks, tracks]) {
-            assert_eq!(item.checked, current);
-            assert_ne!(item.enabled, current);
-            assert_eq!(item.command, "timeline.toggleMode");
-        }
-    }
-}
-
+/// A token colour at an alpha (`translucency.*`, `Tokens::edge`, `Tokens::line`).
 /// Space between neighbouring tab pills.
-const TAB_SPACING: f32 = pm_design::tab::PANEL_GAP;
+const TAB_SPACING: f32 = pm_design::tab::GAP;
 const TAB_EDGE_FADE: f32 = 16.;
-const TAB_PADDING: f32 = pm_design::tab::PANEL_PAD;
+const TAB_PADDING: f32 = pm_design::tab::PAD;
 
 /// The tabs any part of which shows at `offset`: the first index and how many.
 fn visible_tabs(widths: &[f32], offset: f32, viewport: f32) -> (usize, usize) {
@@ -4332,8 +4316,8 @@ impl Editor {
         if let Some(integration) = &self.integration {
             integration.shown_panels(&[], cx);
         }
-        // Home is not the editing workspace: its ground is every window's.
-        let (ground, ground_alpha) = crate::theme::window_tokens(&self.tokens).ground();
+        let t = &self.tokens;
+        let (ground, ground_alpha) = t.ground();
         // The sidebar column's ground is the host's (`Host::sync_sidebar`):
         // the same tint is painted everywhere else, the title bar included.
         let clear = self
@@ -4634,7 +4618,7 @@ impl Editor {
             self.controls.resolve(&t, "banner", "statusBar", "chrome.statusBar");
         let effective_status_h = status_bar_style.height.unwrap_or(m.status);
         let status_visible =
-            self.chrome.status_bar.visible.unwrap_or(true) && !status_bar_style.hidden;
+            self.chrome.status_bar.visible != Some(false) && !status_bar_style.hidden;
         let status_h = if status_visible { effective_status_h } else { 0. };
 
         let vw = f32::from(viewport.width);
@@ -4771,14 +4755,7 @@ impl Editor {
             x: dock_left,
             y: dock_top,
             w: (vw - dock_left - dock_right).max(0.),
-            // The status bar is quiet text on the window's ground, so the
-            // panels stand right on it. A bare window edge keeps the gap.
-            h: (middle_bottom - dock_top - if t.aqua() && status_visible && bottom_bar_h == 0. {
-                m.border
-            } else {
-                m.dock_gap
-            })
-            .max(0.),
+            h: (middle_bottom - dock_top - m.dock_gap).max(0.),
         };
         // Freeze content measurements during a splitter drag, so every delta
         // uses the same starting geometry. Explicitly resized heights win below.
@@ -5815,38 +5792,26 @@ impl Editor {
             // The strip stands as far in from the panel's edge as its tabs
             // stand from the header's top: the first pill is concentric with
             // the panel's corner.
-            let tab_inset = ((m.header - m.hit) / 2.).max(0.);
+            let tab_inset = ((m.header - m.control) / 2.).max(0.);
             let tab_radius = t.radius.nested(m.panel_radius, tab_inset);
             let tab_style = tab_style.with_stock_radius(tab_radius);
-            // Preserve a lone panel's heading. Stacks use compact labels.
-            let label_size = tab_style.font_size.unwrap_or(if multi {
-                t.typography.body
-            } else {
-                t.typography.title
-            });
+            // A stack's tabs are the window's tabs (`pm_design::tab`): a
+            // regular title. A lone panel's title is its header's.
+            let label_size = tab_style.font_size.unwrap_or(t.typography.title);
             let label_weight = tab_style.font_weight.map_or(
                 if multi {
                     FontWeight::NORMAL
-                } else if t.aqua() {
-                    FontWeight(t.typography.semibold_weight)
                 } else {
                     FontWeight(t.typography.medium_weight)
                 },
                 FontWeight,
             );
-            // The editor's active tab is named as a lone panel's heading is.
-            let active_weight = if t.aqua() && tab_style.font_weight.is_none() {
-                FontWeight(t.typography.semibold_weight)
-            } else {
-                label_weight
-            };
             let faces: Vec<TabFace> = tabs
                 .iter()
                 .enumerate()
                 .map(|(ti, tab)| {
                     let title = tab_title(tab);
                     let (icon, badge) = tab_decoration(tab);
-                    let label_weight = if ti == active { active_weight } else { label_weight };
                     let icon_width = icon.map_or(0., |_| m.symbol_inline + t.space.xs);
                     let badge_width = badge.map_or(0., |text| {
                         measure_tab_text(text, t.typography.minimum, label_weight, w)
@@ -5942,10 +5907,7 @@ impl Editor {
                 // A panel is a borderless surface: its edge is the elevation's
                 // hairline, its corner continuous.
                 .corner(&t, m.panel_radius)
-                // The composition is a native layer behind this transparent
-                // GPUI surface. Outset shadows also fill their caster, so
-                // they would multiply both the image and its surround.
-                .when(!(is_viewer && native), |p| p.elevated(&t, pm_design::Elevation::Panel))
+                .elevated(&t, pm_design::Elevation::Panel)
                 // During push-off a header can extend into the dock gap.
                 // Its body clips separately; the dock still clips both.
                 .when(header_offset <= (shown.h - m.header).max(0.), |p| {
@@ -6169,9 +6131,11 @@ impl Editor {
                 let mut span_x = p.rect.x + if multi { tab_inset - offset } else { m.inset };
                 let mut spans = vec![];
                 for (ti, tab) in tabs.iter().enumerate() {
+                    let closable = layout::closable(tab) && multi;
                     let hover_key = crate::kit::key(&format!("tab-{tab}"));
                     // 0 at rest, 1 under the pointer, on the wash springs.
                     let hovered = if dragging { 0. } else { kit.hovered(hover_key) };
+                    let reveal = if closable && !dragging { hovered } else { 0. };
                     let face = &faces[ti];
                     let drawn = if multi {
                         track.widths[ti]
@@ -6209,6 +6173,7 @@ impl Editor {
                     let keyboard_id = tab.clone();
                     let menu_id = tab.clone();
                     let selected = ti == active;
+                    let close_id = tab.clone();
                     let title = tab_title(tab);
                     // Under the pointer a fainter pill than the showing tab's,
                     // so only one tab ever reads as selected.
@@ -6241,18 +6206,15 @@ impl Editor {
                         .flex_none()
                         .flex()
                         .items_center()
-                        .h(px(m.hit))
+                        .h(px(if multi { m.control } else { m.hit }))
                         .when(multi, |s| {
                             s.rounded(px(tab_style.radius)).when(fill > 0.004, |s| {
                                 s.bg(tint(pm_design::tab::ink(t.scheme), fill))
                             })
                         })
-                        .when(slide != 0., |s| s.left(px(slide)));
+                        .when(slide != 0., |s| s.left(px(slide)))
+;
                     if multi {
-                        if selected && t.aqua() && tab_style.selected_fill.is_none() {
-                            cell = cell.bg(crate::kit::cap(&t, c.raised))
-                                .elevated(&t, pm_design::Elevation::Raised);
-                        }
                         let fill = tab_style.selected_fill.filter(|_| selected).or(tab_style.fill);
                         if let Some(fill) = fill {
                             cell = cell.bg(rgb(fill));
@@ -6277,7 +6239,7 @@ impl Editor {
                         .w(px(drawn))
                         .when(truncated && !dragging, |s| s.tooltip(tooltip(&t, &title)))
                         .child(if multi {
-                            face.inside(drawn, &t, w)
+                            face.inside(drawn, reveal, &t, w)
                         } else {
                             div()
                                 .size_full()
@@ -6289,8 +6251,51 @@ impl Editor {
                                 })
                                 .child(face.content(&t, w))
                         });
-                    // Closing lives in the panel menu. Keep the whole title
-                    // readable and draggable, including under the pointer.
+                    // Always there for the keyboard (Tab reaches it, and it
+                    // shows while focused); seen only with the hover.
+                    if closable && !dragging {
+                        cell = cell.child(
+                            div()
+                                .id(format!("close-{tab}"))
+                                .aria_label(format!("Close {title}"))
+                                .role(Role::Button)
+                                .tab_index(0)
+                                .absolute()
+                                .top(px((m.control - pm_design::tab::CLOSE) / 2.))
+                                .right(px(pm_design::tab::CLOSE_PAD))
+                                .size(px(pm_design::tab::CLOSE))
+                                .rounded(px(t
+                                    .radius
+                                    .nested(tab_radius, (m.control - pm_design::tab::CLOSE) / 2.)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(reveal)
+                                .focus_style(|s| s.opacity(1.))
+                                .hover_style(|s| {
+                                    s.bg(tint(pm_design::tab::ink(t.scheme), pm_design::tab::FILL))
+                                })
+                                .child(crate::symbol::symbol(
+                                    "xmark",
+                                    (m.symbol_inline - 5.).max(8.),
+                                    crate::symbol::Weight::Semibold,
+                                    c.secondary,
+                                    w,
+                                ))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    if reveal >= 0.5 {
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                    if reveal < 0.5 && !event.is_keyboard() {
+                                        return;
+                                    }
+                                    cx.stop_propagation();
+                                    this.shell_command(&format!("panel:close:{close_id}"), cx);
+                                })),
+                        );
+                    }
                     row = row.child(
                         cell.on_mouse_down(
                             MouseButton::Left,
@@ -6348,12 +6353,12 @@ impl Editor {
                         .min_w(px(0.))
                         .flex_shrink(1.)
                         .overflow_hidden()
-                        .h(px(m.hit))
+                        .h(px(m.control))
                         .child(
                             div()
                                 .relative()
                                 .w(px(strip_width))
-                                .h(px(m.hit))
+                                .h(px(m.control))
                                 .overflow_hidden()
                                 .overflow_fade(fade_sides(
                                     offset.clamp(0., TAB_EDGE_FADE),
@@ -6911,9 +6916,22 @@ impl Editor {
                 // Actions run only with an app attached (the bare shell has no importer).
                 if let Some((label, command)) = action.filter(|_| self.integration.is_some()) {
                     empty = empty.child(
-                        crate::kit::well_button(&t, format!("empty-action-{id}"), label, true)
+                        div()
+                            .id(format!("empty-action-{id}"))
+                            .role(Role::Button)
+                            .aria_label(label)
                             .tab_index(100)
                             .mt(px(m.gap))
+                            .h(px(m.control))
+                            .px(px(m.inset))
+                            .flex()
+                            .items_center()
+                            .rounded(px(m.control_radius))
+                            .bg(rgb(c.field))
+                            .hover_style(|s| s.bg(rgb(c.hover)))
+                            .text_size(px(t.typography.reading))
+                            .text_color(rgb(c.text))
+                            .child(label)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let cmd = Command {
                                     name: command.into(),
@@ -6928,19 +6946,6 @@ impl Editor {
             }
             if let Some(header) = stuck_header {
                 panel = panel.child(header);
-            }
-            // The picture is a native layer and the timeline fills its own
-            // ground, so both cover the panel's inner edge. Draw it over them.
-            if t.aqua() && (own_ground || (is_viewer && native)) && panel_style.shadow != Some(false) {
-                let edge: Vec<_> = crate::kit::shadows(&t, pm_design::Elevation::Panel)
-                    .into_iter()
-                    .filter(|shadow| shadow.inset)
-                    .collect();
-                let mut rim = div().absolute().inset_0().corner(&t, m.panel_radius).shadow(edge);
-                if panel_style.explicit_radius {
-                    rim = rim.rounded(px(panel_style.radius));
-                }
-                panel = panel.child(rim);
             }
             if let Some(bounds) = self.geometry.side_docks.get(&p.dock) {
                 let mut local = shown;
@@ -7647,7 +7652,12 @@ impl Editor {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(px(m.inset));
+                    .px(px(m.inset))
+                    .border_b_1()
+                    .border_color(rgb(float_header_style
+                        .border_color
+                        .or(floating_style.border_color)
+                        .unwrap_or(c.separator)));
                 if let Some(fill) = float_header_style.fill {
                     float_hdr = float_hdr.bg(rgb(fill));
                 }
@@ -7884,8 +7894,8 @@ impl Editor {
         .flex()
         .items_center()
         .gap(px(m.inset))
-        .px(px(if t.aqua() { t.space.xl } else { m.inset + m.gap }))
-        .text_size(px(if t.aqua() { t.typography.minimum.min(10.) } else { t.typography.minimum }))
+        .px(px(m.inset + m.gap))
+        .text_size(px(t.typography.minimum))
         .text_color(rgb(c.muted));
         if let Some(fill) = status_bar_style.fill {
             status_bar = status_bar.bg(rgb(fill));
@@ -9008,7 +9018,7 @@ mod keyboard_tests {
             .unwrap();
     }
     #[::core::prelude::v1::test]
-    fn closing_a_tab_behind_leaves_the_showing_tab_active() {
+    fn keyboard_close_does_not_activate_the_removed_parent_tab() {
         let mut cx = app();
         let window = cx
             .open_window(size(px(1440.), px(900.)), |_, cx| {
@@ -9025,10 +9035,27 @@ mod keyboard_tests {
         window
             .update(&mut cx, |v, w, cx| {
                 w.focus(&v.panel_focus["assets"], cx);
-                // Closing is in the panel's menu, not a button on its tab.
-                v.shell_command("panel:close:layer-effects", cx);
+                // Project tab, Close Project, Effect Controls tab, Close Effect Controls.
+                for _ in 0..4 {
+                    w.focus_next(cx);
+                }
             })
             .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, w, cx| {
+            let keystroke = Keystroke::parse("enter").unwrap();
+            w.dispatch_event(
+                KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
+        })
+        .unwrap();
         cx.run_until_parked();
         window
             .update(&mut cx, |v, _, _| {
@@ -9193,6 +9220,82 @@ mod tests {
                 assert_eq!(workspace::record_name(&v.record), "With project");
             })
             .unwrap();
+    }
+
+    /// A project saved on an editor preset's workspace from an earlier
+    /// version opens on Design, and keeps it. The preset's look comes off
+    /// once, with its keys left; Settings can put the look back on.
+    #[gpui::test]
+    fn an_editor_preset_from_an_earlier_version_gives_way_to_powermoves_look(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::interface_mod::{PREVIOUS_LOOK, PersistedInterfaceMod};
+        let mut old = crate::control_plane::EditorControlPlane::default();
+        old.apply_named_preset("premiere-pro").unwrap();
+        let mut stored = serde_json::json!(PersistedInterfaceMod::from_control_plane(&old));
+        stored.as_object_mut().unwrap().remove("presetsRetired");
+        stored["keymap"] = serde_json::json!({"preset": "premiere-pro", "bindings": []});
+        let dir = std::env::temp_dir().join(format!("pm-preset-retired-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("interface-mod.json");
+        std::fs::write(&file, stored.to_string()).unwrap();
+
+        let mut record = workspace::named_preset_record("premiere-pro").unwrap();
+        record["builtin"] = true.into();
+        let kernel = Rc::new(Kernel::default());
+        *kernel.store.borrow_mut() = Rc::new(workspace::Store {
+            records: workspace::seeded(std::slice::from_ref(&record)),
+            current: Some("premiere-pro".into()),
+            project: Some(record.clone()),
+            project_id: Some("p".into()),
+            ..Default::default()
+        });
+        let (stub, session) = (kernel.clone(), dir.join("session.json"));
+        let window = cx.add_window(|_, cx| {
+            let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
+            let mut e = Editor::new(tokens, None, cx);
+            e.integration = Some(Rc::new(Stub(stub)));
+            e.session_path = Some(session);
+            e.hydrate_interface_mod();
+            e
+        });
+        window
+            .update(cx, |v, _, cx| {
+                let stock = pm_design::ThemeOverride::default();
+                assert_eq!(crate::theme::current_override(), stock);
+                assert!(v.controls.is_empty() && v.chrome.panel_headers.is_empty());
+                let q = |v: &Editor| {
+                    let table = crate::keymap::effective(&v.control_plane().keymap);
+                    table.into_iter().find(|b| b.chord == "q").map(|b| b.command)
+                };
+                assert_eq!(q(v).as_deref(), Some("rippleTrimIn"));
+                assert!(PersistedInterfaceMod::load(&file).unwrap().presets_retired);
+
+                v.sync_workspaces(cx);
+                v.sync_workspaces(cx);
+                assert_eq!(v.layout.workspace, "design");
+                assert!(matches!(kernel.writes.borrow().as_slice(), [
+                    workspace::Write::Active { before, after }
+                ] if *before == record && workspace::record_id(after) == Some("design")));
+
+                let card = |v: &Editor| {
+                    let mods = v.interface_mods_fact()["mods"].clone();
+                    mods.as_array().unwrap().iter().any(|m| m["id"] == PREVIOUS_LOOK)
+                };
+                assert!(card(v));
+                v.toggle_interface_mod(PREVIOUS_LOOK, true, cx).unwrap();
+                assert_eq!(crate::theme::current_override(), old.theme);
+                assert_eq!(v.controls, old.controls);
+                assert_eq!(q(v).as_deref(), Some("rippleTrimIn"));
+                assert_eq!(v.layout.workspace, "design");
+                assert!(!card(v), "it is Your interface now");
+                let mut again = PersistedInterfaceMod::load(&file).unwrap();
+                assert!(!again.retire_editor_preset(), "asked for, so it stays");
+                let _ = crate::theme::set_override(stock);
+                let _ = crate::keymap::set_active_keymap(Default::default());
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Acceptance run 24: a new tab (Home until its project opens) shows the
@@ -9460,6 +9563,48 @@ mod tests {
                     v.apply_control_plane_now(&pending, cx).unwrap();
                     assert!(v.layout.full_width_bottom);
                 }
+            })
+            .unwrap();
+    }
+
+    /// A panel published while an agent's new layout is still inking in stays
+    /// open when that layout lands, and one closed meanwhile stays closed.
+    #[gpui::test]
+    fn a_panel_opened_during_a_layouts_swap_outlives_it(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| {
+            Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx)
+        });
+        window
+            .update(cx, |v, _, cx| {
+                let host = crate::control_plane::HostProfile::LIVE_MCP;
+                let known = v.panels(cx);
+                let closed = crate::layout::PANELS
+                    .iter()
+                    .find(|id| known.contains(id) && v.layout.find(id).is_none());
+                let new = closed.expect("a panel that is not open").to_string();
+                let mut plane = v.control_plane();
+                let ctx = v.execute_context(cx);
+                let wide = serde_json::json!({"spec": {"fullWidthBottom": true}});
+                plane.execute("layout.set", &wide, &ctx, host).unwrap();
+                v.ink.edit(plane, crate::ui_ink::Regions::All, std::time::Instant::now());
+
+                assert!(v.shell_command(&format!("panel:restore:{new}"), cx));
+                assert!(v.shell_command("panel:close:inspector", cx));
+                let pending = v.ink.pending.take().unwrap();
+                v.apply_control_plane_now(&pending, cx).unwrap();
+                assert!(v.layout.full_width_bottom, "the agent's layout landed");
+                assert!(v.layout.find(&new).is_some(), "{new} vanished at the swap");
+                assert!(v.layout.find("inspector").is_none());
+
+                // Going back to a layout without it, still wanting it: the
+                // window shows it, so only the layout on its way needs it.
+                let mut before = v.control_plane();
+                before.layout.close_panel(&new).unwrap();
+                v.ink.edit(before, crate::ui_ink::Regions::All, std::time::Instant::now());
+                assert!(v.shell_command(&format!("panel:restore:{new}"), cx));
+                let pending = v.ink.pending.take().unwrap();
+                v.apply_control_plane_now(&pending, cx).unwrap();
+                assert!(v.layout.find(&new).is_some());
             })
             .unwrap();
     }
@@ -9747,7 +9892,7 @@ mod tests {
             "agent",
             "inspector",
             "assets",
-            // A lone timeline has no header to drag: its ruler is its top.
+            "timeline",
             "fxbrowser",
             "fixture.notes",
         ] {
@@ -10344,7 +10489,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn dock_tabs_visible_range_follows_a_fractional_offset() {
         let widths = [72., 72., 120., 72., 64.];
-        assert_eq!(super::visible_tabs(&widths, 0., 72. * 2. + super::TAB_SPACING), (0, 2));
+        assert_eq!(super::visible_tabs(&widths, 0., 150.), (0, 2));
         let (first, count) = super::visible_tabs(&widths, 40.5, 150.);
         assert_eq!(first, 0, "a tab partly scrolled out still shows");
         assert!(count >= 2);
@@ -11006,7 +11151,7 @@ mod tests {
         assert!(cx.debug_bounds("unfold-timeline").is_none());
     }
 
-    /// A timeline folded to its header has no body on
+    /// A timeline folded to its header (a double-click on it) has no body on
     /// screen: the window no longer names it shown, so the app leaves none
     /// of it (its native playhead and timecode) on the ground below the
     /// header, and its row goes to the columns above. A person saw an empty
@@ -11027,11 +11172,28 @@ mod tests {
         cx.run_until_parked();
         let last = || frames.borrow().last().cloned().expect("a frame");
         assert!(last().iter().any(|id| id == "timeline"));
-        let viewer = view.read_with(cx, |v, _| v.panel_rect("viewer").unwrap());
-        view.update(cx, |v, cx| {
-            assert!(v.layout.toggle_collapsed("timeline"));
-            cx.notify();
+        let (header, viewer) = view.read_with(cx, |v, _| {
+            (
+                v.panel_header_rect("timeline").unwrap(),
+                v.panel_rect("viewer").unwrap(),
+            )
         });
+        // The header's own area, right of its title.
+        let at = gpui::point(px(header.x + header.w * 0.6), px(header.y + header.h / 2.));
+        for click_count in 1..=2 {
+            cx.simulate_event(gpui::MouseDownEvent {
+                position: at,
+                button: gpui::MouseButton::Left,
+                click_count,
+                ..Default::default()
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                position: at,
+                button: gpui::MouseButton::Left,
+                click_count,
+                ..Default::default()
+            });
+        }
         cx.run_until_parked();
         let shown = last();
         assert!(!shown.iter().any(|id| id == "timeline"), "{shown:?}");
@@ -13426,13 +13588,11 @@ mod chrome_rail_tests {
                 assert!(v.workspaces.get(&dup_id).is_none());
                 assert!(v.workspaces.trashed.iter().any(|t| t == &dup_id));
 
-                // 4. Onboarding's named preset must write the whole workspace,
-                // not just the shell's theme and controls.
+                // Restoring a saved mod keeps the active workspace.
                 let before = v.control_plane();
-                v.apply_persisted_interface_mod(Default::default(), Some("after-effects"), cx).unwrap();
+                v.apply_persisted_interface_mod(Default::default(), cx).unwrap();
                 v.sync_workspaces(cx);
-                assert_eq!(v.layout.workspace, "after-effects");
-                assert!(v.layout.full_width_bottom);
+                assert_eq!(v.layout.workspace, before.active_workspace_id);
                 assert_eq!(v.interface_baseline.as_ref().unwrap().plane.active_workspace_id,
                     before.active_workspace_id);
                 assert_eq!(v.workspaces.project.as_ref().unwrap()["density"], "compact");

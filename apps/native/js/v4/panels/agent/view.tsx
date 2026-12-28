@@ -1095,7 +1095,7 @@ function Trigger({
         {text}
       </text>
       <div
-        metadata={{ symbol: "chevron.down" }}
+        metadata={{ symbol: "chevron.up.chevron.down" }}
         style={{
           color: t("colors.muted"),
           symbolSize: t("metrics.symbol_inline"),
@@ -1105,10 +1105,16 @@ function Trigger({
     </UI.ToolbarItem>
   );
 }
-/** The dock always shows both menu affordances when effort is available.
- * The popover uses a split pill and reveals its second chevron on hover. */
+/** The composer's pill: `[mark] Model  Effort ⌄`, the model picker and the
+ * reasoning menu in one quiet control (w110: Aside's interaction, our look).
+ * At rest it is text, the model in the secondary ink and its effort in the
+ * muted one, at body size; its width is its text's, whatever the harness.
+ * The part under the pointer, or whose menu is open, gets the pill (the
+ * host draws it: `metadata.pill`), which glides between the two parts;
+ * while it shows, the model's own chevron opens beside its name and pushes
+ * the effort along, so the two read as separate. The open part's chevron
+ * turns to point up. A model with no effort levels is the model part alone. */
 function ModelChooser({
-  docked,
   mark,
   model,
   effort,
@@ -1120,8 +1126,7 @@ function ModelChooser({
   signedOut = false,
   narrowest = false,
 }: {
-  docked: boolean;
-  /** The provider mark before the name in the popover. */
+  /** The provider mark before the name; none while signed out. */
   mark: string | null;
   model: string;
   /** Null for a model with no effort levels. */
@@ -1140,17 +1145,17 @@ function ModelChooser({
    * ellipsis instead of being cut. */
   narrowest?: boolean;
 }) {
-  const ink = t(disabled ? "colors.faint" : docked ? "colors.text" : "colors.secondary");
-  const quietInk = t(disabled ? "colors.faint" : docked ? "colors.secondary" : "colors.muted");
+  const ink = t(disabled ? "colors.faint" : "colors.secondary");
+  const quietInk = t(disabled ? "colors.faint" : "colors.muted");
   const split = effort !== null;
   const chevron = (open: boolean, reveal: boolean) => (
     <div
-      metadata={{ symbol: "composer.chevron", turn: open, ...(reveal && !docked ? { pill: "reveal" } : {}) }}
+      metadata={{ symbol: "composer.chevron", turn: open, ...(reveal ? { pill: "reveal" } : {}) }}
       style={{
         flexShrink: 0,
-        width: t(docked ? "metrics.symbol_inline" : "metrics.composer_symbol"),
-        height: t(docked ? "metrics.symbol_inline" : "metrics.composer_symbol"),
-        symbolSize: t(docked ? "metrics.symbol_inline" : "metrics.composer_symbol"),
+        width: t("metrics.composer_symbol"),
+        height: t("metrics.composer_symbol"),
+        symbolSize: t("metrics.composer_symbol"),
         marginLeft: t("space.xs"),
         color: quietInk,
       }}
@@ -1174,7 +1179,7 @@ function ModelChooser({
       open={opened === which}
       aria-haspopup="menu"
       aria-expanded={opened === which}
-      metadata={{ menuAnchor: true, ...(!docked ? { pill: "part" } : {}) }}
+      metadata={{ menuAnchor: true, pill: "part" }}
       preventDefault={{ keydown: ["Enter", " "] }}
       onClick={(e) => {
         if (!disabled) open(Number(e.currentTarget));
@@ -1193,8 +1198,8 @@ function ModelChooser({
           ? { ...shrink, ...(narrowest && which === "effort" ? { flexShrink: 8 } : {}) }
           : { flexShrink: 0, overflow: "hidden" }),
         height: t("metrics.hit"),
-        paddingLeft: t(docked ? "space.xs" : "space.sm"),
-        paddingRight: t(docked ? "space.xs" : "space.sm"),
+        paddingLeft: t("space.sm"),
+        paddingRight: t("space.sm"),
         borderRadius: t("metrics.inner_radius"),
       }}
     >
@@ -1202,7 +1207,7 @@ function ModelChooser({
     </button>
   );
   return (
-    <div id="agent-chooser" metadata={docked ? undefined : { pill: "group" }} style={{ ...row, ...shrink }}>
+    <div id="agent-chooser" metadata={{ pill: "group" }} style={{ ...row, ...shrink }}>
       {part(
         "model",
         signedOut ? model : `Model, ${model}`,
@@ -1211,7 +1216,7 @@ function ModelChooser({
         // at the narrowest dock it ends in an ellipsis rather than a cut.
         narrowest,
         <>
-          {!docked && mark !== null && (
+          {mark !== null && (
             <div
               metadata={{ symbol: `provider.${mark}` }}
               style={{
@@ -1219,7 +1224,7 @@ function ModelChooser({
                 width: t("metrics.symbol_panel"),
                 height: t("metrics.symbol_panel"),
                 symbolSize: t("metrics.symbol_panel"),
-                marginRight: t(docked ? "space.xs" : "space.sm"),
+                marginRight: t("space.sm"),
                 color: ink,
               }}
             />
@@ -1227,8 +1232,7 @@ function ModelChooser({
           <text
             style={{
               ...shrink,
-              fontSize: t(docked ? "typography.minimum" : "typography.body"),
-              ...(docked ? { fontWeight: t("typography.medium_weight") } : {}),
+              fontSize: t("typography.body"),
               color: ink,
               whiteSpace: "nowrap",
               textOverflow: "ellipsis",
@@ -1249,7 +1253,7 @@ function ModelChooser({
             <text
               style={{
                 ...shrink,
-                fontSize: t(docked ? "typography.minimum" : "typography.body"),
+                fontSize: t("typography.body"),
                 color: quietInk,
                 whiteSpace: "nowrap",
                 textOverflow: "ellipsis",
@@ -1454,7 +1458,8 @@ function Welcome({
         ...column,
         flexShrink: 0,
         paddingTop: t("metrics.agent_gap"),
-        gap: t(compact ? "space.hair" : "space.md"),
+        paddingBottom: t("metrics.inset"),
+        gap: t(compact ? "space.hair" : "metrics.inset"),
       }}
     >
       {/* The heading's words start where the rows' words do. */}
@@ -1463,7 +1468,7 @@ function Welcome({
           id="agent-welcome-title"
           style={{
             ...strong,
-            fontSize: t("typography.title"),
+            fontSize: t(compact ? "typography.title" : "typography.heading"),
             ...(compact ? { lineHeight: t("typography.dense_leading") } : {}),
           }}
         >
@@ -1492,7 +1497,7 @@ function Welcome({
       </div>
       <div
         id="agent-suggestions"
-        style={{ ...column, gap: t("space.hair") }}
+        style={{ ...column, gap: t(compact ? "space.hair" : "metrics.gap") }}
       >
         {(n.extensionContext || !s.starters?.length
           ? suggestions(s.settings.access, n.extensionContext)
@@ -4476,7 +4481,7 @@ function Composer({
       ? "colors.selected_fill"
       : n.presentation === "popover"
         ? "colors.raised"
-        : "colors.field",
+        : "colors.floating",
   );
   const openModelMenu = useRef<{ anchor: number; rows: string } | null>(null);
   const requestModelMenu: Menu = async (request) => {
@@ -4941,14 +4946,13 @@ function Composer({
     height: t("metrics.hit"),
     borderRadius: t("metrics.hit"),
   };
-  const dockMetadata = n.presentation === "docked" ? { docked: true } : undefined;
   const composer = (
     <div
       id="agent-composer"
       role="group"
       label="Message composer"
       // The chooser stands clear of the composer: its bounds are measured.
-      metadata={{ menuAnchor: true, dropMedia: true, ...dockMetadata }}
+      metadata={{ menuAnchor: true, dropMedia: true }}
       state={{ dropTarget }}
       data-pm-drop="files"
       onDragOver={() => {
@@ -5087,7 +5091,10 @@ function Composer({
       />
       <div
         id="agent-options"
-        metadata={dockMetadata}
+        // The row stands `space.xl` under the field (about 24 pt under the
+        // draft's last line). Send's circle, centred in its hit target,
+        // keeps 10 pt to the composer's trailing and bottom edges; "+"
+        // lines up under the draft.
         style={{
           ...row,
           height: t("metrics.hit"),
@@ -5123,7 +5130,6 @@ function Composer({
           }}
         />
         <ModelChooser
-          docked={n.presentation === "docked"}
           mark={
             signedOut
               ? s.settings.provider === "aero"
@@ -5237,7 +5243,6 @@ function Composer({
             />
           )}
         </button>}
-        {n.presentation === "docked" && <div style={{ flexGrow: 1, minWidth: t("space.xs") }} />}
         {/* The viewer's Comment tool: a click or a drag there opens a
             comment to write, draw, attach and record on; posted, it is
             attached to this message. It is the project's either way, so it
@@ -5294,13 +5299,12 @@ function Composer({
             <text style={{ ...strong, color: t("colors.floating") }}>Subscribe</text>
           </button>
         )}
-        {n.presentation !== "docked" && <div style={{ flexGrow: 1, minWidth: t("space.xs") }} />}
+        <div style={{ flexGrow: 1, minWidth: t("space.xs") }} />
         {/* One slot, one size: Stop while a turn runs, and with words
             written, what Return does with them. */}
         {working && !hasDraft && !editingQueue ? (
           <button
             id="agent-stop"
-            metadata={dockMetadata}
             role="button"
             label="Stop current run"
             title="Stop · ⌘."
@@ -5309,16 +5313,11 @@ function Composer({
             onClick={stop}
             style={hitBox}
           >
-            <div
-              id={dockMetadata ? "agent-send-face" : undefined}
-              metadata={{ symbol: "composer.stop", ...dockMetadata, lit: !s.stopping }}
-              style={sendFace(!s.stopping)}
-            />
+            <div metadata={{ symbol: "composer.stop" }} style={sendFace(!s.stopping)} />
           </button>
         ) : (
           <button
             id="agent-send"
-            metadata={dockMetadata}
             role="button"
             label={sending.label}
             title={sending.title}
@@ -5338,15 +5337,7 @@ function Composer({
             }}
             style={hitBox}
           >
-            <div
-              id={dockMetadata ? "agent-send-face" : undefined}
-              metadata={{
-                symbol: SEND_SYMBOL[sending.does],
-                ...dockMetadata,
-                lit: ready,
-              }}
-              style={sendFace(ready)}
-            />
+            <div metadata={{ symbol: SEND_SYMBOL[sending.does] }} style={sendFace(ready)} />
           </button>
         )}
       </div>
@@ -5695,7 +5686,7 @@ export function AgentView({
                   scrollToken: s.threadId,
                   // The whole welcome (heading, line, three suggestions)
                   // needs about this much; below it, the compact welcome.
-                  scrollCompactBelow: 148,
+                  scrollCompactBelow: 240,
                 }
               : {
                   scrollAnchor: "end",

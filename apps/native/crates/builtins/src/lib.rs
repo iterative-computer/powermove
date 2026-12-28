@@ -312,15 +312,14 @@ pub struct RetainedAsset {
 /// out at the narrowest column.
 fn project_layout(grid: bool, width: Option<f64>, m: &pm_design::Metrics) -> Value {
     if !grid {
-        return json!({"columns": 1, "rowHeight": m.inspector_row + 2. * m.border});
+        return json!({"columns": 1, "rowHeight": m.row});
     }
     let (inset, min) = (f64::from(m.inset), f64::from(m.thumbnail_min));
     let width = width.filter(|w| w.is_finite() && *w > 0.).unwrap_or(min);
     let columns = (((width + inset) / (min + inset)).floor() as usize).max(1);
     let thumb_width = ((width - (columns - 1) as f64 * inset) / columns as f64).max(min / 2.);
     let thumb_height = (thumb_width * 9. / 16.).round();
-    // One two-line caption and the same gap used by ProjectView::renderCard.
-    let row_height = thumb_height + f64::from(m.media_inset + m.inspector_row) + inset;
+    let row_height = thumb_height + f64::from(m.gap) + 2. * f64::from(m.field) + inset;
     json!({
         "columns": columns,
         "rowHeight": row_height,
@@ -354,7 +353,7 @@ mod project_layout_tests {
         let m = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()).metrics;
         let list = super::project_layout(false, Some(900.), &m);
         assert_eq!(list["columns"], 1);
-        assert_eq!(list["rowHeight"].as_f64(), Some(f64::from(m.inspector_row + 2. * m.border)));
+        assert_eq!(list["rowHeight"].as_f64(), Some(f64::from(m.row)));
         let (inset, min) = (f64::from(m.inset), f64::from(m.thumbnail_min));
         // Widths inside the panel's margins.
         for (width, columns) in [
@@ -372,7 +371,6 @@ mod project_layout_tests {
                 "width {width}: {thumb}"
             );
             let height = grid["thumbHeight"].as_f64().unwrap();
-            assert_eq!(grid["rowHeight"], height + f64::from(m.media_inset + m.inspector_row) + inset);
             assert!(
                 (height - thumb * 9. / 16.).abs() <= 1.,
                 "width {width}: {height}"

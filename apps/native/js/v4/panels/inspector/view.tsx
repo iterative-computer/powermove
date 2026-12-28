@@ -11,20 +11,15 @@ import {
   EmptyState,
   GradientBar,
   InspectorRow as KitRow,
-  PropertyFields,
-  keyframeSymbol,
   NumberField,
+  PopoverAnchor,
   PopUpButton,
   SegmentedControl,
-  Slider,
   TextField,
   ToolbarItem,
   TreeItem,
   Column,
   Columns,
-  Cut,
-  Section as RuledSection,
-  type Mark,
   token,
 } from "../../src/components";
 import type { SurfaceProps } from "../../src/jsx-runtime";
@@ -57,6 +52,7 @@ import {
   type Line,
   type Part,
   type Power,
+  type Prefix,
   type LineAction,
   type Slot,
 } from "./layout";
@@ -116,6 +112,13 @@ const InspectorRow = (props: Parameters<typeof KitRow>[0]) => (
 const glyph = { symbolSize: token("metrics.symbol_inline") };
 /** A colour's opacity, at the end of its well. */
 const percentField = { flexGrow: 0, width: token("metrics.percent_field") };
+/** Parts two values in one well. */
+const cut = {
+  width: token("metrics.border"),
+  height: token("metrics.field"),
+  flexShrink: 0,
+  background: token("colors.separator"),
+};
 /** One of the icons that share a well equally. */
 const share = {
   ...glyph,
@@ -229,9 +232,10 @@ function Action(props: {
   style?: SurfaceProps["style"];
   onFocus?: SurfaceProps["onFocus"];
   onBlur?: SurfaceProps["onBlur"];
+  onPointerEnter?: SurfaceProps["onPointerEnter"];
+  onPointerLeave?: SurfaceProps["onPointerLeave"];
   /** It opens a menu: VoiceOver says so, and the menu hangs from it. */
   menu?: boolean;
-  "aria-haspopup"?: "dialog";
   /** Shown only while the pointer is over its well or heading. */
   hover?: boolean;
 }) {
@@ -247,7 +251,7 @@ function Action(props: {
           (props.id === "inspector:add-effect"
             ? "wand.and.rays"
             : props.id.startsWith("key:")
-              ? "stopwatch"
+              ? "diamond"
               : ""),
       }}
       title={tooltip ?? props.label}
@@ -270,11 +274,8 @@ const alignments = {
 function AlignActions({
   way,
   session,
-  bare,
 }: {
   way: "x" | "y";
-  /** In a heading: the icons alone, with no well around them. */
-  bare?: boolean;
   session: InspectorSession;
 }) {
   const [focused, setFocused] = useState(0);
@@ -284,7 +285,6 @@ function AlignActions({
   const buttons = alignments[way];
   return (
     <ActionWell
-      bare={bare}
       label={way === "x" ? "Align Across" : "Align Down"}
       focusRequest={focusRequest}
       preventDefault={{ keydown: ["ArrowLeft", "ArrowRight"] }}
@@ -305,7 +305,7 @@ function AlignActions({
           label={button.label}
           tooltip={`${button.label}\nAnchor points · ${target.count === 1 ? "To composition" : "To selection"}`}
           symbol={button.symbol}
-          style={bare ? { ...glyph, symbolSize: token("metrics.symbol_panel"), color: token("colors.secondary") } : share}
+          style={share}
           disabled={target.first.locked && target.count === 1}
           tabIndex={focused === index ? 0 : -1}
           onActivate={() =>
@@ -337,6 +337,97 @@ function DistributeActions({ session }: { session: InspectorSession }) {
     </ActionWell>
   );
 }
+const anchorLabels = [
+  ["Top Left", "Top Center", "Top Right"],
+  ["Middle Left", "Center", "Middle Right"],
+  ["Bottom Left", "Bottom Center", "Bottom Right"],
+];
+const anchorSteps = [0, 1, 2] as const;
+
+function AnchorPicker({
+  axis,
+  session,
+  disabled,
+}: {
+  key: string;
+  axis: number;
+  session: InspectorSession;
+  disabled: boolean;
+}) {
+  const [anchor, setAnchor] = useState<number>();
+  const [hovered, setHovered] = useState<string>();
+  const close = () => {
+    setAnchor(undefined);
+    setHovered(undefined);
+  };
+  return (
+    <>
+      <Action
+        id={`anchor-presets:${axis}`}
+        label="Quick Set Anchor Point"
+        symbol="scope"
+        disabled={disabled}
+        active={anchor !== undefined}
+        style={{ symbolSize: token("metrics.symbol_inline") }}
+        onActivate={(event) =>
+          anchor === undefined ? setAnchor(event.currentTarget) : close()
+        }
+      />
+      {anchor !== undefined && !disabled && (
+        <PopoverAnchor
+          id="anchor-grid"
+          label="Set Anchor Point"
+          anchor={anchor}
+          open
+          onClose={close}
+          focusRequest="anchor-preset:1:1"
+          style={{
+            ...column,
+            width: token("metrics.label_column"),
+            height: token("metrics.label_column"),
+            padding: token("space.xs"),
+            gap: 0,
+          }}
+        >
+          {anchorSteps.map((y) => (
+            <div key={y} style={{ ...horizontal, flexGrow: 1 }}>
+              {anchorSteps.map((x) => {
+                const id = `anchor-preset:${x}:${y}`;
+                const label = anchorLabels[y][x];
+                return (
+                  <Action
+                    key={id}
+                    id={id}
+                    label={label}
+                    symbol={hovered === id ? "square.fill" : "square"}
+                    style={{
+                      flexGrow: 1,
+                      height: "100%",
+                      symbolSize: token("metrics.symbol_inline"),
+                      color: token("colors.accent_text"),
+                    }}
+                    onPointerEnter={() => setHovered(id)}
+                    onPointerLeave={() => setHovered(undefined)}
+                    onActivate={() => {
+                      close();
+                      session.send({
+                        type: "anchor-preset",
+                        row: "anchor",
+                        x,
+                        y,
+                      });
+                    }}
+                  />
+                );
+              })}
+            </div>
+          ))}
+        </PopoverAnchor>
+      )}
+    </>
+  );
+}
+
 function Field({
   row,
   session,
@@ -351,6 +442,7 @@ function Field({
 }) {
   const control = row.control;
   const blocked = !!row.disabled || !!row.locked;
+  const target = session.inspect().target;
   const disabled = (binding: Binding, local?: boolean) =>
     blocked || local || !session.ready(binding.handle);
   const fields =
@@ -362,6 +454,14 @@ function Field({
   if (fields)
     return (
       <>
+        {row.id === "anchor" && fields.length >= 2 && target.kind === "layers" && (
+          <AnchorPicker
+            key={target.key}
+            axis={only ?? 0}
+            session={session}
+            disabled={blocked}
+          />
+        )}
         {fields.map((axis, index) =>
           only !== undefined && index !== only ? null : (
             <NumberField
@@ -375,8 +475,7 @@ function Field({
               unit={axis.unit}
               // Beside its mark, pixels go undrawn.
               quietUnit={only !== undefined && axis.unit === "px"}
-              // The one field beside Rotation needs no angle mark.
-              prefix={only === undefined || row.id === "rotation" ? undefined : prefixOf(row, index)}
+              prefix={only === undefined || row.id === "anchor" ? undefined : prefixOf(row, index)}
               step={axis.step}
               precision={axis.precision}
               min={axis.min}
@@ -510,7 +609,7 @@ function Field({
             <>
               {/* On the colour's side, so the opacity keeps its place. */}
               <KeyframeMark row={row} session={session} />
-              <Cut />
+              <div style={cut} />
               <NumberField
                 id={`opacity:${row.id}`}
                 label={`${row.label} Opacity`}
@@ -594,17 +693,25 @@ function KeyframeMark({
       value={keyValue}
       disabled={disabled}
       hover={!compact && state === "static"}
-      symbol={keyframeSymbol(state === "key-at-playhead")}
+      // One small mark whose shape says the state, as the timeline's:
+      // outline = static, half = animated, filled = key at playhead.
+      symbol={
+        state === "key-at-playhead"
+          ? "diamond.fill"
+          : state === "animated"
+            ? "diamond.lefthalf.filled"
+            : "diamond"
+      }
       style={{
         ...(compact
           ? {
               flexShrink: 0,
-              minWidth: token("metrics.hit"),
-              width: token("metrics.hit"),
+              minWidth: token("metrics.symbol_inline"),
+              width: token("metrics.symbol_inline"),
             }
           : {}),
-        symbolSize: token("metrics.symbol_panel"),
-        color: token(state === "static" ? "colors.secondary" : "colors.accent_text"),
+        symbolSize: token("metrics.symbol_inline"),
+        color: token(state === "static" ? "colors.muted" : "colors.accent"),
       }}
       // Option-click adds (or edits) an expression, as Option-click
       // on After Effects' stopwatch does (PM-502).
@@ -735,14 +842,15 @@ function Well({
   );
 }
 /** Several small actions sharing one well. */
-function ActionWell({ bare, ...props }: SurfaceProps & { label: string; bare?: boolean }) {
+function ActionWell(props: SurfaceProps & { label: string }) {
   return (
     <div
       role="group"
       {...props}
       style={{
         ...horizontal,
-        ...(bare ? { flexShrink: 0 } : { ...well, flexGrow: 1 }),
+        ...well,
+        flexGrow: 1,
         height: token("metrics.field"),
       }}
     />
@@ -1107,57 +1215,12 @@ function Property({
 }) {
   const disabled = !!row.locked || !!row.disabled;
   const axes = axesOf(row);
-  const target = session.inspect().target;
-  // One persistent diamond keys the vector. Keep the axis fields and their
-  // bindings independent, with the link action beside Scale.
-  if (
-    !partTransform &&
-    [
-      "anchor",
-      "position",
-      "scale",
-      "rotation",
-      "rotation3d",
-      "opacity",
-    ].includes(row.id) &&
-    axes.length > 0 &&
-    axes.length <= 2
-  ) {
-    return (
-      <div
-        id={`row:${row.id}`}
-        onPointerDown={(event) => requestRowMenu(event, row, session)}
-      >
-        <PropertyFields
-          label={row.label}
-          leading={<KeyframeMark row={row} session={session} compact />}
-          trailing={
-            row.id === "scale" && row.linked !== undefined ? (
-              <ToolAction tool={{ link: row }} session={session} />
-            ) : undefined
-          }
-          fields={row.id === "opacity" && axes[0] && !axes[0].mixed ? [
-            <Slider id="opacity-slider" label="Adjust opacity"
-              binding={axes[0].binding.handle} value={axes[0].value}
-              min={axes[0].min ?? 0} max={axes[0].max ?? 100} step={axes[0].step ?? 1}
-              disabled={disabled || !!axes[0].disabled} unit="%"
-              style={{flexGrow:1,flexShrink:1,width:token("metrics.hit")}} />,
-            <Field row={row} session={session} />,
-          ] : axes.map((_, index) => (
-            <Field row={row} axis={index} session={session} />
-          ))}
-        />
-        <RowDetail row={row} session={session} />
-      </div>
-    );
-  }
   // Several axes take the whole line, under their name.
   if (axes.length > 1)
     return (
       <GridLine
         line={{
           name: row.label,
-          action: row.id === "scale" && row.linked !== undefined ? { link: row } : undefined,
           slots: axes.map((_, axis) => ({ row, axis })),
         }}
         session={session}
@@ -2514,22 +2577,15 @@ function TextAnimatorGroup({
   animator,
   session,
   locked,
-  newest,
 }: {
-  newest: boolean;
   animator: TextAnimator;
   session: InspectorSession;
   locked: boolean;
   key?: string;
 }) {
-  const [open, setOpen] = useState(newest);
+  const [open, setOpen] = useState(true);
   const [more, setMore] = useState(false);
-  const [values, setValues] = useState(false);
-  useLayoutEffect(() => { setOpen(newest); }, [newest]);
   const { id, rows } = animator;
-  const starts = rows.filter(row => ["opacity", "x", "y", "rotation", "scale", "blur", "tracking"].some(
-    field => row.id === "ta." + id + "." + field
-  ));
   const easing = rows.find((row) => row.id === `animator.${id}.easing`);
   const coordinates = ["bezierX1", "bezierY1", "bezierX2", "bezierY2"]
     .map((key) => rows.find((row) => row.id === `ta.${id}.${key}`))
@@ -2553,7 +2609,7 @@ function TextAnimatorGroup({
       (showSpring && spring.some((item) => item === row)) ||
       row.id === `animator.${id}.order` ||
       row.id === `ta.${id}.amount` ||
-      row.id === "animator." + id + ".direction",
+      row.id === `ta.${id}.delay`,
   );
   const detail = extras.some(
     (row) =>
@@ -2601,7 +2657,7 @@ function TextAnimatorGroup({
       }
     >
       {rows.map((row) => {
-        if (extras.includes(row) || coordinates.includes(row) || starts.includes(row)) return null;
+        if (extras.includes(row) || coordinates.includes(row)) return null;
         if (showSpring && row === easing)
           return (
             <Fragment key={row.id}>
@@ -2625,14 +2681,9 @@ function TextAnimatorGroup({
           <Property key={row.id} row={row} session={session} />
         );
       })}
-      {starts.length > 0 && (
-        <AnimatorDisclosure label="Start Values" open={values} onChange={setValues}>
-          {starts.map(row => <Property key={row.id} row={row} session={session} />)}
-        </AnimatorDisclosure>
-      )}
       {extras.length > 0 && (
         <AnimatorDisclosure
-          label={detail ? "Advanced · Animated" : "Advanced"}
+          label={detail ? "More options · Animated" : "More options"}
           open={more}
           onChange={setMore}
         >
@@ -2874,7 +2925,7 @@ function ToolDefaultsSection({
     key: string,
     label: string,
     value: number,
-    prefix: Mark,
+    prefix: Prefix,
     set: (value: number) => void,
     range: {
       min?: number;
@@ -2935,7 +2986,7 @@ function ToolDefaultsSection({
         />
         {seen ? (
           <>
-            <Cut />
+            <div style={cut} />
             <NumberField
               id={`opacity:tool.${key}`}
               label={`${label} Opacity`}
@@ -3233,7 +3284,7 @@ function InspectorSectionSlotView({
       style={column}
     >
       {entry.title || entry.rows?.length || entry.text ? (
-        <RuledSection
+        <DisclosureGroup
           id={`section:slot:${entry.id}`}
           label={label}
           open={!collapsed}
@@ -3254,7 +3305,7 @@ function InspectorSectionSlotView({
               {entry.text}
             </text>
           ) : null}
-        </RuledSection>
+        </DisclosureGroup>
       ) : null}
     </div>
   );
@@ -3394,15 +3445,13 @@ export function InspectorPanel({
   key?: string;
 }) {
   const [, refresh] = useState(0);
-  // A layer without text animators keeps their section folded until asked.
-  const [unopened, setUnopened] = useState(true);
+  // Parts cut out of a model's section (Fill, Stroke) fold here.
+  const [folded, setFolded] = useState<Record<string, boolean>>({});
   useLayoutEffect(
     () => session.subscribe(() => refresh((value) => value + 1)),
     [session],
   );
   const snapshot = session.inspect();
-  // Parts cut out of a model's section (Fill, Stroke) keep their own folds.
-  const folded = snapshot.folds ?? {};
   const target = snapshot.target;
   const toolState = session.toolState();
   const allSectionSlots = (() => {
@@ -3426,28 +3475,6 @@ export function InspectorPanel({
       ? target.count
       : 0,
   );
-  // Keep the newest animator in reach when adding from a scrolled timeline.
-  if (target.kind === "layers" && target.first.type === "text") {
-    const priority = (part: Part) => ["transform", "content", "animators"].indexOf(part.id);
-    const rank = (part: Part) => priority(part) < 0 ? 3 : priority(part);
-    parts.sort((a,b) => rank(a) - rank(b));
-    const character = parts.find(part => part.id === "content");
-    if (character) {
-      character.title = "Character";
-      // Keep secondary alignment, flip and skew tools available below the
-      // five primary rows without displacing Character or Text Animators.
-      const transform = parts.find(part => part.id === "transform");
-      const appearance = parts.find(part => part.id === "appearance");
-      if (transform && appearance && transform.lines.some(line => "labelled" in line)) {
-        const secondary = transform.lines.filter(line => "slots" in line &&
-          line.slots.some(slot => "flips" in slot || "align" in slot || "distribute" in slot));
-        transform.lines = transform.lines.filter(line => !secondary.includes(line));
-        appearance.lines.unshift(...secondary);
-      }
-    }
-  }
-  const animations = parts.findIndex(part => part.section?.animators?.length);
-  if (animations > 0) parts.unshift(...parts.splice(animations, 1));
   const sectionIds = new Set(parts.flatMap(({ section }) => section?.id ?? []));
   // An extension's rows stand after the last part of the section they name.
   const closes = (part: Part, index: number) => {
@@ -3479,12 +3506,6 @@ export function InspectorPanel({
       : "";
     return !sectionIds.has(suffix);
   });
-  const last = parts.at(-1);
-  // The panel ends on a heading with nothing open under it.
-  const ends =
-    target.kind === "layers" && !!last && !trailingSlots.length &&
-    !allSectionSlots.some(({ slot }) => slot === `inspector.section:${last.section?.id}`) &&
-    (empty(last) || !!(last.section ? last.section.collapsed : folded[last.id]));
   const cameraNamedForType =
     target.kind === "layers" &&
     target.count === 1 &&
@@ -3570,6 +3591,63 @@ export function InspectorPanel({
         {renderSlots("inspector.section:tool-defaults")}
         {target.kind === "layers" ? (
           <>
+            <div
+              role="heading"
+              label={
+                target.count > 1
+                  ? `${target.count} layers selected`
+                  : cameraNamedForType
+                    ? `${target.first.name} layer`
+                    : `${target.first.name}, ${target.first.typeLabel.toLowerCase().replace(/\b3d\b/g, "3D")} layer`
+              }
+              style={{
+                ...horizontal,
+                gap: token("metrics.inner_radius"),
+                height: token("metrics.row"),
+                minHeight: token("metrics.row"),
+                // Clear of the header's rule.
+                marginTop: token("metrics.pill_inset"),
+                paddingLeft: token("metrics.inset"),
+                paddingRight: token("metrics.inset"),
+              }}
+            >
+              <text
+                title={target.first.name}
+                style={{
+                  color: token("colors.text"),
+                  fontSize: token("typography.label"),
+                  fontWeight: token("typography.semibold_weight"),
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {target.count > 1
+                  ? `${target.count} Layers`
+                  : target.first.name}
+              </text>
+              {cameraNamedForType ? null : (
+                <text
+                  style={{
+                    color: token("colors.muted"),
+                    fontSize: token("typography.label"),
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {`· ${target.count > 1 ? (target.sharedType ?? "Mixed") : target.first.typeLabel}`}
+                </text>
+              )}
+              {target.first.locked ? (
+                <text
+                  attr={{ symbol: "lock" }}
+                  title="Locked layers can’t be edited."
+                  style={{
+                    color: token("colors.muted"),
+                    symbolSize: token("metrics.symbol_inline"),
+                  }}
+                />
+              ) : null}
+            </div>
             {target.count === 1 && target.first.error ? (
               <div
                 role="status"
@@ -3612,29 +3690,17 @@ export function InspectorPanel({
             collapsed: !!folded[part.id],
             rows: [],
           };
-          const animators = section.id === "animators" && empty(part);
           const quiet =
             section.id === "effects" && effects
               ? effects.controller.snapshot().effectCount === 0
-              : empty(part) && !animators;
+              : empty(part);
           const after = closes(part, index);
-          const character = part.title === "Character" && section.collapsed;
-          const kept = (id: string) => character
-            ? snapshot.sections.flatMap(({ rows }) => rows).find(row => row.id === id)?.control
-            : undefined;
-          const face = kept("content.font");
-          const weight = kept("content.weight");
-          const ink = kept("content.color");
-          const weightName = weight && "options" in weight && !weight.mixed
-            ? weight.options.map((o) => typeof o === "string" ? { v: o, label: o } : o)
-                .find((o) => o.v === weight.value)?.label
-            : undefined;
           return (
             <Fragment key={part.id}>
               <DisclosureGroup
                 id={`section:${part.id}`}
                 label={part.title}
-                open={quiet || (!section.collapsed && !(animators && unopened))}
+                open={quiet || !section.collapsed}
                 inert={quiet}
                 ruled
                 style={
@@ -3644,49 +3710,18 @@ export function InspectorPanel({
                       ? { background: token("colors.selected_fill") }
                       : undefined
                 }
-                alwaysShowChevron
                 headingStyle={headingStyle(quiet)}
                 onChange={(open) =>
-                  animators && unopened
-                    ? (setUnopened(false),
-                      section.collapsed &&
-                        session.send({ type: "collapse", section: section.id, collapsed: false }))
-                    : part.section
+                  part.section
                     ? session.send({
                         type: "collapse",
                         section: section.id,
                         collapsed: !open,
                       })
-                    : session.send({
-                        type: "collapse",
-                        section: `part:${part.id}`,
-                        collapsed: !open,
-                      })
+                    : setFolded((was) => ({ ...was, [part.id]: !open }))
                 }
                 accessory={
-                  part.alignAcross ? (
-                    <div style={{ ...horizontal, gap: token("space.hair") }}>
-                      <AlignActions way="x" session={session} bare />
-                      {section.id === "transform" ? (
-                        <>
-                          <div role="presentation" style={{ width: token("metrics.border"), height: token("space.xl"), marginLeft: token("space.hair"), background: token("colors.separator") }} />
-                          <Action
-                            id="section-action:transform:reset"
-                            label="Reset Transform"
-                            symbol="arrow.clockwise"
-                            disabled={locked}
-                            style={{ symbolSize: token("metrics.symbol_panel"), color: token("colors.secondary") }}
-                            onActivate={() =>
-                              session.send({ type: "section-action", section: section.id, action: "reset-transform" })
-                            }
-                          />
-                        </>
-                      ) : null}
-                      {part.actions.map((action) =>
-                        sectionAction(section, action, part.actions.length > 1),
-                      )}
-                    </div>
-                  ) : section.vectorPathChoices ? (
+                  section.vectorPathChoices ? (
                     <Action
                       id="vector:choose-path"
                       label="Choose Path"
@@ -3810,16 +3845,6 @@ export function InspectorPanel({
                         <Eye row={part.eye} name="Layer" session={session} />
                       ) : null}
                     </div>
-                  ) : face?.kind === "font" && typeof face.value === "string" && !part.actions.length ? (
-                    <div style={{ ...horizontal, gap: token("metrics.gap") }}>
-                      <text style={{ ...caption, maxWidth: token("metrics.value_column"), overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {[face.value, weightName].filter(Boolean).join(" ")}
-                      </text>
-                      {ink?.kind === "colour" && typeof ink.value === "string" ? (
-                        <div role="presentation" metadata={{ materialSwatch: ink.value }}
-                          style={{ width: token("metrics.symbol_panel"), height: token("metrics.symbol_panel"), flexShrink: 0, borderRadius: token("radius.xs") }} />
-                      ) : null}
-                    </div>
                   ) : part.actions.length ? (
                     <div
                       style={{ ...horizontal, gap: token("metrics.border") }}
@@ -3831,11 +3856,6 @@ export function InspectorPanel({
                   ) : undefined
                 }
               >
-                {animators ? (
-                  <text role="status" style={{ ...caption, ...vectorInset, whiteSpace: "normal" }}>
-                    Press + to animate this text by character, word or line.
-                  </text>
-                ) : null}
                 {section.id === "smart-controls" && !part.lines.length ? (
                   <text role="status" style={{ ...caption, ...vectorInset }}>
                     Right-click a child layer’s property to add it here.
@@ -3871,9 +3891,8 @@ export function InspectorPanel({
                     session={session}
                   />
                 ) : null}
-                {section.animators?.slice().reverse().map((animator, i) => (
+                {section.animators?.map((animator) => (
                   <TextAnimatorGroup
-                    newest={i === 0}
                     key={`${target.kind === "layers" ? target.key : ""}:${animator.id}`}
                     animator={animator}
                     session={session}
@@ -4039,7 +4058,7 @@ export function InspectorPanel({
         data-pm-slot="header"
         style={{
           ...horizontal,
-          gap: token("metrics.gap"),
+          justifyContent: "space-between",
           height: token("metrics.header"),
           paddingLeft: token("metrics.inset"),
           paddingRight: token("metrics.inset"),
@@ -4054,72 +4073,6 @@ export function InspectorPanel({
         >
           Properties
         </text>
-        {target.kind === "layers" ? (
-          <div
-            role="heading"
-            label={
-              target.count > 1
-                ? `${target.count} layers selected`
-                : cameraNamedForType
-                  ? `${target.first.name} layer`
-                  : `${target.first.name}, ${target.first.typeLabel.toLowerCase().replace(/\b3d\b/g, "3D")} layer`
-            }
-            style={{
-              ...horizontal,
-              gap: token("metrics.gap"),
-              flexGrow: 1,
-              flexShrink: 1,
-              minWidth: 0,
-              overflow: "hidden",
-            }}
-          >
-            <div
-              style={{
-                width: token("metrics.border"),
-                height: token("space.xl"),
-                background: token("colors.separator"),
-              }}
-            />
-            <text
-              id="inspector:layer-icon"
-              attr={{ symbol: target.count > 1 ? "square.stack" :
-                target.first.type === "text" ? "textformat" :
-                target.first.audio ? "waveform" :
-                target.first.type === "image" ? "photo" :
-                target.first.type === "video" ? "film" : "square.on.square" }}
-              title={target.first.typeLabel}
-              style={{
-                color: token("colors.channel_blue"),
-                symbolSize: token("metrics.symbol_panel"),
-                flexShrink: 0,
-              }}
-            />
-            <text
-              title={target.first.name}
-              style={{
-                color: token("colors.text"),
-                fontSize: token("typography.body"),
-                flexShrink: 1,
-                minWidth: 0,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {target.count > 1 ? `${target.count} Layers` : target.first.name}
-            </text>
-            {target.first.locked ? (
-              <text
-                attr={{ symbol: "lock" }}
-                title="Locked layers can’t be edited."
-                style={{
-                  color: token("colors.muted"),
-                  symbolSize: token("metrics.symbol_inline"),
-                }}
-              />
-            ) : null}
-          </div>
-        ) : null}
         {!effects && target.kind === "layers" && target.first.acceptsEffects ? (
           <Action
             id="inspector:add-effect"
@@ -4142,8 +4095,7 @@ export function InspectorPanel({
         state={{ drop: drop && canDrop }}
         style={{
           ...column,
-          // Closed, the last heading ends the panel: no strip under it.
-          ...(ends ? {} : { paddingBottom: token("metrics.inset") }),
+          paddingBottom: token("metrics.inset"),
           ...(drop && canDrop
             ? { background: token("colors.accent_wash") }
             : {}),
