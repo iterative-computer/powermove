@@ -377,10 +377,8 @@ pub fn init(cx: &mut App) {
 /// The app came to the front, or a project opened.
 pub fn look_at_all(cx: &mut App) {
     let editors = crate::entry::editors(cx);
-    // Home has the projects, invites and notices of others.
-    if editors.iter().any(|editor| editor.read(cx).home) {
-        crate::collab::refresh_if_old(cx);
-    }
+    // The projects, invites and notices of others: Home shows them, or will.
+    crate::collab::refresh_if_old(cx);
     if editors.iter().any(|editor| editor.read(cx).shows_cloud_page()) {
         crate::collab::settings::refresh_if_old(cx);
     }

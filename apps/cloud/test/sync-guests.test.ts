@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { sql } from 'drizzle-orm';
 import { sha256Hex } from '@powermove/registry/git';
 import { rowsOf } from '../src/db/list';
-import { projectGuests, projects, subscriptions } from '../src/db/schema';
+import { projectGuests, projects, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
 import { runGc } from '../src/gc';
 import type { Data } from '../src/db/client';
 import { withData } from './db';
@@ -158,6 +158,35 @@ test('only an owner starts the history again; the old one can’t be read or com
   await days(2);
   expect(await held()).toBe(0);
   expect(await reads(s.guest, s.film, root.tree)).toBe(true);
+}));
+
+test('a project that moves to another workspace takes its history and footage along', () => withData(async (data) => {
+  const s = await studio(data), clip = bytesOf('a clip'), sha = await sha256Hex(clip);
+  await s.owner.ask('POST', `/v2/projects/${s.film}/media`, await mediaForm([clip]));
+  const one = await commitOf({ 'assets/a.json': JSON.stringify({ kind: 'asset', id: 'a', sha256: sha }) });
+  await pushed(s.owner, s.film, null, one);
+  const [to] = await data.db.insert(workspaces).values({ name: 'Next' }).returning();
+  await data.db.insert(workspaceMembers).values([{ workspaceId: to!.id, userId: s.owner.id, role: 'owner' }, { workspaceId: to!.id, userId: s.stranger.id, role: 'member' }]);
+  await data.db.insert(subscriptions).values({ id: 'sub2', userId: s.owner.id, workspaceId: to!.id, stripeCustomerId: 'cus2', stripePriceId: 'price', plan: 'aero', status: 'active', currentPeriodStart: new Date(Date.now() - 86_400_000), currentPeriodEnd: new Date(Date.now() + 86_400_000 * 90), stripeUpdatedAt: new Date() });
+  const used = async (workspace: string) => (await s.owner.ask('GET', `/v2/workspaces/${workspace}/storage`)).body.used, had = await used(s.workspace);
+  expect(had).toBeGreaterThan(clip.length);
+  expect((await s.owner.ask('POST', `/v2/projects/${s.film}/move`, { workspaceId: to!.id })).status).toBe(200);
+  expect(await used(to!.id)).toBe(had);
+  // What nothing in the old one uses goes from there, and from nowhere else.
+  for (let n = 0; n < 2; n++) {
+    for (const [table, column] of [['workspace_objects', 'dropped_at'], ['workspace_media', 'removed_at'], ['objects', 'last_seen_at'], ['media_blobs', 'last_seen_at']]) await data.db.execute(sql.raw(`update ${table} set ${column} = ${column} - interval '31 days' where ${column} is not null`));
+    await runGc(data, s.env);
+  }
+  expect(await used(s.workspace)).toBe(0);
+  for (const who of [s.owner, s.stranger, s.guest]) {
+    expect((await who.ask('GET', `/v2/projects/${s.film}/refs`)).body.workspaceId).toBe(to!.id);
+    expect(await reads(who, s.film, one.tree)).toBe(true);
+    expect((await who.ask('POST', `/v2/projects/${s.film}/downloads`, { media: [sha] })).body.media[0].state).toBe('stored');
+  }
+  expect((await s.member.ask('GET', `/v2/projects/${s.film}/refs`)).status).toBe(404);
+  // And it is worked on there.
+  const two = await commitOf({ 'project.json': '{"a":2}' }, [one.commit]);
+  expect((await pushed(s.stranger, s.film, one.commit, two)).status).toBe(200);
 }));
 
 test('footage only old versions use can be taken out, and put back for 30 days', () => withData(async (data) => {

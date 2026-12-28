@@ -211,6 +211,10 @@ impl Cloud {
     pub fn restore_project(&self, id: &Uuid) -> Result<Project> {
         self.post(&format!("/v2/projects/{id}/restore"), json!({}))
     }
+    /// Has it be `workspace`'s, whose people have it from then on.
+    pub fn move_project(&self, id: &Uuid, workspace: &Uuid) -> Result<Project> {
+        self.post(&format!("/v2/projects/{id}/move"), json!({ "workspaceId": workspace }))
+    }
     pub fn leave_project(&self, id: &Uuid) -> Result<()> {
         self.done("POST", &format!("/v2/projects/{id}/leave"), json!({}), None)
     }

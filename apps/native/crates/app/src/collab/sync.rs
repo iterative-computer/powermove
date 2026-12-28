@@ -280,19 +280,30 @@ enum First {
     /// The plans of this one, first.
     Plans(String),
 }
-/// Asks to share `project` in the workspace it belongs to, `of`; `moves`: in
-/// one it moves to. If that one can't take it, what would.
+/// Who has a project of this workspace.
+fn has_it(of: &Workspace) -> String {
+    match of.members {
+        0 | 1 => "Only you have it, until you invite someone.".to_owned(),
+        _ => format!("Everyone in {} can open it and work on it.", of.name),
+    }
+}
+/// Asks to share `project` in the workspace it belongs to, `of`, or in another
+/// of `all` that can have it; `moves`: in one it moves to.
 fn first_words(project: &str, of: &Workspace, moves: bool, all: &[Workspace]) -> Words<First> {
     let can = |w: &&Workspace| w.hosts && !w.suspended && w.deleted_at.is_none();
-    let everyone = |w: &Workspace| match w.members {
-        0 | 1 => "Only you have it, until you invite someone.".to_owned(),
-        _ => format!("Everyone in {} can open it and work on it.", w.name),
-    };
     let name = &of.name;
+    let pick = |w: &Workspace| Pick { answer: First::Share(w.id.clone()), title: w.name.clone(), note: has_it(w) };
+    let others: Vec<_> = all.iter().filter(|w| w.id != of.id).filter(can).collect();
     if can(&of) {
         let goes = "It goes to the cloud with its files, fonts and extensions, and its history from now on. Undo steps, notes and earlier versions stay on this Mac.";
+        if !others.is_empty() {
+            let mut words = Words::new(format!("Share “{project}”"), goes);
+            words.options = std::iter::once(of).chain(others).map(pick).collect();
+            words.yes = Some(("Share", None));
+            return words;
+        }
         let first = if moves { format!("It moves to {name}. ") } else { String::new() };
-        let mut words = Words::new(format!("Share “{project}” in {name}"), format!("{first}{} {goes}", everyone(of)));
+        let mut words = Words::new(format!("Share “{project}” in {name}"), format!("{first}{} {goes}", has_it(of)));
         words.yes = Some(("Share", Some(First::Share(of.id.clone()))));
         return words;
     }
@@ -303,14 +314,11 @@ fn first_words(project: &str, of: &Workspace, moves: bool, all: &[Workspace]) ->
         (_, None) if owner => format!("It belongs to {name}, which has no plan. Sharing needs one."),
         (_, None) => format!("It belongs to {name}, which has no plan. Ask an owner to choose one."),
     };
-    let others: Vec<_> = all.iter().filter(|w| w.id != of.id).filter(can).collect();
     if !others.is_empty() {
         why += " You can also move it to a workspace that has one:";
     }
     let mut words = Words::new(format!("Share “{project}”"), why);
-    words.options = (others.iter())
-        .map(|w| Pick { answer: First::Share(w.id.clone()), title: w.name.clone(), note: everyone(w) })
-        .collect();
+    words.options = others.iter().copied().map(pick).collect();
     let plans = || First::Plans(of.id.to_string());
     match (others.is_empty(), owner) {
         (true, true) => words.yes = Some(("Show Plans", Some(plans()))),
@@ -323,25 +331,32 @@ fn first_words(project: &str, of: &Workspace, moves: bool, all: &[Workspace]) ->
     words
 }
 /// Asks to move `project` to `workspace`, whose people have it from then on;
-/// `share` once they say yes. False, and nothing is asked, where it can't be.
-pub(crate) fn ask_to_move(project: &str, workspace: &str, at: super::person::At, cx: &mut App, share: impl FnOnce(Uuid, &mut App) + 'static) -> bool {
+/// `go` once they say yes. False where it can't be: nothing is asked of one
+/// that isn't shared yet, and of a `shared` one it is said.
+pub(crate) fn ask_to_move(project: &str, workspace: &str, shared: bool, at: super::person::At, cx: &mut App, go: impl FnOnce(Uuid, &mut App) + 'static) -> bool {
     let all = super::lists(cx).map(|l| l.workspaces.as_slice()).unwrap_or_default();
-    let Some(words) = all.iter().find(|w| w.id.as_str() == workspace).and_then(|to| move_words(project, to)) else {
+    let Some(words) = all.iter().find(|w| w.id.as_str() == workspace).and_then(|to| move_words(project, to, shared)) else {
         return false;
     };
     cx.defer(move |cx| {
         ask_sheet::open(words, &at, cx, move |said, cx| {
             if let Said::Answer(workspace) = said {
-                share(workspace, cx);
+                go(workspace, cx);
             }
         });
     });
     true
 }
-fn move_words(project: &str, to: &Workspace) -> Option<Words<Uuid>> {
+fn move_words(project: &str, to: &Workspace, shared: bool) -> Option<Words<Uuid>> {
+    let title = format!("Move “{project}” to {}", to.name);
     let share = first_words(project, to, false, &[]);
-    let Some((_, Some(First::Share(workspace)))) = share.yes else { return None };
-    let mut words = Words::new(format!("Move “{project}” to {}", to.name), share.text);
+    let Some((_, Some(First::Share(workspace)))) = share.yes else {
+        return shared.then(|| Words::new(title, format!("{} has no plan that lets it have projects in the cloud.", to.name)));
+    };
+    let mut words = Words::new(title, match shared {
+        true => format!("{} Whoever is only in the workspace it leaves can’t open it any more. Guests keep it.", has_it(to)),
+        false => share.text,
+    });
     words.yes = Some(("Move", Some(workspace)));
     Some(words)
 }
@@ -607,7 +622,8 @@ impl Controller {
             return refused("This project can’t be shared yet.", why, &at.window);
         };
         let moves = own.as_deref() != Some(to.id.as_str());
-        let words = first_words(&name, to, moves, &workspaces);
+        // One that was named already is no longer a question.
+        let words = first_words(&name, to, moves, if into.is_some() { &[] } else { &workspaces });
         cx.defer(move |cx| {
             ask_sheet::open(words, &at, cx, move |said, cx| match said {
                 Said::Answer(First::Share(workspace)) => {
@@ -1248,7 +1264,7 @@ mod tests {
         assert_eq!(at(Phase::Preparing, 97_000_000), said("Pushing…", "Getting ready", None));
     }
     #[test]
-    fn a_project_is_shared_where_it_belongs_without_asking_which() {
+    fn a_project_is_shared_where_it_belongs_or_where_the_person_says() {
         let one = |n: u32, name: &str, role: &str, plan: Option<&str>| -> Workspace {
             serde_json::from_value(serde_json::json!({
                 "id": format!("00000000-0000-4000-8000-{n:012}"), "name": name, "default": n == 1, "role": role,
@@ -1258,6 +1274,12 @@ mod tests {
             }))
             .unwrap()
         };
+        let both = [one(1, "Ana’s Workspace", "owner", Some("aero")), one(2, "Studio", "member", Some("aero"))];
+        // Two can have it: its own is on, and each says who is in it.
+        let words = first_words("Launch Film", &both[1], false, &both);
+        assert_eq!((words.title.as_str(), words.chosen, words.yes), ("Share “Launch Film”", 0, Some(("Share", None))));
+        assert_eq!(words.options.iter().map(|o| o.answer.clone()).collect::<Vec<_>>(), [1, 0].map(|i: usize| First::Share(both[i].id.clone())));
+        assert!(words.options[0].note.starts_with("Everyone in Studio") && words.options[1].note.starts_with("Only you"));
         let all = [one(1, "Ana’s Workspace", "owner", None), one(2, "Studio", "member", Some("aero"))];
         let words = first_words("Launch Film", &all[1], false, &all);
         assert_eq!((words.title.as_str(), words.options.len()), ("Share “Launch Film” in Studio", 0));
@@ -1265,9 +1287,13 @@ mod tests {
         assert_eq!(words.yes, Some(("Share", Some(First::Share(all[1].id.clone())))));
         assert!(first_words("X", &all[1], true, &all).text.starts_with("It moves to Studio."));
         // Moving it there from Home is sharing it; where that can't be, it isn't asked.
-        let moves = move_words("Launch Film", &all[1]).unwrap();
+        let moves = move_words("Launch Film", &all[1], false).unwrap();
         assert_eq!((moves.title.as_str(), moves.yes), ("Move “Launch Film” to Studio", Some(("Move", Some(all[1].id.clone())))));
-        assert!(moves.text.starts_with("Everyone in Studio can open it") && move_words("X", &all[0]).is_none());
+        assert!(moves.text.starts_with("Everyone in Studio can open it") && move_words("X", &all[0], false).is_none());
+        // One that is shared already goes as it is; no plan there is said.
+        let moves = move_words("Launch Film", &all[1], true).unwrap();
+        assert!(moves.yes == Some(("Move", Some(all[1].id.clone()))) && moves.text.contains("Guests keep it"));
+        assert!(move_words("X", &all[0], true).is_some_and(|words| words.yes.is_none() && words.text.contains("no plan")));
         // Its own has no plan: the plans, or one that has.
         let words = first_words("X", &all[0], false, &all);
         assert!(words.text.contains("Ana’s Workspace, which has no plan"));

@@ -7,6 +7,7 @@ import { user } from '../db/auth-schema';
 import { projectGuests, projects, publishers, workspaceMembers } from '../db/schema';
 import type { Env } from '../env';
 import { closeInvitesFor, sentInvites } from '../invites';
+import { moveProject } from '../moving';
 import { guestsOf, limited, membersOf, named, ownersOf, personColumns, record, stillHeld, tell, toPerson, within } from '../people';
 import { projectDto, sharedWith, withDocument } from '../projects';
 import { V2Error } from '../v2-error';
@@ -116,6 +117,11 @@ export const projectRoutes = new Hono<Env>()
       await tell(tx, [...await membersOf(tx, row.workspaceId), ...await guestsOf(tx, id)], 'project_restored', { project, person: await named(tx, caller.userId) }, caller.userId);
       await record(tx, row.workspaceId, caller.userId, 'project_restored', { project });
     });
+    return c.json(await projectDto(c.var.data.db, caller, id));
+  })
+  .post('/:projectId/move', async (c) => {
+    const caller = callerOf(c), id = idOf(c), { workspaceId } = await bodyOf(c, Projects.Move.Req.shape.body);
+    await c.var.data.tx((tx) => moveProject(tx, caller, id, workspaceId));
     return c.json(await projectDto(c.var.data.db, caller, id));
   })
   .post('/:projectId/leave', async (c) => {

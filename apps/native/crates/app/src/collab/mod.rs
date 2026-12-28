@@ -267,6 +267,10 @@ pub fn refresh_if_old(cx: &mut App) {
         refresh(cx);
     }
 }
+#[cfg(test)]
+pub fn read_long_ago(cx: &mut App) {
+    cx.global_mut::<Collab>().read_at = Instant::now().checked_sub(FRESH * 2);
+}
 /// Reads it all again. Asked for while reading, it reads once more after.
 pub fn refresh(cx: &mut App) {
     let Some(account) = cx.try_global::<Collab>().and_then(|c| c.account.clone()) else {
@@ -449,13 +453,14 @@ pub fn why(error: &Error) -> String {
     };
     let limit = |what: &str| format!("That’s as many {what} as an account or workspace can have.");
     match (refusal.code.as_str(), refusal.reason.as_deref()) {
-        ("no_such_handle", _) => "Nobody has this handle.".into(),
+        ("no_such_handle", _) => "Nobody has this handle. Try their email address.".into(),
         ("already_in", _) => "They’re already here.".into(),
         ("last_owner", _) => "A workspace needs an owner. Make someone else an owner first.".into(),
         ("last_workspace", _) => LAST.into(),
         ("has_members", _) => "Aerolite is for one person, and others are in this workspace or invited to it.".into(),
         ("invite_closed", _) => "This invite isn’t open any more. Ask for a new one.".into(),
         ("project_exists", _) => "This project was shared again since. Open that one.".into(),
+        ("has_extensions", _) => "It uses extensions that belong to the workspace it’s in. Duplicate it, and share the copy there.".into(),
         ("bad_code", _) => "That code isn’t right, or it’s too old. Ask for a new one.".into(),
         ("in_use", _) => "A project still uses this.".into(),
         ("not_cardholder", _) => "Another owner’s card pays for this workspace, so only they can change that.".into(),

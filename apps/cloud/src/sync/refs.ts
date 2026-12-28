@@ -136,7 +136,7 @@ export async function refState(db: Db, access: ProjectAccess, userId: string, br
   const guests = await guestsOn(db, access, held.map(({ tree }) => tree)), versions = new Map(rowsOf<KnownRow & { id: string; tree: string }>(await db.execute(sql`select v.id, v.tree, ${knownTo(access, sql`v.by`)} as known, ${stampColumns(sql`v.by`, sql`v.role`, sql`v.at`)}
     from project_versions v where v.project_id = ${access.projectId}::uuid and v.tree in ${list(held.map(({ tree }) => tree))}`)).map((row) => [`${row.id} ${row.tree}`, row]));
   return {
-    as: access.as, proxiesOnly: await takesOnlyProxies(db, access.workspaceId),
+    as: access.as, workspaceId: access.workspaceId, proxiesOnly: await takesOnlyProxies(db, access.workspaceId),
     project, main: at(null), branches: read.flatMap(({ id, name, madeBy, ref }) => id === null ? [] : [{ id, name, madeBy: stampOf(madeBy, madeBy.known), ...ref }]), names: await namesOf(db, access, userId),
     extensions: extensions.map((row) => ({ id: row.id, extensionId: row.extension_id, commit: row.commit, tree: row.tree, by: stampOf(row, row.known), waiting: row.waiting })),
     held: held.flatMap(({ id, extensionId, tree, held: hold }) => {

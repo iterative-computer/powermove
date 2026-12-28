@@ -300,6 +300,25 @@ fn a_project_only_on_this_mac_is_shared_from_its_card() {
         assert_eq!(shares(v, None), [(1, true); 2]);
         // Who has one that is shared, instead.
         assert_eq!(shares(v, Some("c1")), [(1, false); 2]);
+        // And its owner can move it, here or not.
+        use crate::library_surface::places::{Place, Scope, Shared};
+        let one = Shared {
+            id: "c1".into(), name: "Film".into(), place: Place::In("own".into()), workspace: "Mine".into(),
+            owner: true, updated_ms: 0, deleted_ms: None,
+        };
+        let workspaces = vec![("own".into(), "Mine".into()), ("studio".into(), "Studio".into())];
+        let scope = Scope { place: Place::In("own".into()), workspaces, shared: vec![one], ..Default::default() };
+        v.controller.query.scope = Some(Arc::new(scope.clone()));
+        let mut here = v.controller.rows.iter().find(|r| r.id == "first").unwrap().clone();
+        here.kept.cloud = Some("c1".into());
+        let there = scope.rows(&Default::default()).remove(0);
+        for (row, brief) in [(&here, false), (&here, true), (&there, false), (&there, true)] {
+            let (options, chosen) = v.row_options(row, brief);
+            assert!(chosen.contains(&Some(RowChoice::Move("studio".into()))) && !chosen.contains(&Some(RowChoice::Move("own".into()))));
+            // The menu's rows and what they do go together, children included.
+            let moves = chosen.iter().position(|c| *c == Some(RowChoice::Move("studio".into()))).unwrap();
+            assert_eq!(crate::v4_native::menu_item(&options, moves).unwrap()["label"], "Studio");
+        }
     });
     cx.update(|_, cx| crate::sharing::init(cx));
     view.update(cx, |v, cx| v.do_with("first", RowChoice::Share, cx));

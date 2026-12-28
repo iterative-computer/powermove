@@ -127,13 +127,14 @@ impl Scope {
     pub fn shares(&self, row: &Row) -> bool {
         !row.trashed && row.kept.cloud.is_none() && absent(&row.id).is_none()
     }
-    /// The workspaces a project on this Mac can be moved to: any other, while
-    /// it isn't shared.
+    /// The workspaces a project can be moved to: any other. One that is
+    /// shared is its owner's to move.
     pub fn moves(&self, row: &Row) -> Vec<(String, String)> {
-        if !self.shares(row) {
-            return vec![];
-        }
-        let now = self.workspace_of(row.kept.workspace.as_deref());
+        let now = match self.shared_of(row) {
+            Some(Shared { place: Place::In(id), owner: true, deleted_ms: None, .. }) if !row.trashed => Some(id.as_str()),
+            None if self.shares(row) => self.workspace_of(row.kept.workspace.as_deref()),
+            _ => return vec![],
+        };
         self.workspaces.iter().filter(|(id, _)| Some(id.as_str()) != now).cloned().collect()
     }
     fn shared_of(&self, row: &Row) -> Option<&Shared> {
@@ -332,11 +333,17 @@ mod tests {
             assert_eq!(scope.in_first(), scope.place != Place::WithMe);
         }
         assert_eq!(scope.at(&place("left")), place("a"));
-        let to = |row| scope.moves(&row).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-        assert_eq!(to(row("p", None, None)), ["s"]);
-        assert_eq!(to(row("p", Some("s"), None)), ["a"]);
-        assert!(to(row("p", None, Some("c1"))).is_empty());
-        assert!(to(Row { trashed: true, ..row("p", None, None) }).is_empty());
+        let to = |scope: &Scope, row| scope.moves(&row).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(to(&scope, row("p", None, None)), ["s"]);
+        assert_eq!(to(&scope, row("p", Some("s"), None)), ["a"]);
+        // Shared, it is its owner's to move, wherever this Mac noted it to be.
+        assert!(to(&scope, row("p", None, Some("c1"))).is_empty());
+        scope.shared = vec![shared("c1", place("s")), shared("c2", Place::WithMe)];
+        assert!(to(&scope, row("p", None, Some("c1"))).is_empty());
+        scope.shared.iter_mut().for_each(|one| one.owner = true);
+        assert_eq!(to(&scope, row("p", None, Some("c1"))), ["a"]);
+        assert!(to(&scope, row("p", None, Some("c2"))).is_empty());
+        assert!(to(&scope, Row { trashed: true, ..row("p", None, None) }).is_empty());
         assert_eq!(Scope::default().workspace(), None);
     }
     #[test]

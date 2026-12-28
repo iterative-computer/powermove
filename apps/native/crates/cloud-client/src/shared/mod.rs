@@ -317,15 +317,27 @@ impl<'a> Shared<'a> {
         let name = |branch: &BranchId| self.name_of(branch).unwrap_or_else(|_| "a branch that is gone".into());
         Err(Error::Here(format!("This was for “{}”, and the project is on “{}” now. Nothing was done.", name(on), name(&now))))
     }
-    /// The refs of the branch that is asked about ([`Shared::look`]).
-    fn refs(&self, link: &Link) -> Result<Refs> {
+    /// Where the project is, and the refs of the branch that is asked about
+    /// ([`Shared::look`]).
+    fn refs(&self) -> Result<(Link, Refs)> {
         self.still_on()?;
-        self.look(link)
+        let refs = self.look(&self.linked()?)?;
+        Ok((self.linked()?, refs))
+    }
+    fn refs_if_shared(&self) -> Result<(Option<Link>, Refs)> {
+        if self.link()?.is_none() {
+            return Ok((None, Refs::none()));
+        }
+        let (link, refs) = self.refs()?;
+        Ok((Some(link), refs))
     }
     /// The refs of the branch this Mac is on ([`Shared::stand`]), and what
-    /// they say to refuse from now on.
+    /// they say to refuse from now on. Of a project someone moved, this Mac
+    /// notes where it is now.
     fn look(&self, link: &Link) -> Result<Refs> {
         let refs = self.stand(link)?;
+        let workspace = refs.workspace_id.clone().unwrap_or_else(|| link.workspace.clone());
+        let link = &Link { project: link.project.clone(), workspace };
         let known = self.change_registry(|registry| {
             registry.sign_in(&self.account.id);
             Ok(registry.own_workspace().is_some())
@@ -340,7 +352,10 @@ impl<'a> Shared<'a> {
         let held: Vec<_> = refs.held.iter().map(|held| (held.id.as_str(), held.tree.0)).collect();
         self.change_registry(|registry| Ok(registry.held_there(self.id(), branch.as_str(), &held)))?;
         // Versions made from here on say whose they are.
-        self.history.update_sidecar(|kept| kept.me = Some(self.account.name.clone()))?;
+        self.history.update_sidecar(|kept| {
+            kept.me = Some(self.account.name.clone());
+            kept.workspace = Some(link.workspace.to_string());
+        })?;
         Ok(refs)
     }
     fn lock_of(&self, version: Option<ObjectId>) -> Result<Lock> {

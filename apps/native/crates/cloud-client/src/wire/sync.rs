@@ -218,6 +218,9 @@ pub struct NamedVersion {
 pub struct Refs {
     #[serde(rename = "as")]
     pub role: Role,
+    /// The workspace it is in: another than before, once it was moved.
+    #[serde(default, rename = "workspaceId")]
+    pub workspace_id: Option<Uuid>,
     /// The workspace takes proxies in place of originals.
     #[serde(rename = "proxiesOnly")]
     pub proxies_only: bool,
@@ -242,6 +245,7 @@ impl Refs {
     pub fn none() -> Self {
         Self {
             role: Role::Owner,
+            workspace_id: None,
             proxies_only: false,
             project: None,
             main: None,

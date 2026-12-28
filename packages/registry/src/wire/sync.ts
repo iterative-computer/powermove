@@ -113,6 +113,8 @@ export const RemovedBranch = z.object({ id: Uuid, name: z.string(), commit: Sha1
 /** Where Main is, or the branch asked about. */
 const RefState = z.object({
   as: Role,
+  /** The workspace it is in: another than before, once it was moved. */
+  workspaceId: Uuid.optional(),
   /** The workspace takes proxies in place of originals (`Push`). */
   proxiesOnly: z.boolean(),
   /** Null until the first push. */

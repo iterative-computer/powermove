@@ -379,8 +379,7 @@ impl Shared<'_> {
     /// after a while; `lines` are the extensions whose past goes with it. An
     /// owner's to do, who signs for it.
     pub fn start_again(&self, lines: &[ExtensionCloudId]) -> Result<Pulled> {
-        let link = self.linked()?;
-        let refs = self.refs(&link)?;
+        let (link, refs) = self.refs()?;
         let uses = self.save(&refs)?;
         if !self.history.branch()?.is_main() {
             return Err(Error::Here("Switch to Main first. That is what everyone starts from.".into()));

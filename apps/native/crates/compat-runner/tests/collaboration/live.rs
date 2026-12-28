@@ -51,3 +51,33 @@ fn what_one_pushes_the_other_hears_at_once() {
     p.world.server.kill().unwrap();
     assert_eq!(sams.recv_timeout(Duration::from_secs(5)), Ok(Heard::Lost));
 }
+
+#[test]
+fn a_project_moved_to_another_workspace_goes_on_there_for_both() {
+    let mut p = pair("film", &[layer("a", None)], |_| {});
+    let clip = p.sam.0.path().join("clip.mov");
+    fs::write(&clip, "a clip").unwrap();
+    p.one.brings(&[&clip], &[]);
+    p.one.edit(|project| {
+        project["assets"]["clip"] = json!({ "id": "clip", "name": "clip.mov", "kind": "video", "sourcePath": clip, "size": 6 });
+    });
+    p.one.push();
+    p.two.pull();
+    let studio = team(&p.world, &p.sam, &[&p.ada]);
+    let (_line, heard) = line(&p.ada);
+    assert_eq!(heard.recv_timeout(Duration::from_secs(10)), Ok(Heard::Open));
+    p.sam.cloud().move_project(&p.one.link(), &studio).unwrap();
+    assert!(all(&heard).contains(&Heard::Workspace(studio.to_string())));
+    for desk in [&p.one, &p.two] {
+        assert_ne!(desk.history().sidecar().unwrap().workspace.as_deref(), Some(studio.as_str()));
+        desk.state();
+        assert_eq!(desk.history().sidecar().unwrap().workspace.as_deref(), Some(studio.as_str()));
+    }
+    p.two.edit(|project| layers(project)[0]["name"] = json!("Ada's"));
+    p.two.push();
+    p.one.pull();
+    assert_eq!(layers(&mut p.one.project())[0]["name"], json!("Ada's"));
+    // Whoever opens it there first has all of it, the clip too.
+    let new = p.ada.cloud().workspace_projects(&studio, false).unwrap();
+    assert_eq!(new.iter().map(|project| project.id.clone()).collect::<Vec<_>>(), [p.one.link()]);
+}

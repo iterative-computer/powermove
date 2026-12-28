@@ -128,6 +128,7 @@ impl Shared<'_> {
             true => self.look(&link)?,
             false => self.learn(&link, || self.look(&link))?,
         };
+        let link = self.linked()?;
         let branch = self.history.branch()?;
         // What came was the same project: the others hear that this Mac has it.
         if let Some(newest) = self.history.cloud_head()?.filter(|newest| had != Some(*newest) && self.history.head().is_ok_and(|head| head == Some(*newest))) {

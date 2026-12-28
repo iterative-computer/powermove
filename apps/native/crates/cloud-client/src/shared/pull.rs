@@ -249,8 +249,7 @@ impl Shared<'_> {
         if let Some(arrived) = self.finish(pull.answers)? {
             *finished = Some(arrived);
         }
-        let link = self.linked()?;
-        let refs = self.refs(&link)?;
+        let (link, refs) = self.refs()?;
         let Some(cloud) = refs.project.as_ref().map(|project| project.commit.0) else {
             if self.arriving()? {
                 // A guest gets the project once a member lets them read its

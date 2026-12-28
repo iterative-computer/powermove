@@ -51,6 +51,7 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
         "role_changed" => format!("{person} is now {} of {workspace}.", role(detail.role)),
         "project_deleted" => format!("{person} deleted {project}. Copies on people’s Macs stay."),
         "project_restored" => format!("{person} restored {project}."),
+        "project_moved" => format!("{person} moved {project} to another workspace. Copies on people’s Macs stay."),
         "workspace_deleted" => format!("{person} deleted {workspace}. Copies on people’s Macs stay."),
         "workspace_restored" => format!("{person} restored {workspace}."),
         "owner_closed_account" => {
@@ -179,6 +180,7 @@ pub fn activity(line: &Activity, extensions: &[OpenExtension]) -> Option<String>
         },
         "project_deleted" => format!("stopped sharing {project}"),
         "project_restored" => format!("restored {project}"),
+        "project_moved" => format!("moved {project} to another workspace"),
         "guest_invited" => format!("invited {to} to {project}"),
         "guest_joined" => format!("joined {project} as a guest"),
         "guest_left" => format!("left {project}"),
@@ -240,7 +242,7 @@ mod tests {
         let kinds = [
             "guest_joined", "member_joined", "guest_left", "member_left", "removed_from_workspace",
             "removed_from_project", "role_changed", "project_deleted", "project_restored",
-            "workspace_deleted", "workspace_restored", "owner_closed_account", "suspended",
+            "project_moved", "workspace_deleted", "workspace_restored", "owner_closed_account", "suspended",
             "unsuspended", "guest_change_accepted", "extension_blocked", "mac_asking",
             "mac_approved", "mac_recovering", "mac_removed", "signed_in", "render_asked",
             "render_accepted", "render_declined", "render_cancelled", "render_failed", "render_finished",
@@ -282,7 +284,7 @@ mod tests {
             "workspace_created", "workspace_renamed", "workspace_deleted", "workspace_restored",
             "member_invited", "member_joined", "member_left", "member_removed", "role_changed",
             "invite_cancelled", "invite_declined", "project_created", "project_renamed",
-            "project_deleted", "project_restored", "guest_invited", "guest_joined", "guest_left",
+            "project_deleted", "project_restored", "project_moved", "guest_invited", "guest_joined", "guest_left",
             "guest_removed", "guest_change_accepted", "guests_may_read", "extension_blocked",
             "extension_unblocked", "extension_updated", "history_started_again", "media_removed",
             "media_restored", "suspended", "unsuspended", "render_asked", "render_finished",

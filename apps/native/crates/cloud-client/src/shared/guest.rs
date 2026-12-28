@@ -48,8 +48,7 @@ impl Shared<'_> {
     /// with its files as they are in the cloud: reading takes no pull, and
     /// leaves nothing here.
     pub fn guest_changes(&self) -> Result<Vec<GuestChange>> {
-        let link = self.linked()?;
-        let refs = self.refs(&link)?;
+        let (link, refs) = self.refs()?;
         if refs.role.is_guest() {
             return Ok(vec![]);
         }
@@ -88,8 +87,7 @@ impl Shared<'_> {
         Settled::of(self.adding(id, answers))
     }
     fn adding(&self, id: &ExtensionCloudId, answers: &Answers) -> Step<()> {
-        let link = self.linked()?;
-        let refs = self.refs(&link)?;
+        let (link, refs) = self.refs()?;
         let held = held(&refs, id)?;
         if !held.guests.accepted() {
             let readers = self.transfer.ask(|_| self.cloud.exposure(&link.project))?.guests;
@@ -139,11 +137,7 @@ impl Shared<'_> {
     }
     fn letting_go(&self, id: &ExtensionCloudId) -> Step<()> {
         self.still_on()?;
-        let link = self.link()?;
-        let refs = match &link {
-            Some(link) => self.refs(link)?,
-            None => Refs::none(),
-        };
+        let (link, refs) = self.refs_if_shared()?;
         if refs.role.is_guest() {
             return Err(Error::Here("Only a member can undo this.".into()).into());
         }

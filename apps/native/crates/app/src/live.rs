@@ -99,17 +99,17 @@ fn look(heard: &BTreeSet<Heard>, cx: &mut App) {
     // Refused where it asks, the person is signed out everywhere.
     let own = says(|one| matches!(one, Heard::You | Heard::SignedOut));
     let editors = crate::entry::editors(cx);
-    let (mut home, mut settings) = (false, false);
+    let mut settings = false;
     for editor in &editors {
         editor.update(cx, |editor, cx| {
-            (home, settings) = (home || editor.home, settings || editor.shows_cloud_page());
+            settings |= editor.shows_cloud_page();
             let open = || editor.cloud_link().project.is_some_and(|id| heard.contains(&Heard::Project(id.to_string())));
             if all || project && open() {
                 editor.look_again(cx);
             }
         });
     }
-    if all || workspace || own || project && home {
+    if all || workspace || own || project {
         crate::collab::refresh(cx);
     }
     if settings && (all || workspace || own) {
@@ -175,9 +175,20 @@ mod tests {
         burst();
         after(&mut cx, REST / 2, 1);
         after(&mut cx, REST / 2 + BURST, 2);
+        // Someone's project changed, whatever the windows here show.
+        tx.try_send(Heard::Project("one".into())).unwrap();
+        after(&mut cx, REST + BURST, 3);
+        // In front again with lists that are old, they are read; not at once after.
+        cx.update(crate::sharing::look_at_all);
+        after(&mut cx, BURST, 3);
+        cx.update(|cx| {
+            crate::collab::read_long_ago(cx);
+            crate::sharing::look_at_all(cx);
+        });
+        after(&mut cx, BURST, 4);
         // Lost, there is nothing to look at.
         tx.try_send(Heard::Lost).unwrap();
-        after(&mut cx, REST + BURST, 2);
+        after(&mut cx, REST + BURST, 4);
         assert!(!cx.update(|cx| cx.global::<Live>().up));
     }
 }

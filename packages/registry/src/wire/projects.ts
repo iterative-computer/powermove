@@ -36,6 +36,10 @@ export const Projects = {
   Delete: { Req: Req(Id), Res: NoContent },
   /** POST /v2/projects/:projectId/restore, owners. `project_exists` 409 if the document was pushed anew since. */
   Restore: { Req: Req(Id), Res: ProjectDto },
+  /** POST /v2/projects/:projectId/move, owners who are in the other workspace: the same project, there from now on. Its
+      people have it instead; its guests keep it. `project_exists` 409 if that document is there already, `has_extensions`
+      409 if it uses extensions of the workspace it is in; refused as a push is where there is no plan or room for it. */
+  Move: { Req: Req(Id, Empty, z.object({ workspaceId: Uuid })), Res: ProjectDto },
   /** POST /v2/projects/:projectId/leave, guests. */
   Leave: { Req: Req(Id), Res: NoContent },
   /** DELETE /v2/projects/:projectId/guests/:userId, owners. */

@@ -410,6 +410,12 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
             one["goneAt"] = Value::Null;
             Ok(one.clone())
         }
+        ("POST", ["projects", id, "move"]) => {
+            let to = find(state, "workspaces", body["workspaceId"].as_str().unwrap_or_default())?.clone();
+            let one = find(state, "projects", id)?;
+            one["workspace"] = json!({"id": to["id"], "name": to["name"]});
+            Ok(one.clone())
+        }
         ("POST", ["projects", id, "leave"]) => {
             drop_from(&mut state["projects"], |x| x["id"] == **id);
             Ok(DONE)

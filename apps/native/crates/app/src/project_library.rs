@@ -888,16 +888,19 @@ impl ProjectLibrary {
         let scope = self.controller.query.scope.as_ref();
         let moves = scope.map(|scope| scope.moves(row)).unwrap_or_default();
         let shares = scope.is_some_and(|scope| scope.shares(row));
+        let move_to = |options: &mut Vec<Value>, chosen: &mut Vec<Option<RowChoice>>| {
+            if !moves.is_empty() {
+                let to: Vec<_> = moves.iter().map(|(_, name)| json!({"label": name})).collect();
+                options.push(json!({"label": "Move to Workspace", "children": to}));
+                chosen.push(None);
+                chosen.extend(moves.iter().map(|(id, _)| Some(RowChoice::Move(id.clone()))));
+            }
+        };
         for action in context_menu(row) {
             if action == Some(MenuAction::Trash) && shares {
                 options.push(json!({"label": MenuAction::Share.label()}));
                 chosen.push(Some(RowChoice::Share));
-                if !moves.is_empty() {
-                    let to: Vec<_> = moves.iter().map(|(_, name)| json!({"label": name})).collect();
-                    options.push(json!({"label": "Move to Workspace", "children": to}));
-                    chosen.push(None);
-                    chosen.extend(moves.iter().map(|(id, _)| Some(RowChoice::Move(id.clone()))));
-                }
+                move_to(&mut options, &mut chosen);
                 if !brief {
                     options.push(json!({"separator": true}));
                     chosen.push(None);
@@ -920,6 +923,9 @@ impl ProjectLibrary {
                 false => json!({"label": action.label()}),
             });
             chosen.push(Some(RowChoice::Do(action)));
+            if action == MenuAction::Share {
+                move_to(&mut options, &mut chosen);
+            }
         }
         (options, chosen)
     }
@@ -936,16 +942,27 @@ impl ProjectLibrary {
         };
         self.pump(cx);
     }
-    /// A project moved to a workspace is there for everyone in it: once the
-    /// person says so it opens and is shared there, which moves it. False
-    /// where nothing can be shared, and it is only listed there.
+    /// A project moved to a workspace is there for everyone in it, once the
+    /// person says so: one that is shared goes there as it is, another opens
+    /// and is shared there. False where nothing can be shared, and it is only
+    /// listed there.
     fn asks_to_move(&mut self, id: &str, to: &str, cx: &mut Context<Self>) -> bool {
         let (Some(window), Some(row)) = (self.parent(), self.controller.rows.iter().find(|r| r.id == id)) else {
             return false;
         };
         let at = crate::collab::person::At { window, tokens: self.tokens.clone() };
         let (weak, id) = (cx.entity().downgrade(), id.to_owned());
-        crate::collab::sync::ask_to_move(&row.title(), to, at, cx, move |workspace, cx| {
+        let (title, shared) = (row.title(), row.kept.cloud.clone());
+        crate::collab::sync::ask_to_move(&title, to, shared.is_some(), at, cx, move |workspace, cx| {
+            if let Some(shared) = shared {
+                let go = move |cloud: &pm_cloud_client::Cloud| {
+                    cloud.move_project(&crate::collab::id(&shared)?, &workspace)
+                };
+                return crate::collab::run(cx, go, move |answer, cx| {
+                    let _ = weak.update(cx, |v, cx| v.say(answer.err().map(|error| crate::collab::why(&error)), cx));
+                    crate::collab::refresh(cx);
+                });
+            }
             crate::sharing::share_once_open(&id, Some(workspace), cx);
             let _ = weak.update(cx, |v, cx| v.do_with(&id, RowChoice::Do(MenuAction::Open), cx));
         })

@@ -172,6 +172,35 @@ test('someone whose last workspace another owner deletes has a new one', () => w
   expect((await jude.call('GET', '/v2/billing'))[0]).toBe(200);
 }));
 
+test('a project moves to another workspace, for its people there and no longer for those it left', () => withData(async (data) => {
+  const { someone } = await cloud(data);
+  const jude = await someone('jude', { plan: 'aero' }), max = await someone('max'), gil = await someone('gil'), ana = await someone('ana');
+  const from = await jude.team('From'), to = await jude.team('To'), film = await jude.project('film', from.id), move = (who: typeof jude, workspaceId: string) => who.call('POST', `/v2/projects/${film}/move`, { workspaceId });
+  await join(jude, max, { workspaceId: from.id, role: 'member' });
+  await join(jude, ana, { workspaceId: to.id, role: 'member' });
+  for (const one of [gil, ana]) await join(jude, one, { projectId: film });
+  // An owner's to do, and only to where they are.
+  for (const who of [max, gil]) expect(code(await move(who, from.id))[0]).toBe(200);
+  expect(code(await move(max, to.id))).toEqual([403, 'owners_only']);
+  expect(code(await move(jude, max.own))).toEqual([404, 'not_found']);
+  // Not over one that is there, nor where there is no plan.
+  const other = await jude.project('film', to.id);
+  expect(code(await move(jude, to.id))).toEqual([409, 'project_exists']);
+  await jude.call('DELETE', `/v2/projects/${other}`);
+  const poor = (await jude.call('POST', '/v2/workspaces', { name: 'Poor' }))[1].id;
+  expect(code(await move(jude, poor))).toEqual([402, 'plan_required']);
+  const [status, moved] = await move(jude, to.id);
+  expect([status, moved.id, moved.workspace, moved.guests]).toEqual([200, film, { id: to.id, name: 'To' }, 1]);
+  expect([(await ana.call('GET', `/v2/projects/${film}`))[1].as, (await gil.call('GET', `/v2/projects/${film}`))[1].as]).toEqual(['member', 'guest']);
+  expect(code(await max.call('GET', `/v2/projects/${film}`))).toEqual([404, 'not_found']);
+  expect((await max.notices()).filter((kind) => kind === 'project_moved')).toHaveLength(1);
+  expect((await ana.notices()).includes('project_moved')).toBe(false);
+  expect((await jude.call('GET', `/v2/workspaces/${from.id}/projects`))[1].items).toEqual([]);
+  // And back.
+  expect((await move(jude, from.id))[1].workspace.name).toBe('From');
+  expect((await max.call('GET', `/v2/projects/${film}`))[0]).toBe(200);
+}));
+
 test('a deleted workspace or project is gone for everyone, comes back within 30 days, and then goes for good', () => withData(async (data) => {
   const { env, someone } = await cloud(data);
   const jude = await someone('jude', { plan: 'aero' }), gil = await someone('gil');
