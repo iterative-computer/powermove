@@ -138,6 +138,8 @@ pub struct FaceInfo {
     /// font being substituted (PostScript name, or UI usage and language for
     /// hidden system fonts); `None` disables the ideograph fallback cache.
     pub fallback_key: Option<String>,
+    /// The SF Pro family the Mac's own San Francisco stands for here.
+    pub cut: Option<crate::san_francisco::Cut>,
     pub facts: FaceFacts,
 }
 
@@ -305,6 +307,8 @@ pub struct PreparedFace {
     pub upem: u16,
     pub size: f32,
     pub has_trak: bool,
+    /// Whether that table has its say (`san_francisco::Cut::is_tracked`).
+    pub is_tracked: bool,
     pub has_sbix: bool,
     pub has_color_table: bool,
     /// Varied advances come from `gvar` phantom points (no `HVAR`), which
@@ -346,7 +350,8 @@ pub fn platform_coords(info: &FaceInfo, specified: f32) -> Vec<(u32, f32)> {
     for (t, v) in coords.iter_mut() {
         if *t == OPSZ {
             let a = axes.iter().find(|a| a.tag == OPSZ).expect("opsz axis");
-            *v = specified.clamp(a.min, a.max);
+            let size = info.cut.map_or(specified, |cut| cut.optical_size(specified));
+            *v = size.clamp(a.min, a.max);
         }
     }
     coords
@@ -409,7 +414,8 @@ pub fn custom_coords(
         requested.push((t, v));
     }
     if !explicit_opsz {
-        requested.push((OPSZ, specified));
+        let size = info.cut.map_or(specified, |cut| cut.optical_size(specified));
+        requested.push((OPSZ, size));
     }
     axes.iter()
         .map(|a| {
@@ -455,6 +461,7 @@ pub fn prepare(
         upem,
         size,
         has_trak,
+        is_tracked: info.cut.is_none_or(|cut| cut.is_tracked()),
         has_sbix,
         has_color_table,
         phantom_advances,

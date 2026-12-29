@@ -2186,6 +2186,31 @@ fn verify_floor(@builtin(global_invocation_id) g: vec3u) {
         }
     }
 
+    /// Its model still loads, or is missing. The software tracer would draw it
+    /// too, after most of a minute of compiling.
+    #[test]
+    fn an_empty_scene_needs_no_software_tracer() {
+        let Ok(mut r) = Renderer::new(16, 16) else { return };
+        let full = crate::scene::preset("hero", "blue", 0.).unwrap();
+        let mut empty = crate::scene::preset("hero", "blue", 0.).unwrap();
+        empty.objects.clear();
+        empty.shadow_catcher = false;
+        let (filled, nothing) = (full.prepare(), empty.prepare());
+        r.set_scene(&full, &filled);
+        if !r.uses_hardware_rt() { return; }
+        let light = |r: &Renderer| r.linear_beauty().chunks(4).map(|p| p[0] + p[1] + p[2]).sum::<f32>();
+        // Its model comes, goes and comes back.
+        for round in 0..2 {
+            r.set_scene(&empty, &nothing);
+            r.trace(4, 1, true, 64);
+            assert_eq!(light(&r), 0., "round {round}: an empty scene shows something");
+            r.set_scene(&full, &filled);
+            r.trace(4, 1, true, 64);
+            assert!(light(&r) > 0., "round {round}: the model is missing");
+        }
+        assert!(r.sw.is_none(), "the software tracer was compiled");
+    }
+
     #[test]
     fn coverage_follows_base_color_bindings_and_animated_layer_updates() {
         let Ok(mut r) = Renderer::new(32, 32) else { return };
@@ -3990,6 +4015,8 @@ impl Renderer {
                     rt.instance_geometry = placements.iter().map(|p| p.geometry as u32).collect();
                     rt.tlas = Some(tlas);
                     rt.group = Some(group);
+                } else {
+                    rt.instance_geometry.clear();
                 }
                 if let Some((key, pipe)) = prebuilt_pipe {
                     if rt.trace_specialized.len() >= 24 {
@@ -4005,6 +4032,9 @@ impl Renderer {
                     }
                     split.pipelines.insert(key, pair);
                 }
+            }
+            if self.rt.as_ref().is_some_and(|rt| rt.group.is_none()) {
+                self.bind_empty_rt();
             }
             #[cfg(all(feature = "metalfx", target_os = "macos"))]
             if let Some(fx) = prebuilt_fx {
@@ -4504,9 +4534,32 @@ impl Renderer {
         (tlas, group)
     }
 
+    /// A scene without a triangle (its model still loading, or missing) has
+    /// structures too, with nothing in them. Without them it is drawn by the
+    /// software tracer, whose one shader takes a Mac most of a minute to
+    /// compile the first time: an empty viewer held up everything after it.
+    fn bind_empty_rt(&mut self) {
+        let Some(rt) = self.rt.as_mut() else { return };
+        let tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
+            label: Some("studio empty scene"),
+            max_instances: 1,
+            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry<'_>>(), [&tlas]);
+        self.queue.submit([enc.finish()]);
+        rt.group = Some(rt_group(&self.device, &rt.layout, &tlas, &self.glow));
+        rt.tlas = Some(tlas);
+    }
+
     fn build_instanced_rt(&mut self, geometries: &[RtGeometry], placements: &[RtPlacement], rebuild: bool) {
         let Some(rt) = self.rt.as_mut() else { return };
-        if geometries.is_empty() || placements.is_empty() { rt.group = None; return; }
+        if geometries.is_empty() || placements.is_empty() {
+            rt.instance_geometry.clear();
+            self.bind_empty_rt();
+            return;
+        }
         let solids = &self.solids;
         let kept = rt.parts.iter().map(|p| &p.0).eq(solids.splits());
         // Light, world and material edits still update shading data and
@@ -4552,6 +4605,7 @@ impl Renderer {
         let Some(tlas) = rt.tlas.as_mut() else { return };
         if !self.solids.refresh(&self.opaque_layers) { return; }
         let masks = self.solids.masks();
+        if masks.is_empty() { return; }
         if rt.instance_geometry.is_empty() {
             // The whole scene as one mesh (see build_rt).
             if let Some(instance) = tlas[0].as_mut() { instance.mask = masks[0]; }
@@ -4622,8 +4676,7 @@ impl Renderer {
         self.rt.is_some()
     }
 
-    /// Whether traces use hardware ray tracing (the GPU has it, it is on and
-    /// the scene has geometry).
+    /// Whether traces use hardware ray tracing (the GPU has it and it is on).
     pub fn uses_hardware_rt(&self) -> bool {
         self.hardware_rt && self.rt.as_ref().is_some_and(|rt| rt.group.is_some())
     }
@@ -4637,6 +4690,7 @@ impl Renderer {
         rt.blas.clear();
         rt.parts.clear();
         if vertices < 3 {
+            self.bind_empty_rt();
             return;
         }
         let size = wgpu::BlasTriangleGeometrySizeDescriptor { vertex_format: wgpu::VertexFormat::Float32x3, vertex_count: vertices, index_format: None, index_count: None, flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE };

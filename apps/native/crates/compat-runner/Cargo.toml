@@ -11,6 +11,7 @@ macos-sandbox = ["pm-runtime-v8/macos-sandbox"]
 dev-cloud-origin = []
 
 [dependencies]
+pm-environment = { path = "../environment" }
 semver = "1"
 pm-runtime-v8 = { path = "../runtime-v8" }
 pm-recorder = { path = "../recorder" }
@@ -38,6 +39,7 @@ libc = "=0.2.186"
 resvg = { version = "=0.48.1", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 
 [dev-dependencies]
+sha1 = "0.10"
 blake3 = "1.8"
 pm-media = { path = "../../../../engine/crates/pm-media" }
 pm-proxy = { path = "../../../../engine/crates/pm-proxy" }

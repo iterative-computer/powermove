@@ -3,12 +3,15 @@ import { copyFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { composeEnv, databaseUrl } from './lib/local-env';
 import { migrate } from './lib/migrate';
+import { markDatabase } from './staging-mark';
 
 const cloud = resolve(import.meta.dir, '..');
 
 const docker = Bun.spawn(['docker', 'compose', 'up', '-d', '--wait'], { cwd: cloud, env: composeEnv, stdout: 'inherit', stderr: 'inherit' });
 if (await docker.exited !== 0) throw new Error('docker compose up failed');
 
+// PM_ENVIRONMENT=staging: a staging on this machine, marked while it is empty as the real one is.
+if (process.env.PM_ENVIRONMENT === 'staging') await markDatabase(databaseUrl);
 await migrate(databaseUrl);
 console.log('Postgres migrations applied.');
 

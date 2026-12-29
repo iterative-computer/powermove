@@ -51,6 +51,12 @@ const HOME_AEROLITE_OFFER_DISMISSED: &str = "homeAeroliteOfferDismissed";
 
 /// Profile setting key: the workspace Home lists.
 const HOME_PLACE: &str = "projectsWorkspace";
+/// Where Home was left.
+pub(crate) fn place(kernel: &KernelHandle) -> Place {
+    let state = kernel.state();
+    let key = state.settings.get(HOME_PLACE).and_then(pm_model::Value::as_str);
+    Place::from_key(key.unwrap_or_default())
+}
 const WITH_ME: &str = "Shared with You";
 /// The first workspace, before its name was ever read.
 const UNREAD: &str = "My Workspace";
@@ -60,6 +66,8 @@ enum RowChoice {
     Do(MenuAction),
     /// To the workspace of this id.
     Move(String),
+    /// For the first time.
+    Share,
 }
 enum PlaceChoice {
     Go(Place),
@@ -140,6 +148,8 @@ pub struct ProjectLibrary {
     /// Decoded thumbnails by project id, with the length of the source they
     /// were read from (a new save replaces it).
     thumbs: HashMap<String, (usize, Option<Arc<Image>>)>,
+    /// The shape of the pictures of projects that aren't here.
+    sent_sizes: HashMap<String, (u32, u32)>,
     /// Home's thumbnail cache and renderer (set by the window that shows it).
     pub thumbnails: Option<ThumbnailSource>,
     /// Projects whose cached poster has been read, and renders started
@@ -281,7 +291,7 @@ impl ProjectLibrary {
             .settings
             .get(HOME_AEROLITE_OFFER_DISMISSED)
             == Some(&pm_model::Value::Bool(true));
-        let place = Place::from_key(&setting(HOME_PLACE));
+        let place = place(&kernel);
         controller.query.scope = crate::collab::scope(&place, cx);
         Self {
             slot_owner: None,
@@ -295,6 +305,7 @@ impl ProjectLibrary {
             sheet: Rc::default(),
             motion: Default::default(),
             thumbs: HashMap::new(),
+            sent_sizes: HashMap::new(),
             thumbnails: None,
             posters_read: Default::default(),
             posters_started: Default::default(),
@@ -661,10 +672,19 @@ impl ProjectLibrary {
         let _ = self.controller.set_query(query);
         self.pump(cx);
     }
+    pub(crate) fn place(&self) -> &Place {
+        &self.place
+    }
     /// Lists `place`'s projects. Nothing else in the app follows it.
     pub(crate) fn set_place(&mut self, place: Place, cx: &mut Context<Self>) {
         self.persist(HOME_PLACE, place.key());
-        self.place = place;
+        self.place = place.clone();
+        // An open Settings goes along.
+        cx.defer(move |cx| {
+            if crate::settings_window::is_open(cx) {
+                crate::collab::settings::opened(place, false, cx);
+            }
+        });
         self.notices = false;
         self.follow_place(cx);
         cx.notify();
@@ -870,12 +890,20 @@ impl ProjectLibrary {
         let (mut options, mut chosen) = (vec![], vec![]);
         let scope = self.controller.query.scope.as_ref();
         let moves = scope.map(|scope| scope.moves(row)).unwrap_or_default();
-        for action in context_menu(row) {
-            if action == Some(MenuAction::Trash) && !moves.is_empty() {
+        let shares = scope.is_some_and(|scope| scope.shares(row));
+        let move_to = |options: &mut Vec<Value>, chosen: &mut Vec<Option<RowChoice>>| {
+            if !moves.is_empty() {
                 let to: Vec<_> = moves.iter().map(|(_, name)| json!({"label": name})).collect();
                 options.push(json!({"label": "Move to Workspace", "children": to}));
                 chosen.push(None);
                 chosen.extend(moves.iter().map(|(id, _)| Some(RowChoice::Move(id.clone()))));
+            }
+        };
+        for action in context_menu(row) {
+            if action == Some(MenuAction::Trash) && shares {
+                options.push(json!({"label": MenuAction::Share.label()}));
+                chosen.push(Some(RowChoice::Share));
+                move_to(&mut options, &mut chosen);
                 if !brief {
                     options.push(json!({"separator": true}));
                     chosen.push(None);
@@ -898,15 +926,49 @@ impl ProjectLibrary {
                 false => json!({"label": action.label()}),
             });
             chosen.push(Some(RowChoice::Do(action)));
+            if action == MenuAction::Share {
+                move_to(&mut options, &mut chosen);
+            }
         }
         (options, chosen)
     }
     fn do_with(&mut self, id: &str, choice: RowChoice, cx: &mut Context<Self>) {
         let _ = match choice {
             RowChoice::Do(action) => self.controller.menu(id, action),
+            RowChoice::Move(to) if self.asks_to_move(id, &to, cx) => return,
             RowChoice::Move(to) => self.controller.move_to(id, &to),
+            // Its window asks, as File ▸ Share… does there.
+            RowChoice::Share => {
+                crate::sharing::share_once_open(id, None, cx);
+                self.controller.menu(id, MenuAction::Open)
+            }
         };
         self.pump(cx);
+    }
+    /// A project moved to a workspace is there for everyone in it, once the
+    /// person says so: one that is shared goes there as it is, another opens
+    /// and is shared there. False where nothing can be shared, and it is only
+    /// listed there.
+    fn asks_to_move(&mut self, id: &str, to: &str, cx: &mut Context<Self>) -> bool {
+        let (Some(window), Some(row)) = (self.parent(), self.controller.rows.iter().find(|r| r.id == id)) else {
+            return false;
+        };
+        let at = crate::collab::person::At { window, tokens: self.tokens.clone() };
+        let (weak, id) = (cx.entity().downgrade(), id.to_owned());
+        let (title, shared) = (row.title(), row.kept.cloud.clone());
+        crate::collab::sync::ask_to_move(&title, to, shared.is_some(), at, cx, move |workspace, cx| {
+            if let Some(shared) = shared {
+                let go = move |cloud: &pm_cloud_client::Cloud| {
+                    cloud.move_project(&crate::collab::id(&shared)?, &workspace)
+                };
+                return crate::collab::run(cx, go, move |answer, cx| {
+                    let _ = weak.update(cx, |v, cx| v.say(answer.err().map(|error| crate::collab::why(&error)), cx));
+                    crate::collab::refresh(cx);
+                });
+            }
+            crate::sharing::share_once_open(&id, Some(workspace), cx);
+            let _ = weak.update(cx, |v, cx| v.do_with(&id, RowChoice::Do(MenuAction::Open), cx));
+        })
     }
     fn row_menu(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.controller.rows.iter().find(|r| r.id == id) else {
@@ -1401,7 +1463,7 @@ impl ProjectLibrary {
     pub fn show_posters(&mut self, source: ThumbnailSource) {
         self.thumbnails = Some(source);
         self.posters_read.clear();
-        self.posters_started.retain(|(_, stamp)| *stamp != i64::MIN);
+        self.posters_started.retain(|(id, stamp)| *stamp != i64::MIN && absent(id).is_none());
         self.idle_posters.clear();
         self.idle_tried.clear();
         self.idle_failed.clear();
@@ -1413,9 +1475,9 @@ impl ProjectLibrary {
     /// one. Until it arrives the card shows its placeholder, then the image
     /// fades in.
     fn thumbnail(&mut self, row: &Row, cx: &mut Context<Self>) -> Option<Arc<Image>> {
-        // Only the cloud has it: there is nothing here to draw.
+        // Only the cloud has it: the picture that was sent with it.
         if absent(&row.id).is_some() {
-            return None;
+            return self.sent_picture(row, cx);
         }
         if let Some(source) = row.summary.as_ref().and_then(|s| s.thumbnail.as_deref()) {
             if let Some((length, Some(image))) = self.thumbs.get(&row.id)
@@ -1550,6 +1612,36 @@ impl ProjectLibrary {
         }
         image
     }
+    fn shape_of(&self, row: &Row) -> Option<(u32, u32)> {
+        row.dimensions().or_else(|| self.sent_sizes.get(&row.id).copied())
+    }
+    /// The picture the cloud has of a project that isn't here; the one before,
+    /// while a newer one comes.
+    fn sent_picture(&mut self, row: &Row, cx: &mut Context<Self>) -> Option<Arc<Image>> {
+        let shown = self.thumbs.get(&row.id).cloned();
+        let image = shown.as_ref().and_then(|(_, image)| image.clone());
+        let scope = self.controller.query.scope.as_ref();
+        let of = scope.and_then(|scope| scope.shared.iter().find(|one| Some(one.id.as_str()) == absent(&row.id)));
+        let sent = of.and_then(|one| Some((one.picture.clone()?, pm_cloud_client::wire::Uuid::new(&*one.id)?)));
+        let (Some((picture, project)), Some(source)) = (sent, &self.thumbnails) else {
+            return image;
+        };
+        let stamp = kit::key(&picture) as usize;
+        if shown.is_none_or(|(at, _)| at != stamp) && self.posters_started.insert((row.id.clone(), stamp as i64)) {
+            let (this, id, dir) = (cx.entity().downgrade(), row.id.clone(), source.dir.clone());
+            cx.defer(move |cx| {
+                crate::collab::picture::read(dir, project, picture, cx, move |jpeg, cx| {
+                    let _ = this.update(cx, |v, cx| {
+                        if let Some(jpeg) = jpeg {
+                            v.take_poster(id, stamp as i64, jpeg, None);
+                            cx.notify();
+                        }
+                    });
+                });
+            });
+        }
+        image
+    }
     /// Shows `png` as `id`'s card picture (stamped `stamp`), fading in, with
     /// what it is: a flat one says why on it only when the project has no
     /// layer that can show (`blank`) or its media is missing.
@@ -1565,13 +1657,15 @@ impl ProjectLibrary {
             self.blank.remove(&id);
         }
         let fade = kit::key(&format!("poster-{id}"));
-        self.thumbs.insert(
-            id,
-            (
-                stamp as usize,
-                Some(Arc::new(Image::from_bytes(ImageFormat::Png, png))),
-            ),
-        );
+        let format = match png.starts_with(&[0xff, 0xd8]) {
+            true => ImageFormat::Jpeg,
+            false => ImageFormat::Png,
+        };
+        // Nothing else here says what shape one the cloud alone has is.
+        if absent(&id).is_some() && let Some(size) = crate::poster::size_of(&png) {
+            self.sent_sizes.insert(id.clone(), size);
+        }
+        self.thumbs.insert(id, (stamp as usize, Some(Arc::new(Image::from_bytes(format, png)))));
         self.motion
             .values
             .borrow_mut()
@@ -1935,7 +2029,7 @@ impl ProjectLibrary {
         // off the sheet; selected, the edge is a ring of ink.
         let inner = t.radius.lg;
         let place = (width, (width * 9. / 16.).round());
-        let (w, h) = row.dimensions().unwrap_or((16, 9));
+        let (w, h) = self.shape_of(row).unwrap_or((16, 9));
         let aspect = w.max(1) as f32 / h.max(1) as f32;
         // A picture in the frame's own shape fills it; any other stands
         // whole on the viewer's ground.
@@ -2156,7 +2250,7 @@ impl ProjectLibrary {
             .child(self.frame(
                 kit,
                 thumbnail,
-                row.dimensions(),
+                self.shape_of(row),
                 t.radius.xs,
                 1.,
                 (

@@ -63,14 +63,21 @@ pub struct Blocked {
 pub struct Page {
     /// The workspace chosen on the page; the first until they choose.
     at: Option<String>,
+    /// Where the person was in the app when the page last followed them.
+    from: Option<Place>,
+    /// Something opens Settings for the workspace in `at`.
+    asked: bool,
     /// The one last read, or being read.
     about: Option<String>,
     read: Option<Read>,
+    /// The other workspaces as last read, by id: shown at once when chosen,
+    /// while they are read again.
+    kept: BTreeMap<String, Read>,
     macs: Option<Macs>,
     /// This Mac's key, to say which row it is.
     here: Option<String>,
-    reading: bool,
-    again: bool,
+    /// The workspaces being read, and whether to read each once more after.
+    reading: BTreeMap<String, bool>,
     read_at: Option<Instant>,
     error: Option<String>,
     /// The row something is being done for, and what went wrong with one.
@@ -103,15 +110,38 @@ pub fn stand_on(place: &Place, cx: &mut App) {
     };
     choose(at, cx);
 }
+/// Settings is opened, or comes forward, by someone who is in `place`: the page
+/// is about that workspace. In a window that was open (`new` is false) one
+/// chosen there stays, until they are somewhere else.
+pub fn opened(place: Place, new: bool, cx: &mut App) {
+    if !cx.has_global::<super::Collab>() {
+        return;
+    }
+    let page = page(cx);
+    let moved = page.from.as_ref() != Some(&place) && matches!(place, Place::In(_));
+    page.from = Some(place.clone());
+    if !std::mem::take(&mut page.asked) && (new || moved) {
+        stand_on(&place, cx);
+    } else {
+        refresh_if_old(cx);
+    }
+}
 pub(super) fn choose(at: Option<String>, cx: &mut App) {
     let page = page(cx);
     if page.at != at {
         page.at = at;
-        page.read = None;
+        if let Some(read) = page.read.take() {
+            page.kept.insert(read.detail.workspace.id.to_string(), read);
+        }
         (page.error, page.failed) = (None, None);
         (page.more, page.all) = (false, false);
     }
     page.read_at = None;
+    let now = chosen(cx).map(|w| w.id.to_string());
+    let page = self::page(cx);
+    if page.read.is_none() {
+        page.read = now.and_then(|id| page.kept.remove(&id));
+    }
     refresh(cx);
 }
 /// The workspaces were read: the page goes on with the first when the one it
@@ -138,64 +168,88 @@ pub fn refresh(cx: &mut App) {
     let Some(workspace) = chosen(cx) else {
         return;
     };
-    let now = page(cx);
-    if now.reading {
-        now.again = true;
+    page(cx).about = Some(workspace.id.to_string());
+    look(workspace, true, cx);
+}
+/// Reads the next workspace nothing is known of, so that choosing it shows it.
+fn look_ahead(cx: &mut App) {
+    /// Of somebody in very many, the rest are read when chosen.
+    const AHEAD: usize = 12;
+    let Some(all) = super::lists(cx).map(|l| l.workspaces.clone()) else {
+        return;
+    };
+    let page = page(cx);
+    let known = |id: &str| page.about.as_deref() == Some(id) || page.kept.contains_key(id) || page.reading.contains_key(id);
+    if let Some(next) = all.into_iter().take(AHEAD).find(|w| w.deleted_at.is_none() && !known(w.id.as_str())) {
+        look(next, false, cx);
+    }
+}
+/// Reads `workspace`, and with `macs` the account's Macs.
+fn look(workspace: Workspace, macs: bool, cx: &mut App) {
+    let about = workspace.id.clone();
+    if let Some(again) = page(cx).reading.get_mut(about.as_str()) {
+        *again = true;
         return;
     }
-    now.reading = true;
-    now.about = Some(workspace.id.to_string());
-    let (here, about) = (person::here(cx), workspace.id.clone());
+    page(cx).reading.insert(about.to_string(), false);
+    let here = person::here(cx);
     super::run(
         cx,
         move |cloud| {
             // Either is shown without the other.
-            Ok((read(cloud, &workspace), cloud.macs()))
+            Ok(std::thread::scope(|s| {
+                let macs = macs.then(|| s.spawn(|| cloud.macs()));
+                (read(cloud, &workspace), macs.map(joined))
+            }))
         },
         move |answer, cx| {
-            let still = chosen(cx).map(|w| w.id);
+            let now = chosen(cx).is_some_and(|w| w.id == about);
+            // Its plan ended, someone was made an owner, they were removed: the
+            // rest of the app is behind too. One not listed is of an account
+            // that signed out, or was left meanwhile.
+            let listed = super::lists(cx).and_then(|l| l.workspaces.iter().find(|w| w.id == about)).cloned();
             let page = page(cx);
-            page.reading = false;
-            page.read_at = Some(Instant::now());
-            let mut again = std::mem::take(&mut page.again);
+            let again = page.reading.remove(about.as_str()) == Some(true);
             let (read, macs) = match answer {
                 Ok(both) => both,
-                Err(error) => (Err(error.clone()), Err(error)),
+                Err(error) => (Err(error.clone()), Some(Err(error))),
             };
-            if let Ok(macs) = macs {
+            if now {
+                page.read_at = Some(Instant::now());
+            }
+            if let Some(Ok(macs)) = macs && listed.is_some() {
                 page.here = here;
                 page.macs = Some(macs);
             }
-            // Its plan ended, someone was made an owner, they were removed: the
-            // rest of the app is behind too.
-            let listed = super::lists(cx).and_then(|l| l.workspaces.iter().find(|w| w.id == about));
-            if match &read {
-                Ok(read) => listed.is_some_and(|w| *w != read.detail.workspace),
+            let behind = match &read {
+                Ok(read) => listed.as_ref().is_some_and(|w| *w != read.detail.workspace),
                 Err(error) => listed.is_some() && error.code() == Some("not_found"),
-            } {
+            };
+            let known = read.is_ok();
+            match read {
+                Ok(read) if now => {
+                    // The plan it was waiting for.
+                    let subscribed = read.billing.as_ref().is_some_and(Billing::subscribed);
+                    let paid = subscribed && page.paying.take_if(|(id, buying)| *buying && *id == about.as_str()).is_some();
+                    (page.read, page.error) = (Some(read), None);
+                    if paid {
+                        crate::library_sync::sync(cx);
+                    }
+                }
+                Ok(read) if listed.is_some() => {
+                    page.kept.insert(about.to_string(), read);
+                }
+                Err(error) if now => page.error = Some(super::why(&error)),
+                _ => {}
+            }
+            if behind {
                 super::refresh(cx);
             }
-            let page = self::page(cx);
-            // Another was chosen meanwhile: it is read next.
-            if still.as_ref() != Some(&about) {
-                again = still.is_some();
-            } else {
-                match read {
-                    Ok(read) => {
-                        // The plan it was waiting for.
-                        let subscribed = read.billing.as_ref().is_some_and(Billing::subscribed);
-                        let paid = subscribed && page.paying.take_if(|(id, buying)| *buying && *id == about.as_str()).is_some();
-                        (page.read, page.error) = (Some(read), None);
-                        if paid {
-                            crate::library_sync::sync(cx);
-                        }
-                    }
-                    Err(error) => page.error = Some(super::why(&error)),
-                }
-            }
             super::changed(cx);
-            if again {
+            if again && now {
                 refresh(cx);
+            } else if known {
+                look_ahead(cx);
             }
         },
     );
@@ -227,53 +281,69 @@ pub fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
             blocked: vec![],
         });
     }
-    let detail = cloud.workspace(id)?;
     let owner = workspace.role == WorkspaceRole::Owner;
-    let projects = cloud.workspace_projects(id, false)?;
-    let mut blocked = vec![];
-    // A block is the whole workspace's: any one project tells them all.
-    if let Some(project) = projects.first() {
-        let refs = cloud.refs(&project.id)?;
-        blocked = (refs.blocked.iter())
-            .map(|version| {
-                let line = refs.extensions.iter().find(|line| line.id == version.id);
-                let extension = line.map(|line| line.extension_id.to_string());
-                let name = extension.as_deref().map(called);
-                let newest = line.filter(|line| line.tree == version.tree).and_then(|line| line.by.at);
-                let made = newest.or_else(|| made(id.as_str(), version.id.as_str(), &version.tree.to_string()));
-                Blocked {
-                    version: ExtensionTree::new(&version.id, version.tree),
-                    extension: extension.unwrap_or_default(),
-                    name: name.unwrap_or_else(|| "An extension".into()),
-                    made,
-                    derived: version.derived,
-                }
-            })
-            .collect();
-    }
-    let mut guests = vec![];
-    for project in projects.into_iter().filter(|p| p.guests > 0) {
-        let people = cloud.project_people(&project.id)?.people;
-        let those = people.into_iter().filter(|p| p.role == Role::Guest);
-        guests.push((project, those.map(|p| p.person).collect()));
-    }
-    // What everyone did is for its owners.
-    let (activity, before) = match owner {
-        true => cloud.activity(id, None).map(|page| (page.items, page.before))?,
-        false => (vec![], None),
-    };
-    let (billing, next_plan) = billing(cloud, id)?;
-    Ok(Read {
-        detail,
-        guests,
-        storage: Some(cloud.storage(id)?),
-        old: if owner { cloud.old_media(id)? } else { vec![] },
-        activity,
-        before,
-        billing,
-        next_plan,
-        blocked,
+    // Each is a trip to the cloud and back, so they all go at once.
+    std::thread::scope(|s| {
+        let detail = s.spawn(|| cloud.workspace(id));
+        let projects = s.spawn(|| of_projects(cloud, id));
+        // What everyone did is for its owners.
+        let activity = owner.then(|| s.spawn(|| cloud.activity(id, None)));
+        let old = owner.then(|| s.spawn(|| cloud.old_media(id)));
+        let storage = s.spawn(|| cloud.storage(id));
+        let (billing, next_plan) = billing(cloud, id)?;
+        let (guests, blocked) = joined(projects)?;
+        let (activity, before) = match activity {
+            Some(page) => joined(page).map(|page| (page.items, page.before))?,
+            None => (vec![], None),
+        };
+        Ok(Read {
+            detail: joined(detail)?,
+            guests,
+            storage: Some(joined(storage)?),
+            old: old.map_or(Ok(vec![]), joined)?,
+            activity,
+            before,
+            billing,
+            next_plan,
+            blocked,
+        })
     })
+}
+fn joined<T>(thread: std::thread::ScopedJoinHandle<'_, Result<T, Error>>) -> Result<T, Error> {
+    thread.join().unwrap_or(Err(Error::Unexpected))
+}
+/// What only a workspace's projects tell: their guests, and the versions it blocks.
+fn of_projects(cloud: &Cloud, id: &Uuid) -> Result<(Vec<(Project, Vec<Person>)>, Vec<Blocked>), Error> {
+    let projects = cloud.workspace_projects(id, false)?;
+    std::thread::scope(|s| {
+        // A block is the whole workspace's: any one project tells them all.
+        let blocked = projects.first().map(|project| s.spawn(|| blocked(cloud, id, &project.id)));
+        let mut guests = vec![];
+        for project in projects.iter().filter(|p| p.guests > 0) {
+            let people = cloud.project_people(&project.id)?.people;
+            let those = people.into_iter().filter(|p| p.role == Role::Guest);
+            guests.push((project.clone(), those.map(|p| p.person).collect()));
+        }
+        Ok((guests, blocked.map_or(Ok(vec![]), joined)?))
+    })
+}
+fn blocked(cloud: &Cloud, id: &Uuid, project: &Uuid) -> Result<Vec<Blocked>, Error> {
+    let refs = cloud.refs(project)?;
+    let all = refs.blocked.iter().map(|version| {
+        let line = refs.extensions.iter().find(|line| line.id == version.id);
+        let extension = line.map(|line| line.extension_id.to_string());
+        let name = extension.as_deref().map(called);
+        let newest = line.filter(|line| line.tree == version.tree).and_then(|line| line.by.at);
+        let made = newest.or_else(|| made(id.as_str(), version.id.as_str(), &version.tree.to_string()));
+        Blocked {
+            version: ExtensionTree::new(&version.id, version.tree),
+            extension: extension.unwrap_or_default(),
+            name: name.unwrap_or_else(|| "An extension".into()),
+            made,
+            derived: version.derived,
+        }
+    });
+    Ok(all.collect())
 }
 
 /// A guest's name and their project's, as the page has them.
@@ -376,6 +446,7 @@ pub fn fact(cx: &App) -> Value {
         library: super::library::of(&at, cx),
     };
     let mut rows = shown.rows();
+    rows.extend(crate::cloud::shared_account(cx).map(|account| you(&account.name)));
     rows.extend(shown.macs());
     for row in &mut rows {
         let id = row["id"].as_str().unwrap_or_default().to_owned();
@@ -448,7 +519,7 @@ impl Shown<'_> {
         rows.extend(self.invites(read));
         rows.extend(self.storage(read));
         rows.extend(self.plan(read));
-        if let Some(billing) = read.billing.as_ref().filter(|b| b.subscribed()) {
+        if let Some(billing) = &read.billing {
             rows.extend(paying::credit_rows(billing, self.owner()));
         }
         rows.extend(self.extensions(read));
@@ -621,6 +692,9 @@ impl Shown<'_> {
                 Some(Status::PastDue) => "Payment failed".to_owned(),
                 _ => self.coming(read).unwrap_or_else(|| format!("{} a month", dollars(plan.price_cents))),
             });
+            if self.owner() && billing.status == Some(Status::PastDue) {
+                one["error"] = json!("Update how it is paid to keep the plan.");
+            }
             if !self.owner() {
                 return vec![one];
             }
@@ -632,25 +706,21 @@ impl Shown<'_> {
             let waiting = row("waiting", PLAN, "Waiting for checkout in your browser…", "action");
             return vec![button(waiting, "stop-paying", "Cancel", Value::Null)];
         }
-        // What the cloud sells, at the price it says; to more than one person
-        // only what is for that many.
-        let alone = read.detail.people.len() < 2;
-        let mut rows: Vec<Value> = (billing.plans.iter())
-            .filter(|plan| self.owner() && (alone || plan.id == super::AERO))
-            .map(|plan| {
-                let mut one = row(&format!("buy.{}", plan.id), PLAN, &plan.name, "action");
-                one["value"] = json!(format!("{} a month", dollars(plan.price_cents)));
-                button(one, "buy", &format!("Get {}", plan.name), plan.id.as_str())
-            })
-            .collect();
-        if rows.is_empty() {
-            let line = match self.owner() {
-                true => "There is no plan for this workspace yet. Its projects stay on this Mac.",
-                false => "An owner has to choose one before projects can be shared.",
-            };
-            rows.push(said(row("plan", PLAN, "No Plan", "status"), line));
-        }
-        rows
+        let line = match self.owner() {
+            // What the cloud sells, at the price it says; to more than one
+            // person only what is for that many.
+            true => {
+                let alone = read.detail.people.len() < 2;
+                let sold = billing.plans.iter().filter(|plan| alone || plan.id == super::AERO);
+                let rows: Vec<Value> = sold.map(paying::offer).collect();
+                if !rows.is_empty() {
+                    return rows;
+                }
+                "There is no plan for this workspace yet. Its projects stay on this Mac."
+            }
+            false => "An owner has to choose one before projects can be shared.",
+        };
+        vec![said(row("plan", PLAN, "No Plan", "status"), line)]
     }
     fn blocked(&self, read: &Read) -> Vec<Value> {
         (read.blocked.iter())
@@ -745,6 +815,12 @@ impl Shown<'_> {
             })
             .collect()
     }
+}
+/// Settings › Account: what others see this person as.
+fn you(name: &str) -> Value {
+    let mut you = said(row("you", "Powermove Account", "Name", "text"), "Everyone you work with sees it.");
+    (you["section"], you["value"]) = (json!("account"), json!(name));
+    you
 }
 /// The clips the button removes, so a press on an older page can't remove
 /// others.
@@ -913,6 +989,12 @@ fn set(id: &str, value: &Value, workspace: Workspace, at: At, cx: &mut App) {
             choose(Some(value.to_owned()), cx);
             super::changed(cx);
         }
+        "you" => {
+            let name = value.trim().to_owned();
+            if !name.is_empty() && crate::cloud::shared_account(cx).is_some_and(|account| account.name != name) {
+                doing(id, cx, move |c| c.set_name(&name), crate::cloud::has_name);
+            }
+        }
         "name" => {
             let name = value.trim().to_owned();
             if !name.is_empty() && name != workspace.name {
@@ -1008,6 +1090,7 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
         "extra-usage" => pay(row, workspace, Buying::Credits, cx),
         "stop-paying" => {
             stop_waiting(cx);
+            crate::cloud::forget_checkout(cx);
             super::changed(cx);
         }
         "unblock" => {
@@ -1111,6 +1194,12 @@ fn change_mac(row: For, mac: Mac, approve: bool, at: At, cx: &mut App) {
         return;
     }
     let asking = mac.state != MacState::Approved;
+    let here = cx.global::<super::Collab>().page.here.as_ref() == Some(&mac.fingerprint);
+    // Only the one it is done on stays signed in.
+    let says = match here {
+        true => "It can’t invite, join or share code for your account. It stays signed in, and can ask again.",
+        false => "It can’t invite, join or share code for your account. This also signs it out.",
+    };
     let (message, yes) = match asking {
         true => (format!("Refuse “{}”?", mac.name), "Refuse"),
         false => (format!("Remove “{}”?", mac.name), "Remove"),
@@ -1119,7 +1208,7 @@ fn change_mac(row: For, mac: Mac, approve: bool, at: At, cx: &mut App) {
     confirm(
         &window,
         message,
-        "It can’t invite, join or share code for your account. It stays signed in, and can ask again.",
+        says,
         yes,
         cx,
         move |cx| {
@@ -1228,9 +1317,35 @@ pub(crate) fn look_for_plan(cx: &mut App) -> bool {
 /// Settings › Workspaces at workspace `id`.
 pub(super) fn show(id: String, cx: &mut App) {
     choose(Some(id), cx);
+    page(cx).asked = true;
     crate::settings_window::show_page("workspaces", cx);
 }
-/// Another payment page was opened: the next return isn't this page's.
+/// Somebody in several workspaces sees the page of the first, before they buy
+/// anything for it; false for anybody else.
+pub(crate) fn show_first(cx: &mut App) -> bool {
+    let Some(lists) = super::lists(cx).filter(|l| l.workspaces.len() > 1) else {
+        return false;
+    };
+    let first = lists.workspaces.iter().find(|w| w.default).map(|w| w.id.to_string());
+    first.map(|id| show(id, cx)).is_some()
+}
+/// A checkout for the account's first workspace was opened from outside the
+/// page (Home's offer, onboarding): the page waits for it, or says `failed`,
+/// why it couldn't open.
+pub(crate) fn checkout(plan: &str, failed: Option<&str>, cx: &mut App) {
+    let first = super::lists(cx).and_then(|l| l.workspaces.iter().find(|w| w.default));
+    match (first.map(|w| w.id.to_string()), failed) {
+        (Some(id), None) => page(cx).paying = Some((id, true)),
+        (Some(id), Some(why)) => {
+            show(id, cx);
+            page(cx).failed = Some((format!("workspaces.buy.{plan}"), why.into()));
+        }
+        (None, Some(_)) => return crate::settings_window::show_page("workspaces", cx),
+        (None, None) => return,
+    }
+    super::changed(cx);
+}
+/// The checkout isn't waited for any more.
 pub(crate) fn stop_waiting(cx: &mut App) {
     if cx.has_global::<super::Collab>() {
         page(cx).paying = None;
@@ -1300,7 +1415,7 @@ mod tests {
         let me = find(&rows, &format!("person.{ME}")).unwrap();
         assert_eq!((&me["control"], me["label"].as_str().unwrap().ends_with("(you)")), (&json!("status"), true));
         assert_eq!(find(&rows, "person.sam").unwrap()["options"].as_array().unwrap().len(), 3);
-        for id in ["invite", "used", "old", "credits", "extra-usage", "leave", "delete"] {
+        for id in ["invite", "used", "old", "credits", "daily", "extra-usage", "leave", "delete"] {
             assert!(find(&rows, id).is_some(), "{id}");
         }
         let plan = find(&rows, "plan").unwrap();
@@ -1330,6 +1445,54 @@ mod tests {
             let page = self::page(cx);
             assert_eq!((&page.at, &page.about, page.all), (&first, &first, false));
             assert_ne!(page.error.as_deref(), Some("Not shared."));
+        });
+    }
+    #[test]
+    fn the_page_is_about_the_workspace_the_person_is_in() {
+        let all = Cloud::new(Arc::new(Fake::studio())).workspaces().unwrap();
+        let of = |n: u32| fake::id(n).to_string();
+        let place = |n: u32| Place::In(of(n));
+        let cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            crate::collab::stand_in(all, Page::default(), cx);
+            let about = |cx: &mut App| chosen(cx).map(|w| w.id.to_string());
+            opened(place(STUDIO), true, cx);
+            assert_eq!(about(cx), Some(of(STUDIO)));
+            // Another chosen on the page stays while it is open.
+            choose(Some(of(OWN)), cx);
+            opened(place(STUDIO), false, cx);
+            assert_eq!(about(cx), Some(of(OWN)));
+            opened(place(STUDIO), true, cx);
+            assert_eq!(about(cx), Some(of(STUDIO)));
+            // They went to another workspace, with Settings open.
+            opened(place(OWN), false, cx);
+            assert_eq!(about(cx), Some(of(OWN)));
+            // Opened for one: that one, this once.
+            choose(Some(of(STUDIO)), cx);
+            self::page(cx).asked = true;
+            opened(place(OWN), true, cx);
+            assert_eq!(about(cx), Some(of(STUDIO)));
+            opened(place(OWN), true, cx);
+            assert_eq!(about(cx), Some(of(OWN)));
+        });
+    }
+    #[test]
+    fn a_workspace_read_before_is_shown_as_soon_as_it_is_chosen() {
+        let cloud = Cloud::new(Arc::new(Fake::studio()));
+        let all = cloud.workspaces().unwrap();
+        let of = |n: u32| all.iter().find(|w| w.id.as_str() == fake::id(n)).unwrap();
+        let (own, studio) = (of(OWN), of(STUDIO));
+        let id = |w: &Workspace| Some(w.id.to_string());
+        let cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            let mut page = Page { at: id(own), about: id(own), read: read(&cloud, own).ok(), ..Page::default() };
+            page.kept.insert(studio.id.to_string(), read(&cloud, studio).unwrap());
+            crate::collab::stand_in(all.clone(), page, cx);
+            let shown = |cx: &mut App| self::page(cx).read.as_ref().map(|r| r.detail.workspace.id.to_string());
+            for w in [studio, own, studio] {
+                choose(id(w), cx);
+                assert_eq!((shown(cx), self::page(cx).kept.len()), (id(w), 1));
+            }
         });
     }
     #[test]
@@ -1409,6 +1572,26 @@ mod tests {
         };
         assert_eq!(invite(true), (json!("workspaces.plan"), json!("Change Plan…")));
         assert_eq!(invite(false), (json!("workspaces.buy"), json!("Get Aero")));
+    }
+    #[test]
+    fn plans_are_rows_with_a_button_each() {
+        let free = |alone: bool| {
+            rows(OWN, |fake, _, at| {
+                at.plan = None;
+                fake.no_plan();
+                if !alone {
+                    *at = Cloud::new(Arc::new(Fake::studio())).workspaces().unwrap().iter().find(|w| w.id.as_str() == fake::id(STUDIO)).unwrap().clone();
+                }
+            })
+        };
+        let all = free(true);
+        let lite = find(&all, "buy.aerolite").unwrap();
+        assert_eq!((&lite["control"], &lite["value"], &lite["actionLabel"]), (&json!("action"), &json!("$9.99 a month"), &json!("Get Aerolite")));
+        assert_eq!(lite["detail"], "1,000 credits a month for the agent.");
+        assert!(find(&all, "buy.aero").is_some() && find(&all, "credits").is_none());
+        // What Aerolite is for is one person.
+        let several = free(false);
+        assert!(find(&several, "buy.aero").is_some() && find(&several, "buy.aerolite").is_none());
     }
     #[test]
     fn a_deleted_workspace_only_says_so() {

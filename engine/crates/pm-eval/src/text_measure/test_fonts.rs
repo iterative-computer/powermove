@@ -222,6 +222,7 @@ impl Fonts {
             postscript_name: blob.into(),
             typeface_key: format!("{blob}#{index}"),
             fallback_key: None,
+            cut: None,
             facts: FaceFacts::default(),
         });
         self.families.push((family.into(), weight, id));

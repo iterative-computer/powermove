@@ -199,16 +199,8 @@ impl Controller {
             }
             "cloudSignOut" => crate::cloud::sign_out(cx),
             "accountPicture" => self.account_picture(cx),
-            "cloudPortal" => crate::cloud::manage_billing(cx),
-            "cloudCheckoutCancel" => crate::cloud::cancel_checkout(cx),
-            "cloudExtraUsage" => crate::cloud::add_extra_usage(cx),
             // Settings › Transcription's Buy Aerolite: Checkout for the plan offered.
             "cloudSubscribeOffered" => crate::cloud::subscribe_offered(cx),
-            "cloudBilling" => crate::cloud::refresh_billing(cx),
-            command if command.starts_with("cloudCheckout.") => {
-                let plan = command.trim_start_matches("cloudCheckout.").to_owned();
-                crate::cloud::subscribe(plan, cx)
-            }
             "providerDisconnect" => crate::providers::disconnect(cx),
             "providerKey.openai" | "providerKey.anthropic" => {
                 let kind = if name == "providerKey.openai" {
@@ -631,6 +623,7 @@ impl Controller {
                     } else {
                         v.focus_project(&id, cx);
                     }
+                    cx.defer(move |cx| crate::sharing::share_if_agreed(&id, cx));
                 }
                 Outbound::HideHome => v.hide_home(cx),
                 Outbound::Share(id) => v.share_sheet(&id, cx),
@@ -986,6 +979,14 @@ impl Controller {
                 && !self.reopening
                 && self.opening_name.is_none()
                 && !self.recovery_pending)
+    }
+    /// The workspace the person is in: the open project's, or Home's where
+    /// Home is what they look at or the project isn't in one.
+    pub(crate) fn place(&self, cx: &App) -> crate::library_surface::places::Place {
+        use crate::{library_surface::places::Place, project_library::place};
+        let link = (!self.home_shown()).then(|| self.cloud_link().workspace).flatten();
+        let home = || self.library.as_ref().map(|library| library.read(cx).place().clone());
+        link.map(|id| Place::In(id.to_string())).or_else(home).unwrap_or_else(|| place(&self.kernel))
     }
     /// The shell window id of this editor (for joining its tab group).
     pub(crate) fn shell_window_id(&self, cx: &App) -> u64 {

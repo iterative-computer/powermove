@@ -785,6 +785,15 @@ fn the_originals_of_small_copies_are_got_for_the_selection_or_all() {
     assert_eq!(entry(&mut p, &r, Some(asset("a")), false), Some(false));
     assert_eq!(entry(&mut p, &r, None, true), Some(false));
     assert!(p.dispatch(&c, &r, Input::Invoke(get(true))).is_err());
+    // What is on its way can be stopped, there and for all of them.
+    let stops = |p: &mut MediaPanel, id| {
+        let entries = p.menu(&c, &r, id).unwrap().entries;
+        entries.iter().any(|e| e.command == MenuCommand::StopOriginals && e.enabled)
+    };
+    assert!(stops(&mut p, Some(asset("a"))) && stops(&mut p, None));
+    assert!(!stops(&mut p, Some(asset("b"))));
+    let o = invoke(&mut p, &c, &r, MenuCommand::StopOriginals);
+    assert!(o.effects.contains(&Effect::StopOriginals));
 }
 #[test]
 fn context_menu_selection_emits_preview_cleanup() {

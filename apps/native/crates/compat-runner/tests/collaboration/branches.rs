@@ -612,6 +612,19 @@ fn files_only_a_branch_names_are_asked_about_there() {
     for (_, says, reply) in files {
         assert_eq!(stored(&p.ada, &two.link(), says), reply == Reply::Yes, "{says}");
     }
+    // One the branch never sent is asked about where it was merged.
+    two.switch("Short");
+    let (path, says) = (p.ada.0.path().join("late.mov"), "another letter");
+    fs::write(&path, says).unwrap();
+    two.edit(|project| project["assets"]["late"] = linked("late", &path, says.len()));
+    let Pulled::Done(_) = two.merge("Short", "Main", &Answers::default()) else { panic!("asked") };
+    let mut asked = vec![];
+    two.push_as(None, |question| {
+        let Question::FromHere(files) = question else { return None };
+        asked.extend(files.iter().map(|file| file.name.clone()));
+        Some(Reply::Withhold)
+    });
+    assert_eq!((asked, stored(&p.ada, &two.link(), says)), (vec!["late.mov".to_owned()], false));
 }
 
 /// Sam's originals on a branch stay on Sam's drive. Which of them Ada has for
@@ -699,7 +712,7 @@ fn two_people_and_a_branch() {
         &history.files(newest).unwrap(),
     );
     assert_eq!(changes.unwrap().len(), 1);
-    assert_eq!(two.pull().label, "Pulled 1 change from Sam");
+    assert_eq!(two.pull().label, "Pulled changes from Sam");
     same(one, two);
 
     // Main has had Sam's name for the layer since.
@@ -1141,7 +1154,7 @@ fn what_came_to_main_while_on_a_branch_is_said_to_be_whose_it_is() {
     two.switch("Main");
     let behind = two.state().behind;
     assert_eq!((behind.changes, behind.by.iter().map(|who| who.name.as_str()).collect::<Vec<_>>()), (2, vec!["Sam"]));
-    assert_eq!(two.pull().label, "Pulled 2 changes from Sam");
+    assert_eq!(two.pull().label, "Pulled changes from Sam");
     same(&p.one, two);
 }
 

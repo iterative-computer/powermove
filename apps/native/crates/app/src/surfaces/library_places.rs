@@ -76,6 +76,9 @@ pub struct Shared {
     pub owner: bool,
     pub updated_ms: i64,
     pub deleted_ms: Option<i64>,
+    /// The picture the cloud has of it, by its id.
+    #[serde(default)]
+    pub picture: Option<String>,
 }
 /// The place chosen, and what tells which project is where.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -85,6 +88,8 @@ pub struct Scope {
     /// first. None before they were ever read.
     pub workspaces: Vec<(String, String)>,
     pub shared: Vec<Shared>,
+    /// The workspaces other people are in too.
+    pub with_others: Vec<String>,
 }
 /// The row of a project only the cloud has.
 const ABSENT: &str = "cloud-";
@@ -121,13 +126,18 @@ impl Scope {
         let own = || Place::In(self.workspace_of(row.kept.workspace.as_deref()).unwrap_or_default().to_owned());
         self.shared_of(row).map_or_else(own, |shared| shared.place.clone())
     }
-    /// The workspaces a project on this Mac can be moved to: any other, while
-    /// it isn't shared.
+    /// Whether a project is on this Mac alone, for the person to share.
+    pub fn shares(&self, row: &Row) -> bool {
+        !row.trashed && row.kept.cloud.is_none() && absent(&row.id).is_none()
+    }
+    /// The workspaces a project can be moved to: any other. One that is
+    /// shared is its owner's to move.
     pub fn moves(&self, row: &Row) -> Vec<(String, String)> {
-        if row.trashed || row.kept.cloud.is_some() || absent(&row.id).is_some() {
-            return vec![];
-        }
-        let now = self.workspace_of(row.kept.workspace.as_deref());
+        let now = match self.shared_of(row) {
+            Some(Shared { place: Place::In(id), owner: true, deleted_ms: None, .. }) if !row.trashed => Some(id.as_str()),
+            None if self.shares(row) => self.workspace_of(row.kept.workspace.as_deref()),
+            _ => return vec![],
+        };
         self.workspaces.iter().filter(|(id, _)| Some(id.as_str()) != now).cloned().collect()
     }
     fn shared_of(&self, row: &Row) -> Option<&Shared> {
@@ -137,8 +147,10 @@ impl Scope {
     /// The rows of the place chosen: this Mac's, each saying where it is if
     /// that isn't plain, then those only the cloud has.
     pub fn rows(&self, snapshot: &Snapshot) -> Vec<Row> {
-        // Where nothing is shared, that a project isn't goes without saying.
-        let shares = self.shared.iter().any(|s| s.place == self.place && s.deleted_ms.is_none());
+        // With nobody to miss it and nothing shared, that a project isn't goes
+        // without saying.
+        let others = matches!(&self.place, Place::In(id) if self.with_others.contains(id));
+        let shares = others || self.shared.iter().any(|s| s.place == self.place && s.deleted_ms.is_none());
         let mut rows: Vec<Row> = (snapshot.rows.iter())
             .filter(|row| self.place_of(row) == self.place)
             .cloned()
@@ -224,6 +236,7 @@ mod tests {
             owner: false,
             updated_ms: 9,
             deleted_ms: None,
+            picture: None,
         }
     }
     fn listed(place: Place, scope: &Scope, snapshot: &Snapshot) -> Vec<(String, Option<String>)> {
@@ -293,6 +306,10 @@ mod tests {
         // Nothing of the workspace is shared: nothing is said of it.
         scope.shared.clear();
         assert_eq!(listed(place("s"), &scope, &snapshot), [("new-in-studio".into(), None), ("studio".into(), None)]);
+        // But where others are, they don't have it yet.
+        scope.with_others = vec!["s".into()];
+        assert_eq!(listed(place("s"), &scope, &snapshot)[0], ("new-in-studio".into(), only()));
+        assert_eq!(listed(place("a"), &scope, &snapshot)[0], ("from-before".into(), None));
     }
     #[test]
     fn a_project_on_this_mac_is_never_unlisted() {
@@ -320,11 +337,17 @@ mod tests {
             assert_eq!(scope.in_first(), scope.place != Place::WithMe);
         }
         assert_eq!(scope.at(&place("left")), place("a"));
-        let to = |row| scope.moves(&row).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-        assert_eq!(to(row("p", None, None)), ["s"]);
-        assert_eq!(to(row("p", Some("s"), None)), ["a"]);
-        assert!(to(row("p", None, Some("c1"))).is_empty());
-        assert!(to(Row { trashed: true, ..row("p", None, None) }).is_empty());
+        let to = |scope: &Scope, row| scope.moves(&row).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(to(&scope, row("p", None, None)), ["s"]);
+        assert_eq!(to(&scope, row("p", Some("s"), None)), ["a"]);
+        // Shared, it is its owner's to move, wherever this Mac noted it to be.
+        assert!(to(&scope, row("p", None, Some("c1"))).is_empty());
+        scope.shared = vec![shared("c1", place("s")), shared("c2", Place::WithMe)];
+        assert!(to(&scope, row("p", None, Some("c1"))).is_empty());
+        scope.shared.iter_mut().for_each(|one| one.owner = true);
+        assert_eq!(to(&scope, row("p", None, Some("c1"))), ["a"]);
+        assert!(to(&scope, row("p", None, Some("c2"))).is_empty());
+        assert!(to(&scope, Row { trashed: true, ..row("p", None, None) }).is_empty());
         assert_eq!(Scope::default().workspace(), None);
     }
     #[test]

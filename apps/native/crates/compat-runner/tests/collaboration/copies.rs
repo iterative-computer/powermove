@@ -5,7 +5,7 @@ use super::{
     interrupted::{STEPS, What, layers_of, run},
     *,
 };
-use pm_cloud_client::shared::{Earlier, GoBack, WentBack};
+use pm_cloud_client::shared::{Earlier, GoBack, Sends, WentBack};
 use pm_ext_history::{Choice, History, origin::Origin};
 use pm_project_history::BranchId;
 
@@ -671,6 +671,12 @@ fn the_version_a_project_was_saved_with_is_held_too() {
     p.one.switch("Main");
     p.one.uses_here(p.one.earlier(false, "one"));
     assert_eq!(p.one.runs("glow").as_deref(), Some("one"));
+    let going = |desk: &Desk| desk.state().going.iter().map(|one| one.what).collect::<Vec<_>>();
+    assert_eq!(going(&p.one), [Sends::Held]);
+    p.one.steps_to(HistoryCall::Undo);
+    assert_eq!(going(&p.one), []);
+    p.one.steps_to(HistoryCall::Redo);
+    assert_eq!(going(&p.one), [Sends::Held]);
     for (name, says) in [("Short", "two"), ("Main", "one")] {
         p.one.switch(name);
         assert_eq!(p.one.runs("glow").as_deref(), Some(says), "{name}");

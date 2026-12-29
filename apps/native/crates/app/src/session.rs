@@ -863,6 +863,10 @@ impl pm_shell::integration::Integration for Bridge {
             .clone()
             .map(|v| v.into_any_element())
     }
+    #[cfg(feature = "staging")]
+    fn corner(&self, cx: &App) -> Option<AnyElement> {
+        crate::staging::label(cx)
+    }
     fn paints_own_ground(&self, id: &str, cx: &App) -> bool {
         let c = self.0.read(cx);
         id == "timeline"

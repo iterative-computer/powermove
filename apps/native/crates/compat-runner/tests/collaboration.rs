@@ -13,6 +13,8 @@ mod branches;
 mod comments;
 #[path = "collaboration/copies.rs"]
 mod copies;
+#[path = "collaboration/elsewhere.rs"]
+mod elsewhere;
 #[path = "collaboration/from_here.rs"]
 mod from_here;
 #[path = "collaboration/interrupted.rs"]
@@ -21,6 +23,8 @@ mod interrupted;
 mod let_go;
 #[path = "collaboration/library.rs"]
 mod library;
+#[path = "collaboration/live.rs"]
+mod live;
 #[path = "collaboration/parted.rs"]
 mod parted;
 #[path = "collaboration/small_only.rs"]
@@ -752,8 +756,8 @@ fn edits_on_both_sides_merge() {
     assert_eq!((state.behind.count(), state.behind.by.iter().map(|who| who.name.as_str()).collect::<Vec<_>>()), (1, vec!["Sam"]));
     assert!(matches!(p.two.try_push(&Answers::default(), None), Pushed::PullFirst));
     let arrived = p.two.pull();
-    assert_eq!(arrived.label, "Pulled 1 change from Sam");
-    assert_eq!(p.two.undo_label().as_deref(), Some("Pulled 1 change from Sam"));
+    assert_eq!(arrived.label, "Pulled changes from Sam");
+    assert_eq!(p.two.undo_label().as_deref(), Some("Pulled changes from Sam"));
     p.two.push();
     p.one.pull();
     for desk in [&p.one, &p.two] {
@@ -854,8 +858,9 @@ fn an_extension_travels_and_a_guests_change_waits_for_a_member() {
     // Ada changes it: hers is the project's, not Sam's Library's.
     p.two.change_extension("glow", "index.js", "// one, better\n\n\n\n// two, brighter\n");
     p.two.keep_edits();
-    let going = |desk: &Desk| -> Vec<_> { desk.state().going.into_iter().map(|one| (one.id.to_string(), one.lets_go)).collect() };
-    assert_eq!((p.two.state().ahead, going(&p.two)), (1, vec![("glow".to_owned(), false)]));
+    use pm_cloud_client::shared::Sends;
+    let going = |desk: &Desk| -> Vec<_> { desk.state().going.into_iter().map(|one| (one.id.to_string(), one.what)).collect() };
+    assert_eq!((p.two.state().ahead, going(&p.two)), (1, vec![("glow".to_owned(), Sends::Edited)]));
     p.two.push();
     assert_eq!((p.two.state().ahead, going(&p.two)), (0, vec![]));
     p.one.pull();
@@ -892,7 +897,7 @@ fn an_extension_travels_and_a_guests_change_waits_for_a_member() {
     assert_eq!(fs::read_to_string(&library).unwrap(), "// one, better\n\n\n\n// two, brighter\n");
     assert!(!p.one.confined("glow"));
     // The others get it from Sam's library with a push, which the count says.
-    assert_eq!((p.one.state().ahead, going(&p.one)), (1, vec![("glow".to_owned(), true)]));
+    assert_eq!((p.one.state().ahead, going(&p.one)), (1, vec![("glow".to_owned(), Sends::LetGo)]));
     p.one.push();
     p.two.pull();
     assert_eq!((p.one.state().ahead, p.two.state().ahead), (0, 0));
@@ -1681,7 +1686,7 @@ fn a_lost_answer_a_long_absence_and_the_end_of_access() {
         p.one.push();
     }
     assert_eq!(p.two.state().behind.changes, 4);
-    assert_eq!(p.two.pull().label, "Pulled 4 changes from Sam");
+    assert_eq!(p.two.pull().label, "Pulled changes from Sam");
     p.two.push();
     p.one.pull();
     same(&p.one, &p.two);
@@ -1884,6 +1889,27 @@ fn a_history_started_again_leaves_nobodys_work_behind() {
     assert!(history().iter().all(|version| version.commit != old));
 }
 
+/// Shared from a Mac that didn't have its extension yet: once it does, the
+/// extension is something to push, and goes without an edit.
+#[test]
+fn an_extension_installed_after_its_project_was_pushed_goes_with_the_next_push() {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let bo = MacAt::new(&world, &world.person("Bo", None));
+    let studio = team(&world, &sam, &[&bo]);
+    let one = sam.open(&sam.file("early.pmv", &project("early", &[layer("a", Some("glow.look"))])));
+    join_team(&one, &studio, &[]);
+    let two = bo.receive(&studio, "early");
+    assert_eq!(one.state().ahead, 0);
+
+    sam.extension("glow", &[("index.js", "// one")]);
+    assert_ne!(one.state().ahead, 0);
+    one.push_as(None, yes_to_all);
+    two.pull();
+    assert_eq!(two.extension("glow", "index.js"), "// one");
+    same(&one, &two);
+}
+
 /// What a project gets after it was shared, with versions saved in between.
 #[test]
 fn an_extension_added_to_a_teams_project_joins_with_the_next_push() {
@@ -1950,4 +1976,48 @@ fn a_real_project_comes_back_the_same() {
     two.push_as(None, fine);
     one.pull();
     same(&one, &two);
+}
+
+#[test]
+fn one_opened_before_its_first_push_arrived_fills_once_it_has() {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let bo = MacAt::new(&world, &world.person("Bo", None));
+    let studio = team(&world, &sam, &[&bo]);
+    let one = sam.open(&sam.file("show.pmv", &project("show", &[layer("a", None)])));
+    let document = one.here.mac.project.clone();
+    let made = sam.cloud().create_project(&studio, &document, "show").unwrap();
+    // Sam's Mac is still getting it ready.
+    let folder = bo.0.path().join("Projects");
+    let file = receive(&bo.cloud(), &bo.profile(), &made, &folder).unwrap().0;
+    let two = bo.open(&file);
+    let answers = Answers::default();
+    let early = two.here.shared(By::Person, |shared| shared.receive(&made, Pull { answers: &answers }));
+    let Err(pm_cloud_client::Error::Here(why)) = early else { panic!("{early:?}") };
+    assert_eq!(why, "Nothing was pushed to this project yet.");
+    assert!(two.state().arriving);
+
+    let found = pm_cloud_client::shared::Found { same: None, project: sam.cloud().find_projects(&document).unwrap().remove(0) };
+    one.here.shared(By::Person, |shared| shared.reconnect(&found)).unwrap();
+    one.push();
+    // What the app asks when that file is opened again.
+    drop(two);
+    let two = bo.open(&file);
+    assert!(two.state().arriving);
+    two.pull();
+    assert!(!two.state().arriving);
+    assert_eq!(two.project()["layers"], one.project()["layers"]);
+}
+
+#[test]
+fn an_untitled_project_is_shared_by_the_name_of_its_file() {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let studio = team(&world, &sam, &[]);
+    let mut film = project("film", &[layer("a", None)]);
+    film["name"] = "Untitled 6".into();
+    let one = sam.open(&sam.file("Launch Film.pmv", &film));
+    join_team(&one, &studio, &[]);
+    let there = sam.cloud().workspace_projects(&studio, false).unwrap();
+    assert_eq!(there.iter().map(|project| &*project.name).collect::<Vec<_>>(), ["Launch Film"]);
 }

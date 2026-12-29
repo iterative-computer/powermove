@@ -4,6 +4,8 @@
 import { consume } from './abuse';
 import type { Db } from './db/client';
 import { isLoopback } from './loopback';
+import { isStaging } from './production';
+import { letsIn } from './staging';
 
 /** A mail with a code to type in. */
 interface CodeMail { subject: string; preview: string; heading: string; what: string; code: string; note: string }
@@ -76,9 +78,13 @@ export const loopsBase = (base = 'https://app.loops.so'): string | null => base 
 const PATIENCE_MS = 8_000;
 
 /** Hands a mail to Loops; whether it was taken. Taken isn't arrived: one to a blocked address is taken too (`reaches`).
-    Never sends `addToAudience`: that would put the person on the marketing list. */
+    Never sends `addToAudience`: that would put the person on the marketing list.
+    Staging writes to nobody but its own people, whatever it is about. */
 export async function deliver(env: CloudflareBindings, to: string, mail: Mail): Promise<boolean> {
+  if (!letsIn(env, to)) return false;
   if (env.DEV_LOG_OTP === '1') { console.log(`Mail for ${to}: ${textOf(mail)}`); return true; }
+  // Staging's made-up people have addresses no mail can reach: one that bounced would count against the domain production sends from.
+  if (isStaging(env) && /\.invalid$/i.test(to.trim())) return true;
   const kind = 'code' in mail ? 'code' : 'message', transactionalId = kind === 'code' ? env.LOOPS_CODE_TEMPLATE : env.LOOPS_MESSAGE_TEMPLATE;
   const base = loopsBase(env.LOOPS_API_BASE);
   if (!env.LOOPS_API_KEY || !transactionalId || !base) { console.error('email delivery unavailable'); return false; }

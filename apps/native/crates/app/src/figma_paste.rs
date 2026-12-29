@@ -97,13 +97,16 @@ impl Controller {
 
     fn apply_figma(&mut self, plan: figma::Plan, cx: &mut Context<Self>) {
         let count = plan.layers.len();
+        let mut commands = vec![Command::Layer(LayerCommand::InsertBlock {
+            label: "Paste Figma layers".into(),
+            layers: plan.layers,
+        })];
+        let published = self.published.as_deref();
+        commands.extend(published.and_then(|p| pm_panel_timeline::into_open_group(p, &plan.roots, self.time())));
         self.run_layer_plan(
             Plan {
                 label: "Paste Figma layers".into(),
-                commands: vec![Command::Layer(LayerCommand::InsertBlock {
-                    label: "Paste Figma layers".into(),
-                    layers: plan.layers,
-                })],
+                commands,
                 select: Some(plan.roots),
                 count_keys: None,
             },

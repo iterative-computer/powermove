@@ -134,6 +134,13 @@ pub fn focused_group_for_published(published: &Published) -> Option<String> {
         .then(|| id.to_owned())
 }
 
+/// Puts layers a person just made in the group they have open: outside it,
+/// the timeline and the viewer would both leave them out.
+pub fn into_open_group(published: &Published, layers: &[String], time: f64) -> Option<pm_kernel::Command> {
+    let group = focused_group_for_published(published).filter(|_| !layers.is_empty())?;
+    Some(pm_kernel::GroupCommand::MoveToGroup { layer_ids: layers.to_vec(), group: Some(group), time }.into())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TimelineChrome {
     pub hide_type_badges: bool,

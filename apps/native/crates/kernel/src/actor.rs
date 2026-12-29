@@ -269,6 +269,8 @@ pub struct Published {
     pub path: Option<std::path::PathBuf>,
     /// [`Kernel::file_project`].
     pub file_project: Option<String>,
+    /// The cloud its file says it is shared in ([`crate::project_cloud`]).
+    pub cloud: Option<String>,
     /// Only the place for a shared project that isn't here yet
     /// ([`crate::project_files::ProjectFiles::arriving`]).
     pub arriving: bool,
@@ -1178,6 +1180,7 @@ fn publish_timed(
         media: store.media().clone(),
         path: store.path().map(std::path::Path::to_path_buf),
         file_project: kernel.file_project(project).map(str::to_owned),
+        cloud: store.named_cloud(),
         arriving: store.arriving(),
         fault: None,
     };
@@ -2194,6 +2197,7 @@ pub fn detached_publication(project: &str, stored: Value) -> Published {
         media: store.media().clone(),
         path: None,
         file_project: None,
+        cloud: None,
         arriving: false,
         fault: None,
     }

@@ -13,6 +13,8 @@ use std::{
     sync::Arc,
 };
 const FLAG: &str = "--powermove-mcp";
+/// What the clients call this app's server; each environment's app has its own.
+const NAME: &str = pm_environment::MCP_NAME;
 const LIMIT: u64 = 16 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -322,23 +324,23 @@ impl Registration {
                 .ok_or_else(|| Error::unavailable("native Claude Code CLI registration adapter"))?;
             let archive = archive_copy(&self.profile, &plan.before)?;
             if plan.review.action == Action::Disconnect || plan.connected {
-                cli.run_mcp(&["remove", "--scope", "user", "powermove"].map(str::to_owned))?;
+                cli.run_mcp(&["remove", "--scope", "user", NAME].map(str::to_owned))?;
             }
             if plan.review.action == Action::Connect {
                 cli.run_mcp(&[
                     "add".into(),
                     "--scope".into(),
                     "user".into(),
-                    "powermove".into(),
+                    NAME.into(),
                     "--".into(),
                     self.executable.to_string_lossy().into_owned(),
                     FLAG.into(),
                 ])?;
             }
             let observed = object(read(&plan.review.path)?.as_deref())?;
-            let entry = &observed["mcpServers"]["powermove"];
+            let entry = &observed["mcpServers"][NAME];
             let matches = if plan.review.action == Action::Disconnect {
-                observed["mcpServers"].get("powermove").is_none()
+                observed["mcpServers"].get(NAME).is_none()
             } else {
                 own(spec.format, entry) && entry["command"].as_str() == self.executable.to_str()
             };
@@ -462,7 +464,7 @@ fn state(spec: &Spec, bytes: Option<&[u8]>) -> Result<(bool, bool)> {
         .as_object()
         .ok_or_else(|| Error::invalid("Invalid configuration"))?;
     Ok(servers
-        .get("powermove")
+        .get(NAME)
         .map_or((false, false), |entry| (true, !own(spec.format, entry))))
 }
 fn transform(spec: &Spec, before: Option<&[u8]>, exe: &Path, action: Action) -> Result<Vec<u8>> {
@@ -477,7 +479,7 @@ fn transform(spec: &Spec, before: Option<&[u8]>, exe: &Path, action: Action) -> 
         let result = if action == Action::Connect {
             let base = without.trim_end();
             format!(
-                "{base}{}[mcp_servers.powermove]\ncommand = {}\nargs = [\"{FLAG}\"]\n# The hidden editor takes a while to start the first time.\nstartup_timeout_sec = 60\n",
+                "{base}{}[mcp_servers.{NAME}]\ncommand = {}\nargs = [\"{FLAG}\"]\n# The hidden editor takes a while to start the first time.\nstartup_timeout_sec = 60\n",
                 if base.is_empty() { "" } else { "\n\n" },
                 serde_json::to_string(&exe.to_string_lossy()).unwrap()
             )
@@ -501,10 +503,10 @@ fn transform(spec: &Spec, before: Option<&[u8]>, exe: &Path, action: Action) -> 
         .as_object_mut()
         .ok_or_else(|| Error::invalid("Invalid configuration"))?;
     if action == Action::Disconnect {
-        servers.remove("powermove");
+        servers.remove(NAME);
     } else {
         servers.insert(
-            "powermove".into(),
+            NAME.into(),
             match spec.format {
                 Format::Vscode => json!({"type":"stdio","command":exe,"args":[FLAG]}),
                 Format::Opencode => json!({"type":"local","command":[exe,FLAG],"enabled":true}),
@@ -517,9 +519,9 @@ fn transform(spec: &Spec, before: Option<&[u8]>, exe: &Path, action: Action) -> 
     Ok(out)
 }
 fn codex_header() -> regex::Regex {
-    regex::Regex::new(
-        r#"(?m)^[ \t]*\[mcp_servers\.(?:powermove|"powermove"|'powermove')\][ \t]*(?:#.*)?$"#,
-    )
+    regex::Regex::new(&format!(
+        r#"(?m)^[ \t]*\[mcp_servers\.(?:{NAME}|"{NAME}"|'{NAME}')\][ \t]*(?:#.*)?$"#,
+    ))
     .unwrap()
 }
 fn codex_table(text: &str) -> Option<(usize, usize, &str)> {
@@ -532,10 +534,10 @@ fn codex_table(text: &str) -> Option<(usize, usize, &str)> {
 }
 fn codex_mentioned(text: &str) -> bool {
     codex_header().is_match(text)
-        || regex::Regex::new(r#"mcp_servers\.["']?powermove["']?\."#)
+        || regex::Regex::new(&format!(r#"mcp_servers\.["']?{NAME}["']?\."#))
             .unwrap()
             .is_match(text)
-        || regex::Regex::new(r#"(?ms)^\s*\[mcp_servers\].*?^\s*["']?powermove["']?\s*="#)
+        || regex::Regex::new(&format!(r#"(?ms)^\s*\[mcp_servers\].*?^\s*["']?{NAME}["']?\s*="#))
             .unwrap()
             .is_match(text)
 }

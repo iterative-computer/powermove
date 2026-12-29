@@ -12,7 +12,10 @@ use gpui::{App, AsyncApp, Global};
 use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
 use pm_agents::inference::{Billing, BillingAnswer};
-use pm_compat_runner::store_install;
+use pm_compat_runner::{
+    live::{Heard, Line, Waits},
+    store_install,
+};
 use pm_services::{
     ServiceError, ServiceErrorCode,
     surfaces::{
@@ -73,8 +76,8 @@ impl Keychain {
         let mut keychain = Self::named("Powermove Cloud", "session");
         // Settings › Extensions › Sign-Ins from the Original App. Release builds
         // only: a development build never reads or touches a real account.
-        // Never in Powermove Preview: those items belong to the main app.
-        if !cfg!(debug_assertions) && !pm_first_launch::preview::identity().preview {
+        // Never in Powermove Preview or Staging: those items belong to the main app.
+        if !cfg!(debug_assertions) && !pm_environment::STAGING && !pm_first_launch::preview::identity().preview {
             keychain.migrated = Some(profile.to_owned());
         }
         keychain
@@ -718,6 +721,11 @@ impl Http {
         self.call("DELETE", "/v1/me", body, true)?;
         self.forget()
     }
+    /// Which build staging's server is.
+    #[cfg(feature = "staging")]
+    pub(crate) fn server_version(&mut self) -> pm_services::Result<Value> {
+        self.call("GET", "/v1/version", None, false)
+    }
     /// `GET /v2/billing`: the plan, this period's credits and what can be
     /// bought. A backend without the route says Missing.
     fn billing(&mut self) -> pm_services::Result<BillingAnswer> {
@@ -928,17 +936,13 @@ struct Cloud {
     checked: bool,
 }
 impl Global for Cloud {}
-/// The account's billing, as Settings › Account shows it.
+/// The plan and credits of the account's first workspace.
 #[derive(Default)]
 struct Billed {
     state: Option<Result<Option<Billing>, ()>>,
-    /// Checkout or the Portal is open in the browser.
-    waiting: Option<&'static str>,
-    /// The page that is open: a repeat click opens it again, never a second
-    /// Checkout.
+    /// The Checkout that is open in the browser: a repeat click opens it
+    /// again, never a second one.
     page: Option<String>,
-    /// The last Subscribe or Manage Billing that failed, in words.
-    error: Option<String>,
     read_at: Option<std::time::Instant>,
     reading: bool,
 }
@@ -1319,6 +1323,13 @@ pub fn aero_account(
 pub fn payers(cx: &App) -> Option<crate::collab::payer::Payers> {
     Some(cx.try_global::<Cloud>()?.aero.payers.clone())
 }
+/// The line on which the cloud says that something changed, over the same
+/// session.
+pub(crate) fn line(waits: Waits, heard: impl Fn(Heard) + Send + 'static, cx: &App) -> Option<Line> {
+    let cloud = cx.try_global::<Cloud>()?;
+    let account = std::sync::Arc::new(cloud.aero.clone());
+    Line::keep(cloud.origin, account, env!("CARGO_PKG_VERSION"), waits, heard).ok()
+}
 /// Shared projects' calls over the same session, for a worker to make.
 /// `None` until the account service has started.
 pub fn shared_projects(cx: &App) -> Option<pm_cloud_client::Cloud> {
@@ -1364,6 +1375,13 @@ pub fn has_avatar(now: pm_shell::avatar::Avatar, cx: &mut App) {
     }
     changed(cx);
 }
+/// The person is called something else now.
+pub fn has_name(now: String, cx: &mut App) {
+    if let Some(account) = &mut cx.global_mut::<Cloud>().account {
+        account.name = now;
+    }
+    changed(cx);
+}
 /// Settings › Account reads this through the built-in facts.
 pub fn fact(cx: &App) -> Value {
     let Some(cloud) = cx.try_global::<Cloud>() else {
@@ -1376,9 +1394,7 @@ pub fn fact(cx: &App) -> Value {
         "sessionEnded":account.is_none() && cloud.ended,
         "billing":account.map(|_| billing_fact(&cloud.billing))})
 }
-/// Settings › Account's plan card and credits (`pm_builtins` builds the rows).
 fn billing_fact(billed: &Billed) -> Value {
-    use pm_agents::inference::{Status, short_day};
     let billing = match &billed.state {
         None => return json!({"state":"loading"}),
         Some(Err(())) => return json!({"state":"error"}),
@@ -1387,32 +1403,8 @@ fn billing_fact(billed: &Billed) -> Value {
     };
     json!({"state":"ready","subscribed":billing.subscribed(),
         "plan":billing.plan.as_ref().map(|p| json!({"id":p.id,"name":p.name,"priceCents":p.price_cents})),
-        "status":billing.status.map(|s| match s {
-            Status::Active => "active",
-            Status::PastDue => "past_due",
-            Status::Canceled => "canceled",
-        }),
-        "cancelAtPeriodEnd":billing.cancel_at_period_end,
-        "credits":{"included":billing.included,"used":billing.used,"remaining":billing.remaining},
-        // One pool: what transcription used of it, beside inference.
-        "usage":{"inference":billing.used.saturating_sub(billing.transcription),"transcription":billing.transcription.min(billing.used)},
-        "resets":billing.resets().map(short_day),
-        // The period's length in days: the daily chart's slots.
-        "periodDays":billing.period.map(|(start, end)| {
-            let days = |d: pm_agents::inference::Day| pm_services::surfaces::store::civil_days(d);
-            (days(end) - days(start)).max(0)
-        }),
-        "daily":billing.daily.iter().map(|(day, credits)| json!([short_day(*day), credits])).collect::<Vec<_>>(),
         "plans":billing.plans.iter().map(|p| json!({"id":p.id,"name":p.name,"priceCents":p.price_cents,"credits":p.credits})).collect::<Vec<_>>(),
-        "upgrade":billing.upgrade().map(|p| json!({"id":p.id,"name":p.name,"credits":p.credits})),
-        // Extra usage: what is left (it never expires), whether Aero can
-        // spend it now, and the pack Add Extra Usage… buys (only on an active
-        // plan, the only one that can buy it).
-        "extra":billing.extra.map(|e| json!({"remaining":e.remaining,"usable":e.usable,"paused":e.paused})),
-        "extraPack":billing.extra_pack.filter(|_| billing.status == Some(Status::Active)
-            && !billing.extra.is_some_and(|e| e.paused))
-            .map(|p| json!({"credits":p.credits,"priceCents":p.price_cents,"maxQuantity":p.max_quantity})),
-        "waiting":billed.waiting,"error":billed.error})
+        "waiting":billed.page.is_some()})
 }
 /// Whether the person's own plan pays; `None` for one that needs seeing to,
 /// where the cloud says what is wrong.
@@ -1539,6 +1531,8 @@ pub(crate) fn code_error(code: &str, verifying: bool) -> String {
         (_, "api:client_too_old") => AuthError::OldClient,
         (_, "network") => AuthError::Offline,
         (false, "api:email_blocked") => AuthError::EmailBlocked,
+        // Only staging turns an address away.
+        (false, "api:forbidden") => AuthError::NotOnStaging,
         (false, _) => AuthError::EmailRejected,
         (true, "api:unauthorized" | "api:bad_request") => AuthError::WrongCode,
         (true, "api:gone") => AuthError::ExpiredCode,
@@ -1858,7 +1852,7 @@ pub fn receive_link(state: &str, token: &str, cx: &mut App) -> bool {
     }
     let cloud = cx.global_mut::<Cloud>();
     let waiting = cloud.google.is_some();
-    let raw = url::Url::parse_with_params("powermove://auth", [("state", state), ("token", token)])
+    let raw = url::Url::parse_with_params(&format!("{}://auth", pm_environment::URL_SCHEME), [("state", state), ("token", token)])
         .map(String::from)
         .unwrap_or_default();
     let origin = cloud.origin;
@@ -1977,8 +1971,7 @@ pub fn refresh_billing(cx: &mut App) {
             match answer {
                 Some(Ok(BillingAnswer::Billing(billing))) => {
                     // A plan bought: the wait for Checkout is over.
-                    if billing.subscribed() && cloud.billing.waiting == Some("checkout") {
-                        cloud.billing.waiting = None;
+                    if billing.subscribed() {
                         cloud.billing.page = None;
                     }
                     cloud.billing.state = Some(Ok(Some(billing)));
@@ -1998,15 +1991,14 @@ pub fn refresh_billing(cx: &mut App) {
     })
     .detach();
 }
-/// Subscribe: Stripe Checkout for `plan` opens in the browser, and the page
-/// waits for it (the return link, or the app coming back).
-pub fn subscribe(plan: String, cx: &mut App) {
-    open_billing_page("checkout", Some(plan), cx);
-}
 /// Aero's Subscribe (the composer, the empty agent panel, Home's sidebar,
-/// onboarding): Checkout for the first plan the backend offers, or
-/// Settings › Account when none has been read yet.
+/// onboarding): Checkout for the first plan the backend offers. Settings ›
+/// Workspaces when none has been read yet, and for somebody in several
+/// workspaces, to see which one it is for.
 pub fn subscribe_offered(cx: &mut App) {
+    if crate::collab::settings::show_first(cx) {
+        return;
+    }
     let plan = cx
         .try_global::<Cloud>()
         .and_then(|cloud| match &cloud.billing.state {
@@ -2015,7 +2007,7 @@ pub fn subscribe_offered(cx: &mut App) {
         });
     match plan {
         Some(plan) => subscribe(plan, cx),
-        None => crate::settings_window::show_page("account", cx),
+        None => crate::settings_window::show_page("workspaces", cx),
     }
 }
 /// The help center and Mallo's chat: Median's site on our domain.
@@ -2060,18 +2052,8 @@ pub(crate) fn contact_support_with(cx: &mut App, open: impl FnOnce(&str) + 'stat
     })
     .detach();
 }
-/// Manage Billing: the Stripe Customer Portal opens in the browser.
-pub fn manage_billing(cx: &mut App) {
-    open_billing_page("portal", None, cx);
-}
-/// The extra usage Checkout's page (`POST /v2/billing/extra-usage/checkout`).
-pub(crate) const EXTRA_USAGE: &str = "extra-usage/checkout";
-/// Add Extra Usage…: Stripe Checkout for extra usage packs opens in the
-/// browser (the person picks how many there), and the page waits for it.
-pub fn add_extra_usage(cx: &mut App) {
-    open_billing_page(EXTRA_USAGE, None, cx);
-}
-fn open_billing_page(page: &'static str, plan: Option<String>, cx: &mut App) {
+/// Checkout for `plan`, for the account's first workspace.
+pub fn subscribe(plan: String, cx: &mut App) {
     if !cx.has_global::<Cloud>() {
         return;
     }
@@ -2081,20 +2063,13 @@ fn open_billing_page(page: &'static str, plan: Option<String>, cx: &mut App) {
     if cloud.busy || !cloud.signed_in {
         return;
     }
-    if cloud.billing.waiting == Some(page)
-        && let Some(url) = cloud.billing.page.clone()
-    {
+    if let Some(url) = cloud.billing.page.clone() {
         crate::platform::open_url(&url);
-        return;
+        return crate::collab::settings::checkout(&plan, None, cx);
     }
-    crate::collab::settings::stop_waiting(cx);
-    let cloud = cx.global_mut::<Cloud>();
     cloud.busy = true;
-    cloud.billing.error = None;
-    let Ok(pending) = cloud
-        .worker
-        .submit(move |host| Ok(host.billing_page(page, plan.as_deref())))
-    else {
+    let wanted = plan.clone();
+    let Ok(pending) = cloud.worker.submit(move |host| Ok(host.billing_page("checkout", Some(&wanted)))) else {
         cloud.busy = false;
         return;
     };
@@ -2104,27 +2079,21 @@ fn open_billing_page(page: &'static str, plan: Option<String>, cx: &mut App) {
         cx.update(|cx| {
             let cloud = cx.global_mut::<Cloud>();
             cloud.busy = false;
-            match answer {
+            let failed = match answer {
                 Some(Ok(url)) if crate::platform::open_url(&url) => {
-                    cloud.billing.waiting = Some(page);
                     cloud.billing.page = Some(url);
+                    None
                 }
-                Some(Ok(_)) => {
-                    cloud.billing.error =
-                        Some("Powermove couldn’t open your browser. Try again.".into());
-                }
-                Some(Err(error)) => {
-                    let code = error.to_string();
-                    cloud.billing.error = Some(billing_error(&code).into());
-                    // Already on a plan (bought in another window): read it.
-                    if code == "api:has_plan" {
-                        changed(cx);
-                        return refresh_billing(cx);
-                    }
-                }
-                None => cloud.billing.error = Some(billing_error("network").into()),
+                Some(Ok(_)) => Some("Powermove couldn’t open your browser. Try again."),
+                Some(Err(error)) => Some(billing_error(&error.to_string())),
+                None => Some(billing_error("network")),
+            };
+            // Bought in another window, perhaps: it is read.
+            if failed.is_some() {
+                refresh_billing(cx);
             }
             changed(cx);
+            crate::collab::settings::checkout(&plan, failed, cx);
         });
     })
     .detach();
@@ -2132,20 +2101,15 @@ fn open_billing_page(page: &'static str, plan: Option<String>, cx: &mut App) {
 fn billing_error(code: &str) -> &'static str {
     match code {
         "network" => "Can’t reach Powermove. Check your connection and try again.",
-        "api:has_plan" => "You already have a plan. Manage it with Manage Billing.",
-        "api:no_billing_account" => "There’s no billing to manage yet. Choose a plan first.",
+        "api:has_plan" => "This workspace already has a plan.",
         "api:rate_limited" => "Too many tries. Wait a moment and try again.",
-        "api:plan_required" => "Extra usage needs an active Aerolite plan.",
         _ => "Billing couldn’t open. Try again.",
     }
 }
-/// Waiting for Checkout: Cancel stops waiting (the browser's page stays).
-pub fn cancel_checkout(cx: &mut App) {
+/// Cancel, while the page waits for Checkout: the next one is a new one.
+pub(crate) fn forget_checkout(cx: &mut App) {
     if cx.has_global::<Cloud>() {
-        let billed = &mut cx.global_mut::<Cloud>().billing;
-        billed.waiting = None;
-        billed.page = None;
-        changed(cx);
+        cx.global_mut::<Cloud>().billing.page = None;
     }
 }
 /// The Stripe page a billing call may open: Checkout or the Portal on
@@ -2174,7 +2138,7 @@ pub(crate) fn billing_url(raw: &str) -> Option<String> {
 /// when the link is exactly that.
 pub fn billing_return(raw: &str) -> Option<&'static str> {
     let url = url::Url::parse(raw).ok()?;
-    if url.scheme() != "powermove"
+    if url.scheme() != pm_environment::URL_SCHEME
         || url.host_str() != Some("billing")
         || url.path() != "/return"
         || !url.username().is_empty()
@@ -2196,45 +2160,16 @@ pub fn billing_return(raw: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-/// The browser came back from Checkout or the Portal: stop waiting, read
-/// the plan again, and Settings › Account comes forward (or Settings ›
-/// Workspaces, when the page was opened there). Plans and extra usage come
-/// by Stripe's webhook, which can land a moment after the browser returns:
-/// the plan is read again a few times while it may still be on its way.
+/// The browser came back from Checkout or the Portal: Settings › Workspaces
+/// comes forward at the workspace the page was for, read again.
 pub fn billing_returned(status: &str, cx: &mut App) {
-    if crate::collab::settings::paid(status, cx) {
-        return refresh_billing(cx);
+    forget_checkout(cx);
+    refresh_billing(cx);
+    if !crate::collab::settings::paid(status, cx) {
+        crate::settings_window::show_page("workspaces", cx);
     }
-    if cx.has_global::<Cloud>() {
-        let billed = &mut cx.global_mut::<Cloud>().billing;
-        // A plan just paid for isn't offered again while it is on its way.
-        let bought = status == "success" && billed.waiting == Some("checkout");
-        if !bought {
-            billed.waiting = None;
-        }
-        billed.page = None;
-        refresh_billing(cx);
-        changed(cx);
-        if status == "extra" || bought {
-            cx.spawn(async move |cx| {
-                for seconds in [2, 5, 10] {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_secs(seconds))
-                        .await;
-                    cx.update(refresh_billing);
-                }
-                cx.update(|cx| {
-                    if bought && cx.global_mut::<Cloud>().billing.waiting.take().is_some() {
-                        changed(cx);
-                    }
-                });
-            })
-            .detach();
-        }
-    }
-    crate::settings_window::show_page("account", cx);
 }
-/// The app became active: while Checkout or the Portal is open, or when
+/// The app became active: while Checkout is open, or when
 /// the plan was read a while ago, it is read again.
 fn follow_activation(cx: &mut App) {
     use objc2_app_kit::NSApplicationDidBecomeActiveNotification;
@@ -2270,7 +2205,7 @@ fn follow_activation(cx: &mut App) {
                     .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(300));
                 if account_unknown(cx) == Some(true) {
                     read_account(cx);
-                } else if cloud.billing.waiting.is_some() || stale {
+                } else if cloud.billing.page.is_some() || stale {
                     refresh_billing(cx);
                 }
             });

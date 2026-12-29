@@ -1097,7 +1097,7 @@ impl Builtins {
             .iter()
             .filter_map(|id| Some((id.as_str(), records.get(id)?)))
             .collect();
-        let (layers, commands, notices) = placement(
+        let (layers, mut commands, notices) = placement(
             &published,
             &items,
             &std::collections::HashMap::new(),
@@ -1109,6 +1109,7 @@ impl Builtins {
             svg,
         )
         .ok_or("Open a project first")?;
+        commands.extend(pm_panel_timeline::into_open_group(&published, &layers, at));
         let call = pm_kernel::Call::Transact {
             label: Some("Add to Timeline".into()),
             expected_revision: Some(published.revision()),
@@ -1407,7 +1408,7 @@ impl Builtins {
                         })
                         .map(|i| (i.id.as_str(), &i.metadata))
                         .collect();
-                    placement(
+                    let (layers, mut place, notices) = placement(
                         &published,
                         &items,
                         &retained_paths,
@@ -1418,7 +1419,9 @@ impl Builtins {
                         request.track_run.as_ref(),
                         request.svg,
                     )
-                    .ok_or(SWITCHED)?
+                    .ok_or(SWITCHED)?;
+                    place.extend(pm_panel_timeline::into_open_group(&published, &layers, at));
+                    (layers, place, notices)
                 }
                 None => (vec![], vec![], vec![]),
             };
@@ -1618,6 +1621,7 @@ pub fn place_items_in_tracks(
     if layers.is_empty() {
         return Err("Nothing here can be placed on the timeline".into());
     }
+    commands.extend(pm_panel_timeline::into_open_group(published, &layers, at));
     Ok((layers, commands, notices))
 }
 

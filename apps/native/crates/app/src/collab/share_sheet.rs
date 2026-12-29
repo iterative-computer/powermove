@@ -37,13 +37,19 @@ const HOW: &str = "name@example.com or @handle";
 
 /// `jo@studio.example` or `@jo`; `None` while it is neither.
 pub fn addressed(text: &str) -> Option<String> {
-    let to = text.trim();
-    let plain = !to.is_empty() && !to.contains(char::is_whitespace);
-    let handle = to.strip_prefix('@').is_some_and(|h| !h.is_empty() && !h.contains('@'));
+    let to = text.trim().to_lowercase();
+    // As the cloud takes them (`InviteTo`): what it wouldn't isn't sent.
+    let label = |part: &str| {
+        !part.is_empty() && !part.starts_with('-') && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    let handle = to.strip_prefix('@').is_some_and(|h| label(h) && (2..=39).contains(&h.len()));
     let email = to.split_once('@').is_some_and(|(name, host)| {
-        !name.is_empty() && !host.contains('@') && host.split('.').all(|p| !p.is_empty()) && host.contains('.')
+        let known = |c: char| c.is_ascii_alphanumeric() || "_'+-.".contains(c);
+        let named = name.chars().all(known) && name.split('.').all(|p| !p.is_empty()) && !name.ends_with('\'');
+        let last = host.rsplit_once('.').is_some_and(|(_, last)| last.len() > 1 && last.chars().all(|c| c.is_ascii_alphabetic()));
+        named && last && host.split('.').all(label) && to.len() <= 254
     });
-    (plain && (handle || email)).then(|| to.to_owned())
+    (handle || email).then_some(to)
 }
 /// What an invite to the project lets its guest do, naming the code they get
 /// to read, and what those already in it get to read with them.
@@ -545,7 +551,9 @@ mod tests {
         for good in ["jo@studio.example", " @jo ", "a.b+c@mail.studio.example"] {
             assert_eq!(addressed(good).as_deref(), Some(good.trim()));
         }
-        for bad in ["", "jo", "@", "jo@", "@jo@x", "jo@studio", "jo @studio.example", "jo@.example"] {
+        assert_eq!(addressed("Jo@Studio.example").as_deref(), Some("jo@studio.example"));
+        let long = format!("@{}", "j".repeat(40));
+        for bad in ["", "jo", "@", "@j", "@-jo", "@jo.b", &long, "jo@", "@jo@x", "jo@studio", "jo@studio.x", "jo..b@studio.example", "jo @studio.example", "jo@.example"] {
             assert_eq!(addressed(bad), None, "{bad}");
         }
     }

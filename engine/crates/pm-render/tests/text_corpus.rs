@@ -387,7 +387,7 @@ fn main() {
         // The registry served on this thread, as `pm-cli` serves it; the
         // engines serve it from their main thread to render threads.
         let server = std::sync::Arc::new(pm_text::served::DirectServer::new(
-            pm_text::registry::CoreTextRegistry::new(),
+            pm_text::registry::CoreTextRegistry::new().like_chrome(),
             |r| r.generation(),
         ));
         let seeds = pm_text::compat::app_ui_font_cache_seeds(&[dpr]);

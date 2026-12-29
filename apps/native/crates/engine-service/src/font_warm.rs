@@ -817,6 +817,7 @@ pub(crate) mod tests {
             postscript_name: "Geist-Regular".into(),
             typeface_key: "geist".into(),
             fallback_key: None,
+            cut: None,
             facts,
         };
         Arc::new(Mutex::new(Registry {

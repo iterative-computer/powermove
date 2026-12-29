@@ -13,6 +13,7 @@ import { consume } from '../abuse';
 import { icons, page } from '../page';
 import { V2Error } from '../v2-error';
 import { callerOf, requestWorkspace } from '../access';
+import { appLink } from '../staging';
 import { requirePerson } from '../person';
 
 /** Reading the balance makes any repayment a settlement couldn't (plan credits free while extra usage paid for
@@ -51,12 +52,12 @@ export const billing = new Hono<Env>()
     const { workspaceId } = await requestWorkspace(c, { suspended: true });
     c.header('Cache-Control', 'no-store');
     await repayOnRead(c.var.data, workspaceId, creditUnit(c.env));
-    return c.json({ ...await billingState(c.var.data.db, workspaceId, creditUnit(c.env)), extraUsagePack: packForSale(c.env) });
+    return c.json({ ...await billingState(c.var.data.db, c.env, workspaceId), extraUsagePack: packForSale(c.env) });
   })
   .post('/checkout', async (c) => {
     callerOf(c);
     const body = await c.req.json().catch(() => null) as { plan?: unknown } | null;
-    if (!isForSale(body?.plan)) throw new V2Error(400, 'invalid_plan');
+    if (!isForSale(c.env, body?.plan)) throw new V2Error(400, 'invalid_plan');
     const paying = await payer(c);
     const url = await checkoutUrl(c.var.data, c.env, paying, body.plan, new URL(c.req.url).origin);
     return c.json({ url });
@@ -92,7 +93,7 @@ export const billing = new Hono<Env>()
   .get('/return', (c) => {
     const raw = c.req.query('status');
     const status = raw === 'success' || raw === 'cancel' || raw === 'extra' ? raw : 'portal';
-    const link = `powermove://billing/return?status=${status}`;
+    const link = appLink(c.env, `billing/return?status=${status}`);
     const nonce = crypto.randomUUID();
     c.header('Content-Security-Policy', `default-src 'none'; style-src 'nonce-${nonce}'`);
     c.header('Cache-Control', 'no-store');

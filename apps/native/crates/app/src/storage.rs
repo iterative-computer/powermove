@@ -199,6 +199,7 @@ fn sum(paths: &[PathBuf]) -> u64 {
 pub(crate) struct Report {
     pub library: u64,
     pub media: u64,
+    pub fonts: u64,
     pub tools: u64,
     pub native_total: u64,
     pub original: Option<Original>,
@@ -240,6 +241,7 @@ pub(crate) fn measure(native: &Path, original: Option<&Path>) -> Report {
         ],
     ));
     let media = sum(&children(native, &["Media Store", "Media Storage"]));
+    let fonts = sum(&children(native, &["font-cache"]));
     let tools = sum(&children(
         native,
         &[
@@ -292,6 +294,7 @@ pub(crate) fn measure(native: &Path, original: Option<&Path>) -> Report {
     Report {
         library,
         media,
+        fonts,
         tools,
         native_total: used(native),
         original,
@@ -378,6 +381,9 @@ fn build_rows(
         json!({"id":"storage.native.media","section":"storage","group":"Powermove",
             "label":format!("Media Library · {}", bytes(report.media)),"control":"status",
             "detail":"Media kept inside Powermove’s own folder."}),
+        json!({"id":"storage.native.fonts","section":"storage","group":"Powermove",
+            "label":format!("Fonts · {}", bytes(report.fonts)),"control":"status",
+            "detail":"Copies of the fonts your projects use. Old ones go by themselves."}),
     ];
     for category in CATEGORIES {
         let used = report
@@ -896,6 +902,16 @@ mod tests {
         });
         assert_eq!(asked["value"], "At next launch");
         assert_eq!(asked["disabled"], true);
+    }
+    #[test]
+    fn the_fonts_projects_use_have_a_row() {
+        let fixture = tempfile::tempdir().unwrap();
+        write(&fixture.path().join("font-cache/0a"), &[1; 300_000]);
+        let report = measure(fixture.path(), None);
+        assert!(report.fonts >= 300_000 && report.fonts <= report.native_total);
+        let rows = build_rows(Some(&report), None, false, 0);
+        let fonts = rows.iter().find(|row| row["id"] == "storage.native.fonts").unwrap();
+        assert_eq!(fonts["label"], format!("Fonts · {}", bytes(report.fonts)));
     }
     #[test]
     fn leftover_media_is_only_what_no_index_record_names() {

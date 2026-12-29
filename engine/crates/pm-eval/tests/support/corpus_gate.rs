@@ -1140,7 +1140,7 @@ fn corpus_evaluation_matches_legacy() {
         ..Stats::default()
     };
     let mut count = 0;
-    let mut measure = CompatMeasure::new(CoreTextRegistry::new());
+    let mut measure = CompatMeasure::new(CoreTextRegistry::new().like_chrome());
     let manifest = std::fs::read_to_string(dir.join("manifest.json"))
         .ok()
         .and_then(|m| parse(&m).ok());

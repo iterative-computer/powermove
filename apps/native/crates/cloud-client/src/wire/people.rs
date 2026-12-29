@@ -208,6 +208,9 @@ pub struct Project {
     pub suspended: bool,
     pub deleted_at: Option<Time>,
     pub gone_at: Option<Time>,
+    /// The picture it has now: another id when that changes.
+    #[serde(default)]
+    pub picture: Option<Uuid>,
 }
 /// A project met outside its workspace, with who it belongs to.
 #[derive(Clone, Debug, PartialEq, Deserialize)]

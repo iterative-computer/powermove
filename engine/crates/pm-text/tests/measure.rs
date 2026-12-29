@@ -35,6 +35,7 @@ impl ReadyFont {
             postscript_name: "Geist".into(),
             typeface_key: "geist".into(),
             fallback_key: None,
+            cut: None,
         })
     }
 }

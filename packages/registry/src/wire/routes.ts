@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { Avatar, Face } from './avatar';
-import { Category, ClientApi, Handle, IsoDate, Sha1, Slug, Uuid, Version, Visibility } from './common';
+import { Category, ClientApi, Handle, IsoDate, Sha1, Slug, typedName, Uuid, Version, Visibility } from './common';
 import { Empty, NoContent, Ok, Req } from './req';
 import { CompareDto, ExtensionDetailDto, InstallDto, ListingDto, MeDto, PublisherDto, ReleaseDto, SessionDto, TreeDto } from './dto';
 
@@ -33,6 +33,9 @@ export const Me = {
   Get: { Req: Req(), Res: MeDto },
   SetHandle: { Req: Req(Empty, Empty, z.object({ handle: Handle })), Res: z.object({ publisher: PublisherDto }) },
   Settings: { Req: Req(Empty, Empty, z.object({ rememberInstalls: z.boolean().optional() })), Res: z.object({ settings: z.object({ rememberInstalls: z.boolean() }) }) },
+  /** PUT /v1/me/name: what others see the person as. The workspace that came with the account follows, while it still has
+      the name it was made with. */
+  SetName: { Req: Req(Empty, Empty, z.object({ name: typedName(80) })), Res: z.object({ name: z.string() }) },
   /** PUT /v1/me/avatar: a face, any other one at random, or a photo: a square PNG as base64, no larger than `PHOTO_LIMITS`.
       Only its pixels are kept, so an app turns them to sRGB first. */
   SetAvatar: { Req: Req(Empty, Empty, z.union([Face.strict(), z.strictObject({ shuffle: z.literal(true) }), z.strictObject({ photo: z.base64() })])), Res: z.object({ avatar: Avatar }) },

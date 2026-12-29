@@ -194,6 +194,7 @@ export function commandLabel(command: Command, row?: Row, count = 0): string {
       RemoveUnusedMedia: "Remove Unused Media…",
       NewComposition: "New Composition…",
       ImportFiles: "Import Media…",
+      StopOriginals: "Stop Getting Originals",
     }[command];
   if ("AddAsset" in command) return "Add Layer from Asset";
   if ("NestComposition" in command) return "Add Composition to Timeline";
@@ -326,7 +327,8 @@ export function menuEntries(
   count = 0,
 ): NativeMenuEntry[] {
   const gets = (entry?: import("./contract").MenuEntry) =>
-    typeof entry?.command === "object" && "GetOriginals" in entry.command;
+    entry?.command === "StopOriginals" ||
+    (typeof entry?.command === "object" && "GetOriginals" in entry.command);
   return entries.map((entry, index) => {
     const c = entry.command;
     const boundary =

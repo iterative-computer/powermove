@@ -132,11 +132,7 @@ impl Shared<'_> {
         if self.history.pull_waiting() {
             return Err(pm_project_history::Error::PullUnfinished.into());
         }
-        let link = self.link()?;
-        let refs = match &link {
-            Some(link) => self.refs(link)?,
-            None => Refs::none(),
-        };
+        let (link, refs) = self.refs_if_shared()?;
         if refs.project.is_none() && !self.history.branch()?.is_main() {
             return Err(Error::Here("Push Main first: it is what everyone starts from.".into()).into());
         }

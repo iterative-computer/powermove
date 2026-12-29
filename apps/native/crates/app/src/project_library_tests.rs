@@ -193,6 +193,53 @@ fn notices_that_come_in_while_they_are_shown_are_read() {
     until(cx, false, 7, 1);
 }
 
+/// A project that isn't on this Mac shows the picture that was sent with it.
+#[::core::prelude::v1::test]
+fn a_project_only_the_cloud_has_shows_its_picture() {
+    use crate::collab::{self, fake::{Fake, id}};
+    let fixture = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx, _) = open(&mut cx, &fixture);
+    let fake = Arc::new(Fake::studio());
+    fake.set("projects", 21, "picture", json!(id(91)));
+    let dir = fixture.profile.join("caches").join("thumbnails");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut jpeg = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_fn(90, 160, |x, _| image::Rgb([x as u8; 3])).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+    std::fs::write(dir.join(format!("cloud-{}-{}.jpg", id(21), id(91))), jpeg.into_inner()).unwrap();
+    cx.update(|_, cx| {
+        collab::signed_in_to(pm_cloud_client::Cloud::new(fake.clone()), cx);
+        collab::refresh(cx);
+    });
+    view.update(cx, |v, cx| {
+        v.show_posters(ThumbnailSource { dir, profile: fixture.profile.clone(), factory: None, published: None, renderer: None });
+        v.set_place(Place::In(id(2)), cx);
+    });
+    let row = |v: &ProjectLibrary, n: u32| {
+        v.controller.rows.iter().find(|row| crate::library_surface::places::absent(&row.id) == Some(&*id(n))).cloned()
+    };
+    let start = Instant::now();
+    loop {
+        view.update(cx, |v, cx| {
+            v.workspaces_changed(true, cx);
+            v.pump(cx);
+        });
+        cx.run_until_parked();
+        let shown = view.update(cx, |v, cx| {
+            let row = row(v, 21)?;
+            v.thumbnail(&row, cx).and_then(|_| v.shape_of(&row))
+        });
+        if let Some(shape) = shown {
+            assert_eq!(shape, (90, 160));
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "the picture never came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // One nobody sent a picture of keeps its cloud.
+    assert!(view.update(cx, |v, cx| { let row = row(v, 22).unwrap(); v.thumbnail(&row, cx) }).is_none());
+}
+
 #[::core::prelude::v1::test]
 fn lists_the_library_filters_by_search_and_escape_clears_then_leaves() {
     let fixture = fixture();
@@ -276,6 +323,59 @@ fn home_menus_are_system_menus_whose_items_run_their_commands() {
         *log.borrow(),
         ["command store", "command settings", "command cloudSignOut"]
     );
+}
+/// One nobody shared can be shared from its card: it opens, and its window
+/// asks. Signed out there is nowhere to share it.
+#[::core::prelude::v1::test]
+fn a_project_only_on_this_mac_is_shared_from_its_card() {
+    let fixture = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open(&mut cx, &fixture);
+    let shares = |v: &ProjectLibrary, cloud: Option<&str>| {
+        let mut row = v.controller.rows.iter().find(|r| r.id == "first").unwrap().clone();
+        row.kept.cloud = cloud.map(Into::into);
+        [false, true].map(|brief| {
+            let (options, chosen) = v.row_options(&row, brief);
+            let said = options.iter().filter(|o| o["label"] == "Share…").count();
+            (said, chosen.contains(&Some(RowChoice::Share)))
+        })
+    };
+    view.update(cx, |v, _| {
+        assert_eq!(shares(v, None), [(0, false); 2]);
+        let workspaces = vec![("own".into(), "Mine".into())];
+        v.controller.query.scope = Some(Arc::new(crate::library_surface::places::Scope { workspaces, ..Default::default() }));
+        assert_eq!(shares(v, None), [(1, true); 2]);
+        // Who has one that is shared, instead.
+        assert_eq!(shares(v, Some("c1")), [(1, false); 2]);
+        // And its owner can move it, here or not.
+        use crate::library_surface::places::{Place, Scope, Shared};
+        let one = Shared {
+            id: "c1".into(), name: "Film".into(), place: Place::In("own".into()), workspace: "Mine".into(),
+            owner: true, updated_ms: 0, deleted_ms: None, picture: None,
+        };
+        let workspaces = vec![("own".into(), "Mine".into()), ("studio".into(), "Studio".into())];
+        let scope = Scope { place: Place::In("own".into()), workspaces, shared: vec![one], ..Default::default() };
+        v.controller.query.scope = Some(Arc::new(scope.clone()));
+        let mut here = v.controller.rows.iter().find(|r| r.id == "first").unwrap().clone();
+        here.kept.cloud = Some("c1".into());
+        let there = scope.rows(&Default::default()).remove(0);
+        for (row, brief) in [(&here, false), (&here, true), (&there, false), (&there, true)] {
+            let (options, chosen) = v.row_options(row, brief);
+            assert!(chosen.contains(&Some(RowChoice::Move("studio".into()))) && !chosen.contains(&Some(RowChoice::Move("own".into()))));
+            // The menu's rows and what they do go together, children included.
+            let moves = chosen.iter().position(|c| *c == Some(RowChoice::Move("studio".into()))).unwrap();
+            assert_eq!(crate::v4_native::menu_item(&options, moves).unwrap()["label"], "Studio");
+        }
+    });
+    cx.update(|_, cx| crate::sharing::init(cx));
+    view.update(cx, |v, cx| v.do_with("first", RowChoice::Share, cx));
+    let start = Instant::now();
+    while !log.borrow().iter().any(|l| l.starts_with("opened")) {
+        view.update(cx, |v, cx| v.pump(cx));
+        cx.run_until_parked();
+        assert!(start.elapsed() < Duration::from_secs(10), "never opened");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 #[::core::prelude::v1::test]
 fn newer_work_in_the_original_app_is_one_line_that_offers_to_bring_it_in() {

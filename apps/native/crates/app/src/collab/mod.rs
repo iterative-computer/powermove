@@ -52,6 +52,7 @@ pub mod notices;
 pub mod payer;
 mod paying;
 pub mod person;
+pub(crate) mod picture;
 pub mod picture_sheet;
 pub mod render_sheet;
 pub mod renders;
@@ -78,9 +79,6 @@ const FILE: &str = "workspaces.json";
 /// How long what was read stands before Home or the app coming forward asks
 /// again.
 const FRESH: Duration = Duration::from_secs(30);
-/// How often who shares projects is asked for in the background: somebody may
-/// wait for them.
-const LOOK: Duration = Duration::from_secs(120);
 
 /// What the cloud says of the person's workspaces, all at once.
 #[derive(Clone, Debug, Default)]
@@ -164,21 +162,6 @@ pub fn init(profile: &std::path::Path, cx: &mut App) {
     crate::cloud::on_change(cx, account_changed);
     let who = crate::cloud::identity(cx);
     account_changed(who, cx);
-    cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(LOOK).await;
-            cx.update(|cx| {
-                let shares = |c: &Collab| {
-                    let mut all = c.lists.iter().flat_map(|lists| &lists.workspaces);
-                    !c.scope.shared.is_empty() || all.any(|w| w.members > 1)
-                };
-                if cx.try_global::<Collab>().is_some_and(shares) {
-                    refresh_if_old(cx);
-                }
-            });
-        }
-    })
-    .detach();
 }
 fn account_changed(who: Option<String>, cx: &mut App) {
     let collab = cx.global_mut::<Collab>();
@@ -226,7 +209,9 @@ pub fn scope(place: &Place, cx: &App) -> Option<Arc<Scope>> {
     let collab = cx.try_global::<Collab>()?;
     collab.account.as_ref()?;
     // One left or deleted is no place to stand in.
-    Some(Arc::new(Scope { place: collab.scope.at(place), ..collab.scope.clone() }))
+    let all = collab.lists.as_ref().map(|l| l.workspaces.as_slice()).unwrap_or_default();
+    let with_others = all.iter().filter(|w| w.members > 1).map(|w| w.id.to_string()).collect();
+    Some(Arc::new(Scope { place: collab.scope.at(place), with_others, ..collab.scope.clone() }))
 }
 /// Why nothing is known of the account's workspaces, when a read said so.
 fn unread(cx: &App) -> Option<String> {
@@ -282,6 +267,10 @@ pub fn refresh_if_old(cx: &mut App) {
     if cx.try_global::<Collab>().is_some_and(old) {
         refresh(cx);
     }
+}
+#[cfg(test)]
+pub fn read_long_ago(cx: &mut App) {
+    cx.global_mut::<Collab>().read_at = Instant::now().checked_sub(FRESH * 2);
 }
 /// Reads it all again. Asked for while reading, it reads once more after.
 pub fn refresh(cx: &mut App) {
@@ -399,6 +388,7 @@ fn listed(project: &Project) -> Shared {
         owner: project.role == Role::Owner,
         updated_ms: project.updated_at.0,
         deleted_ms: project.deleted_at.map(|at| at.0),
+        picture: project.picture.as_ref().map(Uuid::to_string),
     }
 }
 /// What was read, or the person, changed: every Home and Settings follow.
@@ -412,6 +402,7 @@ fn changed(cx: &mut App) {
             }
             editor.update(cx, |editor, cx| {
                 editor.tell_payer(cx);
+                editor.send_first_picture(cx);
                 editor.update_builtins(cx);
             });
         }
@@ -465,13 +456,14 @@ pub fn why(error: &Error) -> String {
     };
     let limit = |what: &str| format!("That’s as many {what} as an account or workspace can have.");
     match (refusal.code.as_str(), refusal.reason.as_deref()) {
-        ("no_such_handle", _) => "Nobody has this handle.".into(),
+        ("no_such_handle", _) => "Nobody has this handle. Try their email address.".into(),
         ("already_in", _) => "They’re already here.".into(),
         ("last_owner", _) => "A workspace needs an owner. Make someone else an owner first.".into(),
         ("last_workspace", _) => LAST.into(),
         ("has_members", _) => "Aerolite is for one person, and others are in this workspace or invited to it.".into(),
         ("invite_closed", _) => "This invite isn’t open any more. Ask for a new one.".into(),
         ("project_exists", _) => "This project was shared again since. Open that one.".into(),
+        ("has_extensions", _) => "It uses extensions that belong to the workspace it’s in. Duplicate it, and share the copy there.".into(),
         ("bad_code", _) => "That code isn’t right, or it’s too old. Ask for a new one.".into(),
         ("email_blocked", _) => "We can’t email you a code: an earlier email came back or was marked as spam. Write to hello@iterative.computer.".into(),
         ("in_use", _) => "A project still uses this.".into(),

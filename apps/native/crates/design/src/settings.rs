@@ -117,7 +117,7 @@ pub struct Settings {
     pub picker_ring: f32,
     pub picker_radius: f32,
     pub picker_window_radius: f32,
-    /// Settings › Account's credits: the meter's thickness, the daily
+    /// Settings › Workspaces' credits: the meter's thickness, the daily
     /// chart's height, a day's bar width (at most) and its caps' corner,
     /// today's marker, the least room between bars (also a quiet day's tick
     /// height and the gap above today's marker) and the air above each.

@@ -12,13 +12,14 @@
 import { S3Client } from 'bun';
 import { parseArgs } from 'node:util';
 import { localData } from '../src/db/client';
+import { checkBucket, database } from './lib/environment';
 import { releaseClosure, type Bucket, type Finding } from './lib/release-closure';
 
 const { values, positionals } = parseArgs({
   options: { apply: { type: 'boolean', default: false }, 'objects-bucket': { type: 'string', default: 'powermove-objects' }, 'tars-bucket': { type: 'string', default: 'powermove-tars' } },
   allowPositionals: true,
 });
-const { DATABASE_URL, R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY } = process.env;
+const DATABASE_URL = await database(), { R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY } = process.env;
 if (!DATABASE_URL || !R2_ENDPOINT || !R2_ACCESS_KEY_ID || !R2_SECRET_ACCESS_KEY || positionals.length) {
   console.error('Usage: DATABASE_URL=… R2_ENDPOINT=… R2_ACCESS_KEY_ID=… R2_SECRET_ACCESS_KEY=… bun scripts/release-closure.ts [--apply] [--objects-bucket name] [--tars-bucket name]');
   process.exit(2);
@@ -66,6 +67,7 @@ function bucket(name: string): Bucket {
   };
 }
 
+for (const name of [values['objects-bucket']!, values['tars-bucket']!]) await checkBucket(name, new S3Client({ endpoint: R2_ENDPOINT, accessKeyId: R2_ACCESS_KEY_ID, secretAccessKey: R2_SECRET_ACCESS_KEY, bucket: name, region: 'auto' }));
 const data = localData(DATABASE_URL);
 const findings: Finding[] = [];
 try {

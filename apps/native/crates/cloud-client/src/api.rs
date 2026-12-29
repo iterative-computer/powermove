@@ -89,6 +89,14 @@ impl Cloud {
     pub fn photo(&self, id: &Uuid) -> Result<Vec<u8>> {
         self.ask(request("GET", format!("/v2/photos/{id}")), &mut |_| true).map(|reply| reply.body)
     }
+    /// What a project looks like, a JPEG.
+    pub fn picture(&self, project: &Uuid) -> Result<Vec<u8>> {
+        self.ask(request("GET", format!("/v2/projects/{project}/picture")), &mut |_| true).map(|reply| reply.body)
+    }
+    pub fn set_picture(&self, project: &Uuid, jpeg: &[u8]) -> Result<()> {
+        let jpeg = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        self.done("PUT", &format!("/v2/projects/{project}/picture"), json!({ "jpeg": jpeg }), None)
+    }
     /// Gives this account another picture; what it is then.
     pub fn set_avatar(&self, new: NewAvatar) -> Result<Avatar> {
         #[derive(Deserialize)]
@@ -101,6 +109,15 @@ impl Cloud {
             NewAvatar::Photo(png) => json!({ "photo": base64::engine::general_purpose::STANDARD.encode(png) }),
         };
         self.json::<Now>("PUT", "/v1/me/avatar", body, None).map(|now| now.avatar)
+    }
+
+    /// Gives this account another name; what it is then.
+    pub fn set_name(&self, name: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Now {
+            name: String,
+        }
+        self.json::<Now>("PUT", "/v1/me/name", json!({ "name": name }), None).map(|now| now.name)
     }
 
     // ── Workspaces ──────────────────────────────────────────────────────────
@@ -201,6 +218,10 @@ impl Cloud {
     }
     pub fn restore_project(&self, id: &Uuid) -> Result<Project> {
         self.post(&format!("/v2/projects/{id}/restore"), json!({}))
+    }
+    /// Has it be `workspace`'s, whose people have it from then on.
+    pub fn move_project(&self, id: &Uuid, workspace: &Uuid) -> Result<Project> {
+        self.post(&format!("/v2/projects/{id}/move"), json!({ "workspaceId": workspace }))
     }
     pub fn leave_project(&self, id: &Uuid) -> Result<()> {
         self.done("POST", &format!("/v2/projects/{id}/leave"), json!({}), None)

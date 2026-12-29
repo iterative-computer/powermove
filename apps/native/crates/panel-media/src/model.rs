@@ -75,6 +75,8 @@ pub enum MenuCommand {
     GetOriginals {
         all: bool,
     },
+    /// Leaves the clips whose originals are on their way at their small copies.
+    StopOriginals,
 }
 /// What the selected videos' renditions get (Project panel, plan section 1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +161,7 @@ pub enum Effect {
         assets: Vec<String>,
     },
     GetOriginals(Vec<String>),
+    StopOriginals,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScrollDirection {
@@ -674,6 +677,9 @@ impl MediaPanel {
                 if c.assets.keys().any(|id| r.state(&c.stamp, id).small.is_some()) {
                     let some = !self.small_copies(c, r, true).is_empty();
                     commands.push((GetOriginals { all: true }, some));
+                    if getting(c, r, c.assets.keys()) {
+                        commands.push((StopOriginals, true));
+                    }
                 }
                 commands.extend([
                     (SelectUnusedMedia, has_unused),
@@ -691,6 +697,8 @@ impl MediaPanel {
                 let get = small.then(|| {
                     (GetOriginals { all: false }, !self.small_copies(c, r, false).is_empty())
                 });
+                let stop = getting(c, r, self.selected_assets().iter()).then_some((StopOriginals, true));
+                let get = get.into_iter().chain(stop);
                 if self.selected_count() > 1 {
                     commands.extend(get);
                     renditions(c, r, &self.rendition_targets(c, r), false, &mut commands);
@@ -820,6 +828,10 @@ impl MediaPanel {
     }
 }
 
+/// Whether the original of one of `assets` is on its way.
+pub(crate) fn getting<'a>(c: &Catalog, r: &dyn MediaRuntime, mut assets: impl Iterator<Item = &'a String>) -> bool {
+    assets.any(|id| matches!(r.state(&c.stamp, id).small, Some(crate::SmallCopy::Getting { .. })))
+}
 /// The rendition commands for `videos` (none: nothing to add). Create needs
 /// an online original; Rebuild and Delete need the rendition; Attach is for
 /// one video. Always Play Original shows checked (as `PlayOriginal(false)`,

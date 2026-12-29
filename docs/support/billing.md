@@ -5,11 +5,11 @@ Powermove's billing is run by Stripe for Iterative Computer, the company that ma
 ## How do I subscribe to Aerolite?
 
 1. Sign in to your Powermove Account (Settings › Account › Sign In…).
-2. In Settings › Account, choose Get Aerolite. You can also start from Subscribe in the agent panel.
+2. In Settings › Workspaces, choose Get Aerolite. You can also start from Subscribe in the agent panel.
 3. Stripe Checkout opens in your browser. The app shows "Waiting for checkout in your browser…".
 4. Pay in the browser. When you finish, the page says "You're subscribed" and sends you back to Powermove.
 
-Your plan usually shows as active by the time you are back in the app. If it doesn't, give it a moment, or open Settings › Account again.
+Your plan usually shows as active by the time you are back in the app. If it doesn't, give it a moment, or open Settings › Workspaces again.
 
 If you leave checkout without paying, the page says "Checkout canceled. Nothing was charged." You can choose Cancel in the app to stop waiting.
 
@@ -25,39 +25,37 @@ Stripe works out sales tax or VAT from your billing address, so tax may be added
 
 ## Where are my invoices and receipts?
 
-Open Settings › Account and choose Manage Billing…. This opens the Stripe Customer Portal in your browser. There you can see past invoices, download receipts, and update your payment method.
+Open Settings › Workspaces and choose Manage Billing…. This opens the Stripe Customer Portal in your browser. There you can see past invoices, download receipts, and update your payment method.
 
-Manage Billing only works after your first checkout. Before that, the app says "There's no billing to manage yet. Choose a plan first."
+Manage Billing… is there once the workspace has a plan.
 
 ## How do I change my card?
 
-Choose Manage Billing… in Settings › Account and update your payment method in the Stripe Customer Portal.
+Choose Manage Billing… in Settings › Workspaces and update your payment method in the Stripe Customer Portal.
 
 ## How do I cancel?
 
-1. Open Settings › Account.
+1. Open Settings › Workspaces.
 2. Choose Manage Billing….
 3. Cancel your plan in the Stripe Customer Portal.
 
-Your plan stays active until the end of the period you paid for. Settings › Account shows "Cancels" with that date, and you can use your remaining credits until then. After that you are on Free.
+Your plan stays active until the end of the period you paid for. Settings › Workspaces shows "Cancels" with that date, and you can use your remaining credits until then. After that you are on Free.
 
 ## What happens if a payment fails?
 
-If a renewal payment fails, Settings › Account shows "Payment failed" and "Update your payment method to keep Aerolite running." While the payment is failed, Aero can't use credits or extra usage (your extra usage stays on your account). Aero says "Your Aerolite payment didn't go through, so Aero can't run. Update your card in Settings › Account › Manage Billing…" (earlier versions of the app say "You're out of Aerolite credits" instead).
+If a renewal payment fails, Settings › Workspaces shows "Payment failed" and "Update how it is paid to keep the plan." While the payment is failed, Aero can't use credits or extra usage (your extra usage stays on your account). Aero says "Your Aerolite payment didn't go through, so Aero can't run. Update your card in Settings › Workspaces › Manage Billing…" (earlier versions of the app say "You're out of Aerolite credits" instead).
 
 Update your card in Manage Billing…. When Stripe takes the payment, the new month's credits are added.
 
 ## How do I buy extra usage?
 
-Choose Add Extra Usage… in Settings › Account, under Extra Usage. It needs an active Aerolite plan. Stripe Checkout opens in your browser, with packs of 1,000 credits for $10 (plus any tax), 1 to 20 packs at a time. It is a one-time payment, and the receipt comes from Stripe. Extra usage never expires. See "Plans and credits".
-
-If your plan isn't active and paid, the app says "Extra usage needs an active Aerolite plan."
+Choose Add Extra Usage… in Settings › Workspaces, under Extra Usage. It needs an active Aerolite plan. Stripe Checkout opens in your browser, with packs of 1,000 credits for $10 (plus any tax), 1 to 20 packs at a time. It is a one-time payment, and the receipt comes from Stripe. Extra usage never expires. See "Plans and credits".
 
 ## Can I get a refund?
 
 There is no written refund policy. Refund requests are handled by a person on the team, for plans and extra usage alike. Mallo hands your request to the team, with your account email and what happened. Mallo can't promise a refund.
 
-Good to know: if a plan payment is refunded or disputed, the credits for that month are removed from your account. If an extra usage payment is refunded (in full or in part) or disputed, your extra usage is paused until a person on the team has looked at it and settled your balance. Settings › Account says "Extra usage is paused while we look at a payment. Contact support." Your plan's monthly credits keep working meanwhile.
+Good to know: if a plan payment is refunded or disputed, the credits for that month are removed from your account. If an extra usage payment is refunded (in full or in part) or disputed, your extra usage is paused until a person on the team has looked at it and settled your balance. Settings › Workspaces says "Paused while we look at a payment. Contact support." Your plan's monthly credits keep working meanwhile.
 
 ## I was charged twice
 

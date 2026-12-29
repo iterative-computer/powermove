@@ -66,6 +66,7 @@ fn helvetica(postscript: &str) -> TextEngine<Face> {
         postscript_name: postscript.into(),
         typeface_key: postscript.into(),
         fallback_key: None,
+        cut: None,
         facts,
     }))
 }

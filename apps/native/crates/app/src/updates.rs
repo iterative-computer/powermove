@@ -65,9 +65,6 @@ const TICK: Duration = Duration::from_secs(1);
 const RELAUNCH_SETTLE: Duration = Duration::from_secs(10);
 const FIXTURE: &str = "update-feed.json";
 pub const RELEASES_PAGE: &str = "https://github.com/iterative-computer/powermove/releases";
-/// The shipped app's identity: V1 and V2 stable share it, so V1's Squirrel.Mac
-/// updater swaps V2 in place (packaging/package.py `IDS["cutover"]`).
-pub const PRODUCTION_ID: &str = "com.zellzoi.powermove";
 
 /// What the development fixture holds: the release history for What's New.
 #[derive(Clone, Default, Deserialize)]
@@ -101,7 +98,7 @@ fn fixture(profile: &Path) -> Option<PathBuf> {
 pub fn current_version() -> String {
     info_string("CFBundleShortVersionString").unwrap_or_else(|| env!("CARGO_PKG_VERSION").into())
 }
-fn info_string(key: &str) -> Option<String> {
+pub(crate) fn info_string(key: &str) -> Option<String> {
     NSBundle::mainBundle()
         .objectForInfoDictionaryKey(&NSString::from_str(key))
         .and_then(|v| v.downcast::<NSString>().ok())
@@ -111,7 +108,7 @@ fn read_feed(path: &Path) -> std::result::Result<Feed, ServiceErrorCode> {
     let bytes = std::fs::read(path).map_err(|_| ServiceErrorCode::Unavailable)?;
     serde_json::from_slice(&bytes).map_err(|_| ServiceErrorCode::InvalidData)
 }
-fn storage(profile: &Path) -> ServiceResult<ServiceStorage> {
+pub(crate) fn storage(profile: &Path) -> ServiceResult<ServiceStorage> {
     ServiceStorage::open(profile.join("updates"))
 }
 
@@ -129,7 +126,9 @@ pub(crate) fn feed_allowed(feed: &str, has_key: bool, bundle: &str, shipping: bo
     let Ok(url) = url::Url::parse(feed) else {
         return false;
     };
-    let shipping_id = bundle == PRODUCTION_ID || bundle == pm_first_launch::BETA_BUNDLE_ID;
+    // The first native beta is the shipped app too; staging has one id.
+    let shipping_id = bundle == pm_environment::BUNDLE_ID
+        || (!pm_environment::STAGING && bundle == pm_first_launch::BETA_BUNDLE_ID);
     let loopback = match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -141,7 +140,7 @@ pub(crate) fn feed_allowed(feed: &str, has_key: bool, bundle: &str, shipping: bo
     if loopback {
         return matches!(url.scheme(), "http" | "https") && !shipping_id;
     }
-    url.scheme() == "https" && shipping && shipping_id
+    url.scheme() == "https" && shipping && shipping_id && pm_environment::may_update_from(feed)
 }
 /// A development, lane or profile launch: never a person's own app.
 fn development_launch() -> bool {
@@ -216,13 +215,21 @@ fn start_sparkle(cx: &mut App) {
     if let Some(controller) = &controller {
         let on = cx.try_global::<AutoDownload>().is_none_or(|a| a.0);
         set_automatic_downloads(controller, on);
+        #[cfg(feature = "staging")]
+        show_key(controller);
         // SAFETY: SPUStandardUpdaterController's public `startUpdater`.
         unsafe {
             let _: () = msg_send![&**controller, startUpdater];
         }
         cx.spawn(async move |cx| {
             while rx.recv().await.is_ok() {
-                cx.update(arrived);
+                cx.update(|cx| {
+                    arrived(cx);
+                    #[cfg(feature = "staging")]
+                    for update in HEARD.take() {
+                        crate::staging::heard(update, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -231,6 +238,40 @@ fn start_sparkle(cx: &mut App) {
         _delegate: controller.as_ref().and(delegate),
         controller,
     });
+    #[cfg(feature = "staging")]
+    check_quietly(cx);
+}
+/// Staging's feed and archives are answered to its app alone: every request
+/// of Sparkle's shows the key the app was built with.
+#[cfg(feature = "staging")]
+fn show_key(controller: &AnyObject) {
+    let headers = objc2_foundation::NSDictionary::from_slices(
+        &[&*NSString::from_str("X-Powermove-Update-Key")],
+        &[&*NSString::from_str(pm_environment::UPDATE_KEY)],
+    );
+    // SAFETY: SPUUpdater's public `httpHeaders` property.
+    unsafe {
+        let updater: Option<Retained<AnyObject>> = msg_send![controller, updater];
+        if let Some(updater) = updater {
+            let _: () = msg_send![&*updater, setHttpHeaders: &*headers];
+        }
+    }
+}
+/// Looks for an update with no window: what comes of it is in the corner
+/// label ([`crate::staging`]). At launch and by its menu; the hourly looks
+/// are Sparkle's.
+#[cfg(feature = "staging")]
+pub(crate) fn check_quietly(cx: &App) {
+    let Some(controller) = cx.try_global::<Sparkle>().and_then(|s| s.controller.clone()) else {
+        return;
+    };
+    // SAFETY: SPUUpdater's public `checkForUpdatesInBackground`.
+    unsafe {
+        let updater: Option<Retained<AnyObject>> = msg_send![&*controller, updater];
+        if let Some(updater) = updater {
+            let _: () = msg_send![&*updater, checkForUpdatesInBackground];
+        }
+    }
 }
 fn sparkle_controller(delegate: &UpdaterDelegate) -> Option<Retained<AnyObject>> {
     let feed = info_string("SUFeedURL")?;
@@ -279,6 +320,11 @@ thread_local! {
     /// Handed from the delegate to the app's next turn.
     static ARRIVED: RefCell<Option<Prepared>> = const { RefCell::new(None) };
 }
+#[cfg(feature = "staging")]
+thread_local! {
+    /// What the delegate heard since the app's last turn.
+    static HEARD: RefCell<Vec<crate::staging::Update>> = const { RefCell::new(Vec::new()) };
+}
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -320,11 +366,44 @@ define_class!(
                     install: install.copy(),
                 })
             });
+            #[cfg(feature = "staging")]
+            self.heard(crate::staging::Update::Ready(item_version(item)));
             let _ = self.ivars().try_send(());
             Bool::YES
         }
+        #[cfg(feature = "staging")]
+        #[unsafe(method(updater:didFindValidUpdate:))]
+        fn found(&self, _updater: &AnyObject, item: &AnyObject) {
+            self.heard(crate::staging::Update::Downloading(item_version(item)));
+        }
+        #[cfg(feature = "staging")]
+        #[unsafe(method(updaterDidNotFindUpdate:))]
+        fn found_nothing(&self, _updater: &AnyObject) {
+            self.heard(crate::staging::Update::UpToDate);
+        }
+        #[cfg(feature = "staging")]
+        #[unsafe(method(updater:didAbortWithError:))]
+        fn stopped(&self, _updater: &AnyObject, error: &objc2_foundation::NSError) {
+            // Sparkle's SUNoUpdateError: said above already.
+            if error.code() != 1001 {
+                self.heard(crate::staging::Update::Failed(error.localizedDescription().to_string()));
+            }
+        }
     }
 );
+#[cfg(feature = "staging")]
+fn item_version(item: &AnyObject) -> String {
+    // SAFETY: SUAppcastItem's public string property.
+    let version: Option<Retained<NSString>> = unsafe { msg_send![item, displayVersionString] };
+    version.map(|version| version.to_string()).unwrap_or_default()
+}
+#[cfg(feature = "staging")]
+impl UpdaterDelegate {
+    fn heard(&self, update: crate::staging::Update) {
+        HEARD.with(|heard| heard.borrow_mut().push(update));
+        let _ = self.ivars().try_send(());
+    }
+}
 impl UpdaterDelegate {
     fn new(tx: async_channel::Sender<()>, mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(tx);
@@ -501,7 +580,7 @@ fn dismiss(cx: &mut App) {
 /// app's normal quit (unsaved projects ask; Cancel keeps the app and the
 /// toast comes back). Never while an export or an agent run is going: the
 /// toast is held then, so this only meets one that started a moment ago.
-fn relaunch_now(cx: &mut App) {
+pub(crate) fn relaunch_now(cx: &mut App) {
     if busy(cx) {
         return;
     }
@@ -578,6 +657,8 @@ pub fn after_launch(profile: PathBuf, window: Retained<NSWindow>, cx: &mut App) 
         return;
     }
     cx.set_global(Profile(profile.clone()));
+    #[cfg(feature = "staging")]
+    crate::staging::install(profile.clone(), cx);
     // Defer loading Sparkle.framework off the first-window critical path;
     // `check_now` loads it on demand if invoked before the timer fires.
     cx.spawn(async move |cx| {
@@ -612,6 +693,11 @@ pub fn after_launch(profile: PathBuf, window: Retained<NSWindow>, cx: &mut App) 
         cx.update(|cx| {
             cx.default_global::<Ready>().dismissed = Some(dismissed);
             tick_ready(cx);
+            // Staging has a new version several times a day: what is new is
+            // in its label's menu, and no sheet comes up by itself.
+            if pm_environment::STAGING {
+                return;
+            }
             let mut host = Prefetched {
                 seen,
                 releases,
@@ -741,13 +827,36 @@ mod tests {
         assert_eq!(releases.len(), 2);
         assert!(releases[1].prerelease);
     }
+    #[cfg(feature = "staging")]
+    #[test]
+    fn staging_is_updated_by_its_own_cloud_only() {
+        use super::feed_allowed;
+        let own = format!("{}/v1/updates/appcast.xml", pm_environment::ORIGIN);
+        let id = pm_environment::BUNDLE_ID;
+        assert!(feed_allowed(&own, true, id, true));
+        assert!(!feed_allowed(&own, false, id, true) && !feed_allowed(&own, true, id, false));
+        assert!(!feed_allowed(&own, true, "com.zellzoi.powermove", true));
+        assert!(!feed_allowed(&own, true, pm_first_launch::BETA_BUNDLE_ID, true));
+        for other in [
+            "https://github.com/iterative-computer/powermove/releases/latest/download/appcast.xml",
+            "https://cloud.trypowermove.com/v1/updates/appcast.xml",
+            "http://127.0.0.1:8765/appcast.xml",
+            &format!("{own}?x=1"),
+            &own.replacen("https://", "http://", 1),
+        ] {
+            assert!(!feed_allowed(other, true, id, true), "{other}");
+        }
+    }
+    #[cfg(not(feature = "staging"))]
     #[test]
     fn only_a_shipping_build_on_a_shipping_id_may_use_a_public_feed() {
-        use super::{PRODUCTION_ID, feed_allowed};
+        use super::feed_allowed;
+        const PRODUCTION_ID: &str = pm_environment::BUNDLE_ID;
         let beta = pm_first_launch::BETA_BUNDLE_ID;
         let public = "https://github.com/iterative-computer/powermove/releases/latest/download/appcast.xml";
         assert!(feed_allowed(public, true, PRODUCTION_ID, true));
         assert!(feed_allowed(public, true, beta, true));
+        assert!(!feed_allowed(public, true, "com.powermove.staging", true));
         // Development, lane and profile launches never contact the real feed.
         assert!(!feed_allowed(public, true, PRODUCTION_ID, false));
         assert!(!feed_allowed(public, true, "com.powermove.native.dev", true));

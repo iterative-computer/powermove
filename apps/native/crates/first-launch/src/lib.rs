@@ -142,7 +142,7 @@ fn require_supported_media(cp: &Checkpoint, checkpoint_root: &Path) -> Result<()
     Ok(())
 }
 /// The shipping app's profile folder (named for the first native beta).
-pub const BETA_BUNDLE_ID: &str = "com.zellzoi.powermove.native-beta";
+pub use pm_environment::PRODUCTION_PROFILE as BETA_BUNDLE_ID;
 /// The shipping app's profile, whichever app this is (Powermove Preview
 /// copies from it and never writes to it).
 pub fn beta_profile(application_support: &Path) -> PathBuf {

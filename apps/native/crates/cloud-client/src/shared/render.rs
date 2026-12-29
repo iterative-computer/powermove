@@ -73,8 +73,7 @@ impl Shared<'_> {
     ) -> Result<Asking> {
         let settings = asked(settings)
             .ok_or_else(|| Error::Here("Only one video file can be asked for.".into()))?;
-        let link = self.linked()?;
-        let refs = self.refs(&link)?;
+        let (link, refs) = self.refs()?;
         let uses = self.save(&refs)?;
         let head = self.history.head()?;
         let Some(commit) = (refs.project.map(|project| project.commit))

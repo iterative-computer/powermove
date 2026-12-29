@@ -1,7 +1,7 @@
 #![cfg(target_os = "macos")]
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -9,14 +9,14 @@ use std::time::Duration;
 
 use pm_protocol::priority::{ProxyFormat, ProxySize};
 use pm_proxy::{
-    GenerationControl, GenerationRequest, PauseReason, ProxyStore, generate_with_disk_probe,
+    GenerationControl, GenerationRequest, PauseReason, ProxyError, ProxyStore,
+    generate_with_disk_probe,
 };
 use tempfile::tempdir;
 
-#[test]
-fn low_disk_during_transcode_pauses_then_resumes_the_same_generation() {
+fn clip() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     let codec_dir =
-        std::path::PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").expect("source engine/env.sh"));
+        PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").expect("source engine/env.sh"));
     let ffmpeg = codec_dir.join("bin/ffmpeg");
     let ffprobe = codec_dir.join("bin/ffprobe");
     let temp = tempdir().unwrap();
@@ -46,6 +46,12 @@ fn low_disk_during_transcode_pauses_then_resumes_the_same_generation() {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
+    (temp, ffmpeg, ffprobe, source)
+}
+
+#[test]
+fn low_disk_during_transcode_pauses_then_resumes_the_same_generation() {
+    let (temp, ffmpeg, ffprobe, source) = clip();
     let hash = blake3::hash(&fs::read(&source).unwrap())
         .to_hex()
         .to_string();
@@ -116,4 +122,37 @@ fn low_disk_during_transcode_pauses_then_resumes_the_same_generation() {
         assert!(generated.stored.byte_size > 0);
         assert!(store.lookup(&hash, &generated.stored.recipe).unwrap().is_some());
     });
+}
+
+#[test]
+fn a_host_that_wont_wait_for_room_is_answered_at_once() {
+    let (temp, ffmpeg, ffprobe, source) = clip();
+    let hash = blake3::hash(&fs::read(&source).unwrap()).to_hex().to_string();
+    let store = ProxyStore::open(temp.path().join("store")).unwrap();
+    let cancel = AtomicBool::new(false);
+    let checks = AtomicUsize::new(0);
+    let gib = 1u64 << 30;
+    let made = generate_with_disk_probe(
+        GenerationRequest {
+            source: &source,
+            source_hash: &hash,
+            format: ProxyFormat::Small,
+            size: ProxySize::Small,
+            ffmpeg: &ffmpeg,
+            ffprobe: &ffprobe,
+            store: &store,
+            control: GenerationControl {
+                cancel: &cancel,
+                pause: &|| false,
+                on_pause: &|why| cancel.store(why == Some(PauseReason::LowDisk), Ordering::SeqCst),
+                on_progress: &|_| {},
+            },
+        },
+        &|_: &Path| {
+            checks.fetch_add(1, Ordering::SeqCst);
+            Ok((gib, 100 * gib))
+        },
+    );
+    assert!(matches!(made, Err(ProxyError::Cancelled)), "{made:?}");
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
 }

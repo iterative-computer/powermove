@@ -112,7 +112,7 @@ impl CorpusFile {
 /// variable sources (`PM.fontSource`) and project fonts (`FontFace`s).
 #[cfg(all(target_os = "macos", feature = "system"))]
 pub fn native_registry(corpus: &CorpusFile) -> Result<crate::registry::CoreTextRegistry, String> {
-    let mut r = crate::registry::CoreTextRegistry::new();
+    let mut r = crate::registry::CoreTextRegistry::new().like_chrome();
     for p in &corpus.project_fonts {
         let bytes = std::fs::read(&p.path).map_err(|e| format!("{}: {e}", p.path))?;
         r.add_project_font(&p.family, &bytes, 0, p.descriptors())

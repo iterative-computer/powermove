@@ -11,12 +11,13 @@
    Exits 1 when there is one. The ids it prints are customers': keep them off the repository. */
 import { Pool } from 'pg';
 import type Stripe from 'stripe';
+import { database, key, staging, stagingStripe } from './lib/environment';
 import { idOf, invoiceSubscriptionId, stripeClient } from '../src/billing/stripe';
 
-const { DATABASE_URL, STRIPE_SECRET_KEY, STRIPE_API_BASE } = process.env;
+const { STRIPE_API_BASE } = process.env, STRIPE_SECRET_KEY = staging ? key('stripe.key') : process.env.STRIPE_SECRET_KEY, DATABASE_URL = await database();
 const prices = [process.env.STRIPE_PRICE_AEROLITE, process.env.STRIPE_PRICE_AERO].filter((price): price is string => Boolean(price));
 if (!DATABASE_URL || !STRIPE_SECRET_KEY || !prices.length) { console.error('Set STRIPE_SECRET_KEY, DATABASE_URL and STRIPE_PRICE_AEROLITE.'); process.exit(2); }
-const stripe = stripeClient({ STRIPE_SECRET_KEY, STRIPE_API_BASE } as CloudflareBindings), over = ['canceled', 'incomplete_expired'];
+const stripe = staging ? await stagingStripe() : stripeClient({ STRIPE_SECRET_KEY, STRIPE_API_BASE } as CloudflareBindings), over = ['canceled', 'incomplete_expired'];
 
 const pool = new Pool({ connectionString: DATABASE_URL, max: 1 }), db = await pool.connect();
 await db.query('begin transaction isolation level repeatable read read only');

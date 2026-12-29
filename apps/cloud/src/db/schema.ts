@@ -3,7 +3,7 @@ import { sql } from 'drizzle-orm';
 import type { ExtensionPermission } from '@powermove/registry/manifest';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import type { Detail, LibraryState, RenderFailure, RenderSettings } from '@powermove/registry/wire';
-import { session, user } from './auth-schema';
+import { bytes, session, user } from './auth-schema';
 import type { ObjectFacts } from '../objects/links';
 
 const time = (name: string) => timestamp(name, { withTimezone: true, mode: 'date' });
@@ -105,6 +105,8 @@ export const workspaceMembers = pgTable('workspace_members', { workspaceId: uuid
    and no secret, so it finds a project only among those the caller can open (access.ts) and never grants anything.
    One live project per document in a workspace. `deleted_at` holds it for 30 days, as a workspace's does. */
 export const projects = pgTable('projects', { id: uuid('id').primaryKey().defaultRandom(), documentId: text('document_id').notNull(), workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }), name: text('name').notNull(), createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }), createdAt: time('created_at').notNull().defaultNow(), updatedAt: time('updated_at').notNull().defaultNow(), deletedAt: time('deleted_at'), suspendedAt: time('suspended_at') }, t => [uniqueIndex('projects_workspace_document_unique').on(t.workspaceId, t.documentId).where(sql`${t.deletedAt} is null`), index('projects_document_idx').on(t.documentId)]);
+/* What a project looks like, a small JPEG the last push drew; `id` is another with every one. */
+export const projectPictures = pgTable('project_pictures', { projectId: uuid('project_id').primaryKey().references(() => projects.id, { onDelete: 'cascade' }), id: uuid('id').notNull().defaultRandom(), jpeg: bytes('jpeg').notNull() });
 /* People invited to one project. Someone who is also a member of its workspace is a member. */
 export const projectGuests = pgTable('project_guests', { projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }), userId: text('user_id').notNull().references(() => user.id, { onDelete: 'cascade' }), createdAt: time('created_at').notNull().defaultNow() }, t => [primaryKey({ columns: [t.projectId, t.userId] }), index('project_guests_user_idx').on(t.userId)]);
 /* An invite is for one account: the one a handle named (`user_id`), or whichever has verified `email` (lowercase). It

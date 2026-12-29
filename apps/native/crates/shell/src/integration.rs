@@ -114,6 +114,9 @@ pub trait Integration {
         None
     }
     fn action_toast(&self, _cx: &mut App) -> Option<AnyElement> { None }
+    /// The app's own label in the window's bottom right corner: the end of
+    /// the status bar, and the same place on Home.
+    fn corner(&self, _cx: &App) -> Option<AnyElement> { None }
     /// Commands that cannot run now, so menus never offer a silent no-op.
     fn disabled(&self, _cx: &App) -> std::collections::BTreeSet<String> {
         Default::default()

@@ -1309,6 +1309,7 @@ fn add_text(
         time,
     };
     let mut commands: Vec<Command> = vec![LayerCommand::Add(Box::new(add)).into()];
+    commands.extend(pm_panel_timeline::into_open_group(published, &[id.to_owned()], time));
     if let Some(width) = width {
         commands.push(
             TextCommand::SetBox {
@@ -1744,6 +1745,55 @@ mod tests {
         let layout = pm_panel_timeline::tracks::layout(&index, &Default::default());
         let lane = |id: &str| layout.item(id).unwrap().lane;
         assert_eq!([lane("title"), lane("still"), lane("a"), lane("b")], [3, 2, 0, 0]);
+    }
+    /// While a group is open, the timeline and the viewer show only what is in
+    /// it: a layer made there and left outside looks like it was never made.
+    #[test]
+    fn what_the_tools_make_in_an_open_group_goes_in_it() {
+        use pm_kernel::{Call, Caller, Command, KernelActor, KernelConfig, OpenSource, Request, WriteBody};
+        let project = pm_model::json::parse(
+            r##"{"id":"P","compId":"C","name":"T","w":200,"h":100,"fps":30,"dur":30,"comps":{},"assets":{"A":{"kind":"image","name":"still.png","w":100,"h":100}},"layers":[
+                {"id":"top","name":"top","type":"solid","from":0,"dur":30,"on":true,"d":{"color":"#ff0000","w":100,"h":100},"p":{"scale":{"v":[100,100],"kf":[],"expr":null}}},
+                {"id":"in","name":"in","type":"solid","from":0,"dur":30,"on":true,"d":{"color":"#ff0000","w":100,"h":100},"p":{"scale":{"v":[100,100],"kf":[],"expr":null}}}]}"##,
+        )
+        .unwrap();
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        kernel.open("P", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+        let transact = |commands: Vec<Command>| {
+            let call = Call::Transact { label: Some("Edit".into()), expected_revision: None, body: WriteBody::Commands(commands) };
+            let ack = kernel.call("P", Request::new(Caller::native(), call)).wait().unwrap().unwrap();
+            assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+        };
+        transact(vec![pm_kernel::GroupCommand::Group { layer_ids: vec!["in".into()], group_id: "g".into(), name: None, time: 0. }.into()]);
+        let shape = |p: &pm_kernel::Published| {
+            let shape = crate::shape_tool::ShapeBox { x0: 10., y0: 20., x1: 110., y1: 80. };
+            crate::shape_tool::plan(p, shape, 1., "").unwrap().commands
+        };
+        let top = pm_kernel::SelectionCall::Layers { ids: vec!["top".into()], add: false };
+        kernel.call("P", Request::new(Caller::native(), top)).wait().unwrap().unwrap();
+        let mut p = (*kernel.published("P").unwrap()).clone();
+        p.ui_state.timeline = std::sync::Arc::new(pm_model::json::parse(r#"{"nativeModel":{"focusedGroup":"g"}}"#).unwrap());
+        assert_eq!(pm_panel_timeline::focused_group_for_published(&p).as_deref(), Some("g"));
+        transact(super::add_text(&p, "title", [50., 40.], None, 1.));
+        transact(shape(&p));
+        let (copied, _) = crate::layer_commands::copy_layers(&p, None, false, &Default::default()).unwrap();
+        let pasted = copied.paste(&p, 1.).unwrap();
+        transact(pasted.commands);
+        let (placed, commands) = pm_builtins::media_import::place_items(&p, &["A".into()], &[], 1., None, None).unwrap();
+        transact(commands);
+        p.ui_state.timeline = std::sync::Arc::new(pm_model::json::parse("{}").unwrap());
+        transact(super::add_text(&p, "outside", [50., 40.], None, 1.));
+        let p = kernel.published("P").unwrap();
+        let layers = pm_kernel::model::list_layers(p.snapshot.root().unwrap(), None);
+        let group = |id: &str| layers.iter().find(|l| l.id == id).unwrap().group.clone();
+        assert_eq!(group("title").as_deref(), Some("g"));
+        assert_eq!(group(&pasted.select.unwrap()[0]).as_deref(), Some("g"));
+        assert_eq!(group(&placed[0]).as_deref(), Some("g"));
+        assert_eq!(group("outside"), None);
+        let made = layers.iter().find(|l| l.kind == "shape").unwrap();
+        assert_eq!(made.group.as_deref(), Some("g"));
+        actor.shutdown();
     }
     fn layout() -> Layout {
         // Two lines: "ab" at y 0 and "cd" at y 20; 10 px per character.

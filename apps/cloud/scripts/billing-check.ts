@@ -11,9 +11,10 @@
    keep it off the repository and delete it when the move is done. */
 import { readFile, writeFile } from 'node:fs/promises';
 import { Pool } from 'pg';
+import { database } from './lib/environment';
 
 type Row = Record<string, any>;
-const url = process.env.DATABASE_URL, [mode, file] = process.argv.slice(2);
+const url = await database(), [mode, file] = process.argv.slice(2);
 if (!url || (mode !== undefined && mode !== '--back' && !((mode === '--save' || mode === '--against') && file))) {
   console.error('Usage: DATABASE_URL=… bun scripts/billing-check.ts [--save <file> | --against <file> | --back]');
   process.exit(2);

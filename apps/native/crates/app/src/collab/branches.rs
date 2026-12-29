@@ -7,7 +7,7 @@ use super::{
     asking, avatars,
     changes_panel::{Whose, ago},
     clashes::{self, Asks, Naming, Two},
-    compared::{self, Compared, Item, Place, Room, best_seen, small, sorted},
+    compared::{Compared, Item, Place, Room, best_seen, small, sorted},
     conflict_sheet::counted,
 };
 use crate::{
@@ -165,7 +165,7 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
         None => history.side(branch.newest.id).map_err(said),
     };
     let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item::new(change, vec![], true)).collect::<Vec<_>>();
-    let one = |branch: Branch| {
+    let one = |branch: Branch| -> Result<One, String> {
         let by = vec![pm_project_history::person(&branch.newest.author).to_owned()];
         let only_here = shared && branch.cloud.is_none() && !branch.id.is_main();
         let mut one = One { by, new: 0, small: None, two: Compared::new(ratio), against: None, seen: None, branch, only_here, gone: None };
@@ -213,7 +213,13 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
         one.two.read([was, Some(is)], items);
         Ok(one)
     };
-    all.into_iter().map(one).collect()
+    all.into_iter()
+        .map(|branch| {
+            let mut one: One = one(branch)?;
+            one.two.open_whole();
+            Ok(one)
+        })
+        .collect()
 }
 impl Listed {
     /// Which one is picked, coming from what the list showed: the same one, or
@@ -360,7 +366,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
     let person = |name: &String| {
         people.get(name).cloned().unwrap_or_else(|| Person { name: name.clone(), avatar: Avatar::Unknown })
     };
-    let (groups, lit) = one.two.groups(|_| one.branch.name.clone());
+    let (groups, lit) = one.two.groups(|_| pm_shell::versions::Group { heading: Some(one.branch.name.clone()), ..Default::default() });
     let (asks, settled) = (one.two.asks.is_some(), one.two.settled());
     // The open one, taken away for everyone, comes back first of all.
     let back = one.branch.current && one.gone.is_some();
@@ -393,15 +399,13 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
         other: ((on_main || back) && !main && new).then(|| "Merge into Main".into()),
         choices: asks,
         waits: if settled { Waits::No } else { merges },
-        // Bringing it into Main is what one is here for, chosen or not yet.
-        other_leads: on_main && !main && new,
+        menu: !main,
         ..base
     }
 }
 
-/// Draws the list, and what stands beside it for each; `rooms` are those of a
-/// picture alone and of two.
-pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f64, [now, stands]: [f64; 2], rooms: [Room; 2], stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
+/// Draws the list, and what each of it opens on in `room`.
+pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f64, [now, stands]: [f64; 2], room: Room, stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
     let all = history.branches().map_err(|e| e.to_string())?;
     if all.len() < 2 {
         return Ok(());
@@ -413,7 +417,7 @@ pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f
         one.two.draw_small(versions, stop);
     }
     for one in &all {
-        one.two.keep(versions, now, rooms[usize::from(one.two.has_two())], stop);
+        one.two.keep(versions, now, room, stop);
         if stop() {
             return Ok(());
         }
@@ -495,15 +499,33 @@ impl Controller {
             ("pick" | "menu", _) => {
                 let Some(open) = self.sync.branches.as_mut().map(|open| &mut open.known).filter(|open| at < open.len()) else { return };
                 if action == "menu" { open.point_at(at) } else { open.pick(at) }
+                let beside = open.beside;
+                if let Some(two) = open.two_mut(at).filter(|_| beside && action == "pick") {
+                    two.afresh();
+                    two.at_once();
+                }
                 self.sync.next = None;
-                if open.beside {
-                    self.show_with_pictures(Place::Branch(at), compared::Waits::Picked, cx);
+                if action == "menu" {
+                    self.show_branches();
+                    self.branch_menu();
+                } else if beside {
+                    self.show_branches();
+                    self.draw_compared(Place::Branch(at), cx);
                 } else {
+                    // It is open already.
+                    self.host.borrow_mut().close_versions();
+                }
+            }
+            ("list", _) => {
+                if let Some(open) = &mut self.sync.branches {
+                    (open.known.beside, open.known.naming) = (false, None);
+                    self.sync.next = None;
                     self.show_branches();
                 }
-                if action == "menu" {
-                    self.branch_menu();
-                }
+            }
+            ("away", Some(_)) => {
+                let place = Place::Branch(known.map_or(0, |known| known.at));
+                self.look_away(place, cx);
             }
             ("look", Some(_)) => {
                 let place = Place::Branch(known.map_or(0, |known| known.at));
@@ -740,8 +762,12 @@ impl Controller {
         let gone = open.known.gone.iter().map(|gone| gone.stands_for(stands));
         let wants: Vec<Option<Want>> = there.chain(gone).collect();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            for (n, want) in wants.into_iter().enumerate().skip(first) {
-                let Some(want) = want else { continue };
+            let mut wants: Vec<_> = wants.into_iter().enumerate().skip(first).filter_map(|(n, want)| Some((n, want?))).collect();
+            while !wants.is_empty() {
+                // What is looked at comes before the others.
+                let Ok(at) = this.update(cx, |v, _| v.sync.branches.as_ref().map(|open| open.known.at)) else { return };
+                let next = wants.iter().position(|(n, _)| Some(*n) == at).unwrap_or(0);
+                let (n, want) = wants.remove(next);
                 let (versions, ends) = (versions.clone(), stop.clone());
                 let drawn = cx.background_spawn(async move { versions.frame(&want, &|| ends.load(Ordering::Relaxed)) }).await;
                 let shown = this.update(cx, |v, _| {
@@ -863,11 +889,17 @@ fn removing(name: &str, shared: bool, new: bool, until: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use super::super::compared::tests::change;
     use pm_project_history::{ObjectId, Version};
 
+    /// Taken away two hours ago.
+    pub(in crate::collab) fn removed(name: &str, by: Option<&str>) -> Removed {
+        let until = pm_kernel::locks::now_ms() as i64 + KEPT - 2 * 3_600_000 - 60_000;
+        let by = by.map(|by| (by.to_owned(), pm_cloud_client::wire::Time(until)));
+        Removed { id: BranchId::default(), name: name.into(), newest: None, by }
+    }
     fn one(name: &str, by: &str, current: bool, changes: usize) -> One {
         let id = match name {
             "Main" => BranchId::default(),
@@ -908,7 +940,6 @@ mod tests {
         let red = said(&listed(1, all()));
         assert_eq!(red.title, "Red Titles");
         assert!(red.note.starts_with("Ana · "));
-        assert!(red.other_leads, "bringing it into Main is what one is here for");
         assert_eq!(red.more.as_deref(), Some("New Branch from Main…"));
         assert_eq!((red.button.as_deref(), red.other.as_deref()), (Some("Open"), Some("Merge into Main")));
         assert_eq!(red.entries[1].aside, "3 changes");
@@ -990,16 +1021,13 @@ mod tests {
         all[1].two.read_asked([None, None], asked, items, rest);
         let mut open = listed(1, all);
         let waits = said(&open);
-        // The one that merges leads from the start, and waits.
-        assert_eq!((waits.waits, waits.other_leads, waits.choices), (Waits::Other, true, true));
+        assert_eq!((waits.waits, waits.choices), (Waits::Other, true));
         assert_eq!(waits.note, "Choose which to keep.");
         assert_eq!(waits.sides.iter().map(|side| side.kept).collect::<Vec<_>>(), [Some(false); 2]);
         let headings: Vec<_> = waits.groups.iter().filter_map(|group| group.heading.as_deref()).collect();
         assert_eq!(headings, ["Both changed", "Red Titles"]);
         open.all[1].two.asks.as_mut().unwrap().choose(0, Side::Theirs);
-        assert_eq!((said(&open).waits, said(&open).other_leads), (Waits::No, true));
-        open.all[1].branch.current = true;
-        assert!(!said(&open).other_leads, "the button itself merges the open one");
+        assert_eq!(said(&open).waits, Waits::No);
     }
     #[test]
     fn removing_one_says_for_whom_and_until_when() {
@@ -1037,12 +1065,7 @@ mod tests {
     }
     #[test]
     fn one_that_was_removed_stands_under_the_others_and_can_be_brought_back() {
-        let gone = |name: &str, by: Option<&str>| {
-            // Two hours ago.
-            let until = pm_kernel::locks::now_ms() as i64 + KEPT - 2 * 3_600_000 - 60_000;
-            let by = by.map(|by| (by.to_owned(), pm_cloud_client::wire::Time(until)));
-            Gone::new(Removed { id: BranchId::default(), name: name.into(), newest: None, by }, 1.)
-        };
+        let gone = |name: &str, by: Option<&str>| Gone::new(removed(name, by), 1.);
         let mut open = listed(0, vec![one("Main", "Robin", true, 0)]);
         open.gone = vec![gone("Red Titles", Some("Ana")), gone("Short", None)];
         open.pick(2);

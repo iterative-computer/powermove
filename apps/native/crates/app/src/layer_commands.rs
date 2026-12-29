@@ -483,6 +483,8 @@ impl CopiedLayers {
     pub fn paste(&self, target: &Published, time: f64) -> Option<Plan> {
         let foreign = self.document != target.snapshot.doc_id;
         let mut plan = paste_plan(self.layers.clone(), time, foreign);
+        let pasted = plan.select.as_deref().unwrap_or_default();
+        plan.commands.extend(pm_panel_timeline::into_open_group(target, pasted, time));
         if !foreign {
             return Some(plan);
         }
@@ -1485,16 +1487,7 @@ fn new_layer(published: &Published, kind: &str, name: &str, centred: bool, time:
         time,
     };
     let mut commands: Vec<Command> = vec![LayerCommand::Add(Box::new(add)).into()];
-    if let Some(group) = pm_panel_timeline::focused_group_for_published(published) {
-        commands.push(
-            pm_kernel::GroupCommand::MoveToGroup {
-                layer_ids: vec![id.clone()],
-                group: Some(group),
-                time,
-            }
-            .into(),
-        );
-    }
+    commands.extend(pm_panel_timeline::into_open_group(published, std::slice::from_ref(&id), time));
     Plan {
         select: Some(vec![id]),
         ..plain(&label, commands)

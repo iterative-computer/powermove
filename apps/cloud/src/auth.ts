@@ -1,12 +1,15 @@
 import { betterAuth } from 'better-auth';
+import { APIError } from 'better-auth/api';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { bearer, emailOTP, genericOAuth, oneTimeToken, username } from 'better-auth/plugins';
 import { and, eq, gt, ne } from 'drizzle-orm';
 import { type Data, type Db, tables } from './db/client';
 import { HANDLE_RE, isReserved } from './handles';
-import { session as sessions } from './db/auth-schema';
+import { session as sessions, user as users } from './db/auth-schema';
 import { tell } from './people';
+import { isStaging } from './production';
 import { deliver, otpEmail } from './email';
+import { letsIn, letsInAccount } from './staging';
 
 /** Tells an account that is signed in elsewhere about a new sign-in. A sign-in never fails for it. */
 async function tellSignedIn(db: Db, session: { id: string; userId: string; userAgent?: string | null }) {
@@ -45,6 +48,7 @@ export function createAuth(data: Data, env: CloudflareBindings, trackOtpDelivery
         storeOTP: 'hashed',
         sendVerificationOTP: async ({ email, otp }) => {
           const delivery = (async () => {
+            if (!letsIn(env, email)) return false;
             if (env.DEV_LOG_OTP === '1') {
               console.log(`OTP for ${email}: ${otp}`);
               return true;
@@ -63,7 +67,18 @@ export function createAuth(data: Data, env: CloudflareBindings, trackOtpDelivery
       oneTimeToken({ expiresIn: 3, storeToken: 'hashed' }),
     ],
     session: { expiresIn: 60 * 60 * 24 * 90 },
-    databaseHooks: { session: { create: { after: async (session) => { await tellSignedIn(data.authDb(), session); } } } },
+    databaseHooks: {
+      // Staging: nobody else gets an account or a session, whichever way they signed in.
+      user: { create: { before: async ({ email }) => { if (!letsIn(env, email)) throw new APIError('FORBIDDEN'); } } },
+      session: { create: {
+        before: async ({ userId }) => {
+          if (!isStaging(env)) return;
+          const [account] = await data.authDb().select({ email: users.email, emailVerified: users.emailVerified }).from(users).where(eq(users.id, userId)).limit(1);
+          if (!account || !letsInAccount(env, account)) throw new APIError('FORBIDDEN');
+        },
+        after: async (session) => { await tellSignedIn(data.authDb(), session); },
+      } },
+    },
     // Google's state stays single-use and bound to its verification row; the
     // browser cookie check is off because some browsers load the start link
     // twice, and the cookie from the second load breaks the first flow. The

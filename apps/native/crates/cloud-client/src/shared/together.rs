@@ -87,7 +87,7 @@ impl Shared<'_> {
     /// Links the pairs whose team copy the cloud has now. Those that wait,
     /// for an answer or a signature, for [`Shared::keep_together`].
     pub(super) fn link_joined(&self, answers: &Answers) -> Result<Vec<ExtensionCloudId>> {
-        let refs = self.refs(&self.linked()?)?;
+        let (_, refs) = self.refs()?;
         let mut waiting = vec![];
         for (team, joined) in self.joined()? {
             if !refs.extensions.iter().any(|line| line.id == team) {
@@ -142,7 +142,8 @@ impl Shared<'_> {
             self.cloud.keep_together(&pair, &readers, yes)?;
             self.set_joined(team, None)?;
         }
-        self.follow_links(&link, &self.refs(&link)?, answers)
+        let (link, refs) = self.refs()?;
+        self.follow_links(&link, &refs, answers)
     }
     /// What the account's links say, wherever they were made, that this Mac
     /// doesn't do yet.

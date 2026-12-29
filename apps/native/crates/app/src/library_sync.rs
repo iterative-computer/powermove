@@ -30,8 +30,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How often the cloud is asked for what other Macs did.
-const LOOK: Duration = Duration::from_secs(120);
 /// How often this Mac's own folders are looked at (metadata only).
 const FOLDERS: Duration = Duration::from_secs(15);
 /// Clicking between windows doesn't ask the cloud each time.
@@ -110,6 +108,8 @@ pub struct Status {
     /// What the person asked for meanwhile.
     next: VecDeque<(Uuid, Ask, Then)>,
     looked: Option<Instant>,
+    /// Something changed in the cloud while it ran: it runs again after.
+    again: bool,
     /// The folders as they were when the last sync began.
     folders: Option<u64>,
 }
@@ -176,10 +176,8 @@ pub fn init(kernel: KernelHandle, cx: &mut App) {
             cx.update(|cx| {
                 let status = &cx.global::<Syncs>().status;
                 let later = status.all.values().any(|of| of.synced.as_ref().is_some_and(|synced| synced.later));
-                let since = status.looked.map_or(Duration::MAX, |at| at.elapsed());
-                // A Mac nobody is at only keeps in step what it joined.
-                let due = since >= LOOK && (status.on() || cx.active_window().is_some());
-                if due || before.is_some_and(|before| before != now) || (later && since >= STILL) {
+                let still = status.looked.is_none_or(|at| at.elapsed() >= STILL);
+                if before.is_some_and(|before| before != now) || (later && still) {
                     sync(cx);
                 }
             });
@@ -207,6 +205,13 @@ fn folders(profile: &Path) -> u64 {
 pub fn look(cx: &mut App) {
     let looked = cx.try_global::<Syncs>().and_then(|syncs| syncs.status.looked);
     if looked.is_none_or(|at| at.elapsed() >= SOON) {
+        sync(cx);
+    }
+}
+/// Something changed in the cloud, however short ago this looked.
+pub(crate) fn look_again(cx: &mut App) {
+    if let Some(syncs) = cx.has_global::<Syncs>().then(|| cx.global_mut::<Syncs>()) {
+        syncs.status.again = syncs.status.running.is_some();
         sync(cx);
     }
 }
@@ -415,7 +420,7 @@ fn ended(job: Option<(Uuid, Ask)>, then: Option<Then>, seen: Seen, cx: &mut App)
     }
     if let Some(asked) = status.next.pop_front() {
         start(Some(asked), cx);
-    } else if settled {
+    } else if std::mem::take(&mut status.again) || settled {
         sync(cx);
     }
 }

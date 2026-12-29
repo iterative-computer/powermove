@@ -15,7 +15,10 @@
 # Inputs (environment):
 #   PM_RELEASE_VERSION   x.y.z, newer than every V1 release (1.3.2 is the last)
 #   PM_RELEASE_CHANNEL   cutover (default, com.zellzoi.powermove), preview (Powermove Preview,
-#                        com.powermove.native.preview, no Sparkle) or dev (local proofs only)
+#                        com.powermove.native.preview, no Sparkle), staging (Powermove Staging, made by
+#                        scripts/staging alone: it needs PM_STAGING_ORIGIN, PM_STAGING_UPDATE_KEY and
+#                        PM_RELEASE_CHANGES) or dev (local proofs only)
+#   PM_RELEASE_BUILD     CFBundleVersion, for a channel that numbers its builds (default: the version)
 #   PM_CODESIGN_IDENTITY Developer ID Application identity; or PM_RELEASE_ADHOC=1 (dev bundles only)
 #   SPARKLE_DIR          verified, unpacked Sparkle archive (release-inputs.sh)
 #   PM_SPARKLE_FEED      appcast URL baked into Info.plist (default: the GitHub latest release)
@@ -44,6 +47,14 @@ version() {
 repo=${PM_RELEASE_REPO:-iterative-computer/powermove}
 feed=${PM_SPARKLE_FEED:-https://github.com/$repo/releases/latest/download/appcast.xml}
 channel=${PM_RELEASE_CHANNEL:-cutover}
+features=telemetry
+if [ "$channel" = staging ]; then
+  # Compiled in: this app reaches its own cloud and no other, and reports to nobody.
+  need PM_STAGING_ORIGIN PM_STAGING_UPDATE_KEY
+  export PM_STAGING_ORIGIN PM_STAGING_UPDATE_KEY
+  feed=$PM_STAGING_ORIGIN/v1/updates/appcast.xml
+  features=staging
+fi
 
 case ${1:?command} in
 build)
@@ -61,7 +72,7 @@ build)
   # studio-oidn: bundles Metal + CPU OpenImageDenoise via OIDN_DIR.
   need OIDN_DIR
   read -r -a cargo <<< "${PM_CARGO:-cargo}"
-  "${cargo[@]}" +1.96.1 build --timings --locked --profile "$cargo_profile" -p pm-native-app --features telemetry,pm-agents/require-core,pm-engine-service/studio-oidn
+  "${cargo[@]}" +1.96.1 build --timings --locked --profile "$cargo_profile" -p pm-native-app --features "$features,pm-agents/require-core,pm-engine-service/studio-oidn"
   "${cargo[@]}" +1.96.1 build --timings --locked --profile "$cargo_profile" -p pm-runtime-v8 --features macos-sandbox --bin pm-store-helper
   "${cargo[@]}" +1.96.1 build --timings --locked --profile "$cargo_profile" -p pm-glsl --bin pm-glsl-compiler
   ;;
@@ -75,6 +86,7 @@ app)
   app="$out/Powermove.app"
   # Powermove Preview (PM_RELEASE_CHANNEL=preview) is installed by hand: no Sparkle.
   sparkle=()
+  [ "$channel" = staging ] && { need PM_RELEASE_BUILD PM_RELEASE_CHANGES; app="$out/Powermove Staging.app"; }
   if [ "$channel" = preview ]; then
     app="$out/Powermove Preview.app"
   else
@@ -85,7 +97,8 @@ app)
     need OIDN_DIR
   fi
   package bundle --executable "$release/powermove-native" --destination "$app" \
-    --channel "$channel" --version "$PM_RELEASE_VERSION" --build "$PM_RELEASE_VERSION" \
+    --channel "$channel" --version "$PM_RELEASE_VERSION" --build "${PM_RELEASE_BUILD:-$PM_RELEASE_VERSION}" \
+    ${PM_RELEASE_CHANGES:+--changes "$PM_RELEASE_CHANGES"} \
     ${sparkle[@]+"${sparkle[@]}"} \
     --transcribe-runtime "$PM_TRANSCRIBE_RUNTIME" \
     ${OIDN_DIR:+--oidn-dir "$OIDN_DIR"} \
@@ -101,6 +114,8 @@ app)
     # The exact check Squirrel.Mac makes before it swaps V1 for this app.
     [ "$channel" = cutover ] && package continuity "$app"
   fi
+  # A shipped bundle holds nothing of staging's, and staging's nothing of theirs.
+  [ "$channel" = dev ] || package environment "$app"
   package verify-helpers "$app"
   package symbols --executable "$release/powermove-native" --destination "$out/symbols" \
     --version "$PM_RELEASE_VERSION" --build "$PM_RELEASE_VERSION" \

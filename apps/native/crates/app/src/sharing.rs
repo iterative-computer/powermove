@@ -44,8 +44,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How often an open shared project is looked at while the app is in front.
-const LOOK: Duration = Duration::from_secs(120);
 /// Clicking between windows doesn't ask the cloud each time.
 const SOON: Duration = Duration::from_secs(10);
 
@@ -66,8 +64,9 @@ pub enum Ask {
     /// Leaves such a pull, for one that keeps failing: the project stays as
     /// it was before it.
     SetAside,
-    /// The shared projects this file belongs to.
-    Find,
+    /// The shared projects this file belongs to. If there is none, it is
+    /// shared in this workspace: the person said so already.
+    Find(Option<Uuid>),
     Reconnect(Found),
     /// Reads the guests' changes nobody added or undid.
     ReadGuestChanges,
@@ -210,6 +209,9 @@ pub struct Status {
     pub first: BTreeSet<String>,
     /// All that can be had is here, until the next push or pull.
     rested: bool,
+    /// The person stopped them. They wait until they are asked for again, or
+    /// something new comes.
+    held: bool,
     /// The last try to bring the rest came to nothing.
     failed: bool,
     /// One thing at a time reads and writes the project's downloads.
@@ -235,6 +237,7 @@ impl Status {
     }
     /// `ask` runs from here on, before the files that come in the background.
     fn begin(&mut self, ask: Ask, transfer: Transfer, agents: bool) -> Arc<Mutex<()>> {
+        self.held &= matches!(ask, Ask::Push { .. });
         (self.running, self.agents) = (Some((ask, transfer)), agents);
         // It goes on after this.
         if let Some(rest) = &self.rest {
@@ -242,6 +245,13 @@ impl Status {
         }
         self.rested = false;
         self.downloads.clone()
+    }
+    fn hold(&mut self) {
+        self.held = true;
+        self.first.clear();
+        if let Some(rest) = &self.rest {
+            rest.cancel();
+        }
     }
     /// The turn of an agent's `ask`, unless something runs.
     fn turn(&mut self, ask: Ask, transfer: Transfer) -> Option<Arc<Mutex<()>>> {
@@ -319,6 +329,8 @@ struct Sharing {
     keys: RefCell<BTreeMap<String, Keys>>,
     /// Shared projects being opened here, by their id on this Mac.
     receiving: BTreeMap<String, Project>,
+    /// Projects to share once they are open, and in which workspace.
+    agreed: BTreeMap<String, Option<Uuid>>,
     /// Whether the person plays or exports: transfers go slow meanwhile.
     busy: Arc<AtomicBool>,
 }
@@ -332,6 +344,7 @@ pub fn init(cx: &mut App) {
         projects: BTreeMap::new(),
         keys: Default::default(),
         receiving: BTreeMap::new(),
+        agreed: BTreeMap::new(),
         busy: Arc::default(),
     });
     serve_agents(cx);
@@ -360,30 +373,35 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
-    cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(LOOK).await;
-            cx.update(|cx| {
-                if cx.active_window().is_some() {
-                    look_at_all(cx);
-                }
-            });
-        }
-    })
-    .detach();
 }
 /// The app came to the front, or a project opened.
 pub fn look_at_all(cx: &mut App) {
     let editors = crate::entry::editors(cx);
-    // Home has the projects, invites and notices of others.
-    if editors.iter().any(|editor| editor.read(cx).home) {
-        crate::collab::refresh_if_old(cx);
-    }
-    if editors.iter().any(|editor| editor.read(cx).shows_workspaces()) {
+    // The projects, invites and notices of others: Home shows them, or will.
+    crate::collab::refresh_if_old(cx);
+    if editors.iter().any(|editor| editor.read(cx).shows_cloud_page()) {
         crate::collab::settings::refresh_if_old(cx);
     }
     for editor in editors {
         editor.update(cx, |c, cx| c.look_at_sharing(cx));
+    }
+}
+/// Shares `project` in `workspace` as soon as a window shows it; without one
+/// that window asks first.
+pub(crate) fn share_once_open(project: &str, workspace: Option<Uuid>, cx: &mut App) {
+    cx.global_mut::<Sharing>().agreed.insert(project.to_owned(), workspace);
+}
+/// The same for one a window shows already.
+pub(crate) fn share_if_agreed(project: &str, cx: &mut App) {
+    if !cx.try_global::<Sharing>().is_some_and(|s| s.agreed.contains_key(project)) {
+        return;
+    }
+    for editor in crate::entry::editors(cx) {
+        editor.update(cx, |c, cx| {
+            if c.session.as_ref().is_some_and(|s| s.project == project) {
+                c.share_agreed(cx);
+            }
+        });
     }
 }
 pub fn status<'a>(project: &str, cx: &'a App) -> Option<&'a Status> {
@@ -493,8 +511,10 @@ impl Controller {
         let history = self.published.as_ref().and_then(|p| p.file_project.clone());
         let history = history.and_then(|id| ProjectHistory::open(&self.profile, &id).ok());
         let kept = history.and_then(|history| history.sidecar().ok()).unwrap_or_default();
+        let named = self.published.as_ref().and_then(|published| published.cloud.as_deref());
+        let here = !pm_environment::elsewhere(named, false);
         Link {
-            project: kept.cloud_project.and_then(Uuid::new),
+            project: kept.cloud_project.filter(|_| here).and_then(Uuid::new),
             workspace: kept.workspace.and_then(Uuid::new),
             branch: kept.branch,
         }
@@ -525,7 +545,12 @@ impl Controller {
         let transfer = here.transfer.clone();
         let work = move |ask: &Ask| {
             let done = here.shared(By::Person, |shared| run(shared, ask));
-            (done, here.shared(By::Person, |shared| shared.check()))
+            let saw = match &done {
+                // It tried for long enough.
+                Err(Error::Offline) => Err(Error::Offline),
+                _ => here.shared(By::Person, |shared| shared.check()),
+            };
+            (done, saw)
         };
         Some((transfer, Box::new(work)))
     }
@@ -583,6 +608,7 @@ impl Controller {
                     this.sync.arriving = false;
                     this.shared_done(ask, done, cx);
                     this.bring_rest(cx);
+                    this.look_if_changed(cx);
                 }
                 cx.notify();
             });
@@ -599,8 +625,16 @@ impl Controller {
         self.sharing_changed(cx);
         if !next.is_some_and(|ask| self.share(ask, cx)) {
             self.bring_rest(cx);
+            self.look_if_changed(cx);
         }
         cx.notify();
+    }
+    /// What ran is over: whether something changed that it didn't see.
+    fn look_if_changed(&mut self, cx: &mut Context<Self>) {
+        let status = self.sharing_name().and_then(|name| cx.global_mut::<Sharing>().projects.get_mut(&name));
+        if status.is_some_and(|status| status.running.is_none() && std::mem::take(&mut status.again)) {
+            self.look_again(cx);
+        }
     }
     /// Brings the whole files the open project so far plays small copies of.
     pub(crate) fn bring_rest(&mut self, cx: &mut Context<Self>) {
@@ -614,7 +648,7 @@ impl Controller {
             return;
         };
         let now = status(&name, cx).is_some_and(|status| {
-            status.running.is_none() && status.rest.is_none() && !status.rested
+            status.running.is_none() && status.rest.is_none() && !status.rested && !status.held
         });
         let Some(here) = now.then(|| self.sharing(cx)).flatten() else {
             return;
@@ -669,12 +703,21 @@ impl Controller {
         };
         let shown = cx.global_mut::<Sharing>().projects.entry(name).or_default();
         shown.first.extend(assets);
-        shown.rested = false;
+        (shown.rested, shown.held) = (false, false);
         match &shown.rest {
             // Starts over at once, these first.
             Some(rest) => rest.cancel(),
             None => self.bring_rest(cx),
         }
+    }
+    /// Leaves the footage whose originals are on their way at its small copies.
+    /// What came of them is kept for the next time.
+    pub(crate) fn stop_originals(&mut self, cx: &mut Context<Self>) {
+        let name = self.sharing_name();
+        if let Some(status) = name.and_then(|name| cx.global_mut::<Sharing>().projects.get_mut(&name)) {
+            status.hold();
+        }
+        cx.notify();
     }
     /// Has the window show what moves, and it go slow while the person plays
     /// or exports.
@@ -707,7 +750,7 @@ impl Controller {
                     this.show_sync(cx);
                     let took = self::status(&name, cx).and_then(crate::collab::sync::took);
                     if let Some(took) = took.filter(|_| this.sharing_name().as_deref() == Some(&*name)) {
-                        this.pull_took(took, None, cx);
+                        this.pull_took(took.went, format!("{}.", took.label), None, cx);
                     }
                     this.show_footage(cx);
                     cx.notify();
@@ -796,11 +839,23 @@ impl Controller {
             // Signed out, one that needs the cloud waits.
             (Some(left), _) if (signed_in || left.here) && self.share(Ask::Finish, cx) => {}
             (None, _) if receive.is_some_and(|ask| self.share(ask, cx)) => {}
+            (None, _) if self.share_agreed(cx) => {}
             _ => self.look_at_sharing(cx),
         }
         let name = self.sharing_name().filter(|_| arriving);
         self.sync.arriving =
             name.and_then(|name| status(&name, cx)).is_some_and(|status| status.running.is_some());
+    }
+    /// Shares the open project where the person agreed to before it opened.
+    fn share_agreed(&mut self, cx: &mut Context<Self>) -> bool {
+        let agreed = (self.session.as_ref()).and_then(|s| cx.global_mut::<Sharing>().agreed.remove(&s.project));
+        let Some(workspace) = agreed else { return false };
+        if workspace.is_none() || !self.has_file() {
+            self.sync.into = workspace;
+            self.share_project(cx);
+            return true;
+        }
+        self.share(Ask::Find(workspace), cx)
     }
     /// The window says that something stopped halfway, until it is finished.
     pub(crate) fn left_unfinished(&mut self, why: Error, cx: &mut Context<Self>) {
@@ -815,7 +870,8 @@ impl Controller {
         if let Some(made) = crate::collab::fake_project::project() {
             return Some(Box::new(move || made.check()));
         }
-        let here = self.sharing(cx)?;
+        let mut here = self.sharing(cx)?;
+        here.transfer = here.transfer.brief();
         Some(Box::new(move || here.shared(By::Person, |shared| shared.check())))
     }
     /// Asks who is ahead now that something changed, however short ago it
@@ -823,7 +879,7 @@ impl Controller {
     pub(crate) fn look_again(&mut self, cx: &mut Context<Self>) {
         let name = self.sharing_name();
         if let Some(status) = name.and_then(|name| cx.global_mut::<Sharing>().projects.get_mut(&name)) {
-            (status.looked, status.again) = (None, status.looking);
+            (status.looked, status.again) = (None, status.looking || status.running.is_some());
         }
         self.look_at_sharing(cx);
     }
@@ -884,6 +940,7 @@ impl Controller {
                     this.look_again(cx);
                 }
                 this.sharing_changed(cx);
+                this.send_first_picture(cx);
                 if this.sharing_name().as_deref() == Some(&*name) {
                     if let Some(blocked) = this.newly_blocked(cx) {
                         this.say(blocked, cx);
@@ -940,7 +997,7 @@ fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
             shared.set_aside()?;
             Done::Settled
         }
-        Ask::Find => Done::Found(shared.find()?),
+        Ask::Find(_) => Done::Found(shared.find()?),
         Ask::Reconnect(found) => {
             shared.reconnect(found)?;
             Done::Reconnected
@@ -1330,6 +1387,17 @@ mod tests {
     }
     fn push() -> Ask {
         Ask::Push { answers: Answers::default(), workspace: None }
+    }
+    #[test]
+    fn originals_somebody_stopped_wait_until_something_new_comes() {
+        let mut status = Status { rest: Some(Transfer::default()), ..Default::default() };
+        status.first.insert("boat".into());
+        status.hold();
+        assert!(status.rest.as_ref().unwrap().cancelled() && status.first.is_empty());
+        status.begin(push(), Transfer::default(), false);
+        assert!(status.held);
+        status.begin(Ask::of_agent("pull_project").unwrap(), Transfer::default(), false);
+        assert!(!status.held);
     }
     #[test]
     fn a_window_is_busy_while_an_agent_works_and_what_was_answered_goes_next() {

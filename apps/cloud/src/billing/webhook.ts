@@ -6,7 +6,7 @@ import { billingReversals, checkoutSessions, extraUsageOffers, storagePayments, 
 import { currentSubscription, everPaused, grantExtra, grantedFor, lockBalance, packKey, paidSince, pauseExtra, recordGrant, restoreInvoice, reverseInvoice } from './ledger';
 import { isOwed, owe, payBack } from './owed';
 import { recordPaid, recordUnpaid, takeBack } from './storage';
-import { planForPrice, type Plan } from './plans';
+import { isForSale, planForPrice, type Plan } from './plans';
 import { idOf, invoiceSubscriptionId, liveSubscriptions, stripeClient, subscriptionPeriod } from './stripe';
 import { storageLimit } from './workspace-plan';
 import type { Emit } from '../telemetry';
@@ -47,7 +47,8 @@ export async function processEvent(data: Data, env: CloudflareBindings, event: S
   if (result.processed) for (const item of pending) emit?.(item.event, item.who, item.properties);
   if (result.workspaceId) changed({ workspace: result.workspaceId });
   await payBack(data, env, result.owed);
-  if (result.workspaceId) await putBack(data, env, result.workspaceId);
+  // What Stripe is asked is heard piece by piece, and is only true once all of it is: the run that asks looks then.
+  if (result.workspaceId && !asked) await putBack(data, env, result.workspaceId);
   return result.processed;
 }
 
@@ -183,7 +184,7 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
         const period = { start: new Date(line.period.start * 1000), end: new Date(line.period.end * 1000) };
         // Nothing rolls over: a period is granted the plan's credits once (an upgrade line tops it up to them).
         // One that adds none is recorded too: it says the period is paid. A plan not on sale yet has no credits yet.
-        const credits = plan.forSale ? Math.max(0, plan.credits - await grantedFor(tx, workspaceId, period.start)) : 0;
+        const credits = isForSale(env, plan.id) ? Math.max(0, plan.credits - await grantedFor(tx, workspaceId, period.start)) : 0;
         await recordGrant(tx, { workspaceId, userId, key: `invoice:${invoice.id}`, invoiceId: invoice.id, credits, subscriptionId: sub.id, period });
         return workspaceId;
       };

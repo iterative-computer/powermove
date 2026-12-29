@@ -124,6 +124,26 @@ test('a renewal resets credits to the plan’s grant; nothing rolls over', async
     } finally { await s.stop(); }
   }));
 
+test('a renewal is paid for as it begins, not when Stripe’s hour is over', async () =>
+  withData(async data => {
+    const s = await stack(data);
+    try {
+      const { subscriptionId } = await subscribe(s), { state } = s.stripe, sub = state.subscriptions.get(subscriptionId)!, pays = () => s.stripe.calls.filter((call) => /\/pay$/.test(call)).length;
+      await s.stripe.renew(subscriptionId, true);
+      expect([pays(), state.invoices.get(sub.latest_invoice)!.status]).toEqual([1, 'paid']);
+      expect((await billing(s)).credits).toEqual({ included: 1000, used: 0, remaining: 1000 });
+      // Whatever else changes about the plan pays for nothing.
+      await s.stripe.setCancelAtPeriodEnd(subscriptionId, true); await s.stripe.setCancelAtPeriodEnd(subscriptionId, false);
+      expect(pays()).toBe(1);
+      // Stripe not answering is no loss: it takes the payment itself, later.
+      s.stripe.failRequests(/\/finalize$/); await s.stripe.renew(subscriptionId, true); s.stripe.failRequests(null);
+      expect([pays(), (await billing(s)).credits.remaining]).toEqual([1, 1000]);
+      // A card that doesn't pay is known of at once (in a later second: in the same one a paid state stands).
+      s.stripe.setCard(sub.customer, 'declines'); s.stripe.before(/\/pay$/, () => Bun.sleep(1100)); await s.stripe.renew(subscriptionId, true);
+      expect(await billing(s)).toMatchObject({ status: 'past_due', credits: { included: 0, remaining: 0 } });
+    } finally { await s.stop(); }
+  }));
+
 test('only the configured Aerolite line grants (a switch to Aero, not sold, adds nothing); a failed renewal is past_due and cannot spend', async () =>
   withData(async (data) => {
     const s = await stack(data);

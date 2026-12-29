@@ -56,7 +56,7 @@ fn an_undone_pull_is_pulled_again() {
             let state = p.two.state();
             assert_eq!((state.behind.count(), state.behind.by.iter().map(|who| who.name.as_str()).collect::<Vec<_>>()), (1, vec!["Sam"]), "{case}");
             assert!(matches!(p.two.try_push(&Answers::default(), None), Pushed::PullFirst), "{case}");
-            assert_eq!(p.two.pull().label, "Pulled 1 change from Sam", "{case}");
+            assert_eq!(p.two.pull().label, "Pulled changes from Sam", "{case}");
             assert!(has(&p.two, "sam"), "{case}");
             assert_eq!(p.two.state().behind.count(), 0, "{case}");
             if own {
@@ -111,7 +111,7 @@ fn edits_after_the_undo_merge_as_usual() {
     add(&p.one, "three");
     p.one.push();
     assert_eq!(p.two.state().behind.changes, 3);
-    assert_eq!(p.two.pull().label, "Pulled 3 changes from Sam");
+    assert_eq!(p.two.pull().label, "Pulled changes from Sam");
     p.two.push();
     p.one.pull();
     same(&p.one, &p.two);

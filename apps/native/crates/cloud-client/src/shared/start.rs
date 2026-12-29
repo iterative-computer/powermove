@@ -22,7 +22,7 @@ use pm_model::{
     json::{parse_bytes, to_canonical_string},
     shared_tree,
 };
-use pm_project_history::{ProjectHistory, SavedFile, Sidecar, new_project_id};
+use pm_project_history::{ProjectHistory, SavedFile, Sidecar, file_title, new_project_id};
 use sha2::Digest as _;
 use std::{
     fs,
@@ -211,8 +211,12 @@ pub(super) struct Instead {
 impl Shared<'_> {
     /// The workspace's project for this one, new in it until it is pushed.
     pub(super) fn start_sharing(&self, workspace: &Uuid) -> Result<()> {
+        self.not_elsewhere()?;
         let open = self.mac.open().map_err(Error::Here)?;
         let name = open.project.get("name").and_then(|name| name.as_str()).unwrap_or("Untitled");
+        // What its person sees it called.
+        let file = self.history.sidecar()?.file.map(|file| file.path);
+        let name = &file_title(name, file.as_deref()).unwrap_or_else(|| name.to_owned());
         // Never a second one for a project that is there already.
         let found = self.transfer.ask(|_| self.cloud.find_projects(self.id()))?;
         if !found.is_empty() {
@@ -264,7 +268,7 @@ impl Shared<'_> {
     /// record of having shared. An id is no secret: show `project`'s
     /// workspace and owners before [`Shared::reconnect`].
     pub fn find(&self) -> Result<Vec<Found>> {
-        if self.link()?.is_some() {
+        if self.elsewhere() || self.link()?.is_some() {
             return Ok(vec![]);
         }
         let found = self.transfer.ask(|_| self.cloud.find_projects(self.id()))?;
@@ -282,6 +286,7 @@ impl Shared<'_> {
         self.follow(&found.project.project)
     }
     fn follow(&self, project: &Project) -> Result<()> {
+        self.not_elsewhere()?;
         if self.link()?.is_some() {
             return Err(Error::Here("This project is connected already.".into()));
         }
@@ -377,8 +382,7 @@ impl Shared<'_> {
     /// after a while; `lines` are the extensions whose past goes with it. An
     /// owner's to do, who signs for it.
     pub fn start_again(&self, lines: &[ExtensionCloudId]) -> Result<Pulled> {
-        let link = self.linked()?;
-        let refs = self.refs(&link)?;
+        let (link, refs) = self.refs()?;
         let uses = self.save(&refs)?;
         if !self.history.branch()?.is_main() {
             return Err(Error::Here("Switch to Main first. That is what everyone starts from.".into()));

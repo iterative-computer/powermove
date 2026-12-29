@@ -1,5 +1,6 @@
 //! Immutable presentation; values come from the kernel, dates from the host.
 use crate::alert::{Alert, Button};
+use pm_project_history::file_title;
 use pm_services::ServiceErrorCode;
 use super::places::{self, Kept, Place, Scope, Whereabouts};
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
@@ -464,20 +465,6 @@ pub enum Failure {
     RenameByOpening,
 }
 
-/// The name a project still named "Untitled" ("Untitled 2", …) shows once
-/// it is kept in a file: the file's (`RC Edit.pmv` reads "RC Edit"), as a Mac
-/// document does. `None` for any other name, or with no file.
-pub(crate) fn file_title(name: &str, file: Option<&std::path::Path>) -> Option<String> {
-    let default = name == "Untitled"
-        || name
-            .strip_prefix("Untitled ")
-            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-    if !default {
-        return None;
-    }
-    let stem = file?.file_stem()?.to_string_lossy().into_owned();
-    (!stem.is_empty()).then_some(stem)
-}
 /// What a project is called wherever it shows (its Home card, its tab, the
 /// window's title and menus): [`file_title`], else its own name, with a
 /// repeated copy suffix shown once.

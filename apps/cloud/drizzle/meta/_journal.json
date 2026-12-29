@@ -239,6 +239,13 @@
       "when": 1798277065964,
       "tag": "0033_a_mac_is_on_a_sign_in",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1798438767735,
+      "tag": "0034_project_pictures",
+      "breakpoints": true
     }
   ]
 }

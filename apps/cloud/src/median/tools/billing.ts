@@ -2,6 +2,7 @@ import { and, desc, eq, inArray, like } from 'drizzle-orm';
 import { defineConfig, p } from '@mediansh/agent-tools';
 import type { Data } from '../../db/client';
 import { billingReversals, moderationLog, subscriptions } from '../../db/schema';
+import { unscheduled } from '../../billing/change';
 import { checkoutUrl, existingCustomer, portalUrl } from '../../billing/checkout';
 import { idOf, invoiceSubscriptionId, stripeClient } from '../../billing/stripe';
 import { V2Error } from '../../v2-error';
@@ -118,6 +119,7 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
           const stripe = stripeClient(env);
           const current = await stripe.subscriptions.retrieve(sub.id);
           if (current.cancel_at_period_end || current.cancel_at != null) return { known: true, ok: true, status: 'unchanged', cancelAtPeriodEnd: true };
+          await unscheduled(stripe, sub.id);
           const updated = await stripe.subscriptions.update(sub.id, { cancel_at_period_end: true, cancellation_details: { comment: `support: ${reason}` } }, { idempotencyKey: callKey(context, 'median-cancel') });
           await audit(data.db, account.id, 'support_cancel_subscription', reason, context);
           return { known: true, ok: true, status: 'updated', cancelAtPeriodEnd: updated.cancel_at_period_end || updated.cancel_at != null, subscriptionStatus: updated.status };

@@ -35,7 +35,7 @@ export const changed = (change: Change) => add(current.getStore(), change);
 /** The changing routes whose path isn't told of. */
 const QUIET = [
   // Nobody's project or workspace. What an admin suspends is recorded.
-  /^\/v1\/(admin|human|installs|median|objects|repos|store|support)\b/, /^\/v2\/(aero|transcribe|reports)\b/,
+  /^\/v1\/(admin|human|installs|median|objects|repos|store|support|sweep)\b/, /^\/v2\/(aero|transcribe|reports)\b/,
   // These note it where they write.
   /^\/v1\/auth\/(desktop|email|sign-in|web)\b/, /^\/v2\/(billing|stripe)\b/, /^\/v2\/(projects|workspaces)$/,
   // What is on its way up is nothing yet: the push that uses it is. The others only read.

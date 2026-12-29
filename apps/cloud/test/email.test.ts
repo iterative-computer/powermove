@@ -118,6 +118,10 @@ test('the templates are made once and updated after, under the ids they had', as
   expect(await publishTemplates(key, base)).toEqual(made.map((one) => ({ ...one, made: false })));
   expect(loops.templates.slice(0, 60)).toEqual(others);
   expect(loops.templates).toHaveLength(62);
+  // Staging has its own, so trying one out there changes nobody else's mail.
+  const staging = await publishTemplates(key, base, 'Powermove Staging');
+  expect(staging.map(({ id, made }) => [made, [code, message].includes(id)])).toEqual([[true, false], [true, false]]);
+  expect(loops.templates.slice(-2).map(({ name, published }) => [name, published!.fromName])).toEqual([['Powermove Staging: a code', 'Powermove Staging'], ['Powermove Staging: a message', 'Powermove Staging']]);
   // Two of one name: which of them the Worker uses is not for the script to guess.
   loops.publish(TEMPLATES[0].name, '<Paragraph>Hi</Paragraph>');
   await expect(publishTemplates(key, base)).rejects.toThrow('2 templates called');

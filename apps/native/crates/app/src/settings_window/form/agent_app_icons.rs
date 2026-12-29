@@ -171,10 +171,14 @@ fn bundled_mark(mark: &Mark) -> Option<Retained<NSImage>> {
 }
 
 pub(super) fn image_view(mtm: MainThreadMarker, id: &str, app: AppIcon) -> Retained<NSImageView> {
-    let image = resolve(id, app, bundled_mark, lit_tile);
+    leading(mtm, resolve(id, app, bundled_mark, lit_tile).as_deref())
+}
+/// `image` for [`LeadingIcon`], which lays out nothing in its slot: the view
+/// has its size of its own.
+pub(super) fn leading(mtm: MainThreadMarker, image: Option<&NSImage>) -> Retained<NSImageView> {
     let view = NSImageView::new(mtm);
     view.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(size(), size())));
-    view.setImage(image.as_deref());
+    view.setImage(image);
     view.setImageScaling(NSImageScaling::ScaleNone);
     view.setAccessibilityElement(false);
     view

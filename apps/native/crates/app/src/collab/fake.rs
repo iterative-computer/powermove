@@ -219,7 +219,7 @@ fn billing(state: &Value, _: &Value) -> Value {
         "status": paid.then_some("active"), "cancelAtPeriodEnd": state["ends"], "nextPlan": state["nextPlan"],
         "credits": {"included": 2000, "used": 640, "remaining": 1360},
         "period": paid.then(|| json!({"start": at(1), "end": "2027-01-01T00:00:00.000Z"})),
-        "daily": [], "plans": plans, "extra": {"remaining": 0, "usable": true, "paused": false},
+        "daily": paid.then(|| (1..=9).map(|d| json!({"date": format!("2026-12-{d:02}"), "credits": d * 37 % 130})).collect::<Vec<_>>()).unwrap_or_default(), "plans": plans, "extra": {"remaining": 0, "usable": true, "paused": false},
         "extraUsagePack": {"credits": 1000, "priceCents": 1000, "maxQuantity": 20}})
 }
 fn member(id: &str, role: &str) -> Value {
@@ -408,6 +408,12 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
             let one = find(state, "projects", id)?;
             one["deletedAt"] = Value::Null;
             one["goneAt"] = Value::Null;
+            Ok(one.clone())
+        }
+        ("POST", ["projects", id, "move"]) => {
+            let to = find(state, "workspaces", body["workspaceId"].as_str().unwrap_or_default())?.clone();
+            let one = find(state, "projects", id)?;
+            one["workspace"] = json!({"id": to["id"], "name": to["name"]});
             Ok(one.clone())
         }
         ("POST", ["projects", id, "leave"]) => {

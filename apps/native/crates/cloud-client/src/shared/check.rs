@@ -2,7 +2,7 @@
 //! now and then. It changes nothing but what this Mac knows of the others:
 //! their branches and newest versions, which can be shown before a pull, and
 //! the list of blocked versions.
-use super::{Link, Removed, Shared, ask::Extension, lock::Lock};
+use super::{EXTENSIONS, Link, Removed, Shared, ask::Extension, lock::Lock};
 use crate::{
     Error, Result,
     wire::{
@@ -63,8 +63,19 @@ pub struct State {
 pub struct Goes {
     pub cloud_id: ExtensionCloudId,
     pub id: ExtensionId,
+    pub what: Sends,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sends {
+    /// The project uses it, and no version says so yet: it was installed
+    /// after the last one.
+    Added,
+    /// It was edited.
+    Edited,
+    /// The project has a version of its own from now on.
+    Held,
     /// The project lets go of a version of its own.
-    pub lets_go: bool,
+    LetGo,
 }
 /// What a pull would bring.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -120,6 +131,7 @@ impl Shared<'_> {
             true => self.look(&link)?,
             false => self.learn(&link, || self.look(&link))?,
         };
+        let link = self.linked()?;
         let branch = self.history.branch()?;
         // What came was the same project: the others hear that this Mac has it.
         if let Some(newest) = self.history.cloud_head()?.filter(|newest| had != Some(*newest) && self.history.head().is_ok_and(|head| head == Some(*newest))) {
@@ -180,11 +192,16 @@ impl Shared<'_> {
                 behind.mine |= line.by.user.as_ref().is_some_and(|who| mine(&who.id));
                 let by = line.by.user.as_ref().filter(|who| !mine(&who.id) && !behind.by.iter().any(|by| by.id == who.id));
                 behind.by.extend(by.cloned());
-            } else if lock.entries.contains_key(&line.id)
+            }
+            let used = lock.entries.contains_key(&line.id);
+            // The lock says so once it is pushed.
+            if used && !refs.role.is_guest() && registry.copy(self.id(), line.id.as_str()).is_some() {
+                going.push(Goes { cloud_id: line.id.clone(), id: line.extension_id.clone(), what: Sends::Held });
+            } else if has && used
                 && at.tree != line.tree.0
                 && !(refs.role.is_guest() && said(&line.id, at.tree))
             {
-                going.push(Goes { cloud_id: line.id.clone(), id: line.extension_id.clone(), lets_go: false });
+                going.push(Goes { cloud_id: line.id.clone(), id: line.extension_id.clone(), what: Sends::Edited });
             }
         }
         // One the project holds: edited here, or let go for the library's.
@@ -192,8 +209,17 @@ impl Shared<'_> {
             let at = self.own_copy(id, &entry.id)?;
             let gone = !refs.role.is_guest() && registry.copy(self.id(), id.as_str()).is_none();
             if gone || (at.folder.is_dir() && history.head(&at.key)?.is_some() && at.tree != entry.tree.0) {
-                going.push(Goes { cloud_id: id.clone(), id: entry.id.clone(), lets_go: gone });
+                let what = if gone { Sends::LetGo } else { Sends::Edited };
+                going.push(Goes { cloud_id: id.clone(), id: entry.id.clone(), what });
             }
+        }
+        if !arriving && let Some(head) = self.history.head()? {
+            let before = self.history.file(head, EXTENSIONS)?;
+            let before = before.and_then(|said| serde_json::from_slice(&said).ok()).unwrap_or_default();
+            // A window that is closing has nothing to add.
+            let now = self.mac.uses(&before).map(|uses| Lock::of(&uses.lock)).unwrap_or_else(|_| Ok(Lock::default()))?;
+            let added = now.entries.into_iter().filter(|(id, _)| !lock.entries.contains_key(id));
+            going.extend(added.map(|(cloud_id, entry)| Goes { cloud_id, id: entry.id, what: Sends::Added }));
         }
         // What only joins versions still has to go.
         let ahead = (made + going.len()).max(usize::from(unsent));

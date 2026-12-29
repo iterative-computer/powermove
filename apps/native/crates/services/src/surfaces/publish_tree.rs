@@ -13,7 +13,7 @@ pub const MAX_TREE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_PATH_BYTES: usize = 200;
 /// Commit identities use the handle at this domain (v1 `HANDLE_MAIL_DOMAIN`).
-pub const HANDLE_MAIL_DOMAIN: &str = "users.trypowermove.com";
+pub use pm_environment::HANDLE_MAIL_DOMAIN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

@@ -664,6 +664,7 @@ fn wait_for_disk(
         if !reported {
             (request.control.on_pause)(Some(PauseReason::LowDisk));
             reported = true;
+            continue;
         }
         thread::sleep(Duration::from_millis(200));
     }

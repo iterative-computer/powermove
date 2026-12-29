@@ -12,6 +12,7 @@ use super::{changes_panel::Whose,
     told::Told,
 };
 use crate::{
+    library_surface::places::Shared,
     session::Controller,
     sharing::{Ask, Done, Status},
 };
@@ -29,7 +30,7 @@ use pm_cloud_client::{
 use pm_kernel::{ChangeCause, SWITCHED, project_fonts::{FontNotice, Problem}};
 use pm_project_history::undone::pulled_in;
 use pm_shell::SyncStatus;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 /// What the person said so far, and what they put off, about one project.
@@ -49,7 +50,7 @@ pub struct Sync {
     /// one, and here while something runs. The next step takes it.
     pub(super) agent: Told,
     /// Where it asked for the project to go.
-    into: Option<Uuid>,
+    pub(crate) into: Option<Uuid>,
     /// The extension whose guest's change the person asked to see, and then
     /// that change.
     pub(super) reviewing: Option<pm_cloud_client::wire::ExtensionCloudId>,
@@ -100,6 +101,8 @@ pub struct Sync {
     /// The project itself is on its way: its file is empty until it is here,
     /// and the panels stay as they are while a project opens.
     pub(crate) arriving: bool,
+    /// Its picture was sent since it opened (`collab::picture`).
+    pub(crate) pictured: bool,
 }
 /// What of a shared project's footage this Mac doesn't have yet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -128,8 +131,10 @@ fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
     let (done, total) = (progress.done(), progress.total());
     let share = (total > 0 && progress.phase != Phase::Preparing).then(|| (done.min(total) * 100 / total) as u8);
     // All of it went over, and is still checked, put together and taken in.
-    let finishing = share == Some(100);
+    let finishing = share == Some(100) && progress.phase != Phase::Copying;
     let verb = match ask {
+        // Nothing of it moves yet.
+        Ask::Push { .. } if progress.phase == Phase::Copying => "Preparing",
         Ask::Push { .. } => "Pushing",
         Ask::Pull(_) | Ask::Receive(..) => "Pulling",
         // It may be a pull, a merge or a switch.
@@ -220,7 +225,7 @@ pub(crate) fn took(status: &Status) -> Option<Took> {
 fn shown(status: &Status, state: Option<&State>, conflicts: bool, edited: bool, then_push: bool) -> Option<SyncStatus> {
     if let (Some((ask, _)), Some(progress)) = (&status.running, status.progress())
         // Looking whose project it is comes and goes, and so does a new name.
-        && !matches!(ask, Ask::Find | Ask::NameVersion(..) | Ask::RenameBranch(..))
+        && !matches!(ask, Ask::Find(_) | Ask::NameVersion(..) | Ask::RenameBranch(..))
         && (then_push || took(status).is_none())
     {
         let mut said = moving(ask, &progress);
@@ -280,19 +285,30 @@ enum First {
     /// The plans of this one, first.
     Plans(String),
 }
-/// Asks to share `project` in the workspace it belongs to, `of`; `moves`: in
-/// one it moves to. If that one can't take it, what would.
+/// Who has a project of this workspace.
+fn has_it(of: &Workspace) -> String {
+    match of.members {
+        0 | 1 => "Only you have it, until you invite someone.".to_owned(),
+        _ => format!("Everyone in {} can open it and work on it.", of.name),
+    }
+}
+/// Asks to share `project` in the workspace it belongs to, `of`, or in another
+/// of `all` that can have it; `moves`: in one it moves to.
 fn first_words(project: &str, of: &Workspace, moves: bool, all: &[Workspace]) -> Words<First> {
     let can = |w: &&Workspace| w.hosts && !w.suspended && w.deleted_at.is_none();
-    let everyone = |w: &Workspace| match w.members {
-        0 | 1 => "Only you have it, until you invite someone.".to_owned(),
-        _ => format!("Everyone in {} can open it and work on it.", w.name),
-    };
     let name = &of.name;
+    let pick = |w: &Workspace| Pick { answer: First::Share(w.id.clone()), title: w.name.clone(), note: has_it(w) };
+    let others: Vec<_> = all.iter().filter(|w| w.id != of.id).filter(can).collect();
     if can(&of) {
         let goes = "It goes to the cloud with its files, fonts and extensions, and its history from now on. Undo steps, notes and earlier versions stay on this Mac.";
+        if !others.is_empty() {
+            let mut words = Words::new(format!("Share “{project}”"), goes);
+            words.options = std::iter::once(of).chain(others).map(pick).collect();
+            words.yes = Some(("Share", None));
+            return words;
+        }
         let first = if moves { format!("It moves to {name}. ") } else { String::new() };
-        let mut words = Words::new(format!("Share “{project}” in {name}"), format!("{first}{} {goes}", everyone(of)));
+        let mut words = Words::new(format!("Share “{project}” in {name}"), format!("{first}{} {goes}", has_it(of)));
         words.yes = Some(("Share", Some(First::Share(of.id.clone()))));
         return words;
     }
@@ -303,14 +319,11 @@ fn first_words(project: &str, of: &Workspace, moves: bool, all: &[Workspace]) ->
         (_, None) if owner => format!("It belongs to {name}, which has no plan. Sharing needs one."),
         (_, None) => format!("It belongs to {name}, which has no plan. Ask an owner to choose one."),
     };
-    let others: Vec<_> = all.iter().filter(|w| w.id != of.id).filter(can).collect();
     if !others.is_empty() {
         why += " You can also move it to a workspace that has one:";
     }
     let mut words = Words::new(format!("Share “{project}”"), why);
-    words.options = (others.iter())
-        .map(|w| Pick { answer: First::Share(w.id.clone()), title: w.name.clone(), note: everyone(w) })
-        .collect();
+    words.options = others.iter().copied().map(pick).collect();
     let plans = || First::Plans(of.id.to_string());
     match (others.is_empty(), owner) {
         (true, true) => words.yes = Some(("Show Plans", Some(plans()))),
@@ -321,6 +334,49 @@ fn first_words(project: &str, of: &Workspace, moves: bool, all: &[Workspace]) ->
         }
     }
     words
+}
+/// Asks to move `project` to `workspace`, whose people have it from then on;
+/// `go` once they say yes. False where it can't be: nothing is asked of one
+/// that isn't shared yet, and of a `shared` one it is said.
+pub(crate) fn ask_to_move(project: &str, workspace: &str, shared: bool, at: super::person::At, cx: &mut App, go: impl FnOnce(Uuid, &mut App) + 'static) -> bool {
+    let all = super::lists(cx).map(|l| l.workspaces.as_slice()).unwrap_or_default();
+    let Some(words) = all.iter().find(|w| w.id.as_str() == workspace).and_then(|to| move_words(project, to, shared)) else {
+        return false;
+    };
+    cx.defer(move |cx| {
+        ask_sheet::open(words, &at, cx, move |said, cx| {
+            if let Said::Answer(workspace) = said {
+                go(workspace, cx);
+            }
+        });
+    });
+    true
+}
+/// A project whose sharing was stopped, for an owner while it can come back.
+fn stopped(project: &str, cx: &App) -> Option<Shared> {
+    let shared = &super::lists(cx)?.shared;
+    shared.iter().find(|one| one.id == project && one.owner && one.deleted_ms.is_some()).cloned()
+}
+fn again_words(one: &Shared) -> Words<Uuid> {
+    let mut words = Words::new(
+        format!("Share “{}” Again", one.name),
+        format!("Its sharing was stopped. It comes back to {} as it was, for everyone who had it, and what you changed since goes there with your next push.", one.workspace),
+    );
+    words.yes = Uuid::new(one.id.as_str()).map(|id| ("Share Again", Some(id)));
+    words
+}
+fn move_words(project: &str, to: &Workspace, shared: bool) -> Option<Words<Uuid>> {
+    let title = format!("Move “{project}” to {}", to.name);
+    let share = first_words(project, to, false, &[]);
+    let Some((_, Some(First::Share(workspace)))) = share.yes else {
+        return shared.then(|| Words::new(title, format!("{} has no plan that lets it have projects in the cloud.", to.name)));
+    };
+    let mut words = Words::new(title, match shared {
+        true => format!("{} Whoever is only in the workspace it leaves can’t open it any more. Guests keep it.", has_it(to)),
+        false => share.text,
+    });
+    words.yes = Some(("Move", Some(workspace)));
+    Some(words)
 }
 /// Why a pull that stopped halfway couldn’t be finished either.
 fn stuck(status: &Status) -> Option<&Error> {
@@ -539,16 +595,47 @@ impl Controller {
         }
         let kept = super::history::of(&self.profile, published).and_then(|h| h.sidecar().ok()).unwrap_or_default();
         if let Some(project) = kept.cloud_project {
-            return self.share_sheet(&project, cx);
+            let closed = self.sharing_status(cx).is_some_and(|status| status.closed);
+            return match closed || stopped(&project, cx).is_some() {
+                true => self.not_shared(&project, cx),
+                false => self.share_sheet(&project, cx),
+            };
         }
         if !self.has_file() {
             return self.save_and_share(cx);
         }
         // Someone may have shared it already, from another Mac.
-        if !self.share(Ask::Find, cx) {
+        if !self.share(Ask::Find(None), cx) {
             let window = self.host.borrow().window.clone();
             refused("This project can’t be shared yet.", "Save it as a file first, then share it.", &window);
         }
+    }
+    /// The cloud no longer has it for this person: who can share it again is
+    /// asked, and anyone else is told what is left.
+    fn not_shared(&mut self, project: &str, cx: &mut Context<Self>) {
+        let Some(one) = stopped(project, cx) else {
+            let why = "Your copy stays on this Mac. If someone lets you in again, it goes on from here. To share it yourself, duplicate it and share the copy.";
+            std::mem::take(&mut self.sync.agent).failed(why);
+            return refused("This project isn’t shared with you any more.", why, &self.host.borrow().window);
+        };
+        let (at, this, told) = (self.at(), cx.entity().downgrade(), std::mem::take(&mut self.sync.agent));
+        cx.defer(move |cx| {
+            let sheet = at.clone();
+            ask_sheet::open(again_words(&one), &sheet, cx, move |said, cx| {
+                let Said::Answer(project) = said else { return };
+                super::run(cx, move |cloud| cloud.restore_project(&project), move |answer, cx| {
+                    match answer {
+                        Ok(_) => told.done(Value::Null),
+                        Err(error) => {
+                            told.failed(&super::why(&error));
+                            refused("The project isn’t shared yet.", &super::why(&error), &at.window);
+                        }
+                    }
+                    super::refresh(cx);
+                    let _ = this.update(cx, |v, cx| v.look_at_sharing(cx));
+                });
+            });
+        });
     }
     /// What others get is what its file holds, so it has to have one.
     fn save_and_share(&mut self, cx: &mut Context<Self>) {
@@ -571,7 +658,7 @@ impl Controller {
         let Some(published) = &self.published else { return };
         let kept = super::history::of(&self.profile, published).and_then(|h| h.sidecar().ok()).unwrap_or_default();
         let name = published.snapshot.root().and_then(|r| Some(crate::node_string(r.get("name")?)?.to_owned()));
-        let name = name.unwrap_or_else(|| "Untitled".into());
+        let name = crate::library_surface::model::shown_name(name.as_deref().unwrap_or("Untitled"), self.path.as_deref());
         let own = super::scope(&Default::default(), cx).and_then(|s| Some(s.workspace_of(kept.workspace.as_deref())?.to_owned()));
         let (at, this) = (self.at(), cx.entity().downgrade());
         let (told, into) = (std::mem::take(&mut self.sync.agent), self.sync.into.take());
@@ -584,7 +671,8 @@ impl Controller {
             return refused("This project can’t be shared yet.", why, &at.window);
         };
         let moves = own.as_deref() != Some(to.id.as_str());
-        let words = first_words(&name, to, moves, &workspaces);
+        // One that was named already is no longer a question.
+        let words = first_words(&name, to, moves, if into.is_some() { &[] } else { &workspaces });
         cx.defer(move |cx| {
             ask_sheet::open(words, &at, cx, move |said, cx| match said {
                 Said::Answer(First::Share(workspace)) => {
@@ -650,11 +738,9 @@ impl Controller {
             return self.ask_to_finish(why, cx);
         }
         if status.closed {
-            refused(
-                "This project isn’t shared with you any more.",
-                "Your copy stays on this Mac. If someone lets you in again, it goes on from here.",
-                &self.host.borrow().window,
-            );
+            if let Some(project) = self.cloud_link().project {
+                self.not_shared(project.as_str(), cx);
+            }
             return self.look_at_sharing(cx);
         }
         if let Some(branch) = self.gone(cx) {
@@ -736,8 +822,10 @@ impl Controller {
         if matches!(done, Ok(Done::Pushed(_) | Done::Pulled(_))) {
             crate::library_sync::moved(cx);
         }
-        if matches!(done, Ok(Done::Pulled(_))) {
-            self.tell_version(cx);
+        match done {
+            Ok(Done::Pushed(_)) => self.send_picture(cx),
+            Ok(Done::Pulled(_)) => self.tell_version(cx),
+            _ => {}
         }
         // A question is answered first, and the pull goes on.
         let pushes = !matches!(done, Ok(Done::Question(_))) && std::mem::take(&mut self.sync.then_push);
@@ -751,6 +839,8 @@ impl Controller {
         // What the button or the timeline shows already: told to VoiceOver
         // and to the agent that asked, not written on the screen again.
         let mut seen = false;
+        // What of it is nowhere else on the screen.
+        let mut news: Vec<String> = vec![];
         let text = match done {
             Ok(Done::Question(asked)) => {
                 // The pull goes on with the answers.
@@ -761,7 +851,10 @@ impl Controller {
                 return self.asked(ask, asked, cx);
             }
             Ok(Done::PullFirst) => return self.pull_first(ask, cx),
-            Ok(Done::Found(found)) => return self.found(found, cx),
+            Ok(Done::Found(found)) => match ask {
+                Ask::Find(Some(workspace)) if found.is_empty() => return self.push_project(Some(workspace), cx),
+                _ => return self.found(found, cx),
+            },
             Ok(Done::GuestChanges(changes)) => return self.guest_changes(changes, cx),
             Ok(Done::Reconnected) => return self.pull_project(cx),
             // It stands among the others again; the one that is open never left.
@@ -807,26 +900,23 @@ impl Controller {
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
                 let guest = state.is_some_and(|state| state.role.is_guest());
                 let mut text = pulled(&arrived, guest);
-                let mut quiet = guest || !arrived.extensions.iter().any(|(_, by)| by.role.is_guest());
+                news.extend(to_review(&arrived, guest));
                 // Opened here for the first time: all of it is new.
                 let opened = matches!(ask, Ask::Receive(..)) && arrived.extensions.is_empty();
-                if let Some(blocked) = self.newly_blocked(cx) {
-                    text += &format!(" {blocked}");
-                    quiet = false;
-                } else if opened {
+                let blocked = self.newly_blocked(cx);
+                if opened && blocked.is_none() {
                     text.clear();
                 }
-                if let Some(rest) = &arrived.rest {
-                    text += &format!(" What it uses isn’t all here yet. {}", super::why(rest));
-                    quiet = false;
-                }
+                news.extend(blocked);
+                news.extend(arrived.rest.as_ref().map(|rest| format!("What it uses isn’t all here yet. {}", super::why(rest))));
+                let text = std::iter::once(text).filter(|text| !text.is_empty()).chain(news.iter().cloned()).collect::<Vec<_>>().join(" ");
                 if let (Some(went), Ask::Pull(_) | Ask::Merge { .. }) = (arrived.went, &ask) {
                     let merged = match &ask {
                         Ask::Merge { from, into, .. } => Some([from.clone(), into.clone()]),
                         _ => None,
                     };
-                    self.pull_took(Took { went, label: arrived.label.clone() }, merged, cx);
-                    seen = quiet;
+                    self.pull_took(went, text.clone(), merged, cx);
+                    seen = true;
                 }
                 #[cfg(debug_assertions)]
                 if super::fake_project::project().is_some() && matches!(ask, Ask::Pull(_)) {
@@ -834,7 +924,7 @@ impl Controller {
                     seen = true;
                 }
                 // The titlebar says which branch is open.
-                seen |= quiet && matches!(ask, Ask::Switch(_) | Ask::NewBranch(..));
+                seen |= matches!(ask, Ask::Switch(_) | Ask::NewBranch(..));
                 self.show_arrived(arrived, cx);
                 Some(text).filter(|text| !text.is_empty())
             }
@@ -890,8 +980,13 @@ impl Controller {
         }
         self.show_sync(cx);
         match text {
-            Some(text) if seen => crate::v4_native::announce(&self.host.borrow().window, &text),
-            Some(text) => self.say(text, cx),
+            Some(text) => {
+                crate::v4_native::announce(&self.host.borrow().window, &text);
+                let shown = if seen { news.join(" ") } else { text };
+                if !shown.is_empty() {
+                    self.show_said(shown, cx);
+                }
+            }
             None => {}
         }
         if pushes {
@@ -899,8 +994,11 @@ impl Controller {
         }
     }
     pub(crate) fn say(&mut self, text: String, cx: &mut Context<Self>) {
-        use gpui::AppContext as _;
         crate::v4_native::announce(&self.host.borrow().window, &text);
+        self.show_said(text, cx);
+    }
+    fn show_said(&mut self, text: String, cx: &mut Context<Self>) {
+        use gpui::AppContext as _;
         self.action_toast = Some(cx.new(|cx| crate::action_toast::ToastView::notice(None, text, cx)));
         cx.notify();
     }
@@ -1129,22 +1227,23 @@ fn pushed(sent: &Sent, first: bool) -> String {
     }
     text
 }
-/// `guest`: the one who pulled is a guest, who can't review what another did.
+/// The extensions that `arrived`: what guests changed and is there to review,
+/// or the others. `guest`: the one who pulled is a guest, who can't review
+/// what another did.
+fn came_with(arrived: &Arrived, guest: bool, to_review: bool) -> Vec<String> {
+    let of = arrived.extensions.iter().filter(|(_, by)| to_review == (by.role.is_guest() && !guest));
+    of.map(|(e, _)| called(e.id.as_str())).collect::<BTreeSet<_>>().into_iter().collect()
+}
 fn pulled(arrived: &Arrived, guest: bool) -> String {
-    let named = |guests: bool| -> Vec<String> {
-        let of = arrived.extensions.iter().filter(|(_, by)| guests == (by.role.is_guest() && !guest));
-        of.map(|(e, _)| called(e.id.as_str())).collect::<BTreeSet<_>>().into_iter().collect()
-    };
-    let mut text = match named(false).as_slice() {
+    match came_with(arrived, guest, false).as_slice() {
         [] => format!("{}.", arrived.label),
         names if names.len() <= 3 => format!("{}, with {}.", arrived.label, listed(names)),
         names => format!("{}, with {} extensions.", arrived.label, names.len()),
-    };
-    let theirs = named(true);
-    if !theirs.is_empty() {
-        text += &format!(" A guest changed {}. You can review that in Settings › Mods & Extensions.", listed(&theirs));
     }
-    text
+}
+fn to_review(arrived: &Arrived, guest: bool) -> Option<String> {
+    let theirs = came_with(arrived, guest, true);
+    (!theirs.is_empty()).then(|| format!("A guest changed {}. You can review that in Settings › Mods & Extensions.", listed(&theirs)))
 }
 /// The report after a pull: what this Mac can't draw yet, `fonts` with it.
 fn missing(arrived: &Arrived, fonts: &[FontNotice]) -> Option<Words<()>> {
@@ -1170,7 +1269,7 @@ fn missing(arrived: &Arrived, fonts: &[FontNotice]) -> Option<Words<()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_cloud_client::{shared::Behind, wire::people::Role};
+    use pm_cloud_client::{shared::Behind, wire::{people::Role, sync::Stamp}};
     #[test]
     fn a_switch_that_is_in_the_window_cant_be_left_out() {
         let label = Some("Switched to High Tide");
@@ -1180,6 +1279,20 @@ mod tests {
         assert_eq!((there.yes, there.other), (Some(("Try Again", Some(Goes::Again))), None));
         assert_eq!(there.title, "“Switched to High Tide” Didn’t Finish");
         assert_eq!(there.text, "This window shows “High Tide” already, but it isn’t saved yet. The disk is full.");
+    }
+    /// The bar has what came in; a notice only what somebody has to look at.
+    #[test]
+    fn what_a_guest_changed_is_told_apart_from_the_rest_of_a_pull() {
+        let by = |role: &str| -> Stamp {
+            serde_json::from_value(json!({"user": {"id": "kit", "name": "Kit", "avatar": null}, "as": role, "at": "2026-12-24T00:00:00.000Z"})).unwrap()
+        };
+        let one = |n: u32, id: &str| super::super::fake_project::extension(n, id);
+        let mut arrived = Arrived { label: "Pulled changes from Kit".into(), extensions: vec![(one(1, "grain"), by("member"))], ..Default::default() };
+        assert_eq!((pulled(&arrived, false).as_str(), to_review(&arrived, false)), ("Pulled changes from Kit, with Grain.", None));
+        arrived.extensions = vec![(one(2, "warm-haze"), by("guest"))];
+        assert_eq!(pulled(&arrived, false), "Pulled changes from Kit.");
+        assert_eq!(to_review(&arrived, false).unwrap(), "A guest changed Warm Haze. You can review that in Settings › Mods & Extensions.");
+        assert_eq!((pulled(&arrived, true).as_str(), to_review(&arrived, true)), ("Pulled changes from Kit, with Warm Haze.", None));
     }
     #[test]
     fn a_push_whose_bytes_are_up_says_it_finishes() {
@@ -1198,9 +1311,23 @@ mod tests {
         assert_eq!(at(Phase::Sending, 96_000_000), said("Pushing 98%", "1 file, 96 MB of 97 MB", Some(98)));
         assert_eq!(at(Phase::Sending, 97_000_000), said("Finishing…", "1 file, 97 MB. Almost done", None));
         assert_eq!(at(Phase::Preparing, 97_000_000), said("Pushing…", "Getting ready", None));
+        assert_eq!(at(Phase::Copying, 9_700_000), said("Preparing 10%", "Making small copies of footage", Some(10)));
+        assert_eq!(at(Phase::Copying, 97_000_000), said("Preparing 100%", "Making small copies of footage", Some(100)));
     }
     #[test]
-    fn a_project_is_shared_where_it_belongs_without_asking_which() {
+    fn sharing_that_was_stopped_comes_back_where_it_was() {
+        let id = "00000000-0000-4000-8000-000000000021";
+        let one: Shared = serde_json::from_value(json!({
+            "id": id, "name": "Launch Film", "place": {"In": "studio"}, "workspace": "Studio",
+            "owner": true, "updated_ms": 1, "deleted_ms": 2,
+        }))
+        .unwrap();
+        let words = again_words(&one);
+        assert_eq!((words.title.as_str(), words.yes), ("Share “Launch Film” Again", Some(("Share Again", Uuid::new(id)))));
+        assert!(words.text.contains("comes back to Studio"));
+    }
+    #[test]
+    fn a_project_is_shared_where_it_belongs_or_where_the_person_says() {
         let one = |n: u32, name: &str, role: &str, plan: Option<&str>| -> Workspace {
             serde_json::from_value(serde_json::json!({
                 "id": format!("00000000-0000-4000-8000-{n:012}"), "name": name, "default": n == 1, "role": role,
@@ -1210,12 +1337,26 @@ mod tests {
             }))
             .unwrap()
         };
+        let both = [one(1, "Ana’s Workspace", "owner", Some("aero")), one(2, "Studio", "member", Some("aero"))];
+        // Two can have it: its own is on, and each says who is in it.
+        let words = first_words("Launch Film", &both[1], false, &both);
+        assert_eq!((words.title.as_str(), words.chosen, words.yes), ("Share “Launch Film”", 0, Some(("Share", None))));
+        assert_eq!(words.options.iter().map(|o| o.answer.clone()).collect::<Vec<_>>(), [1, 0].map(|i: usize| First::Share(both[i].id.clone())));
+        assert!(words.options[0].note.starts_with("Everyone in Studio") && words.options[1].note.starts_with("Only you"));
         let all = [one(1, "Ana’s Workspace", "owner", None), one(2, "Studio", "member", Some("aero"))];
         let words = first_words("Launch Film", &all[1], false, &all);
         assert_eq!((words.title.as_str(), words.options.len()), ("Share “Launch Film” in Studio", 0));
         assert!(words.text.starts_with("Everyone in Studio can open it"));
         assert_eq!(words.yes, Some(("Share", Some(First::Share(all[1].id.clone())))));
         assert!(first_words("X", &all[1], true, &all).text.starts_with("It moves to Studio."));
+        // Moving it there from Home is sharing it; where that can't be, it isn't asked.
+        let moves = move_words("Launch Film", &all[1], false).unwrap();
+        assert_eq!((moves.title.as_str(), moves.yes), ("Move “Launch Film” to Studio", Some(("Move", Some(all[1].id.clone())))));
+        assert!(moves.text.starts_with("Everyone in Studio can open it") && move_words("X", &all[0], false).is_none());
+        // One that is shared already goes as it is; no plan there is said.
+        let moves = move_words("Launch Film", &all[1], true).unwrap();
+        assert!(moves.yes == Some(("Move", Some(all[1].id.clone()))) && moves.text.contains("Guests keep it"));
+        assert!(move_words("X", &all[0], true).is_some_and(|words| words.yes.is_none() && words.text.contains("no plan")));
         // Its own has no plan: the plans, or one that has.
         let words = first_words("X", &all[0], false, &all);
         assert!(words.text.contains("Ana’s Workspace, which has no plan"));

@@ -90,8 +90,14 @@ fn verify_shared_project_is_the_persons(mtm: objc2::MainThreadMarker) {
         assert!(matches!(clicked, Clicked::Control { kind: "button", .. }), "{style}: {clicked:?}");
         assert_eq!(agents, ["panelLibrary"], "{style}");
     }
-    let clicked = pm_shell::versions::click_versions_button(mtm);
+    let clicked = pm_shell::click_versions_button(mtm);
     assert_eq!(clicked, ["Pull", "Merge into Main"].map(|title| (Clicked::Persons(title.into()), [0, 1])));
+    // Each arrow goes on from the last, before that is shown; the changes are
+    // there with nothing moving, and the one it got to is scrolled to.
+    let (asked, seen, high) = pm_shell::step_through_changes(mtm);
+    assert_eq!(asked, [0, 1, 2, 1]);
+    assert!(seen, "the picked change is out of sight");
+    assert!(high > 40. * 20., "the opened changes are {high} high");
 }
 #[cfg(target_os = "macos")]
 fn verify_reset_restores_capsule(mtm: objc2::MainThreadMarker) {

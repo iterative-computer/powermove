@@ -104,7 +104,7 @@ export async function extraUsageCheckoutUrl(data: Data, env: CloudflareBindings,
 export async function portalUrl(data: Data, env: CloudflareBindings, payer: Payer, fallbackOrigin: string): Promise<string> {
   return asCardholder(data, env, payer, { suspended: true }, async (_tx, customer) => {
     if (!customer) throw new V2Error(409, 'no_billing_account');
-    return (await stripeClient(env).billingPortal.sessions.create({ customer, return_url: returnUrl(env, fallbackOrigin, 'portal') })).url;
+    return (await stripeClient(env).billingPortal.sessions.create({ customer, return_url: returnUrl(env, fallbackOrigin, 'portal'), ...(env.STRIPE_PORTAL && { configuration: env.STRIPE_PORTAL }) })).url;
   });
 }
 

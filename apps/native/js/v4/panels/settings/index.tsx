@@ -139,7 +139,7 @@ const explained = (id: string) =>
   id.startsWith("storage.original.");
 /** Rows whose detail is their reading, shown under the title (a long one
  *  as a value would crush the title). */
-const READINGS = new Set(["media.used", "account.choose"]);
+const READINGS = new Set(["media.used"]);
 /** Visual choices the window shows as rendered previews (Settings' visual
  *  picker), named by what each option previews. */
 const PICKERS: Record<string, string> = {
@@ -175,13 +175,13 @@ function RowControl({
     onChange: change,
   };
   if (row.busy) return <UI.ProgressRow label="Checking…" />;
-  // Settings › Providers on Free: the plans are on Settings › Account.
-  if (row.control === "action" && row.action === "settings.show-account")
+  // Settings › Providers on Free: the plans are on Settings › Workspaces.
+  if (row.control === "action" && row.action === "settings.show-workspaces")
     return (
       <Button
         label={row.actionLabel!}
         disabled={disabled}
-        onClick={() => model.select("account")}
+        onClick={() => model.select("workspaces")}
       />
     );
   if (row.control === "switch" && typeof row.value === "boolean")
@@ -207,9 +207,6 @@ function RowControl({
         />
       </div>
     );
-  // Free: each plan card carries its own action (PlanPicker); the row
-  // has none.
-  if (row.control === "plans") return null;
   if (row.control === "action") {
     const button = (
       <Button
@@ -321,27 +318,6 @@ function RowControl({
       />
     );
   return null;
-}
-/** The plan Settings › Account's picker has chosen: the person's choice,
- *  else the first offered. */
-/** Free and the plans the backend offers, as the website's cards in
- *  Settings' visual picker; a plan card's button opens Checkout for it. */
-function PlanPicker({ row, model }: { row: Row; model: SettingsModel }) {
-  const options = row.options ?? [];
-  return (
-    <UI.SegmentedControl
-      label="Plans"
-      disabled={row.disabled || row.busy}
-      attr={{ "aria-description": row.detail ?? "" }}
-      metadata={{ picker: "plans" }}
-      value=""
-      options={options.map((o) => ({ id: String(o.v), label: o.label }))}
-      onChange={(id) => {
-        if (id === "free" || !row.action) return;
-        void model.perform({ type: "row", id: row.id, action: row.action, plan: id });
-      }}
-    />
-  );
 }
 function RowCopy({
   title,
@@ -486,10 +462,7 @@ function SettingRow({
         )}
         <RowControl row={row} model={model} nowrapStatus={Boolean(agentApp)} />
       </div>
-      {row.control === "plans" && row.options?.length ? (
-        <PlanPicker row={row} model={model} />
-      ) : null}
-      {/* This month's credits (Settings › Account): a meter of what is
+      {/* This month's credits (Settings › Workspaces): a meter of what is
           used, and each day's use as thin bars; the window draws both. */}
       {row.meter && (
         <div

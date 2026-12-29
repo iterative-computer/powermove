@@ -11,7 +11,7 @@ import { runLapses } from './lapse';
 import { tellingAfter } from './live';
 import { sweepStorage } from './sweep';
 import { reconcileAll } from './billing/webhook';
-import { productionProblems } from './production';
+import { refusal } from './mark';
 
 const SWEEP_MS = 5 * 60_000;
 const noLease = (sha: ReturnType<typeof sql>) => sql`not exists (
@@ -96,9 +96,11 @@ export async function runGc(data: Data, env: CloudflareBindings): Promise<void> 
   }
 }
 
-export async function gc(_event: ScheduledEvent, env: CloudflareBindings): Promise<void> {
-  const problems = productionProblems(env);
-  if (problems.length) { console.error('refusing to run: production misconfigured', problems.join(',')); return; }
+export async function gc(_event: ScheduledEvent | null, env: CloudflareBindings): Promise<void> {
   const data = dataFor(env);
-  try { await tellingAfter(env, () => dataFor(env), () => runGc(data,env)); } finally { await data.end(); }
+  try {
+    const problems = await refusal(env, data);
+    if (problems.length) throw new Error(`refusing to run: misconfigured ${problems.join(',')}`);
+    await tellingAfter(env, () => dataFor(env), () => runGc(data,env));
+  } finally { await data.end(); }
 }

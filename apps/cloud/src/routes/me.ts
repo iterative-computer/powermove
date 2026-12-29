@@ -4,7 +4,7 @@ import { ApiError, Me, PHOTO_LIMITS, Uuid, type MeDto } from '@powermove/registr
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Env } from '../env';
 import { user } from '../db/auth-schema';
-import type { Db } from '../db/client';
+import type { Data, Db } from '../db/client';
 import { extensions, installs, projectGuests, projects, publishers, userSettings, workspaceMembers, workspaces } from '../db/schema';
 import { apiOf, listingQuery, onlyNewer } from './store';
 import { isReserved } from '../handles';
@@ -43,6 +43,17 @@ async function tellOthers(tx: Db, userId: string, going: { id: string; name: str
   for (const row of rows) await tell(tx, [row.id], 'owner_closed_account', { project: { id: row.projectId, name: row.project }, person });
   return rows.filter((row) => row.verified);
 }
+/** Calls an account `name`. Everyone who shares something with it hears of that. */
+const setName = (data: Data, userId: string, name: string): Promise<void> => data.tx(async (tx) => {
+  const [before] = await tx.select({ name: user.name, email: user.email }).from(user).where(eq(user.id, userId)).for('no key update');
+  if (!before) throw new ApiError({ error: 'unauthorized' });
+  await tx.update(user).set({ name }).where(eq(user.id, userId));
+  // As the database named it (drizzle/0012_workspaces.sql), when nobody has called it anything since.
+  await tx.update(workspaces).set({ name: `${name}’s Workspace` })
+    .where(and(eq(workspaces.defaultOf, userId), eq(workspaces.name, `${before.name.trim() || before.email.split('@')[0]}’s Workspace`)));
+  for (const { id } of await tx.select({ id: workspaceMembers.workspaceId }).from(workspaceMembers).where(eq(workspaceMembers.userId, userId))) changed({ workspace: id });
+  for (const { id } of await tx.select({ id: projectGuests.projectId }).from(projectGuests).where(eq(projectGuests.userId, userId))) changed({ project: id });
+});
 export const me = new Hono<Env>()
   .get('/', async (c) => {
     const s = requireSession(c);
@@ -141,6 +152,13 @@ export const me = new Hono<Env>()
       return c.json({ settings: { rememberInstalls: result } });
     },
   )
+  .put('/name', async (c) => {
+    const s = requireSession(c);
+    await enforce(c, 'name_user', s.userId);
+    const { name } = Me.SetName.Req.shape.body.parse(await readJsonLimited(c, 4096));
+    await setName(c.var.data, s.userId, name);
+    return c.json({ name });
+  })
   .put('/avatar', async (c) => {
     const s = requireSession(c);
     await enforce(c, 'avatar_user', s.userId);

@@ -13,7 +13,8 @@ use super::{
     share_sheet::listed,
 };
 use crate::library_sync::{self, Ask, Done, Of, Status};
-use gpui::{App, AppContext as _};
+use crate::action_toast::ToastView;
+use gpui::{App, AppContext as _, WeakEntity};
 use pm_cloud_client::{
     library::{Answers, Asked, Kept, Question, Standing, Synced},
     person::Pair,
@@ -45,6 +46,8 @@ pub struct Page {
     busy: Option<String>,
     failed: Option<(String, String)>,
     told: BTreeSet<String>,
+    /// What it tells now, while that is on screen.
+    notice: Option<(String, WeakEntity<ToastView>)>,
 }
 /// The switch is over from the press on, and back if it comes to nothing.
 #[derive(Clone, Copy, PartialEq)]
@@ -463,8 +466,24 @@ fn words(question: &Question) -> Option<Words<()>> {
     };
     Some(Words { yes: Some((yes, Some(()))), ..words })
 }
+/// The sheet that asks this opens: nothing else has to tell of it.
+fn opens(asked: &Asked, cx: &mut App) {
+    let page = page(cx);
+    page.told.insert(asked.id.clone());
+    let Some((_, notice)) = page.notice.take_if(|(key, _)| *key == asked.id) else {
+        return;
+    };
+    for editor in crate::entry::editors(cx) {
+        editor.update(cx, |v, cx| {
+            if v.action_toast.take_if(|toast| toast.entity_id() == notice.entity_id()).is_some() {
+                cx.notify();
+            }
+        });
+    }
+}
 /// Shows what a sync asked, and syncs again with the answer.
 fn ask(who: For, workspace: Uuid, asked: Asked, at: At, cx: &mut App) {
+    opens(&asked, cx);
     let Some(words) = words(&asked.question) else {
         return choose(who, workspace, asked, Answers::default(), Between::macs(), at, cx);
     };
@@ -578,6 +597,7 @@ fn asking_first(
         let Some(words) = words(&asked.question) else {
             return over(&who, Ok(false), cx);
         };
+        opens(&asked, cx);
         let asks = at.clone();
         ask_sheet::open(words, &at, cx, move |said, cx| {
             if said != Said::Answer(()) {
@@ -1033,11 +1053,12 @@ pub fn synced(asked: bool, cx: &mut App) {
     let Some(editor) = crate::entry::editors(cx).into_iter().next() else {
         return;
     };
-    // Another toast is up: a later sync tells of it.
-    if editor.read(cx).action_toast.as_ref().is_some_and(|toast| toast.read(cx).live()) {
+    // Another toast is up, or a sheet, which may be about this: a later sync
+    // tells of it.
+    if editor.read(cx).action_toast.as_ref().is_some_and(|toast| toast.read(cx).live()) || sheet_up() {
         return;
     }
-    page(cx).told.insert(key);
+    page(cx).told.insert(key.clone());
     editor.update(cx, |v, cx| {
         crate::v4_native::announce(&v.host.borrow().window, &message);
         let this = cx.entity().downgrade();
@@ -1050,9 +1071,18 @@ pub fn synced(asked: bool, cx: &mut App) {
                 }
             });
         };
-        v.action_toast = Some(cx.new(|cx| crate::action_toast::ToastView::with_action(message, says, act, cx)));
+        let notice = cx.new(|cx| ToastView::with_action(message, says, act, cx));
+        page(cx).notice = Some((key, notice.downgrade()));
+        v.action_toast = Some(notice);
         cx.notify();
     });
+}
+/// Whether a sheet of any window waits for the person.
+fn sheet_up() -> bool {
+    objc2::MainThreadMarker::new().is_some_and(|main| {
+        let windows = objc2_app_kit::NSApplication::sharedApplication(main).windows();
+        windows.iter().any(|window| window.attachedSheet().is_some())
+    })
 }
 /// What to say, the button and what it does, and what it is told by.
 fn news(cx: &App) -> Option<(String, &'static str, Value, String)> {
@@ -1177,6 +1207,14 @@ mod tests {
             assert_eq!(ids.len(), rows.len(), "{state}");
             assert!(ids.iter().all(|id| id.starts_with(ID)));
         }
+    }
+    #[test]
+    fn a_question_is_told_of_until_it_was() {
+        let (studio, status) = (workspace(STUDIO).id, status_of("share"));
+        let told = |told| of_one(&studio, &status.all[&studio], &told);
+        let (message, says, _, key) = told(BTreeSet::new()).unwrap();
+        assert_eq!((message.as_str(), says), ("New extensions wait to be shared with everyone in Studio.", "Review…"));
+        assert!(told([key].into()).is_none_or(|(next, ..)| next != message));
     }
     #[test]
     fn an_empty_library_says_what_the_person_has_still_works() {

@@ -264,7 +264,14 @@ impl Repo {
         let rank = |kind| [Kind::Blob, Kind::Tree, Kind::Commit].iter().position(|k| *k == kind);
         let mut ids: Vec<_> = objects.keys().copied().collect();
         ids.sort_by_key(|id| rank(objects[id].0));
-        write_objects(&self.0, &objects, ids.iter().copied())?;
+        // One at a time, thousands of small files take the disk minutes.
+        let mut new = vec![];
+        for id in ids.iter().copied().filter(|id| !sound(&self.0, *id)) {
+            remove_loose(&self.0, id)?;
+            let (kind, data) = &objects[&id];
+            new.push(pack::New { id, kind: *kind, data: data.as_slice().into() });
+        }
+        pack::store(&self.0, &new)?;
         Ok(ids)
     }
     /// Whether everything from `head` back to `known` is here and whole:

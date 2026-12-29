@@ -374,6 +374,7 @@ mod tests {
             postscript_name: blob.into(),
             typeface_key: blob.into(),
             fallback_key: None,
+            cut: None,
             facts: FaceFacts::default(),
         }
     }

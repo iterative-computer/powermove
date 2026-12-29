@@ -4,7 +4,7 @@ import { FACE_COLOURS, FACES, type Avatar } from '@powermove/registry/wire';
 import { sql } from 'drizzle-orm';
 import { boolean, check, customType, index, jsonb, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
 const time = (name: string) => timestamp(name, { withTimezone: true, mode: 'date' });
-const bytes = customType<{ data: Uint8Array<ArrayBuffer> }>({ dataType: () => 'bytea', toDriver: (value) => Buffer.from(value) });
+export const bytes = customType<{ data: Uint8Array<ArrayBuffer> }>({ dataType: () => 'bytea', toDriver: (value) => Buffer.from(value) });
 const oneOf = (names: readonly string[]) => sql.raw(`(array[${names.map((name) => `'${name}'`).join(', ')}])[1 + floor(random() * ${names.length})::int]`);
 /** The database picks: once for every account, whoever makes it. */
 const someFace = sql`jsonb_build_object('face', ${oneOf(FACES)}, 'colour', ${oneOf(FACE_COLOURS)})`;

@@ -354,7 +354,7 @@ pub fn others_wait(cx: &mut App) {
 }
 /// Says what someone else did. In front too, unless Home is up, which has it.
 pub fn from_others(id: &str, title: &str, body: &str, cx: &mut App) {
-    if !frontmost() || !crate::entry::editors(cx).iter().any(|editor| editor.read(cx).home) {
+    if !frontmost() || !crate::entry::editors(cx).iter().any(|editor| editor.read(cx).home_visible) {
         say(id, title, body, cx);
     }
 }

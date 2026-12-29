@@ -74,6 +74,9 @@ pub struct Watched<'a>(pub &'a OpenProject, pub &'a Steps);
 macro_rules! watched {
     ($($name:ident($($arg:ident: $of:ty),*) $(-> $out:ty)?;)*) => {
         impl Mac for Watched<'_> {
+            fn cloud(&self) -> Option<String> {
+                self.0.cloud()
+            }
             $(fn $name(&self $(, $arg: $of)*) $(-> $out)? {
                 self.1.step(stringify!($name));
                 self.0.$name($($arg),*)

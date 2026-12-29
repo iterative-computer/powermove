@@ -1,0 +1,141 @@
+#!/bin/bash
+# Puts this commit on Powermove Staging: its cloud, and the app its people have
+# installed, which then updates itself. Staging shares nothing with production
+# (apps/cloud/README.md, "Staging"), and nothing here can reach production.
+#
+#   scripts/staging            the cloud, then the app
+#   scripts/staging --server   the cloud alone
+#   scripts/staging --app      the app alone
+#
+#   --check           stops before anything is changed
+#   --notarize        has Apple look at the app as well (not needed: it is signed, and an update isn't asked for it)
+#   --branch <name>   from another pushed branch that has all of aero-cloud in it, to try it before it lands
+#
+# From a clean checkout of a pushed commit. Every step looks before it changes
+# anything, and one that fails leaves what was there: the server that serves,
+# and the update the apps have.
+#
+# Everything private is in staging's folder on this Mac (PM_STAGING_SECRETS):
+# the cloud's own files, and for the app
+#   update.key               what an installed app shows to be given its updates
+#   sparkle-ed-private.b64   signs them (only staging's: production has another)
+#   app.env                  this Mac's build: CARGO_TARGET_DIR, PM_FFMPEG_DIR and what else release.sh reads, and
+#                            PM_CODESIGN_IDENTITY with its key and certificate, PM_SIGNING_KEY and PM_SIGNING_CERT
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+server=1 app=1 check= notarize= branch=aero-cloud
+while [ $# -gt 0 ]; do
+  case $1 in
+    --server) app= ;;
+    --app) server= ;;
+    --check) check=1 ;;
+    --notarize) notarize=1 ;;
+    --branch) branch=${2:?a branch}; shift ;;
+    *) echo "scripts/staging doesn't know $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+[ -n "$server$app" ] || { echo "--server and --app are each for one alone; without either it is both." >&2; exit 2; }
+secrets=${PM_STAGING_SECRETS:-$HOME/Developer/pm-durable/secrets/staging}
+step() { printf '\n%s  %s\n' "$(date +%H:%M:%S)" "$*"; }
+stop() { echo "scripts/staging: $*" >&2; exit 1; }
+# One private value. Never printed, and never one others on this Mac can read.
+kept() {
+  [ -s "$secrets/$1" ] || stop "$secrets/$1 is missing"
+  [ -z "$(find "$secrets/$1" -perm +077)" ] || stop "$secrets/$1 can be read by others: chmod 600 it"
+  cat "$secrets/$1"
+}
+
+step "This commit"
+[ -z "$(git status --porcelain)" ] || stop "there are changes that aren't committed"
+[ "$(git branch --show-current)" = "$branch" ] || stop "this isn't $branch"
+git fetch -q origin "$branch" aero-cloud
+[ "$(git rev-parse HEAD)" = "$(git rev-parse "origin/$branch")" ] || stop "this isn't the $branch that is pushed"
+git merge-base --is-ancestor origin/aero-cloud HEAD || stop "$branch doesn't have all of aero-cloud: it would take away what is on staging"
+commit=$(git rev-parse HEAD) build=$(git rev-list --count HEAD)
+version=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --merged HEAD --sort=-v:refname | sed 's/^v//' | grep -Ex '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+[ -n "$version" ] || stop "no release is in this commit, so the app has no version"
+echo "$(git log -1 --format='%h %s')"
+echo "Powermove Staging $version ($build)"
+
+step "Its checks"
+bun install --frozen-lockfile >/dev/null
+( cd apps/cloud && bun run typecheck >/dev/null && bun test test/staging.test.ts test/staging-scripts.test.ts test/config.test.ts )
+[ -z "$app" ] || python3 -m unittest -q apps/native/packaging/tests/test_packaging.py
+# Looks at the marks, the settings and the config; changes nothing.
+( cd apps/cloud && PM_ENVIRONMENT=staging bun scripts/staging-deploy.ts --check )
+if [ -n "$app" ]; then
+  origin="https://powermove-cloud-staging.$(kept host)"
+  export PM_STAGING_ORIGIN=$origin PM_STAGING_UPDATE_KEY=$(kept update.key)
+  kept sparkle-ed-private.b64 >/dev/null
+  [ -f "$secrets/app.env" ] || stop "$secrets/app.env is missing"
+fi
+[ -z "$check" ] || { echo; echo "All of it would go. Nothing was changed."; exit 0; }
+
+if [ -n "$server" ]; then
+  step "The cloud"
+  ( cd apps/cloud && PM_ENVIRONMENT=staging bun scripts/staging-deploy.ts )
+fi
+
+if [ -n "$app" ]; then
+  # shellcheck disable=SC1091
+  PM_ROOT=$root; export PM_ROOT; source "$secrets/app.env"
+  : "${CARGO_TARGET_DIR:?in app.env}" "${PM_CODESIGN_IDENTITY:?in app.env}" "${PM_SIGNING_KEY:?in app.env}" "${PM_SIGNING_CERT:?in app.env}"
+  work=$(mktemp -d "$CARGO_TARGET_DIR/staging.XXXXXX")
+  keychain=$work/signing.keychain-db
+  # shellcheck disable=SC2329
+  clean() { security delete-keychain "$keychain" 2>/dev/null || true; rm -rf "$work"; }
+  trap clean EXIT
+
+  step "What it is built from"
+  for folder in apps/native/js/*/; do [ ! -f "$folder/package.json" ] || ( cd "$folder" && bun install --frozen-lockfile >/dev/null ); done
+  # Downloaded once for each set of pinned digests.
+  inputs=$CARGO_TARGET_DIR/staging-inputs-$(cat apps/native/packaging/{sparkle-pin,release-inputs}.json | shasum | cut -c1-12)
+  if [ ! -f "$inputs.env" ]; then
+    rm -rf "$inputs"
+    apps/native/packaging/release-inputs.sh "$inputs" > "$work/inputs.env"
+    mv "$work/inputs.env" "$inputs.env"
+  fi
+  set -a; source "$inputs.env"; set +a
+  package() { python3 "$root/apps/native/packaging/package.py" "$@"; }
+  export PM_RELEASE_CHANNEL=staging PM_RELEASE_VERSION=$version PM_RELEASE_BUILD=$build PM_RELEASE_CHANGES=$work/changes.json
+  export PM_BUILD_COMMIT=${commit:0:10}
+  package changes > "$PM_RELEASE_CHANGES"
+  ( umask 077; kept sparkle-ed-private.b64 > "$work/sparkle" )
+  PM_SPARKLE_PUBLIC_KEY=$(package public-key "$work/sparkle"); export PM_SPARKLE_PUBLIC_KEY
+
+  step "The app"
+  apps/native/packaging/release.sh build
+
+  step "Signed"
+  # A keychain for this run alone: the person's own is never opened.
+  one=$(openssl rand -hex 24) two=$(openssl rand -hex 24)
+  ( umask 077; openssl pkcs12 -export -legacy -inkey "$PM_SIGNING_KEY" -in "$PM_SIGNING_CERT" -out "$work/sign.p12" -passout "pass:$one" )
+  security create-keychain -p "$two" "$keychain"
+  security set-keychain-settings -lut 7200 "$keychain"
+  security unlock-keychain -p "$two" "$keychain"
+  security import "$work/sign.p12" -k "$keychain" -P "$one" -T /usr/bin/codesign >/dev/null
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$two" "$keychain" >/dev/null
+  rm "$work/sign.p12"
+  mkdir "$work/bin"
+  printf '#!/bin/bash\nfor a in "$@"; do case "$a" in --sign|-s) exec /usr/bin/codesign --keychain %q "$@";; esac; done\nexec /usr/bin/codesign "$@"\n' "$keychain" > "$work/bin/codesign"
+  chmod +x "$work/bin/codesign"
+  # release.sh also looks through the finished bundle for anything of production's.
+  PATH="$work/bin:$PATH" apps/native/packaging/release.sh app "$work/out" >/dev/null
+  made="$work/out/Powermove Staging.app"
+  LC_ALL=C grep -q -a "$PM_BUILD_COMMIT" "$made/Contents/MacOS/Powermove" || stop "the app was built from another commit"
+  [ -z "$notarize" ] || package notarize "$made"
+
+  step "To the apps that are installed"
+  archive=$work/Powermove-Staging-$build.zip
+  package transition-zip "$made" "$archive"
+  package staging-feed --zip "$archive" --destination "$work/feed" --version "$version" --build "$build" --commit "${commit:0:7}" \
+    --feed "$origin/v1/updates/appcast.xml" --sign-update "$SPARKLE_DIR/bin/sign_update" --ed-key-file "$work/sparkle" --public-key "$PM_SPARKLE_PUBLIC_KEY"
+  mv "$archive" "$work/feed/"
+  ( cd apps/cloud && PM_ENVIRONMENT=staging bun scripts/staging-update.ts "$work/feed" )
+fi
+
+step "On staging: $version ($build), ${commit:0:7}"
+[ -z "$server" ] || echo "  the cloud"
+[ -z "$app" ] || echo "  the app: installed ones have it within the hour, or at once from their corner label"

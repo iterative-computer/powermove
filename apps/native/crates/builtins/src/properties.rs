@@ -5018,18 +5018,6 @@ fn audio_menu() -> Value {
     json!(menu)
 }
 
-/// Apple's system families (new text's font was SF Pro Display), which no
-/// installed family carries by name on a Mac without Apple's font
-/// download. v1 lists them among the Mac's own fonts (`legacy/core/fonts.ts`
-/// NATIVE) and never calls them missing; its canvas draws such text in its
-/// fallback, as the engine does, so Properties does not either until the
-/// project's fonts were looked at (`font_report`): that names what is drawn.
-fn apple_system_family(family: &str) -> bool {
-    matches!(
-        family.trim().to_ascii_lowercase().as_str(),
-        "sf pro" | "sf pro display" | "sf pro text"
-    )
-}
 /// A family's variation facts from the installed fonts (`inspectFont`).
 fn font_facts(
     family: &str,
@@ -5043,7 +5031,7 @@ fn font_facts(
         })
         .flatten();
     pm_panel_inspector::content::FontFacts {
-        readable: installed.is_some() || apple_system_family(family),
+        readable: installed.is_some(),
         axes: installed
             .unwrap_or_default()
             .into_iter()

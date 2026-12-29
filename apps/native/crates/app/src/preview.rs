@@ -30,23 +30,28 @@ pub fn identify(info_plist: Option<&str>) -> Identity {
 }
 
 /// A Preview build: the guard, then the copy if one is due. Before anything
-/// opens the profile. `profile`: the `--profile` override, if any.
+/// opens the profile. `profile`: the `--profile` override, if any. Powermove
+/// Staging has the guard and nothing to copy.
 pub fn start(profile: Option<&Path>, development: bool) -> Result<()> {
-    if !preview::identity().preview {
+    let copies = preview::identity().preview;
+    if !copies && !pm_environment::STAGING {
         return Ok(());
     }
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
     let own = match (profile, &home) {
         (Some(profile), _) => profile.to_owned(),
         (None, Some(home)) => pm_first_launch::own_profile(&support(Path::new(home))),
-        (None, None) => anyhow::bail!("HOME is required for Powermove Preview"),
+        (None, None) => anyhow::bail!("HOME is required"),
     };
-    let source = main_source(home.as_deref(), development);
+    let source = if copies { main_source(home.as_deref(), development) } else { None };
     let mut protected = vec![];
     for home in [real_home(), home.map(PathBuf::from)].into_iter().flatten() {
         let support = support(&home);
         protected.push(pm_first_launch::beta_profile(&support));
         protected.push(support.join(pm_first_launch::ELECTRON_FOLDER));
+        if !copies {
+            protected.push(support.join(preview::PREVIEW.profile_folder));
+        }
     }
     protected.extend(source.clone());
     let resolved = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
@@ -56,7 +61,8 @@ pub fn start(profile: Option<&Path>, development: bool) -> Result<()> {
             let p = resolved(p);
             mine.starts_with(&p) || p.starts_with(&mine)
         }),
-        "Powermove Preview can’t use Powermove’s own library folder ({})",
+        "{} can’t use Powermove’s own library folder ({})",
+        preview::identity().name,
         own.display()
     );
     let exe = std::env::current_exe().ok();
@@ -72,14 +78,23 @@ pub fn start(profile: Option<&Path>, development: bool) -> Result<()> {
     let clis = std::iter::once(own.join("runtimes"))
         .chain(resources)
         .collect::<Vec<_>>();
-    Guard::for_preview(&protected, &own, &helper.into_iter().collect::<Vec<_>>())
+    let helper: Vec<_> = helper.into_iter().collect();
+    let guard = if copies {
+        Guard::for_preview(&protected, &own, &helper)
+    } else {
+        Guard::for_folders(&protected, &helper)
+    };
+    guard
         .with_agent_clis(&clis)
         .apply()?;
+    #[cfg(feature = "staging")]
+    crate::staging::reset_if_asked(&own)?;
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("PM_PREVIEW_WRITE_PROBE") {
         std::process::exit(write_probe(Path::new(&path)));
     }
-    if preview::needs_copy(&own)
+    if copies
+        && preview::needs_copy(&own)
         && let Some(source) = source.filter(|s| s.is_dir())
     {
         let started = std::time::Instant::now();

@@ -332,8 +332,16 @@ mod system {
         }
     }
 
-    /// One session per request: ephemeral, with nowhere to keep or find cookies,
-    /// cached bodies or credentials. It is invalidated when its task completes.
+    /// Nowhere to keep or find cookies, cached bodies or credentials.
+    pub fn forgetful() -> Retained<NSURLSessionConfiguration> {
+        let configuration = NSURLSessionConfiguration::ephemeralSessionConfiguration();
+        configuration.setHTTPCookieStorage(None);
+        configuration.setURLCredentialStorage(None);
+        configuration.setURLCache(None);
+        configuration.setHTTPShouldSetCookies(false);
+        configuration
+    }
+    /// One session per request. It is invalidated when its task completes.
     pub fn start(
         input: &FetchRequest,
         reach: Reach,
@@ -357,11 +365,6 @@ mod system {
         if !input.body.is_empty() {
             request.setHTTPBody(Some(&NSData::with_bytes(&input.body)));
         }
-        let configuration = NSURLSessionConfiguration::ephemeralSessionConfiguration();
-        configuration.setHTTPCookieStorage(None);
-        configuration.setURLCredentialStorage(None);
-        configuration.setURLCache(None);
-        configuration.setHTTPShouldSetCookies(false);
         let delegate: Retained<Delegate> = {
             let this = Delegate::alloc().set_ivars(Delivery {
                 limit: input.max_response_bytes,
@@ -381,7 +384,7 @@ mod system {
         // only touches its own locked state, from the session's serial queue.
         let session = unsafe {
             NSURLSession::sessionWithConfiguration_delegate_delegateQueue(
-                &configuration,
+                &forgetful(),
                 Some(ProtocolObject::from_ref(&*delegate)),
                 None::<&NSOperationQueue>,
             )
@@ -391,6 +394,9 @@ mod system {
         Ok(Task(task))
     }
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) use system::forgetful;
 
 struct Http {
     result: Slot,

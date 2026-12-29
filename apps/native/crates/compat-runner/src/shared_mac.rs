@@ -8,7 +8,7 @@ use crate::{
 };
 use pm_cloud_client::{
     Cloud, Failed, Moved, Reply as Answer, Request as Asked, Transport,
-    person::{Keys, Person, Pretend},
+    person::{Key, Keys, NoKey, Person},
     shared::{Account, Cross, Loaded, Mac, Open, Put, Shared, Take, Taken, Uses},
     transfer::Transfer,
 };
@@ -136,7 +136,10 @@ impl OpenProject {
         let closed = || "The project was closed.".to_owned();
         let save = self.kernel.prepare_save(self.session.clone(), None);
         let failed = |e: pm_kernel::KernelFailure| self.window.unsaved(e.to_string());
-        let save = save.wait().ok_or_else(closed)?.map_err(failed)?;
+        let mut save = save.wait().ok_or_else(closed)?.map_err(failed)?;
+        if self.history()?.sidecar().is_ok_and(|kept| kept.cloud_project.is_some()) {
+            save.shared_in(pm_environment::CLOUD);
+        }
         let saved = self.kernel.finish_save(save.run());
         match saved.wait().ok_or_else(closed)?.map_err(failed)? {
             ShellReply::Saved {
@@ -177,6 +180,9 @@ impl Mac for OpenProject {
     }
     fn pulled(&self) -> Said<Option<ObjectId>> {
         Ok(pm_project_history::undone::pulled_in(&self.published()?.snapshot))
+    }
+    fn cloud(&self) -> Option<String> {
+        self.published().ok()?.cloud.clone()
     }
     fn replace(
         &self,
@@ -370,11 +376,22 @@ impl Transport for SignedOut {
         Err(Failed::SignedOut)
     }
 }
+impl Key for SignedOut {
+    fn public(&self) -> Result<[u8; 65], NoKey> {
+        Err(NoKey::Unavailable)
+    }
+    fn exists(&self) -> bool {
+        false
+    }
+    fn sign(&self, _: &[u8], _: &str) -> Result<[u8; 64], NoKey> {
+        Err(NoKey::Unavailable)
+    }
+}
 impl Here {
     /// `mac` with nobody signed in: its branches and versions work alike.
     /// There is no [`By::Person`] to ask then.
     pub fn alone(mac: OpenProject) -> Self {
-        let key = Arc::new(Pretend::default());
+        let key = Arc::new(SignedOut);
         Self {
             cloud: Cloud::new(Arc::new(SignedOut)),
             account: Account { id: String::new(), name: String::new() },

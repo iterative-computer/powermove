@@ -166,9 +166,11 @@ pub fn plan(published: &Published, shape: ShapeBox, time: f64, variant: &str) ->
         track: place.map(|(track, _)| track),
         time,
     };
+    let mut commands: Vec<Command> = vec![LayerCommand::Add(Box::new(add)).into()];
+    commands.extend(pm_panel_timeline::into_open_group(published, std::slice::from_ref(&id), time));
     Some(ShapePlan {
         label,
-        commands: vec![LayerCommand::Add(Box::new(add)).into()],
+        commands,
         select: Some(id),
     })
 }

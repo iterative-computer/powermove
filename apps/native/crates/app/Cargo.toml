@@ -8,6 +8,8 @@ publish = false
 name = "powermove-native"
 path = "src/main.rs"
 [features]
+# Powermove Staging (crates/environment); never with telemetry, whose project is production's.
+staging = ["pm-environment/staging"]
 # Product telemetry (PostHog); the release/dist build turns it on.
 telemetry = ["pm-telemetry/telemetry"]
 # The owner's Aero trial (Sandbox builds only; shipping builds never set it): turns on the
@@ -26,6 +28,7 @@ dev-cloud-origin = [
 ]
 
 [dependencies]
+pm-environment = { path = "../environment" }
 pm-fx-defs = { path = "../../../../engine/crates/pm-fx-defs" }
 pm-mcp = { path = "../mcp" }
 pm-ext-history = { path = "../ext-history" }

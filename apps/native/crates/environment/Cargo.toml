@@ -1,0 +1,10 @@
+[package]
+name = "pm-environment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Powermove Staging instead of Powermove (scripts/staging). One build is one or the other.
+staging = []
