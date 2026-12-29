@@ -4,6 +4,7 @@ import { ApiError, Auth } from '@powermove/registry/wire';
 import type { Env } from '../env';
 import { createAuth } from '../auth';
 import { reaches } from '../email';
+import { joinNews } from '../newsletter';
 import { rateAuth } from './session';
 import { session as sessionTable, user } from '../db/auth-schema';
 import { eq } from 'drizzle-orm';
@@ -16,7 +17,7 @@ export async function signInByCode(c: Context<Env>, email: string, otp: string) 
   await rateAuth(c);
   await enforceVerify(c, email.trim().toLowerCase());
   try {
-    const result = await createAuth(c.var.data, c.env).api.signInEmailOTP({
+    const result = await createAuth(c.var.data, c.env, { joined: joinNews(c) }).api.signInEmailOTP({
       body: { email, otp },
       headers: c.req.raw.headers,
     });
@@ -72,9 +73,7 @@ export const email = new Hono<Env>()
       await new Promise(resolve => setTimeout(resolve, 30));
       let delivery: Promise<boolean> | undefined;
       try {
-        await createAuth(c.var.data, c.env, (pending) => {
-          delivery = pending;
-        }).api.sendVerificationOTP({
+        await createAuth(c.var.data, c.env, { sending: (pending) => { delivery = pending; } }).api.sendVerificationOTP({
           body: { email, type: 'sign-in' },
           headers: c.req.raw.headers,
         });
