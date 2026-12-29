@@ -102,7 +102,7 @@ export class FakeLoops {
     const path = new URL(request.url).pathname.replace('/api/v1', ''), body = await request.json().catch(() => ({})) as any;
     try {
       if (request.method === 'POST' && path === '/transactional') return await this.send(request, body);
-      if (path === '/contacts/create' || path === '/contacts/delete') return this.contact(path, body);
+      if (/^\/contacts\/(create|update|delete)$/.test(path)) return this.contact(path, body);
       if (path === '/contacts/suppression') return await this.block(request, new URL(request.url).searchParams.get('email') ?? '');
       return Response.json(this.content(request.method, path, new URL(request.url).searchParams, body), { status: request.method === 'POST' && path === '/transactional-emails' ? 201 : 200 });
     } catch (error) {
@@ -119,6 +119,13 @@ export class FakeLoops {
     const there = [...this.audience].find(([address, one]) => address === email || (userId && one.userId === userId))?.[0];
     if (path === '/contacts/delete') { if (!there) throw new Refused(404, 'This userId was not found.'); this.audience.delete(there); return Response.json({ success: true, message: 'Contact deleted' }); }
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Refused(400, 'Invalid email');
+    if (path === '/contacts/update') {
+      // By either; what isn't said stays, and whoever unsubscribed stays unsubscribed.
+      const one = there ? this.audience.get(there)! : { subscribed: true };
+      if (there && there !== email) this.audience.delete(there);
+      this.audience.set(email, { ...one, ...(userId && { userId }), ...(source && { source }) });
+      return Response.json({ success: true, id: this.id('contact') });
+    }
     if (there) throw new Refused(409, 'Email or userId is already in your audience.');
     this.audience.set(email, { userId, source, subscribed: true });
     return Response.json({ success: true, id: this.id('contact') });
