@@ -265,6 +265,10 @@ fn print_luck(xy: vec2i, idx: u32) -> vec3f {
 // As stands() in oidn_zero_copy.rs has it.
 fn stands(k: u32) -> bool { return emission_cov[k].w > 0. && (Q.haze <= 0. || seen[k].w > 0.); }
 fn floor_blur(k: u32) -> f32 { return abs(normals[k].w); }
+// What a pixel with so much of it covered holds of the floor's light. Where
+// floor_behind() has been, the film notes that of a whole pixel, and says so: all
+// of it is open. The blur does not tell, for it is evened out after that.
+fn floor_part(floor: FloorShare, cover: f32) -> f32 { return floor.light * select(1., 1. - cover, floor.open >= 1.); }
 
 fn backdrop_light(shade: f32) -> vec3f {
   return inv_neutral(decode_srgb(clamp(Q.backdrop.xyz * clamp(shade, 0., 1.), vec3f(0.), vec3f(1.))));
@@ -334,7 +338,8 @@ const COVER_REACH = 2;
 // In the shadow at the foot of something the floor is darker than all around, and
 // taking away too much of a backdrop with most of it blue leaves a yellow line.
 // Of what is further in, that is a small part. Go by the tint there.
-fn tinted(p: vec2i, k: u32, own: vec3f, full: vec3f, cover: f32) -> vec3f {
+const FLOOR_SLIP = .05;
+fn tinted(p: vec2i, k: u32, own: vec3f, full: vec3f, cover: f32, shade: f32) -> vec3f {
   let far = vec2i(Q.dims.xy) - 1;
   let step = clamp(i32(round(.6 * floor_blur(k))), 1, 6);
   var tint = vec3f(0.);
@@ -345,7 +350,7 @@ fn tinted(p: vec2i, k: u32, own: vec3f, full: vec3f, cover: f32) -> vec3f {
       let c = clamp(emission_cov[j].w, 0., 1.);
       if (c <= .5) { continue; }
       let floor = floor_share(film[j].w);
-      let light = film[j].xyz + direct(j) - full * (floor.dim * floor.light * select(1., 1. - c, floor_blur(j) > 1.));
+      let light = film[j].xyz + direct(j) - full * (floor.dim * floor_part(floor, c));
       tint += (c - .5) / f32(1 + x * x + y * y) * light;
     }
   }
@@ -356,7 +361,10 @@ fn tinted(p: vec2i, k: u32, own: vec3f, full: vec3f, cover: f32) -> vec3f {
   let most = tint / max(tint.x, max(tint.y, tint.z));
   let trust = pow(most, vec3f(40.));
   let light = dot(trust, own / max(tint, vec3f(1e-3 * all))) / dot(trust, vec3f(1.));
-  return mix(own, tint * light, 1. - smoothstep(.6, .9, cover));
+  // It only mends what taking the floor away got wrong, a share of that floor.
+  // Anything more is another surface, of another colour.
+  let slip = FLOOR_SLIP * full * (shade * (1. - cover));
+  return mix(own, clamp(tint * light, own - slip, own + slip), 1. - smoothstep(.6, .9, cover));
 }
 fn by_cover(p: vec2i, k: u32, clean: vec3f, full: vec3f, hidden: f32) -> vec3f {
   let far = vec2i(Q.dims.xy) - 1;
@@ -374,7 +382,7 @@ fn by_cover(p: vec2i, k: u32, clean: vec3f, full: vec3f, hidden: f32) -> vec3f {
       // by the shade here some of that floor would count as surface.
       let floor = floor_share(film[j].w);
       var there = shade;
-      if (!stands(j)) { there = film[j].y / max(1. - c, 1e-3); } else if (floor_blur(j) > 1.) { there = floor.light; }
+      if (!stands(j)) { there = film[j].y / max(1. - c, 1e-3); } else if (floor.open >= 1.) { there = floor.light; }
       light += kernel * (filtered(q, j) + direct(j) - full * (floor.dim * there * (1. - c)));
       sum += kernel * c;
     }
@@ -384,7 +392,7 @@ fn by_cover(p: vec2i, k: u32, clean: vec3f, full: vec3f, hidden: f32) -> vec3f {
   // surface one more or less shows, and what the filter spreads is the lesser evil.
   let behind = dot(full, vec3f(1.)) * shade / max(dot(surface, vec3f(1.)), 1e-6);
   let own = mix(clean, surface * cover, smoothstep(.05, .5, behind) * (1. - smoothstep(.8, 1., cover)));
-  return tinted(p, k, own, full, cover);
+  return tinted(p, k, own, full, cover, shade);
 }
 
 // What a partly covered pixel shows in front of the floor. In focus take what
@@ -408,7 +416,7 @@ fn front_light(p: vec2i, k: u32, full: vec3f, hidden: f32, soft: f32) -> vec3f {
       let c = clamp(emission_cov[j].w, 0., 1.);
       if ((c <= .05 || (Q.haze > 0. && !stands(j))) && j != k) { continue; }
       let floor = floor_share(film[j].w);
-      let light = max(film[j].xyz - full * (floor.dim * floor.light), vec3f(0.)) / max(c, 1e-4);
+      let light = max(film[j].xyz - full * (floor.dim * floor_part(floor, c)), vec3f(0.)) / max(c, 1e-4);
       if (j == k) { own = light; continue; }
       least = min(least, light);
       most = max(most, light);
@@ -492,7 +500,7 @@ fn finish_floor(xy: vec2i, idx: u32, light: vec3f) -> vec3f {
     if (!few) { near = mix(near, floor.light / max(floor.open, 1e-3), smoothstep(.1, .4, floor.open) * (1. - smoothstep(1., 2., floor_blur(idx)))); }
     // floor_behind() has done so where a lens mixes the two.
     // There is no more floor than all the light allows.
-    near = mix(near, min(floor.light, plain / max(1. - cover, 1e-3)), smoothstep(1., 2., floor_blur(idx)));
+    near = mix(near, min(floor.light / max(floor.open, 1e-3), plain / max(1. - cover, 1e-3)), smoothstep(1., 2., floor_blur(idx)));
     // The filter lets the light in front out past its blurred edge.
     shade = mix(plain, near, smoothstep(0., mix(.1, .02, smoothstep(1., 2., floor_blur(idx))), cover));
   }

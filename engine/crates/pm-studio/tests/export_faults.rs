@@ -39,6 +39,12 @@ fn render(r: &mut Renderer, rays: u32, seed: u32) -> Picture {
     pixels.chunks_exact(4).map(|p| [0, 1, 2].map(|c| f32::from(p[c]))).collect()
 }
 
+/// The same frame from many plain rays, without any filter.
+fn slow(r: &mut Renderer) -> Picture {
+    r.trace(1024, 8, true, 64);
+    r.finish(0).0.chunks_exact(4).map(|p| [0, 1, 2].map(|c| f32::from(p[c]))).collect()
+}
+
 /// The same frame by the other route, which stills and the finest exports take.
 fn still(r: &mut Renderer) -> Picture {
     let rays = AdaptiveConfig { min_samples: 128, max_samples: 512, relative_error: 0.02, absolute_error: 0.002, ..Default::default() };
@@ -760,8 +766,7 @@ fn a_bright_rim_beside_black_keeps_its_light() {
     r.set_scene(&scene, &scene.prepare());
     let shots = [1, 2, 3, 4].map(|seed| render(&mut r, EXPORT, seed));
     keep("rim", &shots[0]);
-    r.trace(1024, 8, true, 64);
-    let slow: Picture = r.finish(0).0.chunks_exact(4).map(|p| [0, 1, 2].map(|c| f32::from(p[c]))).collect();
+    let slow = slow(&mut r);
     keep("rim slow", &slow);
     // Along the outline, where the rim and the backdrop share a pixel.
     let outline: Vec<usize> = (0..H - 2).flat_map(|y| (160..320).map(move |x| y * W + x))
@@ -770,4 +775,78 @@ fn a_bright_rim_beside_black_keeps_its_light() {
     let off = outline.iter().map(|&i| shots.iter().map(|s| mean(s[i]) - mean(slow[i])).sum::<f32>() / 4.).sum::<f32>() / outline.len() as f32;
     println!("rim: {off:+.2} levels on {} pixels of outline", outline.len());
     assert!(off.abs() < 2., "the outline of a bright rim is {off:+.2} levels off");
+}
+
+#[test]
+fn edges_barely_out_of_focus_have_no_dark_chips() {
+    // A long block from what is in focus to what is blurred by a few pixels. Where
+    // the blur is about one, too much floor was taken out from behind its edges.
+    let mut scene = studio(vec![
+        (block(v3(-2.5, 0., -9.), v3(-0.5, 1.6, 4.)), Material::dielectric(v3(0.3, 0.45, 0.6), 0.6)),
+        (block(v3(1., 0., -9.), v3(2.5, 1., 4.)), Material::dielectric(v3(0.6, 0.35, 0.4), 0.3)),
+    ]);
+    scene.camera = Camera { focus: Some(v3(0., 1., 4.)), ..Camera::lens(v3(0., 4., 14.), v3(0., 1., 0.), 50., 3.) };
+    scene.backdrop = Vec3::splat(0.75);
+    let Some(mut r) = renderer() else { return };
+    r.set_scene(&scene, &scene.prepare());
+    let shot = render(&mut r, EXPORT, 1);
+    keep("barely blurred", &shot);
+    let slow = slow(&mut r);
+    keep("barely blurred slow", &slow);
+    let chips = shot.iter().zip(&slow).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 30.)).count();
+    println!("barely blurred: {chips} pixels far off");
+    assert!(chips < 10, "{chips} pixels of edges barely out of focus are far off");
+}
+
+#[test]
+fn a_glowing_ball_out_of_focus_leaves_no_ring_in_haze() {
+    // The haze beside a blurred ball took on its colour, where it is lit enough to
+    // outshine a dark backdrop.
+    let ball = sphere(v3(-0.5, 1.5, 0.), 1., 48, 96);
+    let mut scene = studio(vec![(ball, Material { emission: v3(1.9, 0.7, 1.), ..Material::dielectric(Vec3::splat(0.5), 0.8) })]);
+    scene.meters_per_unit = 0.01;
+    scene.world.atmosphere.density = 0.02;
+    scene.world.atmosphere.color = Vec3::splat(0.9);
+    scene.world.atmosphere.anisotropy = 0.3;
+    scene.world.atmosphere.distance = 40.;
+    scene.lights = vec![Softbox::aimed(v3(0., 1., 0.), -150., 33., 6.4, 0.1, 0.1, Vec3::splat(2300.))];
+    scene.environment = (Vec3::splat(0.2), Vec3::splat(0.4));
+    scene.backdrop = Vec3::splat(0.15);
+    scene.camera = Camera { focus: Some(v3(0., 1., -1.2)), ..Camera::lens(v3(-5.6, 2.4, 8.), v3(0., 1., 0.), 85., 2.8) };
+    let Some(mut r) = renderer() else { return };
+    r.set_scene(&scene, &scene.prepare());
+    let shot = render(&mut r, EXPORT, 1);
+    keep("haze ring", &shot);
+    let slow = slow(&mut r);
+    keep("haze ring slow", &slow);
+    let ring = shot.iter().zip(&slow).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 40.)).count();
+    println!("haze ring: {ring} pixels far off");
+    assert!(ring < 20, "{ring} pixels beside a blurred ball in haze are far off");
+}
+
+#[test]
+fn a_blurred_thing_behind_another_keeps_its_colour() {
+    // The blurred edge of a ball took on the red of the block that stands before it.
+    let mut scene = studio(vec![
+        (ball(-1.5, -1.8, 0.4), Material::metal(v3(0.5, 0.5, 0.6), 0.1)),
+        (block(v3(-1.2, 0., -0.85), v3(0.06, 1.6, 0.6)), Material::dielectric(v3(0.87, 0.21, 0.21), 0.36)),
+    ]);
+    scene.meters_per_unit = 0.01;
+    scene.lights = vec![Softbox::aimed(v3(0., 1., 0.), 48., 45., 9.2, 0.8, 0.6, Vec3::splat(420.))];
+    scene.environment = (Vec3::splat(0.2), Vec3::splat(0.4));
+    scene.backdrop = Vec3::splat(0.14);
+    scene.camera = Camera { focus: Some(v3(0., 1., 0.65)), ..Camera::lens(v3(4.5, 9.9, 7.4), v3(0., 1., 0.), 85., 2.8) };
+    let Some(mut r) = renderer() else { return };
+    r.set_scene(&scene, &scene.prepare());
+    let shot = render(&mut r, EXPORT, 1);
+    keep("behind", &shot);
+    let slow = slow(&mut r);
+    keep("behind slow", &slow);
+    // How much redder than it should be, over 5 x 5 pixels to be rid of grain.
+    let red = |p: &Picture, x: usize, y: usize| (y - 2..=y + 2).flat_map(|y| (x - 2..=x + 2).map(move |x| y * W + x))
+        .map(|i| p[i][0] - (p[i][1] + p[i][2]) / 2.).sum::<f32>() / 25.;
+    let most = (2..H - 2).flat_map(|y| (2..W - 2).map(move |x| (x, y))).map(|(x, y)| red(&shot, x, y) - red(&slow, x, y)).fold(0., f32::max);
+    println!("behind: at most {most:.1} levels too red, pixels");
+    // The filter alone is 11 off in the dark right beside the block.
+    assert!(most < 15., "something behind a red block is {most:.1} levels too red");
 }

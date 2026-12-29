@@ -497,19 +497,23 @@ fn main() {
             panic!("--candidate requires macOS with oidn and metalfx");
         } else {
             // `--looks N`: that many plain renders with rays of their own, as light
-            // before the backdrop and how much of that shows, in looks.f32.
+            // before the backdrop and how much of the pixel that covers, in looks.f32,
+            // and how bright the floor behind it is, in shades.f32.
             let looks: u32 = arg(&args, "--looks", "0").parse().unwrap();
-            let mut seen = Vec::new();
+            let (mut seen, mut lit) = (Vec::new(), Vec::new());
             for look in 0..looks {
                 r.set_time_seed(arg(&args, "--seed", "0").parse::<u32>().unwrap() + 1 + look);
                 r.trace(spp, arg(&args, "--bounces", "8").parse().unwrap(), true, clamp);
                 let shades = r.radiance();
                 for (light, shade) in r.linear_beauty().chunks_exact(4).zip(shades.chunks_exact(4)) {
-                    let open = shade[3] * (1. - light[3]);
-                    seen.extend([light[0] * s.exposure, light[1] * s.exposure, light[2] * s.exposure, open].iter().flat_map(|v| v.to_le_bytes()));
+                    seen.extend([light[0] * s.exposure, light[1] * s.exposure, light[2] * s.exposure, light[3]].iter().flat_map(|v| v.to_le_bytes()));
+                    lit.extend(shade[3].to_le_bytes());
                 }
             }
-            if looks > 0 { std::fs::write(out.join("looks.f32"), seen).unwrap(); }
+            if looks > 0 {
+                std::fs::write(out.join("looks.f32"), seen).unwrap();
+                std::fs::write(out.join("shades.f32"), lit).unwrap();
+            }
             r.set_time_seed(arg(&args, "--seed", "0").parse().unwrap());
             r.trace(spp, arg(&args, "--bounces", "8").parse().unwrap(), true, clamp);
             let pixels = r.linear_beauty();

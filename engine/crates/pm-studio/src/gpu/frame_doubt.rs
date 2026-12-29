@@ -27,6 +27,9 @@ const MOST: u32 = 12;
 /// for the denoiser to go by, and takes that much longer.
 const MOST_LARGE: u32 = 4;
 pub(super) const LARGE: u32 = 2560 * 1440;
+/// The most with glass in the scene, whose rays take the longest. After four times
+/// the first ones the picture hardly gets any closer to a slow render.
+const MOST_GLASS: u32 = 4;
 
 pub(super) struct Pass {
     pipeline: wgpu::ComputePipeline,
@@ -36,10 +39,11 @@ pub(super) struct Pass {
 }
 
 /// Rays to add to `first` ones that left this part of the frame noisy. It gets up
-/// to `most` times as many in all, from where it is as noisy as `all`.
-fn missing(first: u32, noisy: f32, all: f32, most: u32) -> u32 {
+/// to `most` times as many in all, from where it is as noisy as `all`. No more
+/// than `limit` times, which leaves less noisy frames what they get without one.
+fn missing(first: u32, noisy: f32, all: f32, most: u32, limit: u32) -> u32 {
     let share = (most as f32).powf(((noisy - SOME) / (all - SOME)).clamp(0., 1.));
-    ((share - 1.) * first as f32 / 4.).round() as u32 * 4
+    ((share.min(limit as f32) - 1.) * first as f32 / 4.).round() as u32 * 4
 }
 
 impl Renderer {
@@ -80,7 +84,8 @@ impl Renderer {
         pass.readback.unmap();
         let most = if self.width * self.height > LARGE { MOST_LARGE } else { MOST };
         let all = if self.scene_caps2 & super::SPEC2_HAIR != 0 { ALL_HAIR } else { ALL };
-        missing(first, noisy / blocks.max(1.), all, most)
+        let limit = if self.scene_caps & super::SPEC_TRANSMISSION != 0 { MOST_GLASS } else { most };
+        missing(first, noisy / blocks.max(1.), all, most, limit)
     }
 }
 
@@ -119,9 +124,12 @@ mod tests {
     fn a_noisy_frame_gets_more_rays_and_a_clean_one_none() {
         // A laptop, lamps out of focus, a glass ball, then rooms.
         for (noisy, first, want) in [(0., 4, 0), (0.11, 4, 0), (0.39, 4, 4), (0.74, 4, 24), (0.91, 4, 44), (1., 4, 44), (1., 8, 88)] {
-            assert_eq!(missing(first, noisy, ALL, MOST), want, "{noisy} after {first}");
+            assert_eq!(missing(first, noisy, ALL, MOST, MOST), want, "{noisy} after {first}");
         }
-        assert_eq!(missing(4, 1., ALL, MOST_LARGE), 12);
-        assert_eq!(missing(4, 0.76, ALL_HAIR, MOST), 44);
+        assert_eq!(missing(4, 1., ALL, MOST_LARGE, MOST_LARGE), 12);
+        // Glass changes nothing until a frame is very noisy.
+        assert_eq!(missing(4, 0.39, ALL, MOST, MOST_GLASS), 4);
+        assert_eq!(missing(4, 1., ALL, MOST, MOST_GLASS), 12);
+        assert_eq!(missing(4, 0.76, ALL_HAIR, MOST, MOST), 44);
     }
 }
