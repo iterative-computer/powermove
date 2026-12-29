@@ -34,6 +34,8 @@ pub struct TextField {
     segment: bool,
     /// What the value is, in the well's leading square.
     prefix: Option<FieldPrefix>,
+    /// One of three wells on a line: its lead and end give way to its digits.
+    slim: bool,
     level: Option<(f64, f64)>,
     inline_name: bool,
     /// Source text, in this family: one line least, and the face is kept
@@ -68,12 +70,17 @@ pub enum FieldPrefix {
     Symbol(SharedString),
 }
 impl FieldPrefix {
-    pub fn element(&self, t: &pm_design::Tokens, window: &Window) -> gpui::Div {
+    /// How wide the leading square is: a third narrower in a `slim` well.
+    pub fn lead(t: &pm_design::Tokens, slim: bool) -> f32 {
+        if slim { (t.metrics.field * 2. / 3.).round() } else { t.metrics.field }
+    }
+    pub fn element(&self, t: &pm_design::Tokens, slim: bool, window: &Window) -> gpui::Div {
         let square = div()
             .absolute()
             .left_0()
             .top_0()
-            .size(px(t.metrics.field))
+            .w(px(Self::lead(t, slim)))
+            .h(px(t.metrics.field))
             .flex()
             .items_center()
             .justify_center();
@@ -160,6 +167,7 @@ impl TextField {
             bare: false,
             segment: false,
             prefix: None,
+            slim: false,
             level: None,
             inline_name: false,
             code: None,
@@ -279,6 +287,9 @@ impl TextField {
     }
     pub fn set_prefix(&mut self, prefix: Option<FieldPrefix>) {
         self.prefix = prefix;
+    }
+    pub fn set_slim(&mut self, slim: bool) {
+        self.slim = slim;
     }
     /// An inline name keeps the surrounding text's line box while editing.
     pub fn set_inline_name(&mut self, inline: bool) {
@@ -714,7 +725,7 @@ impl Render for TextField {
         let segment = self.segment;
         // The leading square a prefix stands in, and how far it moves the
         // value (and its editor) from where an unprefixed one starts.
-        let lead = t.metrics.field;
+        let lead = FieldPrefix::lead(t, self.slim);
         let shift = if self.prefix.is_some() { lead - t.metrics.gap } else { 0. };
         let nudge = self.multiline_nudge();
         // The editor pads its own text; what is left of the well's inset.
@@ -754,7 +765,7 @@ impl Render for TextField {
             .pl(px(if bare { 0. } else { self.tokens.metrics.gap + shift }))
             .pr(px(if bare {
                 0.
-            } else if segment {
+            } else if segment || self.slim {
                 // The well has the field's marks after it.
                 self.tokens.space.hair
             } else if self.unit.is_some() {
@@ -815,7 +826,7 @@ impl Render for TextField {
             .flex()
             .items_center()
             .children(self.level_fraction().filter(|_| !editing).map(|f| crate::kit::level_bar(t, f)))
-            .children(self.prefix.as_ref().map(|prefix| prefix.element(t, window)))
+            .children(self.prefix.as_ref().map(|prefix| prefix.element(t, self.slim, window)))
             .when(dense && !editing && self.value.is_empty(), |d| {
                 d.text_color(rgb(self.tokens.colors.muted))
                     .child(self.placeholder.clone())

@@ -212,6 +212,9 @@ pub struct Controller {
     pub font_broker: Option<pm_text::host::FontBroker>,
     /// Per-composition navigation view, scoped to the live document identity.
     composition_views: std::collections::BTreeMap<(u64, String), CompositionView>,
+    /// The document whose open composition the window last heard of, and
+    /// whether that has a 3D scene.
+    scene_told: Option<(u64, bool)>,
     pub kernel: KernelHandle,
     pub engine: Arc<EngineService>,
     /// The viewer a drag's publications reach from the kernel's event
@@ -1858,6 +1861,7 @@ impl Controller {
             project_extension_scope: None,
             font_broker: None,
             composition_views: Default::default(),
+            scene_told: None,
             kernel,
             engine,
             drag_feed,
@@ -2381,6 +2385,24 @@ impl Controller {
         self.refresh_publication(true, cx);
     }
 
+    /// Tells the window whether the open composition has 3D objects, lights
+    /// or cameras: its Outliner comes and goes with them.
+    fn follow_scene(&mut self, p: &Published) {
+        let comp = p.snapshot.open_comp();
+        let scene = p
+            .snapshot
+            .root()
+            .and_then(|root| pm_kernel::model::comp_node(root, comp.as_deref()))
+            .is_some_and(|comp| {
+                pm_kernel::model::layers_of(comp).any(|l| pm_scene3d::layer_role(l).is_some())
+            });
+        let told = (p.snapshot.doc_id, scene);
+        if self.scene_told.replace(told) != Some(told) {
+            let state = if scene { "on" } else { "off" };
+            self.host.borrow().send_command(&format!("panel:scene:{state}"), vec![]);
+        }
+    }
+
     fn refresh_publication(&mut self, force_panels: bool, cx: &mut Context<Self>) {
         let _span = crate::diag::span("refresh");
         let Some(session) = &self.session else {
@@ -2523,6 +2545,9 @@ impl Controller {
             if let Some(rate) = playing {
                 self.transport(TransportCommand::Play { rate });
             }
+        }
+        if document_changed || switched {
+            self.follow_scene(&p);
         }
         // Its size and background follow every edit (an agent's write,
         // Composition Settings, Undo): the viewer's frame box, Fit, the
@@ -5446,6 +5471,13 @@ impl Controller {
         }
         if let Some(action) = cmd.name.strip_prefix("partFilter:") {
             self.part_filter(action);
+            return true;
+        }
+        if let Some(layer) = cmd.name.strip_prefix("layerHover:") {
+            let layer = (!layer.is_empty()).then(|| layer.to_owned());
+            if let Some(gizmos) = self.builtins.gizmos.clone() {
+                gizmos.update(cx, |g, cx| g.studio_hover_layer(layer, cx));
+            }
             return true;
         }
         if let Some(spec) = cmd.name.strip_prefix("partHover:") {

@@ -353,11 +353,7 @@ impl Backend {
             self.native.properties.transitions = registered_transitions(&state);
             self.native.transition_registry = Some(state.registries.clone());
         }
-        if self.native.properties.originals != self.native.originals {
-            self.native.properties.replace_originals(&self.native.originals);
-            self.native.properties.part_profile = self.native.agent_link.environment()
-                .map(|env| env.profile).filter(|p| !p.as_os_str().is_empty());
-        }
+        self.follow_originals();
         let started = std::time::Instant::now();
         self.ensure_model()?;
         let model = self.model.as_mut().ok_or("No open project")?;
@@ -2624,6 +2620,7 @@ impl Backend {
             "profile.set" => Ok(json!({"stateRevision":self.kernel.state().revision})),
             "panel.settings" => self.settings_snapshot(),
             "panel.easing" => self.easing_state(),
+            "panel.outliner" => self.outliner_state(),
             "panel.inspector" | "panel.binding" => self.inspector_snapshot(),
             "viewer.chrome.drive" => self.viewer_snapshot(),
             "panel.project" => {
@@ -2637,6 +2634,25 @@ impl Backend {
             }
             _ => self.projection(),
         }
+    }
+    fn follow_originals(&mut self) {
+        if self.native.properties.originals != self.native.originals {
+            self.native.properties.replace_originals(&self.native.originals);
+            self.native.properties.part_profile = self.native.agent_link.environment()
+                .map(|env| env.profile).filter(|p| !p.as_os_str().is_empty());
+        }
+    }
+    /// The Outliner's view: the open composition's 3D scene as a tree.
+    pub(crate) fn outliner_state(&mut self) -> Result<Value, String> {
+        if self.published().is_none() {
+            return Ok(json!({"open":false,"rows":[],"part":null}));
+        }
+        self.sync()?;
+        self.follow_originals();
+        let time = self.time();
+        self.ensure_model()?;
+        let model = self.model.as_mut().ok_or("No open project")?;
+        self.native.properties.scene_tree(model, time)
     }
     /// The Easing panel's view: how many keyframes are selected (what its
     /// actions change) and the kernel preset curves it offers.
@@ -2962,6 +2978,12 @@ impl Backend {
             }
             "panel.timeline" => {
                 return self.timeline_intent(args);
+            }
+            "panel.outliner" => {
+                self.ensure_model()?;
+                let model = self.model.as_ref().ok_or("No open project")?;
+                return self.native.properties.scene_intent(model, self.caller, args, time)
+                    .map(NativeCommand::Kernel);
             }
             "panel.easing" => return self.easing_intent(args).map(NativeCommand::Kernel),
             "panel.timeline.menu" => self.timeline_menu(args)?,

@@ -335,7 +335,7 @@ the extension's contributions when its realm closes.
 | Timeline | `timeline.toolbar`, `timeline.footer`, `timeline.header`, `timeline.top`, `timeline.bottom` |
 | Properties | `inspector.header`, `inspector.top`, `inspector.bottom`, `inspector.section:<id>` (non-destructive inline section via `slots.inspectorSection`) |
 | Project and effects | `assets.toolbar`, `assets.top`, `assets.bottom`, `effects.top`, `effects.bottom`, `layerEffects.top`, `layerEffects.bottom` |
-| Agent, easing, color, export | `agent.toolbar`, `agent.top`, `agent.bottom`, `easing.top`, `easing.bottom`, `color.top`, `color.bottom`, `export.top`, `export.bottom` |
+| Agent, easing, outliner, color, export | `agent.toolbar`, `agent.top`, `agent.bottom`, `easing.top`, `easing.bottom`, `outliner.top`, `outliner.bottom`, `color.top`, `color.bottom`, `export.top`, `export.bottom` |
 | Windows | `home.header`, `home.top`, `home.bottom`, `panelLibrary.top`, `panelLibrary.bottom`, `welcome.top`, `welcome.bottom`, `store.top`, `store.bottom` |
 
 - **Context menus**. `menus.contribute(location, (ctx) => items)` accepts

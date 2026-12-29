@@ -2670,7 +2670,8 @@ impl Scene {
                 // Beside its mark, in the ruler's fixed-width figures.
                 o.bounds.x = x + 5.;
                 o.bounds.width = (width - 8.).max(0.);
-                o.bounds.y = 5.;
+                // A taller ruler keeps the time by its mark, at the foot.
+                o.bounds.y = (h - 23.).max(2.);
                 o.detail = json!({"tabular":true,"mono":true});
             }
             ops.push(o);

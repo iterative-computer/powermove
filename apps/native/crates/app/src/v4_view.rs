@@ -2445,6 +2445,9 @@ impl SurfaceView {
             view.bare, node.r#type == "textarea" && composer, view.control_style.as_ref());
         if let Some(field) = self.fields.get(&id) {
             let mut tokens = self.table.tokens.clone();
+            if view.slim {
+                tokens.typography.body = tokens.typography.minimum;
+            }
             let mut ink = Self::ink(view);
             if let Some(cs) = view.control_style.as_ref().filter(|cs| cs.has_override) {
                 tokens.metrics.control_radius = cs.radius;
@@ -2479,6 +2482,7 @@ impl SurfaceView {
                 f.set_bare(field_bare);
                 f.set_segment(view.segment);
                 f.set_prefix(view.prefix.clone());
+                f.set_slim(view.slim);
                 f.set_level(view.level);
                 f.set_placeholder(&placeholder);
                 f.set_unit(unit);
@@ -2527,6 +2531,9 @@ impl SurfaceView {
             TextKind::DenseText
         };
         let mut tokens = self.table.tokens.clone();
+        if view.slim {
+            tokens.typography.body = tokens.typography.minimum;
+        }
         let mut ink = Self::ink(view);
         if let Some(cs) = view.control_style.as_ref().filter(|cs| cs.has_override) {
             tokens.metrics.control_radius = cs.radius;
@@ -2546,6 +2553,7 @@ impl SurfaceView {
             field.set_bare(field_bare);
             field.set_segment(view.segment);
             field.set_prefix(view.prefix.clone());
+            field.set_slim(view.slim);
             field.set_level(view.level);
             field.set_inline_name(node.props.get("metadata").and_then(|m| m.get("inlineRename")) == Some(&Value::Bool(true)));
             if view.code {
@@ -3166,6 +3174,32 @@ impl SurfaceView {
             && let Some(index) = parent.children.iter().position(|id| *id == node.id)
         {
             scroll.scroll_to_top_of_item(index);
+            cx.notify();
+        }
+    }
+    /// Scrolls a virtual list no further than it takes to show row `index`.
+    pub fn show_row(&mut self, semantic: &str, index: usize, cx: &mut Context<Self>) {
+        let Some((id, geometry)) = self
+            .prepared
+            .semantics
+            .get(semantic)
+            .and_then(|id| Some((*id, self.prepared.node(*id)?.virtual_window?)))
+        else {
+            return;
+        };
+        let Some(scroll) = self.scrolls.get(&id) else {
+            return;
+        };
+        let height = f32::from(scroll.bounds().size.height);
+        let size = geometry.item_size as f32;
+        let top = index as f32 * size;
+        let mut offset = scroll.offset();
+        let shown = -f32::from(offset.y);
+        let next = shown.min(top).max(top + size - height);
+        if (next - shown).abs() > 0.5 {
+            offset.y = px(-next);
+            scroll.set_offset(offset);
+            self.range_change(id, geometry, cx);
             cx.notify();
         }
     }
@@ -7821,7 +7855,7 @@ impl SurfaceView {
             element = element.child(pm_shell::kit::level_bar(t, ((shown - min) / (max - min)) as f32));
         }
         if let Some(prefix) = &node.prefix {
-            element = element.child(prefix.element(t, window));
+            element = element.child(prefix.element(t, node.slim, window));
         }
         match &node.kit {
             // The drawn check (no AppKit slot): the look's checkbox family,
@@ -9441,6 +9475,7 @@ mod tests {
             min: -10.,
             max: 10.,
             precision: None,
+            chars: None,
         };
         assert_eq!(super::arrow_step("0.5", facts, "up"), 0.6);
         assert_eq!(super::arrow_step("0.2", facts, "up"), 0.3);

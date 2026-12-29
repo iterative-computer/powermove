@@ -2538,8 +2538,9 @@ impl Layout {
             size: dock.groups[gi].size,
         };
         // A built-in workspace has a home for each panel; a plain close there
-        // forgets the place. A workspace someone made has only its places.
-        if !Layout::has_preset(&next.workspace) {
+        // forgets the place. A workspace someone made has only its places, and
+        // the Outliner's home is wherever it last stood.
+        if id == OUTLINER || !Layout::has_preset(&next.workspace) {
             next.closed.insert(id.into(), place);
         }
         let g = &mut next.docks[di].groups[gi];
@@ -2728,6 +2729,40 @@ impl Layout {
             return Ok(());
         }
         self.add_panel(id, panels, true)
+    }
+
+    /// The Outliner comes with a 3D scene and goes with it: back where it
+    /// stood, or the first time under Project, which leaves Properties its
+    /// height (without a Project column, above Properties). A workspace with
+    /// neither keeps to its own panels. Whether it changed.
+    pub fn follow_scene(&mut self, scene: bool) -> bool {
+        if self.find(OUTLINER).is_some() == scene {
+            return false;
+        }
+        if !scene {
+            return self.close_panel(OUTLINER).is_ok();
+        }
+        if let Some(place) = self.closed.get(OUTLINER).cloned() {
+            let back = self.reopen(OUTLINER, place, false).is_ok();
+            if let Some((dock, group, tab)) = self.find(OUTLINER) {
+                self.docks[dock].groups[group].active = tab;
+            }
+            return back;
+        }
+        self.outliner_home().is_some()
+    }
+
+    fn outliner_home(&mut self) -> Option<()> {
+        let column = |dock: usize| matches!(self.docks[dock].id.as_str(), "left" | "right");
+        let (dock, group) = match self.find("assets") {
+            Some((dock, group, _)) if column(dock) => (dock, group + 1),
+            _ => self.find("inspector").map(|(dock, group, _)| (dock, group))?,
+        };
+        let mut next = self.clone();
+        next.insert_at(OUTLINER, DropTarget::Split { dock, group });
+        let (dock, group, _) = next.find(OUTLINER)?;
+        next.docks[dock].groups[group].size = Some(OUTLINER_HEIGHT);
+        next.commit(self).ok()
     }
 
     /// Restores a panel without selecting a tab or expanding its dock.
@@ -3042,7 +3077,7 @@ pub fn side_group_floor(g: &Group, window_height: f32, t: &Tokens, natural: Opti
     let initial = match g.active() {
         id if is_properties(id) => side_panel_floor(id),
         "fxbrowser" | "effects" | "agent" | "threads" | "chat" => 400.,
-        "easing" | "assets" | "project" | "layer-effects" => 320.,
+        "easing" | "assets" | "project" | "layer-effects" | "outliner" => 320.,
         _ => SIDE_FLUID_FLOOR,
     };
     let preferred = natural.filter(|h| g.active() != "agent" && h.is_finite() && *h > 0.);
@@ -3903,7 +3938,7 @@ const NOTHING: EmptyState = ("Nothing Here", "This panel has nothing to show yet
 /// Every built-in panel, in Window ▸ Panels order: its id, its title and what
 /// it says with nothing to show.
 #[rustfmt::skip]
-const BUILTINS: [(&str, &str, EmptyState); 19] = [
+const BUILTINS: [(&str, &str, EmptyState); 20] = [
     ("assets", "Project", ("No Media", "Import files or drag them here.", Some(("Import…", "import")))),
     ("layer-effects", "Effect Controls", ("No Selection", "Select a layer to see its effects.", None)),
     ("viewer", "Viewer", ("No Composition", "Open a project to start editing.", Some(("Open…", "open")))),
@@ -3917,6 +3952,7 @@ const BUILTINS: [(&str, &str, EmptyState); 19] = [
     ("notes", "Notes", ("No Notes", "Notes you add to this project appear here.", None)),
     ("color", "Color", ("No Selection", "Select a layer to grade it.", None)),
     ("easing", "Easing", ("No Keyframes", "Select keyframes in the timeline to ease them.", None)),
+    ("outliner", "Outliner", ("Empty Scene", "3D objects, lights and cameras in this composition appear here.", None)),
     ("scopes", "Scopes", ("No Picture", "Open a composition to see its scopes.", None)),
     ("mixer", "Mixer", ("No Audio", "No audio in this composition.", None)),
     ("captions", "Captions", ("No Captions", "Open a project to see its captions.", None)),
@@ -3924,9 +3960,19 @@ const BUILTINS: [(&str, &str, EmptyState); 19] = [
     ("workspaces", "Workspaces", NOTHING),
     ("agent", "Agent", NOTHING),
 ];
+/// The 3D scene's tree, the one built-in panel that comes and goes by itself
+/// ([`Layout::follow_scene`]).
+pub const OUTLINER: &str = "outliner";
+/// Its height the first time it comes: its search and about eight rows.
+const OUTLINER_HEIGHT: f32 = 240.;
+/// Whether closing `id` is remembered, so nothing but the person brings it
+/// back: an extension's panel, or the Outliner.
+pub(crate) fn dismissible(id: &str) -> bool {
+    id == OUTLINER || !PANELS.contains(&id)
+}
 /// The built-in panels' ids, in that order.
-pub const PANELS: [&str; 19] = {
-    let mut ids = [""; 19];
+pub const PANELS: [&str; 20] = {
+    let mut ids = [""; 20];
     let mut i = 0;
     while i < ids.len() {
         ids[i] = BUILTINS[i].0;

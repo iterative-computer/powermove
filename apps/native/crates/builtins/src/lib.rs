@@ -2726,13 +2726,19 @@ impl Builtins {
             .flatten()
             .map(|realm| realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()"))
     }
-    pub fn publish_part_groups(&self) -> Option<Result<Ticket<Evaluation>>> {
+    /// The panels that show a model's part names, when those changed.
+    pub fn publish_part_groups(&self) -> Vec<Result<Ticket<Evaluation>>> {
         let revision = part_organizer::revision();
         let last = self.parts_published.swap(revision, std::sync::atomic::Ordering::AcqRel);
-        (last != revision)
-            .then(|| self.realms.shared().get("inspector").cloned())
-            .flatten()
+        if last == revision {
+            return vec![];
+        }
+        let realms = self.realms.shared();
+        ["inspector", "outliner"]
+            .into_iter()
+            .filter_map(|panel| realms.get(panel))
             .map(|realm| realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()"))
+            .collect()
     }
     pub fn take_publications(&self) -> Vec<Publication> {
         std::mem::take(&mut *self.broker.publications.shared())
@@ -2795,6 +2801,13 @@ impl Builtins {
             (self.broker.wake)();
         }
     }
+    /// Whether the window shows an interface with a timeline of its own: off,
+    /// the timeline such an interface left in the workspace doesn't show.
+    pub fn show_interface_timeline(&self, on: bool) {
+        if self.broker.chrome.show_interface(on) {
+            (self.broker.wake)();
+        }
+    }
     /// Realms contributing timeline chrome, whether or not their manifest
     /// declared that optional service.
     pub fn timeline_chrome_owners(&self) -> std::collections::BTreeSet<String> {
@@ -2837,7 +2850,7 @@ impl Builtins {
             let mut backend = backend.shared();
             if backend.native.originals != originals {
                 backend.native.originals.clone_from(&originals);
-                if backend.panel_id == "inspector" {
+                if matches!(backend.panel_id.as_str(), "inspector" | "outliner") {
                     backend.last_publication = None;
                 }
             }
@@ -4517,6 +4530,7 @@ impl EngineProxy for Broker {
                 .inspector_snapshot()
                 .map_err(Error::Host),
             "timeline.easing.library" => Ok(timeline_easing::inspect(&self.kernel)),
+            "outliner.state" => entry.backend.shared().outliner_state().map_err(Error::Host),
             "easing.state" => entry.backend.shared().easing_state().map_err(Error::Host),
             "timeline.frame" => entry
                 .backend

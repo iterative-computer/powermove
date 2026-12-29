@@ -306,6 +306,14 @@ edited_fork!(
     "Custom Easing"
 );
 edited_fork!(
+    edited_fork_outliner,
+    "outliner",
+    "panel.tsx",
+    "3D objects, lights and cameras in this composition appear here.",
+    "Custom Outliner",
+    "Custom Outliner"
+);
+edited_fork!(
     edited_fork_export,
     "export",
     "panel.tsx",

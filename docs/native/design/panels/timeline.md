@@ -139,6 +139,13 @@ No index, no badge (language §15: track names stay).
   tabular `c.muted`, 4 pt right of the tick, baseline 4 pt below the ruler top
   + cap height. Label format: `0:05` under a minute, `1:05` beyond, frames
   (`0:05:12`) only when one frame ≥ 40 pt.
+- The editor's look (`compact_timeline_ruler`) stands each label beside its
+  tick at the ruler's foot, so a taller ruler keeps the two together, and the
+  names of the columns stand level with them. A height saved with a workspace
+  holds that row of names; it grows only when they don't fit.
+- An interface saved with a project leaves its timeline there (columns, their
+  names, row and ruler heights). While that interface is off, the timeline is
+  the editor's own: one ruler, the rows right under it.
 - Minor ticks: 3 pt `c.separator`, at the largest of {1 frame, ¼ s, 1 s, 5 s}
   that keeps ≥ 8 pt between ticks. Label spacing ≥ 60 pt.
 - **Work area**: `c.accent_wash` bed spanning the ruler height between in/out;

@@ -3287,6 +3287,39 @@ fn a_double_click_on_an_imported_model_focuses_the_part_under_the_pointer(cx: &m
     let _ = std::fs::remove_dir_all(dir);
 }
 /// The stage with a camera, a softbox and a box added as Studio 3D layers.
+fn studio_apply(s: &mut Stage, args: serde_json::Value) {
+    let ack = s
+        .rig
+        .kernel
+        .call(
+            PROJECT,
+            Request::new(
+                Caller::native(),
+                Call::Transact {
+                    label: None,
+                    expected_revision: None,
+                    body: pm_kernel::WriteBody::Commands(vec![
+                        pm_kernel::Scene3dCommand::Apply {
+                            comp: None,
+                            args: pm_scene3d::to_model(&args),
+                            selection: vec![],
+                            time: 0.,
+                            autokey: false,
+                        }
+                        .into(),
+                    ]),
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    assert!(
+        !matches!(ack.reply, pm_kernel::Reply::Throw(_)),
+        "{:?}",
+        ack.reply
+    );
+}
 fn studio_stage(cx: &mut TestAppContext) -> Stage {
     stage_with_studio_layers(cx, true)
 }
@@ -3300,37 +3333,7 @@ fn stage_with_studio_layers(cx: &mut TestAppContext, with_model: bool) -> Stage 
         if !with_model && args["operation"] == "add_object" {
             continue;
         }
-        let ack = s
-            .rig
-            .kernel
-            .call(
-                PROJECT,
-                Request::new(
-                    Caller::native(),
-                    Call::Transact {
-                        label: None,
-                        expected_revision: None,
-                        body: pm_kernel::WriteBody::Commands(vec![
-                            pm_kernel::Scene3dCommand::Apply {
-                                comp: None,
-                                args: pm_scene3d::to_model(&args),
-                                selection: vec![],
-                                time: 0.,
-                                autokey: false,
-                            }
-                            .into(),
-                        ]),
-                    },
-                ),
-            )
-            .wait()
-            .unwrap()
-            .unwrap();
-        assert!(
-            !matches!(ack.reply, pm_kernel::Reply::Throw(_)),
-            "{:?}",
-            ack.reply
-        );
+        studio_apply(&mut s, args);
     }
     s.refresh(cx);
     let surface = s.surface.clone();
@@ -3414,6 +3417,82 @@ fn selected_2d_layer_drags_without_waiting_for_a_3d_surface(cx: &mut TestAppCont
     s.recorder.surface_pick.set(Some(reply));
     click(&mut s, cx, body, Modifiers::none(), 1);
     assert!(s.recorder.surface_pick.take().is_none());
+}
+
+/// The engine's answer to the next surface question: `layer`, or nothing.
+fn surface_answers(s: &Stage, layer: Option<&str>) {
+    let (sender, reply) = async_channel::bounded(1);
+    let at = s.surface.read_with(&s.vcx, |g, _| {
+        g.studio_scene().unwrap().items.iter().find(|i| Some(i.id.as_str()) == layer).map(|i| i.pivot)
+    });
+    sender
+        .try_send(Ok(pm_engine_service::SurfaceReply {
+            stamp: pm_engine_service::Stamp { generation: 1, doc_id: 1, revision: 1, sequence: 1 },
+            time: pm_protocol::common::Ticks::ZERO,
+            hit: layer.zip(at).map(|(layer, at)| pm_engine_service::surface::SurfaceHit {
+                layer: layer.into(),
+                instance: 0,
+                point: at.map(|v| v as f32),
+                normal: [0., 0., 1.],
+            }),
+            grid: None,
+        }))
+        .unwrap();
+    s.recorder.surface_pick.set(Some(reply));
+}
+
+/// A press inside the selected object's box moves it, but a click there
+/// selects what is under the pointer: something in front of it or inside it.
+#[gpui::test]
+fn a_click_inside_the_selected_box_selects_what_is_there(cx: &mut TestAppContext) {
+    let mut s = studio_stage(cx);
+    studio_apply(&mut s, serde_json::json!({"operation":"add_object","id":"ball",
+        "object":{"source":{"primitive":"sphere"},"p":{"x":-0.25,"y":-0.2,"z":1.5,"sx":0.2,"sy":0.2,"sz":0.2}}}));
+    select_ids(&mut s, cx, &["box"]);
+    refresh_3d(&mut s, cx);
+    let place = |s: &Stage, body: bool| {
+        s.surface.read_with(&s.vcx, |g, cx| g.studio_place(body, cx)).expect("room for a click")
+    };
+    let on_box = place(&s, true);
+    surface_answers(&s, Some("ball"));
+    click(&mut s, cx, on_box, Modifiers::none(), 1);
+    settle(cx, |_| selected(&s) == ["ball"]);
+    refresh_3d(&mut s, cx);
+    let beside = place(&s, false);
+    surface_answers(&s, Some("box"));
+    click(&mut s, cx, beside, Modifiers::none(), 1);
+    settle(cx, |_| selected(&s) == ["box"]);
+    // The same click on what is selected already leaves it so.
+    refresh_3d(&mut s, cx);
+    surface_answers(&s, Some("box"));
+    click(&mut s, cx, on_box, Modifiers::none(), 1);
+    assert!(s.recorder.surface_pick.take().is_none(), "asked");
+    assert_eq!(selected(&s), ["box"]);
+}
+
+/// The object a click would select is outlined; a row of the Outliner
+/// outlines its own.
+#[gpui::test]
+fn the_object_under_the_pointer_is_outlined(cx: &mut TestAppContext) {
+    let mut s = studio_stage(cx);
+    select_ids(&mut s, cx, &[]);
+    refresh_3d(&mut s, cx);
+    let hovered = |s: &Stage| s.surface.read_with(&s.vcx, |g, _| g.studio_hovered());
+    let at = s.surface.read_with(&s.vcx, |g, _| {
+        let scene = g.studio_scene().unwrap();
+        let object = scene.items.iter().find(|i| i.id == "box").unwrap();
+        scene.eye(None).project(object.pivot).unwrap().0
+    });
+    surface_answers(&s, Some("box"));
+    let over = s.point_of(at);
+    s.vcx.simulate_mouse_move(over, None, Modifiers::none());
+    settle(cx, |_| hovered(&s).as_deref() == Some("box"));
+    surface_answers(&s, None);
+    let away = s.point_of([4., 4.]);
+    s.vcx.simulate_mouse_move(away, None, Modifiers::none());
+    settle(cx, |_| hovered(&s).is_none());
+    s.surface.update(&mut s.vcx, |g, cx| g.studio_hover_layer(Some("box".into()), cx));
+    assert_eq!(hovered(&s).as_deref(), Some("box"));
 }
 
 #[gpui::test]

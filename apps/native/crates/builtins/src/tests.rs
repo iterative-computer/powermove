@@ -6987,11 +6987,16 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     };
     let select = |value| json!({"type":"set-value","row":"3d.part.select","value":value});
     let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
+    let has_part = |p: &Value| {
+        p["sections"].as_array().unwrap().iter().any(|section| section["id"] == "3d.part")
+    };
+    assert!(!has_part(&p), "the tree of parts is the Outliner's");
+    send(&mut presenter, select(json!("0")), 0.);
+
+    let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
     let section = parts(&p);
-    assert_eq!(section["title"], "Parts");
+    assert_eq!(section["title"], "Part");
     assert_eq!(section["parts"]["layer"], "model");
-    assert_eq!(section["parts"]["active"], Value::Null);
-    assert_eq!(section["rows"], json!([]));
     let item = section["parts"]["items"][0].clone();
     let name = item["label"].as_str().unwrap();
     assert_eq!(
@@ -7001,9 +7006,6 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
             "alias":item["alias"],"raw":item["raw"],"material":item["material"],"swatch":item["swatch"],"group":"",
         })
     );
-    send(&mut presenter, select(json!("0")), 0.);
-
-    let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
     assert_eq!(parts(&p)["parts"]["active"], "0");
     assert_eq!(parts(&p)["parts"]["activeName"], name);
     assert_eq!(parts(&p)["parts"]["editableLabels"], true);
@@ -7228,8 +7230,102 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     );
     send(&mut presenter, select(Value::Null), 1.);
     let p = presenter.snapshot(&mut inspector(), 1., false).unwrap();
-    assert_eq!(parts(&p)["parts"]["active"], Value::Null);
-    assert_eq!(parts(&p)["rows"], json!([]));
+    assert!(!has_part(&p));
+}
+
+/// The Outliner: a scene's layers under what carries them, a model's parts
+/// with it, and each row's selection, eye and name as one request.
+#[test]
+fn the_outliner_lists_a_3d_scene_and_its_model_parts() {
+    let actor = actor();
+    let kernel = actor.handle();
+    let run = |request| {
+        let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Phone.glb");
+    let corners = [[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]];
+    std::fs::write(&file, pm_scene3d::import::quads_glb(&[("Body", corners), ("Glass", corners)])).unwrap();
+    let native = Caller::native();
+    let mut presenter = properties::Properties::default();
+    presenter.part_profile = Some(dir.path().into());
+    presenter.originals.insert("a1".into(), file);
+    let inspector = || pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(), Default::default());
+    let tree = |presenter: &mut properties::Properties| presenter.scene_tree(&mut inspector(), 0.).unwrap();
+    let field = |tree: &Value, field: &str| -> Vec<Value> {
+        tree["rows"].as_array().unwrap().iter().map(|row| row[field].clone()).collect()
+    };
+    assert_eq!(tree(&mut presenter), json!({"open":true,"rows":[],"part":null}), "no 3D scene");
+    for args in [
+        json!({"operation":"add_light","id":"lamp","light":{"type":"area"}}),
+        json!({"operation":"add_object","id":"phone","object":{"source":{"assetId":"a1"},"useSourceMaterials":true}}),
+    ] {
+        run(Request::new(native, pm_kernel::Call::Transact {
+            label: None, expected_revision: None,
+            body: pm_kernel::WriteBody::Commands(vec![pm_kernel::Scene3dCommand::Apply {
+                comp: None, args: data::model(&args).unwrap(), selection: vec![], time: 0., autokey: false,
+            }.into()]),
+        }));
+    }
+    let send = |presenter: &properties::Properties, action: Value| {
+        run(presenter.scene_intent(&inspector(), native, &action, 0.).unwrap());
+    };
+    let shown = tree(&mut presenter);
+    let ids = field(&shown, "id");
+    let at = |id: &str| ids.iter().position(|v| v == id).unwrap();
+    assert_eq!(ids.len(), 2, "2D layers aren't the scene's: {shown}");
+    assert_eq!((&shown["rows"][at("lamp")]["kind"], &shown["rows"][at("phone")]["kind"]),
+        (&json!("light3d"), &json!("model3d")));
+    assert_eq!(shown["rows"][at("lamp")]["parts"], json!([]));
+    let parts = shown["rows"][at("phone")]["parts"].as_array().unwrap().clone();
+    assert_eq!(parts.len(), 3, "the file's own top, then its two objects");
+
+    // A parent carries its rows.
+    run(Request::new(native, pm_kernel::Call::Transact {
+        label: None, expected_revision: None,
+        body: pm_kernel::WriteBody::Commands(vec![pm_kernel::LayerCommand::Set {
+            layer_id: "lamp".into(),
+            patch: pm_kernel::commands::layers::LayerPatch {
+                parent: Some(pm_kernel::commands::layers::ParentChange {
+                    parent: Some("phone".into()), time: 0.,
+                }),
+                ..Default::default()
+            },
+        }.into()]),
+    }));
+    let shown = tree(&mut presenter);
+    assert_eq!(field(&shown, "id"), ["phone", "lamp"]);
+    assert_eq!(field(&shown, "depth"), [0, 1]);
+    assert_eq!(field(&shown, "children"), [1, 0]);
+
+    let key = parts[1]["v"].as_str().unwrap();
+    send(&presenter, json!({"type":"select","layers":["phone"],"part":key}));
+    let shown = tree(&mut presenter);
+    assert_eq!(field(&shown, "selected"), [true, false]);
+    assert_eq!(shown["part"], json!({"layer":"phone","key":key}));
+    send(&presenter, json!({"type":"visible","layer":"phone","part":key,"value":false}));
+    let shown = tree(&mut presenter);
+    assert_eq!(shown["rows"][0]["parts"][1]["visible"], false);
+    assert_eq!(shown["rows"][0]["parts"][0]["visible"], true);
+    run(Request::new(native, pm_kernel::HistoryCall::Undo));
+    assert_eq!(tree(&mut presenter)["rows"][0]["parts"][1]["visible"], true, "one Undo step");
+
+    send(&presenter, json!({"type":"select","layers":["phone","lamp"]}));
+    let shown = tree(&mut presenter);
+    assert_eq!((field(&shown, "selected"), &shown["part"]), (vec![json!(true), json!(true)], &Value::Null));
+    send(&presenter, json!({"type":"visible","layer":"lamp","value":false}));
+    send(&presenter, json!({"type":"rename","layer":"lamp","name":" Key Light "}));
+    let shown = tree(&mut presenter);
+    assert_eq!((&shown["rows"][1]["visible"], &shown["rows"][1]["label"]), (&json!(false), &json!("Key Light")));
+    for wrong in [
+        json!({"type":"rename","layer":"lamp","name":" "}),
+        json!({"type":"visible","layer":"gone","value":true}),
+        json!({"type":"select","layers":["phone","lamp"],"part":key}),
+    ] {
+        assert!(presenter.scene_intent(&inspector(), native, &wrong, 0.).is_err(), "{wrong}");
+    }
 }
 
 /// Playing, Properties shows a keyframed value at the playhead: the time the
@@ -9187,7 +9283,7 @@ fn v4_surface_catalog_excludes_settings_and_accepts_safe_panel_slots() {
     );
     assert_eq!(surfaces["excluded"], json!(["settings"]));
     let listed_slots = surfaces["slots"].as_array().unwrap();
-    assert_eq!(listed_slots.len(), 46);
+    assert_eq!(listed_slots.len(), 48);
     for slot in BUILTIN_SLOTS {
         assert!(is_valid_slot(slot), "{slot}");
         assert!(listed_slots.contains(&json!(slot)), "{slot}");
@@ -10103,6 +10199,7 @@ const REFUSED_PLATFORM: &[&str] = &[
     "effectMenu",
     "focus",
     "fontMenu",
+    "list.show",
     "partMenu",
     "partPick",
     "media.settings",
@@ -10226,6 +10323,7 @@ const REFUSED_ENGINE: &[&str] = &[
     "export.queueObserve",
     "inspector.anchorPreset",
     "inspector.snapshot",
+    "outliner.state",
     "platform.activatePanel",
     "platform.announce",
     "platform.contextMenu",

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 mod colour;
 mod vector;
+mod outliner;
 mod smart_groups;
 #[cfg(test)]
 mod text_weight_tests;
@@ -1838,18 +1839,9 @@ impl Properties {
         rows
     }
 
-    /// Pick one node and expose its transform and source material slot.
-    fn part_sections(
-        &mut self,
-        model: &mut Inspector,
-        layer: &str,
-        record: &Value,
-        time: f64,
-    ) -> Result<Vec<Value>, String> {
-        let object = &record["d"]["data"]["object"];
-        let Some(asset) = object["source"]["assetId"].as_str() else {
-            return Ok(vec![]);
-        };
+    /// A model's parts: its file's, then any the project names that the file
+    /// does not have.
+    fn listed_parts(&mut self, asset: &str, object: &Value) -> Vec<pm_scene3d::geometry::ModelPart> {
         if !self.model_parts.contains_key(asset) {
             let parts = self.originals.get(asset).and_then(|path| {
                 let name = path.file_name()?.to_str()?;
@@ -1863,8 +1855,6 @@ impl Properties {
                 self.model_parts.insert(asset.to_owned(), parts);
             }
         }
-        let active = pm_panel_studio3d::properties::active_part(&model.published().selection)
-            .and_then(|(selected, key)| (selected == layer).then(|| key.to_owned()));
         let mut parts = self.model_parts.get(asset).cloned().unwrap_or_default();
         if let Some(saved) = object["parts"].as_object() {
             for (key, part) in saved {
@@ -1883,25 +1873,25 @@ impl Properties {
                 }
             }
         }
-        if parts.is_empty() {
-            return Ok(vec![]);
-        }
-        let selected = active
-            .as_deref()
-            .and_then(|key| parts.iter().find(|part| part.key == key));
-        self.part_asset = Some(asset.into());
+        // Names and groups are given to the whole model at once.
+        self.part_layouts.entry(asset.into()).or_default().refresh(&parts);
+        parts
+    }
+
+    /// Those parts as rows of a panel.
+    fn part_items(
+        &mut self,
+        model: &mut Inspector,
+        layer: &str,
+        asset: &str,
+        object: &Value,
+        parts: &[pm_scene3d::geometry::ModelPart],
+        time: f64,
+    ) -> Result<Vec<Value>, String> {
         let layout = self.part_layouts.entry(asset.into()).or_default();
-        layout.refresh(&parts);
-        let editable = layout.editable();
-        let can_undo = layout.can_undo();
         let saved = &object["parts"];
         let defaults =
             pm_scene3d::schema::properties("part", None).map_err(|error| error.to_string())?;
-        self.part_names.extend(
-            parts
-                .iter()
-                .map(|part| (part.key.clone(), part.name.clone())),
-        );
         let mut children = BTreeMap::new();
         for parent in parts.iter().filter_map(|part| part.parent.as_deref()) {
             *children.entry(parent).or_insert(0) += 1;
@@ -1939,20 +1929,46 @@ impl Properties {
                 })
             })
             .collect();
-        let rows = selected
-            .map(|part| {
-                self.part_transform_rows(
-                    model,
-                    &saved[&part.key],
-                    &defaults,
-                    layer,
-                    &part.key,
-                    time,
-                )
-            })
-            .unwrap_or_default();
+        Ok(items)
+    }
+
+    /// The selected part: its transform and source material slot.
+    fn part_sections(
+        &mut self,
+        model: &mut Inspector,
+        layer: &str,
+        record: &Value,
+        time: f64,
+    ) -> Result<Vec<Value>, String> {
+        let object = &record["d"]["data"]["object"];
+        let Some(asset) = object["source"]["assetId"].as_str() else {
+            return Ok(vec![]);
+        };
+        let active = pm_panel_studio3d::properties::active_part(&model.published().selection)
+            .and_then(|(selected, key)| (selected == layer).then(|| key.to_owned()));
+        let parts = self.listed_parts(asset, object);
+        if parts.is_empty() {
+            return Ok(vec![]);
+        }
+        let selected = active
+            .as_deref()
+            .and_then(|key| parts.iter().find(|part| part.key == key));
+        self.part_asset = Some(asset.into());
+        let saved = &object["parts"];
+        let defaults =
+            pm_scene3d::schema::properties("part", None).map_err(|error| error.to_string())?;
+        // The tree is the Outliner's: Properties has the selected part alone.
+        let one: Vec<_> = selected.into_iter().cloned().collect();
+        let items = self.part_items(model, layer, asset, object, &one, time)?;
+        self.part_names.extend(parts.iter().map(|part| (part.key.clone(), part.name.clone())));
+        let layout = self.part_layouts.entry(asset.into()).or_default();
+        let (editable, can_undo) = (layout.editable(), layout.can_undo());
+        let Some(shown) = selected else {
+            return Ok(vec![]);
+        };
+        let rows = self.part_transform_rows(model, &saved[&shown.key], &defaults, layer, &shown.key, time);
         let mut sections = vec![json!({
-            "id":"3d.part", "title":"Parts", "collapsed":self.collapsed.get("3d.part").copied().unwrap_or(false),
+            "id":"3d.part", "title":"Part", "collapsed":self.collapsed.get("3d.part").copied().unwrap_or(false),
             "parts":{
                 "layer":layer, "active":selected.map(|p| &p.key), "activeName":selected.map(|p| &p.name),
                 "activeEdited":selected.is_some_and(|p| pm_scene3d::part_material::edited(&saved[&p.key], &defaults)),

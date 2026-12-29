@@ -227,6 +227,8 @@ pub struct Editor {
     /// launch): restored once the extensions are ready, never an error.
     pending_restores: Vec<String>,
     dismissed_panels: BTreeSet<String>,
+    /// Whether the open composition has a 3D scene, once the app has said.
+    scene_3d: Option<bool>,
     /// Docking area of the last render, in window points.
     dock_bounds: Rect,
     /// What the last render could not fit: tab titles drawn cut short
@@ -460,6 +462,7 @@ impl Editor {
             absent: Default::default(),
             pending_restores: Vec::new(),
             dismissed_panels: workspace::dismissed_panels(&record),
+            scene_3d: None,
             dock_bounds: Rect::default(),
             fit_clipped: vec![],
             fit_scrolling: vec![],
@@ -1788,6 +1791,18 @@ impl Editor {
         self.dismissed_panels = workspace::dismissed_panels(&record);
         self.parked.retain(|id, _| self.layout.find(id).is_some());
         self.record = record;
+        self.follow_scene();
+    }
+    /// The Outliner stands with a 3D scene, unless the person closed it here.
+    fn follow_scene(&mut self) {
+        let Some(scene) = self.scene_3d else { return };
+        if scene && self.dismissed_panels.contains(layout::OUTLINER) {
+            return;
+        }
+        self.layout.follow_scene(scene);
+        if let Some(pending) = self.ink.pending.as_mut() {
+            pending.layout.follow_scene(scene);
+        }
     }
     /// Shows workspace `record` in this window and makes it the active one.
     fn activate_record(&mut self, record: serde_json::Value) {
@@ -2235,13 +2250,24 @@ impl Editor {
         }
         if (self.dragging_panel() || matches!(self.gesture, Some(Gesture::Resize(..))))
             && matches!((kind, verb),
-                ("panel", "registered" | "show" | "restore" | "park")
+                ("panel", "registered" | "show" | "restore" | "park" | "scene")
                 | ("panels", "waiting" | "ready"))
         {
             self.deferred_panel_commands.push(name.to_owned());
             return true;
         }
         if (kind, verb) == ("panel", "restore") && self.dismissed_panels.contains(rest) {
+            return true;
+        }
+        // panel:scene:on|off — whether the open composition has a 3D scene.
+        // It is the composition's, so nothing is saved until the person
+        // rearranges something.
+        if (kind, verb) == ("panel", "scene") {
+            if self.scene_3d.replace(rest == "on") != Some(rest == "on") {
+                self.slides.armed = true;
+                self.follow_scene();
+                cx.notify();
+            }
             return true;
         }
         // A command that rearranges the docks moves panels to their new places.
@@ -2407,7 +2433,7 @@ impl Editor {
                 gpui_macos::feel::note_now("panel.close");
                 self.layout.close_panel(rest).map(|_| {
                     self.parked.remove(rest);
-                    if !layout::PANELS.contains(&rest) {
+                    if layout::dismissible(rest) {
                         self.dismissed_panels.insert(rest.to_owned());
                     }
                 })
@@ -2492,7 +2518,7 @@ impl Editor {
                     for t in self.layout.docks[d].groups[g].tabs.clone() {
                         if t != rest && layout::closable(&t) {
                             self.parked.remove(&t);
-                            if !layout::PANELS.contains(&t.as_str()) {
+                            if layout::dismissible(&t) {
                                 self.dismissed_panels.insert(t);
                             }
                         }
@@ -9246,6 +9272,56 @@ mod keyboard_tests {
         }).unwrap();
     }
 
+    /// The Outliner comes with a 3D scene, under Project, and goes with
+    /// it. It comes back where the person left it, or not at all once they
+    /// closed it, until they open it again.
+    #[::core::prelude::v1::test]
+    fn the_outliner_comes_and_goes_with_a_3d_scene() {
+        let mut cx = app();
+        let window = cx.open_window(size(px(1000.), px(800.)), |_, cx| {
+            cx.new(|cx| Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx))
+        }).unwrap();
+        window.update(&mut cx, |v, _, cx| {
+            let before = v.layout.clone();
+            let saved = v.record.clone();
+            v.shell_command("panel:scene:off", cx);
+            assert_eq!(v.layout, before);
+            v.shell_command("panel:scene:on", cx);
+            let place = |v: &Editor, id: &str| v.layout.find(id);
+            let (dock, group, _) = place(v, "outliner").expect("it came");
+            let project = place(v, "assets").unwrap();
+            assert_eq!((project.0, project.1 + 1), (dock, group), "under Project");
+            let properties = place(v, "inspector").unwrap();
+            assert_ne!(properties.0, dock, "Properties keeps its height");
+            assert_eq!(v.record, saved, "the scene is no edit of the workspace");
+            // Moved beside Properties, it returns there.
+            v.shell_command("panel:tabwith:inspector:outliner", cx);
+            let tabbed = place(v, "outliner").unwrap();
+            assert_eq!((tabbed.0, tabbed.1), { let p = place(v, "inspector").unwrap(); (p.0, p.1) });
+            v.shell_command("panel:scene:off", cx);
+            assert_eq!(place(v, "outliner"), None);
+            v.shell_command("panel:scene:on", cx);
+            assert_eq!(place(v, "outliner"), Some(tabbed));
+            // Closed by the person, it stays away, in the saved workspace too.
+            v.shell_command("panel:close:outliner", cx);
+            let closed = v.record.clone();
+            for scene in ["off", "on"] {
+                v.shell_command(&format!("panel:scene:{scene}"), cx);
+                assert_eq!(place(v, "outliner"), None);
+            }
+            v.show_record(closed);
+            assert_eq!(place(v, "outliner"), None);
+            v.shell_command("panel:toggle:outliner", cx);
+            assert!(place(v, "outliner").is_some());
+            v.shell_command("panel:scene:off", cx);
+            v.shell_command("panel:scene:on", cx);
+            assert!(place(v, "outliner").is_some());
+            // Another workspace has it as soon as it shows.
+            v.show_record(saved);
+            assert!(place(v, "outliner").is_some());
+        }).unwrap();
+    }
+
     #[::core::prelude::v1::test]
     fn dismissed_extension_panels_survive_workspace_reload_until_explicitly_opened() {
         let mut cx = app();
@@ -13251,6 +13327,7 @@ fn panel_slot_aliases(
         "layer-effects" => (&["layerEffects.top"], &["layerEffects.bottom"]),
         "agent" => (&["agent.top"], &["agent.bottom"]),
         "easing" => (&["easing.top"], &["easing.bottom"]),
+        "outliner" => (&["outliner.top"], &["outliner.bottom"]),
         "color" => (&["color.top"], &["color.bottom"]),
         "timeline" => (&["timeline.top", "timeline.header"], &["timeline.bottom"]),
         "viewer" => (&["viewer.top"], &["viewer.bottom"]),

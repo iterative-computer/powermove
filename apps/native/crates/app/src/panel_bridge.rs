@@ -3202,8 +3202,7 @@ fn live_interface_tree(
         facts.toolbar_bounds = host.interface_toolbar_bounds();
     }
     facts.dock_bounds = e.interface_dock_bounds().into_iter().map(|(id, rect)|(id,json!(rect))).collect();
-    let ws_chrome = read_kernel_workspace(ctrl)
-        .and_then(|w| w.get("chrome").and_then(|c| c.get("timeline")).cloned())
+    let ws_chrome = shown_workspace_timeline(ctrl, plane.chrome.timeline.is_empty())
         .or_else(|| windows.borrow().extra_ui.get(&c.entity_id()).and_then(|e|e.timeline_chrome.clone()))
         .unwrap_or(Value::Null);
     facts.timeline = Some(timeline_chrome_response(&ws_chrome, &plane.chrome.timeline));
@@ -3375,8 +3374,7 @@ fn dispatch_plane_control(
         let ws_chrome = c
             .and_then(|c| {
                 let ctrl = c.read(cx);
-                read_kernel_workspace(ctrl)
-                    .and_then(|w| w.get("chrome").and_then(|c| c.get("timeline")).cloned())
+                shown_workspace_timeline(ctrl, editor.read(cx).chrome.timeline.is_empty())
                     .or_else(|| {
                         windows
                             .borrow()
@@ -3621,6 +3619,17 @@ fn read_kernel_workspace(c: &Controller) -> Option<Value> {
     let project = c.session.as_ref()?.project.as_str();
     let published = c.kernel.published(project)?;
     Some(model_to_json(&published.workspace))
+}
+
+/// The timeline chrome the project's workspace holds, as the timeline shows
+/// it: what an interface left there waits while that interface is off
+/// (`pm_builtins::Builtins::show_interface_timeline`).
+fn shown_workspace_timeline(c: &Controller, interface_off: bool) -> Option<Value> {
+    let workspace = read_kernel_workspace(c)?;
+    if interface_off && !workspace["interfaceMod"].is_null() {
+        return None;
+    }
+    workspace.get("chrome")?.get("timeline").cloned()
 }
 
 fn write_kernel_workspace_record(

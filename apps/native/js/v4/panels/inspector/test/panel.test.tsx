@@ -554,7 +554,12 @@ test("the anchor grid cancels on Escape and places a 3D layer's pivot", async ()
       const row = p.result.nodes[p.node(`row:${id}`).children[0]];
       expect(row.props.metadata).toMatchObject({ propertyFields: true });
       expect(row.children.map((child) => p.result.nodes[child].props["data-pm-slot"]))
-        .toEqual(["leading", "label", "value", "trailing"]);
+        .toEqual(
+          // The anchor's picker stands after its name, so every row's fields align.
+          id === "anchor"
+            ? ["leading", "label", "aside", "value"]
+            : ["leading", "label", "value"],
+        );
     }
     await p.drive("anchor-presets:0", "click");
     expect(p.node("anchor-grid").props.anchor).toBe(
@@ -581,7 +586,7 @@ test("the anchor grid cancels on Escape and places a 3D layer's pivot", async ()
   }
 });
 
-test("Studio scale shares the transform row with a persistent stopwatch and trailing link", async () => {
+test("Studio scale shares the transform row with a persistent stopwatch and its link", async () => {
   for (const linked of [true, false]) {
     const s = snapshot();
     if (s.target.kind !== "layers") throw new Error("Expected a layer");
@@ -617,10 +622,10 @@ test("Studio scale shares the transform row with a persistent stopwatch and trai
         (id === "key:scale" || id.startsWith("value:scale:") || id === "link:scale"),
       )).toEqual([
         "key:scale",
+        "link:scale",
         "value:scale:X",
         "value:scale:Y",
         "value:scale:Z",
-        "link:scale",
       ]);
       expect(p.node("key:scale").props.metadata).toEqual({ symbol: "stopwatch" });
       expect(p.node("link:scale").props.value).toBe(

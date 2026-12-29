@@ -2226,6 +2226,25 @@ impl GizmoSurface {
         } else {
             self.unhover(cx);
         }
+        // Among 3D objects the rendered surface says what is under the
+        // pointer, inside the selected one's box too.
+        if matches!(tool, Tool::Select)
+            && self.studio.scene.as_ref().is_some_and(|scene| {
+                scene.items.iter().any(|i| !i.is_plane) || self.studio.free_look
+            })
+            && self.controls
+            && ruler.is_none()
+            && !in_text
+            && self.text_session().is_none()
+            && self.marquee.is_none()
+            && self.studio.part_pick.is_none()
+            && !self.host.playing(cx)
+            && self.studio.hover.is_none()
+        {
+            self.studio_hover_ask(at, frame, cx);
+        } else {
+            self.studio_hover_layer(None, cx);
+        }
         // viewer.ts updateStageCursor: each tool's own cursor; with Select,
         // a handle's resize or rotate cursor, and move inside the selection.
         let cursor = match tool {
@@ -2300,11 +2319,23 @@ impl GizmoSurface {
     /// while playing (the gizmos stay down) or over a gesture.
     fn ask_timeline_row(&mut self, cx: &mut Context<Self>) {
         match self.timeline_row.clone() {
+            Some(id)
+                if self.studio.scene.as_ref().is_some_and(|scene| {
+                    scene.items.iter().any(|i| i.id == id && !i.is_plane)
+                }) =>
+            {
+                self.unhover(cx);
+                let shown = (!self.host.playing(cx) && !self.studio.busy()).then_some(id);
+                self.studio_hover_layer(shown, cx);
+            }
             Some(id) if !self.host.playing(cx) && self.drag.is_none() => {
                 let time = self.host.time(cx);
                 self.hover_pick(HoverAsk::Layer(id, time), cx);
             }
-            _ => self.unhover(cx),
+            _ => {
+                self.unhover(cx);
+                self.studio_hover_layer(None, cx);
+            }
         }
     }
     /// What a click at `press` would select (or the layer asked for),
@@ -2433,6 +2464,7 @@ impl GizmoSurface {
             return;
         };
         self.unhover(cx);
+        self.studio_hover_leave(cx);
         // Space held over the viewer: the hand, whatever the tool.
         if self.space_hand {
             self.panning = Some((event.position, event.position));
@@ -3019,6 +3051,7 @@ impl GizmoSurface {
                 self.hover(event.position, cx);
             } else {
                 self.unhover(cx);
+                self.studio_hover_leave(cx);
             }
             return;
         }

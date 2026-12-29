@@ -1108,7 +1108,7 @@ impl Picker {
                     .flex()
                     .items_center()
                     .pl(px(if i < 9 { t.metrics.field } else { t.metrics.gap }))
-                    .children((i < 9).then(|| self.channel_mark(i).element(t, window)))
+                    .children((i < 9).then(|| self.channel_mark(i).element(t, false, window)))
                     .child(self.channel_text(i))
                     .into_any_element()
             });

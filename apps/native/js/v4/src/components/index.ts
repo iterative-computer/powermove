@@ -90,6 +90,8 @@ export function InspectorRow(
   props: Common & {
     leading?: ComponentChildren;
     trailing?: ComponentChildren;
+    /** An icon at the end of the name's column, before the value. */
+    aside?: ComponentChildren;
     labelStyle?: Style;
     /** On the panel's grid: the name in its first column, the value and
      * what trails it in the second. */
@@ -97,8 +99,16 @@ export function InspectorRow(
   },
 ) {
   const id = useId();
-  const { label, children, leading, trailing, labelStyle, columns, ...rest } =
-    props;
+  const {
+    label,
+    children,
+    leading,
+    trailing,
+    aside,
+    labelStyle,
+    columns,
+    ...rest
+  } = props;
   return kit(
     "inspector-row",
     "div",
@@ -127,6 +137,7 @@ export function InspectorRow(
           },
           label,
         ),
+        aside ? h("div", { "data-pm-slot": "aside" }, aside) : null,
         // The label keeps `metrics.label_column` and the value takes the
         // rest of the row, never less than `metrics.value_column` (the host
         // sizes both slots).
@@ -156,8 +167,15 @@ export function InspectorRow(
  * well per axis. The surrounding panel owns the bindings and key actions. */
 export function PropertyFields({
   fields,
+  flush,
   ...props
-}: Parameters<typeof InspectorRow>[0] & { fields: ComponentChildren[] }) {
+}: Parameters<typeof InspectorRow>[0] & {
+  fields: ComponentChildren[];
+  /** The wells reach the panel's inset. X, Y and Z need that room, so in a
+   * stack that has them no row keeps the trailing column: what acts on a
+   * value stands after its name (`aside`). */
+  flush?: boolean;
+}) {
   return h(
     InspectorRow,
     {
@@ -166,7 +184,7 @@ export function PropertyFields({
       metadata: { ...props.metadata, propertyFields: true },
       // The picker and aspect lock share a column. Every other row reserves
       // it too, so the wells end on one line down the entire stack.
-      trailing: props.trailing ?? h("div", {}),
+      trailing: flush ? undefined : (props.trailing ?? h("div", {})),
     },
     h(
       "div",
@@ -176,7 +194,7 @@ export function PropertyFields({
           flexDirection: "row",
           alignItems: "center",
           flexGrow: 1,
-          gap: token("metrics.gap"),
+          gap: token(fields.length > 2 && flush ? "space.xs" : "metrics.gap"),
         },
       },
       fields.map((field, i) =>

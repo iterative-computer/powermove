@@ -451,9 +451,11 @@ function Field({
   row,
   session,
   axis: only,
+  slim,
 }: {
   row: Row;
   session: InspectorSession;
+  slim?: boolean;
   /** The one axis this well holds. A value without its name beside it says
    * what it is by the mark in its well. */
   axis?: number;
@@ -486,16 +488,29 @@ function Field({
               // Beside its mark, pixels go undrawn.
               quietUnit={only !== undefined && axis.unit === "px"}
               // The one field beside Rotation needs no angle mark.
-              prefix={only === undefined || row.id === "rotation" ? undefined : prefixOf(row, index)}
+              prefix={
+                only === undefined || row.id === "rotation"
+                  ? undefined
+                  : prefixOf(row, index)
+              }
               step={axis.step}
               precision={axis.precision}
               min={axis.min}
               max={axis.max}
               // How much of the layer shows reads as a bar in its well.
+              // `slim`: three share the row, in the small size.
               metadata={
-                row.id === "opacity" && !axis.mixed ? { level: true } : undefined
+                row.id === "opacity" && !axis.mixed
+                  ? { level: true }
+                  : slim
+                    ? { slim: true }
+                    : undefined
               }
-              style={style}
+              style={
+                slim
+                  ? { ...style, fontSize: token("typography.minimum") }
+                  : style
+              }
             />
           ),
         )}
@@ -757,12 +772,10 @@ const seenThrough = ({ control }: Row) =>
 function RowMarks({
   row,
   session,
-  partTransform,
   axis,
 }: {
   row: Row;
   session: InspectorSession;
-  partTransform?: boolean;
   axis?: number;
 }) {
   const menu = ["choice", "font", "fill", "segmented"].includes(
@@ -792,7 +805,6 @@ function RowMarks({
           row={row}
           axis={axis}
           session={session}
-          partTransform={partTransform}
         />
       )}
     </>
@@ -804,12 +816,10 @@ function Well({
   row,
   axis,
   session,
-  partTransform,
 }: {
   row: Row;
   axis?: number;
   session: InspectorSession;
-  partTransform?: boolean;
   key?: string;
 }) {
   const { control } = row;
@@ -843,7 +853,6 @@ function Well({
         row={row}
         axis={axis}
         session={session}
-        partTransform={partTransform}
       />
     </Cell>
   );
@@ -1028,11 +1037,9 @@ function RowDetail({
 function SlotView({
   slot,
   session,
-  partTransform,
 }: {
   slot: Slot;
   session: InspectorSession;
-  partTransform?: boolean;
   key?: string;
 }) {
   const { span } = slot;
@@ -1110,16 +1117,9 @@ function SlotView({
             : row.label
       }
       span={span}
-      onPointerDown={(event) =>
-        requestRowMenu(event, row, session, partTransform)
-      }
+      onPointerDown={(event) => requestRowMenu(event, row, session)}
     >
-      <Well
-        row={row}
-        axis={axis ?? 0}
-        session={session}
-        partTransform={partTransform}
-      />
+      <Well row={row} axis={axis ?? 0} session={session} />
     </Column>
   );
 }
@@ -1144,11 +1144,9 @@ function Name({
 function GridLine({
   line: { name, slots, action },
   session,
-  partTransform,
 }: {
   line: Extract<Line, { slots: Slot[] }>;
   session: InspectorSession;
-  partTransform?: boolean;
   key?: string;
 }) {
   const rows = new Set(
@@ -1167,7 +1165,6 @@ function GridLine({
             key={String(index)}
             slot={slot}
             session={session}
-            partTransform={partTransform}
           />
         ))}
         {slots.length === 1 && slots[0].span !== 2 ? <Column /> : null}
@@ -1205,6 +1202,25 @@ function Lines({
   );
 }
 
+/** What Transform lists one to a row: its keyframe mark, its name, a well for
+ * each axis. */
+const stacked = new Set([
+  "anchor",
+  "position",
+  "target",
+  "scale",
+  "rotation",
+  "rotation3d",
+  "orientation",
+  "perspective",
+  "opacity",
+]);
+/** Whether Transform has X, Y and Z, for a layer in 3D. */
+const deep = (session: InspectorSession) =>
+  !!session
+    .inspect()
+    .sections.find(({ id }) => id === "transform")
+    ?.rows.some((row) => !row.hidden && axesOf(row).length > 2);
 function Property({
   row,
   session,
@@ -1222,45 +1238,48 @@ function Property({
   const disabled = !!row.locked || !!row.disabled;
   const axes = axesOf(row);
   const target = session.inspect().target;
-  // One persistent stopwatch keys the vector. Keep the axis fields and their
+  // One persistent mark keys the vector. Keep the axis fields and their
   // bindings independent, with the link action beside Scale.
-  if (
-    !partTransform &&
-    [
-      "anchor",
-      "position",
-      "target",
-      "scale",
-      "orientation",
-      "rotation",
-      "rotation3d",
-      "opacity",
-    ].includes(row.id) &&
-    axes.length > 0 &&
-    axes.length <= 3
-  ) {
+  if ((partTransform || stacked.has(row.id)) && axes.length > 0) {
+    const flush = partTransform || deep(session);
+    const action =
+      row.id === "scale" && row.linked !== undefined ? (
+        <ToolAction tool={{ link: row }} session={session} />
+      ) : row.id === "anchor" && target.kind === "layers" ? (
+        <AnchorPicker
+          key={target.key}
+          axis={0}
+          session={session}
+          disabled={disabled}
+        />
+      ) : undefined;
     return (
       <div
         id={`row:${row.id}`}
-        onPointerDown={(event) => requestRowMenu(event, row, session)}
+        onPointerDown={(event) =>
+          requestRowMenu(event, row, session, partTransform)
+        }
       >
         <PropertyFields
           label={row.label}
-          leading={<KeyframeMark row={row} session={session} compact />}
-          trailing={
-            row.id === "scale" && row.linked !== undefined ? (
-              <ToolAction tool={{ link: row }} session={session} />
-            ) : row.id === "anchor" && target.kind === "layers" ? (
-              <AnchorPicker
-                key={target.key}
-                axis={0}
-                session={session}
-                disabled={disabled}
-              />
-            ) : undefined
+          leading={
+            <KeyframeMark
+              row={row}
+              session={session}
+              partTransform={partTransform}
+              compact
+            />
           }
+          flush={flush}
+          aside={flush ? action : undefined}
+          trailing={flush ? undefined : action}
           fields={axes.map((_, index) => (
-            <Field row={row} axis={index} session={session} />
+            <Field
+              row={row}
+              axis={index}
+              session={session}
+              slim={axes.length > 2}
+            />
           ))}
         />
         <RowDetail row={row} session={session} />
@@ -1277,7 +1296,6 @@ function Property({
           slots: axes.map((_, axis) => ({ row, axis })),
         }}
         session={session}
-        partTransform={partTransform}
       />
     );
   // A switch says its own name, after its box.
@@ -1294,9 +1312,7 @@ function Property({
   return (
     <div
       id={`row:${row.id}`}
-      onPointerDown={(event) =>
-        requestRowMenu(event, row, session, partTransform)
-      }
+      onPointerDown={(event) => requestRowMenu(event, row, session)}
     >
       <InspectorRow
         columns={!compact}
@@ -1410,93 +1426,16 @@ function Property({
             <KeyframeMark row={row} session={session} />
           </div>
         ) : (
-          <Well row={row} session={session} partTransform={partTransform} />
+          <Well row={row} session={session} />
         )}
       </InspectorRow>
       <RowDetail row={row} session={session} />
     </div>
   );
 }
-/** An explicit disclosure choice takes priority over automatic expansion. */
-const expandedParts = new Map<string, boolean>();
-const partRow = {
-  ...horizontal,
-  flexShrink: 0,
-  borderRadius: token("metrics.inner_radius"),
-  paddingLeft: token("metrics.gap"),
-  paddingRight: token("metrics.gap"),
-};
-const partName = {
-  flexGrow: 1,
-  flexShrink: 1,
-  overflow: "hidden",
-  textOverflow: "ellipsis",
-  whiteSpace: "nowrap",
-  fontSize: token("typography.label"),
-};
-const partIcon = {
-  color: token("colors.muted"),
-  symbolSize: token("metrics.symbol_inline"),
-  flexShrink: 0,
-};
-const disclosureSpace = { width: token("metrics.hit"), flexShrink: 0 };
-
-// Folders are inspector rows only. Never route a folder id to the model.
-function partRows(items: ModelPartItem[], original: boolean, search: string) {
-  const normalize = (s: string) => s.toLowerCase().replace(/[\s._-]+/g, "");
-  const query = normalize(search);
-  const folders = new Set<string>();
-  const grouped = !original && items.some((p) => p.group);
-  const groups = new Map<string, ModelPartItem[]>();
-  const rows: ModelPartItem[] = [];
-  for (const part of items) {
-    if (
-      query &&
-      ![part.label, part.raw, part.alias, part.material, part.group].some(
-        (s) => s && normalize(s).includes(query),
-      )
-    )
-      continue;
-    const label = (original ? part.raw : part.alias) || part.label;
-    if (!grouped) {
-      rows.push(
-        query
-          ? { ...part, label, depth: 0, parent: null, children: 0 }
-          : { ...part, label },
-      );
-      continue;
-    }
-    const name = part.group || "Other";
-    let children = groups.get(name);
-    if (!children) groups.set(name, (children = []));
-    children.push({
-      ...part,
-      label,
-      parent: `group:${name}`,
-      depth: 1,
-      children: 0,
-    });
-  }
-  for (const [name, children] of groups) {
-    const v = `group:${name}`;
-    folders.add(v);
-    rows.push(
-      {
-        v,
-        label: name,
-        depth: 0,
-        parent: null,
-        children: children.length,
-        visible: true,
-        edited: false,
-      },
-      ...children,
-    );
-  }
-  return { rows, folders };
-}
-
-function PartsTree({
+/** The model part picked in the Outliner or the viewer: its name, what sets it
+ * back and its transform. The tree of parts is the Outliner's. */
+function SelectedPart({
   parts,
   rows,
   locked,
@@ -1508,63 +1447,11 @@ function PartsTree({
   locked: boolean;
   session: InspectorSession;
 }) {
-  const [, redraw] = useState(0);
-  const [hovered, setHovered] = useState<string>();
-  const [focusedEye, setFocusedEye] = useState<string>();
-  const [query, setQuery] = useState("");
-  const [original, setOriginal] = useState(false);
   const [editing, setEditing] = useState<string>();
   const { layer, active, activeEdited } = parts;
   const current = parts.items.find((item) => item.v === active);
-  const activeName =
-    (original ? current?.raw : current?.alias) || parts.activeName;
-  const { rows: items, folders } = useMemo(
-    () => partRows(parts.items, original, query),
-    [parts.items, original, query],
-  );
-  const activeGroup = items.find((p) => p.v === active)?.parent;
-  const previous = useRef(active);
-  useLayoutEffect(() => {
-    if (previous.current !== active && active !== null) {
-      setEditing(undefined);
-      if (activeGroup && folders.has(activeGroup)) setOpen(activeGroup, true);
-      if (query && !items.some((p) => p.v === active)) setQuery("");
-    }
-    previous.current = active;
-  }, [active]);
-  const byKey = new Map(items.map((part) => [part.v, part]));
-  const siblings = new Map<string | null, number>();
-  for (const { parent } of items)
-    siblings.set(parent, (siblings.get(parent) ?? 0) + 1);
-
-  const isOpen = (key: string) => {
-    if (query.trim()) return true;
-    const remembered = expandedParts.get(`${layer}:${key}`);
-    if (remembered !== undefined) return remembered;
-    if (folders.has(key)) return key === activeGroup;
-    if (active === key || active?.startsWith(`${key}_`)) return true;
-    const part = byKey.get(key);
-    return (
-      !!part &&
-      (siblings.get(part.parent) === 1 ||
-        (part.depth === 0 && items.length <= 24))
-    );
-  };
-  const setOpen = (key: string, open: boolean) => {
-    expandedParts.set(`${layer}:${key}`, open);
-    redraw((version) => version + 1);
-  };
-  const shown = items.filter(({ parent }) => {
-    for (let key = parent; key !== null; key = byKey.get(key)?.parent ?? null)
-      if (!isOpen(key)) return false;
-    return true;
-  });
-  // Whole Model occupies the first row. Keep a few screens of rows mounted
-  // around the native viewport, even when a search matches every part.
-  const count = 1 + Math.max(1, shown.length);
-  const [window, setWindow] = useState<[number, number]>([0, 48]);
-  const start = window[0] < count ? window[0] : 0;
-  const end = Math.min(count, window[0] < count ? window[1] : 48);
+  if (active === null || !current) return null;
+  const name = current.alias || parts.activeName || current.label;
   const setValue = (row: string, value: string | boolean | null) => {
     const target = session.inspect().target;
     if (target.kind === "layers" && target.first.id === layer)
@@ -1573,406 +1460,136 @@ function PartsTree({
 
   return (
     <>
-      {parts.items.length > 1 ? (
-        <div
-          style={{
-            ...horizontal,
-            gap: token("metrics.gap"),
-            paddingLeft: token("metrics.inset"),
-            paddingRight: token("metrics.inset"),
-            paddingBottom: token("metrics.gap"),
-          }}
-        >
-          <TextField
-            id="parts:search"
-            label="Find a part or material"
-            binding={parts.fields?.["parts.search"] ?? ""}
-            value={query}
-            style={{ flexGrow: 1, flexShrink: 1 }}
-            metadata={{ search: true, placeholder: "Find a part or material" }}
-            onInput={(event) => setQuery(String(event.value ?? ""))}
-            onChange={(event) => setQuery(String(event.value ?? ""))}
-          />
-          <Action
-            id="parts:original"
-            label={
-              original ? "Show organized parts" : "Show original hierarchy"
-            }
-            symbol="list.bullet.indent"
-            active={original}
-            onActivate={() => {
-              setEditing(undefined);
-              setOriginal(!original);
-            }}
-          />
-        </div>
-      ) : null}
-      <virtual-list
-        id="parts:scroll"
-        count={count}
-        range={[start, end]}
-        metadata={{ rowHeightToken: "metrics.row", fixedItems: true }}
-        onRangeChange={({ range }) => {
-          if (!range) return;
-          const [first, last] = range;
-          if (
-            first < 0 ||
-            last <= first ||
-            last > count ||
-            (first >= start && last <= end)
-          )
-            return;
-          const buffer = Math.max(16, last - first);
-          setWindow([Math.max(0, first - buffer), last + buffer]);
-        }}
-        role="tree"
-        label="Model parts"
+      <div
         style={{
-          ...column,
-          maxHeight: token("metrics.sidebar"),
-          overflow: "scroll",
-          marginLeft: token("metrics.dock_gap"),
-          marginRight: token("metrics.dock_gap"),
-          paddingTop: token("metrics.pill_inset"),
-          paddingBottom: token("metrics.pill_inset"),
+          ...horizontal,
+          height: token("metrics.row"),
+          paddingLeft: token("metrics.inset"),
+          paddingRight: token("metrics.inset"),
         }}
       >
-        {start === 0 ? (
-          <TreeItem
-            key="whole"
-            id="parts:whole"
-            label="Whole Model"
-            metadata={{ selectionRingOnly: true }}
-            selected={active === null}
-            onSelect={() => setValue("3d.part.select", null)}
+        <text
+          title={[current.raw || current.label, current.material]
+            .filter(Boolean)
+            .join(" · ")}
+          style={{
+            flexGrow: 1,
+            flexShrink: 1,
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+            fontSize: token("typography.label"),
+            color: token(current.visible ? "colors.text" : "colors.muted"),
+            fontWeight: token("typography.semibold_weight"),
+          }}
+        >
+          {name}
+        </text>
+        {activeEdited ? (
+          <Action
+            id="parts:reset"
+            label={`Reset ${name}`}
+            tooltip={`Put ${name} back where the model file has it`}
+            disabled={locked}
             style={{
-              ...partRow,
-              background: token(
-                active === null ? "colors.accent_wash" : "colors.panel",
-              ),
-            }}
-          >
-            <div style={disclosureSpace} />
-            <text
-              attr={{ symbol: "cube" }}
-              style={{
-                ...partIcon,
-                color: token(
-                  active === null ? "colors.accent_text" : "colors.muted",
-                ),
-              }}
-            />
-            <text
-              style={{
-                ...partName,
-                paddingLeft: token("metrics.gap"),
-                color: token(
-                  active === null ? "colors.accent_text" : "colors.text",
-                ),
-              }}
-            >
-              Whole Model
-            </text>
-          </TreeItem>
-        ) : null}
-        {!shown.length ? (
-          <text
-            role="status"
-            style={{
-              ...partName,
               color: token("colors.muted"),
-              paddingLeft: token("metrics.inset"),
+              fontSize: token("typography.label"),
             }}
+            onActivate={() => setValue(`3d.part.${active}.reset`, null)}
           >
-            No matching parts
-          </text>
+            Reset
+          </Action>
         ) : null}
-        {shown.slice(Math.max(0, start - 1), end - 1).map((part) => {
-          const open = isOpen(part.v);
-          if (folders.has(part.v)) {
-            return (
-              <TreeItem
-                key={part.v}
-                id={`parts:folder:${part.v}`}
-                label={part.label}
-                expanded={open}
-                onSelect={() => setOpen(part.v, !open)}
-                onExpand={(next) => setOpen(part.v, next)}
-                style={partRow}
-              >
-                <text
-                  attr={{ symbol: open ? "chevron.down" : "chevron.right" }}
-                  style={partIcon}
-                />
-                <text
-                  style={{
-                    ...partName,
-                    paddingLeft: token("metrics.gap"),
-                    color: token("colors.text"),
-                    fontWeight: token("typography.semibold_weight"),
-                  }}
-                >
-                  {part.label}
-                </text>
-              </TreeItem>
-            );
+        {parts.editableLabels ? (
+          <Action
+            id="parts:edit"
+            label="Edit part name and group"
+            symbol="pencil"
+            style={glyph}
+            disabled={locked}
+            active={editing === active}
+            onActivate={() =>
+              setEditing(editing === active ? undefined : active)
+            }
+          />
+        ) : null}
+        <Action
+          id={`parts:visible:${active}`}
+          label={`${current.visible ? "Hide" : "Show"} ${name}`}
+          symbol={current.visible ? "eye" : "eye.slash"}
+          style={glyph}
+          active={!current.visible}
+          disabled={locked}
+          onActivate={() =>
+            setValue(`3d.part.${active}.visible`, !current.visible)
           }
-          const selected = part.v === active;
-          const hasChildren = part.children > 0;
-          const eyeShown =
-            !part.visible || hovered === part.v || focusedEye === part.v;
-          return (
-            <TreeItem
-              key={part.v}
-              id={`parts:item:${part.v}`}
-              label={part.label}
-              value={part.edited ? "Changed" : undefined}
-              title={[part.raw || part.label, part.material]
-                .filter(Boolean)
-                .join(" · ")}
-              metadata={{ selectionRingOnly: true }}
-              selected={selected}
-              expanded={hasChildren ? open : undefined}
-              onExpand={
-                hasChildren ? (next) => setOpen(part.v, next) : undefined
-              }
-              onSelect={() => setValue("3d.part.select", part.v)}
-              onPointerEnter={() => setHovered(part.v)}
-              onPointerLeave={() => setHovered(undefined)}
-              style={{
-                ...partRow,
-                background: token(
-                  selected
-                    ? "colors.accent_wash"
-                    : hovered === part.v
-                      ? "colors.hover"
-                      : "colors.panel",
-                ),
-              }}
-            >
-              {Array.from({ length: part.depth }, (_, level) => (
-                <div
-                  key={level}
-                  style={{ width: token("metrics.tree_indent"), flexShrink: 0 }}
-                />
-              ))}
-              {hasChildren ? (
-                <Action
-                  id={`parts:expand:${part.v}`}
-                  label={`${open ? "Collapse" : "Expand"} ${part.label}`}
-                  symbol={open ? "chevron.down" : "chevron.right"}
-                  style={partIcon}
-                  onActivate={(event) => {
-                    event.stopPropagation();
-                    setOpen(part.v, !open);
-                  }}
-                />
-              ) : (
-                <div
-                  style={{
-                    ...disclosureSpace,
-                    ...horizontal,
-                    justifyContent: "center",
-                  }}
-                >
-                  {part.swatch ? (
-                    <div
-                      role="presentation"
-                      metadata={{ materialSwatch: part.swatch }}
-                      style={{
-                        width: token("metrics.symbol_inline"),
-                        height: token("metrics.symbol_inline"),
-                        borderRadius: token("metrics.symbol_inline"),
-                        borderWidth: token("metrics.border"),
-                        borderColor: token("colors.separator"),
-                      }}
-                    />
-                  ) : null}
-                </div>
-              )}
-              <text
-                style={{
-                  ...partName,
-                  color: token(
-                    !part.visible
-                      ? "colors.muted"
-                      : selected
-                        ? "colors.accent_text"
-                        : "colors.text",
-                  ),
-                }}
-              >
-                {part.label}
-              </text>
-              {part.edited ? (
-                <div
-                  title="Moved or animated"
-                  style={{
-                    width: token("metrics.gap"),
-                    height: token("metrics.gap"),
-                    borderRadius: token("metrics.inner_radius"),
-                    background: token("colors.accent"),
-                    flexShrink: 0,
-                  }}
-                />
-              ) : null}
-              <Action
-                id={`parts:visible:${part.v}`}
-                label={`${part.visible ? "Hide" : "Show"} ${part.label}`}
-                symbol={part.visible ? "eye" : "eye.slash"}
-                active={!part.visible}
-                disabled={locked}
-                style={{ ...partIcon, opacity: eyeShown ? 1 : 0 }}
-                onFocus={() => setFocusedEye(part.v)}
-                onBlur={() => setFocusedEye(undefined)}
-                onActivate={(event) => {
-                  event.stopPropagation();
-                  setValue(`3d.part.${part.v}.visible`, !part.visible);
-                }}
-              />
-            </TreeItem>
-          );
-        })}
-      </virtual-list>
-      {active !== null ? (
+        />
+        <Action
+          id="parts:whole"
+          label="Select Whole Model"
+          symbol="xmark"
+          style={glyph}
+          onActivate={() => setValue("3d.part.select", null)}
+        />
+      </div>
+      {current && editing === active && parts.editableLabels ? (
         <>
+          {(["label", "group"] as const).map((field) => {
+            const title = field === "label" ? "Name" : "Group";
+            return (
+              <InspectorRow key={field} label={title}>
+                <TextField
+                  id={`parts:${field}`}
+                  label={title}
+                  key={active}
+                  binding={parts.fields?.[`parts.${field}`] ?? ""}
+                  value={
+                    field === "label"
+                      ? current.alias || current.label
+                      : current.group || ""
+                  }
+                  disabled={locked}
+                  onChange={(event) => {
+                    if (typeof event.value === "string")
+                      setValue(`3d.organize.${active}.${field}`, event.value);
+                  }}
+                />
+              </InspectorRow>
+            );
+          })}
           <div
             style={{
               ...horizontal,
-              height: token("metrics.row"),
-              marginTop: token("metrics.gap"),
-              borderTopWidth: token("metrics.border"),
-              borderColor: token("colors.separator"),
               paddingLeft: token("metrics.inset"),
-              paddingRight: token("metrics.inset"),
+              gap: token("metrics.gap"),
             }}
           >
-            <text
-              style={{
-                ...partName,
-                color: token("colors.text"),
-                fontWeight: token("typography.semibold_weight"),
-              }}
+            <Action
+              id="parts:restore"
+              disabled={locked}
+              label="Restore automatic name and group"
+              onActivate={() => setValue(`3d.organize.${active}.restore`, null)}
             >
-              {activeName}
-            </text>
-            {parts.editableLabels && !original ? (
+              Restore
+            </Action>
+            {parts.canUndoLabels ? (
               <Action
-                id="parts:edit"
-                label="Edit part name and group"
-                symbol="pencil"
+                id="parts:undo"
                 disabled={locked}
-                active={editing === active}
-                onActivate={() =>
-                  setEditing(editing === active ? undefined : active)
-                }
-              />
-            ) : null}
-            {activeEdited ? (
-              <Action
-                id="parts:reset"
-                label={`Reset ${activeName}`}
-                tooltip={`Put ${activeName} back where the model file has it`}
-                disabled={locked}
-                style={{
-                  color: token("colors.muted"),
-                  fontSize: token("typography.label"),
-                }}
-                onActivate={() => setValue(`3d.part.${active}.reset`, null)}
+                label="Undo last organization edit"
+                onActivate={() => setValue(`3d.organize.${active}.undo`, null)}
               >
-                Reset
+                Undo
               </Action>
             ) : null}
           </div>
-          {current &&
-          editing === active &&
-          !original &&
-          parts.editableLabels ? (
-            <>
-              {(["label", "group"] as const).map((field) => {
-                const title = field === "label" ? "Name" : "Group";
-                return (
-                  <InspectorRow key={field} label={title}>
-                    <TextField
-                      id={`parts:${field}`}
-                      label={title}
-                      key={active}
-                      binding={parts.fields?.[`parts.${field}`] ?? ""}
-                      value={
-                        field === "label"
-                          ? current.alias || current.label
-                          : current.group || ""
-                      }
-                      disabled={locked}
-                      onChange={(event) => {
-                        if (typeof event.value === "string")
-                          setValue(
-                            `3d.organize.${active}.${field}`,
-                            event.value,
-                          );
-                      }}
-                    />
-                  </InspectorRow>
-                );
-              })}
-              <div
-                style={{
-                  ...horizontal,
-                  paddingLeft: token("metrics.inset"),
-                  gap: token("metrics.gap"),
-                }}
-              >
-                <Action
-                  id="parts:restore"
-                  disabled={locked}
-                  label="Restore automatic name and group"
-                  onActivate={() =>
-                    setValue(`3d.organize.${active}.restore`, null)
-                  }
-                >
-                  Restore
-                </Action>
-                {parts.canUndoLabels ? (
-                  <Action
-                    id="parts:undo"
-                    disabled={locked}
-                    label="Undo last organization edit"
-                    onActivate={() =>
-                      setValue(`3d.organize.${active}.undo`, null)
-                    }
-                  >
-                    Undo
-                  </Action>
-                ) : null}
-              </div>
-            </>
-          ) : null}
-          {rows
-            .filter((row) => !row.hidden)
-            .map((row) => (
-              <Property
-                key={row.id}
-                row={row}
-                session={session}
-                partTransform
-              />
-            ))}
         </>
-      ) : (
-        <text
-          style={{
-            color: token("colors.muted"),
-            fontSize: token("typography.label"),
-            paddingLeft: token("metrics.inset"),
-            paddingRight: token("metrics.inset"),
-            paddingTop: token("metrics.pill_inset"),
-            paddingBottom: token("metrics.pill_inset"),
-          }}
-        >
-          Double-click the model in the viewer to pick a part, then drag it with
-          the handles.
-        </text>
-      )}
+      ) : null}
+      {rows
+        .filter((row) => !row.hidden)
+        .map((row) => (
+          <Property key={row.id} row={row} session={session} partTransform />
+        ))}
     </>
   );
 }
@@ -4065,7 +3682,7 @@ export function InspectorPanel({
                   />,
                 ])}
                 {section.parts ? (
-                  <PartsTree
+                  <SelectedPart
                     key={section.parts.layer}
                     parts={section.parts}
                     rows={section.rows}

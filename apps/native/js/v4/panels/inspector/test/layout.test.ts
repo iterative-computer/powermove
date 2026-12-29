@@ -88,8 +88,8 @@ test("a value whose marks another has too keeps its name", () => {
   expect(read(lines)).toEqual([
     "=position",
     "=target",
-    "=rotation3d",
     "=orientation",
+    "=rotation3d",
   ]);
   expect(names(arrange(transform.rows))).toEqual(["Scale"]);
 });

@@ -724,6 +724,8 @@ export type SlotName =
   | "agent.bottom"
   | "easing.top"
   | "easing.bottom"
+  | "outliner.top"
+  | "outliner.bottom"
   | "color.top"
   | "color.bottom"
   | "export.top"

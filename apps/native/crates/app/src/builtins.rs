@@ -913,6 +913,7 @@ impl Controller {
             if let Some(style) = &window_timeline.track_headers {
             window.insert("trackHeaders".into(), json!(style));
         }
+        runtime.show_interface_timeline(!window_timeline.is_empty());
         if !window.is_empty() {
             runtime.set_window_timeline_chrome(&Value::Object(window));
         }
@@ -2548,10 +2549,10 @@ impl Controller {
         for ticket in [
             runtime.publish_finished_checks(),
             runtime.publish_speech_changes(),
-            runtime.publish_part_groups(),
         ]
         .into_iter()
         .flatten()
+        .chain(runtime.publish_part_groups())
         .flatten()
         {
             cx.spawn(async move |this, cx| {
@@ -3052,7 +3053,7 @@ impl Controller {
             });
             // Side panels' bodies scroll (`panel_body`): the panel grows
             // with its content. These panels size to their slot and own their scroll.
-            if !matches!(id, "viewer" | "timeline" | "agent") {
+            if !matches!(id, "viewer" | "timeline" | "agent" | "outliner") {
                 view.update(cx, |v, _| v.grows = true);
             }
             if !BUILTIN_PANELS.iter().any(|panel| panel.id == id) {
@@ -3156,7 +3157,7 @@ impl Controller {
         }
         // The panel that has the whole window draws no header above its body.
         let whole_window = self.host.borrow().window_panel.borrow().as_deref() == Some(id);
-        let fixed = matches!(id, "viewer" | "timeline" | "agent");
+        let fixed = matches!(id, "viewer" | "timeline" | "agent" | "outliner");
         let fills = fixed || whole_window || view.read(cx).holds_picture();
         if !fixed && !BUILTIN_PANELS.iter().any(|panel| panel.id == id) {
             view.update(cx, |v, cx| {
@@ -3196,11 +3197,13 @@ impl Controller {
                     slots.extend(self.slot_elements("agent.toolbar", &t, window, cx));
                     slots
                 }
+                "outliner" => self.slot_elements("outliner.top", &t, window, cx),
                 _ => vec![],
             };
             let bottom_slot = match id {
                 "timeline" => self.slot_elements("timeline.footer", &t, window, cx),
                 "agent" if !self.builtins.agent_docked => self.slot_elements("agent.bottom", &t, window, cx),
+                "outliner" => self.slot_elements("outliner.bottom", &t, window, cx),
                 _ => vec![],
             };
             return Some(
@@ -4878,6 +4881,15 @@ impl Controller {
                     }
                     Ok(Value::Null)
                 }
+                "list.show" => {
+                    if let (Some(list), Some(index)) =
+                        (request.input["list"].as_str(), request.input["index"].as_u64())
+                        && let Some(view) = self.builtins.views.get(&request.panel)
+                    {
+                        view.update(cx, |v, cx| v.show_row(list, index as usize, cx));
+                    }
+                    Ok(Value::Null)
+                }
                 "focus" => {
                     if let Some(id) = request.input.as_str()
                         && let Some(view) = self.builtins.views.get(&request.panel)
@@ -6222,6 +6234,7 @@ impl Controller {
             if let Some(style) = &next_timeline_chrome.track_headers {
                 window.insert("trackHeaders".into(), json!(style));
             }
+            runtime.show_interface_timeline(!next_timeline_chrome.is_empty());
             runtime.set_window_timeline_chrome(&Value::Object(window));
         }
         self.builtins.timeline_chrome = next_timeline_chrome;
@@ -7797,6 +7810,7 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
             .filter(|v| v.is_finite())
             .map(|v| if round { v.round() } else { v }.clamp(low, high))
     };
+    let own_ruler = t.metrics.ruler;
     let m = &mut t.metrics;
     for (target, value) in [
         (&mut m.track_row, field("rowHeight", 22., 48., true)),
@@ -7867,8 +7881,15 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
         std::mem::swap(&mut t.colors.panel, &mut t.colors.panel_secondary);
     }
     // Column headers share the ruler's band (the outline's 20-point strip):
-    // the ruler grows by that so the rows stay level with their names.
-    t.metrics.ruler += column_header_band(&chrome);
+    // the ruler grows by that so the rows stay level with their names. In the
+    // editor's look a height saved for the taller ruler before it holds the
+    // strip already.
+    let band = column_header_band(&chrome);
+    if t.compact_timeline_ruler() {
+        t.metrics.ruler = t.metrics.ruler.max(own_ruler + band);
+    } else {
+        t.metrics.ruler += band;
+    }
     t
 }
 

@@ -144,6 +144,11 @@ panel_test!(
     "fxbrowser",
     "Effects"
 );
+panel_test!(
+    outliner_mounts_binds_updates_and_exposes_ax,
+    "outliner",
+    "Outliner"
+);
 panel_test!(agent_mounts_binds_updates_and_exposes_ax, "agent", "Agent");
 panel_test!(
     settings_mounts_binds_updates_and_exposes_ax,
@@ -176,6 +181,16 @@ fn timeline_chrome_follows_the_workspace_and_the_theme_surface() {
         t.metrics.clip_radius, 5.,
         "main's clip bars cap the corner at 5"
     );
+    // The editor's own look keeps the names of the columns in the ruler: a
+    // height saved before they stood there holds them, and none is added.
+    let editor = Tokens::editor(Scheme::Dark, Accessibility::default());
+    let ruler = |height: f32| {
+        let ws = format!(r#"{{"chrome":{{"timeline":{{"rulerHeight":{height},"showColumnHeaders":true,"columns":[]}}}}}}"#);
+        crate::builtins::timeline_chrome(editor.clone(), &pm_model::json::parse(&ws).unwrap()).metrics.ruler
+    };
+    let own = editor.metrics.ruler;
+    assert!(editor.compact_timeline_ruler());
+    assert_eq!((ruler(own), ruler(42.)), (own + 20., own + 20.));
     // v1's written default gives way to the native column; another width is kept.
     let gutter = |w: f64| {
         let ws = pm_model::json::parse(&format!(

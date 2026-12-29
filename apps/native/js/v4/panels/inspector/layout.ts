@@ -359,6 +359,7 @@ export function compose(sections: Section[], type = "", align = 0): Part[] {
       rows.take("position"),
       rows.take("target"),
       scale,
+      rows.take("orientation"),
       rows.take("rotation"),
       rows.take("rotation3d"),
       ...(spatial ? [opacity] : []),

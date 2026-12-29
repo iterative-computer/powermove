@@ -311,6 +311,8 @@ pub struct NodeView {
     pub segment: bool,
     /// What the value is (an axis letter, a glyph), inside its well.
     pub prefix: Option<FieldPrefix>,
+    /// `metadata.slim`: one of three wells on a line, in the small size.
+    pub slim: bool,
     /// A text field for source text (`metadata.code`): the fixed-width
     /// face, no spelling or substitutions.
     pub code: bool,
@@ -603,6 +605,8 @@ pub struct NumberFacts {
     pub min: f64,
     pub max: f64,
     pub precision: Option<u32>,
+    /// The most characters its well shows: decimals give way to them.
+    pub chars: Option<usize>,
 }
 pub struct Prepared {
     pub panel: PanelSpec,
@@ -653,6 +657,10 @@ impl NumberFacts {
             places = places.max(((-value.abs().log10()).ceil() as usize + 1).min(6));
         }
         let mut text = format!("{value:.places$}");
+        while places > 0 && self.chars.is_some_and(|most| text.len() > most) {
+            places -= 1;
+            text = format!("{value:.places$}");
+        }
         if places > 0 && text.contains('.') {
             text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
         }
@@ -1641,6 +1649,7 @@ fn compile(
             .h(px(t.metrics.field))
             .min_h(px(t.metrics.field));
     }
+    let slim = slim(node);
     let prefix = node
         .props
         .get("metadata")
@@ -1654,7 +1663,7 @@ fn compile(
                 .or_else(|| named("symbol").map(FieldPrefix::Symbol))
         });
     if prefix.is_some() {
-        compiled.sheet = compiled.sheet.relative().pl(px(t.metrics.field));
+        compiled.sheet = compiled.sheet.relative().pl(px(FieldPrefix::lead(t, slim)));
     }
     let in_row = node
         .parent
@@ -1674,6 +1683,7 @@ fn compile(
                 .is_some_and(|c| c.props.get("data-pm-slot").and_then(Value::as_str) == Some(name))
         })
     };
+    let aside = t.metrics.symbol_inline + t.space.hair;
     // Layer, section, property: one tree step per level. Give the old
     // index gutter to the label while keeping the axis fields aligned.
     let hang = (t.metrics.hit - t.metrics.symbol_inline) / 2.;
@@ -1726,6 +1736,17 @@ fn compile(
         }
         // An icon at the end of a line of names, as tall as the names are: its
         // own press area reaches past them, so the line keeps its height.
+        // An icon after a property's name. It is drawn in the room the name
+        // leaves; its press area reaches a little past that.
+        Some("aside") if in_row => {
+            compiled.sheet = compiled
+                .sheet
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .w(px(aside));
+        }
         Some("names-action") => {
             compiled.sheet = compiled
                 .sheet
@@ -1742,7 +1763,9 @@ fn compile(
             if t.carbon() {
                 compiled.sheet = compiled.sheet.text_color(rgb(0xc4c1c0));
             }
-            let property = node.parent.and_then(|p| surface.node(p))
+            let row = node.parent.and_then(|p| surface.node(p));
+            let beside = row.is_some_and(|row| has_slot(row, "aside"));
+            let property = row
                 .and_then(|row| row.props.get("metadata"))
                 .is_some_and(|m| m["propertyFields"] == true);
             let column = if property {
@@ -1756,7 +1779,7 @@ fn compile(
                 let base = t.metrics.gap + t.metrics.kind_badge + 2. * t.metrics.timeline_indent;
                 (t.metrics.label_column + base - left).max(column)
             } else {
-                column
+                column - if beside { aside } else { 0. }
             };
             compiled.sheet = compiled
                 .sheet
@@ -1764,7 +1787,7 @@ fn compile(
                 .flex_shrink(1.)
                 .w(px(width))
                 .min_w(px(t.metrics.hit))
-                .pr(px(if property { t.space.hair } else { t.metrics.gap }));
+                .pr(px(if beside { 0. } else if property { t.space.hair } else { t.metrics.gap }));
         }
         Some("label") => compiled.sheet = compiled.sheet.flex_1(),
         Some("value") => {
@@ -2007,6 +2030,7 @@ fn compile(
         still: kit_flag(node, "still"),
         segment: in_cell,
         prefix,
+        slim,
         code: meta.and_then(|m| m.get("code")) == Some(&Value::Bool(true)),
         sheet_body: slot == Some("body"),
         hover_group: meta.and_then(|m| m.get("hoverGroup")) == Some(&Value::Bool(true)) || hover_waits,
@@ -2239,6 +2263,10 @@ fn compile(
             // Split wells (Position X | Y) keep their values whole: the pair's
             // units give way when any value and unit would not fit (the row names it).
             .filter(|u| {
+                if slim {
+                    let value = node.props.get("value").and_then(Value::as_f64).unwrap_or(0.);
+                    return number_facts(node).text(value).chars().count() + u.chars().count() <= SLIM_CHARS;
+                }
                 let Some(slot) = node.parent.and_then(|p| surface.node(p)).filter(|slot| {
                     slot.props.get("data-pm-slot").and_then(Value::as_str) == Some("value")
                 }) else {
@@ -2305,7 +2333,13 @@ pub(crate) fn number_facts(node: &Node) -> NumberFacts {
             .get("precision")
             .and_then(Value::as_u64)
             .map(|n| n.min(9) as u32),
+        chars: slim(node).then_some(SLIM_CHARS),
     }
+}
+/// Characters a third of the property fields shows, unit included.
+const SLIM_CHARS: usize = 6;
+fn slim(node: &Node) -> bool {
+    node.props.get("metadata").and_then(|m| m.get("slim")) == Some(&Value::Bool(true))
 }
 /// A list of numbers (a grouped control's values); anything else is none.
 fn numbers(value: Option<&Value>) -> Vec<f64> {
@@ -2821,7 +2855,14 @@ mod tests {
             min: f64::NEG_INFINITY,
             max: f64::INFINITY,
             precision,
+            chars: None,
         };
+        // A third of a line has room for six: its decimals give way.
+        let slim = NumberFacts { chars: Some(6), ..n(1., Some(2)) };
+        assert_eq!(slim.text(463.27), "463.27");
+        assert_eq!(slim.text(1463.27), "1463.3");
+        assert_eq!(slim.text(-1463.27), "-1463");
+        assert_eq!(slim.text(1234567.), "1234567");
         assert_eq!(n(0.01, None).text(0.002), "0.002");
         assert_eq!(n(0.01, None).text(0.0025), "0.0025");
         assert_eq!(n(0.01, None).text(0.06), "0.06");
@@ -2897,6 +2938,7 @@ mod tests {
             min: f64::MIN,
             max: f64::MAX,
             precision,
+            chars: None,
         };
         assert_eq!(facts(1., None).text(1370.272623), "1370");
         assert_eq!(facts(1., None).text(4.26), "4.3");

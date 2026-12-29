@@ -1363,7 +1363,7 @@ fn render(
             .px(px(m.gap))
             .when_some(mark, |d, mark| {
                 d.pl(px(m.field))
-                    .child(mark.element(&t, window))
+                    .child(mark.element(&t, false, window))
                     .tooltip(pm_shell::view::tooltip(&t, label))
             })
             .flex()
