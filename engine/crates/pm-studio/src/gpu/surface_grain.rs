@@ -455,14 +455,23 @@ mod tests {
             let toe = if least < 0.08 { least - 6.25 * least * least } else { 0.04 };
             c.map(|c| c - toe).map(|c| if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1. / 2.4) - 0.055 })
         };
-        // Below the clean picture, and above it.
+        let taken: Vec<_> = (0..(SIZE * SIZE) as usize)
+            .map(|i| {
+                let of = |px: &[f32]| std::array::from_fn(|c| px[i * 4 + c].max(0.) + glow[i * 4 + c]);
+                (glow[i * 4 + 3] >= 1.).then(|| display(of(&raw))[0] - display(of(&clean))[0])
+            })
+            .collect();
+        // Below the clean picture, and above it. What a whole patch lost alike is
+        // no detail, and stays out: see gather() in window.wgsl.
         let mut sides = [[0f32; 2]; 2];
-        for i in (0..(SIZE * SIZE) as usize).filter(|i| glow[i * 4 + 3] >= 1.) {
-            let of = |px: &[f32]| std::array::from_fn(|c| px[i * 4 + c].max(0.) + glow[i * 4 + c]);
-            let (raw, clean) = (display(of(&raw))[0], display(of(&clean))[0]);
-            let side = &mut sides[usize::from(raw > clean)];
-            side[0] += (after[i * 4] as f32 - before[i * 4] as f32) * (raw - clean);
-            side[1] += 255. * (raw - clean) * (raw - clean);
+        let near = |at: usize| at.saturating_sub(7)..(at + 8).min(SIZE as usize);
+        for (i, own) in taken.iter().enumerate().filter_map(|(i, own)| Some((i, (*own)?))) {
+            let (x, y) = (i % SIZE as usize, i / SIZE as usize);
+            let patch: Vec<f32> = near(y).flat_map(|y| near(x).map(move |x| y * SIZE as usize + x)).filter_map(|i| taken[i]).collect();
+            let own = own - patch.iter().sum::<f32>() / patch.len() as f32;
+            let side = &mut sides[usize::from(own > 0.)];
+            side[0] += (after[i * 4] as f32 - before[i * 4] as f32) * own;
+            side[1] += 255. * own * own;
         }
         let kept = sides.map(|s| s[0] / s[1]);
         assert!(kept.iter().all(|share| (0.9..1.1).contains(share)), "{kept:?}");

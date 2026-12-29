@@ -45,8 +45,9 @@ struct Laid { rg: u32, ba: u32, spread: u32, detail: array<u32, 3> }
 // For every TILE x TILE pixels, in the finest detail (x) and the rest (y), what
 // the denoiser took from the luminance, squared: in this frame, in this frame
 // times beside it, the square of that, and beside it. Then how many pixels tell,
-// and how many of them both.
-struct Tile { own: vec2f, agreed: vec2f, spread: vec2f, beside: vec2f, count: vec2f }
+// and how many of them both, and what was taken from all of them, in this frame
+// and beside it.
+struct Tile { own: vec2f, agreed: vec2f, spread: vec2f, beside: vec2f, count: vec2f, level: array<f32, 6> }
 @group(0) @binding(10) var<storage, read_write> tiles: array<Tile>;
 @group(0) @binding(11) var<storage, read_write> around: array<Tile>;
 const LUM = vec3f(0.2126, 0.7152, 0.0722);
@@ -340,7 +341,9 @@ fn compare(@builtin(global_invocation_id) g: vec3u) {
     let own = vec2f(dot(t.fine[0], LUM), dot(t.rest[0], LUM));
     tile.own += own * own;
     tile.count.x += 1.0;
+    for (var c = 0u; c < 3u; c++) { tile.level[c] += t.rest[0][c]; }
     if (t.beside) {
+      for (var c = 0u; c < 3u; c++) { tile.level[c + 3u] += t.rest[1][c]; }
       let beside = vec2f(dot(t.fine[1], LUM), dot(t.rest[1], LUM));
       tile.agreed += own * beside;
       tile.spread += own * beside * own * beside;
@@ -349,6 +352,12 @@ fn compare(@builtin(global_invocation_id) g: vec3u) {
     }
   }
   tiles[g.y * size.x + g.x] = tile;
+}
+
+// What was taken from all of a tile alike: in this frame, or in those beside it.
+fn level_of(t: Tile, side: u32) -> vec3f {
+  let i = side * 3u;
+  return vec3f(t.level[i], t.level[i + 1u], t.level[i + 2u]);
 }
 
 @compute @workgroup_size(8, 8)
@@ -367,11 +376,23 @@ fn gather(@builtin(global_invocation_id) g: vec3u) {
       sum.spread += w * w * there.spread;
       sum.beside += w * there.beside;
       sum.count += w * there.count;
+      for (var c = 0u; c < 6u; c++) { sum.level[c] += w * there.level[c]; }
     }
   }
   sum.own /= max(sum.count.x, 1.0);
   sum.agreed /= max(sum.count.y, 1.0);
   sum.beside /= max(sum.count.y, 1.0);
+  // Where little light finds its way, most rays of every frame miss it, and a few
+  // hit it hard. All frames then agree that it is darker here than the denoiser
+  // has it. That is no detail: detail differs from what is around it.
+  for (var c = 0u; c < 3u; c++) {
+    sum.level[c] /= max(sum.count.x, 1.0);
+    sum.level[c + 3u] /= max(sum.count.y, 1.0);
+  }
+  let level = vec2f(dot(level_of(sum, 0u), LUM), dot(level_of(sum, 1u), LUM));
+  sum.own.y = max(sum.own.y - level.x * level.x, 0.0);
+  sum.agreed.y -= level.x * level.y;
+  sum.beside.y = max(sum.beside.y - level.y * level.y, 0.0);
   // Noise agrees a little too, by chance: the fewer pixels that rests on, the
   // more. Nine of them share the rest of the detail. What is the same in every
   // frame is no chance.
@@ -414,10 +435,11 @@ fn restore(@builtin(global_invocation_id) g: vec3u) {
       near.own += w * there.own;
       near.agreed += w * there.agreed;
       near.beside += w * there.beside;
+      for (var c = 0u; c < 6u; c++) { near.level[c] += w * there.level[c]; }
     }
     let fine = shares(near.own.x, near.agreed.x, near.beside.x, t.beside);
     let rest = shares(near.own.y, near.agreed.y, near.beside.y, t.beside);
-    let back = t.fine[0] * fine.x + t.fine[1] * fine.y + t.rest[0] * rest.x + t.rest[1] * rest.y;
+    let back = t.fine[0] * fine.x + t.fine[1] * fine.y + (t.rest[0] - level_of(near, 0u)) * rest.x + (t.rest[1] - level_of(near, 1u)) * rest.y;
     // Each layer of the scene has a picture of its own, clear where another
     // one shows.
     out = vec4f(clamp(out.xyz + back * out.w, vec3f(0.0), vec3f(out.w)), out.w);

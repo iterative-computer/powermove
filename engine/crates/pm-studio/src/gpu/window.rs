@@ -42,7 +42,7 @@ pub(super) struct Window {
 /// passes, and a tile of the other two.
 const KEPT: u64 = 12;
 const LAID: u64 = 24;
-const TILE_BYTES: u64 = 40;
+const TILE_BYTES: u64 = 64;
 const TILE: u32 = 4;
 
 impl Window {
@@ -474,6 +474,25 @@ mod tests {
         // The mean of the three alone would leave 3.3.
         let (_, left) = shows(&laid(true, &|x, y, salt, _| noise(x, y, salt)));
         assert!(left < 1.2, "{left}");
+    }
+
+    #[test]
+    fn light_that_every_frame_mostly_missed_is_no_detail() {
+        let mut r = Renderer::new(W, H).expect("GPU");
+        let grey = picture(&r, |_, _| 120);
+        // A dim corner: one pixel in two hundred finds the light, another in every
+        // frame, and all the others are darker than the denoiser rightly has them.
+        let guides: [_; 3] = std::array::from_fn(|frame| {
+            guide_with(&r, 0., 5., ONE, |x, y| {
+                let luck = crate::terrain::hash(x + y * W + (frame as u32 + 7) * W * H);
+                if luck % 200 == 0 { 500 } else { -40 - (luck / 200 % 9) as i32 }
+            })
+        });
+        let side = |k: usize| Some((&grey, &guides[k]));
+        let out = r.lay_over((&grey, &guides[1]), [side(0), side(2)], &[], false).unwrap();
+        let out = r.read_picture(&out);
+        let mean = (0..W * H).map(|i| f64::from(out[(i * 4) as usize])).sum::<f64>() / f64::from(W * H);
+        assert!((mean - 120.).abs() < 0.5, "{mean}");
     }
 
     #[test]
