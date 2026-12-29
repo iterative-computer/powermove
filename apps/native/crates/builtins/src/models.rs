@@ -2031,20 +2031,34 @@ impl Backend {
             return Ok(Value::Array(rows));
         }
         if args["type"] == "columnsMenu" {
-            let shown: Vec<&str> = args["columns"].as_array().into_iter().flatten()
-                .filter_map(Value::as_str).collect();
-            let mut rows: Vec<Value> = TIMELINE_COLUMNS.iter().map(|(id, label)| {
-                let on = shown.contains(id);
-                // Turned on, a column takes its usual place among the others.
-                let columns: Vec<&str> = TIMELINE_COLUMNS.iter().map(|(c, _)| *c)
-                    .filter(|c| if c == id { !on } else { shown.contains(c) }).collect();
-                json!({"id": id, "label": label, "checked": on,
-                    "intent": {"type": "columns", "columns": columns}})
-            }).collect();
+            let mut rows = column_rows(args);
             rows.push(Value::Null);
             rows.push(json!({"id": "default", "label": "Default Columns",
                 "intent": {"type": "columns", "columns": null}}));
             return Ok(Value::Array(rows));
+        }
+        if args["type"] == "optionsMenu" {
+            use pm_panel_timeline::{GraphDisplay, TimelineMode};
+            self.native.ensure_timeline()?;
+            let model = &self.native.timeline.as_ref().ok_or("Timeline closed")?.model;
+            let layers = model.mode == TimelineMode::Layers;
+            let graph = model.graph_display != GraphDisplay::DopeSheet;
+            return Ok(json!([
+                {"id": "layers", "label": "Layers", "checked": layers,
+                    "intent": {"type": "mode", "mode": "Layers"}},
+                {"id": "tracks", "label": "Tracks", "checked": !layers,
+                    "intent": {"type": "mode", "mode": "Tracks"}},
+                null,
+                {"id": "columns", "label": "Columns", "children": column_rows(args)},
+                {"id": "graph", "label": "Graph Editor", "checked": graph, "command": "graph",
+                    "intent": {"type": "graph", "shown": !graph}},
+                null,
+                {"id": "snap", "label": "Snap to Keyframes", "checked": !model.track_snap_disabled,
+                    "intent": {"type": "snap"}},
+                null,
+                {"id": "reset", "label": "Reset Timeline Layout",
+                    "intent": {"type": "columns", "columns": null}},
+            ]));
         }
         if args["type"] == "tabContext" {
             let id = args["id"].as_str().ok_or("composition id")?;
@@ -3800,6 +3814,21 @@ const TIMELINE_COLUMNS: [(&str, &str); 14] = [
     ("threeD", "3D Layer"), ("blendMode", "Blending Mode"), ("matte", "Track Matte"),
     ("parent", "Parent"), ("inOut", "In and Out"), ("duration", "Duration"),
 ];
+
+/// A menu's row per column a layer can show, checked while it does
+/// (`args.columns`).
+fn column_rows(args: &Value) -> Vec<Value> {
+    let shown: Vec<&str> = args["columns"].as_array().into_iter().flatten()
+        .filter_map(Value::as_str).collect();
+    TIMELINE_COLUMNS.iter().map(|(id, label)| {
+        let on = shown.contains(id);
+        // Turned on, a column takes its usual place among the others.
+        let columns: Vec<&str> = TIMELINE_COLUMNS.iter().map(|(c, _)| *c)
+            .filter(|c| if c == id { !on } else { shown.contains(c) }).collect();
+        json!({"id": id, "label": label, "checked": on,
+            "intent": {"type": "columns", "columns": columns}})
+    }).collect()
+}
 
 /// `workspace.chrome.timeline.showLayerNumbers` (v1–3 and v4
 /// `timeline.chrome`): the timeline's layer numbers stand in its rows only

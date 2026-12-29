@@ -62,6 +62,7 @@ Left to right; leading inset `m.inset`, items separated by `m.gap`.
 | Mode control | GPUI segmented control (README §2 tab group recipe), labels `Layers` · `Tracks`, `t.minimum` `t.medium_weight`. Tooltips `Use layer timeline (After Effects)` / `Use track timeline (Premiere)`. |
 | View control | GPUI segmented control, three icon segments at `m.symbol_inline`: Dope Sheet (`chart.bar.doc.horizontal`), Dope Sheet and Graph (`rectangle.split.1x2`), Graph Editor (custom `bezier` symbol). Selected segment per README; **not** an accent fill (v1.2.0 filled the active view in accent — dropped, accent is a mark). Tooltips `Dope Sheet`, `Dope Sheet and Graph`, `Graph Editor (⇧F3)`. |
 | Graph options | borderless icon button `ellipsis.circle`, shown only when view ≠ Dope Sheet. Opens an `NSMenu`: `Value Graph` ✓ / `Speed Graph` ✓ (radio), separator, `Merge Selected Curves` ✓ (disabled with < 2 curves), `Fit Selected Curves` (disabled with no graph). Tooltip `Graph Options`. |
+| Timeline options | borderless icon button `ellipsis`, last in the bar. Opens an `NSMenu` at the button: `Layers` / `Tracks` (radio), separator, `Columns` ▸ (a check per column), `Graph Editor` ✓, separator, `Snap to Keyframes` ✓, separator, `Reset Timeline Layout`. |
 | Trailing inset | README §2 trailing rule |
 
 Play and current time start at the header's content inset in Layers and Tracks.

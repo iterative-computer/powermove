@@ -624,7 +624,7 @@ impl Properties {
                 }
             }
             if !content.is_empty() && !vector_shape {
-                let mut section = json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(false),"rows":content});
+                let mut section = json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(kind == "text"),"rows":content});
                 // The picture placed in the frame, beside the box it fills
                 // (Layer ▸ Transform's three).
                 if matches!(kind, "image" | "video" | "precomp") {
@@ -1513,7 +1513,7 @@ impl Properties {
                 }
             }
             sections.push(
-                json!({"id":"composition","title":"Composition","collapsed":false,"rows":rows}),
+                json!({"id":"composition","title":"Composition","collapsed":self.collapsed.get("composition").copied().unwrap_or(false),"rows":rows}),
             );
             if let Some(section) = self.scene_section(model)? {
                 sections.push(section);
@@ -1544,6 +1544,13 @@ impl Properties {
             })
             .collect();
         let mut snapshot = json!({"target":target,"sections":sections,"playing":playing,"time":time});
+        // The parts the panel cuts out of a section fold on their own.
+        let folds: serde_json::Map<String, Value> = self.collapsed.iter()
+            .filter_map(|(id, folded)| Some((id.strip_prefix("part:")?.to_owned(), json!(folded))))
+            .collect();
+        if !folds.is_empty() {
+            snapshot["folds"] = folds.into();
+        }
         if let Some(items) = self.vector_picker.take() {
             snapshot["vectorPicker"] = json!(items);
         }
@@ -4407,6 +4414,9 @@ impl Properties {
             self.fonts.clear();
             return Ok(None);
         }
+        if intent["type"] == "section-action" && intent["action"] == "reset-transform" {
+            return model.reset_transform(caller, time).map(Some).map_err(|e| e.to_string());
+        }
         if intent["type"] == "section-action" && intent["action"] == "release-precomp" {
             let layer_id = model.primary().ok_or("No selected layer")?.to_owned();
             return Ok(Some(Request::new(
@@ -5224,6 +5234,39 @@ mod layer_drag_profile {
         fixture::report(["Inspector sync", "Properties snapshot"], &samples);
         fixture::assert_budget(&samples, [0, 1]);
     }
+}
+
+/// Compare the evaluated pivot with the same local bounds used by SetAnchor.
+/// A custom pivot or mixed selection doesn't occupy any one grid cell.
+pub fn anchor_preset(
+    q: &mut pm_kernel::QueryContext,
+    layers: &[String],
+    time: f64,
+) -> Result<Option<[u8; 2]>, pm_kernel::QueryError> {
+    fn axis(value: f64, start: f64, end: f64) -> Option<u8> {
+        [(1, (start + end) / 2.), (0, start), (2, end)]
+            .into_iter()
+            .find_map(|(index, v)| ((value - v).abs() < 1e-5).then_some(index))
+    }
+    let mut shared = None;
+    for layer in layers {
+        let Some(b) = q.bounds_with_boxes(None, layer, time)? else {
+            return Ok(None);
+        };
+        let x = q.evaluate(None, layer, "anchor.x", time)?.as_f64();
+        let y = q.evaluate(None, layer, "anchor.y", time)?.as_f64();
+        let (Some(x), Some(y)) = (
+            x.and_then(|v| axis(v, b.x0, b.x1)),
+            y.and_then(|v| axis(v, b.y0, b.y1)),
+        ) else {
+            return Ok(None);
+        };
+        if shared.is_some_and(|previous| previous != [x, y]) {
+            return Ok(None);
+        }
+        shared = Some([x, y]);
+    }
+    Ok(shared)
 }
 
 #[cfg(test)]

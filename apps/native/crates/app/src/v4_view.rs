@@ -78,8 +78,7 @@ pub struct Outline {
     scroll_y: Cell<f32>,
     recorded_scroll_y: Cell<f32>,
     pub column: Cell<f32>,
-    /// The band the change bar docks in over the bottom bar: the rows stop
-    /// above it, as the tracks do.
+    /// Bottom inset shared with the native track viewport.
     dock: Cell<f32>,
     handle: ScrollHandle,
     rows: Cell<(usize, usize)>,
@@ -212,12 +211,15 @@ impl Outline {
         }
         false
     }
-    /// The chevron of a layer or of one of its groups, by its semantic id.
     fn toggle_disclosure(&self, id: &str, cx: &mut App) -> bool {
         use pm_panel_timeline::{RowId, v4::parse_row};
+
         let Some((kind, key)) = id.strip_prefix("timeline:").and_then(|s| s.split_once(':')) else {
             return false;
         };
+        if !matches!(kind, "disclosure" | "text" | "animator" | "transform" | "section") {
+            return false;
+        }
         let Ok(row) = parse_row(key) else { return false };
         if !matches!((kind, &row),
             ("disclosure", RowId::Layer(_)) | ("text", RowId::Text(_))
@@ -376,7 +378,7 @@ impl Outline {
         }
         stepped
     }
-    /// The change bar's band over the bottom bar (0 when none docks there).
+    /// Total height of the footer and any docked change bar.
     pub fn set_dock(&self, dock: f32, cx: &mut App) {
         if self.dock.replace(dock) == dock {
             return;
@@ -477,6 +479,8 @@ struct ScrubDrag {
     number: crate::v4_compile::NumberFacts,
     motion: pm_surface::kit::NumericMotion,
     pub(super) infinite: crate::infinite_drag::InfiniteDrag,
+    /// A bar field's well: the value is where the pointer stands in it.
+    bar: Option<Bounds<Pixels>>,
     binding: Option<SharedString>,
     active: bool,
     grade: Option<grade::GradeDrag>,
@@ -594,6 +598,8 @@ pub struct SurfaceView {
     natives: Natives,
     fields: BTreeMap<Id, Entity<TextField>>,
     colour: Option<(Id, Entity<crate::colour_picker::Picker>, Subscription)>,
+    /// The slider being pulled: its steps are one edit, open until released.
+    slide: Option<Id>,
     /// Last painted window bounds of the open colour picker popover, re-asserted
     /// in `keep_native_slots` so cached panel replays never let underlying
     /// AppKit controls (like Timeline's `Layers | Tracks` switch) bleed through.
@@ -719,6 +725,8 @@ pub struct SurfaceView {
     /// A text layer whose Properties text to focus once its row shows
     /// (`inspector.focusText`), until the moment passes.
     focus_text: Option<(String, std::time::Instant)>,
+    /// That request already opened the closed section its row is in.
+    focus_text_opened: bool,
     /// The field the panel last asked to take the keyboard (`focusRequest`).
     focus_requested: Option<String>,
     /// A semantic id to scroll into view once a publication has it.
@@ -900,6 +908,7 @@ impl SurfaceView {
             fields: BTreeMap::new(),
             glass_pills: BTreeMap::new(),
             colour: None,
+            slide: None,
             colour_bounds: Rc::new(Cell::new(None)),
             controls: BTreeMap::new(),
             control_kinds: BTreeMap::new(),
@@ -981,6 +990,7 @@ impl SurfaceView {
             received: None,
             outline_waiting: None,
             focus_text: None,
+            focus_text_opened: false,
             focus_requested: None,
             reveal: None,
             installed: None,
@@ -1777,6 +1787,11 @@ impl SurfaceView {
         self.natives.set_cover(&self.colour_bounds, None, cx);
             if self.scrub_busy || self.scrub_gesture.is_some() || !self.scrub_ops.is_empty() {self.scrub_ops.push_back(ScrubOp::Finish(false));self.scrub_pump(cx);}
         }
+        if self.slide.is_some_and(|id| !live(&id) || self.leases.get(&id) != prepared.node(id).map(|n| &n.binding)) {
+            self.slide = None;
+            self.scrub_ops.push_back(ScrubOp::Finish(true));
+            self.scrub_pump(cx);
+        }
 
         self.controls.retain(|id, _| live_visible(id));
         self.control_kinds.retain(|id, _| live_visible(id));
@@ -2246,6 +2261,11 @@ impl SurfaceView {
         );
         let disabled = view.disabled;
         let control = cx.new(|cx| {
+            let caption = tokens.aqua()
+                && matches!(kind, crate::v4_control::Kind::Popup)
+                && node.props.get("id").and_then(Value::as_str).is_some_and(|id| {
+                    matches!(id, "viewer.zoom" | "viewer.quality" | "viewer.channels")
+                });
             let mut control = crate::v4_control::NativeControl::new(
                 crate::v4_control::ControlSpec {
                     kind,
@@ -2264,8 +2284,9 @@ impl SurfaceView {
                         Some("inline" | "quiet" | "pulldown")
                     ) && matches!(kind, crate::v4_control::Kind::Popup),
                     well: view.well,
-                    quiet: crate::v4_compile::variant(node) == Some("quiet"),
-                    pull: crate::v4_compile::variant(node) == Some("pulldown"),
+                    // The viewer's header menus: quiet words and one chevron.
+                    quiet: crate::v4_compile::variant(node) == Some("quiet") || caption,
+                    pull: crate::v4_compile::variant(node) == Some("pulldown") || caption,
                     tint: None,
                     symbol: None,
                     // Every segmented control is the kit's one: the system's
@@ -2282,6 +2303,10 @@ impl SurfaceView {
             control.set_tab_index(view.tab_index.unwrap_or(0));
             if resolved.has_override {
                 control.apply_resolved_style(&resolved, &tokens);
+            }
+            // Bound to a property, it changes the picture as it is pulled.
+            if lease.is_some() && !node.listeners.contains_key("change") {
+                control.live_slider();
             }
             control
         });
@@ -2306,6 +2331,8 @@ impl SurfaceView {
                     if let Some(segment) = segment {
                         v.send(segment, "click", EventDetail::default(), cx);
                     }
+                } else if matches!(kind, crate::v4_control::Kind::Slider) && value.is_object() {
+                    v.slide(id, value, cx);
                 } else if matches!(kind, crate::v4_control::Kind::Search) {
                     // The text as it is typed and the keys that leave the
                     // field, as a text field reports them.
@@ -2452,6 +2479,7 @@ impl SurfaceView {
                 f.set_bare(field_bare);
                 f.set_segment(view.segment);
                 f.set_prefix(view.prefix.clone());
+                f.set_level(view.level);
                 f.set_placeholder(&placeholder);
                 f.set_unit(unit);
                 let epoch_advanced = composer_epoch
@@ -2518,6 +2546,7 @@ impl SurfaceView {
             field.set_bare(field_bare);
             field.set_segment(view.segment);
             field.set_prefix(view.prefix.clone());
+            field.set_level(view.level);
             field.set_inline_name(node.props.get("metadata").and_then(|m| m.get("inlineRename")) == Some(&Value::Bool(true)));
             if view.code {
                 field.set_code(pm_design::MONO_FONT);
@@ -3146,6 +3175,7 @@ impl SurfaceView {
     /// at most) for the text row bound to exactly that layer, never another's.
     pub fn focus_text(&mut self, layer: String, cx: &mut Context<Self>) {
         self.focus_text = Some((layer, std::time::Instant::now()));
+        self.focus_text_opened = false;
         self.try_focus_text(cx);
         self.take_ready(cx);
     }
@@ -3231,10 +3261,42 @@ impl SurfaceView {
             .focus_text_row()
             .and_then(|id| self.fields.get(&id).cloned())
         else {
+            self.open_text_section(cx);
             return;
         };
         self.focus_text = None;
         field.update(cx, |f, cx| f.begin_editing_selecting_all(cx));
+    }
+    /// A text layer's own section starts closed: opens it, once, when the panel
+    /// shows the layer `focus_text` asked for, so its row can come.
+    fn open_text_section(&mut self, cx: &mut Context<Self>) {
+        let Some((layer, _)) = self.focus_text.as_ref().filter(|_| !self.focus_text_opened) else {
+            return;
+        };
+        let shows = self.prepared.nodes.values().any(|n| {
+            n.binding.as_ref().is_some_and(|binding| {
+                self.runtime
+                    .bound_layers(&self.publication.panel, binding)
+                    .is_some_and(|bound| *bound == [layer.clone()])
+            })
+        });
+        let surface = &self.publication.surface;
+        let Some(&section) = self.prepared.semantics.get("section:content").filter(|_| shows) else {
+            return;
+        };
+        let mut queue = vec![section];
+        while let Some(id) = queue.pop() {
+            let Some(node) = surface.node(id) else { continue };
+            match node.props.get("aria-expanded").and_then(Value::as_bool) {
+                Some(false) => {
+                    self.focus_text_opened = true;
+                    self.send(id, "click", EventDetail::default(), cx);
+                    return;
+                }
+                Some(true) => return,
+                None => queue.extend(node.children.iter().rev().copied()),
+            }
+        }
     }
     /// The Properties text row bound to exactly the layer `focus_text` asked for.
     pub(crate) fn focus_text_row(&self) -> Option<Id> {
@@ -3726,6 +3788,37 @@ impl SurfaceView {
             let ticket = self.runtime.write(&self.publication.panel, binding, value);
             self.run(ticket, cx);
         }
+    }
+    /// A step of a slider's pull (`NativeControl::live_slider`): the whole
+    /// pull is one edit, taken back when it is cancelled.
+    pub(crate) fn slide(&mut self, id: Id, step: &Value, cx: &mut Context<Self>) {
+        let Some(binding) = self.publication.surface.node(id)
+            .and_then(|n| n.props.get("binding"))
+            .and_then(Value::as_str)
+            .map(SharedString::from)
+        else {
+            return;
+        };
+        let kept = !step["drag"].is_null();
+        if self.slide.is_none() {
+            if !kept {
+                return;
+            }
+            self.slide = Some(id);
+            let name = self.undo_name(id);
+            self.scrub_ops.push_back(ScrubOp::Begin(name));
+        }
+        if kept {
+            self.scrub_ops.push_back(ScrubOp::Value(binding, step["drag"].clone()));
+        }
+        if step["end"] == true {
+            while !kept && matches!(self.scrub_ops.back(), Some(ScrubOp::Value(..))) {
+                self.scrub_ops.pop_back();
+            }
+            self.scrub_ops.push_back(ScrubOp::Finish(kept));
+            self.slide = None;
+        }
+        self.scrub_pump(cx);
     }
     fn open_colour(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
         if self.colour.is_some() || self.scrub.is_some() || self.scrub_busy {
@@ -4353,10 +4446,12 @@ impl SurfaceView {
         if let Some(value) = self.scrub_readout(id) {
             number.value = value;
         }
+        let bar = node.level.and_then(|_| self.anchor_bounds(id));
         // A press must not focus (and so open) the text field before a drag decides.
         window.prevent_default();
         self.scrub = Some(ScrubDrag {
             id,
+            bar,
             semantic: node.semantic.clone(),
             start: event.position,
             number,
@@ -4414,12 +4509,15 @@ impl SurfaceView {
                 (n.min, n.max),
             )
         };
-        let Some(value) = sampled else {
+        let Some(mut value) = sampled else {
             return;
         };
+        if let Some(bar) = drag.bar {
+            value = bar_value(bar, x, n);
+        }
         let began = !drag.active;
         drag.active = true;
-        if began {
+        if began && drag.bar.is_none() {
             drag.infinite.engage();
         }
         let id = drag.id;
@@ -4716,6 +4814,7 @@ impl SurfaceView {
                     && v.scrub.is_none()
                     && v.wheel_scrub.is_none()
                     && v.colour.is_none()
+                    && v.slide.is_none()
                 {
                     if v.scrub_gesture.is_some() {
                         // Never drop a live kernel gesture without committing it,
@@ -5557,7 +5656,7 @@ impl SurfaceView {
                     .h(px(t.metrics.field))
                     .rounded(px(t.metrics.inner_radius))
                     .when(!node.segment, |d| {
-                        d.bg(crate::v4_compile::well(t)).shadow(pm_shell::kit::well_edge(t))
+                        d.bg(pm_shell::kit::well_fill(t)).shadow(pm_shell::kit::well_edge(t))
                     })
                     .overflow_hidden()
             } else if node.segment && node.component == Some(Component::Checkbox) {
@@ -5572,8 +5671,14 @@ impl SurfaceView {
                 // A segmented control its panel lets grow fills its row.
                 div().w_full()
             } else if control.read(cx).is_search() {
-                // A search field takes the room its row has.
-                div().flex_1().min_w(px(0.))
+                // A search field takes the room its row has. The editor's is
+                // the well its other fields stand in, not AppKit's capsule.
+                div().flex_1().min_w(px(0.)).when(t.aqua(), |d| {
+                    let fill = if t.carbon() { rgb(0x171413) } else { rgb(t.colors.panel) };
+                    d.rounded(px(t.metrics.inner_radius))
+                        .bg(fill)
+                        .shadow(pm_shell::kit::well_edge(t))
+                })
             } else if shrinks {
                 div()
                     .flex_basis(px(width))
@@ -5868,6 +5973,9 @@ impl SurfaceView {
             } else if node.scroll_x && !node.scroll_y {
                 // Sideways only (a reply's table): as tall as its content.
                 element.flex_none()
+            } else if node.style.flex_grow == Some(0.) && node.semantic.as_deref() == Some("timeline:tabs") {
+                // As wide as what it holds (the viewer's open compositions).
+                element.flex_grow(0.).flex_shrink(1.)
             } else if node.style.max_size.height.is_some() {
                 element.flex_grow(1.).flex_shrink(1.)
             } else if self.grows {
@@ -6372,7 +6480,9 @@ impl SurfaceView {
         }
         if let Some(drawing) = self.grade_canvas(id, &node.kit, node.disabled) {
             element = element.relative().child(drawing);
-            if let Some(h) = self.grade_height(id, &node.kit) {
+            // An easing curve its panel gave a height keeps it.
+            let own = matches!(node.kit, Kit::Ease { .. }) && node.style.size.height.is_some();
+            if let Some(h) = self.grade_height(id, &node.kit).filter(|_| !own) {
                 element = element.h(px(h));
             }
             // A thumbnail is a drawing: its press goes to what holds it.
@@ -7706,6 +7816,10 @@ impl SurfaceView {
                 .inset_0(),
             );
         }
+        if let Some(((min, max), number)) = node.level.zip(node.number) {
+            let shown = self.scrub_readout(node.id).unwrap_or(number.value);
+            element = element.child(pm_shell::kit::level_bar(t, ((shown - min) / (max - min)) as f32));
+        }
         if let Some(prefix) = &node.prefix {
             element = element.child(prefix.element(t, window));
         }
@@ -7990,6 +8104,10 @@ impl SurfaceView {
         }
         if let Some(text) = &node.text {
             if node.component == Some(Component::PopUpButton) {
+                // The viewer's: words in its header, no well around them.
+                let inline = t.aqua() && node.semantic.as_deref().is_some_and(|id| {
+                    matches!(id, "viewer.zoom" | "viewer.quality" | "viewer.channels")
+                });
                 let chevron_color = if node.disabled {
                     node.control_style
                         .as_ref()
@@ -8001,7 +8119,7 @@ impl SurfaceView {
                         .as_ref()
                         .filter(|cs| cs.has_override)
                         .and_then(|cs| cs.muted_text_color.or(cs.text_color))
-                        .unwrap_or(t.colors.text)
+                        .unwrap_or(if inline { t.colors.muted } else { t.colors.text })
                 };
                 // Native slots return before decoration. This is the kit's
                 // real non-AppKit rendering, using the same published title.
@@ -8010,12 +8128,14 @@ impl SurfaceView {
                     .child(div().flex_1().min_w(px(0.)).truncate().child(text.clone()))
                     .child(pm_shell::symbol::symbol(
                         // As AppKit draws it in the pop-ups beside this one.
-                        "chevron.up.chevron.down",
+                        if inline { "chevron.down" } else { "chevron.up.chevron.down" },
                         t.metrics.symbol_inline,
                         pm_shell::symbol::Weight::Medium,
                         chevron_color,
                         window,
                     ));
+            } else if node.recipe_italic {
+                element = element.child(div().italic().child(text.clone()));
             } else {
                 element = element.child(self.plain_or_quote_text(node.id, text));
             }
@@ -8041,12 +8161,17 @@ impl SurfaceView {
         }
         if let Some(number) = node.number.filter(|_| self.draws_number(node)) {
             let shown = self.scrub_readout(node.id).unwrap_or(number.value);
+            if t.aqua() {
+                element = element
+                    .font_family(pm_design::VALUE_FONT)
+                    .font_weight(FontWeight::NORMAL);
+            }
             element = element.child(number.text(shown));
             if let Some(unit) = &node.unit {
                 element = element.child(
                     div()
                         .ml(px(pm_shell::text::unit_gap(unit, t.space.hair)))
-                        .text_color(rgb(t.colors.muted))
+                        .when(!t.aqua(), |d| d.text_color(rgb(t.colors.muted)))
                         .child(unit.clone()),
                 );
             }
@@ -8099,6 +8224,15 @@ impl SurfaceView {
                 },
             )
             .child(field.clone())
+            // Where a pull along a bar field is measured.
+            .when(node.level.is_some(), |d| {
+                let anchors = self.anchors.clone();
+                d.relative().child(
+                    canvas(move |bounds, _, _| { anchors.borrow_mut().insert(id, bounds); }, |_, _, _, _| {})
+                        .absolute()
+                        .inset_0(),
+                )
+            })
             .children(self.probe(id));
         if let Some(ax) = &node.ax {
             if let Some(role) = ax.role {
@@ -8162,6 +8296,13 @@ impl SurfaceView {
         });
         wrapper.into_any_element()
     }
+}
+/// The value at `x` in a bar field's well, to the field's step.
+fn bar_value(bar: Bounds<Pixels>, x: Pixels, n: crate::v4_compile::NumberFacts) -> f64 {
+    let along = f64::from((x - bar.left()) / bar.size.width.max(px(1.))).clamp(0., 1.);
+    let value = along * (n.max - n.min);
+    let whole = if n.step > 0. { (value / n.step).round() * n.step } else { value };
+    (n.min + whole).clamp(n.min, n.max)
 }
 /// A panel item being dragged (`onDragStart`), and the image under the
 /// pointer while it is: its name on the floating fill.
@@ -9077,6 +9218,16 @@ impl SurfaceView {
     /// A header's title: the header itself when it is only its title
     /// (Effects), else its first child that is text (words of its own, or
     /// only words inside) and not a control.
+    /// Beside its tab there is nothing left of the header to draw: the tab
+    /// says the panel's name, and its name is all the header holds.
+    pub fn header_is_title(&self) -> bool {
+        let Some(header) = self.prepared.header else { return false };
+        self.header_title(header).is_some_and(|title| {
+            title == header || self.prepared.node(header).is_some_and(|n| {
+                n.children.iter().all(|c| *c == title || self.prepared.node(*c).is_none_or(|n| n.hidden))
+            })
+        })
+    }
     pub(crate) fn header_title(&self, header: Id) -> Option<Id> {
         let words = |n: &NodeView| {
             n.text.is_some()
@@ -9317,6 +9468,63 @@ mod tests {
         assert_eq!(read("", "3"), None);
     }
 
+    /// Opacity is a bar: a pull sets the value where the pointer stands in its
+    /// well, at every step, and is one undo; Escape takes it back.
+    #[gpui::test]
+    fn a_bar_pull_follows_the_pointer_and_is_one_undo(cx: &mut gpui::TestAppContext) {
+        use crate::v4_view_tests::{PROJECT, project_json, publication, rig_project, settle, window};
+        use gpui::{Modifiers, MouseButton, point};
+        // Placed in the picture: its opacity stands in Transform.
+        let project = project_json(1).replace("\"x\":", "\"position.x\":").replace("\"y\":", "\"position.y\":");
+        let rig = rig_project("inspector", &project);
+        rig.kernel.call(PROJECT, pm_kernel::Request::new(pm_kernel::Caller::native(),
+            pm_kernel::SelectionCall::Layers { ids: vec!["l0".into()], add: false },
+        )).wait().unwrap().unwrap();
+        for (_, ticket) in rig.runtime.publish() {
+            let ticket = ticket.unwrap();
+            while ticket.try_take().is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let (view, mut vcx) = window(cx, &rig, publication(&rig), Default::default());
+        vcx.run_until_parked();
+        let id = view.read_with(&vcx, |v, _| v.prepared.semantics["value:opacity:0"]);
+        assert_eq!(view.read_with(&vcx, |v, _| v.prepared.node(id).unwrap().level), Some((0., 100.)));
+        let well = view.read_with(&vcx, |v, _| v.anchor_bounds(id)).expect("the bar's well");
+        let along = |f: f32| point(well.left() + well.size.width * f, well.center().y);
+        let opacity = || {
+            let published = rig.kernel.published(PROJECT).unwrap();
+            let root = published.snapshot.root().unwrap();
+            let layer = pm_kernel::model::layer_at(root, &pm_kernel::model::find_layer(root, "l0").unwrap())
+                .unwrap().to_value();
+            let layer: serde_json::Value =
+                serde_json::from_str(&pm_model::json::to_canonical_string(&layer)).unwrap();
+            (layer["p"]["opacity"]["v"].as_f64().unwrap(), published.history.entries)
+        };
+        let before = opacity();
+        let pull = |to: f32, vcx: &mut gpui::VisualTestContext| {
+            vcx.simulate_mouse_move(along(to), MouseButton::Left, Modifiers::none());
+            settle(vcx, |cx| view.read_with(cx, |v, _| !v.scrub_busy && v.scrub_ops.is_empty()));
+        };
+        vcx.simulate_mouse_down(along(0.2), MouseButton::Left, Modifiers::none());
+        pull(0.6, &mut vcx);
+        assert_eq!(opacity().0, 60.);
+        pull(0.35, &mut vcx);
+        assert_eq!(opacity(), (35., before.1), "one open edit");
+        pull(1.4, &mut vcx);
+        assert_eq!(opacity().0, 100., "past the end it stays full");
+        pull(0.35, &mut vcx);
+        vcx.simulate_mouse_up(along(0.35), MouseButton::Left, Modifiers::none());
+        settle(&mut vcx, |cx| view.read_with(cx, |v, _| !v.scrub_busy && v.scrub_gesture.is_none()));
+        assert_eq!(opacity(), (35., before.1 + 1));
+        vcx.simulate_mouse_down(along(0.35), MouseButton::Left, Modifiers::none());
+        pull(0.8, &mut vcx);
+        assert_eq!(opacity().0, 80.);
+        view.update(&mut vcx, |v, cx| assert!(v.cancel_gesture(cx)));
+        settle(&mut vcx, |cx| view.read_with(cx, |v, _| !v.scrub_busy && v.scrub_gesture.is_none()));
+        assert_eq!(opacity(), (35., before.1 + 1));
+    }
+
     #[test]
     fn a_file_drop_carries_paths_under_the_key_the_project_panel_reads() {
         let detail = file_drop(&["/a b/clip.mov".into(), "/c.png".into()], true);
@@ -9500,7 +9708,7 @@ impl SurfaceView {
         let tokens = &self.table.tokens;
         let minimum = tokens.agent_panel_minimum_height();
         if self.prepared.semantics.contains_key("agent-composer") {
-            // Docked, the thread's row stands under the dock's tab row.
+            // Embedded panels without a header need space for one extra row.
             let row = if self.has_header() { 0. } else { tokens.metrics.control };
             minimum.max(self.agent_composer_height.get() + tokens.metrics.header + row + tokens.metrics.text_padding)
         } else {

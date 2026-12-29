@@ -673,6 +673,41 @@ impl Inspector {
     ) -> Result<Request, InspectorError> {
         self.transaction(caller, commands)
     }
+    /// Every transform value of the selected layers back to its default, in
+    /// one step, as the timeline's Reset.
+    pub fn reset_transform(&mut self, caller: Caller, time: f64) -> Result<Request, InspectorError> {
+        const PATHS: [&str; 13] = [
+            "anchor.x", "anchor.y", "anchor.z", "position.x", "position.y", "position.z",
+            "scale.x", "scale.y", "scale.z", "rotation", "rotation.x", "rotation.y", "opacity",
+        ];
+        let layers: Vec<String> = self
+            .selected_layers()
+            .iter()
+            .filter(|id| self.editable(id))
+            .cloned()
+            .collect();
+        let mut commands = Vec::new();
+        for layer in layers {
+            for path in PATHS {
+                let id = PropertyId::new(&layer, path);
+                if self.property(&id)?.is_some() {
+                    commands.push(
+                        PropertyCommand::Reset {
+                            layer_id: id.layer,
+                            channel: id.path,
+                            default: None,
+                            time,
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
+        if commands.is_empty() {
+            return Err(InspectorError::InvalidInput);
+        }
+        self.transaction(caller, commands)
+    }
     pub fn property_action(
         &mut self,
         caller: Caller,

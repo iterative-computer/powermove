@@ -701,7 +701,7 @@ impl Controller {
                     offline,
                     cx,
                 );
-                let show_footer = self.builtins.timeline_chrome.show_footer.unwrap_or(true);
+                let show_footer = self.builtins.timeline_chrome.show_footer.unwrap_or(false);
                 let show_zoom = self
                     .builtins
                     .timeline_chrome
@@ -827,6 +827,11 @@ impl Controller {
         };
         runtime.set_presets_folder(&self.mcp.profile);
         runtime.set_fetch(crate::ext_capabilities::web_fetch);
+        runtime.set_anchor_lookup(|published, layers, time| {
+            crate::text_host::query(published, |q| pm_builtins::anchor_preset(q, layers, time))
+                .ok()
+                .flatten()
+        });
         let mut environment = pm_agents::launch::Environment::current(
             self.mcp.profile.clone(),
             pm_mcp::catalog::names(),
@@ -2477,6 +2482,16 @@ impl Controller {
         cx.notify();
     }
 
+    /// The tokens a panel draws with: the editor's, or in a window of its own
+    /// (Export) the ones every other window has. The Agent popover is the
+    /// editor's.
+    fn surface_tokens(&self, id: &str) -> pm_design::Tokens {
+        let host = self.host.borrow();
+        let windowed = id != "agent"
+            && (self.builtins.windows.contains_key(id) || self.builtins.opening_windows.contains(id));
+        if windowed { pm_shell::theme::window_tokens(&host.tokens) } else { host.tokens.clone() }
+    }
+
     fn memory_status_panel(&self, id: &str, retry: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.host.borrow().tokens.clone();
         let panel = id.to_owned();
@@ -2742,7 +2757,7 @@ impl Controller {
                 form.show_memory_status(
                     &panel_recovery_message("settings", retry),
                     retry,
-                    &self.host.borrow().tokens,
+                    &crate::settings_window::base_tokens(&self.host.borrow().tokens),
                     cx,
                 );
             }
@@ -3010,7 +3025,7 @@ impl Controller {
         let t = if id == "timeline" {
             self.timeline_panel_tokens()
         } else {
-            self.host.borrow().tokens.panel(id)
+            self.surface_tokens(id).panel(id)
         };
         let controls = if id == "timeline" {
             Self::apply_timeline_chrome_to_controls(
@@ -3337,8 +3352,13 @@ impl Controller {
         // the composition fits inside them (the first pane with 3D views).
         self.view.margin = match slot {
             Some(look) => look.inset,
-            None if self.rulers => t.metrics.inset + t.metrics.viewer_ruler,
-            None => t.metrics.inset,
+            // Reserve a pasteboard for handles in Fit. Keep the smaller inset
+            // in short split views, where every point matters.
+            None => {
+                (body_w.min(body_h) * 0.058)
+                    .clamp(t.metrics.inset, t.metrics.inset * 2. + t.space.hair)
+                    + if self.rulers { t.metrics.viewer_ruler } else { 0. }
+            }
         };
         self.view.cover = slot.is_some_and(|look| look.cover);
         // Free View fills the whole viewer body; the shot keeps its fit.
@@ -3369,6 +3389,7 @@ impl Controller {
             &self.host.borrow(),
             slot.is_none()
                 && !cropped
+                && !t.aqua()
                 && crate::panels::needs_frame_outline(self.background, t.viewer_surround()),
             t.colors.separator,
             t.metrics.border,
@@ -3619,7 +3640,7 @@ impl Controller {
         self.builtins.timeline_place = place;
         self.builtins.viewer_place = viewer_place;
         let view = self.builtins.views.get(id)?.clone();
-        if !view.read(cx).has_header() {
+        if !view.read(cx).has_header() || tabbed && view.read(cx).header_is_title() {
             return None;
         }
         let header = self
@@ -5267,8 +5288,14 @@ impl Controller {
                     }
                     Ok(Value::Null)
                 }
+                // Rows, or `{items, anchor}` for a menu a button opens.
                 "contextMenu" => {
-                    let options = request.input.as_array().cloned().unwrap_or_default();
+                    let input = &request.input;
+                    let options = input.as_array().or_else(|| input["items"].as_array())
+                        .cloned().unwrap_or_default();
+                    let control = input["anchor"].as_u64().and_then(|id| {
+                        self.builtins.views.get(&request.panel)?.read(cx).anchor_bounds(id)
+                    });
                     let selected = options.clone();
                     let runtime = runtime.clone();
                     let choose = move |index: Option<usize>, _: &mut App| {
@@ -5279,7 +5306,16 @@ impl Controller {
                             .unwrap_or(Value::Null);
                         runtime.platform_reply(request.id, Ok(value));
                     };
-                    if let Some(location) = panel_context_location(&request.panel)
+                    if let Some(control) = control {
+                        // Where there is more room: a dock along the
+                        // window's foot opens its menus upward.
+                        let place = if control.center().y > window.viewport_size().height / 2. {
+                            crate::v4_native::Place::Above(control)
+                        } else {
+                            crate::v4_native::Place::Below(control)
+                        };
+                        crate::v4_native::menu_at(window, &options, place, cx, choose);
+                    } else if let Some(location) = panel_context_location(&request.panel)
                         && self.extensions_listen()
                     {
                         let at = window.mouse_position();
@@ -5330,14 +5366,10 @@ impl Controller {
                     self.agent_menu(&runtime, &request, cx);
                     continue;
                 }
-                // The Project panel's list/grid choice, kept in the
-                // profile: `{view}` saves it; without one, the saved one
-                // (list until the person chooses).
                 // The Project panel's list/grid choice, kept per project in
                 // the profile (`Project/view.json`: project id to view):
                 // `{view}` saves the open project's; without one, its saved
-                // choice, a grid until the person chooses (v1.2.0's panel was
-                // a grid).
+                // choice, a list until the person chooses.
                 "project.view" => {
                     let path = self.profile.join("Project").join("view.json");
                     let project = self.session.as_ref().map(|s| s.project.clone());
@@ -5348,9 +5380,8 @@ impl Controller {
                         .spawn(async move { project_view(&path, project.as_deref(), view) });
                     cx.spawn(async move |this, cx| {
                         let reply = io.await;
-                        if reply.as_deref() == Ok("grid") {
-                            let _ = this.update(cx, |c, cx| c.show_thumbnails(cx));
-                        }
+                        // Cards and rows both lead with a thumbnail.
+                        let _ = this.update(cx, |c, cx| c.show_thumbnails(cx));
                         runtime.platform_reply(request.id, reply.map(Value::from));
                     })
                     .detach();
@@ -5955,6 +5986,20 @@ mod extension_edit_tests {
     use super::{run_ext_editor_control_plane, sets_project_timeline};
     use serde_json::{Value, json};
 
+    #[test]
+    fn the_layers_and_tracks_switch_shows_only_where_an_interface_asks_for_it() {
+        use pm_shell::control_plane::TimelineChromeOverride;
+        let hidden = |show_mode_switch| {
+            let look = TimelineChromeOverride { show_mode_switch, ..Default::default() };
+            super::Controller::apply_timeline_chrome_to_controls(&Default::default(), &look)
+                .controls
+                .get("timeline:mode")
+                .is_some_and(|c| c.hidden == Some(true))
+        };
+        assert!(hidden(None) && hidden(Some(false)) && !hidden(Some(true)));
+        assert_eq!(TimelineChromeOverride::default().to_camel_json()["showModeSwitch"], false);
+    }
+
     #[gpui::test]
     fn extension_edits_touch_only_the_state_they_name(cx: &mut gpui::TestAppContext) {
         use pm_shell::view::Editor;
@@ -6068,7 +6113,9 @@ impl Controller {
         if tl.show_graph_toggle == Some(false) {
             hide(&mut out, "timeline:graph-options");
         }
-        if tl.show_mode_switch == Some(false) {
+        // Layers or Tracks is chosen in Timeline Options; an interface that
+        // wants the switch in the header too asks for it.
+        if tl.show_mode_switch != Some(true) {
             hide(&mut out, "timeline:mode");
         }
         if tl.show_comp_tabs == Some(false) {
@@ -6103,7 +6150,7 @@ impl Controller {
     ) {
         self.builtins.controls = controls.clone();
         let tl = self.builtins.timeline_chrome.clone();
-        let show_footer = tl.show_footer.unwrap_or(true);
+        let show_footer = tl.show_footer.unwrap_or(false);
         let show_zoom = tl.show_zoom_slider.unwrap_or(true);
         let timeline_tokens = self.timeline_panel_tokens();
         let timeline_controls = Self::apply_timeline_chrome_to_controls(controls, &tl);
@@ -7357,7 +7404,7 @@ impl Render for SurfaceWindow {
         let (mut fill, mut band, mut head_h) = (0, 0., 0.);
         let (head, body) = self.owner.update(cx, |v, cx| {
             let (header, colour, titlebar) = {
-                let t = &v.host.borrow().tokens;
+                let t = v.surface_tokens(&panel);
                 // The popover's content, its header too, is on solid
                 // `floating` inside the glass frame (agent-panel.md §8).
                 let colour = if popover {
@@ -8065,7 +8112,7 @@ fn answers_before_ready(operation: &str) -> bool {
 }
 
 /// The Project panel's view for `project` in the per-project choices at
-/// `path`: `set` saves one, else the saved one (a grid until chosen).
+/// `path`: `set` saves one, else the saved one (a list until chosen).
 fn project_view(
     path: &std::path::Path,
     project: Option<&str>,
@@ -8089,8 +8136,8 @@ fn project_view(
         None => Ok(choices
             .get(key)
             .and_then(Value::as_str)
-            .filter(|v| *v == "list")
-            .unwrap_or("grid")
+            .filter(|v| *v == "grid")
+            .unwrap_or("list")
             .to_owned()),
     }
 }
@@ -8106,7 +8153,7 @@ mod project_view_tests {
         assert!(!super::answers_before_ready("project.effect"));
     }
     /// Each project keeps its own list/grid choice; one never chosen opens
-    /// as a grid, as v1.2.0's Project panel was.
+    /// as a list.
     #[test]
     fn each_project_keeps_its_own_view() {
         let dir = tempfile::tempdir().unwrap();
@@ -8114,12 +8161,13 @@ mod project_view_tests {
         let view = |project, set: Option<&str>| {
             super::project_view(&path, Some(project), set.map(str::to_owned)).unwrap()
         };
+        assert_eq!(view("a", None), "list");
+        assert_eq!(view("a", Some("grid")), "grid");
+        assert_eq!(view("b", None), "list");
         assert_eq!(view("a", None), "grid");
-        assert_eq!(view("a", Some("list")), "list");
-        assert_eq!(view("b", None), "grid");
-        assert_eq!(view("a", None), "list");
-        assert_eq!(view("b", Some("grid")), "grid");
-        assert_eq!(view("a", None), "list");
+        assert_eq!(view("b", Some("list")), "list");
+        assert_eq!(view("b", None), "list");
+        assert_eq!(view("a", None), "grid");
         assert!(super::project_view(&path, Some("a"), Some("tiles".into())).is_err());
     }
 }

@@ -856,6 +856,7 @@ fn main() -> Result<()> {
                     }
                 })
                 .detach();
+                pm_shell::fonts::install(cx);
                 playback::install(&entity, cx);
                 #[cfg(debug_assertions)]
                 memory_review::install(&entity, service.clone(), cx);

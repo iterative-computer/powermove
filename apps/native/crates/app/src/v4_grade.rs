@@ -436,6 +436,7 @@ impl SurfaceView {
                 return;
             };
             self.scrub = Some(ScrubDrag {
+                bar: None,
                 local_commit: Some((json!(shown), json!(shown))),
                 id,
                 semantic: node.semantic.clone(),
@@ -499,6 +500,7 @@ impl SurfaceView {
                 }
                 let (from, to, _) = grade::master_layout(strip, grade::wheel_diameter(square), &t);
                 self.scrub = Some(ScrubDrag {
+                    bar: None,
                     local_commit: None,
                     id,
                     semantic: node.semantic.clone(),
@@ -575,6 +577,7 @@ impl SurfaceView {
             self.scrub_ops.push_back(ScrubOp::Begin(name));
             self.scrub_ops.push_back(ScrubOp::Value(binding.clone(), value));
             self.scrub = Some(ScrubDrag {
+                bar: None,
                 local_commit: None,
                 id,
                 semantic: node.semantic.clone(),
@@ -667,6 +670,7 @@ impl SurfaceView {
                     self.scrub_ops
                         .push_back(ScrubOp::Value(binding.clone(), json!(live.values(rest))));
                     self.scrub = Some(ScrubDrag {
+                        bar: None,
                         local_commit: None,
                         id,
                         semantic: node.semantic.clone(),
@@ -688,6 +692,7 @@ impl SurfaceView {
             _ => return,
         };
         self.scrub = Some(ScrubDrag {
+            bar: None,
             local_commit: None,
             id,
             semantic: node.semantic.clone(),

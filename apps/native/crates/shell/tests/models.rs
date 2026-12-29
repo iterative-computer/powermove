@@ -13,8 +13,9 @@ fn default_matches_approved_workspace() {
     let l = Layout::preset("design");
     l.validate().unwrap();
     assert_eq!(l.docks[0].groups[0].tabs, ["assets", "layer-effects"]);
-    assert_eq!(l.docks[0].size, Some(300.));
-    assert_eq!(l.docks[2].size, Some(344.));
+    assert_eq!(l.docks[0].size, Some(286.));
+    assert_eq!(l.docks[2].size, None);
+    assert_eq!(l.docks[3].size, Some(322.));
     assert_eq!(l.docks[3].groups[1].size, Some(268.));
     // The editor's dock area: the dock gap at the sides and bottom, the
     // toolbar above, the status line below.
@@ -45,6 +46,58 @@ fn default_matches_approved_workspace() {
     assert_eq!(agent.y + agent.h, timeline.y + timeline.h);
     assert_eq!(agent.h, 280.);
 }
+
+#[test]
+fn editor_columns_match_the_design_at_its_reference_size_and_honours_manual_resizing() {
+    let mut layout = Layout::preset("design");
+    let t = Tokens::editor(Scheme::Dark, Accessibility::default());
+    let bounds = Rect { x: 10., y: 58., w: 1428., h: 945. };
+    let geometry = layout.geometry_with_panel_heights(bounds, &t, &Default::default());
+    let panel = |id: &str| geometry.panels.iter().find(|p| {
+        layout.docks[p.dock].groups[p.group].active() == id
+    }).unwrap().rect;
+    let gap = t.metrics.dock_gap;
+    let (assets, viewer, timeline) = (panel("assets"), panel("viewer"), panel("timeline"));
+    let (properties, effects, agent) = (panel("inspector"), panel("fxbrowser"), panel("agent"));
+    assert_eq!((assets.x, assets.y, assets.w), (10., 58., 286.));
+    assert_eq!(viewer.x, assets.x + assets.w + gap);
+    assert_eq!((properties.x, properties.w), (viewer.x + viewer.w + gap, 322.));
+    assert_eq!((viewer.y, viewer.h), (assets.y, assets.h));
+    // The tracks stand under Project and the viewer, beside the right column.
+    assert_eq!(timeline, Rect { x: 10., y: 597., w: assets.w + gap + viewer.w, h: 406. });
+    assert_eq!(assets.y + assets.h + gap, timeline.y);
+    assert_eq!(effects.y, properties.y + properties.h + gap);
+    assert_eq!(agent.y, effects.y + effects.h + gap);
+    assert_eq!(agent.y + agent.h, timeline.y + timeline.h);
+
+    layout.docks[2].size = Some(320.);
+    let resized = layout.geometry_with_panel_heights(bounds, &t, &Default::default());
+    assert_eq!(resized.panels.iter().find(|p| p.dock == 2).unwrap().rect.h, 320.);
+}
+
+// Splitter fixtures with three panels use the whole window height.
+fn full_height_right_dock() -> Layout {
+    Layout { full_width_bottom: false, ..Layout::preset("design") }
+}
+
+#[test]
+fn design_side_splitters_keep_their_position_after_dragging() {
+    let t = tokens();
+    let bounds = Rect { x: 6., y: 48., w: 1428., h: 1080. };
+    let natural = [("inspector".into(), 420.)].into();
+    let dock = 3;
+    let mut layout = Layout::preset("design");
+    let geometry = layout.geometry_with_panel_heights(bounds, &t, &natural);
+    let divider = |g: &Geometry| g.dividers.iter()
+        .find(|d| d.dock == dock && d.group == Some(0)).unwrap().clone();
+    let before = divider(&geometry);
+    layout.resize_with_panel_heights(&before, -40., bounds, &t, &natural);
+    let record = pm_shell::workspace::write(&layout, &pm_shell::workspace::preset("design").unwrap());
+    let restored = pm_shell::workspace::layout(&record);
+    let after = restored.geometry_with_panel_heights(bounds, &t, &natural);
+    assert!((divider(&after).rect.y - before.rect.y + 40.).abs() < 0.1);
+}
+
 #[test]
 fn every_preset_and_small_window_is_bounded() {
     for id in pm_shell::workspace::BUILTIN {
@@ -623,7 +676,7 @@ fn overflowing_side_splitter_tracks_the_drag_and_keeps_fixed_neighbours() {
         h: 400.,
     };
     for first in [None, Some(300.)] {
-        let mut layout = Layout::preset("design");
+        let mut layout = full_height_right_dock();
         let di = layout
             .docks
             .iter()
@@ -760,7 +813,7 @@ fn properties_easing_effects_scroll_at_normal_height_without_squeezing() {
         w: 1248.,
         h: 705. - t.metrics.toolbar - t.metrics.status - t.metrics.dock_gap,
     };
-    let mut layout = Layout::preset("design");
+    let mut layout = full_height_right_dock();
     let di = layout.docks.iter().position(|d| d.id == "right").unwrap();
     layout.docks[di].groups = ["inspector", "easing", "fxbrowser"]
         .into_iter()
@@ -849,7 +902,7 @@ fn resetting_a_side_split_updates_fluid_bases_without_moving_its_neighbour() {
         w: 1000.,
         h: 500.,
     };
-    let mut layout = Layout::preset("design");
+    let mut layout = full_height_right_dock();
     let di = layout.docks.iter().position(|d| d.id == "right").unwrap();
     layout.docks[di].groups = [("a", 400.), ("b", 300.), ("c", 400.)]
         .into_iter()
@@ -1045,7 +1098,7 @@ fn p1_resize_keeps_unrelated_fluid_group() {
         h: 900. + 2. * t.metrics.dock_gap,
     };
     for delta in [40., 0.] {
-        let mut layout = Layout::preset("design");
+        let mut layout = full_height_right_dock();
         let di = layout.docks.iter().position(|d| d.id == "right").unwrap();
         layout.docks[di].groups = ["project", "easing", "fxbrowser"]
             .into_iter()
@@ -1090,7 +1143,7 @@ fn side_splitter_pushes_past_a_floored_neighbour() {
         h: 900. + 2. * t.metrics.dock_gap,
     };
     for (delta, divider_group) in [(500., 0), (-500., 1)] {
-        let mut layout = Layout::preset("design");
+        let mut layout = full_height_right_dock();
         let di = layout.docks.iter().position(|d| d.id == "right").unwrap();
         layout.docks[di].groups = ["project", "easing", "fxbrowser"]
             .into_iter()

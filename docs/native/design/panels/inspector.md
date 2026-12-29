@@ -28,29 +28,37 @@ Effects are **not** in this panel: they live in
 ## 2. Anatomy
 
 ```
-┌ Properties ─────────────────────────── [✦] [+] ┐  header m.header
+┌ Properties ─────────────────────────────[⋯][+] ┐  header m.header
 │ Headline · Text                                 │  identity line
 │ [⊢][⊣|][⊣] [⊤][⊥-][⊥]                           │  align strip (not for audio)
-│ Content                                       ⌄ │  section heading
-│ ◇ Font ............... [SF Pro Display      ⌄] │  row m.row, field m.field
-│ ◆ Size ............... [164             px ]   │  value column m.value_column
-│ ◇ Color .............. [■][#F5F3EF          ]  │
+├─────────────────────────────────────────────────┤  a hairline parts sections
+│ Text                                          ⌄ │  section heading
+│ [SF Pro Display                              ⌄] │  bare, the whole line
+│ [ᴀA 164    ◆] [≡ 1.2      ] [⇿ 0       ]        │  marks, three to a line
+│ [■ F5F3EF │ 100%          ]                     │  one well for one thing
+├─────────────────────────────────────────────────┤
 │ Transform                                       │
-│ ◈ Position ........... [960  px][540  px]      │
-│ ◆ Scale .............. [100   %][100   %] ⛓    │  link outside the column
+│ [X 960     ◈] [Y 540     ◈]                     │  marks, two to a line
+│ [⇔ 100%    ◆] [⇕ 100%    ◆] ⛓                   │
+├─────────────────────────────────────────────────┤
+│ Masks                                         + │  empty: a quiet title
 └─────────────────────────────────────────────────┘
 ```
+
+The grid (marks or names, how many to a line, ruled sections, where keyframe
+marks stand) is [language.md, Properties](../language.md#properties); it wins
+over anything below.
 
 | Element | Tokens |
 |---|---|
 | Header | README §2. Title `Properties`. Trailing buttons: **Add Effect** (`wand.and.rays`, tooltip `Add Effect`, opens the effect menu — same as Effect Controls' Add Effect; hidden for layers that take no effects) and **New Layer** (`plus`, tooltip `New Layer`, opens menu `Text`, `Shape`, `Solid`, `Adjustment Layer`, `Null`, separator, `Import Media…`). |
 | Identity line | height `m.row`, inset `m.inset`. Layer name `t.title` `t.semibold_weight` `c.text`, then ` · ` and the type (`Text`, `Shape`, `Video` …) in `t.title` regular `c.muted`. Multi-select: `{n} Layers` + ` · ` + `Mixed` or the shared type. Truncates the name first; tooltip full. |
 | Align strip | one row `m.row`; two GPUI segmented-look groups (README tab-group recipe but momentary — no selected segment): Left, Horizontal Centre, Right │ Top, Vertical Centre, Bottom. Glyphs `align.horizontal.left`, `align.horizontal.center`, `align.horizontal.right`, `align.vertical.top`, `align.vertical.center`, `align.vertical.bottom` at `m.symbol_inline`. Each segment ≥ `m.hit` wide. `m.gap` between groups. Hidden for audio layers and for no selection. Tooltips `Align Left`, `Align Horizontal Centres`, `Align Right`, `Align Top`, `Align Vertical Centres`, `Align Bottom` (v1.2.0 `AlignmentStrip.svelte`: one layer or several, the union box aligns to the **composition**, keeping relative offsets — detail line `To composition`). |
-| Section heading | `t.title` `t.semibold_weight` `c.text`; padding top `m.inset`, bottom `m.gap`; inset `m.inset`. Disclosure chevron (`chevron.down`, rotates to `chevron.right` collapsed) at the **trailing** inset, `m.symbol_inline` `c.muted`, shown on heading hover, on keyboard focus, and always while collapsed. Click anywhere on the heading toggles. Collapsed state persists per project per section id. Contributed sections use the same heading. Optional trailing heading button (Masks `+` `Add Mask`, Text animators `+` `Add Text Animator`) sits before the chevron. |
-| Row | README/language §9 inspector row: keyframe diamond column (`m.keyframe` glyph in an `m.hit` square starting at `m.inset − (m.hit − m.keyframe) ÷ 2`), label (flexible, `t.label` `c.secondary`, truncating, tooltip), value column `m.value_column` wide ending at `m.inset` from the panel edge. One value column for the whole panel. Row height `m.row`; fields `m.field`, centred. |
-| Number well | `c.field`, `m.control_radius`, padding `m.gap` each side, value `t.body` tabular `c.text` **left-aligned**, unit `c.muted` after a space, trailing in the well. Two axes: two equal wells, `m.gap − 2` (4 pt) between. |
-| Axis diamond (`Anchor Point`, `Position`, `Scale`, `Orientation`, `Rotation`) | Custom `diamond` at `m.keyframe − 2`, in the well's trailing unit slot. It replaces the unit on well hover, on keyboard focus and whenever that axis is animated; otherwise the unit shows. The value never moves. States as the row diamond; only animated axes take `c.accent`. Hit `m.hit` square centred on the glyph; the rest of the well scrubs. Tooltip `Add {label} {axis} Keyframe` / `Remove {label} {axis} Keyframe`. The row's own diamond keys every axis together. |
-| Three axes (X, Y, Z) | Three stacked rows, each with a full-width well in the value column. First row's label is `{name}`; the next two are `Y` and `Z`, `t.label` `c.muted`, with no row diamond. |
+| Section heading | `t.label` medium `c.text`, inset `m.inset`, a `c.separator` hairline above it. A click anywhere on it folds the section; the chevron stands after the title. Its actions are small icons ending where the wells end (Masks `+` `Add Mask`, Text animators `+` `Add Text Animator`, an eye, Reset). With nothing in it: the title in `c.secondary` and the plus, and it does not open. Collapsed state persists per project per section id. Contributed sections use the same heading. |
+| Row | A line of the grid, `m.inspector_row` high: two equal columns `space.md` apart, or thirds, between the panel insets. A value stands in one of them: its well (`m.field`), under its name (`t.label` `c.secondary`, truncating, tooltip) unless a mark says it. |
+| Number well | The well recipe (`Recipes::well`), `m.inner_radius`. Its mark, when it has one, is `c.muted` in the leading `m.field` square and scrubs the value; the value is `t.body` tabular `c.text` **left-aligned**, its unit `c.muted` after it (`px` goes undrawn beside a mark). Two axes: two wells, each with its own mark. |
+| Keyframe mark (each value; each axis of `Anchor Point`, `Position`, `Scale`, `Orientation`, `Rotation`) | At its well's trailing end, a `m.hit` square. Hidden until the well is hovered or focused, always shown once the value is animated; the value never moves. Outline `c.muted`, half `c.accent` (animated), filled `c.accent` (key at the playhead). Tooltip `Add {label} {axis} Keyframe` / `Remove {label} {axis} Keyframe`. |
+| Three axes (X, Y, Z) | Three wells on one line, each a third, with the axis for its mark; the property's name over them when the section holds more than one such line. |
 | Link toggle (Scale) | `link` / custom `link.slash`, `m.symbol_inline`, `c.secondary` / `c.muted`. The value column never moves: the glyph is centred in the `m.inset` margin to the right of the column (centre `m.inset ÷ 2` from the panel edge) and its `m.hit` square overlaps the column's last pixels; the second Scale well is shortened by `m.hit − m.inset` so the two never collide. Tooltip `Lock Aspect Ratio` / `Unlock Aspect Ratio`. |
 | Choice | GPUI pop-up well (`c.field`, value `t.body` `c.text`, `chevron.up.chevron.down` at `m.symbol_inline` `c.muted` trailing) opening a real `NSMenu` positioned so the current item sits over the well (system pop-up behaviour). |
 | Font | Choice well whose menu is the **field menu** (glass child panel, `m.field_menu_width` × ≤ `m.field_menu_height`): search field on top (`Search fonts`), families in their own face at `t.body`, current family checked; Refresh at the bottom (`Refresh Fonts`). Weight is a separate Choice row. |

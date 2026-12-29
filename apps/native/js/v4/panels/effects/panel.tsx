@@ -268,9 +268,7 @@ export function EffectsPanel({
                 ...textStyle,
                 // A long list scrolls; its rows keep their height.
                 flexShrink: 0,
-                height: token("metrics.inspector_row"),
-                paddingLeft: token("metrics.inset"),
-                paddingRight: token("metrics.inset"),
+                borderRadius: token("metrics.inner_radius"),
                 ...(selected
                   ? { background: token("colors.selected_fill") }
                   : hovered
@@ -288,8 +286,6 @@ export function EffectsPanel({
                   <TreeItem
                     key={row.key}
                     id={ids.row(row.key)}
-                    data-pm-variant="band"
-                    metadata={{ ruled: "group" }}
                     label={`${row.name}, ${row.count} effects, ${row.expanded ? "expanded" : "collapsed"}`}
                     tabIndex={-1}
                     expanded={row.expanded}
@@ -337,7 +333,7 @@ export function EffectsPanel({
                         }}
                       />
                       <text
-                        attr={{ symbol: "folder" }}
+                        attr={{ symbol: "folder.fill" }}
                         style={{
                           color: token("colors.secondary"),
                           symbolSize: token("metrics.symbol_panel"),
@@ -351,12 +347,11 @@ export function EffectsPanel({
                 );
               const { item } = row;
               const parts = labelParts(item.label, model.query);
-              const showAdd = selected || hovered || focused;
+              const showAdd = !!model.target || selected || hovered || focused;
               return (
                 <TreeItem
                   key={row.key}
                   id={ids.row(row.key)}
-                  data-pm-variant="band"
                   label={itemLabel(row)}
                   selected={selected}
                   title={
@@ -384,9 +379,11 @@ export function EffectsPanel({
                     flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "space-between",
+                    ...(row.parent !== null
+                      ? { paddingLeft: token("metrics.inspector_row") }
+                      : {}),
                   }}
                   metadata={{
-                    ruled: "row",
                     item: item.id,
                     dragLabel: item.label,
                     kind: item.kind,
@@ -406,20 +403,20 @@ export function EffectsPanel({
                       minWidth: 0,
                     }}
                   >
-                    {row.parent !== null ? (
-                      // Under its category's name, past the chevron and folder.
-                      <>
-                        <div style={{ width: token("metrics.symbol_inline"), flexShrink: 0 }} />
-                        <div style={{ width: token("metrics.symbol_panel"), flexShrink: 0 }} />
-                      </>
-                    ) : null}
                     {item.kind === "preset" ? (
                       <ToolbarItem
                         label="Animation preset"
                         disabled
                         attr={{ symbol: "square.stack" }}
                       />
-                    ) : null}
+                    ) : (
+                      <text metadata={{ recipe: "fx-mark" }} style={{
+                        color: token("colors.secondary"),
+                        fontSize: token("typography.body"),
+                        fontWeight: token("typography.semibold_weight"),
+                        flexShrink: 0,
+                      }}>fx</text>
+                    )}
                     {item.kind === "preset" &&
                     model.renamingPreset === item.id ? (
                       <TextField

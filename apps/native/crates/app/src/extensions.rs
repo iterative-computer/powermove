@@ -3285,8 +3285,8 @@ impl Controller {
     ) {
         *self.extensions.control_styles.borrow_mut() = controls.clone();
         let tokens = self.host.borrow().tokens.clone();
-        let light = pm_shell::theme::tokens(pm_design::Scheme::Light, tokens.accessibility);
-        let dark = pm_shell::theme::tokens(pm_design::Scheme::Dark, tokens.accessibility);
+        let light = pm_shell::theme::editor_tokens(pm_design::Scheme::Light, tokens.accessibility);
+        let dark = pm_shell::theme::editor_tokens(pm_design::Scheme::Dark, tokens.accessibility);
         let css = pm_compat_host::native_style::stylesheet_with_controls(&light, &dark, controls);
         let custom_css = pm_shell::theme::current_override().custom_css;
         for page in self.extensions.views.borrow().values() {
@@ -3464,8 +3464,8 @@ impl Controller {
             }
         };
         let look = self.host.borrow().look.clone();
-        let light = look.tokens(pm_design::Scheme::Light, tokens.accessibility);
-        let dark = look.tokens(pm_design::Scheme::Dark, tokens.accessibility);
+        let light = look.editor_tokens(pm_design::Scheme::Light, tokens.accessibility);
+        let dark = look.editor_tokens(pm_design::Scheme::Dark, tokens.accessibility);
         let spec = PanelSpec {
             id: PAGE_PANEL,
             label: "Extension panels".into(),

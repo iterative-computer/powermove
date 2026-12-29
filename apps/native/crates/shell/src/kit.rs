@@ -58,7 +58,14 @@ pub fn ink(rgb: u32, alpha: f32) -> Rgba {
 /// A value well's edge: a hairline inside it, and light along its top on a
 /// dark panel, so it reads as set into the panel. All inside the well: a
 /// panel is translucent, and an outer shadow would show through the fill.
+/// The editor's wells are flat: the hairline alone.
 pub fn well_edge(t: &Tokens) -> Vec<BoxShadow> {
+    if t.aqua() && t.scheme == pm_design::Scheme::Light {
+        return vec![shadow(ink(0x151525, 0.09), 0., 0., 0.75, true)];
+    }
+    if t.carbon() {
+        return vec![shadow(ink(0xffffff, 0.04), 0., 0., 1., true)];
+    }
     let line = |color: Rgba, y: f32, spread: f32| BoxShadow {
         color: color.into(),
         offset: point(px(0.), px(y)),
@@ -82,6 +89,77 @@ pub fn row_groove(t: &Tokens) -> Vec<BoxShadow> {
         shadow(ink(0x000000, shade), -t.metrics.border, 0., 0., true),
     ]
 }
+/// The edge of a well a slider's bar fills: the editor's sliders have no line
+/// round them, their fill alone parts them from the panel.
+pub fn level_edge(t: &Tokens) -> Vec<BoxShadow> {
+    if t.aqua() { vec![] } else { well_edge(t) }
+}
+/// A value well's fill: the ink at the wash step, so every well (a field, a
+/// pop-up, a colour, a menu trigger) is one value on a translucent panel as
+/// on a solid one. An opaque `colors.field` nearly vanished on the panel's
+/// composite.
+pub fn well_fill(t: &Tokens) -> Rgba {
+    if t.aqua() { rgb(t.colors.field) } else { ink(t.colors.text, t.translucency.hover) }
+}
+
+/// The edge of a control that stands on a panel (a button, a chosen segment). The editor's controls are flat: one even hairline, no light or drop.
+pub fn control_edge(t: &Tokens) -> Vec<BoxShadow> {
+    if t.carbon() {
+        vec![shadow(ink(0xffffff, 0.04), 0., 0., 1., true)]
+    } else if t.aqua() {
+        vec![shadow(ink(0x1a1a22, 0.15), 0., 0., 0.75, false)]
+    } else {
+        shadows(t, Elevation::Raised)
+    }
+}
+
+pub fn selection(t: &Tokens, base: u32) -> Background {
+    if t.aqua() && base == 0xd2dff0 {
+        return linear_gradient(180., linear_color_stop(rgb(0xdbe6f4), 0.),
+            linear_color_stop(rgb(0xcfddef), 1.));
+    }
+    rgb(base).into()
+}
+pub fn selection_edges(t: &Tokens) -> Vec<BoxShadow> {
+    if t.carbon() {
+        return row_edges(true);
+    }
+    vec![
+        shadow(ink(0xf4f9ff, 0.8), 1., 0., 0., true),
+        shadow(ink(0x11244c, 0.1), -1., 0., 0., true),
+    ]
+}
+
+/// The hairline under a row: opposing light and shade on the dark panel, one
+/// cool line on the light one.
+pub fn row_line(t: &Tokens) -> Vec<BoxShadow> {
+    if t.carbon() {
+        row_edges(false)
+    } else {
+        vec![
+            shadow(ink(0xffffff, 1.), 1., 0., 0., true),
+            shadow(ink(0x111116, 0.075), -1., 0., 0., true),
+        ]
+    }
+}
+
+/// One faint line at a list row's foot, or over a footer (`top`): the row lies
+/// flush on its panel, with no light, shade or band of its own.
+pub fn row_rule(t: &Tokens, top: bool) -> Vec<BoxShadow> {
+    let line = if t.carbon() { ink(0xffffff, 0.045) } else { ink(0x111116, 0.06) };
+    vec![shadow(line, if top { 1. } else { -1. }, 0., 0., true)]
+}
+
+/// Opposing one-pixel edges separate adjacent rows without affecting hit bounds.
+pub fn row_edges(selected: bool) -> Vec<BoxShadow> {
+    let (light, dark) = if selected {
+        (ink(0xffffff, 0.055), ink(0, 0.33))
+    } else {
+        (ink(0xffffff, 0.035), ink(0, 0.33))
+    };
+    vec![shadow(light, 1., 0., 0., true), shadow(dark, -1., 0., 0., true)]
+}
+
 /// The edge of the well that is being typed in.
 pub fn editing_edge(t: &Tokens) -> Vec<BoxShadow> {
     vec![BoxShadow {
@@ -116,6 +194,22 @@ pub(crate) fn shadow(color: Rgba, y: f32, blur: f32, spread: f32, inset: bool) -
         inset,
     }
 }
+/// The large draft surface has a lighter rim than a numeric field.
+pub fn composer_edge(t: &Tokens) -> Vec<BoxShadow> {
+    if t.carbon() {
+        return vec![shadow(rgb(0x292624), 0., 0., 1., true)];
+    }
+    if t.aqua() {
+        return vec![shadow(rgb(0xdadadf), 0., 0., 1., true)];
+    }
+    let (shade, rim, highlight) = (ink(0x302720, 0.125), ink(0x372e24, 0.102), 0.72);
+    vec![
+        shadow(shade, 1., 2., 0., true),
+        shadow(rim, 0., 0., 1., true),
+        shadow(ink(0xffffff, highlight), 1., 0., 0., false),
+    ]
+}
+
 /// The GPUI shadows of an elevation.
 pub fn shadows(t: &Tokens, elevation: Elevation) -> Vec<BoxShadow> {
     t.elevation(elevation)
@@ -143,6 +237,11 @@ pub trait Recipes: Styled + Sized {
     fn elevated(self, t: &Tokens, elevation: Elevation) -> Self {
         self.shadow(shadows(t, elevation))
     }
+    /// A value well: its fill, its edge and its corner. `inner_radius` for a
+    /// `field`-high one, `control_radius` for a `control`-high one.
+    fn well(self, t: &Tokens, radius: f32) -> Self {
+        self.bg(well_fill(t)).shadow(well_edge(t)).rounded(px(radius))
+    }
     /// A corner of the radius scale; `lg` and larger surfaces are continuous.
     fn corner(self, t: &Tokens, radius: f32) -> Self {
         let me = self.rounded(px(radius));
@@ -154,6 +253,140 @@ pub trait Recipes: Styled + Sized {
     }
 }
 impl<T: Styled> Recipes for T {}
+
+/// A push button drawn by a view that has no [`Kit`]: its words in a well a
+/// step deeper under the pointer. Off, it is muted and answers nothing.
+pub fn well_button(
+    t: &Tokens,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+) -> Stateful<Div> {
+    let (m, label) = (&t.metrics, label.into());
+    let over = ink(t.colors.text, t.translucency.selected);
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .flex_none()
+        .h(px(m.control))
+        .px(px(m.inset))
+        .flex()
+        .items_center()
+        .justify_center()
+        .well(t, m.control_radius)
+        .when(on, |d| d.hover_style(move |s| s.bg(over)))
+        .text_size(px(t.typography.reading))
+        .text_color(rgb(if on { t.colors.text } else { t.colors.muted }))
+        .child(label)
+}
+/// A few exclusive choices as one well (language §9), as tall and as square
+/// as the wells beside it: the choices share it equally and the chosen one is
+/// a step brighter, concentric inside it. As wide as it is given.
+/// `on_choose` hears a choice that isn't `chosen` already.
+pub fn choices<L: Into<SharedString>>(
+    t: &Tokens,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    options: impl IntoIterator<Item = L>,
+    chosen: Option<usize>,
+    on: bool,
+    on_choose: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (c, m, tr) = (&t.colors, &t.metrics, &t.translucency);
+    let pad = m.control_radius - m.inner_radius;
+    let on_choose = std::rc::Rc::new(on_choose);
+    let (over, lit) = (ink(c.text, tr.hover), ink(c.text, tr.selected));
+    div()
+        .id(id)
+        .role(Role::RadioGroup)
+        .aria_label(label.into())
+        .w_full()
+        .h(px(m.field))
+        .p(px(pad))
+        .gap(px(pad))
+        .flex()
+        .well(t, m.inner_radius)
+        .children(options.into_iter().enumerate().map(|(i, option)| {
+            let (option, selected) = (option.into(), chosen == Some(i));
+            let on_choose = on_choose.clone();
+            div()
+                .id(i)
+                .role(Role::RadioButton)
+                .aria_label(option.clone())
+                .aria_toggled(if selected { Toggled::True } else { Toggled::False })
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px((m.inner_radius - pad).max(t.radius.xs)))
+                .text_color(rgb(match (on, selected) {
+                    (false, _) => c.muted,
+                    (_, true) => c.text,
+                    _ => c.secondary,
+                }))
+                .when(selected, |d| d.bg(lit))
+                .when(on && !selected, |d| {
+                    d.hover_style(move |s| s.bg(over))
+                        .on_click(move |_, window, cx| on_choose(i, window, cx))
+                })
+                .child(div().truncate().child(option))
+        }))
+}
+/// The filled part of a `level`'s well, on its own: a flat bar in the well,
+/// out to its corners where the well has no line, else a hair in from it. The value is written over it.
+pub fn level_bar(t: &Tokens, fraction: f32) -> Div {
+    let fraction = fraction.clamp(0., 1.);
+    let lip = if t.aqua() { 0. } else { t.metrics.border };
+    let radius = px(t.radius.nested(t.metrics.inner_radius, lip));
+    let bar = div().h_full().w(relative(fraction)).rounded_l(radius)
+        .rounded_r(if fraction > 0.97 { radius } else { px(t.radius.xs / 2.) });
+    let bar = if fraction == 0. {
+        bar
+    } else if !t.aqua() || t.accessibility.increase_contrast {
+        bar.bg(ink(t.colors.text, t.translucency.selected))
+    } else {
+        // A neutral grey, never the accent: a step up from the well in the
+        // dark look and down from it in the light one, so the look's text
+        // reads on the bar as on the empty well.
+        bar.bg(rgb(if t.scheme == pm_design::Scheme::Dark { 0x4b4846 } else { 0xcbcbd1 }))
+    };
+    div().absolute().top(px(lip)).bottom(px(lip)).left(px(lip)).right(px(lip)).child(bar)
+}
+/// A value between a least and a most, in its (`relative`) well: the well is
+/// filled from its start to `fraction` of its width, with `text` over it. What
+/// a panel draws in place of a slider's track and knob.
+pub fn level(
+    t: &Tokens,
+    well: Stateful<Div>,
+    fraction: f32,
+    text: impl Into<SharedString>,
+) -> Stateful<Div> {
+    well.child(level_bar(t, fraction))
+    .child(
+        div()
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .truncate()
+            .font_features(tabular())
+            .child(text.into()),
+    )
+}
+/// A search field's well with nothing in it yet: the magnifier and the field
+/// go in it, in that order.
+pub fn search_well(t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(t.space.sm))
+        .h(px(t.metrics.control))
+        .px(px(t.space.md))
+        .well(t, if t.aqua() { t.metrics.inner_radius } else { t.metrics.control_radius })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
@@ -498,7 +731,7 @@ impl Kit {
             } else {
                 t.space.lg
             }))
-            .rounded(px(m.control_radius))
+            .rounded(px(if t.aqua() { m.control / 2. } else { m.control_radius }))
             .text_role(t, Text::Label)
             .text_color(rgb(fg))
             .role(Role::Button)
@@ -522,12 +755,13 @@ impl Kit {
                         shadow(ink(edge, 0.9), 0., 0., 0.5, false),
                         shadow(ink(edge, 0.35), 1., 2., 0., false),
                     ])
+                    .when(t.aqua(), |d| d.shadow_none().text_color(rgb(0xffffff)))
                     .active_style(move |s| s.bg(rgb(pm_design::mix(accent, 0x000000, 0.12))))
             }
             Button::Neutral | Button::Destructive => {
                 let (raised, text) = (c.raised, c.text);
                 d.bg(rgb(raised))
-                    .elevated(t, Elevation::Raised)
+                    .shadow(control_edge(t))
                     .active_style(move |s| s.bg(rgb(pm_design::mix(raised, text, pressed))))
             }
             Button::Quiet => {
@@ -606,7 +840,7 @@ impl Kit {
             .tooltip(self.tooltip(tip))
             .child(self.symbol(symbol, m.symbol_panel, Weight::Regular, sym_color))
             .when(selected, |d| {
-                d.bg(rgb(c.raised)).elevated(t, Elevation::Raised)
+                d.bg(rgb(c.raised)).shadow(control_edge(t))
             })
             .when(!selected, |d| {
                 d.active_style(move |s| s.bg(ink(text, pressed)))
@@ -618,24 +852,15 @@ impl Kit {
             self.wash(d, k, resolved.radius)
         }
     }
-    /// A search field: a soft fill with no edge, a magnifier, the native
-    /// field, and a right-aligned shortcut hint.
+    /// A search field: a well with a magnifier, the native field, and a
+    /// right-aligned shortcut hint.
     pub fn search(&self, field: Option<Entity<TextField>>, hint: Option<&str>) -> Div {
         let t = &self.t;
         let missing = field.is_none();
         let (c, m) = (&t.colors, &t.metrics);
         let resolved = self.also_class(self.resolve("input", "panel", "kit.search"), "search");
         let icon_color = resolved.quiet_text().unwrap_or(c.muted);
-        let d = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(t.space.sm))
-            .h(px(m.control))
-            .pl(px(t.space.md))
-            .pr(px(t.space.md))
-            .rounded(px(m.control_radius))
-            .bg(ink(c.text, t.translucency.hover))
+        let d = search_well(t)
             .child(self.symbol("magnifyingglass", m.symbol_inline, Weight::Medium, icon_color))
             .child(
                 div()
@@ -670,13 +895,15 @@ impl Kit {
         let c = &t.colors;
         let k = key(&id);
         let resolved = self.resolve_control("switch", "panel", "kit.switch", id.as_ref());
-        let (w, h, pad): (f32, f32, f32) = (36., 19., 2.);
+        let (w, h, pad): (f32, f32, f32) =
+            if t.aqua() { (32., 18., 2.) } else { (36., 19., 2.) };
         let at = animate(&self.values, k, f32::from(on), t.spring(Preset::Layout)).clamp(-0.1, 1.1);
         let values = self.values.clone();
-        // The system knob is a capsule about 0.6 of the track wide.
-        let (knob, knob_w) = (h - 2. * pad, (w * 0.6).round());
+        let knob = h - 2. * pad;
+        let knob_w = if t.aqua() { knob } else { (w * 0.6).round() };
         let off_bg = resolved.fill.unwrap_or_else(|| pm_design::mix(c.panel, c.text, 0.18));
-        let on_bg = resolved.selected_fill.or(resolved.accent).unwrap_or(c.text);
+        let on_bg = resolved.selected_fill.or(resolved.accent)
+            .unwrap_or(if t.aqua() { 0xf86a19 } else { c.text });
         let track_bg = pm_design::mix(off_bg, on_bg, at.clamp(0., 1.));
         let mut knob_div = div()
             .absolute()
@@ -684,13 +911,13 @@ impl Kit {
             .left(px(pad + at * (w - knob_w - 2. * pad)))
             .w(px(knob_w))
             .h(px(knob))
-            .bg(rgb(if on { c.panel } else { 0xffffff }));
+            .bg(rgb(if on && !t.aqua() { c.panel } else { 0xffffff }));
         if resolved.explicit_radius {
             knob_div = knob_div.rounded(px((resolved.radius - pad).max(0.)));
         } else {
             knob_div = knob_div.rounded_full();
         }
-        if resolved.shadow != Some(false) {
+        if !t.aqua() && resolved.shadow != Some(false) {
             knob_div = knob_div.shadow(vec![shadow(ink(0x000000, 0.22), 1., 2., 0., false)]);
         }
         let mut d = div()
@@ -801,12 +1028,13 @@ impl Kit {
             .rounded_full()
             .bg(rgb(if let Some(tc) = resolved.text_color {
                 tc
-            } else if t.scheme == pm_design::Scheme::Dark {
+            } else if t.aqua() || t.scheme == pm_design::Scheme::Dark {
                 c.text
             } else {
                 c.raised
             }))
-            .elevated(t, Elevation::Raised);
+            // The editor's knob has no line: its ink parts it from the track.
+            .when(!t.aqua(), |d| d.shadow(control_edge(t)));
         if resolved.explicit_radius {
             let radius = px(resolved.radius);
             track = track.rounded(radius);
@@ -1756,8 +1984,7 @@ impl Kit {
                     .h(px(m.control))
                     .min_w(px(96.))
                     .px(px(t.space.md))
-                    .rounded(px(m.control_radius))
-                    .bg(rgb(c.field))
+                    .well(t, m.control_radius)
                     .text_role(t, Text::Body)
                     .text_color(rgb(if text_val.is_empty() {
                         c.faint

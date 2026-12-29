@@ -315,6 +315,10 @@ const ROLES: &[(&str, &str)] = &[
         "Most width of a capped inspector row's value column (Effect Controls)",
     ),
     (
+        "metrics.timeline_value_column",
+        "Width of a timeline property row's values",
+    ),
+    (
         "metrics.label_column",
         "Most an inspector row's label takes before its value",
     ),
@@ -461,6 +465,10 @@ const ROLES: &[(&str, &str)] = &[
     (
         "metrics.curve_editor",
         "The curve editor's least graph height",
+    ),
+    (
+        "metrics.curve_strip",
+        "The Easing curve's height before its controls are opened",
     ),
     (
         "metrics.curve_editor_max",

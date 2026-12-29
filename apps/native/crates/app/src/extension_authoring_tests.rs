@@ -245,8 +245,8 @@ edited_fork!(
     edited_fork_timeline,
     "timeline",
     "panel.tsx",
-    "<Header frame={f} send={send} />",
-    "<Header frame={f} send={send} /><text>Custom Timeline</text>",
+    "<Head frame={f} send={send} />",
+    "<><Head frame={f} send={send} /><text>Custom Timeline</text></>",
     "Custom Timeline"
 );
 edited_fork!(
@@ -269,8 +269,8 @@ edited_fork!(
     edited_fork_assets,
     "assets",
     "index.tsx",
-    "{searchOpen && view ? (",
-    "<text>Custom Project</text>{searchOpen && view ? (",
+    "<PushButton\n            id=\"media-import\"",
+    "<text>Custom Project</text><PushButton\n            id=\"media-import\"",
     "Custom Project"
 );
 edited_fork!(
@@ -301,8 +301,8 @@ edited_fork!(
     edited_fork_easing,
     "easing",
     "panel.tsx",
-    r#"<div role="toolbar" label="Easing tools" style={toolbar}>"#,
-    r#"<text>Custom Easing</text><div role="toolbar" label="Easing tools" style={toolbar}>"#,
+    "          {PANEL_TITLE}\n        </text>",
+    "          {PANEL_TITLE}\n        </text><text>Custom Easing</text>",
     "Custom Easing"
 );
 edited_fork!(

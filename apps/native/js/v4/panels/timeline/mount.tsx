@@ -4,7 +4,8 @@ import type { BuiltinEnv, Mounted } from "../../src/builtin";
 interface MenuRow {
   id: string;
   label: string;
-  intent: unknown;
+  intent?: unknown;
+  children?: (MenuRow | null)[];
 }
 export async function mount(env: BuiltinEnv): Promise<Mounted> {
   const { native, platform, host, transport, command, report } = env;
@@ -25,12 +26,20 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
           intent.type === "tabContext" ||
           intent.type === "textAnimatorMenu" ||
           intent.type === "columnsMenu" ||
+          intent.type === "optionsMenu" ||
           (intent.type === "switch" && (intent.name === "parent" || intent.name === "matte"))
         ) {
-          const rows = await command<MenuRow[]>("panel.timeline.menu", intent);
-          const choice = await platform("contextMenu", rows);
-          const row = rows.find((r) => r?.id === choice);
-          if (row) await command("panel.timeline", row.intent);
+          const rows = await command<(MenuRow | null)[]>("panel.timeline.menu", intent);
+          const choice = await platform(
+            "contextMenu",
+            intent.type === "optionsMenu"
+              ? { items: rows, anchor: intent.anchor }
+              : rows,
+          );
+          const row = rows
+            .flatMap((r) => [r, ...(r?.children ?? [])])
+            .find((r) => r?.id === choice);
+          if (row?.intent) await command("panel.timeline", row.intent);
         } else await command("panel.timeline", intent);
       },
       dispose: async () => {

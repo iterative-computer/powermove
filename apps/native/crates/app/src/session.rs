@@ -321,6 +321,8 @@ pub struct Controller {
     pub workspaces_status: String,
     /// The layer a generated select's open menu edits, bound when it opened.
     pub(crate) generated_menu_layer: Option<String>,
+    /// The pointer on a generated slider's well.
+    pub(crate) generated_slide: Option<crate::generated_panel::Slide>,
     pub(crate) agent_panel_sweep: bool,
     /// What an interface switch is restoring, until the kernel has it.
     pub(crate) interface_settling: Option<std::rc::Rc<crate::panel_bridge::InterfaceAppState>>,
@@ -1909,6 +1911,7 @@ impl Controller {
             workspace_store: Default::default(),
             workspaces_status: String::new(),
             generated_menu_layer: None,
+            generated_slide: None,
             agent_panel_sweep: false,
             interface_settling: None,
             agent_panel_builds: Default::default(),
@@ -3942,7 +3945,7 @@ impl Controller {
                                 project_id.clone(),
                                 name.clone(),
                             );
-                            (v.close_window, v.host.borrow().tokens.clone())
+                            (v.close_window, pm_shell::theme::window_tokens(&v.host.borrow().tokens))
                         })
                         .ok();
                     let _ = operation.take();
@@ -7169,7 +7172,7 @@ mod save_note_tests {
         assert_eq!(frame(&kernel), [1080., 1920.]);
         assert_eq!(
             panels::format_facts(frame(&kernel), 30.),
-            "1080×1920 · 30 fps"
+            "1080 × 1920 · 30 fps"
         );
         kernel
             .call("p", Request::new(Caller::native(), HistoryCall::Undo))

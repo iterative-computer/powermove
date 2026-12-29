@@ -4,7 +4,7 @@ import {
   type RootOptions,
   type Transport,
 } from "../../src";
-import { ViewerPanel } from "./panel";
+import { ViewerPanel, type ViewerActions } from "./panel";
 import { ViewerService } from "./service";
 export { ViewerPanel } from "./panel";
 export { ViewerService } from "./service";
@@ -17,6 +17,8 @@ export async function mountViewer(options: {
   rootOptions: RootOptions;
   open: () => void;
   command?: (name: string) => void;
+  tabMenu?: ViewerActions["tabMenu"];
+  tabSettings?: ViewerActions["tabSettings"];
   onError: (error: unknown) => void;
 }) {
   const root = createRoot(
@@ -28,6 +30,8 @@ export async function mountViewer(options: {
   let rendered = Promise.resolve();
   const actions = {
     open: options.open,
+    tabMenu: options.tabMenu,
+    tabSettings: options.tabSettings,
     command: (name: string) => options.command?.(name),
     drive(element: string, argument?: import("../../src").Json) {
       void service.drive(element, argument).catch(options.onError);

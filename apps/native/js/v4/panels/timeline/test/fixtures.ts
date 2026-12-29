@@ -8,7 +8,7 @@ import type {
 } from "../model";
 
 /** Synthetic presentation facts; not a JS implementation of Rust behaviour. */
-export function layer(id = "headline", index = 1): LayerRow {
+export function layer(id = "headline", index: number | null = null): LayerRow {
   return {
     id: `layer:${id}`,
     kind: "layer",
@@ -119,7 +119,7 @@ export const states: Record<string, () => TimelineFrame> = {
     frame({
       window: rows(
         { ...layer(), selected: true },
-        { ...layer("kicker", 2), selected: true },
+        { ...layer("kicker"), selected: true },
       ),
       selection: { kind: "layers", count: 2 },
     }),
@@ -136,7 +136,7 @@ export const states: Record<string, () => TimelineFrame> = {
         total: 60_000,
         first: 29_990,
         rows: Array.from({ length: 30 }, (_, i) =>
-          layer(`row-${29_990 + i}`, 29_991 + i),
+          layer(`row-${29_990 + i}`),
         ),
       },
     }),

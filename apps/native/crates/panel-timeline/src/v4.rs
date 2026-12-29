@@ -661,7 +661,7 @@ pub async fn dispatch(
             }
             Plan::edit(commands, client.model.index.revision)
         }
-        "keyToggle" => {
+        "stopwatch" | "keyToggle" => {
             let layer = string(intent, "layer")?;
             let path = string(intent, "path")?;
             let paths = client
@@ -677,7 +677,11 @@ pub async fn dispatch(
             if targets.is_empty() {
                 return Err(ModelError::Locked(layer.into()).into());
             }
-            let mut plan = client.model.property_diamond(&targets, context.time)?;
+            let mut plan = if action == "stopwatch" {
+                client.model.property_stopwatch(&targets, context.time)?
+            } else {
+                client.model.property_diamond(&targets, context.time)?
+            };
             let focus = focus_property(client, layer, path);
             plan.calls.splice(0..0, focus);
             plan

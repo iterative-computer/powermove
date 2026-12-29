@@ -2692,6 +2692,29 @@ fn collapsed_properties_dispose_native_binding_capabilities() {
     assert_eq!(kernel.published("synthetic").unwrap().revision(), before);
 }
 
+/// Composition and the parts the panel cuts out of a section (Background,
+/// Stroke) stay closed however often Properties is read or drawn again.
+#[test]
+fn closed_property_sections_stay_closed() {
+    let actor = actor();
+    let published = actor.handle().published("synthetic").unwrap();
+    let mut model = pm_panel_inspector::Inspector::new(published, Default::default());
+    let mut presenter = properties::Properties::default();
+    let first = presenter.snapshot(&mut model, 0., false).unwrap();
+    assert_eq!(first["sections"][0]["id"], "composition");
+    assert_eq!(first["sections"][0]["collapsed"], false);
+    assert!(first.get("folds").is_none());
+    for section in ["composition", "part:background"] {
+        let closed = json!({"type":"collapse","section":section,"collapsed":true});
+        assert!(presenter.intent(&mut model, pm_kernel::Caller::native(), &closed, 0.).unwrap().is_none());
+    }
+    for _ in 0..2 {
+        let next = presenter.snapshot(&mut model, 0., false).unwrap();
+        assert_eq!(next["sections"][0]["collapsed"], true);
+        assert_eq!(next["folds"], json!({"background": true}));
+    }
+}
+
 /// An opened sound shows its gain and fades, an effect its registered name
 /// and settings: rows with a value to edit, though nothing has keys yet.
 #[test]
@@ -4782,6 +4805,29 @@ fn inspector_anchor_preset_moves_the_pivot_and_position_together() {
         Some("Set Anchor Point")
     );
     let mut mirror = pm_kernel::QueryMirror::new(&published);
+    assert_eq!(
+        anchor_preset(mirror.queries(), model.selected_layers(), 0.).unwrap(),
+        Some([2, 2])
+    );
+    // The first open after the command must show the actual stored pivot.
+    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    finish(panels.mount("inspector").unwrap());
+    let initial = publication(&panels, |p| has(p, "id", "anchor-presets:0"));
+    let trigger = initial.surface.nodes().values().find(|node| {
+        node.props.get("id").and_then(Value::as_str) == Some("anchor-presets:0")
+    }).unwrap();
+    assert_eq!(trigger.props["aria-haspopup"], "dialog");
+    finish(panels.event(
+        "inspector", initial.generation, initial.surface.revision(), trigger.id,
+        "click", EventDetail::default(),
+    ).unwrap());
+    let open = publication(&panels, |p| has(p, "id", "anchor-grid"));
+    let selected: Vec<_> = open.surface.nodes().values()
+        .filter(|node| node.props.get("aria-pressed") == Some(&Value::Bool(true)))
+        .filter_map(|node| node.props.get("id")?.as_str())
+        .filter(|id| id.starts_with("anchor-preset:"))
+        .collect();
+    assert_eq!(selected, ["anchor-preset:2:2"]);
     let mut value = |path| {
         mirror
             .queries()
@@ -4792,6 +4838,53 @@ fn inspector_anchor_preset_moves_the_pivot_and_position_together() {
     };
     assert_eq!(value("position.x") - value("anchor.x"), 320.);
     assert_eq!(value("position.y") - value("anchor.y"), 180.);
+}
+
+#[test]
+fn inspector_anchor_grid_reads_all_presets_and_rejects_a_custom_pivot() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let project = pm_model::json::parse(r#"{
+        "id":"synthetic","compId":"c","w":640,"h":360,"fps":30,"dur":10,
+        "assets":{},"comps":{},"layers":[{
+            "id":"a","type":"solid","name":"Card","from":0,"dur":10,"on":true,
+            "p":{"anchor.x":{"v":0,"kf":[]},"anchor.y":{"v":0,"kf":[]},
+                 "position.x":{"v":320,"kf":[]},"position.y":{"v":180,"kf":[]},
+                 "scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]}},
+            "d":{"w":120,"h":64},"fx":[]
+        }]
+    }"#).unwrap();
+    kernel.open("synthetic", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    select_layer(&kernel, "a");
+    let layers = ["a".to_string()];
+    for y in 0..3 {
+        for x in 0..3 {
+            let mut model = pm_panel_inspector::Inspector::new(
+                kernel.published("synthetic").unwrap(),
+                Default::default(),
+            );
+            let mut presenter = properties::Properties::default();
+            presenter.snapshot(&mut model, 0., false).unwrap();
+            let intent = json!({"type":"anchor-preset","row":"anchor","x":x,"y":y});
+            let request = presenter.intent(&mut model, Caller::native(), &intent, 0.).unwrap().unwrap();
+            let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+            assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+            let mut mirror = pm_kernel::QueryMirror::new(&kernel.published("synthetic").unwrap());
+            assert_eq!(anchor_preset(mirror.queries(), &layers, 0.).unwrap(), Some([x, y]));
+        }
+    }
+    let mut model = pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(),
+        Default::default(),
+    );
+    let request = model.set(
+        Caller::native(),
+        pm_panel_inspector::Binding::Property(pm_panel_inspector::PropertyId::new("a", "anchor.x")),
+        pm_model::Value::Number(3.5), 0.,
+    ).unwrap();
+    kernel.call("synthetic", request).wait().unwrap().unwrap();
+    let mut mirror = pm_kernel::QueryMirror::new(&kernel.published("synthetic").unwrap());
+    assert_eq!(anchor_preset(mirror.queries(), &layers, 0.).unwrap(), None);
 }
 
 #[test]
@@ -7226,7 +7319,7 @@ fn timeline_expanded_properties_follow_the_playhead_during_scrub() {
             .values()
             .find(|n| {
                 n.props.get("id").and_then(Value::as_str)
-                    == Some(&format!("timeline:diamond:{row_id}"))
+                    == Some(&format!("timeline:key:{row_id}"))
             })
             .map(|n| Value::Object(n.props.clone()).to_string())
             .ok_or_else(|| format!("missing diamond node; ids={ids:?}"))?;
@@ -7582,6 +7675,27 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
     let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":0,"playing":false,"stage":[640.,360.]}));
     finish(panels.mount("easing").unwrap());
+    // The controls stand behind the header's button.
+    let closed = publication(&panels, |p| has(p, "id", "easing:details"));
+    let details = closed
+        .surface
+        .nodes()
+        .values()
+        .find(|n| n.props.get("id").and_then(Value::as_str) == Some("easing:details"))
+        .unwrap()
+        .id;
+    finish(
+        panels
+            .event(
+                "easing",
+                closed.generation,
+                closed.surface.revision(),
+                details,
+                "click",
+                Default::default(),
+            )
+            .unwrap(),
+    );
     let mounted = publication(&panels, |p| has(p, "id", "easing:save-preset"));
     let publication = &mounted;
     let components: Vec<(String, String)> = publication
@@ -7612,7 +7726,15 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
                 .map(str::to_owned)
         })
         .collect();
-    for label in ["Expo Out", "Easy Ease", "Apply curve", "Influence and interpolation"] {
+    for label in [
+        "Expo Out",
+        "Outgoing influence (%)",
+        "Incoming influence (%)",
+        "Interpolation",
+        "Mirror curve",
+        "Preset group",
+        "More easing tools",
+    ] {
         assert!(labels.iter().any(|l| l == label), "{label}: {labels:?}");
     }
     // Saving a named preset opens the editor, then persists through the same
@@ -10102,6 +10224,7 @@ const REFUSED_ENGINE: &[&str] = &[
     "export.destinationObserve",
     "export.observe",
     "export.queueObserve",
+    "inspector.anchorPreset",
     "inspector.snapshot",
     "platform.activatePanel",
     "platform.announce",

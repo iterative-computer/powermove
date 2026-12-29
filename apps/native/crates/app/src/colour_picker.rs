@@ -1142,7 +1142,7 @@ impl Picker {
             .flex()
             .items_center()
             .rounded(px(t.metrics.inner_radius))
-            .bg(crate::v4_compile::well(t))
+            .bg(pm_shell::kit::well_fill(t))
             .shadow(pm_shell::kit::well_edge(t))
     }
     /// Values that are one thing, in one well: a line between each two.

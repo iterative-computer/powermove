@@ -144,6 +144,7 @@ fn check_full_width_bottom_dock(
         full_width_bottom: true,
         horizontal_docks: Default::default(),
         row_groups: Default::default(),
+        row_widths: Default::default(),
         closed: Default::default(),
     };
 

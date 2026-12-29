@@ -34,6 +34,7 @@ pub struct TextField {
     segment: bool,
     /// What the value is, in the well's leading square.
     prefix: Option<FieldPrefix>,
+    level: Option<(f64, f64)>,
     inline_name: bool,
     /// Source text, in this family: one line least, and the face is kept
     /// when the tokens change.
@@ -77,6 +78,12 @@ impl FieldPrefix {
             .items_center()
             .justify_center();
         match self {
+            Self::Text(text) if t.aqua() => square
+                .font_family(pm_design::TEXT_FONT)
+                .font_weight(gpui::FontWeight::NORMAL)
+                .text_size(px(t.typography.minimum))
+                .text_color(rgb(t.colors.secondary))
+                .child(text.clone()),
             Self::Text(text) => square
                 .text_size(px(t.typography.label))
                 .text_color(rgb(t.colors.muted))
@@ -153,6 +160,7 @@ impl TextField {
             bare: false,
             segment: false,
             prefix: None,
+            level: None,
             inline_name: false,
             code: None,
             ink: None,
@@ -263,6 +271,11 @@ impl TextField {
     /// fill and the edges, `kit::editing_edge` included.
     pub fn set_segment(&mut self, segment: bool) {
         self.segment = segment;
+    }
+    /// The range its well stands for: the well is a bar, filled to the value
+    /// (`kit::level_bar`), except while it is typed in.
+    pub fn set_level(&mut self, level: Option<(f64, f64)>) {
+        self.level = level;
     }
     pub fn set_prefix(&mut self, prefix: Option<FieldPrefix>) {
         self.prefix = prefix;
@@ -450,6 +463,12 @@ impl TextField {
         self.slot.set_selection(0, usize::MAX);
         self.await_keyboard();
         cx.notify();
+    }
+    /// How much of its bar the shown value fills.
+    fn level_fraction(&self) -> Option<f32> {
+        let (min, max) = self.level?;
+        let value = self.value.trim().parse::<f64>().ok()?;
+        Some(((value - min) / (max - min)).clamp(0., 1.) as f32)
     }
     /// Where the first line's text starts in the field.
     fn text_origin(&self) -> (f32, f32) {
@@ -750,8 +769,11 @@ impl Render for TextField {
                     t.metrics.control_radius
                 }))
                 .when(!segment, |d| {
-                    d.bg(crate::kit::ink(t.colors.text, t.translucency.hover))
-                        .shadow(crate::kit::well_edge(t))
+                    d.bg(crate::kit::well_fill(t)).shadow(if self.level.is_some() {
+                        crate::kit::level_edge(t)
+                    } else {
+                        crate::kit::well_edge(t)
+                    })
                 })
                 // A step deeper under the pointer: the well takes input.
                 .when(!editing && !segment, |d| {
@@ -765,6 +787,9 @@ impl Render for TextField {
             .text_color(rgb(self.ink.unwrap_or(self.tokens.colors.text)))
             .text_size(px(self.tokens.typography.body))
             .font_family(pm_design::TEXT_FONT)
+            .when(self.kind == TextKind::DenseNumber && t.aqua() && !editing, |d| {
+                d.font_family(pm_design::VALUE_FONT).font_weight(gpui::FontWeight::NORMAL)
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
@@ -789,6 +814,7 @@ impl Render for TextField {
             )
             .flex()
             .items_center()
+            .children(self.level_fraction().filter(|_| !editing).map(|f| crate::kit::level_bar(t, f)))
             .children(self.prefix.as_ref().map(|prefix| prefix.element(t, window)))
             .when(dense && !editing && self.value.is_empty(), |d| {
                 d.text_color(rgb(self.tokens.colors.muted))
@@ -830,7 +856,9 @@ impl Render for TextField {
                         div()
                             .flex_none()
                             .ml(px(unit_gap(&unit, self.tokens.space.hair)))
-                            .text_color(rgb(self.tokens.colors.muted))
+                            .when(!self.tokens.aqua(), |d| {
+                                d.text_color(rgb(self.tokens.colors.muted))
+                            })
                             .child(unit)
                     }))
             })

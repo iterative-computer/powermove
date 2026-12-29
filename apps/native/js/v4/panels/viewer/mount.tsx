@@ -16,6 +16,18 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
     command: (name: string) => {
       void platform("command", { name, args: [] }).catch(report);
     },
+    tabMenu: async (_id, canClose, group) => {
+      const rows = group ? [{ id:"close", label:"Close Group" }] : [
+        { id:"settings", label:"Composition Settings…" },
+        { id:"new", label:"New Composition…" },
+        ...(canClose ? [null, { id:"close", label:"Close" }, { id:"closeOthers", label:"Close Others" }] : []),
+      ];
+      const choice = await platform("contextMenu", rows).catch(report);
+      return typeof choice === "string" ? choice : null;
+    },
+    tabSettings: (id) => {
+      void platform("timeline.effect", { kind:"compositionSettings", id }).catch(report);
+    },
     onError: report,
   });
 }

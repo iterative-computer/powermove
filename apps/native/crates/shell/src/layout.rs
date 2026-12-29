@@ -1,4 +1,4 @@
-//! Workspace geometry; bottom spans all columns except the full-height right dock.
+//! Workspace geometry. The bottom dock may span the right column too.
 use pm_design::{Tokens, workspace::*};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -172,6 +172,9 @@ pub struct Layout {
     /// Effects' `Info | Audio` side-by-side in the right dock).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub row_groups: BTreeMap<String, String>,
+    /// Relative widths for manually resized panels sharing a row.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub row_widths: BTreeMap<String, f32>,
     /// Where each closed panel sat in a workspace someone made, so showing it
     /// again puts it back there (a pane hidden and shown from a toolbar toggle
     /// returns to its place). Built-in workspaces send panels to their home.
@@ -202,6 +205,7 @@ impl Default for Layout {
             full_width_bottom: false,
             horizontal_docks: Vec::new(),
             row_groups: BTreeMap::new(),
+            row_widths: BTreeMap::new(),
             closed: BTreeMap::new(),
         }
     }
@@ -371,6 +375,9 @@ impl Layout {
         if !self.row_groups.is_empty() {
             spec["rowGroups"] = serde_json::json!(self.row_groups);
         }
+        if !self.row_widths.is_empty() {
+            spec["rowWidths"] = serde_json::json!(self.row_widths);
+        }
         spec
     }
 
@@ -451,6 +458,12 @@ impl Layout {
                         .map(|s| (k.clone(), s.to_owned()))
                 })
                 .collect();
+        }
+        if let Some(widths) = obj.get("rowWidths") {
+            next.row_widths = serde_json::from_value(widths.clone()).map_err(|e| e.to_string())?;
+            if next.row_widths.values().any(|w| !w.is_finite() || *w <= 0.) {
+                return Err("Row widths must be positive".into());
+            }
         }
         if let Some(docks_val) = obj.get("docks") {
             let arr = docks_val
@@ -915,6 +928,31 @@ impl Layout {
         geometry
     }
 
+    fn upper_least(&self, t: &Tokens) -> f32 {
+        let base = t.metrics.band_room.max(t.metrics.min_panel);
+        // A full-width timeline also shares height with the right column.
+        self.docks.iter().filter(|d| !is_band(&d.id) && !d.collapsed
+            && (d.id != "right" || self.full_width_bottom))
+            .map(|d| self.height_floor(d, t)).fold(base, f32::max)
+    }
+
+    fn height_floor(&self, d: &Dock, t: &Tokens) -> f32 {
+        let mut total = 0.;
+        let mut previous = None;
+        let mut row: f32 = 0.;
+        let across = self.horizontal_docks.contains(&d.id);
+        for g in &d.groups {
+            let band = g.tabs.first().and_then(|key| self.row_groups.get(key));
+            if !across && row > 0. && (band.is_none() || band != previous) {
+                total += row + t.metrics.dock_gap;
+                row = 0.;
+            }
+            row = row.max(group_least(g, t));
+            previous = band;
+        }
+        total + row
+    }
+
     fn geometry_impl(
         &self,
         bounds: Rect,
@@ -975,14 +1013,17 @@ impl Layout {
         let rg = if right.is_some() { gap } else { 0. };
         let bh = bottom.map_or(0., |(_, d)| {
             folded_band(d, t)
-                .unwrap_or(d.size.unwrap_or(DEFAULT_TIMELINE).max(dock_floor(d, t)))
-                .min((bounds.h - upper_least(t) - gap).max(0.))
+                .unwrap_or(d.size.unwrap_or_else(|| if t.aqua() && self.workspace == "design" {
+                    // The reference workspace reserves 406 of its 945 dock points for tracks.
+                    (bounds.h * (406. / 945.)).round()
+                } else { DEFAULT_TIMELINE }).max(self.height_floor(d, t)))
+                .min((bounds.h - self.upper_least(t) - gap).max(0.))
         });
         let bg = if bottom.is_some() { gap } else { 0. };
         let th = top.map_or(0., |(_, d)| {
             folded_band(d, t)
-                .unwrap_or(d.size.unwrap_or(DEFAULT_TOP).max(dock_floor(d, t)))
-                .min((bounds.h - bh - bg - upper_least(t) - gap).max(0.))
+                .unwrap_or(d.size.unwrap_or(DEFAULT_TOP).max(self.height_floor(d, t)))
+                .min((bounds.h - bh - bg - self.upper_least(t) - gap).max(0.))
         });
         let tg = if top.is_some() { gap } else { 0. };
         let upper = bounds.h - bh - bg;
@@ -1128,9 +1169,12 @@ impl Layout {
                         let bh = band_heights[bi];
                         let cols = band.len();
                         let col_space = (rect.w - gap * (cols - 1) as f32).max(0.);
-                        let col_w = col_space / cols as f32;
+                        let weight = |gi: usize| self.row_widths.get(&d.groups[gi].tabs[0])
+                            .copied().filter(|w| w.is_finite() && *w > 0.).unwrap_or(1.);
+                        let total: f32 = band.iter().map(|&gi| weight(gi)).sum();
                         let mut gx = rect.x;
                         for (ci, &gi) in band.iter().enumerate() {
+                            let col_w = col_space * (weight(gi) / total);
                             out.panels.push(Placement {
                                 dock: di,
                                 group: gi,
@@ -1368,6 +1412,49 @@ impl Layout {
             if height(divider.dock, i).is_none() || height(divider.dock, j).is_none() {
                 return;
             }
+            let dock = &self.docks[divider.dock];
+            if !divider.horizontal && !self.horizontal_docks.contains(&dock.id) {
+                // Size this pair in its row. Preserve its combined share, so
+                // a third neighbour and the rows above and below stay put.
+                let width = |group| geometry.panels.iter()
+                    .find(|p| p.dock == divider.dock && p.group == group).map(|p| p.rect.w);
+                let (Some(left), Some(right)) = (width(i), width(j)) else { return };
+                let sum = left + right;
+                if sum <= 0. { return; }
+                let least = t.metrics.value_column.min(sum / 2.);
+                let fraction = (left + delta).clamp(least, sum - least) / sum;
+                let a = &dock.groups[i].tabs[0];
+                let b = &dock.groups[j].tabs[0];
+                let weight = |key: &String| self.row_widths.get(key).copied().unwrap_or(1.);
+                let total = weight(a) + weight(b);
+                self.row_widths.insert(a.clone(), total * fraction);
+                self.row_widths.insert(b.clone(), total * (1. - fraction));
+                return;
+            }
+            // When two panels sit beside one another, a horizontal rule
+            // resizes their entire row. Freeze other rows at their displayed
+            // heights and leave one row flexible for a window resize.
+            let panels: Vec<_> = geometry.panels.iter()
+                .filter(|p| p.dock == divider.dock).collect();
+            if divider.horizontal && panels.windows(2).any(|p| p[0].rect.y == p[1].rect.y) {
+                let row = |index| panels.iter().find(|p| p.group == index).unwrap().rect;
+                let (above, below) = (row(i), row(j));
+                let floor = |r: Rect| panels.iter().filter(|p| p.rect.y == r.y)
+                    .map(|p| group_least(&dock.groups[p.group], t)).fold(0., f32::max).min(r.h);
+                let change = delta.clamp(floor(above) - above.h, below.h - floor(below));
+                if change == 0. { return; }
+                let groups = &mut self.docks[divider.dock].groups;
+                for p in panels {
+                    groups[p.group].size = if p.rect.y == above.y {
+                        None
+                    } else if p.rect.y == below.y {
+                        Some(below.h - change)
+                    } else {
+                        Some(p.rect.h)
+                    };
+                }
+                return;
+            }
             let side = natural.is_some()
                 && matches!(self.docks[divider.dock].id.as_str(), "left" | "right");
             let groups = &self.docks[divider.dock].groups;
@@ -1482,14 +1569,20 @@ impl Layout {
             d.groups[flexible].size = None;
             return;
         }
+        // An outer divider moves the whole dock. The first visible panel
+        // may be only one cell of a split row, even when every other row
+        // spans the whole column. Measure the union at mouse-down.
         let rect = |dock: usize| {
-            let mut placed = geometry.panels.iter().filter(|p| p.dock == dock);
-            let first = placed.next()?.rect;
-            let last = placed.last().map_or(first, |p| p.rect);
-            Some(Rect {
-                h: last.y + last.h - first.y,
-                ..first
-            })
+            geometry.panels.iter().filter(|p| p.dock == dock).map(|p| p.rect)
+                .reduce(|a, b| {
+                    let x = a.x.min(b.x);
+                    let y = a.y.min(b.y);
+                    Rect {
+                        x, y,
+                        w: (a.x + a.w).max(b.x + b.w) - x,
+                        h: (a.y + a.h).max(b.y + b.h) - y,
+                    }
+                })
         };
         let Some(current) = rect(divider.dock) else {
             return;
@@ -1498,16 +1591,14 @@ impl Layout {
             // The other band and the columns' least height are what it may
             // not take.
             let gap = t.metrics.dock_gap;
-            let other: f32 = geometry
-                .panels
-                .iter()
-                .filter(|p| p.dock != divider.dock && is_band(&self.docks[p.dock].id))
-                .map(|p| p.rect.h + gap)
-                .sum();
+            let other: f32 = self.docks.iter().enumerate()
+                .filter(|(di, d)| *di != divider.dock && is_band(&d.id))
+                .filter_map(|(di, _)| rect(di))
+                .map(|r| r.h + gap).sum();
             // The original app: at least `band_least` (and its panels'
             // floors), leaving `band_room` for the columns.
-            let least = dock_floor(&self.docks[divider.dock], t).max(t.metrics.band_least);
-            let most = (bounds.h - other - upper_least(t) - gap).max(least);
+            let least = self.height_floor(&self.docks[divider.dock], t).max(t.metrics.band_least);
+            let most = (bounds.h - other - self.upper_least(t) - gap).max(least);
             // The bottom band grows as its top edge moves up; the top band
             // as its bottom edge moves down.
             let grow = if self.docks[divider.dock].id == "top" {
@@ -1546,7 +1637,10 @@ impl Layout {
         let sign = if self.trailing(divider.dock) { -1. } else { 1. };
         // The original app's side columns: `column_least` to `column_most`
         // wide, and never more than the fluid column can give.
-        let least = t.metrics.column_least.min(current.w);
+        let least = geometry.panels.iter()
+            .filter(|p| p.dock == divider.dock && p.rect.w < current.w)
+            .map(|p| (t.metrics.value_column + t.metrics.dock_gap) * current.w / p.rect.w.max(1.))
+            .fold(t.metrics.column_least, f32::max).min(current.w);
         let most = (current.w + room)
             .min(t.metrics.column_most.max(current.w))
             .max(least);
@@ -1556,20 +1650,9 @@ impl Layout {
     /// Where `(x, y)` would drop a dragged panel, in the coordinates of `geometry`.
     /// `bounds` is the docking area passed to [`Layout::geometry`].
     ///
-    /// The original app's zones (After Effects' docking, on columns that
-    /// stack panels top to bottom):
-    /// - over a panel's header: join its tabs where the pointer is, before
-    ///   the first tab whose middle is right of it;
-    /// - over its body: the top 30% docks above it, the bottom 30% below,
-    ///   the middle joins its tabs (last), and is no zone in a panel that
-    ///   takes none (the viewer);
-    /// - off every panel: the nearest dock within `dock_reach` takes it
-    ///   between the panels nearest the pointer, and where no left, right or
-    ///   bottom dock stands a strip along that edge makes one.
-    ///
-    /// Side-by-side columns and the top band are not pointer zones (the
-    /// original app has neither); the panel menu still offers them. `rect`
-    /// is the zone; [`Layout::drop_target_for`] gives the panel's exact place.
+    /// A header inserts a tab. In the body the nearest edge splits that
+    /// panel, and the centre joins its tabs. The viewer only accepts splits.
+    /// Between panels and beyond the workspace, use the nearest dock.
     pub fn drop_target(
         &self,
         geometry: &Geometry,
@@ -1903,6 +1986,23 @@ impl Layout {
             return Some(tab(index));
         }
         let across = self.docks.get(p.dock).is_some_and(|d| self.horizontal_docks.contains(&d.id));
+        // Compare distances as fractions of the visible panel. A corner
+        // belongs to the closest edge, even in a very wide timeline.
+        let visible = geometry.side_docks.get(&p.dock).map_or(r, |v| r.intersection(*v));
+        let top = header.y + header.h;
+        if !across && y >= top && visible.w >= 2. * t.metrics.value_column + t.metrics.dock_gap {
+            let u = (x - visible.x) / visible.w;
+            let v = (y - top) / (visible.y + visible.h - top).max(1.);
+            let edge = u.min(1. - u);
+            if edge < 0.22 && edge < v.min(1. - v) {
+                let right = u > 0.5;
+                return Some(DropPreview {
+                    target: DropTarget::Split { dock: p.dock, group: p.group + usize::from(right) },
+                    near: Near::Side(p.dock, p.group, right),
+                    rect: visible.half(right, true, t.metrics.dock_gap),
+                });
+            }
+        }
         let relative = if across {
             (x - r.x) / r.w.max(1.)
         } else if y < header_end {
@@ -2068,6 +2168,27 @@ impl Layout {
         preview: &DropPreview,
         stack: bool,
     ) -> anyhow::Result<()> {
+        if let Near::Side(dock, group, _) = preview.near {
+            let anchor = self.shown_after(dock, group, id, stack)
+                .ok_or_else(|| anyhow::anyhow!("Unknown split destination"))?;
+            let mut next = self.clone();
+            next.move_to(id, preview.target, stack)?;
+            let Some((d, g, _)) = next.find(&anchor) else { return Ok(()) };
+            let Some((md, mg, _)) = next.find(id) else { return Ok(()) };
+            if d != md || g.abs_diff(mg) != 1 { return Ok(()) }
+            let neighbour = next.docks[d].groups[g].tabs[0].clone();
+            let moved = next.docks[d].groups[mg].tabs[0].clone();
+            let band = next.row_groups.get(&neighbour).cloned()
+                .unwrap_or_else(|| format!("row-{neighbour}"));
+            next.row_groups.insert(neighbour.clone(), band.clone());
+            next.row_groups.insert(moved.clone(), band);
+            next.docks[d].groups[mg].size = next.docks[d].groups[g].size;
+            let half = next.row_widths.get(&neighbour).copied().unwrap_or(1.) / 2.;
+            next.row_widths.insert(neighbour, half);
+            next.row_widths.insert(moved, half);
+            *self = next;
+            return Ok(());
+        }
         let neighbour = self.neighbour(preview.near, id, stack);
         self.drop_panel(id, preview.target, stack, neighbour.as_deref())
     }
@@ -2253,7 +2374,8 @@ impl Layout {
             _ => None,
         };
         let source = &mut next.docks[di].groups[gi];
-        let source_basis = next.flex_bases.remove(&source.tabs[0]);
+        let first = source.tabs[0].clone();
+        let source_basis = next.flex_bases.remove(&first);
         // A stack keeps its height within its dock; in another dock it
         // shares the room (its old height means nothing there).
         let same_dock = match target {
@@ -2275,6 +2397,8 @@ impl Layout {
             }
             self::group(&[&item], None)
         };
+        rekey_basis(&mut next.row_groups, &first, source);
+        rekey_basis(&mut next.row_widths, &first, source);
         if let Some(basis) = source_basis {
             if let Some(first) = source.tabs.first() {
                 next.flex_bases.insert(first.clone(), basis);
@@ -2285,9 +2409,12 @@ impl Layout {
         match target {
             DropTarget::Tab { dock, group, index } => {
                 let g = &mut next.docks[dock].groups[group];
+                let destination_first = g.tabs[0].clone();
                 let index = index.min(g.tabs.len());
                 g.active = index + moved.active;
                 g.tabs.splice(index..index, moved.tabs);
+                rekey_basis(&mut next.row_groups, &destination_first, g);
+                rekey_basis(&mut next.row_widths, &destination_first, g);
                 if let Some(basis) = destination_basis {
                     next.flex_bases.insert(g.tabs[0].clone(), basis);
                 }
@@ -2390,6 +2517,8 @@ impl Layout {
         g.tabs.insert(to, item);
         g.active = to;
         rekey_basis(&mut self.flex_bases, &first, g);
+        rekey_basis(&mut self.row_groups, &first, g);
+        rekey_basis(&mut self.row_widths, &first, g);
         Ok(())
     }
     /// Closes a panel. The viewer cannot be closed.
@@ -2417,6 +2546,8 @@ impl Layout {
         let first = g.tabs[0].clone();
         g.tabs.remove(ti);
         rekey_basis(&mut next.flex_bases, &first, g);
+        rekey_basis(&mut next.row_groups, &first, g);
+        rekey_basis(&mut next.row_widths, &first, g);
         // The showing tab keeps showing when a tab before it closes.
         if ti < g.active {
             g.active -= 1;
@@ -2434,6 +2565,8 @@ impl Layout {
         let first = g.tabs[0].clone();
         g.tabs.retain(|t| t == id || !closable(t));
         rekey_basis(&mut next.flex_bases, &first, g);
+        rekey_basis(&mut next.row_groups, &first, g);
+        rekey_basis(&mut next.row_widths, &first, g);
         g.active = g.tabs.iter().position(|t| t == id).unwrap_or(0);
         next.commit(self)
     }
@@ -2670,6 +2803,8 @@ impl Layout {
                 }
                 let g = g.clone();
                 rekey_basis(&mut next.flex_bases, &first, &g);
+                rekey_basis(&mut next.row_groups, &first, &g);
+                rekey_basis(&mut next.row_widths, &first, &g);
             }
             _ => {
                 let at = place.group.min(d.groups.len());
@@ -2697,6 +2832,8 @@ impl Layout {
                         let first = g.tabs[0].clone();
                         g.tabs.insert(at, id.into());
                         rekey_basis(&mut self.flex_bases, &first, g);
+                        rekey_basis(&mut self.row_groups, &first, g);
+                        rekey_basis(&mut self.row_widths, &first, g);
                         if at <= g.active && g.tabs.len() > 1 {
                             g.active += 1;
                         }
@@ -2825,13 +2962,6 @@ pub fn group_least(g: &Group, t: &Tokens) -> f32 {
         least_height(&g.tabs, t)
     }
 }
-/// The least height of the row above the timeline: a share of the docking
-/// area, so a short window shrinks the timeline too and the viewer never
-/// collapses to a header.
-fn upper_least(t: &Tokens) -> f32 {
-    // The original app leaves `band_room` above the timeline's dock.
-    t.metrics.band_room.max(t.metrics.min_panel)
-}
 /// A band dock (the timeline's row) whose stacks are all folded is only
 /// their headers: the columns above take the room, so a folded timeline
 /// reads as folded rather than as an empty panel. Its size is kept for
@@ -2845,11 +2975,6 @@ fn folded_band(d: &Dock, t: &Tokens) -> Option<f32> {
         t.metrics.header * d.groups.len() as f32
             + t.metrics.dock_gap * d.groups.len().saturating_sub(1) as f32
     })
-}
-/// The least height of a dock: every group's least height and the gaps.
-fn dock_floor(d: &Dock, t: &Tokens) -> f32 {
-    d.groups.iter().map(|g| group_least(g, t)).sum::<f32>()
-        + t.metrics.dock_gap * d.groups.len().saturating_sub(1) as f32
 }
 /// Electron's minimum for a fluid side panel, before content preference.
 pub const SIDE_FLUID_FLOOR: f32 = 200.;
@@ -2986,6 +3111,19 @@ fn side_group_heights(
 ) -> Vec<f32> {
     let open_count = groups.iter().filter(|g| !g.collapsed).count();
     let is_auto = |g: &Group| !g.collapsed && g.size.is_none() && !bases.contains_key(&g.tabs[0]);
+    // Size only the stock right-hand pair. A manual resize takes precedence.
+    if let [upper, lower] = groups
+        && is_auto(upper) && is_auto(lower)
+        && upper.tabs[0] == "inspector" && lower.tabs[0] == "fxbrowser"
+    {
+        let available = (viewport_height - t.metrics.dock_gap).max(0.);
+        let floor = |g: &Group| side_group_minimum(g, t, natural.get(g.active()).copied());
+        let top_min = floor(upper);
+        let lower_min = floor(lower);
+        let fraction = if t.aqua() { 215. / 521. } else { 218. / 524. };
+        let bottom = (available * fraction).round().min(available - top_min).max(lower_min);
+        return vec![(available - bottom).max(top_min), bottom];
+    }
     let measured_content = |g: &Group| {
         (g.active() != "agent")
             .then(|| natural.get(g.active()).copied())
@@ -3771,7 +3909,7 @@ const BUILTINS: [(&str, &str, EmptyState); 19] = [
     ("viewer", "Viewer", ("No Composition", "Open a project to start editing.", Some(("Open…", "open")))),
     ("timeline", "Timeline", ("No Composition", "Open a project to start editing.", Some(("Open…", "open")))),
     ("inspector", "Properties", ("No Selection", "Select a layer to see its properties.", None)),
-    ("fxbrowser", "Effects", ("No Effects", "Installed effects and presets appear here.", None)),
+    ("fxbrowser", "Effects", ("No Effects", "Installed effects appear here.", None)),
     ("gradient-controls", "Gradient", ("No Gradient", "Select a gradient layer to edit it.", None)),
     ("takes", "Takes", ("No Takes", "Takes you record appear here.", None)),
     ("shader", "Shader", ("No Shader", "Select a shader layer to edit its source.", None)),
@@ -3863,6 +4001,7 @@ pub enum Near {
     Tab(usize, usize),
     Above(usize, usize),
     Below(usize, usize),
+    Side(usize, usize, bool),
     Dock(usize),
     Edge(Edge),
 }
@@ -3942,6 +4081,7 @@ mod contributed_tests {
             full_width_bottom: true,
             horizontal_docks: vec![],
             row_groups: Default::default(),
+            row_widths: Default::default(),
             closed: Default::default(),
         };
         let before = l.clone();
@@ -4021,7 +4161,7 @@ mod view_tile_tests {
 
 // Groups have no stable ID in the flex+size format. Keep the first-tab key
 // synchronized when membership changes, deleting it when the group disappears.
-fn rekey_basis(bases: &mut BTreeMap<String, f32>, first: &str, group: &Group) {
+fn rekey_basis<T>(bases: &mut BTreeMap<String, T>, first: &str, group: &Group) {
     if let Some(basis) = bases.remove(first)
         && let Some(next) = group.tabs.first()
     {
@@ -4109,6 +4249,8 @@ pub fn remove_build(layout: &mut Layout, id: &str) {
             // the next one, or goes with the group (never saved under a build).
             if first {
                 rekey_basis(&mut layout.flex_bases, id, group);
+                rekey_basis(&mut layout.row_groups, id, group);
+                rekey_basis(&mut layout.row_widths, id, group);
             }
         }
         dock.groups.retain(|g| !g.tabs.is_empty());
@@ -4127,6 +4269,7 @@ mod build_slot_tests {
             full_width_bottom: false,
             horizontal_docks: vec![],
             row_groups: Default::default(),
+            row_widths: Default::default(),
             closed: Default::default(),
         };
         let used = reserve_build(&mut l, "build", &serde_json::json!({"dock":"left"}), 280.);
@@ -4134,7 +4277,7 @@ mod build_slot_tests {
         remove_build(&mut l,"build"); assert!(l.docks[0].groups.is_empty());
     }
     #[test] fn invalid_falls_back_and_tabs_keep_height() {
-        let mut l = Layout { flex_bases: Default::default(), version: 1, workspace: "test".into(), docks: vec![], full_width_bottom: false, horizontal_docks: vec![], row_groups: Default::default(), closed: Default::default() };
+        let mut l = Layout { flex_bases: Default::default(), version: 1, workspace: "test".into(), docks: vec![], full_width_bottom: false, horizontal_docks: vec![], row_groups: Default::default(), row_widths: Default::default(), closed: Default::default() };
         assert_eq!(reserve_build(&mut l,"one",&serde_json::json!({"beside":"missing"}),250.)["fallback"], true);
         reserve_build(&mut l,"two",&serde_json::json!({"tab_in":"one"}),500.);
         assert_eq!(l.docks[0].groups.len(),1); assert_eq!(l.docks[0].groups[0].size,Some(250.));
@@ -4152,6 +4295,7 @@ mod build_slot_tests {
             full_width_bottom: false,
             horizontal_docks: vec![],
             row_groups: Default::default(),
+            row_widths: Default::default(),
             closed: Default::default(),
         };
         reserve_build(
