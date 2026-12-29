@@ -22,13 +22,20 @@ export const leaveNews = (db: Db, userId: string) => db.insert(abuseCounters).va
 export async function keepNews(db: Db, env: CloudflareBindings, most = 1_500, pause = 250): Promise<void> {
   if (env.ENVIRONMENT !== 'production') return;
   let left = most;
-  const ask = async (path: string, body: unknown, fine: number[]): Promise<boolean> => {
+  /** What Loops answered, where that is `fine`. */
+  const ask = async (path: string, body: unknown, fine: number[]): Promise<number | false> => {
     left--;
     await new Promise((resolve) => setTimeout(resolve, pause));
     const status = await callLoops(env, path, body), ok = status !== null && fine.includes(status);
     // Never who.
     if (!ok || status === 400) console.error(ok ? 'newsletter: one refused' : 'newsletter: stopped', path, status ?? 'no answer');
-    return ok;
+    return ok && status;
+  };
+  /** 409: that address or account is on it already, maybe one without the other. Both are said again, for deleting the
+      account to find it; whoever unsubscribed stays unsubscribed. 400: no address, says Loops. */
+  const join = async (email: string, userId: string): Promise<boolean> => {
+    const status = await ask('/contacts/create', { email, userId, source: 'Account' }, [200, 409, 400]);
+    return !!status && (status !== 409 || !!await ask('/contacts/update', { email, userId }, [200, 400]));
   };
   for (const { key } of await db.select({ key: abuseCounters.key }).from(abuseCounters).where(eq(abuseCounters.scope, NEWS_LEAVE)).limit(left)) {
     // 404: it wasn't on it.
@@ -51,8 +58,7 @@ export async function keepNews(db: Db, env: CloudflareBindings, most = 1_500, pa
       .where(sql`(${at}, ${user.id}) > (${last.at.toISOString()}::timestamptz, ${last.id})`).orderBy(asc(at), asc(user.id)).limit(size);
     let stopped = false;
     for (const one of page) {
-      // 409: on it already, and left as it is: whoever unsubscribed stays unsubscribed. 400: no address, says Loops.
-      stopped = one.verified && !await ask('/contacts/create', { email: one.email, userId: one.id, source: 'Account' }, [200, 409, 400]);
+      stopped = one.verified && !await join(one.email, one.id);
       if (stopped) break;
       last = one;
     }

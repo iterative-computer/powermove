@@ -34,7 +34,7 @@ test('everyone with an account is put on the list, once, with nothing sent', () 
   // The next run goes on from there, with a look back for one that was stored late.
   await join('late', 30.5); await join('new', 1);
   await run();
-  expect(asked()).toEqual(['create late@example.com', 'create theo@example.com', 'create new@example.com']);
+  expect(asked()).toEqual(['create late@example.com', 'create theo@example.com', 'update theo@example.com', 'create new@example.com']);
   expect(on()).toEqual(['old', 'mara', 'theo', 'late', 'new']);
   expect(loops.outbox).toEqual([]);
 }));
@@ -45,8 +45,22 @@ test('whoever unsubscribed stays unsubscribed', () => withData(async (data) => {
   await run();
   loops.audience.get('mara@example.com')!.subscribed = false;
   await run(); await run();
-  expect(loops.contacts).toHaveLength(3);
+  expect(loops.contacts).toHaveLength(5);
   expect(loops.audience.get('mara@example.com')!.subscribed).toBe(false);
+}));
+
+test('an address that was on the list before its account goes with the account, and one that changed is the new one', () => withData(async (data) => {
+  const { loops, join, leave, run, on } = setup(data);
+  loops.audience.set('mara@example.com', { subscribed: false });
+  await join('mara', 0.5); await join('theo', 0.5);
+  await run();
+  expect(loops.audience.get('mara@example.com')).toEqual({ userId: 'mara', subscribed: false });
+  await data.db.update(user).set({ email: 'teo@example.com' }).where(eq(user.id, 'theo'));
+  await run();
+  expect(on().sort()).toEqual(['mara', 'teo']);
+  await leave('mara'); await leave('theo');
+  await run();
+  expect(on()).toEqual([]);
 }));
 
 test('a deleted account comes off the list, also when Loops was away, and its person can come back', () => withData(async (data) => {
