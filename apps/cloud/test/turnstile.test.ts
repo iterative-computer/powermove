@@ -59,7 +59,7 @@ test('the check\'s page answers a person in every case: a page that says what to
   const visit = async (query: string) => { const response = await app.request(`/v1/human${query}`, {}, env); return { response, html: await response.text() }; };
   const works = await visit(`?ticket=${ticket}`);
   expect(works.response.status).toBe(200);
-  expect(works.html).toContain('Sign in to Powermove');
+  expect(works.html).toContain('aria-label="Powermove"');
   expect(works.html).toContain('<noscript>');
   // Its script parses, and the ticket's remaining life goes along so the page can say when it is over.
   const script = works.html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)![1]!;
