@@ -23,11 +23,18 @@ clock (`clock`), media catalog (`media`) and QoS (`qos`). Fonts come from
   pixel format are checked when attaching. The shell owns below-slot placement,
   clipping, drawable size and CATransaction coordination; the service never
   creates a window.
-- `viewer(ViewerConfig)` creates an independent main/source/popout viewer.
-  Composition identity stays fixed; retire/recreate to switch it. Up to eight
-  viewers share one renderer/device and a fair worker. Each has its own
-  transport/audio controller. Popouts that should mirror transport must receive
-  the same commands; independent source-monitor playback is also possible.
+- Call `viewer(ViewerConfig)` once per surface or offscreen output. Cloning
+  a `Viewer` gives another handle to the same viewer. Separate viewers can
+  show the same snapshot at different times, sizes, compositions and camera
+  positions. They share one renderer and take turns on its worker. Each has
+  its own transport, audio controller, cancellation signal and scope tap.
+  Forward the same transport commands to viewers that should play together.
+  Use `replace_viewer` to switch a live viewer to another composition on
+  the same service, or `replace_viewer_fed` to keep following a resource feed.
+- `Viewer::scopes(Some((config, sender)))` subscribes that viewer. Give each
+  viewer a separate channel. The worker keeps the latest pending frame for
+  each subscription and analyzes up to ten frames per second per viewer.
+  `scopes(None)` and `retire()` release only that viewer's subscription.
 - `Viewer::publish(&Published)` consumes the kernel's COW snapshot. Older
   revisions and different document sessions are refused. Whole immutable tree
   adoption is deliberate: missed change events need no patch recovery path.

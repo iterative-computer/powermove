@@ -658,6 +658,11 @@ impl ViewerStatus {
     }
 }
 struct View {
+    /// Moves when a frame being drawn is superseded (a transport command, a
+    /// new revision, other media or quality, a viewer closing): a frame
+    /// waiting for a still being read stops waiting.
+    superseded: Arc<std::sync::atomic::AtomicU64>,
+    scopes: Option<Arc<ScopeTap>>,
     config: ViewerConfig,
     retired_presenters: Vec<usize>,
     transient_snapshot: Option<Snapshot>,
@@ -852,6 +857,11 @@ fn only_moved(
                         == v.moves.wrapping_sub(moves))))
 }
 impl View {
+    fn supersede(&self) {
+        self.superseded
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     fn current_status(&self) -> ViewerStatus {
         let mut status = self.status.clone();
         if self.refine_progress_stamp != Some(self.stamp) {
@@ -980,14 +990,19 @@ impl View {
             _ => {}
         }
         self.playing.follow(self.desired_rate);
-        let moved = matches!(
+        let scrub = matches!(
             cmd,
-            TransportCommand::Pause
-                | TransportCommand::Seek {
-                    mode: pm_protocol::clock::SeekMode::Scrub,
-                    ..
-                }
+            TransportCommand::Seek {
+                mode: pm_protocol::clock::SeekMode::Scrub,
+                ..
+            }
         );
+        let moved = scrub || cmd == TransportCommand::Pause;
+        // Refinement uses the request time even for an untraced seek.
+        // A zero timestamp makes it due immediately.
+        if scrub {
+            self.pipeline.request = trace::now();
+        }
         self.last_scrub = None;
         self.commands.push_back(cmd);
         self.commands_sent.get_or_insert_with(trace::now);
@@ -1018,8 +1033,6 @@ struct State {
     subscribers: Vec<async_channel::Sender<()>>,
 }
 impl State {
-    /// Takes a view out. Its document is closed (its caches, programs and
-    /// override answers go) only if no other view shows it by then.
     /// At most [`SETTLED_PICTURES`] viewers keep their settled picture (a
     /// whole picture each, 62 MB at 4K): the ones copied longest ago give
     /// theirs up; a reader that took one keeps its own reference.
@@ -1040,8 +1053,10 @@ impl State {
             }
         }
     }
+    /// Close the document only after its last viewer goes away.
     fn remove_view(&mut self, id: u64) {
         if let Some(view) = self.views.remove(&id) {
+            view.supersede();
             sequence_watch::global().track(&watch_owner(self, id), []);
             let doc = view.stamp.doc_id;
             if !self.views.values().any(|v| v.stamp.doc_id == doc) {
@@ -1070,15 +1085,9 @@ struct Shared {
     #[cfg(test)]
     project_device_renewals: std::sync::atomic::AtomicU64,
     wake: std::sync::mpsc::SyncSender<()>,
-    /// Moves when a frame being drawn is superseded (a transport command, a
-    /// new revision, other media or quality, a viewer closing): a frame
-    /// waiting for a still being read stops waiting.
-    superseded: Arc<std::sync::atomic::AtomicU64>,
     interactive: jobs::Activity,
     /// The worker engine's current Metal device; a GPU loss replaces it.
     device: Mutex<metal::Device>,
-    /// The viewer the Scopes panel analyzes, and where results go.
-    scopes: Mutex<Option<(u64, ScopeTap)>>,
     disk: render_cache::DiskFrames,
     /// What the worker has to draw, as a settled picture's slices see it.
     traffic: Arc<settle::Traffic>,
@@ -1139,10 +1148,6 @@ struct Shared {
     shot_ready: std::sync::atomic::AtomicBool,
 }
 impl Shared {
-    fn supersede(&self) {
-        self.superseded
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    }
     /// The fonts changed: every viewer draws again, under a new stamp.
     fn fonts_changed(&self) {
         let mut state = self.state.lock().unwrap();
@@ -1187,6 +1192,13 @@ impl State {
     }
 }
 impl Viewer {
+    #[cfg(test)]
+    fn interrupt_generation(&self) -> u64 {
+        self.shared.state.lock().unwrap().views[&self.id]
+            .superseded
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn edit(&self, f: impl FnOnce(&mut View) -> Result<()>) -> Result<()> {
         let mut state = self.shared.state.lock().unwrap();
         let v = state
@@ -1199,7 +1211,7 @@ impl Viewer {
         Ok(())
     }
     fn interrupt_frame(&self, view: &mut View) {
-        self.shared.supersede();
+        view.supersede();
         view.retry_now = true;
     }
     /// Immutable publication input, cheap COW tree clone. The snapshot is the
@@ -1350,6 +1362,7 @@ impl Viewer {
     /// Relink/asset resolver changes retire cached pixels even at one revision.
     pub fn media(&self, media: MediaCatalog) -> Result<()> {
         let mut state = self.shared.state.lock().unwrap();
+        ensure!(state.views.contains_key(&self.id), "viewer retired");
         // Its originals' sequences are watched whichever file it shows.
         sequence_watch::global().track(
             &watch_owner(&state, self.id),
@@ -1362,7 +1375,7 @@ impl Viewer {
             .get_mut(&self.id)
             .ok_or_else(|| anyhow::anyhow!("viewer retired"))?;
         (v.paths, v.paused_paths) = viewer_media(&media, v.media_mode);
-        self.shared.supersede();
+        v.supersede();
         v.status.proxied = media.proxied(v.media_mode);
         v.config.media = media;
         v.content = content;
@@ -1385,7 +1398,7 @@ impl Viewer {
             return Ok(());
         }
         v.media_mode = mode;
-        self.shared.supersede();
+        v.supersede();
         (v.paths, v.paused_paths) = viewer_media(&v.config.media, mode);
         v.status.proxied = v.config.media.proxied(mode);
         v.content = content;
@@ -1628,7 +1641,6 @@ impl Viewer {
                 return Ok(());
             }
             v.input = Some(input);
-            v.pipeline.request = trace::now();
             if v.desired_rate.num != 0 || v.resume_on_show.is_some() {
                 paused = v.request_pause(&mut audio)?;
             }
@@ -1958,8 +1970,8 @@ impl Viewer {
     /// Sends this viewer's scope analysis while `tap` is set. Results arrive
     /// off the main thread, at most ten a second.
     pub fn scopes(&self, tap: Option<ScopeTap>) -> Result<()> {
-        *self.shared.scopes.lock().unwrap() = tap.map(|tap| (self.id, tap));
         self.edit(|v| {
+            v.scopes = tap.map(Arc::new);
             v.stamp.sequence += 1;
             bump_site(line!(), "");
             v.dirty = true;
@@ -2044,16 +2056,6 @@ impl Viewer {
         state.remove_view(self.id);
         state.notify();
         drop(state);
-        self.retired();
-    }
-    /// This view left `State::views`: its scope tap goes, the worker wakes.
-    fn retired(&self) {
-        self.shared.supersede();
-        let mut scopes = self.shared.scopes.lock().unwrap();
-        if scopes.as_ref().is_some_and(|(id, _)| *id == self.id) {
-            *scopes = None;
-        }
-        drop(scopes);
         self.shared.wake.try_send(()).ok();
     }
 }
@@ -2118,14 +2120,12 @@ impl EngineService {
             #[cfg(test)]
             project_device_renewals: Default::default(),
             wake,
-            superseded: Default::default(),
             interactive: {
                 let interactive = jobs::Activity::default();
                 jobs::watch_activity(&interactive);
                 interactive
             },
             device: Mutex::new(device),
-            scopes: Mutex::new(None),
             disk: render_cache::DiskFrames::default(),
             traffic: Arc::default(),
             #[cfg(test)]
@@ -2265,6 +2265,8 @@ impl EngineService {
     pub fn metal_device(&self) -> metal::Device {
         self.shared.device.lock().unwrap().clone()
     }
+    /// Create an independent viewer on this worker. Cloning the returned
+    /// handle shares its transport, output and cancellation state.
     pub fn viewer(&self, config: ViewerConfig) -> Result<Viewer> {
         self.place(config, None, Arc::default())
     }
@@ -2288,9 +2290,7 @@ impl EngineService {
         config: ViewerConfig,
         feed: &resources::ResourceFeed,
     ) -> Result<Viewer> {
-        let viewer = feed.place(|resources| self.place(config, Some(old.id), resources))?;
-        old.retired();
-        Ok(viewer)
+        feed.place(|resources| self.place(config, Some(old), resources))
     }
     /// `old`'s place shows `config` from now on (another composition of its
     /// document, or another document). The two change places in one step: a
@@ -2298,14 +2298,12 @@ impl EngineService {
     /// caches, programs, override answers and background fill, and the worker
     /// keeps its device. On an error `old` is still in place.
     pub fn replace_viewer(&self, old: &Viewer, config: ViewerConfig) -> Result<Viewer> {
-        let viewer = self.place(config, Some(old.id), Arc::default())?;
-        old.retired();
-        Ok(viewer)
+        self.place(config, Some(old), Arc::default())
     }
     fn place(
         &self,
         config: ViewerConfig,
-        replaces: Option<u64>,
+        replaces: Option<&Viewer>,
         resources: Arc<resources::ResourceSnapshot>,
     ) -> Result<Viewer> {
         config.output.validate()?;
@@ -2334,7 +2332,13 @@ impl EngineService {
         let mut state = self.shared.state.lock().unwrap();
         // As many viewers as there are open projects: a viewer nobody can
         // see draws nothing and keeps no memory while idle.
-        let replaced = replaces.filter(|id| state.views.contains_key(id));
+        if let Some(old) = replaces {
+            ensure!(
+                Arc::ptr_eq(&old.shared, &self.shared),
+                "viewer belongs to another service"
+            );
+            ensure!(state.views.contains_key(&old.id), "viewer retired");
+        }
         state.next += 1;
         state.content += 1;
         let id = state.next;
@@ -2358,6 +2362,8 @@ impl EngineService {
         state.views.insert(
             id,
             View {
+                superseded: Default::default(),
+                scopes: None,
                 retired_presenters: Vec::new(),
                 config,
                 transient_snapshot: None,
@@ -2433,8 +2439,8 @@ impl EngineService {
             },
         );
         // After the new view is in: the document they share stays open.
-        if let Some(old) = replaced {
-            state.remove_view(old);
+        if let Some(old) = replaces {
+            state.remove_view(old.id);
         }
         state.notify();
         self.shared.wake.try_send(()).ok();
@@ -2452,8 +2458,8 @@ impl Drop for EngineService {
         {
             let mut state = self.shared.state.lock().unwrap();
             state.stop = true;
-            self.shared.supersede();
             for view in state.views.values_mut() {
+                view.supersede();
                 surface::cancel(view, "surface query worker stopped");
                 export_estimate::cancel(view, "export estimate worker stopped");
             }
@@ -3466,7 +3472,6 @@ fn supervise(engine: render::Engine, shared: Arc<Shared>, wakes: std::sync::mpsc
         let Err(panic) = turn else { return };
         shared.state.clear_poison();
         shared.device.clear_poison();
-        shared.scopes.clear_poison();
         let detail = panic
             .downcast_ref::<&str>()
             .map(|s| (*s).to_owned())
@@ -5286,9 +5291,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             turns,
         }) = work
         {
-            let superseded = &shared.superseded;
+            // Arm under the selection lock. A seek in a different viewer
+            // must never abandon this frame, even on the same document.
+            let view = &state.views[&id];
+            let scopes = view.scopes.as_ref().map(Arc::downgrade);
+            let superseded = view.superseded.clone();
             let armed = superseded.load(std::sync::atomic::Ordering::Acquire);
-            let superseded = superseded.clone();
             let interrupted = || superseded.load(std::sync::atomic::Ordering::Acquire) != armed;
             let drag_commit = spec.moment == Moment::Scrub
                 && !spec.exact
@@ -5469,17 +5477,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
             }
             let landed_before = engine.media_landed();
-            let tap = shared
-                .scopes
-                .lock()
-                .unwrap()
-                .as_ref()
-                .filter(|(viewer, _)| *viewer == id)
-                .map(|(_, tap)| tap.clone());
-            if tap.is_some() && engine.scope_frames.is_none() {
-                engine.scopes_changed();
-            }
-            engine.scope_frames = tap;
+            engine.scope_frames = scopes;
             #[cfg(test)]
             if shared
                 .panic_frames
@@ -6122,9 +6120,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             if let Some((scene, spec, turns)) = resting {
                 engine.expect_studio_shots(&scene, &spec, 1., turns);
             }
-            let tap = shared.scopes.lock().unwrap().clone();
             let timeout = engine
-                .flush_scopes(tap.as_ref().map(|(_, tap)| tap))
+                .flush_scopes()
                 .map_or(timeout, |retry| timeout.min(retry));
             let timeout = if surface_query_waiting {
                 Duration::from_millis(1)
@@ -6980,14 +6977,11 @@ mod worker_tests {
         let latest = Ticks::from_whole_seconds(2);
         v.scrub(superseded).unwrap();
         signal.recv_timeout(Duration::from_secs(10)).unwrap();
-        let first_generation = service.shared.superseded.load(std::sync::atomic::Ordering::Acquire);
+        let first_generation = v.interrupt_generation();
         for _ in 0..20 {
             v.scrub(superseded).unwrap();
         }
-        assert_eq!(
-            service.shared.superseded.load(std::sync::atomic::Ordering::Acquire),
-            first_generation
-        );
+        assert_eq!(v.interrupt_generation(), first_generation);
         for step in 1..=100 {
             v.scrub(Ticks::new(superseded.get() + step * 1000).unwrap()).unwrap();
         }
@@ -8170,6 +8164,60 @@ mod worker_tests {
                 .is_some_and(|f| f.gpu_ok && f.moment == Moment::Paused && f.time == at)
         });
         v.retire();
+    }
+
+    #[test]
+    fn another_viewer_scrubbing_and_retiring_does_not_reject_a_frame() {
+        let service = EngineService::start(pm_gpu::Gpu::new("viewer-interrupt").unwrap()).unwrap();
+        let config = shapes_config(None);
+        let (entered, signal) = std::sync::mpsc::channel();
+        let (release, barrier) = std::sync::mpsc::channel();
+        *service.shared.before_submit.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            barrier.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let first = service.viewer(config.clone()).unwrap();
+        signal.recv_timeout(Duration::from_secs(10)).unwrap();
+        let second = service.viewer(config.clone()).unwrap();
+        second.scrub(seconds(1.)).unwrap();
+        let replacement = service.replace_viewer(&second, config.clone()).unwrap();
+        assert!(service.replace_viewer(&second, config).is_err());
+        replacement.retire();
+        release.send(()).unwrap();
+        wait_for_pose(&first, Ticks::ZERO);
+        assert_eq!(first.status().stale_rejections, 0);
+        first.retire();
+    }
+
+    #[test]
+    fn two_viewers_keep_independent_scopes() {
+        use pm_render::scopes::ScopeConfig;
+        let service = EngineService::start(pm_gpu::Gpu::new("viewer-scopes").unwrap()).unwrap();
+        let config = shapes_config(None);
+        let first = service.viewer(config.clone()).unwrap();
+        let second = service.viewer(config).unwrap();
+        let (tx1, rx1) = async_channel::bounded(1);
+        let (tx2, rx2) = async_channel::bounded(1);
+        let panel = ScopeConfig::PANEL;
+        let small = ScopeConfig {
+            columns: 128,
+            ..panel
+        };
+        first.scopes(Some((panel, tx1))).unwrap();
+        second.scopes(Some((small, tx2))).unwrap();
+        let read = |v: &Viewer, rx: &async_channel::Receiver<ScopeResult>, config| {
+            wait_for(v, "scope analysis", |_| !rx.is_empty());
+            assert_eq!(rx.try_recv().unwrap().unwrap().config, config);
+        };
+        read(&first, &rx1, panel);
+        read(&second, &rx2, small);
+        first.scopes(None).unwrap();
+        first.retire();
+        assert!(first.scopes(None).is_err());
+        while rx2.try_recv().is_ok() {}
+        second.scrub(seconds(1.)).unwrap();
+        read(&second, &rx2, small);
+        second.retire();
     }
 
     #[test]
@@ -9930,10 +9978,7 @@ mod worker_tests {
         let t0 = trace::now();
         v.studio_view_at(Some(camera), t0).unwrap();
         signal.recv_timeout(Duration::from_secs(10)).unwrap();
-        let before_ticks = service
-            .shared
-            .superseded
-            .load(std::sync::atomic::Ordering::Acquire);
+        let before_ticks = v.interrupt_generation();
         let before_presented = v.status().presented;
         // Simulate 60 Hz WASD Fly ticks arriving while the in-flight interactive
         // camera frame is still rendering.
@@ -9943,10 +9988,7 @@ mod worker_tests {
                 .unwrap();
         }
         assert_eq!(
-            service
-                .shared
-                .superseded
-                .load(std::sync::atomic::Ordering::Acquire),
+            v.interrupt_generation(),
             before_ticks,
             "continuing Fly camera ticks must not abort in-flight camera frames"
         );
