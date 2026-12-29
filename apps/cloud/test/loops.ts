@@ -16,7 +16,8 @@ const HEADINGS = [1, 2, 3].flatMap((n) => ['Color', 'FontSize', 'LineHeight', 'L
 /** The tags our templates use, with the attributes Loops knows on them. */
 const KNOWN: Record<string, string[]> = {
   Style: ['backgroundColor', 'backgroundXPadding', 'backgroundYPadding', 'bodyColor', 'bodyXPadding', 'bodyYPadding', 'bodyFontFamily', 'bodyFontCategory', 'borderColor', 'borderWidth', 'borderRadius', 'textBaseColor', 'textBaseFontSize', 'textBaseLineHeight', 'textBaseLetterSpacing', 'textLinkColor', ...HEADINGS],
-  H1: TEXT, H2: TEXT, H3: TEXT, Paragraph: TEXT, Text: ['textColor'], For: ['variable'],
+  H1: TEXT, H2: TEXT, H3: TEXT, Paragraph: TEXT, Text: ['textColor'], Strong: ['textColor'], For: ['variable'],
+  Image: ['src', 'dynamicSrc', 'notrack', 'alt', 'href', 'width', 'borderRadius', 'borderWidth', 'borderColor', 'align', ...TEXT.slice(3)],
   Section: ['href', 'notrack', 'if', 'ifOperation', 'ifValue', 'blockBorderWidth', 'blockBorderColor', ...TEXT.slice(3)],
   Button: ['href', 'align', 'notrack', 'bgColor', 'textColor', 'borderRadius', 'borderWidth', 'borderColor', 'innerXPadding', 'innerYPadding', 'textFormat', ...TEXT.filter((name) => !['lineHeight'].includes(name))],
 };
@@ -29,7 +30,7 @@ function parse(lmx: string): { nodes: Node[]; warnings: { rule: string; message:
     if (token.index !== at) break;
     at += token[0].length;
     const [whole, close, tag, attributes, self] = token, top = open.at(-1)!;
-    if (!tag) { if (whole.trim()) { if (!/^(H\d|Paragraph|Text|Button)$/.test(top.tag)) throw new Refused(422, `text in <${top.tag}>`); top.children.push(whole.replace(/\s+/g, ' ')); } continue; }
+    if (!tag) { if (whole.trim()) { if (!/^(H\d|Paragraph|Text|Strong|Button)$/.test(top.tag)) throw new Refused(422, `text in <${top.tag}>`); top.children.push(whole.replace(/\s+/g, ' ')); } continue; }
     if (close) { if (open.pop()!.tag !== tag) throw new Refused(422, `</${tag}>`); continue; }
     if (!KNOWN[tag]) throw new Refused(422, `<${tag}>`);
     const attrs = Object.fromEntries([...attributes!.matchAll(/(\w+)="([^"]*)"/g)].map(([, name, value]) => [name!, value!]));
@@ -57,7 +58,7 @@ function render(nodes: Node[], values: Values, item: Values = {}): string {
       if (!Array.isArray(values[name!])) throw new Refused(400, `Missing data variable: ${name}`);
       return (values[name!] as Values[]).map((one) => render(children, values, one)).join('');
     }
-    return tag === 'Button' ? `<a href="${escape(fill(attrs.href!))}">${render(children, values, item)}</a>\n` : tag === 'Text' ? render(children, values, item) : `<div>${render(children, values, item)}</div>\n`;
+    return tag === 'Button' ? `<a href="${escape(fill(attrs.href!))}">${render(children, values, item)}</a>\n` : tag === 'Text' || tag === 'Strong' ? render(children, values, item) : `<div>${render(children, values, item)}</div>\n`;
   }).join('');
 }
 const entities = (html: string) => html.replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code))).replace(/&(lt|gt|quot|amp);/g, (_, name: 'lt') => ({ lt: '<', gt: '>', quot: '"', amp: '&' })[name]);
