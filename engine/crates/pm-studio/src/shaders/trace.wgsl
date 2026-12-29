@@ -5493,7 +5493,7 @@ var<private> floor_point: vec3f;
 
 fn camera_ray(px: vec2f) -> array<vec3f, 2> {
   if (floor_solve) {
-    return array<vec3f, 2>(vec3f(floor_point.x, P.ground.w + 1e-4 * P.bounds.w, floor_point.y), vec3f(0., -1., 0.));
+    return array<vec3f, 2>(vec3f(floor_point.x, P.ground.w + 5. * ray_epsilon(), floor_point.y), vec3f(0., -1., 0.));
   }
   // Live uses a pinhole. The temporal path spreads a pattern over
   // neighbours while native and progressive paths share the lens lattice.
@@ -5909,7 +5909,8 @@ fn path_core(px: vec2f)->Sample {
       view_blur = select(0., 1., leg == 2u);
       mirror_open = false;
       mirror_back = 0.;
-      if (mode() == 3u) { plain_sight = leg != 2u; clear_bounces = 0u; }
+      if (mode() != 2u) { clear_bounces = 0u; }
+      if (mode() == 3u) { plain_sight = leg != 2u; }
       if (leg == 2u) {
         // Leaving the fog, not a mirror: the light there is already counted.
         last_pdf = select(0., fog_pdf, map_count() > 0u);
@@ -6743,7 +6744,8 @@ fn path_core(px: vec2f)->Sample {
           }else if(!entering){volume_absorption=vec3f(0.);}
         }
       }
-      if (mode() >= 2u && plain_sight && m.spec.x < 0.1) { clear_bounces = min(clear_bounces + 1u, 8u); }
+      // Light goes back and forth inside frosted glass as often. Cut short, it is smoked.
+      if (mode() == 3u || (P.opts.y & 524288u) != 0u || (mode() == 2u && plain_sight && m.spec.x < 0.1)) { clear_bounces = min(clear_bounces + 1u, 24u); }
       let photon_glass = m.spec.w * (1.0 - m.base.w) > 0.5;
       if (chain == 1 || chain == 2) { chain = select(0, 2, photon_glass); } else if (chain == 3) { chain = 0; }
       if (chain == 2) { lamp_share = photon_owed; }
@@ -6906,7 +6908,7 @@ fn path_core(px: vec2f)->Sample {
     if (pdf <= 1e-8) { break; }
     if (mirror_aiming() && mirrors_met == 0u) { gloss.pdf = pdf; }
     tp *= f / pdf;
-    if (mode() == 2u && b >= 1u && view_blur < 0.1) { clear_bounces = min(clear_bounces + 1u, 8u); }
+    if (mode() == 2u && b >= 1u && view_blur < 0.1) { clear_bounces = min(clear_bounces + 1u, 24u); }
     if (mode() == 2u && b >= 1u && (view_blur >= 0.1 || b > 3u)) {
       let reach = max(tp.x, max(tp.y, tp.z));
       let q = clamp(reach, .20, .95);
@@ -6968,6 +6970,9 @@ fn film_shares(place: vec2f) -> vec4f {
   // Over the whole window, squared.
   return vec4f(x.yz * y.x, y.yz * x.x) * (1. / 1.15832);
 }
+// As shares_in() in oidn-pack.wgsl reads them. None is as large as a half, and
+// the rest keeps the bits those of an ordinary number.
+fn pack_shares(v: vec4f) -> f32 { return bitcast<f32>(pack4x8unorm(.8 * min(v, vec4f(.5)) + 13. / 255.)); }
 // The frames of a video are laid over each other (window.wgsl). If all looked at
 // the same places in a pixel, what lies between those would never even out. Move
 // them by steps that spread any nine frames in a row evenly, at every usual frame
@@ -7117,6 +7122,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   var receiver_sum = vec3f(0.);
   var footprint = vec4f(0.);
   var footprint_light = 0.;
+  var footprint_cover = vec4f(0.);
+  var footprint_covered = 0.;
   var first_material = 0u;
   var first_seen = vec2u(0u);
   var outline = false;
@@ -7376,12 +7383,15 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       if(i==0u && P.counts.z!=0u){first_object=smp.object;}
       mixed=mixed || smp.object!=first_object;
     }
-    if (mode() == 3u && opaque_native && place < 16u) {
+    if (mode() == 3u && opaque_native && (place < 16u || glow_drawn_apart())) {
       // Before a stored floor the guide pass draws what glows. What lies along
       // an outline goes by its own place there: see finish_floor().
       let light = dot(select(smp.emit, smp.radiance, glow_drawn_apart()), vec3f(.2126, .7152, .0722));
-      footprint += film_shares(jitter) * light;
+      let aside = film_shares(jitter);
+      footprint += aside * light;
       footprint_light += light;
+      footprint_cover += aside * (1. - smp.void_hit);
+      footprint_covered += 1. - smp.void_hit;
     }
     em += smp.emit;
     if (sides) {
@@ -7472,6 +7482,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       let light = footprint_light;
       var transfer = vec4f(0.);
       if (light > 1e-8 && (total_samples <= 16u || refine > 0u || glow_drawn_apart())) { transfer = footprint / light; }
+      if (glow_drawn_apart()) { transfer = vec4f(pack_shares(transfer), pack_shares(footprint_cover / max(footprint_covered, 1e-3)), 0., 0.); }
       if (light > 1e-8 || shutter.steps == 0u) { ebuf[w*h+idx] = transfer; }
     }
     var prev_steps = f32(shutter.steps);

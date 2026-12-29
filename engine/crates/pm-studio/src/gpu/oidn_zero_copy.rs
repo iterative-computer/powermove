@@ -93,7 +93,8 @@ struct Pack {
     backdrop: [f32; 4],
     glow_rays: f32,
     wax: f32,
-    pad: [f32; 2],
+    haze: f32,
+    pad: f32,
 }
 
 #[repr(C)]
@@ -455,6 +456,10 @@ fn floor_back(@builtin(global_invocation_id) g: vec3u) {
 // is that faint, along each row and then each column. A step of the shade is a
 // step on screen, so the edge of a shadow stands out by the same measure all over.
 const FLOOR_EVEN = 12;
+// Whether something stands before the floor. Even haze covers a little of every
+// pixel, but the floor behind it is as smooth as without, and what the haze adds
+// is smooth as well. The depth beside the guide is of the nearest surface.
+fn stands(i: u32) -> bool { return ebuf[i].w > 0. && (Q.dims.w == 0u || bgsum[i].w > 0.); }
 const FLOOR_FAINT = .012;
 fn filtered_shade(i: u32) -> f32 {
   let dim = floor_share(accum[i].w).dim;
@@ -467,11 +472,11 @@ fn floor_shade(at: vec2i) -> f32 {
   let inside = min(clamp(at, vec2i(2), max(vec2i(Q.dims.xy) - 3, vec2i(2))), vec2i(Q.dims.xy) - 1);
   let own = u32(at.y) * Q.dims.x + u32(at.x);
   let k = u32(inside.y) * Q.dims.x + u32(inside.x);
-  if (k == own || ebuf[k].w > 0.) { return filtered_shade(own); }
+  if (k == own || stands(k) || Q.dims.w != 0u) { return filtered_shade(own); }
   let further = clamp(inside - 2 * (at - inside), vec2i(0), vec2i(Q.dims.xy) - 1);
   let j = u32(further.y) * Q.dims.x + u32(further.x);
   let shade = filtered_shade(k);
-  if (ebuf[j].w > 0.) { return shade; }
+  if (stands(j)) { return shade; }
   return max(shade + .5 * (shade - filtered_shade(j)), 0.);
 }
 // The filter draws the edge of a soft shadow a little too early or too late, the
@@ -483,8 +488,17 @@ const FLOOR_LUCK = 1.;
 fn floor_change(at: vec2i, across: bool) -> vec2f {
   let i = u32(at.y) * Q.dims.x + u32(at.x);
   if (!across) { return unpack2x16float(bitcast<u32>(accum[i].z)).yx; }
+  // Haze adds its own light to what is clean, and more of it from pixel to pixel:
+  // go by the shade alone, and by the clean picture only for what is alike.
+  if (Q.dims.w != 0u) { return vec2f(floor_share(accum[i].w).light, 0.); }
   let change = floor_share(accum[i].w).light - floor_shade(at);
   return vec2f(change, change * change);
+}
+// How far apart two shades look. Lighter than the backdrop is all the same, except
+// for haze: before a dark one its light alone is many times that.
+fn shade_apart(a: f32, b: f32) -> f32 {
+  if (Q.dims.w != 0u) { return (a - b) / max(max(a, b), 1.); }
+  return min(a, 1.) - min(b, 1.);
 }
 // The shade, the change, and by how much that may be off, squared.
 fn floor_step(p: vec2i, across: bool) -> vec3f {
@@ -497,28 +511,37 @@ fn floor_step(p: vec2i, across: bool) -> vec3f {
   var total = vec3f(1., 0., 0.);
   var changed = floor_change(p, across);
   var among = 1.;
+  var aside = vec3f(0.);
   let axis = select(vec2i(0, 1), vec2i(1, 0), across);
   for (var side = -1; side <= 1; side += 2) {
     for (var d = 1; d <= FLOOR_EVEN; d++) {
       let q = p + axis * d * side;
       if (any(q < vec2i(0)) || any(q >= vec2i(Q.dims.xy))) { break; }
       let k = u32(q.y) * Q.dims.x + u32(q.x);
-      if (ebuf[k].w > 0.) { break; }
+      if (stands(k)) { break; }
       var there = accum[k].x;
       if (across) { there = floor_shade(q); }
-      let apart = (min(there, 1.) - min(own, 1.)) / FLOOR_FAINT;
+      let apart = shade_apart(there, own) / FLOOR_FAINT;
       let weight = f32(FLOOR_EVEN + 1 - d) / f32(FLOOR_EVEN + 1) * exp(-.5 * apart * apart);
       let off = f32(d * side);
       sum += weight * there * vec2f(1., off);
       total += weight * vec3f(1., off, off * off);
-      let like = f32(FLOOR_EVEN + 1 - d) * exp(-.5 * pow((min(there, 1.) - min(own, 1.)) / FLOOR_ALIKE, 2.)) / f32(FLOOR_EVEN + 1);
-      changed += vec2f(like, like * like) * floor_change(q, across);
+      let like = f32(FLOOR_EVEN + 1 - d) * exp(-.5 * pow(shade_apart(there, own) / FLOOR_ALIKE, 2.)) / f32(FLOOR_EVEN + 1);
+      let change = floor_change(q, across);
+      changed += vec2f(like, like * like) * change;
+      aside += like * off * vec3f(1., off, change.x);
       among += like;
     }
   }
   let middle = total.y / total.x;
   let slope = (sum.y - middle * sum.x) / (total.z - middle * total.y + 4.);
-  return vec3f(sum.x / total.x - slope * middle, changed / vec2f(among, among * among));
+  let level = sum.x / total.x - slope * middle;
+  if (Q.dims.w != 0u) {
+    let center = aside.x / among;
+    let lean = (aside.z - center * changed.x) / (aside.y - center * aside.x + 4.);
+    return vec3f(level, changed.x / among - lean * center, 0.);
+  }
+  return vec3f(level, changed / vec2f(among, among * among));
 }
 
 // Both read the filter's output as aov, and keep the shade beside the film's
@@ -527,7 +550,7 @@ fn floor_step(p: vec2i, across: bool) -> vec3f {
 fn floor_even_h(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let i = g.y * Q.dims.x + g.x;
-  if (ebuf[i].w <= 0.) {
+  if (!stands(i)) {
     let row = floor_step(vec2i(g.xy), true);
     accum[i].x = row.x;
     accum[i].z = bitcast<f32>(pack2x16float(row.zy));
@@ -538,9 +561,10 @@ fn floor_even_h(@builtin(global_invocation_id) g: vec3u) {
 fn floor_even_v(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let i = g.y * Q.dims.x + g.x;
-  if (ebuf[i].w <= 0.) {
+  if (!stands(i)) {
     let column = floor_step(vec2i(g.xy), false);
     accum[i].y = max(column.x + column.y * max(1. - FLOOR_LUCK * column.z / max(column.y * column.y, 1e-12), 0.), 0.);
+    if (Q.dims.w != 0u) { accum[i].y = clamp(column.y, 0., max(1. - ebuf[i].w, 0.)); }
   }
 }
 
@@ -2588,7 +2612,7 @@ impl Renderer {
     }
 
     fn set_floor(&self) {
-        let params = AdaptivePrepare { dims: [self.width, self.height, 0, 0], backdrop: self.base.backdrop, exposure: [0.0; 4] };
+        let params = AdaptivePrepare { dims: [self.width, self.height, 0, u32::from(self.even_haze)], backdrop: self.base.backdrop, exposure: [0.0; 4] };
         self.queue.write_buffer(&self.oidn_zc.as_ref().unwrap().prepare_params, 0, bytemuck::bytes_of(&params));
     }
 
@@ -3178,7 +3202,8 @@ impl Renderer {
             backdrop,
             glow_rays,
             wax: f32::from(self.scene_caps & super::CAP_SUBSURFACE != 0),
-            pad: [0.0; 2],
+            haze: f32::from(self.even_haze),
+            pad: 0.0,
         };
         let slot = {
             let zc_mut = self.oidn_zc.as_mut().unwrap();
@@ -3641,7 +3666,8 @@ fn the_edge_of_a_glow_is_even_and_lettering_in_it_stays_sharp() {
         backdrop: [0.0; 4],
         glow_rays: 16.0,
         wax: 0.0,
-        pad: [0.0; 2],
+        haze: 0.0,
+        pad: 0.0,
     };
     r.oidn_zc.as_mut().unwrap().ensure_pack_slot(&r.device, 0, 1, 1, &r.ebuf, &r.packed, [&r.bgsum, &r.accum, &r.gbuf]);
     let zc = r.oidn_zc.as_ref().unwrap();

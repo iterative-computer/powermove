@@ -299,6 +299,18 @@ fn main() {
                         r.watch_caustics = Some(pm_studio::gpu::Cadence::Export);
                         r.export_temporal = true;
                         r.centred = true;
+                        // Tells which part of the export a fault comes from.
+                        for part in arg(&args, "--without", "").split(',').filter(|p| !p.is_empty()) {
+                            match part {
+                                "reuse" => r.resampled_gi = false,
+                                "watch" => r.watch_caustics = None,
+                                "history" => r.export_temporal = false,
+                                "floor" => r.store_floor_light = false,
+                                "caustics" => r.caustics = false,
+                                "stored-caustics" => r.set_precomputed_caustics(false),
+                                _ => panic!("--without takes reuse, watch, history, floor, caustics or stored-caustics"),
+                            }
+                        }
                         r.reset_export_temporal();
                         let lead = export_lead.unwrap();
                         let last = s.camera;
@@ -484,7 +496,22 @@ fn main() {
             #[cfg(not(all(feature = "oidn", feature = "metalfx", target_os = "macos")))]
             panic!("--candidate requires macOS with oidn and metalfx");
         } else {
-            r.trace(spp, 8, true, clamp);
+            // `--looks N`: that many plain renders with rays of their own, as light
+            // before the backdrop and how much of that shows, in looks.f32.
+            let looks: u32 = arg(&args, "--looks", "0").parse().unwrap();
+            let mut seen = Vec::new();
+            for look in 0..looks {
+                r.set_time_seed(arg(&args, "--seed", "0").parse::<u32>().unwrap() + 1 + look);
+                r.trace(spp, arg(&args, "--bounces", "8").parse().unwrap(), true, clamp);
+                let shades = r.radiance();
+                for (light, shade) in r.linear_beauty().chunks_exact(4).zip(shades.chunks_exact(4)) {
+                    let open = shade[3] * (1. - light[3]);
+                    seen.extend([light[0] * s.exposure, light[1] * s.exposure, light[2] * s.exposure, open].iter().flat_map(|v| v.to_le_bytes()));
+                }
+            }
+            if looks > 0 { std::fs::write(out.join("looks.f32"), seen).unwrap(); }
+            r.set_time_seed(arg(&args, "--seed", "0").parse().unwrap());
+            r.trace(spp, arg(&args, "--bounces", "8").parse().unwrap(), true, clamp);
             let pixels = r.linear_beauty();
             exr(&out.join("studio.exr"), w, h, pixels.clone());
             let mut bytes = Vec::with_capacity(pixels.len() * 4);

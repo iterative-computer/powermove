@@ -13,6 +13,8 @@ struct Pack {
   glow_rays: f32,
   // 1 where light wanders inside something: see settled().
   wax: f32,
+  // 1 where even haze lies before everything: see stands().
+  haze: f32,
 }
 @group(0) @binding(0) var<uniform> Q: Pack;
 @group(0) @binding(1) var<storage, read> denoised: array<vec4f>;
@@ -260,6 +262,8 @@ fn print_luck(xy: vec2i, idx: u32) -> vec3f {
   return .5 * (whole + clamp(share, vec3f(0.), whole)) * luck;
 }
 
+// As stands() in oidn_zero_copy.rs has it.
+fn stands(k: u32) -> bool { return emission_cov[k].w > 0. && (Q.haze <= 0. || seen[k].w > 0.); }
 fn floor_blur(k: u32) -> f32 { return abs(normals[k].w); }
 
 fn backdrop_light(shade: f32) -> vec3f {
@@ -370,7 +374,7 @@ fn by_cover(p: vec2i, k: u32, clean: vec3f, full: vec3f, hidden: f32) -> vec3f {
       // by the shade here some of that floor would count as surface.
       let floor = floor_share(film[j].w);
       var there = shade;
-      if (c <= 0.) { there = film[j].y; } else if (floor_blur(j) > 1.) { there = floor.light; }
+      if (!stands(j)) { there = film[j].y / max(1. - c, 1e-3); } else if (floor_blur(j) > 1.) { there = floor.light; }
       light += kernel * (filtered(q, j) + direct(j) - full * (floor.dim * there * (1. - c)));
       sum += kernel * c;
     }
@@ -402,7 +406,7 @@ fn front_light(p: vec2i, k: u32, full: vec3f, hidden: f32, soft: f32) -> vec3f {
       let q = clamp(p + vec2i(x, y), vec2i(0), far);
       let j = u32(q.y) * Q.dims.x + u32(q.x);
       let c = clamp(emission_cov[j].w, 0., 1.);
-      if (c <= .05 && j != k) { continue; }
+      if ((c <= .05 || (Q.haze > 0. && !stands(j))) && j != k) { continue; }
       let floor = floor_share(film[j].w);
       let light = max(film[j].xyz - full * (floor.dim * floor.light), vec3f(0.)) / max(c, 1e-4);
       if (j == k) { own = light; continue; }
@@ -415,10 +419,18 @@ fn front_light(p: vec2i, k: u32, full: vec3f, hidden: f32, soft: f32) -> vec3f {
   if (Q.wax > 0. || (Q.film_mode == 3u && cover >= 1.)) { own = settled(p, own, cover); }
   return mix(own * cover + direct(k), select(clean, by_cover(p, k, clean, full, hidden), soft > 0.), soft);
 }
-// The shares of its light a pixel gives the ones on its sides.
-fn shares(k: u32) -> vec4f {
+// The shares a pixel gives the ones on its sides, of its light and of what covers
+// it: see pack_shares() in trace.wgsl.
+fn shares_in(v: f32) -> vec4f { return max(unpack4x8unorm(bitcast<u32>(v)) - 13. / 255., vec4f(0.)) * 1.25; }
+struct Shares { light: vec4f, cover: vec4f }
+fn shares(k: u32) -> Shares {
   let v = emission_cov[Q.dims.x * Q.dims.y + k].xy;
-  return max(vec4f(unpack2x16unorm(bitcast<u32>(v.x)), unpack2x16unorm(bitcast<u32>(v.y))) - .1, vec4f(0.));
+  return Shares(shares_in(v.x), shares_in(v.y));
+}
+// What even haze adds where only the floor lies behind it. The clean shade there
+// already has the part that the haze lets through.
+fn haze_light(p: vec2i, k: u32, full: vec3f) -> vec3f {
+  return max(filtered(p, k) - film[k].y * floor_share(film[k].w).dim * full, vec3f(0.));
 }
 const FLOOR_REACH = 3;
 // The film holds the floor as its shade times a light dimmed to suit the shade
@@ -430,21 +442,23 @@ fn finish_floor(xy: vec2i, idx: u32, light: vec3f) -> vec3f {
   let cover = clamp(emission_cov[idx].w, 0., 1.);
   var beside = array<f32, 4>();
   var least = cover;
-  var most = cover;
+  var bare = !stands(idx);
   for (var i = 0u; i < 4u; i++) {
     let p = clamp(xy + FILM_SIDES[i], vec2i(0), far);
-    beside[i] = clamp(emission_cov[u32(p.y) * Q.dims.x + u32(p.x)].w, 0., 1.);
+    let k = u32(p.y) * Q.dims.x + u32(p.x);
+    beside[i] = clamp(emission_cov[k].w, 0., 1.);
     least = min(least, beside[i]);
-    most = max(most, beside[i]);
+    bare = bare && !stands(k);
   }
   if (least >= 1.) { return display(light); }
   // Nothing else shows here: take the shade floor_even_v() left.
-  if (most <= 0.) { return display(direct(idx) + backdrop_light(film[idx].y)); }
+  if (bare && Q.haze <= 0.) { return display(direct(idx) + backdrop_light(film[idx].y)); }
 
   let full = backdrop_light(1.);
   let floor = floor_share(film[idx].w);
   let dim = floor.dim;
   let own = filtered(xy, idx) + direct(idx);
+  if (bare) { return over_backdrop(haze_light(xy, idx, full) + direct(idx), 0., film[idx].y); }
   let plain = dot(own, vec3f(1.)) / max(dot(full, vec3f(1.)) * dim, 1e-6);
   var sum = vec2f(0.);
   var beneath = vec2f(0.);
@@ -455,9 +469,9 @@ fn finish_floor(xy: vec2i, idx: u32, light: vec3f) -> vec3f {
       let p = clamp(xy + vec2i(x, y), vec2i(0), far);
       let k = u32(p.y) * Q.dims.x + u32(p.x);
       let kernel = f32((FLOOR_REACH + 1 - abs(x)) * (FLOOR_REACH + 1 - abs(y)));
-      let covered = emission_cov[k].w > 0.;
+      let covered = stands(k);
       let there = floor_share(film[k].w);
-      if (!covered) { clear += kernel * vec2f(film[k].y, 1.); }
+      if (!covered) { clear += kernel * vec2f(film[k].y, select(1., there.open, Q.haze > 0.)); }
       sum += kernel * vec2f(there.light, there.open);
       if (abs(x) < 2 && abs(y) < 2) { beneath += f32((2 - abs(x)) * (2 - abs(y))) * vec2f(there.light, there.open); }
       blur = max(blur, select(0., floor_blur(k), covered));
@@ -471,15 +485,19 @@ fn finish_floor(xy: vec2i, idx: u32, light: vec3f) -> vec3f {
   if (cover > 0.) {
     var near = sum.x / max(sum.y, 1e-6);
     if (clear.y > 0.) { near = clear.x / clear.y; }
-    near = mix(near, beneath.x / max(beneath.y, 1e-6), smoothstep(.02, .15, beneath.y / 16.));
+    // Through haze the few that met it tell too little: keep to the clean shade.
+    let few = Q.haze > 0. && clear.y > 0.;
+    if (!few) { near = mix(near, beneath.x / max(beneath.y, 1e-6), smoothstep(.02, .15, beneath.y / 16.)); }
     // In focus that edge can be sharper than a pixel, and its own rays know best.
-    near = mix(near, floor.light / max(floor.open, 1e-3), smoothstep(.1, .4, floor.open) * (1. - smoothstep(1., 2., floor_blur(idx))));
+    if (!few) { near = mix(near, floor.light / max(floor.open, 1e-3), smoothstep(.1, .4, floor.open) * (1. - smoothstep(1., 2., floor_blur(idx)))); }
     // floor_behind() has done so where a lens mixes the two.
     // There is no more floor than all the light allows.
     near = mix(near, min(floor.light, plain / max(1. - cover, 1e-3)), smoothstep(1., 2., floor_blur(idx)));
     // The filter lets the light in front out past its blurred edge.
     shade = mix(plain, near, smoothstep(0., mix(.1, .02, smoothstep(1., 2., floor_blur(idx))), cover));
   }
+  let hazy = Q.haze > 0. && !stands(idx);
+  if (hazy) { shade = film[idx].y / max(1. - cover, 1e-3); }
   let share = 1. - cover;
   let soft = smoothstep(1., 2., blur);
   // What stands before the floor, by itself, and how much of the pixel it
@@ -488,21 +506,23 @@ fn finish_floor(xy: vec2i, idx: u32, light: vec3f) -> vec3f {
   let sharp = Q.film_mode == 3u;
   // So does one it only just fills: the filter spreads the floor that far.
   // removed() in window-guide.wgsl knows of these.
-  if (cover >= 1. && !sharp) { front = own; } else if (cover > 0.) { front = front_light(xy, idx, full, shade * share, soft); }
+  if (hazy) { front += haze_light(xy, idx, full); } else if (cover >= 1. && !sharp) { front = own; } else if (cover > 0.) { front = front_light(xy, idx, full, shade * share, soft); }
   if (sharp) {
     // Even shares of the neighbours only come near the footprint, and a rim is
     // thinner than a pixel. Go by where in theirs the light was, and by what the
     // guide pass counted under the real one.
     let mine = shares(idx);
     let glow = direct(idx);
-    // A few rays tell the shares. Give out the coverage by the same ones, and
-    // what they are off by cancels wherever the surface is even.
-    var lit = vec4f(front - glow, cover) * (1. - dot(mine, vec4f(1.)));
+    // A few rays tell the shares. The same ones tell those of the coverage, and
+    // what they are off by cancels wherever the surface is even. Where a bright rim
+    // lies beside something dark, more of the light goes out than of the coverage.
+    var lit = vec4f((front - glow) * (1. - dot(mine.light, vec4f(1.))), cover * (1. - dot(mine.cover, vec4f(1.))));
     for (var i = 0u; i < 4u; i++) {
       if (beside[i] <= 0.) { continue; }
       let p = clamp(xy + FILM_SIDES[i], vec2i(0), far);
       let k = u32(p.y) * Q.dims.x + u32(p.x);
-      lit += shares(k)[i ^ 1u] * vec4f(front_light(p, k, full, shade * (1. - beside[i]), soft) - direct(k), beside[i]);
+      let theirs = shares(k);
+      lit += vec4f(theirs.light[i ^ 1u] * (front_light(p, k, full, shade * (1. - beside[i]), soft) - direct(k)), theirs.cover[i ^ 1u] * beside[i]);
     }
     let covered = emission_cov[Q.dims.x * Q.dims.y + idx].w;
     return over_backdrop(lit.xyz * (covered / max(lit.w, 1e-3)) + glow, covered, shade);
@@ -516,7 +536,8 @@ fn finish_floor(xy: vec2i, idx: u32, light: vec3f) -> vec3f {
       var there = vec4f(direct(k), 0.);
       if (beside[i] > 0.) {
         there = vec4f(filtered(p, k) + direct(k), beside[i]);
-        if (beside[i] < 1.) { there = vec4f(front_light(p, k, full, shade * (1. - beside[i]), soft), beside[i]); }
+        if (Q.haze > 0. && !stands(k)) { there = vec4f(direct(k) + haze_light(p, k, full), beside[i]); }
+        else if (beside[i] < 1.) { there = vec4f(front_light(p, k, full, shade * (1. - beside[i]), soft), beside[i]); }
       }
       spread += film_amount(i, idx, k, Q.film_weight) * (there - whole - vec4f(apart(k) - apart(idx), 0.));
     }

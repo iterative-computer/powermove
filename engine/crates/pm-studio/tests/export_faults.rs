@@ -369,6 +369,35 @@ fn wax_has_an_even_outline() {
 }
 
 #[test]
+fn a_shadow_in_haze_is_as_smooth_as_without() {
+    // Haze covers a little of every pixel. The floor behind it counted as an
+    // outline for that, and its shade was what the few rays of each pixel saw.
+    let mut scene = standing(Material::dielectric(v3(0.6, 0.6, 0.6), 0.6));
+    scene.world.atmosphere.density = 0.02;
+    scene.world.atmosphere.color = Vec3::splat(0.9);
+    scene.world.atmosphere.anisotropy = 0.3;
+    scene.world.atmosphere.distance = 40.;
+    let Some(mut r) = renderer() else { return };
+    r.set_scene(&scene, &scene.prepare());
+    let clean = render(&mut r, MANY, 9);
+    keep("haze clean", &clean);
+    let shot = render(&mut r, 4, 1);
+    keep("haze", &shot);
+    let floor = |x: usize, y: usize| (x as f32 - 239.5).hypot(y as f32 - 131.) > 66.;
+    let (mut grain, mut count) = (0., 0);
+    for y in 100..H - 1 {
+        for x in (1..W - 1).filter(|&x| floor(x, y)) {
+            grain += stands_out(&shot, x, y);
+            count += 1;
+        }
+    }
+    let (grain, tile) = (grain / count as f32, worst_tile(&shot, &clean));
+    println!("haze: grain of {grain:.2} levels on the floor, worst tile {tile:+.2}");
+    assert!(grain < 0.5, "the floor behind haze has {grain:.2} levels of grain");
+    assert!(tile.abs() < 2., "a frame in haze is {tile:+.2} levels off somewhere");
+}
+
+#[test]
 fn a_shadow_is_dark_right_where_a_ball_stands() {
     // The floor's light is worked out from a few rays at each of its points. The
     // dark patch around the place a ball stands on was cleaned away with their noise.
@@ -423,10 +452,8 @@ fn colour_splitting_droplets() {
     let mut wet = Material { dispersion: 1., ..glass() };
     wet.droplets = 0.8;
     let scene = studio(vec![(ball(-1.2, 0., 1.6), wet), (ball(2., 0., 1.2), Material { droplets: 0.8, ..chrome() })]);
-    // Each ray carries one colour through the drops, which leaves specks. A
-    // still stops light at the bounces it was given, while video lets it go
-    // further through clear glass, so drops are a little darker in a still.
-    check("droplets", scene, Faults { drift: 0.3, tile: 2., route: 9., strays: 700, flicker: 1. });
+    // Each ray carries one colour through the drops, which leaves specks.
+    check("droplets", scene, Faults { drift: 0.3, tile: 2., route: 3., strays: 700, flicker: 1. });
 }
 
 #[test]
@@ -686,4 +713,61 @@ fn a_blurred_outline_is_as_wide_as_the_lens_makes_it() {
     let right = (radius * radius / 4. + 0.17).sqrt();
     println!("blurred outline: spread by {spread:.2} pixels at {middle:.1}, and by {right:.2} with a blur of {radius:.1}");
     assert!((spread - right).abs() < 0.12, "a blurred outline is spread by {spread:.2} pixels, not {right:.2}");
+}
+
+#[test]
+fn glass_on_the_floor_lets_the_light_through() {
+    // The bottom of a block that rests on the floor lay in the floor's own plane:
+    // light went through one of them and missed the other, and the glass was smoked.
+    // Light goes back and forth inside frosted glass more often than off other
+    // things, and was dropped before it came out.
+    for (name, frost) in [("clear", 0.), ("frosted", 0.4)] {
+        let shown = |lift: f32, bounces: u32| {
+            let slab = block(v3(-2.5, lift, -1.5), v3(2.5, lift + 0.8, 1.5));
+            let mut scene = studio(vec![(slab, Material::glass(Vec3::splat(1.), frost))]);
+            scene.camera = Camera::lens(v3(0., 8., 8.), v3(0., 0.4, 0.), 50., 0.);
+            let mut r = renderer()?;
+            r.set_scene(&scene, &scene.prepare());
+            r.set_time_seed(1);
+            let (pixels, _) = r.render_instant_cycles(EXPORT, bounces, Quality::Balanced).unwrap();
+            let shot: Picture = pixels.chunks_exact(4).map(|p| [0, 1, 2].map(|c| f32::from(p[c]))).collect();
+            keep(&format!("{name} block {lift} {bounces}"), &shot);
+            Some((125..150).flat_map(|y| (190..290).map(move |x| y * W + x)).map(|i| mean(shot[i])).sum::<f32>() / 2500.)
+        };
+        let (Some(resting), Some(raised), Some(long)) = (shown(0., 8), shown(0.02, 8), shown(0., 40)) else { return };
+        println!("{name} block: {resting:.1} on the floor, {raised:.1} just above it, {long:.1} with paths five times as long");
+        assert!((resting - raised).abs() < 4., "{name} glass is {resting:.1} on the floor and {raised:.1} just above it");
+        assert!((resting - long).abs() < 4., "{name} glass is {resting:.1}, and {long:.1} with longer paths");
+    }
+}
+
+#[test]
+fn a_bright_rim_beside_black_keeps_its_light() {
+    // A thin light rim around a dark panel, as a laptop's lid has one. Pixels
+    // beside the outline gave it as much of their coverage as of their light, but
+    // the light was all in the half that faces the outline: the rim came out dark.
+    let slanted = |low, high| {
+        let mut mesh = block(low, high);
+        for p in &mut mesh.positions { p.y += 0.07 * p.x; }
+        mesh
+    };
+    let mut scene = studio(vec![
+        (slanted(v3(-3., 0.5, -0.2), v3(3., 3., 0.)), Material::dielectric(Vec3::splat(0.01), 0.6)),
+        (slanted(v3(-3., 0.5, -0.4), v3(3., 3.03, -0.2)), Material::dielectric(Vec3::splat(0.5), 0.9)),
+    ]);
+    scene.camera = Camera::lens(v3(0., 3., 14.), v3(0., 2., 0.), 50., 0.);
+    let Some(mut r) = renderer() else { return };
+    r.set_scene(&scene, &scene.prepare());
+    let shots = [1, 2, 3, 4].map(|seed| render(&mut r, EXPORT, seed));
+    keep("rim", &shots[0]);
+    r.trace(1024, 8, true, 64);
+    let slow: Picture = r.finish(0).0.chunks_exact(4).map(|p| [0, 1, 2].map(|c| f32::from(p[c]))).collect();
+    keep("rim slow", &slow);
+    // Along the outline, where the rim and the backdrop share a pixel.
+    let outline: Vec<usize> = (0..H - 2).flat_map(|y| (160..320).map(move |x| y * W + x))
+        .filter(|&i| mean(slow[i]) < 215. && mean(slow[i - W.min(i)]) > 225.).collect();
+    assert!(outline.len() > 100, "{} pixels of outline", outline.len());
+    let off = outline.iter().map(|&i| shots.iter().map(|s| mean(s[i]) - mean(slow[i])).sum::<f32>() / 4.).sum::<f32>() / outline.len() as f32;
+    println!("rim: {off:+.2} levels on {} pixels of outline", outline.len());
+    assert!(off.abs() < 2., "the outline of a bright rim is {off:+.2} levels off");
 }

@@ -610,6 +610,8 @@ const PATH_GUIDING: u32 = 1 << 16;
 pub(super) const FAST_ADAPTIVE: u32 = 1 << 17;
 /// Each frame looks at places of its own within a pixel. See frame_shift().
 const OWN_PLACES: u32 = 1 << 18;
+/// A finished still: light goes as deep into glass as in a video's frames.
+const DEEP_GLASS: u32 = 1 << 19;
 const GUIDE_GRID_BYTES: u64 = 16384 * 16 * 4;
 /// The largest rig trace.wgsl weighs in full at a visible surface.
 const RIG_LIGHTS: u32 = 32;
@@ -1244,6 +1246,61 @@ mod native_shadow_tests {
         assert!(left < 1e-3 && right > 0.05 && parts == 1, "half clear: {left} {right}, {parts} split");
         let ([left, right], parts) = wall(255);
         assert!(left < 1e-3 && right < 1e-3 && parts == 0, "solid again: {left} {right}, {parts} split");
+    }
+
+    #[test]
+    fn triangles_without_area_leave_no_holes_beside_them() {
+        // Metal loses some triangles that lie next to one without area in the
+        // list, as at the poles of a sphere or where a bevel ends in a point.
+        use crate::{math::{Vec3, v3}, scatter::Instance, scene::{Camera, Material, Object}};
+        let Ok(mut r) = Renderer::new(256, 256) else { return };
+        if !r.hardware_rt { return; }
+        const CELLS: u32 = 24;
+        let mut random = 1u32;
+        let mut pick = |n: u32| {
+            random = random.wrapping_mul(747796405).wrapping_add(2891336453);
+            (random >> 16) % n
+        };
+        // Squares of four triangles around a point, and empty ones among them.
+        let mut mesh = crate::mesh::Mesh::default();
+        for cell in 0..CELLS * CELLS {
+            let at = |x: f32, y: f32| v3((cell % CELLS) as f32 + x, (cell / CELLS) as f32 + y, 0.) * (4. / CELLS as f32) - v3(2., 2., 0.);
+            let base = mesh.positions.len() as u32;
+            for (x, y) in [(0.5, 0.5), (0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+                mesh.positions.push(at(x, y));
+                mesh.normals.push(v3(0., 0., 1.));
+                mesh.uvs.push([0.5; 2]);
+            }
+            for side in 0..4 {
+                let turned = |[a, b, c]: [u32; 3], by| [[a, b, c], [b, c, a], [c, a, b]][by as usize].map(|i| base + i);
+                let (near, far) = (1 + side, 1 + (side + 1) % 4);
+                for _ in 0..pick(3) {
+                    let empty = [[0, far, 0], [near, near, 0], [0, 0, far], [near, far, far]][pick(4) as usize];
+                    mesh.indices.push(turned(empty, pick(3)));
+                }
+                mesh.indices.push(turned([0, near, far], pick(3)));
+            }
+        }
+        let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        scene.camera = Camera::lens(v3(0., 0., 3.), Vec3::ZERO, 50., 0.);
+        scene.shadow_catcher = false;
+        scene.lights.clear();
+        scene.world = Default::default();
+        scene.environment = (Vec3::splat(1.), Vec3::splat(1.));
+        scene.materials = vec![Material::dielectric(Vec3::splat(0.7), 1.)];
+        scene.objects = vec![Object { mesh, material: 0 }];
+        for placed in [false, true] {
+            if placed { scene.instances = vec![Instance::default()]; }
+            let prepared = scene.prepare();
+            match &prepared.instancing {
+                Some(i) => r.set_instanced_scene(&scene, &prepared, &i.geometries, &i.placements, i.top_nodes, true),
+                None => r.set_scene(&scene, &prepared),
+            }
+            assert!(r.uses_hardware_rt());
+            r.trace(1, 1, true, 64);
+            let dark = r.linear_beauty().chunks_exact(4).filter(|c| c[0] < 0.2).count();
+            assert!(dark == 0, "{dark} of 65536 pixels show a hole (placed: {placed})");
+        }
     }
 
     #[test]
@@ -2634,6 +2691,8 @@ pub struct Renderer {
     adaptive_enabled: bool,
     adaptive_floor: u32,
     scene_adaptive: crate::environment::AdaptiveSampling,
+    /// Haze lies before everything, and no cloud or fire of its own shape.
+    even_haze: bool,
     last_adaptive: Option<(crate::environment::AdaptiveSampling, bool)>,
     pub budget_batch_samples: u32,
     shutter_guides: bool,
@@ -3037,6 +3096,7 @@ impl Renderer {
             adaptive_enabled: false,
             adaptive_floor: 0,
             scene_adaptive: Default::default(),
+            even_haze: false,
             last_adaptive: None,
             budget_batch_samples: 4,
             shutter_guides: false,
@@ -4262,6 +4322,7 @@ impl Renderer {
         );
         self.scene_caps2 = compute_scene_caps2(scene, prepared);
         self.scene_adaptive = scene.world.adaptive;
+        self.even_haze = scene.world.atmosphere.density > 0. && scene.world.volumes.is_empty();
         self.aniso_tri_fraction = compute_aniso_tri_fraction(&prepared.materials, counts, self.total_tris);
         // Caustics only where something can focus light: glass or polished metal.
         self.caustics = prepared.materials.iter().any(crate::scene::GpuMaterial::can_cast_caustics);
@@ -4648,11 +4709,24 @@ impl Renderer {
         rt.tlas = Some(tlas);
     }
 
+    /// A hair below what stands on it. Where the bottom of a glass lies in the very
+    /// plane of the floor, the light that goes through one of them misses the other,
+    /// and the glass looks smoked. Many times what rounding moves a ray by. In
+    /// whole powers of two: things that move change the bounds a little in every
+    /// frame, and light stored for a floor is lost with every change of its height.
+    /// A camera that lies in the floor sees it edge on, and so it stays.
+    fn floor_beneath(floor: f32, bounds: [f32; 4], camera: f32) -> f32 {
+        let most = bounds.iter().fold(1f32, |most, v| most.max(v.abs()));
+        let below = floor - 1.5e-5 * most.log2().ceil().exp2();
+        if camera <= floor && camera > below { floor } else { below }
+    }
+
     /// Update the already serialized camera basis, keeping the editor's camera roll.
     pub fn set_view(&mut self, camera: [[f32; 4]; 4], ground: [f32;4], shadows: bool, bounds: [f32;4]) {
         self.base.cam_pos = camera[0]; self.base.cam_fwd = camera[1];
         self.base.cam_right = camera[2]; self.base.cam_up = camera[3];
-        self.base.ground = ground; self.base.opts[1] = u32::from(!shadows) | self.effective_scene_caps();
+        self.base.ground = [ground[0], ground[1], ground[2], Self::floor_beneath(ground[3], bounds, camera[0][1])];
+        self.base.opts[1] = u32::from(!shadows) | self.effective_scene_caps();
         self.set_scene_bounds(bounds);
         self.samples = 0;
     }
@@ -4679,7 +4753,7 @@ impl Renderer {
             dims: [self.width, self.height, 0, 1],
             counts: [self.light_count, 6, 1, 0],
             opts: [0, self.effective_scene_caps(), 0, 0],
-            ground: (scene.environment.1 * 0.5).to4(0.0),
+            ground: (scene.environment.1 * 0.5).to4(Self::floor_beneath(0., self.bounds, scene.camera.position.y)),
             caustic: [0.0; 4],
             bounds: self.bounds,
             iris: [0.,0.,0.,1.],
@@ -6660,7 +6734,7 @@ impl Renderer {
             p.counts = [this.light_count, bounces, reset_flag, clamp];
             p.opts = [
                 0,
-                (this.base.opts[1] & 1) | this.effective_scene_caps() | fast_flag,
+                (this.base.opts[1] & 1) | this.effective_scene_caps() | fast_flag | DEEP_GLASS,
                 this.instance_count,
                 this.base.opts[3],
             ];

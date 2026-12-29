@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::SceneExt;
 use crate::bvh::{self, WideNode};
 use crate::math::{Vec3, v3};
-use crate::mesh::Mesh;
+use crate::mesh::{Mesh, packed_corners};
 use crate::scene::{GpuMaterial, GpuTri, Prepared, Scene};
 
 pub use pm_render::scene3d::provider::SceneRequest;
@@ -500,9 +500,7 @@ impl RtGeometryStream {
                         let uv = [uvs[i0], uvs[i1], uvs[i2]];
                         let tan = crate::packing::tangent(p, uv);
                         let dst = written + k;
-                        out_positions[dst * 3] = p[0].to4(0.);
-                        out_positions[dst * 3 + 1] = p[1].to4(0.);
-                        out_positions[dst * 3 + 2] = p[2].to4(0.);
+                        out_positions[dst * 3..dst * 3 + 3].copy_from_slice(&packed_corners(p));
                         out_tris[dst] = GpuTri {
                             n: [
                                 normals[i0].to4(PACKED_WHITE),
@@ -535,9 +533,7 @@ impl RtGeometryStream {
                         };
                         let tan = crate::packing::tangent(p, uv);
                         let dst = written + k;
-                        out_positions[dst * 3] = p[0].to4(0.);
-                        out_positions[dst * 3 + 1] = p[1].to4(0.);
-                        out_positions[dst * 3 + 2] = p[2].to4(0.);
+                        out_positions[dst * 3..dst * 3 + 3].copy_from_slice(&packed_corners(p));
                         out_tris[dst] = GpuTri {
                             n: [
                                 normals[i0].to4(PACKED_WHITE),
@@ -571,9 +567,7 @@ impl RtGeometryStream {
                         has_vertex_alpha = true;
                     }
                     let dst = written + k;
-                    out_positions[dst * 3] = p[0].to4(0.);
-                    out_positions[dst * 3 + 1] = p[1].to4(0.);
-                    out_positions[dst * 3 + 2] = p[2].to4(0.);
+                    out_positions[dst * 3..dst * 3 + 3].copy_from_slice(&packed_corners(p));
                     out_tris[dst] = tri;
                 }
             }
@@ -1009,9 +1003,7 @@ fn build(mesh: Arc<Mesh>, attributes: Option<Arc<VertexAttributes>>, build_bvh: 
     let mut tris = Vec::with_capacity(face_count);
     for &i in &order {
         let p = corners[i as usize];
-        positions.push(p[0].to4(0.));
-        positions.push(p[1].to4(0.));
-        positions.push(p[2].to4(0.));
+        positions.extend(packed_corners(p));
         tris.push(raw[i as usize]);
     }
     let wide = bvh::widen(&nodes);

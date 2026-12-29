@@ -367,9 +367,10 @@ fn guides_native(
       }
     }
     if (has_film) {
-      let shares = select(ebuf[w * h + idx], vec4f(0.), P.caustic.w > 0.);
-      // A tenth keeps the bits those of an ordinary number.
-      ebuf[w * h + idx] = vec4f(bitcast<f32>(pack2x16unorm(shares.xy + .1)), bitcast<f32>(pack2x16unorm(shares.zw + .1)), pack_colour(albedo_sum / seen), hits / f32(taken));
+      // None where something else is there: see pack_shares() in trace.wgsl.
+      let none = vec2f(bitcast<f32>(0x0d0d0d0du));
+      let shares = select(ebuf[w * h + idx].xy, none, P.caustic.w > 0.);
+      ebuf[w * h + idx] = vec4f(shares, pack_colour(albedo_sum / seen), hits / f32(taken));
     }
     return;
   }
