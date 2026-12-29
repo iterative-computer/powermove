@@ -22,7 +22,7 @@ use pm_cloud_client::{
     wire::{
         Sha256, Time, Uuid,
         people::{Activity, Mac, MacState, Macs, Person, Project, Role, Workspace, WorkspaceDetail, WorkspaceMember, WorkspaceRole},
-        sync::{ExtensionTree, OldMedia, OpenExtension, Storage},
+        sync::{ExtensionTree, OldMedia, Storage},
     },
 };
 use serde_json::{Value, json};
@@ -86,8 +86,6 @@ pub struct Page {
     /// The payment page open in the browser: whose, and whether it is a checkout.
     paying: Option<(String, bool)>,
     more: bool,
-    /// Every extension, not the first few.
-    all: bool,
 }
 fn page(cx: &mut App) -> &mut Page {
     &mut cx.global_mut::<super::Collab>().page
@@ -134,7 +132,7 @@ pub(super) fn choose(at: Option<String>, cx: &mut App) {
             page.kept.insert(read.detail.workspace.id.to_string(), read);
         }
         (page.error, page.failed) = (None, None);
-        (page.more, page.all) = (false, false);
+        page.more = false;
     }
     page.read_at = None;
     let now = chosen(cx).map(|w| w.id.to_string());
@@ -569,31 +567,22 @@ impl Shown<'_> {
             }
         }
     }
-    /// What everyone in it can use.
+    /// What everyone in it can use: they are in the one list of extensions,
+    /// and here is how many.
     fn extensions(&self, read: &Read) -> Vec<Value> {
         const EXTENSIONS: &str = super::library::EXTENSIONS;
-        let one = |e: &OpenExtension| {
-            let name = called(e.extension_id.as_str());
-            let (waits, row) = match &self.library {
-                Some(library) => library.listed(&e.id, &name),
-                None => (false, row(&format!("extension.{}", e.id), EXTENSIONS, &name, "status")),
-            };
-            // What there is something to do about is over the rest.
-            ((!waits, name.to_lowercase()), row)
-        };
-        let mut all: Vec<_> = read.detail.extensions.iter().map(one).collect();
-        all.sort_by(|(a, _), (b, _)| a.cmp(b));
-        let shown = if self.page.all { all.len() } else { LINES.min(all.len()) };
+        let all = read.detail.extensions.len();
         let mut rows = self.library.as_ref().map_or(vec![], |library| library.over());
-        rows.extend(all[..shown].iter().map(|(_, row)| row.clone()));
-        if shown < all.len() {
-            let more = row("extensions", EXTENSIONS, &format!("{} More", all.len() - shown), "action");
-            rows.push(button(more, "extensions", "Show All", Value::Null));
+        if let Some(library) = &self.library {
+            if all == 0 {
+                rows.extend(library.none());
+            } else {
+                rows.push(library.listed(all));
+            }
+            rows.extend(library.under());
+        } else if all > 0 {
+            rows.push(row("extensions", EXTENSIONS, &super::conflict_sheet::counted(all, "Extension"), "status"));
         }
-        if all.is_empty() {
-            rows.extend(self.library.as_ref().and_then(|library| library.none()));
-        }
-        rows.extend(self.library.iter().flat_map(|library| library.under()));
         rows
     }
     fn guests(&self, read: &Read) -> Vec<Value> {
@@ -1101,10 +1090,6 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
                 unblock(row, one, workspace, at, cx);
             }
         }
-        "extensions" => {
-            page(cx).all = true;
-            super::changed(cx);
-        }
         "more" => {
             let page = page(cx);
             // Those read already come first.
@@ -1434,16 +1419,16 @@ mod tests {
         let gone = all.iter().find(|w| w.id.as_str() == fake::id(STUDIO)).unwrap().clone();
         let cx = gpui::TestAppContext::single();
         cx.update(|cx| {
-            let page = Page { at: id(&gone), about: id(&gone), error: Some("Not shared.".into()), all: true, ..Page::default() };
+            let page = Page { at: id(&gone), about: id(&gone), error: Some("Not shared.".into()), more: true, ..Page::default() };
             crate::collab::stand_in(all.clone(), page, cx);
             follow(cx);
-            assert!(self::page(cx).all, "it is still there");
+            assert!(self::page(cx).more, "it is still there");
             let left: Vec<_> = all.iter().filter(|w| w.id != gone.id).cloned().collect();
             let first = id(&left[0]);
             crate::collab::stand_in(left, std::mem::take(self::page(cx)), cx);
             follow(cx);
             let page = self::page(cx);
-            assert_eq!((&page.at, &page.about, page.all), (&first, &first, false));
+            assert_eq!((&page.at, &page.about, page.more), (&first, &first, false));
             assert_ne!(page.error.as_deref(), Some("Not shared."));
         });
     }

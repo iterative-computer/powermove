@@ -26,7 +26,7 @@ use pm_cloud_client::{
     },
 };
 use pm_ext_history::Choice;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The card on a workspace's page.
@@ -83,6 +83,14 @@ pub fn rows(cx: &App) -> Vec<Value> {
     rows.iter_mut().for_each(|row| noted(row, cx));
     rows
 }
+/// Which workspaces each extension of the list is in, and those of their
+/// Libraries this Mac hasn't got. Nothing signed out.
+pub(super) fn placed(cx: &App) -> (Map<String, Value>, Vec<Value>) {
+    match (person::account(cx), library_sync::status(cx)) {
+        (Some(_), Some(status)) => places(status),
+        _ => Default::default(),
+    }
+}
 /// `row` as it waits, and with why it couldn't.
 pub(super) fn noted(row: &mut Value, cx: &App) {
     let page = &cx.global::<super::Collab>().library;
@@ -135,7 +143,7 @@ fn by(line: &LibraryLine) -> &str {
     line.by.user.as_ref().map_or("Someone", |who| who.name.as_str())
 }
 impl Shown<'_> {
-    /// Over the list of the extensions: the switch and what waits.
+    /// The switch and what waits.
     pub fn over(&self) -> Vec<Value> {
         let mut rows = vec![self.switch()];
         if let Some(synced) = self.of.synced.as_ref() {
@@ -147,8 +155,11 @@ impl Shown<'_> {
         }
         rows
     }
-    /// In place of the list, with nothing in it: what the person has works all
-    /// the same.
+    /// How many of its extensions aren't on this Mac.
+    fn away(&self) -> usize {
+        away(self.of, &self.status.homes).count()
+    }
+    /// With none in it: what the person has works all the same.
     pub fn none(&self) -> Option<Value> {
         let library = self.of.library()?;
         // Its own are on their way there, or say why they aren't.
@@ -175,13 +186,17 @@ impl Shown<'_> {
         rows.extend(self.gone(synced));
         rows
     }
-    /// The extension `id` of the list, which others may have changed or this
-    /// Mac may not have. True: there is something to do.
-    pub fn listed(&self, id: &ExtensionCloudId, name: &str) -> (bool, Value) {
-        let row = row(&format!("library.{}.extension.{id}", self.workspace.id), EXTENSIONS, name, "status");
-        let found = self.of.synced.as_ref().zip(line(self.of, id));
-        let offered = found.and_then(|(synced, line)| offer(synced, line, &self.status.homes, row.clone()));
-        offered.map_or((false, row), |row| (row["action"].is_string(), row))
+    /// That it has `all`, which the list of extensions shows.
+    pub fn listed(&self, all: usize) -> Value {
+        let row = row(&format!("library.{}.all", self.workspace.id), EXTENSIONS, &conflict_sheet::counted(all, "Extension"), "status");
+        let line = match self.away() {
+            0 => String::new(),
+            1 if all == 1 => "It isn’t on this Mac.".into(),
+            1 => "One of them isn’t on this Mac.".into(),
+            away if away == all => "They aren’t on this Mac.".into(),
+            away => format!("{away} of them aren’t on this Mac."),
+        };
+        press(said(row, line), "extensions", "Show Extensions", Value::Null)
     }
     fn switch(&self) -> Value {
         let (of, standing) = (self.of, self.of.standing());
@@ -254,11 +269,42 @@ fn offer(synced: &Synced, line: &LibraryLine, here: &library_sync::Homes, row: V
     }
     synced.elsewhere.contains(&line.id).then(|| {
         if here.contains_key(&line.extension_id) {
-            return said(row, "Another one of this name is on this Mac.");
+            return said(row, "That is another extension than the one on this Mac.");
         }
         let whose = if own { "another of your Macs" } else { whose };
         press(said(row, format!("From {whose}. It isn’t on this Mac.")), "take", "Add", target)
     })
+}
+/// Those of the Library `of` that aren't on this Mac, nor another of the name.
+fn away<'a>(of: &'a Of, here: &'a library_sync::Homes) -> impl Iterator<Item = &'a LibraryLine> {
+    let elsewhere = of.synced.iter().flat_map(|synced| &synced.elsewhere);
+    elsewhere.filter_map(|id| line(of, id)).filter(|line| !here.contains_key(&line.extension_id))
+}
+/// What each extension of the list says of where it is, and those only the
+/// Libraries have.
+fn places(status: &Status) -> (Map<String, Value>, Vec<Value>) {
+    let mut places: BTreeMap<&ExtensionId, Vec<&str>> = BTreeMap::new();
+    let mut missing = BTreeMap::new();
+    let heard = || status.all.values().filter_map(|of| Some((of.workspace.as_ref()?.name.as_str(), of, of.library()?)));
+    for (name, of, library) in heard() {
+        let has = |id: &ExtensionCloudId| line(of, id).is_some() || library.links.iter().any(|link| link.id == *id);
+        let here = status.homes.iter().filter(|(_, (id, _))| has(id)).map(|(extension, _)| extension);
+        for extension in here {
+            places.entry(extension).or_default().push(name);
+        }
+        for line in away(of, &status.homes) {
+            places.entry(&line.extension_id).or_default().push(name);
+            missing.entry(&line.extension_id).or_insert(line);
+        }
+    }
+    let none = status.homes.keys().filter(|_| heard().next().is_some());
+    for extension in none {
+        places.entry(extension).or_insert_with(|| vec![ONLY_HERE]);
+    }
+    let missing = missing.into_values().map(|line| {
+        json!({"id": line.extension_id, "name": called(line.extension_id.as_str()), "author": by(line)})
+    });
+    (places.iter().map(|(id, names)| (id.to_string(), json!(names))).collect(), missing.collect())
 }
 /// Where each extension on this Mac is at home, what it is kept together with
 /// and what others changed.
@@ -277,13 +323,15 @@ fn on_pages(status: &Status) -> Vec<Value> {
             rows.push(row);
         }
         for line in of.library().into_iter().flat_map(|library| &library.extensions) {
-            let (page, changed) = (&line.extension_id, synced.changed.contains(&line.id));
-            if changed || !status.homes.contains_key(page) {
-                let label = if changed { "Newer Version".to_owned() } else { format!("In {name}") };
-                let row = on(workspace, &format!("extension.{}", line.id), "", &label, "");
-                let row = offer(synced, line, &status.homes, row);
-                rows.extend(row.map(|row| on_page_of(page, row)));
-            }
+            let page = &line.extension_id;
+            let label = match (synced.changed.contains(&line.id), status.homes.contains_key(page)) {
+                (true, _) => "Newer Version".to_owned(),
+                (_, true) => format!("Same Name in {name}"),
+                _ => format!("In {name}"),
+            };
+            let row = on(workspace, &format!("extension.{}", line.id), "", &label, "");
+            let row = offer(synced, line, &status.homes, row);
+            rows.extend(row.map(|row| on_page_of(page, row)));
         }
         // Either workspace of the two tells of it.
         for link in of.library().into_iter().flat_map(|library| &library.links) {
@@ -783,11 +831,13 @@ pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
     let named = target.as_str().and_then(ExtensionId::new);
     match action {
         "approve" => approve(who, at, cx),
+        // The list, of this workspace alone.
         "extensions" => {
+            let page = format!("extensions:{}", workspace.name);
             let runtime = crate::entry::editors(cx).into_iter().find_map(|v| v.read(cx).builtins.runtime.clone());
             if let Some(runtime) = runtime {
                 cx.background_spawn(async move {
-                    if let Ok(shown) = runtime.show_section("settings", "extensions") {
+                    if let Ok(shown) = runtime.show_section("settings", &page) {
                         let _ = shown.await;
                     }
                 })
@@ -1236,23 +1286,33 @@ mod tests {
     }
     #[test]
     fn what_others_made_comes_with_a_press() {
-        let line = |state: &str, n: u32| {
-            let of = format!("ext_{}", id(n));
-            let (waits, row) = page(&status_of(state), &Page::default(), |shown| {
-                shown.listed(&ExtensionCloudId::new(of).unwrap(), "An Extension")
-            });
-            assert_eq!(waits, row["action"].is_string());
-            (row["detail"].as_str().unwrap_or_default().to_owned(), row["actionLabel"].as_str().unwrap_or_default().to_owned())
+        let line = |status: &Status, extension: &str| {
+            let rows = on_pages(status);
+            let row = rows.iter().find(|row| row["extension"] == extension && row["id"].as_str().unwrap().contains(".extension."));
+            row.map(|row| [&row["label"], &row["detail"], &row["actionLabel"]].map(|v| v.as_str().unwrap_or_default().to_owned()).join(" | "))
         };
-        assert_eq!(line("others", 72), ("Ana Reyes changed it.".into(), "Update".into()));
-        assert_eq!(line("others", 71), ("From Ana Reyes. It isn’t on this Mac.".into(), "Add".into()));
-        assert_eq!(line("others", 73), Default::default());
-        assert_eq!(line("on", 72), Default::default());
+        let others = status_of("others");
+        assert_eq!(line(&others, "soft-glow").unwrap(), "Newer Version | Ana Reyes changed it. | Update");
+        assert_eq!(line(&others, "kinetic-type").unwrap(), "In Studio | From Ana Reyes. It isn’t on this Mac. | Add");
+        assert_eq!((line(&others, "paper-tear"), line(&status_of("on"), "soft-glow")), (None, None));
+        // The list has it, and says where everything is.
+        let (at, away) = places(&others);
+        let said = |id: &str| at.get(id).cloned().unwrap_or_default();
+        assert_eq!((said("soft-glow"), said("kinetic-type"), said("light-leaks")), (json!(["Studio"]), json!(["Studio"]), json!([ONLY_HERE])));
+        assert_eq!(away, [json!({"id": "kinetic-type", "name": "Kinetic Type", "author": "Ana Reyes"})]);
+        let all = |status: &Status, all: usize| {
+            let row = page(status, &Page::default(), |shown| shown.listed(all));
+            [&row["label"], &row["detail"], &row["actionLabel"]].map(|v| v.as_str().unwrap().to_owned()).join(" | ")
+        };
+        assert_eq!(all(&others, 3), "3 Extensions | One of them isn’t on this Mac. | Show Extensions");
+        assert_eq!(all(&status_of("on"), 1), "1 Extension |  | Show Extensions");
         // One of that name is here already, and this isn't it.
         let mut status = status_of("others");
         status.homes.insert(ExtensionId::new("kinetic-type").unwrap(), (ExtensionCloudId::new(format!("ext_{}", id(99))).unwrap(), None));
-        let other = ExtensionCloudId::new(format!("ext_{}", id(71))).unwrap();
-        assert!(!page(&status, &Page::default(), |shown| shown.listed(&other, "Kinetic Type")).0);
+        assert!(line(&status, "kinetic-type").unwrap().starts_with("Same Name in Studio | ") && places(&status).1.is_empty());
+        // Nothing was heard of any workspace.
+        status.all.clear();
+        assert!(places(&status).0.is_empty());
         // Told of once, by who made it.
         let studio = &status_of("others").all[&id(STUDIO)];
         let (text, says, act, key) = of_one(&id(STUDIO), studio, &BTreeSet::new()).unwrap();

@@ -36,6 +36,7 @@ const root = createRoot(async (commit) => ({
         search: "probe.search",
         extensionSearch: "probe.extensions",
         extensionType: "probe.type",
+        extensionPlace: "probe.place",
       }}
     />,
   )

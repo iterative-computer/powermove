@@ -94,5 +94,6 @@ export const bindings = {
   search: "test-lease.search",
   extensionSearch: "test-lease.extension-search",
   extensionType: "test-lease.extension-type",
+  extensionPlace: "test-lease.extension-place",
   commandSearch: "test-lease.command-search",
 };

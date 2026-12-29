@@ -285,6 +285,9 @@ impl Controller {
         if let Some(all) = fact["rows"].as_array_mut() {
             all.extend(super::library::rows(cx));
         }
+        let (places, away) = super::library::placed(cx);
+        fact["places"] = places.into();
+        fact["away"] = away.into();
         if self.sync.used.is_empty() {
             return fact;
         }

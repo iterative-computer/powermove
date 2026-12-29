@@ -6030,6 +6030,20 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
     let dusk = named("dusk").remove(0);
     assert_eq!((&dusk["source"], &dusk["type"], &dusk["binding"]), (&json!("From Studio"), &json!("Effects"), &Value::Null));
     assert_eq!((&dusk["name"], &dusk["about"], &dusk["project"][0]["label"]), (&json!("Dusk"), &json!("Tints"), &json!("Your Library")));
+    // Which workspace one is in is no reason to keep it; what only a
+    // workspace has is listed after them, once.
+    std::sync::Arc::make_mut(&mut backend.native.facts)["workspaces"] = json!({
+        "rows": [{"id": "workspaces.library.w.home.x.page", "extension": "com.example.glow", "label": "In Studio"}],
+        "places": {"com.example.glow": ["Studio"], "dusk": ["Studio"]},
+        "away": [{"id": "com.example.glow", "name": "Glow", "author": "Ana"}, {"id": "dusk", "name": "Dusk", "author": "Ana"}]});
+    backend.sync().unwrap();
+    let publication = backend.settings_snapshot().unwrap();
+    let named = |id: &str| publication["extensions"].as_array().unwrap().iter().filter(|e| e["id"] == id).cloned().collect::<Vec<_>>();
+    let (glow, dusk) = (named("com.example.glow"), named("dusk"));
+    assert_eq!((glow.len(), dusk.len()), (1, 1));
+    assert_eq!((&glow[0]["canArchive"], &glow[0]["places"], &glow[0]["away"]), (&json!(true), &json!(["Studio"]), &Value::Null));
+    let said = [&dusk[0]["source"], &dusk[0]["author"], &dusk[0]["away"], &dusk[0]["binding"]];
+    assert_eq!(said, [&json!("From Studio"), &json!("Ana"), &json!(true), &Value::Null]);
 }
 
 /// The Color panel, mounted as the app mounts it: it lists the layer's grade
