@@ -14,7 +14,11 @@ use super::{
 };
 #[path = "branch_list.rs"]
 mod branch_list;
+#[path = "film_bar.rs"]
+mod film_bar;
 use branch_list::{Flight, List};
+use film_bar::{Bar, Screen};
+pub use film_bar::play_changes;
 use crate::{avatar::Person, native_control::SegmentedControl};
 use objc2::Message;
 use objc2::runtime::Bool;
@@ -206,6 +210,12 @@ struct State {
     field: RefCell<Option<Retained<NSTextField>>>,
     tokens: RefCell<Tokens>,
     parts: RefCell<Option<Parts>>,
+    /// What plays the picture, over its foot, and the film once it is seen
+    /// itself. Both outlive a page that is made anew.
+    bar: RefCell<Option<Bar>>,
+    screen: RefCell<Option<Screen>>,
+    /// The next one, until something is drawn on it.
+    coming: RefCell<Option<Screen>>,
     morph: RefCell<Option<Within>>,
     /// Which of the two pictures shows.
     after: Cell<bool>,
@@ -250,6 +260,7 @@ define_class!(
                 side @ ("left" | "right") if picks => self.send("keep", usize::from(side == "right")),
                 "left" => self.turn(false),
                 "right" => self.turn(true),
+                "space" if !lists => self.play_or_pause(),
                 "escape" if self.ivars().list.borrow().is_some() && !lists => self.send("list", 0),
                 "escape" => self.close(),
                 "enter" => {
@@ -329,6 +340,10 @@ define_class!(
         fn side(&self, sender: &NSSegmentedControl) {
             self.turn(sender.selectedSegment() == 1);
         }
+        #[unsafe(method(play:))]
+        fn play(&self, _: &NSControl) {
+            self.play_or_pause();
+        }
         #[unsafe(method(go:))]
         fn go(&self, _: &NSControl) {
             self.send("go", self.which());
@@ -394,6 +409,16 @@ fn stands(spec: &Spec) -> (NSSize, f64) {
     let w = WIDE - 2. * INSET;
     let h = (w / spec.ratio()).clamp(120., 240.).round();
     (NSSize::new(w, h), if spec.sides.len() == 2 { h + TURN } else { h })
+}
+
+/// The middle of `size`, in the shape of a picture.
+fn fitted(ratio: f64, size: NSSize) -> NSRect {
+    let w = (size.height * ratio).min(size.width);
+    let h = (w / ratio).min(size.height);
+    // A hair of its ground at an edge would read as a line.
+    let near = |one: f64, all: f64| if (all - one).abs() < 2. { all } else { one };
+    let (w, h) = (near(w, size.width), near(h, size.height));
+    at((size.width - w) / 2., (size.height - h) / 2., w, h)
 }
 
 /// What is drawn for it: how wide a clip's stretch is and a frame in it, in
@@ -559,12 +584,15 @@ impl View {
                 self.landed();
             }
         }
-        moving
+        moving | self.ivars().bar.borrow().as_ref().is_some_and(|bar| bar.step(dt))
     }
 
     /// Shows how it is now, or how it will be.
     fn turn(&self, after: bool) {
         self.ivars().after.set(after);
+        if self.ivars().spec.borrow().film.is_some() {
+            self.say("turn", after.into());
+        }
         if let Some(parts) = &*self.ivars().parts.borrow() {
             if let (Some(toggle), Some(picture)) = (&parts.toggle, &parts.picture) {
                 toggle.setSelectedSegment(after.into());
@@ -585,16 +613,10 @@ impl View {
     /// `picture` in the middle of `size`, in its own shape.
     fn drawn(&self, picture: &Picture, size: NSSize) -> Option<Retained<NSImageView>> {
         let drawn = image(picture)?;
-        let ratio = picture.ratio().unwrap_or(16. / 9.);
-        let w = (size.height * ratio).min(size.width);
-        let h = (w / ratio).min(size.height);
         let view = NSImageView::imageViewWithImage(&drawn, self.mtm());
         view.setImageScaling(NSImageScaling::ScaleAxesIndependently);
         view.setAccessibilityElement(false);
-        // A hair of its ground at an edge would read as a line.
-        let near = |one: f64, all: f64| if (all - one).abs() < 2. { all } else { one };
-        let (w, h) = (near(w, size.width), near(h, size.height));
-        view.setFrame(at((size.width - w) / 2., (size.height - h) / 2., w, h));
+        view.setFrame(fitted(picture.ratio().unwrap_or(16. / 9.), size));
         Some(view)
     }
     /// One side's picture in `size`, or why there is none.
@@ -659,7 +681,7 @@ impl View {
         }
         let (mut size, high) = stands(spec);
         let w = size.width;
-        let timed = spec.sides.iter().all(|side| matches!(side.shown, Shown::Strip(_)));
+        let timed = spec.timed();
         if timed {
             size.height = high;
         }
@@ -680,21 +702,28 @@ impl View {
         holder.setAccessibilityElement(true);
         holder.setAccessibilityRole(Some(unsafe { NSAccessibilityImageRole }));
         holder.setAccessibilityLabel(Some(&NSString::from_str(&said)));
+        // The film lies on it.
+        if spec.live() {
+            return Some(holder);
+        }
         let strips: Vec<_> = spec.sides.iter().filter_map(|side| match &side.shown {
             Shown::Strip(strip) => Some((side, strip.clone())),
             _ => None,
         }).collect();
         if let [(before, was), (after, is)] = strips.as_slice() {
             let caption = f64::from(t.text(pm_design::Text::Caption).size);
-            let (tall, line, x) = (LANE, 22., 14.);
-            let mut y = ((size.height - 2. * (tall + line) - 10.) / 2.).floor() - 2.;
+            // Clear of what plays it, closer together where that is needed.
+            let (line, room) = if spec.film.is_some() { (18., size.height - film_bar::ROOM) } else { (22., size.height) };
+            let (tall, x) = (LANE, 14.);
+            let gap = (room - 2. * (tall + line)).clamp(4., 10.);
+            let mut y = ((room - 2. * (tall + line) - gap) / 2. - 2.).floor().max(0.);
             for (side, one, other) in [(before, was, is), (after, is, was)] {
                 let label = words(&side.caption, caption, regular(), &self.quiet(), mtm);
                 line_of(&label, x, y, line, w - 2. * x);
                 holder.addSubview(&label);
                 y += line;
                 holder.addSubview(&lane(one.clone(), other.clone(), t, at(x, y, w - 2. * x, tall), mtm));
-                y += tall + 10.;
+                y += tall + gap;
             }
             return Some(holder);
         }
@@ -735,8 +764,8 @@ impl View {
     /// A change of time shows both at once, and what isn't drawn can't be turned to.
     fn turns(&self, toggle: &SegmentedControl, spec: &Spec) {
         // Two to choose from stand there both, too.
-        toggle.setHidden(spec.sides.iter().any(|side| side.kept.is_some() || matches!(side.shown, Shown::Strip(_))));
-        toggle.setEnabled(spec.sides.iter().all(|side| side.shown != Shown::Nothing));
+        toggle.setHidden(spec.timed() || spec.sides.iter().any(|side| side.kept.is_some()));
+        toggle.setEnabled(spec.live() || spec.sides.iter().all(|side| side.shown != Shown::Nothing));
     }
     /// Two of several stand in one's place, so that names line up.
     fn faces(&self, people: &[Person]) -> Retained<Plain> {
@@ -954,6 +983,7 @@ impl View {
             page.addSubview(foot);
         }
         *state.parts.borrow_mut() = Some(Parts { picture, toggle, list, all: all.clone(), sections, foot, flight: None });
+        self.play_over();
         self.light();
         let high = self.arrange(|section| f64::from(section.open.get().get()), true);
         if let Some(kept) = kept {
@@ -1002,13 +1032,14 @@ impl View {
             // The list is its own; but a name can be written here too.
             let rest = |spec: &Spec| Spec {
                 sides: vec![],
+                film: None,
                 lit: None,
                 ratio: 0.,
                 entries: vec![],
                 naming: spec.naming.filter(|at| *at == spec.at),
                 ..spec.clone()
             };
-            (rest(&was) == rest(&now) && was.ratio == now.ratio && was.sides.len() == now.sides.len(), was.sides == now.sides)
+            (rest(&was) == rest(&now) && was.ratio == now.ratio && was.sides.len() == now.sides.len(), was.drawn_as(&now))
         };
         if !same {
             let high = self.build();
@@ -1025,7 +1056,7 @@ impl View {
             self.reveal();
         }
         if sides {
-            return;
+            return self.play_over();
         }
         let (spec, t) = (state.spec.borrow().clone(), state.tokens.borrow().clone());
         let Some(picture) = self.picture(&spec, &t) else { return };
@@ -1034,7 +1065,7 @@ impl View {
             if let Some(toggle) = &parts.toggle {
                 self.turns(toggle, &spec);
             }
-            state.page.addSubview_positioned_relativeTo(&picture, NSWindowOrderingMode::Below, parts.toggle.as_ref().map(|toggle| -> &NSView { toggle }));
+            state.page.addSubview_positioned_relativeTo(&picture, NSWindowOrderingMode::Above, old.as_ref().map(|old| -> &NSView { old }));
             come_up(&picture, &t);
             // The old one lies under it until it is there.
             if let Some(old) = old {
@@ -1050,6 +1081,7 @@ impl View {
                 unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.3, false, &out) };
             }
         }
+        self.play_over();
         self.cross();
     }
 }
@@ -1094,6 +1126,9 @@ impl View {
             field: RefCell::default(),
             tokens: RefCell::new(t.clone()),
             parts: RefCell::default(),
+            bar: RefCell::default(),
+            screen: RefCell::default(),
+            coming: RefCell::default(),
             morph: RefCell::default(),
             after: Cell::new(true),
             open: Cell::default(),

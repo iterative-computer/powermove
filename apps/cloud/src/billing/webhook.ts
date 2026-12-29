@@ -33,8 +33,9 @@ type Apply = (tx: Db) => Promise<string | { undo: string } | null | void>;
 type Pending = Array<{ event: string; who: string; properties: Record<string, unknown> }>;
 
 /** Processes a verified event once. Returns false for a replay of an event already processed. `asked`: it is no event, but what
-    Stripe answered (`askStripe`), and may be heard again. */
-export async function processEvent(data: Data, env: CloudflareBindings, event: Stripe.Event, emit?: Emit, asked = false): Promise<boolean> {
+    Stripe answered (`askStripe`), and may be heard again. `touched` hears of the workspace whose plan it was about, once that is
+    stored. */
+export async function processEvent(data: Data, env: CloudflareBindings, event: Stripe.Event, emit?: Emit, { asked = false, touched }: { asked?: boolean; touched?: (workspaceId: string) => void } = {}): Promise<boolean> {
   const pending: Pending = [];
   const apply = HANDLED.has(event.type) ? await prepare(env, data.db, event, pending) : null;
   const result = await data.tx(async (tx) => {
@@ -45,7 +46,7 @@ export async function processEvent(data: Data, env: CloudflareBindings, event: S
     return { processed: true, workspaceId: done ?? null, owed: done ? await undoSeconds(tx, env, done) : [] };
   });
   if (result.processed) for (const item of pending) emit?.(item.event, item.who, item.properties);
-  if (result.workspaceId) changed({ workspace: result.workspaceId });
+  if (result.workspaceId) { changed({ workspace: result.workspaceId }); touched?.(result.workspaceId); }
   await payBack(data, env, result.owed);
   // What Stripe is asked is heard piece by piece, and is only true once all of it is: the run that asks looks then.
   if (result.workspaceId && !asked) await putBack(data, env, result.workspaceId);
@@ -57,7 +58,7 @@ export async function processEvent(data: Data, env: CloudflareBindings, event: S
 export async function askStripe(data: Data, env: CloudflareBindings, workspaceId: string): Promise<string | null> {
   const { db } = data, now = Math.floor(Date.now() / 1000), [row] = await db.select({ customer: stripeCustomers.stripeCustomerId }).from(stripeCustomers).where(eq(stripeCustomers.workspaceId, workspaceId)).limit(1);
   if (!row) return null;
-  const stripe = stripeClient(env), hear = (type: string, object: object) => processEvent(data, env, { id: 'asked', type, created: now, data: { object } } as Stripe.Event, undefined, true);
+  const stripe = stripeClient(env), hear = (type: string, object: object) => processEvent(data, env, { id: 'asked', type, created: now, data: { object } } as Stripe.Event, undefined, { asked: true });
   /** An invoice that was paid, and what became of the money. */
   const money = async (invoice: Stripe.Invoice) => {
     await hear('invoice.paid', invoice);

@@ -5,6 +5,7 @@
 use super::{
     clashes::{self, Asks},
     conflict_sheet::Side as Keep,
+    playing::Playing,
 };
 use crate::{
     session::Controller,
@@ -14,7 +15,7 @@ use gpui::{AppContext as _, Context, WeakEntity};
 use pm_project_history::BranchId;
 use pm_design::Tokens;
 use pm_kernel::project_changes::{About, Change, Kind, Shows};
-use pm_shell::versions::{Group, Picture, Row, Shown, Side};
+use pm_shell::versions::{Film, Group, Mark, Picture, Row, Shown, Side};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -44,6 +45,26 @@ pub struct Pair {
     pub after: Frame,
     /// What the pictures lack of the versions.
     pub lacks: Option<String>,
+    /// Where both are to be played from.
+    pub stands: Option<Stands>,
+}
+/// A moment of a composition.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stands {
+    pub composition: String,
+    pub at: f64,
+    /// Of the composition, where it is longer.
+    pub length: f64,
+    /// Width over height.
+    pub ratio: f64,
+}
+/// What is played in the pictures' place ([`super::playing`]), or is about to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plays {
+    pub stands: Stands,
+    pub plays: bool,
+    /// It is seen itself.
+    pub live: bool,
 }
 impl Pair {
     /// Something is different to look at.
@@ -261,6 +282,8 @@ pub struct Compared {
     late: bool,
     /// The person picked it.
     chosen: bool,
+    /// What is played of it.
+    pub(super) plays: Option<Plays>,
     drawing: Option<Drawing>,
 }
 /// What is being drawn; it ends with this.
@@ -330,7 +353,7 @@ impl Compared {
         (self.stands_in, self.whole) = (None, None);
         for (at, _) in asked.iter().enumerate().filter(|(_, item)| matches!(item.of, Some([None, None]))) {
             let [before, after] = clashes::values(&asks, at).map(Frame::Words);
-            self.pairs.insert(Some(at), Pair { before, after, lacks: None });
+            self.pairs.insert(Some(at), Pair { before, after, lacks: None, stands: None });
         }
         self.states = states;
         self.items = Some(asked.into_iter().chain(sorted(items)).collect());
@@ -358,7 +381,7 @@ impl Compared {
     /// Nobody looks at it any more: only what was read of it stays.
     pub(super) fn put_by(&mut self) {
         self.pairs.retain(|_, pair| matches!(pair.after, Frame::Words(_)));
-        (self.drawn, self.late) = (None, false);
+        (self.drawn, self.late, self.plays) = (None, false, None);
         self.leave_off();
         self.afresh();
     }
@@ -377,6 +400,9 @@ impl Compared {
     }
     /// The change that is shown: what was picked, once there are pictures of it.
     fn showing(&self) -> Option<usize> {
+        if self.live() {
+            return self.lit;
+        }
         if self.late || self.pair_of(self.drawn).is_some() { self.drawn } else { self.lit }
     }
     /// It has something to show.
@@ -385,24 +411,88 @@ impl Compared {
     }
     /// What is picked is drawn, or there is nothing of it to draw.
     pub fn ready(&self) -> bool {
-        self.pair_of(self.lit).is_some() || self.nothing()
+        self.live() || self.pair_of(self.lit).is_some() || self.nothing()
+    }
+    /// What is seen is played, and needs no pictures.
+    pub(super) fn live(&self) -> bool {
+        self.plays.as_ref().is_some_and(|plays| plays.live)
+    }
+    /// The changes seen in `composition` between the same two as the one that
+    /// shows, in the order of its marks.
+    fn seen_in(&self, composition: &str) -> Vec<usize> {
+        let own = |at: Option<usize>| at.and_then(|at| self.items().get(at)).is_some_and(|item| item.of.is_some());
+        let shows = own(self.showing());
+        let there = |at: &usize| own(Some(*at)) == shows && self.asked(Some(*at)).is_none();
+        let seen = self.items().iter().enumerate().filter(|(_, item)| item.change.place.as_ref().is_some_and(|place| place.composition == composition));
+        seen.map(|(at, _)| at).filter(there).collect()
+    }
+    /// Where what shows is, as it is played or in its pictures.
+    fn stands(&self) -> Option<&Stands> {
+        let shows = self.showing();
+        let drawn = || self.pair_of(shows)?.stands.as_ref();
+        self.plays.as_ref().map(|plays| &plays.stands).or_else(drawn).filter(|_| self.asked(shows).is_none())
+    }
+    /// What the pictures are of, to be played; `None` where two are to choose
+    /// from, or neither can be.
+    pub fn film(&self) -> Option<Film> {
+        let (shows, stands) = (self.showing(), self.stands()?);
+        let (plays, live) = self.plays.as_ref().map_or((false, false), |plays| (plays.plays, plays.live));
+        let seen = self.seen_in(&stands.composition);
+        let mark = |at: &usize| {
+            let change = &self.items()[*at].change;
+            let (Row { name, detail, .. }, place) = (row(change), change.place.as_ref());
+            place.map(|place| Mark { at: place.at, runs: [place.from, place.to], name: format!("{name} · {detail}") })
+        };
+        Some(Film {
+            length: stands.length,
+            at: stands.at,
+            plays,
+            live,
+            marks: seen.iter().filter_map(mark).collect(),
+            lit: shows.and_then(|shows| seen.iter().position(|at| *at == shows)),
+        })
+    }
+    /// What is to be played for what shows: between which two, and from where.
+    pub(super) fn to_play(&self) -> Option<([Option<State>; 2], Stands)> {
+        Some((self.between(), self.stands()?.clone()))
+    }
+    /// The two that what shows is seen between.
+    pub(super) fn between(&self) -> [Option<State>; 2] {
+        self.states(self.showing())
+    }
+    /// Where the picked change is seen.
+    pub(super) fn picked(&self) -> Option<(String, f64)> {
+        self.place_of(Some(self.lit?))
+    }
+    /// Picks the change of the `n`th mark.
+    pub(super) fn pick_mark(&mut self, n: usize) {
+        let at = self.stands().and_then(|stands| self.seen_in(&stands.composition).get(n).copied());
+        if at.is_some() {
+            (self.lit, self.chosen) = (at, true);
+        }
+    }
+    /// Nobody's change is looked at, while it plays.
+    pub(super) fn unpick(&mut self) {
+        (self.lit, self.chosen) = (None, true);
     }
     /// It is read, and there is nothing of it to draw.
     fn nothing(&self) -> bool {
         self.items.is_some() && self.states(self.lit)[1].is_none()
     }
+    /// Where the `of`th change is seen, or all of it.
+    fn place_of(&self, of: Option<usize>) -> Option<(String, f64)> {
+        let place = of.and_then(|of| self.items().get(of)?.change.place.as_ref());
+        place.map(|place| (place.composition.clone(), place.at)).or_else(|| self.whole.clone().filter(|_| of.is_none()))
+    }
     /// The small pictures that can stand in for what it opens on, and for which
     /// change.
     pub(super) fn small(&self) -> Option<(Option<usize>, [Option<Want>; 2])> {
         let at = self.best();
-        let place = match (at, &self.whole) {
-            (None, Some(whole)) => whole.clone(),
-            _ => {
-                let change = &self.items()[at.filter(|_| self.asks.is_none())?].change;
-                let place = change.place.as_ref().filter(|_| change.shows != Shows::Clip)?;
-                (place.composition.clone(), place.at)
-            }
-        };
+        let one = at.map(|at| &self.items()[at].change);
+        if one.is_some_and(|change| self.asks.is_some() || change.shows == Shows::Clip) {
+            return None;
+        }
+        let place = self.place_of(at)?;
         let want = |state: Option<State>| Some(small(state?, Some(place.clone()), 0.));
         let states = self.states(at);
         states[1].is_some().then(|| (at, states.map(want)))
@@ -423,7 +513,9 @@ impl Compared {
             None => Some(Frame::Drawing),
             Some(want) => Some(Frame::Drawn(Picture(versions.kept_frame(&want)?.png))),
         });
-        let pair = Pair { before: before?, after: after?, lacks: None };
+        let (states, place) = (self.states(at), self.place_of(at));
+        let stands = place.and_then(|place| stands(versions, &states, place));
+        let pair = Pair { before: before?, after: after?, lacks: None, stands };
         self.stands_in = pair.differs().then_some((at, pair));
         self.stands_in.as_ref().map(|_| ())
     }
@@ -454,7 +546,7 @@ impl Compared {
     /// Nothing of it can be read.
     pub fn failed(&mut self, why: String) {
         let why = Frame::Missing(why);
-        self.pairs.insert(None, Pair { before: why.clone(), after: why, lacks: None });
+        self.pairs.insert(None, Pair { before: why.clone(), after: why, lacks: None, stands: None });
     }
     pub fn items(&self) -> &[Item] {
         self.items.as_deref().unwrap_or_default()
@@ -538,7 +630,12 @@ impl Compared {
         if self.pair_of(self.lit).is_some() {
             (self.drawn, self.late) = (self.lit, false);
         }
-        if let Some(Pair { after: Frame::Drawn(picture), .. }) = self.pair_of(self.drawn) {
+        if let Some(Plays { stands, live: true, .. }) = &self.plays {
+            // A picture's own shape is a pixel off it.
+            if (stands.ratio / self.ratio - 1.).abs() > 0.02 {
+                self.ratio = stands.ratio;
+            }
+        } else if let Some(Pair { after: Frame::Drawn(picture), .. }) = self.pair_of(self.drawn) {
             // A small one is a pixel off at most: nothing moves for that.
             let other = picture.ratio().filter(|ratio| (ratio / self.ratio - 1.).abs() > 0.01);
             self.ratio = other.unwrap_or(self.ratio);
@@ -561,7 +658,12 @@ impl Compared {
         let own = shows.and_then(|at| self.items().get(at)).is_some_and(|item| item.mine && item.of.is_some());
         let (before, after) = if own { ("Before", "Now") } else { (before, after) };
         let mut sides = vec![side_of(before, &pair.before, t), side_of(after, &pair.after, t)];
-        sides[1].note = pair.lacks.clone().unwrap_or_default();
+        // What plays may be of a change that isn't drawn: it lacks what the
+        // others of its composition do.
+        let film = self.plays.as_ref().filter(|plays| plays.live).map(|plays| &plays.stands.composition);
+        let same = |pair: &&Pair| pair.stands.as_ref().map(|stands| &stands.composition) == film;
+        let lacks = if film.is_some() { self.pairs.values().filter(same).find_map(|pair| pair.lacks.clone()) } else { pair.lacks.clone() };
+        sides[1].note = lacks.unwrap_or_default();
         if let Some((asks, at)) = self.asked(shows) {
             asks.label(at, &mut sides);
         }
@@ -600,14 +702,23 @@ pub enum Waits {
 impl Controller {
     /// What is compared at `place`, by what it is drawn, and whether all of it
     /// is wanted and not just what is picked.
-    fn compared(&mut self, place: Place) -> Option<(&mut Compared, Option<Versions>, bool)> {
-        match place {
+    pub(super) fn compared(&mut self, place: Place) -> Option<(&mut Compared, Option<Versions>, bool)> {
+        let playing = self.sync.playing.as_ref().filter(|playing| playing.is_of(place));
+        let (two, versions, ahead) = match place {
             Place::Sync => self.sync.panel.as_mut().map(|panel| panel.compared()),
             Place::Branch(n) => self.sync.branches.as_mut()?.compared(n),
             Place::Version(n) => self.sync.history.as_mut()?.compared(n),
+        }?;
+        two.plays = playing.map(Playing::plays);
+        Some((two, versions, ahead))
+    }
+    /// The same, as what is seen of it now follows what is picked.
+    pub(super) fn follow_compared(&mut self, place: Place) {
+        if let Some((two, ..)) = self.compared(place) {
+            two.follow();
         }
     }
-    fn show_compared(&mut self, place: Place) {
+    pub(super) fn show_compared(&mut self, place: Place) {
         match place {
             Place::Sync => self.show_changes(),
             Place::Branch(_) => self.show_branches(),
@@ -693,7 +804,8 @@ impl Controller {
     pub(super) fn draw_compared(&mut self, place: Place, cx: &mut Context<Self>) {
         let now = self.time();
         let waits = self.sync.held.is_some() || self.host.borrow().versions_open();
-        let Some((of, versions, ahead)) = self.compared(place) else { return };
+        // What plays has the machine, and shows more than they would.
+        let Some((of, versions, ahead)) = self.compared(place).filter(|(of, ..)| !of.live()) else { return };
         #[cfg(debug_assertions)]
         if versions.is_none() {
             let shown = of.lit.and_then(|lit| of.items().get(lit));
@@ -764,6 +876,9 @@ fn pair(versions: &Versions, [was, is]: [Option<State>; 2], shown: Option<&Item>
     let place = place.or(whole.filter(|_| shown.is_none()));
     let (composition, time) = place.map_or((None, now), |(composition, at)| (Some(composition), at));
     let want = |state: State| Want { state, composition: composition.clone(), time, longest };
+    let at = composition.clone().or_else(|| versions.composition()).map(|composition| (composition, time));
+    let states = [was.clone(), is.clone()];
+    let stands = at.and_then(|at| stands(versions, &states, at));
     if let (Some(item), Some(was), Some(is)) = (shown.filter(|item| item.change.shows == Shows::Clip), &was, &is)
         && let Some(around) = stretch(&item.change)
     {
@@ -773,18 +888,36 @@ fn pair(versions: &Versions, [was, is]: [Option<State>; 2], shown: Option<&Item>
                 apart(&mut was, &mut is);
                 let here = [&was, &is].into_iter().flatten().all(|clip| clip.here);
                 let lacks = (!here).then(|| "its sound isn’t here yet".to_owned());
-                Pair { before: Frame::Clip(was), after: Frame::Clip(is), lacks }
+                Pair { before: Frame::Clip(was), after: Frame::Clip(is), lacks, stands }
             }
             (Err(NoFrame::Stopped), _) | (_, Err(NoFrame::Stopped)) => Pair::default(),
             (Err(why), _) | (_, Err(why)) => {
                 let why = Frame::Missing(why.to_string());
-                Pair { before: why.clone(), after: why, lacks: None }
+                Pair { before: why.clone(), after: why, lacks: None, stands: None }
             }
         };
     }
     let (after, lacks) = is.map(|is| draw(versions, &want(is), stop)).unwrap_or_default();
     let (before, less) = was.map(|was| draw(versions, &want(was), stop)).unwrap_or_default();
-    Pair { before, after, lacks: lacks.or(less) }
+    Pair { before, after, lacks: lacks.or(less), stands }
+}
+/// Where `states` are to be played from, to see what is at a moment of a
+/// composition in them; `None` where the later one doesn't have it.
+pub(super) fn stands(versions: &Versions, [was, is]: &[Option<State>; 2], (composition, at): (String, f64)) -> Option<Stands> {
+    let shape = |state: &Option<State>| versions.shape(state.as_ref()?, &composition);
+    let (was, is) = (shape(was), shape(is));
+    let ratio = is.or(was)?.1;
+    let length = was.into_iter().chain(is).map(|(length, _)| length).reduce(f64::max).filter(|length| *length > 0.)?;
+    Some(Stands { at: at.clamp(0., length), length, ratio, composition })
+}
+/// Whether both are of the same two.
+pub(super) fn same_two(one: &[Option<State>; 2], other: &[Option<State>; 2]) -> bool {
+    one.iter().zip(other).all(|two| match two {
+        (Some(State::Version(one)), Some(State::Version(other))) => one == other,
+        (Some(State::Files(one)), Some(State::Files(other))) => Arc::ptr_eq(one, other),
+        (Some(State::Open), Some(State::Open)) | (None, None) => true,
+        _ => false,
+    })
 }
 /// How loud each is shows where they aren't the same: by the line of it, and
 /// the louder one's sound stands higher.
@@ -833,7 +966,7 @@ pub mod tests {
         let drawn = |after: u8| Pair {
             before: Frame::Drawn(Picture(Arc::new(vec![1]))),
             after: Frame::Drawn(Picture(Arc::new(vec![after]))),
-            lacks: None,
+            ..Pair::default()
         };
         let mut two = Compared::default();
         let ana = |item: Item| Item { by: vec!["Ana".into()], ..item };
@@ -860,6 +993,82 @@ pub mod tests {
         assert_eq!((two.groups(|_| Group::default()).1, two.ready()), (Some(2), true));
         two.read([None, None], vec![of("Theme", Shows::Clip)]);
         assert_eq!(two.lit, Some(0));
+    }
+    /// Two titles and a grade in one composition, a title in another, and a
+    /// file that stands nowhere.
+    fn with_places() -> Compared {
+        let of = |name: &str, shows, place: Option<(&str, f64)>| {
+            let mut change = change(name, &format!("{name}: moved"), "text");
+            let place = place.map(|(composition, at)| pm_kernel::project_changes::Place {
+                composition: composition.into(), composition_name: composition.into(), from: at - 1., to: at + 1., at,
+            });
+            (change.shows, change.place) = (shows, place);
+            Item::new(change, vec![], false)
+        };
+        let mut two = Compared::new(16. / 9.);
+        two.read([Some(State::Files(Arc::default())), Some(State::Open)], vec![
+            of("Title", Shows::Picture, Some(("main", 5.))),
+            of("Intro", Shows::Picture, Some(("intro", 2.))),
+            of("Subtitle", Shows::Picture, Some(("main", 8.))),
+            of("Grade", Shows::Look, Some(("main", 3.))),
+            of("Pier.mov", Shows::Picture, None),
+        ]);
+        two
+    }
+    fn at(composition: &str, at: f64) -> Stands {
+        Stands { composition: composition.into(), at, length: 12., ratio: 16. / 9. }
+    }
+    fn drawn_at(stands: Stands) -> Pair {
+        let drawn = |picture: u8| Frame::Drawn(Picture(Arc::new(vec![picture])));
+        Pair { before: drawn(1), after: drawn(2), lacks: None, stands: Some(stands) }
+    }
+    #[test]
+    fn a_film_has_a_mark_at_every_change_of_the_composition_it_is_of() {
+        let mut two = with_places();
+        assert_eq!(two.film(), None, "nothing is known of it yet");
+        two.drew(Some(0), drawn_at(at("main", 5.)));
+        two.follow();
+        let film = two.film().unwrap();
+        assert_eq!((film.length, film.at, film.plays, film.live, film.lit), (12., 5., false, false, Some(0)));
+        assert_eq!(film.marks.iter().map(|mark| (mark.name.as_str(), mark.at)).collect::<Vec<_>>(), [("Title · Moved", 5.), ("Subtitle · Moved", 8.), ("Grade · Moved", 3.)]);
+        assert_eq!(film.marks[0].runs, [4., 6.]);
+        // A mark picks its change, whose pictures are drawn before it shows.
+        two.pick_mark(1);
+        assert_eq!((two.items()[two.lit.unwrap()].change.name.as_str(), two.film().unwrap().lit), ("Subtitle", Some(0)));
+        two.drew(two.lit, drawn_at(at("main", 8.)));
+        two.follow();
+        assert_eq!((two.film().unwrap().lit, two.film().unwrap().at), (Some(1), 8.));
+        // One in another composition is in another film.
+        two.pick(1);
+        two.drew(two.lit, drawn_at(at("intro", 2.)));
+        two.follow();
+        assert_eq!(two.film().unwrap().marks.iter().map(|mark| mark.name.as_str()).collect::<Vec<_>>(), ["Intro · Moved"]);
+        // What stands nowhere is of no film.
+        two.pick(4);
+        two.drew(two.lit, Pair { stands: None, ..drawn_at(at("main", 0.)) });
+        two.follow();
+        assert_eq!(two.film(), None);
+    }
+    #[test]
+    fn while_it_plays_what_is_picked_shows_at_once_and_nothing_is_drawn() {
+        let mut two = with_places();
+        two.drew(Some(0), Pair { lacks: Some("without Pier.mov, not here yet".into()), ..drawn_at(at("main", 5.)) });
+        two.follow();
+        let ratio = two.ratio;
+        two.plays = Some(Plays { stands: at("main", 7.25), plays: true, live: true });
+        two.pick(2);
+        two.follow();
+        assert!(two.ready());
+        let film = two.film().unwrap();
+        assert_eq!((film.at, film.plays, film.live, film.lit), (7.25, true, true, Some(1)));
+        assert_eq!((two.groups(|_| Group::default()).1, two.picked(), two.ratio), (Some(2), Some(("main".into(), 8.)), ratio));
+        // It still says what isn't seen of it.
+        assert_eq!(two.sides("Main", "After", pm_shell::scale())[1].note, "without Pier.mov, not here yet");
+        // Pressed again nothing is lit, and it plays on.
+        two.unpick();
+        assert_eq!((two.film().unwrap().lit, two.film().unwrap().at, two.picked()), (None, 7.25, None));
+        assert!(same_two(&two.between(), &two.between()));
+        assert!(!same_two(&two.between(), &[None, Some(State::Open)]));
     }
     #[test]
     fn a_change_of_time_is_shown_on_one_scale_with_all_of_both() {

@@ -221,6 +221,10 @@ impl History {
             }
         }
     }
+    /// The page that is looked at.
+    pub(super) fn place(&self) -> Place {
+        Place::Version(self.known.at)
+    }
     pub(super) fn compared(&mut self, n: usize) -> Option<(&mut Compared, Option<Versions>, bool)> {
         let picked = self.known.picked && self.known.at == n;
         Some((&mut self.known.all.get_mut(n)?.two, Some(self.versions.clone()), picked))
@@ -308,6 +312,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, more: Option<String>, 
             None => one.two.one(caption, t),
         },
         ratio: one.two.ratio,
+        film: one.two.film(),
         groups,
         lit,
         button: (!one.now).then(|| RESTORE.into()),
@@ -346,7 +351,7 @@ impl Controller {
         if let Some(open) = &mut self.sync.history {
             open.put_by();
         }
-        (self.sync.next, self.sync.held) = (None, None);
+        (self.sync.next, self.sync.held, self.sync.playing) = (None, None, None);
         self.look_ahead(cx);
     }
     /// The open history.
@@ -383,7 +388,11 @@ impl Controller {
                         return;
                     }
                 };
+                let was = list.place();
                 list.known.list(all);
+                if let Some(playing) = &mut v.sync.playing {
+                    playing.moves(was, list.place());
+                }
                 (list.older, list.extensions, list.stuck, list.holds) = (older, extensions, stuck.is_some(), true);
                 if let Some(stuck) = stuck.filter(|_| list.open) {
                     v.say(stuck, cx);
@@ -486,8 +495,8 @@ impl Controller {
         if self.held(Place::Version(at)) {
             return;
         }
-        let Some(open) = &mut self.sync.history else { return };
-        open.known.all[at].two.follow();
+        self.follow_compared(Place::Version(at));
+        let Some(open) = &self.sync.history else { return };
         let more = open.extensions.then(|| "Versions of Extensions…".to_owned());
         let mut spec = spec(&open.known, &self.sync.people, more, &self.host.borrow().tokens);
         spec.naming = open.naming.then_some(at);

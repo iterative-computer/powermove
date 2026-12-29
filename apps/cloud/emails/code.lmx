@@ -1,0 +1,7 @@
+<Style backgroundColor="#FFFFFF" backgroundXPadding="20" backgroundYPadding="56" bodyColor="#FFFFFF" bodyXPadding="0" bodyYPadding="0" bodyFontFamily="Geist" bodyFontCategory="sans-serif" borderWidth="0" textBaseColor="#6B6661" textBaseFontSize="16" textBaseLineHeight="150" heading1Color="#1A1714" heading1FontSize="44" heading1LineHeight="100" heading2Color="#1A1714" heading2FontSize="24" heading2LineHeight="130" />
+<Image src="https://images.vialoops.com/cmy3tdu4t1fk10kx5m5bq7m0c/cmy8ebe1w6o100k711g8wb0gx.png" alt="Powermove" width="72" align="center" paddingBottom="12" />
+<H2 align="center"><Strong>{data.heading}</Strong></H2>
+<Paragraph align="center" paddingTop="6" paddingBottom="28">{data.what}</Paragraph>
+<H1 align="center" blockColor="#F6F4F1" blockBorderRadius="16" paddingTop="32" paddingBottom="32"><Strong>{data.code}</Strong></H1>
+<Paragraph align="center" fontSize="14" paddingTop="28">{data.note}</Paragraph>
+<Paragraph align="center" fontSize="13" paddingTop="36"><Text textColor="#A09A93">Powermove · trypowermove.com</Text></Paragraph>

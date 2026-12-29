@@ -95,7 +95,7 @@ define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "PMSyncPanelStage"]
-    struct Stage;
+    pub(super) struct Stage;
     impl Stage {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
@@ -108,7 +108,7 @@ define_class!(
     }
 );
 impl Stage {
-    fn new(frame: NSRect, mtm: MainThreadMarker) -> (Retained<Self>, Retained<CALayer>) {
+    pub(super) fn new(frame: NSRect, mtm: MainThreadMarker) -> (Retained<Self>, Retained<CALayer>) {
         let this: Retained<Self> = unsafe { msg_send![super(Self::alloc(mtm).set_ivars(())), initWithFrame: frame] };
         let root = CALayer::new();
         this.setLayer(Some(&root));
@@ -198,6 +198,9 @@ impl View {
                 state.ahead.take();
                 state.after.set(true);
                 state.parts.replace(None);
+                state.bar.take();
+                state.screen.take();
+                state.coming.take();
                 state.spec.replace(spec);
                 self.build();
             }
@@ -775,6 +778,10 @@ impl View {
             let picture = lifted.is_some_and(|lifted| std::ptr::eq(&*view, &*lifted.stage as &NSView));
             view.setAlphaValue(if picture { 1. } else { there });
         }
+        // It comes once there is a picture for it to stand on.
+        if let Some(bar) = &*state.bar.borrow() {
+            bar.all.setAlphaValue(ease(far, 0.8, 1.));
+        }
         let rows = list.rows.borrow();
         let (Some(flight), Some(row)) = (flight, rows.get(which)) else { return };
         for (view, gone) in &flight.first {
@@ -857,13 +864,15 @@ impl View {
                 Shown::Picture(picture) => Some(picture.clone()),
                 _ => own.clone(),
             };
-            let other = own.filter(|own| shows.as_ref() != Some(own));
+            // A film goes on its way as it stopped.
+            let film = state.screen.take().and_then(|screen| screen.leave(shape));
+            let other = own.filter(|own| film.is_some() || shows.as_ref() != Some(own));
             let (stage, root) = Stage::new(state.page.bounds(), self.mtm());
             let clip = CALayer::new();
             clip.setMasksToBounds(true);
             clip.setCornerCurve(unsafe { kCACornerCurveContinuous });
             clip.setBackgroundColor(Some(&self.behind().CGColor()));
-            let large = shows.and_then(|shows| drawn_in(&shows, shape)).unwrap_or_else(CALayer::new);
+            let large = film.or_else(|| drawn_in(&shows?, shape)).unwrap_or_else(CALayer::new);
             let small = other.and_then(|other| drawn_in(&other, shape));
             clip.addSublayer(&large);
             if let Some(small) = &small {
@@ -909,7 +918,8 @@ impl View {
         }).collect();
         if let Some(Lifted { view, stage, .. }) = &picture {
             view.setHidden(true);
-            state.page.addSubview(stage);
+            let bar = state.bar.borrow();
+            state.page.addSubview_positioned_relativeTo(stage, if bar.is_some() { NSWindowOrderingMode::Below } else { NSWindowOrderingMode::Above }, bar.as_ref().map(|bar| -> &NSView { &bar.all }));
         }
         let changes = &parts.list;
         let (own, bounds) = (changes.frame().size.height, changes.contentView().bounds());
@@ -1015,7 +1025,7 @@ fn soft_end(scroll: &NSScrollView, end: f64) {
     unsafe { layer.setMask(Some(&fade)) };
 }
 /// Has layers be where they are put at once.
-fn still(put: impl FnOnce()) {
+pub(super) fn still(put: impl FnOnce()) {
     CATransaction::begin();
     CATransaction::setDisableActions(true);
     put();

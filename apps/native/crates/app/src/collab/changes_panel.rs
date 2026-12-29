@@ -181,6 +181,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
     let asks = clashes > 0;
     let base = Spec {
         ratio: known.two.ratio,
+        film: known.two.film(),
         groups,
         lit,
         note,
@@ -797,8 +798,8 @@ impl Controller {
         if self.held(Place::Sync) {
             return;
         }
-        let Some(panel) = self.sync.panel.as_mut().filter(|panel| panel.open) else { return };
-        panel.known.two.follow();
+        self.follow_compared(Place::Sync);
+        let Some(panel) = self.sync.panel.as_ref().filter(|panel| panel.open) else { return };
         let spec = spec(panel.key.way, &panel.known, &self.host.borrow().tokens);
         self.host.borrow_mut().show_versions(spec);
     }

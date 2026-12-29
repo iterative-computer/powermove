@@ -55,6 +55,7 @@ mod paying;
 pub mod person;
 pub(crate) mod picture;
 pub mod picture_sheet;
+mod playing;
 pub mod render_sheet;
 pub mod renders;
 pub mod report_sheet;
@@ -466,6 +467,7 @@ pub fn why(error: &Error) -> String {
         ("project_exists", _) => "This project was shared again since. Open that one.".into(),
         ("has_extensions", _) => "It uses extensions that belong to the workspace it’s in. Duplicate it, and share the copy there.".into(),
         ("bad_code", _) => "That code isn’t right, or it’s too old. Ask for a new one.".into(),
+        ("email_blocked", _) => "We can’t email you a code: an earlier email came back or was marked as spam. Write to hello@iterative.computer.".into(),
         ("in_use", _) => "A project still uses this.".into(),
         ("not_cardholder", _) => "Another owner’s card pays for this workspace, so only they can change that.".into(),
         ("payment_disputed", _) => "A payment for storage is disputed. Nothing can be added until that is settled.".into(),

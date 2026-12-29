@@ -1530,6 +1530,7 @@ pub(crate) fn code_error(code: &str, verifying: bool) -> String {
         (_, "api:rate_limited") => AuthError::RateLimited,
         (_, "api:client_too_old") => AuthError::OldClient,
         (_, "network") => AuthError::Offline,
+        (false, "api:email_blocked") => AuthError::EmailBlocked,
         // Only staging turns an address away.
         (false, "api:forbidden") => AuthError::NotOnStaging,
         (false, _) => AuthError::EmailRejected,
@@ -1547,7 +1548,8 @@ fn review_cloud() -> bool {
     std::env::var_os("PM_NATIVE_REVIEW_CLOUD").is_some()
 }
 /// The review backend: code 123456 signs in, 000000 is wrong, 111111 has
-/// expired; an address at `offline.example` can't be reached; the handle
+/// expired; an address at `offline.example` can't be reached, one at
+/// `blocked.example` can't be emailed; the handle
 /// `taken` is someone else's. The session stays in memory.
 #[cfg(debug_assertions)]
 mod review {
@@ -1652,6 +1654,9 @@ mod review {
                 let email = body["email"].as_str().unwrap_or_default();
                 if email.ends_with("@offline.example") {
                     return fail(ServiceErrorCode::Offline, "network");
+                }
+                if email.ends_with("@blocked.example") {
+                    return fail(ServiceErrorCode::InvalidInput, "api:email_blocked");
                 }
                 *EMAIL.lock().unwrap() = email.to_owned();
                 Ok(json!({ "ok": true }))

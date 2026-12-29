@@ -18,7 +18,8 @@ async function tellSignedIn(db: Db, session: { id: string; userId: string; userA
     if (other) await tell(db, [session.userId], 'signed_in', session.userAgent ? { from: session.userAgent.slice(0, 200) } : {});
   } catch (error) { console.error('sign-in notice', (error as Error)?.name); }
 }
-export function createAuth(data: Data, env: CloudflareBindings, trackOtpDelivery?: (delivery: Promise<boolean>) => void) {
+/** `sending` hears of a code on its way; `joined`, of an account just made whose address is proven. */
+export function createAuth(data: Data, env: CloudflareBindings, { sending, joined }: { sending?: (delivery: Promise<boolean>) => void; joined?: (one: { id: string; email: string; name: string }) => void } = {}) {
   return betterAuth({
     database: drizzleAdapter(data.authDb(), { provider: 'pg', schema: tables }),
     baseURL: env.APP_ORIGIN,
@@ -59,7 +60,7 @@ export function createAuth(data: Data, env: CloudflareBindings, trackOtpDelivery
             }
             return deliver(env, email, otpEmail(otp));
           })().catch(() => false);
-          trackOtpDelivery?.(delivery);
+          sending?.(delivery);
           await delivery;
         },
       }),
@@ -69,7 +70,10 @@ export function createAuth(data: Data, env: CloudflareBindings, trackOtpDelivery
     session: { expiresIn: 60 * 60 * 24 * 90 },
     databaseHooks: {
       // Staging: nobody else gets an account or a session, whichever way they signed in.
-      user: { create: { before: async ({ email }) => { if (!letsIn(env, email)) throw new APIError('FORBIDDEN'); } } },
+      user: { create: {
+        before: async ({ email }) => { if (!letsIn(env, email)) throw new APIError('FORBIDDEN'); },
+        after: async (one) => { if (one.emailVerified) joined?.(one); },
+      } },
       session: { create: {
         before: async ({ userId }) => {
           if (!isStaging(env)) return;

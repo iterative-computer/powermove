@@ -80,6 +80,8 @@ pub struct Sync {
     pub(super) branches: Option<super::branches::Branches>,
     /// The open history.
     pub(super) history: Option<super::history_panel::History>,
+    /// What is played in one of these.
+    pub(super) playing: Option<super::playing::Playing>,
     /// The panel that opens, or goes on, once its pictures are drawn or its
     /// time is up.
     pub(super) held: Option<(super::compared::Place, super::compared::Waits, gpui::Task<()>)>,

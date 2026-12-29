@@ -4,13 +4,13 @@
    mark.ts. Names only, never values. */
 import { isLoopback } from './loopback';
 
-/** Development-only settings: each one sends mail to a log, trusts a local identity provider, database, Stripe or
+/** Development-only settings: each one sends mail to a log, trusts a local identity provider, database, Stripe, Loops or
     model provider, or lets a script deliver one-time codes. */
-export const DEVELOPMENT_ONLY = ['DEV_LOG_OTP', 'OTP_SENDER', 'GOOGLE_DISCOVERY_URL', 'LOCAL_POSTGRES', 'STRIPE_API_BASE', 'AERO_OPENAI_BASE_URL', 'AERO_ANTHROPIC_BASE_URL', 'ELEVENLABS_BASE_URL'] as const;
+export const DEVELOPMENT_ONLY = ['DEV_LOG_OTP', 'OTP_SENDER', 'GOOGLE_DISCOVERY_URL', 'LOCAL_POSTGRES', 'STRIPE_API_BASE', 'LOOPS_API_BASE', 'AERO_OPENAI_BASE_URL', 'AERO_ANTHROPIC_BASE_URL', 'ELEVENLABS_BASE_URL'] as const;
 /** Settings only staging has. */
 export const STAGING_ONLY = ['STAGING_PEOPLE', 'UPDATE_KEY', 'STRIPE_PORTAL'] as const;
 /** Settings production can't run without. */
-export const REQUIRED = ['BETTER_AUTH_SECRET', 'TURNSTILE_SITE_KEY', 'TURNSTILE_SECRET_KEY', 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_PRICE_AEROLITE'] as const;
+export const REQUIRED = ['BETTER_AUTH_SECRET', 'TURNSTILE_SITE_KEY', 'TURNSTILE_SECRET_KEY', 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_PRICE_AEROLITE', 'LOOPS_API_KEY', 'LOOPS_CODE_TEMPLATE', 'LOOPS_MESSAGE_TEMPLATE'] as const;
 /** Settings staging can't run without. Without a Stripe or provider key, what needs it says so and the rest works. */
 const REQUIRED_STAGING = ['APP_ORIGIN', 'BETTER_AUTH_SECRET', 'STAGING_PEOPLE'] as const;
 /** Product telemetry and support are production's: neither has a staging. */
@@ -50,15 +50,14 @@ export function productionProblems(env: CloudflareBindings): string[] {
     return problems;
   }
   require(REQUIRED_STAGING);
-  if (!local) require(['TURNSTILE_SITE_KEY', 'TURNSTILE_SECRET_KEY']);
+  if (!local) require(['TURNSTILE_SITE_KEY', 'TURNSTILE_SECRET_KEY', 'LOOPS_API_KEY', 'LOOPS_CODE_TEMPLATE', 'LOOPS_MESSAGE_TEMPLATE']);
   refuse(NEVER_STAGING);
   if (set('STRIPE_SECRET_KEY') && !isTestStripe(env.STRIPE_SECRET_KEY)) problems.push('STRIPE_SECRET_KEY not a test key');
   if (env.TURNSTILE_SITE_KEY === PRODUCTION.turnstileSiteKey) problems.push("TURNSTILE_SITE_KEY is production's");
   for (const [name, value] of Object.entries(raw)) {
     if (typeof value !== 'string') continue;
     if (name.startsWith('STRIPE_PRICE_') && PRODUCTION.prices.some((price) => price === value)) problems.push(`${name} is live`);
-    // The one thing of production's domain staging uses is a sender address of its own (Cloudflare sends for no other domain).
-    if (name !== 'EMAIL_FROM' && value.toLowerCase().includes(PRODUCTION.domain)) problems.push(`${name} names production`);
+    if (value.toLowerCase().includes(PRODUCTION.domain)) problems.push(`${name} names production`);
   }
   const daily = Number(env.AERO_GLOBAL_DAILY_USD || NaN);
   if (!(daily >= 0 && daily <= STAGING_DAILY_USD)) problems.push(`AERO_GLOBAL_DAILY_USD over ${STAGING_DAILY_USD}`);

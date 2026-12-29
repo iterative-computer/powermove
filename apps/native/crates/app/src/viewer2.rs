@@ -1022,26 +1022,7 @@ impl Popout {
         }
     }
     pub fn initial_output(&self) -> pm_engine_service::Output {
-        let size = self.layer.drawable_size();
-        let base = pm_engine_service::Output {
-            width: size.width.round().max(1.) as u32,
-            height: size.height.round().max(1.) as u32,
-            display: 0,
-            headroom: 1.,
-            crop: None,
-        };
-        self.window
-            .screen()
-            .and_then(|s| {
-                pm_engine_service::layers::screen_output(
-                    MainThreadMarker::new().unwrap(),
-                    &s,
-                    base.width,
-                    base.height,
-                )
-                .ok()
-            })
-            .map_or(base, |(o, _)| o)
+        output_of(&self.layer, &self.window)
     }
     pub fn set_link_paused(&self, paused: bool) {
         if let Some(link) = &self.link {
@@ -1068,6 +1049,23 @@ impl Popout {
             self.window.close();
         }
     }
+}
+
+/// What a viewer that draws into `layer` in `window` starts with.
+pub(crate) fn output_of(layer: &metal::MetalLayerRef, window: &NSWindow) -> pm_engine_service::Output {
+    let size = layer.drawable_size();
+    let base = pm_engine_service::Output {
+        width: size.width.round().max(1.) as u32,
+        height: size.height.round().max(1.) as u32,
+        display: 0,
+        headroom: 1.,
+        crop: None,
+    };
+    let mtm = MainThreadMarker::new().unwrap();
+    window
+        .screen()
+        .and_then(|s| pm_engine_service::layers::screen_output(mtm, &s, base.width, base.height).ok())
+        .map_or(base, |(o, _)| o)
 }
 
 /// Moves an AppKit window onto screen `index` (automation: display moves).

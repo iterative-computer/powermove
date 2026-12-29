@@ -2615,6 +2615,7 @@ impl Controller {
             self.message = format!("Popout viewer: {e}");
         }
         if document_changed {
+            self.film_published(&p);
             self.publish_studio_panes(&p);
         }
         self.sync_rows(&p, cx);
@@ -6690,6 +6691,7 @@ impl Controller {
                 self.sync_looked(cmd.args.get(1).is_some(), cx)
             }
             "sync" => self.sync_clicked(cx),
+            "sync.panel" | "sync.branches" | "sync.history" if self.film_pressed(&cmd.name, &cmd.args, cx) => {}
             "sync.panel" => self.changes_panel(&cmd.args, cx),
             "sync.branches" => self.branches_panel(&cmd.args, cx),
             "sync.history" => self.history_panel(&cmd.args, cx),

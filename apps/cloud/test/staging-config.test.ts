@@ -30,8 +30,8 @@ test('whatever is added to one config alone, or is the same in both, is found', 
   expect(found((c) => { c.vars.STRIPE_PRICE_AERO = production.vars.STRIPE_PRICE_AEROLITE; })).toContain('is production');
   expect(found((c) => { c.vars.TURNSTILE_SITE_KEY = production.vars.TURNSTILE_SITE_KEY; })).toContain('is production');
   expect(found((c) => { c.vars.APP_ORIGIN = 'https://cloud.trypowermove.com/'; })).toContain('names trypowermove.com');
-  expect(found((c) => { c.vars.EMAIL_FROM = production.vars.EMAIL_FROM; })).toContain('is production');
-  expect(found((c) => { c.send_email[0].allowed_sender_addresses.push('sign-in@trypowermove.com'); })).toContain('"sign-in@trypowermove.com" is production');
+  // The same templates would mean that trying one out on staging changes the mail everyone gets.
+  expect(differences(but(production, (c) => { c.vars.LOOPS_CODE_TEMPLATE = 'tpl'; }), but(staging, (c) => { c.vars.LOOPS_CODE_TEMPLATE = 'tpl'; })).join()).toContain('"tpl" is production');
   expect(found((c) => { c.routes = [{ pattern: 'staging.example.com', custom_domain: true }]; })).toContain('staging has a route');
   expect(differences(panel, but(stagingPanel, (c) => { c.services[0].service = 'powermove-cloud'; })).join()).toContain('"powermove-cloud" is production');
 });

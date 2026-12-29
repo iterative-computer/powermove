@@ -14,7 +14,8 @@ import { seal } from '../src/sealed';
 import { letsIn } from '../src/staging';
 import type { Data } from '../src/db/client';
 import { withData } from './db';
-import { type FakeEmail, makeEnv } from './env';
+import { makeEnv } from './env';
+import { loopsOf, mailSettings } from './loops';
 import { seedSession } from './helpers';
 import { cloud, code } from './people-helpers';
 import { FakeR2 } from './r2';
@@ -22,12 +23,12 @@ import { FakeR2 } from './r2';
 const APP = 'https://powermove-cloud-staging.example.workers.dev', NAMES = ['OBJECTS', 'TARS', 'ICONS', 'MEDIA', 'UPDATES'] as const;
 const with_ = (env: CloudflareBindings, change: Record<string, unknown>) => ({ ...env, ...change }) as CloudflareBindings;
 const stagingOf = (data: Data): CloudflareBindings => with_(makeEnv(data), {
-  ENVIRONMENT: 'staging', APP_ORIGIN: APP, ADMIN_ORIGIN: 'https://powermove-admin-staging.example.workers.dev', HANDLE_MAIL_DOMAIN: 'users.powermove-staging.invalid', EMAIL_FROM: 'Powermove Staging <staging@trypowermove.com>',
+  ENVIRONMENT: 'staging', APP_ORIGIN: APP, ADMIN_ORIGIN: 'https://powermove-admin-staging.example.workers.dev', HANDLE_MAIL_DOMAIN: 'users.powermove-staging.invalid', LOOPS_API_BASE: undefined,
   TURNSTILE_ENABLED: '1', TURNSTILE_SITE_KEY: '0x4AAAAAAAstaging', TURNSTILE_SECRET_KEY: '0x4AAAAAAAstagingsecret', STRIPE_SECRET_KEY: 'sk_test_x', AERO_GLOBAL_DAILY_USD: '5',
   STAGING_PEOPLE: 'jude@example.com, Kit@Example.com', UPDATES: new FakeR2(), UPDATE_KEY: 'the-app-has-this',
 });
 const productionOf = (data: Data): CloudflareBindings => with_(makeEnv(data), {
-  ENVIRONMENT: 'production', TURNSTILE_ENABLED: '1', TURNSTILE_SITE_KEY: PRODUCTION.turnstileSiteKey, TURNSTILE_SECRET_KEY: '0x4AAAAAAFlivesecretlivesecret',
+  ENVIRONMENT: 'production', LOOPS_API_BASE: undefined, TURNSTILE_ENABLED: '1', TURNSTILE_SITE_KEY: PRODUCTION.turnstileSiteKey, TURNSTILE_SECRET_KEY: '0x4AAAAAAFlivesecretlivesecret',
   STRIPE_SECRET_KEY: 'sk_live_x', STRIPE_WEBHOOK_SECRET: 'whsec_configured', STRIPE_PRICE_AEROLITE: PRODUCTION.prices[0],
 });
 const markBuckets = async (env: CloudflareBindings, names: readonly (typeof NAMES)[number][] = NAMES) => { for (const name of names) await env[name]?.put(MARK_KEY, MARK); };
@@ -43,7 +44,7 @@ test('staging refuses to serve with anything of production’s, or without what 
     [{ APP_ORIGIN: 'https://cloud.trypowermove.com' }, 'APP_ORIGIN'], [{ ADMIN_ORIGIN: 'https://admin.TryPowermove.com' }, 'ADMIN_ORIGIN'], [{ HANDLE_MAIL_DOMAIN: 'users.trypowermove.com' }, 'HANDLE_MAIL_DOMAIN'], [{ APP_ORIGIN: '' }, 'APP_ORIGIN'],
     [{ STAGING_PEOPLE: '' }, 'STAGING_PEOPLE'], [{ STAGING_PEOPLE: undefined }, 'STAGING_PEOPLE'], [{ POSTHOG_KEY: 'phc_x' }, 'POSTHOG_KEY'], [{ POSTHOG_LOCAL: '1' }, 'POSTHOG_LOCAL'], [{ MEDIAN_KEY: 'median_key_x' }, 'MEDIAN_KEY'],
     [{ TURNSTILE_SITE_KEY: PRODUCTION.turnstileSiteKey }, 'TURNSTILE_SITE_KEY'], [{ TURNSTILE_SECRET_KEY: '1x0000000000000000000000000000000AA' }, 'TURNSTILE_SECRET_KEY'], [{ TURNSTILE_ENABLED: '0' }, 'TURNSTILE_ENABLED'],
-    [{ AERO_GLOBAL_DAILY_USD: '250' }, 'AERO_GLOBAL_DAILY_USD'], [{ AERO_GLOBAL_DAILY_USD: undefined }, 'AERO_GLOBAL_DAILY_USD'], [{ LOCAL_POSTGRES: '1' }, 'LOCAL_POSTGRES'], [{ DEV_LOG_OTP: '1' }, 'DEV_LOG_OTP'],
+    [{ AERO_GLOBAL_DAILY_USD: '250' }, 'AERO_GLOBAL_DAILY_USD'], [{ AERO_GLOBAL_DAILY_USD: undefined }, 'AERO_GLOBAL_DAILY_USD'], [{ LOOPS_API_KEY: undefined }, 'LOOPS_API_KEY'], [{ LOOPS_CODE_TEMPLATE: '' }, 'LOOPS_CODE_TEMPLATE'], [{ LOOPS_API_BASE: 'http://localhost:1' }, 'LOOPS_API_BASE'], [{ LOCAL_POSTGRES: '1' }, 'LOCAL_POSTGRES'], [{ DEV_LOG_OTP: '1' }, 'DEV_LOG_OTP'],
   ] as const) expect([change, productionProblems(with_(good, change)).join().includes(says)]).toEqual([change, true]);
   // Without Stripe or a provider the rest still works.
   expect(productionProblems(with_(good, { STRIPE_SECRET_KEY: undefined }))).toEqual([]);
@@ -97,7 +98,7 @@ test('the list is of people: any case, and any +name of theirs', () => {
 });
 
 test('nobody else gets a code, an account or a session, and one they have is no good', () => withData(async (data) => {
-  const env = await marked(data), app = createApp({ data: () => data }), outbox = (env.EMAIL as unknown as FakeEmail).outbox;
+  const env = await marked(data), app = createApp({ data: () => data }), outbox = loopsOf(env).outbox;
   const send = (email: string) => app.request('/v1/auth/email/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email }) }, env);
   const refused = await send('eve@example.com');
   expect([refused.status, (await refused.json() as { error: string }).error]).toEqual([403, 'forbidden']);
@@ -120,7 +121,7 @@ test('nobody else gets a code, an account or a session, and one they have is no 
 }));
 
 test('staging writes to nobody else, whatever it is about', () => withData(async (data) => {
-  const env = stagingOf(data), outbox = (env.EMAIL as unknown as FakeEmail).outbox, about = messageEmail('Hello', ['Hello.']);
+  const loops = mailSettings(), env = with_(stagingOf(data), loops), { outbox } = loopsOf(env), about = messageEmail('Hello', ['Hello.']);
   expect(await deliver(env, 'eve@example.com', about)).toBe(false);
   expect(await deliver(with_(env, { DEV_LOG_OTP: '1' }), 'eve@example.com', about)).toBe(false);
   expect(await deliver(env, 'jude+x@example.com', about)).toBe(true);
@@ -135,7 +136,7 @@ test('nobody else is invited', () => withData(async (data) => {
   const jude = await someone('jude', { plan: 'aerolite' }), film = await jude.project('film');
   const staged = stagingOf(data);
   await markDatabase(data);
-  Object.assign(env, staged, { OBJECTS: env.OBJECTS, MEDIA: env.MEDIA, EMAIL: env.EMAIL, BETTER_AUTH_SECRET: env.BETTER_AUTH_SECRET });
+  Object.assign(env, staged, { APP_ORIGIN: 'http://localhost:8788', OBJECTS: env.OBJECTS, MEDIA: env.MEDIA, LOOPS_API_KEY: env.LOOPS_API_KEY, LOOPS_API_BASE: env.LOOPS_API_BASE, BETTER_AUTH_SECRET: env.BETTER_AUTH_SECRET });
   await markBuckets(env);
   expect(code(await jude.invite({ projectId: film }, 'eve@example.com'))).toEqual([403, 'not_on_the_list']);
   expect((await jude.invite({ projectId: film }, 'kit+guest@example.com'))[0]).toBe(201);

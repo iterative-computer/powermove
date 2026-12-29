@@ -9,7 +9,6 @@ APP_ORIGIN=http://localhost:8787
 # The admin panel (apps/admin, `bun run dev` there). Web sign-in returns only here.
 ADMIN_ORIGIN=http://localhost:5174
 DEV_LOG_OTP=1
-EMAIL_FROM="Powermove <sign-in@trypowermove.com>"
 
 # To enable Google sign-in, start `bun run dev:emulate` in another terminal
 # and uncomment these lines. The emulator has Jude and Mara accounts.
