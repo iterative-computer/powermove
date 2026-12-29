@@ -149,6 +149,30 @@ impl Kind {
     }
 }
 
+/// What the sides are pictures of, as it is played over them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Film {
+    /// In seconds, as every time here.
+    pub length: f64,
+    /// Where the playhead stands.
+    pub at: f64,
+    pub plays: bool,
+    /// It is seen itself, and the pictures aren't.
+    pub live: bool,
+    /// What changed in it, along its time or not.
+    pub marks: Vec<Mark>,
+    /// The one that is picked.
+    pub lit: Option<usize>,
+}
+/// Where a change is seen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mark {
+    pub at: f64,
+    /// From when to when what changed is there.
+    pub runs: [f64; 2],
+    pub name: String,
+}
+
 /// Which of the two buttons has to wait for a choice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Waits {
@@ -170,6 +194,8 @@ pub struct Spec {
     pub sides: Vec<Side>,
     /// Width over height of the composition's frame.
     pub ratio: f64,
+    /// `None` where there is nothing to play, or two to choose from.
+    pub film: Option<Film>,
     pub groups: Vec<Group>,
     /// The change picked, counted through all groups.
     pub lit: Option<usize>,
@@ -197,6 +223,20 @@ pub struct Spec {
 impl Spec {
     pub(super) fn rows(&self) -> usize {
         self.groups.iter().map(|group| group.rows.len()).sum()
+    }
+    /// The film is what one sees, and none of the pictures.
+    pub(super) fn live(&self) -> bool {
+        self.film.as_ref().is_some_and(|film| film.live)
+    }
+    /// It is a clip on its track, both times.
+    pub(super) fn timed(&self) -> bool {
+        !self.live() && !self.sides.is_empty() && self.sides.iter().all(|side| matches!(side.shown, Shown::Strip(_)))
+    }
+    /// Whether the picture of `other` is this one's.
+    pub(super) fn drawn_as(&self, other: &Self) -> bool {
+        // Clips leave the player its room.
+        (self.live(), self.film.is_some() && self.timed()) == (other.live(), other.film.is_some() && other.timed())
+            && (self.live() || self.sides == other.sides)
     }
     pub(super) fn ratio(&self) -> f64 {
         if self.ratio > 0. { self.ratio.clamp(0.4, 2.4) } else { 16. / 9. }

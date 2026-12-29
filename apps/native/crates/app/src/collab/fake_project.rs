@@ -1,7 +1,7 @@
 //! A shared project for tests and review launches: it stands as it is told
 //! to, takes a moment to push or pull, and asks the question it is told to
 //! ask. `powermove://review/collab/project/<state>` sets it.
-use super::{changes_panel::Way, compared::{Frame, Item, Pair, stretch}, extensions::Used};
+use super::{changes_panel::Way, compared::{Frame, Item, Pair, Stands, stretch}, extensions::Used};
 use crate::{sharing::{Ask, AskedRender, Done}, versions::Clip};
 use pm_cloud_client::{
     Error, Result,
@@ -308,7 +308,7 @@ pub fn changes(way: Way, by: &[Who]) -> (Who, usize, Vec<Item>) {
         line: format!("{name}: {did}"),
         said: vec![],
         parts: vec![],
-        place: None,
+        place: spans[1].or(spans[0]).map(|[from, to]| Place { composition: "film".into(), composition_name: "Main".into(), from, to, at: (from + to) / 2. }),
         spans,
         shows: match (layer, spans) {
             ("audio", _) => Shows::Clip,
@@ -384,13 +384,18 @@ pub fn came(layers: &[Value], composition: &str, by: &[Who]) -> Vec<Item> {
         Item::new(change, by.iter().take(n % by.len().max(1) + 1).map(|who| who.name.clone()).collect(), false)
     };
     let (.., all) = changes(Way::Pull, by);
-    all.into_iter().enumerate().map(|(n, item)| layers.get(n).map_or(item, |layer| one((n, layer)))).collect()
+    let nowhere = |mut item: Item| {
+        item.change.place = None;
+        item
+    };
+    all.into_iter().enumerate().map(|(n, item)| layers.get(n).map_or_else(|| nowhere(item), |layer| one((n, layer)))).collect()
 }
 /// Both sides of `shown`: `before.png` and `after.png` in the folder
 /// `PM_REVIEW_FRAMES` names, `tall-…` for "long", or a clip `w` points wide.
 pub fn pair(shown: Option<&Item>, (w, _): (f64, f64)) -> Pair {
     let state = project().map(|made| made.state.clone()).unwrap_or_default();
     let clip = shown.filter(|item| item.change.shows == Shows::Clip);
+    let stands = Some(Stands { composition: "film".into(), at: shown.and_then(|item| item.change.place.as_ref()).map_or(0., |place| place.at), length: if state == "many" { 60. } else { 14. }, ratio: 16. / 9. });
     if let Some((item, [from, to])) = clip.and_then(|item| Some((item, stretch(&item.change)?))) {
         let kind = item.change.layer_type.clone().unwrap_or_default();
         let of = |span: Option<[f64; 2]>| {
@@ -408,7 +413,7 @@ pub fn pair(shown: Option<&Item>, (w, _): (f64, f64)) -> Pair {
             })
         };
         let [before, after] = item.change.spans.map(|span| Frame::Clip(of(span)));
-        return Pair { before, after, lacks: None };
+        return Pair { before, after, lacks: None, stands };
     }
     let of = |side: &str| {
         let tall = if state == "long" { "tall-" } else { "" };
@@ -422,7 +427,7 @@ pub fn pair(shown: Option<&Item>, (w, _): (f64, f64)) -> Pair {
         "missing" => Frame::Missing("No picture of this version".into()),
         _ => of("after").unwrap_or_default(),
     };
-    Pair { before, after, lacks: None }
+    Pair { before, after, lacks: None, stands }
 }
 impl Made {
     pub fn check(&self) -> Result<Option<State>> {

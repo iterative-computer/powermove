@@ -98,7 +98,7 @@ pub use native::{
 };
 #[cfg(target_os = "macos")]
 pub use native::agent_chooser::Spec as ChooserSpec;
-pub use native::{click_versions_button, step_through_changes, versions};
+pub use native::{click_versions_button, play_changes, step_through_changes, versions};
 #[cfg(target_os = "macos")]
 pub use native::{
     ExtensionAddMenuItem, ExtensionMenuItem, ExtensionMenuSection, ExtensionToolbarItem,

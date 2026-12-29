@@ -121,6 +121,10 @@ impl Drop for Branches {
 }
 
 impl Branches {
+    /// The page that is looked at.
+    pub(super) fn place(&self) -> Place {
+        Place::Branch(self.known.at)
+    }
     pub(super) fn compared(&mut self, n: usize) -> Option<(&mut Compared, Option<Versions>, bool)> {
         let picked = self.known.beside && self.known.at == n;
         Some((self.known.two_mut(n)?, Some(self.versions.clone()), picked))
@@ -354,6 +358,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
             note: branch.by.as_ref().map(|(_, until)| format!("Can be brought back until {}", super::day(*until))).unwrap_or_default(),
             sides: if branch.newest.is_some() { two.one("As it was", t) } else { vec![] },
             ratio: two.ratio,
+            film: two.film(),
             button: Some("Bring Back".into()),
             ..base
         };
@@ -388,6 +393,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
             None => one.two.sides("Before", "Now", t),
         },
         ratio: one.two.ratio,
+        film: one.two.film(),
         groups,
         lit,
         button: match (one.branch.current, main, new) {
@@ -697,10 +703,8 @@ impl Controller {
         if self.held(Place::Branch(at)) {
             return;
         }
-        let Some(open) = &mut self.sync.branches else { return };
-        if let Some(two) = open.known.two_mut(at) {
-            two.follow();
-        }
+        self.follow_compared(Place::Branch(at));
+        let Some(open) = &self.sync.branches else { return };
         let spec = spec(&open.known, &self.sync.people, &self.host.borrow().tokens);
         self.host.borrow_mut().show_versions(spec);
     }
@@ -945,6 +949,24 @@ pub(super) mod tests {
         assert_eq!(red.entries[1].aside, "3 changes");
         assert!(red.entries[1].about.starts_with("Ana · "));
         assert_eq!(red.people[0].name, "Ana");
+    }
+    #[test]
+    fn a_branch_is_played_where_its_changes_are_and_nothing_else_is() {
+        let mut open = listed(1, vec![one("Main", "Robin", true, 0), one("Red Titles", "Ana", false, 2)]);
+        assert_eq!(said(&open).film, None, "nothing of it is drawn yet");
+        let stands = crate::collab::compared::Stands { composition: "main".into(), at: 4., length: 20., ratio: 1.5 };
+        let two = open.two_mut(1).unwrap();
+        for change in two.items.iter_mut().flatten().map(|item| &mut item.change) {
+            let at = if change.name == "Title 0" { 4. } else { 9. };
+            change.place = Some(pm_kernel::project_changes::Place { composition: "main".into(), composition_name: "Main".into(), from: at, to: at + 2., at });
+        }
+        two.pairs.insert(two.lit, crate::collab::compared::Pair { stands: Some(stands), ..Default::default() });
+        two.follow();
+        let film = said(&open).film.unwrap();
+        assert_eq!((film.at, film.length, film.marks.len()), (4., 20., 2));
+        assert_eq!(film.marks[1].runs, [9., 11.]);
+        open.pick(0);
+        assert_eq!(said(&open).film, None);
     }
     #[test]
     fn one_that_is_pointed_at_stands_beside_the_open_one() {
