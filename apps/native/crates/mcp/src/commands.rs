@@ -97,6 +97,19 @@ impl EditMode {
 fn text(v: &Value, k: &str) -> Option<String> {
     v[k].as_str().map(str::to_owned)
 }
+/// An expression that names nothing Powermove knows is refused with the names
+/// it does: applied, it would fail on every frame and change nothing.
+fn known_names(expression: Option<&str>) -> Result<()> {
+    let Some(problem) = expression
+        .filter(|source| !source.is_empty())
+        .and_then(pm_kernel::commands::properties::expression_name_diagnostic)
+    else {
+        return Ok(());
+    };
+    Err(Error::invalid(format!(
+        "{problem} An expression reads time (composition seconds), t (the layer's own), frame, fps, value, idx, layer, comp, PI and Math, and calls sample(layerId, \"position.x\", t) for another layer's property, param(name), wiggle, loop, pingpong, bounce, random, clamp, lerp, linear, ease, motionPath, sin, cos, abs, min, max, floor, round, pow, sqrt and the like."
+    )))
+}
 fn required(v: &Value, k: &str) -> Result<String> {
     text(v, k)
         .filter(|s| !s.is_empty())
@@ -808,6 +821,7 @@ fn plan_on_store(
                 let id = target()?;
                 let channel = required(&c, "path")?;
                 let expression = text(&c, "expression").filter(|s| !s.is_empty());
+                known_names(expression.as_deref())?;
                 data = json!({"id":id,"channel":channel,"expression":expression});
                 PropertyCommand::SetExpression {
                     layer_id: id,
@@ -853,6 +867,7 @@ fn plan_on_store(
                         Ok(spec)
                     })
                     .collect::<Result<Vec<_>>>()?;
+                known_names(c["expression"].as_str())?;
                 c["preserveHandEdits"] = json!(c["preserveHandEdits"] != false);
                 data = json!({"id":id,"channel":channel});
                 KeyframeCommand::Replace(Box::new(ReplaceKeyframes {

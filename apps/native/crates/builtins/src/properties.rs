@@ -1645,9 +1645,9 @@ impl Properties {
                     bound.push(binding.clone());
                     expression = expression.or(state.expression);
                 }
-                // Use the shared field's precision for camera framing. Keep
-                // the compact values used by the other Studio transforms.
-                let shown = if role == Role::Camera {
+                // Keep fractional percentages visible when comparing linked
+                // axes. The field handles precision, as it does for cameras.
+                let shown = if role == Role::Camera || id == "scale" {
                     value
                 } else if value.abs() >= 10. {
                     value.round()
@@ -1679,6 +1679,10 @@ impl Properties {
                     self.row_channels.remove(id);
                 }
                 let mut row = json!({"id":id,"label":label,"locked":!model.editable(layer),"animation":animation,"control":{"kind":"number","axes":axes}});
+                if id == "scale" {
+                    let layer_node = model.layer_node(layer).map_err(|e| e.to_string())?;
+                    row["linked"] = json!(pm_kernel::model::scale_linked(layer_node));
+                }
                 if let Some(record) = &camera {
                     if id == "position" {
                         row["separateDimensions"] =
@@ -4439,6 +4443,29 @@ impl Properties {
                 },
             )));
         }
+        if intent["type"] == "anchor-preset" {
+            use pm_kernel::commands::transform::{AnchorAlignment, TransformCommand};
+            let axis = |key: &str| match intent[key].as_u64() {
+                Some(0) => Ok(AnchorAlignment::Start),
+                Some(1) => Ok(AnchorAlignment::Center),
+                Some(2) => Ok(AnchorAlignment::End),
+                _ => Err("Invalid anchor preset"),
+            };
+            let command = TransformCommand::SetAnchor {
+                layer_ids: model.selected_layers().to_vec(),
+                x: axis("x")?,
+                y: axis("y")?,
+                time,
+            };
+            return Ok(Some(Request::new(
+                caller,
+                pm_kernel::Call::Transact {
+                    label: Some(command.label()),
+                    expected_revision: Some(model.revision()),
+                    body: pm_kernel::WriteBody::Commands(vec![command.into()]),
+                },
+            )));
+        }
         if intent["type"] == "align" {
             use pm_kernel::commands::transform::{AlignMode, TransformCommand};
             let mode = match intent["alignment"].as_str() {
@@ -4538,6 +4565,11 @@ impl Properties {
                 "rotation3d" => "rotation.x",
                 _ => row,
             });
+        // The rows as they are now, for a panel that draws its own
+        // (`powermove/live`): the reply is the snapshot.
+        if intent["type"] == "read" {
+            return Ok(None);
+        }
         if intent["type"] == "collapse" {
             self.collapsed.insert(
                 intent["section"].as_str().ok_or("section")?.into(),

@@ -5,6 +5,7 @@
 pub enum AuthError {
     Browser,
     EmailRejected,
+    EmailBlocked,
     Offline,
     RateLimited,
     OldClient,
@@ -23,6 +24,8 @@ pub fn auth_error(error: AuthError, provider: &str, handle: &str) -> String {
         AuthError::Browser => format!("Couldn’t open {provider}. Try again."),
         // One line each in the sign-in sheet's column.
         AuthError::EmailRejected => "Couldn’t send a code to this address.".into(),
+        // The registry's own words (apps/cloud, routes/auth-email.ts).
+        AuthError::EmailBlocked => "We can’t email this address: an earlier email came back or was marked as spam. Sign in with Google, or write to hello@iterative.computer.".into(),
         // No answer at all: offline, or Powermove itself is down.
         AuthError::Offline => "Can’t reach Powermove. Try again in a moment.".into(),
         AuthError::RateLimited => "Too many tries. Wait a minute, then try again.".into(),

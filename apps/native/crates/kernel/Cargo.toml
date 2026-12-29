@@ -5,6 +5,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+# tests/all.rs holds the test files that have no [[test]] below.
+autotests = false
 
 # Pure Rust, no GPUI. Engine crates are linked by path
 # (docs/gpui/engine-boundary.md, section 2).
@@ -67,3 +69,30 @@ required-features = ["save-reference"]
 [[example]]
 name = "scale_project"
 required-features = ["synthetic"]
+
+[[test]]
+name = "all"
+
+[[test]]
+name = "discard_close"
+
+[[test]]
+name = "heavy_interaction"
+
+[[test]]
+name = "hostile_open"
+
+[[test]]
+name = "journal"
+
+[[test]]
+name = "kill_soak"
+
+[[test]]
+name = "large_project"
+
+[[test]]
+name = "scene3d_native_import"
+
+[[test]]
+name = "slice2"

@@ -797,6 +797,14 @@ pub fn expression_diagnostic(source: &str) -> Option<String> {
     }
 }
 
+/// Also names nothing answers to (`foo`, `thisComp`), which parse and then
+/// fail on every frame, leaving the property at its old value. Checked where
+/// an agent writes an expression; a project that holds one still opens.
+pub fn expression_name_diagnostic(source: &str) -> Option<String> {
+    let units: Vec<u16> = source.encode_utf16().collect();
+    pm_expr::expression_diagnostic_utf16(&units, pm_expr::Dialect::Native)
+}
+
 /// `setExpression(command)`.
 fn set_expression(
     cx: &mut Cx<'_>,

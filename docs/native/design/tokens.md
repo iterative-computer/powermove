@@ -179,7 +179,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.keyframe` | Keyframe diamond size | 9 | 9 | 9 | 9 |
 | `metrics.kind_badge` | Layer-kind badge square in the timeline and Project list | 18 | 18 | 18 | 18 |
 | `metrics.label_column` | Most an inspector row's label takes before its value | 120 | 120 | 120 | 120 |
-| `metrics.layer_column` | Timeline layer list column width | 320 | 320 | 320 | 320 |
+| `metrics.layer_column` | Timeline layer list column width | 368 | 368 | 368 | 368 |
 | `metrics.list_gap` | Space between adjacent hoverable or selectable list rows: highlights never touch | 2 | 2 | 2 | 2 |
 | `metrics.mark_bracket` | Width of In and Out brackets on rulers and scrubbers | 6 | 6 | 6 | 6 |
 | `metrics.media_badge_height` | Height of a Project tile's duration and status badges | 16 | 16 | 16 | 16 |

@@ -24,7 +24,7 @@ const textStyle = {
 const groupTextStyle = {
   color: token("colors.text"),
   fontSize: token("typography.body"),
-  fontWeight: token("typography.semibold_weight"),
+  fontWeight: token("typography.medium_weight"),
   overflow: "hidden",
   textOverflow: "ellipsis",
   whiteSpace: "nowrap",
@@ -110,7 +110,7 @@ export function EffectsPanel({
           display: "flex",
           flexDirection: "row",
           alignItems: "center",
-          height: token("metrics.row"),
+          height: token("metrics.header"),
           paddingLeft: token("metrics.inset"),
           paddingRight: token("metrics.inset"),
           gap: token("metrics.gap"),
@@ -119,8 +119,7 @@ export function EffectsPanel({
         <TextField
           id={ids.search}
           label="Search effects"
-          title="Search effects"
-          metadata={{ placeholder: "Search effects and presets", search: true }}
+          metadata={{ placeholder: "Search effects", search: true }}
           attr={{ symbol: "magnifyingglass" }}
           binding={bindings.search}
           value={model.query}
@@ -137,7 +136,10 @@ export function EffectsPanel({
             void model.key(event.key ?? "", event);
           }}
         />
-        <PopUpButton
+        {/* The list already stands under its categories. The filter shows
+            while searching and while it narrows the list. */}
+        {model.scope !== "all" || model.focus === "search" ||
+          model.focus === "scope" || model.query ? <PopUpButton
           id={ids.scope}
           data-pm-variant="quiet"
           label={`Category, ${active.label}`}
@@ -159,7 +161,7 @@ export function EffectsPanel({
             const option = scopes.find((scope) => scope.value === value);
             if (option) model.pickScope(option.value);
           }}
-        />
+        /> : null}
       </div>
       {model.deletedPresetName ? (
         <div
@@ -209,7 +211,7 @@ export function EffectsPanel({
         {model.installedCount() === 0 ? (
           <EmptyState
             label="No Effects"
-            explanation="Installed effects and presets appear here."
+            explanation="Installed effects appear here."
             attr={{ symbol: "wand.and.rays" }}
             action={null}
           />
@@ -264,7 +266,11 @@ export function EffectsPanel({
               const focused = focus(row);
               const style = {
                 ...textStyle,
-                borderRadius: token("metrics.inner_radius"),
+                // A long list scrolls; its rows keep their height.
+                flexShrink: 0,
+                height: token("metrics.inspector_row"),
+                paddingLeft: token("metrics.inset"),
+                paddingRight: token("metrics.inset"),
                 ...(selected
                   ? { background: token("colors.selected_fill") }
                   : hovered
@@ -282,6 +288,8 @@ export function EffectsPanel({
                   <TreeItem
                     key={row.key}
                     id={ids.row(row.key)}
+                    data-pm-variant="band"
+                    metadata={{ ruled: "group" }}
                     label={`${row.name}, ${row.count} effects, ${row.expanded ? "expanded" : "collapsed"}`}
                     tabIndex={-1}
                     expanded={row.expanded}
@@ -311,7 +319,7 @@ export function EffectsPanel({
                         display: "flex",
                         flexDirection: "row",
                         alignItems: "center",
-                        gap: token("metrics.gap"),
+                        gap: token("space.md"),
                         flexGrow: 1,
                         minWidth: 0,
                       }}
@@ -323,8 +331,16 @@ export function EffectsPanel({
                             : "chevron.right",
                         }}
                         style={{
-                          color: token("colors.muted"),
+                          color: token("colors.secondary"),
                           symbolSize: token("metrics.symbol_inline"),
+                          flexShrink: 0,
+                        }}
+                      />
+                      <text
+                        attr={{ symbol: "folder" }}
+                        style={{
+                          color: token("colors.secondary"),
+                          symbolSize: token("metrics.symbol_panel"),
                           flexShrink: 0,
                         }}
                       />
@@ -340,6 +356,7 @@ export function EffectsPanel({
                 <TreeItem
                   key={row.key}
                   id={ids.row(row.key)}
+                  data-pm-variant="band"
                   label={itemLabel(row)}
                   selected={selected}
                   title={
@@ -367,11 +384,9 @@ export function EffectsPanel({
                     flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "space-between",
-                    ...(row.parent !== null
-                      ? { paddingLeft: token("metrics.tree_indent") }
-                      : {}),
                   }}
                   metadata={{
+                    ruled: "row",
                     item: item.id,
                     dragLabel: item.label,
                     kind: item.kind,
@@ -386,11 +401,18 @@ export function EffectsPanel({
                       display: "flex",
                       flexDirection: "row",
                       alignItems: "center",
-                      gap: token("metrics.gap"),
+                      gap: token("space.md"),
                       flexGrow: 1,
                       minWidth: 0,
                     }}
                   >
+                    {row.parent !== null ? (
+                      // Under its category's name, past the chevron and folder.
+                      <>
+                        <div style={{ width: token("metrics.symbol_inline"), flexShrink: 0 }} />
+                        <div style={{ width: token("metrics.symbol_panel"), flexShrink: 0 }} />
+                      </>
+                    ) : null}
                     {item.kind === "preset" ? (
                       <ToolbarItem
                         label="Animation preset"
@@ -465,11 +487,15 @@ export function EffectsPanel({
                         }}
                       />
                     )}
-                    {model.query.trim() && (
+                    {(model.query.trim() || model.scope === "recent") && (
                       <text
                         style={{
                           fontSize: token("typography.minimum"),
                           color: token("colors.muted"),
+                          maxWidth: token("metrics.label_column"),
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
                         }}
                       >
                         {item.group}

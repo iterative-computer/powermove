@@ -12,6 +12,7 @@ import {
   GradientBar,
   InspectorRow as KitRow,
   NumberField,
+  PopoverAnchor,
   PopUpButton,
   SegmentedControl,
   TextField,
@@ -231,6 +232,8 @@ function Action(props: {
   style?: SurfaceProps["style"];
   onFocus?: SurfaceProps["onFocus"];
   onBlur?: SurfaceProps["onBlur"];
+  onPointerEnter?: SurfaceProps["onPointerEnter"];
+  onPointerLeave?: SurfaceProps["onPointerLeave"];
   /** It opens a menu: VoiceOver says so, and the menu hangs from it. */
   menu?: boolean;
   /** Shown only while the pointer is over its well or heading. */
@@ -334,6 +337,97 @@ function DistributeActions({ session }: { session: InspectorSession }) {
     </ActionWell>
   );
 }
+const anchorLabels = [
+  ["Top Left", "Top Center", "Top Right"],
+  ["Middle Left", "Center", "Middle Right"],
+  ["Bottom Left", "Bottom Center", "Bottom Right"],
+];
+const anchorSteps = [0, 1, 2] as const;
+
+function AnchorPicker({
+  axis,
+  session,
+  disabled,
+}: {
+  key: string;
+  axis: number;
+  session: InspectorSession;
+  disabled: boolean;
+}) {
+  const [anchor, setAnchor] = useState<number>();
+  const [hovered, setHovered] = useState<string>();
+  const close = () => {
+    setAnchor(undefined);
+    setHovered(undefined);
+  };
+  return (
+    <>
+      <Action
+        id={`anchor-presets:${axis}`}
+        label="Quick Set Anchor Point"
+        symbol="scope"
+        disabled={disabled}
+        active={anchor !== undefined}
+        style={{ symbolSize: token("metrics.symbol_inline") }}
+        onActivate={(event) =>
+          anchor === undefined ? setAnchor(event.currentTarget) : close()
+        }
+      />
+      {anchor !== undefined && !disabled && (
+        <PopoverAnchor
+          id="anchor-grid"
+          label="Set Anchor Point"
+          anchor={anchor}
+          open
+          onClose={close}
+          focusRequest="anchor-preset:1:1"
+          style={{
+            ...column,
+            width: token("metrics.label_column"),
+            height: token("metrics.label_column"),
+            padding: token("space.xs"),
+            gap: 0,
+          }}
+        >
+          {anchorSteps.map((y) => (
+            <div key={y} style={{ ...horizontal, flexGrow: 1 }}>
+              {anchorSteps.map((x) => {
+                const id = `anchor-preset:${x}:${y}`;
+                const label = anchorLabels[y][x];
+                return (
+                  <Action
+                    key={id}
+                    id={id}
+                    label={label}
+                    symbol={hovered === id ? "square.fill" : "square"}
+                    style={{
+                      flexGrow: 1,
+                      height: "100%",
+                      symbolSize: token("metrics.symbol_inline"),
+                      color: token("colors.accent_text"),
+                    }}
+                    onPointerEnter={() => setHovered(id)}
+                    onPointerLeave={() => setHovered(undefined)}
+                    onActivate={() => {
+                      close();
+                      session.send({
+                        type: "anchor-preset",
+                        row: "anchor",
+                        x,
+                        y,
+                      });
+                    }}
+                  />
+                );
+              })}
+            </div>
+          ))}
+        </PopoverAnchor>
+      )}
+    </>
+  );
+}
+
 function Field({
   row,
   session,
@@ -348,6 +442,7 @@ function Field({
 }) {
   const control = row.control;
   const blocked = !!row.disabled || !!row.locked;
+  const target = session.inspect().target;
   const disabled = (binding: Binding, local?: boolean) =>
     blocked || local || !session.ready(binding.handle);
   const fields =
@@ -359,6 +454,14 @@ function Field({
   if (fields)
     return (
       <>
+        {row.id === "anchor" && fields.length >= 2 && target.kind === "layers" && (
+          <AnchorPicker
+            key={target.key}
+            axis={only ?? 0}
+            session={session}
+            disabled={blocked}
+          />
+        )}
         {fields.map((axis, index) =>
           only !== undefined && index !== only ? null : (
             <NumberField
@@ -372,7 +475,7 @@ function Field({
               unit={axis.unit}
               // Beside its mark, pixels go undrawn.
               quietUnit={only !== undefined && axis.unit === "px"}
-              prefix={only === undefined ? undefined : prefixOf(row, index)}
+              prefix={only === undefined || row.id === "anchor" ? undefined : prefixOf(row, index)}
               step={axis.step}
               precision={axis.precision}
               min={axis.min}
@@ -3466,6 +3569,12 @@ export function InspectorPanel({
     event.drag?.types.includes("application/x-powermove-effect") &&
     event.drag.data !== undefined;
   const locked = target.kind === "layers" && target.first.locked;
+  // The Comment tool's list stands in for Properties until it is put away;
+  // picking the tool up again brings it back.
+  const [putAway, setPutAway] = useState(false);
+  const inHand = commenting(toolState?.tool);
+  if (putAway && !inHand) setPutAway(false);
+  const listing = inHand && !putAway && session.comments().length > 0;
   const content: ComponentChildren =
     target.kind === "no-project" ? (
       <EmptyState
@@ -3474,8 +3583,9 @@ export function InspectorPanel({
         attr={{ symbol: "sidebar.trailing" }}
         action={null}
       />
-    ) : commenting(toolState?.tool) && session.comments().length > 0 ? (
+    ) : listing ? (
       <CommentsList
+        onProperties={() => setPutAway(true)}
         threads={session.comments()}
         command={(name, ...args) => command?.(name, args)}
       />

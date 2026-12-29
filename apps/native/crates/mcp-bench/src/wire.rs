@@ -82,12 +82,12 @@ pub fn run(session: &mut BenchSession) -> WireEfficiencyReport {
 
     // 3. Full After Effects 1-shot transformation via run_script + strict TS check.
     let ae_script = r##"
-await pm.workspace.applyPreset("after-effects");
+await pm.workspace.activate("edit");
 await pm.layout.set({ fullWidthBottom: true });
 await pm.theme.setMode("dark");
 await pm.theme.patch({ "colors.accent": "#2D8CEB", "colors.window": "#161616", "colors.panel": "#232323" }, { scheme: "dark" });
-await pm.keymap.setPreset("after-effects");
-await pm.controls.preset("after-effects");
+await pm.keymap.bind({ command: "toolText", keys: ["cmd+t"] });
+await pm.controls.set("toolbar.tools", { material: "flat", shape: "square", radius: 2 });
 await pm.chrome.toolbar.set({
     order: ["tools", "add", "title", "flexibleSpace", "export", "settings"],
     hideExtensionItems: true,

@@ -16,6 +16,7 @@ import {
   type ExtensionCategory,
   type ExtensionVersion,
   type ExtensionFilter,
+  type InterfaceModItem,
   type SpeechModel,
 } from "./model";
 export { SettingsModel } from "./model";
@@ -114,6 +115,7 @@ const EXPLAINED = new Set([
   "media.backgroundDelay",
   "timeline.skimming",
   "interface.reduceMotion",
+  "interface.evenSidePanels",
   "modelPartOrganizer",
   "speech.onImport",
   "cloud-media",
@@ -733,6 +735,103 @@ function ExtensionRows({
     </div>
   );
 }
+/** Every interface as its window's picture, Powermove's own first, and where
+ *  the one in use is used. A card's other buttons are its ••• menu. */
+function Interfaces({ model, mods }: { model: SettingsModel; mods: readonly InterfaceModItem[] }) {
+  const facts = model.publication.interfaceMods;
+  const on = facts?.mods.find((mod) => mod.enabled);
+  const disabled = !model.services;
+  const used = typeof on?.everywhere === "boolean" ? on.everywhere : undefined;
+  const use = (id: string) => {
+    // Another one is used where this one was.
+    void model.perform({ type: "mod.use", id, ...(used === undefined || id === "standard" ? {} : { everywhere: used }) });
+  };
+  const card = (
+    id: string,
+    name: string,
+    chosen: boolean,
+    detail: string,
+    picture: string | null | undefined,
+    menu?: ComponentChildren,
+  ) => (
+    <div
+      key={`interface:${id}`}
+      id={`settings.interface.${id}`}
+      role="group"
+      label={name}
+      metadata={{ settingsLayout: "interface", detail, picture: picture ?? null, on: chosen }}
+    >
+      <UI.PushButton id={`settings.interface.use.${id}`} label={`Use ${name}`} disabled={disabled} onClick={() => use(id)}>
+        {name}
+      </UI.PushButton>
+      {menu}
+    </div>
+  );
+  return (
+    <Group title="Interface">
+        <div role="radiogroup" label="Interface" metadata={{ settingsLayout: "interfaces" }}>
+          {card("standard", "Powermove", !on, "The standard interface", facts?.standardPicture)}
+          {mods.map((mod) =>
+            // An installed one nobody used yet is its extension's to manage.
+            card(mod.id, mod.name, mod.enabled, mod.detail ?? "", mod.picture, mod.installed ? undefined : [
+              mod.id === "mod.previous" ? null : (
+                <UI.PushButton
+                  key="rename"
+                  id={`settings.interface.rename.${mod.id}`}
+                  label="Rename…"
+                  metadata={{ menu: "action" }}
+                  onClick={() => void model.perform({ type: "mod.rename", id: mod.id })}
+                >
+                  Rename…
+                </UI.PushButton>
+              ),
+              ...(mod.versions ?? []).map((version) => (
+                <UI.PushButton
+                  key={version.id}
+                  id={`settings.interface.use.${version.id}`}
+                  label={version.name}
+                  metadata={{ menu: "version" }}
+                  onClick={() => use(version.id)}
+                >
+                  {version.name}
+                </UI.PushButton>
+              )),
+              <UI.PushButton
+                key="delete"
+                id={`settings.interface.delete.${mod.id}`}
+                label="Delete…"
+                metadata={{ menu: "delete" }}
+                onClick={() => void model.perform({ type: "mod.delete", id: mod.id })}
+              >
+                Delete…
+              </UI.PushButton>,
+            ]),
+          )}
+        </div>
+        {on && used !== undefined ? (
+          <div
+            key="interface-used"
+            id="settings.interface.used"
+            role="group"
+            label="Use it in"
+            metadata={{ settingsLayout: "row" }}
+          >
+            <RowCopy title="Use it in" detail={facts?.used ?? ""} />
+            <UI.SegmentedControl
+              label={`Use ${on.name} in`}
+              disabled={disabled}
+              value={used ? "all" : "one"}
+              options={[
+                { id: "one", label: "This Project" },
+                { id: "all", label: "All Projects" },
+              ]}
+              onChange={(id) => void model.perform({ type: "mod.everywhere", id: on.id, on: id === "all" })}
+            />
+          </div>
+        ) : null}
+    </Group>
+  );
+}
 function Extensions({ model, bindings }: SettingsPanelProps) {
   const detail = model.detail;
   // Its page as every Settings page: named groups, each a card of rows.
@@ -939,13 +1038,12 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
     mods: [],
   };
   const q = (model.extensionQuery || model.query).trim().toLocaleLowerCase();
+  // The whole choice, or the ones a search names: never part of it by state.
   const interfaceMods = modState.mods.filter(
-    (m) =>
-      !q ||
-      `${m.name} ${m.subtitle} ${m.id} ${m.kind}`.toLocaleLowerCase().includes(q),
+    (m) => !q || `interface ${m.name} ${m.detail ?? ""}`.toLocaleLowerCase().includes(q),
   );
   const visibleCategories = model.categories;
-  const showInterfaceModsList = interfaceMods.length > 0;
+  const showInterfaces = model.extensionFilter === "all" && interfaceMods.length > 0;
   const openStore = (
     <Button
       label="Browse Store"
@@ -997,7 +1095,7 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
         ) : null}
       </div>
       {/* Nothing installed: nothing to filter. */}
-      {counts.all > 0 || model.extensionFilter !== "all" ? (
+      {counts.all + modState.mods.length > 0 || model.extensionFilter !== "all" ? (
         <div metadata={{ settingsLayout: "line" }}>
           <UI.SegmentedControl
             label="Extension status"
@@ -1017,60 +1115,7 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           />
         </div>
       ) : null}
-      {/* Interface Mods collapsible disclosure group (matches extension categories) */}
-      {showInterfaceModsList ? (() => {
-        const modsOpen = model.interfaceModsGroupOpen();
-        const modCountLabel = `${interfaceMods.length} ${interfaceMods.length === 1 ? "mod" : "mods"}`;
-        return (
-          <div role="group" label="Interface Mods" metadata={{ settingsLayout: "group" }}>
-            <UI.FormGroup label="Interface Mods">
-              <UI.PushButton
-                id="settings.extensions.toggle.Interface Mods"
-                label={`Interface Mods, ${modCountLabel}`}
-                attr={{ "aria-expanded": modsOpen }}
-                metadata={{
-                  settingsLayout: "disclosureRow",
-                  symbol: "slider.horizontal.3",
-                  title: "Interface Mods",
-                  count: interfaceMods.length,
-                  expanded: modsOpen,
-                }}
-                onClick={() => model.setInterfaceModsGroupOpen(!modsOpen)}
-              >
-                {`Interface Mods · ${interfaceMods.length}`}
-              </UI.PushButton>
-              {modsOpen
-                ? interfaceMods.map((mod) => (
-                    <div
-                      key={`mod:${mod.id}`}
-                      id={`settings.modrow.${mod.id}`}
-                      role="group"
-                      label={mod.name}
-                      metadata={{ settingsLayout: "row" }}
-                    >
-                      <RowCopy title={mod.name} detail={mod.subtitle} />
-                      <UI.Switch
-                        binding={`settings.mods.toggle.${mod.id}`}
-                        disabled={!model.services || model.pending.has(mod.id)}
-                        label={mod.name}
-                        value={mod.enabled}
-                        onChange={(event) => {
-                          if (typeof event.value === "boolean") {
-                            void model.perform({
-                              type: "mod.toggle",
-                              id: mod.id,
-                              enabled: event.value,
-                            });
-                          }
-                        }}
-                      />
-                    </div>
-                  ))
-                : null}
-            </UI.FormGroup>
-          </div>
-        );
-      })() : null}
+      {showInterfaces ? <Interfaces model={model} mods={interfaceMods} /> : null}
       {/* Full categorized native extension list */}
       {state === "loading" ? (
         <UI.ProgressRow label="Loading extensions…" />
@@ -1094,7 +1139,7 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
             visibleCategories.map((category) => (
               <ExtensionRows key={category} category={category} model={model} />
             ))
-          ) : !showInterfaceModsList && counts.all > 0 ? (
+          ) : !showInterfaces && counts.all > 0 ? (
             <UI.EmptyState
               label="No Results"
               explanation="No extensions match this filter."

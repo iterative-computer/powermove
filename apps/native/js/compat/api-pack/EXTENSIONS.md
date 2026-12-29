@@ -281,6 +281,14 @@ flush. Within one flush, `time` and `selection` deliver only their latest value,
 repeated `project:changed` of the same `kind` arrive once, and other events keep
 their order. The synchronous reads return the state as of the latest delivery.
 
+An extension that keeps something in step with the project (it edits in answer
+to `project:changed`) edits right away or after a short `setTimeout`, within two
+seconds of the event. In the editor (local and full-access extensions) that edit
+joins the undo step of the change it answers, so one Undo takes back both; write
+only when something differs. Later edits, and all edits from a sandbox, are undo
+steps of their own: there, skip events whose `kind` is `'history'` (Undo or Redo
+made the change), or Undo is answered by putting the change back.
+
 Each extension is limited to 200 registrations, 2,000 live callback handles, 50 open panel views, 200 RPC messages/s, 1 MiB per RPC payload (a file passed to `assets.import` is not counted; imports, including `assets.importUrl` downloads, are capped at 512 MiB per file and 2 GiB a minute), 256 KiB of storage with keys at most 128 characters, and 50 logs/s. These limits apply to messages from the extension; data the host sends, such as project snapshots, is not limited by them.
 
 ### Trusted-only APIs and publishing
@@ -494,6 +502,10 @@ in-realm API after the person installing the extension accepts the trust dialog.
   `bd(v_st)` (or `texture(u_backdrop, v_st)`) to sample the corresponding
   pixel. For offsets measured in backdrop texels, use
   `1.0 / vec2(textureSize(u_backdrop, 0))`.
+  Colours are premultiplied. To Screen a colour `light` over the layer:
+  `vec4 s = texture(u_tex, v_st); o = vec4(s.rgb + light * (s.a - s.rgb), s.a);`.
+  To Screen a whole layer or clip over another, set the upper layer's blend mode
+  to `screen` instead; an effect you write can't read another layer.
   Params are keyframable automatically and appear in the Effects browser + inspector.
 - **transitions** — `register({ id, label, params, frag })`. Inputs `u_from` (frame so far), `u_to` (incoming layer), `u_prog` 0→1. Output `o`. Applied on a layer via its `transition` property (inspector or `set_layer` command with `{ transition: { type, dur, p } }`).
 - **layers** — `register({ id, label, version, params, defaults?, renderer })` adds a programmable renderer with structured project instances. Fragment renderers use `{ kind:'fragment', fragment }`; mesh renderers use `{ kind:'mesh', assetField:'assetId' }` and resolve a durable OBJ model id from layer data. Projects store only the definition id, version, JSON data, and keyframe channels—not renderer code or expanded vertex arrays. Missing definitions/assets keep their data and show a placeholder.

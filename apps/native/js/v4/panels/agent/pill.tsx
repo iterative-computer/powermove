@@ -52,8 +52,18 @@ export function turnPhase(s: Snapshot, n: NativeFacts, starting: boolean): strin
   const live = messages(s).filter((m) => m.live).at(-1)?.steps.at(-1);
   if (!live) {
     const activity = s.activity?.trim();
-    if (activity && !s.stalled) return activity.replace(/…$/, "");
-    return "Starting…";
+    if (!activity || s.stalled) return "Starting…";
+    // A provider can echo its last update while picking up a direction.
+    const label = activity.replace(/…$/, "");
+    for (let i = s.rows.items.length - 1; i >= 0; i--) {
+      const { value } = s.rows.items[i]!;
+      if (value.role === "user" && !value.steering) break;
+      if (value.kind !== "text") continue;
+      if (typeof value.text === "string" && value.text.trim().replace(/…$/, "") === label)
+        return "Working";
+      break;
+    }
+    return label;
   }
   if (starting) return "Starting…";
   switch (live.value.kind) {

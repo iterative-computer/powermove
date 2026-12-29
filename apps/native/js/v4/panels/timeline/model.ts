@@ -86,6 +86,9 @@ export interface LayerRow extends RowBase {
   /** Shy: no row while Hide Shy Layers is on. */
   shy?: boolean;
   motionBlur?: boolean;
+  hasEffects?: boolean;
+  effectsEnabled?: boolean;
+  matte?: string | null;
   blendMode?: string;
   audioMuted?: boolean;
   hasAudio?: boolean;
@@ -114,6 +117,7 @@ export interface PropertyRow extends RowBase {
     editor?: TextLease;
   }>;
   numeric?: NumericLease;
+  sourceText?: TextLease;
   scaleLinked?: boolean;
 }
 export interface TrackRow extends RowBase {
@@ -134,6 +138,16 @@ export interface TrackRow extends RowBase {
   expanded: boolean;
 }
 export interface HeadingRow extends RowBase {
+  textOpen?: boolean;
+  animator?: string;
+  animatorOpen?: boolean;
+  activeAnimator?: boolean;
+  duration?: number | null;
+  mode?: string;
+  transformOpen?: boolean;
+  /** A twirl-down group (`effects`, `audio`) or one item in it (`fx:<id>`). */
+  section?: string;
+  sectionOpen?: boolean;
   kind: "heading";
   layer: string;
 }
@@ -213,6 +227,8 @@ export type Intent =
   | { type: "mode"; mode: Mode }
   | { type: "view"; view: View }
   | { type: "snap" }
+  | { type: "columns"; columns: string[] | null }
+  | { type: "columnsMenu"; columns: string[] }
   | { type: "hideShy" }
   | { type: "graphOptions" }
   | { type: "timeEdit" }
@@ -234,6 +250,8 @@ export type Intent =
         | "solo"
         | "shy"
         | "threeD"
+        | "effects"
+        | "matte"
         | "motionBlur"
         | "blendMode"
         | "labelColor"
@@ -241,6 +259,12 @@ export type Intent =
         | "mute";
     }
   | { type: "keyToggle"; layer: string; path: string }
+  | { type: "animatorDisclosure"; layer: string; animator: string; open: boolean }
+  | { type: "addTextAnimator"; layer: string; preset: string }
+  | { type: "textDisclosure"; layer: string; open: boolean }
+  | { type: "resetTransform" | "textAnimatorMenu"; layer: string }
+  | { type: "transformDisclosure"; layer: string; open: boolean }
+  | { type: "sectionDisclosure"; layer: string; section: string; open: boolean }
   | {
       type: "adjacentKey";
       layer: string;

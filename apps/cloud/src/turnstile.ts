@@ -5,9 +5,8 @@ import { eq, and, gt } from 'drizzle-orm';
 import { verification } from './db/auth-schema';
 import { clientIp, enforce } from './abuse';
 import { base64url } from './base64url';
-import { icons, page } from './page';
+import { humanPage, type HumanAction as Action } from './human-page';
 
-type Action = 'email_send' | 'first_publish';
 type Proof = { kind: 'challenge' | 'clearance'; action: Action; subject: string; expires: number; nonce: string };
 const encoder = new TextEncoder();
 const decode = (text: string) => Uint8Array.from(atob(text.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
@@ -59,24 +58,18 @@ function clearanceDays(env: CloudflareBindings): number {
 }
 const unavailable = () => new ApiError({ error: 'bad_request', detail: 'Verification expired or failed. Please try again.' });
 export const human = new Hono<Env>()
+  // A person reads this one, so a ticket that no longer works gets a page too, never JSON.
   .get('/', async c => {
-    if (!enabled(c.env)) throw unavailable();
-    const ticket = c.req.query('ticket');
-    const proof = await read(c.env, ticket, 'challenge');
-    if (!proof || !ticket) throw unavailable();
     const nonce = crypto.randomUUID();
-    const config = JSON.stringify({ ticket, sitekey: c.env.TURNSTILE_SITE_KEY, action: proof.action, cdata: await hash(ticket) }).replaceAll('<', '\\u003c');
     c.header('Cache-Control', 'no-store');
     c.header('Referrer-Policy', 'no-referrer');
-    c.header('Content-Security-Policy', `default-src 'none'; script-src 'nonce-${nonce}' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com; style-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`);
-    return c.html(page({ title: 'Verify', nonce, body: `<div class="badge" id="badge">${icons.spinner}</div><h1 id="title">A quick check</h1><p id="status">Making sure you’re human. This only takes a moment.</p><div id="widget"></div><script nonce="${nonce}">
-const config=${config};const icon=${JSON.stringify(icons).replaceAll('<', '\\u003c')};
-function show(tone,title,text){const badge=document.getElementById('badge');badge.dataset.tone=tone;badge.innerHTML=icon[tone==='success'?'check':'alert'];document.getElementById('title').textContent=title;document.getElementById('status').textContent=text;document.getElementById('widget').hidden=true;}
-function failed(){show('danger','Verification didn’t finish','Head back to Powermove and try again.');location.hash='error';}
-window.startVerification=()=>turnstile.render('#widget',{sitekey:config.sitekey,action:config.action,cData:config.cdata,appearance:'interaction-only',
-'before-interactive-callback':()=>{location.hash='interaction';document.getElementById('status').textContent='Complete the check below to continue.';},'error-callback':()=>{failed();return true;},'expired-callback':failed,'timeout-callback':failed,
-callback:async token=>{try{const response=await fetch('/v1/human/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticket:config.ticket,token})});if(!response.ok)throw Error();show('success','You’re verified','Head back to Powermove to continue.');}catch{failed();}}});
-</script><script nonce="${nonce}" src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=startVerification&amp;render=explicit" async defer></script>`, foot: 'You can close this tab afterwards.' }));
+    c.header('Content-Security-Policy', `default-src 'none'; script-src 'nonce-${nonce}' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com; style-src 'nonce-${nonce}'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`);
+    let on: boolean;
+    try { on = enabled(c.env); } catch { return c.html(humanPage(nonce, 'unavailable'), 500); }
+    const ticket = c.req.query('ticket');
+    const proof = on ? await read(c.env, ticket, 'challenge') : null;
+    if (!proof || !ticket) return c.html(humanPage(nonce, 'expired'), 400);
+    return c.html(humanPage(nonce, { ticket, sitekey: c.env.TURNSTILE_SITE_KEY!, action: proof.action, cdata: await hash(ticket), left: proof.expires - Date.now() }));
   })
   .post('/verify', async c => {
     if (!enabled(c.env)) throw unavailable();

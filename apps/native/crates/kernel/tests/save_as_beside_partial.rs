@@ -3,7 +3,7 @@
 //! is never deleted: PM-451). The next Save As to the same name succeeds with
 //! it there, the saved file opens, and the partial is left as it was.
 //! Synthetic fixtures only.
-mod common;
+use crate::common;
 use common::TempDir;
 use pm_kernel::{journal, persistence::DiskFormat, session::*, *};
 use pm_model::Value;

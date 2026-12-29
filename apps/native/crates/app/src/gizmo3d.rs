@@ -2089,7 +2089,7 @@ impl GizmoSurface {
         &mut self,
         press: super::Press,
         frame: ViewFrame,
-        double_click: bool,
+        double_click: Option<AnyWindowHandle>,
         cx: &mut Context<Self>,
     ) -> bool {
         let (Some(scene), Some(eye)) = (self.studio.scene.clone(), self.studio.eye()) else {
@@ -2097,13 +2097,36 @@ impl GizmoSurface {
         };
         let super::Press { at, shift, .. } = press;
         let ray = eye.ray(at);
+        // A 3D hit already identifies the layer. Re-picking text through
+        // the shot would miss it after the editor camera has moved.
+        let activate = move |s: &mut Self, id: String, cx: &mut Context<Self>| {
+            if let Some(handle) = double_click.filter(|_| !shift)
+                && let Some(item) = s.studio.scene.as_ref()
+                    .and_then(|sc| sc.items.iter().find(|item| item.id == id))
+            {
+                if item.is_text {
+                    let this = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            let _ = this.update(cx, |s, cx| s.edit_text_all(id, window, cx));
+                        });
+                    });
+                    return;
+                }
+                if !item.is_null && item.pixels.is_none() {
+                    s.studio_part(id, eye, at, cx);
+                    return;
+                }
+            }
+            s.studio_select(id, shift, cx);
+        };
         let free = self.studio.free_look;
         let plane_hit = free
             .then(|| scene.pick_where(&ray, |i| i.is_plane && !i.locked))
             .flatten();
         if scene.items.iter().all(|i| i.is_plane) {
             if let Some(hit) = plane_hit {
-                self.studio_select(hit.id, shift, cx);
+                activate(self, hit.id, cx);
                 return true;
             }
             return false;
@@ -2136,9 +2159,6 @@ impl GizmoSurface {
             ..(*scene).clone()
         };
         let null_hit = nulls.pick(&eye.ray(at)).filter(|h| !locked(&scene, &h.id));
-        // A double-click on an imported model picks the part under the
-        // pointer (viewer.ts dblclick → scene3d.pickPart).
-        let part = double_click && !shift;
         let uv = [
             (at[0] / frame.size[0]) as f32,
             (at[1] / frame.size[1]) as f32,
@@ -2173,12 +2193,11 @@ impl GizmoSurface {
                             if let Some(hit) = fallback.as_ref()
                                 && hit.distance < dist
                             {
-                                s.studio_select(hit.id.clone(), shift, cx);
+                                activate(s, hit.id.clone(), cx);
                                 return;
                             }
                             match unlocked(layer) {
-                                Some(layer) if part => s.studio_part(layer, eye, at, cx),
-                                Some(layer) => s.studio_select(layer, shift, cx),
+                                Some(layer) => activate(s, layer, cx),
                                 None if !shift => {
                                     s.queue.push_back(Job::Select(None));
                                     s.pump(cx);
@@ -2187,24 +2206,22 @@ impl GizmoSurface {
                             }
                         }
                         Ok(None) => {
-                            if let Some(hit) = fallback {
-                                s.studio_select(hit.id, shift, cx);
+                            // A ray between glyphs misses the rendered triangles.
+                            // Keep the text box clickable in the editor view.
+                            let text = scene.as_ref().and_then(|sc| {
+                                sc.pick_where(&ray, |i| !i.locked && !i.is_plane && i.is_text)
+                            });
+                            let hit = fallback.into_iter().chain(text)
+                                .min_by(|a, b| a.distance.total_cmp(&b.distance));
+                            if let Some(hit) = hit {
+                                activate(s, hit.id, cx);
                             } else {
                                 s.pick(press, cx);
                             }
                         }
                         Err(hit) => {
                             if let Some(id) = hit.and_then(|h| unlocked(h.id)) {
-                                let is_null = scene.as_ref().is_some_and(|sc| {
-                                    sc.items
-                                        .iter()
-                                        .any(|i| i.id == id && (i.is_null || i.is_plane))
-                                });
-                                if part && !is_null {
-                                    s.studio_part(id, eye, at, cx);
-                                } else {
-                                    s.studio_select(id, shift, cx);
-                                }
+                                activate(s, id, cx);
                             }
                         }
                     }
@@ -2216,15 +2233,7 @@ impl GizmoSurface {
         let Some(hit) = scene.pick_where(&ray, |i| (free || !i.is_plane) && !i.locked) else {
             return false;
         };
-        let is_null = scene
-            .items
-            .iter()
-            .any(|i| i.id == hit.id && (i.is_null || i.is_plane));
-        if part && !is_null {
-            self.studio_part(hit.id, eye, at, cx);
-        } else {
-            self.studio_select(hit.id, shift, cx);
-        }
+        activate(self, hit.id, cx);
         true
     }
     /// Double-click on a 3D layer: an imported model's part under the
@@ -3316,6 +3325,7 @@ mod light_marker_tests {
             role: super::Role::Object,
             is_null: false,
             is_plane: false,
+            is_text: false,
             name: "Child".into(),
             locked: false,
             bounds: pm_scene3d::navigation::Bounds { min: [-1.; 3], max: [1.; 3] },

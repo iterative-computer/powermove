@@ -9,7 +9,20 @@ concurrency:
   group: powermove-prebuild-main
   cancel-in-progress: true
 jobs:
+  # A prebuild takes over an hour on a scarce macOS runner, and a newer push
+  # cancels it. Wait on a Linux runner until main has been quiet for an hour, so
+  # a run of merges costs one macOS build. A release in the meantime compiles
+  # for itself, as it does for any commit without a prebuild.
+  quiet:
+    if: github.repository == 'iterative-computer/powermove'
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    permissions: {}
+    steps:
+      - name: Wait for main to be quiet
+        run: sleep 3600
   compile:
+    needs: quiet
     if: github.repository == 'iterative-computer/powermove'
     runs-on: macos-26
     timeout-minutes: 340

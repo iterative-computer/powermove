@@ -52,7 +52,7 @@ fn linked_project(root: &Path) -> Value {
         let s = tree.files[path];
         project["assets"][format!("a{n}")] = json!({"name": base(path), "kind": "audio",
             "folder": folder, "sourcePath": path.to_string_lossy(),
-            "sourceFile": {"dev": s.dev, "ino": s.ino}});
+            "size": s.len, "sourceFile": s.record()});
     }
     project
 }
@@ -206,8 +206,11 @@ fn renamed_and_moved_files_are_followed_by_identity() {
 fn a_renamed_folder_keeps_its_project_folder_and_a_gone_empty_one_goes() {
     let (_d, root) = temp();
     wav(&root.join("Sub/b.wav"));
-    fs::create_dir_all(root.join("Empty")).unwrap();
-    let project = linked_project(&root);
+    wav(&root.join("Empty/gone.wav"));
+    let mut project = linked_project(&root);
+    // The person removed its one item.
+    let gone = asset(&project, "gone.wav").0.clone();
+    project["assets"].as_object_mut().unwrap().remove(&gone);
     let sub = project["assets"]
         .as_object()
         .unwrap()
@@ -226,7 +229,7 @@ fn a_renamed_folder_keeps_its_project_folder_and_a_gone_empty_one_goes() {
         .0
         .clone();
     fs::rename(root.join("Sub"), root.join("Selects")).unwrap();
-    fs::remove_dir(root.join("Empty")).unwrap();
+    fs::remove_dir_all(root.join("Empty")).unwrap();
     let plan = plan(&project, "L", &Tree::scan(&root).unwrap(), &mut ids());
     assert!(
         plan.new_folders.is_empty() && plan.new_files.is_empty(),
@@ -294,6 +297,128 @@ fn the_watch_hears_a_new_file_and_a_rename() {
     assert!(heard(&root.join("renamed.wav")));
     fs::remove_file(root.join("renamed.wav")).unwrap();
     assert!(heard(&root.join("renamed.wav")));
+}
+
+#[test]
+fn a_folder_with_no_media_waits_until_it_has_some() {
+    let (_d, root) = temp();
+    wav(&root.join("a.wav"));
+    fs::create_dir_all(root.join("Notes/Old")).unwrap();
+    fs::write(root.join("Notes/read.txt"), "x").unwrap();
+    let project = linked_project(&root);
+    assert_eq!(project["assetFolders"].as_object().unwrap().len(), 1);
+    wav(&root.join("Notes/Old/b.wav"));
+    let plan = plan(&project, "L", &Tree::scan(&root).unwrap(), &mut ids());
+    let made: Vec<_> = plan.new_folders.iter().map(|f| f.1.as_str()).collect();
+    assert_eq!(made, ["Notes", "Old"]);
+}
+
+#[test]
+fn a_file_saved_again_is_read_again_and_a_copy_never_is() {
+    let (_d, root) = temp();
+    wav(&root.join("a.wav"));
+    let mut project = linked_project(&root);
+    let a = asset(&project, "a.wav").0.clone();
+    let mut bytes = fs::read(root.join("a.wav")).unwrap();
+    bytes.extend([0; 64]);
+    fs::write(root.join("a.wav"), bytes).unwrap();
+    let tree = Tree::scan(&root).unwrap();
+    let changed = plan(&project, "L", &tree, &mut ids());
+    assert_eq!(
+        changed.changed_assets,
+        [(a.clone(), root.join("a.wav"), tree.files[&root.join("a.wav")])]
+    );
+    assert!(changed.new_files.is_empty() && changed.moved_assets.is_empty());
+    // An item imported as its own copy neither changes nor stands in for the file.
+    project["nativeMediaVersions"] = json!({"owners": {&a: "copy"}});
+    let copied = plan(&project, "L", &tree, &mut ids());
+    assert!(copied.changed_assets.is_empty());
+    assert_eq!(copied.new_files, [(root.join("a.wav"), "L".to_owned())]);
+}
+
+/// Import Folder and a dropped folder link the folder: what is in Finder
+/// then stays what is in the project.
+#[test]
+fn an_imported_folder_is_one_undo_step_and_follows_finder() {
+    let (dir, root) = temp();
+    wav(&root.join("a.wav"));
+    wav(&root.join("Sub/b.wav"));
+    let actor = KernelActorForTest::new();
+    let panels = Builtins::new(actor.0.handle(), "linked", || {}).unwrap();
+    let h = actor.0.handle();
+    let document = h.published("linked").unwrap().snapshot.doc_id;
+    let cancel = AtomicBool::new(false);
+    let import = || {
+        let request = crate::media_import::ImportRequest {
+            paths: vec![root.clone()],
+            keep_folders: true,
+            ..Default::default()
+        };
+        panels.import_media(document, dir.path(), request, &cancel).unwrap()
+    };
+    let outcome = import();
+    assert_eq!(
+        outcome.summary(),
+        "Imported 2 files · “Footage” stays in sync with Finder"
+    );
+    assert_eq!(h.published("linked").unwrap().history.entries, 1);
+    let read = || panels.project_json(document).unwrap().1;
+    let project = read();
+    let (folders, roots) = linked(&project);
+    assert_eq!((folders.len(), roots.len()), (2, 1));
+    let (a, record) = asset(&project, "a.wav");
+    let a = a.clone();
+    assert_eq!(record["timing"], json!(pm_media::clip::ClipTiming::imported()));
+    assert!(record.get("originalVersion").is_none(), "read in place");
+    let sync = || {
+        let tree = Tree::scan(&root).unwrap();
+        panels.sync_linked(document, &roots[0], &tree, &cancel).unwrap()
+    };
+    let idle = sync();
+    assert_eq!((idle.added, idle.changed, idle.moved), (0, 0, 0));
+    // The same folder again is the same folder.
+    assert_eq!(import().summary(), "“Footage” is already in sync with Finder");
+    assert_eq!(read()["assets"].as_object().unwrap().len(), 2);
+    // Finder: one file added, one made twice as long.
+    wav(&root.join("c.wav"));
+    let mut longer = fs::read(root.join("a.wav")).unwrap();
+    longer.extend(vec![0u8; 16000]);
+    longer[4..8].copy_from_slice(&(36u32 + 32000).to_le_bytes());
+    longer[40..44].copy_from_slice(&32000u32.to_le_bytes());
+    fs::write(root.join("a.wav"), longer).unwrap();
+    let done = sync();
+    assert_eq!((done.added, done.changed), (1, 1));
+    let project = read();
+    assert_eq!(project["assets"].as_object().unwrap().len(), 3);
+    assert_eq!(project["assets"][&a]["dur"], json!(2));
+    assert_eq!(sync().changed, 0, "and only once");
+    assert_eq!(h.published("linked").unwrap().history.entries, 1);
+    // Undo takes the whole import back.
+    h.call("linked", Request::new(Caller::native(), pm_kernel::HistoryCall::Undo))
+        .wait()
+        .unwrap()
+        .unwrap();
+    assert!(linked(&read()).0.is_empty());
+    panels.close();
+}
+
+#[test]
+fn an_empty_folder_can_be_linked_to_be_filled_later() {
+    let (dir, root) = temp();
+    let actor = KernelActorForTest::new();
+    let panels = Builtins::new(actor.0.handle(), "linked", || {}).unwrap();
+    let document = actor.0.handle().published("linked").unwrap().snapshot.doc_id;
+    let request = crate::media_import::ImportRequest {
+        paths: vec![root.clone()],
+        keep_folders: true,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let outcome = panels.import_media(document, dir.path(), request, &cancel).unwrap();
+    assert_eq!(outcome.summary(), "“Footage” stays in sync with Finder");
+    let (_, project) = panels.project_json(document).unwrap();
+    assert_eq!(roots(&project), [(linked(&project).1[0].clone(), root)]);
+    panels.close();
 }
 
 fn seed_linked_root(
@@ -474,6 +599,7 @@ fn sync_waits_for_an_open_edit_and_keeps_its_history_clean() {
 fn same_inode_on_another_device_does_not_claim_a_renamed_directory() {
     let (_d, root) = temp();
     fs::create_dir(root.join("Sub")).unwrap();
+    wav(&root.join("Sub/a.wav"));
     let mut project = linked_project(&root);
     let folder = project["assetFolders"]
         .as_object_mut()

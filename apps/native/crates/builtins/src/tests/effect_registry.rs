@@ -227,7 +227,11 @@ fn effects_panel_lists_seeded_builtins_in_registration_order() {
     assert_eq!(seeded[0].id, "blur");
     let mut panels = Builtins::new(kernel, "synthetic", || {}).unwrap();
     finish(panels.mount("fxbrowser").unwrap());
-    let publication = panels.take_publications().pop().unwrap();
+    // The categories, closed until one is asked for.
+    let first = panels.take_publications().pop().unwrap();
+    let shown = texts(&first.surface);
+    assert!(shown.iter().any(|t| t == "Blur & Sharpen") && !shown.iter().any(|t| t == "Gaussian Blur"), "{shown:?}");
+    let publication = open_categories(&mut panels, first, &["Blur & Sharpen", "Transitions"]);
     let shown = texts(&publication.surface);
     for label in [
         "Blur & Sharpen",
@@ -244,14 +248,34 @@ fn effects_panel_lists_seeded_builtins_in_registration_order() {
     assert!(!shown.iter().any(|t| t == "No Effects"), "{shown:?}");
 }
 
+/// The Effects panel with these categories opened, as a click opens them.
+fn open_categories(
+    panels: &mut Builtins,
+    mut shown: Publication,
+    names: &[&str],
+) -> Publication {
+    for name in names {
+        let heading = shown.surface.nodes().values()
+            .find(|n| n.props.get("label").and_then(Value::as_str)
+                .is_some_and(|l| l.starts_with(&format!("{name}, ")) && l.ends_with("collapsed")))
+            .unwrap_or_else(|| panic!("no {name} category"));
+        finish(panels.event("fxbrowser", shown.generation, shown.surface.revision(), heading.id,
+            "click", EventDetail::default()).unwrap());
+        shown = panels.take_publications().pop().unwrap();
+    }
+    shown
+}
+
 #[test]
 fn transitions_panel_add_button_preserves_the_v1_edge_model() {
     let actor = setup(json!([]));
     let kernel = actor.handle();
     let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("fxbrowser").unwrap());
+    let first = panels.take_publications().pop().unwrap();
+    let mut opened = Some(open_categories(&mut panels, first, &["Transitions"]));
     for label in ["Crossfade, transition, Transitions", "Add Crossfade"] {
-        let p = panels.take_publications().pop().unwrap();
+        let p = opened.take().unwrap_or_else(|| panels.take_publications().pop().unwrap());
         let node = p
             .surface
             .nodes()
@@ -317,7 +341,7 @@ fn transitions_panel_add_button_preserves_the_v1_edge_model() {
         ack.reply
     );
     assert!(transition().is_none());
-    assert!(panels.take_errors().is_empty());
+    assert_eq!(panels.take_errors(), Vec::<String>::new());
 }
 
 #[test]
@@ -391,7 +415,7 @@ fn add_effect_uses_the_seeded_definition_and_renders_with_undo() {
         .unwrap();
     assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)));
     assert_eq!(pixel(&kernel, &mut renderer), plain);
-    assert!(panels.take_errors().is_empty());
+    assert_eq!(panels.take_errors(), Vec::<String>::new());
 }
 
 #[test]
@@ -412,7 +436,7 @@ fn saved_effect_resolves_in_effect_controls_and_renders() {
     );
     let mut renderer = pm_render::Renderer::headless().unwrap();
     assert_ne!(pixel(&kernel, &mut renderer), [1., 0., 0., 1.]);
-    assert!(panels.take_errors().is_empty());
+    assert_eq!(panels.take_errors(), Vec::<String>::new());
 }
 
 #[test]
@@ -421,8 +445,10 @@ fn effects_panel_add_button_applies_to_the_selected_layer() {
     let kernel = actor.handle();
     let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("fxbrowser").unwrap());
-    let row = |panels: &Builtins, text: &str| {
-        let publication = publication(panels, |p| has(p, "label", text));
+    let first = panels.take_publications().pop().unwrap();
+    let mut opened = Some(open_categories(&mut panels, first, &["Blur & Sharpen"]));
+    let mut row = |panels: &Builtins, text: &str| {
+        let publication = opened.take().unwrap_or_else(|| publication(panels, |p| has(p, "label", text)));
         let id = publication
             .surface
             .nodes()
@@ -467,7 +493,22 @@ fn effects_panel_add_button_applies_to_the_selected_layer() {
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(effects(&kernel)[0]["type"], "blur");
-    assert!(panels.take_errors().is_empty());
+    // What was added and the opened category are kept for the next time.
+    let kept = |key: &str| {
+        kernel.state().settings.get(&panel_storage("fxbrowser"))
+            .and_then(|v| v.get(key)).map(data::wire)
+    };
+    while kept("pm.fx.recent").is_none() {
+        assert!(Instant::now() < deadline, "{:?}", panels.take_errors());
+        for (_, ticket) in panels.publish() {
+            finish(ticket.unwrap());
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(kept("pm.fx.recent"), Some(json!(["blur"])));
+    let closed = kept("pm.fx.collapsed").unwrap();
+    assert!(!closed.as_array().unwrap().is_empty() && !closed.to_string().contains("Blur"), "{closed}");
+    assert_eq!(panels.take_errors(), Vec::<String>::new());
 }
 
 /// A definition that cannot convert keeps failing: one error, then a silent
@@ -738,7 +779,7 @@ fn unavailable_extension_keeps_channels_and_draws_the_layer() {
     renderer.set_bypass_missing_effects(true);
     assert_eq!(pixel(&kernel, &mut renderer), [1., 0., 0., 1.]);
     assert_eq!(effects(&kernel), saved.as_array().unwrap().clone());
-    assert!(panels.take_errors().is_empty());
+    assert_eq!(panels.take_errors(), Vec::<String>::new());
     panels.close();
     actor.shutdown();
 }

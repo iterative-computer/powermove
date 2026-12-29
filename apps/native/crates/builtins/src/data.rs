@@ -21,6 +21,85 @@ use std::{
 pub(crate) fn wire(value: &pm_model::Value) -> Value {
     serde_json::from_str(&pm_model::json::to_canonical_string(value)).expect("model JSON")
 }
+/// The most layers one `layer.values` reads.
+const VALUE_LAYERS: usize = 64;
+/// `{ time, layers: { id: { path: { value, keyframes? } } } }` for the layers
+/// of the open composition named in `args.layers`, evaluated at `time`
+/// (composition seconds). `args.paths` keeps only those properties. Keyframe
+/// times are composition seconds; a property without any has none listed.
+fn layer_values(snapshot: &pm_kernel::Snapshot, args: &Value, time: f64) -> Result<Value, String> {
+    let names = |key: &str| {
+        args[key].as_array().map(|list| list.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+    };
+    let ids = names("layers").ok_or("layer.values takes { layers: [id, ...], paths?, time? }")?;
+    if ids.len() > VALUE_LAYERS {
+        return Err(format!("layer.values reads at most {VALUE_LAYERS} layers at a time"));
+    }
+    let paths = names("paths");
+    let model = |v: Value| pm_model::json::parse(&v.to_string()).map_err(|e| e.to_string());
+    let open = snapshot.open_comp();
+    let root = snapshot.root().ok_or("No open project")?;
+    let comp = open.as_deref().and_then(|id| root.get("comps")?.get(id)).unwrap_or(root);
+    let layers = match comp.get("layers").map(pm_model::Node::kind) {
+        Some(pm_model::NodeKind::Array(items)) => items,
+        _ => return Ok(json!({ "time": time, "layers": {} })),
+    };
+    // The engine's own name for the open composition: the project's id when
+    // its layers sit at the root.
+    let engine_comp = snapshot.render_comp();
+    let mut queries = pm_kernel::QueryContext::new(&snapshot.document);
+    let mut out = serde_json::Map::new();
+    for (index, node) in layers.iter().enumerate() {
+        let layer_id = match node.get("id").map(pm_model::Node::kind) {
+            Some(pm_model::NodeKind::String(id)) => id.to_string_lossy(),
+            _ => continue,
+        };
+        if !ids.contains(&&*layer_id) {
+            continue;
+        }
+        let layer = wire(&node.to_value());
+        let from = layer["from"].as_f64().unwrap_or(0.);
+        let at = json!({ "comp": engine_comp, "open": engine_comp, "layer": index, "t": time });
+        let mut ask = |op: &str, more: Value| -> Result<Value, String> {
+            let mut request = at.clone();
+            request["op"] = json!(op);
+            for (key, value) in more.as_object().into_iter().flatten() {
+                request[key] = value.clone();
+            }
+            queries.query(&model(request)?).map(|v| wire(&v)).map_err(|e| e.to_string())
+        };
+        let entries = ask("allProps", json!({}))?;
+        let mut values = serde_json::Map::new();
+        for entry in entries.as_array().into_iter().flatten() {
+            let Some(path) = entry["key"].as_str() else { continue };
+            if paths.as_ref().is_some_and(|p| !p.contains(&path)) {
+                continue;
+            }
+            let stored = entry["path"].get("value").or_else(|| {
+                entry["path"].as_array()?.iter().try_fold(&layer, |v, step| match step.as_str() {
+                    Some(key) => v.get(key),
+                    None => v.get(step.as_u64()? as usize),
+                })
+            });
+            let Some(stored) = stored else { continue };
+            let value = if stored.is_object() {
+                ask("evP", json!({ "key": path, "prop": stored }))?
+            } else {
+                stored.clone()
+            };
+            let mut read = json!({ "value": value });
+            if let Some(keys) = stored["kf"].as_array().filter(|k| !k.is_empty()) {
+                read["keyframes"] = keys
+                    .iter()
+                    .map(|k| json!({ "time": from + k["t"].as_f64().unwrap_or(0.), "value": k["v"] }))
+                    .collect();
+            }
+            values.insert(path.to_owned(), read);
+        }
+        out.insert(layer_id, Value::Object(values));
+    }
+    Ok(json!({ "time": time, "layers": out }))
+}
 /// The effect parameter rows a binding writes, or `None` if it may not. A
 /// row's own binding writes that row. A group writes several rows of one
 /// effect at once (a colour wheel's red, green and blue, a curve's count and
@@ -112,6 +191,11 @@ pub(crate) struct Backend {
     last_registries: Option<Arc<BTreeMap<String, Vec<state::Registration>>>>,
     timeline_waiter: Option<(HostRequest, SyncSender<HostAck>)>,
 }
+/// The settings key a built-in panel keeps its own values under. A store key
+/// takes no second dot.
+pub fn panel_storage(panel: &str) -> String {
+    format!("ext.builtin-{panel}")
+}
 impl Backend {
     #[cfg(test)]
     pub fn new(
@@ -190,7 +274,7 @@ impl Backend {
             .folding_grades(panel == "layer-effects")
             .grouping_points(panel == "inspector")
             .adding_to_selection(panel == "inspector"),
-            extension: format!("ext.builtin.{panel}"),
+            extension: panel_storage(panel),
             native,
             panel_id: panel.into(),
             service_revision: 0,
@@ -255,6 +339,16 @@ impl Backend {
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .unwrap_or_default()
             };
+            // "Timeline · Add Keyframe": where in the interface it is.
+            let place = |t: &Value| {
+                let on = &t["interface"];
+                [&on["name"], &on["label"]]
+                    .into_iter()
+                    .filter_map(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
             let mut rows: Vec<(bool, String, f64, Value)> = vec![];
             for (i, t) in all.as_array()?.iter().enumerate() {
                 let comp_id = t["comp"].as_str();
@@ -278,7 +372,8 @@ impl Backend {
                     "time": time,
                     "text": messages.first().map_or(json!(""), |m| m["text"].clone()),
                     "layer": name(layer),
-                    "composition": if elsewhere { name(Some(comp)) } else { String::new() },
+                    "place": place(t),
+                    "composition": if elsewhere && t["interface"].is_null() { name(Some(comp)) } else { String::new() },
                     "replies": messages.len().saturating_sub(1),
                     "answered": answered,
                 })));
@@ -1029,7 +1124,7 @@ impl KernelData for Data {
                             "timelineChrome": timeline_chrome,
                             "tool": tool,
                             "time": b.time(),
-                            "playing": b.native.facts["playing"].as_bool().unwrap_or(false),
+                            "playing": b.playhead().1,
                         })
                     } else {
                         let composition = b.extension_composition_snapshot(p);
@@ -1050,7 +1145,7 @@ impl KernelData for Data {
                             "media": media,
                             "tool": tool,
                             "time": b.time(),
-                            "playing": b.native.facts["playing"].as_bool().unwrap_or(false),
+                            "playing": b.playhead().1,
                         })
                     }
                 }
@@ -1137,6 +1232,7 @@ impl KernelData for Data {
                         | "tool.setDefaults"
                         | "selection.set"
                         | "media.waveform"
+                        | "layer.values"
                 ) || command.starts_with("export."))
             }
             _ => false,
@@ -1273,7 +1369,7 @@ impl KernelData for Data {
                                 .ok_or("Preset not found")?;
                             let saved = model(&saved)?;
                             let caller = b.caller;
-                            let time = b.native.facts["time"].as_f64().unwrap_or(0.);
+                            let time = b.time();
                             let m = b.ensure_model()?;
                             let targets = m.selected_layers().to_vec();
                             let next = m
@@ -1299,7 +1395,7 @@ impl KernelData for Data {
                             .as_str()
                             .ok_or("effect definition")?;
                         let caller = b.caller;
-                        let time = b.native.facts["time"].as_f64().unwrap_or(0.);
+                        let time = b.time();
                         if command.command == "transition.add" {
                             all.extend(b.transition_commands(definition, target, time, false)?);
                             continue;
@@ -1386,6 +1482,13 @@ impl KernelData for Data {
                         Some(peaks) => json!({ "peaks": peaks }),
                         None => json!({ "pending": true }),
                     });
+                }
+                // What layers' properties are now, for a panel with controls of
+                // its own: every property a script can set, 3D ones included.
+                HostOperation::Command { command, args } if command == "layer.values" => {
+                    let published = b.published().ok_or("No open project")?;
+                    let time = args["time"].as_f64().unwrap_or_else(|| b.time());
+                    return layer_values(&published.snapshot, &args, time);
                 }
                 // Selecting clips by id, as clicking them does.
                 HostOperation::Command { command, args } if command == "selection.set" => {
@@ -1594,6 +1697,8 @@ fn media_stamp(facts: &Value) -> u64 {
     facts["skimming"].as_bool().hash(&mut hash);
     // Settings › General › Interface › Reduce Interface Motion.
     facts["reduceInterfaceMotion"].as_bool().hash(&mut hash);
+    // Settings › General › Interface › Split Side Panels Evenly.
+    facts["evenSidePanels"].as_bool().hash(&mut hash);
     // Settings › Shortcuts: its page is rebuilt with a new stamp.
     facts["shortcuts"]["stamp"].as_u64().hash(&mut hash);
     // Settings › Project's header: the poster, the path, the open projects.
@@ -1845,6 +1950,7 @@ mod tests {
             area: [0., 0., 10., 10.],
             layer: None,
             anchor: None,
+            place: None,
             text: "Too dark".into(),
             author: pm_kernel::CommentAuthor::person(),
             at: 0.,
@@ -1879,7 +1985,7 @@ mod tests {
         assert_eq!(
             comments(&mut data)["threads"],
             serde_json::json!([{"id": "one", "number": 1, "resolved": false, "time": 0.0,
-                "text": "Too dark", "layer": "", "composition": "", "replies": 1, "answered": true}])
+                "text": "Too dark", "layer": "", "place": "", "composition": "", "replies": 1, "answered": true}])
         );
         let initial_inputs = crate::publication::Inputs::read(&backend).unwrap_or(initial_inputs);
 
@@ -1921,5 +2027,45 @@ mod tests {
         let next_inputs = crate::publication::Inputs::read(&backend).unwrap();
         assert!(!initial_inputs.unchanged(&next_inputs, "inspector", false));
         actor.shutdown();
+    }
+
+    #[test]
+    fn a_panel_reads_what_a_layers_properties_are_now() {
+        use pm_kernel::Snapshot;
+        use serde_json::json;
+        use std::sync::Arc;
+        let light = |v: f64| json!({ "v": v, "kf": [], "expr": null });
+        let doc = json!({
+            "id": "p1", "name": "Read", "w": 1920, "h": 1080, "fps": 30, "dur": 10, "assets": {},
+            "layers": [{
+                "id": "beam", "type": "solid", "name": "Beam", "from": 1, "dur": 8, "on": true,
+                "p": {
+                    "rotation": light(30.),
+                    "opacity": { "v": 0, "expr": null, "kf": [
+                        { "id": "a", "t": 0, "v": 0, "e": [0, 0, 1, 1] }, { "id": "b", "t": 2, "v": 100, "e": [0, 0, 1, 1] }
+                    ] }
+                },
+                "d": { "color": light(0.), "w": 100, "h": 100 }, "fx": []
+            }, { "id": "other", "type": "null", "name": "Other", "from": 0, "dur": 10, "on": true }]
+        });
+        let value = pm_model::json::parse(&doc.to_string()).unwrap();
+        let snapshot = Snapshot {
+            doc_id: 1,
+            revision: 1,
+            document: Arc::new(pm_model::Document::new(Some(value), 1)),
+        };
+        let read = super::layer_values(&snapshot, &json!({ "layers": ["beam"] }), 2.).unwrap();
+        assert!(read["layers"].get("other").is_none(), "only what was asked for");
+        let beam = &read["layers"]["beam"];
+        assert_eq!(beam["rotation"]["value"].as_f64(), Some(30.), "{beam}");
+        assert!(beam["rotation"].get("keyframes").is_none(), "{beam}");
+        // One second into the layer: halfway up its fade, its keys in composition time.
+        assert_eq!(beam["opacity"]["value"].as_f64(), Some(50.), "{beam}");
+        assert_eq!(beam["opacity"]["keyframes"][1]["time"].as_f64(), Some(3.));
+        let one = super::layer_values(&snapshot, &json!({ "layers": ["beam"], "paths": ["rotation"] }), 2.).unwrap();
+        assert_eq!(one["layers"]["beam"].as_object().unwrap().len(), 1);
+        assert!(super::layer_values(&snapshot, &json!({}), 0.).is_err());
+        let many: Vec<String> = (0..65).map(|n| n.to_string()).collect();
+        assert!(super::layer_values(&snapshot, &json!({ "layers": many }), 0.).is_err());
     }
 }

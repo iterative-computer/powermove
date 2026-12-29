@@ -709,6 +709,8 @@ struct View {
     audio_control: std::sync::Weak<audio::AudioLink>,
     pause_requested_at: Option<i64>,
     desired_rate: pm_protocol::common::PlaybackRate,
+    /// Whether [`Self::desired_rate`] plays, read without the state lock.
+    playing: Playing,
     status: ViewerStatus,
     phase: Option<(f64, f64)>,
     input: Option<f64>,
@@ -968,6 +970,7 @@ impl View {
             TransportCommand::AudioScrub { enabled } => self.audio_scrub = enabled,
             _ => {}
         }
+        self.playing.follow(self.desired_rate);
         let moved = matches!(
             cmd,
             TransportCommand::Pause
@@ -1148,6 +1151,20 @@ pub struct Viewer {
     shared: Arc<Shared>,
     #[cfg(feature = "kernel")]
     audio_preview: GainPreviewSender,
+    playing: Arc<std::sync::atomic::AtomicBool>,
+}
+/// A view's end of [`Viewer::desired_playing`]: a view that goes stops.
+#[derive(Default)]
+struct Playing(Arc<std::sync::atomic::AtomicBool>);
+impl Playing {
+    fn follow(&self, rate: pm_protocol::common::PlaybackRate) {
+        self.0.store(rate.num != 0, std::sync::atomic::Ordering::Release);
+    }
+}
+impl Drop for Playing {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 impl State {
     fn notify(&mut self) {
@@ -1815,12 +1832,9 @@ impl Viewer {
     /// Whether playback is currently desired: flips immediately on Play,
     /// Shuttle, PlayAround, and Pause without lagging behind audio device
     /// warmup or stop drain, and clears when the transport stops at end.
+    /// Every paint asks: it never waits for the worker, whatever that does.
     pub fn desired_playing(&self) -> bool {
-        let state = self.shared.state.lock().unwrap();
-        state
-            .views
-            .get(&self.id)
-            .is_some_and(|v| v.desired_rate.num != 0)
+        self.playing.load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn shuttle(&self, key: transport::ShuttleKey, from_pause: bool) -> Result<bool> {
         let mut consumed = false;
@@ -2313,6 +2327,8 @@ impl EngineService {
         let content = state.content;
         #[cfg(feature = "kernel")]
         let audio_preview = GainPreviewSender::default();
+        let playing = Playing::default();
+        let wanted = playing.0.clone();
         let stamp = Stamp {
             generation: 1,
             doc_id: config.snapshot.doc_id,
@@ -2363,6 +2379,7 @@ impl EngineService {
                 audio_control: Default::default(),
                 pause_requested_at: None,
                 desired_rate: pm_protocol::common::PlaybackRate::STOPPED,
+                playing,
                 status: ViewerStatus {
                     proxied,
                     ..Default::default()
@@ -2412,6 +2429,7 @@ impl EngineService {
             shared: self.shared.clone(),
             #[cfg(feature = "kernel")]
             audio_preview,
+            playing: wanted,
         })
     }
 }
@@ -4605,6 +4623,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 .is_none_or(|old| old.rate != sample.rate || old.state != sample.state);
             v.status.clock = Some(sample);
             v.desired_rate = r.transport.rate();
+            v.playing.follow(v.desired_rate);
             v.status.audio_fallback = r.transport.fallback;
             changed |= v.status.wants_display != r.transport.running();
             v.status.wants_display = r.transport.running();
@@ -4909,8 +4928,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let adaptive = studio_scene && v.quality == Quality::Auto;
             let transport_running = playing || r.transport.running();
             let motion = adaptive && (camera_motion || moment != Moment::Paused || transport_running);
-            let opening = adaptive && !motion && !transport_running && v.status.frame.is_none()
-                && FrameSpec::exact(time, v.config.output).settles(&scene);
+            // Whatever the drawable's size: 3D in Auto always has a finer
+            // picture to follow, also in a viewer larger than the composition.
+            let opening = adaptive && !motion && !transport_running && v.status.frame.is_none();
             if adaptive {
                 r.studio_auto.content = scene.doc.edition();
                 r.studio_auto.transport = transport_running;
@@ -4965,7 +4985,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 !camera_motion && quality == 1. && moment == Moment::Paused && !r.transport.running();
             // Prime the actual interactive MetalFX grid on open. Returning
             // to it after the first full frame can reuse the parked scaler.
-            let warm_grid = grid.filter(|(scale, _)| opening && *scale < full);
+            let warm_grid = grid.filter(|(scale, _)| opening && *scale <= full);
             let studio_still = (adaptive && resting && warm_grid.is_none()).then(|| {
                 if settling && r.quick_for == Some(v.stamp) {
                     StudioStill::Final
@@ -7249,7 +7269,16 @@ mod worker_tests {
         {
             let _busy = service.shared.state.lock().unwrap();
             assert!(viewer.try_playback_tick(tick).is_none());
+            // Every paint asks this: it answers while the worker is busy.
+            assert!(!viewer.desired_playing());
         }
+        viewer.command(TransportCommand::Play { rate: pm_protocol::common::PlaybackRate::NORMAL }).unwrap();
+        {
+            let _busy = service.shared.state.lock().unwrap();
+            assert!(viewer.desired_playing());
+        }
+        viewer.command(TransportCommand::Pause).unwrap();
+        assert!(!viewer.desired_playing());
         viewer.capture_next().unwrap();
         let frame = drawn(&viewer).frame.unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
@@ -7898,9 +7927,15 @@ mod worker_tests {
         let service = EngineService::start(pm_gpu::Gpu::new("studio-render").unwrap()).unwrap();
         let (hold, resume) = hold_next_completion(&service);
         let v = service.viewer(config).unwrap();
+        // A viewer the composition's own size opens as every other does: the
+        // quick picture first, then the rendered one.
+        hold.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(v.status().studio_render.is_none(), "the opening picture is the quick one");
+        let (hold, render) = hold_next_completion(&service);
+        resume.send(()).unwrap();
         hold.recv_timeout(Duration::from_secs(20)).unwrap();
         let status = v.status();
-        resume.send(()).unwrap();
+        render.send(()).unwrap();
         let job = status.studio_render.expect("submitted 3D frame still on the GPU");
         assert_eq!((job.width, job.height), (160, 90));
         assert!(status.refine_progress.is_none(), "the production path reports no samples");

@@ -35,12 +35,16 @@ type TimelineJob = Pin<
             > + Send,
     >,
 >;
+/// The window's playhead in seconds and whether it plays, shared by its
+/// extensions' panels. `None` until the host says where it is.
+pub(crate) type Playhead = std::sync::Arc<std::sync::Mutex<Option<(f64, bool)>>>;
 pub(crate) struct Models {
     pub properties: Properties,
     pub timeline: Option<TimelineClient>,
     /// The window's `timeline.chrome` contributions, shown over the stored
     /// workspace in every publication this panel reads.
     pub(crate) timeline_chrome: std::sync::Arc<crate::chrome::Contributions>,
+    pub(crate) playhead: Playhead,
     pub(crate) timeline_view:
         std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<pm_panel_timeline::TimelineModel>>>>,
     pub(crate) timeline_outline:
@@ -188,6 +192,7 @@ impl Models {
             timeline: None,
             timeline_view: Default::default(),
             timeline_chrome: Default::default(),
+            playhead: Default::default(),
             timeline_outline: Default::default(),
             timeline_source,
             viewer: Default::default(),
@@ -281,7 +286,16 @@ impl pm_agents::persistence::Store for KernelStore {
 
 impl Backend {
     pub(crate) fn time(&self) -> f64 {
-        self.native.facts["time"].as_f64().unwrap_or(0.)
+        self.playhead().0
+    }
+    /// Where the playhead is and whether it plays. An extension's panel reads
+    /// the window's own; a built-in one the facts it is published with.
+    pub(crate) fn playhead(&self) -> (f64, bool) {
+        let own = crate::builtin_panel(&self.panel_id).is_none();
+        own.then(|| *self.native.playhead.shared()).flatten().unwrap_or_else(|| {
+            let facts = &self.native.facts;
+            (facts["time"].as_f64().unwrap_or(0.), facts["playing"].as_bool().unwrap_or(false))
+        })
     }
     fn field(&self, name: &str) -> String {
         format!(
@@ -368,6 +382,8 @@ impl Backend {
         let time = self.time();
         let playing = self.native.facts["playing"].as_bool().unwrap_or(false);
         let p = self.published().ok_or("closed")?;
+        // Effects and their settings go by registered names from the first frame.
+        self.ensure_model()?;
         let outline = self.native.timeline_outline.shared().clone();
         let first = request["first"].as_u64().ok_or("first row")? as usize;
         let visible = request["visible"]
@@ -446,6 +462,16 @@ impl Backend {
             row["focused"] = json!(false);
             row["hovered"] = json!(false);
             if row["kind"] == "track" || row["kind"] == "heading" {
+                // An effect goes by its registered name, as everywhere else.
+                if let Some(id) = row["section"].as_str().and_then(|s| s.strip_prefix("fx:"))
+                    && let Some(name) = row["layer"].as_str()
+                        .and_then(|layer| timeline.index.layer(layer))
+                        .and_then(|l| l.effects.iter().find(|(fx, _)| fx == id))
+                        .and_then(|(_, kind)| self.model.as_ref()?.effect_definitions().get(kind))
+                        .map(|d| d.label.clone()).filter(|name| !name.is_empty())
+                {
+                    row["label"] = json!(name);
+                }
                 row["accessibilityLabel"] = row["label"].clone();
                 display.push(row);
                 continue;
@@ -463,7 +489,15 @@ impl Backend {
                 ));
                 row["canOpen"] = json!(timeline.layer_disclosable(&layer));
                 row["transformable"] = json!(l.kind != "audio");
-                row["parent"] = json!({"name":l.parent.as_deref().and_then(|p|timeline.index.layer(p)).map(|p|p.name.to_string_lossy()).unwrap_or_else(|| "None".into()),"set":l.parent.is_some()});
+                let link = |id: Option<&str>| id.and_then(|id| {
+                    let target = timeline.index.layer(id)?;
+                    let ordinal = timeline.index.layer_ordinal(id)? + 1;
+                    Some(format!("{ordinal}. {}", target.name.to_string_lossy()))
+                });
+                row["parent"] = json!({"name":link(l.parent.as_deref()).unwrap_or_else(|| "None".into()),"set":l.parent.is_some()});
+                row["matte"] = json!(link(timeline.index.matte_source(&layer).as_deref()));
+                row["hasEffects"] = json!(!l.effects.is_empty());
+                row["effectsEnabled"] = json!(timeline.index.effects_enabled(&layer));
                 if self.native.timeline_editor == Some(TimelineEditor::Name(layer.clone())) {
                     row["nameEditor"] = json!({
                         "value": l.name.to_string_lossy(),
@@ -477,6 +511,18 @@ impl Backend {
                 });
             } else {
                 let path = row["path"].as_str().ok_or("property path")?.to_owned();
+                // An effect's setting is named as its panel names it.
+                if let Some(l) = timeline.index.layer(&layer)
+                    && let Some((id, kind)) = l.effects.iter()
+                        .find(|(id, _)| path.strip_prefix(id.as_str()).is_some_and(|r| r.starts_with('.')))
+                    && !timeline.is_control(&layer, &path)
+                {
+                    let key = path[id.len() + 1..].to_owned();
+                    row["label"] = json!(self.native.properties.effect_params
+                        .get(&(kind.clone(), key.clone()))
+                        .map(|p| p.label.clone()).filter(|l| !l.is_empty())
+                        .unwrap_or_else(|| pm_surface::humanize(&key)));
+                }
                 let label = row["label"].as_str().ok_or("property label")?.to_owned();
                 let channels = timeline.track_channels(&layer, &path);
                 let mut values = Vec::new();
@@ -484,9 +530,18 @@ impl Backend {
                 let mut animated = false;
                 let mut at_key = !channels.is_empty();
                 for channel in &channels {
-                    let binding = pm_panel_inspector::Binding::Property(
-                        pm_panel_inspector::PropertyId::new(&layer, &channel.path),
-                    );
+                    let binding = if let Some(field) = channel.path.strip_prefix("c.")
+                        .filter(|field| {
+                            matches!(*field, "gain" | "audioGain" | "fadeIn" | "fadeOut")
+                                || matches!(*field, "text" | "size" | "tracking" | "leading")
+                                    && timeline.index.layer(&layer).is_some_and(|l| l.kind == "text")
+                        }) {
+                        pm_panel_inspector::Binding::Content { layer: layer.clone(), field: field.into() }
+                    } else {
+                        pm_panel_inspector::Binding::Property(
+                            pm_panel_inspector::PropertyId::new(&layer, &channel.path),
+                        )
+                    };
                     let state = self
                         .model
                         .get_or_insert_with(|| {
@@ -497,8 +552,22 @@ impl Backend {
                         })
                         .binding_state(&binding, time)
                         .map_err(|e| format!("{e:?}"))?;
-                    let value = wire(&state.value);
+                    let mut value = wire(&state.value);
+                    if value.is_null() {
+                        // A sound nobody has changed plays as recorded.
+                        match channel.path.as_str() {
+                            "c.gain" | "c.audioGain" => value = json!(1.),
+                            "c.fadeIn" | "c.fadeOut" => value = json!(0.),
+                            _ => {}
+                        }
+                    }
                     let model = self.model.as_ref().ok_or("No open project")?;
+                    if channel.path == "c.text" && value.is_string() {
+                        let model = self.model.as_ref().ok_or("No open project")?;
+                        let id = format!("timeline:{}:{:?}:{layer}:c.text", model.document_id(), model.selected_layers());
+                        let lease = self.native.properties.lease(model, &id, binding.clone())?;
+                        row["sourceText"] = json!({"binding":lease["handle"], "value":value});
+                    }
                     let number = if value.is_number() {
                         let id = format!(
                             "timeline:{}:{:?}:{layer}:{}",
@@ -536,6 +605,7 @@ impl Backend {
                             "position.x" | "position.y" | "position.z" | "anchor.x"
                             | "anchor.y" | "anchor.z" => number["unit"] = json!("px"),
                             "scale.x" | "scale.y" | "scale.z" => number["unit"] = json!("%"),
+                            "c.fadeIn" | "c.fadeOut" => number["unit"] = json!("s"),
                             "rotation" | "rotation.x" | "rotation.y" | "rotation.z" => {
                                 number["unit"] = json!("°")
                             }
@@ -553,7 +623,11 @@ impl Backend {
                                 .map(|contour| contour["points"].as_array().map_or(0, Vec::len)).sum();
                             format!("{points} {}", if points == 1 { "point" } else { "points" })
                         }
-                        None => value.to_string(),
+                        None => match &value {
+                            Value::String(text) => text.clone(),
+                            Value::Bool(on) => if *on { "On" } else { "Off" }.to_owned(),
+                            value => value.to_string(),
+                        },
                     });
                     animated |= state.animated;
                     at_key &= state.key_at_playhead;
@@ -954,6 +1028,14 @@ impl Backend {
                 }
             }
         }
+        // Threads stay with the person: the ones begun in other projects are
+        // in the list too, and go on here when chosen.
+        if !self.application {
+            let here = panel.summaries();
+            snapshot["elsewhere"] = json!(link.elsewhere().iter()
+                .filter(|t| t["project"] != panel.project() && !here.iter().any(|h| t["id"] == h.id))
+                .take(60).collect::<Vec<_>>());
+        }
         // The page's own starting suggestions (`agentStarters` on the
         // active workspace), set by an agent that shaped the interface.
         if let Some(starters) = self.native.facts["agentStarters"].as_array()
@@ -1221,7 +1303,7 @@ impl Backend {
             "shortcuts":self.native.facts["shortcuts"],
             // Settings › Project's header (poster, path, the projects open).
             "header":self.native.facts["settingsHeader"]});
-        let shortcut_rows = self.shortcut_rows()?;
+        let shortcut_rows = self.shortcut_rows();
         if let Some(rows) = publication["rows"].as_array_mut() {
             rows.extend(speech_rows.iter().cloned());
         }
@@ -1847,6 +1929,24 @@ impl Backend {
                 }
                 done(Value::Null)
             }
+            Some("addTextAnimator") => {
+                let layer = args["layer"].as_str().ok_or("Text layer")?;
+                let preset = args["preset"].as_str().ok_or("Animator preset")?;
+                let published = self.published().ok_or("No open project")?;
+                let mut inspector = pm_panel_inspector::Inspector::new(
+                    published, pm_panel_inspector::EffectClipboard::default(),
+                );
+                if !inspector.editable(layer) ||
+                    inspector.layer(layer).map_err(|e| e.to_string())?.get("type")
+                        .and_then(pm_model::Value::as_str) != Some("text") {
+                    return Err("Choose an unlocked text layer".into());
+                }
+                let size = inspector.binding_state(&pm_panel_inspector::Binding::Content {
+                    layer: layer.into(), field: "size".into(),
+                }, self.time()).ok().and_then(|s| s.value.as_f64()).unwrap_or(64.);
+                inspector.add_text_animator(self.caller, layer, preset, size)
+                    .map(NativeCommand::Kernel).map_err(|e| e.to_string())
+            }
             Some("rename") => {
                 let RowId::Layer(id) =
                     v4::parse_row(args["id"].as_str().ok_or("row")?).map_err(|e| e.to_string())?
@@ -1917,6 +2017,35 @@ impl Backend {
     /// Rows for a native menu the Timeline header opens, and the intent each
     /// row sends back. Graph options come from the model's own menu.
     fn timeline_menu(&mut self, args: &Value) -> Result<Value, String> {
+        if args["type"] == "textAnimatorMenu" {
+            let layer = args["layer"].as_str().ok_or("Text layer")?;
+            let mut rows = Vec::new();
+            for (preset, label) in pm_panel_inspector::text_animators::preset_menu() {
+                if let Some(id) = preset {
+                    rows.push(json!({"id":id,"label":label,
+                        "intent":{"type":"addTextAnimator","layer":layer,"preset":id}}));
+                } else if !rows.is_empty() {
+                    rows.push(Value::Null);
+                }
+            }
+            return Ok(Value::Array(rows));
+        }
+        if args["type"] == "columnsMenu" {
+            let shown: Vec<&str> = args["columns"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).collect();
+            let mut rows: Vec<Value> = TIMELINE_COLUMNS.iter().map(|(id, label)| {
+                let on = shown.contains(id);
+                // Turned on, a column takes its usual place among the others.
+                let columns: Vec<&str> = TIMELINE_COLUMNS.iter().map(|(c, _)| *c)
+                    .filter(|c| if c == id { !on } else { shown.contains(c) }).collect();
+                json!({"id": id, "label": label, "checked": on,
+                    "intent": {"type": "columns", "columns": columns}})
+            }).collect();
+            rows.push(Value::Null);
+            rows.push(json!({"id": "default", "label": "Default Columns",
+                "intent": {"type": "columns", "columns": null}}));
+            return Ok(Value::Array(rows));
+        }
         if args["type"] == "tabContext" {
             let id = args["id"].as_str().ok_or("composition id")?;
             if id.starts_with("group:") {
@@ -1974,6 +2103,19 @@ impl Backend {
         else {
             return Err("Only layers have parents".into());
         };
+        if args["name"] == "matte" {
+            let current = client.model.index.matte_source(&id);
+            let item = |source: Option<&str>, name: String| json!({
+                "id": source.map(|id| format!("layer:{id}")).unwrap_or_else(|| "none".into()),
+                "label": name, "checked": source == current.as_deref(),
+                "intent": {"type":"switch","id":row,"name":"matte","source":source}
+            });
+            let mut rows = vec![item(None, "None".into())];
+            rows.extend(client.model.index.layers.iter().enumerate()
+                .filter(|(_, l)| l.id != id && l.kind != "audio")
+                .map(|(n, l)| item(Some(&l.id), format!("{}. {}", n + 1, l.name.to_string_lossy()))));
+            return Ok(json!(rows));
+        }
         let current = client.model.index.layer(&id).and_then(|l| l.parent.clone());
         let mut rows = vec![json!({
             "id": "none", "label": "None", "checked": current.is_none(),
@@ -2842,6 +2984,22 @@ impl Backend {
                         link.publish_now();
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
+                    if action["type"] == "bringThread" {
+                        let (Some(project), Some(id)) = (action["project"].as_str(), action["id"].as_str()) else {
+                            return Err("Which thread?".into());
+                        };
+                        let mut store = KernelStore::new(self.kernel.clone(), self.application);
+                        let archive = pm_agents::persistence::Store::get(&mut store, &format!("agentThreads.{project}"))
+                            .map_err(|e| e.to_string())?.unwrap_or_default();
+                        let record = archive["threads"].as_array().into_iter().flatten()
+                            .find(|t| t["id"] == id).ok_or("That thread was deleted")?;
+                        let now = crate::agent_host::now_ms();
+                        state.panel.bring(record, now).map_err(|e| format!("{e:?}"))?;
+                        state.panel.save(&mut store, now).map_err(|e| format!("{e:?}"))?;
+                        drop(state);
+                        link.touch();
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
                     if action["type"] == "connect" {
                         // The provider's own sign-in, as Settings › Accounts
                         // starts it; its progress comes back as `waiting`.
@@ -3611,16 +3769,23 @@ fn readout(value: f64) -> String {
     }
 }
 
+/// The columns a layer's row can show, in the order they stand.
+const TIMELINE_COLUMNS: [(&str, &str); 14] = [
+    ("visibility", "Visibility"), ("solo", "Solo"), ("lock", "Lock"), ("label", "Label Color"),
+    ("audio", "Audio"), ("shy", "Shy"), ("effects", "Effects"), ("motionBlur", "Motion Blur"),
+    ("threeD", "3D Layer"), ("blendMode", "Blending Mode"), ("matte", "Track Matte"),
+    ("parent", "Parent"), ("inOut", "In and Out"), ("duration", "Duration"),
+];
+
 /// `workspace.chrome.timeline.showLayerNumbers` (v1–3 and v4
-/// `timeline.chrome`): only an explicit false hides the timeline's layer
-/// numbers. v1's shipped workspaces all write true; v1.2.0 showed them when
-/// the field was missing.
+/// `timeline.chrome`): the timeline's layer numbers stand in its rows only
+/// where a workspace or an extension asks for them.
 pub(crate) fn layer_numbers(p: &Published) -> bool {
     p.workspace
         .get("chrome")
         .and_then(|c| c.get("timeline"))
         .and_then(|t| t.get("showLayerNumbers"))
-        .is_none_or(|v| *v != pm_model::Value::Bool(false))
+        .is_some_and(|v| *v == pm_model::Value::Bool(true))
 }
 
 /// The home folder `~/` paths in replies resolve against.
@@ -3680,7 +3845,7 @@ pub(crate) fn extension_kind(contributes: &[String]) -> &'static str {
     let has = |kinds: &[&str]| contributes.iter().any(|c| kinds.contains(&c.as_str()));
     if has(&["effects", "transitions"]) {
         "Effects"
-    } else if has(&["themes"]) {
+    } else if has(&["themes", "window"]) {
         "Appearance"
     } else if has(&["layers"]) {
         "Layer Types"

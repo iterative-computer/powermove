@@ -459,6 +459,105 @@ test("selection identity, axes, order, unit actions and checkbox AX semantics", 
   }
 });
 
+test("the anchor grid cancels on Escape and places a 3D layer's pivot", async () => {
+  const s = snapshot();
+  s.sections[0].rows = [
+    {
+      id: "anchor",
+      label: "Anchor Point",
+      control: {
+        kind: "number",
+        axes: ["X", "Y", "Z"].map((axis) => ({
+          axis,
+          binding: binding(`anchor.${axis.toLowerCase()}`),
+          value: 0,
+          step: 1,
+          precision: 2,
+        })),
+      },
+    },
+  ];
+  const f = fixture(s),
+    p = new Probe();
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    await p.drive("anchor-presets:0", "click");
+    expect(p.node("anchor-grid").props.anchor).toBe(
+      p.node("anchor-presets:0").id,
+    );
+    expect(
+      p.result.focusOrder.filter((id) =>
+        String(p.result.nodes[id].props.id).startsWith("anchor-preset:"),
+      ),
+    ).toHaveLength(9);
+    await p.drive("anchor-grid", "keydown", { key: "Escape" });
+    expect(f.model.intents).toEqual([]);
+    await p.drive("anchor-presets:0", "keydown", { key: "Enter" });
+    await p.drive("anchor-preset:2:2", "click");
+    expect(f.model.intents).toEqual([
+      { type: "anchor-preset", row: "anchor", x: 2, y: 2 },
+    ]);
+    expect(
+      Object.values(p.result.nodes).some((n) => n.props.id === "anchor-grid"),
+    ).toBe(false);
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
+});
+
+test("Studio scale keeps its link button in the Layout header", async () => {
+  for (const linked of [true, false]) {
+    const s = snapshot();
+    if (s.target.kind !== "layers") throw new Error("Expected a layer");
+    s.target.first.studio = true;
+    s.sections[0].rows = [
+      {
+        id: "scale",
+        label: "Scale %",
+        linked,
+        animation: "static",
+        control: {
+          kind: "number",
+          axes: ["X", "Y", "Z"].map((axis) => ({
+            axis,
+            binding: binding(`scale.${axis.toLowerCase()}`),
+            value: 100,
+            step: 1,
+            precision: 2,
+          })),
+        },
+      },
+    ];
+    const f = fixture(s),
+      p = new Probe();
+    await f.session.start();
+    try {
+      await p.render(<InspectorPanel session={f.session} />);
+      const controls = p.result.focusOrder.map(
+        (id) => p.result.nodes[id].props.id,
+      );
+      expect(controls.filter((id) => typeof id === "string" && (id.startsWith("value:scale:") || id === "link:scale"))).toEqual([
+        "link:scale",
+        "value:scale:X",
+        "value:scale:Y",
+        "value:scale:Z",
+      ]);
+      expect(p.node("link:scale").props.value).toBe(
+        linked ? "linked" : "not linked",
+      );
+      await p.drive("link:scale", "click");
+      expect(f.model.intents).toEqual([
+        { type: "row-action", row: "scale", action: "link" },
+      ]);
+    } finally {
+      await p.dispose();
+      await f.session.dispose();
+    }
+  }
+});
+
 test("focus target arms a viewport pick without changing the number", async () => {
   const s = snapshot();
   s.sections[0].rows = [numberRow("camera.focusDistance", "Focus Distance")];

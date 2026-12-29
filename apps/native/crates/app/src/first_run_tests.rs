@@ -131,10 +131,12 @@ fn a_new_user_gets_onboarding_and_no_migration() {
         account.note.as_deref(),
         Some("Already have an account? Use the same email.")
     );
+    assert_eq!(account.fine.as_deref(), Some(crate::sign_in::NEWS));
     // Signed in: the step says who, and carries on.
     flow.message(Message::Powermove(Some("ana@example.com".into())));
     let signed = flow.frame();
     titled(&signed, "Your Powermove account");
+    assert_eq!(signed.fine, None);
     assert!(signed.line.contains("ana@example.com"));
     assert_eq!(signed.default_action(), Some("continue"));
     assert!(signed.buttons.iter().any(|b| b.id == "use_other"));

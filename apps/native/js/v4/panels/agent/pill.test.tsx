@@ -54,6 +54,18 @@ test("the phase is the turn's: starting, thinking, working, writing, waiting on 
   expect(turnPhase(p.snapshot, p.native, false)).toBe("Stopping…");
 });
 
+test("the status after a direction does not repeat the agent’s last paragraph", () => {
+  const text = "I’m checking the timeline.";
+  const p = running([
+    { ...live("text", { text }), id: "history:t/step-0" },
+    { ...user, id: "history:d", value: { role: "user", text: "Keep going", steering: true } },
+  ], 8_000);
+  p.snapshot.activity = text;
+  expect(turnPhase(p.snapshot, p.native, false)).toBe("Working");
+  p.snapshot.activity = "Checking the last frame";
+  expect(turnPhase(p.snapshot, p.native, false)).toBe("Checking the last frame");
+});
+
 test("one clock: the turn's row counts its elapsed time, never a step's", async () => {
   const { root } = mount();
   await root.render(

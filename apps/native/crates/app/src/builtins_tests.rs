@@ -268,6 +268,64 @@ fn timeline_chrome_contributions_decode_like_the_stored_workspace() {
     actor.shutdown();
 }
 
+/// A panel that shows the time reads the project when it hears `time`: while
+/// playing, that read gives the time the event told, though the window's whole
+/// facts only move when playback stops.
+#[test]
+fn a_panel_told_the_time_reads_the_same_time() {
+    use serde_json::json;
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let project = pm_model::json::parse(
+        r##"{"id":"clock","name":"Clock","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
+    )
+    .unwrap();
+    kernel.open("clock", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    let runtime = Builtins::new(kernel.clone(), "clock", || {}).unwrap();
+    let base = pm_design::Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+    let shown = || {
+        let p = runtime.timeline_published(kernel.published("clock").unwrap());
+        crate::builtins::timeline_chrome(base.clone(), &p.workspace).metrics.track_row
+    };
+    // What the read gives is shown as the timeline's row height.
+    let source = "export function activate({ host, events, timeline }) {
+        const read = async () => { const p = (await host.query('project')).value; timeline.chrome({ rowHeight: p.playing ? 30 + p.time : 30 }); };
+        events.on('time', read); events.on('playback', read); read(); }";
+    let graph = json!({
+        "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": source},
+        "edges": {"powermove:bundle": {"./index.tsx": "index.tsx"}}
+    });
+    runtime.update_facts(json!({ "time": 0., "playing": false }));
+    settle(runtime.mount_extension("clock-ext", &graph, None).unwrap());
+    let reaches = |row: f32| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shown() != row {
+            assert!(Instant::now() < deadline, "read {} not {row}: {:?}", shown(), runtime.take_errors());
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    reaches(30.);
+    runtime.emit_event("time", &json!({ "time": 4., "playing": true }));
+    reaches(34.);
+    runtime.emit_event("time", &json!({ "time": 8., "playing": true }));
+    reaches(38.);
+    runtime.emit_event("playback", &json!({ "time": 8., "playing": false, "rate": 1. }));
+    reaches(30.);
+    // One that loads after the playhead came to rest hears of no event: its
+    // first read gives where it is all the same.
+    runtime.emit_event("time", &json!({ "time": 4., "playing": false }));
+    let late = json!({
+        "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx":
+            "export async function activate({ host, timeline }) {
+                const p = (await host.query('project')).value; timeline.chrome({ rowHeight: 40 + p.time }); }"},
+        "edges": {"powermove:bundle": {"./index.tsx": "index.tsx"}}
+    });
+    settle(runtime.mount_extension("late-ext", &late, None).unwrap());
+    reaches(44.);
+    runtime.close();
+    actor.shutdown();
+}
+
 #[test]
 fn extension_ui_surfaces_mount_collect_menus_and_revert_timeline_chrome() {
     use pm_builtins::{BUILTIN_SLOTS, SLOT_PREFIX};

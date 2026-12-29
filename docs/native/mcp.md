@@ -21,7 +21,9 @@ window still shows. A windowless host uses slot 0.
 `app/src/mcp_services.rs` holds the production hosts:
 
 - `export_video` and `render_frames` run the same `--engine-job` child as the
-  Export panel. Exports land in `~/Powermove`, or `<profile>/exports` for an
+  Export panel. The jobs, their line and what extensions export (`ctx.exports`)
+  are the `pm-exports` crate, which reads the kernel's publications and holds no
+  agent lock. Exports land in `~/Powermove`, or `<profile>/exports` for an
   explicit `--profile`. Effects need `pm-glsl-compiler` beside the executable;
   `package.py --glsl-compiler` puts it there.
   Windowless projects also own raster wrappers, base layer rasters and the

@@ -1407,6 +1407,8 @@ struct TargetState {
     sink: ControlSink,
     /// The rows the pop-up's menu shows now: what an action's index means.
     options: std::cell::RefCell<Vec<Value>>,
+    /// A keyboard press is waiting for the next AppKit turn or tracking its menu.
+    popup_key_pending: Cell<bool>,
     /// The pop-up's menu is open.
     tracking: std::cell::Cell<bool>,
     /// Rows (and the selected value) that came while the menu was open and
@@ -1455,6 +1457,18 @@ define_class!(
             let text=if self.ivars().digits{typed.chars().filter(char::is_ascii_digit).take(6).collect()}else{typed.clone()};
             if text!=typed{field.setStringValue(&NSString::from_str(&text));}
             self.ivars().sink.emit(json!(text));
+        }
+        #[unsafe(method(openPopupFromKey:))]
+        fn open_popup_from_key(&self, popup: &NSPopUpButton) {
+            // The panel may have changed since the key was dispatched.
+            if !self.ivars().tracking.get()
+                && popup.isEnabled()
+                && popup.window().is_some()
+                && !popup.isHiddenOrHasHiddenAncestor()
+            {
+                unsafe { popup.performClick(None) };
+            }
+            self.ivars().popup_key_pending.set(false);
         }
         #[unsafe(method(menuBegan:))]
         fn menu_began(&self,_:&AnyObject){self.ivars().tracking.set(true);}
@@ -1506,6 +1520,33 @@ define_class!(
         }
     }
 );
+impl Target {
+    fn popup_key(&self, popup: &NSPopUpButton, key: &str) -> bool {
+        if !matches!(key, "space" | "enter" | "down" | "up") {
+            return false;
+        }
+        let state = self.ivars();
+        if matches!(state.kind, Kind::PopupTrigger) {
+            // SearchablePopupTrigger only sends its action, with no menu tracking.
+            unsafe { popup.performClick(None) };
+        } else if popup.isEnabled()
+            && !state.tracking.get()
+            && !state.popup_key_pending.replace(true)
+        {
+            // performClick: runs a nested AppKit loop that can dispatch GPUI
+            // updates. Let the key handler release its AppCell borrow first.
+            unsafe {
+                let _: () = msg_send![
+                    self,
+                    performSelector: sel!(openPopupFromKey:),
+                    withObject: popup,
+                    afterDelay: 0.0f64
+                ];
+            }
+        }
+        true
+    }
+}
 define_class!(
     #[unsafe(super(NSPopUpButton, NSButton, NSControl, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -2265,6 +2306,7 @@ fn make_control_with_sink(
             super(Target::alloc(mtm).set_ivars(TargetState {
                 sink,
                 options: std::cell::RefCell::new(options.clone()),
+                popup_key_pending: Cell::new(false),
                 tracking: std::cell::Cell::new(false),
                 pending: std::cell::RefCell::new(None),
                 popup: std::cell::RefCell::new(None),
@@ -3028,10 +3070,7 @@ impl NativeControl {
             let _: () = msg_send![view, performClick: std::ptr::null::<AnyObject>()];
         };
         match &self.control {
-            Control::Popup(v) if matches!(key, "space" | "enter" | "down" | "up") => {
-                press(v.as_ref());
-                true
-            }
+            Control::Popup(v) => self._target.popup_key(v, key),
             Control::Button(v) if matches!(key, "space" | "enter") => {
                 press(v.as_ref());
                 true
@@ -3758,6 +3797,12 @@ pub struct PopupRows {
 impl PopupRows {
     pub fn new(options: &[Value]) -> Self {
         let mtm = MainThreadMarker::new().expect("main thread");
+        let popup =
+            NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
+        Self::with_popup(popup, options)
+    }
+    pub fn with_popup(popup: Retained<NSPopUpButton>, options: &[Value]) -> Self {
+        let mtm = MainThreadMarker::new().expect("main thread");
         let (sender, chosen) = async_channel::unbounded();
         let content = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         let target: Retained<Target> = unsafe {
@@ -3765,6 +3810,7 @@ impl PopupRows {
                 super(Target::alloc(mtm).set_ivars(TargetState {
                     sink: ControlSink::Channel(sender),
                     options: std::cell::RefCell::new(options.to_vec()),
+                    popup_key_pending: Cell::new(false),
                     tracking: std::cell::Cell::new(false),
                     pending: std::cell::RefCell::new(None),
                     popup: std::cell::RefCell::new(None),
@@ -3776,8 +3822,6 @@ impl PopupRows {
                 init
             ]
         };
-        let popup =
-            NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
         add_items(&popup, options);
         unsafe {
             popup.setTarget(Some(&target));
@@ -3789,6 +3833,12 @@ impl PopupRows {
             target,
             chosen,
         }
+    }
+    pub fn key(&self, key: &str) -> bool {
+        self.target.popup_key(&self.popup, key)
+    }
+    pub fn key_pending(&self) -> bool {
+        self.target.ivars().popup_key_pending.get()
     }
     pub fn update(&self, options: &[Value], value: &Value) {
         set_rows(&self.target, &self.popup, options, value);

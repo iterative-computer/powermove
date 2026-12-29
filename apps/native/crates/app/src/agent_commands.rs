@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 /// Commands only the agent runs (a person has the same through a key, a
 /// toggle or a sheet): id, label, menu, and its arguments.
-pub const AGENT: [(&str, &str, &str, &str); 14] = [
+pub const AGENT: [(&str, &str, &str, &str); 16] = [
     ("transport.play", "Play", "Playback", ""),
     ("transport.pause", "Pause", "Playback", ""),
     (
@@ -24,6 +24,13 @@ pub const AGENT: [(&str, &str, &str, &str); 14] = [
         "Loop Playback On or Off",
         "Playback",
         "[on]",
+    ),
+    ("viewer.zoom", "Zoom the Viewer To", "View", "[percent]"),
+    (
+        "viewer.quality",
+        "Preview Resolution",
+        "View",
+        "[\"auto\" | \"1\" | \"0.5\" | \"0.25\"]",
     ),
     (
         "workArea.set",
@@ -441,6 +448,8 @@ mod tests {
         for command in [
             "transport.seek",
             "workArea.set",
+            "viewer.zoom",
+            "viewer.quality",
             "precompose.selection",
             "shortcuts",
         ] {

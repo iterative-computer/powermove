@@ -82,6 +82,10 @@ pub fn row_id(row: &RowId) -> String {
     match row {
         RowId::Effect { layer_id, effect } => serde_json::to_string(&("effect", layer_id, effect)),
         RowId::Path { layer_id, path } => serde_json::to_string(&("path", layer_id, path)),
+        RowId::Animator { layer_id, animator } => serde_json::to_string(&("animator", layer_id, animator)),
+        RowId::Text(id) => serde_json::to_string(&("text", id)),
+        RowId::Transform(id) => serde_json::to_string(&("transform", id)),
+        RowId::Section { layer_id, section } => serde_json::to_string(&("section", layer_id, section)),
         RowId::Layer(id) => serde_json::to_string(&("layer", id)),
         RowId::Property { layer_id, channel } => {
             serde_json::to_string(&("property", layer_id, channel))
@@ -93,6 +97,12 @@ pub fn parse_row(id: &str) -> Result<RowId, Error> {
     let parts: Vec<String> =
         serde_json::from_str(id).map_err(|_| Error::InvalidIntent("row id"))?;
     match parts.as_slice() {
+        [kind, layer, animator] if kind == "animator" && !layer.is_empty() && !animator.is_empty() =>
+            Ok(RowId::Animator { layer_id: layer.clone(), animator: animator.clone() }),
+        [kind, id] if kind == "text" && !id.is_empty() => Ok(RowId::Text(id.clone())),
+        [kind, id] if kind == "transform" && !id.is_empty() => Ok(RowId::Transform(id.clone())),
+        [kind, layer, section] if kind == "section" && !layer.is_empty() && !section.is_empty() =>
+            Ok(RowId::Section { layer_id: layer.clone(), section: section.clone() }),
         [kind, id] if kind == "layer" && !id.is_empty() => Ok(RowId::Layer(id.clone())),
         [kind, layer_id, channel]
             if kind == "property" && !layer_id.is_empty() && !channel.is_empty() =>
@@ -227,12 +237,35 @@ pub async fn dispatch(
             client.model.panel_blurred = !boolean(intent, "focused")?;
             Plan::default()
         }
+        "columns" => {
+            client.model.visible_columns = match intent.get("columns") {
+                Some(Value::Null) => None,
+                Some(Value::Array(ids)) => {
+                    let mut columns = Vec::new();
+                    for id in ids {
+                        let id = id.as_str().ok_or(Error::InvalidIntent("column"))?;
+                        if !matches!(id, "visibility" | "solo" | "lock" | "effects" | "motionBlur"
+                            | "threeD" | "parent" | "label" | "blendMode" | "matte" | "audio"
+                            | "shy" | "duration" | "inOut") {
+                            return Err(Error::InvalidIntent("column"));
+                        }
+                        if !columns.iter().any(|name| name == id) {
+                            columns.push(id.to_owned());
+                        }
+                    }
+                    Some(columns)
+                }
+                _ => return Err(Error::InvalidIntent("columns")),
+            };
+            Plan::default()
+        }
         "mode" => {
             client.model.mode = match string(intent, "mode")? {
                 "Layers" => TimelineMode::Layers,
                 "Tracks" => TimelineMode::Tracks,
                 _ => return Err(Error::InvalidIntent("mode")),
             };
+            client.model.rebuild_rows();
             Plan::default()
         }
         "view" => {
@@ -297,7 +330,7 @@ pub async fn dispatch(
                     .ok_or(Error::InvalidIntent("modifiers"))?,
             )?;
             let calls = match row {
-                RowId::Effect { .. } | RowId::Path { .. } => {
+                RowId::Animator { .. } | RowId::Text(_) | RowId::Transform(_) | RowId::Section { .. } | RowId::Effect { .. } | RowId::Path { .. } => {
                     return Err(Error::InvalidIntent("section row"));
                 }
                 RowId::Layer(id) => {
@@ -345,6 +378,38 @@ pub async fn dispatch(
             }
             Plan::default()
         }
+        "animatorDisclosure" => {
+            client.model.set_animator_open(string(intent, "layer")?, string(intent, "animator")?, boolean(intent, "open")?)?;
+            Plan::default()
+        }
+        "textDisclosure" => {
+            client.model.set_text_open(string(intent, "layer")?, boolean(intent, "open")?)?;
+            Plan::default()
+        }
+        "resetTransform" => {
+            let id = string(intent, "layer")?;
+            if client.model.row_position(&RowId::Transform(id.into())).is_none() {
+                return Err(ModelError::HiddenRow.into());
+            }
+            let layer = client.model.index.layer(id).ok_or(ModelError::UnknownId(id.into()))?;
+            if layer.effectively_locked {
+                return Err(ModelError::Locked(id.into()).into());
+            }
+            let commands = layer.channels().iter()
+                .filter(|c| crate::TimelineModel::basic_transform(&c.path) && layer.channel_available(&c.path))
+                .map(|c| pm_kernel::PropertyCommand::Reset {
+                    layer_id: id.into(), channel: c.path.clone(), default: None, time: context.time,
+                }.into()).collect();
+            Plan::edit(commands, client.model.index.revision)
+        }
+        "sectionDisclosure" => {
+            client.model.set_section_open(string(intent, "layer")?, string(intent, "section")?, boolean(intent, "open")?)?;
+            Plan::default()
+        }
+        "transformDisclosure" => {
+            client.model.set_transform_open(string(intent, "layer")?, boolean(intent, "open")?)?;
+            Plan::default()
+        }
         "disclosure" => {
             let id = layer_row(intent)?;
             let open = boolean(intent, "open")?;
@@ -384,6 +449,14 @@ pub async fn dispatch(
                 "shy" => client.model.switch(&id, LayerSwitch::Shy)?,
                 "threeD" => client.model.switch(&id, LayerSwitch::ThreeD)?,
                 "mute" | "audio" => client.model.mute(&id, context.time)?,
+                "effects" => client.model.toggle_effects(&id, context.time)?,
+                "matte" => {
+                    let source = match intent.get("source") {
+                        Some(Value::Null) => None,
+                        _ => Some(string(intent, "source")?.to_owned()),
+                    };
+                    client.model.set_matte_source(&id, source, context.time)?
+                }
                 "motionBlur" => client.model.toggle_motion_blur(&id, context.time)?,
                 "blendMode" => client.model.cycle_blend_mode(&id, context.time)?,
                 "labelColor" => client.model.cycle_label_color(&id)?,
@@ -745,6 +818,51 @@ pub fn project_window(
             let mut value;
             match &row.id {
                 RowId::Path { layer_id, path } => return path_heading(model, row, layer_id, path),
+                RowId::Animator { layer_id, animator } => {
+                    let layer = model.index.layer(layer_id).ok_or(ModelError::HiddenRow)?;
+                    let a = layer.text_animators().iter().find(|a|
+                        crate::snapshot::string(a.get("id")).as_ref() == Some(animator)).ok_or(ModelError::HiddenRow)?;
+                    let key = (layer_id.clone(), animator.clone());
+                    let duration = crate::snapshot::number(a.get("p").and_then(|p| p.get("duration")).and_then(|p| p.get("v")));
+                    value = json!({
+                        "id": row_id(&row.id), "depth": row.depth, "kind": "heading",
+                        "layer": layer_id, "label": crate::snapshot::string(a.get("name")).unwrap_or_else(|| "Animator".into()),
+                        "selected": false, "locked": layer.effectively_locked, "animator": animator,
+                        "animatorOpen": model.reveal.open_animators.contains(&key),
+                        "activeAnimator": model.reveal.active_animator.as_ref() == Some(&key),
+                        "duration": duration, "mode": crate::snapshot::string(a.get("mode")),
+                    });
+                }
+                RowId::Text(layer) => {
+                    value = json!({
+                        "id": row_id(&row.id), "depth": row.depth, "kind": "heading",
+                        "layer": layer, "label": "Text", "selected": false,
+                        "locked": model.index.layer(layer).is_some_and(|l| l.effectively_locked),
+                        "textOpen": model.reveal.open_text.contains(layer),
+                    });
+                }
+                RowId::Transform(layer) => {
+                    value = json!({
+                        "id": row_id(&row.id), "depth": row.depth, "kind": "heading",
+                        "layer": layer, "label": "Transform", "selected": false,
+                        "locked": model.index.layer(layer).is_some_and(|l| l.effectively_locked),
+                        "transformOpen": !model.reveal.folded_transforms.contains(layer),
+                    });
+                }
+                RowId::Section { layer_id, section } => {
+                    let layer = model.index.layer(layer_id).ok_or(ModelError::HiddenRow)?;
+                    let label = match section.split_once(':') {
+                        Some(("mask", id)) => layer.mask_name(id),
+                        Some((_, id)) => layer.effect_name(id),
+                        None => pm_surface::humanize(section),
+                    };
+                    value = json!({
+                        "id": row_id(&row.id), "depth": row.depth, "kind": "heading",
+                        "layer": layer_id, "label": label, "selected": false,
+                        "locked": layer.effectively_locked, "section": section,
+                        "sectionOpen": model.section_open(layer_id, section),
+                    });
+                }
                 RowId::Effect { layer_id, effect } => {
                     value = json!({ "id": row_id(&row.id), "depth": row.depth });
                     let layer = model
@@ -1146,7 +1264,7 @@ fn frame_facts(
     if model.chrome.hide_type_badges {
         frame["showTypeBadges"] = json!(false);
     }
-    if let Some(columns) = &model.chrome.columns {
+    if let Some(columns) = model.visible_columns.as_ref().or(model.chrome.columns.as_ref()) {
         frame["columns"] = json!(columns);
     }
     if model.chrome.show_column_headers {

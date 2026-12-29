@@ -204,8 +204,8 @@ pub fn catalog() -> &'static Value {
                 // Sound only, stills, a data rate or size limit, stems (w262).
                 let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
                 properties.insert("format".into(), serde_json::json!({
-                    "type":"string","enum":["mp4","prores","webm","wav","m4a","mp3","png","jpeg"],
-                    "description":"mp4 (default), prores or webm video; wav (24-bit 48 kHz) or m4a (AAC) sound only; png or jpeg: one still frame (at). mp3 is refused: no licence-clean encoder ships."
+                    "type":"string","enum":["mp4","prores","webm","wav","m4a","mp3","png","jpeg","png-sequence","gif"],
+                    "description":"mp4 (default), prores or webm video; wav (24-bit 48 kHz) or m4a (AAC) sound only; png or jpeg: one still frame (at); png-sequence: a folder of every frame; gif: an animation that loops (fps default 15, no sound). mp3 is refused: no licence-clean encoder ships."
                 }));
                 properties.insert("stems".into(), serde_json::json!({
                     "type":"boolean",
@@ -222,6 +222,16 @@ pub fn catalog() -> &'static Value {
                 properties.insert("at".into(), serde_json::json!({
                     "type":"number","minimum":0,
                     "description":"png/jpeg: the composition time of the still. Default the playhead."
+                }));
+                for (key, end) in [("start", "first"), ("end", "last")] {
+                    properties.insert(key.into(), serde_json::json!({
+                        "type":"number","minimum":0,
+                        "description":format!("Only a part: its {end} second (start and end together, instead of range).")
+                    }));
+                }
+                properties.insert("layers".into(), serde_json::json!({
+                    "type":"array","minItems":1,"maxItems":2000,"items":{"type":"string","minLength":1},
+                    "description":"Only these layers (ids), as they look and sound without the others; a group brings its own layers. With alpha (prores, png, png-sequence, gif) the background stays transparent."
                 }));
             }
             if tool["name"] == "export_captions" {

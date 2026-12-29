@@ -960,7 +960,7 @@ impl gpui::Render for ThreadsCaptureFrame {
                 .child(self.view.clone().cached(content))
                 .into_any_element()
         } else {
-            crate::builtins::fixed_body_view("agent", &self.view)
+            crate::builtins::fixed_body_view("agent", &self.view, false)
         };
         gpui::div()
             .size_full()

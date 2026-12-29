@@ -1234,6 +1234,109 @@ export function ViewerGizmo(
     target,
   );
 }
+export interface ViewerProps extends SurfaceProps {
+  /** "contain" (default) shows the whole composition; "cover" fills the slot
+   * and crops. */
+  fit?: "contain" | "cover";
+  /** Room left around the composition, in points (contain only). */
+  inset?: number;
+  /** The viewer's own handles, comments and extension overlays over the
+   * picture (default). False shows the picture alone. */
+  tools?: boolean;
+}
+/** The live composition, wherever a panel wants it: the engine draws it, with
+ * the same playback, quality, zoom and selection as the built-in viewer.
+ * The panel's background shows around it, and children draw over it.
+ * A window has one picture: the built-in viewer keeps it while it shows,
+ * otherwise the first `Viewer` has it. */
+export function Viewer({
+  fit = "contain",
+  inset = 0,
+  tools = true,
+  children,
+  style,
+  ...props
+}: ViewerProps) {
+  if (!Number.isFinite(inset) || inset < 0)
+    throw new RangeError(
+      "Viewer inset must be a finite number of points, 0 or more",
+    );
+  const fill = { position: "absolute", inset: "fill" } as const;
+  const surface = (id: string, label: string) =>
+    h("canvas", { id, key: id, surface: id, label, style: fill });
+  return h(
+    "div",
+    {
+      ...props,
+      style: {
+        position: "relative",
+        flexGrow: 1,
+        minHeight: 0,
+        overflow: "hidden",
+        ...style,
+      },
+    },
+    h("canvas", {
+      key: "viewer.picture",
+      surface: "viewer.picture",
+      label: "Composition",
+      metadata: { fit, inset, ...(tools ? {} : { tools }) },
+      style: { ...fill, borderRadius: style?.borderRadius },
+    }),
+    tools && [
+      surface("viewer.overlays", "Extension overlays"),
+      surface("viewer.gizmos", "Transform gizmos"),
+      surface("viewer.comments", "Comments"),
+    ],
+    children,
+  );
+}
+export interface PanelProps extends Omit<SurfaceProps, "id"> {
+  /** A panel of the editor: "timeline", "inspector" (Properties), "assets"
+   * (Project), "fxbrowser" (Effects), "agent", "mixer", "scopes"…, or an
+   * installed extension's id. */
+  id: string;
+  /** Its own header, with its title, buttons and menus, above it (default). */
+  header?: boolean;
+}
+/** One of Powermove's real panels inside the interface that has the window:
+ * the same timeline, Properties or Agent as in the docks, wherever and as
+ * large as `style` puts it. Each once per window. "viewer" is `Viewer`;
+ * Settings has a window of its own. */
+export function Panel({
+  id,
+  header = true,
+  style,
+  children,
+  ...props
+}: PanelProps) {
+  const place = {
+    position: "relative",
+    flexGrow: 1,
+    minWidth: 0,
+    minHeight: 0,
+    overflow: "hidden",
+    ...style,
+  } as const;
+  if (id === "viewer") return h(Viewer, { ...props, style: place }, children);
+  if (id.toLowerCase() === "settings")
+    throw new RangeError(
+      'Settings opens in its own window: run the command "settings"',
+    );
+  return h(
+    "div",
+    { ...props, id: `slot:${id}`, style: place },
+    h("canvas", {
+      id: `panel.slot:${id}`,
+      key: id,
+      surface: "panel.slot",
+      label: id,
+      metadata: { panel: id, header },
+      style: { position: "absolute", inset: "fill" },
+    }),
+    children,
+  );
+}
 export function ViewerOverlay(props: Common) {
   return kit("viewer-overlay", "div", { ...props, role: "group" });
 }

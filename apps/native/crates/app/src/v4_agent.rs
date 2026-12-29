@@ -48,7 +48,17 @@ fn is_draggable_node(view: &NodeView) -> bool {
             )
         )
 }
+/// A slider the extension draws itself, on a canvas or from plain boxes: a
+/// slider by its role, moved with the arrow keys.
+fn drawn_slider(view: &NodeView) -> bool {
+    view.component.is_none()
+        && view.events.key_down
+        && view.ax.as_ref().is_some_and(|ax| ax.role == Some(gpui::Role::Slider))
+}
 fn control_kind(view: &NodeView, node_type: Option<&str>) -> &'static str {
+    if drawn_slider(view) {
+        return "Slider";
+    }
     match view.component {
         Some(Component::Slider) => "Slider",
         Some(Component::NumberField) => "NumberInput",
@@ -183,24 +193,39 @@ impl SurfaceView {
             ),
         }
     }
-    /// What lies under a window point: the innermost recorded control, and
-    /// whether it (or a link around it) is protected, and whether it edits text.
-    pub fn agent_target(&self, at: Point<Pixels>) -> Option<Target> {
-        let targets = self.targets.borrow();
-        let (id, _) = targets
+    /// The innermost recorded control under a window point.
+    fn under(&self, at: Point<Pixels>) -> Option<(Id, gpui::Bounds<Pixels>)> {
+        self.targets
+            .borrow()
             .iter()
             .filter(|(id, b)| {
-                b.contains(&at)
-                    && self
-                        .prepared
-                        .node(**id)
-                        .is_some_and(|view| self.visible(view))
+                b.contains(&at) && self.prepared.node(**id).is_some_and(|view| self.visible(view))
             })
             .min_by(|(_, a), (_, b)| {
                 (f32::from(a.size.width) * f32::from(a.size.height))
                     .total_cmp(&(f32::from(b.size.width) * f32::from(b.size.height)))
-            })?;
-        let view = self.prepared.node(*id)?;
+            })
+            .map(|(id, bounds)| (*id, *bounds))
+    }
+    /// The control a comment at a window point is about: its id in the
+    /// panel, what it is called and where it is.
+    pub fn comment_target(&self, at: Point<Pixels>) -> Option<(Option<String>, String, gpui::Bounds<Pixels>)> {
+        let (id, bounds) = self.under(at)?;
+        let view = self.prepared.node(id)?;
+        let semantic = view.semantic.as_ref().map(|id| id.to_string());
+        Some((semantic, clip(self.label_of(view).trim(), 120), bounds))
+    }
+    /// Where the control with that id was last drawn.
+    pub fn control_bounds(&self, semantic: &str) -> Option<gpui::Bounds<Pixels>> {
+        let id = *self.prepared.semantics.get(semantic)?;
+        self.prepared.node(id).filter(|view| self.visible(view))?;
+        self.targets.borrow().get(&id).copied()
+    }
+    /// What lies under a window point: the innermost recorded control, and
+    /// whether it (or a link around it) is protected, and whether it edits text.
+    pub fn agent_target(&self, at: Point<Pixels>) -> Option<Target> {
+        let (id, _) = self.under(at)?;
+        let view = self.prepared.node(id)?;
         let node_type = self.node_type(view.id);
         let mut linked = false;
         let mut next = Some(view);
@@ -231,6 +256,7 @@ impl SurfaceView {
                 || view.binding.is_some()
                 || view.number.is_some()
                 || is_draggable_node(view)
+                || drawn_slider(view)
                 || matches!(self.node_type(view.id), Some("input" | "textarea"))
                 || matches!(
                     view.component,
@@ -342,6 +368,9 @@ impl SurfaceView {
     }
     fn control_actions(&self, view: &NodeView, node_type: Option<&str>) -> Vec<&'static str> {
         let mut actions = Vec::new();
+        if drawn_slider(view) {
+            return vec!["press"];
+        }
         match view.component {
             Some(Component::PopUpButton) => {
                 actions.push("select");
@@ -411,11 +440,10 @@ impl SurfaceView {
         }
         actions
     }
-    fn control(&self, view: &NodeView) -> Control {
-        let ax = view.ax.as_ref();
-        let node_type = self.node_type(view.id);
-        let disabled = view.disabled || ax.is_some_and(|ax| ax.disabled);
-        let label = ax
+    /// What a control is called.
+    fn label_of(&self, view: &NodeView) -> String {
+        view.ax
+            .as_ref()
             .and_then(|ax| ax.label.clone())
             .or_else(|| view.title.clone())
             .map(|s| s.to_string())
@@ -428,7 +456,13 @@ impl SurfaceView {
                 let mut out = String::new();
                 self.descendant_text(view.id, &mut out);
                 out
-            });
+            })
+    }
+    fn control(&self, view: &NodeView) -> Control {
+        let ax = view.ax.as_ref();
+        let node_type = self.node_type(view.id);
+        let disabled = view.disabled || ax.is_some_and(|ax| ax.disabled);
+        let label = self.label_of(view);
         let kind = control_kind(view, node_type);
         let draggable = is_draggable_node(view);
         let mut fact = json!({
@@ -485,6 +519,13 @@ impl SurfaceView {
             }
             if number.step.is_finite() && number.step > 0.0 {
                 fact["step"] = json!(number.step);
+            }
+        }
+        if drawn_slider(view) {
+            for (key, prop) in [("value", "aria-valuenow"), ("min", "aria-valuemin"), ("max", "aria-valuemax")] {
+                if let Some(number) = self.prop(view.id, prop).as_f64() {
+                    fact[key] = json!(number);
+                }
             }
         }
         if view.component == Some(Component::PopUpButton) {
@@ -628,6 +669,7 @@ impl SurfaceView {
                     component,
                     Some(Component::TextField | Component::NumberField | Component::PopUpButton)
                 ) && !matches!(node_type.as_deref(), Some("input" | "textarea"))
+                    && !drawn_slider(view)
                 {
                     return Err(
                         "Use click for buttons; key presses require a panel text or select field."
@@ -832,6 +874,16 @@ mod v4_agent_tests {
                         id: 6,
                         before: None,
                     },
+                    Op::Create { id: 7, r#type: "canvas".into() },
+                    Op::SetProps {
+                        id: 7,
+                        patch: props(json!({
+                            "id": "lid", "label": "Lid", "role": "slider",
+                            "aria-valuenow": 98.5, "aria-valuemin": 0, "aria-valuemax": 130
+                        })),
+                    },
+                    Op::SetListeners { id: 7, flags: listen("keydown") },
+                    Op::InsertBefore { parent: 0, id: 7, before: None },
                 ],
             })
             .unwrap();
@@ -873,13 +925,15 @@ mod v4_agent_tests {
                         .unwrap_err();
                     assert!(refused.contains("only when the person clicks"), "{refused}");
                 }
+                // A slider the extension drew itself moves with the arrows.
+                v.agent_act(7, &json!({ "action": "press", "key": "ArrowRight" }), window, cx).unwrap();
                 (reading, act_err)
             })
         });
 
         assert_eq!(reading.revision, 1);
         assert_eq!(reading.generation, 3);
-        assert_eq!(reading.controls.len(), 6);
+        assert_eq!(reading.controls.len(), 7);
         assert_eq!(reading.controls[0].fact["kind"], "Button");
         assert_eq!(reading.controls[0].fact["rect"]["width"], 80.0);
         assert_eq!(reading.controls[1].fact["kind"], "Slider");
@@ -889,6 +943,11 @@ mod v4_agent_tests {
         assert_eq!(reading.controls[3].fact["kind"], "ColourWell");
         assert_eq!(reading.controls[4].fact["kind"], "Draggable");
         assert_eq!(reading.controls[4].fact["dragItem"], "clip-1");
+
+        let lid = &reading.controls[6].fact;
+        assert_eq!((&lid["kind"], &lid["label"]), (&json!("Slider"), &json!("Lid")));
+        assert_eq!((&lid["value"], &lid["min"], &lid["max"]), (&json!(98.5), &json!(0.), &json!(130.)));
+        assert_eq!(lid["actions"], json!(["press"]));
 
         assert!(act_err.contains("STALE"));
         assert!(act_err.contains("currentRevision=1"));

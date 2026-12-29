@@ -73,6 +73,15 @@ pub fn well_edge(t: &Tokens) -> Vec<BoxShadow> {
         vec![edge]
     }
 }
+/// The groove between ruled rows: shade along a row's foot and light along
+/// the next one's top, both inside the row, so nothing moves for them.
+pub fn row_groove(t: &Tokens) -> Vec<BoxShadow> {
+    let (light, shade) = if t.scheme == pm_design::Scheme::Dark { (0.045, 0.36) } else { (0.9, 0.08) };
+    vec![
+        shadow(ink(0xffffff, light), t.metrics.border, 0., 0., true),
+        shadow(ink(0x000000, shade), -t.metrics.border, 0., 0., true),
+    ]
+}
 /// The edge of the well that is being typed in.
 pub fn editing_edge(t: &Tokens) -> Vec<BoxShadow> {
     vec![BoxShadow {

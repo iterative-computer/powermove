@@ -8,6 +8,10 @@
 //! (`comment_recording`). Threads are the document's
 //! (`pm_kernel::CommentCommand`), so they save, sync and undo with it, and
 //! agents read and resolve them through `pm.comments`.
+//!
+//! The same surface, over the whole window in a layer of its own
+//! (`comment_layer`), takes comments on the interface: pinned to a panel and
+//! the control under them instead of the picture.
 use crate::comment_attach::{self, Folder, PEN, PEN_WIDTH};
 use crate::comment_recording::{self as film, Recorder, Shot, View};
 use crate::gizmo::{Host, Still, Tool, ViewFrame};
@@ -15,7 +19,8 @@ use crate::platform::{AttachmentPaste, PastedMedia};
 use gpui::{prelude::*, *};
 use pm_design::{Elevation, Text, Tokens};
 use pm_kernel::{
-    Call, Caller, CommentAuthor, CommentCommand, CommentFile, KernelHandle, NewComment, Published,
+    Call, Caller, CommentAuthor, CommentCommand, CommentFile, CommentPlace, KernelHandle, NewComment,
+    Published,
     Reply, Request, WriteBody,
 };
 use pm_shell::kit::{Kit, Recipes, ink};
@@ -77,6 +82,64 @@ pub(crate) struct Thread {
     /// What was drawn, moved with `area`.
     pub ink: Vec<Stroke>,
     pub files: Vec<CommentFile>,
+    /// Where in the interface it is: `area` and `ink` are then in points from
+    /// the panel's top left until the panel is found on screen.
+    pub place: Option<CommentPlace>,
+}
+impl Thread {
+    /// Moved to where its place is now.
+    fn at(mut self, area: [f64; 4]) -> Self {
+        let (dx, dy) = (area[0] - self.area[0], area[1] - self.area[1]);
+        for point in self.ink.iter_mut().flatten() {
+            *point = [point[0] + dx, point[1] + dy];
+        }
+        self.area = area;
+        self
+    }
+}
+
+/// The place a thread on the interface is at.
+fn place_of(node: &pm_model::Node) -> Option<CommentPlace> {
+    let on = node.get("interface")?;
+    let area = numbers(on.get("box"), 4)?;
+    let size = numbers(on.get("size"), 2)?;
+    Some(CommentPlace {
+        panel: string(on, "panel")?,
+        panel_name: string(on, "name").unwrap_or_default(),
+        control: string(on, "control"),
+        control_name: string(on, "label"),
+        area: [area[0], area[1], area[2], area[3]],
+        size: [size[0], size[1]],
+    })
+}
+/// What a comment on the interface is about: `Timeline · Add Keyframe`.
+fn place_name(place: &CommentPlace) -> String {
+    match &place.control_name {
+        Some(control) => format!("{} · {control}", place.panel_name),
+        None => place.panel_name.clone(),
+    }
+}
+/// Where `place` is in its panel, now at `panel` (window points): as far
+/// from the nearer edges as it was.
+pub(crate) fn kept_place(place: &CommentPlace, panel: [f64; 4]) -> [f64; 4] {
+    let axis = |at: f64, length: f64, was: f64, now: f64| {
+        let near = at + length / 2. <= was / 2.;
+        (if near { at } else { at + now - was }).clamp(0., (now - length).max(0.))
+    };
+    let [x, y, w, h] = place.area;
+    [
+        panel[0] + axis(x, w, place.size[0], panel[2]),
+        panel[1] + axis(y, h, place.size[1], panel[3]),
+        w,
+        h,
+    ]
+}
+
+/// Whose comments a surface shows and takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Scope {
+    Picture,
+    Interface,
 }
 
 fn millis() -> f64 {
@@ -101,6 +164,62 @@ fn array(node: Option<&pm_model::Node>) -> &[pm_model::Node] {
         Some(pm_model::NodeKind::Array(items)) => items.as_slice(),
         _ => &[],
     }
+}
+
+/// The interface's threads, each at its place in its panel.
+pub(crate) fn read_interface(p: &Published) -> Vec<Thread> {
+    let Some(root) = p.snapshot.root() else { return vec![] };
+    array(root.get("comments"))
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let place = place_of(t)?;
+            let area = place.area;
+            Some(Thread { place: Some(place), ..thread(t, i, area, [0.; 2])? })
+        })
+        .collect()
+}
+/// What a stored thread says, wherever it is: `area`, and its drawing moved
+/// by `by`.
+fn thread(t: &pm_model::Node, i: usize, area: [f64; 4], by: [f64; 2]) -> Option<Thread> {
+    Some(Thread {
+        id: string(t, "id")?,
+        number: i + 1,
+        resolved: string(t, "status").as_deref() == Some("resolved"),
+        time: number(t, "t"),
+        layer: None,
+        layer_name: None,
+        area,
+        messages: array(t.get("messages"))
+            .iter()
+            .map(|m| Message {
+                agent: string(m, "author").as_deref() == Some("agent"),
+                name: string(m, "name").unwrap_or_default(),
+                text: string(m, "text").unwrap_or_default(),
+                at: number(m, "at"),
+            })
+            .collect(),
+        ink: array(t.get("ink"))
+            .iter()
+            .filter_map(|s| {
+                let flat = s.to_value();
+                let flat: Vec<f64> = flat.as_array()?.iter().filter_map(pm_model::Value::as_f64).collect();
+                Some(flat.chunks_exact(2).map(|p| [p[0] + by[0], p[1] + by[1]]).collect())
+            })
+            .collect(),
+        files: array(t.get("files"))
+            .iter()
+            .filter_map(|f| {
+                Some(CommentFile {
+                    name: string(f, "name")?,
+                    mime: string(f, "type").unwrap_or_default(),
+                    path: string(f, "path")?,
+                    note: string(f, "note"),
+                })
+            })
+            .collect(),
+        place: None,
+    })
 }
 
 /// The open composition's threads, each area moved with the layer it was
@@ -139,45 +258,8 @@ pub(crate) fn read(p: &Published, time: f64) -> Vec<Thread> {
                     .find(|l| string(l, "id").as_deref() == Some(id))
                     .and_then(|l| string(l, "name"))
             });
-            Some(Thread {
-                id: string(t, "id")?,
-                number: i + 1,
-                resolved: string(t, "status").as_deref() == Some("resolved"),
-                time: number(t, "t"),
-                layer,
-                layer_name,
-                area,
-                messages: array(t.get("messages"))
-                    .iter()
-                    .map(|m| Message {
-                        agent: string(m, "author").as_deref() == Some("agent"),
-                        name: string(m, "name").unwrap_or_default(),
-                        text: string(m, "text").unwrap_or_default(),
-                        at: number(m, "at"),
-                    })
-                    .collect(),
-                ink: array(t.get("ink"))
-                    .iter()
-                    .filter_map(|s| {
-                        let flat = s.to_value();
-                        let flat: Vec<f64> =
-                            flat.as_array()?.iter().filter_map(pm_model::Value::as_f64).collect();
-                        let (dx, dy) = (area[0] - marked[0], area[1] - marked[1]);
-                        Some(flat.chunks_exact(2).map(|p| [p[0] + dx, p[1] + dy]).collect())
-                    })
-                    .collect(),
-                files: array(t.get("files"))
-                    .iter()
-                    .filter_map(|f| {
-                        Some(CommentFile {
-                            name: string(f, "name")?,
-                            mime: string(f, "type").unwrap_or_default(),
-                            path: string(f, "path")?,
-                            note: string(f, "note"),
-                        })
-                    })
-                    .collect(),
-            })
+            let by = [area[0] - marked[0], area[1] - marked[1]];
+            Some(Thread { layer, layer_name, ..thread(t, i, area, by)? })
         })
         .collect()
 }
@@ -352,6 +434,8 @@ struct Draft {
     take: Option<(CommentFile, f64)>,
     still: Option<Still>,
     folder: Option<Arc<Folder>>,
+    /// On the interface: where. `area` and `ink` are window points.
+    place: Option<CommentPlace>,
 }
 impl Draft {
     /// It holds something a stray click must not lose.
@@ -391,13 +475,15 @@ struct Pressed {
     drawing: bool,
 }
 /// Where `bounds` (window points) of `window` is on screen, for the camera.
-fn shot_of(window: &objc2_app_kit::NSWindow, bounds: Bounds<Pixels>) -> Option<Shot> {
+/// The comments' own layer is filmed with the window under it.
+fn shot_of(window: &objc2_app_kit::NSWindow, bounds: Bounds<Pixels>, scope: Scope) -> Option<Shot> {
+    let under = (scope == Scope::Interface).then(|| window.parentWindow()).flatten();
     let mtm = objc2::MainThreadMarker::new()?;
     // Global top-left points: AppKit counts up from the first screen's foot.
     let top = objc2_app_kit::NSScreen::screens(mtm).firstObject()?.frame().size.height;
     let frame = window.frame();
     Some(Shot {
-        window: u32::try_from(window.windowNumber()).ok()?,
+        window: u32::try_from(under.as_ref().map_or(window.windowNumber(), |w| w.windowNumber())).ok()?,
         area: pm_shell::window_capture::Area {
             x: (frame.origin.x + f64::from(f32::from(bounds.origin.x))).round(),
             y: (top - frame.origin.y - frame.size.height + f64::from(f32::from(bounds.origin.y))).round(),
@@ -414,6 +500,7 @@ enum Target {
 }
 
 pub struct CommentsSurface {
+    scope: Scope,
     kernel: KernelHandle,
     project: String,
     tokens: Tokens,
@@ -448,6 +535,7 @@ pub struct CommentsSurface {
 impl CommentsSurface {
     pub fn new(kernel: KernelHandle, project: String, tokens: Tokens, host: Rc<dyn Host>) -> Self {
         Self {
+            scope: Scope::Picture,
             kernel,
             project,
             tokens,
@@ -469,6 +557,67 @@ impl CommentsSurface {
             asking: false,
             reading: false,
             again: false,
+        }
+    }
+    /// The interface's comments, over the whole window.
+    pub fn over_interface(mut self) -> Self {
+        self.scope = Scope::Interface;
+        self
+    }
+    pub(crate) fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<Self>) {
+        if self.tokens != tokens {
+            self.tokens = tokens;
+            cx.notify();
+        }
+    }
+    /// It holds a card, a recording or a question: its layer stays, and takes
+    /// the pointer unless the person is recording what they do.
+    pub(crate) fn engaged(&self) -> bool {
+        self.draft.is_some() || self.open.is_some() || self.film.is_some() || self.busy.is_some()
+    }
+    /// The person works in the window under the layer.
+    pub(crate) fn lets_through(&self) -> bool {
+        !self.engaged() || self.film.is_some()
+    }
+    /// What is being written here would be lost to another comment.
+    pub(crate) fn writing(&self, cx: &App) -> bool {
+        self.film.is_some()
+            || self.busy.is_some()
+            || self.draft.as_ref().is_some_and(Draft::worked)
+            || self.typed(cx)
+    }
+    pub(crate) fn unfinished(&self, cx: &mut Context<Self>) {
+        self.host.report(UNFINISHED.into(), cx);
+    }
+    /// The layer went: its field was that window's.
+    pub(crate) fn layer_closed(&mut self) {
+        self.field = None;
+        self.carded = false;
+        self.marking = None;
+    }
+    /// The interface's thread pinned at `at` (window points).
+    pub(crate) fn pin_at(&self, at: [f64; 2], cx: &App) -> Option<String> {
+        let size = f64::from(PIN);
+        self.visible(cx)
+            .into_iter()
+            .rev()
+            .find(|t| {
+                let [x, y, ..] = t.area;
+                (x..x + size).contains(&at[0]) && (pin_top(y)..pin_top(y) + size).contains(&at[1])
+            })
+            .map(|t| t.id)
+    }
+    /// The composition's pixels in window points: for the interface they are
+    /// the window's own points.
+    fn frame(&self, cx: &App) -> Option<ViewFrame> {
+        let bounds = self.bounds.get();
+        match self.scope {
+            Scope::Picture => self.host.frame(bounds, cx),
+            Scope::Interface => Some(ViewFrame {
+                origin: bounds.origin,
+                scale: 1.,
+                size: [f64::from(f32::from(bounds.size.width)), f64::from(f32::from(bounds.size.height))],
+            }),
         }
     }
     fn motion(&mut self) -> &mut Motion<u64> {
@@ -497,16 +646,23 @@ impl CommentsSurface {
         }
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok((published, time)) = this.update(cx, |s, cx| {
+                let Ok((published, time, scope)) = this.update(cx, |s, cx| {
                     s.again = false;
                     s.hold_still(cx);
-                    (s.kernel.published(&s.project), s.host.time(cx))
+                    (s.kernel.published(&s.project), s.host.time(cx), s.scope)
                 }) else {
                     return;
                 };
                 let threads = match published {
                     Some(p) if p.snapshot.root().is_some_and(|r| r.get("comments").is_some()) => {
-                        cx.background_executor().spawn(async move { read(&p, time) }).await
+                        cx.background_executor()
+                            .spawn(async move {
+                                match scope {
+                                    Scope::Picture => read(&p, time),
+                                    Scope::Interface => read_interface(&p),
+                                }
+                            })
+                            .await
                     }
                     _ => vec![],
                 };
@@ -528,7 +684,9 @@ impl CommentsSurface {
             match self.threads.iter().find(|t| &t.id == open) {
                 Some(thread) if std::mem::take(&mut self.seek) => {
                     let time = thread.time;
-                    self.host.vector_seek(time, cx);
+                    if self.scope == Scope::Picture {
+                        self.host.vector_seek(time, cx);
+                    }
                 }
                 Some(_) => {}
                 // Asked for before its composition is open: it is coming.
@@ -588,26 +746,42 @@ impl CommentsSurface {
     /// The Comment tool marked `area` (its size zero for a click): the card
     /// opens beside it. A comment already being written moves there.
     pub fn begin(&mut self, area: [f64; 4], cx: &mut Context<Self>) {
+        self.begin_at(area, None, cx);
+    }
+    /// `native`: AppKit's own control there, by its name and bounds.
+    pub(crate) fn begin_at(
+        &mut self,
+        mut area: [f64; 4],
+        native: Option<(String, [f64; 4])>,
+        cx: &mut Context<Self>,
+    ) {
         if self.open.is_some() && self.typed(cx) {
             self.host.report(UNFINISHED.into(), cx);
             return;
         }
         self.open = None;
+        let mut place = None;
+        if self.scope == Scope::Interface {
+            let Some((at, marked)) = self.host.place_at(area, native, cx) else { return };
+            (place, area) = (Some(at), marked);
+        }
+        self.marking = None;
         let (time, comp) = (self.host.time(cx), self.open_comp());
+        let size = self.frame(cx).map_or([0.; 2], |f| f.size);
         if let Some(draft) = &mut self.draft {
             draft.area = area;
+            draft.place = place;
             if draft.comp != comp {
                 // Marked in another composition: what was drawn on the first
                 // one's frame goes with it.
                 draft.comp = comp;
-                draft.size = self.host.frame(self.bounds.get(), cx).map_or([0.; 2], |f| f.size);
+                draft.size = size;
                 draft.ink.clear();
                 draft.still = None;
             }
             self.move_to(time);
         } else {
             let id = pm_kernel::new_id("comment");
-            let size = self.host.frame(self.bounds.get(), cx).map_or([0.; 2], |f| f.size);
             self.draft = Some(Draft {
                 folder: self.host.comment_folder(&id, cx).map(Folder::new),
                 id,
@@ -619,6 +793,7 @@ impl CommentsSurface {
                 files: vec![],
                 take: None,
                 still: None,
+                place,
             });
         }
         self.host.pause(cx);
@@ -631,7 +806,8 @@ impl CommentsSurface {
     /// The comment is about another moment now: what was drawn on the frame
     /// it had goes with that frame.
     fn move_to(&mut self, time: f64) {
-        if let Some(draft) = &mut self.draft
+        if self.scope == Scope::Picture
+            && let Some(draft) = &mut self.draft
             && (draft.time - time).abs() > 1e-3
         {
             draft.time = time;
@@ -644,7 +820,7 @@ impl CommentsSurface {
     }
     /// The comment being written is about the composition on screen.
     fn draft_here(&self) -> bool {
-        self.draft.as_ref().is_some_and(|d| d.comp == self.open_comp())
+        self.draft.as_ref().is_some_and(|d| d.place.is_some() || d.comp == self.open_comp())
     }
     /// Keeps the frame the comment is about, once the viewer has settled on
     /// it.
@@ -653,6 +829,12 @@ impl CommentsSurface {
             return;
         }
         if let Some(draft) = &mut self.draft
+            && draft.still.is_none()
+            && draft.place.is_some()
+        {
+            // As they saw it when they marked it.
+            draft.still = self.host.window_still(cx);
+        } else if let Some(draft) = &mut self.draft
             && draft.still.is_none()
             && (self.host.time(cx) - draft.time).abs() < 0.02
         {
@@ -766,7 +948,7 @@ impl CommentsSurface {
                 s.busy = None;
                 cx.notify();
                 let started = allowed.and_then(|()| {
-                    let shot = shot_of(&native, s.bounds.get()).ok_or("The viewer isn’t on screen.")?;
+                    let shot = shot_of(&native, s.bounds.get(), s.scope).ok_or("The viewer isn’t on screen.")?;
                     Recorder::start(ffmpeg, shot)
                 });
                 match started {
@@ -811,7 +993,7 @@ impl CommentsSurface {
     /// A recording's tick; false once it is over.
     fn follow(&mut self, cx: &mut Context<Self>) -> bool {
         let (bounds, position) = (self.bounds.get(), self.host.time(cx));
-        let frame = self.host.frame(bounds, cx);
+        let (frame, scope) = (self.frame(cx), self.scope);
         let Some(film) = &mut self.film else { return false };
         if (position - film.position).abs() > 0.025 {
             film.position = position;
@@ -830,7 +1012,7 @@ impl CommentsSurface {
                 f64::from(f32::from(middle.y)) / shown[1].max(1.),
             ];
         }
-        let shot = film.window.as_ref().and_then(|w| shot_of(w, bounds));
+        let shot = film.window.as_ref().and_then(|w| shot_of(w, bounds, scope));
         let running = film.recorder.tick(shot, View { position, zoom, center });
         if !running {
             self.finish_recording(cx);
@@ -845,15 +1027,17 @@ impl CommentsSurface {
         cx.notify();
         let Some(draft) = &self.draft else { return };
         let Some(folder) = draft.folder.clone() else { return };
-        let (id, time) = (draft.id.clone(), draft.time);
+        let (id, time, scope) = (draft.id.clone(), draft.time, self.scope);
         let write = film.recorder.finish(folder.path.join(RECORDING));
         self.busy = Some("Saving the recording…");
         pm_shell::typing::expect();
         cx.spawn(async move |this, cx| {
             // Back to the moment the comment is about.
             let _ = this.update(cx, |s, cx| {
-                s.host.pause(cx);
-                s.host.vector_seek(time, cx);
+                if scope == Scope::Picture {
+                    s.host.pause(cx);
+                    s.host.vector_seek(time, cx);
+                }
             });
             let taken = cx.background_executor().spawn(async move { write() }).await;
             let _ = this.update(cx, |s, cx| {
@@ -864,12 +1048,19 @@ impl CommentsSurface {
                             name: RECORDING.into(),
                             mime: "video/mp4".into(),
                             path: take.path.to_string_lossy().into_owned(),
-                            note: Some(format!(
-                                "This recording combines the person’s microphone, the viewer as they \
-                                 scrubbed it, their pointer and what they drew. View cues show zoom and normalized \
-                                 center from top left. Recording seconds → project seconds: {}",
-                                take.cues
-                            )),
+                            note: Some(match scope {
+                                Scope::Picture => format!(
+                                    "This recording combines the person’s microphone, the viewer as they \
+                                     scrubbed it, their pointer and what they drew. View cues show zoom and normalized \
+                                     center from top left. Recording seconds → project seconds: {}",
+                                    take.cues
+                                ),
+                                Scope::Interface => format!(
+                                    "This recording combines the person’s microphone, Powermove’s whole window \
+                                     as they used it and their pointer. Recording seconds → project seconds: {}",
+                                    take.cues
+                                ),
+                            }),
                         };
                         draft.take = Some((file, take.seconds));
                     }
@@ -979,7 +1170,7 @@ impl CommentsSurface {
 
     /// Where `at` (window points) is on the picture, kept on it.
     fn on_picture(&self, at: Point<Pixels>, cx: &App) -> Option<([f64; 2], f64)> {
-        let ViewFrame { origin, scale, size } = self.host.frame(self.bounds.get(), cx)?;
+        let ViewFrame { origin, scale, size } = self.frame(cx)?;
         let to = |at: Pixels, from: Pixels, most: f64| {
             (f64::from(f32::from(at - from)) / scale).clamp(0., most.max(0.))
         };
@@ -1077,12 +1268,22 @@ impl CommentsSurface {
             let (kept, words, accent) = (draft.clone(), text.clone(), self.tokens.colors.accent);
             self.write(
                 move |p| {
-                    let (layer, anchor) = if p.snapshot.open_comp() == draft.comp {
+                    let (layer, anchor) = if draft.place.is_none() && p.snapshot.open_comp() == draft.comp {
                         pinned_to(p, draft.area, draft.time)
                     } else {
                         (None, None)
                     };
-                    let still = if draft.ink.is_empty() { None } else { frame_of(&draft, accent) };
+                    // The picture can be looked at again; the window can't.
+                    let still =
+                        if draft.ink.is_empty() && draft.place.is_none() { None } else { frame_of(&draft, accent) };
+                    // Its drawing is kept from the panel's corner, as its place is.
+                    let ink = match &draft.place {
+                        Some(place) => {
+                            let by = [draft.area[0] - place.area[0], draft.area[1] - place.area[1]];
+                            draft.ink.iter().map(|s| s.iter().map(|p| [p[0] - by[0], p[1] - by[1]]).collect()).collect()
+                        }
+                        None => draft.ink,
+                    };
                     let mut files = draft.files;
                     files.extend(draft.take.map(|(file, _)| file));
                     if let Some(still) = still {
@@ -1102,10 +1303,11 @@ impl CommentsSurface {
                         area: draft.area,
                         layer,
                         anchor,
+                        place: draft.place,
                         text,
                         author: CommentAuthor::person(),
                         at: millis(),
-                        ink: draft.ink,
+                        ink,
                         files,
                     }));
                     (command, folder)
@@ -1203,8 +1405,21 @@ impl CommentsSurface {
     }
 
     /// The threads on screen now.
-    fn visible(&self, cx: &App) -> Vec<&Thread> {
+    fn visible(&self, cx: &App) -> Vec<Thread> {
         let (tool, time) = (self.host.tool(cx), self.host.time(cx));
+        if self.scope == Scope::Interface {
+            return self
+                .threads
+                .iter()
+                .filter(|t| {
+                    self.open.as_ref() == Some(&t.id) || self.shown && !t.resolved && tool == Tool::Comment
+                })
+                .filter_map(|t| {
+                    let area = self.host.placed(t.place.as_ref()?, cx)?;
+                    Some(t.clone().at(area))
+                })
+                .collect();
+        }
         self.threads
             .iter()
             .filter(|t| {
@@ -1213,6 +1428,7 @@ impl CommentsSurface {
                         && !t.resolved
                         && (tool == Tool::Comment || (t.time - time).abs() <= NEAR)
             })
+            .cloned()
             .collect()
     }
     /// The card's field, made anew when what it writes changes.
@@ -1325,7 +1541,7 @@ impl CommentsSurface {
             .absolute()
             // The square corner points at the marked place.
             .left(px(at[0]))
-            .top(px(at[1] - PIN))
+            .top(px(pin_top(f64::from(at[1])) as f32))
             .size(px(PIN))
             .occlude()
             .rounded_tl(r)
@@ -1611,6 +1827,15 @@ impl CommentsSurface {
         let t = self.tokens.clone();
         let kit = Kit::new(&t, &self.motion, Self::motion, window, cx);
         let thread = self.open.as_ref().and_then(|id| self.threads.iter().find(|t| &t.id == id)).cloned();
+        // Its panel may be closed: then the card stands in the middle.
+        let thread = thread.map(|thread| match &thread.place {
+            Some(place) => {
+                let middle = [f64::from(view[0] - CARD) / 2., f64::from(view[1]) / 3., 0., 0.];
+                let area = self.host.placed(place, cx).unwrap_or(middle);
+                thread.at(area)
+            }
+            None => thread,
+        });
         let area = self.draft.as_ref().map(|d| d.area).or(thread.as_ref().map(|t| t.area))?;
         let (left, top, bottom) = beside(frame(area), view, t.space.sm);
         // From its edge to the far side of the viewer, less the gap.
@@ -1618,9 +1843,10 @@ impl CommentsSurface {
         let body = match (&self.draft, thread) {
             (Some(_), _) => self.composer(Target::New, &kit, window, cx).into_any_element(),
             (None, Some(thread)) => {
-                let place = match &thread.layer_name {
-                    Some(name) => format!("{} · {name}", moment(thread.time)),
-                    None => moment(thread.time),
+                let place = match (&thread.place, &thread.layer_name) {
+                    (Some(place), _) => place_name(place),
+                    (None, Some(name)) => format!("{} · {name}", moment(thread.time)),
+                    (None, None) => moment(thread.time),
                 };
                 let (mark, unmark, delete) = (thread.id.clone(), thread.id.clone(), thread.id.clone());
                 let head = div()
@@ -1718,6 +1944,11 @@ impl CommentsSurface {
     }
 }
 
+/// Where a pin whose corner points at `y` starts: at the top of the window it
+/// hangs below its place rather than out of sight.
+fn pin_top(y: f64) -> f64 {
+    if y < f64::from(PIN) { y } else { y - f64::from(PIN) }
+}
 /// The annotated frame's name among a comment's files.
 const FRAME: &str = "Annotated frame.png";
 /// And the recording's.
@@ -1777,16 +2008,17 @@ impl Render for CommentsSurface {
         .absolute()
         .inset_0();
         let root = div()
-            .id("viewer-comments")
+            .id(if self.scope == Scope::Picture { "viewer-comments" } else { "interface-comments" })
             .size_full()
             .relative()
             .overflow_hidden()
             .font_family(pm_design::TEXT_FONT)
             .child(place);
         let bounds = self.bounds.get();
-        let frame = self.host.frame(bounds, cx).filter(|_| {
-            (self.film.is_some() || !self.host.playing(cx))
-                && !self.host.free_view(cx)
+        let interface = self.scope == Scope::Interface;
+        let frame = self.frame(cx).filter(|_| {
+            (interface
+                || (self.film.is_some() || !self.host.playing(cx)) && !self.host.free_view(cx))
                 && bounds.size.width > px(0.)
         });
         let Some(ViewFrame { origin, scale, .. }) = frame else {
@@ -1804,24 +2036,25 @@ impl Render for CommentsSurface {
         let (time, commenting) = (self.host.time(cx), self.host.tool(cx) == Tool::Comment);
         let filming = self.film.is_some();
         let mut threads: Vec<Thread> =
-            if filming { vec![] } else { self.visible(cx).into_iter().cloned().collect() };
+            if filming { vec![] } else { self.visible(cx) };
         // The open one over the others.
         threads.sort_by_key(|t| self.open.as_ref() == Some(&t.id));
         let mut layers = vec![];
         for t in &threads {
             let (area, open) = (to(t.area), self.open.as_ref() == Some(&t.id));
-            if t.area[2] > 0. && t.area[3] > 0. && (open || commenting && (t.time - time).abs() <= NEAR) {
+            let now = !interface && commenting && (t.time - time).abs() <= NEAR;
+            if t.area[2] > 0. && t.area[3] > 0. && (open || now) {
                 layers.push(self.outline(area, open));
             }
         }
         for t in &threads {
             let [x, y, ..] = to(t.area);
-            layers.push(self.pin(t, [x, y], (t.time - time).abs() > NEAR, cx));
+            layers.push(self.pin(t, [x, y], !interface && (t.time - time).abs() > NEAR, cx));
         }
         // The picture is the paper while a comment is written: over the other
         // pins, under the card.
         let here = self.draft_here();
-        if here {
+        if here && !(interface && filming) {
             layers.push(
                 div()
                     .id("comment-paper")
@@ -1843,14 +2076,14 @@ impl Render for CommentsSurface {
                     .into_any_element(),
             );
         }
-        let near = |at: f64| (at - time).abs() < 0.02;
+        let near = |at: f64| interface || (at - time).abs() < 0.02;
         let mut ink: Vec<&Stroke> = match (&self.film, &self.draft) {
             (Some(film), _) => film.ink.iter().collect(),
             (None, Some(draft)) if here && near(draft.time) => draft.ink.iter().collect(),
             (None, Some(_)) => vec![],
             (None, None) => threads
                 .iter()
-                .filter(|t| self.open.as_ref() == Some(&t.id) && (t.time - time).abs() <= NEAR)
+                .filter(|t| self.open.as_ref() == Some(&t.id) && (interface || (t.time - time).abs() <= NEAR))
                 .flat_map(|t| &t.ink)
                 .collect(),
         };
@@ -1920,7 +2153,26 @@ impl Render for CommentsSurface {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's own `test` would come with it.
-    use super::{PastedMedia, ago, beside, bring, moment, timecode};
+    use super::{PastedMedia, ago, beside, bring, kept_place, moment, pin_top, timecode};
+
+    #[test]
+    fn a_comment_on_the_interface_stays_by_the_edge_it_was_nearer() {
+        let place = |x: f64, y: f64| pm_kernel::CommentPlace {
+            panel: "timeline".into(),
+            panel_name: "Timeline".into(),
+            control: None,
+            control_name: None,
+            area: [x, y, 20., 20.],
+            size: [400., 200.],
+        };
+        // The panel grew by 100 and 50, and moved.
+        let now = [10., 30., 500., 250.];
+        assert_eq!(kept_place(&place(8., 4.), now), [18., 34., 20., 20.]);
+        assert_eq!(kept_place(&place(370., 170.), now), [480., 250., 20., 20.]);
+        // Smaller than the place: still in it.
+        assert_eq!(kept_place(&place(370., 4.), [0., 0., 10., 10.]), [0., 0., 20., 20.]);
+        assert_eq!([4., 100.].map(pin_top), [4., 76.]);
+    }
 
     #[test]
     fn a_card_stays_in_the_viewer_beside_what_it_is_about() {

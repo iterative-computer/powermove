@@ -316,8 +316,8 @@ fn easing_library_actions_share_service_validation_and_never_drop_prior_versions
     assert_eq!(destination["presets"][0]["color"], "#aabbcc");
 }
 
-/// v1–3's `showLayerNumbers` (and v4 `timeline.chrome`): numbers show until
-/// the workspace says false, and come back when the extension leaves.
+/// v1–3's `showLayerNumbers` (and v4 `timeline.chrome`): numbers show once
+/// the workspace says true, and go again when the extension leaves.
 #[test]
 fn layer_numbers_follow_the_workspace_chrome() {
     let actor = actor();
@@ -345,19 +345,19 @@ fn layer_numbers_follow_the_workspace_chrome() {
             thread::sleep(Duration::from_millis(2));
         }
     };
-    numbered(&panels, true);
-    let graph = graph_of(
-        "export function activate({ timeline }) { timeline.chrome({ showLayerNumbers: false }); }
-        export const view = () => jsx('text', { children: 'Numbers off' });",
-    );
-    finish(panels.mount_extension("numbers-off", &graph, None).unwrap());
-    chrome_when(&actor, Some(&panels), |c| c["timeline"]["showLayerNumbers"] == false);
-    republish(&panels);
     numbered(&panels, false);
-    panels.unmount_extension("numbers-off");
+    let graph = graph_of(
+        "export function activate({ timeline }) { timeline.chrome({ showLayerNumbers: true }); }
+        export const view = () => jsx('text', { children: 'Numbers on' });",
+    );
+    finish(panels.mount_extension("numbers-on", &graph, None).unwrap());
+    chrome_when(&actor, Some(&panels), |c| c["timeline"]["showLayerNumbers"] == true);
+    republish(&panels);
+    numbered(&panels, true);
+    panels.unmount_extension("numbers-on");
     chrome_when(&actor, Some(&panels), |c| c["timeline"].get("showLayerNumbers").is_none());
     republish(&panels);
-    numbered(&panels, true);
+    numbered(&panels, false);
     panels.close();
     actor.shutdown();
 }
@@ -418,6 +418,30 @@ fn a_canvas_a_mode_behind_never_undoes_the_mode_chosen() {
         published().ui_state.timeline.get("mode").and_then(pm_model::Value::as_str),
         Some("tracks")
     );
+    panels.close();
+    actor.shutdown();
+}
+
+#[test]
+fn compact_timeline_columns_follow_the_model_without_document_edits() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    finish(panels.mount("timeline").unwrap());
+    let published = || actor.handle().published("synthetic").unwrap();
+    let before = published().snapshot.revision;
+    let mut model = pm_panel_timeline::TimelineModel::default();
+    model.sync(&published());
+    let count = model.rows().len();
+    assert!(count > 0);
+    finish(panels.timeline_action(json!({"type":"columns","columns":["visibility", "matte"]})).unwrap());
+    model.sync(&published());
+    assert_eq!(model.rows().len(), count);
+    assert_eq!(model.visible_columns, Some(vec!["visibility".into(), "matte".into()]));
+    finish(panels.timeline_action(json!({"type":"columns","columns":null})).unwrap());
+    model.sync(&published());
+    assert!(model.visible_columns.is_none());
+    assert_eq!(model.rows().len(), count);
+    assert_eq!(published().snapshot.revision, before);
     panels.close();
     actor.shutdown();
 }

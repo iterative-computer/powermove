@@ -224,8 +224,10 @@ fn apply_runtime_override(mut t: Tokens, scheme: Scheme) -> Tokens {
 }
 
 /// Reduce Interface Motion turns animations off, so the short fades the
-/// system's Reduce Motion leaves in place are over at once too.
+/// system's Reduce Motion leaves in place are over at once too. The side
+/// panels' choice comes along the same way.
 pub fn hold_still(mut t: Tokens) -> Tokens {
+    t.even_side_panels = crate::native::even_side_panels();
     if crate::native::reduce_interface_motion() {
         still(&mut t.motion);
     }

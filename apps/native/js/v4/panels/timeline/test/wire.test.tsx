@@ -63,23 +63,29 @@ async function show(value: TimelineFrame) {
   return { reading, props, nodes };
 }
 const usual = (await show(frame())).reading;
+const LEADING = [
+  'Button "Toggle Visibility"',
+  'Button "Toggle Solo" off',
+  'Button "Toggle Lock"',
+];
 const HEADLINE = [
   '"Headline"',
-  'Button "Parent: None · Drag to a layer" off',
+  'Button "Toggle Motion Blur" off',
   'Button "Toggle 3D Layer" off',
-  'Button "Toggle Lock"',
-  'Button "Toggle Visibility"',
+  'Button "Parent: None · Drag to a layer" off',
 ];
 /** The one layer's row, gone. */
 const NO_HEADLINE = [
   '- TreeItem "Headline, text layer, 0:00 to 0:10"',
+  '- Button "Toggle Visibility"',
+  '- Button "Toggle Solo"',
+  '- Button "Toggle Lock"',
   '- "01"',
   '- Button "Expand Headline"',
   '- "Headline"',
-  '- Button "Parent: None · Drag to a layer"',
+  '- Button "Toggle Motion Blur"',
   '- Button "Toggle 3D Layer"',
-  '- Button "Toggle Lock"',
-  '- Button "Toggle Visibility"',
+  '- Button "Parent: None · Drag to a layer"',
 ];
 
 test("a composition with one layer", () => {
@@ -96,6 +102,7 @@ test("a composition with one layer", () => {
     'Button "Snapping" on',
     'Tree "Layers"',
     'TreeItem "Headline, text layer, 0:00 to 0:10" closed',
+    ...LEADING,
     '"01"',
     'Button "Expand Headline"',
     ...HEADLINE,
@@ -135,6 +142,8 @@ test.each<[keyof typeof states, string[]]>([
   [
     "disabled",
     [
+      '~ Button "Toggle Solo" off disabled',
+      '~ Button "Toggle Motion Blur" off disabled',
       '~ Button "Toggle 3D Layer" off disabled',
       '+ TreeItem "Opacity, 100 percent"',
       '+ Button "Previous Keyframe (⇧J)" disabled',
@@ -150,6 +159,7 @@ test.each<[keyof typeof states, string[]]>([
     [
       '~ TreeItem "Headline, text layer, 0:00 to 0:10" selected closed',
       '+ TreeItem "Headline, text layer, 0:00 to 0:10" selected closed',
+      ...LEADING.map((line) => `+ ${line}`),
       '+ "02"',
       '+ Button "Expand Headline"',
       ...HEADLINE.map((line) => `+ ${line}`),
@@ -482,65 +492,68 @@ test("the magnet stays available in both modes, lit while snapping", async () =>
   await root.dispose();
 });
 
-test("a layer row's switches keep fixed columns at its trailing edge; the name gives way", async () => {
+test("a layer's switches keep fixed columns on both sides of its name; the name gives way", async () => {
   const { root } = recorder();
   await root.render(<TimelinePanel frame={frame()} send={() => {}} />);
   const row = byId(root, "timeline:row:layer:headline");
-  const [name, switches] = row.children;
+  const [leading, name, switches] = row.children;
   // The name side shrinks (and clips) first; the switches never shrink.
   expect(name.props.style).toMatchObject({
     flexShrink: 1,
     overflow: "hidden",
   });
-  expect(switches.props.style).toMatchObject({ flexShrink: 0 });
+  for (const side of [leading, switches])
+    expect(side.props.style).toMatchObject({ flexShrink: 0 });
   // The whole header is a source; interactive children keep their own pointer handlers.
-  expect(row.props.metadata).toMatchObject({ nativeRow: "layer:headline" });
+  // The row is the hover group, with its hovered fill.
+  expect(row.props.metadata).toMatchObject({
+    nativeRow: "layer:headline",
+    hoverGroup: true,
+    hoverStyle: { background: { token: "colors.hover" } },
+  });
   expect(
     byId(root, "timeline:name:layer:headline").props.metadata,
   ).toMatchObject({
     timelineLayerDrag: { layer: "headline" },
   });
-  // Parent, cube and visibility are visible at rest. Lock keeps its space:
-  // the host draws its blank until the pointer is over the row, then the
-  // switch in that column (`hoverOnly` / `hoverHide`, no publication).
-  expect(switches.children.length).toBe(5);
-  expect(byId(root, "timeline:parent:layer:headline")).toBeDefined();
-  expect(byId(root, "timeline:visibility:layer:headline")).toBeDefined();
-  for (const name of ["shy", "solo"])
-    expect(byId(root, `timeline:${name}:layer:headline`)).toBeUndefined();
-  const lock = byId(root, "timeline:lock:layer:headline");
-  expect(lock.props.metadata).toMatchObject({ hoverOnly: true });
-  const at = switches.children.indexOf(lock);
-  expect(switches.children[at + 1].props.metadata).toEqual({ hoverHide: true });
-  for (const slot of switches.children)
-    if (slot !== lock && slot !== switches.children[at + 1])
-      expect(hoverOnly(slot)).toBeUndefined();
-  // The row is the hover group, with its hovered fill.
-  expect(row.props.metadata).toMatchObject({
-    hoverGroup: true,
-    hoverStyle: { background: { token: "colors.hover" } },
-  });
+  // The switches before the name always show. One after it that is off keeps
+  // its space: the host draws its blank until the pointer is over the row,
+  // then the switch in that column (`hoverOnly` / `hoverHide`, no publication).
+  for (const name of ["visibility", "solo", "lock"])
+    expect(
+      hoverOnly(byId(root, `timeline:${name}:layer:headline`)),
+    ).toBeUndefined();
+  for (const name of ["motionBlur", "threeD", "parent"]) {
+    const button = byId(root, `timeline:${name}:layer:headline`);
+    expect(button.props.metadata).toMatchObject({ hoverOnly: true });
+    expect(
+      switches.children[switches.children.indexOf(button) + 1].props.metadata,
+    ).toEqual({ hoverHide: true });
+  }
+  // Only a layer with effects has their switch; its column stays.
+  expect(byId(root, "timeline:effects:layer:headline")).toBeUndefined();
   // Every column holds a switch's width (a hit target), drawn or not.
-  for (const slot of switches.children)
+  for (const slot of [...leading.children, ...switches.children])
     expect(slot.props.style).toMatchObject({
       minWidth: { token: "metrics.hit" },
     });
-  // Hovered: every switch, in the same four columns.
+  // On, a switch shows without the pointer.
   await root.render(
     <TimelinePanel
       frame={frame({
-        window: { total: 1, first: 0, rows: [{ ...layer(), hovered: true }] },
+        window: {
+          total: 1,
+          first: 0,
+          rows: [{ ...layer(), motionBlur: true, threeD: true }],
+        },
       })}
       send={() => {}}
     />,
   );
-  const hovered = byId(root, "timeline:row:layer:headline").children[1];
-  expect(hovered.children.length).toBe(4);
-  for (const name of ["parent", "threeD", "lock", "visibility"])
-    expect(byId(root, `timeline:${name}:layer:headline`)).toBeDefined();
-  expect(
-    hoverOnly(byId(root, "timeline:lock:layer:headline")),
-  ).toBeUndefined();
+  for (const name of ["motionBlur", "threeD"])
+    expect(
+      hoverOnly(byId(root, `timeline:${name}:layer:headline`)),
+    ).toBeUndefined();
   await root.dispose();
 });
 
@@ -847,8 +860,8 @@ test("60k projection mounts only the bounded native window and exposes full coun
     indexDigits: 5,
   });
   // Bounded by the visible window, not the 60k rows (each row now holds
-  // its four switch columns, drawn or held open).
-  expect(root.host.nodes.size).toBeLessThan(500);
+  // its seven switch columns, drawn or held open).
+  expect(root.host.nodes.size).toBeLessThan(750);
   expect(replay(commits).at(-1).accessibility).toHaveLength(root.host.nodes.size);
   await root.dispose();
 });
@@ -977,6 +990,65 @@ test("group children retain the number column and shift right at depths 0/1/2", 
     expect(spacers.length).toBe(depth);
     expect(spacers.length * 12).toBe([0, 12, 24][depth]);
     expect(root.inspect().nodes.some((n) => n.text === "01")).toBe(true);
+  }
+  await root.dispose();
+});
+
+test("a row shows its number only where the workspace asks for one", async () => {
+  const { root } = recorder();
+  for (const index of [1, null]) {
+    await root.render(
+      <TimelinePanel
+        frame={frame({ window: { total: 1, first: 0, rows: [{ ...layer(), index }] } })}
+        send={() => {}}
+      />,
+    );
+    expect(root.inspect().nodes.some((n) => n.text === "01")).toBe(index === 1);
+  }
+  await root.dispose();
+});
+
+test("a layer's groups open from their own headings, each with what it does to the whole group", async () => {
+  const { root, commits } = recorder();
+  const actions: Intent[] = [];
+  const heading = { ...layer(), kind: "heading" as const, depth: 1 };
+  const rows = [
+    { ...heading, id: "text", label: "Text", textOpen: false },
+    { ...heading, id: "rise", label: "Rise", animator: "a1", animatorOpen: true, duration: 0.5 },
+    { ...heading, id: "transform", label: "Transform", transformOpen: true },
+    { ...heading, id: "masks", label: "Masks", section: "masks", sectionOpen: false },
+  ];
+  await root.render(
+    <TimelinePanel
+      frame={frame({ window: { total: 5, first: 0, rows: [layer(), ...rows] } })}
+      send={(intent) => actions.push(intent)}
+    />,
+  );
+  for (const [kind, id, open] of [
+    ["text", "text", false],
+    ["animator", "rise", true],
+    ["transform", "transform", true],
+    ["section", "masks", false],
+  ] as const) {
+    // One button is the chevron and the name.
+    const button = byId(root, `timeline:${kind}:${id}`);
+    expect(button.props["aria-expanded"]).toBe(open);
+    expect(button.children.length).toBe(2);
+    await drive(root, `timeline:${kind}:${id}`);
+  }
+  await drive(root, "timeline:animate:text");
+  await drive(root, "timeline:reset:transform");
+  expect(actions).toEqual([
+    { type: "textDisclosure", layer: "headline", open: true },
+    { type: "animatorDisclosure", layer: "headline", animator: "a1", open: false },
+    { type: "transformDisclosure", layer: "headline", open: false },
+    { type: "sectionDisclosure", layer: "headline", section: "masks", open: true },
+    { type: "textAnimatorMenu", layer: "headline" },
+    { type: "resetTransform", layer: "headline" },
+  ]);
+  for (const result of replay(commits)) {
+    expect(result.accepted).toBe(true);
+    expect(result.diagnostics).toEqual([]);
   }
   await root.dispose();
 });
@@ -1134,12 +1206,10 @@ test("a row's lock keeps its native button through a lock toggle", async () => {
     frame({ window: { total: 1, first: 0, rows: [{ ...layer(), locked }] } });
   await root.render(<TimelinePanel frame={row(false)} send={send} />);
   const first = byId(root, "timeline:lock:layer:headline");
-  expect(first.props.metadata).toMatchObject({ hoverOnly: true });
   const id = first.id;
   await root.render(<TimelinePanel frame={row(true)} send={send} />);
   const locked = byId(root, "timeline:lock:layer:headline");
   expect(locked.id).toBe(id);
-  expect(hoverOnly(locked)).toBeUndefined();
   await root.render(<TimelinePanel frame={row(false)} send={send} />);
   expect(byId(root, "timeline:lock:layer:headline").id).toBe(id);
   // A click on the button as first painted still reaches its layer.

@@ -1799,8 +1799,9 @@ impl Controller {
                 .spawn(async move { runtime.mount_extension(&extension, &graph, None) });
             self.await_panel(id.clone(), id.clone(), ticket, cx);
             // Give a new panel a place without selecting it over the tab
-            // the user is working in.
-            if newly_published && !is_open {
+            // the user is working in. A whole window's interface has none: it
+            // is chosen in Settings.
+            if newly_published && !is_open && !pm_mcp::extensions::is_window_manifest(&surface["manifest"]) {
                 self.host
                     .borrow()
                     .send_command(&format!("panel:restore:{id}"), vec![]);

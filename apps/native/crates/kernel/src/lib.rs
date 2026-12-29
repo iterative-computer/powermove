@@ -92,7 +92,7 @@ pub use commands::{
     CaptionCommand, Command, CommentAuthor, CommentCommand, CommentFile, CompCommand, ContentCommand,
     EffectCommand, GroupCommand,
     KeyframeCommand, LayerCommand, LibraryCommand, MaskCommand, MediaCommand,
-    NewComment, Origin, PropertyCommand, Scene3dCommand, TextCommand, TimingCommand,
+    CommentPlace, NewComment, Origin, PropertyCommand, Scene3dCommand, TextCommand, TimingCommand,
     TransformCommand, new_id,
 };
 pub use document::{

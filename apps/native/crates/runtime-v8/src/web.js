@@ -9,6 +9,11 @@
   // began has finished.
   const tags = new Set(), answers = new Map();
   let nextAnswer = 0, pumping = false;
+  // Until when the running task answers a change of the project it was told
+  // of (0: it does not). Its microtasks and one-shot timers answer it too, a
+  // fetch or a host answer does not: what comes back later is work of its own.
+  const ANSWERS_FOR = 2000;
+  let answersUntil = 0;
   const tagged = () => tags.size ? [...tags] : null;
   const enter = list => { if (list) for (const tag of list) tags.add(tag); };
   const eventTargets = new Set(), listenerTables = new WeakMap();
@@ -24,7 +29,7 @@
     if (timers.size >= __limits.max_host_ops) throw new RangeError('Timer quota');
     const id = ++nextTimer;
     delay = Math.max(0, Math.min(2147483647, Number(delay) || 0));
-    timers.set(id, {fn, due: __now() + delay, interval, delay: Math.max(1, delay), args, tags: tagged()});
+    timers.set(id, {fn, due: __now() + delay, interval, delay: Math.max(1, delay), args, tags: tagged(), answersUntil: interval ? 0 : answersUntil});
     return id;
   }
   globalThis.setTimeout = (fn, delay = 0, ...args) => timer(fn, delay, false, args);
@@ -354,7 +359,7 @@
     retire() {
       retired=true; timers.clear();
       for (const req of requests.values()) if(req.signal) { try { removeEventListener.call(req.signal,'abort',req.abort); } catch {} }
-      requests.clear(); answers.clear(); tags.clear();
+      requests.clear(); answers.clear(); tags.clear(); answersUntil=0;
       for (const ref of eventTargets) { const target=ref.deref(); if(target) listenerTables.get(target)?.clear(); }
       eventTargets.clear(); ops=[]; opBytes=2;
     },
@@ -365,7 +370,7 @@
     pump(now, completed, next) {
       if (!next) pending = [...completed.map(c => ['fetch', c]), ...[...timers].filter(([, t]) => t.due <= now).map(([id]) => ['timer', id])];
       const ran = new Set();
-      const as = list => { tags.clear(); enter(list); if (list) for (const tag of list) ran.add(tag); __task(list ? list.join('\n') : ''); };
+      const as = (list, until = 0) => { answersUntil = until; tags.clear(); enter(list); if (list) for (const tag of list) ran.add(tag); __task(list ? list.join('\n') : ''); };
       pumping = true;
       try { while (pending.length && !deliver(now, pending.shift(), as)); } finally { pumping = false; tags.clear(); enter(ran); __task(''); }
       return pending.length > 0;
@@ -386,17 +391,22 @@
       const t = timers.get(item);
       if (!t || t.due > now) return false;
       if(t.interval) t.due=now+t.delay; else timers.delete(item);
-      as(t.tags);
+      as(t.tags, t.answersUntil);
       try { t.fn(...t.args); } catch(e) { console.error(e); }
       return true;
   }
   globalThis.__work = Object.freeze({
     /** A task from the host starts: it belongs to no load until one is entered. */
-    reset() { if (!pumping) tags.clear(); },
+    reset() { if (!pumping) { tags.clear(); answersUntil = 0; } },
     /** What runs from here on belongs to `tag` alone. */
     only(tag) { tags.clear(); tags.add(String(tag)); },
     /** Runs `fn` as belonging to no load: a host's own timers. */
-    apart(fn) { const kept = [...tags]; tags.clear(); try { return fn(); } finally { tags.clear(); enter(kept); } },
+    apart(fn) { const kept = [...tags], until = answersUntil; tags.clear(); answersUntil = 0; try { return fn(); } finally { tags.clear(); enter(kept); answersUntil = until; } },
+    /** Runs `fn`, which tells listeners the project changed. `rest`: the
+     * task is only for that, so its microtasks answer the change too. */
+    changed(fn, rest) { const until = answersUntil; answersUntil = __now() + ANSWERS_FOR; try { return fn(); } finally { if (!rest) answersUntil = until; } },
+    /** Whether what runs now answers a change of the project. */
+    answering() { return answersUntil > __now(); },
     /** Work the host answers later: call the result when it has answered. */
     hold() {
       const list = tagged(); if (!list) return () => {};

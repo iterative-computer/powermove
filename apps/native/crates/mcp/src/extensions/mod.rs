@@ -4,6 +4,7 @@
 //! promotes it atomically through a journal, and keeps the previous version for
 //! Undo. Nothing in a stage runs until it is published.
 mod merge;
+pub mod parts;
 mod scan;
 pub use merge::merge_text;
 pub use scan::{scan_extension, scan_text};
@@ -410,9 +411,14 @@ pub fn is_interface_manifest(manifest: &Value) -> bool {
             matches!(kind.as_str(), Some(
                 "themes" | "looks" | "toolbar" | "status" | "statusBar" | "menus"
                 | "palette" | "keybindings" | "panelHeaders" | "timelineChrome"
-                | "commands" | "panels" | "inspector"
+                | "commands" | "panels" | "inspector" | "window"
             ))
         }))
+}
+
+/// Whether an extension declares that its view is a whole-window interface.
+pub fn is_window_manifest(manifest: &Value) -> bool {
+    manifest["contributes"].as_array().is_some_and(|kinds| kinds.iter().any(|kind| kind == "window"))
 }
 
 /// A run's private copy of the user's extensions and the hashes it started from.
@@ -587,6 +593,15 @@ pub fn publish(
     stage: &Stage,
     declared: &[Value],
 ) -> Result<Option<Value>> {
+    publish_beside(host, stage, declared, &BTreeSet::new())
+}
+/// [`publish`], leaving `drafts` staged and unpublished.
+pub fn publish_beside(
+    host: &dyn ExtensionHost,
+    stage: &Stage,
+    declared: &[Value],
+    drafts: &BTreeSet<String>,
+) -> Result<Option<Value>> {
     let ids: Vec<&str> = declared.iter().filter_map(|c| c["id"].as_str()).collect();
     fs::create_dir_all(&stage.history)?;
     let snapshot = stage
@@ -598,6 +613,12 @@ pub fn publish(
         // Only what publishing reads; unchanged folders publish as their baseline.
         let mut unchanged = BTreeSet::new();
         for (id, dir) in folders(std::slice::from_ref(&stage.staging)) {
+            if drafts.contains(&id) {
+                if stage.baseline.contains_key(&id) {
+                    unchanged.insert(id);
+                }
+                continue;
+            }
             if stage.baseline.contains_key(&id)
                 && !ids.contains(&id.as_str())
                 && tree_hash(&dir).ok().as_ref() == stage.baseline.get(&id)
@@ -612,6 +633,125 @@ pub fn publish(
     })();
     let _ = fs::remove_dir_all(&snapshot);
     result
+}
+/// What a publication holds, from what the agent asked for: `(changes,
+/// drafts)`. Every change is named with the action it really is. With none
+/// asked for, all that changed is published but forks nobody has edited; what
+/// was changed and not asked for stays a draft.
+///
+/// A script that failed after publishing and runs again still says "created":
+/// that is an update for what this session `published`. An id it did not
+/// publish itself keeps the word, so it is refused instead of taking over an
+/// extension the agent didn't know of.
+pub fn requested(
+    stage: &Stage,
+    asked: &[Value],
+    published: &BTreeSet<String>,
+) -> Result<(Vec<Value>, BTreeSet<String>)> {
+    let entry = |value: &Value| match value {
+        Value::String(id) => json!({"id": id}),
+        other => other.clone(),
+    };
+    let asked: Vec<Value> = asked.iter().map(entry).collect();
+    for change in asked.iter().filter(|change| change["action"] == "removed") {
+        let folder = stage.staging.join(change["id"].as_str().filter(|id| extension_id(id)).unwrap_or("-"));
+        if folder.is_dir() {
+            fs::remove_dir_all(folder)?;
+        }
+    }
+    let staged = hashes(std::slice::from_ref(&stage.staging))?;
+    let changed: BTreeSet<String> = staged
+        .keys()
+        .chain(stage.baseline.keys())
+        .filter(|id| staged.get(*id) != stage.baseline.get(*id))
+        .cloned()
+        .collect();
+    let mut changes = Vec::new();
+    let mut add = |id: &str, said: &Value| {
+        let action = match (stage.baseline.contains_key(id), staged.contains_key(id)) {
+            (false, _) => "created",
+            (_, false) => "removed",
+            _ if said["action"] == "created" && !published.contains(id) => "created",
+            _ => "updated",
+        };
+        let summary = said["summary"].as_str().map(str::to_owned).unwrap_or_else(|| {
+            let manifest = fs::read(stage.staging.join(id).join("manifest.json")).ok();
+            let manifest: Value = manifest.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            manifest["description"].as_str().or(manifest["name"].as_str()).unwrap_or(id).to_owned()
+        });
+        changes.push(json!({"id": id, "action": action, "summary": summary}));
+    };
+    if asked.is_empty() {
+        for id in changed.iter().filter(|id| !untouched_fork(stage, id)) {
+            add(id, &Value::Null);
+        }
+    }
+    for change in &asked {
+        let id = change["id"].as_str().unwrap_or_default();
+        if !extension_id(id) {
+            return Err(invalid("Invalid staged extension id."));
+        }
+        if !staged.contains_key(id) && !stage.baseline.contains_key(id) {
+            return Err(invalid(format!(
+                "{id} is not in the staging folder. Staged changes: {}. Nothing was published.",
+                changed.iter().cloned().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        if changed.contains(id) {
+            add(id, change);
+        }
+    }
+    let going: BTreeSet<&str> = changes.iter().filter_map(|c| c["id"].as_str()).collect();
+    let drafts = changed.iter().filter(|id| !going.contains(id.as_str())).cloned().collect();
+    Ok((changes, drafts))
+}
+/// A fork as it was copied: its source is still the built-in's.
+fn untouched_fork(stage: &Stage, id: &str) -> bool {
+    let dir = stage.staging.join(id);
+    if stage.baseline.contains_key(id) || !dir.join(FORK_BASE).is_dir() {
+        return false;
+    }
+    let tree = |dir: &Path, skip: Option<&str>| {
+        read_tree(dir, skip, &mut Budget { files: 0, bytes: 0 }).ok().map(|mut tree| {
+            tree.files.remove("manifest.json");
+            tree.files
+        })
+    };
+    let own = tree(&dir, Some(FORK_BASE));
+    own.is_some() && own == tree(&dir.join(FORK_BASE), None)
+}
+/// [`prepare`] a fresh stage in the place of `stage`, keeping `drafts` as
+/// they are.
+pub fn renew(
+    host: &dyn ExtensionHost,
+    stage: &Stage,
+    drafts: &BTreeSet<String>,
+    run: &str,
+) -> Result<Stage> {
+    let aside = stage.staging.with_extension("drafts");
+    if aside.exists() {
+        fs::remove_dir_all(&aside)?;
+    }
+    fs::create_dir_all(&aside)?;
+    for id in drafts {
+        if stage.staging.join(id).is_dir() {
+            fs::rename(stage.staging.join(id), aside.join(id))?;
+        }
+    }
+    let next = prepare(host, &stage.staging, &stage.project, run);
+    if next.is_ok() {
+        for id in drafts {
+            let (draft, place) = (aside.join(id), stage.staging.join(id));
+            if place.is_dir() {
+                fs::remove_dir_all(&place)?;
+            }
+            if draft.is_dir() {
+                fs::rename(draft, place)?;
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&aside);
+    next
 }
 fn validate(host: &dyn ExtensionHost, copy: &Path, declared: &[Value]) -> Result<()> {
     for change in declared {

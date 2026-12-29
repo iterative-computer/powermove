@@ -174,6 +174,78 @@ fn solo_scopes_header_shows_the_shell_title_and_custom_controls(cx: &mut gpui::T
     assert!(probes.borrow().iter().any(|(label, _, _)| label == "Waveform"));
 }
 
+/// An extension's panel has the whole window: nothing of the standard
+/// interface is laid out, and its layout is as it was when it returns,
+/// whether the interface was ended or its extension went away.
+#[gpui::test]
+fn a_custom_interface_has_the_whole_window_and_leaves_the_layout_alone(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
+        let mut editor = Editor::new(tokens, None, cx);
+        editor.integration = Some(Rc::new(DockFixture(Rc::default(), true, RefCell::default())));
+        editor
+    });
+    cx.run_until_parked();
+    let standard = view.read_with(cx, |editor, _| (editor.layout.clone(), editor.panel_order.clone()));
+    let show = |panel: Option<&str>, cx: &mut gpui::VisualTestContext| {
+        view.update(cx, |editor, cx| {
+            editor.chrome.window = panel.map(|panel| crate::control_plane::WindowInterface {
+                panel: panel.into(),
+                navigation: true,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |editor, _| {
+            (editor.window_owned.clone(), editor.panel_order.clone(), editor.layout.clone())
+        })
+    };
+    let (owner, order, layout) = show(Some("ext.notes"), cx);
+    assert_eq!(owner.as_deref(), Some("ext.notes"));
+    assert_eq!(order, ["ext.notes"]);
+    assert_eq!(layout, standard.0);
+    // It is where agents read, press and capture it; what it covers is not.
+    view.read_with(cx, |editor, cx| {
+        let rect = editor.panel_rect("ext.notes").unwrap();
+        assert!(rect == editor.dock_bounds && rect.w > 0. && rect.h > 0.);
+        assert!(editor.panel_rect("viewer").is_none() && editor.panel_rect("timeline").is_none());
+        assert_eq!(editor.layout_digest(cx)["window"], "ext.notes");
+    });
+    // Removed, turned off or broken: never an empty window.
+    let (owner, order, _) = show(Some("ext.gone"), cx);
+    assert_eq!((owner, order), (None, standard.1.clone()));
+    show(Some("ext.notes"), cx);
+    let (owner, order, layout) = show(None, cx);
+    assert_eq!((owner, order, layout), (None, standard.1, standard.0));
+    view.read_with(cx, |editor, _| assert!(editor.panel_rect("viewer").is_some()));
+}
+
+/// All windows write one live file, so each change to a project's own
+/// interface asks to be put on its shelf, once, whether or not the window is
+/// ever in front.
+#[gpui::test]
+fn a_changed_project_interface_asks_for_its_shelf_once(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("pm-unshelved-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut editor = Editor::new(Tokens::new(Scheme::Dark, Accessibility::default()), None, cx);
+        editor.session_path = Some(dir.join("session.json"));
+        editor
+    });
+    view.update(cx, |editor, _| {
+        assert!(!editor.interface_to_shelve(), "no project");
+        editor.open_project = Some("a".into());
+        assert!(!editor.interface_to_shelve(), "Powermove's own");
+        editor.interface_project = Some("b".into());
+        assert!(!editor.interface_to_shelve(), "another project's, on its way out");
+        editor.interface_project = Some("a".into());
+        assert!(editor.interface_to_shelve() && !editor.interface_to_shelve());
+        editor.persist_interface_mod();
+        assert!(editor.interface_to_shelve() && !editor.interface_to_shelve());
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A panel alone in its place shows the tab about to join it, also when it
 /// draws its own header.
 #[gpui::test]

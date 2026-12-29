@@ -70,7 +70,7 @@ The composer has an Approvals menu that sets how much the agent may do on its ow
 - **Auto:** Codex and Claude approve routine actions themselves.
 - **Full access:** run commands and edit files anywhere without prompts.
 
-If you're unsure, start with Composition only or Supervised.
+Every new chat starts on Auto. For a tighter limit, choose Composition only or Supervised in that chat.
 
 ## Can I use my own API, Ollama, LM Studio or a local model?
 

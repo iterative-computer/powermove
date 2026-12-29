@@ -111,6 +111,32 @@ const SCRIPT_COMMAND_LABELS: &[(&str, &str, &str)] = &[
     ("extension.setEnabled", "Turn an Extension Off or On", "Extensions"),
 ];
 
+/// Each extension's state after it was published: "ok", "off" or what is wrong.
+fn live_health(published: &Value, ids: &[String]) -> Value {
+    let rows = published["health"].as_array().map_or(&[][..], Vec::as_slice);
+    ids.iter()
+        .filter_map(|id| {
+            let row = rows.iter().find(|row| row["id"] == id.as_str())?;
+            let wrong: Vec<&str> = row["health"]
+                .as_object()
+                .into_iter()
+                .flat_map(|states| states.values())
+                .filter(|state| state.is_object() && state["state"] != "ok")
+                .map(|state| {
+                    ["error", "message", "state"].iter().find_map(|key| state[*key].as_str()).unwrap_or("not running")
+                })
+                .collect();
+            let said = match (row["enabled"] == false, wrong.is_empty()) {
+                (true, _) => "off".to_owned(),
+                (_, true) => "ok".to_owned(),
+                _ => wrong.join("; "),
+            };
+            Some((id.clone(), Value::String(said)))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 /// `list_commands` on a host with no window: the commands a script runs
 /// (pm.commands.run), in the shape the window's list has.
 pub(crate) fn headless_commands(query: &str) -> Value {
@@ -378,7 +404,7 @@ pub(crate) fn validate_script_args(args: &Value) -> Result<()> {
     };
     for (k, v) in obj {
         let ok = match k.as_str() {
-            "script" => v.as_str().is_some_and(|s| s.len() <= 65536),
+            "script" => v.as_str().is_some_and(|s| s.len() <= script::SOURCE_BYTES),
             "fix" => v.as_array().is_some_and(|a| {
                 (1..=40).contains(&a.len())
                     && a.iter().all(|f| {
@@ -1171,13 +1197,15 @@ impl McpSession {
             .active
             .as_ref()
             .ok_or_else(|| Error::invalid("No MCP session is active."))?;
-        if session.access == "editor" && op == "write" {
+        if session.access == "editor" && !matches!(op, "read" | "list" | "map" | "search") {
             return Err(Error::invalid("This session can only plan: it can't write extensions."));
         }
         let stage = session.stage.as_ref().ok_or_else(|| {
             Error::unavailable("this session has no extension staging folder")
         })?;
-        super::aero_tools::staged_file(stage, op, args)
+        let done = super::aero_tools::staged_file(stage, &session.published, op, args);
+        self.script_wrote |= matches!(op, "write" | "edit");
+        done
     }
 
     /// `pm.ui`'s reads no tool answers, and `present`.
@@ -1195,9 +1223,8 @@ impl McpSession {
                     .get("keymap")
                     .map(json_value)
                     .filter(Value::is_object)
-                    .unwrap_or_else(|| json!({"preset":"after-effects","bindings":[]}));
-                Ok(json!({"keymap": stored,
-                    "presets": pm_design::presets::EDITORS}))
+                    .unwrap_or_else(|| pm_shell::keymap::to_value(&pm_shell::keymap::Keymap::default()));
+                Ok(json!({"keymap": stored}))
             }
             // The app's settings as data, without anything that reads as a
             // credential. Settings is the person's: the agent writes the
@@ -1405,6 +1432,38 @@ impl McpSession {
         }
     }
 
+    /// An extension that runs already shows what a script changed in it as
+    /// soon as the script ends (`live` in its result): the person watches the
+    /// interface change as it is worked on. What does not compile is said,
+    /// and what ran before goes on running.
+    fn extensions_after(
+        &mut self,
+        result: &mut Value,
+        call: &mut dyn FnMut(&mut Self, &str, Value) -> Result<Value>,
+    ) {
+        if !std::mem::take(&mut self.script_wrote) || !result.is_object() {
+            return;
+        }
+        let changed = self
+            .active
+            .as_ref()
+            .and_then(|session| Some((session.stage.as_ref()?, &session.published)))
+            .and_then(|(stage, published)| crate::extensions::requested(stage, &[], published).ok());
+        let updated: Vec<Value> = changed
+            .into_iter()
+            .flat_map(|(changes, _)| changes)
+            .filter(|change| change["action"] == "updated")
+            .collect();
+        if updated.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = updated.iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect();
+        result["live"] = match call(self, "publish_extensions", json!({"extensions": updated})) {
+            Ok(published) => json!({"updated": ids, "health": live_health(&published, &ids)}),
+            Err(error) => json!({"error": error.message, "note": "The version before this still runs. Mend it with pm.extensions.edit."}),
+        };
+    }
+
     /// `frames`: the composition as the finished script leaves it, rendered at
     /// these times and handed back with its result, so an edit and the look at
     /// it are one call. A frame that can't be rendered is said, and the edit
@@ -1415,6 +1474,7 @@ impl McpSession {
         result: &mut Value,
         call: &mut dyn FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Vec<Value> {
+        self.extensions_after(result, call);
         let Some(times) = args["frames"].as_array() else {
             return vec![];
         };
@@ -1671,6 +1731,20 @@ impl McpSession {
                 .script_live
                 .as_ref()
                 .is_some_and(|live| live.dropped() || live.deadline().is_some_and(late))
+    }
+
+    /// Asks the person something. None of a running script's time passes
+    /// while they decide, so a late yes is not followed by a time out.
+    pub(crate) fn ask(&mut self, ask: impl FnOnce() -> bool) -> bool {
+        let Some(clock) = self.script_clock.clone() else {
+            return ask();
+        };
+        let asked = Instant::now();
+        let yes = clock.hold(ask);
+        if let Some(deadline) = self.script_deadline.as_mut() {
+            *deadline += asked.elapsed();
+        }
+        yes
     }
 
     /// A speech call's arguments inside a script: it waits at most a few
@@ -1936,6 +2010,7 @@ impl McpSession {
         let keep_partial = args["keepPartial"] == true;
         let before_state = self.script_state.clone();
         self.script_ui = None;
+        self.script_published.clear();
         {
             let mut frames = self.script_frames.lock().unwrap();
             frames.clear();
@@ -1997,6 +2072,11 @@ impl McpSession {
             self.script_deadline = Some(Instant::now() + LIVE);
             self.script_live = Some(live.clone());
         }
+        let clock = match &source {
+            Source::Live(live) => live.clock(),
+            Source::Whole(_) => pm_runtime_v8::Clock::new(remaining),
+        };
+        self.script_clock = Some(clock.clone());
         self.script_halt = halt;
         Ok(Plan::Run(Box::new(Script {
             source,
@@ -2019,6 +2099,7 @@ impl McpSession {
             frames: self.script_frames.clone(),
             limits: ScriptLimits {
                 wall: remaining,
+                clock: Some(clock),
                 ..ScriptLimits::default()
             },
             stop: Some(stop),
@@ -2137,6 +2218,7 @@ impl McpSession {
         self.script_deadline = Some(Instant::now());
         self.settle_hold();
         self.script_deadline = None;
+        self.script_clock = None;
         self.script_halt = None;
         self.script_live = None;
         self.script_frames.lock().unwrap().clear();
@@ -2307,6 +2389,12 @@ impl McpSession {
             grouping,
             &script.label,
         );
+        if failed && !self.script_published.is_empty() {
+            let ids = self.script_published.join(", ");
+            let note = result["note"].as_str().unwrap_or_default();
+            result["note"] = json!(format!("{note} What it published stays installed: {ids}. Don't create it again; change its staged files and publish it with action \"updated\".").trim());
+            result["published"] = json!(self.script_published);
+        }
         self.failed_script = (failed && !changed).then_some(source);
         if failed && let Some(errors) = script.checked.lock().unwrap().take() {
             result["typeErrors"] = errors["error"].clone();

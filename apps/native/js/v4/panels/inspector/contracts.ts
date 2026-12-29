@@ -287,6 +287,7 @@ export type Intent =
   | { type: "key"; row: string; removeAnimation: boolean }
   | { type: "row-action"; row: string; action: RowAction }
   | { type: "align"; alignment: Alignment }
+  | { type: "anchor-preset"; row: "anchor"; x: 0 | 1 | 2; y: 0 | 1 | 2 }
   | { type: "distribute"; axis: "horizontal" | "vertical" }
   | { type: "flip"; axis: "horizontal" | "vertical" }
   | { type: "collapse"; section: string; collapsed: boolean }
@@ -400,6 +401,9 @@ export interface CommentRow {
   text: string;
   /** The layer it is pinned to, or "". */
   layer: string;
+  /** Where in the interface it is ("Timeline · Add Keyframe"), or "" for one
+   * on the picture. */
+  place?: string;
   /** The composition it is in when that is not the open one, or "". */
   composition: string;
   replies: number;

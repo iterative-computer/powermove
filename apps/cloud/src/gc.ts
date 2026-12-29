@@ -6,6 +6,7 @@ import { dataFor } from './db/client';
 import { sweepHolds } from './billing/ledger';
 import { reconcileAll } from './billing/webhook';
 import { productionProblems } from './production';
+import { keepNews } from './newsletter';
 
 const noLease = (sha: ReturnType<typeof sql>) => sql`not exists (
   select 1 from object_leases l where l.sha = ${sha} and l.expires_at > now()
@@ -68,11 +69,12 @@ export async function runGc(data: Data, env: CloudflareBindings): Promise<void> 
   await reconcileAll(data, env);
   await data.db.delete(objectLeases).where(sql`${objectLeases.expiresAt} < now()`);
   await data.db.delete(desktopAuth).where(sql`${desktopAuth.expiresAt} < now() - interval '1 hour'`);
-  await data.db.delete(abuseCounters).where(sql`${abuseCounters.windowStart} < now() - interval '2 days'`);
+  await data.db.delete(abuseCounters).where(sql`${abuseCounters.scope} not in ('news_upto', 'news_leave') and ${abuseCounters.windowStart} < now() - case when ${abuseCounters.scope} = 'email_lift_addr' then interval '31 days' else interval '2 days' end`);
   // Resume rows left claimed by an interrupted cron before claiming new work.
   const prior = await data.db.select({sha:objects.sha}).from(objects).where(sql`${objects.gcState} in ('claimed','deleting')`).limit(500);
   const claimed = [...prior.map(row => row.sha), ...await claimGcCandidates(data, 500-prior.length)];
   await sweepClaimed(data,env,claimed);
+  await keepNews(data.db,env);
 }
 
 export async function gc(_event: ScheduledEvent, env: CloudflareBindings): Promise<void> {

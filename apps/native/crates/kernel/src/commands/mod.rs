@@ -114,7 +114,7 @@ pub mod transition_edges;
 
 pub use captions::CaptionCommand;
 pub use vector::VectorCommand;
-pub use comments::{CommentAuthor, CommentCommand, CommentFile, NewComment};
+pub use comments::{CommentAuthor, CommentCommand, CommentFile, CommentPlace, NewComment};
 pub use comps::CompCommand;
 pub use content::ContentCommand;
 pub use cx::{Cx, new_id};

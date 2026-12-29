@@ -1336,6 +1336,7 @@ fn sign_in_frame(s: &SignInFlow, powermove: Option<&str>, frame: &mut Frame) {
         frame.line = line;
         frame.note = (s.stage == SignInStage::Email)
             .then(|| "Already have an account? Use the same email.".into());
+        frame.fine = (s.stage == SignInStage::Email).then(|| crate::sign_in::NEWS.into());
         frame.error = s.error.as_ref().map(|(message, _)| message.clone());
         frame.busy = s.busy;
         let browser = s.stage == SignInStage::Browser;
@@ -2090,11 +2091,12 @@ impl Driver {
         }
         let mut slot = self.accounts.borrow_mut();
         let accounts = slot.get_or_insert_with(|| {
-            let environment = pm_agents::launch::Environment::current(
+            let mut environment = pm_agents::launch::Environment::current(
                 self.library.plan.profile.clone(),
                 pm_mcp::catalog::names(),
                 pm_mcp::catalog::composition_names(),
             );
+            environment.runtime_updates = Arc::new(crate::updates::runtime_updates_switch(true));
             let tx = self.tx.clone();
             let connecting = self.connecting.clone();
             let accounts = Arc::new(std::sync::OnceLock::<std::sync::Weak<pm_agents::account::Accounts>>::new());
@@ -2199,6 +2201,7 @@ impl Driver {
                 })
                 .unwrap_or(false),
             None if visible => {
+                crate::telemetry::welcome_shown();
                 let on_action: pm_shell::welcome_view::OnAction = Rc::new({
                     let driver = self.clone();
                     move |id, cx| driver.step(|flow| flow.action(id), cx)
@@ -2482,6 +2485,7 @@ impl Driver {
         // Before anything else can call `show`: the first run never opens a
         // window again (the stage came back on a billing change).
         self.flow.borrow_mut().entered();
+        crate::telemetry::welcome_finished();
         (self.finish)(cx);
         match self.window.borrow_mut().take() {
             Some(GateWindow::Welcome(handle)) => {

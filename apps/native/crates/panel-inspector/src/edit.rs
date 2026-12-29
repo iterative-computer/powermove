@@ -420,10 +420,7 @@ impl Inspector {
                 && matches!(id.path.as_str(), "scale.x" | "scale.y" | "scale.z")
             {
                 let layer = self.layer_node(&id.layer)?;
-                if !matches!(
-                    layer.get("scaleLinked").map(pm_model::Node::kind),
-                    Some(pm_model::NodeKind::Bool(true))
-                ) {
+                if !pm_kernel::model::scale_linked(layer) {
                     continue;
                 }
                 let three_d = matches!(

@@ -5684,6 +5684,28 @@ impl Window {
         }
     }
 
+    /// Clears what this frame has drawn under `bounds`, back to the window's
+    /// own transparency, so a layer beneath the window's content shows there
+    /// whatever backgrounds were painted over it (P-ERASE-QUAD). What is
+    /// painted after it draws over the cleared area as usual.
+    pub fn erase_quad(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: impl Into<Corners<Pixels>>,
+        corner_smoothing: f32,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let quad = PaintQuad::new(bounds)
+            .corner_radii(corner_radii)
+            .corner_smoothing(corner_smoothing)
+            .background(crate::black());
+        let quad = Quad {
+            padding: Quad::ERASES,
+            ..self.scene_quad(quad)
+        };
+        self.next_frame.scene.insert_primitive(quad);
+    }
+
     /// Paints `quad` in whatever `fill` answers when it is drawn: now, and
     /// each time the view holding it is replayed instead of painted
     /// (P-LIVE-FILL). A change of the fill needs no view to draw again, only

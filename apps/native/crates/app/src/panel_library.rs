@@ -106,6 +106,9 @@ fn cards(
             contributed.push((id.clone(), title.clone()));
         }
     }
+    // A whole window's interface is chosen in Settings, not docked.
+    let windows = v.window_extensions();
+    contributed.retain(|(id, _)| !windows.contains_key(id));
     let from_store = |id: &str| v.extensions.stores.contains_key(id);
     let stored = workspace::layout(&record);
     let shown = shown.unwrap_or(&stored);
@@ -1755,6 +1758,7 @@ impl Controller {
         let (replacements, wanted) = editor.read_with(cx, |e, _| {
             let mut wanted: std::collections::BTreeSet<String> = e.chrome.extensions.clone();
             wanted.extend(e.chrome.panel_replacements.values().cloned());
+            wanted.extend(e.chrome.window.iter().map(|window| window.panel.clone()));
             (e.chrome.panel_replacements.clone(), wanted)
         });
         // Which built-in each mod panel stood in for, before this pass.

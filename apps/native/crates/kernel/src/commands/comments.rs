@@ -14,7 +14,12 @@
 //!   "files": [{ "name", "type", "path", "note" }] }
 //! ```
 //! `box` is in composition pixels; its size is 0 × 0 for a point. `ink` is
-//! what the person drew on the picture, in the same pixels. `files` are kept
+//! what the person drew on the picture, in the same pixels. A comment on the
+//! interface has no `box`, `layer` or `anchor` but
+//! `"interface": { "panel", "name", "control", "label", "box", "size" }`: the
+//! panel (or `toolbar`, `statusBar`, `window`), the control in it when one was
+//! clicked, and the place in points from the panel's top left, which was
+//! `size` large; its `ink` is in the same points. `files` are kept
 //! beside the project in the profile; a recording's `note` says which moment
 //! of the project each of its seconds shows.
 
@@ -63,6 +68,21 @@ pub struct CommentFile {
     pub note: Option<String>,
 }
 
+/// A place in Powermove's own interface.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommentPlace {
+    /// The panel's id, or `toolbar`, `statusBar`, `window`.
+    pub panel: String,
+    pub panel_name: String,
+    /// The control's id in the panel, and what it is called.
+    pub control: Option<String>,
+    pub control_name: Option<String>,
+    /// `[x, y, w, h]` in points from the panel's top left.
+    pub area: [f64; 4],
+    /// How large the panel was.
+    pub size: [f64; 2],
+}
+
 /// A new thread's place and first message.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewComment {
@@ -76,6 +96,9 @@ pub struct NewComment {
     pub layer: Option<String>,
     /// `area`'s origin in `layer`'s own space.
     pub anchor: Option<[f64; 2]>,
+    /// The comment is on the interface there, not on the picture: `area`,
+    /// `layer` and `anchor` say nothing.
+    pub place: Option<CommentPlace>,
     pub text: String,
     pub author: CommentAuthor,
     /// Milliseconds since the epoch.
@@ -178,8 +201,29 @@ impl CommentCommand {
                 m.insert("comp", comp.as_deref().map_or(Value::Null, values::s));
                 m.insert("t", Value::Number(time));
                 m.insert("status", values::s("open"));
-                m.insert("box", numbers(&area));
-                if let Some(layer) = &new.layer {
+                if let Some(place) = &new.place {
+                    let mut on = Map::new();
+                    let named = [
+                        ("panel", Some(&place.panel)),
+                        ("name", Some(&place.panel_name)),
+                        ("control", place.control.as_ref()),
+                        ("label", place.control_name.as_ref()),
+                    ];
+                    for (key, value) in named {
+                        if let Some(value) = value {
+                            on.insert(key, values::s(value));
+                        }
+                    }
+                    for v in place.area.iter().chain(&place.size) {
+                        values::finite(*v, "comment area")?;
+                    }
+                    on.insert("box", numbers(&place.area));
+                    on.insert("size", numbers(&place.size));
+                    m.insert("interface", Value::Object(on));
+                } else {
+                    m.insert("box", numbers(&area));
+                }
+                if let Some(layer) = new.layer.as_ref().filter(|_| new.place.is_none()) {
                     cx.find(layer)?;
                     m.insert("layer", values::s(layer));
                     if let Some(anchor) = new.anchor.filter(|a| a.iter().all(|v| v.is_finite())) {
@@ -287,6 +331,7 @@ mod tests {
             area: [10., 20., 100., 50.],
             layer: Some("L".into()),
             anchor: Some([1., 2.]),
+            place: None,
             text: text.into(),
             author: CommentAuthor::person(),
             at: 1000.,
@@ -361,6 +406,32 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_on_the_interface_keeps_its_place_and_no_picture() {
+        let mut s = store();
+        let new = |x: f64| {
+            let Command::Comment(CommentCommand::Add(mut new)) = add("c1", "Too small") else { unreachable!() };
+            new.place = Some(CommentPlace {
+                panel: "timeline".into(),
+                panel_name: "Timeline".into(),
+                control: Some("timeline.add".into()),
+                control_name: None,
+                area: [x, 4., 24., 24.],
+                size: [900., 300.],
+            });
+            CommentCommand::Add(new).into()
+        };
+        assert!(s.transact("Add", Origin::Interface, &[new(f64::NAN)]).is_err());
+        s.transact("Add", Origin::Interface, &[new(12.)]).unwrap();
+        let t = &threads(&s)[0];
+        assert!(["box", "layer", "anchor"].iter().all(|key| t.get(key).is_none()));
+        let on = t.get("interface").unwrap();
+        assert_eq!(values::text(on, "panel"), Some("timeline"));
+        assert_eq!(values::text(on, "control"), Some("timeline.add"));
+        assert!(on.get("label").is_none());
+        assert_eq!(on.get("box").unwrap().as_array().unwrap().len(), 4);
+    }
+
+    #[test]
     fn a_comment_keeps_its_drawing_and_files() {
         let mut s = store();
         let new = |ink: Vec<Vec<[f64; 2]>>| {
@@ -372,6 +443,7 @@ mod tests {
                 area: [0.; 4],
                 layer: None,
                 anchor: None,
+                place: None,
                 text: "Here".into(),
                 author: CommentAuthor::person(),
                 at: 1.,

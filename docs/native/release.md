@@ -2,7 +2,9 @@
 
 **Prebuild Powermove V2** runs on pushes to `main`. It compiles unsigned binaries
 on a GitHub-hosted Mac with read-only repository access. It has its own queue.
-A newer push cancels the previous prebuild and leaves production releases alone.
+It takes a Mac only after `main` has had no push for an hour, because GitHub has few.
+A newer push cancels the previous prebuild, waiting or compiling, and leaves
+production releases alone. A release started before then compiles for itself.
 
 **Release Powermove V2** runs only by hand. It uses the same compiler steps as
 the prebuild. The app gets its version when it is bundled and signed. Only a

@@ -28,6 +28,7 @@ dev-cloud-origin = [
 [dependencies]
 pm-fx-defs = { path = "../../../../engine/crates/pm-fx-defs" }
 pm-mcp = { path = "../mcp" }
+pm-exports = { path = "../exports" }
 pm-ext-history = { path = "../ext-history" }
 pm-export = { path = "../../../../engine/crates/pm-export" }
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -63,6 +64,7 @@ serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 blake3 = "1"
 tempfile = "3"
+gif = "0.14"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 sha2 = "0.10"
 base64 = "0.22"

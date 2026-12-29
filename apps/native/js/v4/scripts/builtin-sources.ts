@@ -26,6 +26,7 @@ const MODULES: Record<string, string> = {
   "src/builtin.ts": "powermove/builtin",
   "src/ui.ts": "powermove/ui",
   "src/hooks.ts": "powermove/hooks",
+  "src/live.tsx": "powermove/live",
 };
 function files(dir: string, prefix = ""): string[] {
   return readdirSync(dir)

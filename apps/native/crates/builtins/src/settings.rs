@@ -12,6 +12,7 @@ use pm_kernel::{
 use serde_json::{Value, json};
 
 const REDUCE_MOTION: &str = "interface.reduceMotion";
+const EVEN_PANELS: &str = "interface.evenSidePanels";
 
 /// The shipped composition size presets (v1.2.0 `RESOLUTION_PRESETS`).
 /// Settings ▸ Project ▸ Export defaults: (row id, field, label, detail).
@@ -505,17 +506,28 @@ impl Backend {
         }
         vec![row]
     }
-    /// Settings › General › Interface: this Mac's choice, shown with or
+    /// Settings › General › Interface: this Mac's choices, shown with or
     /// without a project. Off until turned on.
     pub(crate) fn interface_rows(&mut self) -> Vec<Value> {
-        let on = self.native.facts["reduceInterfaceMotion"] == true;
-        let mut row = json!({"id":REDUCE_MOTION,"section":"general","group":"Interface",
-            "label":"Reduce Interface Motion","control":"switch","value":on,
-            "detail":"Turn off animations in Powermove’s interface. Your projects and their playback don’t change."});
-        if let Ok(fields) = self.fields(&json!([REDUCE_MOTION])) {
-            row["binding"] = fields[REDUCE_MOTION].clone();
-        }
-        vec![row]
+        let switches = [
+            (EVEN_PANELS, "evenSidePanels", "Split Side Panels Evenly",
+                "Panels stacked in a side column share its height equally, so you don’t scroll the column to reach them."),
+            (REDUCE_MOTION, "reduceInterfaceMotion", "Reduce Interface Motion",
+                "Turn off animations in Powermove’s interface. Your projects and their playback don’t change."),
+        ];
+        let fields = self.fields(&json!([EVEN_PANELS, REDUCE_MOTION])).ok();
+        switches
+            .into_iter()
+            .map(|(id, fact, label, detail)| {
+                let mut row = json!({"id":id,"section":"general","group":"Interface",
+                    "label":label,"control":"switch","value":self.native.facts[fact] == true,
+                    "detail":detail});
+                if let Some(fields) = &fields {
+                    row["binding"] = fields[id].clone();
+                }
+                row
+            })
+            .collect()
     }
     /// Settings › Media: proxy preferences and storage, from the host's
     /// `mediaSettings` fact (this Mac's, so shown without a project).
@@ -830,11 +842,6 @@ impl Backend {
     /// publication no longer remembered is refused. Writes keep the strict
     /// revision check.
     fn row_still_offers(&mut self, seen: Option<u64>, action: &Value) -> Result<bool, String> {
-        // The preset is chosen from a fixed list: the choice stands whatever
-        // the page showed when it was made (its value is checked after).
-        if action["type"] == "write" && action["id"] == "shortcuts.preset" {
-            return Ok(!self.native.facts["shortcuts"].is_null());
-        }
         // A Shortcuts row acts on a command, not on what the page showed:
         // it still applies while the command is listed and changeable.
         if action["type"] == "shortcut" {
@@ -848,7 +855,7 @@ impl Backend {
         // page showed: it stands while the extension is listed. (Turning one
         // off moves the page on at once, as its host unloads it; the next
         // switch was refused as stale.)
-        if action["type"] == "mod.toggle" {
+        if action["type"].as_str().is_some_and(|kind| kind.starts_with("mod.")) {
             return Ok(true);
         }
         if action["type"] == "extension.enabled" {
@@ -896,14 +903,12 @@ impl Backend {
                 None => !destructive(action["action"].as_str().unwrap_or_default()),
             })
     }
-    /// Settings › Shortcuts' own rows: the preset, Reset All, Import… and
-    /// Export… (the command list is the publication's `shortcuts`).
-    pub(crate) fn shortcut_rows(&mut self) -> Result<Vec<Value>, String> {
-        let page = self.native.facts["shortcuts"].clone();
+    /// The command list is supplied separately by the host.
+    pub(crate) fn shortcut_rows(&self) -> Vec<Value> {
+        let page = &self.native.facts["shortcuts"];
         if page.is_null() {
-            return Ok(vec![]);
+            return vec![];
         }
-        let fields = self.fields(&json!(["shortcuts.preset"]))?;
         let action = |id: &str, label: &str, button: &str, detail: &str| {
             json!({"id":id,"section":"shortcuts","group":"Keys","label":label,"control":"action",
                 "action":id,"actionLabel":button,"detail":detail})
@@ -912,14 +917,10 @@ impl Backend {
             "shortcuts.resetAll",
             "Your Changes",
             "Reset All",
-            "Go back to the preset's keys for every command.",
+            "Remove your custom shortcuts for all commands.",
         );
         reset["disabled"] = json!(page["changed"] != true);
-        Ok(vec![
-            json!({"id":"shortcuts.preset","section":"shortcuts","group":"Keys","label":"Keys From",
-                "control":"choice","value":page["preset"],"options":page["presets"],
-                "binding":fields["shortcuts.preset"],"disabled":false,
-                "detail":"Start from the keys of the editor you know; your own changes stay on top."}),
+        vec![
             reset,
             action(
                 "shortcuts.import",
@@ -933,7 +934,7 @@ impl Backend {
                 "Export…",
                 "Save the keys as a file to share or keep.",
             ),
-        ])
+        ]
     }
     pub(crate) fn settings_action(&mut self, args: &Value) -> Result<NativeCommand, String> {
         self.sync()?;
@@ -943,21 +944,7 @@ impl Backend {
         {
             return Err("Settings changed; retry from the latest publication".into());
         }
-        let shortcuts = |op: &str, value: &Value| json!({"name": "shortcuts", "args": [{"op": op, "value": value}]});
         match action["type"].as_str() {
-            Some("write") if action["id"] == "shortcuts.preset" => {
-                let options = &self.native.facts["shortcuts"]["presets"];
-                if !options
-                    .as_array()
-                    .is_some_and(|o| o.iter().any(|o| o["v"] == action["value"]))
-                {
-                    return Err("Invalid setting value".into());
-                }
-                self.native
-                    .platform
-                    .push(("command".into(), shortcuts("preset", &action["value"])));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
             Some("row")
                 if matches!(
                     action["action"].as_str(),
@@ -967,7 +954,7 @@ impl Backend {
                 let op = &action["action"].as_str().unwrap_or_default()["shortcuts.".len()..];
                 self.native
                     .platform
-                    .push(("command".into(), shortcuts(op, &Value::Null)));
+                    .push(("command".into(), json!({"name": "shortcuts", "args": [{"op": op}]})));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             Some("write")
@@ -1057,12 +1044,13 @@ impl Backend {
             Some("write")
                 if matches!(
                     action["id"].as_str(),
-                    Some("timeline.skimming" | REDUCE_MOTION | "account.remember")
+                    Some("timeline.skimming" | REDUCE_MOTION | EVEN_PANELS | "account.remember")
                 ) =>
             {
                 let (label, fact_key, on_cmd, off_cmd) = match action["id"].as_str().unwrap_or_default() {
                     "timeline.skimming" => ("Hover to Scrub", Some("skimming"), "skimmingOn", "skimmingOff"),
                     REDUCE_MOTION => ("Reduce Interface Motion", Some("reduceInterfaceMotion"), "reduceMotionOn", "reduceMotionOff"),
+                    EVEN_PANELS => ("Split Side Panels Evenly", Some("evenSidePanels"), "evenSidePanelsOn", "evenSidePanelsOff"),
                     _ => ("Remember Installs", None, "cloudRememberOn", "cloudRememberOff"),
                 };
                 let on = action["value"]
@@ -1136,33 +1124,6 @@ impl Backend {
                 self.native.platform.push((
                     "command".into(),
                     json!({"name": "themeMode", "args": [mode]}),
-                ));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("write") if action["id"] == "theme.preset" => {
-                let id = action["value"]
-                    .as_str()
-                    .filter(|id| pm_design::ThemeOverride::preset(id).is_some())
-                    .ok_or("Unknown theme preset")?;
-                self.native.platform.push((
-                    "command".into(),
-                    json!({"name": "themePreset", "args": [id]}),
-                ));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("write") if action["id"] == "workspace.preset" => {
-                let id = action["value"]
-                    .as_str()
-                    .filter(|id| {
-                        matches!(
-                            *id,
-                            "powermove" | "after-effects" | "premiere-pro" | "davinci-resolve"
-                        )
-                    })
-                    .ok_or("Unknown workspace preset")?;
-                self.native.platform.push((
-                    "command".into(),
-                    json!({"name": "workspacePreset", "args": [id]}),
                 ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
@@ -1266,10 +1227,44 @@ impl Backend {
             Some("extensions.retry") => Ok(NativeCommand::Value(self.settings_snapshot()?)),
             Some("mod.toggle") => {
                 let id = action["id"].as_str().ok_or("Interface mod id")?;
+                if !self.native.facts["interfaceMods"]["mods"]
+                    .as_array()
+                    .is_some_and(|mods| mods.iter().any(|item| item["id"] == id))
+                {
+                    return Err("Unknown interface mod".into());
+                }
                 let enabled = action["enabled"].as_bool().ok_or("Interface mod enabled")?;
                 self.native.platform.push((
                     "command".into(),
                     json!({"name": "modToggle", "args": [id, enabled]}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            // A card in the list of interfaces: chosen (where it is used, when
+            // that is said too), renamed or deleted. The app asks for the name
+            // and before it deletes.
+            Some(kind @ ("mod.use" | "mod.rename" | "mod.delete")) => {
+                let id = action["id"].as_str().ok_or("Interface mod id")?;
+                let known = |row: &Value| row["id"] == id;
+                let listed = self.native.facts["interfaceMods"]["mods"].as_array().is_some_and(|mods| {
+                    mods.iter().any(|card| known(card) || card["versions"].as_array().is_some_and(|v| v.iter().any(known)))
+                });
+                if !listed && !(kind == "mod.use" && id == "standard") {
+                    return Err("Unknown interface mod".into());
+                }
+                let (name, args) = match kind {
+                    "mod.use" => ("modUse", json!([id, action["everywhere"]])),
+                    "mod.rename" => ("modRename", json!([id])),
+                    _ => ("modDelete", json!([id])),
+                };
+                self.native.platform.push(("command".into(), json!({"name": name, "args": args})));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("mod.everywhere") => {
+                let on = action["on"].as_bool().ok_or("Use the interface in all projects, or not")?;
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": "modScope", "args": [on]}),
                 ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
@@ -1346,7 +1341,7 @@ impl Backend {
             }
             // Settings › Shortcuts: the app owns the keymap, its key recording
             // and its file panels.
-            Some("shortcut") => {
+            Some("shortcut") if matches!(action["op"].as_str(), Some("record" | "reset" | "clear")) => {
                 self.native.platform.push((
                     "command".into(),
                     json!({"name": "shortcuts", "args": [action]}),

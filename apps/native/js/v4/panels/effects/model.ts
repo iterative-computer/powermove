@@ -411,6 +411,15 @@ export class EffectsModel {
     this.focusRequest = key ? ids.row(key) : ids.list;
     this.changed();
   }
+  /** Closes every category without storing it as a choice. What is the
+   * person's own (Recent, My Presets) stays in view. */
+  foldGroups() {
+    for (const row of this.cachedRows)
+      if (row.type === "group" && row.key !== "recent" && row.name !== "My Presets")
+        this.collapsed.add(row.key);
+    this.rebuild();
+    this.changed();
+  }
   toggle(key: string, expanded?: boolean) {
     const row = this.cachedRows.find((row) => row.key === key);
     if (row?.type !== "group") return;

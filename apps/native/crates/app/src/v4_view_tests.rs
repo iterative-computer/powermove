@@ -2709,7 +2709,7 @@ fn viewer_repaints_through_reveal_without_a_new_panel_publication(cx: &mut TestA
     impl Render for RevealingPanel {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().size_full().opacity(self.opacity)
-                .child(crate::builtins::fixed_body_view(self.panel, &self.child))
+                .child(crate::builtins::fixed_body_view(self.panel, &self.child, false))
         }
     }
     let rig = rig("viewer", 1);

@@ -2,7 +2,8 @@
 import { expect, setSystemTime, test } from 'bun:test';
 import { makeSignature } from 'better-auth/crypto';
 import { withData } from './db';
-import { type FakeEmail, makeEnv } from './env';
+import { makeEnv } from './env';
+import { loopsOf } from './loops';
 import { seedSession } from './helpers';
 import { createApp } from '../src/app';
 import { limitOf, newAddressLimit } from '../src/abuse';
@@ -11,7 +12,7 @@ import { DEVELOPMENT_ONLY, productionProblems } from '../src/production';
 /** What a well-configured production Worker has. */
 const production = (data: Parameters<typeof makeEnv>[0]): CloudflareBindings => ({
   ...makeEnv(data), ENVIRONMENT: 'production', TURNSTILE_ENABLED: '1', TURNSTILE_SITE_KEY: '0x4AAAAAAFEFmLgsfY1Hnm3q', TURNSTILE_SECRET_KEY: '0x4AAAAAAFlivesecretlivesecret',
-  STRIPE_SECRET_KEY: 'sk_live_x', STRIPE_WEBHOOK_SECRET: 'whsec_configured', STRIPE_PRICE_AEROLITE: 'price_live_aerolite',
+  STRIPE_SECRET_KEY: 'sk_live_x', STRIPE_WEBHOOK_SECRET: 'whsec_configured', STRIPE_PRICE_AEROLITE: 'price_live_aerolite', LOOPS_API_BASE: undefined,
 });
 
 test('6. production refuses to serve with any development setting, or without its live keys and prices', async () =>
@@ -25,7 +26,7 @@ test('6. production refuses to serve with any development setting, or without it
       expect([name, r.status]).toEqual([name, 503]);
       expect(await r.json() as unknown).toEqual({ error: { code: 'misconfigured' } });
     }
-    for (const [name, value] of [['STRIPE_PRICE_AEROLITE', undefined], ['STRIPE_WEBHOOK_SECRET', undefined], ['TURNSTILE_SECRET_KEY', undefined], ['TURNSTILE_SITE_KEY', '1x00000000000000000000AA'], ['STRIPE_SECRET_KEY', 'sk_test_x'], ['TURNSTILE_ENABLED', '0']] as const) {
+    for (const [name, value] of [['STRIPE_PRICE_AEROLITE', undefined], ['STRIPE_WEBHOOK_SECRET', undefined], ['TURNSTILE_SECRET_KEY', undefined], ['TURNSTILE_SITE_KEY', '1x00000000000000000000AA'], ['STRIPE_SECRET_KEY', 'sk_test_x'], ['TURNSTILE_ENABLED', '0'], ['LOOPS_API_KEY', undefined], ['LOOPS_CODE_TEMPLATE', '']] as const) {
       const r = await app.request('/v1/store/featured', {}, { ...good, [name]: value } as CloudflareBindings);
       expect([name, r.status]).toEqual([name, 503]);
     }
@@ -53,7 +54,7 @@ test('11. API routes take the bearer alone: a session cookie is never a fallback
 const send = (app: ReturnType<typeof createApp>, env: CloudflareBindings, email: string, ip = '203.0.113.7') =>
   app.request('/v1/auth/email/send', { method: 'POST', headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': ip }, body: JSON.stringify({ email }) }, env);
 
-test('8. sign-in codes have a daily budget per address and a global one below the mail quota, part of it kept for accounts', async () =>
+test('8. sign-in codes have a daily budget per address and a global one, part of it kept for accounts', async () =>
   withData(async (data) => {
     const env = makeEnv(data), app = createApp({ data: () => data });
     const start = Date.parse('2026-11-26T01:00:00Z');
@@ -65,11 +66,11 @@ test('8. sign-in codes have a daily budget per address and a global one below th
         statuses.push((await send(app, env, 'budget@example.com', `203.0.113.${i + 1}`)).status);
       }
       expect(statuses).toEqual([200, 200, 200, 200, 200, 429]);
-      // The global budget: EMAIL_DAILY_LIMIT (default 190) across every address and IP, at most four fifths of it for
+      // The global budget: EMAIL_DAILY_LIMIT (default 5,000) across every address and IP, at most four fifths of it for
       // addresses without an account. Here that is 12 of 15, 5 of them spent above.
-      expect([limitOf(env, 'email_send_global'), newAddressLimit(limitOf(env, 'email_send_global'))]).toEqual([190, 152]);
+      expect([limitOf(env, 'email_send_global'), newAddressLimit(limitOf(env, 'email_send_global'))]).toEqual([5000, 4000]);
       const limited = { ...env, EMAIL_DAILY_LIMIT: '15' };
-      const outbox = (env.EMAIL as FakeEmail).outbox;
+      const outbox = loopsOf(env).outbox;
       setSystemTime(new Date(start + 3 * 3_600_000));
       const fresh: Array<[number, number]> = [];
       for (let i = 0; i < 9; i++) fresh.push([(await send(app, limited, `someone${i}@example.com`, `198.51.100.${i + 1}`)).status, outbox.length]);

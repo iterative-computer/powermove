@@ -65,7 +65,7 @@ fn read(path: &Path) -> Option<Reading> {
     if kind == "model" {
         return None;
     }
-    let record = media_import::probe(path).ok()?;
+    let record = media_import::probe(path, pm_media::clip::ClipTiming::Presentation).ok()?;
     let side = |key: &str| record[key].as_f64().filter(|n| *n >= 1.).map(|n| n as u32);
     let fps = (kind == "video")
         .then(|| pm_media::probe::probe(path).ok()?.probe.video)
@@ -358,7 +358,7 @@ mod tests {
     fn a_real_clip_names_and_shapes_its_project() {
         let clip = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../../engine/fixtures/h264-aac.mp4");
-        let facts = media_import::probe(&clip).unwrap();
+        let facts = media_import::probe(&clip, pm_media::clip::ClipTiming::Presentation).unwrap();
         let notes = PathBuf::from("/nowhere/notes.txt");
         let made = plan(&[notes.clone(), clip], false, default()).unwrap();
         assert_eq!(made.name, "h264-aac");

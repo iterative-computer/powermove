@@ -1,9 +1,6 @@
 //! Resumable exports belong to a native document owner, not a requesting run.
-//! Waiting is on MCP workers after releasing the kernel-host mutex.
-use crate::{
-    Error, Result,
-    services::{ExportChild, VideoExportRequest},
-};
+//! Waiting is on workers, after releasing any host's lock.
+use crate::{Error, ExportChild, Result, VideoExportRequest};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -30,6 +27,39 @@ struct Job {
     result: Mutex<Option<Result<Value>>>,
     done: Condvar,
     reported: AtomicBool,
+    /// In line behind the exports started before it.
+    waiting: AtomicBool,
+    /// The place in that line.
+    order: u64,
+    /// What the file is, for a list of exports.
+    about: Value,
+}
+impl Job {
+    fn new(request: Option<&VideoExportRequest>, project: &str, document: u64, child: Arc<dyn ExportChild>, order: u64) -> Self {
+        Self {
+            project: project.into(),
+            document,
+            child,
+            cancel: request.map(|r| r.cancel.clone()).unwrap_or_default(),
+            background: true,
+            started: Instant::now(),
+            result: Mutex::new(None),
+            done: Condvar::new(),
+            reported: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
+            order,
+            about: request.map_or(json!({}), |r| {
+                json!({
+                    "name": r.options.name.clone().or_else(|| r.snapshot.project["name"].as_str().map(str::to_owned)),
+                    "format": r.options.format,
+                    "by": r.by,
+                })
+            }),
+        }
+    }
+    fn running(&self) -> bool {
+        self.result.lock().is_ok_and(|r| r.is_none())
+    }
 }
 pub struct ExportJobs {
     jobs: Mutex<HashMap<String, Arc<Job>>>,
@@ -67,45 +97,116 @@ impl ExportJobs {
         background: bool,
         checkpoint: impl FnOnce() -> Result<()>,
     ) -> Result<Pending> {
-        let mut jobs = self
-            .jobs
-            .lock()
-            .map_err(|_| Error::unavailable("native export job coordinator"))?;
-        if let Some((id, _)) = jobs
+        self.submit(request, child, background, false, checkpoint)
+    }
+
+    /// As [`Self::prepare`], but while other exports run this one waits in line
+    /// for them instead of being refused: what it renders is already fixed.
+    pub fn enqueue(&self, request: VideoExportRequest, child: Arc<dyn ExportChild>) -> Result<Pending> {
+        self.submit(request, child, true, true, || Ok(()))
+    }
+
+    /// An export that is already written (captions, a project file), listed
+    /// and read like the others.
+    pub fn settled(&self, project: &str, document: u64, child: Arc<dyn ExportChild>, about: Value, result: Value) -> Result<Pending> {
+        let mut jobs = self.held()?;
+        let mut job = Job::new(None, project, document, child, next_order(&jobs));
+        job.about = about;
+        job.result = Mutex::new(Some(Ok(result)));
+        Ok(self.keep(&mut jobs, Arc::new(job)))
+    }
+
+    /// The exports of `project`, oldest first, each as [`Pending::status`]
+    /// gives it with its name, format and who asked.
+    pub fn list(&self, project: &str) -> Result<Vec<Value>> {
+        let mut rows: Vec<Pending> = self
+            .held()?
             .iter()
-            .find(|(_, j)| j.result.lock().is_ok_and(|r| r.is_none()))
+            .filter(|(_, job)| job.project == project)
+            .map(|(id, job)| self.pending(id, job))
+            .collect();
+        rows.sort_by_key(|p| p.job.order);
+        rows.iter().map(Pending::described).collect()
+    }
+
+    /// Any export by its id.
+    pub fn get(&self, id: &str) -> Result<Pending> {
+        let jobs = self.held()?;
+        jobs.get(id).map(|job| self.pending(id, job)).ok_or_else(unknown)
+    }
+
+    fn held(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, Arc<Job>>>> {
+        self.jobs
+            .lock()
+            .map_err(|_| Error::unavailable("native export job coordinator"))
+    }
+
+    fn pending(&self, id: &str, job: &Arc<Job>) -> Pending {
+        Pending { id: id.into(), job: job.clone(), wait: self.wait, limit: self.limit }
+    }
+
+    /// Keeps `job`, and recent terminal results for repeated status polls.
+    fn keep(&self, jobs: &mut HashMap<String, Arc<Job>>, job: Arc<Job>) -> Pending {
+        if jobs.len() >= 64
+            && let Some(id) = jobs
+                .iter()
+                .filter(|(_, job)| !job.running())
+                .min_by_key(|(_, job)| job.order)
+                .map(|(id, _)| id.clone())
         {
+            jobs.remove(&id);
+        }
+        let id = pm_kernel::new_id("export");
+        jobs.insert(id.clone(), job.clone());
+        self.pending(&id, &job)
+    }
+
+    fn submit(
+        &self,
+        request: VideoExportRequest,
+        child: Arc<dyn ExportChild>,
+        background: bool,
+        line: bool,
+        checkpoint: impl FnOnce() -> Result<()>,
+    ) -> Result<Pending> {
+        let mut jobs = self.held()?;
+        if !line && let Some((id, _)) = jobs.iter().find(|(_, j)| j.running()) {
             return Err(Error::invalid(format!(
                 "An export is already running. Call export_video with {{\"jobId\":\"{id}\"}} to wait for it."
             )));
         }
         checkpoint()?;
-        // Keep recent terminal results available for repeated status polls.
-        if jobs.len() >= 64
-            && let Some(id) = jobs
-                .iter()
-                .min_by_key(|(_, job)| job.started)
-                .map(|(id, _)| id.clone())
-        {
-            jobs.remove(&id);
-        }
-        let job = Arc::new(Job {
-            project: request.snapshot.project_id.clone(),
-            document: request.snapshot.document_id,
-            child: child.clone(),
-            cancel: request.cancel.clone(),
-            background,
-            started: Instant::now(),
-            result: Mutex::new(None),
-            done: Condvar::new(),
-            reported: AtomicBool::new(false),
-        });
+        let mut job = Job::new(
+            Some(&request),
+            &request.snapshot.project_id,
+            request.snapshot.document_id,
+            child.clone(),
+            next_order(&jobs),
+        );
+        job.background = background;
+        // Those ahead of it: later ones wait for this one.
+        let ahead: Vec<Arc<Job>> = jobs.values().filter(|j| j.running()).cloned().collect();
+        job.waiting = AtomicBool::new(!ahead.is_empty());
+        let job = Arc::new(job);
         let worker = job.clone();
         std::thread::Builder::new()
             .name("pm-mcp-export".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::services::run_video(child.as_ref(), &request)
+                    for earlier in &ahead {
+                        while earlier.running() {
+                            if request.cancel.load(Ordering::Acquire) {
+                                return Err(Error {
+                                    code: "export_cancelled".into(),
+                                    message: "Export cancelled.".into(),
+                                    backing: None,
+                                });
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                    worker.waiting.store(false, Ordering::Release);
+                    crate::run_video(child.as_ref(), &request)
                 }))
                 .unwrap_or_else(|_| {
                     Err(Error::unavailable(
@@ -117,14 +218,7 @@ impl ExportJobs {
                     worker.done.notify_all();
                 }
             })?;
-        let id = pm_kernel::new_id("export");
-        jobs.insert(id.clone(), job.clone());
-        Ok(Pending {
-            id,
-            job,
-            wait: self.wait,
-            limit: self.limit,
-        })
+        Ok(self.keep(&mut jobs, job))
     }
 
     pub fn find(&self, project: &str, document: u64, id: &str, legacy: bool) -> Result<Pending> {
@@ -222,6 +316,15 @@ impl Pending {
         self.poll(true)
     }
 
+    /// [`Self::status`] with the export's name, format and who asked.
+    pub fn described(&self) -> Result<Value> {
+        let mut value = self.status()?;
+        for (key, about) in self.job.about.as_object().into_iter().flatten() {
+            value[key] = about.clone();
+        }
+        Ok(value)
+    }
+
     fn poll(&self, cancel: bool) -> Result<Value> {
         let state = self
             .job
@@ -251,10 +354,13 @@ impl Pending {
         }
         drop(state);
         let mut value = self.submitted();
+        let waiting = self.job.waiting.load(Ordering::Acquire);
         if self.job.cancel.load(Ordering::Acquire) {
             value["status"] = json!("cancelling");
+        } else if waiting {
+            value["status"] = json!("queued");
         }
-        if !cancel {
+        if !cancel && !waiting {
             self.add_progress(&mut value);
         }
         Ok(value)
@@ -333,6 +439,9 @@ impl Pending {
             value["progress"] = fields;
         }
     }
+}
+fn next_order(jobs: &HashMap<String, Arc<Job>>) -> u64 {
+    jobs.values().map(|job| job.order + 1).max().unwrap_or(0)
 }
 fn unknown() -> Error {
     Error::invalid("Unknown export job. A finished job is reported once; check the export folder.")
