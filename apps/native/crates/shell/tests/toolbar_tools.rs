@@ -98,6 +98,12 @@ fn verify_shared_project_is_the_persons(mtm: objc2::MainThreadMarker) {
     assert_eq!(asked, [0, 1, 2, 1]);
     assert!(seen, "the picked change is out of sight");
     assert!(high > 40. * 20., "the opened changes are {high} high");
+    // A long history makes the rows that are looked at, and what is found out
+    // of one comes into its row.
+    let (made, seen, same) = pm_shell::step_through_versions(mtm);
+    assert!((12..30).contains(&made), "{made} rows for one press");
+    assert!(seen, "the row that was gone to is out of sight");
+    assert!(same, "the list was made again");
 }
 #[cfg(target_os = "macos")]
 fn verify_reset_restores_capsule(mtm: objc2::MainThreadMarker) {

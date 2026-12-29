@@ -341,6 +341,7 @@ define_class!(
             if let Some(list) = &*self.ivars().list.borrow() {
                 soft_ends(&list.scroll, 20.);
             }
+            self.make_rows();
         }
     }
     unsafe impl NSObjectProtocol for View {}
@@ -1280,4 +1281,27 @@ pub fn step_through_changes(mtm: MainThreadMarker) -> (Vec<serde_json::Value>, b
     let press = &section.presses[30];
     let seen = press.visibleRect().size.height >= press.frame().size.height;
     (asked, seen, section.rows.frame().size.height)
+}
+/// Opens a long history and goes far down in it with the arrows, and then has
+/// each say something more: how many rows were made for the press, whether the
+/// one far down is there and seen, and whether it is the same row after.
+pub fn step_through_versions(mtm: MainThreadMarker) -> (usize, bool, bool) {
+    use crate::versions::Entry;
+    let entry = |n: usize| Entry { name: format!("Version {n}"), about: "Ana Reyes".into(), ..Entry::default() };
+    let mut spec = Spec { kind: Kind::History, entries: (0..240).map(entry).collect(), ..Spec::default() };
+    let (sender, _sent) = async_channel::unbounded();
+    let view = View::of(&spec, 600., crate::scale(), sender, mtm);
+    let made = view.rows_made();
+    for _ in 0..100 {
+        view.point(1);
+    }
+    let row = view.row(99);
+    let seen = row.as_ref().is_some_and(|row| row.visibleRect().size.height >= row.frame().size.height);
+    spec.entries.iter_mut().for_each(|entry| entry.aside = "3 changes".into());
+    view.show(spec);
+    let same = view.row(99).zip(row).is_some_and(|(is, was)| {
+        let says = NSAccessibility::accessibilityLabel(&**is).map(|says| says.to_string());
+        std::ptr::eq(&*is, &*was) && says.is_some_and(|says| says.ends_with("3 changes"))
+    });
+    (made, seen, same)
 }

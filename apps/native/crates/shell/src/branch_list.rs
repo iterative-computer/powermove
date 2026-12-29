@@ -17,8 +17,11 @@ const WITHIN: f64 = ROUND - PAD;
 /// Under a small picture's name and over it: two lines, close together.
 const LINES: [f64; 2] = [18., 16.];
 
+/// A row; there is nothing in it until it is looked at.
+#[derive(Default)]
 struct Entry {
     y: f64,
+    made: bool,
     picture: Option<Retained<Plain>>,
     press: Option<Retained<Press>>,
     /// Its name, and what is said of it.
@@ -29,7 +32,7 @@ struct Entry {
 pub(super) struct List {
     pub(super) scroll: Retained<NSScrollView>,
     /// The entries, and last the row that is none.
-    rows: Vec<Entry>,
+    rows: RefCell<Vec<Entry>>,
     /// How high the panel is with it.
     pub(super) high: f64,
     /// What it was made of.
@@ -224,7 +227,7 @@ impl View {
         {
             let mut list = state.list.borrow_mut();
             if let Some(list) = list.as_mut().filter(|list| says(&list.of) == says(&asked)) {
-                for ((row, entry), was) in list.rows.iter_mut().zip(&asked.entries).zip(&list.of.entries) {
+                for ((row, entry), was) in list.rows.borrow_mut().iter_mut().zip(&asked.entries).zip(&list.of.entries) {
                     if (&entry.name, &entry.about) != (&was.name, &was.about)
                         && let (Some(lines), Some(press)) = (&row.lines, &row.press)
                     {
@@ -280,14 +283,14 @@ impl View {
         let all = Plain::new(at(0., 0., WIDE, 1.), mtm);
         let mut y = INSET;
         let mut rows = vec![];
-        for (n, entry) in spec.entries.iter().enumerate() {
+        for entry in &spec.entries {
             if let Some(heading) = &entry.heading {
                 let label = self.heading(heading, &t);
                 set(&label, 0., y);
                 all.addSubview(&label);
                 y += HEADING;
             }
-            rows.push(self.entry(&all, n, entry, y, &spec, &t));
+            rows.push(Entry { y, ..Entry::default() });
             y += ENTRY;
         }
         if let Some(more) = &spec.more {
@@ -318,8 +321,34 @@ impl View {
             all.scrollRectToVisible(at(0., y, WIDE, ENTRY + INSET));
         }
         soft_ends(&scroll, 20.);
-        *state.list.borrow_mut() = Some(List { scroll, rows, high, of: spec });
+        *state.list.borrow_mut() = Some(List { scroll, rows: RefCell::new(rows), high, of: spec });
+        self.make_rows();
         self.point(0);
+    }
+    /// Makes those that show and the next ones: a history is long, and a press
+    /// doesn't wait for all of it.
+    pub(super) fn make_rows(&self) {
+        /// How many more, over and under.
+        const MORE: f64 = 4. * ENTRY;
+        let state = self.ivars();
+        let list = state.list.borrow();
+        let Some(list) = &*list else { return };
+        let (Some(all), Ok(mut rows)) = (list.scroll.documentView().and_then(|all| all.downcast::<Plain>().ok()), list.rows.try_borrow_mut()) else { return };
+        let from = list.scroll.contentView().bounds().origin.y;
+        let shows = from - MORE - ENTRY..from + list.high + MORE;
+        let t = state.tokens.borrow().clone();
+        for (n, (row, entry)) in rows.iter_mut().zip(&list.of.entries).enumerate() {
+            if !row.made && shows.contains(&row.y) {
+                *row = self.entry(&all, n, entry, row.y, &list.of, &t);
+            }
+        }
+    }
+    pub(super) fn rows_made(&self) -> usize {
+        self.ivars().list.borrow().as_ref().map_or(0, |list| list.rows.borrow().iter().filter(|row| row.made).count())
+    }
+    /// The `n`th row, once it is made.
+    pub(super) fn row(&self, n: usize) -> Option<Retained<Press>> {
+        self.ivars().list.borrow().as_ref()?.rows.borrow().get(n)?.press.clone()
     }
     /// A place for a picture as the list has them.
     fn frame(&self, y: f64) -> Retained<Plain> {
@@ -331,7 +360,7 @@ impl View {
         frame
     }
     /// A row's ground, and the press over all of it once its words are there.
-    fn row(&self, on: &Plain, y: f64, tag: usize, action: objc2::runtime::Sel, says: &str, t: &Tokens) -> Retained<Press> {
+    fn ground_of(&self, on: &Plain, y: f64, tag: usize, action: objc2::runtime::Sel, says: &str, t: &Tokens) -> Retained<Press> {
         let frame = at(INSET, y, WIDE - 2. * INSET, ENTRY);
         let under = ground(frame, ROUND, self.mtm());
         on.addSubview(&under);
@@ -350,7 +379,7 @@ impl View {
     }
     fn entry(&self, on: &Plain, n: usize, entry: &crate::versions::Entry, y: f64, spec: &Spec, t: &Tokens) -> Entry {
         let mtm = self.mtm();
-        let press = self.row(on, y, n, sel!(pick:), &spoken(entry), t);
+        let press = self.ground_of(on, y, n, sel!(pick:), &spoken(entry), t);
         let frame = self.frame(y);
         if let Some(view) = entry.picture.as_ref().and_then(|picture| self.drawn(picture, SMALL)) {
             frame.addSubview(&view);
@@ -374,10 +403,10 @@ impl View {
         on.addSubview(&press);
         if written {
             self.field(on, &entry.name, spec.kind.names(), (NAME, y), WIDE - INSET - PAD, t);
-            return Entry { y, picture: Some(frame), press: None, lines: None, aside };
+            return Entry { y, made: true, picture: Some(frame), press: None, lines: None, aside };
         }
         on.addSubview(&name);
-        Entry { y, picture: Some(frame), press: Some(press), lines: Some([name, about]), aside }
+        Entry { y, made: true, picture: Some(frame), press: Some(press), lines: Some([name, about]), aside }
     }
     /// What stands at the end of the row at `y`, unless that is nothing.
     fn aside(&self, says: &str, y: f64, t: &Tokens) -> Option<Retained<NSTextField>> {
@@ -391,7 +420,7 @@ impl View {
         let mtm = self.mtm();
         // "New Branch from Main…" says both of its lines.
         let (name, from) = more.trim_end_matches('…').split_once(" from ").unwrap_or((more, ""));
-        let press = self.row(on, y, 0, sel!(more:), more, t);
+        let press = self.ground_of(on, y, 0, sel!(more:), more, t);
         let frame = self.frame(y);
         let (icon, side) = if spec.kind == Kind::History { ("square.stack.3d.up", 16.) } else { ("plus", 13.) };
         let icon = glyph(icon, side, &self.quiet(), mtm);
@@ -402,7 +431,7 @@ impl View {
         let [name, about] = self.lines([name, &from], NAME, y + first(ENTRY), WIDE - INSET - PAD, t);
         if spec.naming == Some(spec.entries.len()) {
             self.field(on, "", "Create", (NAME, y), WIDE - INSET - PAD, t);
-            return Entry { y, picture: None, press: None, lines: None, aside: None };
+            return Entry { y, made: true, ..Entry::default() };
         }
         if from.is_empty() {
             line_of(&name, NAME, y, ENTRY, WIDE - INSET - PAD - NAME);
@@ -410,7 +439,7 @@ impl View {
         on.addSubview(&name);
         on.addSubview(&about);
         on.addSubview(&press);
-        Entry { y, picture: None, press: Some(press), lines: None, aside: None }
+        Entry { y, made: true, press: Some(press), ..Entry::default() }
     }
     /// The field a name is written in, where the name stands in the row at `y`,
     /// and up to `right` the button that says it is done. Return does that too, and Escape leaves it.
@@ -482,13 +511,14 @@ impl View {
                 None => last,
             };
             // There may be none yet.
-            let Some(row) = list.rows.get(next).filter(|_| !list.of.entries.is_empty()) else { return };
+            let row = list.rows.borrow().get(next).map(|row| row.y);
+            let Some(y) = row.filter(|_| !list.of.entries.is_empty()) else { return };
             state.cursor.set(Some(next));
             if let Some(all) = list.scroll.documentView() {
-                all.scrollRectToVisible(at(0., row.y - INSET, WIDE, ENTRY + 2. * INSET));
+                all.scrollRectToVisible(at(0., y - INSET, WIDE, ENTRY + 2. * INSET));
             }
         }
-        for (n, row) in list.rows.iter().enumerate() {
+        for (n, row) in list.rows.borrow().iter().enumerate() {
             if let Some(press) = &row.press {
                 press.light(state.cursor.get() == Some(n));
             }
@@ -502,7 +532,8 @@ impl View {
         let list = self.ivars().list.borrow();
         let list = list.as_ref()?;
         let y = list.scroll.documentView()?.convertPoint_fromView(event.locationInWindow(), None).y;
-        list.rows.iter().take(list.of.entries.len()).position(|row| (row.y..row.y + ENTRY).contains(&y))
+        let rows = list.rows.borrow();
+        rows.iter().take(list.of.entries.len()).position(|row| (row.y..row.y + ENTRY).contains(&y))
     }
 
     /// Over one of them: back to the others, whose it is, and its menu.
@@ -695,7 +726,7 @@ impl View {
         if let Some(list) = &*state.list.borrow() {
             // The one that is pressed stays so until it is gone.
             let lists = self.lists();
-            for press in list.rows.iter().filter_map(|row| row.press.as_ref()) {
+            for press in list.rows.borrow().iter().filter_map(|row| row.press.as_ref()) {
                 press.heed(!moves && lists, moves && !lists);
             }
         }
@@ -718,7 +749,7 @@ impl View {
         let parts = state.parts.borrow();
         let flight = parts.as_ref().and_then(|parts| parts.flight.as_ref());
         let flies = flight.is_some_and(|flight| flight.picture.is_some());
-        for (n, row) in list.rows.iter().enumerate() {
+        for (n, row) in list.rows.borrow().iter().enumerate() {
             if let Some(picture) = &row.picture {
                 picture.setHidden(n == which && flies);
             }
@@ -729,7 +760,7 @@ impl View {
         }
         // No row is cut off where the panel is higher than the list; it is as
         // high as it will need to be all the way, for it to be laid out once.
-        let tall = list.rows.last().map_or(0., |row| row.y + ENTRY + INSET);
+        let tall = list.rows.borrow().last().map_or(0., |row| row.y + ENTRY + INSET);
         let shown = if moves && tall <= list.high + 0.5 { page_high.max(list.high) + ENTRY } else { list.high };
         if list.scroll.frame().size.height != shown {
             list.scroll.setFrameSize(NSSize::new(WIDE, shown));
@@ -744,7 +775,8 @@ impl View {
             let picture = lifted.is_some_and(|lifted| std::ptr::eq(&*view, &*lifted.stage as &NSView));
             view.setAlphaValue(if picture { 1. } else { there });
         }
-        let (Some(flight), Some(row)) = (flight, list.rows.get(which)) else { return };
+        let rows = list.rows.borrow();
+        let (Some(flight), Some(row)) = (flight, rows.get(which)) else { return };
         for (view, gone) in &flight.first {
             view.setAlphaValue(1. - ease(far, 0., *gone));
         }
@@ -840,7 +872,8 @@ impl View {
             root.addSublayer(&clip);
             Lifted { view, to, round, stage, clip, large, small }
         });
-        let row = list.rows.get(self.which())?;
+        let rows = list.rows.borrow();
+        let row = rows.get(self.which())?;
         let first = list.scroll.documentView()?.subviews().iter().filter_map(|view| {
             let (from, end) = (view.frame().origin, view.frame().origin.y + view.frame().size.height);
             let gone = if end <= row.y + 0.5 { 0.22 } else if end <= row.y + ENTRY && from.x > INSET + PAD { 0.1 } else { return None };
@@ -890,7 +923,7 @@ impl View {
         let find = |id: &NSString| state.page.subviews().iter().find(|view| view.identifier().is_some_and(|own| &*own == id) && !view.isHidden())?.downcast::<NSTextField>().ok();
         let page = [find(ns_string!("bar.name"))?, find(ns_string!("bar.note"))?];
         let unscrolled = list.scroll.contentView().bounds().origin.y.abs() < 0.5;
-        let row = list.rows.first().and_then(|row| row.lines.clone()).filter(|lines| {
+        let row = list.rows.borrow().first().and_then(|row| row.lines.clone()).filter(|lines| {
             let (row, bar) = (lines[0].frame().origin, page[0].frame().origin);
             unscrolled && (row.x - bar.x).abs() < 0.5 && (row.y - bar.y).abs() < 6.
         });
