@@ -1229,14 +1229,29 @@ impl Backend {
                 "type": extension_kind(&includes), "source": "From this project", "enabled": true, "outside": true,
                 "includes": friendly, "shortcuts": [], "files": [], "variables": [], "canArchive": false}));
         }
+        // Those the workspaces have and this Mac doesn't: to add, no more.
+        for one in shared["away"].as_array().into_iter().flatten() {
+            if extensions.iter().all(|e| e["id"] != one["id"]) {
+                let source = shared["places"][one["id"].as_str().unwrap_or("")][0].as_str().unwrap_or("a workspace");
+                extensions.push(json!({"id": one["id"], "name": one["name"], "author": one["author"], "about": "",
+                    "type": "Other", "source": format!("From {source}"), "enabled": false, "outside": true, "away": true,
+                    "includes": [], "shortcuts": [], "files": [], "variables": [], "canArchive": false}));
+            }
+        }
         for e in &mut extensions {
             let Some(id) = e["id"].as_str().map(str::to_owned) else { continue };
+            // The Store's own are in none.
+            if let Some(places) = shared["places"].get(&id).filter(|_| e["store"] != true) {
+                e["places"] = places.clone();
+            }
             if let Some(from) = shared["from"][&id].as_str() {
                 e["source"] = json!(format!("From {from}"));
             }
             let own: Vec<Value> = rows.iter().filter(|r| r["extension"] == id).cloned().collect();
-            // Deleting goes by name, and would take the person's own of it.
-            if shared["from"][&id].is_string() || !own.is_empty() {
+            // Deleting goes by name, and would take the person's own of it. What
+            // only says which workspace it is in is no reason.
+            let projects = |row: &Value| row["id"].as_str().is_some_and(|id| id.starts_with("workspaces.extension."));
+            if shared["from"][&id].is_string() || own.iter().any(projects) {
                 e["canArchive"] = json!(false);
             }
             if !own.is_empty() {

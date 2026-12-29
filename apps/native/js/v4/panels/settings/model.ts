@@ -12,6 +12,13 @@ import {
 } from "./catalogue";
 
 export type ExtensionCategory = Exclude<ExtensionType, "All Types">;
+/** The list's groups: what an extension is, and before those the ones that
+ * only a workspace has. */
+export const AWAY = "Not on This Mac";
+export type ExtensionGroup = ExtensionCategory | typeof AWAY;
+export const ALL_PLACES = "All workspaces";
+/** The host's words for one in none. */
+const ON_THIS_MAC = "On This Mac Only";
 export type ExtensionFilter = "all" | "enabled" | "off" | "attention";
 export type ModTabFilter = "all" | "mods" | "forks" | "extensions";
 
@@ -61,7 +68,7 @@ function extensionSearchText(extension: Extension) {
     extension.id, extension.name, extension.author, extension.type,
     extension.source, extension.about,
     extension.attention ? "Needs attention" : extension.enabled ? "Enabled" : "Off",
-    ...extension.includes, ...extension.shortcuts, ...extension.files,
+    ...(extension.places ?? []), ...extension.includes, ...extension.shortcuts, ...extension.files,
     ...extension.variables.map(searchable),
   ].join(" ").toLocaleLowerCase();
 }
@@ -83,6 +90,11 @@ export interface Extension {
   /** Only the open project's, not in the person's Library: no switch, and no
    *  files of theirs to show. */
   outside?: boolean;
+  /** Only a workspace has it: to add, under its own heading. */
+  away?: boolean;
+  /** The workspaces it is in, or "On This Mac Only". The host says neither
+   * signed out, nor of what is from the Store. */
+  places?: readonly string[];
   enabled: boolean;
   about: string;
   includes: string[];
@@ -249,6 +261,9 @@ export class SettingsModel {
   query = "";
   extensionQuery = "";
   extensionType: ExtensionType = "All Types";
+  /** One of `extensionPlaceOptions`. */
+  extensionPlace = ALL_PLACES;
+  extensionPlaceOptions: readonly string[] = [ALL_PLACES];
   detailId?: string;
   open = false;
   reduceMotion = false;
@@ -273,14 +288,14 @@ export class SettingsModel {
   private searchEpoch = 0;
   private alive = true;
   private filtered: readonly Extension[] = [];
-  private extensionGroups = new Map<ExtensionCategory, Extension[]>();
+  private extensionGroups = new Map<ExtensionGroup, Extension[]>();
   /** A requested page may become available after the project opens. */
   private awaited?: Section;
   /** An extension whose page was asked for before the host listed it (the
    * Store's Show History, as Settings opens): its page opens when it is. */
   private awaitedExtension?: string;
   private readonly viewports = new Map<
-    ExtensionCategory,
+    ExtensionGroup,
     { count: number; anchorId?: string }
   >();
   constructor(
@@ -360,21 +375,22 @@ export class SettingsModel {
   get detail() {
     return this.publication.extensions.find((e) => e.id === this.detailId);
   }
-  extensionCategory(extension: Extension): ExtensionCategory {
+  extensionCategory(extension: Extension): ExtensionGroup {
+    if (extension.away) return AWAY;
     return this.extensionType === "All Types" ? extension.type : this.extensionType;
   }
   get searchingExtensions() {
     return !!(this.query.trim() || this.extensionQuery.trim());
   }
   get autoExpandExtensionGroups() {
-    return this.searchingExtensions || this.extensionType !== "All Types";
+    return this.searchingExtensions || this.extensionType !== "All Types" || this.extensionPlace !== ALL_PLACES;
   }
-  extensionGroupOpen(category: ExtensionCategory) {
+  extensionGroupOpen(category: ExtensionGroup) {
     return this.openExtensionGroups.has(category) ||
-      ((this.autoExpandExtensionGroups || (this.modTab === "forks" && category === "Built-in Forks")) &&
+      ((category === AWAY || this.autoExpandExtensionGroups || (this.modTab === "forks" && category === "Built-in Forks")) &&
         !this.closedSearchGroups.has(category));
   }
-  setExtensionGroupOpen(category: ExtensionCategory, open: boolean) {
+  setExtensionGroupOpen(category: ExtensionGroup, open: boolean) {
     if (open) {
       this.openExtensionGroups.add(category);
       this.closedSearchGroups.delete(category);
@@ -405,13 +421,13 @@ export class SettingsModel {
     this.reindex();
     this.changed();
   }
-  get categories() {
-    return extensionTypes.filter(
-      (type): type is ExtensionCategory =>
-        type !== "All Types" && this.extensionGroups.has(type),
+  get categories(): ExtensionGroup[] {
+    return [AWAY, ...extensionTypes].filter(
+      (type): type is ExtensionGroup =>
+        type !== "All Types" && this.extensionGroups.has(type as ExtensionGroup),
     );
   }
-  extensionList(category: ExtensionCategory) {
+  extensionList(category: ExtensionGroup) {
     const rows = this.extensionGroups.get(category) ?? [];
     const viewport = this.viewports.get(category);
     const anchor = viewport?.anchorId && rows.findIndex((row) => row.id === viewport.anchorId);
@@ -573,6 +589,25 @@ export class SettingsModel {
     this.reindex();
     this.changed();
   }
+  /** The list with what is in one workspace alone, or in none. */
+  setExtensionPlace(place: string) {
+    if (place === this.extensionPlace) return;
+    this.closedSearchGroups.clear();
+    this.extensionPlace = place;
+    this.reindex();
+    this.changed();
+  }
+  /** The list comes forward with all that is in `place`, whatever hid some. */
+  openExtensions(place: string) {
+    this.show("extensions");
+    this.detailId = undefined;
+    this.extensionFilter = "all";
+    this.extensionQuery = "";
+    this.extensionType = "All Types";
+    this.setExtensionPlace(place);
+    this.reindex();
+    this.changed();
+  }
   private reindex() {
     const query = this.query.trim().toLocaleLowerCase();
     const matches = emptyMatches();
@@ -594,11 +629,16 @@ export class SettingsModel {
       type === "All Types" || installed.some((extension) => provides(extension, type)),
     );
     if (!this.extensionTypeOptions.includes(this.extensionType)) this.extensionType = "All Types";
+    const places = new Set(installed.flatMap((item) => item.places ?? []));
+    // The workspaces by name, and what is in none after them.
+    const ordered = [...places].sort((a, b) => Number(a === ON_THIS_MAC) - Number(b === ON_THIS_MAC) || a.localeCompare(b));
+    this.extensionPlaceOptions = [ALL_PLACES, ...ordered];
+    if (!this.extensionPlaceOptions.includes(this.extensionPlace)) this.extensionPlace = ALL_PLACES;
     const extensionQuery = this.extensionQuery.trim().toLocaleLowerCase();
     const filtered: Extension[] = [];
     const counts = { all: installed.length, enabled: 0, off: 0, attention: 0 };
     for (const extension of installed) {
-      counts[extension.enabled ? "enabled" : "off"]++;
+      if (!extension.away) counts[extension.enabled ? "enabled" : "off"]++;
       if (extension.attention) counts.attention++;
       const text = query || extensionQuery ? extensionSearchText(extension) : "";
       if (query && !text.includes(query)) continue;
@@ -607,11 +647,12 @@ export class SettingsModel {
       matches.count++;
       if (extensionQuery && !text.includes(extensionQuery)) continue;
       if (this.extensionType !== "All Types" && !provides(extension, this.extensionType)) continue;
+      if (this.extensionPlace !== ALL_PLACES && !extension.places?.includes(this.extensionPlace)) continue;
       const filter = this.extensionFilter;
       if (
         filter === "all" ||
         (filter === "enabled" && extension.enabled) ||
-        (filter === "off" && !extension.enabled) ||
+        (filter === "off" && !extension.enabled && !extension.away) ||
         (filter === "attention" && extension.attention)
       ) filtered.push(extension);
     }
@@ -684,7 +725,7 @@ export class SettingsModel {
     this.matches = matches;
   }
   /** Each native category list reports its own logical row indices. */
-  viewport(category: ExtensionCategory, first: number, count: number) {
+  viewport(category: ExtensionGroup, first: number, count: number) {
     if (![first, count].every(Number.isSafeInteger) || first < 0 || count < 0)
       throw new RangeError("Invalid viewport");
     const rows = this.extensionGroups.get(category) ?? [];
@@ -719,6 +760,7 @@ export class SettingsModel {
     }
     this.extensionFilter = "all";
     this.extensionType = "All Types";
+    this.extensionPlace = ALL_PLACES;
     this.reindex();
     this.viewExtension(id);
   }

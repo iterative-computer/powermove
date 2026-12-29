@@ -96,6 +96,7 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
         "search",
         "extensionSearch",
         "extensionType",
+        "extensionPlace",
         "project",
         "commandSearch",
       ])}
@@ -131,7 +132,10 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
     // `extension:<id>`: that extension's page (the Store's clash message
     // leads to its History).
     const extension = target?.startsWith("extension:") ? target.slice("extension:".length) : undefined;
+    // `extensions:<workspace>`: the list with that workspace's.
+    const place = target?.startsWith("extensions:") ? target.slice("extensions:".length) : undefined;
     if (extension) model.openExtension(extension);
+    else if (place) model.openExtensions(place);
     else model.show(settingsSection(target));
     await r.flush();
   };

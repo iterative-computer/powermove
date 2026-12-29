@@ -677,6 +677,59 @@ test("an extension only the project has is listed without a switch or files of o
   root.dispose();
   f.model.dispose();
 });
+test("the list says which workspace each is in, offers what only a workspace has, and shows one workspace's", async () => {
+  const take = (label: string) =>
+    ({ id: `workspaces.library.studio.${label}.page`, section: "extensions", group: "Workspace", label, detail: "Ana Reyes changed it.", control: "action",
+      action: "workspaces.library.take", actionLabel: label }) as unknown as Row;
+  const here = { ...extension(), type: "Effects" as const };
+  const f = fixture({
+    extensions: [
+      { ...here, name: "Mine", author: "Jo", source: "AI-created", places: ["On This Mac Only"] },
+      { ...here, id: "changed", name: "Changed", places: ["Studio"], project: [take("Update")] },
+      { ...here, id: "away", name: "Away", type: "Other", author: "Ana Reyes", source: "From Studio", enabled: false, outside: true, away: true,
+        places: ["Studio"], project: [take("Add")] },
+    ],
+  });
+  f.model.show("extensions");
+  const { root } = recorder();
+  const drawn = async () => {
+    for (const group of f.model.categories) f.model.viewport(group, 0, 10);
+    await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+    return JSON.stringify(root.inspect().nodes);
+  };
+  expect(f.model.categories).toEqual(["Not on This Mac", "Effects"]);
+  // What isn't here is in view without a press, and neither on nor off.
+  expect(await drawn()).toContain("Ana Reyes · Studio");
+  expect(() => find(root, "Away", "switch")).toThrow();
+  expect(f.model.extensionCounts).toMatchObject({ all: 3, enabled: 2, off: 0 });
+  f.model.setExtensionGroupOpen("Effects", true);
+  const all = await drawn();
+  expect(all).toContain("Jo · AI-created · On This Mac Only");
+  expect(all).toContain("Ana Reyes changed it.");
+  f.actions.length = 0;
+  await event(root, find(root, "Add", "push-button").id, "click");
+  await event(root, find(root, "Update", "push-button").id, "click");
+  await Promise.resolve();
+  expect(f.actions.map((action: any) => action.id)).toEqual(["workspaces.library.studio.Add.page", "workspaces.library.studio.Update.page"]);
+  // Its own page has no empty Details; that of one on this Mac has.
+  f.model.viewExtension("away");
+  expect(await drawn()).not.toContain("Details");
+  f.model.closeDetail();
+  f.model.viewExtension("changed");
+  expect(await drawn()).toContain("Details");
+  f.model.closeDetail();
+  // One workspace's, whatever was hidden before.
+  expect(f.model.extensionPlaceOptions).toEqual(["All workspaces", "Studio", "On This Mac Only"]);
+  f.model.setExtensionFilter("off");
+  f.model.openExtensions("Studio");
+  expect(f.model.extensions.map((e) => e.id)).toEqual(["changed", "away"]);
+  expect(f.model.extensionGroupOpen("Effects")).toBe(true);
+  // One with nothing in the list shows all of it.
+  f.model.openExtensions("Elsewhere");
+  expect(f.model.extensions.length).toBe(3);
+  root.dispose();
+  f.model.dispose();
+});
 test("an extension waiting on the person's OK says so and asks with Allow…", async () => {
   const waiting = "Waiting for your OK to use the clipboard";
   const f = fixture({ extensions: [{ ...extension(), waiting }, { ...extension(), id: "fixture-1", name: "Other" }] });

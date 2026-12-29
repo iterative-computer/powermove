@@ -13,7 +13,9 @@ import {
   extensionFilterLabels,
   SettingsModel,
   type Extension,
-  type ExtensionCategory,
+  ALL_PLACES,
+  AWAY,
+  type ExtensionGroup,
   type ExtensionVersion,
   type ExtensionFilter,
   type SpeechModel,
@@ -37,6 +39,7 @@ export interface SettingsPanelProps {
     search: string;
     extensionSearch: string;
     extensionType: string;
+    extensionPlace: string;
     project?: string;
     commandSearch?: string;
   };
@@ -573,7 +576,8 @@ function SpeechRow({
     </div>
   );
 }
-const extensionSymbols: Record<ExtensionCategory, string> = {
+const extensionSymbols: Record<ExtensionGroup, string> = {
+  [AWAY]: "icloud.and.arrow.down",
   "Built-in Forks": "arrow.triangle.branch",
   Effects: "wand.and.stars",
   Panels: "rectangle.split.2x1",
@@ -591,8 +595,8 @@ function ExtensionRows({
   category,
   model,
 }: {
-  key?: ExtensionCategory;
-  category: ExtensionCategory;
+  key?: ExtensionGroup;
+  category: ExtensionGroup;
   model: SettingsModel;
 }) {
   const { rows, range, anchorId } = model.extensionList(category);
@@ -639,10 +643,16 @@ function ExtensionRows({
             }}
           >
             {rows.slice(...range).map((item) => {
-              // A Store extension says what it does, else who made it.
-              const subtitle = item.store
+              // What somebody made or changed in a workspace, to take.
+              const take = item.project?.find((row) => row.action === "workspaces.library.take");
+              // A Store extension says what it does, else who made it and
+              // which workspace it is in.
+              const places = item.places?.filter((place) => item.away || !item.source.startsWith(`From ${place}`)) ?? [];
+              const subtitle = take?.error ?? (item.store
                 ? item.about || item.author || ""
-                : [item.author, item.source].filter(Boolean).join(" · ");
+                : take && !item.away
+                  ? take.detail
+                  : [item.author, !item.away && item.source, ...places].filter(Boolean).join(" · "));
               const badge = item.name.trim().slice(0, 1).toUpperCase() || "E";
               return (
                 <div
@@ -653,7 +663,7 @@ function ExtensionRows({
                   metadata={{
                     settingsLayout: "row",
                     extensionBadge: badge,
-                    extensionCategory: category,
+                    extensionCategory: item.away ? item.type : category,
                     ...(item.store ? { extensionArt: item.id } : {}),
                   }}
                 >
@@ -681,6 +691,15 @@ function ExtensionRows({
                     <text metadata={{ settingsLayout: "secondary" }} style={{ whiteSpace: "nowrap" }}>{subtitle}</text>
                   ) : null}
                   <div metadata={{ settingsLayout: "line" }}>
+                    {take && (
+                      <Button
+                        label={take.actionLabel!}
+                        disabled={!!take.disabled || !model.services || model.pending.has(take.id)}
+                        onClick={() => {
+                          void model.perform({ type: "row", id: take.id, action: take.action! });
+                        }}
+                      />
+                    )}
                     {!item.outside && (
                       <UI.Switch
                         {...(item.binding
@@ -719,7 +738,8 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
   // Its page as every Settings page: named groups, each a card of rows.
   if (detail) {
     const detailBadge = detail.name.trim().slice(0, 1).toUpperCase() || "E";
-    const detailMeta = [detail.author, detail.source, detail.type]
+    // What only a workspace has says nothing yet of what it is.
+    const detailMeta = [detail.author, detail.source, !detail.away && detail.type]
       .filter(Boolean)
       .join(" · ");
     return (
@@ -777,7 +797,8 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
             ))}
           </Group>
         ))}
-        <Group title="Details">
+        {/* One that isn’t here has nothing to say yet. */}
+        {detail.away ? null : <Group title="Details">
           {detail.about && (
             <div role="group" label="About" metadata={{ settingsLayout: "row" }}>
               <RowCopy title="About" detail={detail.about} />
@@ -849,7 +870,7 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
               </div>
             </div>
           )}
-        </Group>
+        </Group>}
         {detail.history && detail.history.length > 0 && (
           <Group title="History">
             {detail.history.map((version) => (
@@ -937,7 +958,8 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
       `${m.name} ${m.subtitle} ${m.id} ${m.kind}`.toLocaleLowerCase().includes(q),
   );
   const visibleCategories = model.categories;
-  const showInterfaceModsList = interfaceMods.length > 0;
+  // They are in no workspace.
+  const showInterfaceModsList = interfaceMods.length > 0 && model.extensionPlace === ALL_PLACES;
   const openStore = (
     <Button
       label="Browse Store"
@@ -984,6 +1006,19 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
               const type = event.value as ExtensionType;
               if (model.extensionTypeOptions.includes(type))
                 model.filterExtensions(model.extensionQuery, type);
+            }}
+          />
+        ) : null}
+        {/* Every one of them in one place: nothing to choose. */}
+        {model.extensionPlaceOptions.length > 2 ? (
+          <UI.PopUpButton
+            label="Workspace"
+            binding={bindings.extensionPlace}
+            value={model.extensionPlace}
+            options={model.extensionPlaceOptions.map((place) => ({ v: place, label: place }))}
+            onChange={(event) => {
+              const place = String(event.value);
+              if (model.extensionPlaceOptions.includes(place)) model.setExtensionPlace(place);
             }}
           />
         ) : null}
