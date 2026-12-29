@@ -16,7 +16,8 @@ const HEADINGS = [1, 2, 3].flatMap((n) => ['Color', 'FontSize', 'LineHeight', 'L
 /** The tags our templates use, with the attributes Loops knows on them. */
 const KNOWN: Record<string, string[]> = {
   Style: ['backgroundColor', 'backgroundXPadding', 'backgroundYPadding', 'bodyColor', 'bodyXPadding', 'bodyYPadding', 'bodyFontFamily', 'bodyFontCategory', 'borderColor', 'borderWidth', 'borderRadius', 'textBaseColor', 'textBaseFontSize', 'textBaseLineHeight', 'textBaseLetterSpacing', 'textLinkColor', ...HEADINGS],
-  H1: TEXT, H2: TEXT, H3: TEXT, Paragraph: TEXT, Text: ['textColor'],
+  H1: TEXT, H2: TEXT, H3: TEXT, Paragraph: TEXT, Text: ['textColor'], Strong: ['textColor'],
+  Image: ['src', 'dynamicSrc', 'notrack', 'alt', 'href', 'width', 'borderRadius', 'borderWidth', 'borderColor', 'align', ...TEXT.slice(3)],
   Section: ['href', 'notrack', 'blockBorderWidth', 'blockBorderColor', ...TEXT.slice(3)],
 };
 class Refused extends Error { constructor(readonly status: number, message: string) { super(message); } }
@@ -28,7 +29,7 @@ function parse(lmx: string): { nodes: Node[]; warnings: { rule: string; message:
     if (token.index !== at) break;
     at += token[0].length;
     const [whole, close, tag, attributes, self] = token, top = open.at(-1)!;
-    if (!tag) { if (whole.trim()) { if (!/^(H\d|Paragraph|Text)$/.test(top.tag)) throw new Refused(422, `text in <${top.tag}>`); top.children.push(whole.replace(/\s+/g, ' ')); } continue; }
+    if (!tag) { if (whole.trim()) { if (!/^(H\d|Paragraph|Text|Strong)$/.test(top.tag)) throw new Refused(422, `text in <${top.tag}>`); top.children.push(whole.replace(/\s+/g, ' ')); } continue; }
     if (close) { if (open.pop()!.tag !== tag) throw new Refused(422, `</${tag}>`); continue; }
     if (!KNOWN[tag]) throw new Refused(422, `<${tag}>`);
     const attrs = Object.fromEntries([...attributes!.matchAll(/(\w+)="([^"]*)"/g)].map(([, name, value]) => [name!, value!]));
@@ -46,7 +47,7 @@ function render(nodes: Node[], values: Values): string {
   return nodes.map((node): string => {
     if (typeof node === 'string') return once(once(node, (name) => { throw new Refused(400, `Missing data variable: ${name}`); }), () => '');
     const inside = render(node.children, values);
-    return node.tag === 'Style' ? '' : node.tag === 'Text' ? inside : `<div>${inside}</div>\n`;
+    return node.tag === 'Style' ? '' : node.tag === 'Text' || node.tag === 'Strong' ? inside : `<div>${inside}</div>\n`;
   }).join('');
 }
 
