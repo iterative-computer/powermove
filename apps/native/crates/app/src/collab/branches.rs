@@ -1297,7 +1297,7 @@ pub(super) mod tests {
         // There is nothing to merge after all.
         let (id, of, read) = compared(&open, 1, 0);
         open.found(&id, of, read);
-        assert_eq!((said(&open).other, said(&open).note.as_str()), (None, "Main has all of it"));
+        assert_eq!((said(&open).other.as_deref(), said(&open).note.as_str()), (Some("Delete"), "Main has all of it"));
     }
     #[test]
     fn what_is_found_out_goes_to_its_branch_wherever_that_is_by_then() {
