@@ -707,7 +707,8 @@ pub(crate) fn category(manifest: &Value) -> &'static str {
                 .as_array()
                 .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(*kind)))
     })
-    .unwrap_or("commands")
+    // The Store files a whole-window interface under panels.
+    .unwrap_or(if pm_mcp::extensions::is_window_manifest(manifest) { "panels" } else { "commands" })
 }
 /// Waivers carry the reason the code gives (`// powermove-secret-ok: …`).
 pub fn draft_reasons(prepared: &Prepared, draft: &mut Draft) {

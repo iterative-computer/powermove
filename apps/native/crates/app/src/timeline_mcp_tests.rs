@@ -553,7 +553,7 @@ impl pm_shell::integration::Integration for SavedWorkspaceDock {
                 .w_full()
                 .h(px((rect.h - self.tokens.metrics.header).max(0.)))
                 .overflow_hidden()
-                .child(crate::builtins::fixed_body_view(id, &view))
+                .child(crate::builtins::fixed_body_view(id, &view, false))
                 .into_any_element(),
         )
     }

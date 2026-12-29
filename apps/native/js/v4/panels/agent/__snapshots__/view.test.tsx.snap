@@ -1588,7 +1588,7 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -3728,7 +3728,7 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -5868,7 +5868,7 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -8007,7 +8007,7 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -12575,7 +12575,7 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -13457,14 +13457,11 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "props": {
         "style": {
           "color": {
-            "token": "colors.text",
+            "token": "colors.muted",
           },
           "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
-          },
-          "fontWeight": {
-            "token": "typography.medium_weight",
           },
           "lineHeight": {
             "token": "typography.reading_leading",
@@ -14306,7 +14303,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -15135,14 +15132,11 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "props": {
         "style": {
           "color": {
-            "token": "colors.text",
+            "token": "colors.muted",
           },
           "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
-          },
-          "fontWeight": {
-            "token": "typography.medium_weight",
           },
           "lineHeight": {
             "token": "typography.reading_leading",
@@ -15958,7 +15952,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -18264,7 +18258,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -18861,8 +18855,8 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
     9,
     11,
     17,
-    25,
-    42,
+    26,
+    43,
   ],
   "nodes": {
     "0": {
@@ -18881,7 +18875,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "children": [
         2,
         10,
-        24,
+        25,
       ],
       "id": 1,
       "input": null,
@@ -19099,6 +19093,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
         20,
         22,
         23,
+        24,
       ],
       "id": 17,
       "input": null,
@@ -19180,14 +19175,12 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "parent": 18,
       "props": {
         "metadata": {
-          "disclose": false,
-          "symbol": "chevron.right",
+          "symbol": "sidebar.left",
         },
         "style": {
           "color": {
             "token": "colors.muted",
           },
-          "flexShrink": 0,
           "symbolSize": {
             "token": "metrics.symbol_inline",
           },
@@ -19245,7 +19238,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "props": {
         "style": {
           "color": {
-            "token": "colors.secondary",
+            "token": "colors.muted",
           },
           "flexShrink": 1,
           "fontSize": {
@@ -19255,6 +19248,9 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
             "token": "typography.reading_leading",
           },
           "overflow": "hidden",
+          "paddingRight": {
+            "token": "metrics.gap",
+          },
           "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
@@ -19279,8 +19275,18 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "listeners": {},
       "parent": 17,
       "props": {
+        "metadata": {
+          "disclose": false,
+          "symbol": "chevron.right",
+        },
         "style": {
-          "flexGrow": 1,
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 0,
+          "symbolSize": {
+            "token": "metrics.symbol_inline",
+          },
         },
       },
       "text": "",
@@ -19292,16 +19298,30 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "input": null,
       "listeners": {},
       "parent": 17,
+      "props": {
+        "style": {
+          "flexGrow": 1,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "24": {
+      "children": [],
+      "id": 24,
+      "input": null,
+      "listeners": {},
+      "parent": 17,
       "props": {},
       "text": "",
       "type": "text",
     },
-    "24": {
+    "25": {
       "children": [
-        25,
         26,
+        27,
       ],
-      "id": 24,
+      "id": 25,
       "input": null,
       "listeners": {
         "dragleave": {
@@ -19366,9 +19386,9 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "25": {
+    "26": {
       "children": [],
-      "id": 25,
+      "id": 26,
       "input": {
         "composing": false,
         "composition": null,
@@ -19400,7 +19420,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "preventDefault": false,
         },
       },
-      "parent": 24,
+      "parent": 25,
       "props": {
         "control": "text",
         "data-pm-component": "text-field",
@@ -19446,19 +19466,19 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "textarea",
     },
-    "26": {
+    "27": {
       "children": [
-        27,
         28,
-        38,
-        42,
+        29,
+        39,
         43,
         44,
+        45,
       ],
-      "id": 26,
+      "id": 27,
       "input": null,
       "listeners": {},
-      "parent": 24,
+      "parent": 25,
       "props": {
         "id": "agent-options",
         "style": {
@@ -19488,9 +19508,9 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "27": {
+    "28": {
       "children": [],
-      "id": 27,
+      "id": 28,
       "input": null,
       "listeners": {
         "click": {
@@ -19509,7 +19529,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "preventDefault": true,
         },
       },
-      "parent": 26,
+      "parent": 27,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -19562,15 +19582,15 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "button",
     },
-    "28": {
+    "29": {
       "children": [
-        29,
-        34,
+        30,
+        35,
       ],
-      "id": 28,
+      "id": 29,
       "input": null,
       "listeners": {},
-      "parent": 26,
+      "parent": 27,
       "props": {
         "id": "agent-chooser",
         "metadata": {
@@ -19586,80 +19606,6 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       },
       "text": "",
       "type": "div",
-    },
-    "29": {
-      "children": [
-        30,
-        31,
-        33,
-      ],
-      "id": 29,
-      "input": null,
-      "listeners": {
-        "click": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-        "keydown": {
-          "bubble": true,
-          "capture": false,
-          "keys": [
-            "Enter",
-            " ",
-          ],
-          "preventDefault": true,
-        },
-      },
-      "parent": 28,
-      "props": {
-        "aria-expanded": false,
-        "aria-haspopup": "menu",
-        "disabled": true,
-        "id": "agent-model",
-        "label": "Model, GPT-6.1",
-        "metadata": {
-          "menuAnchor": true,
-          "pill": "part",
-        },
-        "open": false,
-        "preventDefault": {
-          "keydown": [
-            "Enter",
-            " ",
-          ],
-        },
-        "role": "button",
-        "style": {
-          "alignItems": "center",
-          "borderRadius": {
-            "token": "metrics.inner_radius",
-          },
-          "display": "flex",
-          "flexDirection": "row",
-          "flexShrink": 0,
-          "height": {
-            "token": "metrics.hit",
-          },
-          "minHeight": {
-            "token": "metrics.hit",
-          },
-          "minWidth": {
-            "token": "metrics.hit",
-          },
-          "overflow": "hidden",
-          "paddingLeft": {
-            "token": "space.sm",
-          },
-          "paddingRight": {
-            "token": "space.sm",
-          },
-        },
-        "tabIndex": 0,
-      },
-      "text": "",
-      "type": "button",
     },
     "3": {
       "children": [
@@ -19719,11 +19665,85 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "type": "button",
     },
     "30": {
-      "children": [],
+      "children": [
+        31,
+        32,
+        34,
+      ],
       "id": 30,
       "input": null,
-      "listeners": {},
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
       "parent": 29,
+      "props": {
+        "aria-expanded": false,
+        "aria-haspopup": "menu",
+        "disabled": true,
+        "id": "agent-model",
+        "label": "Model, GPT-6.1",
+        "metadata": {
+          "menuAnchor": true,
+          "pill": "part",
+        },
+        "open": false,
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "overflow": "hidden",
+          "paddingLeft": {
+            "token": "space.sm",
+          },
+          "paddingRight": {
+            "token": "space.sm",
+          },
+        },
+        "tabIndex": 0,
+      },
+      "text": "",
+      "type": "button",
+    },
+    "31": {
+      "children": [],
+      "id": 31,
+      "input": null,
+      "listeners": {},
+      "parent": 30,
       "props": {
         "metadata": {
           "symbol": "provider.chatgpt",
@@ -19750,14 +19770,14 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "31": {
+    "32": {
       "children": [
-        32,
+        33,
       ],
-      "id": 31,
+      "id": 32,
       "input": null,
       "listeners": {},
-      "parent": 29,
+      "parent": 30,
       "props": {
         "style": {
           "color": {
@@ -19775,22 +19795,22 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "text",
     },
-    "32": {
-      "children": [],
-      "id": 32,
-      "input": null,
-      "listeners": {},
-      "parent": 31,
-      "props": {},
-      "text": "GPT-6.1",
-      "type": "text",
-    },
     "33": {
       "children": [],
       "id": 33,
       "input": null,
       "listeners": {},
-      "parent": 29,
+      "parent": 32,
+      "props": {},
+      "text": "GPT-6.1",
+      "type": "text",
+    },
+    "34": {
+      "children": [],
+      "id": 34,
+      "input": null,
+      "listeners": {},
+      "parent": 30,
       "props": {
         "metadata": {
           "pill": "reveal",
@@ -19819,12 +19839,12 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "34": {
+    "35": {
       "children": [
-        35,
-        37,
+        36,
+        38,
       ],
-      "id": 34,
+      "id": 35,
       "input": null,
       "listeners": {
         "click": {
@@ -19843,7 +19863,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "preventDefault": true,
         },
       },
-      "parent": 28,
+      "parent": 29,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -19892,14 +19912,14 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "button",
     },
-    "35": {
+    "36": {
       "children": [
-        36,
+        37,
       ],
-      "id": 35,
+      "id": 36,
       "input": null,
       "listeners": {},
-      "parent": 34,
+      "parent": 35,
       "props": {
         "style": {
           "color": {
@@ -19917,22 +19937,22 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "text",
     },
-    "36": {
-      "children": [],
-      "id": 36,
-      "input": null,
-      "listeners": {},
-      "parent": 35,
-      "props": {},
-      "text": "High",
-      "type": "text",
-    },
     "37": {
       "children": [],
       "id": 37,
       "input": null,
       "listeners": {},
-      "parent": 34,
+      "parent": 36,
+      "props": {},
+      "text": "High",
+      "type": "text",
+    },
+    "38": {
+      "children": [],
+      "id": 38,
+      "input": null,
+      "listeners": {},
+      "parent": 35,
       "props": {
         "metadata": {
           "symbol": "composer.chevron",
@@ -19960,12 +19980,12 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "38": {
+    "39": {
       "children": [
-        39,
-        41,
+        40,
+        42,
       ],
-      "id": 38,
+      "id": 39,
       "input": null,
       "listeners": {
         "click": {
@@ -19984,7 +20004,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "preventDefault": true,
         },
       },
-      "parent": 26,
+      "parent": 27,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -20033,31 +20053,6 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "button",
     },
-    "39": {
-      "children": [
-        40,
-      ],
-      "id": 39,
-      "input": null,
-      "listeners": {},
-      "parent": 38,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 1,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
     "4": {
       "children": [
         5,
@@ -20087,13 +20082,28 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "type": "text",
     },
     "40": {
-      "children": [],
+      "children": [
+        41,
+      ],
       "id": 40,
       "input": null,
       "listeners": {},
       "parent": 39,
-      "props": {},
-      "text": "Composition only",
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
       "type": "text",
     },
     "41": {
@@ -20101,7 +20111,17 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "id": 41,
       "input": null,
       "listeners": {},
-      "parent": 38,
+      "parent": 40,
+      "props": {},
+      "text": "Composition only",
+      "type": "text",
+    },
+    "42": {
+      "children": [],
+      "id": 42,
+      "input": null,
+      "listeners": {},
+      "parent": 39,
       "props": {
         "metadata": {
           "symbol": "composer.chevron",
@@ -20129,9 +20149,9 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "42": {
+    "43": {
       "children": [],
-      "id": 42,
+      "id": 43,
       "input": null,
       "listeners": {
         "click": {
@@ -20150,7 +20170,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "preventDefault": true,
         },
       },
-      "parent": 26,
+      "parent": 27,
       "props": {
         "aria-pressed": false,
         "id": "agent-comment",
@@ -20194,17 +20214,17 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
     },
-    "43": {
+    "44": {
       "children": [],
-      "id": 43,
+      "id": 44,
       "input": null,
       "listeners": {},
-      "parent": 26,
+      "parent": 27,
       "props": {
         "style": {
           "flexGrow": 1,
@@ -20216,11 +20236,11 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "44": {
+    "45": {
       "children": [
-        45,
+        46,
       ],
-      "id": 44,
+      "id": 45,
       "input": null,
       "listeners": {
         "click": {
@@ -20230,7 +20250,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "preventDefault": false,
         },
       },
-      "parent": 26,
+      "parent": 27,
       "props": {
         "disabled": true,
         "id": "agent-send",
@@ -20264,12 +20284,12 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "button",
     },
-    "45": {
+    "46": {
       "children": [],
-      "id": 45,
+      "id": 46,
       "input": null,
       "listeners": {},
-      "parent": 44,
+      "parent": 45,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -20532,6 +20552,10 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
     "create",
     "setText",
     "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -22403,7 +22427,7 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -24652,7 +24676,7 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -26803,7 +26827,7 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -29010,7 +29034,7 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -31229,7 +31253,7 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -33474,7 +33498,7 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -35723,7 +35747,7 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -37793,7 +37817,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -39969,7 +39993,7 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -42093,7 +42117,7 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -44233,7 +44257,7 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -46373,7 +46397,7 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -47588,7 +47612,7 @@ exports[`spec §4 stalled: op-tree snapshot and Rust wire/accessibility validato
       "props": {
         "style": {
           "color": {
-            "token": "colors.secondary",
+            "token": "colors.muted",
           },
           "flexShrink": 0,
           "fontSize": {
@@ -47710,10 +47734,10 @@ exports[`spec §4 stalled: op-tree snapshot and Rust wire/accessibility validato
           "display": "flex",
           "flexDirection": "column",
           "paddingBottom": {
-            "token": "metrics.gap",
+            "token": "metrics.inset",
           },
           "paddingTop": {
-            "token": "metrics.gap",
+            "token": "metrics.inset",
           },
         },
       },
@@ -48903,7 +48927,7 @@ exports[`spec §4 stalled: op-tree snapshot and Rust wire/accessibility validato
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -49670,7 +49694,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           },
         },
         "tabIndex": 0,
-        "title": "Click or drag on the picture to comment, draw or record (⇧C)",
+        "title": "Click or drag anything to comment, draw or record (⇧C)",
       },
       "text": "",
       "type": "button",
@@ -50308,7 +50332,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "props": {
         "style": {
           "color": {
-            "token": "colors.secondary",
+            "token": "colors.muted",
           },
           "flexShrink": 0,
           "fontSize": {
@@ -51419,7 +51443,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "props": {
         "style": {
           "color": {
-            "token": "colors.secondary",
+            "token": "colors.muted",
           },
           "flexShrink": 0,
           "fontSize": {

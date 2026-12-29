@@ -855,7 +855,7 @@ impl Backend {
         // page showed: it stands while the extension is listed. (Turning one
         // off moves the page on at once, as its host unloads it; the next
         // switch was refused as stale.)
-        if action["type"] == "mod.toggle" {
+        if action["type"].as_str().is_some_and(|kind| kind.starts_with("mod.")) {
             return Ok(true);
         }
         if action["type"] == "extension.enabled" {
@@ -1237,6 +1237,34 @@ impl Backend {
                 self.native.platform.push((
                     "command".into(),
                     json!({"name": "modToggle", "args": [id, enabled]}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            // A card in the list of interfaces: chosen (where it is used, when
+            // that is said too), renamed or deleted. The app asks for the name
+            // and before it deletes.
+            Some(kind @ ("mod.use" | "mod.rename" | "mod.delete")) => {
+                let id = action["id"].as_str().ok_or("Interface mod id")?;
+                let known = |row: &Value| row["id"] == id;
+                let listed = self.native.facts["interfaceMods"]["mods"].as_array().is_some_and(|mods| {
+                    mods.iter().any(|card| known(card) || card["versions"].as_array().is_some_and(|v| v.iter().any(known)))
+                });
+                if !listed && !(kind == "mod.use" && id == "standard") {
+                    return Err("Unknown interface mod".into());
+                }
+                let (name, args) = match kind {
+                    "mod.use" => ("modUse", json!([id, action["everywhere"]])),
+                    "mod.rename" => ("modRename", json!([id])),
+                    _ => ("modDelete", json!([id])),
+                };
+                self.native.platform.push(("command".into(), json!({"name": name, "args": args})));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("mod.everywhere") => {
+                let on = action["on"].as_bool().ok_or("Use the interface in all projects, or not")?;
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": "modScope", "args": [on]}),
                 ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }

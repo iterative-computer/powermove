@@ -504,6 +504,43 @@
     ["extensions", "extensions", "Extensions", { read: true, act: true, place: false, fork: true, extend: true }, ["Not a panel itself: place the panels an extension adds by their ids; the Store panel places like any other."]],
   ];
   const uiCommands = (call) => (call("list_commands", {}).commands ?? []);
+  // Writes or edits staged files. Everything that can be done is; what cannot
+  // is one error saying where, so only that is sent again.
+  const extensionFiles = (op, entries) => {
+    const wrong = [], done = [];
+    for (const [path, args] of entries) {
+      const r = control(`extensions.files.${op}`, { path, ...args });
+      done.push(path);
+      for (const f of r.failed ?? []) wrong.push(`${path}, ${f}`);
+      for (const p of r.problems ?? []) wrong.push(`${path} does not parse, ${p}`);
+    }
+    if (wrong.length) fail(`${wrong.join("\n")}\nEverything else was written and stays: mend only this with pm.extensions.edit.`);
+    return done;
+  };
+  // What publishing did, about the extensions it published: the app's other
+  // diagnostics are not this run's to carry.
+  const publishedBriefly = (r, changes) => {
+    const plain = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    const ids = changes.filter((c) => c.action !== "removed").map((c) => c.id);
+    const rows = (r.health ?? []).filter((row) => ids.includes(row.id));
+    const live = rows.find((row) => row.nativeDiagnostics)?.nativeDiagnostics;
+    const health = {};
+    for (const row of rows) {
+      const states = Object.values(row.health ?? {}).filter((h) => h && typeof h === "object");
+      const bad = states.filter((h) => h.state !== "ok");
+      health[row.id] = row.enabled === false ? "off" : bad.length ? bad.map((h) => h.error ?? h.message ?? h.state).join("; ") : "ok";
+    }
+    const errors = (live?.errors ?? []).filter((e) => ids.some((id) => ` ${plain(e.source)} ${plain(e.message)} `.includes(` ${plain(id)} `))).map((e) => e.message);
+    return {
+      changeSetId: r.changeSetId ?? null,
+      published: changes.map((c) => `${c.id} ${c.action}`),
+      health,
+      // Each new effect drawn over a reference clip: whether it changed the
+      // picture, or left it black or broken.
+      ...(r.probes ? { probes: r.probes } : {}),
+      ...(errors.length ? { errors: [...new Set(errors)].slice(0, 5) } : {}),
+    };
+  };
   const uiNorm = (k) => String(k).toLowerCase().replace(/\s+/g, "");
 
   const stateCall = (args) => JSON.parse(raw("script.state", JSON.stringify(args)));
@@ -10460,9 +10497,9 @@
           const { composition, path, readback, captionRules, ...rest } = o;
           if (path !== undefined) {
             if (typeof path !== "string" || !path.trim()) fail("pm.exports.video({ path }): a file name such as \"Reel 1.mp4\".");
-            const m = /^(.*?)(?:\.(mp4|mov|webm|wav|m4a|mp3|png|jpe?g))?$/i.exec(path.trim().split("/").pop());
+            const m = /^(.*?)(?:\.(mp4|mov|webm|gif|wav|m4a|mp3|png|jpe?g))?$/i.exec(path.trim().split("/").pop());
             if (m[1] && rest.name === undefined) rest.name = m[1].slice(0, 120);
-            if (m[2] && rest.format === undefined) rest.format = { mp4: "mp4", mov: "prores", webm: "webm", wav: "wav", m4a: "m4a", mp3: "mp3", png: "png", jpg: "jpeg", jpeg: "jpeg" }[m[2].toLowerCase()];
+            if (m[2] && rest.format === undefined) rest.format = { mp4: "mp4", mov: "prores", webm: "webm", gif: "gif", wav: "wav", m4a: "m4a", mp3: "mp3", png: "png", jpg: "jpeg", jpeg: "jpeg" }[m[2].toLowerCase()];
           }
           // Caption files re-cut to delivery rules: written beside the file
           // by export_captions once it exists.
@@ -10518,16 +10555,26 @@
         write: async (files) => {
           const entries = Object.entries(files ?? {});
           if (!entries.length) fail("pm.extensions.write takes { \"<extension id>/<file>\": \"its text\" }.");
-          for (const [path, content] of entries) {
-            control("extensions.files.write", { path, text: typeof content === "string" ? content : JSON.stringify(content, null, 2) });
-          }
-          return entries.map(([path]) => path);
+          return extensionFiles("write", entries.map(([path, content]) => [path, { text: typeof content === "string" ? content : JSON.stringify(content, null, 2) }]));
         },
-        read: async (path) => control("extensions.files.read", { path }).text,
+        edit: async (files, edits) => {
+          const entries = typeof files === "string" ? [[files, edits]] : Object.entries(files ?? {});
+          if (!entries.length || entries.some(([, list]) => !list || typeof list !== "object")) fail("pm.extensions.edit takes (path, edits) or { path: edits }, each edit { find, replace }, { part, replace }, { import } or { end }.");
+          return extensionFiles("edit", entries.map(([path, list]) => [path, { edits: Array.isArray(list) ? [...list] : [list] }]));
+        },
+        read: async (path, parts) => control("extensions.files.read", { path, ...(parts === undefined ? {} : { parts: Array.isArray(parts) && !(parts.length === 2 && parts.every((n) => typeof n === "number")) ? [...parts] : [parts] }) }).text,
+        outline: async (path) => control("extensions.files.map", { path }).text,
+        search: async (path, text) => control("extensions.files.search", { path, text }).text,
         files: async (extension) => control("extensions.files.list", extension ? { path: extension } : {}).items.map((f) => f.path),
         validateEffect: (definition) => run("validate_effect", { definition }),
         updateSvg: async (l) => void call("update_svg_from_file", { layerId: l }),
-        publish: (a) => run("publish_extensions", a),
+        publish: async (a) => {
+          const list = a === undefined || a === null ? [] : typeof a === "string" ? [a] : Array.isArray(a) ? [...a] : a.extensions ?? [a];
+          const { changes, drafts } = control("extensions.files.changes", { extensions: list });
+          const waiting = drafts.length ? { drafts } : {};
+          if (!changes.length) return { published: [], ...waiting, note: "Already published with these files: nothing to change." };
+          return { ...publishedBriefly(call("publish_extensions", { extensions: changes }), changes), ...waiting };
+        },
         fork: (a) => run("fork_builtin_extension", a),
         rebase: (a) => run("stage_fork_rebase", a),
         store: {
@@ -10638,6 +10685,17 @@
           set: async (panelId, patch) => control("chrome.panelHeaders.set", { panelId, patch }),
           clear: async (panelId) => control("chrome.panelHeaders.clear", panelId ? { panelId } : {}),
         },
+        name: {
+          set: async (name) => control("chrome.name.set", { name }),
+        },
+        interfaces: {
+          list: async () => control("interfaceMod.list", {}),
+          use: async (name, options) => control("interfaceMod.use", { ...options, name: name ?? null }),
+        },
+        window: {
+          get: async () => control("chrome.window.get", {}),
+          set: async (patch) => control("chrome.window.set", { patch }),
+        },
         statusBar: {
           get: async () => control("chrome.statusBar.get", {}),
           set: async (patch) => control("chrome.statusBar.set", { patch }),
@@ -10697,13 +10755,16 @@
             const fork = UI_FORKS.includes(p.id) ? p.id : null;
             const settings = p.id === "settings";
             const notes = [];
+            const has = l.window === p.id;
+            if (has) notes.push("It has the whole window (pm.chrome.window).");
+            else if (l.window && where) notes.push(`Behind ${l.window}, which has the whole window.`);
             if (settings) notes.push("Settings is reserved for Powermove: it can't be forked, replaced or placed by an agent.");
             else if (!fork) notes.push(UI_NATIVE.includes(p.id)
               ? "A native panel with no shipped extension source: build a replacement panel beside it, or extend it through its slots and header."
               : "An extension panel: change it by editing its extension in the staging folder and publishing it (built-in panels fork; extensions are already yours to edit).");
             return {
               id: p.id, kind: "panel", title: p.title ?? p.id,
-              state: where ? (where.collapsed ? "collapsed" : "shown") : "closed",
+              state: has ? "shown" : where ? (where.collapsed || l.window ? "collapsed" : "shown") : "closed",
               dock: where ? { id: where.id, index: where.index } : null,
               commands: of(p.id),
               can: { read: true, act: true, place: !settings, fork: !!fork, extend: !settings },

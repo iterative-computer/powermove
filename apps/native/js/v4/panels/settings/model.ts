@@ -21,7 +21,16 @@ export interface InterfaceModItem {
   subtitle: string;
   kind: "chrome" | "rail" | "tabs" | "timeline" | "status";
   enabled: boolean;
-  preview?: Record<string, Json>;
+  /** Used in every project, not only the open one. Absent without a project. */
+  everywhere?: boolean;
+  /** Where it was made, for its card. */
+  detail?: string;
+  /** An installed extension not used yet: its row under Extensions manages it. */
+  installed?: boolean;
+  /** Its window's picture: a file. */
+  picture?: string | null;
+  /** The states it was in before, latest first, each by its time. */
+  versions?: readonly { id: string; name: string }[];
 }
 
 export interface InterfaceModsSnapshot {
@@ -33,6 +42,10 @@ export interface InterfaceModsSnapshot {
   windowBg: string;
   panelBg: string;
   flatChrome: boolean;
+  /** Powermove's own interface's picture: a file. */
+  standardPicture?: string | null;
+  /** Who else uses the one that is on, or keeps another. */
+  used?: string;
   mods: readonly InterfaceModItem[];
 }
 
@@ -40,7 +53,7 @@ const capabilities: Record<ExtensionCategory, string[]> = {
   "Built-in Forks": [],
   Effects: ["effects", "transitions"],
   Panels: ["panels"],
-  Appearance: ["themes"],
+  Appearance: ["themes", "window"],
   "Layer Types": ["layers"],
   Media: ["media"],
   "Editor Tools": ["commands", "inspector", "keybindings", "palette", "menus", "status", "hooks"],
@@ -187,7 +200,9 @@ export type Action =
   | { type: "extension.restore"; id: string; version: string }
   | { type: "extension.allow"; id: string }
   | { type: "store.open" }
-  | { type: "mod.toggle"; id: string; enabled: boolean }
+  | { type: "mod.use"; id: string; everywhere?: boolean }
+  | { type: "mod.rename" | "mod.delete"; id: string }
+  | { type: "mod.everywhere"; id: string; on: boolean }
   | {
       type: "speech";
       id: string;
@@ -370,21 +385,6 @@ export class SettingsModel {
     } else {
       this.openExtensionGroups.delete(category);
       this.closedSearchGroups.add(category);
-    }
-    this.changed();
-  }
-  interfaceModsGroupOpen() {
-    return this.openExtensionGroups.has("Interface Mods") ||
-      ((this.searchingExtensions || this.modTab === "mods") &&
-        !this.closedSearchGroups.has("Interface Mods"));
-  }
-  setInterfaceModsGroupOpen(open: boolean) {
-    if (open) {
-      this.openExtensionGroups.add("Interface Mods");
-      this.closedSearchGroups.delete("Interface Mods");
-    } else {
-      this.openExtensionGroups.delete("Interface Mods");
-      this.closedSearchGroups.add("Interface Mods");
     }
     this.changed();
   }

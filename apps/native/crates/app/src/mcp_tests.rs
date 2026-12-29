@@ -1997,7 +1997,7 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
             7 => tool("look", "window", json!({})),
             8 if frames => tool("look", "frames", json!({"times":[0.5],"width":160})),
             9 if frames => {
-                assert!(text.contains("Capture id"), "{text}");
+                assert!(text.contains("from look frames"), "{text}");
                 Reply::Text("Published the repaired gradient tint.".into())
             }
             _ => Reply::Text("Published the repaired gradient tint.".into()),
@@ -4668,4 +4668,126 @@ return await pm.compositions.with(reel, async (pm) => {
     assert_eq!(v["y"], v["same"], "{out}");
     // The group was made with the playhead before any of it plays.
     assert!(v["pivot"][0].as_f64().unwrap() > 0. && v["pivot"][1].as_f64().unwrap() > 0., "{out}");
+}
+/// Every format an extension can ask for, drawn by the real engine and read
+/// back: a part of the time, layers alone on nothing, a gif that keeps time.
+/// Needs the app binary as the engine worker (PM_TIMELINE_ENGINE_WORKER).
+#[test]
+fn extension_exports_write_every_format() {
+    use std::time::{Duration, Instant};
+    let Some(worker) = std::env::var_os("PM_TIMELINE_ENGINE_WORKER") else { return };
+    let f = Fixture::new();
+    {
+        let mut c = f.connection();
+        start(&mut c);
+        c.dispatch("apply_commands", &json!({"commands":[
+            {"type":"set_composition","patch":{"width":160,"height":90,"fps":30,"duration":2,"background":"#0000ff"}},
+            {"type":"add_layer","id":"left","layerType":"solid","name":"Left"},
+            {"type":"add_layer","id":"right","layerType":"solid","name":"Right"},
+        ]})).unwrap();
+        for (id, x, color) in [("left", 0., "#ff0000"), ("right", 80., "#00ff00")] {
+            c.dispatch("apply_commands", &json!({"commands":[
+                {"type":"set_property","target":id,"path":"c.w","value":80},
+                {"type":"set_property","target":id,"path":"c.h","value":90},
+                {"type":"set_property","target":id,"path":"position.x","value":x},
+                {"type":"set_property","target":id,"path":"position.y","value":0},
+                {"type":"set_property","target":id,"path":"c.color","value":color},
+            ]})).unwrap();
+        }
+        c.dispatch("finish_session", &json!({"commit":true})).unwrap();
+    }
+    let _jobs = crate::mcp_services::connect_engine_with_executable(
+        &f.tools, Default::default(), Default::default(), worker.into(),
+    ).unwrap();
+    let folder = f._root.path().join("Desktop");
+    std::fs::create_dir_all(&folder).unwrap();
+    let document = f.host.kernel.published("test").unwrap().snapshot.doc_id;
+    let exports = f.tools.exports.get().unwrap().clone();
+    // An agent's call holds the tool host all the while: nothing here waits.
+    let _call = f.tools.automation.lock().unwrap();
+    let begin = |file: &str, options: Value| {
+        let ask = pm_exports::Ask {
+            project: "test".into(), document, options, path: Some(folder.join(file)), by: "Test".into(),
+        };
+        exports.start(ask).unwrap_or_else(|e| panic!("{file}: {e:?}"))["jobId"]
+            .as_str().unwrap().to_owned()
+    };
+    // All started together: they line up.
+    let part = json!({"start": 0.5, "end": 1.5});
+    let with = |more: Value| {
+        let mut options = part.clone();
+        options.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        options
+    };
+    let ids: Vec<(&str, String)> = [
+        ("Still.png", json!({"at": 1, "layers": ["left"], "alpha": true})),
+        ("Loop.gif", with(json!({}))),
+        ("Clear.gif", with(json!({"layers": ["right"], "alpha": true, "fps": 12}))),
+        ("Frames", with(json!({"format": "png-sequence", "fps": 10}))),
+        ("Film.mov", with(json!({"layers": ["left"], "alpha": true}))),
+        ("Film.mp4", with(json!({"scale": "custom", "width": 320, "height": 180}))),
+        ("Film.webm", part.clone()),
+        ("Sound.wav", part.clone()),
+        ("Sound.m4a", part.clone()),
+        ("Film.pmv", json!({})),
+    ].into_iter().map(|(file, options)| (file, begin(file, options))).collect();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut done = std::collections::HashMap::new();
+    for (file, id) in ids {
+        let result = loop {
+            let status = exports.find(&id).unwrap().described().unwrap();
+            match status["status"].as_str().unwrap() {
+                "done" => break status,
+                "queued" | "running" if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                _ => panic!("{file}: {status}"),
+            }
+        };
+        assert_eq!(result["path"], json!(folder.join(file)), "{result}");
+        assert!(result["bytes"].as_u64().unwrap() > 0, "{result}");
+        done.insert(file, result);
+    }
+    // One layer alone on nothing.
+    let still = image::open(folder.join("Still.png")).unwrap().to_rgba8();
+    assert_eq!((still.dimensions(), still.get_pixel(20, 45).0[3], still.get_pixel(120, 45).0[3]), ((160, 90), 255, 0));
+    assert!(still.get_pixel(20, 45).0[0] > 200);
+    // A second of 15 and 12 frames each keeps its second.
+    for (file, frames, clear) in [("Loop.gif", 15, false), ("Clear.gif", 12, true)] {
+        let mut options = gif::DecodeOptions::new();
+        options.set_color_output(gif::ColorOutput::RGBA);
+        let mut read = options.read_info(std::fs::File::open(folder.join(file)).unwrap()).unwrap();
+        assert_eq!((read.width(), read.height()), (160, 90));
+        let (mut count, mut time) = (0, 0);
+        while let Some(frame) = read.read_next_frame().unwrap() {
+            (count, time) = (count + 1, time + u32::from(frame.delay));
+            let at = |x: usize| &frame.buffer[(45 * 160 + x) * 4..][..4];
+            assert_eq!(at(20)[3] == 0, clear, "{file}");
+            assert!(at(120)[3] == 255 && at(120)[1] > 200, "{file}: {:?}", at(120));
+        }
+        assert_eq!((count, time), (frames, 100), "{file}");
+    }
+    assert_eq!(done["Frames"]["files"], 10);
+    assert_eq!((&done["Film.mp4"]["width"], &done["Film.mp4"]["seconds"]), (&json!(320), &json!(1.)));
+    assert!(done["Film.mov"]["codec"].as_str().unwrap().contains("ProRes"));
+    assert_eq!(done["Sound.wav"]["seconds"], 1.);
+    // The project was only read.
+    assert_eq!(f.host.kernel.published("test").unwrap().snapshot.doc_id, document);
+}
+
+/// An agent calling back to back never left the project free, so an import
+/// asked for meanwhile never began. It asks for its turn: the calls running
+/// end, the next ones wait, and the turn passes by itself if unused.
+#[test]
+fn an_import_gets_its_turn_between_an_agents_calls() {
+    let f = Fixture::new();
+    let running = f.host.try_shared_operation().unwrap();
+    assert!(f.host.try_operation().is_none());
+    f.host.request_turn(std::time::Duration::from_secs(60));
+    assert!(f.host.try_shared_operation().is_none());
+    drop(running);
+    let import = f.host.try_operation().expect("its turn");
+    drop(import);
+    // Its turn is over once taken.
+    drop(f.host.try_shared_operation().expect("the agent goes on"));
+    f.host.request_turn(std::time::Duration::ZERO);
+    assert!(f.host.try_shared_operation().is_some());
 }

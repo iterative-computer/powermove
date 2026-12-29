@@ -7539,6 +7539,93 @@ mod tests {
             "the realm sees its own edits"
         );
     }
+    /// An extension that keeps one layer in step with another, as an agent
+    /// writes it (told of every change, a pause, then the edit), does not trap
+    /// Undo: one press takes back the person's edit with what followed it,
+    /// nothing puts it back, and Redo returns both. What the person starts in
+    /// the extension stays a step of its own.
+    #[test]
+    fn an_extension_that_follows_the_project_never_undoes_an_undo() {
+        let root = tempfile::tempdir().unwrap();
+        extension(
+            &root.path().join("extensions"),
+            "follower",
+            &[(
+                "index.ts",
+                "export default function(api){
+                   let timer=null; const kinds=[];
+                   const layer=(id)=>api.model.curComp().layers.find(l=>l.id===id);
+                   const sync=()=>{timer=null;const lead=layer('lead'),copy=layer('copy');
+                     if(!lead||!copy||copy.name===lead.name+' copy') return;
+                     api.project.apply([{type:'set_layer',target:'copy',patch:{name:lead.name+' copy'}}],{label:'Sync'})};
+                   api.events.on('project:changed',(e)=>{kinds.push(e.kind);api.storage.set('kinds',[...kinds]);
+                     if(timer) clearTimeout(timer); timer=setTimeout(sync,120)});
+                   api.commands.register({id:'follower.own',label:'Own',run(){
+                     api.project.apply([{type:'set_layer',target:'lead',patch:{name:'own'}}],{label:'Own'})}});
+                 }",
+            )],
+        );
+        let mut document = crate::initial()["document"].clone();
+        let made = |id: &str, name: &str| {
+            json!({"id":id,"type":"shape","name":name,"from":0,"dur":2,"on":true,
+                "p":{"opacity":{"v":100,"kf":[],"expr":null}},"fx":[],"masks":[],"d":{}})
+        };
+        document["layers"] = json!([made("lead", "a"), made("copy", "a copy")]);
+        let fixture = Fixture::start_with(root, document, None);
+        fixture.until("activation", |host| {
+            host.publication().settled && host.is_ready()
+        });
+        let names = || -> Vec<String> {
+            let published = fixture.kernel.published("window").unwrap();
+            let layers = published.snapshot.layers(None);
+            layers.iter().map(|l| l.name.clone()).collect()
+        };
+        let person = |call: pm_kernel::Call| {
+            fixture
+                .kernel
+                .call_blocking("window", Request::new(pm_kernel::Caller::native(), call))
+                .unwrap();
+        };
+        let history = || fixture.kernel.published("window").unwrap().history.clone();
+        for name in ["b", "c"] {
+            person(pm_kernel::Call::Transact {
+                label: Some(format!("Rename {name}")),
+                body: pm_kernel::WriteBody::Commands(vec![pm_kernel::Command::SetLayerName {
+                    layer_id: "lead".into(),
+                    name: name.into(),
+                }]),
+                expected_revision: None,
+            });
+            fixture.until("the extension follows", |_| {
+                names() == [name.to_owned(), format!("{name} copy")]
+            });
+        }
+        assert_eq!(history().entries, 2, "a follow-up is not a step");
+        // Long past the extension's pause: whatever it would write is in.
+        let settle = || thread::sleep(Duration::from_millis(400));
+        person(HistoryCall::Undo.into());
+        settle();
+        assert_eq!(names(), ["b", "b copy"]);
+        assert_eq!(history().redo_label.as_deref(), Some("Rename c"));
+        let kinds = stored(&fixture.kernel, "kinds").unwrap();
+        assert_eq!(kinds.as_array().unwrap().last().unwrap(), "history");
+        assert_eq!(kinds[0], "values");
+        person(HistoryCall::Undo.into());
+        settle();
+        assert_eq!(names(), ["a", "a copy"]);
+        person(HistoryCall::Redo.into());
+        settle();
+        assert_eq!(names(), ["b", "b copy"]);
+        fixture.host.run_command("follower.own", json!([]));
+        fixture.until("its own edit lands and is followed", |_| {
+            names() == ["own", "own copy"]
+        });
+        assert_eq!(history().undo_label.as_deref(), Some("Own"));
+        assert_eq!(history().entries, 2);
+        person(HistoryCall::Undo.into());
+        settle();
+        assert_eq!(names(), ["b", "b copy"]);
+    }
     /// Raw `PM.addLayer` called on its own (a command, a panel callback: no
     /// edit open) is one step of the project's history: Undo takes the layer
     /// out and Redo puts it back. Called inside an edit it belongs to that

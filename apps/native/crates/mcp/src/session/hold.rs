@@ -210,6 +210,7 @@ impl McpSession {
             failed_script: None,
             script_shown: Vec::new(),
             script_not_shown: 0,
+            script_wrote: false,
             script_watched: Vec::new(),
             script_watch_spent: crate::watch::Room::NONE,
             heard: self.heard,

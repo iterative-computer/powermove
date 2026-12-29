@@ -45,9 +45,7 @@ function Thread({
       ? ""
       : `${thread.replies} ${thread.replies === 1 ? "reply" : "replies"}`;
   const about = [
-    moment(thread.time),
-    thread.composition,
-    thread.layer,
+    ...(thread.place ? [thread.place] : [moment(thread.time), thread.composition, thread.layer]),
     thread.answered && !thread.resolved ? "Agent replied" : replies,
   ]
     .filter(Boolean)
@@ -162,9 +160,12 @@ function Thread({
 export function CommentsList({
   threads,
   command,
+  onProperties,
 }: {
   threads: CommentRow[];
   command: (name: string, ...args: Json[]) => void;
+  /** Properties again, to comment on it, until the tool is next picked up. */
+  onProperties?: () => void;
 }) {
   const open = threads.filter((t) => !t.resolved);
   const resolved = threads.filter((t) => t.resolved);
@@ -175,6 +176,15 @@ export function CommentsList({
     threads.map((thread) => (
       <Thread key={thread.id} thread={thread} command={command} />
     ));
+  const properties = onProperties ? (
+    <ToolbarItem
+      id="comments:properties"
+      label="Show Properties"
+      title="Show Properties, to comment on them"
+      metadata={{ symbol: "slider.horizontal.3" }}
+      onClick={onProperties}
+    />
+  ) : null;
   return (
     <div id="inspector:comments" role="group" label="Comments" style={column}>
       {open.length > 0 ? (
@@ -217,6 +227,7 @@ export function CommentsList({
             >
               Resolve with Agent
             </ToolbarItem>
+            {properties}
           </div>
           <div role="list" label="Open comments" style={column}>
             {rows(open)}
@@ -229,6 +240,7 @@ export function CommentsList({
           label="Resolved"
           open={unfolded ?? open.length === 0}
           onChange={setUnfolded}
+          accessory={open.length === 0 ? properties : undefined}
         >
           <div role="list" label="Resolved comments" style={column}>
             {rows(resolved)}

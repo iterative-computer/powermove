@@ -42,7 +42,7 @@ fn live_layout(mut saved: Value, live: &Value) -> Value {
     if !live.is_object() {
         return saved;
     }
-    for key in ["workspace", "docks"] {
+    for key in ["workspace", "docks", "window"] {
         if !live[key].is_null() {
             saved[key] = live[key].clone();
         }
@@ -239,6 +239,9 @@ pub struct McpSession {
     /// Frames `pm.show` couldn't show this run (past the cap, or unknown):
     /// said in the script's result, never only in pm.show's return.
     pub(crate) script_not_shown: usize,
+    /// The script wrote staged extension files: what already runs is updated
+    /// when it ends.
+    pub(crate) script_wrote: bool,
     /// What the running script watched (`pm.watch`): each watch's digest,
     /// frames and sound, as content blocks for its result.
     pub(crate) script_watched: Vec<Value>,
@@ -428,6 +431,7 @@ impl McpSession {
             deferred: None,
             script_shown: Vec::new(),
             script_not_shown: 0,
+            script_wrote: false,
             script_watched: Vec::new(),
             script_watch_spent: crate::watch::Room::NONE,
             heard: 0.,
@@ -3556,11 +3560,8 @@ fn publish(
         .stage
         .as_ref()
         .ok_or_else(|| Error::invalid("Extension staging requires project access"))?;
-    let declared = crate::extensions::restated(
-        stage,
-        args["extensions"].as_array().cloned().unwrap_or_default(),
-        &session.published,
-    );
+    let asked = args["extensions"].as_array().cloned().unwrap_or_default();
+    let (declared, drafts) = crate::extensions::requested(stage, &asked, &session.published)?;
     // Capture the window before promotion can make a new fork or look live.
     // Headless services have no window and simply return None.
     let interface_change = declared.iter().filter(|change| change["action"] != "removed")
@@ -3581,7 +3582,7 @@ fn publish(
         }
     }
     crate::extensions::record_publication(extensions, &declared, None, agent);
-    let record = match crate::extensions::publish(extensions, stage, &declared) {
+    let record = match crate::extensions::publish_beside(extensions, stage, &declared, &drafts) {
         Ok(record) => record,
         Err(error) => {
             if let Some(services) = &interface_services {
@@ -3638,10 +3639,13 @@ fn publish(
     session.publications += 1;
     let run = format!("{}-{}", session.run, session.publications);
     let project_name = stage.project.clone();
-    let next = crate::extensions::prepare(extensions, &stage.staging, &project_name, &run)?;
+    let next = crate::extensions::renew(extensions, stage, &drafts, &run)?;
     let staging = next.staging.clone();
     session.stage = Some(next);
     let mut out = json!({"changeSetId":record.as_ref().map(|r| r["id"].clone()),"extensions":declared,"stagingDirectory":staging});
+    if !drafts.is_empty() {
+        out["drafts"] = json!(drafts);
+    }
     if record.is_none() && declared.is_empty() {
         out["note"] = json!("Already published with these files: nothing to change.");
     }

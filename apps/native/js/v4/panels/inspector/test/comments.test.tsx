@@ -54,6 +54,20 @@ test("a row opens its thread, its button resolves it, and Resolved keeps it fold
   }
 });
 
+test("a comment on the interface says where, not when", async () => {
+  const p = new Probe();
+  try {
+    await p.render(
+      <CommentsList threads={[thread({ place: "Timeline · Add Keyframe" })]} command={() => {}} />,
+    );
+    const seen = JSON.stringify(p.commits);
+    expect(seen).toContain("Timeline · Add Keyframe");
+    expect(seen).not.toContain("0:01.5");
+  } finally {
+    await p.dispose();
+  }
+});
+
 test("moments read as the viewer's card writes them", () => {
   expect([0, 2.44, 59.96, 75].map(moment)).toEqual(["0:00.0", "0:02.4", "1:00.0", "1:15.0"]);
 });
@@ -63,4 +77,18 @@ test("a long comment is cut at a word", () => {
   const cut = brief("make it brighter ".repeat(20));
   expect(cut.length).toBeLessThanOrEqual(161);
   expect(cut).toMatch(/(make|it|brighter)…$/);
+});
+
+test("the list gives Properties back when asked", async () => {
+  const p = new Probe();
+  let asked = 0;
+  try {
+    await p.render(
+      <CommentsList threads={[thread({})]} command={() => {}} onProperties={() => void asked++} />,
+    );
+    await p.drive("comments:properties", "click");
+    expect(asked).toBe(1);
+  } finally {
+    await p.dispose();
+  }
 });

@@ -315,7 +315,7 @@ impl Controller {
     /// Extension `id`'s name as people see it, for the alerts that name it:
     /// as the app knows it, else as its folder's manifest says, never the
     /// bare id while either has one.
-    fn extension_name(&self, id: &str) -> String {
+    pub(crate) fn extension_name(&self, id: &str) -> String {
         let known = self
             .kernel
             .state()
@@ -957,6 +957,9 @@ impl Controller {
             && let Some(wake) = &self.playback_wake
         {
             let _ = wake.try_send(());
+        }
+        if shown != self.home_visible && self.tool == "toolComment" {
+            self.sync_comment_layer(cx);
         }
         self.home_visible = shown;
         // Close Project can finish while Home is already visible. Retire the
