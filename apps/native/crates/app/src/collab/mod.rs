@@ -54,6 +54,7 @@ mod paying;
 pub mod person;
 pub(crate) mod picture;
 pub mod picture_sheet;
+mod playing;
 pub mod render_sheet;
 pub mod renders;
 pub mod report_sheet;

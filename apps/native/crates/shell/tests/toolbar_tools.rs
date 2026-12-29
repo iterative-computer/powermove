@@ -98,6 +98,16 @@ fn verify_shared_project_is_the_persons(mtm: objc2::MainThreadMarker) {
     assert_eq!(asked, [0, 1, 2, 1]);
     assert!(seen, "the picked change is out of sight");
     assert!(high > 40. * 20., "the opened changes are {high} high");
+    // A mark picks its change, and pressed again the next that is there;
+    // anywhere else the playhead goes along.
+    let (asked, says) = pm_shell::play_changes(mtm);
+    let wanted = serde_json::json!([
+        ["play", [2.0, true]], ["pause", 0],
+        ["scrub", [5.0, true]], ["scrub", [6.0, true]], ["let-go", 0],
+        ["mark", 1], ["mark", 2], ["turn", false],
+    ]);
+    assert_eq!(serde_json::Value::from(asked), wanted);
+    assert_eq!(says, "0:08 of 0:10");
 }
 #[cfg(target_os = "macos")]
 fn verify_reset_restores_capsule(mtm: objc2::MainThreadMarker) {
