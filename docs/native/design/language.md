@@ -121,9 +121,12 @@ Real system material through AppKit, for what the system itself makes glass:
   project carries a 6 pt dot before its title. Under the pointer the close
   button slides in from the trailing end while the title's end fades out
   under it (a mask), so the title never moves. Home is a glyph cell before
-  the first tab, New Project one after the last. A tab is carried along the
-  strip to reorder it and changes places with a neighbour once its leading
-  edge passes that tab's middle.
+  the first tab, New Project one after the last. When Home covers a project,
+  the Home cell becomes an accent-tinted “Back to [project]” button with
+  an Esc hint. A separate × closes that project and keeps Home open. These
+  controls stay outside the scrolling tabs and replace a lone project tab.
+  Drag a tab along the strip to reorder it. It changes places with a
+  neighbour once its leading edge passes that tab's middle.
 - Sidebars: `Host::sync_sidebar` puts an `NSGlassEffectView` (clear style, a
   heavy tint of the window colour) in a column under the GPUI view, which
   leaves that column unpainted. The glass runs on under the content sheet's

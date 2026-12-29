@@ -846,6 +846,18 @@ impl Layout {
         self.geometry_impl(bounds, t, None)
     }
 
+    /// Forgets the heights the side columns' splitters were dragged to, so
+    /// [`even_side_heights`] starts out even. True if there were any.
+    pub fn even_out_sides(&mut self) -> bool {
+        let before = self.flex_bases.len();
+        for dock in self.docks.iter().filter(|d| matches!(d.id.as_str(), "left" | "right")) {
+            for group in &dock.groups {
+                self.flex_bases.remove(&group.tabs[0]);
+            }
+        }
+        self.flex_bases.len() != before
+    }
+
     /// Natural panel heights are transient measurements, never saved layout sizes.
     pub fn geometry_with_panel_heights(
         &self,
@@ -1165,14 +1177,18 @@ impl Layout {
                     let space = (rect.h - gap * (n - 1) as f32).max(0.);
                     let heights = if natural.is_some() && matches!(d.id.as_str(), "left" | "right") {
                         out.side_docks.insert(di, rect);
-                        side_group_heights(
+                        if t.even_side_panels {
+                            even_side_heights(&d.groups, rect.h, t, natural.unwrap(), &self.flex_bases)
+                        } else {
+                            side_group_heights(
                             &d.groups,
                             rect.h,
                             bounds.h + t.metrics.toolbar + t.metrics.status + t.metrics.dock_gap,
                             t,
                             natural.unwrap(),
                             &self.flex_bases,
-                        )
+                            )
+                        }
                     } else {
                         group_heights(&d.groups, space, t)
                     };
@@ -1405,6 +1421,16 @@ impl Layout {
                 .filter(|g| heights[g] != height(divider.dock, *g).unwrap_or(0.))
                 .collect();
             let d = &mut self.docks[divider.dock];
+            if side && t.even_side_panels {
+                // Every open stack's share, as it now shows.
+                for (index, group) in d.groups.iter_mut().enumerate() {
+                    if let Some(h) = heights.get(&index).filter(|_| !group.collapsed) {
+                        group.size = None;
+                        self.flex_bases.insert(group.tabs[0].clone(), *h);
+                    }
+                }
+                return;
+            }
             if side {
                 // Freeze every open fluid group's displayed share before
                 // changing the column, so spare space is not redistributed.
@@ -2101,6 +2127,9 @@ impl Layout {
             heights.push((tab, if part { own } else { h }, part));
         }
         let side = shown.side_docks.contains_key(&dock);
+        if side && t.even_side_panels {
+            return;
+        }
         let mut flexible = !side;
         for group in &mut self.docks[nd].groups {
             let of = heights.iter().find(|(tab, ..)| group.tabs.iter().any(|t| t == tab));
@@ -2905,6 +2934,48 @@ pub fn side_group_floor(g: &Group, window_height: f32, t: &Tokens, natural: Opti
         .max(minimum)
 }
 
+/// Settings › General › Interface › Split Side Panels Evenly: a side
+/// column's open stacks share its height equally, whatever they show, and
+/// scroll inside themselves. A splitter dragged since then gives each its own
+/// share of the column. The column itself scrolls only when it is too short
+/// for every stack's least height.
+fn even_side_heights(
+    groups: &[Group],
+    viewport_height: f32,
+    t: &Tokens,
+    natural: &BTreeMap<String, f32>,
+    bases: &BTreeMap<String, f32>,
+) -> Vec<f32> {
+    let gaps = t.metrics.dock_gap * groups.len().saturating_sub(1) as f32;
+    let mut heights: Vec<f32> = groups
+        .iter()
+        .map(|g| side_group_minimum(g, t, natural.get(g.active()).copied()))
+        .collect();
+    let mut open: Vec<usize> = (0..groups.len()).filter(|&i| !groups[i].collapsed).collect();
+    let folded: f32 = (0..groups.len()).filter(|i| !open.contains(i)).map(|i| heights[i]).sum();
+    let mut room = (viewport_height - gaps - folded).max(0.);
+    let equal = room / open.len().max(1) as f32;
+    let share = |i: usize| {
+        let basis = bases.get(&groups[i].tabs[0]).copied();
+        basis.filter(|h| h.is_finite() && *h > 0.).unwrap_or(equal.max(1.))
+    };
+    // A stack whose share is under its least height keeps that; the others
+    // split what is left.
+    loop {
+        let total: f32 = open.iter().map(|&i| share(i)).sum();
+        let (short, fits): (Vec<usize>, Vec<usize>) =
+            open.iter().copied().partition(|&i| room * share(i) / total < heights[i]);
+        if short.is_empty() {
+            for i in fits {
+                heights[i] = room * share(i) / total;
+            }
+            return heights;
+        }
+        room = (room - short.iter().map(|&i| heights[i]).sum::<f32>()).max(0.);
+        open = fits;
+    }
+}
+
 fn side_group_heights(
     groups: &[Group],
     viewport_height: f32,
@@ -3164,6 +3235,88 @@ fn a_column_showing_the_agent_scrolls_instead_of_crushing_panels() {
     assert_eq!(h[2], 220.);
     assert_eq!(h[3], 240.);
     assert_eq!(h[4], 330.);
+}
+
+#[cfg(test)]
+#[test]
+fn side_panels_split_evenly_fill_the_column_without_scrolling_it() {
+    let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+    let group = |id: &str, size: Option<f32>, collapsed: bool| Group {
+        tabs: vec![id.to_owned()],
+        active: 0,
+        collapsed,
+        size,
+    };
+    // The column that scrolls when each panel is as tall as what it shows.
+    let mut groups = vec![
+        group("inspector", None, false),
+        group("fxbrowser", None, false),
+        group("assets", Some(320.), false),
+        group("notes", None, false),
+    ];
+    let natural = BTreeMap::from([("inspector".to_owned(), 900.), ("fxbrowser".to_owned(), 640.)]);
+    let viewport = 780.;
+    let gap = t.metrics.dock_gap;
+    let sized = side_group_heights(&groups, viewport, 900., &t, &natural, &BTreeMap::new());
+    assert!(sized.iter().sum::<f32>() + 3. * gap > viewport, "{sized:?}");
+    let none = BTreeMap::new();
+    let even = even_side_heights(&groups, viewport, &t, &natural, &none);
+    for h in &even {
+        assert!((h - (viewport - 3. * gap) / 4.).abs() < 0.01, "{even:?}");
+    }
+    // A folded one is its header; the others split the rest.
+    groups[1].collapsed = true;
+    let h = even_side_heights(&groups, viewport, &t, &natural, &none);
+    assert_eq!(h[1], t.metrics.header);
+    assert!((h[0] - (viewport - 3. * gap - t.metrics.header) / 3.).abs() < 0.01, "{h:?}");
+    assert_eq!((h[0], h[0]), (h[2], h[3]));
+    // Too short for all: least heights, and only then does the column scroll.
+    groups[1].collapsed = false;
+    let h = even_side_heights(&groups, 200., &t, &natural, &none);
+    for (g, h) in groups.iter().zip(&h) {
+        assert_eq!(*h, group_least(g, &t));
+    }
+    // The Agent keeps its composer; what it takes comes off the others.
+    let groups = [group("inspector", None, false), group("notes", None, false), group("agent", None, false)];
+    let natural = BTreeMap::from([("agent".to_owned(), 300.)]);
+    let h = even_side_heights(&groups, 600., &t, &natural, &none);
+    assert_eq!(h[2], 300.);
+    assert_eq!(h[0], h[1]);
+    assert!((h.iter().sum::<f32>() + 2. * gap - 600.).abs() < 0.01, "{h:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn an_even_columns_splitter_still_moves_and_keeps_its_share() {
+    let mut t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+    t.even_side_panels = true;
+    let mut layout = Layout::preset("edit");
+    let di = layout.docks.iter().position(|d| d.id == "right").expect("right dock");
+    layout.docks[di].collapsed = false;
+    layout.docks[di].groups = ["inspector", "fxbrowser", "assets"]
+        .map(|id| Group { tabs: vec![id.to_owned()], active: 0, collapsed: false, size: None })
+        .to_vec();
+    let natural = BTreeMap::from([("inspector".to_owned(), 900.)]);
+    let bounds = Rect { x: 0., y: 0., w: 1600., h: 900. };
+    let heights = |layout: &Layout, bounds: Rect| -> Vec<f32> {
+        let g = layout.geometry_with_panel_heights(bounds, &t, &natural);
+        g.panels.iter().filter(|p| p.dock == di).map(|p| p.rect.h).collect()
+    };
+    let before = heights(&layout, bounds);
+    assert!((before[0] - before[1]).abs() < 0.01 && (before[1] - before[2]).abs() < 0.01, "{before:?}");
+    let geometry = layout.geometry_with_panel_heights(bounds, &t, &natural);
+    let divider = geometry.dividers.iter().find(|d| d.dock == di && d.group == Some(0)).unwrap().clone();
+    layout.resize_with_panel_heights(&divider, 40., bounds, &t, &natural);
+    let after = heights(&layout, bounds);
+    assert!((after[0] - before[0] - 40.).abs() < 0.1, "{before:?} {after:?}");
+    assert!((after[1] - before[1] + 40.).abs() < 0.1, "{before:?} {after:?}");
+    // A taller window grows every share; none starts to scroll.
+    let tall = heights(&layout, Rect { h: 1100., ..bounds });
+    assert!((tall[0] / tall[1] - after[0] / after[1]).abs() < 0.01, "{after:?} {tall:?}");
+    // Turning it on again starts out even.
+    assert!(layout.even_out_sides());
+    assert_eq!(heights(&layout, bounds), before);
+    assert!(!layout.even_out_sides());
 }
 
 #[cfg(test)]
@@ -3647,7 +3800,8 @@ pub const PANELS: [&str; 19] = {
 pub fn empty_state(id: &str) -> EmptyState {
     BUILTINS.iter().find(|row| row.0 == id).map_or(NOTHING, |row| row.2)
 }
-fn builtin_title(id: &str) -> &str {
+/// A built-in panel's title; anything else's own id.
+pub fn builtin_title(id: &str) -> &str {
     BUILTINS.iter().find(|row| row.0 == id).map_or(id, |row| row.1)
 }
 /// Window edges that can receive a docked panel.

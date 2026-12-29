@@ -113,6 +113,19 @@ impl Threads {
         self.select(id);
         Ok(self.thread(id).unwrap())
     }
+    /// Adds a whole thread that began in another project, and shows it.
+    pub fn adopt(&mut self, record: Value) -> io::Result<()> {
+        let id = record["id"].as_str().filter(|id| valid_id(id, 120)).ok_or_else(|| error("Invalid thread id"))?.to_owned();
+        if self.thread(&id).is_some() {
+            return Err(error("Duplicate thread id"));
+        }
+        let mut next = self.archive.clone();
+        next["threads"].as_array_mut().ok_or_else(|| error("Unknown threads shape"))?.insert(0, record);
+        next["activeId"] = json!(id);
+        validate(&next)?;
+        self.archive = next;
+        Ok(())
+    }
     /// Background children are distinct conversations; never reuse a person's blank draft.
     pub fn create_child(&mut self, id: &str, parent: &str, now: u64) -> io::Result<&Value> {
         if !valid_id(id, 120) || self.thread(parent).is_none() || self.thread(id).is_some() {

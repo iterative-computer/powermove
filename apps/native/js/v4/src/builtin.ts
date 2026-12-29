@@ -114,6 +114,7 @@ export interface BuiltinEnv {
   clipboard?: Clipboard;
   /** Layer 6: native project media import helpers. */
   media?: Media;
+  exports?: Exports;
   /** Layer 6: Finder reveal, open files/URLs, and command execution. */
   shell?: Shell;
   /** The viewer: skim it to a time, as a timeline's skimmer does. */
@@ -151,6 +152,7 @@ export interface ActivateContext {
   net: Net;
   clipboard: Clipboard;
   media: Media;
+  exports: Exports;
   shell: Shell;
   viewer: Viewer;
   messages: Messages;
@@ -799,6 +801,7 @@ export type EditorEventName =
   | "tool"
   | "skimming"
   | "command"
+  | "export"
   | "exportStart"
   | "exportComplete";
 
@@ -938,11 +941,30 @@ export interface Clipboard {
   writeText(text: string): Promise<void>;
 }
 
+/** A file `media.importFiles` brought into the project. */
+export interface ImportedAsset {
+  /** Its id in the project: what `addAsset`, `useProject().media` and the
+   * edit commands name it by. */
+  id: string;
+  name: string | null;
+  kind: string | null;
+  duration: number | null;
+  width: number | null;
+  height: number | null;
+}
 export interface Media {
+  /** Brings files (or folders) into the project's media, and with
+   * `addToTimeline` onto the timeline at the playhead. Answers once they are
+   * in: the new assets, and the files that could not be read with the reason
+   * for each. Rejects with the reason when nothing came in. A file already in
+   * the project answers with the asset it is. */
   importFiles(
     paths: string[],
     opts?: { folder?: string; addToTimeline?: boolean },
-  ): Promise<void>;
+  ): Promise<{
+    assets: ImportedAsset[];
+    failed: { name: string | null; error: string }[];
+  }>;
 }
 
 export interface ExecOptions {
@@ -1077,6 +1099,112 @@ export interface Themes {
   /** Asks to show this extension's theme, unless the person has chosen a
    * look; acts once per published source. `null` withdraws your request. */
   activate(id: string | null): void;
+}
+
+/** What to export and how. Everything is optional: the default is the open
+ * composition as an H.264 .mp4 with sound, in the project's export folder. */
+export interface ExportOptions {
+  /** `mp4`, `prores`, `webm`: video. `gif`: a looping animation (15 fps
+   * unless `fps` says). `png-sequence`: a folder of every frame. `png`,
+   * `jpeg`: one frame (`at`). `wav`, `m4a`: sound. `srt`, `vtt`: captions.
+   * `pmv`: the project with its media. Read from `path`'s ending without it. */
+  format?:
+    | "mp4"
+    | "prores"
+    | "webm"
+    | "gif"
+    | "png-sequence"
+    | "png"
+    | "jpeg"
+    | "wav"
+    | "m4a"
+    | "srt"
+    | "vtt"
+    | "pmv";
+  /** Where it goes: a file (`~/Movies/Teaser.mov`) or a folder. */
+  path?: string;
+  /** The file's name, without its ending. */
+  name?: string;
+  /** Write over a file of that name (it is kept in the export archive).
+   * Without it a taken name gets a number. Never a .pmv or a folder. */
+  replace?: boolean;
+  /** A composition's id; the open one without it. */
+  composition?: string;
+  /** `"work"`: the work area. */
+  range?: "all" | "work";
+  /** Only these seconds. */
+  start?: number;
+  end?: number;
+  /** The second a still shows; the playhead without it. */
+  at?: number;
+  /** Only these layers' ids, a group with all it holds. */
+  layers?: string[];
+  /** No background: `prores`, `png`, `png-sequence`, `gif`. */
+  alpha?: boolean;
+  /** 1, 0.5…, or "custom" with `width` and `height`. */
+  scale?: number | "custom";
+  width?: number;
+  height?: number;
+  fps?: number;
+  quality?: "draft" | "social" | "high" | "max";
+  bitrateKbps?: number;
+  /** Keep the file under this size. */
+  targetMegabytes?: number;
+  audio?: boolean;
+  /** With `wav` or `m4a`: a file per track too. */
+  stems?: boolean;
+  motionBlur?: boolean;
+  captionsBurn?: boolean;
+  captionsSidecar?: "none" | "srt" | "vtt";
+  /** The rest of the Export sheet's (`codec`, `profile`, `dynamicRange`, …). */
+  [option: string]: Json | undefined;
+}
+/** One export: an extension's, an agent's or the person's own. */
+export interface ExportJob {
+  id: string;
+  /** `queued`: in line behind the ones before it. */
+  status: "queued" | "running" | "cancelling" | "done" | "failed" | "cancelled";
+  name?: string;
+  format?: string;
+  /** The extension's name, "Agent" or "Person". */
+  by?: string;
+  progress?: {
+    frames: number;
+    totalFrames: number;
+    /** 0 to 1. */
+    fraction: number;
+    secondsRemaining?: number;
+  };
+  /** The file (or an image sequence's folder), once done. */
+  path?: string;
+  /** Why it failed. */
+  error?: string;
+  /** What the person should know about the file. */
+  notes?: string[];
+  bytes?: number;
+  seconds?: number;
+  [fact: string]: Json | undefined;
+}
+/** Render anything the project holds to files, with the engine that draws the
+ * viewer. The ones extensions and agents start run one after another. */
+export interface Exports {
+  /** Starts one (or lines it up) and answers at once. The project is taken as
+   * it is now: later edits don't change the file. */
+  start(options?: ExportOptions): Promise<ExportJob>;
+  /** Starts one and answers with the finished file; throws when it fails or
+   * is cancelled. */
+  run(
+    options?: ExportOptions,
+    onProgress?: (job: ExportJob) => unknown,
+  ): Promise<ExportJob>;
+  /** Every export of this project since Powermove opened, oldest first. */
+  list(): Promise<ExportJob[]>;
+  status(id: string): Promise<ExportJob>;
+  /** Answers when it has ended, however it ended. */
+  wait(id: string): Promise<ExportJob>;
+  cancel(id: string): Promise<ExportJob>;
+  /** Hears every export start, move on and end. Returns a disposer. */
+  on(handler: (job: ExportJob) => unknown): () => void;
 }
 
 /** Messages between extensions, by channel: what one sends, every

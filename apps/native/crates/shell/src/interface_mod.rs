@@ -6,8 +6,8 @@ use crate::{
     control_plane::{EditorChromeState, EditorControlPlane},
     keymap::{self, Keymap},
 };
-use pm_design::{Accessibility, ControlStyleRegistry, Scheme, ThemeOverride};
-use serde::{Deserialize, Serialize};
+use pm_design::{Accessibility, ControlStyleRegistry, Scheme, ThemeOverride, presets};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -47,7 +47,191 @@ pub struct PersistedInterfaceMod {
     /// the opaque non-shell portion (kernel and extension state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<InterfaceBaseline>,
+    /// The project this interface belongs to; `None` for one used in every
+    /// project (`InterfaceShelf`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// What it is called in Settings, when it was given a name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The interface this one is a copy of (its place on the shelf where it
+    /// was made); `None` for one made where it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Its picture in Settings (`InterfaceShelf::picture`), once it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
+    /// The page it was last on (`Editor::interface_page`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<Value>,
+    /// Set once this interface has been through [`Self::retire_editor_preset`].
+    /// A file from before Powermove dropped its editor presets has none.
+    #[serde(default)]
+    pub presets_retired: bool,
 }
+
+/// Interfaces not on screen now: each project's own, the one used in every
+/// project while a project with its own is open, and the spares a project
+/// put away for another. One file each, in `interface-mods` beside
+/// `session.json`.
+#[derive(Clone, Debug)]
+pub struct InterfaceShelf(PathBuf);
+
+/// Where an interface stands on the shelf: its file's name.
+pub mod place {
+    pub const EVERYWHERE: &str = "all-projects";
+    const PROJECT: &str = "project-";
+    const SPARE: &str = "spare-";
+    /// `None` is the one used in every project. An id is written out in hex:
+    /// it names a file, whatever is in it.
+    pub fn of(project: Option<&str>) -> String {
+        match project {
+            None => EVERYWHERE.into(),
+            Some(id) => PROJECT.to_owned() + &id.bytes().map(|byte| format!("{byte:02x}")).collect::<String>(),
+        }
+    }
+    /// The project whose place this is.
+    pub fn project(place: &str) -> Option<String> {
+        let hex = place.strip_prefix(PROJECT)?;
+        let bytes: Option<Vec<u8>> = (0..hex.len()).step_by(2)
+            .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok()).collect();
+        String::from_utf8(bytes?).ok()
+    }
+    pub fn is(place: &str) -> bool {
+        place == EVERYWHERE || project(place).is_some()
+            || place.strip_prefix(SPARE).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+    pub(super) fn spare(n: u128) -> String {
+        format!("{SPARE}{n}")
+    }
+}
+const STANDARD_PICTURE: &str = "standard-";
+/// Counts the shelf's changes, so a list of what stands on it is read again
+/// only after one.
+static SHELF_CHANGES: AtomicU64 = AtomicU64::new(1);
+
+/// A complete interface as the Settings switch saves it (`saved`), and
+/// whether it was `on`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShelvedInterface {
+    pub on: bool,
+    pub saved: Value,
+}
+
+impl InterfaceShelf {
+    pub fn beside(session_path: &Path) -> Self {
+        Self(session_path.with_file_name("interface-mods"))
+    }
+    pub fn changes() -> u64 {
+        SHELF_CHANGES.load(Ordering::Relaxed)
+    }
+    fn file(&self, place: &str) -> PathBuf {
+        self.0.join(format!("{place}.json"))
+    }
+    pub fn read(&self, project: Option<&str>) -> Option<ShelvedInterface> {
+        self.at(&place::of(project))
+    }
+    /// The one that stands at `place`.
+    pub fn at(&self, place: &str) -> Option<ShelvedInterface> {
+        if !place::is(place) {
+            return None;
+        }
+        let bytes = std::fs::read(self.file(place)).ok()?;
+        serde_json::from_slice(&bytes)
+            .inspect_err(|err| eprintln!("Warning: ignoring a malformed saved interface: {err}"))
+            .ok()
+    }
+    /// Every interface on the shelf with its place, the latest first.
+    pub fn all(&self) -> Vec<(String, ShelvedInterface)> {
+        let mut places: Vec<_> = std::fs::read_dir(&self.0).into_iter().flatten().flatten()
+            .filter_map(|entry| {
+                let place = entry.file_name().to_str()?.strip_suffix(".json")?.to_owned();
+                let at = entry.metadata().and_then(|m| m.modified()).ok()?;
+                place::is(&place).then_some((std::cmp::Reverse(at), place))
+            })
+            .collect();
+        places.sort();
+        places.into_iter().filter_map(|(_, place)| Some((place.clone(), self.at(&place)?))).collect()
+    }
+    /// When the one at `place` was last put there.
+    pub fn since(&self, place: &str) -> Option<std::time::SystemTime> {
+        std::fs::metadata(self.file(place)).and_then(|m| m.modified()).ok()
+    }
+    /// Names the one at `place`. It is no later a version for that.
+    pub fn name(&self, place: &str, title: &str) -> std::io::Result<()> {
+        let Some(mut interface) = self.at(place) else { return Ok(()) };
+        let since = self.since(place);
+        interface.saved["title"] = title.into();
+        self.put(place, Some(&interface))?;
+        match since {
+            Some(since) => std::fs::File::options().write(true).open(self.file(place))?.set_modified(since),
+            None => Ok(()),
+        }
+    }
+    /// Where an interface's picture is: a file named by what it shows.
+    pub fn picture(&self, name: &str) -> Option<PathBuf> {
+        (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .then(|| self.0.join("pictures").join(format!("{name}.jpg")))
+    }
+    /// Keeps a picture and returns its name.
+    pub fn keep_picture(&self, jpeg: &[u8], standard: bool) -> std::io::Result<String> {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::hash::DefaultHasher::new();
+        jpeg.hash(&mut hash);
+        let name = format!("{}{:016x}", if standard { STANDARD_PICTURE } else { "" }, hash.finish());
+        write_atomic(&self.0.join("pictures").join(format!("{name}.jpg")), jpeg)?;
+        Ok(name)
+    }
+    /// The name of the last picture of Powermove's own interface.
+    pub fn standard_picture(&self) -> Option<String> {
+        std::fs::read_dir(self.0.join("pictures")).ok()?.flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.strip_suffix(".jpg")?.to_owned();
+                name.starts_with(STANDARD_PICTURE).then_some((entry.metadata().and_then(|m| m.modified()).ok()?, name))
+            })
+            .max().map(|(_, name)| name)
+    }
+    /// Deletes the pictures `used` doesn't name.
+    pub fn drop_pictures_but(&self, used: &std::collections::BTreeSet<String>) {
+        for entry in std::fs::read_dir(self.0.join("pictures")).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "jpg")
+                && path.file_stem().and_then(|s| s.to_str()).is_some_and(|name| !used.contains(name))
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    /// Keeps an interface no project has now, at a place of its own.
+    pub fn spare(&self, interface: &ShelvedInterface) -> std::io::Result<String> {
+        let mut n = std::time::UNIX_EPOCH.elapsed().map(|t| t.as_millis()).unwrap_or_default();
+        while self.file(&place::spare(n)).exists() {
+            n += 1;
+        }
+        let place = place::spare(n);
+        self.put(&place, Some(interface))?;
+        Ok(place)
+    }
+    /// `None` takes it off the shelf.
+    pub fn write(&self, project: Option<&str>, interface: Option<&ShelvedInterface>) -> std::io::Result<()> {
+        self.put(&place::of(project), interface)
+    }
+    pub fn put(&self, place: &str, interface: Option<&ShelvedInterface>) -> std::io::Result<()> {
+        SHELF_CHANGES.fetch_add(1, Ordering::Relaxed);
+        let path = self.file(place);
+        let Some(interface) = interface else {
+            return match std::fs::remove_file(path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+                _ => Ok(()),
+            };
+        };
+        let bytes = serde_json::to_vec_pretty(interface)?;
+        write_atomic(&path, &bytes)
+    }
+}
+
+/// The Settings › Mods card that brings back the look an update took off.
+pub const PREVIOUS_LOOK: &str = "mod.previous";
 
 /// Only interface state, never the person's editing tool or viewer/playhead.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,7 +255,8 @@ impl InterfaceBaseline {
         let before = &self.plane;
         let mut parts = Vec::new();
         if before.theme != plane.theme { parts.push("theme"); }
-        if before.chrome.toolbar != plane.chrome.toolbar { parts.push("toolbar"); }
+        if before.chrome.window != plane.chrome.window { parts.push("whole window"); }
+        if toolbar_looks(&before.chrome.toolbar) != toolbar_looks(&plane.chrome.toolbar) { parts.push("toolbar"); }
         if before.chrome.status_bar != plane.chrome.status_bar { parts.push("status bar"); }
         if before.chrome.panel_headers != plane.chrome.panel_headers { parts.push("panel headers"); }
         if before.chrome.timeline != plane.chrome.timeline { parts.push("timeline"); }
@@ -80,13 +265,42 @@ impl InterfaceBaseline {
         if before.layout != plane.layout || before.maximized_panel != plane.maximized_panel
             || before.chrome.floating_panels != plane.chrome.floating_panels
             || before.active_workspace_id != plane.active_workspace_id
-            || before.workspaces != plane.workspaces || before.workspace_trash != plane.workspace_trash
+            || !same_pages(&before.workspaces, &plane.workspaces) || before.workspace_trash != plane.workspace_trash
             || before.default_workspace_id != plane.default_workspace_id
         {
             parts.push("layout");
         }
         parts
     }
+}
+
+/// The toolbar as it shows: that extensions' items stay out of it is how
+/// Powermove's own is kept, never a change to it.
+fn toolbar_looks(toolbar: &crate::control_plane::ToolbarOverride) -> crate::control_plane::ToolbarOverride {
+    crate::control_plane::ToolbarOverride { hide_extension_items: None, ..toolbar.clone() }
+}
+
+/// A workspace record as it shows, however it was written: which panels are
+/// where, and the look that travels with it.
+pub fn page_looks(record: &Value) -> Value {
+    json!({
+        "id": record["id"], "name": record["name"], "density": record["density"],
+        "layout": crate::workspace::layout(record), "interfaceMod": page_interface(record),
+    })
+}
+/// The look a workspace record carries; one that says nothing is none.
+fn page_interface(record: &Value) -> Value {
+    let carried = &record["interfaceMod"];
+    let plain = serde_json::from_value::<PersistedInterfaceMod>(carried.clone()).is_ok_and(|bundle| {
+        bundle.theme.as_ref().is_none_or(|theme| *theme == ThemeOverride::default())
+            && ChromeOverrides { toolbar: toolbar_looks(&bundle.chrome.toolbar), ..bundle.chrome.clone() } == ChromeOverrides::default()
+            && bundle.controls == ControlStyleRegistry::default()
+            && bundle.keymap.as_ref().is_none_or(|map| keymap::parse(map).is_ok_and(|map| map == Keymap::default()))
+    });
+    if plain { Value::Null } else { carried.clone() }
+}
+fn same_pages(a: &[Value], b: &[Value]) -> bool {
+    a == b || a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a == b || page_looks(a) == page_looks(b))
 }
 
 impl Default for PersistedInterfaceMod {
@@ -100,6 +314,12 @@ impl Default for PersistedInterfaceMod {
             suspended_mods: BTreeMap::new(),
             studio_name: None,
             baseline: None,
+            project: None,
+            title: None,
+            origin: None,
+            picture: None,
+            page: None,
+            presets_retired: true,
         }
     }
 }
@@ -125,6 +345,12 @@ impl PersistedInterfaceMod {
             suspended_mods: BTreeMap::new(),
             studio_name: None,
             baseline: None,
+            project: None,
+            title: None,
+            origin: None,
+            picture: None,
+            page: None,
+            presets_retired: true,
         }
     }
 
@@ -140,7 +366,35 @@ impl PersistedInterfaceMod {
             suspended_mods: BTreeMap::new(),
             studio_name: None,
             baseline: None,
+            project: None,
+            title: None,
+            origin: None,
+            picture: None,
+            page: None,
+            presets_retired: true,
         }
+    }
+
+    /// Takes off, once, the editor preset an interface from an earlier version
+    /// wears, for Powermove's own look with what the person changed themselves
+    /// left on it. The look as it was stays in Settings › Mods, turned off.
+    /// Shortcuts are untouched ([`Keymap`] reads a preset's keys as the
+    /// person's own). True when something changed.
+    pub fn retire_editor_preset(&mut self) -> bool {
+        if std::mem::replace(&mut self.presets_retired, true) {
+            return false;
+        }
+        if let Some(plane) = self.baseline.as_mut().map(|b| &mut b.plane) {
+            take_off_preset(&mut plane.theme, &mut plane.chrome, &mut plane.controls);
+        }
+        let before = Self { baseline: None, suspended_mods: BTreeMap::new(), ..self.clone() };
+        let mut theme = self.theme.take().unwrap_or_default();
+        let worn = take_off_preset(&mut theme, &mut self.chrome, &mut self.controls);
+        self.theme = (theme != ThemeOverride::default()).then_some(theme);
+        if worn {
+            self.suspended_mods.insert(PREVIOUS_LOOK.into(), json!({ "bundle": before }));
+        }
+        worn
     }
 
     /// Validates version, theme tokens, chrome overrides, control styles /
@@ -179,38 +433,9 @@ impl PersistedInterfaceMod {
     /// Atomically writes this bundle to `path` via a sibling temp file +
     /// `sync_all` + `rename`.
     pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.{}.{}.tmp",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("interface-mod.json"),
-            std::process::id(),
-            seq
-        );
-        let tmp_path = path.with_file_name(tmp_name);
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let write_result = (|| -> std::io::Result<()> {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp_path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = write_result {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        Ok(())
+        write_atomic(path, &bytes)
     }
 
     /// Resiliently loads and validates `interface-mod.json`. Returns `None`
@@ -248,10 +473,103 @@ impl PersistedInterfaceMod {
     }
 }
 
+/// Writes `path` through a sibling file, so a reader never sees half of it.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("interface-mod.json"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// The interface's name in Settings › Mods & Extensions before the app says
+/// what it is called (`Controller::listed_interfaces`).
+/// Removes the editor preset a look wears (most of its colours), leaving
+/// every value the person set differently or added.
+fn take_off_preset(
+    theme: &mut ThemeOverride,
+    chrome: &mut ChromeOverrides,
+    controls: &mut ControlStyleRegistry,
+) -> bool {
+    let worn = presets::EDITORS.into_iter().find_map(|id| {
+        let preset = ThemeOverride::preset(id)?;
+        let same = preset.dark_tokens.iter().filter(|(k, v)| theme.dark_tokens.get(*k) == Some(v));
+        (same.count() * 2 > preset.dark_tokens.len()).then_some((id, preset))
+    });
+    let Some((id, preset)) = worn else { return false };
+    let mut styles = ControlStyleRegistry::default();
+    let _ = styles.apply_preset(id);
+    subtract(theme, &preset);
+    subtract(controls, &styles);
+    subtract(&mut chrome.panel_headers, &presets::section(id, "headers").unwrap_or_default());
+    subtract(&mut chrome.toolbar, &presets::section(id, "toolbar").unwrap_or_default());
+    subtract(&mut chrome.timeline, &presets::section(id, "timeline").unwrap_or_default());
+    true
+}
+/// `value` without what it has exactly as `base` has it.
+pub(crate) fn subtract<T: Serialize + DeserializeOwned>(value: &mut T, base: &T) {
+    fn without(value: Value, base: &Value) -> Option<Value> {
+        match (value, base) {
+            (value, base) if value == *base => None,
+            (Value::Object(fields), Value::Object(base)) => {
+                let left: serde_json::Map<_, _> = fields
+                    .into_iter()
+                    .filter_map(|(k, v)| {
+                        let left = match base.get(&k) {
+                            Some(base) => without(v, base)?,
+                            None => v,
+                        };
+                        Some((k, left))
+                    })
+                    .collect();
+                (!left.is_empty()).then_some(Value::Object(left))
+            }
+            (value, _) => Some(value),
+        }
+    }
+    let (Ok(own), Ok(base)) = (serde_json::to_value(&*value), serde_json::to_value(base)) else {
+        return;
+    };
+    if let Ok(left) = serde_json::from_value(without(own, &base).unwrap_or_else(|| json!({}))) {
+        *value = left;
+    }
+}
+
+/// The window's own interface in the Settings snapshot (`mod.studio`), on or
+/// off. "Previous look" can stand there alone.
+pub fn own_card(fact: &mut Value) -> Option<&mut Value> {
+    fact["mods"].as_array_mut()?.iter_mut().find(|card| card["id"] == "mod.studio")
+}
+
 /// The interface's name in Settings › Mods & Extensions: what the person
 /// was given ("Your interface") while one is on, Powermove's own otherwise.
 pub fn interface_name(active: bool) -> String {
-    if active { "Your interface" } else { "Default Powermove" }.into()
+    if active { "Interface changes" } else { "Default Powermove" }.into()
 }
 
 /// Builds the live Settings › Mods & Extensions snapshot from editor state.
@@ -285,19 +603,23 @@ pub fn build_interface_mods_fact(
     let has_timeline = !plane.chrome.timeline.is_empty();
     let has_status_bar = plane.chrome.status_bar != crate::control_plane::StatusBarOverride::default();
     let has_headers = !plane.chrome.panel_headers.is_empty();
+    let has_window = plane.chrome.window.is_some();
     let flat_chrome_active = has_theme || has_toolbar || has_controls;
     let has_shortcuts = plane.keymap != Keymap::default();
     let studio_active = if let Some(baseline) = baseline {
         !baseline.shell_changes(plane).is_empty() || !app_changes.is_empty()
     } else {
         !app_changes.is_empty() || (!suspended.contains_key("mod.studio")
-            && (flat_chrome_active || has_timeline || has_status_bar || has_headers || has_shortcuts))
+            && (flat_chrome_active || has_timeline || has_status_bar || has_headers || has_window || has_shortcuts))
     };
 
     let _ = (studio_name, workspace_name);
     let active_name = interface_name(studio_active);
 
     let mut parts: Vec<&str> = Vec::new();
+    if has_window {
+        parts.push("whole window");
+    }
     if has_theme {
         parts.push("theme");
     }
@@ -357,7 +679,7 @@ pub fn build_interface_mods_fact(
         let saved_name = saved["name"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .unwrap_or("Your interface");
+            .unwrap_or("Interface changes");
         let saved_sub = saved["subtitle"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -373,6 +695,16 @@ pub fn build_interface_mods_fact(
                 "windowBg": window_bg,
                 "panelBg": panel_bg,
             }
+        }));
+    }
+
+    if suspended.contains_key(PREVIOUS_LOOK) {
+        mods.push(json!({
+            "id": PREVIOUS_LOOK,
+            "name": "Previous look",
+            "subtitle": "The editor look you had before Powermove went back to its own",
+            "kind": "chrome",
+            "enabled": false,
         }));
     }
 
@@ -414,6 +746,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// An interface from before the editor presets went, as its file reads.
+    fn from_before(plane: &EditorControlPlane) -> PersistedInterfaceMod {
+        let mut old = json!(PersistedInterfaceMod::from_control_plane(plane));
+        old.as_object_mut().unwrap().remove("presetsRetired");
+        serde_json::from_value(old).unwrap()
+    }
+
+    #[test]
+    fn a_worn_editor_preset_comes_off_once_and_leaves_the_persons_changes() {
+        for id in presets::EDITORS {
+            let mut plane = EditorControlPlane::default();
+            plane.apply_named_preset(id).unwrap();
+            plane.chrome.floating_panels.clear();
+            let mut plain = from_before(&plane);
+            let was = plain.clone();
+            assert!(plain.retire_editor_preset(), "{id}");
+            assert_eq!(plain.theme, None, "{id}");
+            assert_eq!(plain.chrome, ChromeOverrides::default(), "{id}");
+            assert!(plain.controls.is_empty(), "{id}");
+            assert_eq!(plain.keymap, was.keymap, "{id} keeps its keys");
+            assert!(!plain.clone().retire_editor_preset(), "{id}: once");
+            let kept: PersistedInterfaceMod =
+                serde_json::from_value(plain.suspended_mods[PREVIOUS_LOOK]["bundle"].clone()).unwrap();
+            assert_eq!((kept.theme, kept.chrome, kept.controls), (was.theme, was.chrome, was.controls));
+
+            // Their own accent, renamed panel, row height and button stay.
+            plane.theme.dark_tokens.insert("colors.accent".into(), "#12AB34".into());
+            plane.chrome.panel_headers.insert(
+                "inspector".into(),
+                PanelHeaderOverride { title: Some("Knobs".into()), ..Default::default() },
+            );
+            plane.chrome.timeline.row_height = Some(41.);
+            let mine = ControlStyle { radius: Some(11.), ..Default::default() };
+            plane.controls.controls.insert("toolbar:export".into(), mine.clone());
+            let mut changed = from_before(&plane);
+            assert!(changed.retire_editor_preset(), "{id}");
+            let theme = changed.theme.as_ref().unwrap();
+            assert_eq!(json!(theme), json!({"dark_tokens": {"colors.accent": "#12AB34"}}), "{id}");
+            assert_eq!(changed.chrome.panel_headers.len(), 1, "{id}");
+            assert_eq!(changed.chrome.panel_headers["inspector"].title.as_deref(), Some("Knobs"));
+            assert_eq!(changed.chrome.timeline.row_height, Some(41.));
+            assert_eq!(changed.controls.controls["toolbar:export"], mine);
+            assert_eq!(changed.controls.controls.len(), 1, "{id}");
+            changed.validate().unwrap();
+        }
+        // A look of their own is not a preset, and one put on since stays.
+        let mut own = EditorControlPlane::default();
+        own.theme.dark_tokens.insert("colors.panel".into(), "#101418".into());
+        let mut own = from_before(&own);
+        let was = own.clone();
+        assert!(!own.retire_editor_preset());
+        assert_eq!((own.theme, own.suspended_mods.len()), (was.theme, 0));
+        let mut since = EditorControlPlane::default();
+        since.apply_named_preset("premiere-pro").unwrap();
+        assert!(!PersistedInterfaceMod::from_control_plane(&since).retire_editor_preset());
     }
 
     #[test]
@@ -471,6 +860,7 @@ mod tests {
             strings: [("Composition".to_owned(), "Project".to_owned())].into_iter().collect(),
             panel_replacements: [("timeline".to_owned(), "my-timeline".to_owned())].into_iter().collect(),
             extensions: ["my-timeline".to_owned()].into_iter().collect(),
+            window: Some(crate::control_plane::WindowInterface { panel: "my-window".into(), navigation: true }),
         };
 
         let mut controls = ControlStyleRegistry::default();
@@ -534,6 +924,54 @@ mod tests {
         assert_eq!(entries, vec!["interface-mod.json"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_project_keeps_its_own_interface_on_the_shelf() {
+        let dir = unique_temp_dir("shelf");
+        let shelf = InterfaceShelf::beside(&dir.join("session.json"));
+        let one = |name: &str| ShelvedInterface { on: true, saved: json!({ "name": name }) };
+        assert_eq!(shelf.read(Some("a")), None);
+        shelf.write(Some("a"), Some(&one("a"))).unwrap();
+        // An id is a name, never a path.
+        shelf.write(Some("../a"), Some(&one("dots"))).unwrap();
+        shelf.write(None, Some(&one("all"))).unwrap();
+        assert_eq!(shelf.read(Some("a")), Some(one("a")));
+        assert_eq!(shelf.read(Some("../a")), Some(one("dots")));
+        assert_eq!(shelf.read(None), Some(one("all")));
+        assert_eq!(shelf.read(Some("b")), None);
+        assert_eq!(std::fs::read_dir(dir.join("interface-mods")).unwrap().count(), 3);
+        shelf.write(Some("a"), None).unwrap();
+        shelf.write(Some("a"), None).unwrap();
+        assert_eq!(shelf.read(Some("a")), None);
+        std::fs::write(dir.join("interface-mods/all-projects.json"), "{").unwrap();
+        assert_eq!(shelf.read(None), None);
+        // One no project has any more keeps a place of its own.
+        let changes = InterfaceShelf::changes();
+        let (first, second) = (shelf.spare(&one("x")).unwrap(), shelf.spare(&one("y")).unwrap());
+        assert_ne!(first, second);
+        assert!(InterfaceShelf::changes() > changes);
+        std::fs::write(dir.join("interface-mods/notes.json"), "{}").unwrap();
+        let mut places: Vec<_> = shelf.all().into_iter().map(|(place, _)| place).collect();
+        places.sort();
+        assert_eq!(places, [place::of(Some("../a")), first.clone(), second]);
+        assert_eq!(place::project(&place::of(Some("../a"))).as_deref(), Some("../a"));
+        assert_eq!(shelf.at(&first), Some(one("x")));
+        assert_eq!(shelf.at("../session"), None);
+        // A name is not a later version: the date stays, and so do pictures
+        // something still uses.
+        let since = shelf.since(&first);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let picture = shelf.keep_picture(b"one", false).unwrap();
+        let standard = shelf.keep_picture(b"one", true).unwrap();
+        shelf.name(&first, "Edit Desk").unwrap();
+        assert_eq!(shelf.at(&first).unwrap().saved["title"], "Edit Desk");
+        assert_eq!(shelf.since(&first), since);
+        assert_eq!(shelf.standard_picture().as_deref(), Some(standard.as_str()));
+        shelf.drop_pictures_but(&[standard.clone()].into());
+        assert!(!shelf.picture(&picture).unwrap().exists() && shelf.picture(&standard).unwrap().exists());
+        assert!(shelf.picture("../session").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -623,6 +1061,25 @@ mod tests {
     }
 
     #[test]
+    fn powermoves_own_interface_written_another_way_is_no_interface() {
+        let mut stock = EditorControlPlane::default();
+        stock.chrome.toolbar.hide_extension_items = Some(true);
+        stock.workspaces = vec![crate::workspace::preset("design").unwrap()];
+        let before = InterfaceBaseline::new(stock.clone(), Value::Null, None);
+        let mut now = stock.clone();
+        now.chrome.toolbar.hide_extension_items = None;
+        now.workspaces[0]["dismissedPanels"] = json!(["voiceover"]);
+        now.workspaces[0]["chrome"] = json!({});
+        now.workspaces[0]["interfaceMod"] = json!({
+            "version": 1, "theme": {}, "chrome": {"toolbar": {}, "status_bar": {}}, "controls": {},
+            "keymap": Keymap::default(),
+        });
+        assert!(before.shell_changes(&now).is_empty());
+        now.workspaces[0]["interfaceMod"]["chrome"]["toolbar"]["style"] = json!("expanded");
+        assert_eq!(before.shell_changes(&now), vec!["layout"]);
+    }
+
+    #[test]
     fn interface_baseline_summary_tracks_every_shell_surface() {
         let stock = EditorControlPlane::default();
         let before = InterfaceBaseline::new(stock.clone(), Value::Null, None);
@@ -687,7 +1144,7 @@ mod tests {
         );
         assert_eq!(ae_fact["hasMods"], json!(true));
         // A stored studio name from the old editor mash never shows: the
-        // person's interface is "Your interface".
-        assert_eq!(ae_fact["activeName"], json!("Your interface"));
+        // app names the interface.
+        assert_eq!(ae_fact["activeName"], json!("Interface changes"));
     }
 }

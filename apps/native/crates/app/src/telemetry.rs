@@ -168,6 +168,36 @@ pub fn init(
     })
 }
 
+/// When the first run's own window (the intro and setup, or the copy of an
+/// older library) showed and when the person was through it, in
+/// milliseconds since the process started. 0: this launch had none.
+static WELCOME: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// The first run's window is on screen.
+pub fn welcome_shown() {
+    let now = pm_telemetry::since_process_start_ms().max(1);
+    let _ = WELCOME[0].compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// The person is through the first run: the editor opens next.
+pub fn welcome_finished() {
+    WELCOME[1].store(pm_telemetry::since_process_start_ms().max(1), Ordering::Relaxed);
+}
+
+/// What a launch took of a person's waiting: to the first window, and to
+/// the editor. The intro and setup in between are theirs to take as long as
+/// they like, and are not the app being slow.
+fn launch_times(shown: u64, finished: u64, first_window: u64, interactive: u64) -> (u64, u64) {
+    if shown == 0 {
+        return (first_window, interactive);
+    }
+    let setup = finished.saturating_sub(shown);
+    (shown.min(first_window), interactive.saturating_sub(setup))
+}
+
 /// With the first window: the heartbeat, the app's activity, the launch
 /// report after the first frame, and the forced-failure checks.
 pub fn install(window: &mut gpui::Window, cx: &mut gpui::App) {
@@ -190,7 +220,14 @@ pub fn install(window: &mut gpui::Window, cx: &mut gpui::App) {
     window.on_next_frame(move |window, _| {
         // The frame after the first one: the first has been presented.
         window.on_next_frame(move |_, _| {
-            pm_telemetry::launched(first_window_ms, pm_telemetry::since_process_start_ms());
+            let [shown, finished] = [0, 1].map(|i| WELCOME[i].load(Ordering::Relaxed));
+            let (window, interactive) = launch_times(
+                shown,
+                finished,
+                first_window_ms,
+                pm_telemetry::since_process_start_ms(),
+            );
+            pm_telemetry::launched(window, interactive);
         });
         window.refresh();
     });
@@ -575,6 +612,13 @@ pub fn export_finished(
 
 #[cfg(test)]
 mod tests {
+    /// A first launch counted the intro and setup as the app being slow.
+    #[test]
+    fn a_first_launch_leaves_out_the_time_spent_in_the_intro_and_setup() {
+        use super::launch_times;
+        assert_eq!(launch_times(0, 0, 900, 1_300), (900, 1_300));
+        assert_eq!(launch_times(1_000, 61_000, 61_400, 62_000), (1_000, 2_000));
+    }
     #[test]
     fn a_documents_facts_are_counts_only() {
         let value = serde_json::json!({

@@ -2235,6 +2235,76 @@ fn let_through(gate: &Gate) {
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();
 }
+/// A stalled connection fails only at its 30-second deadline. The page says
+/// it is slow well before that, with a way to ask again (#514).
+#[::core::prelude::v1::test]
+fn a_load_that_runs_long_says_so_and_can_be_tried_again() {
+    use crate::store_window::SLOW_LOAD;
+    let f = fixture();
+    let (svc, gate) = held(&f);
+    let mut test = TestAppContext::single();
+    let (view, cx) = open(&mut test, svc);
+    let pass = |cx: &mut VisualTestContext, time| {
+        cx.executor().advance_clock(time);
+        cx.run_until_parked();
+    };
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("store-skeleton").is_some());
+    pass(cx, SLOW_LOAD - Duration::from_millis(100));
+    assert!(cx.debug_bounds("store-slow").is_none());
+    pass(cx, Duration::from_millis(200));
+    assert!(cx.debug_bounds("store-slow").is_some());
+    assert!(cx.debug_bounds("store-skeleton").is_some());
+
+    // Trying again is a new load, quiet until it runs long too.
+    click(cx, "store-retry");
+    assert!(cx.debug_bounds("store-skeleton").is_some());
+    assert!(cx.debug_bounds("store-slow").is_none());
+    pass(cx, SLOW_LOAD + Duration::from_millis(100));
+    assert!(cx.debug_bounds("store-slow").is_some());
+
+    // Both requests now answer, and the list takes the notice's place.
+    let_through(&gate);
+    shown(cx, "store-row-soft-glow");
+    assert!(cx.debug_bounds("store-slow").is_none());
+
+    // An extension's own page does the same.
+    *gate.0.lock().unwrap() = false;
+    click(cx, "store-row-soft-glow");
+    assert!(cx.debug_bounds("store-slow").is_none());
+    pass(cx, SLOW_LOAD + Duration::from_millis(100));
+    assert!(cx.debug_bounds("store-slow").is_some());
+    let_through(&gate);
+    settle(&view, cx, "detail", |v| {
+        v.detail.as_ref().is_some_and(|(_, load)| ready(load))
+    });
+    assert!(cx.debug_bounds("store-slow").is_none());
+}
+
+#[::core::prelude::v1::test]
+#[ignore = "writes synthetic review captures"]
+fn capture_a_slow_store() {
+    use crate::utility_capture_tests::capture;
+    if std::env::var("PM_UTILITY_CAPTURE").is_err() {
+        return;
+    }
+    for (name, slow) in [("store-redesign-loading", false), ("store-redesign-slow", true)] {
+        // Its own profile: a storefront seen before would draw at once.
+        let f = fixture();
+        let (svc, gate) = held(&f);
+        capture(name, |_, cx| {
+            cx.new(|cx| {
+                let mut view = StoreWindow::new(svc, pm_shell::tokens(), cx);
+                if slow {
+                    view.wait_long_for_tests();
+                }
+                view
+            })
+        });
+        let_through(&gate);
+    }
+}
+
 fn shelf_titles(v: &StoreWindow) -> Option<Vec<String>> {
     match &v.shelves {
         crate::store_window::Load::Ready(shelves) => {
@@ -2928,6 +2998,7 @@ fn capture_store_redesign() {
             media: None,
             keychain_prefix: String::new(),
             user_mcp: Default::default(),
+            runtime_updates: Default::default(),
         },
         Arc::new(|_| Ok(())),
     );

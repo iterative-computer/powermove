@@ -483,7 +483,20 @@ enum Reply {
     Installed(String, Option<String>, Option<(String, u64)>),
 }
 
+/// A load the page is still waiting for.
+struct Waiting {
+    kind: Skeleton,
+    /// It has taken longer than [`SLOW_LOAD`], so the page says so.
+    slow: bool,
+    /// Dropped with the wait, which cancels it.
+    _timer: Task<()>,
+}
+/// How long a page loads in silence. A stalled connection fails only at its
+/// 30-second deadline, far too long to show nothing but a placeholder.
+pub(crate) const SLOW_LOAD: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct StoreWindow {
+    waiting: Option<Waiting>,
     pub(crate) slot_owner: Option<WeakEntity<crate::session::Controller>>,
     motion: Motion<u64>,
     transitions: StoreMotion,
@@ -616,6 +629,7 @@ impl StoreWindow {
         // The storefront last seen draws at once; a fresh one replaces it.
         let shelves = cached_shelves(&services.profile).map_or(Load::Loading, Load::Ready);
         let mut window = Self {
+            waiting: None,
             motion: Motion::default(),
             transitions: StoreMotion::default(),
             scroll: ScrollHandle::new(),
@@ -838,6 +852,7 @@ impl StoreWindow {
     /// A kind's shelf or search results, through `pm-services`' catalog
     /// (stale replies are dropped; earlier results stay until replaced).
     fn load_catalog(&mut self) {
+        self.waiting = None;
         let category = self.kind_filter.map(|i| KINDS[i].0.to_owned());
         let text = (!self.query.trim().is_empty()).then(|| self.query.trim().to_owned());
         match self
@@ -1015,6 +1030,7 @@ impl StoreWindow {
         cx.notify();
     }
     pub fn open_detail(&mut self, listing: Listing, cx: &mut Context<Self>) {
+        self.waiting = None;
         if self
             .just_published
             .as_deref()
@@ -2456,12 +2472,19 @@ impl StoreWindow {
     /// A placeholder's block, `width` × `height`.
     fn skeleton_block(&self, width: f32, height: f32, corner: f32) -> Div {
         let t = &self.tokens;
+        // Ink reads fainter on the light page, where the blocks all but
+        // vanished and a slow load looked like an empty one.
+        let strength = if t.scheme == pm_design::Scheme::Light {
+            2.5
+        } else {
+            1.5
+        };
         div()
             .flex_none()
             .w(px(width))
             .h(px(height))
             .corner(t, corner)
-            .bg(ink(t.colors.text, t.translucency.hover * 1.5))
+            .bg(ink(t.colors.text, t.translucency.hover * strength))
     }
 
     /// The page's own shape while it loads: the same card, header and rows,
@@ -2534,17 +2557,31 @@ impl StoreWindow {
         kind: Skeleton,
         loading: bool,
         content: impl IntoElement,
+        cx: &mut Context<Self>,
     ) -> Div {
         let placeholder = || self.skeleton(kind);
         if loading {
-            return div().child(
-                div()
-                    .id("store-loading")
-                    .debug_selector(|| "store-skeleton".into())
-                    .role(Role::Status)
-                    .aria_label("Loading extensions")
-                    .child(placeholder()),
-            );
+            let slow = self.waiting.as_ref().is_some_and(|wait| wait.slow);
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(self.tokens.space.xl))
+                .children(slow.then(|| {
+                    self.notice_row("clock", "This is taking longer than usual", cx)
+                        .debug_selector(|| "store-slow".into())
+                }))
+                .child(
+                    div()
+                        .id("store-loading")
+                        .debug_selector(|| "store-skeleton".into())
+                        .role(Role::Status)
+                        .aria_label(if slow {
+                            "Still loading extensions. This is taking longer than usual."
+                        } else {
+                            "Loading extensions"
+                        })
+                        .child(placeholder()),
+                );
         }
         let fade = self.transitions.fade();
         div()
@@ -2562,13 +2599,31 @@ impl StoreWindow {
                 )
             })
     }
-    /// The Store can't be reached: the page's own empty state, or a row over
-    /// what this Mac already has.
-    fn load_failed(&self, over_rows: bool, cx: &mut Context<Self>) -> Div {
-        let t = &self.tokens;
-        let retry = self
-            .button("store-retry", "Try Again", true, false)
+    /// Starts the clock on a load, once each, and forgets it when it ends.
+    fn watch_load(&mut self, loading: Option<Skeleton>, cx: &mut Context<Self>) {
+        if self.waiting.as_ref().map(|wait| wait.kind) == loading {
+            return;
+        }
+        self.waiting = loading.map(|kind| Waiting {
+            kind,
+            slow: false,
+            _timer: cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SLOW_LOAD).await;
+                let _ = this.update(cx, |v, cx| {
+                    if let Some(wait) = &mut v.waiting {
+                        wait.slow = true;
+                        cx.notify();
+                    }
+                });
+            }),
+        });
+    }
+    /// Asks the Store again for the page showing; an earlier answer still on
+    /// its way is dropped.
+    fn retry_button(&self, cx: &mut Context<Self>) -> Push {
+        self.button("store-retry", "Try Again", true, false)
             .on_click(cx.listener(|v, _, _, cx| {
+                v.waiting = None;
                 if let Some((listing, _)) = v.detail.clone() {
                     v.open_detail(listing, cx);
                 } else if v.page == Page::Extensions {
@@ -2578,26 +2633,33 @@ impl StoreWindow {
                     v.load_library();
                 }
                 cx.notify();
-            }));
-        if !over_rows {
-            return self.empty_page(
-                "wifi.exclamationmark",
-                "Can’t Reach the Store",
-                "Check your internet connection and try again.",
-                Some(retry.into_any_element()),
-            );
-        }
+            }))
+    }
+    /// One line about the connection over the page's rows, with Try Again.
+    fn notice_row(&self, symbol: &str, text: &'static str, cx: &mut Context<Self>) -> Div {
+        let t = &self.tokens;
         self.outline_card().child(
             self.table_row()
                 .py(px(t.space.md))
-                .child(self.kit().symbol(
-                    "wifi.exclamationmark",
-                    ROW_SYMBOL,
-                    Weight::Regular,
-                    t.colors.muted,
-                ))
-                .child(div().flex_1().min_w(px(0.)).child("Can’t reach the Store"))
-                .child(retry),
+                .child(
+                    self.kit()
+                        .symbol(symbol, ROW_SYMBOL, Weight::Regular, t.colors.muted),
+                )
+                .child(div().flex_1().min_w(px(0.)).child(text))
+                .child(self.retry_button(cx)),
+        )
+    }
+    /// The Store can't be reached: the page's own empty state, or a row over
+    /// what this Mac already has.
+    fn load_failed(&self, over_rows: bool, cx: &mut Context<Self>) -> Div {
+        if over_rows {
+            return self.notice_row("wifi.exclamationmark", "Can’t reach the Store", cx);
+        }
+        self.empty_page(
+            "wifi.exclamationmark",
+            "Can’t Reach the Store",
+            "Check your internet connection and try again.",
+            Some(self.retry_button(cx).into_any_element()),
         )
     }
     fn status(&self, text: &str) -> Div {
@@ -4261,7 +4323,7 @@ impl StoreWindow {
                 return vec![
                     back.into_any_element(),
                     head.into_any_element(),
-                    self.settling(Skeleton::Detail, true, div())
+                    self.settling(Skeleton::Detail, true, div(), cx)
                         .opacity(shown)
                         .into_any_element(),
                 ];
@@ -4270,7 +4332,7 @@ impl StoreWindow {
                 return vec![
                     back.into_any_element(),
                     head.into_any_element(),
-                    self.settling(Skeleton::Detail, false, self.load_failed(false, cx))
+                    self.settling(Skeleton::Detail, false, self.load_failed(false, cx), cx)
                         .opacity(shown)
                         .into_any_element(),
                 ];
@@ -4679,6 +4741,7 @@ impl StoreWindow {
                 Skeleton::Detail,
                 false,
                 div().flex().flex_col().gap(px(t.space.xl)).children(out),
+                cx,
             )
             .opacity(shown)
             .into_any_element(),
@@ -5487,6 +5550,7 @@ impl Render for StoreWindow {
             ),
             _ => (Skeleton::Library, matches!(self.library, Load::Loading)),
         };
+        self.watch_load(loading.then_some(kind), cx);
         self.transitions
             .frame(loading.then_some(kind), &self.tokens, window);
         self.ensure_switches(window, cx);
@@ -5516,6 +5580,7 @@ impl Render for StoreWindow {
                 kind,
                 loading,
                 div().flex().flex_col().gap(px(t.space.xl)).children(list),
+                cx,
             );
             div()
                 .flex()
@@ -5823,6 +5888,14 @@ pub(crate) fn art(seed: &str) -> (u32, u32) {
 
 #[cfg(test)]
 impl StoreWindow {
+    /// Stands the page in a load that has run long, for a capture.
+    pub(crate) fn wait_long_for_tests(&mut self) {
+        self.waiting = Some(Waiting {
+            kind: Skeleton::Catalogue,
+            slow: true,
+            _timer: Task::ready(()),
+        });
+    }
     pub(crate) fn catalog_state_for_tests(&self) -> &CatalogState {
         &self.catalog.state
     }

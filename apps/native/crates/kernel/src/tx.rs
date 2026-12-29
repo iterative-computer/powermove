@@ -127,6 +127,11 @@ pub struct Request {
     pub expected_document: Option<u64>,
     /// Outside-history workers must not race a newer revision or an open edit.
     pub outside_revision: Option<u64>,
+    /// The caller answers a change it was told of (an extension keeping
+    /// something in step with the project): the edit joins the step it
+    /// follows instead of becoming one. As its own step it would trap Undo:
+    /// taking it back is a change too, and the answer puts it back.
+    pub follows: bool,
     pub call: Call,
 }
 
@@ -137,8 +142,14 @@ impl Request {
             txid: None,
             expected_document: None,
             outside_revision: None,
+            follows: false,
             call: call.into(),
         }
+    }
+
+    pub fn following(mut self, follows: bool) -> Request {
+        self.follows = follows;
+        self
     }
 
     pub fn outside_revision(mut self, revision: u64) -> Request {
@@ -455,6 +466,15 @@ pub enum GestureCall {
     Cancel {
         gesture: u64,
     },
+    /// Ends the gestures panels left open: those with no step for `idle`,
+    /// kept as letting go keeps them. An open gesture holds back imports and
+    /// project-wide edits, and a panel whose release never arrived (its
+    /// pointer left the window, its code was replaced) holds one for good.
+    /// The app's own gestures and a [`Preview`](Self::Preview) stay.
+    /// [`Reply::Bool`]: whether any ended.
+    Settle {
+        idle: std::time::Duration,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -716,7 +736,12 @@ struct Lease {
     selection: Selection,
     /// The previous provisional step (index into `ops`), for `replace`.
     last_step: Option<usize>,
+    /// When it began or last took a step ([`GestureCall::Settle`]).
+    touched: std::time::Instant,
 }
+
+/// How long a panel's gesture goes without a step before its next one ends it.
+const LEFT_OPEN: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 struct OpenEntry {
@@ -736,6 +761,8 @@ struct OpenEntry {
     ops: Vec<EntryOp>,
     leases: Vec<Lease>,
     rebased: bool,
+    /// Opened by a follow-up ([`Request::follows`]).
+    follows: bool,
 }
 
 /// What a selective cancel reverts.
@@ -783,6 +810,8 @@ pub struct Project {
     mutation_serial: u64,
     mutations: VecDeque<(u64, Writer)>,
     record_writers: HashMap<u64, Writer>,
+    /// The running call's [`Request::follows`].
+    follows: bool,
     /// Every writer that ran an agent turn (each turn has its own). Undo and
     /// Redo by anyone else step over a run of one turn's steps as one step.
     turn_writers: HashSet<Writer>,
@@ -860,6 +889,7 @@ impl Project {
             mutation_serial: 0,
             mutations: VecDeque::new(),
             record_writers: HashMap::new(),
+            follows: false,
             turn_writers: HashSet::new(),
             pending_squashes: HashMap::new(),
             waiting: VecDeque::new(),
@@ -936,8 +966,10 @@ impl Project {
             txid,
             expected_document,
             outside_revision,
+            follows,
             call,
         } = request;
+        self.follows = follows && caller.origin == Origin::Extension;
         if outside_revision.is_some_and(|r| r != self.revision() || (self.entry.is_some() && !matches!(&call, Call::Transact {body,..} if self.independent_composition(body)))) {
             return Handled::reply(self.ack(
                 None,
@@ -1596,7 +1628,7 @@ impl Project {
             self.fold(writer, origin, label, applied, false);
             return Ok((true, entry_id));
         }
-        if record {
+        if record && !(self.follows && !self.store.kernel_follows_a_step()) {
             self.store.kernel_record(
                 label.to_owned(),
                 origin,
@@ -1608,11 +1640,24 @@ impl Project {
             if origin == Origin::Interface {
                 self.store.kernel_document_selection(before_selection);
             }
+            if self.follows {
+                self.join_follow_up();
+            }
             crate::fault_injection::hit(crate::fault_injection::Stage::AfterRecord);
         } else {
             self.store.kernel_outside_write();
         }
         Ok((true, None))
+    }
+
+    /// The follow-up just recorded becomes part of the step it follows,
+    /// which stays its writer's.
+    fn join_follow_up(&mut self) {
+        if let Some((old, new)) = self.store.kernel_join_follow_up()
+            && let Some(owner) = self.record_writers.remove(&old)
+        {
+            self.record_writers.insert(new, owner);
+        }
     }
 
     fn fold(
@@ -1655,6 +1700,7 @@ impl Project {
             ops: Vec::new(),
             leases: Vec::new(),
             rebased: false,
+            follows: self.follows,
         });
         id
     }
@@ -1718,10 +1764,22 @@ impl Project {
         };
         let has_navigation = entry.ops.iter().any(|op| op.navigation);
         let label = label.unwrap_or(entry.label);
+        // Only the follow-up's own writes join: an edit someone else made
+        // meanwhile keeps a step.
+        let follows = entry.follows && entry.ops.iter().all(|op| op.writer == entry.owner);
+        if follows && !self.store.kernel_follows_a_step() {
+            if !entry.ops.is_empty() {
+                self.store.kernel_outside_write();
+            }
+            return false;
+        }
         let recorded =
             self.record_ops(label, entry.origin, &entry.before, entry.ops, entry.rebased);
         if recorded && entry.origin == Origin::Interface {
             self.store.kernel_document_selection(entry.before_selection);
+        }
+        if recorded && follows {
+            self.join_follow_up();
         }
         if !recorded
             && !has_navigation
@@ -2053,7 +2111,9 @@ impl Project {
             }
             HistoryCall::Redo => return self.step(caller, txid, Direction::Redo),
             HistoryCall::UndoIfTop { entry } => {
-                if self.store.history().peek_undo().map(|r| r.id) != Some(entry) {
+                if self.store.history().peek_undo().map(|r| r.id)
+                    != Some(self.store.history().current_id(entry))
+                {
                     Reply::Bool(false)
                 } else {
                     return self.step(caller, txid, Direction::Undo);
@@ -2541,6 +2601,7 @@ impl Project {
             start: entry.ops.len(),
             selection,
             last_step: None,
+            touched: std::time::Instant::now(),
         });
         id
     }
@@ -2755,6 +2816,9 @@ impl Project {
                 ack
             }
             GestureCall::Begin { label } => {
+                // A panel's new drag means its last one is over, even if
+                // its release never arrived.
+                self.settle_gestures(LEFT_OPEN, Some(caller.writer));
                 let id = self.open_lease(caller, LeaseKind::Gesture, &label);
                 self.ack(
                     txid,
@@ -2798,7 +2862,33 @@ impl Project {
                 let notice = self.cancel_scope(Scope::Lease(lease.id));
                 self.ack(txid, None, notice, Reply::Bool(true))
             }
+            GestureCall::Settle { idle } => {
+                let ended = self.settle_gestures(idle, None);
+                self.ack(txid, None, None, Reply::Bool(ended))
+            }
         }
+    }
+
+    /// Ends panels' gestures that took no step for `idle` (`of`: only this
+    /// writer's), each kept. Whether any ended.
+    fn settle_gestures(&mut self, idle: std::time::Duration, of: Option<Writer>) -> bool {
+        let left: Vec<u64> = self
+            .entry
+            .iter()
+            .flat_map(|e| e.leases.iter())
+            .filter(|l| {
+                l.kind == LeaseKind::Gesture
+                    && l.owner.realm != NATIVE_REALM
+                    && of.is_none_or(|writer| l.owner == writer)
+                    && self.preview != Some(l.id)
+                    && l.touched.elapsed() >= idle
+            })
+            .map(|l| l.id)
+            .collect();
+        for id in left.iter().rev() {
+            self.end_lease(*id, None);
+        }
+        !left.is_empty()
     }
 
     /// Whether what the project shows is a [`GestureCall::Preview`].
@@ -2861,6 +2951,7 @@ impl Project {
         let entry = self.entry.as_mut().expect("open");
         if let Some(l) = entry.leases.iter_mut().find(|l| l.id == lease.id) {
             l.last_step = index;
+            l.touched = std::time::Instant::now();
         }
         Ok(())
     }

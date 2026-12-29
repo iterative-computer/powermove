@@ -227,6 +227,15 @@ impl<'a, 'd> ViewportQueries<'a, 'd> {
         ))
     }
 
+    /// Addressed properties such as extrusion depth live outside layer.p.
+    pub fn numeric_property(&mut self, layer: &'d Node, key: &str) -> Option<f64> {
+        let prop = pm_eval::address::find_prop(layer, &key.into()).ok()?.node()?;
+        match self.scope.evaluated(layer, Some(prop), self.time, key).ok()? {
+            pm_eval::JsValue::Number(value) => Some(value),
+            _ => None,
+        }
+    }
+
     pub fn channels(&mut self, layer: &'d Node, keys: [&str; 3], default: f64) -> [f64; 3] {
         keys.map(|key| match self.scope.channel(layer, key, self.time) {
             Ok(pm_eval::JsValue::Number(value)) => value,

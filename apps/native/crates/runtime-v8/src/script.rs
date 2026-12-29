@@ -42,6 +42,9 @@ pub struct ScriptLimits {
     pub max_source_bytes: usize,
     /// ArrayBuffer and other memory outside the V8 heap.
     pub external_bytes: usize,
+    /// The clock `wall` is counted on, for a caller that holds it while the
+    /// person is asked something. It starts when the script does.
+    pub clock: Option<Arc<Clock>>,
 }
 impl Default for ScriptLimits {
     fn default() -> Self {
@@ -50,8 +53,9 @@ impl Default for ScriptLimits {
             heap_bytes: 128 * MIB,
             output_bytes: OUTPUT_BYTES,
             max_calls: 2000,
-            max_source_bytes: 64 * 1024,
+            max_source_bytes: SOURCE_BYTES,
             external_bytes: 64 * MIB,
+            clock: None,
         }
     }
 }
@@ -431,9 +435,13 @@ struct Guard {
 const WATCH: Duration = Duration::from_millis(5);
 /// The deepest bracket nesting a script may have, and the compiler's stack:
 /// measured to hold this nesting and every bracket-free chain (`!!…`, `a ? b
-/// : …`, `else if …`, `x => …`, `**`) a 64 KB script can write.
+/// : …`, `else if …`, `x => …`, `**`) a script can write: a KB for each byte of it.
+/// It is address space: only the pages a script reaches are memory.
 const MAX_NESTING: usize = 256;
-const SCRIPT_STACK: usize = 64 * MIB;
+const SCRIPT_STACK: usize = SOURCE_BYTES * 1024;
+/// The longest script. A whole-window interface is written in one, about
+/// 90 KB for a full editor's; refused, it would all be written again.
+pub const SOURCE_BYTES: usize = 256 * 1024;
 
 struct InternedLib {
     id: u64,
@@ -1356,7 +1364,13 @@ fn execute_on_worker(
     let timed_out = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
     let clock = match &job.source {
-        Source::Whole(_) => Clock::new(job.limits.wall),
+        Source::Whole(_) => match &job.limits.clock {
+            Some(clock) => {
+                clock.restart(job.limits.wall);
+                clock.clone()
+            }
+            None => Clock::new(job.limits.wall),
+        },
         Source::Live(live) => live.clock.clone(),
     };
     let guard_ptr = &*w.guard as *const Guard as usize;
@@ -2254,6 +2268,40 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    /// A person who takes longer to answer a question than the script has
+    /// left doesn't end it: its time stands still while it waits for them.
+    #[test]
+    fn no_time_passes_while_the_person_is_asked() {
+        let clock = Clock::new(Duration::ZERO);
+        let limits = ScriptLimits {
+            wall: Duration::from_millis(400),
+            clock: Some(clock.clone()),
+            ..Default::default()
+        };
+        let api = ScriptApi {
+            library: "globalThis.ask = () => __call('ask', '{}');".into(),
+            tools: vec!["ask".into()],
+        };
+        let wait = Duration::from_millis(900);
+        let mut held = |_: &str, _: Value| {
+            clock.hold(|| std::thread::sleep(wait));
+            Ok(json!(true))
+        };
+        let run = run_script("ask(); return 'published';", &api, &limits, &mut held, None, None);
+        assert_eq!(run.failure, None);
+        assert_eq!(run.value.as_deref(), Some("\"published\""));
+        // What it had left still runs out.
+        let run = run_script("ask(); while (true) {}", &api, &limits, &mut held, None, None);
+        assert_eq!(run.failure, Some(ScriptFailure::Timeout));
+        // The same wait counts when nobody is being asked.
+        let mut slow = |_: &str, _: Value| {
+            std::thread::sleep(wait);
+            Ok(json!(true))
+        };
+        let run = run_script("ask(); return 1;", &api, &limits, &mut slow, None, None);
+        assert_eq!(run.failure, Some(ScriptFailure::Timeout));
+    }
+
     /// Parallel reads finish together, and Stop ends a script waiting on
     /// them at once (their late results are dropped).
     #[test]
@@ -2404,7 +2452,7 @@ mod tests {
             .spawn(|| {
                 let parens = format!("return {}1{};", "(".repeat(30_000), ")".repeat(30_000));
                 let (deep, _) = go(&parens, &ScriptLimits::default());
-                let nots = format!("return {}1;", "!".repeat(60_000));
+                let nots = format!("return {}1;", "!".repeat(SOURCE_BYTES - 100));
                 let (chain, _) = go(&nots, &ScriptLimits::default());
                 let fine = format!("return {}1;", "!".repeat(2000));
                 let (fine, _) = go(&fine, &ScriptLimits::default());
@@ -2430,10 +2478,10 @@ mod tests {
         assert_eq!(result.3.as_deref(), Some("true"));
         // Brackets inside strings are text, not nesting.
         assert_eq!(result.2.as_deref(), Some("1000"));
-        let long = "x".repeat(70 * 1024);
+        let long = "x".repeat(SOURCE_BYTES + 1);
         let (run, _) = go(&long, &ScriptLimits::default());
         assert!(
-            matches!(run.failure, Some(ScriptFailure::Compile(ref m)) if m.contains("longer than 64 KB"))
+            matches!(run.failure, Some(ScriptFailure::Compile(ref m)) if m.contains("longer than 256 KB"))
         );
     }
 

@@ -700,7 +700,9 @@ impl Tools {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let mut child = command.spawn().map_err(failed)?;
+        let mut child = crate::child::own_signals(&mut command)
+            .spawn()
+            .map_err(failed)?;
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let (tx, lines) = mpsc::sync_channel(16);

@@ -30,6 +30,9 @@ pub struct Natives {
     pub outline: Rc<Outline>,
     pub gain_preview: Rc<RefCell<Option<WeakEntity<crate::session::Controller>>>>,
     pub sample_color: Rc<RefCell<Option<crate::colour_picker::SampleSource>>>,
+    /// The custom panel's view whose `<Viewer>` has the live picture: the
+    /// viewer's handles and overlays are single views, drawn in it alone.
+    pub picture: Rc<Cell<Option<EntityId>>>,
     /// The window's latest publication: what host-listed pop-up rows
     /// (`HostRows`) are read from when a menu opens.
     pub published: Rc<RefCell<Option<Arc<pm_kernel::Published>>>>,
@@ -209,13 +212,22 @@ impl Outline {
         }
         false
     }
-    fn toggle_disclosure(&self, row: &str, cx: &mut App) -> bool {
-        let Ok(pm_panel_timeline::RowId::Layer(layer)) = pm_panel_timeline::v4::parse_row(row)
-        else {
+    /// The chevron of a layer or of one of its groups, by its semantic id.
+    fn toggle_disclosure(&self, id: &str, cx: &mut App) -> bool {
+        use pm_panel_timeline::{RowId, v4::parse_row};
+        let Some((kind, key)) = id.strip_prefix("timeline:").and_then(|s| s.split_once(':')) else {
             return false;
         };
+        let Ok(row) = parse_row(key) else { return false };
+        if !matches!((kind, &row),
+            ("disclosure", RowId::Layer(_)) | ("text", RowId::Text(_))
+            | ("animator", RowId::Animator { .. }) | ("transform", RowId::Transform(_))
+            | ("section", RowId::Section { .. })
+        ) {
+            return false;
+        }
         if let Some(surface) = self.surface.borrow().as_ref().and_then(WeakEntity::upgrade) {
-            surface.update(cx, |s, cx| s.toggle_disclosure(layer, cx));
+            surface.update(cx, |s, cx| s.toggle_disclosure(row, cx));
             return true;
         }
         false
@@ -717,6 +729,8 @@ pub struct SurfaceView {
     /// The host draws no header for this panel (an extension hid it with
     /// `panelHeader.modify`): the header's subtree counts as hidden.
     header_hidden: bool,
+    /// The editor's panels this one places (`<Panel>`), by node.
+    slots: BTreeMap<Id, Entity<crate::panel_slot::PanelSlot>>,
     /// The header stands in the dock's own row, beside its panel's tabs. That
     /// row keeps the distances, so the header leaves no room at its ends.
     header_tabbed: bool,
@@ -971,6 +985,7 @@ impl SurfaceView {
             reveal: None,
             installed: None,
             header_hidden: false,
+            slots: BTreeMap::new(),
             header_tabbed: false,
             hidden: BTreeSet::new(),
             grows: false,
@@ -988,7 +1003,35 @@ impl SurfaceView {
             error: None,
         };
         this.reconcile(window, cx);
+        this.sync_slots(cx);
         this
+    }
+    /// The panels it places are those of the tree now shown.
+    fn sync_slots(&mut self, cx: &mut Context<Self>) {
+        if self.slots.is_empty() && self.prepared.slots.is_empty() {
+            return;
+        }
+        let controller = self.natives.gain_preview.borrow().as_ref().and_then(WeakEntity::upgrade);
+        let mut held = std::mem::take(&mut self.slots);
+        let prepared = self.prepared.clone();
+        for (id, slot) in &prepared.slots {
+            // Itself in itself would never end.
+            if slot.panel == self.publication.panel.as_str() || self.hidden.contains(id) {
+                continue;
+            }
+            // The same panel moved to another node goes there as it is.
+            let kept = held.iter().find(|(_, entity)| entity.read(cx).panel() == &slot.panel).map(|(id, _)| *id);
+            let entity = match (kept.and_then(|id| held.remove(&id)), &controller) {
+                (Some(entity), _) => entity,
+                (None, Some(controller)) => {
+                    let (controller, slot, owner) = (controller.clone(), slot.clone(), self.publication.panel.clone());
+                    cx.new(|cx| crate::panel_slot::PanelSlot::new(controller, slot, owner, cx))
+                }
+                (None, None) => continue,
+            };
+            entity.update(cx, |entity, cx| entity.set(slot.clone(), cx));
+            self.slots.insert(*id, entity);
+        }
     }
     fn build_rows(&self) -> Vec<Id> {
         fn walk(view: &SurfaceView, id: Id, rows: &mut Vec<Id>) {
@@ -1581,6 +1624,7 @@ impl SurfaceView {
             let _span = crate::diag::span("panel.reconcile");
             self.reconcile(window, cx)
         };
+        self.sync_slots(cx);
         self.try_focus_text(cx);
         self.follow_focus_request(cx);
         self.take_ready(cx);
@@ -3310,6 +3354,11 @@ impl SurfaceView {
     }
     /// Re-stage AppKit slots whose cached paint did not run this frame (a
     /// slot inside a scroll layer follows the layer's offset).
+    /// Whether this panel shows the live picture (`<Viewer>`): it fills its
+    /// slot and draws with every frame, as the built-in viewer does.
+    pub(crate) fn holds_picture(&self) -> bool {
+        self.prepared.holds_picture
+    }
     pub fn keep_native_slots(&self, window: &Window, cx: &App) {
         self.build_painted.set(self.shown);
         for (id, control) in &self.controls {
@@ -3627,6 +3676,15 @@ impl SurfaceView {
             .then_some(time)
     }
 
+    /// Whether a control of the timeline's head is drawn in `area` (window
+    /// points). The standard head leaves the level meter its own room; one an
+    /// extension draws may have its buttons there.
+    pub(crate) fn head_control_over(&self, area: Bounds<Pixels>) -> bool {
+        self.prepared.head_controls.iter().any(|&id| {
+            !self.hidden.contains(&id) && self.anchor_bounds(id).is_some_and(|control| control.intersects(&area))
+        })
+    }
+
     /// Enabled menu buttons in this surface, in the same coordinates as its anchors.
     pub fn other_menu_triggers(&self, anchor: Id) -> Vec<pm_shell::layout::Rect> {
         let anchors = self.anchors.borrow();
@@ -3816,12 +3874,8 @@ impl SurfaceView {
             return;
         }
         if self.prepared.panel.timeline_outline
-            && let Some(row) = self
-                .prepared
-                .node(id)
-                .and_then(|node| node.semantic.as_deref())
-                .and_then(|id| id.strip_prefix("timeline:disclosure:"))
-            && self.natives.outline.toggle_disclosure(row, cx)
+            && let Some(semantic) = self.prepared.node(id).and_then(|node| node.semantic.as_deref())
+            && self.natives.outline.toggle_disclosure(semantic, cx)
         {
             return;
         }
@@ -6516,7 +6570,28 @@ impl SurfaceView {
                 &SharedString::from(pm_design::MONO_FONT),
             ));
         }
+        if let Some(look) = node.picture {
+            let radii = &node.style.corner_radii;
+            let corner = |radius: Option<AbsoluteLength>| {
+                radius.map_or(Pixels::ZERO, |radius| radius.to_pixels(window.rem_size()))
+            };
+            children.push(crate::picture_slot::element(
+                &self.natives,
+                cx.entity().downgrade(),
+                look,
+                Corners {
+                    top_left: corner(radii.top_left),
+                    top_right: corner(radii.top_right),
+                    bottom_right: corner(radii.bottom_right),
+                    bottom_left: corner(radii.bottom_left),
+                },
+                self.table.tokens.radius.smoothing,
+            ));
+        }
         if let Some(surface) = &node.native
+            && (!self.prepared.holds_picture
+                || !surface.starts_with("viewer.")
+                || self.natives.picture.get() == Some(cx.entity_id()))
             && let Some(view) = self.natives.views.borrow().get(surface.as_ref())
         {
             children.push(
@@ -6524,6 +6599,9 @@ impl SurfaceView {
                     .cached(StyleRefinement::default().size_full())
                     .into_any_element(),
             );
+        }
+        if let Some(slot) = self.slots.get(&id) {
+            children.push(slot.clone().into_any_element());
         }
         let mut element = (*element).children(children).children(self.probe(node.id));
         // Over the content, last: where it runs past the scroller's edges.
@@ -7611,6 +7689,8 @@ impl SurfaceView {
                 .prepared
                 .timeline_time
                 .filter(|&(time, transport)| id == time || id == transport)
+                .map(|_| ())
+                .or_else(|| self.prepared.head_controls.contains(&id).then_some(()))
                 .and_then(|_| self.installed.clone());
             element = element.child(
                 canvas(

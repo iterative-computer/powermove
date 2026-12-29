@@ -378,7 +378,7 @@ fn click_disclosure(stage: &mut Stage, group: &str, cx: &mut TestAppContext) {
 fn select_row(stage: &mut Stage, layer: &str, cx: &mut TestAppContext) {
     let row = bounds(&mut stage.vcx, &format!("timeline:row:{}", row_id(layer)));
     stage.vcx.simulate_click(
-        point(row.left() + px(90.), row.center().y),
+        point(row.left() + px(140.), row.center().y),
         Modifiers::none(),
     );
     settle(cx, |cx| stage.view.read_with(cx, |view, _| view.idle()));
@@ -553,7 +553,7 @@ impl pm_shell::integration::Integration for SavedWorkspaceDock {
                 .w_full()
                 .h(px((rect.h - self.tokens.metrics.header).max(0.)))
                 .overflow_hidden()
-                .child(crate::builtins::fixed_body_view(id, &view))
+                .child(crate::builtins::fixed_body_view(id, &view, false))
                 .into_any_element(),
         )
     }

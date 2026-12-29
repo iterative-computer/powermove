@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+pub mod release;
 use std::{
     fs,
     path::PathBuf,
@@ -19,6 +20,13 @@ impl Temp {
 }
 impl Drop for Temp {
     fn drop(&mut self) {
+        // A real runtime just killed may still be writing its last files.
+        for _ in 0..50 {
+            if fs::remove_dir_all(&self.0).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         fs::remove_dir_all(&self.0).unwrap();
     }
 }

@@ -28,8 +28,7 @@ export const sectionCopy: Record<
   },
   shortcuts: {
     title: "Shortcuts",
-    description:
-      "Keys for every command. Start from After Effects, Premiere Pro, Final Cut Pro or DaVinci Resolve, then change any of them.",
+    description: "Customize keyboard shortcuts and check for conflicts.",
     symbol: "keyboard",
   },
   media: {
@@ -242,7 +241,7 @@ export function generalRows(multiWindow: boolean, updates = false): Row[] {
             value: true,
             profileKey: "autoDownloadUpdates",
             detail:
-              "New versions download in the background and install when you quit.",
+              "New versions of Powermove, Claude Code and Codex download in the background. Powermove’s own install when you quit.",
           },
         ]
       : []),

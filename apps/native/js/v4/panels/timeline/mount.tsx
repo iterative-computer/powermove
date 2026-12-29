@@ -23,7 +23,9 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
         } else if (
           intent.type === "graphOptions" ||
           intent.type === "tabContext" ||
-          (intent.type === "switch" && intent.name === "parent")
+          intent.type === "textAnimatorMenu" ||
+          intent.type === "columnsMenu" ||
+          (intent.type === "switch" && (intent.name === "parent" || intent.name === "matte"))
         ) {
           const rows = await command<MenuRow[]>("panel.timeline.menu", intent);
           const choice = await platform("contextMenu", rows);

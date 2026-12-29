@@ -1,11 +1,11 @@
-//! The keys a person works with: the shipped table, a preset over it (After
-//! Effects, the default, Premiere Pro, Final Cut Pro or DaVinci Resolve), and
-//! the person's own changes over that.
+//! The keys a person works with: the shipped table, Powermove's own preset
+//! over it, and the person's changes over that.
 //!
-//! A preset and a person's keymap are the same plain data, so an extension
-//! or the agent can write either:
-//! `{"preset": "premiere-pro", "bindings": [{"command": "rippleTrimIn",
-//! "args": [], "keys": ["q"]}]}`. An entry gives a command (with its
+//! A person's keymap is plain data an extension or the agent can write:
+//! `{"bindings": [{"command": "rippleTrimIn", "args": [], "keys": ["q"]}]}`.
+//! One stored or shared with another `preset` keeps every key: that preset's
+//! keys become the person's own changes (`Keymap::own`), so Reset All goes to
+//! Powermove's. An entry gives a command (with its
 //! arguments) exactly the keys listed, none when the list is empty, and takes
 //! each of those keys from whatever had it, as the other editors' shortcut
 //! editors do.
@@ -24,13 +24,25 @@ pub struct Assign {
     pub args: Vec<Value>,
     pub keys: Vec<String>,
 }
-/// A preset's id and the person's changes over it.
+/// A preset's id and the person's changes over it. Read from JSON, it is
+/// always Powermove's own preset (`own`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "Written")]
 pub struct Keymap {
-    #[serde(default = "default_preset")]
     pub preset: String,
-    #[serde(default)]
     pub bindings: Vec<Assign>,
+}
+#[derive(Deserialize)]
+struct Written {
+    #[serde(default = "default_preset")]
+    preset: String,
+    #[serde(default)]
+    bindings: Vec<Assign>,
+}
+impl From<Written> for Keymap {
+    fn from(Written { preset, bindings }: Written) -> Self {
+        Self { preset, bindings }.own()
+    }
 }
 const DEFAULT: &str = presets::EDITORS[0];
 fn default_preset() -> String {
@@ -273,7 +285,7 @@ pub fn user_keys(command: &str) -> Option<Vec<String>> {
     USER.with(|u| {
         u.borrow()
             .iter()
-            .find(|a| a.command == command && a.args.is_empty())
+            .rfind(|a| a.command == command && a.args.is_empty())
             .map(|a| a.keys.clone())
     })
 }
@@ -295,8 +307,7 @@ pub fn active_keymap() -> Keymap {
     ACTIVE_KEYMAP.with(|k| k.borrow_mut().get_or_insert_with(Keymap::default).clone())
 }
 
-/// Builds a pure [`Keymap`] for preset `id` (`"powermove"`, `"after-effects"`,
-/// `"premiere-pro"`, `"final-cut-pro"`, `"davinci-resolve"`) without touching
+/// Builds a pure [`Keymap`] with preset `id`'s keys without touching
 /// thread-local state.
 pub fn from_preset(id: &str) -> Result<Keymap, String> {
     if !is_known_preset(id) {
@@ -305,7 +316,8 @@ pub fn from_preset(id: &str) -> Result<Keymap, String> {
     Ok(Keymap {
         preset: id.to_owned(),
         bindings: Vec::new(),
-    })
+    }
+    .own())
 }
 
 /// Validates a [`Keymap`] without mutating thread-local state.
@@ -325,6 +337,29 @@ pub fn set_active_keymap(map: Keymap) -> Result<Vec<Binding>, String> {
 }
 
 impl Keymap {
+    /// The same keys over Powermove's own preset: another preset's entries
+    /// become the person's changes, under the ones they made themselves. What
+    /// the default preset moves goes back first, so nothing of it shows.
+    fn own(self) -> Self {
+        if self.preset == DEFAULT || self.preset == "powermove" || !is_known_preset(&self.preset) {
+            return self;
+        }
+        let table = shipped();
+        let shipped_keys = preset(DEFAULT).unwrap_or_default().into_iter().map(|entry| Assign {
+            keys: table
+                .iter()
+                .filter(|b| b.command == entry.command && b.args == entry.args)
+                .map(|b| b.chord.clone())
+                .collect(),
+            ..entry
+        });
+        let bindings = shipped_keys
+            .chain(preset(&self.preset).unwrap_or_default())
+            .chain(self.bindings)
+            .collect();
+        Self { preset: default_preset(), bindings }
+    }
+
     /// Binds `command` (with `args`) to `keys` on this keymap without touching
     /// thread-local state. Passing an empty `keys` list unbinds `command`.
     pub fn bind(
@@ -613,6 +648,44 @@ mod tests {
         assert!(parse(&json!({"preset": "avid"})).is_err());
         assert!(parse(&json!({"bindings": [{"command": "play", "keys": ["cmd+"]}]})).is_err());
         assert!(parse(&json!("not a keymap")).is_err());
+    }
+
+    /// Someone who had chosen another editor's keys keeps every one of them,
+    /// with their own changes on top; Reset All then goes to Powermove's.
+    #[test]
+    fn a_stored_presets_keys_become_the_persons_own() {
+        let row = |b: &Binding| {
+            (b.chord.clone(), b.command.clone(), json!(b.args).to_string(), b.priority, b.in_fields, b.repeat)
+        };
+        let rows = |map: &Keymap| {
+            let mut rows: Vec<_> = effective(map).iter().map(row).collect();
+            rows.sort();
+            rows
+        };
+        let changes = [
+            vec![],
+            vec![
+                Assign { command: "extendEdit".into(), args: vec![], keys: vec!["cmd+ctrl+e".into()] },
+                Assign { command: "play".into(), args: vec![], keys: vec![] },
+                Assign { command: "frameLayers".into(), args: vec![json!("fit")], keys: vec!["q".into()] },
+                Assign { command: "keyboardShortcuts".into(), args: vec![], keys: vec!["cmd+alt+'".into()] },
+            ],
+        ];
+        for &(id, _) in PRESETS.iter() {
+            for bindings in &changes {
+                let before = Keymap { preset: id.into(), bindings: bindings.clone() };
+                let after = parse(&to_value(&before)).unwrap();
+                assert_eq!(after.preset, DEFAULT, "{id}");
+                assert_eq!(rows(&after), rows(&before), "{id}");
+                assert_eq!(parse(&to_value(&after)).unwrap(), after, "{id} settles");
+                // The menu bar shows the last word on a command.
+                set_user(&after.bindings);
+                for change in bindings.iter().filter(|c| c.args.is_empty()) {
+                    assert_eq!(user_keys(&change.command).as_ref(), Some(&change.keys), "{id}");
+                }
+                set_user(&[]);
+            }
+        }
     }
 
     #[test]

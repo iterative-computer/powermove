@@ -474,8 +474,21 @@ fn project_state_from_document(
                 } else {
                     json_value(&queries.as_mut().expect("property queries").query(&model(&json!({"op":"evP","comp":comp,"open":comp,"layer":index,"t":time,"key":key,"prop":prop}))).map_err(Error::kernel)?)
                 };
+                // Why a failing expression leaves its property as it was, read
+                // while the layer is on screen.
+                let expression = prop["expr"].as_str().filter(|s| !s.is_empty());
+                let problem = if expression.is_some() {
+                    let from = l["from"].as_f64().unwrap_or(0.);
+                    let last = (from + l["dur"].as_f64().unwrap_or(0.) - 1e-3).max(from);
+                    json_value(&queries.as_mut().expect("property queries").query(&model(&json!({"op":"expressionRuntimeDiagnostic","comp":comp,"open":comp,"layer":index,"t":time.clamp(from, last),"key":key,"prop":prop}))).map_err(Error::kernel)?)
+                } else {
+                    Value::Null
+                };
                 let frames=keys.iter().skip(key_offset).take(key_limit).map(|k|json!({"time":round(k["t"].as_f64().unwrap_or(0.)),"compositionTime":round(l["from"].as_f64().unwrap_or(0.)+k["t"].as_f64().unwrap_or(0.)),"value":k["v"],"hold":k["hold"]==true})).collect::<Vec<_>>();
-                props.push(json!({"path":key,"value":value,"keyframeCount":keys.len(),"nextKeyframeOffset":if key_limit>0&&key_offset.saturating_add(key_limit)<keys.len(){Some(key_offset+key_limit)}else{None},"keyframes":frames,"expression":prop["expr"].as_str().filter(|s|!s.is_empty()),"handEdited":l["locked_intent"].get(key).is_some_and(|v|!v.is_null()&&v!=&json!(false))||l["locked_intent"].get(key.split('.').next().unwrap_or("")).is_some_and(|v|!v.is_null()&&v!=&json!(false))}));
+                props.push(json!({"path":key,"value":value,"keyframeCount":keys.len(),"nextKeyframeOffset":if key_limit>0&&key_offset.saturating_add(key_limit)<keys.len(){Some(key_offset+key_limit)}else{None},"keyframes":frames,"expression":expression,"handEdited":l["locked_intent"].get(key).is_some_and(|v|!v.is_null()&&v!=&json!(false))||l["locked_intent"].get(key.split('.').next().unwrap_or("")).is_some_and(|v|!v.is_null()&&v!=&json!(false))}));
+                if problem.is_string() {
+                    props.last_mut().expect("just pushed")["error"] = problem;
+                }
             }
             item["content"] = if l["type"] == "captions" {
                 caption_digest(&l, a)

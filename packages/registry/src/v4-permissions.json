@@ -35,6 +35,12 @@
     "dialogs.confirm",
     "dialogs.alert",
     "media.importFiles",
+    "exports.start",
+    "exports.run",
+    "exports.status",
+    "exports.list",
+    "exports.wait",
+    "exports.cancel",
     "host.command"
   ],
   "ops": {
@@ -134,7 +140,12 @@
       "platform.enqueue/ext.dialogs.saveFile",
       "platform.enqueue/ext.dialogs.confirm",
       "platform.enqueue/ext.dialogs.alert",
-      "platform.enqueue/ext.media.importFiles"
+      "platform.enqueue/ext.media.importFiles",
+      "platform.enqueue/ext.exports.start",
+      "platform.enqueue/ext.exports.status",
+      "platform.enqueue/ext.exports.list",
+      "platform.enqueue/ext.exports.wait",
+      "platform.enqueue/ext.exports.cancel"
     ]
   }
 }
