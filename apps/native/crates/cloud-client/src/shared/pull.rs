@@ -203,7 +203,7 @@ impl Shared<'_> {
     /// be such a one: it stays, and no version is made meanwhile.
     pub fn set_aside(&self) -> Result<()> {
         if let Some(pull) = self.history.pull()?
-            && pull.crossed(&self.mac.open().map_err(Error::Here)?.project)
+            && pull.crossed(&self.mac.says().map_err(Error::Here)?.project)
         {
             return self.finish_pull().map(drop);
         }
@@ -265,11 +265,11 @@ impl Shared<'_> {
         let there = self.there(&refs)?;
         let links = self.links(&link, &refs)?;
         let arriving = self.arriving()?;
-        if arriving && !self.mac.open().map_err(Error::Here)?.arriving {
+        if arriving && !self.mac.says().map_err(Error::Here)?.arriving {
             self.find_again(&link)?;
             return Ok(Round::Again);
         }
-        let held = Held::by(&self.mac.open().map_err(Error::Here)?.project);
+        let held = Held::by(&self.mac.says().map_err(Error::Here)?.project);
         let uses = if arriving { Uses::default() } else { self.save(&refs)? };
         let from = self.history.head()?;
         let open = self.mac.open().map_err(Error::Here)?;
@@ -385,7 +385,7 @@ impl Shared<'_> {
         // Everything is here. From the last look on, nothing may have moved.
         let stage = self.history.stage()?;
         if self.history.head()? != from
-            || self.mac.open().map_err(Error::Here)?.at != at
+            || self.mac.says().map_err(Error::Here)?.at != at
             || plans.iter().any(|plan| self.moved(plan))
         {
             return Ok(Round::Again);
@@ -1059,7 +1059,7 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
         let (from, to) = (from.map(without_locks), without_locks(to));
         if let (Some(from), true) = (pull.from, writes.here) {
             let on = history.branch().map_err(said)?;
-            if Says::by(on, &shared.mac.open()?.project).list == pull.to.to_string() {
+            if Says::by(on, &shared.mac.says()?.project).list == pull.to.to_string() {
                 return Ok(());
             }
             self.copies_as(from)?;

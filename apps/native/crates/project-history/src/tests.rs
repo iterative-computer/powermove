@@ -95,6 +95,29 @@ fn versions_come_back_exactly_and_the_same_files_make_no_version() {
 }
 
 #[test]
+fn versions_that_are_much_alike_read_each_file_once() {
+    let s = setup();
+    let many = |last: &str| -> Files {
+        let layers = (0..300).map(|n| (format!("comps/a/layers/{n}.json"), format!("layer {}", n % 200).into_bytes()));
+        layers.chain([("project.json".to_owned(), last.as_bytes().to_vec())]).collect()
+    };
+    let [one, two] = ["one", "two"].map(|last| s.commit(many(last), &me(), SAVED).unwrap().id());
+    let history = ProjectHistory::open(s.profile.path(), "p1").unwrap().remembering();
+    let read = || history.read.as_ref().unwrap().lock().unwrap().len();
+    assert_eq!(history.files(one).unwrap(), many("one"));
+    assert_eq!(read(), 201, "the same file in two places is one");
+    assert_eq!(history.files(two).unwrap(), many("two"));
+    assert_eq!(read(), 202, "only what the other hasn't");
+    // One that isn't there is said, however many are read at a time.
+    let three = s.commit(many("three"), &me(), SAVED).unwrap().id();
+    let objects = s.history.dir().join("history/objects");
+    let gone = s.profile.path().join("gone");
+    fs::rename(&objects, &gone).unwrap();
+    fs::create_dir_all(objects.join("pack")).unwrap();
+    assert!(history.files(three).is_err());
+}
+
+#[test]
 fn a_lock_a_kill_left_behind_stops_no_later_version() {
     let s = setup();
     let first = s.commit(project("one"), &me(), SAVED);

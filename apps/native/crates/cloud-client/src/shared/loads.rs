@@ -61,11 +61,11 @@ impl Shared<'_> {
         }
         let _one = history.loading()?;
         let (pull, now, project) = loop {
-            let (open, pull) = (self.mac.open().map_err(Error::Here)?, history.pull()?);
+            let (open, pull) = (self.mac.says().map_err(Error::Here)?, history.pull()?);
             let crossed = pull.as_ref().filter(|pull| pull.crossed(&open.project));
             let branch = crossed.and_then(|pull| pull.switch.clone()).map_or_else(|| history.branch(), Ok)?;
             // It may have gone to another branch in between.
-            if self.mac.open().map_err(Error::Here)?.at == open.at {
+            if self.mac.says().map_err(Error::Here)?.at == open.at {
                 break (pull, Says::by(branch, &open.project), open.project);
             }
         };

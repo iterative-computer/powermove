@@ -32,7 +32,7 @@
 //! Every version saved is kept. A person sees them grouped
 //! ([`ProjectHistory::sessions`]), so many small saves read as one entry.
 pub use pm_ext_history::{Author, ObjectId, Version};
-use pm_ext_history::{File, Limits, Lock, repo::Repo};
+use pm_ext_history::{File, Limits, Lock, repo::{Read, Repo}};
 use pm_model::{Value, json::to_canonical_string};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -40,6 +40,7 @@ use std::{
     fs,
     io::Write as _,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 mod before;
@@ -236,6 +237,8 @@ impl Session {
 pub struct ProjectHistory {
     id: String,
     dir: PathBuf,
+    /// The files read so far: [`ProjectHistory::remembering`].
+    read: Option<Arc<Mutex<Read>>>,
 }
 
 /// Whether `id` can name a project's history: the rule project ids follow in
@@ -283,7 +286,15 @@ impl ProjectHistory {
         Ok(Self {
             id: project_id.to_owned(),
             dir: profile.join(FOLDER).join(project_id),
+            read: None,
         })
+    }
+    /// The same, which reads each file of any version once, for as long as it
+    /// is there. A pull or a switch asks for the same few versions again and
+    /// again, and those of a big project have thousands of files, most of them
+    /// the same ones.
+    pub fn remembering(self) -> Self {
+        Self { read: Some(Arc::default()), ..self }
     }
     pub fn id(&self) -> &str {
         &self.id
@@ -591,12 +602,12 @@ impl ProjectHistory {
     }
     /// The files of a version, each checked against what it was saved as.
     pub fn files(&self, commit: ObjectId) -> Result<Files> {
-        Ok(self
-            .existing()?
-            .files(commit, LIMITS)?
-            .into_iter()
-            .map(|(path, file)| (path, file.data))
-            .collect())
+        let repo = self.existing()?;
+        let files = match &self.read {
+            Some(read) => repo.files_beside(commit, LIMITS, &mut read.lock().unwrap_or_else(PoisonError::into_inner))?,
+            None => repo.files(commit, LIMITS)?,
+        };
+        Ok(files.into_iter().map(|(path, file)| (path, file.data)).collect())
     }
     /// One file of a version, if it has it.
     pub fn file(&self, commit: ObjectId, path: &str) -> Result<Option<Vec<u8>>> {
@@ -700,7 +711,7 @@ fn all(profile: &Path) -> Vec<ProjectHistory> {
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| {
             let id = e.file_name().into_string().ok()?;
-            usable_id(&id).then(|| ProjectHistory { id, dir: e.path() })
+            usable_id(&id).then(|| ProjectHistory { id, dir: e.path(), read: None })
         })
         .collect();
     out.sort_by(|a, b| a.dir.cmp(&b.dir));

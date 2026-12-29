@@ -131,6 +131,11 @@ pub enum Taken {
 /// What only the app can do for a project, open in a window or not.
 pub trait Mac {
     fn open(&self) -> std::result::Result<Open, String>;
+    /// The same without its layers and all else that is long: what it says of
+    /// itself. The whole of a big project takes a while to copy.
+    fn says(&self) -> std::result::Result<Open, String> {
+        self.open()
+    }
     /// The last pull the open project holds
     /// ([`pm_project_history::undone::pulled`]).
     fn pulled(&self) -> std::result::Result<Option<ObjectId>, String>;
@@ -389,7 +394,7 @@ impl<'a> Shared<'a> {
             self.mac.save_again().map_err(Error::Here)?;
             (head, files) = newest()?;
         }
-        let before = lock_value(&files);
+        let before = lock_value(files.get(EXTENSIONS).map(Vec::as_slice));
         let mut uses = self.mac.uses(&before).map_err(Error::Here)?;
         let mut now = Lock::of(&uses.lock)?;
         let link = self.link()?;
@@ -471,7 +476,6 @@ impl<'a> Shared<'a> {
         })
     }
 }
-fn lock_value(files: &Files) -> serde_json::Value {
-    let bytes = files.get(EXTENSIONS);
+fn lock_value(bytes: Option<&[u8]>) -> serde_json::Value {
     bytes.and_then(|b| serde_json::from_slice(b).ok()).unwrap_or_default()
 }

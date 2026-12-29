@@ -4,6 +4,13 @@
 //! crash rules as extension history.
 use crate::*;
 use gix::refs::{Target, transaction::PreviousValue};
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+/// Files read before, by their ids ([`Repo::files_beside`]).
+pub type Read = HashMap<ObjectId, (Kind, Vec<u8>)>;
 
 /// An open history folder.
 #[derive(Debug)]
@@ -123,6 +130,38 @@ impl Repo {
     pub fn files(&self, id: ObjectId, limits: Limits) -> Result<Files> {
         let mut out = Files::new();
         read_tree_within(&self.0, tree_of(&self.0, id)?, "", &mut out, limits)?;
+        Ok(out)
+    }
+    /// The same for one who asks for several versions that are much alike:
+    /// what `read` has isn't read again, and what it lacks is read by several
+    /// threads and added to it.
+    pub fn files_beside(&self, id: ObjectId, limits: Limits, read: &mut Read) -> Result<Files> {
+        const THREADS: usize = 8;
+        /// So few aren't worth a thread.
+        const FEW: usize = 64;
+        let mut new: Vec<_> = self.entries(id)?.into_iter().map(|(_, id)| id).filter(|id| !read.contains_key(id)).collect();
+        new.sort_unstable();
+        new.dedup();
+        if new.len() > limits.files {
+            return Err(too_large());
+        }
+        let (total, dir) = (AtomicU64::new(0), self.0.path());
+        let some = |ids: &[ObjectId]| -> Vec<(ObjectId, (Kind, Vec<u8>))> {
+            let Ok(Some(repo)) = open(dir) else { return vec![] };
+            // One that can't be read is met again below, which says so.
+            let read = ids.iter().filter_map(|id| Some((*id, checked(&repo, *id).ok()?)));
+            read.take_while(|(_, (_, data))| total.fetch_add(data.len() as u64, Ordering::Relaxed) <= limits.total).collect()
+        };
+        std::thread::scope(|scope| {
+            let parts = new.chunks(new.len().div_ceil(THREADS).max(FEW));
+            let reading: Vec<_> = parts.map(|ids| scope.spawn(|| some(ids))).collect();
+            for part in reading {
+                read.extend(part.join().unwrap_or_default());
+            }
+        });
+        let mut out = Files::new();
+        let find = |id| read.get(&id).cloned().map_or_else(|| checked(&self.0, id), Ok);
+        walk_tree(&find, tree_of(&self.0, id)?, "", &mut out, limits)?;
         Ok(out)
     }
     /// The paths of a version (or of a tree) and the blob at each, without

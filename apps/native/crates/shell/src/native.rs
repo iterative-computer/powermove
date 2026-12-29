@@ -486,8 +486,10 @@ impl TitleLine {
 /// Between two parts of the bar's title, as one sees them.
 const TITLE_JOIN: f64 = 12.;
 
-/// The branch in the bar: its glyph, its name and a chevron, one button.
-fn branch_cell(name: &str, said: &Rolling, room: f64, height: f64, line: TitleLine, target: &AnyObject, t: &Tokens, mtm: MainThreadMarker) -> Retained<NSView> {
+/// The branch in the bar: its glyph, its name and a chevron, one button. While
+/// it `opens` a spinner stands where the glyph does.
+#[allow(clippy::too_many_arguments)]
+fn branch_cell(name: &str, opens: bool, said: &Rolling, room: f64, height: f64, line: TitleLine, target: &AnyObject, t: &Tokens, mtm: MainThreadMarker) -> Retained<NSView> {
     const GLYPH: f64 = 12.;
     const CHEVRON: f64 = 9.;
     let quiet = NSColor::secondaryLabelColor();
@@ -516,7 +518,20 @@ fn branch_cell(name: &str, said: &Rolling, room: f64, height: f64, line: TitleLi
         NSRect::new(NSPoint::ZERO, NSSize::new(width, height)),
     );
     line.stand(&label, lead, text);
-    cell.addSubview(&picture("arrow.triangle.branch", GLYPH, TAB_PAD));
+    if opens {
+        let spinner = NSProgressIndicator::initWithFrame(NSProgressIndicator::alloc(mtm), NSRect::ZERO);
+        spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        spinner.setControlSize(NSControlSize::Mini);
+        spinner.setIndeterminate(true);
+        spinner.sizeToFit();
+        let side = spinner.frame().size.width;
+        spinner.setFrameOrigin(NSPoint::new(TAB_PAD + (GLYPH - side) / 2., line.under(side)));
+        spinner.setAccessibilityElement(false);
+        unsafe { spinner.startAnimation(None) };
+        cell.addSubview(&spinner);
+    } else {
+        cell.addSubview(&picture("arrow.triangle.branch", GLYPH, TAB_PAD));
+    }
     said.stand_for(&label);
     crate::glass_bar::fade_end(said, size.width.ceil() > text);
     said.say(name, &Lead::None, !t.accessibility.reduce_motion);
@@ -539,7 +554,7 @@ fn branch_cell(name: &str, said: &Rolling, room: f64, height: f64, line: TitleLi
     if size.width.ceil() > text {
         button.setToolTip(Some(&NSString::from_str(name)));
     }
-    button.setAccessibilityLabel(Some(&NSString::from_str(&format!("Branch, {name}"))));
+    button.setAccessibilityLabel(Some(&NSString::from_str(&if opens { format!("Branch, {name}, opening") } else { format!("Branch, {name}") })));
     button.setIdentifier(Some(&NSString::from_str("shell.toolbar.branch")));
     cell.addSubview(&button);
     cell
@@ -6350,10 +6365,12 @@ impl Host {
     }
 
     /// The branch the window's project is on, beside its name; `None` for a
-    /// project with nothing to branch from.
-    pub fn set_branch(&self, name: Option<String>) {
-        if *self.branch.borrow() != name {
-            *self.branch.borrow_mut() = name;
+    /// project with nothing to branch from. `opens`: what is on the screen is
+    /// another one's yet.
+    pub fn set_branch(&self, name: Option<String>, opens: bool) {
+        let branch = name.map(|name| (name, opens));
+        if *self.branch.borrow() != branch {
+            *self.branch.borrow_mut() = branch;
             self.sync_tabs();
         }
     }
@@ -8825,7 +8842,7 @@ pub struct Host {
     export_activity: Option<ExportActivity>,
     sync: Option<SyncStatus>,
     /// The branch of a shared project, beside its name.
-    branch: RefCell<Option<String>>,
+    branch: RefCell<Option<(String, bool)>>,
     /// The branch's name and the state in the bar, and where the branch ended.
     title_words: RefCell<Option<[Rolling; 2]>>,
     title_ends: Cell<[f64; 2]>,
@@ -10695,7 +10712,7 @@ impl Host {
             .iter()
             .map(|(name, sub, menu)| Tab {
                 window: 0,
-                title: format!("{name}\n{sub}\n{}", branch.as_deref().unwrap_or_default()),
+                title: format!("{name}\n{sub}\n{}", branch.as_ref().map(|(name, opens)| format!("{name}\n{opens}")).unwrap_or_default()),
                 edited: !sub.is_empty(),
                 selected: *menu,
                 file: None,
@@ -10779,7 +10796,7 @@ impl Host {
                 [unsafe { NSFontWeightMedium }, unsafe { NSFontWeightRegular }]
                     .map(|weight| Rolling::new(t.typography.label.into(), weight, &quiet, mtm))
             });
-            let branch = branch.map(|name| branch_cell(&name, branch_said, room, height, line, target, t, mtm));
+            let branch = branch.map(|(name, opens)| branch_cell(&name, opens, branch_said, room, height, line, target, t, mtm));
             let state_wide = sub_label.as_ref().map_or(0., |label| label.fittingSize().width.ceil() + 2. * TAB_PAD);
             let room = room
                 - branch.as_ref().map_or(0., |cell| cell.frame().size.width + join)

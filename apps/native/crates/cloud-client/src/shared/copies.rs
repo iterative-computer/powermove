@@ -35,7 +35,7 @@ impl Shared<'_> {
     /// The list of `version`, this Mac's newest, with its copies as they are
     /// now; `None` when it says so already.
     pub(super) fn copies_since(&self, version: ObjectId) -> Result<Option<Lock>> {
-        let before = lock_value(&self.history.files(version)?);
+        let before = lock_value(self.history.file(version, EXTENSIONS)?.as_deref());
         let was = Lock::of(&before)?;
         if self.registry()?.own_copies(self.id()).next().is_none()
             && was.entries.values().all(|entry| entry.hold.is_none())

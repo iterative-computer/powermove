@@ -536,7 +536,7 @@ impl Controller {
             Some((Ask::Switch(_) | Ask::NewBranch(..) | Ask::Merge { .. } | Ask::Pull(_) | Ask::Receive(..) | Ask::Finish | Ask::GoBack(_), _))
         )
     }
-    /// The branch that opens is named with its picture, before it is saved.
+    /// The branch that opens is there with its picture, before it is saved.
     pub(crate) fn branch_came(&mut self, since: u64, now: &pm_kernel::Published) {
         let Some((name, there)) = self.sync.goes.as_mut().filter(|(_, there)| !there) else { return };
         let switched = |change: &pm_kernel::Change| {
@@ -544,7 +544,7 @@ impl Controller {
         };
         if now.changes.iter().any(|change| switched(change)) {
             *there = true;
-            self.host.borrow().set_branch(Some(name.clone()));
+            self.host.borrow().set_branch(Some(name.clone()), false);
         }
     }
     /// Whether `asset` came with a pull: one that runs now, or the cloud's
@@ -745,7 +745,8 @@ impl Controller {
             return self.look_at_sharing(cx);
         }
         if let Some(branch) = self.gone(cx) {
-            return self.share_or_say(Ask::RestoreBranch(branch), cx);
+            self.share_or_say(Ask::RestoreBranch(branch), cx);
+            return;
         }
         let state = self.sharing_state(cx).map(|s| (s.behind.count(), s.ahead));
         if let Some((ask, asked)) = self.sync.conflicts.clone() {

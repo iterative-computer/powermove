@@ -21,7 +21,7 @@ use pm_kernel::{
     session::{SessionDestination, SessionHandle, ShellReply},
 };
 use pm_mcp::extension_lock::ExtensionLock;
-use pm_model::{Document, Value, json::parse_bytes};
+use pm_model::{Document, NodeKind, Value, json::parse_bytes};
 use pm_project_history::{BranchId, Keeper, ProjectHistory, Restore, SavedFile};
 use pm_text::project_fonts::FontsLock;
 use std::{
@@ -174,6 +174,18 @@ impl Mac for OpenProject {
         let project = snapshot.root().ok_or("The project is empty.")?.to_value();
         Ok(Open {
             project,
+            at: (snapshot.doc_id, snapshot.revision),
+            arriving: published.arriving,
+        })
+    }
+    fn says(&self) -> Said<Open> {
+        let published = self.published()?;
+        let snapshot = &published.snapshot;
+        let root = snapshot.root().ok_or("The project is empty.")?;
+        let NodeKind::Object(members) = root.kind() else { return self.open() };
+        let short = members.iter().filter(|(_, of)| !matches!(of.kind(), NodeKind::Object(_) | NodeKind::Array(_)));
+        Ok(Open {
+            project: Value::Object(short.map(|(name, of)| (name.clone(), of.to_value())).collect()),
             at: (snapshot.doc_id, snapshot.revision),
             arriving: published.arriving,
         })
@@ -419,7 +431,7 @@ impl Here {
                 profile: &self.mac.profile,
                 account: &self.account,
                 person: (by == By::Person).then_some(person),
-                history: ProjectHistory::open(&self.mac.profile, &self.mac.project)?,
+                history: ProjectHistory::open(&self.mac.profile, &self.mac.project)?.remembering(),
                 on: self.on.clone(),
                 mac: &self.mac,
                 transfer: &self.transfer,

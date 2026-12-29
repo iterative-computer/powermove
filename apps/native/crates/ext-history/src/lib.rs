@@ -1440,21 +1440,16 @@ fn read_tree_within(
     out: &mut Files,
     limits: Limits,
 ) -> Result<()> {
-    walk_tree(
-        &|id| {
-            let object = repo.find_object(id).map_err(fail)?;
-            let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, object.kind, &object.data)
-                .map_err(fail)?;
-            if hash != id {
-                return Err(fail("damaged object"));
-            }
-            Ok((object.kind, object.data.clone()))
-        },
-        id,
-        prefix,
-        out,
-        limits,
-    )
+    walk_tree(&|id| checked(repo, id), id, prefix, out, limits)
+}
+/// An object, which has to be what its id says.
+fn checked(repo: &gix::Repository, id: ObjectId) -> Result<(Kind, Vec<u8>)> {
+    let object = repo.find_object(id).map_err(fail)?;
+    let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, object.kind, &object.data).map_err(fail)?;
+    if hash != id {
+        return Err(fail("damaged object"));
+    }
+    Ok((object.kind, object.detach().data))
 }
 /// The files of a tree whose objects `find` gives, within `limits` however often the tree repeats a folder: expanded bytes, paths
 /// and depth are all counted.

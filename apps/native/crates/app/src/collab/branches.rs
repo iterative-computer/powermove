@@ -587,10 +587,10 @@ impl Controller {
         #[cfg(debug_assertions)]
         if super::fake_project::project().is_some() {
             let shared = self.sharing_status(cx).is_some_and(|status| status.state.is_some());
-            return self.host.borrow().set_branch(shared.then(|| "Main".into()));
+            return self.host.borrow().set_branch(shared.then(|| "Main".into()), false);
         }
         if self.published.as_ref().and_then(|published| super::history::of(&self.profile, published)).is_none() {
-            return self.host.borrow().set_branch(None);
+            return self.host.borrow().set_branch(None, false);
         }
         if self.sharing_status(cx).is_none_or(|status| status.running.is_none()) {
             self.sync.goes = None;
@@ -734,17 +734,28 @@ impl Controller {
             _ => None,
         };
         let to = self.listed().and_then(|open| open.all.iter().find(|one| Some(&one.branch.id) == to));
-        let name = to.filter(|to| !to.branch.current).map(|to| (to.branch.name.clone(), false));
+        let name = match &ask {
+            Ask::NewBranch(name, _) => Some(name.clone()),
+            _ => to.filter(|to| !to.branch.current).map(|to| to.branch.name.clone()),
+        };
         self.leave_branches(cx);
         self.host.borrow_mut().close_versions();
-        self.share_or_say(ask, cx);
-        self.sync.goes = name;
+        // Named at once: a big project takes a moment to be there.
+        if self.share_or_say(ask, cx)
+            && let Some(name) = name
+        {
+            self.host.borrow().set_branch(Some(name.clone()), true);
+            self.sync.goes = Some((name, false));
+        }
     }
-    pub(super) fn share_or_say(&mut self, ask: Ask, cx: &mut Context<Self>) {
-        if !self.share(ask, cx) {
+    /// Whether it does it.
+    pub(super) fn share_or_say(&mut self, ask: Ask, cx: &mut Context<Self>) -> bool {
+        let does = self.share(ask, cx);
+        if !does {
             self.sync.answers = Answers::default();
             self.say("Something else is going on in this project. Try again in a moment.".into(), cx);
         }
+        does
     }
     /// The open list.
     fn listed(&mut self) -> Option<&mut Listed> {
@@ -811,10 +822,10 @@ impl Controller {
     }
     fn branches_listed(&mut self, all: Vec<Branch>, shared: bool, versions: Versions, cx: &mut Context<Self>) {
         // The one that opens is named already.
-        if !matches!(self.sync.goes, Some((_, true))) {
+        if self.sync.goes.is_none() {
             // Where there is more than one, or others could open them too.
             let open = all.iter().find(|branch| branch.current).map_or("Main", |branch| &branch.name);
-            self.host.borrow().set_branch((shared || all.len() > 1).then(|| open.into()));
+            self.host.borrow().set_branch((shared || all.len() > 1).then(|| open.into()), false);
         }
         let (now, ratio, gone) = (self.open_now(), self.frame_ratio(), self.gone(cx));
         let list = self.sync.branches.get_or_insert_with(|| Branches::new(versions.clone()));

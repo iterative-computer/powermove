@@ -246,14 +246,14 @@ impl Shared<'_> {
     ) -> Step<Round> {
         let (arrived, not_here) = self.files_of(&self.history.files(from)?, files)?;
         let stage = self.history.stage()?;
-        if self.history.head()? != Some(from) || self.mac.open().map_err(Error::Here)?.at != at {
+        if self.history.head()? != Some(from) || self.mac.says().map_err(Error::Here)?.at != at {
             return Ok(Round::Again);
         }
         let writes = serde_json::to_value(Writes::here(arrived, onto.map(Sha1))).map_err(media::here)?;
         let ready = match branch {
             Some(branch) => stage.switch(branch, to, label, writes),
             None => {
-                let held = Held::by(&self.mac.open().map_err(Error::Here)?.project);
+                let held = Held::by(&self.mac.says().map_err(Error::Here)?.project);
                 let brought = Brought { before: held.pulled, merged: held.merged, ..Brought::default() };
                 stage.ready(to, None, label, brought, writes)
             }
@@ -278,11 +278,11 @@ impl Shared<'_> {
     /// that changes.
     pub(super) fn saved(&self) -> Result<(ObjectId, (u64, u64))> {
         for _ in 0..TRIES {
-            let held = Held::by(&self.mac.open().map_err(Error::Here)?.project);
+            let held = Held::by(&self.mac.says().map_err(Error::Here)?.project);
             self.loads_follow()?;
             self.mac.save().map_err(Error::Here)?;
             self.keep_copies()?;
-            let open = self.mac.open().map_err(Error::Here)?;
+            let open = self.mac.says().map_err(Error::Here)?;
             if Held::by(&open.project) == held {
                 let head = self.history.head()?;
                 return Ok((head.ok_or_else(|| Error::Here("Save the project first.".into()))?, open.at));
