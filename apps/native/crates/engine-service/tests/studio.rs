@@ -3782,9 +3782,10 @@ fn viewer_export_estimates_measure_the_shot_without_edits() {
         layer: None, rate: pm_time::Rate::FPS_30, end: None, audio: false,
     }).unwrap();
     let stamp = viewer.stamp().unwrap();
-    let response = viewer.estimate_studio_export(stamp, Ticks::ZERO, Size::new(1920,1080), 12).unwrap();
+    let size = Size::new(1920, 1080);
+    let settle = |response: async_channel::Receiver<Result<pm_engine_service::ExportEstimate, String>>| {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let estimate = loop {
+    loop {
         match response.try_recv() {
             Ok(result) => break result.unwrap(),
             Err(async_channel::TryRecvError::Empty) => {
@@ -3793,7 +3794,13 @@ fn viewer_export_estimates_measure_the_shot_without_edits() {
             }
             Err(e) => panic!("estimate worker closed: {e}"),
         }
+    }
     };
+    // Fast is measured on its own, and does not stand in for the full quality.
+    let fast = settle(viewer.estimate_studio_export_scaled(stamp, Ticks::ZERO, size, 12, 1., true).unwrap());
+    assert!(fast.fast && fast.render.max_samples < 16);
+    let estimate = settle(viewer.estimate_studio_export(stamp, Ticks::ZERO, size, 12).unwrap());
+    assert!(!estimate.fast);
     assert_eq!((estimate.width, estimate.height, estimate.frames), (1920,1080,12));
     assert_eq!((estimate.calibration_width, estimate.calibration_height), (480,270));
     assert!(estimate.extrapolated);
@@ -3803,8 +3810,13 @@ fn viewer_export_estimates_measure_the_shot_without_edits() {
     let policy=pm_scene3d::quality::standard();
     assert_eq!(p.min_samples,policy["minSamples"].as_u64().unwrap() as u32);
     assert_eq!(p.max_samples,policy["maxSamples"].as_u64().unwrap() as u32);
-    // Calibration now follows the real quality until convergence or its
-    // ceiling, yielding in four-sample chunks; it no longer forces 8/16.
+    if studio::OIDN && cfg!(target_os = "macos") {
+        // Whole frames are timed, made as the export makes them.
+        assert_eq!(p.calibration, Default::default(), "{p:?}");
+        assert!(p.trace_ms.min > 0. && estimate.warnings.is_empty(), "{estimate:?}");
+    } else {
+    // Calibration follows the real quality until convergence or its ceiling,
+    // yielding in four-sample chunks.
     for done in [p.calibration.cold_samples,p.calibration.warm_samples] {
         assert!(done>0 && done<=p.max_samples && done%4==0,"{p:?}");
         if done<p.max_samples {assert_eq!(done%32,0,"early stop must use a convergence check");}
@@ -3818,6 +3830,7 @@ fn viewer_export_estimates_measure_the_shot_without_edits() {
         assert_eq!((p.calibration.oidn_ms, p.oidn_ms), (0., 0.), "{p:?}");
     } else if matches!(p.calibration.denoise_backend.as_str(),"cpu"|"metal") {
         assert!(p.calibration.oidn_ms>0. && p.oidn_ms>0.);
+    }
     }
     assert!(matches!(viewer.status().export_estimate, ExportEstimateState::Ready { .. }));
     assert_eq!(viewer.stamp(), Some(stamp));

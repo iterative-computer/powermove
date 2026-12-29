@@ -33,6 +33,11 @@ pub(super) const LARGE: u32 = 2560 * 1440;
 /// the first ones the picture hardly gets any closer to a slow render.
 const MOST_GLASS: u32 = 4;
 
+/// A quick render lets the denoiser smooth what is left, but for a frame noisy
+/// nearly everywhere. A dim room without these comes out blotchy.
+const SOME_QUICK: f32 = 0.8;
+const MOST_QUICK: u32 = 3;
+
 pub(super) struct Pass {
     pipeline: wgpu::ComputePipeline,
     dims: wgpu::Buffer,
@@ -40,11 +45,11 @@ pub(super) struct Pass {
     readback: wgpu::Buffer,
 }
 
-/// Rays to add to `first` ones that left this part of the frame noisy. It gets up
-/// to `most` times as many in all, from where it is as noisy as `all`. No more
+/// Rays to add to `first` ones that left this part of the frame noisy, where it is
+/// more than `some`. It gets up to `most` times as many in all, from `all` on. No more
 /// than `limit` times, which leaves less noisy frames what they get without one.
-fn missing(first: u32, noisy: f32, all: f32, most: u32, limit: u32) -> u32 {
-    let share = (most as f32).powf(((noisy - SOME) / (all - SOME)).clamp(0., 1.));
+fn missing(first: u32, noisy: f32, some: f32, all: f32, most: u32, limit: u32) -> u32 {
+    let share = (most as f32).powf(((noisy - some) / (all - some)).clamp(0., 1.));
     ((share.min(limit as f32) - 1.) * first as f32 / 4.).round() as u32 * 4
 }
 
@@ -89,7 +94,11 @@ impl Renderer {
         let limit = if self.scene_caps & super::SPEC_TRANSMISSION != 0 { MOST_GLASS } else { most };
         // Pictures averaged later share the rays of one.
         let limit = limit.div_ceil(self.takes.max(1));
-        missing(first, noisy / blocks.max(1.), all, most, limit)
+        let noisy = noisy / blocks.max(1.);
+        if self.quick {
+            return missing(first, noisy, SOME_QUICK, ALL, MOST_QUICK, limit);
+        }
+        missing(first, noisy, SOME, all, most, limit)
     }
 }
 
@@ -128,12 +137,16 @@ mod tests {
     fn a_noisy_frame_gets_more_rays_and_a_clean_one_none() {
         // A laptop, lamps out of focus, a glass ball, then rooms.
         for (noisy, first, want) in [(0., 4, 0), (0.11, 4, 0), (0.39, 4, 4), (0.74, 4, 16), (0.91, 4, 28), (1., 4, 28), (1., 8, 56)] {
-            assert_eq!(missing(first, noisy, ALL, MOST, MOST), want, "{noisy} after {first}");
+            assert_eq!(missing(first, noisy, SOME, ALL, MOST, MOST), want, "{noisy} after {first}");
         }
-        assert_eq!(missing(4, 1., ALL, MOST_LARGE, MOST_LARGE), 12);
+        assert_eq!(missing(4, 1., SOME, ALL, MOST_LARGE, MOST_LARGE), 12);
         // Glass changes nothing until a frame is very noisy.
-        assert_eq!(missing(4, 0.39, ALL, MOST, MOST_GLASS), 4);
-        assert_eq!(missing(4, 1., ALL, MOST, MOST_GLASS), 12);
-        assert_eq!(missing(4, 0.76, ALL_HAIR, MOST_HAIR, MOST_HAIR), 44);
+        assert_eq!(missing(4, 0.39, SOME, ALL, MOST, MOST_GLASS), 4);
+        assert_eq!(missing(4, 1., SOME, ALL, MOST, MOST_GLASS), 12);
+        assert_eq!(missing(4, 0.76, SOME, ALL_HAIR, MOST_HAIR, MOST_HAIR), 44);
+        // A quick render helps out rooms alone.
+        for (noisy, want) in [(0.11, 0), (0.76, 0), (0.92, 8), (1., 8)] {
+            assert_eq!(missing(4, noisy, SOME_QUICK, ALL, MOST_QUICK, MOST), want, "{noisy}");
+        }
     }
 }

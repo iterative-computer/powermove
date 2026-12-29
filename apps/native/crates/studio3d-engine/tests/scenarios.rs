@@ -755,10 +755,12 @@ impl SceneSource for Source {
                 custom: true,
             }));
         }
+        // PM_SCENARIO_FAST=1 renders as the Fast export does.
+        let fast = var("PM_SCENARIO_FAST").is_some();
         Ok(Some(FinalQuality {
             sampling: pm_studio::sampling::SamplingPolicy::PRODUCTION,
-            min_samples: 12,
-            max_samples: 128,
+            min_samples: if fast { 4 } else { 12 },
+            max_samples: if fast { 8 } else { 128 },
             noise_threshold: 0.12,
             max_bounces: 8,
             caustics: true,

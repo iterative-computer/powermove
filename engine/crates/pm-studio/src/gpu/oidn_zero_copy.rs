@@ -2533,7 +2533,7 @@ impl Renderer {
         // Only a frame that goes on to the film window gets its detail back. A
         // large one has more pixels for it, and looks the same with fewer rays.
         // More than these take long where detail is all over, and hardly show.
-        let most = match (self.centred, w * h > super::frame_doubt::LARGE) {
+        let most = match (self.centred && !self.quick, w * h > super::frame_doubt::LARGE) {
             (false, _) => 0.,
             (true, false) => 12.,
             (true, true) => 4.,

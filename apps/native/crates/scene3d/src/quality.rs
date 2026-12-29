@@ -1,18 +1,30 @@
-//! Studio 3D has one quality. A composition stores a policy only where someone
-//! set numbers of their own; exports can set theirs without writing it.
+//! Studio 3D has one quality, and a fast one an export may ask for. A
+//! composition stores a policy only where someone set numbers of their own;
+//! exports can set theirs without writing it.
 //! The presets there used to be (Draft, Preview, Production, Final, Cinema)
 //! are still read, in files and in requests, and all mean the one quality.
 use crate::{Error, Result, fail};
 use serde_json::{Value, json};
 const RETIRED: [&str; 5] = ["draft", "preview", "production", "final", "cinema"];
+const FAST: &str = "fast";
 /// The quality everything 3D renders with.
 pub fn standard() -> Value {
     json!({"preset":"final","noiseThreshold":0.12,"minSamples":8,"maxSamples":128,"timeLimitSeconds":3.,
         "maxBounces":8,"caustics":true,"denoise":true,"motionBlurSamples":2,"perceptualNoise":true,
         "edgeSamplesMultiplier":2,"diffuseBounces":4,"glossyBounces":8,"transmissionBounces":8})
 }
+/// An export in a fraction of the time: few rays more than the first where a frame
+/// is noisy, none for fine texture, and those that keep outlines clean. Dim rooms
+/// come out blotchy, fine texture softer.
+pub fn fast() -> Value {
+    let mut out = standard();
+    out["preset"] = json!(FAST);
+    out["minSamples"] = json!(4);
+    out["maxSamples"] = json!(8);
+    out
+}
 fn named(name: &str) -> Result<Value> {
-    if RETIRED.contains(&name) { Ok(standard()) } else { fail("Unknown Studio quality") }
+    if name == FAST { Ok(fast()) } else if RETIRED.contains(&name) { Ok(standard()) } else { fail("Unknown Studio quality") }
 }
 pub fn get(comp: &Value) -> Result<Value> {
     saved(comp.get("studioQuality"))
@@ -22,7 +34,11 @@ pub fn get(comp: &Value) -> Result<Value> {
 pub fn saved(policy: Option<&Value>) -> Result<Value> {
     let Some(policy) = policy else { return Ok(standard()) };
     let policy = validate(policy.clone())?;
-    Ok(if policy["preset"] == "custom" { policy } else { standard() })
+    match policy["preset"].as_str() {
+        Some("custom") => Ok(policy),
+        Some(name) => named(name),
+        None => Ok(standard()),
+    }
 }
 /// Samples past which a small denoised still gains nothing one can see.
 const LOOK_SAMPLES: f64 = 32.;
@@ -79,7 +95,7 @@ pub fn validate(v: Value) -> Result<Value> {
     )?;
     if !v["preset"]
         .as_str()
-        .is_some_and(|s| s == "custom" || RETIRED.contains(&s))
+        .is_some_and(|s| s == "custom" || s == FAST || RETIRED.contains(&s))
     {
         return fail("Invalid Studio quality");
     }
@@ -132,6 +148,17 @@ mod tests {
         let mut raw = full;
         raw["denoise"] = json!(false);
         assert_eq!(resolve(&raw, &json!("look")).unwrap(), raw);
+    }
+    #[test]
+    fn fast_keeps_the_look_and_takes_fewer_samples() {
+        let fast = resolve(&standard(), &json!("fast")).unwrap();
+        assert_eq!(saved(Some(&fast)).unwrap(), fast);
+        assert!(fast["maxSamples"].as_u64() < Some(16));
+        for (key, value) in standard().as_object().unwrap() {
+            if !["preset", "minSamples", "maxSamples"].contains(&key.as_str()) {
+                assert_eq!(&fast[key], value, "{key}");
+            }
+        }
     }
     #[test]
     fn every_retired_preset_is_the_one_quality_and_own_numbers_stay() {

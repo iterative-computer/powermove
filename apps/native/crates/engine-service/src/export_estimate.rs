@@ -75,6 +75,7 @@ pub struct ExportEstimate {
     pub width: u32,
     pub height: u32,
     pub render_scale: f32,
+    pub fast: bool,
     pub render_width: u32,
     pub render_height: u32,
     pub frames: u64,
@@ -92,6 +93,7 @@ pub(crate) struct Pending {
     size: Size,
     frames: u64,
     render_scale: f32,
+    fast: bool,
     cancel: Arc<AtomicU64>,
     epoch: u64,
     reply: async_channel::Sender<Result<ExportEstimate, String>>,
@@ -122,7 +124,7 @@ impl Viewer {
         size: Size,
         frames: u64,
     ) -> anyhow::Result<async_channel::Receiver<Result<ExportEstimate, String>>> {
-        self.estimate_studio_export_scaled(stamp, time, size, frames, 1.)
+        self.estimate_studio_export_scaled(stamp, time, size, frames, 1., false)
     }
     pub fn estimate_studio_export_scaled(
         &self,
@@ -131,6 +133,7 @@ impl Viewer {
         size: Size,
         frames: u64,
         render_scale: f32,
+        fast: bool,
     ) -> anyhow::Result<async_channel::Receiver<Result<ExportEstimate, String>>> {
         validate(size, frames).map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
@@ -156,6 +159,7 @@ impl Viewer {
                 && estimate.height == size.height
                 && estimate.frames == frames
                 && estimate.render_scale == render_scale
+                && estimate.fast == fast
             {
                 let cached = estimate.clone();
                 cancel(v, "export estimate superseded by cached result");
@@ -179,6 +183,7 @@ impl Viewer {
             size,
             frames,
             render_scale,
+            fast,
             reply,
             #[cfg(feature = "kernel")]
             calibration: None,
@@ -236,6 +241,40 @@ fn band(point: f64) -> Milliseconds {
         min: point * 0.85,
         max: point * 1.2,
     }
+}
+/// Milliseconds of a small frame that a large one does not take longer for, from
+/// fur, wax, rooms and glass at 480 and 1280 pixels across.
+#[cfg(feature = "kernel")]
+const ANY_SIZE_MS: f64 = 80.;
+/// Three frames timed as the export makes them, to its size and length.
+#[cfg(feature = "kernel")]
+fn project_frames(
+    min: u32,
+    max: u32,
+    timed: &[[f64; 2]],
+    area: f64,
+    pixels: f64,
+    frames: u64,
+) -> Result<RenderEstimate, String> {
+    let weighted = |k: usize| (timed[0][k] + 4. * timed[1][k] + timed[2][k]) / 6.;
+    let small = weighted(1);
+    let same = ANY_SIZE_MS.min(small / 2.);
+    let trace = same + (small - same) * area;
+    // Transport, composition and encode, as measured on a 1080p product.
+    let fixed = weighted(0) + pixels / 2_073_600. * 90.;
+    let point = trace + fixed;
+    if !point.is_finite() || point < 0. || frames == 0 {
+        return Err("invalid measured export timing".into());
+    }
+    Ok(RenderEstimate {
+        min_samples: min,
+        max_samples: max,
+        trace_ms: band(trace),
+        prepare_and_post_ms: fixed,
+        frame_ms: band(point),
+        total_ms: band(point * frames as f64),
+        ..Default::default()
+    })
 }
 /// The first, middle and last frame of the shot are measured.
 #[cfg(feature = "kernel")]
@@ -379,12 +418,16 @@ pub(crate) struct Calibration {
     target: Size,
     render_target: Size,
     render_scale: f32,
+    fast: bool,
     frames: u64,
     stage: usize,
     pair: Vec<Measurement>,
     probe: Option<Probe>,
     denoise_probe: Option<DenoiseProbe>,
     denoise_model: Option<DenoiseModel>,
+    /// Export frames timed so far, prepare and render, the first of them cold.
+    /// `None` where exports sample progressively.
+    timed: Option<Vec<[f64; 2]>>,
     sample_times: [i64; 3],
     warnings: Vec<String>,
 }
@@ -403,6 +446,7 @@ impl Calibration {
         size: Size,
         frames: u64,
         render_scale: f32,
+        fast: bool,
         definitions: pm_protocol::definitions::DefinitionSetSnapshot,
         fonts: Option<&pm_render::text::host::RenderFonts>,
         wake: std::sync::mpsc::SyncSender<()>,
@@ -464,10 +508,11 @@ impl Calibration {
             target: size,
             render_target,
             render_scale,
+            fast,
             frames,
             stage: 0,
-            pair: Vec::new(),probe:None,denoise_probe:None,denoise_model:None,sample_times,
-            warnings: vec!["The trace correction is fitted on product and hero; unseen scene classes remain extrapolations".into()],
+            pair: Vec::new(),probe:None,denoise_probe:None,denoise_model:None,timed:Some(vec![]),sample_times,
+            warnings: vec![],
         })
     }
     /// Exactly one bounded render; the main loop services input before the next.
@@ -525,8 +570,11 @@ impl Calibration {
             extract::{FinalQuality, SceneSource},
             service::{Denoise, Tier},
         };
-        struct Policy<'a>(&'a studio::DocumentSource, FinalQuality);
+        struct Policy<'a>(&'a studio::DocumentSource, FinalQuality, bool);
         impl SceneSource for Policy<'_> {
+            fn is_video_sequence(&self) -> bool {
+                self.2
+            }
             fn scene(&self, r: &studio::SceneRequest) -> Result<studio::SceneInput, String> {
                 self.0.scene(r)
             }
@@ -549,8 +597,8 @@ impl Calibration {
                 Ok(Some(self.1))
             }
         }
-        let q = pm_scene3d::quality::standard();
-        if self.denoise_model.is_none() {
+        let q = if self.fast { pm_scene3d::quality::fast() } else { pm_scene3d::quality::standard() };
+        if self.timed.is_none() && self.denoise_model.is_none() {
             let probe = self
                 .denoise_probe
                 .get_or_insert_with(|| DenoiseProbe::new(true));
@@ -585,6 +633,7 @@ impl Calibration {
                 half_resolution_guides: true,
                 custom: false,
             },
+            self.frames > 1,
         );
         if self.probe.is_none() {
             self.request.ticks = self.sample_times[self.stage];
@@ -603,6 +652,31 @@ impl Calibration {
             }
             if !self.source.splat_layers(&self.request)?.is_empty() {
                 return Err("Gaussian splat export estimates are not available".into());
+            }
+            let area = self.request_area();
+            if let Some(timed) = &mut self.timed {
+                let service = self.service.as_mut().unwrap();
+                let frame = service.time_export_frame(&policy, self.request.clone(), spp)?;
+                let Some(frame) = frame else {
+                    self.timed = None;
+                    self.stage = 0;
+                    self.warnings.push("The trace correction is fitted on product and hero; unseen scene classes remain extrapolations".into());
+                    return Ok(None);
+                };
+                timed.push(frame);
+                self.stage = timed.len() - 1;
+                if timed.len() <= STAGES {
+                    return Ok(None);
+                }
+                let render = project_frames(
+                    q["minSamples"].as_u64().unwrap() as u32,
+                    spp,
+                    &timed[1..],
+                    area,
+                    self.render_target.width as f64 * self.render_target.height as f64,
+                    self.frames,
+                )?;
+                return Ok(Some(self.estimate(render)));
             }
             if self.stage == 0 {
                 self.service.as_mut().unwrap().reset_caustic_map();
@@ -631,7 +705,7 @@ impl Calibration {
         }
         let render = {
             let pixels = self.render_target.width as f64 * self.render_target.height as f64;
-            let area = pixels / (self.request.width as f64 * self.request.height as f64);
+            let area = self.request_area();
             project(
                 q["minSamples"].as_u64().unwrap() as u32,
                 spp,
@@ -642,13 +716,23 @@ impl Calibration {
                 self.frames,
             )?
         };
-        Ok(Some(ExportEstimate {
+        Ok(Some(self.estimate(render)))
+    }
+    /// How many times the pixels of a measured frame the export's have.
+    fn request_area(&self) -> f64 {
+        let pixels = |w: u32, h: u32| f64::from(w) * f64::from(h);
+        pixels(self.render_target.width, self.render_target.height)
+            / pixels(self.request.width, self.request.height)
+    }
+    fn estimate(&self, render: RenderEstimate) -> ExportEstimate {
+        ExportEstimate {
             composition: self.request.composition.clone(),
             revision: self.request.revision,
             ticks: self.sample_times[0],
             width: self.target.width,
             height: self.target.height,
             render_scale: self.render_scale,
+            fast: self.fast,
             render_width: self.render_target.width,
             render_height: self.render_target.height,
             frames: self.frames,
@@ -663,7 +747,7 @@ impl Calibration {
                 "animation variation between the first/middle/last sampled frames".into(),
                 "additional motion-blur shutter samples".into(),
             ],
-        }))
+        }
     }
 }
 pub(crate) fn cancel(view: &mut crate::View, reason: &str) {
@@ -741,6 +825,7 @@ pub(crate) fn run_one(engine: &mut render::Engine, shared: &Arc<Shared>) {
                         p.size,
                         p.frames,
                         p.render_scale,
+                        p.fast,
                         shared.wake.clone(),
                     )
                     .map_err(|e| e.to_string())?,
@@ -804,6 +889,19 @@ mod tests {
         assert!(validate(Size::new(1920, 1080), 0).is_err());
         let band = band(1000.);
         assert_eq!((band.min, band.max), (850., 1200.));
+    }
+    #[cfg(feature = "kernel")]
+    #[test]
+    fn timed_frames_grow_with_the_picture_and_the_middle_counts_most() {
+        let timed = [[2., 100.], [2., 200.], [2., 300.]];
+        let at = |area: f64| project_frames(8, 128, &timed, area, 0., 10).unwrap();
+        // As large as what was timed: as long.
+        assert!((at(1.).frame_ms.min - 202. * 0.85).abs() < 1e-9);
+        assert!((at(1.).total_ms.max - 202. * 1.2 * 10.).abs() < 1e-6);
+        // Four times the pixels: longer, though not quite four times.
+        let four = at(4.).trace_ms.max / at(1.).trace_ms.max;
+        assert!((2. ..4.).contains(&four), "{four}");
+        assert!(project_frames(8, 128, &[[f64::NAN; 2]; 3], 1., 0., 10).is_err());
     }
     #[cfg(feature = "kernel")]
     #[test]
@@ -937,6 +1035,7 @@ mod tests {
             width: 64,
             height: 64,
             render_scale: 1.,
+            fast: false,
             render_width: 64,
             render_height: 64,
             frames: 1,

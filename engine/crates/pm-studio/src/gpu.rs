@@ -2585,6 +2585,9 @@ pub struct Renderer {
     pub refine: bool,
     /// Total sample budget for fine detail, including the first pass.
     pub detail_samples: u32,
+    /// Give a noisy frame only a few more rays, and fine detail none. Outlines
+    /// still get theirs. Several times faster, and leaves the denoiser more to do.
+    pub quick: bool,
     /// The next native trace leaves each pixel's uncertainty in the film.
     note_doubt: bool,
     /// The moment being traced and how many the frame's exposure has. See
@@ -3021,6 +3024,7 @@ impl Renderer {
             instant_cycles: false,
             refine: std::env::var_os("STUDIO_NO_REFINE").is_none(),
             detail_samples: 128,
+            quick: false,
             note_doubt: false,
             moment: None,
             #[cfg(all(feature="oidn",target_os="macos"))]

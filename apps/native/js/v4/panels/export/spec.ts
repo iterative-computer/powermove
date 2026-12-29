@@ -209,6 +209,10 @@ export const rows = {
   quality: ["Quality", "Video bitrate used for video exports."],
   mblur: ["Motion Blur", "Render motion blur for moving layers."],
   studioTime: ["Render Time", "Measured on this Mac for this scene and size."],
+  studioFast: [
+    "Fast 3D Render",
+    "Two to four times faster, for a quick look. Fine texture is softer and dim rooms can look grainy. Full quality is always the default.",
+  ],
   studioReducedSize: [
     "Render at 75% Size",
     "Faster, slightly softer. Full size is always the default.",

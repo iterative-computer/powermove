@@ -96,13 +96,20 @@ pub fn studio_estimate(
         summary["studioQuality"] = crate::data::wire(&quality.to_value());
     }
     let comp = summary;
-    let policy = pm_panel_studio3d::properties::export_quality(&comp)?;
+    let mut policy = pm_panel_studio3d::properties::export_quality(&comp)?;
+    if fast(options) {
+        policy = pm_scene3d::quality::fast();
+    }
     let scale=if options.opaque.get("studioReducedSize").and_then(Value::as_bool)==Some(true){0.75}else{1.};
     let per = pm_panel_studio3d::properties::estimate_seconds_per_frame(&policy, width*scale, height*scale);
     Some(format!(
         "{ESTIMATE}{}",
         pm_panel_studio3d::properties::about(per * frames as f64)
     ))
+}
+/// Whether these options ask for the Fast 3D render.
+pub(crate) fn fast(options: &pm_promedia::export_panel::Options) -> bool {
+    options.opaque.get("studioFast").and_then(Value::as_bool) == Some(true)
 }
 /// The measured Studio estimate (the viewer's `studioExportEstimate`) for
 /// this export, in the sheet's words: "3D render: about 2–3 min" when it's
@@ -115,6 +122,7 @@ pub fn measured_estimate_scaled(
     height: u32,
     frames: u64,
     render_scale:f64,
+    fast: bool,
 ) -> Option<String> {
     match state["status"].as_str()? {
         "queued" | "measuring" => Some(format!("{ESTIMATE}measuring…")),
@@ -125,6 +133,7 @@ pub fn measured_estimate_scaled(
                 || e["height"].as_u64() != Some(height as u64)
                 || e["frames"].as_u64() != Some(frames)
                 || (e["renderScale"].as_f64().unwrap_or(1.)-render_scale).abs()>1e-6
+                || e["fast"].as_bool().unwrap_or(false) != fast
             {
                 return Some(format!("{ESTIMATE}measuring…"));
             }
@@ -1349,7 +1358,7 @@ mod estimate_tests {
     #[test]
     fn the_sheet_says_measuring_then_the_measured_range() {
         let say = |s: &serde_json::Value, w| {
-            measured_estimate_scaled(s, w, 1080, 120, 1.)
+            measured_estimate_scaled(s, w, 1080, 120, 1., false)
         };
         assert_eq!(say(&json!({"status":"queued"}), 1920).unwrap(), "3D render: measuring…");
         assert_eq!(say(&json!({"status":"measuring","completed":3,"total":8}), 1920).unwrap(), "3D render: measuring…");
@@ -1370,11 +1379,17 @@ mod scale_estimate_tests {
     fn changing_scale_invalidates_the_previous_estimate() {
         let mut state=serde_json::json!({"status":"ready","estimate":{"width":1920,"height":1080,"frames":30,
             "renderScale":0.75,"render":{"totalMs":{"min":30000,"max":32000}}}});
-        let say=|s:&serde_json::Value,scale|super::measured_estimate_scaled(s,1920,1080,30,scale).unwrap();
+        let say=|s:&serde_json::Value,scale|super::measured_estimate_scaled(s,1920,1080,30,scale,false).unwrap();
         assert!(say(&state,0.75).contains("about"));
         assert!(say(&state,1.).contains("measuring"));
         state["estimate"].as_object_mut().unwrap().remove("renderScale");
         assert!(say(&state,1.).contains("about"));
         assert!(say(&state,0.75).contains("measuring"));
+        // So does turning Fast on.
+        let fast=|s:&serde_json::Value|super::measured_estimate_scaled(s,1920,1080,30,1.,true).unwrap();
+        assert!(fast(&state).contains("measuring"));
+        state["estimate"]["fast"]=true.into();
+        assert!(fast(&state).contains("about"));
+        assert!(say(&state,1.).contains("measuring"));
     }
 }

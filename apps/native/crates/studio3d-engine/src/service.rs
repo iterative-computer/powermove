@@ -75,7 +75,9 @@ fn frame_salt(salt: u32, ticks: i64) -> u32 {
 fn configure_native(r: &mut Renderer, q: &crate::extract::FinalQuality, caustics: bool, video: bool, salt: u32) {
     r.live = false;
     r.sampling_policy = q.sampling;
-    r.detail_samples = q.max_samples;
+    r.quick = q.quick();
+    // Its few samples say how little to trace, not how finely to look at outlines.
+    r.detail_samples = if q.quick() { 128 } else { q.max_samples };
     r.caustics_enabled = caustics;
     r.set_precomputed_caustics(caustics);
     // Tells a video's frames, which measure where to aim at glowing meshes.

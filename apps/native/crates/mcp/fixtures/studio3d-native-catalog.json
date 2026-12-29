@@ -475,6 +475,10 @@
               }
             }
           },
+          "studioFast": {
+            "type": "boolean",
+            "description": "Render this export's 3D in a fraction of the time, for a look at the motion: fine texture comes out softer and dim rooms grainy. Default false: full quality. Not with studioQuality."
+          },
           "studioRenderScale": {
             "type": "number",
             "exclusiveMinimum": 0,

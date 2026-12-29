@@ -43,6 +43,9 @@ export type Options = {
   /** Render 3D at 75% of the output size and scale up: faster, slightly
    * softer. Never automatic; absent means full size. */
   studioReducedSize?: boolean;
+  /** Render 3D with fewer rays: a fraction of the time, softer in fine
+   * texture and grainy in dim rooms. Never automatic; absent means full quality. */
+  studioFast?: boolean;
   /** The label of an SDR ProRes or MP4. Absent from options saved before
    * it existed: read as the QuickTime label. */
   colorTag: ColorTag;
@@ -172,6 +175,7 @@ function validOptions(x: unknown): x is Options {
     (x.useProxies === undefined || typeof x.useProxies === "boolean") &&
     (x.studioReducedSize === undefined ||
       typeof x.studioReducedSize === "boolean") &&
+    (x.studioFast === undefined || typeof x.studioFast === "boolean") &&
     (x.profile === undefined || profiles.some((p) => p.v === x.profile)) &&
     (x.codec === undefined || codecs.some((c) => c.v === x.codec)) &&
     (x.depth === undefined || x.depth === 8 || x.depth === 16) &&

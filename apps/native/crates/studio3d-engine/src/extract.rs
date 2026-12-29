@@ -92,6 +92,12 @@ impl FinalQuality {
         !self.half_resolution_guides
     }
 
+    /// The Fast export quality: a preset with fewer samples than any scene needs
+    /// to come out clean everywhere. Own numbers, however low, are kept as given.
+    pub fn quick(&self) -> bool {
+        !self.custom && self.max_samples < 16
+    }
+
     /// Authored custom quality or explicit high-sample / zero-threshold policy
     /// that must never downgrade to fixed-budget MetalFX or fast-adaptive shortcuts.
     pub fn strict_custom(&self) -> bool {

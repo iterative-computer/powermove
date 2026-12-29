@@ -222,6 +222,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
       | "alpha"
       | "captionsBurn"
       | "useProxies"
+      | "studioFast"
       | "studioReducedSize"
       | "dolbyVision",
   ) => (
@@ -745,6 +746,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                     </text>
                   </FormRow>
                 ) : null}
+                {p.studio && o.format !== "json" ? toggle("studioFast") : null}
                 {p.studio && o.format !== "json"
                   ? toggle("studioReducedSize")
                   : null}
