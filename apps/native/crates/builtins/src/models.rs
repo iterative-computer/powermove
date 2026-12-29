@@ -353,11 +353,7 @@ impl Backend {
             self.native.properties.transitions = registered_transitions(&state);
             self.native.transition_registry = Some(state.registries.clone());
         }
-        if self.native.properties.originals != self.native.originals {
-            self.native.properties.replace_originals(&self.native.originals);
-            self.native.properties.part_profile = self.native.agent_link.environment()
-                .map(|env| env.profile).filter(|p| !p.as_os_str().is_empty());
-        }
+        self.follow_originals();
         let started = std::time::Instant::now();
         self.ensure_model()?;
         let model = self.model.as_mut().ok_or("No open project")?;
@@ -2031,20 +2027,34 @@ impl Backend {
             return Ok(Value::Array(rows));
         }
         if args["type"] == "columnsMenu" {
-            let shown: Vec<&str> = args["columns"].as_array().into_iter().flatten()
-                .filter_map(Value::as_str).collect();
-            let mut rows: Vec<Value> = TIMELINE_COLUMNS.iter().map(|(id, label)| {
-                let on = shown.contains(id);
-                // Turned on, a column takes its usual place among the others.
-                let columns: Vec<&str> = TIMELINE_COLUMNS.iter().map(|(c, _)| *c)
-                    .filter(|c| if c == id { !on } else { shown.contains(c) }).collect();
-                json!({"id": id, "label": label, "checked": on,
-                    "intent": {"type": "columns", "columns": columns}})
-            }).collect();
+            let mut rows = column_rows(args);
             rows.push(Value::Null);
             rows.push(json!({"id": "default", "label": "Default Columns",
                 "intent": {"type": "columns", "columns": null}}));
             return Ok(Value::Array(rows));
+        }
+        if args["type"] == "optionsMenu" {
+            use pm_panel_timeline::{GraphDisplay, TimelineMode};
+            self.native.ensure_timeline()?;
+            let model = &self.native.timeline.as_ref().ok_or("Timeline closed")?.model;
+            let layers = model.mode == TimelineMode::Layers;
+            let graph = model.graph_display != GraphDisplay::DopeSheet;
+            return Ok(json!([
+                {"id": "layers", "label": "Layers", "checked": layers,
+                    "intent": {"type": "mode", "mode": "Layers"}},
+                {"id": "tracks", "label": "Tracks", "checked": !layers,
+                    "intent": {"type": "mode", "mode": "Tracks"}},
+                null,
+                {"id": "columns", "label": "Columns", "children": column_rows(args)},
+                {"id": "graph", "label": "Graph Editor", "checked": graph, "command": "graph",
+                    "intent": {"type": "graph", "shown": !graph}},
+                null,
+                {"id": "snap", "label": "Snap to Keyframes", "checked": !model.track_snap_disabled,
+                    "intent": {"type": "snap"}},
+                null,
+                {"id": "reset", "label": "Reset Timeline Layout",
+                    "intent": {"type": "columns", "columns": null}},
+            ]));
         }
         if args["type"] == "tabContext" {
             let id = args["id"].as_str().ok_or("composition id")?;
@@ -2586,6 +2596,7 @@ impl Backend {
             "profile.set" => Ok(json!({"stateRevision":self.kernel.state().revision})),
             "panel.settings" => self.settings_snapshot(),
             "panel.easing" => self.easing_state(),
+            "panel.outliner" => self.outliner_state(),
             "panel.inspector" | "panel.binding" => self.inspector_snapshot(),
             "viewer.chrome.drive" => self.viewer_snapshot(),
             "panel.project" => {
@@ -2599,6 +2610,25 @@ impl Backend {
             }
             _ => self.projection(),
         }
+    }
+    fn follow_originals(&mut self) {
+        if self.native.properties.originals != self.native.originals {
+            self.native.properties.replace_originals(&self.native.originals);
+            self.native.properties.part_profile = self.native.agent_link.environment()
+                .map(|env| env.profile).filter(|p| !p.as_os_str().is_empty());
+        }
+    }
+    /// The Outliner's view: the open composition's 3D scene as a tree.
+    pub(crate) fn outliner_state(&mut self) -> Result<Value, String> {
+        if self.published().is_none() {
+            return Ok(json!({"open":false,"rows":[],"part":null}));
+        }
+        self.sync()?;
+        self.follow_originals();
+        let time = self.time();
+        self.ensure_model()?;
+        let model = self.model.as_mut().ok_or("No open project")?;
+        self.native.properties.scene_tree(model, time)
     }
     /// The Easing panel's view: how many keyframes are selected (what its
     /// actions change) and the kernel preset curves it offers.
@@ -2924,6 +2954,12 @@ impl Backend {
             }
             "panel.timeline" => {
                 return self.timeline_intent(args);
+            }
+            "panel.outliner" => {
+                self.ensure_model()?;
+                let model = self.model.as_ref().ok_or("No open project")?;
+                return self.native.properties.scene_intent(model, self.caller, args, time)
+                    .map(NativeCommand::Kernel);
             }
             "panel.easing" => return self.easing_intent(args).map(NativeCommand::Kernel),
             "panel.timeline.menu" => self.timeline_menu(args)?,
@@ -3776,6 +3812,21 @@ const TIMELINE_COLUMNS: [(&str, &str); 14] = [
     ("threeD", "3D Layer"), ("blendMode", "Blending Mode"), ("matte", "Track Matte"),
     ("parent", "Parent"), ("inOut", "In and Out"), ("duration", "Duration"),
 ];
+
+/// A menu's row per column a layer can show, checked while it does
+/// (`args.columns`).
+fn column_rows(args: &Value) -> Vec<Value> {
+    let shown: Vec<&str> = args["columns"].as_array().into_iter().flatten()
+        .filter_map(Value::as_str).collect();
+    TIMELINE_COLUMNS.iter().map(|(id, label)| {
+        let on = shown.contains(id);
+        // Turned on, a column takes its usual place among the others.
+        let columns: Vec<&str> = TIMELINE_COLUMNS.iter().map(|(c, _)| *c)
+            .filter(|c| if c == id { !on } else { shown.contains(c) }).collect();
+        json!({"id": id, "label": label, "checked": on,
+            "intent": {"type": "columns", "columns": columns}})
+    }).collect()
+}
 
 /// `workspace.chrome.timeline.showLayerNumbers` (v1–3 and v4
 /// `timeline.chrome`): the timeline's layer numbers stand in its rows only

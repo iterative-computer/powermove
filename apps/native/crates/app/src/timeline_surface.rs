@@ -3503,11 +3503,12 @@ impl TimelineSurface {
             }
         }
     }
-    /// The work-area handle under a point of the ruler (panel space): its
-    /// grab zone is `WORK_HANDLE_REACH` either side of the edge, the ruler's
-    /// full height; when both edges are that close, the nearer one (v1's
-    /// workAreaHit).
+    /// Leave the time labels and ticks available for scrubbing below the
+    /// compact work-area brackets. The closer handle wins.
     fn work_handle_at(&self, x: f64, y: f64) -> Option<Spec> {
+        if self.tokens.compact_timeline_ruler() && y > WORK_BAR_STRIP {
+            return None;
+        }
         let frame = self.frame.as_ref()?;
         if y < 0. || y >= self.tokens.metrics.ruler as f64 || x < self.view.layer_column {
             return None;
@@ -4353,10 +4354,7 @@ impl TimelineSurface {
                 vec![pressed.clone()]
             };
         let multi = initial_ids.len() > 1;
-        let mut patch = TimelineModel::switch_patch(switch, target);
-        if switch == pm_panel_timeline::LayerSwitch::MotionBlur {
-            patch.time = self.delegate.time(cx);
-        }
+        let patch = TimelineModel::switch_patch_at(switch, target, self.delegate.time(cx));
         let mut applied = BTreeSet::new();
         applied.insert(layer.clone());
         applied.insert(pressed.clone());
@@ -4890,10 +4888,7 @@ impl TimelineSurface {
                         }
                     }
                 }
-                let mut patch = TimelineModel::switch_patch(switch, target);
-                if switch == pm_panel_timeline::LayerSwitch::MotionBlur {
-                    patch.time = self.delegate.time(cx);
-                }
+                let patch = TimelineModel::switch_patch_at(switch, target, self.delegate.time(cx));
                 let mut commands = Vec::new();
                 for id in swept {
                     if self.model.switch_eligible(&id, switch)
@@ -8199,10 +8194,10 @@ impl Render for TimelineSurface {
         let rows_ruler = ruler;
         let layout_bar = Self::bar_of(self.body, &self.tokens, self.dock(), self.show_footer, self.header_band);
         {
-            // The layer names stop above the change bar's band, as the rows do.
-            let docked = (layout_bar - ruler).max(0.);
+            // Share the complete measured inset, including a visible footer
+            // or docked change bar. A hidden footer consumes no rows.
             let outline = self.outline.clone();
-            cx.defer(move |cx| outline.set_dock(docked, cx));
+            cx.defer(move |cx| outline.set_dock(layout_bar, cx));
         }
         let fixed_tokens = self.tokens.clone();
         let fixed_controls = self.controls.clone();
@@ -10996,6 +10991,30 @@ fn paint_with_controls(
                 None => diamond(area, color, window),
             }
         }
+        // An eased key: two triangles meeting at its middle.
+        "hourglass" => {
+            let glass = |area: Bounds<Pixels>, ink: Rgba, window: &mut Window| {
+                let (l, r) = (area.origin.x + area.size.width * 0.06, area.right() - area.size.width * 0.06);
+                let waist = area.size.width * 0.1;
+                let c = area.center();
+                let mut path = PathBuilder::fill();
+                path.move_to(point(l, area.origin.y));
+                path.line_to(point(r, area.origin.y));
+                path.line_to(point(c.x + waist, c.y));
+                path.line_to(point(r, area.bottom()));
+                path.line_to(point(l, area.bottom()));
+                path.line_to(point(c.x - waist, c.y));
+                path.close();
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, ink);
+                }
+            };
+            if let Some(keyline) = op.detail["keyline"].as_u64() {
+                let w = px(op.detail["keylineWidth"].as_f64().unwrap_or(1.) as f32);
+                glass(area.dilate(w), rgb(keyline as u32), window);
+            }
+            glass(area, color, window);
+        }
         // Snap guide pin with a flat top and pointed foot.
         "snap-pin" => {
             let (l, r) = (area.origin.x, area.origin.x + area.size.width);
@@ -11271,6 +11290,29 @@ fn paint_with_controls(
                 };
                 let lane_h = (floor - inner_top) / peaks.len().max(1) as f32;
                 let mask = window.content_mask().bounds;
+                let bars = d["bars"] == true;
+                // The bars begin where the clip's name ends.
+                let named = d["nameX"].as_f64().filter(|_| bars).map_or(f32::MIN, |x| {
+                    let name = op.text.clone().unwrap_or_default();
+                    let run = TextRun {
+                        len: name.len(),
+                        font: Font {
+                            family: pm_design::TEXT_FONT.into(),
+                            weight: FontWeight(t.strip_name_weight() as f32),
+                            ..window.text_style().font()
+                        },
+                        color: rgb_to_hsla(color),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                        letter_spacing: None,
+                    };
+                    let width = window
+                        .text_system()
+                        .shape_line(name.into(), px(t.typography.body), &[run])
+                        .width;
+                    f32::from(origin.x) + x as f32 + f32::from(width).min(b.width as f32 * 0.4) + 12.
+                });
                 let first = (((f32::from(mask.left()) - x0) * per).floor().max(0.) as usize)
                     .saturating_sub(1);
                 let last = (((f32::from(mask.right()) - x0) * per).ceil().max(0.) as usize) + 2;
@@ -11279,6 +11321,13 @@ fn paint_with_controls(
                     let lane_floor = inner_top + (lane + 1) as f32 * lane_h;
                     let end_at = last.min(values.len());
                     if first >= end_at {
+                        continue;
+                    }
+                    if bars {
+                        let area = (lane_floor - lane_h, lane_floor);
+                        if let Some(path) = wave_bars(values, first, end_at, x0, per, named, area, &inside) {
+                            window.paint_path(path, shade(tone, strength));
+                        }
                         continue;
                     }
                     let values = &values[first..end_at];
@@ -11412,6 +11461,9 @@ fn paint_with_controls(
             };
             if let Some(weight) = op.detail["weight"].as_f64() {
                 font.weight = FontWeight(weight as f32);
+            }
+            if op.detail["mono"] == true {
+                font.family = pm_design::VALUE_FONT.into();
             }
             let text_color = if !controls.is_empty()
                 && (op.id.starts_with("clip-content:") || op.id.starts_with("clip-negative:"))
@@ -12147,6 +12199,47 @@ mod wave_cache_tests {
         timeline_closed();
         WAVE_CACHE.with(|c| assert_eq!((c.borrow().entries.len(), c.borrow().bytes), (0, 0)));
     }
+}
+
+/// Bars two points apart, as tall either side of the lane's middle: a bar is
+/// the loudest of the columns it stands for.
+#[allow(clippy::too_many_arguments)]
+fn wave_bars(
+    values: &[f32],
+    first: usize,
+    end: usize,
+    x0: f32,
+    per: f32,
+    from: f32,
+    (top, floor): (f32, f32),
+    inside: &dyn Fn(f32) -> (f32, f32),
+) -> Option<Path<Pixels>> {
+    const PITCH: f32 = 3.;
+    const WIDTH: f32 = 1.6;
+    let step = ((PITCH * per).round() as usize).max(1);
+    let middle = (top + floor) / 2.;
+    let reach = ((floor - top) / 2. - 3.).max(1.);
+    let fill = (point(0., 1.), point(0., 1.), point(0., 1.));
+    let mut path = Path::new(point(px(x0), px(middle)));
+    let mut at = first - first % step;
+    while at < end {
+        let x = x0 + at as f32 / per;
+        let loud = values[at..(at + step).min(end)].iter().copied().fold(0., f32::max);
+        at += step;
+        let (ceiling, ground) = inside(x);
+        if x < from || ground <= ceiling {
+            continue;
+        }
+        let half = (loud.clamp(0., 1.) * reach).max(0.75);
+        let (a, b) = ((middle - half).max(ceiling), (middle + half).min(ground));
+        if a >= b {
+            continue;
+        }
+        let corner = |x: f32, y: f32| point(px(x), px(y));
+        path.push_triangle((corner(x, a), corner(x, b), corner(x + WIDTH, a)), fill);
+        path.push_triangle((corner(x + WIDTH, a), corner(x, b), corner(x + WIDTH, b)), fill);
+    }
+    (!path.vertices.is_empty()).then_some(path)
 }
 
 /// Fill between the rounded strip floor and the softened heights. The

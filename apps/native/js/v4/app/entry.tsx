@@ -85,6 +85,7 @@ import { mount as panelHeader } from "../panels/panel-header/mount";
 import { mount as statusBar } from "../panels/status-bar/mount";
 import { mount as toolbar } from "../panels/toolbar/mount";
 import { mount as easing } from "../panels/easing/mount";
+import { mount as outliner } from "../panels/outliner/mount";
 declare const runtime: { engine(operation: string, input?: Json): Json };
 const native = (operation: string, input: unknown = null): any =>
   runtime.engine(operation, input as Json);
@@ -145,6 +146,7 @@ const MOUNTS: Record<string, Mount> = {
   export: exportPanel,
   color,
   easing,
+  outliner,
   "status-bar": statusBar,
   "panel-header": panelHeader,
 };

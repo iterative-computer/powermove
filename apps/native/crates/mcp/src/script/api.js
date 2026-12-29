@@ -459,7 +459,7 @@
   const control = (op, args = {}) => JSON.parse(raw("script.control", JSON.stringify({ op, args })));
   // Built-ins that ship their source as an extension (fork_builtin_extension).
   // Settings ships source too but is reserved for Powermove.
-  const UI_FORKS = ["timeline", "inspector", "layer-effects", "viewer", "assets", "fxbrowser", "color", "easing", "agent", "export", "toolbar", "status-bar"];
+  const UI_FORKS = ["timeline", "inspector", "layer-effects", "viewer", "assets", "fxbrowser", "color", "easing", "outliner", "agent", "export", "toolbar", "status-bar"];
   // Native panels with no shipped extension source (pm_shell::layout::PANELS less the forkable ones).
   const UI_NATIVE = ["gradient-controls", "takes", "shader", "perf", "notes", "scopes", "mixer", "captions", "transcript", "workspaces"];
   // The v4 extension API (api/v4/builtin.ts) that reaches each surface without forking it.
@@ -472,6 +472,7 @@
     fxbrowser: "effects.register, transitions.register, slots effects.top|bottom, menus effects:context",
     color: "slots color.top|bottom",
     easing: "slots easing.top|bottom",
+    outliner: "slots outliner.top|bottom",
     agent: "slots agent.toolbar|top|bottom",
     export: "slots export.top|bottom",
     workspace: "workspace.openPanel|closePanel|focusPanel|setLayout in an extension; or pm.ui.place",

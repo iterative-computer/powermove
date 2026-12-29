@@ -71,7 +71,7 @@ impl Look {
     /// This look with per-panel token values for dark and light.
     pub fn with_scoped(mut self, dark: Scoped, light: Scoped) -> Result<Self, PatchError> {
         for (scheme, scoped) in [(Scheme::Dark, &dark), (Scheme::Light, &light)] {
-            self.base(scheme, Accessibility::default())
+            self.patched(Tokens::editor(scheme, Accessibility::default()))
                 .with_scoped(Arc::new(scoped.clone()))?;
         }
         self.scoped = [Arc::new(dark), Arc::new(light)];
@@ -120,10 +120,10 @@ impl Look {
         look.with_scoped(surface("dark"), surface("light"))
             .map_err(|e| e.0)
     }
-    /// Tokens for `scheme` with the patch applied, before scoped values and
-    /// recipes.
-    fn base(&self, scheme: Scheme, accessibility: Accessibility) -> Tokens {
-        let mut t = Tokens::new(scheme, accessibility);
+    /// `t` with this look's patch for its scheme applied, before scoped
+    /// values and recipes.
+    fn patched(&self, mut t: Tokens) -> Tokens {
+        let scheme = t.scheme;
         // `new` validated the patch; a failure would leave `t` untouched.
         let _ = t.apply_patch(
             self.patches[index(scheme)]
@@ -135,7 +135,15 @@ impl Look {
     /// Tokens for `scheme` in this look: its patch, its scoped values, then
     /// its recipes (their token paints resolve against the patched values).
     pub fn tokens(&self, scheme: Scheme, accessibility: Accessibility) -> Tokens {
-        let mut t = self.base(scheme, accessibility);
+        self.over(Tokens::new(scheme, accessibility))
+    }
+    /// The same look over the editing workspace's own tokens.
+    pub fn editor_tokens(&self, scheme: Scheme, accessibility: Accessibility) -> Tokens {
+        self.over(Tokens::editor(scheme, accessibility))
+    }
+    fn over(&self, base: Tokens) -> Tokens {
+        let scheme = base.scheme;
+        let mut t = self.patched(base);
         let scoped = &self.scoped[index(scheme)];
         if !scoped.is_empty() {
             // `with_scoped` validated the values.
@@ -247,7 +255,7 @@ pub fn tokens_for_override(
     accessibility: Accessibility,
 ) -> Tokens {
     let scheme = override_state.effective_scheme(fallback);
-    let mut t = look.tokens(scheme, accessibility);
+    let mut t = look.editor_tokens(scheme, accessibility);
     if let Ok(patch) = override_state.to_patch(scheme)
         && !patch.is_empty()
     {
@@ -265,7 +273,7 @@ pub fn effective_tokens_for_look(
     accessibility: Accessibility,
 ) -> Tokens {
     let scheme = current_override().effective_scheme(fallback);
-    apply_runtime_override(look.tokens(scheme, accessibility), scheme)
+    apply_runtime_override(look.editor_tokens(scheme, accessibility), scheme)
 }
 
 /// The current tokens as the theme pipeline's `environment.nativeTokens`
@@ -277,8 +285,20 @@ pub fn native_tokens(t: &Tokens) -> serde_json::Map<String, serde_json::Value> {
         .collect()
 }
 
-/// Tokens for a window that is not an editor (or an editor before its own
-/// look resolves): the look an editor applied last, plus any runtime override.
+/// What Home, the Store, sheets and other windows opened from an editor draw
+/// with: its appearance and settings, without the editor's own tokens.
+pub fn window_tokens(editor: &Tokens) -> Tokens {
+    tokens(editor.scheme, editor.accessibility)
+}
+
+/// Editor tokens in the look an editor applied last.
+pub fn editor_tokens(scheme: Scheme, accessibility: Accessibility) -> Tokens {
+    let t = APP.with(|a| a.borrow().editor_tokens(scheme, accessibility));
+    apply_runtime_override(t, scheme)
+}
+
+/// Tokens for a window that is not an editor: the look an editor applied
+/// last, plus any runtime override.
 pub fn tokens(scheme: Scheme, accessibility: Accessibility) -> Tokens {
     let t = APP.with(|a| a.borrow().tokens(scheme, accessibility));
     apply_runtime_override(t, scheme)

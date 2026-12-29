@@ -1672,12 +1672,12 @@ mod gesture_tests {
     fn the_meter_is_never_drawn_over_the_heads_controls(cx: &mut TestAppContext) {
         use crate::v4_view_tests::bounds;
         let mut s = stage_audio(cx);
-        let snap = bounds(&mut s.vcx, "timeline:snap");
+        let options = bounds(&mut s.vcx, "timeline:options");
         let over = |s: &crate::timeline_tests::Stage, area| {
             s.view.read_with(&s.vcx, |view, _| view.head_control_over(area))
         };
-        assert!(over(&s, snap), "the magnet's own place is taken");
-        assert!(!over(&s, snap - point(px(4000.), px(0.))));
+        assert!(over(&s, options), "the options button's own place is taken");
+        assert!(!over(&s, options - point(px(4000.), px(0.))));
         let meters = |s: &mut crate::timeline_tests::Stage| {
             s.surface.update(&mut s.vcx, |surface, cx| {
                 let mut frame = AudioFrame {

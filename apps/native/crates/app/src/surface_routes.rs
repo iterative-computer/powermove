@@ -666,7 +666,7 @@ impl Controller {
                 }
             });
         });
-        let tokens = self.host.borrow().tokens.clone();
+        let tokens = pm_shell::theme::window_tokens(&self.host.borrow().tokens);
         let (port, rx) = match ProjectLibrary::port(self.kernel.clone(), self.profile.clone()) {
             Ok(port) => port,
             Err(error) => {
@@ -1009,7 +1009,7 @@ impl Controller {
                 .ok()
             }),
         });
-        let tokens = self.host.borrow().tokens.clone();
+        let tokens = pm_shell::theme::window_tokens(&self.host.borrow().tokens);
         library.update(cx, |v, cx| {
             v.active = active;
             v.set_tokens(tokens, cx);
@@ -1152,7 +1152,7 @@ impl Controller {
             settings,
             0,
         );
-        let tokens = self.host.borrow().tokens.clone();
+        let tokens = pm_shell::theme::window_tokens(&self.host.borrow().tokens);
         let (muted, warning) = (tokens.colors.muted, tokens.colors.warning);
         let open = OpenSheet::present(
             from_surface(&surface, &tokens),

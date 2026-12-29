@@ -212,6 +212,9 @@ pub struct Controller {
     pub font_broker: Option<pm_text::host::FontBroker>,
     /// Per-composition navigation view, scoped to the live document identity.
     composition_views: std::collections::BTreeMap<(u64, String), CompositionView>,
+    /// The document whose open composition the window last heard of, and
+    /// whether that has a 3D scene.
+    scene_told: Option<(u64, bool)>,
     pub kernel: KernelHandle,
     pub engine: Arc<EngineService>,
     /// The viewer a drag's publications reach from the kernel's event
@@ -321,6 +324,8 @@ pub struct Controller {
     pub workspaces_status: String,
     /// The layer a generated select's open menu edits, bound when it opened.
     pub(crate) generated_menu_layer: Option<String>,
+    /// The pointer on a generated slider's well.
+    pub(crate) generated_slide: Option<crate::generated_panel::Slide>,
     pub(crate) agent_panel_sweep: bool,
     /// What an interface switch is restoring, until the kernel has it.
     pub(crate) interface_settling: Option<std::rc::Rc<crate::panel_bridge::InterfaceAppState>>,
@@ -1856,6 +1861,7 @@ impl Controller {
             project_extension_scope: None,
             font_broker: None,
             composition_views: Default::default(),
+            scene_told: None,
             kernel,
             engine,
             drag_feed,
@@ -1909,6 +1915,7 @@ impl Controller {
             workspace_store: Default::default(),
             workspaces_status: String::new(),
             generated_menu_layer: None,
+            generated_slide: None,
             agent_panel_sweep: false,
             interface_settling: None,
             agent_panel_builds: Default::default(),
@@ -2378,6 +2385,24 @@ impl Controller {
         self.refresh_publication(true, cx);
     }
 
+    /// Tells the window whether the open composition has 3D objects, lights
+    /// or cameras: its Outliner comes and goes with them.
+    fn follow_scene(&mut self, p: &Published) {
+        let comp = p.snapshot.open_comp();
+        let scene = p
+            .snapshot
+            .root()
+            .and_then(|root| pm_kernel::model::comp_node(root, comp.as_deref()))
+            .is_some_and(|comp| {
+                pm_kernel::model::layers_of(comp).any(|l| pm_scene3d::layer_role(l).is_some())
+            });
+        let told = (p.snapshot.doc_id, scene);
+        if self.scene_told.replace(told) != Some(told) {
+            let state = if scene { "on" } else { "off" };
+            self.host.borrow().send_command(&format!("panel:scene:{state}"), vec![]);
+        }
+    }
+
     fn refresh_publication(&mut self, force_panels: bool, cx: &mut Context<Self>) {
         let _span = crate::diag::span("refresh");
         let Some(session) = &self.session else {
@@ -2520,6 +2545,9 @@ impl Controller {
             if let Some(rate) = playing {
                 self.transport(TransportCommand::Play { rate });
             }
+        }
+        if document_changed || switched {
+            self.follow_scene(&p);
         }
         // Its size and background follow every edit (an agent's write,
         // Composition Settings, Undo): the viewer's frame box, Fit, the
@@ -3942,7 +3970,7 @@ impl Controller {
                                 project_id.clone(),
                                 name.clone(),
                             );
-                            (v.close_window, v.host.borrow().tokens.clone())
+                            (v.close_window, pm_shell::theme::window_tokens(&v.host.borrow().tokens))
                         })
                         .ok();
                     let _ = operation.take();
@@ -5443,6 +5471,13 @@ impl Controller {
         }
         if let Some(action) = cmd.name.strip_prefix("partFilter:") {
             self.part_filter(action);
+            return true;
+        }
+        if let Some(layer) = cmd.name.strip_prefix("layerHover:") {
+            let layer = (!layer.is_empty()).then(|| layer.to_owned());
+            if let Some(gizmos) = self.builtins.gizmos.clone() {
+                gizmos.update(cx, |g, cx| g.studio_hover_layer(layer, cx));
+            }
             return true;
         }
         if let Some(spec) = cmd.name.strip_prefix("partHover:") {
@@ -7169,7 +7204,7 @@ mod save_note_tests {
         assert_eq!(frame(&kernel), [1080., 1920.]);
         assert_eq!(
             panels::format_facts(frame(&kernel), 30.),
-            "1080×1920 · 30 fps"
+            "1080 × 1920 · 30 fps"
         );
         kernel
             .call("p", Request::new(Caller::native(), HistoryCall::Undo))

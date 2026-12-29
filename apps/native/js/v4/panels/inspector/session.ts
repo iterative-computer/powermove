@@ -48,6 +48,9 @@ export class InspectorSession {
   inspect() {
     return this.snapshot;
   }
+  anchorPreset() {
+    return this.native.anchorPreset?.() ?? null;
+  }
   toolState() {
     return this.tool;
   }

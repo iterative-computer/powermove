@@ -2354,10 +2354,32 @@ pub fn yours(profile: &std::path::Path) -> Vec<Yours> {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    discovery::scan(&[profile.join("extensions")])
+    let mut made: Vec<_> = discovery::scan(&[profile.join("extensions")])
         .into_iter()
         // Made here, or a Store install the person published as their own.
         .filter(|found| found.store.is_none() || provenance[&found.id]["published"].is_object())
+        .collect();
+    // Edits can replace the whole folder. Its history survives those swaps,
+    // but may have started after the extension was originally created.
+    let history = pm_ext_history::History::new(profile);
+    made.sort_by_cached_key(|found| {
+        let key = match found
+            .store
+            .as_ref()
+            .and_then(|store| store["repoId"].as_str())
+        {
+            Some(repo) => pm_ext_history::store_key(repo, &found.id),
+            None => format!("local~{}", found.id),
+        };
+        let history_dir = history.root().join(key);
+        let created = [&found.directory, &history_dir]
+            .into_iter()
+            .filter_map(|path| std::fs::symlink_metadata(path).ok()?.created().ok())
+            .min();
+        // Stable sort preserves discovery's ID order for ties and missing dates.
+        std::cmp::Reverse(created)
+    });
+    made.into_iter()
         .map(|found| {
             let manifest = found.manifest.as_ref().ok();
             let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
@@ -2690,9 +2712,14 @@ impl StoreWindow {
             .child(self.kit().empty_state(symbol, title, body))
             .children(action.map(|action| div().pt(px(t.space.lg)).child(action)))
     }
-    /// A list in the listing's own table: one row each.
+    /// Made by You and its loading rows sit directly on the page.
     fn rows_card(&self, rows: Vec<AnyElement>) -> Div {
-        self.outline_card().child(self.separated(rows))
+        let list = self.separated(rows);
+        if self.page == Page::MadeByYou {
+            list
+        } else {
+            self.outline_card().child(list)
+        }
     }
     /// A list under its own filled head.
     fn list_card(&self, head: Div, rows: Vec<AnyElement>) -> Div {
@@ -5484,6 +5511,18 @@ impl StoreWindow {
             .child(div().flex_1().min_w(px(0.)).truncate().child(title))
     }
 
+    /// The sheet looks up its parent through GPUI. That window is unavailable
+    /// until the button's window update finishes.
+    pub(super) fn request_publish_sign_in(
+        &mut self,
+        cx: &mut Context<Self>,
+        open: impl FnOnce(&mut App) + 'static,
+    ) {
+        self.message = None;
+        cx.notify();
+        cx.defer(open);
+    }
+
     /// What the last action said, floating over the page's foot as the
     /// app's other toasts do: it never moves the page under it.
     fn message_line(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
@@ -5519,15 +5558,15 @@ impl StoreWindow {
             );
         }
         // The same account sheet is available from Settings and the Store.
-        if offer_sign_in {
-            let owner = self.owner.clone();
+        if offer_sign_in && let Some(owner) = self.owner.clone() {
             return Some(
                 hold(toast).child(
                     self.button("store-sign-in", "Sign In…", true, false)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            if let Some(owner) = owner.clone() {
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            let owner = owner.clone();
+                            v.request_publish_sign_in(cx, move |cx| {
                                 crate::cloud::open_sign_in(owner, cx)
-                            }
+                            });
                         })),
                 ),
             );

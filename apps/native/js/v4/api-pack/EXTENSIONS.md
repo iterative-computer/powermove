@@ -335,7 +335,7 @@ the extension's contributions when its realm closes.
 | Timeline | `timeline.toolbar`, `timeline.footer`, `timeline.header`, `timeline.top`, `timeline.bottom` |
 | Properties | `inspector.header`, `inspector.top`, `inspector.bottom`, `inspector.section:<id>` (non-destructive inline section via `slots.inspectorSection`) |
 | Project and effects | `assets.toolbar`, `assets.top`, `assets.bottom`, `effects.top`, `effects.bottom`, `layerEffects.top`, `layerEffects.bottom` |
-| Agent, easing, color, export | `agent.toolbar`, `agent.top`, `agent.bottom`, `easing.top`, `easing.bottom`, `color.top`, `color.bottom`, `export.top`, `export.bottom` |
+| Agent, easing, outliner, color, export | `agent.toolbar`, `agent.top`, `agent.bottom`, `easing.top`, `easing.bottom`, `outliner.top`, `outliner.bottom`, `color.top`, `color.bottom`, `export.top`, `export.bottom` |
 | Windows | `home.header`, `home.top`, `home.bottom`, `panelLibrary.top`, `panelLibrary.bottom`, `welcome.top`, `welcome.bottom`, `store.top`, `store.bottom` |
 
 - **Context menus**. `menus.contribute(location, (ctx) => items)` accepts
@@ -524,6 +524,42 @@ window toolbar), `powermove/runtime`, `powermove/protocol`,
 `powermove/host-api`, `powermove/components`, `powermove/memo`,
 `powermove/renderer` and `powermove/builtin`. There is no DOM, `window`,
 `document` or Node; JSX produces native elements.
+
+A panel of values looks like Properties when it is built from
+`powermove/components`: ruled `Section`s holding `Values`, each a `Value` on the
+panel's grid.
+
+```tsx
+import * as UI from "powermove/components";
+
+<UI.Section
+  label="Shake"
+  open={open}
+  onChange={setOpen}
+  actions={<UI.SectionEye name="Shake" on={on} onActivate={toggle} />}
+>
+  <UI.Values>
+    <UI.Value label="Amount X" mark="x">
+      <UI.NumberField value={x} binding="x" unit="px" onChange={setX} />
+    </UI.Value>
+    <UI.Value label="Amount Y" mark="y">
+      <UI.NumberField value={y} binding="y" unit="px" onChange={setY} />
+    </UI.Value>
+    <UI.Value label="Smoothing">
+      <UI.NumberField value={smooth} binding="smooth" unit="%" onChange={setSmooth} />
+    </UI.Value>
+  </UI.Values>
+</UI.Section>
+```
+
+`Values` places them: two or three to a line with marks, two with names, so
+never size or space them yourself. Give a `mark` only where people read it
+without the name (`UI.MARKS` lists them: axes, width, height, scale, angle,
+opacity, fades, volume, speed, duration…); without one the name stands over the
+well. `bare` is for a value that says what it is (a font, a blend mode), `check`
+for a checkbox, `wide` for one that takes the line. `trailing` holds a
+`KeyMark`. A field takes its label from its `Value`. A section with nothing in
+it yet is `inert`, with a `SectionAction` plus that adds the first thing.
 
 Media pictures: a media asset's poster key (`thumb/…`, from the Project panel's
 data) also names its filmstrip, for browsers that show clips as filmstrips:

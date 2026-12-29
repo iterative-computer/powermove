@@ -1740,6 +1740,17 @@ mod tests {
 
         let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
         finish(panels.mount("inspector").unwrap());
+        // Character starts closed.
+        finish(
+            panels
+                .realms
+                .lock()
+                .unwrap()
+                .get("inspector")
+                .unwrap()
+                .eval("__pmBuiltin.command('panel.inspector',{\"type\":\"collapse\",\"section\":\"content\",\"collapsed\":false})")
+                .unwrap(),
+        );
         let publish = |selection, visible: &str| {
             kernel
                 .call("synthetic", Request::new(Caller::native(), selection))

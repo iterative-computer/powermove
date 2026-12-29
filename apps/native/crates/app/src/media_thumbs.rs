@@ -1117,8 +1117,8 @@ mod item_tests {
 }
 
 impl crate::session::Controller {
-    /// The grid is shown (or the person chose it): make the open project's
-    /// thumbnails from here on.
+    /// The Project panel is shown: make the open project's thumbnails from
+    /// here on.
     pub(crate) fn show_thumbnails(&mut self, cx: &mut gpui::Context<Self>) {
         if !self.thumbs.on {
             self.thumbs.on = true;

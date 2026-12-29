@@ -76,18 +76,18 @@ pub fn preset(id: &str) -> Option<Value> {
             vec![
                 dock(
                     "left",
-                    Some(DEFAULT_LEFT),
+                    Some(286.),
                     vec![panel("assets", None), tab("layer-effects")],
                 ),
                 viewer(),
                 dock(
                     "bottom",
-                    Some(DEFAULT_TIMELINE),
+                    None,
                     vec![panel("timeline", None)],
                 ),
                 dock(
                     "right",
-                    Some(DEFAULT_RIGHT),
+                    Some(322.),
                     vec![
                         panel("inspector", None),
                         panel("fxbrowser", Some(DEFAULT_EFFECTS)),
@@ -615,6 +615,8 @@ pub fn layout(record: &Value) -> Layout {
         full_width_bottom,
         horizontal_docks,
         row_groups,
+        row_widths: record.pointer("/layout/rowWidths")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
         closed,
     }
 }
@@ -787,6 +789,11 @@ pub fn write(layout: &Layout, record: &Value) -> Value {
     } else {
         l.remove("rowGroups");
         l.remove("row_groups");
+    }
+    if !layout.row_widths.is_empty() {
+        l.insert("rowWidths".into(), json!(layout.row_widths));
+    } else {
+        l.remove("rowWidths");
     }
     out.insert("layout".into(), Value::Object(l));
     Value::Object(out)

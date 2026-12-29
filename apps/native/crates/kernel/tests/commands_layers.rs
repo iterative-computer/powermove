@@ -2783,3 +2783,98 @@ fn a_group_made_away_from_its_layers_turns_around_their_middle() {
     assert_eq!(anchor(0.), playing);
     assert_eq!(anchor(9.), playing);
 }
+
+#[test]
+fn first_text_conversion_keeps_the_current_camera_framing() {
+    let mut s = store_with(|project| {
+        let layers = project
+            .as_object_mut()
+            .unwrap()
+            .get_mut("layers")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        layers[0] = parse(r#"{"id":"title","type":"text","on":true,"from":0,"dur":10,
+            "d":{"text":"Test"},"p":{"position.x":{"v":48},"position.y":{"v":51},
+            "anchor.x":{"v":32},"anchor.y":{"v":12},"rotation":{"v":8},"scale.x":{"v":120},"scale.y":{"v":100}}}"#).unwrap();
+    });
+    run(
+        &mut s,
+        pm_kernel::Scene3dCommand::Apply {
+            comp: None,
+            args: pm_scene3d::to_model(&serde_json::json!({
+                "operation":"add_camera", "id":"cam", "patch":{"p":{
+                    "x":3,"y":1,"z":3,"targetX":0,"targetY":0,"targetZ":0,"zoom":1.4
+                }}
+            })),
+            selection: vec![],
+            time: 0.,
+            autokey: false,
+        },
+    );
+    run(
+        &mut s,
+        patch(
+            "cam",
+            LayerPatch {
+                from: Some(1.),
+                ..Default::default()
+            },
+        ),
+    );
+    let before = layer(&s, "title");
+    let plane = s.queries().plane_matrix(None, "title", 2., false).unwrap();
+    let toggle = |on| {
+        patch(
+            "title",
+            LayerPatch {
+                three_d: Some(on),
+                time: 2.,
+                ..Default::default()
+            },
+        )
+    };
+    run(&mut s, toggle(true));
+    let pose = layer(&s, "title");
+    assert!(num(&pose, &["p", "rotation.y", "v"]).abs() > 30.);
+    let after = s.queries().plane_matrix(None, "title", 2., false).unwrap();
+    for (x, y) in [(0., 0.), (32., 12.), (64., 24.), (0., 24.)] {
+        let a = pm_eval::space3d::project_point(&plane, x, y);
+        let b = pm_eval::space3d::project_point(&after, x, y);
+        assert!((a.0 - b.0).hypot(a.1 - b.1) < 1e-5, "{a:?} vs {b:?}");
+    }
+    run(&mut s, toggle(false));
+    run(&mut s, toggle(true));
+    assert_eq!(layer(&s, "title"), pose);
+    for _ in 0..3 {
+        s.undo().unwrap();
+    }
+    assert_eq!(layer(&s, "title"), before);
+
+    // A layer with authored motion must keep its channels in world space.
+    run(
+        &mut s,
+        KeyframeCommand::Add {
+            layer_id: "box".into(),
+            channel: "position.x".into(),
+            time: 2.,
+            key_id: "box-key".into(),
+            value: None,
+        },
+    );
+    let keyed = layer(&s, "box");
+    run(
+        &mut s,
+        patch(
+            "box",
+            LayerPatch {
+                three_d: Some(true),
+                time: 2.,
+                ..Default::default()
+            },
+        ),
+    );
+    let converted = layer(&s, "box");
+    assert_eq!(get(&converted, &["p", "position.x"]), get(&keyed, &["p", "position.x"]));
+    assert_eq!(num(&converted, &["p", "rotation.y", "v"]), 0.);
+}

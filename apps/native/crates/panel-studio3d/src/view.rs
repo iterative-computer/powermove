@@ -573,8 +573,33 @@ pub fn part_control(
     name: &str,
     arg: Value,
 ) -> Result<(String, Vec<Command>)> {
+    part_control_in(&selected(p)?, time, key, field, name, arg)
+}
+
+/// [`part_control`] on `layer`, selected or not.
+pub fn layer_part_control(
+    p: &Published,
+    layer: &str,
+    time: f64,
+    key: &str,
+    field: &str,
+    name: &str,
+    arg: Value,
+) -> Result<(String, Vec<Command>)> {
+    let (_, record) =
+        layer_by_id(composition(p)?, layer).ok_or_else(|| invalid("Model disappeared"))?;
+    part_control_in(&layer_json(record)?, time, key, field, name, arg)
+}
+
+fn part_control_in(
+    record: &Value,
+    time: f64,
+    key: &str,
+    field: &str,
+    name: &str,
+    arg: Value,
+) -> Result<(String, Vec<Command>)> {
     use pm_scene3d::part_material::{TRANSFORM_FIELDS, reset_part};
-    let record = selected(p)?;
     let layer = record["id"]
         .as_str()
         .ok_or_else(|| invalid("Missing layer ID"))?;
@@ -590,7 +615,7 @@ pub fn part_control(
         if !arg.is_null() && arg != true {
             return Err(invalid("Expected a reset"));
         }
-        let commands = reset_part(&record, key)?
+        let commands = reset_part(record, key)?
             .into_iter()
             .map(|data| {
                 Scene3dCommand::SetData {
@@ -616,7 +641,7 @@ pub fn part_control(
     };
     Ok((
         label,
-        part_edits(&record, time, layer, key, name, &json!({(field):arg}))?,
+        part_edits(record, time, layer, key, name, &json!({(field):arg}))?,
     ))
 }
 

@@ -251,7 +251,8 @@ fn append_menu(
         }
         // The key the menu bar shows for the row's command.
         if let Some((key, flags)) = option
-            .get("id")
+            .get("command")
+            .or_else(|| option.get("id"))
             .and_then(Value::as_str)
             .filter(|c| !c.is_empty())
             .and_then(pm_shell::menu::chord_for)

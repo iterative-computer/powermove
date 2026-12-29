@@ -2436,6 +2436,28 @@ fn a_made_extension_with_a_broken_manifest_says_why() {
 }
 
 #[::core::prelude::v1::test]
+fn publish_sign_in_can_reach_its_parent_after_the_click() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, false));
+    let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+    cx.update(|window, cx| {
+        let parent = window.window_handle();
+        let opened = opened.clone();
+        view.update(cx, |v, cx| {
+            v.message = Some(crate::publish::SIGN_IN.into());
+            v.request_publish_sign_in(cx, move |cx| {
+                // Like sign_in::open, look the parent up by updating its handle.
+                opened.set(parent.update(cx, |_, _, _| ()).is_ok());
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert!(opened.get());
+    assert!(view.read_with(cx, |v, _| v.message.is_none()));
+}
+
+#[::core::prelude::v1::test]
 fn words_signed_out_publish_offers_sign_in_in_an_app_window() {
     use crate::store_window::publish_sign_in_message;
     assert_eq!(
@@ -2590,6 +2612,36 @@ fn store_window_populates_listing_detail_and_library_sizes() {
         let yours = v.yours.iter().find(|y| y.id == "made-here").unwrap();
         assert!(yours.size_bytes > 0);
     });
+}
+
+#[::core::prelude::v1::test]
+fn made_by_you_lists_newest_first_even_after_replacing_an_older_folder() {
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path().join("extensions");
+    let create = |id: &str| {
+        let folder = root.join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("manifest.json"),
+            json!({"id":id,"name":id,"version":"1.0.0","apiVersion":3,"author":"user"}).to_string(),
+        )
+        .unwrap();
+    };
+    create("alpha");
+    let history = pm_ext_history::History::new(profile.path());
+    std::fs::create_dir_all(history.root().join("local~alpha")).unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    create("zulu");
+    let ids = || {
+        crate::store_window::yours(profile.path())
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(), ["zulu", "alpha"]);
+    std::fs::rename(root.join("alpha"), profile.path().join("previous")).unwrap();
+    create("alpha");
+    assert_eq!(ids(), ["zulu", "alpha"]);
 }
 
 #[::core::prelude::v1::test]

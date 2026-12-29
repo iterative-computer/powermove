@@ -221,6 +221,12 @@ test("the model's name never gives way in the docked composer's one row; effort,
   expect(label(effort)?.props.style).toMatchObject({ flexShrink: 1, textOverflow: "ellipsis" });
   expect(byId(root, "agent-access").props.style).toMatchObject({ flexShrink: 8 });
   expect(label(effort)?.props.metadata).toBeUndefined();
+  for (const picker of [model, effort]) {
+    const symbols = nodes.filter(n => picker.children.includes(n.id) && n.props.metadata?.symbol);
+    expect(symbols.map(n => n.props.metadata.symbol)).toEqual(["composer.chevron"]);
+    expect(symbols[0].props.metadata.pill).toBeUndefined();
+    expect(label(picker)?.props.style.fontSize).toEqual({ token: "typography.minimum" });
+  }
   // Every control sits in the composer's one row, on its one surface: "+",
   // the model chooser (model and effort), and Approvals.
   const options = byId(root, "agent-options");
@@ -262,12 +268,16 @@ test("the composer is one surface: the draft sits on it with no inset field, its
       },
       borderWidth: { token: "metrics.border" },
       borderColor: { token: "colors.hairline" },
-      background: { token: presentation === "popover" ? "colors.raised" : "colors.floating" },
+      background: { token: presentation === "popover" ? "colors.raised" : "colors.field" },
     });
     expect(root.inspect().nodes.some((n) => n.props.id === "agent-field")).toBe(false);
     // The draft is written on the surface: its field takes the surface's own
     // fill (never the kit's well).
     const text = byId(root, "agent-composer-text");
+    if (presentation === "docked") {
+      expect(byId(root, "agent-chooser").props.metadata?.pill).toBeUndefined();
+      expect(byId(root, "agent-model").props.metadata).toEqual({ menuAnchor: true });
+    }
     expect(composer.children).toContain(text.id);
     expect(text.props.style.background).toEqual(composer.props.style.background);
     // Pickers are quiet on the surface until their menu is open.
@@ -1455,13 +1465,13 @@ test("composer sends direction with a draft during a run", async () => {
   expect(has(root, "Stop current run")).toBe(false);
   expect(byId(root, "agent-send").props.label).toBe("Up next");
   const face = () => node(root, (n) => n.id === byId(root, "agent-send").children[0]).props.metadata;
-  expect(face()).toEqual({ symbol: "text.append" });
+  expect(face()).toEqual({ symbol: "text.append", lit: true });
   await root.drive(byId(root, "agent-send").id, "click");
   expect(actions).toEqual([{ type: "submit", queue: true }]);
   p.native.steering = "live";
   await root.render(<AgentView publication={{ ...p }} send={(a) => actions.push(a)} />);
   expect(byId(root, "agent-send").props.label).toBe("Steer");
-  expect(face()).toEqual({ symbol: "arrow.turn.down.right" });
+  expect(face()).toEqual({ symbol: "arrow.turn.down.right", lit: true });
   await root.drive(byId(root, "agent-send").id, "click");
   expect(actions.at(-1)).toEqual({ type: "submit" });
   // ⌘-click is ⌘Return: after the turn.

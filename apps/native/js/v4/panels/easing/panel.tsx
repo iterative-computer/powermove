@@ -21,13 +21,6 @@ const stop = (e: SurfaceEvent) => e.stopPropagation();
 const reset: Curve = [0, 0, 1, 1];
 const sameCurve = (a: Curve, b: Curve, tolerance = 0) =>
   a.every((v, i) => Math.abs(v - b[i]!) <= tolerance);
-const row = {
-  display: "flex",
-  flexDirection: "row",
-  alignItems: "center",
-  gap: t("metrics.gap"),
-};
-const toolbar = { ...row, gap: t("space.hair") };
 const options: { v: Interpolation; label: string }[] = [
   { v: "linear", label: "Linear" },
   { v: "bezier", label: "Bezier" },
@@ -36,8 +29,23 @@ const options: { v: Interpolation; label: string }[] = [
   { v: "continuous", label: "Continuous" },
 ];
 
+/** A row of the More menu; null parts groups. */
+export type MenuItem = {
+  id: string;
+  label: string;
+  disabled?: boolean;
+  checked?: boolean;
+} | null;
+
+/** Groups were only ever numbered: a menu needs a word for one. */
+const groupTitle = (name: string) =>
+  /^\d+$/.test(name) ? `Group ${name}` : name;
+const NEW_GROUP = "new-group";
+
 interface EasingProps {
   model: EasingModel;
+  /** Shows a native menu and answers with the row chosen. */
+  menu: (items: MenuItem[]) => Promise<string | null>;
   bindings: {
     curve: string;
     outX: string;
@@ -45,48 +53,11 @@ interface EasingProps {
     interpolation?: string;
     name?: string;
     groupName?: string;
+    group?: string;
   };
 }
 
-function Tool({
-  id,
-  label,
-  symbol,
-  action,
-  active,
-  disabled,
-  expand = true,
-}: {
-  id: string;
-  label: string;
-  symbol: string;
-  action: () => void;
-  active?: boolean;
-  disabled?: boolean;
-  expand?: boolean;
-}) {
-  return (
-    <UI.ToolbarItem
-      id={`easing:${id}`}
-      label={label}
-      title={label}
-      active={active}
-      disabled={disabled}
-      metadata={{ symbol }}
-      onClick={() => {
-        if (!disabled) action();
-      }}
-      style={{
-        height: t("metrics.control"),
-        flexGrow: expand ? 1 : 0,
-        flexBasis: t("space.hair"),
-        borderRadius: t("metrics.control_radius"),
-      }}
-    />
-  );
-}
-
-export function EasingPanel({ model, bindings }: EasingProps) {
+export function EasingPanel({ model, menu, bindings }: EasingProps) {
   const [s, update] = useState(model.snapshot());
   const [curve, setCurve] = useState<Curve>(s.curve ?? reset);
   const [undo, setUndo] = useState<Curve[]>([]);
@@ -94,8 +65,15 @@ export function EasingPanel({ model, bindings }: EasingProps) {
   const [clipboard, copy] = useState<Curve>();
   const [autoApply, setAutoApply] = useState(true);
   const [scope, setScope] = useState<ApplyScope>("between");
-  const [more, showMore] = useState(false);
-  const [coordinates, showCoordinates] = useState(false);
+  const [folded, setFolded] = useState<ReadonlySet<string>>(new Set());
+  const foldSection = (id: string, fold: boolean) =>
+    setFolded((was) => {
+      const next = new Set(was);
+      if (fold) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  const [detailed, setDetailed] = useState(false);
   const [editor, showEditor] = useState<"preset" | "group">();
   const [name, setName] = useState("");
   const [activeGroup, setActiveGroup] = useState<string>();
@@ -249,22 +227,10 @@ export function EasingPanel({ model, bindings }: EasingProps) {
     const fraction = outgoing ? curve[0] : 1 - curve[2];
     const label = outgoing ? "Outgoing" : "Incoming";
     return (
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          flexGrow: 1,
-          flexBasis: t("space.hair"),
-        }}
+      <UI.Value
+        label={`${label} Influence`}
+        mark={outgoing ? "fadeIn" : "fadeOut"}
       >
-        <text
-          style={{
-            color: t("colors.secondary"),
-            fontSize: t("typography.minimum"),
-          }}
-        >
-          {label}
-        </text>
         <UI.NumberField
           id={`easing:influence:${label.toLowerCase()}`}
           label={`${label} influence (%)`}
@@ -280,13 +246,54 @@ export function EasingPanel({ model, bindings }: EasingProps) {
           onInput={(e) => influenceValue(outgoing, e.value, false)}
           onChange={(e) => influenceValue(outgoing, e.value, true)}
         />
-      </div>
+      </UI.Value>
     );
   };
+  const copyCurve = () => {
+    if (!ready || !s.curve) return;
+    copy(s.curve);
+    setHint("Easing copied");
+  };
+  const paste = () => {
+    if (ready && clipboard)
+      edit(clipboard, withScope({ type: "curve", curve: clipboard }));
+  };
+  // What resets, pastes or applies the curve.
+  const more = async () => {
+    const choice = await menu([
+      { id: "reset", label: "Reset Curve" },
+      null,
+      { id: "paste", label: "Paste Easing", disabled: !ready || !clipboard },
+      { id: "apply", label: "Apply Curve", disabled: !ready },
+      { id: "auto-apply", label: "Auto Apply", checked: autoApply },
+    ]).catch((error) => {
+      setMessage(String(error instanceof Error ? error.message : error));
+      return null;
+    });
+    if (choice) chosen.current(choice);
+  };
+  // The panel may have drawn again while its menu was open: the choice acts
+  // on the curve and the keyframes as they are now.
+  const chosen = useRef<(choice: string) => void>(() => {});
+  chosen.current = (choice) => {
+    if (choice === "reset") edit(reset);
+    else if (choice === "paste") paste();
+    else if (choice === "apply") apply(curve);
+    else if (choice === "auto-apply") setAutoApply(!autoApply);
+  };
+  // The graph holds a curve the keyframes don't have: the way to give it to
+  // them stands beside it.
+  const waiting =
+    ready &&
+    !model.applying &&
+    !(autoApply && gesture.current) &&
+    !sameCurve(curve, s.curve ?? reset, 0.0011);
   const toggleEditor = (which: "preset" | "group") => {
     if (editor === which) showEditor(undefined);
     else {
-      setName(which === "preset" ? "Custom easing" : String(groups.length + 1));
+      setName(
+        which === "preset" ? "Custom easing" : `Group ${groups.length + 1}`,
+      );
       showEditor(which);
     }
   };
@@ -303,24 +310,19 @@ export function EasingPanel({ model, bindings }: EasingProps) {
     showEditor(undefined);
   };
 
-  const interpolationControl = (
-    <UI.PopUpButton
-      id="easing:interpolation"
-      label="Interpolation"
-      widthSample="Continuous"
-      binding={bindings.interpolation ?? "interpolation"}
-      value={s.interpolation ?? "linear"}
-      disabled={!ready}
-      options={options}
-      onChange={(e) => {
-        const interpolation = options.find(({ v }) => v === e.value)?.v;
-        if (ready && interpolation)
-          send({ type: "interpolation", interpolation, side: "both" });
-      }}
-    />
-  );
   const nameEditor = (
-    <div style={row}>
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "row",
+        alignItems: "center",
+        gap: t("space.md"),
+        paddingTop: t("space.xs"),
+        paddingBottom: t("space.xs"),
+        paddingLeft: t("metrics.inset"),
+        paddingRight: t("metrics.inset"),
+      }}
+    >
       <UI.TextField
         key={editor}
         id={editor === "preset" ? "easing:save-name" : "easing:group-name"}
@@ -345,6 +347,44 @@ export function EasingPanel({ model, bindings }: EasingProps) {
     </div>
   );
 
+  // The curve alone is the panel; what tunes it opens under it.
+  const graph = (
+          <div
+            style={{
+              paddingLeft: t("metrics.inset"),
+              paddingRight: t("metrics.inset"),
+              paddingBottom: t(detailed ? "space.xs" : "metrics.inset"),
+            }}
+          >
+            <UI.EaseCurve
+              id="easing:curve"
+              label="Easing curve"
+              binding={bindings.curve}
+              value={curve}
+              metadata={{
+                commitOnRelease: true,
+                pmKit: hover ? { preview: hover.curve } : {},
+              }}
+              onKeyDown={stop}
+              onInput={(e) => {
+                const next = curveValue(e.value);
+                if (next) sample(next);
+              }}
+              onChange={(e) => {
+                const next = curveValue(e.value);
+                if (next) edit(next);
+              }}
+              style={{
+                height: t(detailed ? "metrics.curve_editor" : "metrics.curve_strip"),
+                minHeight: t(detailed ? "metrics.curve_editor" : "metrics.curve_strip"),
+                maxHeight: t(detailed ? "metrics.curve_editor" : "metrics.curve_strip"),
+                minWidth: t("metrics.hit"),
+                flexShrink: 0,
+              }}
+            />
+          </div>
+  );
+
   return (
     <div
       id={PANEL_ID}
@@ -363,9 +403,13 @@ export function EasingPanel({ model, bindings }: EasingProps) {
         id="easing:header"
         data-pm-slot="header"
         style={{
-          ...row,
+          display: "flex",
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
           height: t("metrics.header"),
           paddingLeft: t("metrics.inset"),
+          paddingRight: t("metrics.inset"),
         }}
       >
         <text
@@ -377,6 +421,37 @@ export function EasingPanel({ model, bindings }: EasingProps) {
         >
           {PANEL_TITLE}
         </text>
+        <div style={{ display: "flex", flexDirection: "row" }}>
+          {/* A curve that waits to be applied says so without the controls. */}
+          {waiting && !detailed && <UI.ToolbarItem
+            id="easing:apply"
+            label="Apply curve"
+            title="Apply to Keyframes"
+            metadata={{ symbol: "return" }}
+            onKeyDown={stop}
+            onClick={() => apply(curve)}
+          />}
+          <UI.ToolbarItem
+            id="easing:details"
+            label={detailed ? "Hide Curve Controls" : "Show Curve Controls"}
+            title={detailed ? "Hide Curve Controls" : "Show Curve Controls"}
+            aria-expanded={detailed}
+            metadata={{ symbol: "slider.horizontal.3" }}
+            style={{ color: t(detailed ? "colors.accent_text" : "colors.secondary") }}
+            onKeyDown={stop}
+            onClick={() => setDetailed(!detailed)}
+          />
+          {/* The panel's own menu stands beside these. */}
+          {detailed && <UI.ToolbarItem
+            id="easing:more"
+            label="More easing tools"
+            title="More Easing Tools"
+            aria-haspopup="menu"
+            metadata={{ symbol: "ellipsis" }}
+            onKeyDown={stop}
+            onClick={() => void more()}
+          />}
+        </div>
       </div>
       <div
         id="easing:content"
@@ -388,58 +463,77 @@ export function EasingPanel({ model, bindings }: EasingProps) {
           // The dock scrolls this body at its full content height.
           flexGrow: 1,
           flexShrink: 0,
-          gap: t("metrics.gap"),
-          paddingLeft: t("metrics.inset"),
-          paddingRight: t("metrics.inset"),
-          paddingBottom: t("metrics.inset"),
+          ...(detailed ? { paddingBottom: t("metrics.inset") } : {}),
         }}
       >
-        <div role="toolbar" label="Easing tools" style={toolbar}>
-          <Tool
-            id="more"
-            label="More easing tools"
-            symbol="ellipsis"
-            active={more}
-            action={() => showMore(!more)}
-          />
-          <Tool
-            id="copy"
-            label={
-              clipboard ? "Copy easing (clipboard has a curve)" : "Copy easing"
-            }
-            symbol="square.on.square"
-            active={!!clipboard}
-            disabled={!ready || !s.curve}
-            action={() => {
-              if (s.curve) copy(s.curve);
-              setHint("Easing copied");
-            }}
-          />
-          <Tool
-            id="paste"
-            label="Paste easing"
-            symbol="point.topleft.down.to.point.bottomright.curvepath"
-            disabled={!ready || !clipboard}
-            action={() => {
-              if (clipboard)
-                edit(clipboard, withScope({ type: "curve", curve: clipboard }));
-            }}
-          />
-          <Tool
-            id="easy"
-            label="Easy Ease"
-            symbol="clock.fill"
-            action={() => easyEase("both")}
-          />
-        </div>
-        {more && (
+        {graph}
+        {detailed && <><UI.Section
+          id="easing:section:curve"
+          label="Curve"
+          open={!folded.has("curve")}
+          onChange={(open) => foldSection("curve", !open)}
+          actions={[
+            ...(waiting
+              ? [
+                  <UI.SectionAction
+                    key="apply"
+                    id="easing:apply"
+                    label="Apply curve"
+                    title="Apply to Keyframes"
+                    symbol="return"
+                    onActivate={() => apply(curve)}
+                  />,
+                ]
+              : []),
+            <UI.SectionAction
+              key="copy"
+              id="easing:copy"
+              label={
+                clipboard ? "Copy easing (clipboard has a curve)" : "Copy easing"
+              }
+              title="Copy Easing"
+              symbol="square.on.square"
+              disabled={!ready || !s.curve}
+              onActivate={copyCurve}
+            />,
+            <UI.SectionAction
+              key="mirror"
+              id="easing:mirror"
+              label="Mirror curve"
+              title="Mirror Curve"
+              symbol="flip.horizontal"
+              onActivate={() =>
+                edit([1 - curve[2], 1 - curve[3], 1 - curve[0], 1 - curve[1]])
+              }
+            />,
+            <UI.SectionAction
+              key="undo"
+              id="easing:undo"
+              label="Undo curve"
+              title="Undo Curve"
+              symbol="arrow.uturn.backward"
+              disabled={!undo.length}
+              onActivate={() => historyStep(false)}
+            />,
+            <UI.SectionAction
+              key="redo"
+              id="easing:redo"
+              label="Redo curve"
+              title="Redo Curve"
+              symbol="arrow.uturn.forward"
+              disabled={!redo.length}
+              onActivate={() => historyStep(true)}
+            />,
+          ]}
+        >
           <div
-            role="group"
-            label="More easing tools"
             style={{
               display: "flex",
               flexDirection: "column",
               gap: t("metrics.gap"),
+              paddingLeft: t("metrics.inset"),
+              paddingRight: t("metrics.inset"),
+              paddingBottom: t("space.xs"),
             }}
           >
             <UI.SegmentedControl
@@ -468,210 +562,148 @@ export function EasingPanel({ model, bindings }: EasingProps) {
                 if (value === "between" || value === "all") setScope(value);
               }}
             />
-            {interpolationControl}
-            <UI.PushButton
-              id="easing:reset"
-              label="Reset Curve"
-              onClick={() => edit(reset)}
-            />
           </div>
-        )}
-        <UI.EaseCurve
-          id="easing:curve"
-          label="Easing curve"
-          binding={bindings.curve}
-          value={curve}
-          metadata={{
-            commitOnRelease: true,
-            pmKit: hover ? { preview: hover.curve } : {},
-          }}
-          onKeyDown={stop}
-          onInput={(e) => {
-            const next = curveValue(e.value);
-            if (next) sample(next);
-          }}
-          onChange={(e) => {
-            const next = curveValue(e.value);
-            if (next) edit(next);
-          }}
-          style={{
-            height: t("metrics.curve_editor"),
-            minHeight: t("metrics.curve_editor"),
-            maxHeight: t("metrics.curve_editor"),
-            minWidth: t("metrics.hit"),
-            flexShrink: 0,
-          }}
-        />
-        <div role="toolbar" label="Graph tools" style={toolbar}>
-          <Tool
-            id="undo"
-            label="Undo curve"
-            symbol="arrow.uturn.backward"
-            disabled={!undo.length}
-            action={() => historyStep(false)}
-          />
-          <Tool
-            id="redo"
-            label="Redo curve"
-            symbol="arrow.uturn.forward"
-            disabled={!redo.length}
-            action={() => historyStep(true)}
-          />
-          <Tool
-            id="coordinates"
-            label="Influence and interpolation"
-            symbol="slider.horizontal.3"
-            active={coordinates}
-            action={() => showCoordinates(!coordinates)}
-          />
-          <Tool
-            id="mirror"
-            label="Mirror curve"
-            symbol="arrow.clockwise"
-            action={() =>
-              edit([1 - curve[2], 1 - curve[3], 1 - curve[0], 1 - curve[1]])
-            }
-          />
-          <Tool
-            id="save-preset"
-            label="Save easing preset"
-            symbol="plus"
-            active={editor === "preset"}
-            disabled={!s.open}
-            action={() => toggleEditor("preset")}
-          />
-          <Tool
-            id="auto-apply"
-            label="Auto apply"
-            symbol="bolt.fill"
-            active={autoApply}
-            action={() => setAutoApply(!autoApply)}
-          />
-          <Tool
-            id="apply"
-            label="Apply curve"
-            symbol="return"
-            disabled={!ready}
-            action={() => apply(curve)}
-          />
-        </div>
-        {coordinates && (
-          <div role="group" label="Influence" style={row}>
+          <UI.Columns>
             {influence(true)}
             {influence(false)}
-          </div>
-        )}
-        {coordinates && !more && interpolationControl}
-        {editor === "preset" && nameEditor}
-        <div
-          role="tablist"
-          label="Preset groups"
-          style={{ ...row, flexWrap: "wrap" }}
+            {/* The menu is as wide as the two: Continuous fits it. */}
+            <UI.Value label="Interpolation" bare wide>
+              <UI.PopUpButton
+                id="easing:interpolation"
+                label="Interpolation"
+                widthSample="Continuous"
+                binding={bindings.interpolation ?? "interpolation"}
+                value={s.interpolation ?? "linear"}
+                disabled={!ready}
+                options={options}
+                onChange={(e) => {
+                  const interpolation = options.find(
+                    ({ v }) => v === e.value,
+                  )?.v;
+                  if (ready && interpolation)
+                    send({
+                      type: "interpolation",
+                      interpolation,
+                      side: "both",
+                    });
+                }}
+              />
+            </UI.Value>
+          </UI.Columns>
+        </UI.Section>
+        <UI.Section
+          id="easing:section:presets"
+          label="Presets"
+          open={!folded.has("presets")}
+          onChange={(open) => foldSection("presets", !open)}
+          actions={
+            <UI.SectionAction
+              id="easing:save-preset"
+              label="Save easing preset"
+              title="Save Curve as Preset"
+              symbol="plus"
+              disabled={!s.open}
+              onActivate={() => toggleEditor("preset")}
+            />
+          }
         >
-          {groups.map((g) => (
-            <button
-              key={g.id}
-              id={`easing:group:${g.id}`}
-              role="tab"
-              label={g.name}
-              title={g.name}
-              aria-selected={g.id === group.id}
-              onClick={() => {
-                setActiveGroup(g.id);
-                preview(undefined);
-              }}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                height: t("metrics.control"),
-                minWidth: t("metrics.hit"),
-                minHeight: t("metrics.hit"),
-                paddingLeft: t("metrics.inset"),
-                paddingRight: t("metrics.inset"),
-                background: t(
-                  g.id === group.id ? "colors.field" : "colors.panel",
-                ),
-                color: t(
-                  g.id === group.id ? "colors.accent" : "colors.secondary",
-                ),
-                borderRadius: t("metrics.control_radius"),
-              }}
-            >
-              {g.name}
-            </button>
-          ))}
-          <Tool
-            id="add-group"
-            label="New preset group"
-            symbol="plus"
-            expand={false}
-            active={editor === "group"}
-            disabled={!s.open}
-            action={() => toggleEditor("group")}
-          />
-        </div>
-        {editor === "group" && nameEditor}
-        <div
-          role="group"
-          label="Easing presets"
-          style={{ display: "grid", gridTemplateColumns: 6, gap: t("space.xs") }}
-        >
-          {group.presets.map((p) => (
-            <div
-              key={p.id}
-              id={`easing:preset:${p.id}`}
-              role="button"
-              label={p.name}
-              title={p.name}
-              aria-selected={selected?.id === p.id}
-              tabIndex={0}
-              preventDefault={{ keydown: ["Enter"] }}
-              onPointerEnter={() => preview(p)}
-              onPointerLeave={() => preview(undefined)}
-              onFocus={() => preview(p)}
-              onBlur={() => preview(undefined)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
+          {editor && nameEditor}
+          <UI.Values>
+            <UI.Value label="Preset Group" bare wide>
+              <UI.PopUpButton
+                id="easing:group"
+                label="Preset group"
+                binding={bindings.group ?? "group"}
+                value={group.id}
+                options={[
+                  ...groups.map((g) => ({
+                    v: g.id,
+                    label: groupTitle(g.name),
+                  })),
+                  { separator: true as const },
+                  { v: NEW_GROUP, label: "New Group…", disabled: !s.open },
+                ]}
+                onChange={(e) => {
+                  if (e.value === NEW_GROUP) {
+                    if (s.open && editor !== "group") toggleEditor("group");
+                  } else if (groups.some((g) => g.id === e.value)) {
+                    setActiveGroup(String(e.value));
+                    preview(undefined);
+                  }
+                }}
+              />
+            </UI.Value>
+          </UI.Values>
+          <div
+            role="group"
+            label="Easing presets"
+            style={{
+              display: "grid",
+              gridTemplateColumns: 6,
+              gap: t("space.xs"),
+              paddingTop: t("space.xs"),
+              paddingLeft: t("metrics.inset"),
+              paddingRight: t("metrics.inset"),
+            }}
+          >
+            {group.presets.map((p) => (
+              <div
+                key={p.id}
+                id={`easing:preset:${p.id}`}
+                role="button"
+                label={p.name}
+                title={p.name}
+                aria-selected={selected?.id === p.id}
+                tabIndex={0}
+                preventDefault={{ keydown: ["Enter"] }}
+                onPointerEnter={() => preview(p)}
+                onPointerLeave={() => preview(undefined)}
+                onFocus={() => preview(p)}
+                onBlur={() => preview(undefined)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    stop(e);
+                    selectPreset(p);
+                  }
+                }}
+                onClick={(e) => {
                   stop(e);
                   selectPreset(p);
-                }
-              }}
-              onClick={(e) => {
-                stop(e);
-                selectPreset(p);
-              }}
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                minWidth: t("metrics.hit"),
-                minHeight: t("metrics.hit"),
-                padding: t("space.hair"),
-                borderRadius: t("metrics.control_radius"),
-                background: t(
-                  selected?.id === p.id
-                    ? "colors.selected_fill"
-                    : hover?.id === p.id
-                      ? "colors.hover"
-                      : "colors.panel",
-                ),
-              }}
-            >
-              <UI.EaseThumbnail
-                id={`easing:thumb:${p.id}`}
-                label={p.name}
-                value={p.curve}
-                style={{ height: t("metrics.control") }}
-              />
-            </div>
-          ))}
-        </div>
-        <text
+                }}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  minWidth: t("metrics.hit"),
+                  minHeight: t("metrics.hit"),
+                  padding: t("space.hair"),
+                  borderRadius: t("metrics.control_radius"),
+                  background: t(
+                    selected?.id === p.id
+                      ? "colors.selected_fill"
+                      : hover?.id === p.id
+                        ? "colors.hover"
+                        : "colors.panel",
+                  ),
+                }}
+              >
+                <UI.EaseThumbnail
+                  id={`easing:thumb:${p.id}`}
+                  label={p.name}
+                  value={p.curve}
+                  style={{ height: t("metrics.control") }}
+                />
+              </div>
+            ))}
+          </div>
+        </UI.Section></>}
+        {(detailed || message) && <text
           id="easing:status"
           role="status"
           label={caption}
           style={{
             height: t("metrics.row"),
+            paddingLeft: t("metrics.inset"),
+            paddingRight: t("metrics.inset"),
             color: t("colors.secondary"),
             fontSize: t("typography.minimum"),
             overflow: "hidden",
@@ -680,7 +712,7 @@ export function EasingPanel({ model, bindings }: EasingProps) {
           }}
         >
           {caption}
-        </text>
+        </text>}
       </div>
     </div>
   );

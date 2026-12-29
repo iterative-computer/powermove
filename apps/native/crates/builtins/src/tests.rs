@@ -2692,6 +2692,29 @@ fn collapsed_properties_dispose_native_binding_capabilities() {
     assert_eq!(kernel.published("synthetic").unwrap().revision(), before);
 }
 
+/// Composition and the parts the panel cuts out of a section (Background,
+/// Stroke) stay closed however often Properties is read or drawn again.
+#[test]
+fn closed_property_sections_stay_closed() {
+    let actor = actor();
+    let published = actor.handle().published("synthetic").unwrap();
+    let mut model = pm_panel_inspector::Inspector::new(published, Default::default());
+    let mut presenter = properties::Properties::default();
+    let first = presenter.snapshot(&mut model, 0., false).unwrap();
+    assert_eq!(first["sections"][0]["id"], "composition");
+    assert_eq!(first["sections"][0]["collapsed"], false);
+    assert!(first.get("folds").is_none());
+    for section in ["composition", "part:background"] {
+        let closed = json!({"type":"collapse","section":section,"collapsed":true});
+        assert!(presenter.intent(&mut model, pm_kernel::Caller::native(), &closed, 0.).unwrap().is_none());
+    }
+    for _ in 0..2 {
+        let next = presenter.snapshot(&mut model, 0., false).unwrap();
+        assert_eq!(next["sections"][0]["collapsed"], true);
+        assert_eq!(next["folds"], json!({"background": true}));
+    }
+}
+
 /// An opened sound shows its gain and fades, an effect its registered name
 /// and settings: rows with a value to edit, though nothing has keys yet.
 #[test]
@@ -4782,6 +4805,29 @@ fn inspector_anchor_preset_moves_the_pivot_and_position_together() {
         Some("Set Anchor Point")
     );
     let mut mirror = pm_kernel::QueryMirror::new(&published);
+    assert_eq!(
+        anchor_preset(mirror.queries(), model.selected_layers(), 0.).unwrap(),
+        Some([2, 2])
+    );
+    // The first open after the command must show the actual stored pivot.
+    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    finish(panels.mount("inspector").unwrap());
+    let initial = publication(&panels, |p| has(p, "id", "anchor-presets:0"));
+    let trigger = initial.surface.nodes().values().find(|node| {
+        node.props.get("id").and_then(Value::as_str) == Some("anchor-presets:0")
+    }).unwrap();
+    assert_eq!(trigger.props["aria-haspopup"], "dialog");
+    finish(panels.event(
+        "inspector", initial.generation, initial.surface.revision(), trigger.id,
+        "click", EventDetail::default(),
+    ).unwrap());
+    let open = publication(&panels, |p| has(p, "id", "anchor-grid"));
+    let selected: Vec<_> = open.surface.nodes().values()
+        .filter(|node| node.props.get("aria-pressed") == Some(&Value::Bool(true)))
+        .filter_map(|node| node.props.get("id")?.as_str())
+        .filter(|id| id.starts_with("anchor-preset:"))
+        .collect();
+    assert_eq!(selected, ["anchor-preset:2:2"]);
     let mut value = |path| {
         mirror
             .queries()
@@ -4792,6 +4838,53 @@ fn inspector_anchor_preset_moves_the_pivot_and_position_together() {
     };
     assert_eq!(value("position.x") - value("anchor.x"), 320.);
     assert_eq!(value("position.y") - value("anchor.y"), 180.);
+}
+
+#[test]
+fn inspector_anchor_grid_reads_all_presets_and_rejects_a_custom_pivot() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let project = pm_model::json::parse(r#"{
+        "id":"synthetic","compId":"c","w":640,"h":360,"fps":30,"dur":10,
+        "assets":{},"comps":{},"layers":[{
+            "id":"a","type":"solid","name":"Card","from":0,"dur":10,"on":true,
+            "p":{"anchor.x":{"v":0,"kf":[]},"anchor.y":{"v":0,"kf":[]},
+                 "position.x":{"v":320,"kf":[]},"position.y":{"v":180,"kf":[]},
+                 "scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]}},
+            "d":{"w":120,"h":64},"fx":[]
+        }]
+    }"#).unwrap();
+    kernel.open("synthetic", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    select_layer(&kernel, "a");
+    let layers = ["a".to_string()];
+    for y in 0..3 {
+        for x in 0..3 {
+            let mut model = pm_panel_inspector::Inspector::new(
+                kernel.published("synthetic").unwrap(),
+                Default::default(),
+            );
+            let mut presenter = properties::Properties::default();
+            presenter.snapshot(&mut model, 0., false).unwrap();
+            let intent = json!({"type":"anchor-preset","row":"anchor","x":x,"y":y});
+            let request = presenter.intent(&mut model, Caller::native(), &intent, 0.).unwrap().unwrap();
+            let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+            assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+            let mut mirror = pm_kernel::QueryMirror::new(&kernel.published("synthetic").unwrap());
+            assert_eq!(anchor_preset(mirror.queries(), &layers, 0.).unwrap(), Some([x, y]));
+        }
+    }
+    let mut model = pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(),
+        Default::default(),
+    );
+    let request = model.set(
+        Caller::native(),
+        pm_panel_inspector::Binding::Property(pm_panel_inspector::PropertyId::new("a", "anchor.x")),
+        pm_model::Value::Number(3.5), 0.,
+    ).unwrap();
+    kernel.call("synthetic", request).wait().unwrap().unwrap();
+    let mut mirror = pm_kernel::QueryMirror::new(&kernel.published("synthetic").unwrap());
+    assert_eq!(anchor_preset(mirror.queries(), &layers, 0.).unwrap(), None);
 }
 
 #[test]
@@ -6894,11 +6987,16 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     };
     let select = |value| json!({"type":"set-value","row":"3d.part.select","value":value});
     let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
+    let has_part = |p: &Value| {
+        p["sections"].as_array().unwrap().iter().any(|section| section["id"] == "3d.part")
+    };
+    assert!(!has_part(&p), "the tree of parts is the Outliner's");
+    send(&mut presenter, select(json!("0")), 0.);
+
+    let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
     let section = parts(&p);
-    assert_eq!(section["title"], "Parts");
+    assert_eq!(section["title"], "Part");
     assert_eq!(section["parts"]["layer"], "model");
-    assert_eq!(section["parts"]["active"], Value::Null);
-    assert_eq!(section["rows"], json!([]));
     let item = section["parts"]["items"][0].clone();
     let name = item["label"].as_str().unwrap();
     assert_eq!(
@@ -6908,9 +7006,6 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
             "alias":item["alias"],"raw":item["raw"],"material":item["material"],"swatch":item["swatch"],"group":"",
         })
     );
-    send(&mut presenter, select(json!("0")), 0.);
-
-    let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
     assert_eq!(parts(&p)["parts"]["active"], "0");
     assert_eq!(parts(&p)["parts"]["activeName"], name);
     assert_eq!(parts(&p)["parts"]["editableLabels"], true);
@@ -7135,8 +7230,102 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     );
     send(&mut presenter, select(Value::Null), 1.);
     let p = presenter.snapshot(&mut inspector(), 1., false).unwrap();
-    assert_eq!(parts(&p)["parts"]["active"], Value::Null);
-    assert_eq!(parts(&p)["rows"], json!([]));
+    assert!(!has_part(&p));
+}
+
+/// The Outliner: a scene's layers under what carries them, a model's parts
+/// with it, and each row's selection, eye and name as one request.
+#[test]
+fn the_outliner_lists_a_3d_scene_and_its_model_parts() {
+    let actor = actor();
+    let kernel = actor.handle();
+    let run = |request| {
+        let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Phone.glb");
+    let corners = [[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]];
+    std::fs::write(&file, pm_scene3d::import::quads_glb(&[("Body", corners), ("Glass", corners)])).unwrap();
+    let native = Caller::native();
+    let mut presenter = properties::Properties::default();
+    presenter.part_profile = Some(dir.path().into());
+    presenter.originals.insert("a1".into(), file);
+    let inspector = || pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(), Default::default());
+    let tree = |presenter: &mut properties::Properties| presenter.scene_tree(&mut inspector(), 0.).unwrap();
+    let field = |tree: &Value, field: &str| -> Vec<Value> {
+        tree["rows"].as_array().unwrap().iter().map(|row| row[field].clone()).collect()
+    };
+    assert_eq!(tree(&mut presenter), json!({"open":true,"rows":[],"part":null}), "no 3D scene");
+    for args in [
+        json!({"operation":"add_light","id":"lamp","light":{"type":"area"}}),
+        json!({"operation":"add_object","id":"phone","object":{"source":{"assetId":"a1"},"useSourceMaterials":true}}),
+    ] {
+        run(Request::new(native, pm_kernel::Call::Transact {
+            label: None, expected_revision: None,
+            body: pm_kernel::WriteBody::Commands(vec![pm_kernel::Scene3dCommand::Apply {
+                comp: None, args: data::model(&args).unwrap(), selection: vec![], time: 0., autokey: false,
+            }.into()]),
+        }));
+    }
+    let send = |presenter: &properties::Properties, action: Value| {
+        run(presenter.scene_intent(&inspector(), native, &action, 0.).unwrap());
+    };
+    let shown = tree(&mut presenter);
+    let ids = field(&shown, "id");
+    let at = |id: &str| ids.iter().position(|v| v == id).unwrap();
+    assert_eq!(ids.len(), 2, "2D layers aren't the scene's: {shown}");
+    assert_eq!((&shown["rows"][at("lamp")]["kind"], &shown["rows"][at("phone")]["kind"]),
+        (&json!("light3d"), &json!("model3d")));
+    assert_eq!(shown["rows"][at("lamp")]["parts"], json!([]));
+    let parts = shown["rows"][at("phone")]["parts"].as_array().unwrap().clone();
+    assert_eq!(parts.len(), 3, "the file's own top, then its two objects");
+
+    // A parent carries its rows.
+    run(Request::new(native, pm_kernel::Call::Transact {
+        label: None, expected_revision: None,
+        body: pm_kernel::WriteBody::Commands(vec![pm_kernel::LayerCommand::Set {
+            layer_id: "lamp".into(),
+            patch: pm_kernel::commands::layers::LayerPatch {
+                parent: Some(pm_kernel::commands::layers::ParentChange {
+                    parent: Some("phone".into()), time: 0.,
+                }),
+                ..Default::default()
+            },
+        }.into()]),
+    }));
+    let shown = tree(&mut presenter);
+    assert_eq!(field(&shown, "id"), ["phone", "lamp"]);
+    assert_eq!(field(&shown, "depth"), [0, 1]);
+    assert_eq!(field(&shown, "children"), [1, 0]);
+
+    let key = parts[1]["v"].as_str().unwrap();
+    send(&presenter, json!({"type":"select","layers":["phone"],"part":key}));
+    let shown = tree(&mut presenter);
+    assert_eq!(field(&shown, "selected"), [true, false]);
+    assert_eq!(shown["part"], json!({"layer":"phone","key":key}));
+    send(&presenter, json!({"type":"visible","layer":"phone","part":key,"value":false}));
+    let shown = tree(&mut presenter);
+    assert_eq!(shown["rows"][0]["parts"][1]["visible"], false);
+    assert_eq!(shown["rows"][0]["parts"][0]["visible"], true);
+    run(Request::new(native, pm_kernel::HistoryCall::Undo));
+    assert_eq!(tree(&mut presenter)["rows"][0]["parts"][1]["visible"], true, "one Undo step");
+
+    send(&presenter, json!({"type":"select","layers":["phone","lamp"]}));
+    let shown = tree(&mut presenter);
+    assert_eq!((field(&shown, "selected"), &shown["part"]), (vec![json!(true), json!(true)], &Value::Null));
+    send(&presenter, json!({"type":"visible","layer":"lamp","value":false}));
+    send(&presenter, json!({"type":"rename","layer":"lamp","name":" Key Light "}));
+    let shown = tree(&mut presenter);
+    assert_eq!((&shown["rows"][1]["visible"], &shown["rows"][1]["label"]), (&json!(false), &json!("Key Light")));
+    for wrong in [
+        json!({"type":"rename","layer":"lamp","name":" "}),
+        json!({"type":"visible","layer":"gone","value":true}),
+        json!({"type":"select","layers":["phone","lamp"],"part":key}),
+    ] {
+        assert!(presenter.scene_intent(&inspector(), native, &wrong, 0.).is_err(), "{wrong}");
+    }
 }
 
 /// Playing, Properties shows a keyframed value at the playhead: the time the
@@ -7226,7 +7415,7 @@ fn timeline_expanded_properties_follow_the_playhead_during_scrub() {
             .values()
             .find(|n| {
                 n.props.get("id").and_then(Value::as_str)
-                    == Some(&format!("timeline:diamond:{row_id}"))
+                    == Some(&format!("timeline:key:{row_id}"))
             })
             .map(|n| Value::Object(n.props.clone()).to_string())
             .ok_or_else(|| format!("missing diamond node; ids={ids:?}"))?;
@@ -7582,6 +7771,27 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
     let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":0,"playing":false,"stage":[640.,360.]}));
     finish(panels.mount("easing").unwrap());
+    // The controls stand behind the header's button.
+    let closed = publication(&panels, |p| has(p, "id", "easing:details"));
+    let details = closed
+        .surface
+        .nodes()
+        .values()
+        .find(|n| n.props.get("id").and_then(Value::as_str) == Some("easing:details"))
+        .unwrap()
+        .id;
+    finish(
+        panels
+            .event(
+                "easing",
+                closed.generation,
+                closed.surface.revision(),
+                details,
+                "click",
+                Default::default(),
+            )
+            .unwrap(),
+    );
     let mounted = publication(&panels, |p| has(p, "id", "easing:save-preset"));
     let publication = &mounted;
     let components: Vec<(String, String)> = publication
@@ -7612,7 +7822,15 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
                 .map(str::to_owned)
         })
         .collect();
-    for label in ["Expo Out", "Easy Ease", "Apply curve", "Influence and interpolation"] {
+    for label in [
+        "Expo Out",
+        "Outgoing influence (%)",
+        "Incoming influence (%)",
+        "Interpolation",
+        "Mirror curve",
+        "Preset group",
+        "More easing tools",
+    ] {
         assert!(labels.iter().any(|l| l == label), "{label}: {labels:?}");
     }
     // Saving a named preset opens the editor, then persists through the same
@@ -9065,7 +9283,7 @@ fn v4_surface_catalog_excludes_settings_and_accepts_safe_panel_slots() {
     );
     assert_eq!(surfaces["excluded"], json!(["settings"]));
     let listed_slots = surfaces["slots"].as_array().unwrap();
-    assert_eq!(listed_slots.len(), 46);
+    assert_eq!(listed_slots.len(), 48);
     for slot in BUILTIN_SLOTS {
         assert!(is_valid_slot(slot), "{slot}");
         assert!(listed_slots.contains(&json!(slot)), "{slot}");
@@ -9981,6 +10199,7 @@ const REFUSED_PLATFORM: &[&str] = &[
     "effectMenu",
     "focus",
     "fontMenu",
+    "list.show",
     "partMenu",
     "partPick",
     "media.settings",
@@ -10102,7 +10321,9 @@ const REFUSED_ENGINE: &[&str] = &[
     "export.destinationObserve",
     "export.observe",
     "export.queueObserve",
+    "inspector.anchorPreset",
     "inspector.snapshot",
+    "outliner.state",
     "platform.activatePanel",
     "platform.announce",
     "platform.contextMenu",

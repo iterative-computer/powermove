@@ -1985,4 +1985,7 @@ fn folding_transform_keeps_outline_and_canvas_in_sync_without_a_document_edit() 
         dispatch(&mut c, json!({"type":"disclosure","id":id("t"),"open":open})).unwrap();
     }
     assert_eq!(c.model.rows().len(), 3, "reopening a layer folds both Text and Transform");
+    dispatch(&mut c, json!({"type":"transformDisclosure","layer":"t","open":true})).unwrap();
+    dispatch(&mut c, json!({"type":"stopwatch","layer":"t","path":"position"})).unwrap();
+    assert!(c.model.track_channels("t","position").iter().all(|ch| ch.keys.len()==1));
 }

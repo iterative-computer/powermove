@@ -1108,7 +1108,7 @@ impl Picker {
                     .flex()
                     .items_center()
                     .pl(px(if i < 9 { t.metrics.field } else { t.metrics.gap }))
-                    .children((i < 9).then(|| self.channel_mark(i).element(t, window)))
+                    .children((i < 9).then(|| self.channel_mark(i).element(t, false, window)))
                     .child(self.channel_text(i))
                     .into_any_element()
             });
@@ -1142,7 +1142,7 @@ impl Picker {
             .flex()
             .items_center()
             .rounded(px(t.metrics.inner_radius))
-            .bg(crate::v4_compile::well(t))
+            .bg(pm_shell::kit::well_fill(t))
             .shadow(pm_shell::kit::well_edge(t))
     }
     /// Values that are one thing, in one well: a line between each two.

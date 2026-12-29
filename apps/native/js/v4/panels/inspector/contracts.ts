@@ -169,7 +169,8 @@ export type SectionAction =
   | "remove-transition"
   | "fit-frame"
   | "fill-frame"
-  | "centre-frame";
+  | "centre-frame"
+  | "reset-transform";
 export interface AnimatorPreset {
   id: string | null;
   label: string;
@@ -260,6 +261,8 @@ export interface InspectorSnapshot {
   sections: Section[];
   sectionSlots?: InspectorSectionSlot[];
   vectorPicker?: AnimatorAddItem[];
+  /** Which parts the view cuts out of a section are folded, by part id. */
+  folds?: Record<string, boolean>;
   playing: boolean;
   time: number;
 }
@@ -353,6 +356,7 @@ export type NativeRequest =
  * JS on the UI thread. Implemented by a Linux recorder in tests, AppKit in app.
  */
 export interface NativeServices {
+  anchorPreset?(): [number, number] | null;
   request(request: NativeRequest): Promise<Json | void>;
 }
 export interface ReadoutClock {

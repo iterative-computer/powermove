@@ -155,6 +155,26 @@ impl TimelineModel {
         }
         Ok(Plan::edit(commands, self.index.revision))
     }
+    /// Turn the entire vector on or off in one undoable edit. When some
+    /// dimensions already have keys, leave static dimensions untouched.
+    pub fn property_stopwatch(&self, targets: &[(String, String)], time: f64) -> Result<Plan, ModelError> {
+        finite(time)?;
+        let mut animated = vec![];
+        for (layer, path) in targets {
+            self.require_channel(layer, path)?;
+            if self.index.channel(layer, path).is_some_and(|c| !c.keys.is_empty()) {
+                animated.push(PropertyCommand::ToggleStopwatch {
+                    layer_id: layer.clone(), channel: path.clone(), time,
+                }.into());
+            }
+        }
+        if animated.is_empty() {
+            self.property_diamond(targets, time)
+        } else {
+            Ok(Plan::edit(animated, self.index.revision))
+        }
+    }
+
     pub fn stopwatch(&self, layer: &str, channel: &str, time: f64) -> Result<Plan, ModelError> {
         self.require_channel(layer, channel)?;
         finite(time)?;

@@ -4,9 +4,6 @@ use gpui::prelude::*;
 use gpui::{AbsoluteLength, Div, Edges, FontWeight, Rgba, SharedString, Window, div, px};
 use pm_design::{Tokens, tab};
 
-/// From a tab's end to where its title stops while the close button shows.
-const CLOSE_ROOM: f32 = tab::CLOSE_PAD + tab::CLOSE + tab::GAP;
-
 #[derive(Clone)]
 pub(super) struct TabFace {
     pub id: String,
@@ -22,11 +19,11 @@ pub(super) struct TabFace {
 impl TabFace {
     /// The tab's own width: its content with the same room at both ends.
     pub fn width(&self) -> f32 {
-        self.content + 2. * tab::PAD
+        self.content + 2. * tab::PANEL_PAD
     }
     /// Whether a tab `drawn` wide can't show the whole title.
     pub fn cut(&self, drawn: f32) -> bool {
-        self.content > drawn - tab::PAD - tab::CLOSE_PAD
+        self.width() > drawn
     }
     /// The icon, title and badge in a row, at their own width.
     pub fn content(&self, t: &Tokens, w: &mut Window) -> Div {
@@ -52,24 +49,15 @@ impl TabFace {
                     .map(|badge| super::header_badge(badge, t)),
             )
     }
-    /// The content inside a tab `drawn` wide. It never moves: where it has
-    /// no room, or the close button shows over its end (`close`, 0 to 1),
-    /// the end fades out.
-    pub fn inside(&self, drawn: f32, close: f32, t: &Tokens, w: &mut Window) -> Div {
-        // A cut title's fade is room enough: it runs on nearly to the end.
-        let rest = if self.content > drawn - 2. * tab::PAD {
-            tab::CLOSE_PAD
-        } else {
-            tab::PAD
-        };
-        let right = rest + (CLOSE_ROOM - rest) * close;
-        let hidden = self.content - (drawn - tab::PAD - right);
+    /// Only a title wider than its allotted space fades at the end.
+    pub fn inside(&self, drawn: f32, t: &Tokens, w: &mut Window) -> Div {
+        let hidden = self.width() - drawn;
         div()
             .absolute()
             .top_0()
             .bottom_0()
-            .left(px(tab::PAD))
-            .right(px(right))
+            .left(px(tab::PANEL_PAD))
+            .right(px(tab::PANEL_PAD))
             .flex()
             .items_center()
             .overflow_hidden()

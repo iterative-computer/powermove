@@ -33,6 +33,8 @@ pub use interface_mod::{ChromeOverrides, INTERFACE_MOD_VERSION, PersistedInterfa
 #[cfg(target_os = "macos")]
 pub mod ease;
 #[cfg(target_os = "macos")]
+pub mod fonts;
+#[cfg(target_os = "macos")]
 pub mod grade;
 #[cfg(target_os = "macos")]
 pub mod integration;

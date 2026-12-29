@@ -6151,13 +6151,10 @@ fn timeline_header_starts_with_play_in_both_modes(cx: &mut TestAppContext) {
             mode == "tracks",
         );
         let origin = stage.origin();
-        let (inset, gap) = stage.view.read_with(&stage.vcx, |view, _| {
-            let m = &view.tokens().metrics;
-            (m.inset, m.gap)
-        });
+        let gap = stage.view.read_with(&stage.vcx, |view, _| view.tokens().metrics.gap);
         let play = bounds(&mut stage.vcx, "timeline:play");
         let time = bounds(&mut stage.vcx, "timeline:time");
-        assert_eq!(play.left(), origin.x + px(inset), "{mode}");
+        assert_eq!(play.left(), origin.x + px(gap), "{mode}");
         assert_eq!(time.left(), play.right() + px(gap), "{mode}");
     }
 }
@@ -6517,20 +6514,19 @@ fn overlap_timeline_clock_follows_a_hidden_shown_or_removed_transport(cx: &mut T
     assert_eq!(clock(&mut stage), None, "hidden transport keeps no clock");
     publish(&mut stage, restyle(None));
     assert_eq!(clock(&mut stage), Some(shown), "shown again, at the transport");
-    // An extension hides the panel's header (its composition tabs): the
-    // header's nodes count as hidden, the transport row is the body's.
+    // The compact ruler owns the clock even if a dock header is toggled.
+    // Composition tabs live in the viewer.
     let header = |stage: &mut Stage, hidden| {
         let view = stage.view.clone();
         stage.vcx.update(|window, cx| view.update(cx, |v, cx| v.set_header_hidden(hidden, window, cx)));
         frame(stage);
         let tabs = stage.view.read_with(&stage.vcx, |v, _| {
-            let id = v.prepared.semantics["timeline:tabs"];
-            (v.node_shown(id), v.node_shown(transport))
+            (v.prepared.semantics.contains_key("timeline:tabs"), v.node_shown(transport))
         });
         (tabs, clock(stage))
     };
     assert_eq!(header(&mut stage, true), ((false, true), Some(shown)), "hidden header");
-    assert_eq!(header(&mut stage, false), ((true, true), Some(shown)), "header shown again");
+    assert_eq!(header(&mut stage, false), ((false, true), Some(shown)), "header shown again");
     publish(&mut stage, Op::Remove { id: transport });
     assert_eq!(clock(&mut stage), None, "a removed transport keeps no clock");
 }
@@ -6693,28 +6689,12 @@ fn double_clicking_precomp_and_group_in_timeline_focuses_like_a_composition(
             .collect()
     });
     assert_eq!(visible_layers, vec!["c1".to_string()]);
-    // Focused group tab is published in timeline:tabs (header slot) as active.
-    let (group_tab_selected, root_tab_id) = s.view.read_with(&s.vcx, |v, _| {
-        let nodes = v.publication.surface.nodes();
-        let group_tab = nodes
-            .values()
-            .find(|n| n.props.get("id").and_then(|v| v.as_str()) == Some("timeline:tab:group:g1"))
-            .expect("focused group tab should be published in timeline:tabs");
-        let root_tab = nodes
-            .values()
-            .find(|n| n.props.get("id").and_then(|v| v.as_str()) == Some("timeline:tab:main"))
-            .expect("root composition tab should be published in timeline:tabs");
-        (
-            group_tab.props.get("aria-selected").and_then(|v| v.as_bool()),
-            root_tab.id,
-        )
-    });
-    assert_eq!(group_tab_selected, Some(true));
-
-    // 3. Clicking the parent composition tab exits group focus back to all root layers.
-    s.view.update(&mut s.vcx, |v, cx| {
-        v.send(root_tab_id, "click", Default::default(), cx);
-    });
+    // The viewer owns the tabs. Navigating to the parent composition
+    // should restore all timeline rows without reopening the document.
+    assert!(s.view.read_with(&s.vcx, |v, _| !v.prepared.semantics.contains_key("timeline:tabs")));
+    let _ticket = s.rig.runtime.timeline_action(
+        serde_json::json!({"type":"tab","id":"main","close":false})
+    ).unwrap();
     s.idle(cx);
     s.surface.update(&mut s.vcx, |t, cx| t.published(cx));
     s.idle(cx);

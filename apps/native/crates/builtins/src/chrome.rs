@@ -29,6 +29,8 @@ struct State {
     /// Per field (`timeline.rowHeight`, `timelineSurfaceOrder`): its owners,
     /// latest last.
     fields: BTreeMap<String, Vec<Owner>>,
+    /// The window shows no interface of its own ([`Contributions::show_interface`]).
+    interface_off: bool,
     /// The last effective publication, by its source and revision.
     cache: Option<(Arc<Published>, u64, Arc<Published>)>,
 }
@@ -86,6 +88,17 @@ impl Contributions {
         state.revision += u64::from(changed);
         changed
     }
+    /// Whether the window's interface sets the timeline. A workspace saved
+    /// with an interface keeps the timeline that interface drew; while the
+    /// interface is off, the timeline is Powermove's own again, and the saved
+    /// values wait for it. True when what shows may have changed.
+    pub(crate) fn show_interface(&self, on: bool) -> bool {
+        let mut state = self.state();
+        let changed = state.interface_off == on;
+        state.interface_off = !on;
+        state.revision += u64::from(changed);
+        changed
+    }
     /// Moves whenever what shows changes.
     pub(crate) fn revision(&self) -> u64 {
         self.state().revision
@@ -106,14 +119,15 @@ impl Contributions {
     #[cfg(test)]
     fn effective(&self, workspace: &pm_model::Value) -> pm_model::Value {
         let state = self.state();
-        overlay(workspace, Self::shown(&state))
+        let own = own_timeline(workspace, state.interface_off);
+        overlay(own.as_ref().unwrap_or(workspace), Self::shown(&state))
     }
     /// The publication readers see: `p` itself with no contribution, else a
     /// copy whose workspace carries them (one copy per publication and
     /// change, so readers comparing publications by identity stay cheap).
     pub(crate) fn published(&self, p: Arc<Published>) -> Arc<Published> {
         let mut state = self.state();
-        if state.fields.is_empty() {
+        if state.fields.is_empty() && !(state.interface_off && leftover_timeline(&p.workspace)) {
             return p;
         }
         if let Some((source, revision, out)) = &state.cache
@@ -123,7 +137,12 @@ impl Contributions {
             return out.clone();
         }
         let mut out = (*p).clone();
-        out.workspace = overlay(&p.workspace, Self::shown(&state));
+        if let Some(own) = own_timeline(&p.workspace, state.interface_off) {
+            out.workspace = own;
+        }
+        if !state.fields.is_empty() {
+            out.workspace = overlay(&out.workspace, Self::shown(&state));
+        }
         let out = Arc::new(out);
         state.cache = Some((p, state.revision, out.clone()));
         out
@@ -138,6 +157,26 @@ impl Contributions {
         }
         w["chrome"].clone()
     }
+}
+
+/// Whether `workspace` holds the timeline of an interface it was saved with.
+fn leftover_timeline(workspace: &pm_model::Value) -> bool {
+    workspace.get("interfaceMod").is_some_and(|m| !m.is_null())
+        && workspace.get("chrome").and_then(|c| c.get("timeline")).is_some_and(|t| !t.is_null())
+}
+
+/// `workspace` without the timeline its interface left, when that is off.
+fn own_timeline(workspace: &pm_model::Value, interface_off: bool) -> Option<pm_model::Value> {
+    if !(interface_off && leftover_timeline(workspace)) {
+        return None;
+    }
+    let mut own = workspace.clone();
+    if let pm_model::Value::Object(record) = &mut own
+        && let Some(pm_model::Value::Object(chrome)) = record.get_mut("chrome")
+    {
+        chrome.remove("timeline");
+    }
+    Some(own)
 }
 
 fn overlay<'a>(workspace: &pm_model::Value, shown: impl Iterator<Item = (&'a str, &'a Value)>) -> pm_model::Value {
@@ -224,6 +263,27 @@ mod tests {
         assert!(c.set("a", 1, &json!({"beatGrid":null})));
         assert_eq!(wire(&c.effective(&stored))["chrome"]["timeline"]["beatGrid"]["beats"], json!([1]));
         assert!(!c.state().fields.contains_key("timeline.beatGrid"));
+    }
+    /// An After Effects interface saved with a workspace leaves its table's
+    /// columns, rows and ruler there: they show with it, and only with it.
+    #[test]
+    fn a_timeline_saved_by_an_interface_shows_only_with_it() {
+        let c = Contributions::default();
+        let table = json!({"rowHeight":22,"rulerHeight":44,"showColumnHeaders":true});
+        let saved = parse(json!({"interfaceMod":{"version":1},"chrome":{"timeline":table,"timelineSurfaceOrder":"normal"}}));
+        assert_eq!(wire(&c.effective(&saved))["chrome"]["timeline"], table);
+        assert!(c.show_interface(false));
+        assert!(!c.show_interface(false), "nothing moved");
+        assert_eq!(wire(&c.effective(&saved))["chrome"], json!({"timelineSurfaceOrder":"normal"}));
+        // An extension's own values still show, without the leftovers.
+        c.set("a", 1, &json!({"keyframeSize":7.5}));
+        assert_eq!(wire(&c.effective(&saved))["chrome"]["timeline"], json!({"keyframeSize":7.5}));
+        c.forget("a", None);
+        // A timeline set in a workspace with no interface is the person's.
+        let own = parse(json!({"chrome":{"timeline":{"rowHeight":40}}}));
+        assert_eq!(wire(&c.effective(&own)), wire(&own));
+        assert!(c.show_interface(true));
+        assert_eq!(wire(&c.effective(&saved)), wire(&saved), "back on, it all returns");
     }
     #[test]
     fn the_stored_workspace_is_never_written() {

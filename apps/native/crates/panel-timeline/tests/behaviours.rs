@@ -6176,3 +6176,16 @@ fn a_text_animator_shows_in_a_layer_the_document_stored_open() {
     m.sync(&published);
     assert!(m.row_position(&RowId::Animator { layer_id: "t".into(), animator: "n".into() }).is_some());
 }
+
+#[test]
+fn vector_stopwatch_toggles_all_axes_as_one_history_entry() {
+    let (_actor, mut c) = client();
+    let axes = vec![("a".into(), "scale.x".into()), ("a".into(), "scale.y".into())];
+    for expected in [0, 1] {
+        let edit = c.model.property_stopwatch(&axes, 1.5).unwrap();
+        run(&mut c, edit);
+        for (_, axis) in &axes {
+            assert_eq!(c.model.index.channel("a", axis).unwrap().keys.len(), expected);
+        }
+    }
+}

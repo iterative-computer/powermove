@@ -62,6 +62,7 @@ pub mod media_import;
 pub mod svg_import;
 mod models;
 mod properties;
+pub use properties::anchor_preset;
 mod publication;
 mod settings;
 pub mod speech;
@@ -312,14 +313,15 @@ pub struct RetainedAsset {
 /// out at the narrowest column.
 fn project_layout(grid: bool, width: Option<f64>, m: &pm_design::Metrics) -> Value {
     if !grid {
-        return json!({"columns": 1, "rowHeight": m.row});
+        return json!({"columns": 1, "rowHeight": m.inspector_row + 2. * m.border});
     }
     let (inset, min) = (f64::from(m.inset), f64::from(m.thumbnail_min));
     let width = width.filter(|w| w.is_finite() && *w > 0.).unwrap_or(min);
     let columns = (((width + inset) / (min + inset)).floor() as usize).max(1);
     let thumb_width = ((width - (columns - 1) as f64 * inset) / columns as f64).max(min / 2.);
     let thumb_height = (thumb_width * 9. / 16.).round();
-    let row_height = thumb_height + f64::from(m.gap) + 2. * f64::from(m.field) + inset;
+    // One two-line caption and the same gap used by ProjectView::renderCard.
+    let row_height = thumb_height + f64::from(m.media_inset + m.inspector_row) + inset;
     json!({
         "columns": columns,
         "rowHeight": row_height,
@@ -353,7 +355,7 @@ mod project_layout_tests {
         let m = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()).metrics;
         let list = super::project_layout(false, Some(900.), &m);
         assert_eq!(list["columns"], 1);
-        assert_eq!(list["rowHeight"].as_f64(), Some(f64::from(m.row)));
+        assert_eq!(list["rowHeight"].as_f64(), Some(f64::from(m.inspector_row + 2. * m.border)));
         let (inset, min) = (f64::from(m.inset), f64::from(m.thumbnail_min));
         // Widths inside the panel's margins.
         for (width, columns) in [
@@ -371,6 +373,7 @@ mod project_layout_tests {
                 "width {width}: {thumb}"
             );
             let height = grid["thumbHeight"].as_f64().unwrap();
+            assert_eq!(grid["rowHeight"], height + f64::from(m.media_inset + m.inspector_row) + inset);
             assert!(
                 (height - thumb * 9. / 16.).abs() <= 1.,
                 "width {width}: {height}"
@@ -431,6 +434,8 @@ fn opened_assets(p: &pm_kernel::Published) -> std::collections::BTreeSet<String>
 }
 type DropLookup = fn(&[std::path::PathBuf]) -> Option<Arc<dyn media_import::ReceivedMedia>>;
 
+type AnchorLookup = fn(&pm_kernel::Published, &[String], f64) -> Option<[u8; 2]>;
+
 struct Broker {
     /// Third-party v4 surface extensions mounted in this window.
     extensions: Mutex<std::collections::BTreeSet<String>>,
@@ -457,6 +462,7 @@ struct Broker {
     publications: Mutex<BTreeMap<String, Publication>>,
     platform: Mutex<Vec<PlatformRequest>>,
     drop_lookup: Mutex<Option<DropLookup>>,
+    anchor_lookup: Mutex<Option<AnchorLookup>>,
     errors: Mutex<Vec<String>>,
     facts: Mutex<Arc<Value>>,
     status_bar: Mutex<Value>,
@@ -1851,6 +1857,7 @@ impl Builtins {
             publications: Default::default(),
             platform: Default::default(),
             drop_lookup: Default::default(),
+            anchor_lookup: Default::default(),
             errors: Default::default(),
             facts: Mutex::new(Arc::new(json!({}))),
             status_bar: Mutex::new(Value::Null),
@@ -2719,13 +2726,19 @@ impl Builtins {
             .flatten()
             .map(|realm| realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()"))
     }
-    pub fn publish_part_groups(&self) -> Option<Result<Ticket<Evaluation>>> {
+    /// The panels that show a model's part names, when those changed.
+    pub fn publish_part_groups(&self) -> Vec<Result<Ticket<Evaluation>>> {
         let revision = part_organizer::revision();
         let last = self.parts_published.swap(revision, std::sync::atomic::Ordering::AcqRel);
-        (last != revision)
-            .then(|| self.realms.shared().get("inspector").cloned())
-            .flatten()
+        if last == revision {
+            return vec![];
+        }
+        let realms = self.realms.shared();
+        ["inspector", "outliner"]
+            .into_iter()
+            .filter_map(|panel| realms.get(panel))
             .map(|realm| realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()"))
+            .collect()
     }
     pub fn take_publications(&self) -> Vec<Publication> {
         std::mem::take(&mut *self.broker.publications.shared())
@@ -2788,6 +2801,13 @@ impl Builtins {
             (self.broker.wake)();
         }
     }
+    /// Whether the window shows an interface with a timeline of its own: off,
+    /// the timeline such an interface left in the workspace doesn't show.
+    pub fn show_interface_timeline(&self, on: bool) {
+        if self.broker.chrome.show_interface(on) {
+            (self.broker.wake)();
+        }
+    }
     /// Realms contributing timeline chrome, whether or not their manifest
     /// declared that optional service.
     pub fn timeline_chrome_owners(&self) -> std::collections::BTreeSet<String> {
@@ -2830,7 +2850,7 @@ impl Builtins {
             let mut backend = backend.shared();
             if backend.native.originals != originals {
                 backend.native.originals.clone_from(&originals);
-                if backend.panel_id == "inspector" {
+                if matches!(backend.panel_id.as_str(), "inspector" | "outliner") {
                     backend.last_publication = None;
                 }
             }
@@ -3177,6 +3197,11 @@ impl Builtins {
         let backend = entry.backend.try_lock().ok()?;
         backend.native.properties.layers_of(handle)
     }
+    /// Use the viewer's font-aware geometry when opening the pivot picker.
+    pub fn set_anchor_lookup(&self, lookup: AnchorLookup) {
+        *self.broker.anchor_lookup.shared() = Some(lookup);
+    }
+
     /// The host supplies ownership for paths it materialized from a native drag.
     pub fn set_drop_lookup(&self, lookup: DropLookup) {
         *self.broker.drop_lookup.shared() = Some(lookup);
@@ -4482,12 +4507,30 @@ impl EngineProxy for Broker {
                 }
                 .map_err(Error::Host)
             }
+            "inspector.anchorPreset" if panel == "inspector" => {
+                let mut backend = entry.backend.shared();
+                backend.sync().map_err(Error::Host)?;
+                let time = backend.time();
+                let model = backend.ensure_model().map_err(Error::Host)?;
+                let published = model.published();
+                let layers = model.selected_layers();
+                let lookup = *self.anchor_lookup.shared();
+                let preset = match lookup {
+                    Some(read) => read(published, layers, time),
+                    None => {
+                        let mut mirror = pm_kernel::QueryMirror::new(published);
+                        anchor_preset(mirror.queries(), layers, time).ok().flatten()
+                    }
+                };
+                Ok(json!(preset))
+            }
             "inspector.snapshot" => entry
                 .backend
                 .shared()
                 .inspector_snapshot()
                 .map_err(Error::Host),
             "timeline.easing.library" => Ok(timeline_easing::inspect(&self.kernel)),
+            "outliner.state" => entry.backend.shared().outliner_state().map_err(Error::Host),
             "easing.state" => entry.backend.shared().easing_state().map_err(Error::Host),
             "timeline.frame" => entry
                 .backend

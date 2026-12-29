@@ -82,12 +82,12 @@ fn drop_previews_cover_only_the_drop_zone() {
         .unwrap();
     assert!(matches!(half.target, DropTarget::Split { .. }));
     assert!(half.rect.h < viewer.h / 2. + 0.5);
-    // Near its side: never a new column (the original app), below it here.
+    // Near its side: half of it, beside it in its own row.
     let side = l
-        .drop_target(&g, BOUNDS, viewer.x + 40., viewer.y + viewer.h * 0.8, &t)
+        .drop_target(&g, BOUNDS, viewer.x + 40., viewer.y + viewer.h * 0.6, &t)
         .unwrap();
-    assert!(matches!(side.target, DropTarget::Split { .. }));
-    assert!(side.rect.h < viewer.h / 2. + 0.5);
+    assert!(matches!(side.near, pm_shell::layout::Near::Side(_, _, false)));
+    assert!(side.rect.w < viewer.w / 2. + 0.5);
 }
 
 #[test]
@@ -240,6 +240,10 @@ fn legacy_theme_fixtures_draw_as_before() {
             assert_eq!(values(&got), values(&want), "v4 numeric+hex {scheme:?} {a:?}");
             assert_eq!(got.metrics.dock_gap, 4., "gap-to-dock coupling");
             assert_eq!(values(&got.panel("timeline")), values(&want), "no timeline surface");
+            // The editor takes the same changes over its own tokens.
+            let mut editor = Tokens::editor(scheme, a);
+            editor.apply_patch([("colors.accent", 0x123456 as f64), ("metrics.gap", 4.)]).unwrap();
+            assert_eq!(values(&v4.editor_tokens(scheme, a)), values(&editor), "editor {scheme:?} {a:?}");
         }
     }
     assert_eq!(v4.tokens(Scheme::Dark, hc).metrics.border, Tokens::new(Scheme::Dark, hc).metrics.border, "floors re-applied");
@@ -272,13 +276,16 @@ fn legacy_theme_fixtures_draw_as_before() {
     assert!(theme::Look::from_v4(&serde_json::json!({"tokens":{"colors.nope":"#000000"}})).is_err());
     assert!(theme::Look::from_v4(&serde_json::json!({"tokens":{"colors.accent":"orange"}})).is_err());
     assert!(theme::Look::from_compat(&serde_json::json!({"dark":{"colors.accent":-1}})).is_err());
-    // The built-in look is the stock tokens, exactly.
+    // The built-in look is the stock tokens, exactly, in the editor and out.
     assert_eq!(theme::Look::default().tokens(Scheme::Dark, Accessibility::default()), tokens());
+    let editor = Tokens::editor(Scheme::Dark, Accessibility::default());
+    assert_eq!(theme::Look::default().editor_tokens(Scheme::Dark, Accessibility::default()), editor);
     // Windows that are not editors draw with the look an editor applied last.
     theme::set_app_look(&v4);
     assert_eq!(theme::tokens(Scheme::Dark, Default::default()).colors.accent, 0x123456);
     theme::set_app_look(&theme::Look::default());
     assert_eq!(theme::tokens(Scheme::Dark, Accessibility::default()), tokens());
+    assert_eq!(theme::editor_tokens(Scheme::Dark, Accessibility::default()), editor);
 }
 
 #[test]

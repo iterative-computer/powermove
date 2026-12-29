@@ -1,4 +1,4 @@
-:root{--pm-ground:#fdfdfe;--pm-ground-2:#f5f5f7;--pm-window:#eeeef1;--pm-fill:#f3f3f4;--pm-fill-strong:#efeff0;--pm-hover:#ececed;--pm-hairline:#ebebed;--pm-separator:#dcddde;--pm-text:#1d1f25;--pm-text-2:#515257;--pm-text-3:#66676b;--pm-accent:#f0580c;--pm-accent-text:#b93800;--pm-accent-wash:#fcede6;--pm-selected-fill:#e6e6e7;--pm-selected-text:#ffffff;--pm-focus:#898a8d;--pm-danger:#c22a1f;--pm-warning:#a15c01;--pm-success:#107a52;--pm-fs-caption:11px;--pm-fs-body:12px;--pm-fs-title:13px;--pm-fs-heading:15px;--pm-r-control:8px;--pm-r-check:4px;--pm-r-card:8px;--pm-r-capsule:17px;--pm-row-h:28px;--pm-ctl-h:28px;--pm-header-h:38px;--pm-thumb-min:120px;--pm-gap:6px;--pm-inset:12px;--pm-space-xs:4px;--pm-space-sm:6px;--pm-space-md:8px;--pm-space-lg:12px;--pm-space-xl:16px;--pm-weight-regular:400;--pm-weight-medium:500;--pm-weight-semibold:500;--pm-focus-width:2px;--pm-focus-offset:1px;--pm-dur:75ms;--pm-media-badge:rgb(0 0 0 / 0.55);--pm-font:-apple-system,system-ui;--pm-font-mono:ui-monospace,'SF Mono';--pm-ease:cubic-bezier(.22,1,.36,1);--bg-panel:var(--pm-ground);--bg-panel-2:var(--pm-ground-2);--bg-sunken:var(--pm-window);--bg-window:var(--pm-window);--bg-field:var(--pm-fill);--line:var(--pm-hairline);--tx:var(--pm-text);--tx-2:var(--pm-text-2);--tx-3:var(--pm-text-3);--bg-hover:var(--pm-hover);--on-accent:var(--pm-selected-text);--danger:var(--pm-danger);--warning:var(--pm-warning);--fs-xs:var(--pm-fs-caption);--fs-sm:var(--pm-fs-body);--accent:var(--pm-accent);--f-ui:var(--pm-font);--f-mono:var(--pm-font-mono);--fs-md:var(--pm-fs-body);--r-base:var(--pm-r-control);--row-h:var(--pm-row-h);--ctl-h:var(--pm-ctl-h);--dur-2:var(--pm-dur);--ease:var(--pm-ease);}:root[data-pm-scheme=dark]{--pm-ground:#151211;--pm-ground-2:#13110f;--pm-window:#0c0a08;--pm-fill:#22201f;--pm-fill-strong:#363331;--pm-hover:#282524;--pm-hairline:#272423;--pm-separator:#302d2c;--pm-text:#f4f3f2;--pm-text-2:#b1b0af;--pm-text-3:#969594;--pm-accent:#fa6310;--pm-accent-text:#ff8b4d;--pm-accent-wash:#3a2012;--pm-selected-fill:#302d2c;--pm-selected-text:#ffffff;--pm-focus:#969594;--pm-danger:#f36357;--pm-warning:#f59e0a;--pm-success:#40cf8e;--pm-fs-caption:11px;--pm-fs-body:12px;--pm-fs-title:13px;--pm-fs-heading:15px;--pm-r-control:8px;--pm-r-check:4px;--pm-r-card:8px;--pm-r-capsule:17px;--pm-row-h:28px;--pm-ctl-h:28px;--pm-header-h:38px;--pm-thumb-min:120px;--pm-gap:6px;--pm-inset:12px;--pm-space-xs:4px;--pm-space-sm:6px;--pm-space-md:8px;--pm-space-lg:12px;--pm-space-xl:16px;--pm-weight-regular:400;--pm-weight-medium:500;--pm-weight-semibold:500;--pm-focus-width:2px;--pm-focus-offset:1px;--pm-dur:75ms;--pm-media-badge:rgb(0 0 0 / 0.55);--pm-font:-apple-system,system-ui;--pm-font-mono:ui-monospace,'SF Mono';--pm-ease:cubic-bezier(.22,1,.36,1);--bg-panel:var(--pm-ground);--bg-panel-2:var(--pm-ground-2);--bg-sunken:var(--pm-window);--bg-window:var(--pm-window);--bg-field:var(--pm-fill);--line:var(--pm-hairline);--tx:var(--pm-text);--tx-2:var(--pm-text-2);--tx-3:var(--pm-text-3);--bg-hover:var(--pm-hover);--on-accent:var(--pm-selected-text);--danger:var(--pm-danger);--warning:var(--pm-warning);--fs-xs:var(--pm-fs-caption);--fs-sm:var(--pm-fs-body);--accent:var(--pm-accent);--f-ui:var(--pm-font);--f-mono:var(--pm-font-mono);--fs-md:var(--pm-fs-body);--r-base:var(--pm-r-control);--row-h:var(--pm-row-h);--ctl-h:var(--pm-ctl-h);--dur-2:var(--pm-dur);--ease:var(--pm-ease);}:where([data-pm-style=none]){--accent:initial;--bg-field:initial;--bg-hover:initial;--bg-panel:initial;--bg-panel-2:initial;--bg-sunken:initial;--bg-window:initial;--ctl-h:initial;--danger:initial;--dur-2:initial;--ease:initial;--f-mono:initial;--f-ui:initial;--fs-md:initial;--fs-sm:initial;--fs-xs:initial;--line:initial;--on-accent:initial;--pm-accent:initial;--pm-accent-text:initial;--pm-accent-wash:initial;--pm-ctl-h:initial;--pm-danger:initial;--pm-dur:initial;--pm-ease:initial;--pm-fill:initial;--pm-fill-strong:initial;--pm-focus:initial;--pm-focus-offset:initial;--pm-focus-width:initial;--pm-font:initial;--pm-font-mono:initial;--pm-fs-body:initial;--pm-fs-caption:initial;--pm-fs-heading:initial;--pm-fs-title:initial;--pm-gap:initial;--pm-ground:initial;--pm-ground-2:initial;--pm-hairline:initial;--pm-header-h:initial;--pm-hover:initial;--pm-inset:initial;--pm-media-badge:initial;--pm-r-capsule:initial;--pm-r-card:initial;--pm-r-check:initial;--pm-r-control:initial;--pm-row-h:initial;--pm-selected-fill:initial;--pm-selected-text:initial;--pm-separator:initial;--pm-space-lg:initial;--pm-space-md:initial;--pm-space-sm:initial;--pm-space-xl:initial;--pm-space-xs:initial;--pm-success:initial;--pm-text:initial;--pm-text-2:initial;--pm-text-3:initial;--pm-thumb-min:initial;--pm-warning:initial;--pm-weight-medium:initial;--pm-weight-regular:initial;--pm-weight-semibold:initial;--pm-window:initial;--r-base:initial;--row-h:initial;--tx:initial;--tx-2:initial;--tx-3:initial;--warning:initial;}/* Zero-specificity guards scope manifest opt-outs on macOS 14 WebKit,
+:root{--pm-ground:#fdfdfe;--pm-ground-2:#f5f5f7;--pm-window:#eeeef1;--pm-fill:#f3f3f4;--pm-well:rgb(29 31 37 / 0.045);--pm-well-edge:inset 0 0 0 1px rgb(29 31 37 / 0.023);--pm-fill-strong:#efeff0;--pm-hover:#ececed;--pm-hairline:#ebebed;--pm-separator:#dcddde;--pm-text:#1d1f25;--pm-text-2:#515257;--pm-text-3:#66676b;--pm-accent:#f0580c;--pm-accent-text:#b93800;--pm-accent-wash:#fcede6;--pm-selected-fill:#e6e6e7;--pm-selected-text:#ffffff;--pm-focus:#898a8d;--pm-danger:#c22a1f;--pm-warning:#a15c01;--pm-success:#107a52;--pm-fs-caption:11px;--pm-fs-body:12px;--pm-fs-title:13px;--pm-fs-heading:15px;--pm-r-control:8px;--pm-r-field:6px;--pm-r-check:4px;--pm-r-card:8px;--pm-r-capsule:17px;--pm-row-h:28px;--pm-field-h:24px;--pm-field-row-h:32px;--pm-ctl-h:28px;--pm-header-h:38px;--pm-thumb-min:120px;--pm-gap:6px;--pm-inset:12px;--pm-space-hair:2px;--pm-space-xs:4px;--pm-space-sm:6px;--pm-space-md:8px;--pm-space-lg:12px;--pm-space-xl:16px;--pm-weight-regular:400;--pm-weight-medium:500;--pm-weight-semibold:500;--pm-focus-width:2px;--pm-focus-offset:1px;--pm-dur:75ms;--pm-media-badge:rgb(0 0 0 / 0.55);--pm-font:-apple-system,system-ui;--pm-font-mono:ui-monospace,'SF Mono';--pm-ease:cubic-bezier(.22,1,.36,1);--bg-panel:var(--pm-ground);--bg-panel-2:var(--pm-ground-2);--bg-sunken:var(--pm-window);--bg-window:var(--pm-window);--bg-field:var(--pm-fill);--line:var(--pm-hairline);--tx:var(--pm-text);--tx-2:var(--pm-text-2);--tx-3:var(--pm-text-3);--bg-hover:var(--pm-hover);--on-accent:var(--pm-selected-text);--danger:var(--pm-danger);--warning:var(--pm-warning);--fs-xs:var(--pm-fs-caption);--fs-sm:var(--pm-fs-body);--accent:var(--pm-accent);--f-ui:var(--pm-font);--f-mono:var(--pm-font-mono);--fs-md:var(--pm-fs-body);--r-base:var(--pm-r-control);--row-h:var(--pm-row-h);--ctl-h:var(--pm-ctl-h);--dur-2:var(--pm-dur);--ease:var(--pm-ease);}:root[data-pm-scheme=dark]{--pm-ground:#151211;--pm-ground-2:#13110f;--pm-window:#0c0a08;--pm-fill:#22201f;--pm-well:rgb(244 243 242 / 0.06);--pm-well-edge:inset 0 1px 0 rgb(244 243 242 / 0.03),inset 0 0 0 1px rgb(244 243 242 / 0.03);--pm-fill-strong:#363331;--pm-hover:#282524;--pm-hairline:#272423;--pm-separator:#302d2c;--pm-text:#f4f3f2;--pm-text-2:#b1b0af;--pm-text-3:#969594;--pm-accent:#fa6310;--pm-accent-text:#ff8b4d;--pm-accent-wash:#3a2012;--pm-selected-fill:#302d2c;--pm-selected-text:#ffffff;--pm-focus:#969594;--pm-danger:#f36357;--pm-warning:#f59e0a;--pm-success:#40cf8e;--pm-fs-caption:11px;--pm-fs-body:12px;--pm-fs-title:13px;--pm-fs-heading:15px;--pm-r-control:8px;--pm-r-field:6px;--pm-r-check:4px;--pm-r-card:8px;--pm-r-capsule:17px;--pm-row-h:28px;--pm-field-h:24px;--pm-field-row-h:32px;--pm-ctl-h:28px;--pm-header-h:38px;--pm-thumb-min:120px;--pm-gap:6px;--pm-inset:12px;--pm-space-hair:2px;--pm-space-xs:4px;--pm-space-sm:6px;--pm-space-md:8px;--pm-space-lg:12px;--pm-space-xl:16px;--pm-weight-regular:400;--pm-weight-medium:500;--pm-weight-semibold:500;--pm-focus-width:2px;--pm-focus-offset:1px;--pm-dur:75ms;--pm-media-badge:rgb(0 0 0 / 0.55);--pm-font:-apple-system,system-ui;--pm-font-mono:ui-monospace,'SF Mono';--pm-ease:cubic-bezier(.22,1,.36,1);--bg-panel:var(--pm-ground);--bg-panel-2:var(--pm-ground-2);--bg-sunken:var(--pm-window);--bg-window:var(--pm-window);--bg-field:var(--pm-fill);--line:var(--pm-hairline);--tx:var(--pm-text);--tx-2:var(--pm-text-2);--tx-3:var(--pm-text-3);--bg-hover:var(--pm-hover);--on-accent:var(--pm-selected-text);--danger:var(--pm-danger);--warning:var(--pm-warning);--fs-xs:var(--pm-fs-caption);--fs-sm:var(--pm-fs-body);--accent:var(--pm-accent);--f-ui:var(--pm-font);--f-mono:var(--pm-font-mono);--fs-md:var(--pm-fs-body);--r-base:var(--pm-r-control);--row-h:var(--pm-row-h);--ctl-h:var(--pm-ctl-h);--dur-2:var(--pm-dur);--ease:var(--pm-ease);}:where([data-pm-style=none]){--accent:initial;--bg-field:initial;--bg-hover:initial;--bg-panel:initial;--bg-panel-2:initial;--bg-sunken:initial;--bg-window:initial;--ctl-h:initial;--danger:initial;--dur-2:initial;--ease:initial;--f-mono:initial;--f-ui:initial;--fs-md:initial;--fs-sm:initial;--fs-xs:initial;--line:initial;--on-accent:initial;--pm-accent:initial;--pm-accent-text:initial;--pm-accent-wash:initial;--pm-ctl-h:initial;--pm-danger:initial;--pm-dur:initial;--pm-ease:initial;--pm-field-h:initial;--pm-field-row-h:initial;--pm-fill:initial;--pm-fill-strong:initial;--pm-focus:initial;--pm-focus-offset:initial;--pm-focus-width:initial;--pm-font:initial;--pm-font-mono:initial;--pm-fs-body:initial;--pm-fs-caption:initial;--pm-fs-heading:initial;--pm-fs-title:initial;--pm-gap:initial;--pm-ground:initial;--pm-ground-2:initial;--pm-hairline:initial;--pm-header-h:initial;--pm-hover:initial;--pm-inset:initial;--pm-media-badge:initial;--pm-r-capsule:initial;--pm-r-card:initial;--pm-r-check:initial;--pm-r-control:initial;--pm-r-field:initial;--pm-row-h:initial;--pm-selected-fill:initial;--pm-selected-text:initial;--pm-separator:initial;--pm-space-hair:initial;--pm-space-lg:initial;--pm-space-md:initial;--pm-space-sm:initial;--pm-space-xl:initial;--pm-space-xs:initial;--pm-success:initial;--pm-text:initial;--pm-text-2:initial;--pm-text-3:initial;--pm-thumb-min:initial;--pm-warning:initial;--pm-weight-medium:initial;--pm-weight-regular:initial;--pm-weight-semibold:initial;--pm-well:initial;--pm-well-edge:initial;--pm-window:initial;--r-base:initial;--row-h:initial;--tx:initial;--tx-2:initial;--tx-3:initial;--warning:initial;}/* Zero-specificity guards scope manifest opt-outs on macOS 14 WebKit,
    where CSS @scope is unavailable. Unlayered author rules always win. */
 @layer pm-base {
   html:where(
@@ -117,6 +117,71 @@
     padding: 0 var(--pm-gap);
   }
 
+  /* A value well: the fill, edge and corner every field of the editor has.
+     A named button is one too, at its own height. */
+  input:not(
+      [type="checkbox"],
+      [type="radio"],
+      [type="range"],
+      [type="color"],
+      [type="file"]
+    ):where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ),
+  select:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ),
+  textarea:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ),
+  .pm-field:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ),
+  .pm-select:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ) {
+    min-height: var(--pm-field-h);
+    border-radius: var(--pm-r-field);
+    background-color: var(--pm-well);
+    box-shadow: var(--pm-well-edge);
+  }
+  .pm-button:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ) {
+    background: var(--pm-well);
+    box-shadow: var(--pm-well-edge);
+  }
+
   /* The shared legacy Row expects the editor's label and value columns.
      The label id identifies that control without styling arbitrary rows. */
   .row.split:has(> .k[id^="pm-control-label-"]):where(
@@ -130,7 +195,7 @@
     position: relative;
     display: flex;
     align-items: center;
-    height: var(--pm-row-h);
+    height: var(--pm-field-row-h);
     gap: var(--pm-gap);
     padding: 0 var(--pm-inset);
 
@@ -237,6 +302,7 @@
   ) {
     background: var(--pm-accent);
     color: var(--pm-accent-text);
+    box-shadow: none;
   }
 
   .pm-button--quiet:where(
@@ -256,6 +322,7 @@
     )
   ) {
     background: transparent;
+    box-shadow: none;
   }
   .pm-icon-button:where(
     :not(
@@ -314,6 +381,8 @@
       )
     ) {
     appearance: searchfield;
+    min-height: var(--pm-ctl-h);
+    border-radius: var(--pm-r-control);
     padding-left: var(--pm-gap);
   }
   input[type="search"].pm-search:where(
@@ -386,8 +455,10 @@
       )
     ) {
     display: flex;
-    background: var(--pm-fill);
-    border-radius: var(--pm-r-control);
+    min-height: var(--pm-field-h);
+    background: var(--pm-well);
+    border-radius: var(--pm-r-field);
+    box-shadow: var(--pm-well-edge);
   }
 
   .pm-segmented
@@ -495,7 +566,9 @@
       [data-pm-style="tokens-only"] *
     )
   ) {
-    min-height: var(--pm-row-h);
+    min-height: var(--pm-field-row-h);
+    font-size: var(--pm-fs-body);
+    color: var(--pm-text);
     font-weight: var(--pm-weight-medium);
   }
 
@@ -508,9 +581,48 @@
     )
   ) {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: var(--pm-space-md);
     align-items: center;
-    min-height: var(--pm-row-h);
+    min-height: var(--pm-field-row-h);
+  }
+
+  /* Values two to a line, each under its name; `--marks`, three to a line,
+     for values a letter or a glyph names. */
+  .pm-values:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--pm-space-md);
+  }
+  .pm-values--marks:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .pm-value:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ) {
+    display: flex;
+    flex-direction: column;
+    gap: var(--pm-space-hair);
+    min-width: 0;
   }
   .pm-row-label:where(
     :not(
@@ -835,6 +947,18 @@
     display: flex;
     flex-direction: column;
     gap: var(--pm-gap);
+  }
+  /* A hairline parts a section from the one above it. */
+  .pm-section
+    + .pm-section:where(
+    :not(
+      [data-pm-style="none"],
+      [data-pm-style="none"] *,
+      [data-pm-style="tokens-only"],
+      [data-pm-style="tokens-only"] *
+    )
+  ) {
+    border-top: 1px solid var(--pm-separator);
   }
   .pm-row-value:where(
     :not(
