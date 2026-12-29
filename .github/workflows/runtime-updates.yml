@@ -1,27 +1,35 @@
-name: Approve Claude Code
-# Each weekday: the newest Claude Code that has been out a day is tested with
-# Powermove and, when it brings new models (or two weeks have passed), approved
-# for the app to install. See docs/native/claude-updates.md.
+name: Approve runtime updates
+# Each weekday, for Claude Code and then Codex: the newest release that has been
+# out a day is tested with Powermove and, when it brings new models (or two weeks
+# have passed), approved for the app to install. See docs/native/runtime-updates.md.
 on:
   schedule:
-    - cron: '20 16 * * 1-5'
+    - cron: '20 16 * * 1-5' # Claude Code
+    - cron: '50 16 * * 1-5' # Codex, by this exact line below
   workflow_dispatch:
     inputs:
+      runtime:
+        description: Which one
+        required: true
+        type: choice
+        options: [claude, codex]
       version:
         description: Approve this version if it passes, now (also to go back to an older one)
         required: false
         type: string
         default: ''
       withdraw:
-        description: Send every app back to the Claude Code it shipped with, without tests
+        description: Send every app back to the version it shipped with, without tests
         required: false
         type: boolean
         default: false
 permissions:
   contents: read
 concurrency:
-  group: claude-runtime
+  group: ${{ inputs.runtime || (github.event.schedule == '50 16 * * 1-5' && 'codex') || 'claude' }}-runtime
   cancel-in-progress: false
+env:
+  RUNTIME: ${{ inputs.runtime || (github.event.schedule == '50 16 * * 1-5' && 'codex') || 'claude' }}
 jobs:
   candidate:
     if: github.repository == 'iterative-computer/powermove' && github.ref == 'refs/heads/main' && !inputs.withdraw
@@ -38,25 +46,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Pick a release, check its checksums and Anthropic's signature
+      - name: Pick a release, check its checksums and its maker's signature
         id: pick
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
-          KEEP: ${{ runner.temp }}/claude
+          KEEP: ${{ runner.temp }}/candidate.tar
         run: |
           set -euo pipefail
           export PM_OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
-          python3 apps/native/packaging/claude_runtime.py candidate
+          python3 apps/native/packaging/runtime_updates.py "$RUNTIME" candidate
       - uses: actions/upload-artifact@v4
         if: steps.pick.outputs.due == 'true'
         with:
-          name: claude
-          path: ${{ runner.temp }}/claude
+          name: candidate
+          path: ${{ runner.temp }}/candidate.tar
           if-no-files-found: error
           retention-days: 1
 
-  # Runs Claude Code, so it holds no secret and can write nothing. With this
+  # Runs the candidate, so it holds no secret and can write nothing. With this
   # commit, and with the release people have now.
   test:
     needs: candidate
@@ -73,19 +81,21 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: claude
-          path: ${{ runner.temp }}/candidate
+          name: candidate
+          path: ${{ runner.temp }}
       - name: Sign in, and a whole turn in each access
         working-directory: apps/native
         env:
-          PM_CLAUDE_CANDIDATE: ${{ runner.temp }}/candidate/claude
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
           set -euo pipefail
-          chmod +x "$PM_CLAUDE_CANDIDATE"
-          cargo test --locked -p pm-agents --test claude_release -- --ignored
+          mkdir "$RUNNER_TEMP/candidate"
+          tar -xf "$RUNNER_TEMP/candidate.tar" -C "$RUNNER_TEMP/candidate"
+          candidate="PM_$(tr a-z A-Z <<< "$RUNTIME")_CANDIDATE"
+          export "$candidate=$RUNNER_TEMP/candidate/bin/$RUNTIME"
+          cargo test --locked -p pm-agents --test "${RUNTIME}_release" -- --ignored
 
-  # Holds the key, so it never runs Claude Code. It asks npm again and signs
+  # Holds the key, so it never runs the candidate. It asks npm again and signs
   # only the checksums that were tested.
   approve:
     needs: [candidate, test]
@@ -94,7 +104,8 @@ jobs:
       && (needs.test.result == 'success' || (inputs.withdraw && needs.candidate.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    environment: claude-runtime
+    # Each runtime's key is in an environment of its own; the other's is empty here.
+    environment: ${{ inputs.runtime || (github.event.schedule == '50 16 * * 1-5' && 'codex') || 'claude' }}-runtime
     permissions:
       contents: write
     steps:
@@ -102,9 +113,10 @@ jobs:
       - name: Sign and publish the approval
         env:
           CLAUDE_APPROVAL_PRIVATE_KEY: ${{ secrets.CLAUDE_APPROVAL_PRIVATE_KEY }}
+          CODEX_APPROVAL_PRIVATE_KEY: ${{ secrets.CODEX_APPROVAL_PRIVATE_KEY }}
           WITHDRAW: ${{ inputs.withdraw }}
           VERSION: ${{ needs.candidate.outputs.version }}
           ARM64: ${{ needs.candidate.outputs.arm64 }}
           X64: ${{ needs.candidate.outputs.x64 }}
           MODELS: ${{ needs.candidate.outputs.models }}
-        run: python3 apps/native/packaging/claude_runtime.py approve
+        run: python3 apps/native/packaging/runtime_updates.py "$RUNTIME" approve

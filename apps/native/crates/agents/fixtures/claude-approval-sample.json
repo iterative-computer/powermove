@@ -1,5 +1,5 @@
 {
-  "about": "A test approval signed by packaging/claude_runtime.py with a throwaway pair; only its public half was kept.",
+  "about": "A test approval signed by packaging/runtime_updates.py with a throwaway pair; only its public half was kept.",
   "signer": "8riWmbbU1wplos/Whb22H/xrdscMwalvM9xtJtjUsCo=",
   "file": "{\"payload\": \"{\\\"sequence\\\":1,\\\"issued\\\":\\\"2026-12-21T00:00:00+00:00\\\",\\\"claude\\\":{\\\"version\\\":\\\"999.0.0\\\",\\\"arm64\\\":\\\"sha512-a\\\",\\\"x64\\\":\\\"sha512-b\\\"},\\\"models\\\":{\\\"opus\\\":\\\"claude-opus-9-9\\\"},\\\"paused\\\":false,\\\"withdrew\\\":null}\", \"signature\": \"TUmYhSPDShZFIdtvjQRuF+GS+0VMOGpYUQvtQLpnc63RugR1C+FWg2eC+OTVzsaFqnqH7C++fGhEgX1VUHUtAQ==\"}"
 }

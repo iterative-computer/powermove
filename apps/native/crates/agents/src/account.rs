@@ -263,6 +263,14 @@ enum Job {
     /// Use the person's own CLI login (auth import), as they asked.
     Import,
 }
+/// The runtime Powermove downloads for a provider's sign-in.
+fn managed(provider: Provider) -> Option<Runtime> {
+    match provider {
+        Provider::Claude => Some(Runtime::Claude),
+        Provider::Chatgpt => Some(Runtime::Codex),
+        Provider::Aero | Provider::Compatible => None,
+    }
+}
 impl Accounts {
     pub fn new(
         environment: Environment,
@@ -858,17 +866,15 @@ impl Accounts {
                 }
             });
             let app = &self.environment.app_version;
-            // A first sign-in starts on the newest approved Claude Code too.
-            if runtime == Runtime::Claude {
-                self.check_approval(self.environment.runtime_updates.get(), &registry);
-            }
+            // A first sign-in starts on the newest approved version too.
+            self.check_approval(runtime, self.environment.runtime_updates.get(), &registry);
             let pin = self.environment.pin(runtime);
             let bundled = crate::runtime::bundled_pin(runtime, pin.arch);
             if pin.integrity == bundled.integrity {
                 let mut probe = crate::runtime::NativeProbe;
                 return crate::runtime::install_with(&root, app, &pin, &mut registry, &mut probe, progress);
             }
-            // An approved Claude Code, which must be Anthropic's own (a
+            // An approved version, which must be its maker's own (a
             // development build's stand-in npm has no such thing).
             let stand_in = cfg!(debug_assertions)
                 && self.environment.vars.contains_key("PM_AGENT_FAKE_REGISTRY");
@@ -876,14 +882,14 @@ impl Accounts {
                 let mut probe = crate::runtime::NativeProbe;
                 crate::runtime::install_with(&root, app, &pin, &mut registry, &mut probe, progress)
             } else {
-                let mut probe = crate::approved::AnthropicProbe;
+                let mut probe = crate::approved::SignedProbe(runtime);
                 crate::runtime::install_with(&root, app, &pin, &mut registry, &mut probe, progress)
             };
             match installed {
                 Err(why) if !crate::approved::never_answered(&why) && !cancel.load(Ordering::Acquire) => {
-                    eprintln!("powermove: Claude Code {} didn't install: {why}", pin.version);
+                    eprintln!("powermove: {} {} didn't install: {why}", runtime.title(), pin.version);
                     if crate::runtime::is_unfit(&why) {
-                        self.environment.approvals().refuse(&pin.version);
+                        self.environment.approvals(runtime).refuse(&pin.version);
                     }
                     // Nothing here to fall back on: this build's own.
                     if self.environment.older_binary(runtime).is_some() {
@@ -900,30 +906,25 @@ impl Accounts {
         }
         Ok(installed)
     }
-    /// Asks which Claude Code is approved now, about once a day at most, in an
-    /// app that may.
-    fn check_approval(&self, updates: Updates, registry: &crate::runtime::NpmRegistry) {
-        self.environment.approvals().check(updates, || registry.approval());
+    /// Asks which version of `runtime` is approved now, about once a day at
+    /// most, in an app that may.
+    fn check_approval(&self, runtime: Runtime, updates: Updates, registry: &crate::runtime::NpmRegistry) {
+        self.environment.approvals(runtime).check(updates, || registry.approval(runtime));
     }
     /// Whether an approved version, not the build's own, is what runs here
     /// (one taken back too, until its replacement has come).
     fn approved_in_use(&self, provider: Provider) -> bool {
-        let approvals = self.environment.approvals();
-        provider == Provider::Claude
-            && self.environment.older_binary(Runtime::Claude).is_some()
-            && (approvals.asks(Updates::Withdrawals)
-                || approvals.taken_back(&self.environment.pin(Runtime::Claude)))
+        let Some(runtime) = managed(provider) else { return false };
+        let approvals = self.environment.approvals(runtime);
+        self.environment.older_binary(runtime).is_some()
+            && (approvals.asks(Updates::Withdrawals) || approvals.taken_back(&self.environment.pin(runtime)))
     }
     /// After an older pin's runtime answered a refresh, the current one comes
     /// quietly: the row keeps saying who is signed in meanwhile, and a
     /// download that can't finish leaves the older one answering. True when
     /// it came: what the older one said of its models is out of date.
     fn upgrade(&self, provider: Provider, status: &Status, cancel: &AtomicBool) -> bool {
-        let runtime = match provider {
-            Provider::Claude => Runtime::Claude,
-            Provider::Chatgpt => Runtime::Codex,
-            Provider::Aero | Provider::Compatible => return false,
-        };
+        let Some(runtime) = managed(provider) else { return false };
         let upgrading = |on| {
             if let Some(slot) = self.slots.lock().unwrap().get_mut(provider.name()) {
                 slot.upgrading = on;
@@ -936,22 +937,19 @@ impl Accounts {
         if signed_out {
             updates = updates.min(Updates::Withdrawals);
         }
-        if runtime == Runtime::Claude
-            && !cancel.load(Ordering::Acquire)
-            && self.environment.approvals().asks(updates)
-        {
+        if !cancel.load(Ordering::Acquire) && self.environment.approvals(runtime).asks(updates) {
             // What the person asks for next ends this request too.
             let stop = self.slots.lock().unwrap().get(provider.name()).map(|s| s.cancel.clone());
             let registry = crate::runtime::NpmRegistry::for_vars(&self.environment.vars);
             self.publish(provider, status.clone());
             upgrading(true);
-            self.check_approval(updates, &registry.stopped_by(stop.unwrap_or_default()));
+            self.check_approval(runtime, updates, &registry.stopped_by(stop.unwrap_or_default()));
             upgrading(false);
         }
         if cancel.load(Ordering::Acquire)
             || self.environment.current_binary(runtime).is_some()
             || self.environment.older_binary(runtime).is_none()
-            || (signed_out && !self.environment.approvals().taken_back(&self.environment.pin(runtime)))
+            || (signed_out && !self.environment.approvals(runtime).taken_back(&self.environment.pin(runtime)))
         {
             return false;
         }
@@ -2827,13 +2825,26 @@ for line in sys.stdin:
         });
         (Npm::Refused(url), asked)
     }
-    /// A stand-in Claude Code package: `script` as its executable.
-    fn package(version: &str, script: &str) -> (String, BTreeMap<String, Vec<u8>>) {
+    /// A stand-in runtime package: `script` as its executable.
+    fn package(runtime: Runtime, version: &str, script: &str) -> (String, BTreeMap<String, Vec<u8>>) {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use sha2::{Digest as _, Sha512};
         use std::io::Write as _;
+        let arch = if cfg!(target_arch = "x86_64") { "x64" } else { "arm64" };
+        let (name, entry, version) = match runtime {
+            Runtime::Claude => (
+                format!("@anthropic-ai%2Fclaude-code-darwin-{arch}"),
+                "package/claude".to_owned(),
+                version.to_owned(),
+            ),
+            Runtime::Codex => {
+                let triple = if arch == "x64" { "x86_64" } else { "aarch64" };
+                let entry = format!("package/vendor/{triple}-apple-darwin/bin/codex");
+                ("@openai%2Fcodex".to_owned(), entry, format!("{version}-darwin-{arch}"))
+            }
+        };
         let mut head = [0u8; 512];
-        head[..14].copy_from_slice(b"package/claude");
+        head[..entry.len()].copy_from_slice(entry.as_bytes());
         head[100..108].copy_from_slice(b"0000755\0");
         head[124..136].copy_from_slice(format!("{:011o}\0", script.len()).as_bytes());
         head[148..156].fill(b' ');
@@ -2847,20 +2858,15 @@ for line in sys.stdin:
         gz.write_all(&tar).unwrap();
         let archive = gz.finish().unwrap();
         let integrity = format!("sha512-{}", STANDARD.encode(Sha512::digest(&archive)));
-        let arch = if cfg!(target_arch = "x86_64") { "x64" } else { "arm64" };
         let tarball = format!("{version}.tgz");
         let meta = json!({"version":version,"dist":{"integrity":integrity,
             "tarball":format!("https://registry.npmjs.org/{tarball}")}});
-        let name = format!("@anthropic-ai%2Fclaude-code-darwin-{arch}/{version}");
-        (integrity, BTreeMap::from([(name, meta.to_string().into_bytes()), (tarball, archive)]))
+        (integrity, BTreeMap::from([(format!("{name}/{version}"), meta.to_string().into_bytes()), (tarball, archive)]))
     }
-    /// A Claude Code approved after this build shipped arrives on its own:
-    /// the older one says who is signed in, the new one takes over, and the
-    /// models are read again from it. In an app that may not ask, nothing is.
-    #[test]
-    fn an_approved_claude_code_takes_over_quietly_and_lists_its_models() {
-        let claude = |version: &str, model: &str| {
-            format!(
+    /// `runtime`, signed in, with one model.
+    fn stand_in(runtime: Runtime, version: &str, model: &str) -> String {
+        match runtime {
+            Runtime::Claude => format!(
                 r#"#!/bin/sh
 case "$1 $2" in
   "--version "*) echo "{version} (Claude Code)" ;;
@@ -2868,66 +2874,99 @@ case "$1 $2" in
   *) read -r _; echo '{{"type":"control_response","response":{{"request_id":"models","subtype":"success","response":{{"models":[{{"value":"opus","resolvedModel":"{model}","displayName":"Opus"}}]}}}}}}' ;;
 esac
 "#
-            )
-        };
-        let (integrity, mut files) = package("999.0.0", &claude("999.0.0", "claude-opus-9-9"));
-        let (key, approval) = crate::approved::tests::signed(&json!({"sequence":1,
-            "claude":{"version":"999.0.0","arm64":integrity,"x64":integrity}}));
-        files.insert("claude-runtime/approved.json".into(), approval);
-        for may in [false, true] {
-            let (npm, asked) = serve(files.clone());
-            let profile = Profile::new("account-approved");
-            profile.signed_in_before();
-            // The build's own pin, as an earlier launch installed it.
-            let older = older_runtime(&profile.path(), Runtime::Claude, &claude("1.0.0", "claude-opus-5-5"));
-            let own = crate::runtime::bundled_pin(Runtime::Claude, crate::runtime::current_arch());
-            std::fs::write(
-                older.parent().unwrap().parent().unwrap().join("installed.json"),
-                json!({"version":own.version,"appVersion":"0.1.0","integrity":own.integrity}).to_string(),
-            )
-            .unwrap();
-            let environment = profile.environment(&npm, &[("PM_CLAUDE_APPROVAL_KEY", key.clone())]);
-            environment.runtime_updates.set(if may { Updates::On } else { Updates::Never });
-            let accounts = quiet(environment);
-            accounts.refresh(Provider::Claude);
-            let named = if may { "Opus 9.9" } else { "Opus 5.5" };
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while accounts.models(Provider::Claude).first().is_none_or(|m| m.label != named) {
-                assert!(Instant::now() < deadline, "{named}: {:?}", accounts.models(Provider::Claude));
-                assert_ne!(accounts.status(Provider::Claude).state, State::Disconnected);
-                std::thread::sleep(Duration::from_millis(10));
+            ),
+            Runtime::Codex => format!(
+                r#"#!/usr/bin/python3
+import json, sys
+if sys.argv[1] == '--version':
+    print('codex-cli {version}')
+    sys.exit()
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' in request:
+        result = {{'account/read': {{'account': {{'type': 'chatgpt', 'email': 'person@example.com', 'planType': 'plus'}}}},
+                  'model/list': {{'data': [{{'model': '{model}', 'isDefault': True}}]}}}}.get(request['method'], {{}})
+        print(json.dumps({{'id': request['id'], 'result': result}}), flush=True)
+"#
+            ),
+        }
+    }
+    const RUNTIMES: [(Runtime, Provider); 2] =
+        [(Runtime::Claude, Provider::Claude), (Runtime::Codex, Provider::Chatgpt)];
+    /// `runtime` 999.0.0, which is `script`, approved: its key and its files.
+    fn approved(runtime: Runtime, script: &str) -> (String, String, BTreeMap<String, Vec<u8>>) {
+        let (integrity, mut files) = package(runtime, "999.0.0", script);
+        let release = json!({"version":"999.0.0","arm64":integrity,"x64":integrity});
+        let payload = json!({"sequence":1,(runtime.name()):release});
+        let (key, approval) = crate::approved::tests::signed(runtime, &payload);
+        files.insert(format!("{}-runtime/approved.json", runtime.name()), approval);
+        (format!("PM_{}_APPROVAL_KEY", runtime.name().to_uppercase()), key, files)
+    }
+    /// A version approved after this build shipped arrives on its own: the
+    /// older one says who is signed in, the new one takes over, and the
+    /// models are read again from it. In an app that may not ask, nothing is.
+    #[test]
+    fn an_approved_runtime_takes_over_quietly_and_lists_its_models() {
+        for (runtime, provider) in RUNTIMES {
+            let [(before, old), (after, new)] = match runtime {
+                Runtime::Claude => [("claude-opus-5-5", "Opus 5.5"), ("claude-opus-9-9", "Opus 9.9")],
+                Runtime::Codex => [("gpt-5.5-sol", "GPT-5.5 Sol"), ("gpt-9.9-sol", "GPT-9.9 Sol")],
+            };
+            let (var, key, files) = approved(runtime, &stand_in(runtime, "999.0.0", after));
+            for may in [false, true] {
+                let (npm, asked) = serve(files.clone());
+                let profile = Profile::new("account-approved");
+                profile.signed_in_before();
+                // The build's own pin, as an earlier launch installed it.
+                let older = older_runtime(&profile.path(), runtime, &stand_in(runtime, "1.0.0", before));
+                let own = crate::runtime::bundled_pin(runtime, crate::runtime::current_arch());
+                std::fs::write(
+                    older.parent().unwrap().parent().unwrap().join("installed.json"),
+                    json!({"version":own.version,"appVersion":"0.1.0","integrity":own.integrity}).to_string(),
+                )
+                .unwrap();
+                let environment = profile.environment(&npm, &[(var.as_str(), key.clone())]);
+                environment.runtime_updates.set(if may { Updates::On } else { Updates::Never });
+                let accounts = quiet(environment);
+                accounts.refresh(provider);
+                let named = if may { new } else { old };
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while accounts.models(provider).first().is_none_or(|m| m.label != named) {
+                    assert!(Instant::now() < deadline, "{named}: {:?}", accounts.models(provider));
+                    assert_ne!(accounts.status(provider).state, State::Disconnected);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                until(&accounts, provider, "still signed in", |s| s.state == State::Connected);
+                let approvals = asked.lock().unwrap().iter().filter(|p| p.ends_with("approved.json")).count();
+                assert_eq!(approvals, usize::from(may), "asked once, only when it may");
+                if !may {
+                    assert!(asked.lock().unwrap().is_empty());
+                    assert_eq!(accounts.environment.current_binary(runtime).unwrap(), older.canonicalize().unwrap());
+                }
+                accounts.close();
             }
-            until(&accounts, Provider::Claude, "still signed in", |s| s.state == State::Connected);
-            let approvals = asked.lock().unwrap().iter().filter(|p| p.ends_with("approved.json")).count();
-            assert_eq!(approvals, usize::from(may), "asked once, only when it may");
-            if !may {
-                assert!(asked.lock().unwrap().is_empty());
-                assert_eq!(accounts.environment.current_binary(Runtime::Claude).unwrap(), older.canonicalize().unwrap());
-            }
-            accounts.close();
         }
     }
     /// An approved version that won't run here is set aside: a first sign-in
     /// falls back to the build's own at once.
     #[test]
-    fn an_approved_claude_code_that_wont_install_leaves_the_builds_own() {
-        // Its executable reports another version.
-        let (integrity, mut files) = package("999.0.0", "#!/bin/sh\necho 1.0.0\n");
-        let (key, approval) = crate::approved::tests::signed(&json!({"sequence":1,
-            "claude":{"version":"999.0.0","arm64":integrity,"x64":integrity}}));
-        files.insert("claude-runtime/approved.json".into(), approval);
-        let (npm, asked) = serve(files);
-        let profile = Profile::new("account-refused");
-        let environment = profile.environment(&npm, &[("PM_CLAUDE_APPROVAL_KEY", key)]);
-        environment.runtime_updates.set(Updates::On);
-        let own = crate::runtime::bundled_pin(Runtime::Claude, crate::runtime::current_arch());
-        let accounts = quiet(environment);
-        // This stand-in npm hasn't the build's own either; that it was asked is the point.
-        assert!(accounts.install(Runtime::Claude, &AtomicBool::default(), &mut |_| true).is_err());
-        let asked = asked.lock().unwrap().clone();
-        assert!(asked.iter().any(|p| p == "999.0.0.tgz"), "{asked:?}");
-        assert!(asked.last().unwrap().ends_with(&format!("/{}", own.version)), "{asked:?}");
-        assert_eq!(accounts.environment.pin(Runtime::Claude).version, own.version);
+    fn an_approved_runtime_that_wont_install_leaves_the_builds_own() {
+        for (runtime, _) in RUNTIMES {
+            // Its executable reports another version.
+            let (var, key, files) = approved(runtime, "#!/bin/sh\necho 1.0.0\n");
+            let (npm, asked) = serve(files);
+            let profile = Profile::new("account-refused");
+            let environment = profile.environment(&npm, &[(var.as_str(), key)]);
+            environment.runtime_updates.set(Updates::On);
+            let own = crate::runtime::bundled_pin(runtime, crate::runtime::current_arch());
+            let accounts = quiet(environment);
+            // This stand-in npm hasn't the build's own either; that it was asked is the point.
+            assert!(accounts.install(runtime, &AtomicBool::default(), &mut |_| true).is_err());
+            let asked = asked.lock().unwrap().clone();
+            assert!(asked.iter().any(|p| p.starts_with("999.0.0") && p.ends_with(".tgz")), "{asked:?}");
+            assert!(asked.last().unwrap().ends_with(&format!("/{}", own.package_version())), "{asked:?}");
+            assert_eq!(accounts.environment.pin(runtime).version, own.version);
+        }
     }
     /// Says which version and package `binary`'s runtime came from.
     fn installed_as(binary: &Path, version: &str, integrity: &str) {
@@ -2937,68 +2976,66 @@ esac
         )
         .unwrap();
     }
+    /// `version` of `runtime` approved: the variable for its key, the key,
+    /// and the file.
+    fn approval(runtime: Runtime, sequence: u64, version: &str, integrity: &str) -> (String, String, Vec<u8>) {
+        let release = json!({"version":version,"arm64":integrity,"x64":integrity});
+        let payload = json!({"sequence":sequence,(runtime.name()):release});
+        let (key, file) = crate::approved::tests::signed(runtime, &payload);
+        (format!("PM_{}_APPROVAL_KEY", runtime.name().to_uppercase()), key, file)
+    }
     /// An approved version that can't say who is signed in, or wrongly says
     /// nobody is, is still replaced once it is taken back, with updates on
     /// or off. Nothing else would ever get the person off it.
     #[test]
     fn a_broken_approved_version_is_replaced_once_taken_back() {
-        let good = r#"#!/bin/sh
-case "$1 $2" in
-  "--version "*) echo "998.0.0 (Claude Code)" ;;
-  "auth status") echo '{"loggedIn":true,"email":"person@example.com","subscriptionType":"pro"}' ;;
-  *) read -r _; echo '{"type":"control_response","response":{"request_id":"models","subtype":"success","response":{"models":[{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus"}]}}}' ;;
-esac
-"#;
-        let (integrity, files) = package("998.0.0", good);
-        let release = |sequence: u64, version: &str, integrity: &str| {
-            crate::approved::tests::signed(&json!({"sequence":sequence,
-                "claude":{"version":version,"arm64":integrity,"x64":integrity}}))
-        };
-        let (key, bad) = release(1, "999.0.0", "sha512-bad");
         let crashes = "#!/bin/sh\nexit 1\n";
         let garbled = "#!/bin/sh\necho '<html>'\n";
         let forgets = "#!/bin/sh\necho '{\"loggedIn\":false}'\n";
-        for (broken, updates) in [
-            (crashes, Updates::On),
-            (crashes, Updates::Withdrawals),
-            (garbled, Updates::On),
-            (forgets, Updates::On),
-            (forgets, Updates::Withdrawals),
-        ] {
-            let mut files = files.clone();
-            files.insert("claude-runtime/approved.json".into(), release(2, "998.0.0", &integrity).1);
-            let (npm, _asked) = serve(files);
-            let profile = Profile::new("account-broken");
-            profile.signed_in_before();
-            installed_as(&older_runtime(&profile.path(), Runtime::Claude, broken), "999.0.0", "sha512-bad");
-            let environment = profile.environment(&npm, &[("PM_CLAUDE_APPROVAL_KEY", key.clone())]);
-            std::fs::write(environment.runtimes_root().join("claude-approved.json"), &bad).unwrap();
-            environment.runtime_updates.set(updates);
-            let accounts = quiet(environment);
-            accounts.refresh(Provider::Claude);
-            until(&accounts, Provider::Claude, "signed in on the replacement", |s| s.state == State::Connected);
-            assert_eq!(accounts.environment.pin(Runtime::Claude).version, "998.0.0");
-            accounts.close();
+        for (runtime, provider) in RUNTIMES {
+            let model = if runtime == Runtime::Claude { "claude-opus-5-5" } else { "gpt-5.5-sol" };
+            let (integrity, files) = package(runtime, "998.0.0", &stand_in(runtime, "998.0.0", model));
+            let (var, key, bad) = approval(runtime, 1, "999.0.0", "sha512-bad");
+            let mut cases = vec![
+                (crashes, Updates::On),
+                (crashes, Updates::Withdrawals),
+                (garbled, Updates::On),
+            ];
+            if runtime == Runtime::Claude {
+                cases.extend([(forgets, Updates::On), (forgets, Updates::Withdrawals)]);
+            }
+            for (broken, updates) in cases {
+                let mut files = files.clone();
+                let next = approval(runtime, 2, "998.0.0", &integrity).2;
+                files.insert(format!("{}-runtime/approved.json", runtime.name()), next);
+                let (npm, _asked) = serve(files);
+                let profile = Profile::new("account-broken");
+                profile.signed_in_before();
+                installed_as(&older_runtime(&profile.path(), runtime, broken), "999.0.0", "sha512-bad");
+                let environment = profile.environment(&npm, &[(var.as_str(), key.clone())]);
+                let taken = environment.runtimes_root().join(format!("{}-approved.json", runtime.name()));
+                std::fs::write(taken, &bad).unwrap();
+                environment.runtime_updates.set(updates);
+                let accounts = quiet(environment);
+                accounts.refresh(provider);
+                until(&accounts, provider, "signed in on the replacement", |s| s.state == State::Connected);
+                assert_eq!(accounts.environment.pin(runtime).version, "998.0.0");
+                accounts.close();
+            }
         }
     }
     /// Someone signed out on a good approved version downloads nothing.
     #[test]
     fn signed_out_nothing_newer_is_downloaded() {
-        let (integrity, mut files) = package("999.0.1", "#!/bin/sh\necho 999.0.1\n");
-        let release = |sequence: u64, version: &str, integrity: &str| {
-            crate::approved::tests::signed(&json!({"sequence":sequence,
-                "claude":{"version":version,"arm64":integrity,"x64":integrity}}))
-        };
-        let (key, old) = release(1, "999.0.0", "sha512-here");
-        files.insert("claude-runtime/approved.json".into(), release(2, "999.0.1", &integrity).1);
+        let (integrity, mut files) = package(Runtime::Claude, "999.0.1", "#!/bin/sh\necho 999.0.1\n");
+        let (var, key, old) = approval(Runtime::Claude, 1, "999.0.0", "sha512-here");
+        let next = approval(Runtime::Claude, 2, "999.0.1", &integrity).2;
+        files.insert("claude-runtime/approved.json".into(), next);
         let (npm, asked) = serve(files);
         let profile = Profile::new("account-signed-out");
-        installed_as(
-            &older_runtime(&profile.path(), Runtime::Claude, "#!/bin/sh\necho '{\"loggedIn\":false}'\n"),
-            "999.0.0",
-            "sha512-here",
-        );
-        let environment = profile.environment(&npm, &[("PM_CLAUDE_APPROVAL_KEY", key)]);
+        let script = "#!/bin/sh\necho '{\"loggedIn\":false}'\n";
+        installed_as(&older_runtime(&profile.path(), Runtime::Claude, script), "999.0.0", "sha512-here");
+        let environment = profile.environment(&npm, &[(var.as_str(), key)]);
         std::fs::write(environment.runtimes_root().join("claude-approved.json"), old).unwrap();
         environment.runtime_updates.set(Updates::On);
         let accounts = quiet(environment);
@@ -3011,79 +3048,84 @@ esac
     /// finished, doesn't come once they are off.
     #[test]
     fn turning_updates_off_stops_an_approved_version_that_isnt_here() {
-        let (integrity, files) = package("999.0.1", "#!/bin/sh\necho 999.0.1\n");
-        let (key, approval) = crate::approved::tests::signed(&json!({"sequence":1,
-            "claude":{"version":"999.0.1","arm64":integrity,"x64":integrity}}));
-        let (npm, asked) = serve(files);
-        let profile = Profile::new("account-turned-off");
-        let older = older_runtime(&profile.path(), Runtime::Claude, "#!/bin/sh\necho '{\"loggedIn\":true}'\n");
-        let own = crate::runtime::bundled_pin(Runtime::Claude, crate::runtime::current_arch());
-        installed_as(&older, &own.version, &own.integrity);
-        let environment = profile.environment(&npm, &[("PM_CLAUDE_APPROVAL_KEY", key)]);
-        std::fs::write(environment.runtimes_root().join("claude-approved.json"), approval).unwrap();
-        environment.runtime_updates.set(Updates::Withdrawals);
-        let accounts = quiet(environment);
-        let signed_in = Status::of(State::Connected, None);
-        assert!(!accounts.upgrade(Provider::Claude, &signed_in, &AtomicBool::default()));
-        assert!(!asked.lock().unwrap().iter().any(|p| p.contains("999.0.1")), "{:?}", asked.lock().unwrap());
-        assert_eq!(accounts.environment.current_binary(Runtime::Claude).unwrap(), older.canonicalize().unwrap());
-        // On again, it comes.
-        accounts.environment.runtime_updates.set(Updates::On);
-        assert!(accounts.upgrade(Provider::Claude, &signed_in, &AtomicBool::default()));
-        assert!(asked.lock().unwrap().iter().any(|p| p == "999.0.1.tgz"));
-        accounts.close();
+        for (runtime, provider) in RUNTIMES {
+            let (integrity, files) = package(runtime, "999.0.1", "#!/bin/sh\necho 999.0.1\n");
+            let (var, key, file) = approval(runtime, 1, "999.0.1", &integrity);
+            let (npm, asked) = serve(files);
+            let profile = Profile::new("account-turned-off");
+            let older = older_runtime(&profile.path(), runtime, "#!/bin/sh\nexit 1\n");
+            let own = crate::runtime::bundled_pin(runtime, crate::runtime::current_arch());
+            installed_as(&older, &own.version, &own.integrity);
+            let environment = profile.environment(&npm, &[(var.as_str(), key)]);
+            let taken = environment.runtimes_root().join(format!("{}-approved.json", runtime.name()));
+            std::fs::write(taken, file).unwrap();
+            environment.runtime_updates.set(Updates::Withdrawals);
+            let accounts = quiet(environment);
+            let signed_in = Status::of(State::Connected, None);
+            assert!(!accounts.upgrade(provider, &signed_in, &AtomicBool::default()));
+            assert!(!asked.lock().unwrap().iter().any(|p| p.contains("999.0.1")), "{:?}", asked.lock().unwrap());
+            assert_eq!(accounts.environment.current_binary(runtime).unwrap(), older.canonicalize().unwrap());
+            // On again, it comes.
+            accounts.environment.runtime_updates.set(Updates::On);
+            assert!(accounts.upgrade(provider, &signed_in, &AtomicBool::default()));
+            assert!(asked.lock().unwrap().iter().any(|p| p.starts_with("999.0.1") && p.ends_with(".tgz")));
+            accounts.close();
+        }
     }
     /// With updates off, a withdrawal still reaches an app on an approved
     /// version: it goes back to the build's own.
     #[test]
     fn a_withdrawal_arrives_with_updates_off() {
-        let (integrity, _) = package("999.0.0", "#!/bin/sh\necho 999.0.0\n");
-        let (key, approval) = crate::approved::tests::signed(&json!({"sequence":1,
-            "claude":{"version":"999.0.0","arm64":integrity,"x64":integrity}}));
-        let withdrawn = crate::approved::tests::signed(&json!({"sequence":2,"claude":null})).1;
-        let (npm, asked) = serve(BTreeMap::from([("claude-runtime/approved.json".into(), withdrawn)]));
-        let profile = Profile::new("account-withdrawn");
-        let environment = profile.environment(&npm, &[("PM_CLAUDE_APPROVAL_KEY", key)]);
-        std::fs::create_dir_all(environment.runtimes_root()).unwrap();
-        std::fs::write(environment.runtimes_root().join("claude-approved.json"), approval).unwrap();
-        environment.runtime_updates.set(Updates::Withdrawals);
-        installed_as(&older_runtime(&profile.path(), Runtime::Claude, "#!/bin/sh\necho 999.0.0\n"), "999.0.0", &integrity);
-        assert_eq!(environment.pin(Runtime::Claude).version, "999.0.0");
-        let accounts = quiet(environment);
-        // This stand-in npm hasn't the build's own; which one it is asked for is the point.
-        let signed_in = Status::of(State::Connected, None);
-        assert!(!accounts.upgrade(Provider::Claude, &signed_in, &AtomicBool::default()));
-        let own = crate::runtime::bundled_pin(Runtime::Claude, crate::runtime::current_arch());
-        assert_eq!(accounts.environment.pin(Runtime::Claude).version, own.version);
-        let asked = asked.lock().unwrap().clone();
-        assert!(asked.last().unwrap().ends_with(&format!("/{}", own.version)), "{asked:?}");
-        assert!(!asked.iter().any(|p| p.contains("999.0.0")), "{asked:?}");
+        for (runtime, provider) in RUNTIMES {
+            let file = format!("{}-runtime/approved.json", runtime.name());
+            let (var, key, mut files) = approved(runtime, "#!/bin/sh\necho 999.0.0\n");
+            let approval = files.remove(&file).unwrap();
+            let withdrawn = json!({"sequence":2,(runtime.name()):null});
+            let withdrawn = crate::approved::tests::signed(runtime, &withdrawn).1;
+            let (npm, asked) = serve(BTreeMap::from([(file, withdrawn)]));
+            let profile = Profile::new("account-withdrawn");
+            let environment = profile.environment(&npm, &[(var.as_str(), key)]);
+            let root = environment.runtimes_root();
+            // What the approval names is what is here.
+            let integrity = package(runtime, "999.0.0", "#!/bin/sh\necho 999.0.0\n").0;
+            installed_as(&older_runtime(&profile.path(), runtime, "#!/bin/sh\necho 999.0.0\n"), "999.0.0", &integrity);
+            std::fs::write(root.join(format!("{}-approved.json", runtime.name())), approval).unwrap();
+            environment.runtime_updates.set(Updates::Withdrawals);
+            assert_eq!(environment.pin(runtime).version, "999.0.0");
+            let accounts = quiet(environment);
+            // This stand-in npm hasn't the build's own; which one it is asked for is the point.
+            let signed_in = Status::of(State::Connected, None);
+            assert!(!accounts.upgrade(provider, &signed_in, &AtomicBool::default()));
+            let own = crate::runtime::bundled_pin(runtime, crate::runtime::current_arch());
+            assert_eq!(accounts.environment.pin(runtime).version, own.version);
+            let asked = asked.lock().unwrap().clone();
+            assert!(asked.last().unwrap().ends_with(&format!("/{}", own.package_version())), "{asked:?}");
+            assert!(!asked.iter().any(|p| p.contains("999.0.0")), "{asked:?}");
+        }
     }
     /// What goes wrong on this Mac says nothing about the version: it is
     /// tried again next time, not set aside for a week.
     #[test]
     fn a_local_failure_doesnt_set_an_approved_version_aside() {
-        let (integrity, mut files) = package("999.0.0", "#!/bin/sh\necho 999.0.0\n");
-        let (key, approval) = crate::approved::tests::signed(&json!({"sequence":1,
-            "claude":{"version":"999.0.0","arm64":integrity,"x64":integrity}}));
-        files.insert("claude-runtime/approved.json".into(), approval);
-        let (npm, _) = serve(files);
-        let profile = Profile::new("account-local-failure");
-        let environment = profile.environment(&npm, &[("PM_CLAUDE_APPROVAL_KEY", key)]);
-        environment.runtime_updates.set(Updates::On);
-        // Nothing can be written where versions go.
-        let root = environment.runtimes_root();
-        let versions = root.join(".versions");
-        std::fs::create_dir_all(&versions).unwrap();
-        let mode = |mode| std::fs::set_permissions(&versions, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
-        mode(0o500);
-        let accounts = quiet(environment);
-        let install = || accounts.install(Runtime::Claude, &AtomicBool::default(), &mut |_| true);
-        let failed = install();
-        mode(0o700);
-        assert!(failed.is_err());
-        assert_eq!(accounts.environment.pin(Runtime::Claude).version, "999.0.0");
-        assert!(install().is_ok(), "installs once there is room");
+        for (runtime, _) in RUNTIMES {
+            let (var, key, files) = approved(runtime, "#!/bin/sh\necho 999.0.0\n");
+            let (npm, _) = serve(files);
+            let profile = Profile::new("account-local-failure");
+            let environment = profile.environment(&npm, &[(var.as_str(), key)]);
+            environment.runtime_updates.set(Updates::On);
+            // Nothing can be written where versions go.
+            let versions = environment.runtimes_root().join(".versions");
+            std::fs::create_dir_all(&versions).unwrap();
+            let mode = |mode| std::fs::set_permissions(&versions, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+            mode(0o500);
+            let accounts = quiet(environment);
+            let install = || accounts.install(runtime, &AtomicBool::default(), &mut |_| true);
+            let failed = install();
+            mode(0o700);
+            assert!(failed.is_err());
+            assert_eq!(accounts.environment.pin(runtime).version, "999.0.0");
+            install().expect("installs once there is room");
+        }
     }
     /// Sign In Again after a pin moved runs on the runtime signed in with,
     /// and never waits behind this build's runtime downloading in the

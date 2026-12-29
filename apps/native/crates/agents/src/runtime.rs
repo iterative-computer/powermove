@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-pub const CODEX_VERSION: &str = "0.178.0";
+pub const CODEX_VERSION: &str = "0.179.0";
 pub const CLAUDE_VERSION: &str = "2.1.354";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -661,7 +661,12 @@ impl NpmRegistry {
     fn curl(&self, url: &str, max_bytes: u64, extra: &[&str]) -> io::Result<Download> {
         let path = match url.strip_prefix("https://registry.npmjs.org/") {
             Some(path) if !url.contains(['\r', '\n', '\\']) => path,
-            None if url == crate::approved::URL => "claude-runtime/approved.json",
+            None if [Runtime::Claude, Runtime::Codex]
+                .iter()
+                .any(|r| url.strip_prefix(crate::approved::BASE) == Some(crate::approved::path(*r))) =>
+            {
+                &url[crate::approved::BASE.len()..]
+            }
             _ => return Err(error("Only public npm HTTPS URLs are supported")),
         };
         let (url, proto) = match &self.mirror {
@@ -721,12 +726,13 @@ impl NpmRegistry {
     }
 }
 impl NpmRegistry {
-    /// The newest signed Claude Code approval, unread. Small, and a sign-in
+    /// The runtime's newest signed approval, unread. Small, and a sign-in
     /// may be waiting on it: ten seconds at most.
-    pub fn approval(&self) -> io::Result<Vec<u8>> {
+    pub fn approval(&self, runtime: Runtime) -> io::Result<Vec<u8>> {
         let max = crate::approved::MAX_BYTES;
         let mut bytes = vec![];
-        self.curl(crate::approved::URL, max, &["--max-time", "10"])?
+        let url = format!("{}{}", crate::approved::BASE, crate::approved::path(runtime));
+        self.curl(&url, max, &["--max-time", "10"])?
             .take(max)
             .read_to_end(&mut bytes)?;
         Ok(bytes)

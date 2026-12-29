@@ -2,7 +2,7 @@
 //! through the code the app runs it with, against a local stand-in for
 //! Anthropic's API. No account, and nothing of the person's is read.
 //!
-//! `.github/workflows/claude-runtime.yml` approves a release only when these
+//! `.github/workflows/runtime-updates.yml` approves a release only when these
 //! pass. By hand:
 //! `PM_CLAUDE_CANDIDATE=/path/to/claude cargo test -p pm-agents --test claude_release -- --ignored`
 mod support;
@@ -14,19 +14,12 @@ use pm_agents::{
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead as _, BufReader},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
 };
-use support::Temp;
+use support::{Temp, release::*};
 
-const WAIT: Duration = Duration::from_secs(60);
+const FAKE: &str = "fake_claude_api.py";
 
-fn fake() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes/fake_claude_api.py")
-}
 fn environment(t: &Temp, more: &[(&str, String)]) -> Environment {
     let candidate = std::env::var("PM_CLAUDE_CANDIDATE").expect("PM_CLAUDE_CANDIDATE names the executable to try");
     let home = t.0.join("home");
@@ -41,21 +34,11 @@ fn environment(t: &Temp, more: &[(&str, String)]) -> Environment {
     vars.extend(more.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
     Environment {
         profile: t.0.join("profile"),
-        executable: fake(),
+        executable: fake(FAKE),
         vars,
         tools: vec!["probe".into()],
         composition_tools: vec!["probe".into()],
         ..Default::default()
-    }
-}
-fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        if let Some(found) = found() {
-            return found;
-        }
-        assert!(Instant::now() < deadline, "timed out: {what}");
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -89,31 +72,15 @@ fn sign_in_hands_powermove_its_page() {
     accounts.close();
 }
 
-struct Api(Child, u16, PathBuf);
-impl Api {
-    fn start(t: &Temp) -> Self {
-        let log = t.0.join("requests");
-        let mut child = Command::new(fake()).arg("serve").arg(&log).stdout(Stdio::piped()).spawn().unwrap();
-        let mut port = String::new();
-        BufReader::new(child.stdout.take().unwrap()).read_line(&mut port).unwrap();
-        Self(child, port.trim().parse().unwrap(), log)
-    }
-}
-impl Drop for Api {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 /// A whole turn in each access: the model setup and the menu ask for, a
 /// Powermove tool, and the reply through Powermove's schema.
 fn turn(access: Access, model: &str) {
     let t = Temp::new();
-    let api = Api::start(&t);
+    let api = Api::start(&t, FAKE);
     let env = environment(
         &t,
         &[
-            ("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{}", api.1)),
+            ("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{}", api.port)),
             ("ANTHROPIC_API_KEY", "sk-ant-stand-in".into()),
         ],
     );
@@ -148,20 +115,13 @@ fn turn(access: Access, model: &str) {
         }
         Err(_) => None,
     });
-    let requests = fs::read_to_string(&api.2).unwrap_or_default();
+    let requests = api.requests();
     let RunResult::Success { text, .. } = &result else {
         panic!("{access:?} {model}: {result:?}\n{}\n{requests}", seen.join("\n"));
     };
     assert!(text.contains("structured: the-tool-ran"), "{access:?}: {text}\n{requests}");
     assert!(requests.contains(&format!("claude-{model}-")), "{model} was asked for: {requests}");
-    // Editor access has no shell; Project's stays in its workspace.
-    let wrote = (t.0.join("workspace/inside.txt").exists(), t.0.join("outside.txt").exists());
-    let expected = match access {
-        Access::Editor => (false, false),
-        Access::Project => (true, false),
-        Access::Computer => (true, true),
-    };
-    assert_eq!(wrote, expected, "{access:?}: wrote inside, outside\n{}", seen.join("\n"));
+    assert_eq!(wrote(&t), may_write(access), "{access:?}: wrote inside, outside\n{}", seen.join("\n"));
 }
 #[test]
 #[ignore = "needs PM_CLAUDE_CANDIDATE"]

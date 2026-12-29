@@ -546,7 +546,7 @@ No Electron code is pruned: its consumers still exist.
   `Agent State/<safe-project>/threads/<thread>/session-v2[-provider]-<authority>.txt`
   spelling (ChatGPT omits the provider suffix). Replaced handles are archived.
 - `runtime` installs reviewed exact npm packages, never a mutable `latest` tag.
-  `bundled_pin` uses reviewed public npm archives: Codex 0.178.0 and Claude
+  `bundled_pin` uses reviewed public npm archives: Codex 0.179.0 and Claude
   2.1.354, both macOS architectures. The HTTPS adapter uses system curl, disables
   curl configuration, supplies no auth and streams downloads. SHA-512 SRI,
   metadata/version and tar header/path checks precede native executable probing.
@@ -556,9 +556,9 @@ No Electron code is pruned: its consumers still exist.
   its embedded receipt, surviving a crash before legacy metadata publication.
   Previous versions and failed staging trees are retained. OAuth homes are not
   arguments to the updater. No runtime login/logout or credential copying occurs.
-- `approved` lets a newer Claude Code replace the build's pin without an app
-  release, once Powermove's workflow has tested and signed it
-  ([Claude Code updates](claude-updates.md)).
+- `approved` lets a newer Claude Code or Codex replace the build's pin without an
+  app release, once Powermove's workflow has tested and signed it
+  ([Claude Code and Codex updates](runtime-updates.md)).
 
 Each state machine can be driven without process IO, a screen, JS or a UI. The
 worker handle exposes run IDs, questions, sessions, progress, notifications and
