@@ -4,7 +4,8 @@ import { withData } from './db';
 import { makeEnv } from './env';
 import { seedSession } from './helpers';
 import { isReserved } from '../src/handles';
-import { installs, objectLeases, objects, publishers, releases, repos } from '../src/db/schema';
+import { NEWS_LEAVE } from '../src/newsletter';
+import { abuseCounters, installs, objectLeases, objects, publishers, releases, repos } from '../src/db/schema';
 import { eq } from 'drizzle-orm';
 const app = createApp({
   data: () => {
@@ -99,6 +100,8 @@ test('me, handle claim, settings and account deletion', async () =>
     });
     r = await request('/v1/me', { method: 'DELETE' });
     expect(r.status).toBe(204);
+    // Its id waits to be taken off the newsletter list (newsletter.ts).
+    expect(await data.db.select({ key: abuseCounters.key }).from(abuseCounters).where(eq(abuseCounters.scope, NEWS_LEAVE))).toEqual([{ key: s.id }]);
     expect(await data.db.select().from(installs).where(eq(installs.userId, s.id))).toHaveLength(0);
     expect(await data.db.select().from(objectLeases).where(eq(objectLeases.userId, s.id))).toHaveLength(0);
     expect(await data.db.select().from(repos).where(eq(repos.id, repo.id))).toHaveLength(1);
