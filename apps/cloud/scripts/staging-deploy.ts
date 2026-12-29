@@ -23,7 +23,7 @@ const commit = git('rev-parse', 'HEAD'), build = git('rev-list', '--count', 'HEA
 /* The Worker's secrets, each from its file. Those without one stay unset, and what needs them says so. */
 const SECRETS = {
   DATABASE_URL: 'database-url-pooled', BETTER_AUTH_SECRET: 'better-auth.secret', STAGING_PEOPLE: 'people', UPDATE_KEY: 'update.key', TURNSTILE_SECRET_KEY: 'turnstile-secret.key',
-  STRIPE_SECRET_KEY: 'stripe.key', STRIPE_WEBHOOK_SECRET: 'stripe-webhook.secret',
+  LOOPS_API_KEY: 'loops.key', STRIPE_SECRET_KEY: 'stripe.key', STRIPE_WEBHOOK_SECRET: 'stripe-webhook.secret',
   OPENAI_API_KEY: 'openai.key', ANTHROPIC_API_KEY: 'anthropic.key', ELEVENLABS_API_KEY: 'elevenlabs.key', AERO_PRICING: 'aero-pricing.json',
   GOOGLE_CLIENT_ID: 'google-client-id', GOOGLE_CLIENT_SECRET: 'google-client.secret',
 };
@@ -31,7 +31,7 @@ const secrets = Object.fromEntries(Object.entries(SECRETS).flatMap(([name, file]
 const { app, admin: panel } = origins();
 const filled: Record<string, string> = {
   APP_ORIGIN: app, ADMIN_ORIGIN: panel, TURNSTILE_SITE_KEY: key('turnstile-site.key'), COMMIT: commit, BUILD: build, DEPLOYED_AT: new Date().toISOString(),
-  ...JSON.parse(kept('stripe.json') ?? '{}') as Record<string, string>,
+  ...JSON.parse(kept('stripe.json') ?? '{}') as Record<string, string>, ...JSON.parse(kept('loops.json') ?? '{}') as Record<string, string>,
 };
 const config = configOf(STAGING_CONFIG);
 for (const name of Object.keys(filled)) if (config.vars[name] !== '') throw new Error(`${name} isn't a var ${STAGING_CONFIG} leaves to be filled in.`);

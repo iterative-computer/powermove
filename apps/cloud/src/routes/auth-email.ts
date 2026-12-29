@@ -3,6 +3,8 @@ import { zValidator } from '@hono/zod-validator';
 import { ApiError, Auth } from '@powermove/registry/wire';
 import type { Env } from '../env';
 import { createAuth } from '../auth';
+import { reaches } from '../email';
+import { joinNews } from '../newsletter';
 import { rateAuth } from './session';
 import { session as sessionTable, user } from '../db/auth-schema';
 import { eq } from 'drizzle-orm';
@@ -15,7 +17,7 @@ export async function signInByCode(c: Context<Env>, email: string, otp: string) 
   await rateAuth(c);
   await enforceVerify(c, email.trim().toLowerCase());
   try {
-    const result = await createAuth(c.var.data, c.env).api.signInEmailOTP({
+    const result = await createAuth(c.var.data, c.env, { joined: joinNews(c) }).api.signInEmailOTP({
       body: { email, otp },
       headers: c.req.raw.headers,
     });
@@ -48,7 +50,7 @@ export const email = new Hono<Env>()
       await enforce(c, 'email_send_addr_day', address);
       await enforce(c, 'email_send_ip', clientIp(c));
       await enforce(c, 'email_send_ip_day', clientIp(c));
-      // The day's mail, under the quota, is one budget, and addresses without an account take only a part of it:
+      // The day's mail is one budget, and addresses without an account take only a part of it:
       // sign-ups never use up what accounts sign in with. Either kind of address runs the same statements. Past the
       // part, a new address is told to wait, as everyone is past the whole; until midnight UTC the answer then says
       // whether an address has an account, which is better than a code that never comes.
@@ -66,15 +68,12 @@ export const email = new Hono<Env>()
         console.error('email ceiling reached');
         rateLimited(c, all.retryAfterSeconds);
       }
+      // The app says this in the same words (services/src/surfaces/copy.rs).
+      if (!await reaches(db, c.env, address, !!account)) throw new ApiError({ error: 'email_blocked', detail: 'We can’t email this address: an earlier email came back or was marked as spam. Sign in with Google, or write to hello@iterative.computer.' });
       await new Promise(resolve => setTimeout(resolve, 30));
-      if (!c.env.OTP_SENDER && !c.env.EMAIL && c.env.DEV_LOG_OTP !== '1') {
-        throw new ApiError({ error: 'bad_request', detail: "Couldn't send the code. Try again." });
-      }
       let delivery: Promise<boolean> | undefined;
       try {
-        await createAuth(c.var.data, c.env, (pending) => {
-          delivery = pending;
-        }).api.sendVerificationOTP({
+        await createAuth(c.var.data, c.env, { sending: (pending) => { delivery = pending; } }).api.sendVerificationOTP({
           body: { email, type: 'sign-in' },
           headers: c.req.raw.headers,
         });

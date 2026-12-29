@@ -7,8 +7,8 @@ import { monthlyCents, renewStorage } from '../src/billing/storage';
 import { runGc } from '../src/gc';
 import { checkout, pay, selling, signer, stack, team, type Person } from './billing-helpers';
 import { setClock, withData } from './db';
-import type { FakeEmail } from './env';
 import { seedSession } from './helpers';
+import { loopsOf } from './loops';
 import type { FakeR2 } from './r2';
 
 export const GB = 1e9;
@@ -53,7 +53,7 @@ export async function studio(data: Data, options: Parameters<typeof stack>[2] = 
       if (cron) { await runGc(data, s.env); await s.stripe.settled(); }
     }
   };
-  const mails = () => (s.env.EMAIL as unknown as FakeEmail).outbox;
+  const mails = () => loopsOf(s.env).outbox;
   return { footage, fate, pass, mails, s, other, guest, id: made.id, as: made.as, ...paid, upload, limit, storage, days, run, payments, hold, sign, film: film!.id };
 }
 export type Studio = Awaited<ReturnType<typeof studio>>;

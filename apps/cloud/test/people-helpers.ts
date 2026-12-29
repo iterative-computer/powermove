@@ -8,7 +8,8 @@ import { personKeys, publishers, subscriptions, workspaces } from '../src/db/sch
 import { eq } from 'drizzle-orm';
 import { test } from 'bun:test';
 import { withData } from './db';
-import { afterwards, type FakeEmail, makeEnv } from './env';
+import { afterwards, makeEnv } from './env';
+import { loopsOf } from './loops';
 import { seedSession } from './helpers';
 
 /** A Mac with its two keys, as the app makes them in the Secure Enclave. */
@@ -29,7 +30,7 @@ export type Mac = Awaited<ReturnType<typeof mac>> & { id: string };
 export type Someone = Awaited<ReturnType<Awaited<ReturnType<typeof cloud>>['someone']>>;
 /** The server with people to sign in: `call` answers `[status, body]`. */
 export async function cloud(data: Data, perRequest: () => Data = () => data) {
-  const env = makeEnv(data), app = createApp({ data: perRequest }), outbox = (env.EMAIL as unknown as FakeEmail).outbox, { ctx, done } = afterwards();
+  const env = makeEnv(data), app = createApp({ data: perRequest }), outbox = loopsOf(env).outbox, { ctx, done } = afterwards();
   const request = async (headers: Record<string, string>, method: string, path: string, body?: unknown): Promise<[number, any]> => {
     const res = await app.request(path, { method, headers: { ...headers, 'Content-Type': 'application/json' }, ...(body !== undefined && { body: JSON.stringify(body) }) }, env, ctx);
     const text = await res.text();

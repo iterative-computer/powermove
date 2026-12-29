@@ -3,10 +3,11 @@ import { eq } from 'drizzle-orm';
 import { Invites } from '@powermove/registry/wire';
 import { projectInvites, subscriptions, workspaceInvites } from '../src/db/schema';
 import { withData } from './db';
+import { loopsOf } from './loops';
 import { cloud, code, join } from './people-helpers';
 
 test('an invite is for one account, once, until it is cancelled or expires', () => withData(async (data) => {
-  const { someone, outbox } = await cloud(data);
+  const { someone, outbox, env } = await cloud(data);
   const jude = await someone('jude', { plan: 'aerolite' }), alex = await someone('alex'), eve = await someone('eve'), film = await jude.project('film');
   const [status, sent] = await jude.invite({ projectId: film }, ' Alex@Example.com ');
   expect(status).toBe(403); // The yes was to what was typed; the app sends it as it will be used.
@@ -24,6 +25,11 @@ test('an invite is for one account, once, until it is cancelled or expires', () 
   }
   // Their agent, with the sign-in alone.
   expect(code(await alex.call('POST', `/v2/invites/${first.invite.id}/accept`))).toEqual([403, 'person_required', 'missing']);
+  // One that can't be mailed waits in the app, and says so.
+  const loops = loopsOf(env);
+  loops.blocked.add('sam@example.com');
+  expect((await jude.invite({ projectId: film }, 'sam@example.com'))[1].emailed).toBe(false);
+  expect(loops.lifted).toEqual([]);
   // A second one replaces the first.
   const [, second] = await jude.invite({ projectId: film }, 'alex@example.com');
   expect(code(await alex.accept(first.invite.id))).toEqual([409, 'invite_closed']);
