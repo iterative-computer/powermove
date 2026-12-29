@@ -52,6 +52,40 @@ test('email clearance is verified, bound to identity/action, expires, and never 
   } finally { verify.mockRestore(); }
 }));
 
+test('the check\'s page answers a person in every case: a page that says what to do, and fetches only from Cloudflare', () => withData(async data => {
+  const env = makeEnv(data); configure(env);
+  const app = createApp({ data: () => data });
+  const { ticket } = await (await app.request('/v1/auth/email/send', post({ email: 'alice@example.com' }), env)).json() as { ticket: string };
+  const visit = async (query: string) => { const response = await app.request(`/v1/human${query}`, {}, env); return { response, html: await response.text() }; };
+  const works = await visit(`?ticket=${ticket}`);
+  expect(works.response.status).toBe(200);
+  expect(works.html).toContain('aria-label="Powermove"');
+  expect(works.html).toContain('<noscript>');
+  // Its script parses, and the ticket's remaining life goes along so the page can say when it is over.
+  const script = works.html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)![1]!;
+  expect(() => new Function(script)).not.toThrow();
+  expect(Number(script.match(/"left":(\d+)/)![1])).toBeWithin(1, 5 * 60_000 + 1);
+  const date = spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 60_000);
+  let late; try { late = await visit(`?ticket=${ticket}`); } finally { date.mockRestore(); }
+  for (const { response, html } of [late, await visit('?ticket=junk'), await visit('')]) {
+    expect(response.status).toBe(400);
+    expect(html).toContain('This page has expired');
+    expect(html).not.toContain('<script');
+  }
+  delete env.TURNSTILE_SECRET_KEY;
+  const down = await visit(`?ticket=${ticket}`);
+  expect(down.response.status).toBe(500);
+  expect(down.html).toContain('Verification is unavailable');
+  for (const { response, html } of [works, late, down]) {
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(response.headers.get('referrer-policy')).toBe('no-referrer');
+    const policy = response.headers.get('content-security-policy')!;
+    expect(policy).toContain("default-src 'none'");
+    expect([...new Set(policy.match(/https?:[^ ;]+/g))]).toEqual(['https://challenges.cloudflare.com']);
+    expect((html.match(/(?:src|href)="(?!data:)[^"]+"/g) ?? [])).toEqual([]);
+  }
+}));
+
 test('the help site\'s sign-in page binds its human check to the ticket, as the verifier requires', () => withData(async data => {
   const env = makeEnv(data); configure(env);
   const app = createApp({ data: () => data });
