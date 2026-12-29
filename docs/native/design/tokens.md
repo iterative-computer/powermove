@@ -96,9 +96,6 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `colors.welcome_field_deep` | Welcome stage: the orange field, deep end | `#A3301A` | `#A3301A` | `#A3301A` | `#A3301A` |
 | `colors.welcome_field_light` | Welcome stage: the orange field, light end | `#FF7A2E` | `#FF7A2E` | `#FF7A2E` | `#FF7A2E` |
 | `colors.welcome_ground` | Welcome stage: the ground left of the window | `#131212` | `#131212` | `#131212` | `#131212` |
-| `colors.welcome_section_accent` | Welcome stage: the accent of the Your Interface section's buttons and picks | `#7C5CFF` | `#7C5CFF` | `#7C5CFF` | `#7C5CFF` |
-| `colors.welcome_section_deep` | Welcome stage: the Your Interface section's violet field, deep end | `#241276` | `#241276` | `#241276` | `#241276` |
-| `colors.welcome_section_light` | Welcome stage: the Your Interface section's violet field, light end | `#8F7BFF` | `#8F7BFF` | `#8F7BFF` | `#8F7BFF` |
 | `colors.white` | Pure white: marks over the welcome field | `#FFFFFF` | `#FFFFFF` | `#FFFFFF` | `#FFFFFF` |
 | `colors.window` | Chrome tone: the window ground under the toolbar, sidebar and status bar, around the content | `#EEEEF1` | `#0C0A08` | `#EEEEF1` | `#0C0A08` |
 | `metrics.agent_attachment` | A row of the files a reply names | 56 | 56 | 56 | 56 |

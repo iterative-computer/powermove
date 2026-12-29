@@ -61,7 +61,7 @@ fn blend(a: &Look, b: &Look) -> Look {
     m
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Transition {
     Cut,
     Dissolve,
@@ -83,7 +83,7 @@ impl Transition {
 }
 
 /// Where the picture changes: the transition and the source span it takes.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Boundary {
     pub kind: Transition,
     pub start: f64,
@@ -93,7 +93,7 @@ pub struct Boundary {
 /// A shot: the stretch between two boundaries, what opened and closed it,
 /// how much its picture moves (mean step change), its brightness and
 /// whether it is black.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Shot {
     pub start: f64,
     pub end: f64,

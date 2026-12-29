@@ -888,7 +888,7 @@ pub(crate) enum Missed {
     Held,
     /// The program WebGL draws failed in the native pipeline at pipeline
     /// creation (the Metal compiler): it needs the fallback runner.
-    NeedsFallback(String),
+    NeedsFallback(crate::capability::Feature),
     /// The runner's pixels for this request have not arrived.
     Pending(Arc<FallbackRequest>),
 }
@@ -1223,7 +1223,7 @@ impl crate::exec::Exec<'_> {
                 Ok(_) => Ok(()),
                 Err(f) => {
                     // Later plans route it to the runner (or, without one,
-                    // to `Feature::ShaderFallback`); a busy, crashed or
+                    // to `Feature::ShaderFallback`); a crashed or
                     // timed-out compiler only fails this attempt.
                     if !f.stage.retryable() {
                         super::translate::mark_failed(*key, f.clone());
@@ -1255,7 +1255,9 @@ impl crate::exec::Exec<'_> {
         // would hold `self` in the other).
         if let Err((failure, code, what)) = built {
             if !self.shaders.fallback_runner {
-                return Err(Missed::NeedsFallback(what));
+                return Err(Missed::NeedsFallback(
+                    crate::capability::Feature::of_failure(&what, &failure),
+                ));
             }
             // The device refused the translation on first contact: the
             // runner draws it from this frame on, as the plan would
@@ -1469,10 +1471,10 @@ mod tests {
         assert_eq!(cache.bytes(), 0);
     }
 
-    /// Draws of a shader layer during a busy compiler build its program
+    /// Draws of a shader layer while the compiler dies build its program
     /// once per backoff window, not once per draw.
     #[test]
-    fn shader_layer_draws_during_a_busy_compiler_build_once_per_window() {
+    fn shader_layer_draws_while_the_compiler_dies_build_once_per_window() {
         crate::effects::retry::advance(std::time::Duration::ZERO);
         let gpu = pm_gpu::Gpu::new("shader layer backoff test").unwrap();
         // The missing-definition checkerboard: a program that translates.

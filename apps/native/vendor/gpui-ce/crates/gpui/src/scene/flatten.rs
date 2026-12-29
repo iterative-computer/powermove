@@ -166,7 +166,8 @@ impl Scene {
             + underlines.len()
             + glyphs.len()
             + images.len();
-        if shaped || count > MAX_PRIMITIVES || !self.quads[quads.clone()].iter().all(Quad::is_one_layer) {
+        if shaped || count > MAX_PRIMITIVES || !self.quads[quads.clone()].iter().all(|quad| quad.is_one_layer() && !quad.erases())
+        {
             return false;
         }
         let mut drawn = Drawn::new();

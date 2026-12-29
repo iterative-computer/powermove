@@ -144,7 +144,10 @@ fn lex(src: &str) -> Result<Vec<Token>> {
             }
             i += 1;
             Tok::Str(src[start..i - 1].replace("\\n", "\n").into())
-        } else if let Some(op) = OPS.iter().find(|op| b[i..].starts_with(op.as_bytes())) {
+        } else if let Some(op) = OPS.iter().find(|op| {
+            // In `a?.5:1` the point belongs to the number, as in JavaScript.
+            b[i..].starts_with(op.as_bytes()) && !(**op == "?." && b.get(i + 2).is_some_and(u8::is_ascii_digit))
+        }) {
             i += op.len();
             Tok::Op(op)
         } else {

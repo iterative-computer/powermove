@@ -222,7 +222,17 @@ pub fn paths_named_in(
 pub struct Busy(Retained<objc2::runtime::ProtocolObject<dyn objc2::runtime::NSObjectProtocol>>);
 impl Busy {
     pub fn begin(reason: &str) -> Self {
-        let options = objc2_foundation::NSActivityOptions::UserInitiatedAllowingIdleSystemSleep;
+        Self::with(
+            reason,
+            objc2_foundation::NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+        )
+    }
+    /// And the Mac doesn't fall asleep of itself: an agent's turn runs for
+    /// minutes with nobody at the keyboard. The display still sleeps.
+    pub fn awake(reason: &str) -> Self {
+        Self::with(reason, objc2_foundation::NSActivityOptions::UserInitiated)
+    }
+    fn with(reason: &str, options: objc2_foundation::NSActivityOptions) -> Self {
         Self(
             objc2_foundation::NSProcessInfo::processInfo()
                 .beginActivityWithOptions_reason(options, &NSString::from_str(reason)),

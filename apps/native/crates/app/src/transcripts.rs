@@ -27,7 +27,10 @@
 //!   in are skipped. Nothing runs while Settings › Transcription › Transcribe
 //!   Speech on Import is off or no model is installed.
 use crate::transcription::{self, Failure, Gate, Request, Transcript};
-use pm_transcribe::vad::Verdict;
+use pm_transcribe::{
+    priority::{Class, Job},
+    vad::Verdict,
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::{Read, Seek, SeekFrom},
@@ -88,6 +91,8 @@ struct Flight {
     waiters: AtomicUsize,
     /// Cancelled to let a person's job go first: queued again.
     yielded: AtomicBool,
+    /// Its threads: quiet until a call waits on it.
+    job: Arc<Job>,
 }
 impl Flight {
     fn new(cancel: Arc<AtomicBool>) -> Arc<Self> {
@@ -98,6 +103,7 @@ impl Flight {
             cancel,
             waiters: AtomicUsize::new(0),
             yielded: AtomicBool::new(false),
+            job: Job::new(Class::Utility),
         })
     }
     fn settle(&self, answer: Result<Transcript, Failure>) {
@@ -121,6 +127,7 @@ impl Flight {
             if cancel.load(Ordering::Acquire) {
                 return Err(Failure::Cancelled);
             }
+            self.job.set(Class::Waited);
             progress(self.progress());
             answer = self
                 .ready
@@ -180,6 +187,15 @@ pub struct Transcripts {
     state: Mutex<State>,
     wake: Condvar,
     listeners: Mutex<Vec<async_channel::Sender<()>>>,
+}
+
+/// See [`Transcripts::ahead`].
+pub struct Ahead(Arc<Transcripts>);
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.0.state().foreground -= 1;
+        self.0.wake.notify_all();
+    }
 }
 
 static SHARED: OnceLock<Arc<Transcripts>> = OnceLock::new();
@@ -386,6 +402,7 @@ fn within(transcript: &Transcript, start: f64, end: f64) -> Transcript {
     Transcript {
         duration: (end.min(transcript.duration) - start).max(0.),
         segments,
+        ear: None,
         ..transcript.clone()
     }
 }
@@ -457,8 +474,8 @@ impl Transcripts {
     /// The first look at a project only notes what it has; later looks
     /// queue each clip that is new or whose original changed (an import by
     /// any route: the Project panel, a drop, an agent, a linked folder; a
-    /// replace or relink).
-    pub fn observe(&self, project: &str, media: Vec<(String, String, PathBuf)>) {
+    /// replace or relink). Returns the assets that are new.
+    pub fn observe(&self, project: &str, media: Vec<(String, String, PathBuf)>) -> Vec<String> {
         let now: HashSet<(String, PathBuf)> = media
             .into_iter()
             .filter(|(_, kind, _)| matches!(kind.as_str(), "video" | "audio"))
@@ -466,13 +483,14 @@ impl Transcripts {
             .collect();
         let mut state = self.state();
         let Some(before) = state.seen.insert(project.to_owned(), now.clone()) else {
-            return;
+            return vec![];
         };
         let mut added: Vec<_> = now.difference(&before).cloned().collect();
-        if added.is_empty() || !(self.hooks.enabled)() {
-            return;
-        }
         added.sort();
+        let new = added.iter().map(|(asset, _)| asset.clone()).collect();
+        if added.is_empty() || !(self.hooks.enabled)() {
+            return new;
+        }
         for (asset, path) in added {
             let item = Imported {
                 project: project.to_owned(),
@@ -489,10 +507,15 @@ impl Transcripts {
         drop(state);
         self.changed();
         self.wake.notify_all();
+        new
+    }
+    /// The viewer plays or draws, or something exports.
+    pub(crate) fn busy(&self) -> bool {
+        (self.hooks.busy)()
     }
 
     /// The content name of the file at `path` (see the module notes).
-    fn content(&self, path: &Path) -> std::io::Result<String> {
+    pub(crate) fn content(&self, path: &Path) -> std::io::Result<String> {
         if path.parent() == Some(self.objects.as_path())
             && let Some(name) = path.file_name().and_then(|n| n.to_str())
         {
@@ -580,14 +603,22 @@ impl Transcripts {
             Some((start, end)) => within(&t, start, end),
             None => t,
         };
+        // A span that is most of its file: the whole file is transcribed, once
+        // for the span, the import's own job and every later call.
+        let whole_file = span.is_none_or(|(start, end)| {
+            transcription::audio_duration(&request.path)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d > 0. && end.min(d) - start.max(0.) >= d / 2.)
+        });
         if let Some(t) = self.load(&whole) {
             crate::diag::line(serde_json::json!({"transcript":"cached","key":whole}));
             return Ok(clip(t));
         }
-        let own = span.map_or_else(
-            || whole.clone(),
-            |s| key(&content, &model, &language, Some(s)),
-        );
+        let own = match span {
+            Some(span) if !whole_file => key(&content, &model, &language, Some(span)),
+            _ => whole.clone(),
+        };
         if own != whole
             && let Some(t) = self.load(&own)
         {
@@ -626,6 +657,8 @@ impl Transcripts {
         let answer = (self.hooks.run)(
             Request {
                 background: None,
+                start: request.start.filter(|_| !whole_file),
+                end: request.end.filter(|_| !whole_file),
                 ..request
             },
             cancel,
@@ -644,7 +677,16 @@ impl Transcripts {
         }
         flight.settle(answer.clone());
         self.wake.notify_all();
-        answer
+        answer.map(|t| if whole_file { clip(t) } else { t })
+    }
+
+    /// Keeps the background queue off the transcription worker while the
+    /// guard lives, for a job in more than one step.
+    pub fn ahead(self: &Arc<Self>) -> Ahead {
+        let mut state = self.state();
+        state.foreground += 1;
+        state.yield_background();
+        Ahead(self.clone())
     }
 
     /// Frees the transcription worker of the background clip for a job that
@@ -679,10 +721,11 @@ impl Transcripts {
     }
 
     /// Holds a background clip between audio blocks while the viewer is
-    /// busy or anything exports (unless a call waits on it), and on battery
-    /// runs it at half speed.
+    /// busy or anything exports, and on battery runs it at half speed. Once a
+    /// call waits on it, it runs on as that call's own job would.
     fn gate(self: &Arc<Self>, flight: &Arc<Flight>) -> Gate {
         let service = Arc::downgrade(self);
+        let job = flight.job.clone();
         let flight = Arc::downgrade(flight);
         let worked_since = Mutex::new(Instant::now());
         Gate(Arc::new(move |cancel: &AtomicBool| {
@@ -707,10 +750,15 @@ impl Transcripts {
             if held {
                 crate::diag::line(serde_json::json!({"transcript":"resumed"}));
             }
+            flight.job.set(match flight.waiters.load(Ordering::Acquire) {
+                0 if (service.hooks.on_battery)() => Class::Background,
+                0 => Class::Utility,
+                _ => Class::Waited,
+            });
             if let Ok(mut t) = worked_since.lock() {
                 *t = Instant::now();
             }
-        }))
+        }), job)
     }
 
     /// One queued clip: from the cache, skipped when no one speaks in it,
@@ -764,6 +812,7 @@ impl Transcripts {
             state.background = Some((whole.clone(), flight.clone()));
             flight
         };
+        let _in = flight.job.enter();
         self.set_status(&item, Status::Transcribing(0));
         let shown = AtomicU64::new(0);
         let (service, report, seen) = (Arc::downgrade(self), flight.clone(), item.clone());
@@ -795,13 +844,15 @@ impl Transcripts {
             if t.timing == "word"
                 && let Some(profile) = self.root.parent()
             {
+                let gate = self.gate(&flight);
+                (gate.0)(&flight.cancel);
                 let _ = crate::dialogue::reading(
                     &item.path,
                     profile,
                     t,
                     None,
                     flight.cancel.clone(),
-                    Some(self.gate(&flight)),
+                    Some(gate),
                 );
             }
         }
@@ -827,8 +878,8 @@ impl Transcripts {
     }
 }
 
-/// The queue's own thread runs at utility QoS.
-fn set_thread_qos() {
+/// A background queue's own thread runs at utility QoS.
+pub(crate) fn set_thread_qos() {
     #[cfg(target_os = "macos")]
     // SAFETY: sets the calling thread's QoS class; no pointers involved.
     unsafe {

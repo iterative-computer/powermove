@@ -130,6 +130,15 @@ pub(crate) fn bool_of(node: &Node) -> Option<bool> {
     }
 }
 
+/// Studio objects can have all three scale channels without a saved link
+/// setting. Keep them proportional until the user explicitly unlinks them.
+pub fn scale_linked(layer: &Node) -> bool {
+    layer
+        .get("scaleLinked")
+        .and_then(bool_of)
+        .unwrap_or_else(|| layer.get("threeD").and_then(bool_of) == Some(true))
+}
+
 pub(crate) fn number_of(node: &Node) -> Option<f64> {
     match node.kind() {
         NodeKind::Number(n) => Some(*n),

@@ -34,8 +34,9 @@ struct Temporal {
 @group(0) @binding(5) var<storage, read> hist_in: array<vec4u>;
 @group(0) @binding(6) var<storage, read_write> hist_out: array<vec4u>;
 // Two planes of one entry per 16-pixel tile: luminance sums (raw, denoised),
-// then the smoothed gain. Then three planes of one entry per 8-pixel tile:
-// (change, path noise) sums, (pixels, light) sums, and (trust, path noise).
+// then (smoothed gain, pixels never denoised). Then three planes of one entry
+// per 8-pixel tile: (change, path noise) sums, (pixels, light) sums, and
+// (trust, path noise).
 @group(0) @binding(7) var<storage, read_write> tiles: array<vec2f>;
 
 const LUM = vec3f(0.2126, 0.7152, 0.0722);
@@ -72,21 +73,40 @@ const TILE = 16u;
 
 fn tile_count() -> vec2u { return (T.dims.xy + TILE - 1u) / TILE; }
 
+// A surface that draws its own colour is never denoised, so the filter's
+// picture is black there. The filter bleeds light from around it into the
+// black, which would count as light gained and dim what is around it.
+fn holds_nothing(i: u32) -> bool {
+  return guide[i].w > 0.0 && all(raw[i].xyz <= vec3f(0.0))
+    && all(guide[i].xyz == vec3f(0.0)) && all(normals[i].xyz == vec3f(0.0));
+}
+
 @compute @workgroup_size(8, 8)
 fn energy_sum(@builtin(global_invocation_id) g: vec3u) {
   let n = tile_count();
   if (any(g.xy >= n)) { return; }
   // Before the filter runs this holds its input, afterwards its output.
   var sum = 0.0;
+  var nothing = 0.0;
   let end = min((g.xy + 1u) * TILE, T.dims.xy);
   for (var y = g.y * TILE; y < end.y; y++) {
     for (var x = g.x * TILE; x < end.x; x++) {
       let i = y * T.dims.x + x;
+      if (T.spike.y == 0.0 && holds_nothing(i)) {
+        denoised[i] = vec4f(vec3f(0.0), denoised[i].w);
+        nothing += 1.0;
+      }
       sum += dot(max(denoised[i].xyz, vec3f(0.0)), LUM);
     }
   }
   let slot = g.y * n.x + g.x;
-  if (T.spike.y != 0.0) { tiles[slot] = vec2f(sum, 0.0); } else { tiles[slot].y = sum; }
+  if (T.spike.y != 0.0) { tiles[slot] = vec2f(sum, 0.0); return; }
+  tiles[slot].y = sum;
+  // Beside the gain: how much of the tile such a surface covers, below zero
+  // where that has just changed and the gain of the frame before is no guide.
+  let kept = n.x * n.y + slot;
+  let changed = abs(nothing - tiles[kept].y) > 12.0;
+  tiles[kept].y = select(nothing, -1.0 - nothing, changed);
 }
 
 // A lone path that found a tiny bright source leaves one blazing pixel. The
@@ -149,8 +169,9 @@ fn energy_gain(@builtin(global_invocation_id) g: vec3u) {
   gain = mix(1.0, gain, T.energy.x);
   // The gain covers a wide area and changes slowly: settle it over time.
   let slot = n.x * n.y + g.y * n.x + g.x;
-  if (T.dims.z != 0u) { gain = mix(tiles[slot].x, gain, 0.2); }
-  tiles[slot] = vec2f(gain, 0.0);
+  let covered = tiles[slot].y;
+  if (T.dims.z != 0u && covered >= 0.0) { gain = mix(tiles[slot].x, gain, 0.2); }
+  tiles[slot] = vec2f(gain, select(covered, -1.0 - covered, covered < 0.0));
 }
 
 @compute @workgroup_size(8, 8)

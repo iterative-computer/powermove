@@ -84,6 +84,8 @@ const PHOTONS_PER_PASS: u32 = 1 << 18;
 /// Photons per submission, so that slower Macs stay well under the GPU
 /// watchdog and a large map can be cancelled part-way.
 const PHOTON_CHUNK: u32 = PHOTONS_PER_PASS * 8;
+/// The most triangles a moving picture uploads without waiting to save memory.
+const BRIEF_TRIANGLES: usize = 2_500_000;
 /// How much of the photon map to trace for a frame that plays once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PhotonBudget {
@@ -474,6 +476,8 @@ const SPEC2_FILTERED_SHADOWS: u32 = 1 << 9;
 const SPEC2_TRANSFORMED_INSTANCES: u32 = 1 << 10;
 /// The floor's light is stored ahead of the frame (gpu/floor_light.rs).
 const SPEC2_STORED_FLOOR: u32 = 1 << 11;
+/// Patterns, skies and shading run as programs where they are seen.
+const SPEC2_LOOKS: u32 = 1 << 12;
 
 fn final_shadow_mask(mask: u32, caps2: u32, mode: u32, mapped: bool) -> u32 {
     if mode == 0 && mapped && mask & CAP_TEXTURE_COLOR_ALPHA == 0
@@ -505,6 +509,12 @@ fn compute_scene_caps2(scene: &Scene, prepared: &Prepared) -> u32 {
         } else if proc == 8 {
             caps2 |= SPEC2_BEAD_BLAST;
         }
+        if m.imported[5][3] <= 0.5 && (m.imported[1][0] > 0. || m.imported[1][1] > 0.) {
+            caps2 |= SPEC2_LOOKS;
+        }
+    }
+    if scene.world.hdri.as_ref().is_some_and(|m| m.program > 0) {
+        caps2 |= SPEC2_LOOKS;
     }
     if scene.world.volume_noise.iter().any(|n| {
         (n.noise_scale > 0.0 && n.noise_amp > 0.0) || n.edge_softness > 0.0 || n.emission > 0.0
@@ -2585,6 +2595,8 @@ pub struct Renderer {
     #[cfg(all(feature="oidn",target_os="macos"))]
     oidn_mtl: [Option<oidn_zero_copy::SharedMetalBuffer>; 3],
     #[cfg(all(feature="oidn",target_os="macos"))]
+    aov_mtl: Option<oidn_zero_copy::SharedMetalBuffer>,
+    #[cfg(all(feature="oidn",target_os="macos"))]
     oidn_zc:Option<oidn_zero_copy::ZeroCopyOidn>,
     #[cfg(all(feature="oidn",target_os="macos"))]
     oidn_zc_failed: bool,
@@ -2602,6 +2614,15 @@ pub struct Renderer {
     pub other_lens_ahead: bool,
     #[cfg(all(feature = "metalfx", target_os = "macos"))]
     other_lens: metalfx::OtherLens,
+    /// The picture is moving, by hand or because it plays. Rather than stop
+    /// it for the seconds a new pipeline takes, trace with the nearest one
+    /// until that is there, and wait for the GPU as little as possible.
+    pub moving: bool,
+    /// The last upload was for a moving picture too, so the next one will
+    /// likely be replaced as soon.
+    short_lived: bool,
+    #[cfg(all(feature = "metalfx", target_os = "macos"))]
+    stand_in: metalfx::StandIn,
     pub last_surface:Option<u64>,
     /// See [`Renderer::release_at_rest`].
     film_released: bool,
@@ -2953,6 +2974,7 @@ impl Renderer {
             #[cfg(all(feature="metalfx",target_os="macos"))] parked_fx:None,
             #[cfg(all(feature="metalfx",feature="oidn",target_os="macos"))] settling:None,
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_mtl:[accum_mtl,bgsum_mtl,gbuf_mtl],
+            #[cfg(all(feature="oidn",target_os="macos"))] aov_mtl:None,
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_zc:None,
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_zc_failed: false,
             #[cfg(all(feature="oidn",target_os="macos"))] last_zc_oidn_timings: None,
@@ -2966,6 +2988,10 @@ impl Renderer {
             other_lens_ahead: false,
             #[cfg(all(feature = "metalfx", target_os = "macos"))]
             other_lens: Default::default(),
+            moving: false,
+            short_lived: false,
+            #[cfg(all(feature = "metalfx", target_os = "macos"))]
+            stand_in: Default::default(),
             resampled_gi: std::env::var_os("STUDIO_NO_RESTIR_GI").is_none(),
             has_gi_surfaces: false,
             photons_emitted: 0.0,
@@ -2989,14 +3015,25 @@ impl Renderer {
         Ok(true)
     }
 
-    /// Lets go of what only tracing needs: the film, the scaler's pictures
-    /// and the notes on lamps. The scene, the pipelines and the scaler stay,
-    /// so the next trace starts at once, but from its first sample.
+    /// Lets go of what only tracing needs: the film, the denoiser's networks,
+    /// the scaler's pictures and the notes on lamps. The scene, the pipelines
+    /// and the scaler stay, so the next trace starts at once, but from its
+    /// first sample.
     pub fn release_at_rest(&mut self) {
         if self.film_released { return; }
         self.film_released=true;
         self.replace_film(4);
         self.release_glow_notes();
+        if let Some(compaction) = &mut self.compaction {
+            compaction.release(&self.device);
+        }
+        #[cfg(all(feature="oidn",target_os="macos"))]
+        {
+            self.floor_light.rest();
+            if let Some(zc) = self.oidn_zc.as_mut() {
+                zc.rest();
+            }
+        }
         #[cfg(all(feature="metalfx",target_os="macos"))]
         self.rest_scalers();
     }
@@ -3030,6 +3067,8 @@ impl Renderer {
         self.ebuf=buffer("ebuf",(pixels*16).max(64),rw);
         self.ebuf_full=false;
         self.aov=buffer("aov",64,rw);
+        #[cfg(all(feature="oidn",target_os="macos"))]
+        { self.aov_mtl=None; }
         self.display=[buffer("display a",64,rw),buffer("display b",64,rw)];
         self.packed=buffer("packed",64,rw);
         self.readback=buffer("readback",64,wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST);
@@ -3189,12 +3228,19 @@ impl Renderer {
         let needed = u64::from(self.width) * u64::from(self.height) * 32;
         if self.aov.size() < needed {
             let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-            self.aov = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("aov"),
-                size: needed.max(64),
-                usage: rw,
-                mapped_at_creation: false,
-            });
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            {
+                (self.aov, self.aov_mtl) = oidn_zero_copy::create_shared_buffer(&self.device, &self.queue, "aov", needed.max(64), rw);
+            }
+            #[cfg(not(all(feature = "oidn", target_os = "macos")))]
+            {
+                self.aov = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("aov"),
+                    size: needed.max(64),
+                    usage: rw,
+                    mapped_at_creation: false,
+                });
+            }
         }
     }
 
@@ -3620,6 +3666,10 @@ impl Renderer {
         }
         if need_upload {
             let t_upload_start = Instant::now();
+            // Every wait lasts until the GPU has done all it was given, other
+            // apps' work included, so do without those that only save memory.
+            let brief = self.moving && self.short_lived && triangle_count <= BRIEF_TRIANGLES;
+            self.short_lived = self.moving;
             self.photons_emitted = 0.;
             self.invalidate_resampling();
             self.trace_group = None;
@@ -3752,7 +3802,9 @@ impl Renderer {
                 drop(cpu_pos);
                 drop(slots);
                 // Reclaim staging buffers before Metal allocates BLAS build scratch.
-                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+                if !brief {
+                    let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+                }
             }
 
             let t_after_stream = Instant::now();
@@ -3809,6 +3861,10 @@ impl Renderer {
                 let mask = self.trace_mask(self.uses_photons(mode_opt == 1), mode_opt)?;
                 let caps2 = self.effective_scene_caps2(mode_opt);
                 let rt = self.rt.as_ref()?;
+                #[cfg(all(feature = "metalfx", target_os = "macos"))]
+                if mode_opt == 2 && self.has_stand_in(mask, caps2) {
+                    return None;
+                }
                 if will_have_rt && rt.find_specialized_trace(mask, caps2, mode_opt).is_none() {
                     Some((mask, caps2, mode_opt))
                 } else {
@@ -3899,7 +3955,7 @@ impl Renderer {
                     && !geometries.is_empty()
                     && !placements.is_empty()
                 {
-                    let blases = Self::build_compacted_blases(device, queue, &pos_buf, geometries);
+                    let blases = Self::build_compacted_blases(device, queue, &pos_buf, geometries, brief);
                     let parts = Self::build_parts(device, queue, &pos_buf, solids.splits());
                     let (tlas, group) = Self::build_tlas_and_group(
                         device, queue, &rt.layout, &blases, &parts, placements, solids, &self.glow);
@@ -4174,11 +4230,14 @@ impl Renderer {
         self.build_instanced_rt(geometries, placements, geometry_changed);
     }
 
+    /// `brief` ones are gone by the next picture: compacting them would only
+    /// hold this one up.
     fn build_compacted_blases(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pos_buf: &wgpu::Buffer,
         geometries: &[RtGeometry],
+        brief: bool,
     ) -> Vec<wgpu::Blas> {
         let sizes: Vec<_> = geometries
             .iter()
@@ -4257,7 +4316,7 @@ impl Renderer {
                 }
             };
         for (idx, (size, g)) in sizes.iter().zip(geometries.iter()).enumerate() {
-            if g.vertex_count < COMPACT_MIN_VERTS {
+            if brief || g.vertex_count < COMPACT_MIN_VERTS {
                 if small_batch_verts.saturating_add(g.vertex_count) > SMALL_BATCH_VERTS {
                     flush_small(&mut small_batch, &mut small_batch_verts, &mut out);
                 }
@@ -4469,7 +4528,7 @@ impl Renderer {
             rt.group = None;
             rt.tlas = None;
             rt.blas.clear();
-            rt.blas = Self::build_compacted_blases(&self.device, &self.queue, &self.scene_buffers[4], geometries);
+            rt.blas = Self::build_compacted_blases(&self.device, &self.queue, &self.scene_buffers[4], geometries, false);
         }
         if rebuild || !kept {
             rt.parts = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], solids.splits());
@@ -5084,7 +5143,7 @@ impl Renderer {
             return false;
         }
         // That pass sees one moment. The others need the guides traced with them.
-        if self.moment.is_some() {
+        if self.moment.is_some() || self.scene_caps2 & SPEC2_LOOKS != 0 {
             return false;
         }
         // Droplet normals are evaluated in both passes. Other procedural
@@ -5867,6 +5926,10 @@ impl Renderer {
             glow_add: None,
             lean: None,
         };
+        #[cfg(all(feature = "metalfx", target_os = "macos"))]
+        if mode_opt == 2 && self.trace_with_stand_in(&mut kernel) {
+            return kernel;
+        }
         if kernel.uses_reservoirs() {
             self.ensure_rt_resampled(kernel.reservoir_key());
         } else if opaque_native {
@@ -5888,6 +5951,7 @@ impl Renderer {
         kernel.glow_add = self.ensure_glow_add(mask.filter(|_| use_rt));
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         if mode_opt == 2 {
+            self.know_pipelines(&kernel, mask);
             self.build_other_lens(&kernel, photons);
         }
         kernel
@@ -7036,6 +7100,8 @@ impl Renderer {
                     pixel[..3].fill(color[(y * row_width + x) * 4 + 3]);
                 }
             });
+            // As large as two of the film's planes, and not read again here.
+            *self.f32_readback.borrow_mut() = None;
             timings.guide_readback_ms=read_start.elapsed().as_secs_f64()*1000.;
             let denoise_start=Instant::now();
             if let Err(e) = denoise(&mut color, &mut shade, &albedo, &normal) {

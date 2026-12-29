@@ -27,6 +27,7 @@ pub mod aero;
 pub mod approvals;
 pub mod approved;
 pub mod auth_import;
+pub mod child;
 pub mod citations;
 pub mod claude;
 pub mod claude_launch;

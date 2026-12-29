@@ -275,6 +275,7 @@ fn distinct_vertex_attributes_never_alias_an_existing_geometry_binding() {
         colors: Arc::new(vec![[1., 0., 0., 0.5]; 3]),
         secondary_uvs: Arc::new(vec![[0., 1.], [1., 1.], [0., 0.]]),
         flat_shading: true,
+        ..Default::default()
     }
     .shared()
     .unwrap();

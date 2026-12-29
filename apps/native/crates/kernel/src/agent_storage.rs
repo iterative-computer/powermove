@@ -194,6 +194,48 @@ impl AgentStorage {
     }
 }
 
+/// The threads people have in their projects, for the Agent's list: the ones
+/// with something said, without their subthreads, the latest first. A thread
+/// that went on in another project is named once, where it went last.
+///
+/// Reads the files as they are and changes nothing, so it can run beside the
+/// kernel, on a worker: it parses every project's history once, then only
+/// what changed.
+pub fn threads_everywhere(root: &Path) -> Vec<Value> {
+    type Seen = BTreeMap<PathBuf, ((std::time::SystemTime, u64), Vec<Value>)>;
+    static SEEN: std::sync::Mutex<Seen> = std::sync::Mutex::new(BTreeMap::new());
+    let folder = root.join("Agent Threads").join("Projects");
+    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut found = Vec::new();
+    let mut files = BTreeSet::new();
+    for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Some(project) = path.file_name().and_then(|name| name.to_str()?.strip_suffix(".jsonl")) else {
+            continue;
+        };
+        let Ok(stamp) = entry.metadata().and_then(|m| Ok((m.modified()?, m.len()))) else {
+            continue;
+        };
+        files.insert(path.clone());
+        if !seen.get(&path).is_some_and(|(at, _)| *at == stamp) {
+            let archive = Journal::load(path.clone()).ok().and_then(|journal| journal.value).unwrap_or_default();
+            let threads = archive["threads"].as_array().into_iter().flatten()
+                .filter(|t| t["parentId"].is_null() && t["conversation"].as_array().is_some_and(|rows| !rows.is_empty()))
+                .map(|t| serde_json::json!({
+                    "project": project, "id": t["id"], "title": t["title"], "updatedAt": t["updatedAt"],
+                }))
+                .collect();
+            seen.insert(path.clone(), (stamp, threads));
+        }
+        found.extend(seen[&path].1.iter().cloned());
+    }
+    seen.retain(|path, _| !path.starts_with(&folder) || files.contains(path));
+    found.sort_by_key(|t| std::cmp::Reverse(t["updatedAt"].as_u64().unwrap_or(0)));
+    let mut named = BTreeSet::new();
+    found.retain(|t| t["id"].as_str().is_some_and(|id| named.insert(id.to_owned())));
+    found
+}
+
 fn references(archive: Option<&Value>) -> BTreeSet<String> {
     let Some(archive) = archive else {
         return BTreeSet::new();

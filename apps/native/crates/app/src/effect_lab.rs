@@ -856,6 +856,61 @@ mod tests {
         assert_eq!(installed, output);
     }
 
+    /// The Screen the agents' guides give for the inside of an effect is
+    /// Screen: 1 - (1 - a)(1 - b), over the layer and onto what is below it.
+    #[test]
+    fn effect_lab_draws_the_screen_blend_the_guides_give() {
+        let skill = include_str!("../../agents/skills/build-extensions/SKILL.md");
+        let recipe = |start: &str| {
+            let line = skill.lines().find(|l| l.starts_with(start)).unwrap();
+            line.split('`').rfind(|part| part.contains("o = vec4")).unwrap().to_owned()
+        };
+        let mut fixture = Fixture::new();
+        let extension = fixture.stage.join("screens");
+        fs::create_dir(&extension).unwrap();
+        fs::write(extension.join("manifest.json"),json!({
+            "id":"screens","name":"Screens","version":"1.0.0","apiVersion":3,"entry":"index.ts"
+        }).to_string()).unwrap();
+        let light = "vec3 light = vec3(0.5, 0.25, 0.0);";
+        let over = format!("{light} {}", recipe("- Screen:"));
+        let below = recipe("- Screen the layer onto");
+        fs::write(extension.join("index.ts"),format!(r#"
+            export default function activate(api) {{
+                api.effects.register({{ id: "screen-light", label: "Screen Light", group: "Light & Shadow",
+                    params: [{{ k: "amount", label: "Amount", def: 1, min: 0, max: 1, step: 0.01 }}], frag: {over:?} }});
+                api.effects.register({{ id: "screen-below", label: "Screen Below", group: "Light & Shadow",
+                    params: [], backdrop: true, frag: {below:?} }});
+            }}
+        "#)).unwrap();
+        let tiles = [[224_f64, 32., 64.], [32., 80., 220.]];
+        let mut cell = |effect: &str, settings: Value| {
+            let (metadata, output) = fixture.render(json!({"effectId":effect,"extensionId":"screens","backdrop":checker(),
+                "shape":{"type":"capsule","width":84,"height":52},"width":128,"height":128,"parameterSets":[settings]}));
+            extract_cell(&decode_png(&output).unwrap(), &metadata, 0)
+        };
+        let at = |pixels: &[u8], (x, y): (usize, usize)| {
+            std::array::from_fn::<f64, 3, _>(|c| pixels[(y * 128 + x) * 4 + c].into())
+        };
+        let screen = |a: [f64; 3], b: [f64; 3]| {
+            std::array::from_fn::<f64, 3, _>(|c| 255. - (255. - a[c]) * (255. - b[c]) / 255.)
+        };
+        let close = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 4.);
+        // The shape as it is, then with the light, then onto the checker.
+        let plain = cell("screen-light", json!({"amount":0}));
+        let lit = cell("screen-light", json!({"amount":1}));
+        let onto = cell("screen-below", json!({}));
+        for (point, below) in [((57, 57), tiles[0]), ((72, 57), tiles[1])] {
+            let shape = at(&plain, point);
+            let wanted = screen(shape, [127.5, 63.75, 0.]);
+            assert!(close(at(&lit, point), wanted), "{:?} is not {wanted:?}", at(&lit, point));
+            let wanted = screen(shape, below);
+            assert!(close(at(&onto, point), wanted), "{:?} is not {wanted:?}", at(&onto, point));
+        }
+        // Outside the shape nothing changes.
+        assert_eq!(at(&plain, (5, 5)), at(&lit, (5, 5)));
+        assert_eq!(at(&plain, (5, 5)), at(&onto, (5, 5)));
+    }
+
     #[test]
     fn effect_lab_example_and_twelve_cell_timing() {
         let Some(path) = std::env::var_os("PM_EFFECT_LAB_EXAMPLE") else {

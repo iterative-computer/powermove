@@ -113,8 +113,13 @@ for line in sys.stdin:
                 for bad in ([(main, 0o755, tarfile.SYMTYPE)], members[1:2], [members[0], members[0]]):
                     with self.assertRaises(SystemExit):
                         self.unpack(runtime, bad)
-        with self.assertRaises(SystemExit):
-            self.unpack(CODEX, [(inside + "bin/codex", 0o755), (inside + "../../../../out", 0o644)])
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside)
+        # An absolute path once the folder's name is taken off, too.
+        for path in ("../../../../out", f"{outside}/out", "./out", "codex-path//out"):
+            with self.subTest(path), self.assertRaises(SystemExit):
+                self.unpack(CODEX, [(inside + "bin/codex", 0o755), (inside + path, 0o644)])
+        self.assertEqual(list(outside.iterdir()), [])
 
     def unpack(self, runtime, members):
         folder = Path(tempfile.mkdtemp())

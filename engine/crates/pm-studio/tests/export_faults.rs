@@ -264,7 +264,7 @@ fn a_lens_leaves_the_light_alone() {
         let (width, height) = (64u32, 32u32);
         let pixels = (0..width * height)
             .map(|i| Vec3::splat(if i / width % 8 == 5 && i % width % 9 == 4 { 60. } else { 0.25 })).collect();
-        scene.world = World { hdri: Some(EnvironmentMap { width, height, pixels, shared_pixels: None, rotation: 0., intensity: 0.5, visible: false }), ..World::default() };
+        scene.world = World { hdri: Some(EnvironmentMap { width, height, pixels, shared_pixels: None, program: 0, rotation: 0., intensity: 0.5, visible: false }), ..World::default() };
         scene.lights.clear();
         scene.shadow_catcher = false;
         scene.camera.f_stop = f_stop;

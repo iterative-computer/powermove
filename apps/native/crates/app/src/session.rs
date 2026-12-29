@@ -180,6 +180,23 @@ struct CompositionView {
     timeline: Arc<pm_model::Value>,
     viewer: pm_model::Value,
 }
+impl CompositionView {
+    /// Shows a composition as it was left. Layers or Tracks is how the person
+    /// works, not a place in the composition: it stays as last chosen.
+    fn show(&self, ui: &mut pm_kernel::state::UiState) {
+        let mut timeline = self.timeline.as_object().cloned().unwrap_or_default();
+        match ui.timeline.get("mode") {
+            Some(mode) => {
+                timeline.insert("mode", mode.clone());
+            }
+            None => {
+                timeline.remove("mode");
+            }
+        }
+        ui.timeline = Arc::new(pm_model::Value::Object(timeline));
+        ui.viewer = self.viewer.clone();
+    }
+}
 
 thread_local! {
     /// The time of an input the app dispatches itself (MCP `computer_use_panel`),
@@ -305,6 +322,8 @@ pub struct Controller {
     /// The layer a generated select's open menu edits, bound when it opened.
     pub(crate) generated_menu_layer: Option<String>,
     pub(crate) agent_panel_sweep: bool,
+    /// What an interface switch is restoring, until the kernel has it.
+    pub(crate) interface_settling: Option<std::rc::Rc<crate::panel_bridge::InterfaceAppState>>,
     pub(crate) agent_panel_builds:
         std::collections::HashMap<String, crate::generated_panel::AgentBuild>,
     pub(crate) panel_builds:
@@ -451,6 +470,9 @@ pub struct Controller {
     pub gizmo_depicts: crate::gizmo_layer::Depicts,
     /// The gizmo's marks, sent just before its lines (`set_gizmos`).
     pub gizmo_marks: Vec<crate::gizmo_layer::Mark>,
+    /// A custom interface shows the picture alone (`<Viewer tools={false}>`):
+    /// what the gizmo draws stays off it.
+    pub bare_picture: bool,
     /// The toolbar tool, mirrored from shell commands for native surfaces.
     pub tool: String,
     /// The Shape tool's variant (`rect`, `rounded`, `ellipse`, `polygon`, `star`).
@@ -472,8 +494,11 @@ pub struct Controller {
     /// Queued batches and the cancel flag of the running one.
     pub(crate) imports: std::collections::VecDeque<(
         pm_builtins::media_import::ImportRequest,
-        Option<crate::media_import::ExtensionImport>,
+        Option<crate::media_import::ImportCaller>,
     )>,
+    /// The next batch waits for a project operation to end (an agent's
+    /// call): since when, and the document it is for.
+    pub(crate) import_wait: Option<(std::time::Instant, u64)>,
     pub(crate) importing: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Extension imports done, each answered with its asset once the media
     /// catalog holds it (`answer_cataloged_imports`).
@@ -486,8 +511,6 @@ pub struct Controller {
     pub(crate) shortcut_asked: Option<String>,
     /// First run's Bring My Workspace waits for the project being created.
     pub(crate) workspace_after_open: bool,
-    /// First run's editor mash waits for the project being created.
-    pub(crate) mash_after_open: Option<serde_json::Value>,
     pub(crate) keymap_revision: Option<u64>,
     pub(crate) keymap_seen: Option<pm_model::Value>,
     pub(crate) shortcuts_page: serde_json::Value,
@@ -739,7 +762,7 @@ impl pm_shell::integration::Integration for Bridge {
         self.0.read(cx).recent.clone()
     }
     fn disabled(&self, cx: &App) -> std::collections::BTreeSet<String> {
-        self.0.read(cx).unavailable_commands()
+        self.0.read(cx).unavailable_commands(cx)
     }
     fn transition_refusal(&self, cx: &App) -> Option<String> {
         self.0.read(cx).transition_refusal().map(str::to_owned)
@@ -1008,6 +1031,9 @@ impl pm_shell::integration::Integration for Bridge {
                 v.builtins.agent_docked,
                 v.builtins.agent_parked,
             ) && !by_extension
+                // Under a whole-window interface it would cover it: it comes
+                // along only mid-run, else its button in the bar opens it.
+                && (v.builtins.agent_working || v.host.borrow().window_panel.borrow().is_none())
             {
                 v.host.borrow().send_command("agent", vec![]);
             }
@@ -1076,7 +1102,10 @@ impl pm_shell::integration::Integration for Bridge {
                 || v.extensions.panel_replacements.contains_key("viewer")
             {
                 gone |= v.builtins.viewer_place.take().is_some();
-                v.builtins.gizmo_place = None;
+                // A custom panel's `<Viewer>` keeps the place it drew at.
+                if !v.host.borrow().picture_in_slot.get() {
+                    v.builtins.gizmo_place = None;
+                }
             }
             if gone && let Some(wake) = &v.playback_wake {
                 let _ = wake.try_send(());
@@ -1285,9 +1314,12 @@ impl Controller {
             self.time(),
         )
     }
-    pub(crate) fn unavailable_commands(&self) -> std::collections::BTreeSet<String> {
+    pub(crate) fn unavailable_commands(&self, cx: &App) -> std::collections::BTreeSet<String> {
         let v = self;
         let mut off = v.disabled.clone();
+        if v.builtins.timeline.as_ref().is_some_and(|t| t.read(cx).has_selected_gap()) {
+            off.remove("delete");
+        }
         // Read at menu time so copies and pasteboard changes in another
         // window are visible without a fresh project publication here.
         if v.published.is_some() && crate::layer_commands::can_paste_per_frame() {
@@ -1878,6 +1910,7 @@ impl Controller {
             workspaces_status: String::new(),
             generated_menu_layer: None,
             agent_panel_sweep: false,
+            interface_settling: None,
             agent_panel_builds: Default::default(),
             panel_builds: Default::default(),
             panel_build_views: Default::default(),
@@ -1954,6 +1987,7 @@ impl Controller {
             gizmo_lock: Default::default(),
             gizmo_depicts: crate::gizmo_layer::Depicts::Now,
             gizmo_marks: Vec::new(),
+            bare_picture: false,
             tool: "toolSelect".into(),
             shape_variant: "rect".into(),
             last_tool_event: None,
@@ -1972,12 +2006,12 @@ impl Controller {
             choosing_save_path: false,
             close_after_save: None,
             imports: Default::default(),
+            import_wait: None,
             importing: None,
             import_answers: Vec::new(),
             shortcut_recording: None,
             shortcut_asked: None,
             workspace_after_open: false,
-            mash_after_open: None,
             keymap_revision: None,
             keymap_seen: None,
             shortcuts_page: serde_json::Value::Null,
@@ -2436,8 +2470,17 @@ impl Controller {
             let saved = self.composition_views.get(&key).cloned();
             let mut next = (*p).clone();
             let time = if let Some(saved) = saved {
-                next.ui_state.timeline = saved.timeline;
-                next.ui_state.viewer = saved.viewer;
+                saved.show(&mut next.ui_state);
+                if let Some(session) = &self.session {
+                    let _ = self.kernel.state_transaction(StateTransaction {
+                        ops: vec![StateOp::UiMerge {
+                            project: session.project.clone(),
+                            base: p.ui_state.clone(),
+                            next: next.ui_state.clone(),
+                        }],
+                        ..Default::default()
+                    });
+                }
                 saved.time
             } else {
                 0.
@@ -3403,43 +3446,58 @@ impl Controller {
         time: f64,
     ) -> Option<pm_kernel::Pending<Result<pm_kernel::state::StateAck, pm_kernel::KernelFailure>>>
     {
-        let (Some(s), Some(p)) = (&self.session, &self.published) else {
+        let (Some(s), Some(_)) = (&self.session, &self.published) else {
             return None;
         };
-        let mut ui = p.ui_state.clone();
-        // A project saved without viewer or transport state still records them.
-        for value in [&mut ui.transport, &mut ui.viewer] {
-            if !matches!(value, pm_model::Value::Object(_)) {
-                *value = pm_model::Value::Object(Default::default());
-            }
-        }
-        if let pm_model::Value::Object(m) = &mut ui.transport {
-            m.insert("time", pm_model::Value::from(time));
-            m.insert(
-                "playing",
-                pm_model::Value::from(
-                    self.viewer
-                        .as_ref()
-                        .and_then(|v| v.status().clock)
-                        .is_some_and(|c| c.state != TransportState::Stopped),
-                ),
-            );
-        }
-        if let pm_model::Value::Object(m) = &mut ui.viewer {
-            m.insert("zoom", pm_model::Value::from(self.view.zoom.unwrap_or(1.)));
-            m.insert("fit", pm_model::Value::from(self.view.zoom.is_none()));
-            m.insert(
-                "pan",
-                pm_model::Value::Array(vec![self.view.pan[0].into(), self.view.pan[1].into()]),
-            );
-        }
+        let mut transport = pm_model::Map::new();
+        transport.insert("time", pm_model::Value::from(time));
+        transport.insert(
+            "playing",
+            pm_model::Value::from(
+                self.viewer
+                    .as_ref()
+                    .and_then(|v| v.status().clock)
+                    .is_some_and(|c| c.state != TransportState::Stopped),
+            ),
+        );
+        let mut viewer = pm_model::Map::new();
+        viewer.insert("zoom", pm_model::Value::from(self.view.zoom.unwrap_or(1.)));
+        viewer.insert("fit", pm_model::Value::from(self.view.zoom.is_none()));
+        viewer.insert(
+            "pan",
+            pm_model::Value::Array(vec![self.view.pan[0].into(), self.view.pan[1].into()]),
+        );
+        // Only these members: the timeline, its header and the tools write
+        // the same entry, and `published` may not have their last write yet.
+        let ui = |transport, viewer| pm_kernel::state::UiState {
+            transport: pm_model::Value::Object(transport),
+            viewer: pm_model::Value::Object(viewer),
+            ..Default::default()
+        };
         Some(self.kernel.state_transaction(StateTransaction {
-            ops: vec![StateOp::Ui {
+            ops: vec![StateOp::UiMerge {
                 project: s.project.clone(),
-                next: ui,
+                base: ui(Default::default(), Default::default()),
+                next: ui(transport, viewer),
             }],
             ..Default::default()
         }))
+    }
+    /// What the viewer bar's Preview Resolution writes.
+    fn set_preview_quality(&self, quality: pm_panel_viewerchrome::state::Quality) -> bool {
+        let (Some(s), Some(p)) = (&self.session, &self.published) else {
+            return false;
+        };
+        let base = p.ui_state.clone();
+        let mut next = base.clone();
+        if pm_panel_viewerchrome::Chrome::write_quality(&mut next, quality).is_err() {
+            return false;
+        }
+        let _ = self.kernel.state_transaction(StateTransaction {
+            ops: vec![StateOp::UiMerge { project: s.project.clone(), base, next }],
+            ..Default::default()
+        });
+        true
     }
     pub fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.open(SessionSource::File(path), cx);
@@ -4569,6 +4627,7 @@ impl Controller {
         self.rows.clear();
         self.keyframes = 0;
         self.session = Some(session);
+        self.enter_interface(cx);
         self.poster_once_open(cx);
         self.media_refresh.reset();
         self.thumbs.reset();
@@ -4601,6 +4660,41 @@ impl Controller {
             self.seek(time);
         }
         self.mcp.bind_window(self.window_key, self.session.clone());
+    }
+    /// The window takes the opened project's interface
+    /// (`panel_bridge::enter_project_interface`), once the extensions it may
+    /// draw with have loaded.
+    fn enter_interface(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.session.as_ref().map(|s| s.project.clone()) else { return };
+        cx.spawn(async move |this, cx| {
+            for _ in 0..200 {
+                cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+                let Ok(ready) = this.update(cx, |v, _| {
+                    (v.session.as_ref().map(|s| s.project.as_str()) == Some(project.as_str())).then(|| {
+                        v.shell.is_some()
+                            && v.extensions.host.as_ref().is_none_or(|host| host.publication().settled)
+                    })
+                }) else {
+                    return;
+                };
+                match ready {
+                    None => return,
+                    Some(true) => break,
+                    Some(false) => {}
+                }
+            }
+            let _ = cx.update(|cx| {
+                let Some(c) = this.upgrade() else { return };
+                let Some(shell) = c.read(cx).shell.as_ref().and_then(|shell| shell.upgrade()) else { return };
+                if let Err(error) = crate::panel_bridge::enter_project_interface(&c, &shell, &project, cx) {
+                    c.update(cx, |v, cx| {
+                        v.message = format!("Couldn't show this project's interface: {error}");
+                        cx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
     }
     /// Opens the restored project `id` in this window, unless it has one or
     /// is opening one already, or a quit has begun.
@@ -5536,7 +5630,14 @@ impl Controller {
             }
             self.host.borrow().set_shape_variant(&self.shape_variant);
         }
+        if let Some(name) = cmd.name.strip_prefix("interfaceComment.") {
+            self.builtins.comment_parent = Some(window.window_handle());
+            self.interface_comment(name, &cmd.args, cx);
+            self.sync_comment_layer(cx);
+            return true;
+        }
         if cmd.name.starts_with("comment.") {
+            self.builtins.comment_parent = Some(window.window_handle());
             let id = cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned);
             return self.comment_command(&cmd.name, id, cx);
         }
@@ -5557,9 +5658,11 @@ impl Controller {
                 gizmos.update(cx, |g, cx| g.refresh(cx));
             }
             // The Comment tool shows every open thread.
-            if let Some(comments) = self.builtins.comments.clone() {
+            for comments in [self.builtins.comments.clone(), self.builtins.interface_comments.clone()].into_iter().flatten() {
                 cx.defer(move |cx| comments.update(cx, |c, cx| c.tool_changed(cx)));
             }
+            self.builtins.comment_parent = Some(window.window_handle());
+            self.sync_comment_layer(cx);
             self.sync_tool_state_to_ui(cx);
             return false;
         }
@@ -5977,24 +6080,18 @@ impl Controller {
                 let this = cx.entity().downgrade();
                 window.defer(cx, move |_, cx| {
                     let Some(this) = this.upgrade() else { return };
+                    // Outside an update of the controller, which the shell reads.
+                    let ask = |op: &str, input, cx: &mut App| {
+                        crate::builtins::shell_ext_request(&this, op, &input, cx)
+                    };
+                    let result = if toggle {
+                        let input = serde_json::json!({ "panelId": id });
+                        ask("ext.layout.close", input.clone(), cx)
+                            .or_else(|_| ask("ext.layout.open", input, cx))
+                    } else {
+                        ask("ext.workspace.activate", serde_json::json!({ "id": id }), cx)
+                    };
                     this.update(cx, |v, cx| {
-                        let result = if toggle {
-                            let input = serde_json::json!({ "panelId": id });
-                            v.handle_control_plane_ext_request("ext.layout.close", &input, cx)
-                                .or_else(|_| {
-                                    v.handle_control_plane_ext_request(
-                                        "ext.layout.open",
-                                        &input,
-                                        cx,
-                                    )
-                                })
-                        } else {
-                            v.handle_control_plane_ext_request(
-                                "ext.workspace.activate",
-                                &serde_json::json!({ "id": id }),
-                                cx,
-                            )
-                        };
                         if let Err(err) = result {
                             v.message = err;
                         }
@@ -6123,6 +6220,24 @@ impl Controller {
                 }
             }
             "interface.reconcile" => self.reconcile_interface(cx),
+            "modScope" => {
+                if let Some(everywhere) = cmd.args.first().and_then(|v| v.as_bool())
+                    && let Some(shell) = self.shell.clone().and_then(|s| s.upgrade())
+                {
+                    let controller = cx.entity().downgrade();
+                    cx.defer(move |cx| {
+                        if let Some(c) = controller.upgrade()
+                            && let Err(error) = crate::panel_bridge::use_interface_everywhere(&c, &shell, everywhere, cx)
+                        {
+                            c.update(cx, |ctrl, cx| {
+                                ctrl.message = format!("Couldn't change where the interface is used: {error}");
+                                cx.notify();
+                            });
+                        }
+                    });
+                }
+            }
+            "modUse" | "modRename" | "modDelete" => self.interface_command(&cmd.name, &cmd.args, cx),
             "modToggle" => {
                 if let (Some(id), Some(enabled)) = (
                     cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned),
@@ -6472,27 +6587,13 @@ impl Controller {
                 };
                 self.run_layer_plan(plan, cx);
             }
-            // First run's Bring My Workspace / editor mash (onboarding handoffs):
-            // both need a project, so with none open a blank one comes first.
-            "firstRunWorkspace" | "firstRunInterfaceMash" => {
-                let mash = if cmd.name == "firstRunInterfaceMash" {
-                    let Some(m) = cmd.args.first().filter(|m| m.is_object()).cloned() else {
-                        return false;
-                    };
-                    Some(m)
-                } else {
-                    None
-                };
+            // First run's Bring My Workspace (onboarding's handoff): it needs a
+            // project, so with none open a blank one comes first.
+            "firstRunWorkspace" => {
                 if self.session.is_some() {
-                    match mash {
-                        Some(m) => self.send_interface_mash(m, window, cx),
-                        None => self.bring_workspace(window, cx),
-                    }
+                    self.bring_workspace(window, cx);
                 } else if let Some(library) = self.library(cx) {
-                    match mash {
-                        Some(m) => self.mash_after_open = Some(m),
-                        None => self.workspace_after_open = true,
-                    }
+                    self.workspace_after_open = true;
                     library.update(cx, |v, cx| {
                         let _ = v.controller.refresh();
                         let _ = v.controller.begin_new(
@@ -6517,6 +6618,22 @@ impl Controller {
             }
             "actualSize" => self.step_zoom(1., Some(1.), window, cx),
             "viewer.zoom200" => self.step_zoom(1., Some(2.), window, cx),
+            // An interface of an agent's own has these menus too.
+            "viewer.zoom" => {
+                let Some(percent) = cmd.args.first().and_then(|v| v.as_f64()).filter(|p| *p > 0.) else {
+                    self.message = "Give the zoom in percent, such as 50.".into();
+                    return false;
+                };
+                self.step_zoom(1., Some(percent / 100.), window, cx);
+            }
+            "viewer.quality" => {
+                let chosen = cmd.args.first().and_then(|v| v.as_str()).unwrap_or_default();
+                let Ok(quality) = pm_panel_viewerchrome::state::Quality::parse(chosen) else {
+                    self.message = "The preview resolution is \"auto\", \"1\", \"0.5\" or \"0.25\".".into();
+                    return false;
+                };
+                return self.set_preview_quality(quality);
+            }
             "zoomIn" => self.step_zoom(1.25, None, window, cx),
             "zoomOut" => self.step_zoom(0.8, None, window, cx),
             "shuttleBackward" | "shuttleStop" | "shuttleForward" | "shuttleRelease" => {
@@ -7112,6 +7229,24 @@ mod save_note_tests {
         // One bound a moment ago has none yet: the seek that restored it.
         assert_eq!(left_at(None, Some(12.)), 12.);
         assert_eq!(left_at(None, None), 0.);
+    }
+    /// Going back to a composition returns to its zoom and scroll, never to
+    /// the Layers | Tracks choice it was left in.
+    #[::core::prelude::v1::test]
+    fn a_composition_shown_again_keeps_the_mode_chosen_meanwhile() {
+        let v = |json: &str| pm_model::json::parse(json).unwrap();
+        let left = CompositionView {
+            time: 0.,
+            timeline: Arc::new(v(r#"{"mode":"layers","nativePps":80}"#)),
+            viewer: v(r#"{"zoom":2}"#),
+        };
+        let mut ui = pm_kernel::state::UiState {
+            timeline: Arc::new(v(r#"{"mode":"tracks","nativePps":120}"#)),
+            ..Default::default()
+        };
+        left.show(&mut ui);
+        assert_eq!(*ui.timeline, v(r#"{"mode":"tracks","nativePps":80}"#));
+        assert_eq!(ui.viewer, left.viewer);
     }
     #[::core::prelude::v1::test]
     fn ntsc_projects_get_the_exact_rate_the_viewer_needs() {

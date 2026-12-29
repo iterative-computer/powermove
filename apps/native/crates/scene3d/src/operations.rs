@@ -220,6 +220,30 @@ fn choose<'a>(layers: &'a [Value], target: Option<&str>) -> Result<&'a Value> {
     }
     Ok(first)
 }
+/// What an update writes: `patch`, or the same settings under the layer's own
+/// name, as an add takes them (`camera` for set_camera, `light`, `object`).
+/// Settings under any other name are refused: they used to be dropped, and the
+/// update answered as if it had been made.
+fn settings(operation: &str, args: &Value) -> Result<Option<Value>> {
+    let own = match operation {
+        "set_camera" => "camera",
+        "update_light" => "light",
+        "update_object" => "object",
+        _ => "patch",
+    };
+    let given = |key: &str| args.get(key).filter(|v| !v.is_null());
+    for key in ["object", "light", "camera", "scene"] {
+        if key != own && given(key).is_some() {
+            return fail(format!("{operation} doesn't take {key}: put its settings in patch"));
+        }
+    }
+    match (given("patch"), given(own)) {
+        (Some(_), Some(_)) if own != "patch" => {
+            fail(format!("Give {operation} its settings once: in patch or in {own}"))
+        }
+        (patch, own) => Ok(patch.or(own).cloned()),
+    }
+}
 /// Current-comp snapshot and an ID allocator supplied by the host. Selection is
 /// explicit; no global PM object and no cached array indices.
 pub fn plan(
@@ -356,13 +380,7 @@ pub fn plan(
         let node = args
             .get(role.key())
             .cloned()
-            .or_else(|| {
-                if role == Role::Camera {
-                    args.get("patch").cloned()
-                } else {
-                    None
-                }
-            })
+            .or_else(|| args.get("patch").cloned())
             .unwrap_or_else(|| {
                 if role == Role::Object {
                     json!({"source":{"primitive":"box"}})
@@ -398,10 +416,11 @@ pub fn plan(
         }
         if layer.is_none() {
             let id = uid("camera");
+            let patch = settings(operation, args)?.unwrap_or(json!({}));
             let node = if operation == "set_camera" {
-                json!({"camera":args.get("patch").cloned().unwrap_or(json!({}))})
+                json!({"camera":patch})
             } else {
-                json!({"camera":{},"environment":args.get("patch").cloned().unwrap_or(json!({}))})
+                json!({"camera":{},"environment":patch})
             };
             actions.push(add(Role::Camera, node, id.clone(), None, None)?);
             return Ok(Plan {
@@ -440,7 +459,9 @@ pub fn plan(
                 return fail("Wrong 3D layer kind");
             }
             let mut data = schema::layer_data(role, layer["d"]["data"].clone())?;
-            let mut patch = args.get("patch").cloned().unwrap_or(json!({}));
+            let mut patch = settings(operation, args)?.ok_or_else(|| {
+                Error(format!("{operation} changes nothing without settings: put them in patch"))
+            })?;
             if patch.get("id").is_some_and(|v| v != &json!(id)) {
                 return fail("3D IDs cannot be changed");
             }

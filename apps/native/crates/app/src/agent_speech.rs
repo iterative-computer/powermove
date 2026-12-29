@@ -11,6 +11,7 @@ use crate::{
 use pm_captions::generate::ClipTiming;
 use pm_kernel::{KernelHandle, Published};
 use pm_mcp::{Error, Result, media_tools::Stop, services::FrozenProject};
+use pm_transcribe::priority::{Class, adopt};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -136,6 +137,7 @@ impl<T: Clone + Send + 'static> Job<T> {
         std::thread::Builder::new()
             .name("pm-agent-speech".into())
             .spawn(move || {
+                adopt(Class::Waited);
                 // A job that panics still answers, with a failure: nobody
                 // waits for it for good, and the next call starts it again.
                 let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&running)))
@@ -2268,6 +2270,7 @@ mod tests {
                 },
             ],
             timing: "word".into(),
+            ear: None,
         }
     }
     #[test]

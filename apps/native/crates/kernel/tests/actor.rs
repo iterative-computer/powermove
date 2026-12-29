@@ -92,6 +92,42 @@ fn calls_are_futures_and_publication_precedes_events() {
     );
 }
 
+/// A read of the history publishes nothing: a listener that asks on every
+/// publication would otherwise keep the kernel busy for ever.
+#[test]
+fn reads_of_the_history_publish_nothing() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    block_on(kernel.open("P", OpenSource::Untitled(parse(PROJECT).unwrap())))
+        .unwrap()
+        .unwrap();
+    let call = |call: Call| {
+        block_on(kernel.call("P", Request::new(Caller::native(), call)))
+            .unwrap()
+            .unwrap()
+            .reply
+    };
+    let holds = || {
+        let writers = vec![Caller::native().writer];
+        matches!(
+            call(Call::History(HistoryCall::TurnHolds { writers })),
+            Reply::Bool(true)
+        )
+    };
+    assert!(!holds());
+    call(opacity(40.0));
+    let events = kernel.subscribe();
+    assert!(holds());
+    call(Call::History(HistoryCall::Mark));
+    call(Call::History(HistoryCall::TurnBefore {
+        writers: vec![Caller::native().writer],
+    }));
+    assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+    call(Call::History(HistoryCall::Undo));
+    assert!(events.recv_timeout(Duration::from_secs(5)).is_ok());
+    assert!(!holds());
+}
+
 #[test]
 fn the_ui_query_mirror_follows_published_changes() {
     let actor = KernelActor::spawn(KernelConfig::default());

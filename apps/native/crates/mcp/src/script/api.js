@@ -213,6 +213,7 @@
     if (!item) return parts.join(" | ");
     const props = item.properties ?? [];
     const effects = item.effects ?? [];
+    const expressed = (p) => `expression ${outlineValue(p.expression)}${p.error ? ` (fails: ${p.error})` : ""}`;
     const keyed = (p) => {
       const keys = p.keyframes ?? [];
       const at = (k) => `${num3(k.compositionTime ?? k.time)}s ${outlineValue(k.value)}`;
@@ -236,14 +237,14 @@
       if (studio && !(p.keyframes ?? []).length && !p.expression && (p.value === OUTLINE_3D[p.path.replace(/^m\./, "")]
         || p.path.startsWith("camera.target") && item.content.data?.camera?.autoOrient === "off")) continue;
       if ((p.keyframes ?? []).length) changed.push(`${p.path} ${keyed(p)}`);
-      else if (p.expression) changed.push(`${p.path} expression ${outlineValue(p.expression)}`);
+      else if (p.expression) changed.push(`${p.path} ${expressed(p)}`);
       else if (p.value !== (OUTLINE_DEFAULTS[p.path] ?? 0) && p.value !== null && p.value !== undefined) changed.push(`${p.path} ${outlineValue(p.value)}`);
     }
     if (changed.length) parts.push(changed.join(", "));
     for (const e of effects) {
       const info = effectInfo(e.type);
       const set = props.filter((p) => p.path.startsWith(`${e.id}.`)).filter((p) => (p.keyframes ?? []).length || p.expression || p.value !== info?.params.find((q) => q.key === p.path.slice(e.id.length + 1))?.default)
-        .map((p) => `${p.path.slice(e.id.length + 1)} ${(p.keyframes ?? []).length ? keyed(p) : p.expression ? `expression ${outlineValue(p.expression)}` : outlineValue(p.value)}`);
+        .map((p) => `${p.path.slice(e.id.length + 1)} ${(p.keyframes ?? []).length ? keyed(p) : p.expression ? expressed(p) : outlineValue(p.value)}`);
       parts.push(`effect ${e.type} (${e.id}${e.enabled === false ? ", off" : ""})${set.length ? `: ${set.join(", ")}` : ""}`);
     }
     for (const edge of ["in", "out"]) if (item.transitions?.[edge]) parts.push(`transition ${edge} ${item.transitions[edge].type ?? ""} ${num3(item.transitions[edge].dur ?? 0)} s`);
@@ -503,6 +504,43 @@
     ["extensions", "extensions", "Extensions", { read: true, act: true, place: false, fork: true, extend: true }, ["Not a panel itself: place the panels an extension adds by their ids; the Store panel places like any other."]],
   ];
   const uiCommands = (call) => (call("list_commands", {}).commands ?? []);
+  // Writes or edits staged files. Everything that can be done is; what cannot
+  // is one error saying where, so only that is sent again.
+  const extensionFiles = (op, entries) => {
+    const wrong = [], done = [];
+    for (const [path, args] of entries) {
+      const r = control(`extensions.files.${op}`, { path, ...args });
+      done.push(path);
+      for (const f of r.failed ?? []) wrong.push(`${path}, ${f}`);
+      for (const p of r.problems ?? []) wrong.push(`${path} does not parse, ${p}`);
+    }
+    if (wrong.length) fail(`${wrong.join("\n")}\nEverything else was written and stays: mend only this with pm.extensions.edit.`);
+    return done;
+  };
+  // What publishing did, about the extensions it published: the app's other
+  // diagnostics are not this run's to carry.
+  const publishedBriefly = (r, changes) => {
+    const plain = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    const ids = changes.filter((c) => c.action !== "removed").map((c) => c.id);
+    const rows = (r.health ?? []).filter((row) => ids.includes(row.id));
+    const live = rows.find((row) => row.nativeDiagnostics)?.nativeDiagnostics;
+    const health = {};
+    for (const row of rows) {
+      const states = Object.values(row.health ?? {}).filter((h) => h && typeof h === "object");
+      const bad = states.filter((h) => h.state !== "ok");
+      health[row.id] = row.enabled === false ? "off" : bad.length ? bad.map((h) => h.error ?? h.message ?? h.state).join("; ") : "ok";
+    }
+    const errors = (live?.errors ?? []).filter((e) => ids.some((id) => ` ${plain(e.source)} ${plain(e.message)} `.includes(` ${plain(id)} `))).map((e) => e.message);
+    return {
+      changeSetId: r.changeSetId ?? null,
+      published: changes.map((c) => `${c.id} ${c.action}`),
+      health,
+      // Each new effect drawn over a reference clip: whether it changed the
+      // picture, or left it black or broken.
+      ...(r.probes ? { probes: r.probes } : {}),
+      ...(errors.length ? { errors: [...new Set(errors)].slice(0, 5) } : {}),
+    };
+  };
   const uiNorm = (k) => String(k).toLowerCase().replace(/\s+/g, "");
 
   const stateCall = (args) => JSON.parse(raw("script.state", JSON.stringify(args)));
@@ -1406,9 +1444,9 @@
     // footage, inside the frame's safe zone (w232: captions sat on the chin
     // or far above the face, and reels.make only noted it): below the face
     // box first, then one line between the face and an inset, a column
-    // beside the inset, or above the face; of those that clear everything,
-    // the one whose words fit at the largest size (below preferred). When
-    // none clears the faces, it clears the insets alone and says so.
+    // beside the inset, or above the face (when lower down they'd be tiny); of
+    // those that clear everything, the one whose words fit at the largest
+    // size. When none clears the faces, it clears the insets alone and says so.
     const captionsClearOf = async (layer, clips) => {
       const comp = openComp();
       const { insets, faces: allFaces } = await insetsOver(clips);
@@ -1445,7 +1483,8 @@
         const colW = (W * (b.style.maxWidth ?? 80)) / 100, cx = W / 2 + (b.style.offsetX ?? 0);
         return { x0: cx - colW / 2, x1: cx + colW / 2, y0: b.y0, y1: b.y1 };
       };
-      const hit = (r, list) => list.filter((q) => q.x0 < r.x1 && r.x0 < q.x1 && q.y0 - margin < r.y1 && r.y0 < q.y1 + margin);
+      // A band placed at an edge lands within a pixel of it (offsetY is whole).
+      const hit = (r, list) => list.filter((q) => q.x0 < r.x1 && r.x0 < q.x1 && q.y0 - margin < r.y1 - 1 && r.y0 + 1 < q.y1 + margin);
       const inSafe = (r) => r.y0 >= lo - 1 && r.y1 <= hi + 1;
       const box = (r) => `${Math.round(r.x0)},${Math.round(r.y0)}–${Math.round(r.x1)},${Math.round(r.y1)}`;
       const now = rect({});
@@ -1462,7 +1501,7 @@
       const extra = 2 * (st0.stroke ?? 0) + (st0.box ? 2 * (st0.boxPadding ?? 0) : 0);
       const slots = [];
       if (fBot !== null) slots.push({ where: "below the face", rank: 1, y0: fBot + margin, y1: hi, anchor: "top" });
-      if (fTop !== null) slots.push({ where: "above the face", rank: 0.9, y0: lo, y1: fTop - margin, anchor: "bottom" });
+      if (fTop !== null) slots.push({ where: "above the face", rank: FIT_FLOOR, y0: lo, y1: fTop - margin, anchor: "bottom" });
       if (!faces.length && insets.length) {
         const iTop = Math.min(...insets.map((q) => q.y0)), iBot = Math.max(...insets.map((q) => q.y1));
         slots.push({ where: "above the inset", rank: 1, y0: lo, y1: iTop - margin, anchor: "bottom" }, { where: "below the inset", rank: 0.95, y0: iBot + margin, y1: hi, anchor: "top" });
@@ -1500,8 +1539,8 @@
       } };
       fill(slots, faces);
       // A close-up leaves tiny captions under the chin: they cross it, under
-      // the mouth.
-      if (faces.length && !options.some((x) => x.size >= FIT_FLOOR * st0.size)) {
+      // the mouth, rather than sit over the head.
+      if (faces.length && !options.some((x) => x.size >= 0.85 * st0.size && !x.where.startsWith("above"))) {
         const cores = faces.map(faceCore);
         fill([{ where: "over the chin, under the mouth", rank: 1, y0: Math.max(...cores.map((f) => f.y1)) + margin, y1: hi, anchor: "top" }], cores);
       }
@@ -1562,10 +1601,12 @@
             const at = r.times ?? batch;
             // Times past the end show the last frame, which says so.
             const past = r.pastEnd;
+            // An effect that couldn't be drawn is said with each frame.
+            const without = r.leftOut?.length ? `; drawn without ${r.leftOut.join("; ")}` : "";
             const label = (t) =>
-              past && t === past.lastFrame
+              (past && t === past.lastFrame
                 ? `frame at ${t} s (the last frame: ${past.asked.join(", ")} s ${past.asked.length === 1 ? "is" : "are"} past the ${past.duration} s end)`
-                : `frame at ${t} s`;
+                : `frame at ${t} s`) + without;
             out.push(...framesOf(r, (j) => ({ label: label(at[j]), time: at[j] })));
           }
           return out;
@@ -1675,7 +1716,7 @@
       return {
         ...layer(s),
         // A list, and each property under its own path too.
-        properties: ((all) => Object.assign(all, Object.fromEntries(all.map((p) => [p.path, p]))))(props.map((p) => ({ path: p.path, value: p.value, keyframes: (p.keyframes ?? []).map((k) => ({ time: k.compositionTime ?? k.time, value: k.value })), expression: p.expression ?? null }))),
+        properties: ((all) => Object.assign(all, Object.fromEntries(all.map((p) => [p.path, p]))))(props.map((p) => ({ path: p.path, value: p.value, keyframes: (p.keyframes ?? []).map((k) => ({ time: k.compositionTime ?? k.time, value: k.value })), expression: p.expression ?? null, ...(p.error ? { error: p.error } : {}) }))),
         // Each effect's parameters as set now (w259: an agent could change
         // a look but not read what it was): keyed ones say so in `animated`.
         effects: (item.effects ?? []).map((e) => {
@@ -7630,14 +7671,15 @@
     };
     // Text and shapes with depth, in a finish that looks like what it names.
     // Metal shows what surrounds it, so it comes with its surroundings: a dim
-    // sky nobody sees and strip softboxes beside the camera, whose reflections
-    // run across the faces as the piece turns.
+    // studio nobody sees and strip softboxes beside the camera, whose
+    // reflections run across the faces as the piece turns. Faces are a little
+    // rough, so a word shades smoothly instead of letter by letter.
     const FINISHES = {
-      gold: [["#F6BE58", 0.2], ["#FFDC94", 0.12], ["#CF8E34", 0.24], ["#8A5A1C", 0.3]],
-      roseGold: [["#EDB09A", 0.2], ["#FFDACB", 0.12], ["#B9715C", 0.24], ["#7C4638", 0.3]],
-      silver: [["#DDE1E6", 0.2], ["#FFFFFF", 0.12], ["#9EA4AD", 0.24], ["#6B7078", 0.3]],
-      steel: [["#8E959F", 0.28], ["#D5DAE0", 0.16], ["#565C66", 0.32], ["#3C4149", 0.35]],
-      copper: [["#E08A5B", 0.22], ["#FFC09A", 0.13], ["#A0522F", 0.26], ["#6A3018", 0.32]],
+      gold: [["#FBB858", 0.3], ["#FFDC94", 0.13], ["#CC8232", 0.3], ["#8A5A1C", 0.3]],
+      roseGold: [["#EDB09A", 0.3], ["#FFDACB", 0.13], ["#B9715C", 0.24], ["#7C4638", 0.3]],
+      silver: [["#DDE1E6", 0.3], ["#FFFFFF", 0.13], ["#9EA4AD", 0.24], ["#6B7078", 0.3]],
+      steel: [["#8E959F", 0.32], ["#D5DAE0", 0.16], ["#565C66", 0.32], ["#3C4149", 0.35]],
+      copper: [["#E08A5B", 0.3], ["#FFC09A", 0.13], ["#A0522F", 0.26], ["#6A3018", 0.32]],
     };
     const SURFACES = ["front", "bevel", "side", "back"];
     const tint = (hex, k) => `#${[1, 3, 5].map((i) => Math.min(255, Math.round(parseInt(hex.slice(i, i + 2), 16) * k)).toString(16).padStart(2, "0")).join("")}`;
@@ -7654,7 +7696,7 @@
       const size = d.type === "text" ? Number(plain(d.content?.size)) || 100 : Math.min(at("c.w", 200), at("c.h", 200));
       const own = String(o.color ?? plain(d.content?.color) ?? "#E8E2CF").slice(0, 7);
       const looks = finish === "satin" || o.color !== undefined
-        ? [[own, finish === "satin" ? 0.32 : 0.2], [tint(own, 1.25), finish === "satin" ? 0.16 : 0.12], [tint(own, 0.6), 0.4], [tint(own, 0.5), 0.45]]
+        ? [[own, finish === "satin" ? 0.32 : 0.3], [tint(own, 1.25), finish === "satin" ? 0.16 : 0.12], [tint(own, 0.6), 0.4], [tint(own, 0.5), 0.45]]
         : FINISHES[finish];
       const edit3d = (args) => run("edit_3d", args);
       await edit3d({ operation: "set_extrusion", target: layer, patch: {
@@ -7674,7 +7716,7 @@
         const add = async (args) => { lights.push(needId((await edit3d(args)).result?.id, "pm.scene3d.extrude")); };
         const strip = (name, turn, p) => add({ operation: "add_light", name, light: { type: "area", p: {
           x: x + 8 * Math.sin((turn * Math.PI) / 180), y, z: 8 * Math.cos((turn * Math.PI) / 180), targetX: x, targetY: y, targetZ: 0, color: "#FFFDF6", ...p } } });
-        const sky = await edit3d({ operation: "set_world", world: { mode: "sky", preset: "overcast", p: { visible: false, intensity: finish === "satin" ? 0.8 : 0.4, sunIntensity: 0 } } });
+        const sky = await edit3d({ operation: "set_world", world: { mode: "sky", preset: finish === "satin" ? "overcast" : "studio", p: { visible: false, sunIntensity: 0, ...(finish === "satin" ? { intensity: 0.8 } : { intensity: 0.45, rotation: 90 }) } } });
         await strip("Sweep", 12, { width: 0.6, height: 6, intensity: 6 });
         await strip("Wide sweep", -30, { width: 1.8, height: 6, intensity: 3.5 });
         await strip("Top light", 0, { y: y + 6, z: 3, width: 10, height: 2, intensity: 9 });
@@ -9130,9 +9172,11 @@
         set: async (ids, patch, o) => {
           // fit: Layer ▸ Transform's Fit to Frame / Fill Frame / Centre in
           // Frame, one undo step with the rest of the patch.
-          const { start, fit, ...rest } = patch;
+          const { start, fit, index, ...rest } = patch;
+          if (index !== undefined && list(ids).length !== 1) fail("pm.layers.set: index places one layer; give each its own.");
           if (fit !== undefined && !["frame", "fit", "fill", "centre", "center", "none"].includes(fit)) fail(`pm.layers.set: fit is "frame", "fill", "centre" or "none"; got ${JSON.stringify(fit)}.`);
           const framed = fit !== undefined && fit !== "none" ? list(ids).map((target) => ({ type: "set_layer", target, patch: { fit } })) : [];
+          if (index !== undefined) framed.push({ type: "reorder_layer", target: list(ids)[0], index });
           if (framed.length && !Object.keys(rest).length && start === undefined) return void (await edit(framed));
           const p = start !== undefined ? { ...rest, from: start } : rest;
           const extra = o?.preserveHandEdits !== undefined ? { preserveHandEdits: o.preserveHandEdits } : {};
@@ -9694,7 +9738,12 @@
         get: async (layerId, path) => (await getLayers(layerId)).properties[path] ?? fail(`Layer "${layerId}" has no property "${path}".`),
         set: async (layerId, path, value, o = {}) =>
           void (await one({ type: "set_property", target: layerId, path, value, ...(o.time !== undefined ? { time: o.time } : {}), ...(o.mode ? { mode: o.mode } : {}), ...(o.ease !== undefined ? { ease: ease(o.ease) } : {}), ...(o.hold !== undefined ? { hold: o.hold } : {}), ...(o.preserveHandEdits !== undefined ? { preserveHandEdits: o.preserveHandEdits } : {}) })),
-        expression: async (layerId, path, expression) => void (await one({ type: "set_expression", target: layerId, path, expression })),
+        expression: async (layerId, path, expression) => {
+          await one({ type: "set_expression", target: layerId, path, expression });
+          // One that fails leaves the property as it was: say so, don't pass it off as set.
+          const { error } = (expression && (await getLayers(layerId)).properties[path]) || {};
+          if (error) fail(`The expression ${JSON.stringify(expression)} doesn't work on ${path}, which would keep its old value: ${error}`);
+        },
       },
       keyframes: {
         set: async (layerId, path, keys, o) =>
@@ -10448,9 +10497,9 @@
           const { composition, path, readback, captionRules, ...rest } = o;
           if (path !== undefined) {
             if (typeof path !== "string" || !path.trim()) fail("pm.exports.video({ path }): a file name such as \"Reel 1.mp4\".");
-            const m = /^(.*?)(?:\.(mp4|mov|webm|wav|m4a|mp3|png|jpe?g))?$/i.exec(path.trim().split("/").pop());
+            const m = /^(.*?)(?:\.(mp4|mov|webm|gif|wav|m4a|mp3|png|jpe?g))?$/i.exec(path.trim().split("/").pop());
             if (m[1] && rest.name === undefined) rest.name = m[1].slice(0, 120);
-            if (m[2] && rest.format === undefined) rest.format = { mp4: "mp4", mov: "prores", webm: "webm", wav: "wav", m4a: "m4a", mp3: "mp3", png: "png", jpg: "jpeg", jpeg: "jpeg" }[m[2].toLowerCase()];
+            if (m[2] && rest.format === undefined) rest.format = { mp4: "mp4", mov: "prores", webm: "webm", gif: "gif", wav: "wav", m4a: "m4a", mp3: "mp3", png: "png", jpg: "jpeg", jpeg: "jpeg" }[m[2].toLowerCase()];
           }
           // Caption files re-cut to delivery rules: written beside the file
           // by export_captions once it exists.
@@ -10506,16 +10555,26 @@
         write: async (files) => {
           const entries = Object.entries(files ?? {});
           if (!entries.length) fail("pm.extensions.write takes { \"<extension id>/<file>\": \"its text\" }.");
-          for (const [path, content] of entries) {
-            control("extensions.files.write", { path, text: typeof content === "string" ? content : JSON.stringify(content, null, 2) });
-          }
-          return entries.map(([path]) => path);
+          return extensionFiles("write", entries.map(([path, content]) => [path, { text: typeof content === "string" ? content : JSON.stringify(content, null, 2) }]));
         },
-        read: async (path) => control("extensions.files.read", { path }).text,
+        edit: async (files, edits) => {
+          const entries = typeof files === "string" ? [[files, edits]] : Object.entries(files ?? {});
+          if (!entries.length || entries.some(([, list]) => !list || typeof list !== "object")) fail("pm.extensions.edit takes (path, edits) or { path: edits }, each edit { find, replace }, { part, replace }, { import } or { end }.");
+          return extensionFiles("edit", entries.map(([path, list]) => [path, { edits: Array.isArray(list) ? [...list] : [list] }]));
+        },
+        read: async (path, parts) => control("extensions.files.read", { path, ...(parts === undefined ? {} : { parts: Array.isArray(parts) && !(parts.length === 2 && parts.every((n) => typeof n === "number")) ? [...parts] : [parts] }) }).text,
+        outline: async (path) => control("extensions.files.map", { path }).text,
+        search: async (path, text) => control("extensions.files.search", { path, text }).text,
         files: async (extension) => control("extensions.files.list", extension ? { path: extension } : {}).items.map((f) => f.path),
         validateEffect: (definition) => run("validate_effect", { definition }),
         updateSvg: async (l) => void call("update_svg_from_file", { layerId: l }),
-        publish: (a) => run("publish_extensions", a),
+        publish: async (a) => {
+          const list = a === undefined || a === null ? [] : typeof a === "string" ? [a] : Array.isArray(a) ? [...a] : a.extensions ?? [a];
+          const { changes, drafts } = control("extensions.files.changes", { extensions: list });
+          const waiting = drafts.length ? { drafts } : {};
+          if (!changes.length) return { published: [], ...waiting, note: "Already published with these files: nothing to change." };
+          return { ...publishedBriefly(call("publish_extensions", { extensions: changes }), changes), ...waiting };
+        },
         fork: (a) => run("fork_builtin_extension", a),
         rebase: (a) => run("stage_fork_rebase", a),
         store: {
@@ -10582,7 +10641,6 @@
         importJson: async (json, activate) => control("workspace.importJson", { json, ...(activate !== undefined ? { activate } : {}) }),
         export: async (id) => control("workspace.export", id ? { id } : {}),
         import: async (json, activate) => control("workspace.import", { json, ...(activate !== undefined ? { activate } : {}) }),
-        applyPreset: async (id) => control("workspace.applyPreset", { id }),
       },
       theme: {
         get: async () => control("theme.get", {}),
@@ -10627,6 +10685,17 @@
           set: async (panelId, patch) => control("chrome.panelHeaders.set", { panelId, patch }),
           clear: async (panelId) => control("chrome.panelHeaders.clear", panelId ? { panelId } : {}),
         },
+        name: {
+          set: async (name) => control("chrome.name.set", { name }),
+        },
+        interfaces: {
+          list: async () => control("interfaceMod.list", {}),
+          use: async (name, options) => control("interfaceMod.use", { ...options, name: name ?? null }),
+        },
+        window: {
+          get: async () => control("chrome.window.get", {}),
+          set: async (patch) => control("chrome.window.set", { patch }),
+        },
         statusBar: {
           get: async () => control("chrome.statusBar.get", {}),
           set: async (patch) => control("chrome.statusBar.set", { patch }),
@@ -10638,8 +10707,6 @@
       },
       keymap: {
         get: async () => control("keymap.get", {}),
-        presets: async () => control("keymap.presets", {}),
-        setPreset: async (id) => control("keymap.setPreset", { id }),
         bind: async (spec) => control("keymap.bind", spec),
         unbind: async (spec) => control("keymap.unbind", spec),
         conflicts: async () => control("keymap.conflicts", {}),
@@ -10662,7 +10729,6 @@
         get: async (target) => control("controls.get", target !== undefined ? { target } : {}),
         set: async (target, style) => control("controls.set", { target, style }),
         setMany: async (styles) => control("controls.setMany", { styles }),
-        preset: async (name) => control("controls.preset", { name }),
         mount: async (target, spec, mode) => control("controls.mount", { target, spec, ...(mode !== undefined ? { mode } : {}) }),
         unmount: async (target) => control("controls.unmount", { target }),
         reset: async (target) => control("controls.reset", target !== undefined ? { target } : {}),
@@ -10689,13 +10755,16 @@
             const fork = UI_FORKS.includes(p.id) ? p.id : null;
             const settings = p.id === "settings";
             const notes = [];
+            const has = l.window === p.id;
+            if (has) notes.push("It has the whole window (pm.chrome.window).");
+            else if (l.window && where) notes.push(`Behind ${l.window}, which has the whole window.`);
             if (settings) notes.push("Settings is reserved for Powermove: it can't be forked, replaced or placed by an agent.");
             else if (!fork) notes.push(UI_NATIVE.includes(p.id)
               ? "A native panel with no shipped extension source: build a replacement panel beside it, or extend it through its slots and header."
               : "An extension panel: change it by editing its extension in the staging folder and publishing it (built-in panels fork; extensions are already yours to edit).");
             return {
               id: p.id, kind: "panel", title: p.title ?? p.id,
-              state: where ? (where.collapsed ? "collapsed" : "shown") : "closed",
+              state: has ? "shown" : where ? (where.collapsed || l.window ? "collapsed" : "shown") : "closed",
               dock: where ? { id: where.id, index: where.index } : null,
               commands: of(p.id),
               can: { read: true, act: true, place: !settings, fork: !!fork, extend: !settings },
@@ -10712,7 +10781,7 @@
         const keymap = () => {
           const stored = uiCall({ op: "keymap" });
           const rows = uiCommands(call).filter((c) => (c.keys ?? []).length).map((c) => ({ command: c.command, args: c.args ?? [], label: c.label ?? c.command, keys: c.keys }));
-          return { preset: stored.keymap.preset, presets: stored.presets, own: stored.keymap.bindings ?? [], commands: rows };
+          return { preset: stored.keymap.preset, own: stored.keymap.bindings ?? [], commands: rows };
         };
         const bind = async (keys, command, args) => {
           if (typeof command !== "string" || !command) fail("pm.ui.bind(keys, command): name a command id from pm.ui.read(\"commands\").");

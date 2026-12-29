@@ -56,6 +56,10 @@ fn prepare_import_scale(
     assets: &dyn pm_scene3d::geometry::AssetGeometry,
 ) -> Result<Value> {
     let mut prepared = args.clone();
+    // The snapshot is already the named composition's.
+    if let Some(args) = prepared.as_object_mut() {
+        args.remove("compositionId");
+    }
     let Some(keep) = prepared
         .as_object_mut()
         .and_then(|v| v.remove("keepRealWorldScale"))

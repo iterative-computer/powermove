@@ -485,16 +485,6 @@ impl std::fmt::Display for DefinitionsPending {
     }
 }
 impl std::error::Error for DefinitionsPending {}
-/// Every compiler slot was taken while definitions were installing. Nothing is
-/// wrong with the shader; a sticky error here would stick to a healthy project.
-#[derive(Debug)]
-pub(crate) struct CompilerBusy;
-impl std::fmt::Display for CompilerBusy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("every shader compiler slot is busy")
-    }
-}
-impl std::error::Error for CompilerBusy {}
 /// A playing frame is on disk and was still being read when its turn came.
 /// It gives way for a tick (the clock goes on and the reader catches up)
 /// instead of being drawn again: it is on disk because drawing it takes
@@ -522,7 +512,6 @@ impl std::error::Error for SettledPending {}
 pub(crate) fn transient(error: &anyhow::Error) -> bool {
     error.is::<FontsPending>()
         || error.is::<DefinitionsPending>()
-        || error.is::<CompilerBusy>()
         || error.is::<DiskFramePending>()
         || error.is::<SettledPending>()
         || matches!(
@@ -2389,21 +2378,10 @@ impl Engine {
                 self.effects_registered += 1;
             }
             // A bad contribution draws nothing and is reported; frames carry on.
-            // A compiler slot that was busy is retried, never reported as broken.
-            let busy = |e: &str| e.contains("compiler-busy");
             let failures = self
                 .renderer
                 .set_document_effects(&scene.doc, &self.resources.definitions)
-                .map_err(|e| {
-                    if busy(&e) {
-                        anyhow::Error::new(CompilerBusy)
-                    } else {
-                        anyhow::Error::msg(e)
-                    }
-                })?;
-            if failures.iter().any(|failure| busy(&failure.message)) {
-                return Err(anyhow::Error::new(CompilerBusy));
-            }
+                .map_err(anyhow::Error::msg)?;
             self.missing_effects = self.renderer.missing_effects().to_vec();
             // Not installed only once extensions have settled; until then the
             // frame waits (and is drawn again when the next snapshot lands).
@@ -4263,7 +4241,6 @@ mod lifetime_tests {
                 crop: None,
             },
         );
-        // Another test may hold both compiler slots: the worker retries that.
         let s = loop {
             match engine.frame(
                 &scene,
@@ -6936,7 +6913,7 @@ mod frame_cache_tests {
                         }
                     }
                     Ok(None) => {}
-                    Err(e) => assert!(e.is::<CompilerBusy>(), "{e:#}"),
+                    Err(e) => panic!("{e:#}"),
                 }
                 assert!(Instant::now() < deadline, "the frame never settled");
                 std::thread::sleep(Duration::from_millis(5));

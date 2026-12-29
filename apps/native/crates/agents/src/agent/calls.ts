@@ -27,7 +27,7 @@ await pm.timeline.sequence([clip, next], { at: 0 }); // end to end in this order
 await pm.compositions.set({ duration: 8, background: "#101820" });
 const tall = await pm.compositions.variant({ name: "Vertical", width: 1080, height: 1920 }); await pm.compositions.with(tall, async (pm) => { await pm.layers.list(); }); await pm.compositions.open(tall); // a copy in another shape, work inside it, and show it
 await pm.audio.set(clip, { gain: 0.5, fadeIn: 0.2, fadeOut: 1 });
-await pm.workspace.applyPreset("davinci-resolve"); // the interface: also pm.keymap.setPreset(id), pm.chrome (toolbar, statusBar, home: get and set), pm.theme, pm.layout
+await pm.ui.tree(); // inspect the interface, then make targeted edits with pm.keymap.bind, pm.chrome (toolbar, statusBar, home: get and set), pm.theme, pm.layout
 // 3D: one pm.make3d call makes any model, effect or simulation, its camera and its lights; no reading first. It returns the size and any mistake's line.
 await pm.make3d("Fox", `len = 0.3
 b = solid(p => smin(length(p) - 1, length(p - [0, .9, .5]) - .55, .3))
@@ -47,7 +47,7 @@ await pm.make3d("Fox", [["len = 0.3", "len = 0.6"]]); // edits; pm.read3d(name) 
 //  sim(n,i=>({p,v}),(me,i,all,dt)=>({p,v}),{dt:1/60}) steps, then copies(ball,i=>s(i).p); all(j) reads others, sum(n,j=>…) adds over j
 //  on(shape,i) → {p,n,uv} an even spot on it, inside lines/copies
 //  sky(d=>color) paints and lights the world by direction; sky(skies({top,low,sun:[around°,up°],power,warm,cover:0..1,cloud,shade,stars,speed})) clouds, storms, sunsets, nights
-// Options on any shape: at rot size hide; color rough metal glass ior coat sheen glow soft film wet hair opacity bump (0..1 relief, grain its size, flow:t*.2 drifts it: ripples, rock, leather, snow), each a value or (p,n,uv,i)=>value; mat:"gold|chrome|steel|copper|glass|frosted|water|ice|rubber|plastic|lacquer|ceramic|wax|skin|velvet|pearl|matte". No look = the layer's own material. A flat metal face mirrors one spot of the sky, so bevel deep and film it at an angle.
+// Options on any shape: at rot size hide; color rough metal glass ior coat sheen glow soft film wet hair opacity bump (0..1 relief, grain its size, flow:t*.2 drifts it: ripples, rock, leather, snow), each a value or (p,n,uv,i)=>value, sharp on any mesh; mat:"gold|chrome|steel|copper|glass|frosted|water|ice|rubber|plastic|lacquer|ceramic|wax|skin|velvet|pearl|matte". shade:s=>color draws the surface your way (cartoon, sketch, x-ray) from s.light 0..1 s.color s.tint s.n s.eye s.to (the light) s.p s.uv s.i. No look = the layer's own material. A flat metal face mirrors one spot of the sky, so bevel deep and film it at an angle.
 // Maths: sin…, mix clamp smoothstep(a,b,x) noise(p) and fbm(p) -1..1, curl(p) cell(p) 0..1, rnd(i,k) 0..1, rnd3(i,k) rotX/Y/Z(p,a) length normalize dot cross hsv(h,s,v)
 // Ready, all options optional: fur(shape,{n,len,color,tip,curl,droop,wind}) grass({n,w,d,len,wind}) pine({h,n,color}) tree({h,n,color}) = one tree, n twigs/leaves (500 to copy into a forest); sea({w,d,height,len,speed,foam}) swell(x,z,{same}) = its point, to float things; rain({n,w,h,d,wind}) splashes({w,d}) snow({n,w,h,d,size,wind}) fall around the origin to y 0; smoke({at,h,r,density,color,wind}) fire({at,h,r}) cloud({at,size,density}) bolt(a,b,{seed}) cloth({w,h,wind,color}) hangs from its left edge at x 0
 await pm.properties.set(id, "m.color", "#0a84ff"); // 3D layers: m.roughness, m.metalness, position.x/y/z (scene units), scale.x/y/z (%), rotation.y, camera.fov, light.intensity

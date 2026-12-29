@@ -247,11 +247,8 @@ impl Picker {
                         TextEvent::Key(key @ ("up" | "down" | "shiftUp" | "shiftDown"))
                             if i < 9 =>
                         {
-                            let n = p.fields[i]
-                                .read(cx)
-                                .editing_text()
-                                .parse::<f32>()
-                                .unwrap_or(p.row_values(i / 3)[i % 3]);
+                            let text = p.fields[i].read(cx).editing_text();
+                            let n = p.typed(i, &text).unwrap_or(p.row_values(i / 3)[i % 3]);
                             let step = if i == 1 {
                                 0.001
                             } else if p.p3 && i >= 3 {
@@ -630,13 +627,18 @@ impl Picker {
             });
         }
     }
+    /// What a channel's field reads its text as: a number, a sum or a change,
+    /// as every other number field does.
+    fn typed(&self, i: usize, text: &str) -> Option<f32> {
+        crate::v4_view::read_number(text, &self.channel_text(i))?
+            .parse()
+            .ok()
+            .filter(|n: &f32| n.is_finite())
+    }
     fn input(&mut self, i: usize, value: &str, cx: &mut Context<Self>) {
         let next = if i == 9 {
             Color::parse_draft(value, self.notation, self.color.0[3])
-        } else if let Ok(n) = value.parse::<f32>() {
-            if !n.is_finite() {
-                return;
-            }
+        } else if let Some(n) = self.typed(i, value) {
             Some(self.with_channel(i, n))
         } else {
             None
@@ -1561,6 +1563,11 @@ mod tests {
                 assert_eq!(p.color.0, [0.5, 0.25, 0.75, 0.5]);
                 p.input_numeric(6, "127.5", cx);
                 assert_eq!(p.color.0[0], 0.5);
+                p.input(6, "255/5", cx);
+                assert_eq!(p.color.0[0], 0.2, "a sum works here too");
+                p.input(6, "nonsense", cx);
+                assert_eq!(p.color.0[0], 0.2);
+                p.input_numeric(6, "127.5", cx);
                 p.finish(true, cx);
             })
         });

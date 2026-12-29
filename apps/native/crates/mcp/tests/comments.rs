@@ -41,6 +41,7 @@ impl Fixture {
             area,
             layer: layer.map(Into::into),
             anchor: None,
+            place: None,
             text: text.into(),
             author: CommentAuthor::person(),
             at: 1_760_000_000_000. + time,

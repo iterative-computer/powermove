@@ -176,7 +176,7 @@ def unpack(runtime, archive, arch, target):
             if not path or member.isdir():
                 continue
             file = target / path
-            if not member.isreg() or ".." in path.split("/") or file.exists():
+            if not member.isreg() or any(part in ("", ".", "..") for part in path.split("/")) or file.exists():
                 fail(wrong)
             file.parent.mkdir(parents=True, exist_ok=True)
             with tar.extractfile(member) as source, open(file, "wb") as out:

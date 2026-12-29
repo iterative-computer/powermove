@@ -130,11 +130,6 @@ pub struct Colors {
     pub welcome_ground: u32,
     pub welcome_field_light: u32,
     pub welcome_field_deep: u32,
-    /// Onboarding's "Your interface" section: its violet field's light and
-    /// deep ends, and the accent its buttons and picks take there.
-    pub welcome_section_light: u32,
-    pub welcome_section_deep: u32,
-    pub welcome_section_accent: u32,
     /// Anthropic's mark colour, for the Claude Code mark.
     pub brand_claude: u32,
     /// Pure white: marks drawn over the welcome field.
@@ -752,6 +747,10 @@ pub struct Tokens {
     pub welcome: Welcome,
     #[serde(skip)]
     viewer_patched: bool,
+    /// Settings › General › Interface › Split Side Panels Evenly. This Mac's
+    /// choice, not a token: never serialized or themed.
+    #[serde(skip)]
+    pub even_side_panels: bool,
     /// The theme's control recipes, resolved for these tokens' scope
     /// ([`look`]). Not a token: never serialized, stock by default.
     #[serde(skip)]
@@ -911,9 +910,6 @@ impl Colors {
             welcome_ground: 0x131212,
             welcome_field_light: 0xff7a2e,
             welcome_field_deep: 0xa3301a,
-            welcome_section_light: 0x8f7bff,
-            welcome_section_deep: 0x241276,
-            welcome_section_accent: 0x7c5cff,
             brand_claude: 0xd97757,
             white: 0xffffff,
             black: 0x000000,
@@ -1367,6 +1363,7 @@ impl Tokens {
                 }
             },
             viewer_patched: false,
+            even_side_panels: false,
         };
         tokens.enforce_accessibility();
         tokens.derive_fills();

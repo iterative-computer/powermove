@@ -1084,16 +1084,15 @@ impl<'d> Scope<'_, 'd> {
     ) -> JsResult<Option<Box3>> {
         // Recipe animation can replace both the authored source and its
         // offset. Let the scene evaluate those together.
-        let Some(source) = layer
+        let Some(object) = layer
             .get("d")
             .and_then(|d| d.get("data")?.get("object"))
-            .filter(|o| !node::truthy(o.get("generation")))
-            .and_then(|o| o.get("source"))
+            .filter(|o| !node::truthy(o.get("generation")) && o.get("source").is_some())
         else {
             return Ok(None);
         };
         let Some((min, max)) = host.group_object_bounds(
-            source,
+            object,
             self.project.root().get("assets"),
             (time - node::to_number(layer.get("from"))).max(0.0),
         ) else {

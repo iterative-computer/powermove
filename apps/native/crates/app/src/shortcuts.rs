@@ -128,7 +128,7 @@ pub fn commands(table: &[Binding]) -> Vec<(String, String, String, String, Vec<V
     out
 }
 
-/// The Shortcuts page: the preset, each command's keys (as glyphs and as
+/// The Shortcuts page: each command's keys (as glyphs and as
 /// chords, for search), whether the person changed it, whether the menu bar
 /// owns it, and the keys two commands share. `recording` is the row whose
 /// next key is being taken.
@@ -212,8 +212,6 @@ pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value
         })
         .collect();
     json!({
-        "preset": map.preset,
-        "presets": keymap::PRESETS.iter().map(|(id, label)| json!({"v": id, "label": label})).collect::<Vec<_>>(),
         "rows": rows,
         "conflicts": conflicts,
         "changed": !map.bindings.is_empty(),
@@ -276,16 +274,6 @@ pub fn act(map: Keymap, action: &Value) -> Result<Act, String> {
             bindings: vec![],
             ..map
         }),
-        Some("preset") => {
-            let preset = action["value"].as_str().ok_or("Preset")?;
-            if !keymap::PRESETS.iter().any(|(p, _)| *p == preset) {
-                return Err("Unknown preset".into());
-            }
-            Act::Store(Keymap {
-                preset: preset.into(),
-                ..map
-            })
-        }
         // A whole keymap as data (the agent, a script): checked as stored.
         Some("set") => Act::Store(keymap::parse(&action["value"])?),
         Some("import") => Act::Import,
@@ -640,8 +628,8 @@ mod tests {
         // Menu-bar commands take keys like any other; only macOS's own don't.
         assert_eq!(row(&page, "save")["fixed"], json!(false));
         assert_eq!(row(&page, "newWindow")["chords"], json!(["cmd+shift+n"]));
-        assert_eq!(page["preset"], "after-effects");
-        assert_eq!(page["presets"].as_array().unwrap().len(), 4);
+        assert!(page.get("preset").is_none());
+        assert!(page.get("presets").is_none());
         let shared: Vec<&str> = page["conflicts"]
             .as_array()
             .unwrap()
@@ -805,13 +793,11 @@ mod tests {
     }
 
     #[test]
-    fn presets_switch_and_a_file_round_trips() {
-        let Ok(Act::Store(map)) = act(
-            Keymap::default(),
-            &json!({"op":"preset","value":"final-cut-pro"}),
-        ) else {
-            panic!()
-        };
+    fn legacy_shortcut_files_round_trip_without_a_preset_picker() {
+        for (id, _) in keymap::PRESETS.iter() {
+            assert!(act(Keymap::default(), &json!({"op":"preset","value":id})).is_err());
+        }
+        let map = import(r#"{"preset":"final-cut-pro","bindings":[]}"#).unwrap();
         let map = assign(map, "extendEdit", vec!["e".into()]).unwrap();
         let text = export(&map);
         assert!(text.contains("powermove-shortcuts"));
@@ -833,12 +819,7 @@ mod tests {
     /// menus show (the palette reads the same table).
     #[test]
     fn a_stored_keymap_drives_keys_and_menus() {
-        let Ok(Act::Store(map)) = act(
-            Keymap::default(),
-            &json!({"op":"preset","value":"premiere-pro"}),
-        ) else {
-            panic!()
-        };
+        let map = keymap::parse(&json!({"preset":"premiere-pro"})).unwrap();
         // As the profile keeps it, and read back.
         let stored = pm_model::json::parse(&keymap::to_value(&map).to_string()).unwrap();
         let back: Value =

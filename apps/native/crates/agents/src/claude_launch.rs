@@ -121,6 +121,9 @@ impl Options {
                 "allowUnsandboxedCommands":asking,"failIfUnavailable":true});
             if !editor {
                 sandbox["network"] = json!({"allowedDomains":["*"],"allowLocalBinding":true});
+                // macOS checks certificates in its trust service: without it
+                // pip, gh and the like can't open any https address.
+                sandbox["enableWeakerNetworkIsolation"] = json!(true);
             }
             let mut tools = if editor {
                 EDITOR_TOOLS.to_owned()

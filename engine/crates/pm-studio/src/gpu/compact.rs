@@ -230,9 +230,17 @@ impl Compaction {
 
     pub(super) fn ensure_size(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         let needed = u64::from(width) * u64::from(height);
-        if needed <= self.capacity {
-            return;
+        if needed > self.capacity {
+            self.make_room(device, needed);
         }
+    }
+
+    /// The list is made again for the next trace.
+    pub(super) fn release(&mut self, device: &wgpu::Device) {
+        self.make_room(device, 0);
+    }
+
+    fn make_room(&mut self, device: &wgpu::Device, needed: u64) {
         self.active_pixels = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("active pixels"),
             size: needed.max(1) * 4,

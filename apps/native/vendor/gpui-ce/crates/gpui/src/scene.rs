@@ -877,8 +877,9 @@ impl<'a> Iterator for BatchIterator<'a> {
                 })
             }
             PrimitiveKind::Quad => {
-                let smoothed =
-                    has_corner_smoothing(self.quads_iter.peek().unwrap().corner_smoothing);
+                let first = self.quads_iter.peek().unwrap();
+                let smoothed = has_corner_smoothing(first.corner_smoothing);
+                let erases = first.erases();
                 let quads_start = self.quads_start;
                 let mut quads_end = quads_start + 1;
                 self.quads_iter.next();
@@ -887,6 +888,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                     .next_if(|quad| {
                         precedes_limit(quad.order, batch_kind, max_order_and_kind)
                             && has_corner_smoothing(quad.corner_smoothing) == smoothed
+                            && quad.erases() == erases
                     })
                     .is_some()
                 {
@@ -896,6 +898,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 Some(PrimitiveBatch::Quads {
                     range: quads_start..quads_end,
                     smoothed,
+                    erases,
                 })
             }
             PrimitiveKind::Path => {
@@ -1112,7 +1115,19 @@ pub struct Quad {
     pub corner_radii: Corners<ScaledPixels>,
     pub border_widths: Edges<ScaledPixels>,
     pub corner_smoothing: f32,
+    /// [`Quad::ERASES`], or zero. The shaders do not read it.
     pub padding: u32,
+}
+
+impl Quad {
+    /// `padding` of a quad that clears what is under it (P-ERASE-QUAD).
+    pub(crate) const ERASES: u32 = 1;
+
+    /// Whether this quad clears what was drawn under it, by its coverage and
+    /// its background's alpha, instead of painting over it.
+    pub fn erases(&self) -> bool {
+        self.padding == Self::ERASES
+    }
 }
 
 impl Default for Quad {
@@ -1721,7 +1736,7 @@ mod tests {
         let batch_signatures = batches(&mut scene)
             .into_iter()
             .map(|batch| match batch {
-                PrimitiveBatch::Quads { range, smoothed } => ("quad", None, range, smoothed),
+                PrimitiveBatch::Quads { range, smoothed, .. } => ("quad", None, range, smoothed),
                 PrimitiveBatch::Shadows { range, smoothed } => ("shadow", None, range, smoothed),
                 PrimitiveBatch::PolychromeSprites {
                     texture_id,
@@ -2076,6 +2091,22 @@ mod tests {
     }
 
     #[test]
+    fn an_erasing_quad_is_a_batch_of_its_own() {
+        let mut scene = Scene::default();
+        for padding in [0, 0, Quad::ERASES, 0] {
+            scene.insert_primitive(Quad { padding, ..quad() });
+        }
+        let erases = batches(&mut scene)
+            .into_iter()
+            .map(|batch| match batch {
+                PrimitiveBatch::Quads { range, erases, .. } => (range, erases),
+                other => panic!("unexpected batch: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(erases, vec![(0..2, false), (2..3, true), (3..4, false)]);
+    }
+
+    #[test]
     fn maximum_draw_order_is_not_treated_as_an_empty_batch_cursor() {
         let mut scene = Scene::default();
         let mut quad = quad();
@@ -2085,7 +2116,7 @@ mod tests {
 
         assert!(matches!(
             scene.render_commands(),
-            [RenderCommand::Batch(PrimitiveBatch::Quads { range, smoothed: false })]
+            [RenderCommand::Batch(PrimitiveBatch::Quads { range, smoothed: false, erases: false })]
                 if range == &(0..1)
         ));
     }

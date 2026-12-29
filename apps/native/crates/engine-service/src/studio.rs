@@ -423,6 +423,10 @@ impl SceneSource for ViewerSource {
         self.read(|s| s.scene(request))
     }
 
+    fn moving_scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        self.read(|s| s.moving_scene(request))
+    }
+
     fn refine_progress(&self, request: &SceneRequest, progress: RefineProgress) -> bool {
         self.read(|s| Ok(s.refine_progress(request, progress)))
             .unwrap_or(false)

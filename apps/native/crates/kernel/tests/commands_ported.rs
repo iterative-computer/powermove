@@ -1,6 +1,6 @@
 //! Commands ported from `origin/main`, against values worked out by hand from
 //! the pinned sources. Every case goes through `execute`, undo and redo.
-mod common;
+use crate::common;
 use std::sync::Arc;
 
 use pm_kernel::commands::comps::PrecomposeMode;
@@ -317,6 +317,50 @@ fn center_anchor_moves_the_anchor_and_keeps_the_rotated_picture_still() {
         0.,
         "locked layers stay"
     );
+}
+
+#[test]
+fn anchor_grid_preserves_rotated_artwork_and_tilted_text_in_one_edit() {
+    use pm_kernel::commands::transform::AnchorAlignment::{Center, End, Start};
+    let solid = layer("a", "solid", "")
+        .replace(r#""anchor.x":{"v":0"#, r#""anchor.x":{"v":10"#)
+        .replace(r#""scale.x":{"v":100"#, r#""scale.x":{"v":200"#)
+        .replace(r#""rotation":{"v":0"#, r#""rotation":{"v":90"#);
+    let title = text_layer("title", "Hello").replace(
+        r#""p":{"position.x""#,
+        r#""threeD":true,"p":{"anchor.z":{"v":7,"kf":[]},"position.z":{"v":30,"kf":[]},"rotation.y":{"v":90,"kf":[]},"position.x""#,
+    );
+    let mut s = store(&[solid, title, layer("lock", "solid", r#","lock":true"#)]);
+    s.set_runtime_state(
+        pm_kernel::state::StateSnapshot::seeded(),
+        Some(SharedTextHost(Arc::new(MonoHost))),
+    );
+    for (y, ay) in [(Start, 0.), (Center, 10.), (End, 20.)] {
+        // The selection box includes three points of padding around the 50-point text.
+        for (x, ax, text_x) in [(Start, 0., -3.), (Center, 20., 25.), (End, 40., 53.)] {
+            apply(
+                &mut s,
+                TransformCommand::SetAnchor {
+                    layer_ids: vec!["a".into(), "title".into(), "lock".into()],
+                    x,
+                    y,
+                    time: 0.,
+                }
+                .into(),
+            );
+            let layers = host_layers(&s);
+            let a = find(&layers, "a");
+            assert_eq!(channel(a, "anchor.x"), ax);
+            assert_eq!(channel(a, "anchor.y"), ay);
+            assert!((channel(a, "position.x") - (100. - ay)).abs() < 1e-8);
+            assert!((channel(a, "position.y") - (50. + 2. * (ax - 10.))).abs() < 1e-8);
+            let title = find(&layers, "title");
+            assert_eq!(channel(title, "anchor.x"), text_x);
+            assert_eq!(channel(title, "anchor.z"), 7.);
+            assert!((channel(title, "position.z") - (30. - text_x)).abs() < 1e-8);
+            assert_eq!(channel(find(&layers, "lock"), "anchor.x"), 0.);
+        }
+    }
 }
 
 #[test]

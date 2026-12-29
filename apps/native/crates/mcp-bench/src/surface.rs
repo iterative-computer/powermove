@@ -143,11 +143,11 @@ pub fn run(session: &mut BenchSession) -> ControlSurfaceReport {
             None,
         ),
         probe_rw(
-            "keymaps_and_presets",
-            "Keymaps & Presets",
+            "keymap_bindings",
+            "Key bindings",
             session,
             "return await pm.keymap.get();",
-            "await pm.keymap.setPreset('after-effects'); return true;",
+            "await pm.keymap.bind({ command: 'toolText', keys: ['cmd+t'] }); return true;",
             None,
         ),
         probe_rw(

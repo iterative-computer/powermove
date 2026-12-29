@@ -28,8 +28,7 @@ export const sectionCopy: Record<
   },
   shortcuts: {
     title: "Shortcuts",
-    description:
-      "Keys for every command. Start from After Effects, Premiere Pro, Final Cut Pro or DaVinci Resolve, then change any of them.",
+    description: "Customize keyboard shortcuts and check for conflicts.",
     symbol: "keyboard",
   },
   media: {

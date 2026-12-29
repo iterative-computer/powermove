@@ -58,7 +58,8 @@ menu is read again.
 - A version that is itself wrong (its checksum, signature or reported version) is
   left alone for a week. After a local failure, such as a full disk, it is tried again.
 - With Settings › General › Download Updates Automatically off, nothing newer comes.
-  An app already on an approved version still checks whether it was taken back.
+  An approved version whose download hadn't finished doesn't come either. An app
+  already on an approved version still checks whether it was taken back.
   Development, lane and profile launches never check.
 
 ## Taking a version back
@@ -70,7 +71,8 @@ Actions → Approve runtime updates → Run workflow. Choose the runtime, then:
 
 Going back pauses that runtime's weekday run, or it would approve the same version
 again. It starts again when you approve a version newer than the last one by hand.
-Apps follow within about a day.
+Apps follow within about a day. That check doesn't depend on the bad version working:
+an app whose runtime can't say who is signed in still asks, and still goes back.
 
 ## Setup, once for each
 

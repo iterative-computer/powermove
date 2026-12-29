@@ -300,7 +300,7 @@ impl Environment {
     }
     /// The exact runtime to run: this build's own, or one approved since.
     pub fn pin(&self, provider: Runtime) -> runtime::Pin {
-        self.approvals(provider).pin(runtime::current_arch())
+        self.approvals(provider).pin(runtime::current_arch(), self.runtime_updates.get())
     }
     /// This build's runtime, else one an earlier build downloaded (an update
     /// that moved the pin keeps the one a person signed in with running).
@@ -1840,7 +1840,6 @@ mod instruction_tests {
             "Reuse or adapt",
             "create_project",
             "with frames",
-            "score the first render against the reference",
             "If Powermove's renderer is out of reach",
             "stand-in renderer",
         ] {

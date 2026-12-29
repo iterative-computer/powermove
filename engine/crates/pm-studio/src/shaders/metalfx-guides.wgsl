@@ -506,6 +506,7 @@ fn glow_of(h: Hit, rd: vec3f) -> vec3f {
   let facing = dot(flat_normal(h), rd);
   // Rays go on through the back of a single-sided face, dark or not.
   if (facing >= 0. && (flags & 4u) == 0u) { return vec3f(-1.); }
+  if (looks_on() && any(looks_of(h.tri) != vec2u(0u))) { return vec3f(-1.); }
   if (all(m.emit.xyz <= vec3f(0.))) { return vec3f(0.); }
   if (tinted || m.layers.x > 0.) { return vec3f(-1.); }
   var light = emitter_light(i, mi, h.b);
@@ -648,6 +649,7 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
     }
     hit = h;
     sf_hit = sf;
+    if (looks_on() && looks_of(h.tri).y != 0u) { sf_hit.m = look_plain(sf.m, sf.m.base.xyz, sf.m.base.xyz); }
     found_hit = true;
     break;
   }

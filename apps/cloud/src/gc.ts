@@ -4,6 +4,7 @@ import { abuseCounters, desktopAuth, objectLeases, objects } from './db/schema';
 import { hasReleaseReference } from './objects/references';
 import { dataFor } from './db/client';
 import { sweepHolds } from './billing/ledger';
+import { reconcileAll } from './billing/webhook';
 import { productionProblems } from './production';
 
 const noLease = (sha: ReturnType<typeof sql>) => sql`not exists (
@@ -64,6 +65,7 @@ export async function sweepClaimed(data: Data, env: CloudflareBindings, shas: st
 
 export async function runGc(data: Data, env: CloudflareBindings): Promise<void> {
   await sweepHolds(data.db);
+  await reconcileAll(data, env);
   await data.db.delete(objectLeases).where(sql`${objectLeases.expiresAt} < now()`);
   await data.db.delete(desktopAuth).where(sql`${desktopAuth.expiresAt} < now() - interval '1 hour'`);
   await data.db.delete(abuseCounters).where(sql`${abuseCounters.windowStart} < now() - interval '2 days'`);
