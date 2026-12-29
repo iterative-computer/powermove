@@ -355,6 +355,17 @@ impl Compared {
     pub fn afresh(&mut self) {
         (self.lit, self.chosen) = (self.best(), false);
     }
+    /// Nobody looks at it any more: only what was read of it stays.
+    pub(super) fn put_by(&mut self) {
+        self.pairs.retain(|_, pair| matches!(pair.after, Frame::Words(_)));
+        (self.drawn, self.late) = (None, false);
+        self.leave_off();
+        self.afresh();
+    }
+    /// Ends what is drawn for it.
+    pub(super) fn leave_off(&mut self) {
+        self.drawing = None;
+    }
     /// Back to what it opens on; whether that is another change.
     fn leave(&mut self) -> bool {
         let was = self.lit;
@@ -528,7 +539,9 @@ impl Compared {
             (self.drawn, self.late) = (self.lit, false);
         }
         if let Some(Pair { after: Frame::Drawn(picture), .. }) = self.pair_of(self.drawn) {
-            self.ratio = picture.ratio().unwrap_or(self.ratio);
+            // A small one is a pixel off at most: nothing moves for that.
+            let other = picture.ratio().filter(|ratio| (ratio / self.ratio - 1.).abs() > 0.01);
+            self.ratio = other.unwrap_or(self.ratio);
         }
     }
     /// It shows at once, and its pictures as they come.
@@ -572,7 +585,7 @@ pub enum Place {
 /// How long a choice is seen before the next clash comes.
 const SEEN: std::time::Duration = std::time::Duration::from_millis(350);
 /// The longest a panel waits for its pictures before it opens without.
-const PATIENCE: std::time::Duration = std::time::Duration::from_millis(900);
+const PATIENCE: std::time::Duration = std::time::Duration::from_millis(150);
 /// And before it goes on to what was picked: what is shown is whole for as
 /// long, so that is only for a picture that doesn't come at all.
 const LONGEST: std::time::Duration = std::time::Duration::from_secs(6);

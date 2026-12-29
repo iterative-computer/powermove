@@ -41,6 +41,7 @@ pub mod fake;
 pub mod fake_project;
 #[cfg(debug_assertions)]
 mod fake_renders;
+mod finds;
 mod form;
 mod held;
 pub(crate) mod history;

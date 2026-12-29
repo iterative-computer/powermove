@@ -2742,7 +2742,11 @@ impl Controller {
             });
         let saved = (self.published.as_ref())
             .is_some_and(|before| before.dirty && !p.dirty && before.project == p.project);
+        let edited = self.published.as_ref().is_none_or(|before| (before.snapshot.doc_id, before.revision(), before.dirty) != (p.snapshot.doc_id, p.revision(), p.dirty));
         self.published = Some(p);
+        if edited {
+            self.look_ahead(cx);
+        }
         if saved {
             self.count_unsent(cx);
         }

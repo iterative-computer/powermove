@@ -3,12 +3,19 @@
 //! worked on it last and how much of it isn't in Main. What that is stands
 //! beside the list once another one is looked at, and merges from there. All
 //! of it is from this Mac's own history.
+//!
+//! Which there are is read at once, and what each has takes a while: so what
+//! was found out stays for the next time ([`super::ahead`] finds it out before
+//! anybody asks), and what isn't known yet comes into the open list one branch
+//! after another.
 use super::{
     asking, avatars,
     changes_panel::{Whose, ago},
     clashes::{self, Asks, Naming, Two},
-    compared::{Compared, Item, Place, Room, best_seen, small, sorted},
+    compared::{Compared, Item, Place, best_seen, small, sorted},
     conflict_sheet::counted,
+    finds::Finds,
+    sync::Sync,
 };
 use crate::{
     alert::Button,
@@ -24,23 +31,23 @@ use pm_project_history::{Branch, BranchId, ObjectId, ProjectHistory};
 use pm_shell::{
     MenuEntry,
     avatar::{Avatar, Person},
-    versions::{Entry, Kind, Picture, Spec, Waits},
+    versions::{Entry, Kind, Picture, Spec, Waits, room},
 };
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{collections::BTreeMap, sync::atomic::Ordering};
+
+/// How many of them are drawn before anybody opens the list.
+const FEW: usize = 4;
 
 struct One {
     branch: Branch,
+    /// What it was compared as. `None`: it isn't yet, and nothing is known of
+    /// it but who worked on it last.
+    of: Option<Of>,
     /// What is open and it. The open one: Main without and with it, or what
     /// its last version changed; and so where Main has to choose first.
     two: Compared,
-    /// The name of the branch that is open, where it is compared with that.
-    against: Option<String>,
+    /// It is compared with the branch that is open.
+    against: bool,
     /// Where what it has that Main doesn't is seen best, or its last change.
     seen: Option<(String, f64)>,
     /// How much it has that Main doesn't.
@@ -48,12 +55,36 @@ struct One {
     /// Who made those, or its newest version, the last one first.
     by: Vec<String>,
     small: Option<Picture>,
+    /// That is drawn as it is now.
+    drawn: bool,
     /// Nobody else has it until it is pushed.
     only_here: bool,
     /// It was taken away for everyone, and this Mac has work on it: by whom.
     gone: Option<Removed>,
 }
+/// What a comparison is of: with any of it another, so is what comes out.
+#[derive(Clone, Debug, PartialEq)]
+struct Of {
+    /// The open project, as it was then.
+    open: (u64, u64),
+    /// The branch that is open.
+    here: Option<BranchId>,
+    /// The newest versions of Main and of the branch, but of the one that is
+    /// open: a save makes a version of what was compared already.
+    heads: [Option<ObjectId>; 2],
+}
 impl One {
+    fn new(branch: Branch, ratio: f64) -> Self {
+        let by = vec![pm_project_history::person(&branch.newest.author).to_owned()];
+        let two = Compared::new(ratio);
+        Self { branch, of: None, two, against: false, seen: None, new: 0, by, small: None, drawn: false, only_here: false, gone: None }
+    }
+    /// What was found out of it, as it is listed now. Its small picture stays
+    /// until there is another.
+    fn found(&mut self, read: Self) {
+        let small = read.small.or(self.small.take());
+        *self = Self { branch: self.branch.clone(), only_here: self.only_here, gone: self.gone.take(), small, ..read };
+    }
     /// As it is now: with what isn't saved yet where it is open.
     fn state(&self) -> State {
         if self.branch.current { State::Open } else { State::Version(self.branch.newest.id) }
@@ -78,12 +109,13 @@ struct Gone {
     /// Its newest version alone, where this Mac has that.
     two: Compared,
     small: Option<Picture>,
+    drawn: bool,
 }
 impl Gone {
     fn new(branch: Removed, ratio: f64) -> Self {
         let mut two = Compared::new(ratio);
         two.read([None, branch.newest.map(State::Version)], vec![]);
-        Self { branch, two, small: None }
+        Self { branch, two, small: None, drawn: false }
     }
     fn stands_for(&self, stands: f64) -> Option<Want> {
         Some(small(State::Version(self.branch.newest?), None, stands))
@@ -91,6 +123,7 @@ impl Gone {
 }
 /// What the list shows, as far as it is known: the ones there are, then the
 /// ones there were.
+#[derive(Default)]
 struct Listed {
     all: Vec<One>,
     gone: Vec<Gone>,
@@ -99,6 +132,8 @@ struct Listed {
     /// open one once somebody went to it, for what it has that Main doesn't.
     beside: bool,
     naming: Option<Written>,
+    /// The open project they are to be compared with.
+    open: (u64, u64),
 }
 /// Whose name is being written, in the list.
 #[derive(Clone, Debug, PartialEq)]
@@ -107,20 +142,55 @@ pub(super) enum Written {
     New(Option<ObjectId>),
     Of(BranchId),
 }
-/// The open list of them.
+/// The list of them, kept once it is closed.
 pub struct Branches {
     known: Listed,
+    /// Somebody looks at it.
+    open: bool,
     versions: Versions,
-    /// Ends what is still drawn for it.
-    stop: Arc<AtomicBool>,
+    finds: Finds<Finding>,
 }
-impl Drop for Branches {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
+/// What there is to find out next.
+#[derive(Clone, Debug, PartialEq)]
+enum Finding {
+    /// What a branch has.
+    Compared(BranchId, Of),
+    /// Its small picture.
+    Drawn(BranchId),
 }
-
 impl Branches {
+    fn new(versions: Versions) -> Self {
+        Self { known: Listed::default(), open: false, versions, finds: Finds::default() }
+    }
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+    /// The newest version of each.
+    pub(super) fn newest(&self) -> Vec<ObjectId> {
+        self.known.all.iter().map(|one| one.branch.newest.id).collect()
+    }
+    /// Nobody looks at it any more: nothing goes on for it, and it is as it
+    /// opens.
+    fn put_by(&mut self) {
+        self.open = false;
+        self.finds.leave_off();
+        let known = &mut self.known;
+        (known.beside, known.naming) = (false, None);
+        known.at = known.here();
+        known.twos().for_each(Compared::put_by);
+    }
+    /// Nobody needs what is found out just now.
+    pub(super) fn leave_off(&self) {
+        self.finds.leave_off();
+    }
+    /// Whether that is still what is to be known, before anything else.
+    fn wanted(&self) -> bool {
+        match self.finds.now() {
+            None => true,
+            Some(Finding::Compared(id, of)) => self.known.place(id).is_some_and(|n| self.known.of(n).as_ref() == Some(of)),
+            Some(Finding::Drawn(id)) => self.known.place(id).is_some() && self.known.next().is_none(),
+        }
+    }
     pub(super) fn compared(&mut self, n: usize) -> Option<(&mut Compared, Option<Versions>, bool)> {
         let picked = self.known.beside && self.known.at == n;
         Some((self.known.two_mut(n)?, Some(self.versions.clone()), picked))
@@ -136,28 +206,10 @@ impl Branches {
     }
 }
 
-/// The name of the branch that is open, where there is more than one or
-/// others could open them too.
-fn standing(history: &ProjectHistory) -> Option<String> {
-    let all = history.branches().ok()?;
-    let shared = history.sidecar().is_ok_and(|kept| kept.cloud_project.is_some());
-    let open = all.iter().find(|branch| branch.current).map(|branch| branch.name.clone());
-    (shared || all.len() > 1).then(|| open.unwrap_or_else(|| "Main".into()))
-}
-/// What the list shows of a branch, to know whether it still does.
-trait Stand {
-    fn stand(&self) -> (BranchId, String, ObjectId, [bool; 2]);
-}
-impl Stand for Branch {
-    fn stand(&self) -> (BranchId, String, ObjectId, [bool; 2]) {
-        (self.id.clone(), self.name.clone(), self.newest.id, [self.current, self.cloud.is_some()])
-    }
-}
-fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: f64) -> Result<Vec<One>, String> {
+/// What `branch`, one of `all`, has that Main doesn't, and how it looks beside
+/// what is open. Nobody reads what it says once it is to `stop`.
+fn compare(history: &ProjectHistory, versions: &Versions, all: &[Branch], branch: Branch, ratio: f64, stop: &dyn Fn() -> bool) -> Result<One, String> {
     let said = |e: pm_project_history::Error| e.to_string();
-    let main = all.iter().find(|branch| branch.id.is_main()).cloned();
-    let open = all.iter().find(|branch| branch.current).map(|branch| branch.name.clone());
-    let shared = history.sidecar().is_ok_and(|kept| kept.cloud_project.is_some());
     // An undone merge isn't merged, saved or not.
     let now = versions.open().map_err(|e| e.to_string())?;
     let side = |branch: &Branch| match history.open_side(&now.snapshot).map_err(said)?.filter(|_| branch.current) {
@@ -165,80 +217,185 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
         None => history.side(branch.newest.id).map_err(said),
     };
     let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item::new(change, vec![], true)).collect::<Vec<_>>();
-    let one = |branch: Branch| -> Result<One, String> {
-        let by = vec![pm_project_history::person(&branch.newest.author).to_owned()];
-        let only_here = shared && branch.cloud.is_none() && !branch.id.is_main();
-        let mut one = One { by, new: 0, small: None, two: Compared::new(ratio), against: None, seen: None, branch, only_here, gone: None };
-        let (newest, is) = (one.branch.newest.id, one.state());
-        if let Some(main) = main.as_ref().filter(|main| main.id != one.branch.id)
-            && let Some(base) = history.parted(&side(main)?, &side(&one.branch)?).map_err(said)?
-        {
-            for author in history.everybody(Some(base), newest).map_err(said)? {
-                if !one.by.contains(&author) {
-                    one.by.push(author);
-                }
-            }
-            let was = if main.current { State::Open } else { State::Version(main.newest.id) };
-            let two = Two { base: Some(base), ours: (was, main.newest.id), theirs: (is.clone(), newest) };
-            let come = clashes::together(versions, history, two, None)?;
-            one.new = come.asked.len() + come.theirs.len();
-            let (asks, theirs) = (come.asks.len() > 0, mine(come.theirs));
-            one.seen = best_seen(&come.asked).or_else(|| best_seen(&sorted(theirs.clone())));
-            if one.new > 0 && (one.branch.current || main.current && asks) {
-                one.two.read_asked(come.states, come.asks, come.asked, theirs);
-                return Ok(one);
-            }
-            // Beside Main, what is new in it.
-            if one.new > 0 && main.current {
-                one.against = Some(main.name.clone());
-                one.two.read([Some(State::Open), Some(is)], theirs);
-                return Ok(one);
-            }
-        }
-        let last = match one.branch.newest.parent.map(State::Version) {
-            Some(was) => versions.changes(&was, &is).map(|changes| Some((mine(changes), was))),
-            None => Ok(None),
-        };
-        if let (None, Ok(Some((items, _)))) = (&one.seen, &last) {
-            one.seen = best_seen(&sorted(items.clone()));
-        }
-        if let Some(open) = open.clone().filter(|_| !one.branch.current) {
-            let items = mine(versions.changes(&State::Open, &is)?);
-            let was = (!items.is_empty()).then_some(State::Open);
-            one.against = was.is_some().then_some(open);
-            one.two.read([was, Some(is)], items);
-            return Ok(one);
-        }
-        let (items, was) = last?.map_or((vec![], None), |(items, was)| (items, Some(was)));
-        one.two.read([was, Some(is)], items);
+    let whole = |mut one: One| {
+        one.two.open_whole();
         Ok(one)
     };
-    all.into_iter()
-        .map(|branch| {
-            let mut one: One = one(branch)?;
-            one.two.open_whole();
-            Ok(one)
-        })
-        .collect()
-}
-impl Listed {
-    /// Which one is picked, coming from what the list showed: the same one, or
-    /// the branch that is open. The small pictures there were stay until there
-    /// are others.
-    fn go_on_from(&mut self, was: Option<Self>) -> usize {
-        let open = self.all.iter().position(|one| one.branch.current).unwrap_or(0);
-        let Some(mut was) = was else { return open };
-        (self.beside, self.naming) = (was.beside && was.at < was.all.len(), was.naming.take());
-        let picked = was.picked().map(|one| one.branch.id.clone());
-        for old in was.all {
-            if let Some(one) = self.all.iter_mut().find(|one| one.branch.id == old.branch.id && one.small.is_none()) {
-                one.small = old.small;
+    let going = || if stop() { Err(String::new()) } else { Ok(()) };
+    let mut one = One::new(branch, ratio);
+    let (newest, is) = (one.branch.newest.id, one.state());
+    if let Some(main) = all.iter().find(|main| main.id.is_main() && main.id != one.branch.id)
+        && let Some(base) = history.parted(&side(main)?, &side(&one.branch)?).map_err(said)?
+    {
+        for author in history.everybody(Some(base), newest).map_err(said)? {
+            if !one.by.contains(&author) {
+                one.by.push(author);
             }
         }
-        self.all.iter().position(|one| Some(&one.branch.id) == picked.as_ref()).unwrap_or(open)
+        going()?;
+        let was = if main.current { State::Open } else { State::Version(main.newest.id) };
+        let two = Two { base: Some(base), ours: (was, main.newest.id), theirs: (is.clone(), newest), own: false };
+        let come = clashes::together(versions, history, two, None)?;
+        one.new = come.asked.len() + come.theirs.len();
+        let (asks, theirs) = (come.asks.len() > 0, mine(come.theirs));
+        one.seen = best_seen(&come.asked).or_else(|| best_seen(&sorted(theirs.clone())));
+        if one.new > 0 && (one.branch.current || main.current && asks) {
+            one.two.read_asked(come.states, come.asks, come.asked, theirs);
+            return whole(one);
+        }
+        // Beside Main, what is new in it.
+        if one.new > 0 && main.current {
+            one.against = true;
+            one.two.read([Some(State::Open), Some(is)], theirs);
+            return whole(one);
+        }
     }
-    fn new(all: Vec<One>, gone: Vec<Gone>, naming: Option<Written>) -> Self {
-        Self { all, gone, at: 0, beside: false, naming }
+    going()?;
+    let last = match one.branch.newest.parent.map(State::Version) {
+        Some(was) => versions.changes(&was, &is).map(|changes| Some((mine(changes), was))),
+        None => Ok(None),
+    };
+    if let (None, Ok(Some((items, _)))) = (&one.seen, &last) {
+        one.seen = best_seen(&sorted(items.clone()));
+    }
+    if !one.branch.current && all.iter().any(|branch| branch.current) {
+        let items = mine(versions.changes(&State::Open, &is)?);
+        one.against = !items.is_empty();
+        one.two.read([one.against.then_some(State::Open), Some(is)], items);
+        return whole(one);
+    }
+    let (items, was) = last?.map_or((vec![], None), |(items, was)| (items, Some(was)));
+    one.two.read([was, Some(is)], items);
+    whole(one)
+}
+impl Listed {
+    /// Where the branch is that is open.
+    fn here(&self) -> usize {
+        self.all.iter().position(|one| one.branch.current).unwrap_or(0)
+    }
+    /// The branch the `n`th is.
+    fn id(&self, n: usize) -> Option<&BranchId> {
+        let gone = || self.gone.get(n - self.all.len()).map(|gone| &gone.branch.id);
+        self.all.get(n).map(|one| &one.branch.id).or_else(gone)
+    }
+    /// Where that one is.
+    fn place(&self, id: &BranchId) -> Option<usize> {
+        (0..self.len()).find(|n| self.id(*n) == Some(id))
+    }
+    /// What the `n`th is to be compared as.
+    fn of(&self, n: usize) -> Option<Of> {
+        let branch = &self.all.get(n)?.branch;
+        let head = |branch: &Branch| (!branch.current).then_some(branch.newest.id);
+        let main = self.all.iter().find(|one| one.branch.id.is_main());
+        let here = self.all.get(self.here()).filter(|one| one.branch.current).map(|one| one.branch.id.clone());
+        Some(Of { open: self.open, here, heads: [main.and_then(|main| head(&main.branch)), head(branch)] })
+    }
+    /// Has it `change`d, with the same one picked after as before; the list is
+    /// what shows where that one is gone.
+    fn keeping(&mut self, change: impl FnOnce(&mut Self)) {
+        let before: Vec<_> = (0..self.len()).filter_map(|n| self.id(n).cloned()).collect();
+        change(self);
+        let at = before.get(self.at).and_then(|id| self.place(id));
+        self.beside &= at.is_some();
+        self.at = at.unwrap_or_else(|| self.here());
+        // What is still drawn is for the one that stood there.
+        if (0..before.len()).any(|n| self.id(n) != before.get(n)) {
+            self.twos().for_each(Compared::leave_off);
+        }
+    }
+    /// Has it list `all`, which are compared with the project `open`: what is
+    /// known of one stays for as long as it is that. While somebody `looks`
+    /// each keeps its place, and what only the open project's edits made old
+    /// is there until it is found out again. Whether they are others.
+    fn list(&mut self, mut all: Vec<Branch>, shared: bool, open: (u64, u64), ratio: f64, looks: bool) -> bool {
+        let stand = |branch: &Branch| (branch.id.clone(), branch.name.clone(), branch.newest.id, [branch.current, branch.cloud.is_some()]);
+        let was: Vec<_> = self.all.iter().map(|one| stand(&one.branch)).collect();
+        if looks {
+            // Those that are new to it come last.
+            all.sort_by_key(|branch| was.iter().position(|(id, ..)| *id == branch.id).unwrap_or(was.len()));
+        }
+        let others = !all.iter().map(stand).eq(was);
+        self.keeping(|known| {
+            let mut was = std::mem::take(&mut known.all);
+            for branch in all {
+                let mut one = match was.iter().position(|one| one.branch.id == branch.id) {
+                    Some(at) => One { branch, ..was.swap_remove(at) },
+                    None => One::new(branch, ratio),
+                };
+                one.only_here = shared && one.branch.cloud.is_none() && !one.branch.id.is_main();
+                known.all.push(one);
+            }
+        });
+        if others || !looks {
+            self.compare_with(open, looks);
+        }
+        others
+    }
+    /// They are to be compared with the project `open`: forgets what doesn't
+    /// hold any more.
+    fn compare_with(&mut self, open: (u64, u64), looks: bool) {
+        self.open = open;
+        for n in 0..self.all.len() {
+            let (is, one) = (self.of(n), &mut self.all[n]);
+            let holds = |was: &Of| is.as_ref().is_some_and(|is| *was == Of { open: if looks { was.open } else { is.open }, ..is.clone() });
+            if one.of.as_ref().is_some_and(|was| !holds(was)) {
+                let new = One::new(one.branch.clone(), one.two.ratio);
+                one.found(new);
+            }
+        }
+    }
+    /// Which one to compare next: what is looked at, then the one that is
+    /// open, then from the top. Of Main nothing is shown while it is open but
+    /// its last change.
+    fn next(&self) -> Option<usize> {
+        let open = (0..self.all.len()).filter(|n| self.all[*n].of != self.of(*n));
+        open.min_by_key(|n| match &self.all[*n].branch {
+            _ if self.beside && *n == self.at => 0,
+            Branch { current: true, id, .. } => if id.is_main() { 3 } else { 1 },
+            _ => 2,
+        })
+    }
+    /// And which to draw.
+    fn undrawn(&self) -> Option<usize> {
+        let drawn = |n: usize| match n.checked_sub(self.all.len()) {
+            None => self.all[n].drawn,
+            Some(n) => self.gone[n].drawn || self.gone[n].branch.newest.is_none(),
+        };
+        std::iter::once(self.at).chain(0..self.len()).find(|n| *n < self.len() && !drawn(*n))
+    }
+    /// Takes in what was `read` of a branch as it was then; where it is, unless
+    /// it is something else by now.
+    fn found(&mut self, id: &BranchId, of: Of, read: Result<One, String>) -> Option<usize> {
+        let n = self.place(id).filter(|n| self.of(*n).as_ref() == Some(&of))?;
+        let one = &mut self.all[n];
+        match read {
+            Ok(read) => one.found(read),
+            // It can still be opened.
+            Err(why) => one.two.failed(why),
+        }
+        one.of = Some(of);
+        if self.beside && self.at == n {
+            one.two.afresh();
+            one.two.at_once();
+        }
+        Some(n)
+    }
+    /// Has `removed` stand under the others, and each that was taken away for
+    /// everyone say so. `here` is the open one, where that was.
+    fn list_gone(&mut self, removed: &[Removed], here: Option<Removed>, ratio: f64) {
+        self.keeping(|known| {
+            let mut was = std::mem::take(&mut known.gone);
+            let lacks: Vec<_> = removed.iter().filter(|gone| known.lacks(gone)).collect();
+            for gone in lacks {
+                let old = was.iter().position(|old| old.branch.id == gone.id && old.branch.newest == gone.newest);
+                known.gone.push(match old {
+                    Some(at) => Gone { branch: gone.clone(), ..was.swap_remove(at) },
+                    None => Gone::new(gone.clone(), ratio),
+                });
+            }
+        });
+        let taken: Vec<Removed> = removed.iter().cloned().chain(here).collect();
+        self.say_gone(&taken);
     }
     /// Whether this Mac has nothing of `gone` any more. One it still has work
     /// on stands where it stood.
@@ -253,10 +410,10 @@ impl Listed {
         }
     }
     /// Goes to the `at`th: what it has stands beside the list, but for the open
-    /// one with nothing to do about it.
+    /// one with nothing to do about it, as far as that is known.
     fn pick(&mut self, at: usize) {
         (self.at, self.naming) = (at, None);
-        self.beside = self.picked().is_none_or(|one| !one.branch.current || one.gone.is_some() || one.new > 0 && !one.branch.id.is_main());
+        self.beside = self.picked().is_none_or(|one| !one.branch.current || one.gone.is_some() || (one.new > 0 || one.of.is_none()) && !one.branch.id.is_main());
     }
     /// Goes to the `at`th for its menu, which has nothing come up beside the
     /// list that doesn't stand there.
@@ -274,6 +431,9 @@ impl Listed {
     fn len(&self) -> usize {
         self.all.len() + self.gone.len()
     }
+    fn twos(&mut self) -> impl Iterator<Item = &mut Compared> {
+        self.all.iter_mut().map(|one| &mut one.two).chain(self.gone.iter_mut().map(|gone| &mut gone.two))
+    }
     fn two(&self, n: usize) -> Option<&Compared> {
         match n.checked_sub(self.all.len()) {
             None => Some(&self.all.get(n)?.two),
@@ -286,10 +446,11 @@ impl Listed {
             Some(n) => Some(&mut self.gone.get_mut(n)?.two),
         }
     }
-    fn small(&mut self, n: usize) -> Option<&mut Option<Picture>> {
+    /// The picture that stands for the `n`th, and whether it is drawn.
+    fn small(&mut self, n: usize) -> Option<(&mut Option<Picture>, &mut bool)> {
         match n.checked_sub(self.all.len()) {
-            None => Some(&mut self.all.get_mut(n)?.small),
-            Some(n) => Some(&mut self.gone.get_mut(n)?.small),
+            None => self.all.get_mut(n).map(|one| (&mut one.small, &mut one.drawn)),
+            Some(n) => self.gone.get_mut(n).map(|gone| (&mut gone.small, &mut gone.drawn)),
         }
     }
 }
@@ -360,6 +521,9 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
     }
     let Some(one) = open.picked() else { return base };
     let (main, new) = (one.branch.id.is_main(), one.new > 0);
+    // It isn't known yet what a merge would do: its button has its place, and
+    // does nothing.
+    let unknown = one.of.is_none() && !main;
     // From another branch than Main it only opens: what it would do to Main
     // isn't what stands there.
     let on_main = !one.branch.current && open.all.iter().any(|one| one.branch.current && one.branch.id.is_main());
@@ -378,54 +542,31 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
         note: match one.two.about() {
             Some(gap) => gap,
             None if back => one.gone.as_ref().map(self::gone).unwrap_or_default(),
-            None if main || new => about(&one.branch),
+            None if main || new || one.two.items.is_none() => about(&one.branch),
             None => "Main has all of it".into(),
         },
-        sides: match &one.against {
-            Some(open) => one.two.sides(open, &one.branch.name, t),
-            None if new && (one.branch.current || asks) => one.two.sides("Main", "After", t),
-            None if !one.two.has_two() => one.two.one(if one.branch.current { "Now" } else { &one.branch.name }, t),
-            None => one.two.sides("Before", "Now", t),
+        sides: match one.against {
+            true => one.two.sides(from, &one.branch.name, t),
+            _ if new && (one.branch.current || asks) => one.two.sides("Main", "After", t),
+            _ if !one.two.has_two() => one.two.one(if one.branch.current { "Now" } else { &one.branch.name }, t),
+            _ => one.two.sides("Before", "Now", t),
         },
         ratio: one.two.ratio,
         groups,
         lit,
-        button: match (one.branch.current, main, new) {
+        button: match (one.branch.current, main, new || unknown) {
             (false, ..) => Some("Open".into()),
             _ if back => Some("Bring Back".into()),
             (true, false, true) => Some("Merge into Main".into()),
             _ => None,
         },
-        other: ((on_main || back) && !main && new).then(|| "Merge into Main".into()),
+        other: ((on_main || back) && !main && (new || unknown)).then(|| "Merge into Main".into()),
         choices: asks,
-        waits: if settled { Waits::No } else { merges },
+        waits: if settled && !unknown { Waits::No } else { merges },
         menu: !main,
         ..base
     }
 }
-
-/// Draws the list, and what each of it opens on in `room`.
-pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f64, [now, stands]: [f64; 2], room: Room, stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
-    let all = history.branches().map_err(|e| e.to_string())?;
-    if all.len() < 2 {
-        return Ok(());
-    }
-    let mut all = read(history, all, versions, ratio)?;
-    all.truncate(FEW);
-    for one in &all {
-        let _ = versions.frame(&one.stands_for(stands), stop);
-        one.two.draw_small(versions, stop);
-    }
-    for one in &all {
-        one.two.keep(versions, now, room, stop);
-        if stop() {
-            return Ok(());
-        }
-    }
-    Ok(())
-}
-/// How many branches are drawn before anybody asks.
-const FEW: usize = 4;
 
 impl Controller {
     /// The branch that is open, where it was taken away for everyone.
@@ -442,25 +583,14 @@ impl Controller {
             let shared = self.sharing_status(cx).is_some_and(|status| status.state.is_some());
             return self.host.borrow().set_branch(shared.then(|| "Main".into()));
         }
-        let history = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published));
-        let (Some(history), Some(name)) = (history, self.sharing_name()) else {
+        if self.published.as_ref().and_then(|published| super::history::of(&self.profile, published)).is_none() {
             return self.host.borrow().set_branch(None);
-        };
+        }
         if self.sharing_status(cx).is_none_or(|status| status.running.is_none()) {
             self.sync.goes = None;
         }
-        let work = cx.background_spawn(async move { standing(&history) });
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let branch = work.await;
-            let _ = this.update(cx, |v, cx| {
-                // The one that opens is named already.
-                if v.sharing_name().as_deref() == Some(&*name) && !matches!(v.sync.goes, Some((_, true))) {
-                    v.host.borrow().set_branch(branch);
-                    v.draw_ahead(cx);
-                }
-            });
-        })
-        .detach();
+        self.list_branches(cx);
+        self.look_ahead(cx);
     }
     /// What the branch's name was pressed for, or something in the list.
     pub(crate) fn branches_panel(&mut self, args: &[serde_json::Value], cx: &mut Context<Self>) {
@@ -468,7 +598,7 @@ impl Controller {
         let Some(action) = args.first().and_then(|action| action.as_str()) else {
             return self.open_branches(None, cx);
         };
-        let known = self.sync.branches.as_ref().map(|open| &open.known);
+        let known = self.sync.branches.as_ref().filter(|open| open.open).map(|open| &open.known);
         let picked = known.and_then(Listed::picked).map(|one| (one.branch.clone(), one.new > 0));
         let gone = known.and_then(Listed::picked_gone).map(|gone| gone.branch.clone());
         let taken = known.and_then(Listed::picked).and_then(|one| one.gone.clone());
@@ -497,7 +627,7 @@ impl Controller {
                 self.do_with_branch(Ask::RestoreBranch(taken.unwrap()), cx);
             }
             ("pick" | "menu", _) => {
-                let Some(open) = self.sync.branches.as_mut().map(|open| &mut open.known).filter(|open| at < open.len()) else { return };
+                let Some(open) = self.listed().filter(|open| at < open.len()) else { return };
                 if action == "menu" { open.point_at(at) } else { open.pick(at) }
                 let beside = open.beside;
                 if let Some(two) = open.two_mut(at).filter(|_| beside && action == "pick") {
@@ -517,8 +647,8 @@ impl Controller {
                 }
             }
             ("list", _) => {
-                if let Some(open) = &mut self.sync.branches {
-                    (open.known.beside, open.known.naming) = (false, None);
+                if let Some(open) = self.listed() {
+                    (open.beside, open.naming) = (false, None);
                     self.sync.next = None;
                     self.show_branches();
                 }
@@ -563,14 +693,14 @@ impl Controller {
                 self.host.borrow_mut().close_versions();
                 self.remove_branch(branch, new, cx);
             }
-            ("closed", _) => (self.sync.branches, self.sync.next, self.sync.held) = (None, None, None),
+            ("closed", _) => self.leave_branches(cx),
             _ => {}
         }
     }
     /// Has a name written in the open list, or no longer.
     fn name_in_list(&mut self, naming: Option<Written>) {
-        if let Some(open) = &mut self.sync.branches {
-            open.known.naming = naming;
+        if let Some(open) = self.listed() {
+            open.naming = naming;
             self.show_branches();
         }
     }
@@ -578,7 +708,7 @@ impl Controller {
     fn branch_named(&mut self, name: &str, cx: &mut Context<Self>) {
         // As everybody will see it: one line, no longer than there is room for.
         let Some(name) = pm_project_history::label(name) else { return self.name_in_list(None) };
-        let Some(open) = self.sync.branches.as_mut().map(|open| &mut open.known) else { return };
+        let Some(open) = self.listed() else { return };
         match open.naming.take() {
             Some(Written::New(version)) => self.do_with_branch(Ask::NewBranch(name, version), cx),
             Some(Written::Of(id)) => {
@@ -597,9 +727,9 @@ impl Controller {
             Ask::Switch(to) | Ask::Merge { into: to, .. } => Some(to),
             _ => None,
         };
-        let open = self.sync.branches.take();
-        let to = open.as_ref().and_then(|open| open.known.all.iter().find(|one| Some(&one.branch.id) == to));
+        let to = self.listed().and_then(|open| open.all.iter().find(|one| Some(&one.branch.id) == to));
         let name = to.filter(|to| !to.branch.current).map(|to| (to.branch.name.clone(), false));
+        self.leave_branches(cx);
         self.host.borrow_mut().close_versions();
         self.share_or_say(ask, cx);
         self.sync.goes = name;
@@ -610,181 +740,219 @@ impl Controller {
             self.say("Something else is going on in this project. Try again in a moment.".into(), cx);
         }
     }
+    /// The open list.
+    fn listed(&mut self) -> Option<&mut Listed> {
+        self.sync.branches.as_mut().filter(|open| open.open).map(|open| &mut open.known)
+    }
     /// Shows them, or no longer; `naming` writes a name at once.
     pub(super) fn open_branches(&mut self, naming: Option<Written>, cx: &mut Context<Self>) {
-        let open = self.sync.branches.is_some();
+        let open = self.listed().is_some();
         if open && naming.is_some() {
             return self.name_in_list(naming);
         }
         self.host.borrow_mut().close_versions();
-        if !open {
-            self.sync.ahead = None;
-            self.list_branches(naming, cx);
-            // Others may have pushed since.
-            self.look_at_sharing(cx);
+        if open {
+            return self.leave_branches(cx);
         }
-    }
-    /// Reads them for the list, or again for the one that is open if they
-    /// aren't what it shows any more.
-    pub(super) fn read_branches(&mut self, cx: &mut Context<Self>) {
-        self.list_branches(None, cx);
-    }
-    fn list_branches(&mut self, naming: Option<Written>, cx: &mut Context<Self>) {
-        let seen: Option<Vec<_>> = self.sync.branches.as_ref().map(|open| open.known.all.iter().map(|one| one.branch.stand()).collect());
-        let history = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published));
-        let (Some(history), Some(versions)) = (history, self.versions()) else {
+        let Some(versions) = self.versions() else {
             return if naming.is_some() { self.say(super::history::NO_HISTORY.into(), cx) } else {};
         };
-        let work = {
-            let versions = versions.clone();
-            let (ratio, stands) = (self.frame_ratio(), self.stands());
-            let (seen, removed) = (seen.clone(), self.sync.removed.clone());
-            cx.background_spawn(async move {
-                let all = history.branches().map_err(|e| e.to_string())?;
-                if seen.is_some_and(|seen| all.iter().map(Stand::stand).eq(seen)) {
-                    return Ok(Default::default());
-                }
-                let mut all = read(&history, all, &versions, ratio)?;
-                for one in &mut all {
-                    one.small = one.kept(&versions, stands);
-                    one.two.stand_in(&versions);
-                }
-                let here = |gone: &Removed| all.iter().any(|one| one.branch.id == gone.id);
-                let mut gone: Vec<Gone> = removed.into_iter().filter(|gone| !here(gone)).map(|branch| Gone::new(branch, ratio)).collect();
-                for gone in &mut gone {
-                    let kept = gone.stands_for(stands).and_then(|want| versions.kept_frame(&want));
-                    gone.small = kept.map(|frame| Picture(frame.png));
-                }
-                Ok((all, gone))
-            })
-        };
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+        self.sync.ahead = None;
+        let now = self.open_now();
+        let list = self.sync.branches.get_or_insert_with(|| Branches::new(versions));
+        list.open = true;
+        list.known.naming = naming;
+        list.known.compare_with(now, false);
+        // What is known of them, and then what there is by now.
+        self.show_branches();
+        self.list_branches(cx);
+        self.name_people(cx);
+        self.read_removed(cx);
+        // Others may have pushed since.
+        self.look_at_sharing(cx);
+    }
+    /// They aren't looked at any more; what is known of them stays.
+    fn leave_branches(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.sync.branches {
+            open.put_by();
+        }
+        (self.sync.next, self.sync.held) = (None, None);
+        self.look_ahead(cx);
+    }
+    /// The project as it is open now.
+    fn open_now(&self) -> (u64, u64) {
+        self.published.as_ref().map(|published| (published.snapshot.doc_id, published.revision())).unwrap_or_default()
+    }
+    /// Reads which there are, for the titlebar and the list, and goes on with
+    /// what isn't known of them. False where there is no history.
+    pub(super) fn list_branches(&mut self, cx: &mut Context<Self>) -> bool {
+        let history = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published));
+        let (Some(history), Some(versions)) = (history, self.versions()) else { return false };
+        let work = cx.background_spawn(async move {
+            let all = history.branches().map_err(|e| e.to_string())?;
+            Ok((all, history.sidecar().is_ok_and(|kept| kept.cloud_project.is_some())))
+        });
+        // One that is still read is of before.
+        self.sync.listing = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let read = work.await;
             let _ = this.update(cx, |v, cx| match read {
-                // Closed meanwhile.
-                _ if seen.is_some() && v.sync.branches.is_none() => {}
-                Ok((all, gone)) if !all.is_empty() => {
-                    let mut known = Listed::new(all, gone, naming);
-                    let was = v.sync.branches.take().map(|mut open| std::mem::replace(&mut open.known, Listed::new(vec![], vec![], None)));
-                    known.at = known.go_on_from(was);
-                    let taken: Vec<Removed> = v.sync.removed.iter().cloned().chain(v.gone(cx)).collect();
-                    known.say_gone(&taken);
-                    for one in &mut known.all {
-                        if let Some(asks) = &mut one.two.asks {
-                            v.sync.chosen.restore(Some(&one.branch.id), asks);
-                            one.two.afresh();
-                        }
-                    }
-                    let (at, beside) = (known.at, known.beside);
-                    v.sync.branches = Some(Branches { known, versions, stop: Arc::default() });
-                    v.name_asks(cx);
-                    v.show_branches();
-                    if beside {
-                        v.draw_compared(Place::Branch(at), cx);
-                    }
-                    v.draw_small(0, cx);
-                    v.name_people(cx);
-                    v.read_removed(cx);
-                }
-                Ok(_) => {}
-                Err(why) => v.say(why, cx),
+                Ok((all, shared)) => v.branches_listed(all, shared, versions, cx),
+                Err(why) if v.listed().is_some() => v.say(why, cx),
+                Err(_) => v.sync.ahead = None,
             });
-        })
-        .detach();
+        }));
+        true
+    }
+    fn branches_listed(&mut self, all: Vec<Branch>, shared: bool, versions: Versions, cx: &mut Context<Self>) {
+        // The one that opens is named already.
+        if !matches!(self.sync.goes, Some((_, true))) {
+            // Where there is more than one, or others could open them too.
+            let open = all.iter().find(|branch| branch.current).map_or("Main", |branch| &branch.name);
+            self.host.borrow().set_branch((shared || all.len() > 1).then(|| open.into()));
+        }
+        let (now, ratio, gone) = (self.open_now(), self.frame_ratio(), self.gone(cx));
+        let list = self.sync.branches.get_or_insert_with(|| Branches::new(versions.clone()));
+        list.versions = versions;
+        let others = list.known.list(all, shared, now, ratio, list.open);
+        list.known.list_gone(&self.sync.removed, gone, ratio);
+        if !list.wanted() {
+            list.leave_off();
+        }
+        let (open, at) = (list.open, list.known.beside.then_some(list.known.at));
+        if open && others {
+            self.name_asks(cx);
+            self.show_branches();
+            if let Some(at) = at {
+                self.draw_compared(Place::Branch(at), cx);
+            }
+            self.read_removed(cx);
+        }
+        self.find_out(cx);
+    }
+    /// Compares the next one that isn't yet, or draws its small picture, and
+    /// shows it as soon as that is there: one thing at a time, while somebody
+    /// looks or in a quiet moment before that.
+    pub(super) fn find_out(&mut self, cx: &mut Context<Self>) {
+        let ahead = self.sync.ahead.as_ref().filter(|ahead| ahead.is_quiet()).map(|ahead| ahead.stop.clone());
+        let history = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published));
+        let (ratio, stands, now) = (self.frame_ratio(), self.stands(), self.time());
+        let drawn = &self.sync.drawn;
+        let Some(list) = self.sync.branches.as_mut().filter(|list| list.finds.now().is_none() && (list.open || ahead.is_some())) else { return };
+        let (known, newest) = (&list.known, list.newest());
+        // Alone it has nothing to be compared with.
+        let next = known.next().filter(|_| list.open || known.all.len() > 1);
+        if let (Some(n), Some(history)) = (next, history) {
+            let (branch, of) = (known.all[n].branch.clone(), known.of(n).expect("a branch"));
+            let all: Vec<Branch> = known.all.iter().map(|one| one.branch.clone()).collect();
+            // What it opens on is drawn as well, where nobody waits.
+            let draws = ahead.filter(|_| n < FEW && *drawn != newest);
+            let id = branch.id.clone();
+            let (versions, stop) = list.finds.begin(Finding::Compared(id.clone(), of.clone()), &list.versions);
+            let ends = stop.clone();
+            let work = cx.background_spawn(async move {
+                let mut one = compare(&history, &versions, &all, branch, ratio, &|| ends.load(Ordering::Relaxed))?;
+                if let Some(quiet) = draws {
+                    let stop = || quiet.load(Ordering::Relaxed) || ends.load(Ordering::Relaxed);
+                    let _ = versions.frame(&one.stands_for(stands), &stop);
+                    one.two.draw_small(&versions, &stop);
+                    one.two.keep(&versions, now, room(ratio), &stop);
+                }
+                one.small = one.kept(&versions, stands);
+                one.two.stand_in(&versions);
+                Ok(one)
+            });
+            return self.when_found((work, stop), Self::finds_branches, move |v, read, cx| {
+                if let Some(read) = read {
+                    v.branch_compared(&id, of, read, cx);
+                }
+                v.find_out(cx);
+            }, cx);
+        }
+        let undrawn = known.undrawn().filter(|n| list.open || *n < FEW);
+        let Some((n, id)) = undrawn.and_then(|n| Some((n, known.id(n)?.clone()))) else {
+            list.finds.done();
+            if list.open {
+                (0..list.known.len()).for_each(|n| self.draw_compared(Place::Branch(n), cx));
+            } else {
+                // And then the history.
+                self.list_versions(cx);
+            }
+            return;
+        };
+        let want = match n.checked_sub(known.all.len()) {
+            None => Some(known.all[n].stands_for(stands)),
+            Some(n) => known.gone[n].stands_for(stands),
+        };
+        let (versions, stop) = list.finds.begin(Finding::Drawn(id.clone()), &list.versions);
+        let ends = stop.clone();
+        let work = cx.background_spawn(async move { versions.frame(&want?, &|| ends.load(Ordering::Relaxed)).ok() });
+        self.when_found((work, stop), Self::finds_branches, move |v, frame, cx| {
+            if let Some(frame) = frame {
+                v.branch_drawn(&id, frame.map(|frame| Picture(frame.png)));
+            }
+            v.find_out(cx);
+        }, cx);
+    }
+    fn finds_branches(sync: &mut Sync) -> Option<&mut Finds<Finding>> {
+        sync.branches.as_mut().map(|list| &mut list.finds)
+    }
+    fn branch_compared(&mut self, id: &BranchId, of: Of, read: Result<One, String>, cx: &mut Context<Self>) {
+        let Some(list) = &mut self.sync.branches else { return };
+        let Some(n) = list.known.found(id, of, read) else { return };
+        let one = &mut list.known.all[n];
+        if let Some(asks) = &mut one.two.asks {
+            self.sync.chosen.restore(Some(id), asks);
+            one.two.afresh();
+        }
+        let looked = list.open && list.known.beside && list.known.at == n;
+        self.name_asks(cx);
+        self.show_branches();
+        if looked {
+            self.draw_compared(Place::Branch(n), cx);
+        }
+    }
+    fn branch_drawn(&mut self, id: &BranchId, picture: Option<Picture>) {
+        let Some(known) = self.sync.branches.as_mut().map(|list| &mut list.known) else { return };
+        let Some((small, drawn)) = known.place(id).and_then(|n| known.small(n)) else { return };
+        // One that can't be drawn isn't tried again.
+        *drawn = true;
+        if picture.is_some() {
+            *small = picture;
+            self.show_branches();
+        }
     }
     pub(super) fn show_branches(&mut self) {
-        let Some(at) = self.sync.branches.as_ref().map(|open| open.known.at) else { return };
+        let Some(at) = self.listed().filter(|open| !open.all.is_empty()).map(|open| open.at) else { return };
         if self.held(Place::Branch(at)) {
             return;
         }
-        let Some(open) = &mut self.sync.branches else { return };
-        if let Some(two) = open.known.two_mut(at) {
+        let Some(open) = self.listed() else { return };
+        if let Some(two) = open.two_mut(at) {
             two.follow();
         }
+        let Some(open) = &self.sync.branches else { return };
         let spec = spec(&open.known, &self.sync.people, &self.host.borrow().tokens);
         self.host.borrow_mut().show_versions(spec);
     }
     /// Asks the cloud which can be brought back. They are known before the list
-    /// opens, so nothing moves in it; what is new comes in with its picture.
+    /// opens, so nothing moves in it.
     pub(super) fn read_removed(&mut self, cx: &mut Context<Self>) {
-        let (Some(here), Some(versions)) = (self.sharing(cx), self.versions()) else { return };
-        let stop = self.sync.branches.as_ref().map(|open| open.stop.clone()).unwrap_or_default();
-        let (ratio, stands, ends) = (self.frame_ratio(), self.stands(), stop.clone());
+        let Some(here) = self.sharing(cx) else { return };
         let name = self.sharing_name();
-        let work = cx.background_spawn(async move {
-            let Ok(removed) = here.shared(pm_compat_runner::shared_mac::By::Person, |shared| shared.removed_branches()) else { return None };
-            let mut gone: Vec<Gone> = removed.iter().cloned().map(|branch| Gone::new(branch, ratio)).collect();
-            for gone in gone.iter_mut().take(FEW) {
-                let frame = gone.stands_for(stands).and_then(|want| versions.frame(&want, &|| ends.load(Ordering::Relaxed)).ok());
-                gone.small = frame.map(|frame| Picture(frame.png));
-            }
-            Some((removed, gone))
-        });
+        let work = cx.background_spawn(async move { here.shared(pm_compat_runner::shared_mac::By::Person, |shared| shared.removed_branches()) });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             // Without the cloud the others are all there is to show.
-            let Some((removed, gone)) = work.await else { return };
+            let Ok(removed) = work.await else { return };
             let _ = this.update(cx, |v, cx| {
                 if v.sharing_name() != name {
                     return;
                 }
                 v.sync.removed = removed;
-                let Some(open) = v.sync.branches.as_mut().filter(|_| !stop.load(Ordering::Relaxed)) else { return };
-                let mut gone = gone;
-                gone.retain(|gone| open.known.lacks(&gone.branch));
-                open.known.say_gone(&v.sync.removed);
-                let ids = |gone: &[Gone]| gone.iter().map(|gone| gone.branch.id.clone()).collect::<Vec<_>>();
-                if ids(&open.known.gone) == ids(&gone) {
-                    return v.show_branches();
-                }
-                let known = &mut open.known;
-                let picked = known.picked_gone().map(|gone| gone.branch.id.clone());
-                known.gone = gone;
-                if picked.is_some() {
-                    match known.gone.iter().position(|gone| Some(&gone.branch.id) == picked.as_ref()) {
-                        Some(n) => known.at = known.all.len() + n,
-                        None => known.pick(known.all.iter().position(|one| one.branch.current).unwrap_or(0)),
-                    }
-                }
-                let first = open.known.all.len();
+                let (gone, ratio) = (v.gone(cx), v.frame_ratio());
+                let Some(list) = &mut v.sync.branches else { return };
+                list.known.list_gone(&v.sync.removed, gone, ratio);
                 v.show_branches();
-                v.draw_small(first, cx);
-            });
-        })
-        .detach();
-    }
-    /// Every branch's own small picture from the `first` on, one after another,
-    /// and then what each opens on.
-    fn draw_small(&mut self, first: usize, cx: &mut Context<Self>) {
-        let stands = self.stands();
-        let Some(open) = &self.sync.branches else { return };
-        let (versions, stop) = (open.versions.clone(), open.stop.clone());
-        let there = open.known.all.iter().map(|one| Some(one.stands_for(stands)));
-        let gone = open.known.gone.iter().map(|gone| gone.stands_for(stands));
-        let wants: Vec<Option<Want>> = there.chain(gone).collect();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let mut wants: Vec<_> = wants.into_iter().enumerate().skip(first).filter_map(|(n, want)| Some((n, want?))).collect();
-            while !wants.is_empty() {
-                // What is looked at comes before the others.
-                let Ok(at) = this.update(cx, |v, _| v.sync.branches.as_ref().map(|open| open.known.at)) else { return };
-                let next = wants.iter().position(|(n, _)| Some(*n) == at).unwrap_or(0);
-                let (n, want) = wants.remove(next);
-                let (versions, ends) = (versions.clone(), stop.clone());
-                let drawn = cx.background_spawn(async move { versions.frame(&want, &|| ends.load(Ordering::Relaxed)) }).await;
-                let shown = this.update(cx, |v, _| {
-                    let Some(open) = v.sync.branches.as_mut().filter(|_| !stop.load(Ordering::Relaxed)) else { return false };
-                    if let (Ok(frame), Some(small)) = (drawn, open.known.small(n)) {
-                        *small = Some(Picture(frame.png));
-                        v.show_branches();
-                    }
-                    true
-                });
-                if !matches!(shown, Ok(true)) {
-                    return;
-                }
-            }
-            let _ = this.update(cx, |v, cx| {
-                let all = v.sync.branches.as_ref().filter(|_| !stop.load(Ordering::Relaxed)).map_or(0, |open| open.known.len());
-                (first..all).for_each(|n| v.draw_compared(Place::Branch(n), cx));
+                v.find_out(cx);
             });
         })
         .detach();
@@ -820,7 +988,7 @@ impl Controller {
         self.show_history();
     }
     fn branch_menu(&self) {
-        let Some(open) = self.sync.branches.as_ref().map(|open| &open.known) else { return };
+        let Some(open) = self.sync.branches.as_ref().filter(|open| open.open).map(|open| &open.known) else { return };
         let Some(one) = open.picked() else {
             if open.picked_gone().is_some() {
                 self.menu_here(&[MenuEntry::item("Bring Back", "branch.back")]);
@@ -915,17 +1083,19 @@ pub(super) mod tests {
                 two.read([Some(State::Open), None], (0..changes).map(|n| Item::new(change(n), vec![], true)).collect());
                 two
             },
-            against: None,
+            of: Some(Of { open: (0, 0), here: None, heads: [None; 2] }),
+            against: false,
             seen: None,
             new: changes,
             by: vec![by.into()],
             small: None,
+            drawn: false,
             only_here: false,
             gone: None,
         }
     }
     fn listed(at: usize, all: Vec<One>) -> Listed {
-        let mut open = Listed::new(all, vec![], None);
+        let mut open = Listed { all, ..Listed::default() };
         open.pick(at);
         open
     }
@@ -951,7 +1121,7 @@ pub(super) mod tests {
         let mut all = vec![one("Main", "Robin", false, 0), one("Red Titles", "Ana", true, 3), one("Blue", "Kit", false, 1)];
         all[2].branch.id = BranchId::new("0f7f4c6e-3b0e-4c56-a1f2-6d2f0f0a9b11").unwrap();
         for other in [0, 2] {
-            all[other].against = Some("Red Titles".into());
+            all[other].against = true;
         }
         let mut open = listed(0, all);
         let captions = |said: &Spec| said.sides.iter().map(|side| side.caption.clone()).collect::<Vec<_>>();
@@ -1001,7 +1171,10 @@ pub(super) mod tests {
         };
         let theirs = made(&[from]);
         history.make_branch("Short", theirs).unwrap();
-        let new = || read(history, history.branches().unwrap(), &versions, 1.).unwrap().iter().map(|one| one.new).collect::<Vec<_>>();
+        let new = || {
+            let all = history.branches().unwrap();
+            all.iter().map(|one| compare(history, &versions, &all, one.clone(), 1., &|| false).unwrap().new).collect::<Vec<_>>()
+        };
         assert_eq!(new(), [0, 1]);
         // Merged, and undone since: the project says nothing of the merge.
         let merged = made(&[from, theirs]);
@@ -1009,6 +1182,120 @@ pub(super) mod tests {
         history.finish(&mut InPlace(dir.path().join("Titles.pmv"))).unwrap();
         assert_eq!(history.head().unwrap(), Some(merged));
         assert_eq!(new(), [0, 1]);
+        actor.shutdown();
+    }
+    const RED: &str = "7a37bb09-0bbb-404a-ae16-8883a046ebb5";
+    const BLUE: &str = "0f7f4c6e-3b0e-4c56-a1f2-6d2f0f0a9b11";
+    /// A branch as it is listed, its newest version the `n`th.
+    fn branch(id: &str, name: &str, current: bool, n: u8) -> Branch {
+        let mut branch = one(name, "Ana", current, 0).branch;
+        branch.id = BranchId::new(id).unwrap();
+        branch.newest.id = ObjectId::from_hex(format!("{n:040x}").as_bytes()).unwrap();
+        branch
+    }
+    fn three() -> Vec<Branch> {
+        vec![branch("main", "Main", true, 1), branch(RED, "Red Titles", false, 2), branch(BLUE, "Blue", false, 3)]
+    }
+    fn names(open: &Listed) -> Vec<&str> {
+        open.all.iter().map(|one| one.branch.name.as_str()).collect()
+    }
+    /// What a comparison of the `n`th says, and which it was of.
+    fn compared(open: &Listed, n: usize, new: usize) -> (BranchId, Of, Result<One, String>) {
+        let one = &open.all[n];
+        let mut read = self::one(&one.branch.name, "Ana", false, new);
+        read.by = vec!["Kit".into()];
+        (one.branch.id.clone(), open.of(n).unwrap(), Ok(read))
+    }
+    #[test]
+    fn the_list_is_there_before_any_comparison_and_nothing_merges_until_then() {
+        let mut open = Listed::default();
+        open.list(three(), false, (1, 1), 1., true);
+        let list = said(&open);
+        let rows: Vec<_> = list.entries.iter().map(|entry| (&*entry.name, &*entry.aside, entry.about.starts_with("Ana · "))).collect();
+        assert_eq!(rows, [("Main", "", true), ("Red Titles", "", true), ("Blue", "", true)]);
+        // Its page comes up at once, and only opens it.
+        open.pick(1);
+        open.all[1].two.at_once();
+        let page = said(&open);
+        assert_eq!((page.title.as_str(), page.button.as_deref(), page.waits), ("Red Titles", Some("Open"), Waits::Other));
+        assert_eq!((page.other.as_deref(), page.choices, open.all[1].new), (Some("Merge into Main"), false, 0));
+        assert!(page.note.starts_with("Ana · "), "nothing is said of what Main has");
+        let (id, of, read) = compared(&open, 1, 3);
+        assert_eq!(open.found(&id, of, read), Some(1));
+        let page = said(&open);
+        assert_eq!((page.waits, page.entries[1].aside.as_str()), (Waits::No, "3 changes"));
+        // There is nothing to merge after all.
+        let (id, of, read) = compared(&open, 1, 0);
+        open.found(&id, of, read);
+        assert_eq!((said(&open).other, said(&open).note.as_str()), (None, "Main has all of it"));
+    }
+    #[test]
+    fn what_is_found_out_goes_to_its_branch_wherever_that_is_by_then() {
+        let mut open = Listed::default();
+        open.list(three(), false, (1, 1), 1., true);
+        open.pick(2);
+        let (red, blue) = (compared(&open, 1, 3), compared(&open, 2, 1));
+        // Renamed, and there is another one: those that show stay where they are.
+        let mut all = three();
+        all[2].name = "Night".into();
+        all.insert(1, branch("11111111-0bbb-404a-ae16-8883a046ebb5", "Short", false, 4));
+        assert!(open.list(all.clone(), false, (1, 1), 1., true));
+        assert_eq!((names(&open), open.at, open.beside), (vec!["Main", "Red Titles", "Night", "Short"], 2, true));
+        assert_eq!(open.found(&blue.0, blue.1, blue.2), Some(2));
+        assert_eq!((names(&open)[2], open.all[2].new), ("Night", 1), "its new name stays");
+        assert_eq!(open.next(), Some(1));
+        // One goes away while it is compared, another one gets a new version.
+        let short = compared(&open, 3, 7);
+        all.remove(1);
+        all[1].newest.id = branch(RED, "", false, 9).newest.id;
+        open.list(all.clone(), false, (1, 1), 1., true);
+        assert_eq!(open.found(&short.0, short.1, short.2), None);
+        assert_eq!(open.found(&red.0, red.1.clone(), red.2), None, "that was of the version before");
+        assert_eq!((open.all[1].new, open.next()), (0, Some(1)));
+        // Opened again they stand in their own order; what is known stays.
+        all.swap(1, 2);
+        assert!(open.list(all, false, (1, 1), 1., false));
+        assert_eq!((names(&open), open.all[1].new, open.at), (vec!["Main", "Night", "Red Titles"], 1, 1));
+    }
+    #[test]
+    fn what_is_looked_at_is_compared_first_and_an_edit_has_it_compared_again() {
+        let mut open = Listed::default();
+        let mut all = three();
+        (all[0].current, all[2].current) = (false, true);
+        open.list(all.clone(), false, (1, 1), 1., true);
+        assert_eq!(open.next(), Some(2), "the open one");
+        open.pick(1);
+        let mut order = vec![];
+        while let Some(n) = open.next() {
+            order.push(n);
+            let (id, of, read) = compared(&open, n, 1);
+            open.found(&id, of, read);
+        }
+        assert_eq!(order, [1, 2, 0]);
+        // A save alone changes nothing of it.
+        all[2].newest.id = branch(BLUE, "", true, 8).newest.id;
+        open.list(all.clone(), false, (1, 1), 1., false);
+        assert_eq!(open.next(), None);
+        open.list(all, false, (1, 2), 1., false);
+        assert!(open.all.iter().all(|one| one.of.is_none() && one.new == 0));
+    }
+    #[test]
+    fn closing_it_ends_what_is_read_and_keeps_what_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, versions) = crate::versions::tests::opened(dir.path(), &crate::versions::tests::titles("Hello"));
+        let mut list = Branches::new(versions.clone());
+        list.open = true;
+        list.known.list(three(), false, (1, 1), 1., true);
+        let (id, of, read) = compared(&list.known, 2, 4);
+        list.known.found(&id, of, read);
+        list.known.pick(1);
+        let (id, of, _) = compared(&list.known, 1, 0);
+        let (_, stop) = list.finds.begin(Finding::Compared(id, of), &versions);
+        assert!(list.wanted() && !stop.load(Ordering::Relaxed));
+        list.put_by();
+        assert!(stop.load(Ordering::Relaxed));
+        assert_eq!((list.is_open(), list.known.beside, list.known.at, list.known.all[2].new), (false, false, 0, 4));
+        assert!(said(&list.known).title.is_empty(), "it opens on the list");
         actor.shutdown();
     }
     #[test]

@@ -64,7 +64,7 @@ pub struct Sync {
     pub(super) panel: Option<super::changes_panel::Panel>,
     /// Waits for a quiet moment to have that ready.
     pub(super) warming: Option<gpui::Task<()>>,
-    /// What the branches and the history open with, being drawn before that.
+    /// What the branches and the history open with, being found out before that.
     pub(super) ahead: Option<super::ahead::Ahead>,
     /// The versions that was done for.
     pub(super) drawn: Vec<pm_project_history::ObjectId>,
@@ -74,7 +74,9 @@ pub struct Sync {
     pub(super) goes: Option<(String, bool)>,
     /// The version that is being restored, and the project before.
     pub(super) restores: Option<(String, std::sync::Arc<pm_kernel::Published>)>,
-    /// The open list of branches.
+    /// Reads which branches there are.
+    pub(super) listing: Option<gpui::Task<()>>,
+    /// The list of branches, open or not.
     pub(super) branches: Option<super::branches::Branches>,
     /// The open history.
     pub(super) history: Option<super::history_panel::History>,
@@ -518,9 +520,6 @@ impl Controller {
         self.show_sync(cx);
         self.warm_changes(cx);
         self.show_branch(cx);
-        if self.sync.branches.is_some() {
-            self.read_branches(cx);
-        }
         self.show_footage(cx);
         self.tell_payer(cx);
         if self.sharing_status(cx).is_none_or(|s| s.running.is_none()) {

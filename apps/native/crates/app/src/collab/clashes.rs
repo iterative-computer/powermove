@@ -161,6 +161,8 @@ pub(super) struct Two {
     pub base: Option<ObjectId>,
     pub ours: (State, ObjectId),
     pub theirs: (State, ObjectId),
+    /// What ours alone has is asked for too.
+    pub own: bool,
 }
 /// What they come to.
 pub(super) struct Together {
@@ -182,9 +184,15 @@ pub(super) fn together(versions: &Versions, history: &ProjectHistory, two: Two, 
     let merged = |choices: &BTreeMap<String, Choice>| {
         project_merge::merge(&three[0], &three[1], &three[2], choices).map_err(|e| e.to_string())
     };
+    // Without a clash there is but one way to bring them together.
+    let mut only = None;
     let conflicts = match asked {
         Some(asked) => asked,
-        None => Conflicts { project: merged(&BTreeMap::new())?.conflicts, ..Conflicts::default() },
+        None => {
+            let merged = merged(&BTreeMap::new())?;
+            only = merged.conflicts.is_empty().then_some(merged.files);
+            Conflicts { project: merged.conflicts, ..Conflicts::default() }
+        }
     };
     let clashes = asking::clashes(&conflicts);
     let ids: Vec<Vec<String>> = clashes.iter().map(project_ids).collect();
@@ -197,19 +205,19 @@ pub(super) fn together(versions: &Versions, history: &ProjectHistory, two: Two, 
     let authors = ids.iter().map(author).collect();
     let all = |choice: &Choice| -> Result<State, String> {
         let choices = conflicts.project.iter().map(|one| (one.id.clone(), choice.clone())).collect();
-        let mut files = merged(&choices)?.files;
+        let mut files = only.clone().map_or_else(|| Ok(merged(&choices)?.files), Ok::<_, String>)?;
         let [base, ours, theirs] = three.each_ref().map(|files| &**files);
         // What comes in is the other side's.
         let sides = if *choice == Choice::Ours { [base, ours, theirs] } else { [base, theirs, ours] };
         files.extend(lists_together(sides).map_err(|e| e.to_string())?);
         Ok(State::Files(Arc::new(files)))
     };
-    let (with_ours, with_theirs) = (all(&Choice::Ours)?, all(&Choice::Theirs)?);
+    let with_ours = all(&Choice::Ours)?;
     let of = [two.ours.0, two.theirs.0];
     Ok(Together {
         asked: shown(versions, &three, &clashes, &ids)?,
         theirs: versions.changes(&of[0], &with_ours)?,
-        ours: versions.changes(&of[1], &with_theirs)?,
+        ours: if two.own { versions.changes(&of[1], &all(&Choice::Theirs)?)? } else { vec![] },
         states: [Some(of[0].clone()), Some(with_ours)],
         own: [Some(base), Some(of[0].clone())],
         asks: Asks::new(clashes, authors),
@@ -331,7 +339,7 @@ pub(super) mod tests {
         };
         let base = serde_json::json!({"base": null});
         let come = |ours: State, theirs: State| {
-            let come = together(&versions, versions.history(), Two { base: Some(head), ours: (ours, head), theirs: (theirs, head) }, None).unwrap();
+            let come = together(&versions, versions.history(), Two { base: Some(head), ours: (ours, head), theirs: (theirs, head), own: true }, None).unwrap();
             [come.theirs, come.ours].map(|changes| changes.into_iter().map(|change| change.line).collect::<Vec<_>>())
         };
         assert_eq!(come(State::Version(head), holds(2, base.clone())), [vec!["Deep Glow added".to_owned()], vec![]]);

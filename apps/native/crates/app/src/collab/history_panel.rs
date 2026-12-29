@@ -2,10 +2,15 @@
 //! picture, and the picked one against what it was made from. Going back is a
 //! press after looking, and an edit like any other. What is read here, and
 //! what going back does, is [`super::history`]'s.
+//!
+//! A version stays what it is, so what was found out of one stays too: the
+//! list opens with that, and the rest comes into it one after another.
 use super::{
-    compared::{Compared, Item, Place, Room, best_seen, small, sorted},
+    compared::{Compared, Item, Place, best_seen, small, sorted},
+    finds::Finds,
     history::{self, Loaded},
     history_sheet::when,
+    sync::Sync,
 };
 use crate::{
     session::Controller,
@@ -18,15 +23,9 @@ use pm_project_history::{ObjectId, ProjectHistory};
 use pm_shell::{
     MenuEntry,
     avatar::{Avatar, Person},
-    versions::{Entry, Kind, Picture, Spec},
+    versions::{Entry, Kind, Picture, Spec, room},
 };
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 /// How many versions are read at first, and again once the last are looked at.
 const PAGE: usize = 240;
@@ -49,11 +48,42 @@ struct One {
     name: Option<String>,
     /// What the project is now.
     now: bool,
+    /// What was made from the other, once that is read.
     two: Compared,
-    reading: bool,
+    /// Where what it changed is seen best.
+    seen: Option<(String, f64)>,
     small: Option<Picture>,
+    /// That is drawn.
+    drawn: bool,
 }
+/// Which version, and what it is compared with.
+type Of = (ObjectId, Option<ObjectId>);
 impl One {
+    /// Nothing is known of it yet.
+    fn new((id, base): Of, ratio: f64) -> Self {
+        let (time, by, what) = (0, String::new(), String::new());
+        Self { id, base, time, by, what, touched: None, name: None, now: false, two: Compared::new(ratio), seen: None, small: None, drawn: false }
+    }
+    fn of(&self) -> Of {
+        (self.id, self.base)
+    }
+    fn is_read(&self) -> bool {
+        self.two.items.is_some()
+    }
+    /// Its small picture: of what it changed, where that is seen best.
+    fn stands_for(&self, stands: f64) -> Want {
+        small(State::Version(self.id), self.seen.clone(), stands)
+    }
+    /// Reads what it changed.
+    fn read(&mut self, versions: &Versions) {
+        let [was, is] = [self.base, Some(self.id)].map(|id| id.map(State::Version));
+        let changes = was.as_ref().zip(is.as_ref()).and_then(|(was, is)| versions.changes(was, is).ok()).unwrap_or_default();
+        let items = sorted(changes.into_iter().map(|change| Item::new(change, vec![], true)).collect());
+        (self.touched, self.seen) = (Some(touched(&items)), best_seen(&items));
+        self.two.read([was, is], items);
+        // Its page opens on all of it, as the list has it.
+        self.two.open_whole();
+    }
     /// Its name, or else what was done, or what it changed.
     fn called(&self) -> String {
         let done = Some(&self.what).filter(|what| !what.is_empty() && !self.pulled());
@@ -90,9 +120,57 @@ struct Listed {
     /// One is picked, and shows instead of the list.
     picked: bool,
 }
-/// The open history.
+impl Listed {
+    fn place(&self, of: Of) -> Option<usize> {
+        self.all.iter().position(|one| one.of() == of)
+    }
+    /// Has it list `all`, with what is known of those it had, and the same one
+    /// picked.
+    fn list(&mut self, all: Vec<One>) {
+        let before: Vec<Of> = self.all.iter().map(One::of).collect();
+        let mut was: BTreeMap<Of, One> = std::mem::take(&mut self.all).into_iter().map(|one| (one.of(), one)).collect();
+        self.all = all.into_iter().map(|one| match was.remove(&one.of()).filter(|old| old.two.ratio == one.two.ratio || old.is_read()) {
+            Some(old) => One { name: one.name, now: one.now, ..old },
+            None => one,
+        }).collect();
+        let at = before.get(self.at).and_then(|of| self.all.iter().position(|one| one.id == of.0));
+        self.picked &= at.is_some();
+        self.at = at.unwrap_or(0);
+        // What is still drawn is for the one that stood there.
+        if !self.all.iter().map(One::of).take(before.len()).eq(before) {
+            self.all.iter_mut().for_each(|one| one.two.leave_off());
+        }
+    }
+    /// The one that is looked at and those next to it, which may be next.
+    fn near(&self) -> impl Iterator<Item = usize> + use<> {
+        let len = self.all.len();
+        [Some(self.at), Some(self.at + 1), self.at.checked_sub(1), Some(self.at + 2)].into_iter().flatten().filter(move |n| *n < len)
+    }
+    /// Which one to read next, or else to draw: those near the one that is
+    /// looked at, what shows of the list, and then down from there while
+    /// somebody `looks`.
+    fn next(&self, looks: bool) -> Option<Finding> {
+        let (all, first) = (&self.all, SHOWN.min(self.all.len()));
+        let read = self.near().chain(0..first).find(|n| !all[*n].is_read());
+        let rest = || (0..if looks { all.len() } else { first }).find(|n| !all[*n].is_read() || !all[*n].drawn);
+        read.or_else(rest).map(|n| if all[n].is_read() { Finding::Drawn(all[n].of()) } else { Finding::Read(all[n].of()) })
+    }
+}
+/// What there is to find out next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Finding {
+    /// What a version changed.
+    Read(Of),
+    /// Its small picture.
+    Drawn(Of),
+}
+/// The history, kept once it is closed.
 pub struct History {
     known: Listed,
+    /// Somebody looks at it.
+    open: bool,
+    /// Those are the versions there are.
+    holds: bool,
     /// The picked one's name is being written.
     naming: bool,
     limit: usize,
@@ -100,16 +178,49 @@ pub struct History {
     older: bool,
     /// The project uses extensions whose own versions can be gone back to.
     extensions: bool,
+    /// Saves don't become versions just now.
+    stuck: bool,
     versions: Versions,
-    /// Ends what is still read and drawn for it.
-    stop: Arc<AtomicBool>,
-}
-impl Drop for History {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
+    finds: Finds<Finding>,
+    /// Reads which there are.
+    listing: Option<gpui::Task<()>>,
 }
 impl History {
+    fn new(versions: Versions) -> Self {
+        Self {
+            known: Listed::default(),
+            open: false,
+            holds: false,
+            naming: false,
+            limit: PAGE,
+            older: false,
+            extensions: false,
+            stuck: false,
+            versions,
+            finds: Finds::default(),
+            listing: None,
+        }
+    }
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+    /// Nobody needs what is found out just now.
+    pub(super) fn leave_off(&self) {
+        self.finds.leave_off();
+    }
+    /// Nobody looks at it any more: nothing goes on for it, and it is as it
+    /// opens. The pictures further down are drawn again if they are looked at.
+    fn put_by(&mut self) {
+        (self.open, self.naming) = (false, false);
+        self.leave_off();
+        (self.known.at, self.known.picked) = (0, false);
+        for (n, one) in self.known.all.iter_mut().enumerate() {
+            one.two.put_by();
+            if n >= SHOWN {
+                (one.small, one.drawn) = (None, false);
+            }
+        }
+    }
     pub(super) fn compared(&mut self, n: usize) -> Option<(&mut Compared, Option<Versions>, bool)> {
         let picked = self.known.picked && self.known.at == n;
         Some((&mut self.known.all.get_mut(n)?.two, Some(self.versions.clone()), picked))
@@ -121,39 +232,22 @@ impl History {
 fn read(history: &ProjectHistory, limit: usize, behind: bool, ratio: f64) -> Result<(Vec<One>, bool), String> {
     let said = |e: pm_project_history::Error| e.to_string();
     let sessions = history.sessions(limit).map_err(said)?;
-    let names: BTreeMap<ObjectId, String> =
-        history.entries(limit * 2).map_err(said)?.into_iter().filter_map(|entry| Some((entry.version.id, entry.name?))).collect();
+    let names = history.names().map_err(said)?;
     let older = sessions.iter().map(|session| session.versions.len()).sum::<usize>() >= limit;
     let one = |(n, session): (usize, &pm_project_history::Session)| {
         let (newest, oldest) = (session.newest(), &session.versions[session.versions.len() - 1]);
         One {
-            id: newest.id,
-            base: oldest.parent,
             time: newest.time,
             by: pm_project_history::person(&newest.author).to_owned(),
             what: history::what(&newest.message),
-            touched: None,
             name: session.versions.iter().find_map(|version| names.get(&version.id)).cloned(),
             now: n == 0 && !behind,
-            two: Compared::new(ratio),
-            reading: false,
-            small: None,
+            ..One::new((newest.id, oldest.parent), ratio)
         }
     };
     Ok((sessions.iter().enumerate().map(one).collect(), older))
 }
 
-/// What `of` changed, what is seen best first.
-fn changed(versions: &Versions, id: ObjectId, base: Option<ObjectId>) -> Vec<Item> {
-    let changes = base.and_then(|base| versions.changes(&State::Version(base), &State::Version(id)).ok()).unwrap_or_default();
-    sorted(changes.into_iter().map(|change| Item::new(change, vec![], true)).collect())
-}
-/// What a version is known by in the list: its small picture, of what it
-/// changed where that is seen best, and the names of that.
-fn stands_for(versions: &Versions, id: ObjectId, base: Option<ObjectId>, stands: f64) -> (Want, String) {
-    let items = changed(versions, id, base);
-    (small(State::Version(id), best_seen(&items), stands), touched(&items))
-}
 /// "Title", "Title and Subtitle", "Low Angle and 3 others"; nothing for
 /// nothing. A clip goes without its file's ending: there is one line for it.
 fn touched(items: &[Item]) -> String {
@@ -175,31 +269,6 @@ fn touched(items: &[Item]) -> String {
         all => pm_shell::avatar::names(all.iter().map(String::as_str)),
     }
 }
-/// What a version's page shows of it: it opens on all of it, as the list has it.
-fn compared(of: [Option<State>; 2], items: Vec<Item>, ratio: f64) -> Compared {
-    let mut two = Compared::new(ratio);
-    two.read(of, items);
-    two.open_whole();
-    two
-}
-/// Draws the list, and what the newest of it open on in `room`.
-pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f64, [now, stands]: [f64; 2], room: Room, stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
-    let (all, _) = read(history, SHOWN * 2, false, ratio)?;
-    for (n, one) in all.into_iter().take(SHOWN).enumerate() {
-        let items = changed(versions, one.id, one.base);
-        let _ = versions.frame(&small(State::Version(one.id), best_seen(&items), stands), stop);
-        let two = compared([one.base.map(State::Version), Some(State::Version(one.id))], items, ratio);
-        two.draw_small(versions, stop);
-        if n < 2 {
-            two.keep(versions, now, room, stop);
-        }
-        if stop() {
-            break;
-        }
-    }
-    Ok(())
-}
-
 /// All of the project goes back, not the change that is looked at.
 const RESTORE: &str = "Restore This Version";
 fn said(parts: [&str; 2]) -> String {
@@ -250,102 +319,170 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, more: Option<String>, 
 impl Controller {
     /// File ▸ Project History….
     pub(crate) fn project_history(&mut self, cx: &mut Context<Self>) {
-        let open = self.sync.history.is_some();
+        let open = self.sync.history.as_ref().is_some_and(History::is_open);
         self.host.borrow_mut().close_versions();
         if open {
-            return;
+            return self.leave_history(cx);
         }
-        self.sync.ahead = None;
-        self.read_history(PAGE, 0, cx);
-    }
-    fn read_history(&mut self, limit: usize, at: usize, cx: &mut Context<Self>) {
         let Some(published) = self.published.clone() else { return };
         let (history, versions) = (history::of(&self.profile, &published), self.versions());
-        let (extensions, drawn) = (Loaded::new(self, &published), versions.clone());
-        let (ratio, stands) = (self.frame_ratio(), self.stands());
-        let changed = published.dirty;
-        let work = {
-            cx.background_spawn(async move {
-                let (history, versions) = (history.ok_or(history::NO_HISTORY)?, drawn.ok_or(history::NO_HISTORY)?);
-                let stuck = crate::mcp_services::keeper().and_then(|keeper| keeper.trouble(history.id()));
-                let mut read = read(&history, limit, changed || stuck.is_some(), ratio)?;
-                for one in read.0.iter_mut().take(SHOWN) {
-                    let (want, touched) = stands_for(&versions, one.id, one.base, stands);
-                    one.small = versions.kept_frame(&want).map(|frame| Picture(frame.png));
-                    one.touched = Some(touched);
-                }
-                Ok::<_, String>((read, !extensions.read(&history).is_empty(), stuck.map(|why| history::trouble(&why))))
-            })
-        };
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+        let (Some(history), Some(versions)) = (history, versions) else { return self.say(history::NO_HISTORY.into(), cx) };
+        self.sync.ahead = None;
+        let list = self.sync.history.get_or_insert_with(|| History::new(versions));
+        list.open = true;
+        // Where there are others by now it waits for them.
+        let newest = list.known.all.first_mut();
+        list.holds = newest.as_ref().is_some_and(|one| history.head().is_ok_and(|head| head == Some(one.id)));
+        if let Some(newest) = newest {
+            newest.now = !published.dirty && !list.stuck;
+        }
+        self.show_history();
+        self.draw_near(cx);
+        self.list_versions(cx);
+        self.name_people(cx);
+    }
+    /// It isn't looked at any more; what is known of it stays.
+    fn leave_history(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.sync.history {
+            open.put_by();
+        }
+        (self.sync.next, self.sync.held) = (None, None);
+        self.look_ahead(cx);
+    }
+    /// The open history.
+    fn history_open(&mut self) -> Option<&mut History> {
+        self.sync.history.as_mut().filter(|open| open.open && open.holds)
+    }
+    /// Reads which versions there are, and goes on with what isn't known of
+    /// them.
+    pub(super) fn list_versions(&mut self, cx: &mut Context<Self>) {
+        let Some(published) = self.published.clone() else { return };
+        let (Some(history), Some(versions)) = (history::of(&self.profile, &published), self.versions()) else { return };
+        let (extensions, ratio) = (Loaded::new(self, &published), self.frame_ratio());
+        let list = self.sync.history.get_or_insert_with(|| History::new(versions.clone()));
+        list.versions = versions;
+        let limit = list.limit;
+        let work = cx.background_spawn(async move {
+            let stuck = crate::mcp_services::keeper().and_then(|keeper| keeper.trouble(history.id()));
+            let read = read(&history, limit, published.dirty || stuck.is_some(), ratio)?;
+            Ok::<_, String>((read, !extensions.read(&history).is_empty(), stuck.map(|why| history::trouble(&why))))
+        });
+        // One that is still read is of before.
+        list.listing = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let read = work.await;
             let _ = this.update(cx, |v, cx| {
-                let (((all, older), extensions, stuck), versions) = match (read, versions) {
-                    (Ok(read), Some(versions)) if !read.0.0.is_empty() => (read, versions),
-                    (Err(why), _) => return v.say(why, cx),
-                    _ => return v.say(history::NO_HISTORY.into(), cx),
+                let Some(list) = &mut v.sync.history else { return };
+                let ((all, older), extensions, stuck) = match read {
+                    Ok(read) if !read.0.0.is_empty() => read,
+                    read => {
+                        v.known_ahead(cx);
+                        if v.sync.history.as_mut().is_some_and(|list| std::mem::take(&mut list.open)) {
+                            v.host.borrow_mut().close_versions();
+                            v.say(read.err().unwrap_or_else(|| history::NO_HISTORY.into()), cx);
+                        }
+                        return;
+                    }
                 };
-                if let Some(stuck) = stuck {
+                list.known.list(all);
+                (list.older, list.extensions, list.stuck, list.holds) = (older, extensions, stuck.is_some(), true);
+                if let Some(stuck) = stuck.filter(|_| list.open) {
                     v.say(stuck, cx);
                 }
-                let at = at.min(all.len() - 1);
-                // Where one looked at one there are more of them now.
-                let picked = v.sync.history.as_ref().is_some_and(|open| open.known.picked);
-                v.sync.history = Some(History {
-                    known: Listed { all, at, picked },
-                    naming: false,
-                    limit,
-                    older,
-                    extensions,
-                    versions,
-                    stop: Arc::default(),
-                });
-                v.look_at_version(cx);
-                v.draw_history(cx);
-                v.name_people(cx);
+                v.show_history();
+                v.draw_near(cx);
+                v.find_versions(cx);
             });
-        })
-        .detach();
+        }));
     }
-    /// Reads what the picked version changed and the ones next to it, which
-    /// may be picked next.
-    fn look_at_version(&mut self, cx: &mut Context<Self>) {
-        self.show_history();
-        let Some(open) = &mut self.sync.history else { return };
-        let at = open.known.at;
-        for n in [Some(at), Some(at + 1), at.checked_sub(1), Some(at + 2)].into_iter().flatten() {
-            let Some(one) = open.known.all.get_mut(n).filter(|one| !one.reading) else { continue };
-            one.reading = true;
-            let (is, was) = (State::Version(one.id), one.base.map(State::Version));
-            let (versions, stop, ratio) = (open.versions.clone(), open.stop.clone(), one.two.ratio);
-            let work = cx.background_spawn(async move {
-                let changes = was.as_ref().map(|was| versions.changes(was, &is)).transpose();
-                let changes = changes.unwrap_or_default().unwrap_or_default();
-                let mut two = compared([was, Some(is)], changes.into_iter().map(|change| Item::new(change, vec![], true)).collect(), ratio);
-                two.stand_in(&versions);
-                two
-            });
-            cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                let two = work.await;
-                let _ = this.update(cx, |v, cx| {
-                    let Some(open) = v.sync.history.as_mut().filter(|_| !stop.load(Ordering::Relaxed)) else { return };
-                    let picked = open.known.picked && open.known.at == n;
-                    let Some(one) = open.known.all.get_mut(n) else { return };
-                    one.two = two;
-                    one.touched.get_or_insert_with(|| touched(one.two.items()));
-                    if picked {
-                        one.two.at_once();
+    /// Reads what the next version changed that isn't known, or draws its small
+    /// picture: one thing at a time, while somebody looks or in a quiet moment
+    /// before that.
+    fn find_versions(&mut self, cx: &mut Context<Self>) {
+        let ahead = self.sync.ahead.as_ref().filter(|ahead| ahead.is_quiet()).map(|ahead| ahead.stop.clone());
+        let (stands, now) = (self.stands(), self.time());
+        let Some(list) = self.sync.history.as_mut().filter(|list| list.finds.now().is_none() && (list.open || ahead.is_some())) else { return };
+        let Some(next) = list.known.next(list.open) else {
+            list.finds.done();
+            if !list.open {
+                self.known_ahead(cx);
+            }
+            return;
+        };
+        let (Finding::Read(of) | Finding::Drawn(of)) = next;
+        let n = list.known.place(of).expect("a version of the list");
+        let one = &list.known.all[n];
+        let (versions, stop) = list.finds.begin(next, &list.versions);
+        let ends = stop.clone();
+        if let Finding::Drawn(_) = next {
+            let want = one.stands_for(stands);
+            let work = cx.background_spawn(async move { versions.frame(&want, &|| ends.load(Ordering::Relaxed)) });
+            return self.when_found((work, stop), Self::finds_versions, move |v, frame, cx| {
+                if let (Some(frame), Some(one)) = (frame, v.version(of)) {
+                    // One that can't be drawn isn't tried again.
+                    one.drawn = true;
+                    if let Ok(frame) = frame {
+                        one.small = Some(Picture(frame.png));
+                        v.show_history();
                     }
-                    v.show_history();
-                    v.draw_compared(Place::Version(n), cx);
-                });
-            })
-            .detach();
+                }
+                v.find_versions(cx);
+            }, cx);
         }
-        self.draw_compared(Place::Version(at), cx);
+        let mut read = One::new(of, one.two.ratio);
+        let work = cx.background_spawn(async move {
+            read.read(&versions);
+            // What it opens on is drawn as well, where nobody waits.
+            if let Some(quiet) = ahead {
+                let stop = || quiet.load(Ordering::Relaxed) || ends.load(Ordering::Relaxed);
+                let _ = versions.frame(&read.stands_for(stands), &stop);
+                read.two.draw_small(&versions, &stop);
+                if n < 2 {
+                    read.two.keep(&versions, now, room(read.two.ratio), &stop);
+                }
+            }
+            read.small = versions.kept_frame(&read.stands_for(stands)).map(|frame| Picture(frame.png));
+            read.two.stand_in(&versions);
+            read
+        });
+        self.when_found((work, stop), Self::finds_versions, move |v, read, cx| {
+            if let Some(read) = read {
+                v.version_read(read, cx);
+            }
+            v.find_versions(cx);
+        }, cx);
+    }
+    fn finds_versions(sync: &mut Sync) -> Option<&mut Finds<Finding>> {
+        sync.history.as_mut().map(|list| &mut list.finds)
+    }
+    fn version(&mut self, of: Of) -> Option<&mut One> {
+        let known = &mut self.sync.history.as_mut()?.known;
+        known.place(of).map(|n| &mut known.all[n])
+    }
+    fn version_read(&mut self, read: One, cx: &mut Context<Self>) {
+        let of = read.of();
+        let Some(one) = self.version(of) else { return };
+        (one.two, one.touched, one.seen) = (read.two, read.touched, read.seen);
+        one.small = read.small.or(one.small.take());
+        let n = self.sync.history.as_ref().and_then(|list| list.known.place(of));
+        let Some(open) = self.history_open() else { return };
+        let near = open.known.near().find(|at| Some(*at) == n);
+        if open.known.picked && Some(open.known.at) == n {
+            open.known.all[open.known.at].two.at_once();
+        }
+        self.show_history();
+        if let Some(n) = near {
+            self.draw_compared(Place::Version(n), cx);
+        }
+    }
+    /// Draws what the one that is looked at opens on, and those next to it.
+    fn draw_near(&mut self, cx: &mut Context<Self>) {
+        let near = self.history_open().map(|open| open.known.near());
+        for n in near.into_iter().flatten() {
+            self.draw_compared(Place::Version(n), cx);
+        }
     }
     pub(super) fn show_history(&mut self) {
-        let Some(at) = self.sync.history.as_ref().map(|open| open.known.at) else { return };
+        let Some(at) = self.history_open().map(|open| open.known.at) else { return };
         if self.held(Place::Version(at)) {
             return;
         }
@@ -356,43 +493,13 @@ impl Controller {
         spec.naming = open.naming.then_some(at);
         self.host.borrow_mut().show_versions(spec);
     }
-    /// Every version's own small picture, one after another: of what it
-    /// changed, where that is seen best.
-    fn draw_history(&mut self, cx: &mut Context<Self>) {
-        let stands = self.stands();
-        let Some(open) = &self.sync.history else { return };
-        let (versions, stop) = (open.versions.clone(), open.stop.clone());
-        let all: Vec<_> = open.known.all.iter().map(|one| (one.id, one.base)).collect();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            for (n, (id, base)) in all.into_iter().enumerate() {
-                let (versions, ends) = (versions.clone(), stop.clone());
-                let drawn = cx.background_spawn(async move {
-                    let (want, touched) = stands_for(&versions, id, base, stands);
-                    (versions.frame(&want, &|| ends.load(Ordering::Relaxed)), touched)
-                });
-                let (drawn, touched) = drawn.await;
-                let shown = this.update(cx, |v, _| {
-                    let Some(open) = v.sync.history.as_mut().filter(|_| !stop.load(Ordering::Relaxed)) else { return false };
-                    if let Some(one) = open.known.all.get_mut(n) {
-                        one.touched = Some(touched);
-                        if let Ok(frame) = drawn {
-                            one.small = Some(Picture(frame.png));
-                        }
-                        v.show_history();
-                    }
-                    true
-                });
-                if !matches!(shown, Ok(true)) {
-                    return;
-                }
-            }
-        })
-        .detach();
-    }
     /// What was pressed in the panel.
     pub(crate) fn history_panel(&mut self, args: &[serde_json::Value], cx: &mut Context<Self>) {
         let at = args.get(1).and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
-        let Some(open) = &mut self.sync.history else { return };
+        if args.first().is_some_and(|action| action == "closed") {
+            return self.leave_history(cx);
+        }
+        let Some(open) = self.history_open() else { return };
         let picked = open.known.at;
         let (id, called) = (open.known.all[picked].id, open.known.all[picked].restored());
         match args.first().and_then(|action| action.as_str()) {
@@ -406,16 +513,22 @@ impl Controller {
             Some("pick") if at < open.known.all.len() => {
                 open.known.at = at;
                 (open.known.picked, open.naming) = (true, false);
-                let (last, limit) = (at + 1 == open.known.all.len() && open.older, open.limit);
-                // One that isn't read yet comes up once it is.
-                if let Some(one) = open.known.all.get_mut(at).filter(|one| one.two.items.is_some()) {
-                    one.two.afresh();
-                    one.two.at_once();
+                let last = at + 1 == open.known.all.len() && open.older;
+                if last {
+                    open.limit += PAGE;
+                }
+                // It is there at once, and what it changed once that is read,
+                // before any picture of the list.
+                open.known.all[at].two.afresh();
+                open.known.all[at].two.at_once();
+                if matches!((open.finds.now(), open.known.next(true)), (Some(Finding::Drawn(_)), Some(Finding::Read(_)))) {
+                    open.leave_off();
                 }
                 self.sync.next = None;
-                self.look_at_version(cx);
+                self.show_history();
+                self.draw_near(cx);
                 if last {
-                    self.read_history(limit + PAGE, at, cx);
+                    self.list_versions(cx);
                 }
             }
             Some("list") => {
@@ -460,12 +573,11 @@ impl Controller {
                 self.host.borrow_mut().close_versions();
                 self.branch_from(Some(id), cx);
             }
-            Some("closed") => (self.sync.history, self.sync.held) = (None, None),
             _ => {}
         }
     }
-    fn version_menu(&self) {
-        let Some(one) = self.sync.history.as_ref().map(|open| &open.known.all[open.known.at]) else { return };
+    fn version_menu(&mut self) {
+        let Some(one) = self.history_open().map(|open| &open.known.all[open.known.at]) else { return };
         let mut rows = vec![];
         if !one.now {
             rows.push(MenuEntry::item(RESTORE, "version.go"));
@@ -499,9 +611,54 @@ mod tests {
             name: None,
             now: false,
             two,
-            reading: true,
+            seen: None,
             small: None,
+            drawn: true,
         }
+    }
+    /// A version nothing is known of yet, over the one before it.
+    fn unread(n: u8) -> One {
+        let id = |n: u8| ObjectId::from_hex(format!("{n:040x}").as_bytes()).unwrap();
+        One::new((id(n), Some(id(n - 1))), 1.)
+    }
+    fn read(one: &mut One) {
+        one.two.read([None, Some(State::Version(one.id))], vec![]);
+        one.touched = Some("Title".into());
+    }
+    #[test]
+    fn what_is_known_of_a_version_stays_with_it_when_there_are_more() {
+        let mut open = Listed::default();
+        open.list(vec![unread(5), unread(4), unread(3)]);
+        assert_eq!((open.at, open.all[0].called()), (0, String::new()), "it is listed before it is read");
+        open.all.iter_mut().for_each(read);
+        (open.at, open.picked) = (1, true);
+        // Saved twice since, and read further down.
+        open.list([7, 6, 5, 4, 3, 2].map(unread).into());
+        assert_eq!((open.at, open.picked), (3, true), "the same one is looked at");
+        let known: Vec<bool> = open.all.iter().map(One::is_read).collect();
+        assert_eq!(known, [false, false, true, true, true, false]);
+        open.list([7, 6].map(unread).into());
+        assert_eq!((open.at, open.picked), (0, false), "it is gone");
+    }
+    #[test]
+    fn what_is_looked_at_is_read_first_and_no_more_than_shows_before_that() {
+        let mut open = Listed::default();
+        open.list((1..=40).rev().map(unread).collect());
+        let at = |open: &Listed, looks| open.next(looks).map(|next| match next {
+            Finding::Read(of) => (open.place(of).unwrap(), "read"),
+            Finding::Drawn(of) => (open.place(of).unwrap(), "drawn"),
+        });
+        (open.at, open.picked) = (20, true);
+        assert_eq!(at(&open, true), Some((20, "read")));
+        for n in [20, 21, 19, 22] {
+            assert_eq!(at(&open, true), Some((n, "read")));
+            read(&mut open.all[n]);
+        }
+        assert_eq!(at(&open, true), Some((0, "read")));
+        open.all[..SHOWN].iter_mut().for_each(read);
+        assert_eq!(at(&open, true), Some((0, "drawn")));
+        open.all[..SHOWN].iter_mut().for_each(|one| one.drawn = true);
+        assert_eq!((at(&open, false), at(&open, true)), (None, Some((SHOWN, "read"))));
     }
     #[test]
     fn versions_stand_under_their_day_and_the_newest_cant_be_gone_back_to() {

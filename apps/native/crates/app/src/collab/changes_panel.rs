@@ -451,7 +451,7 @@ fn read(
             let pulls = history.pulls().map_err(said)?;
             if let Some(first) = undone(&pulls, held).first() {
                 let base = history.merge_base(first.from, newest).map_err(said)?;
-                let two = Two { base, ours: (open, first.from), theirs: (State::Version(newest), newest) };
+                let two = Two { base, ours: (open, first.from), theirs: (State::Version(newest), newest), own: true };
                 let mut come = both(versions, history, two, None, whose)?;
                 come.items.retain(|item| !item.mine);
                 return Ok(come);
@@ -466,7 +466,7 @@ fn read(
             let newest = newest()?;
             let head = history.head().map_err(said)?.ok_or("This project has no version yet.")?;
             let base = history.merge_base(head, newest).map_err(said)?.ok_or("The two versions have nothing in common.")?;
-            let two = Two { base: Some(base), ours: (open, head), theirs: (State::Version(newest), newest) };
+            let two = Two { base: Some(base), ours: (open, head), theirs: (State::Version(newest), newest), own: true };
             both(versions, history, two, None, whose)?
         }
         Way::Merge => return Err("There is no merge to look at.".into()),
@@ -908,7 +908,7 @@ impl Controller {
         let (conflicts, merge) = (conflicts.clone(), matches!(ask, Ask::Merge { .. }));
         let work = cx.background_spawn(async move {
             let of = |id: ObjectId| (State::Version(id), id);
-            let two = Two { base: sides.base, ours: of(sides.ours), theirs: of(sides.theirs) };
+            let two = Two { base: sides.base, ours: of(sides.ours), theirs: of(sides.theirs), own: true };
             let mut read = both(&versions, &history, two, Some(conflicts), &whose)?;
             // What the other branch has besides is no news.
             read.items.retain(|item| !(merge && item.mine));

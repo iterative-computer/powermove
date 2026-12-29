@@ -1,22 +1,35 @@
-//! What the branches and the history open with, drawn in a quiet moment: the
-//! pictures are there once somebody opens them. It ends as soon as they do.
-use super::{branches, history, history_panel};
+//! What the branches and the history open with, found out in a quiet moment:
+//! what each branch has, which the list keeps ([`super::branches`]), and the
+//! pictures. It is all there once somebody opens them; it ends as soon as they
+//! do, something is changed or the project plays.
 use crate::session::Controller;
-use gpui::{AppContext as _, Context, Task, WeakEntity};
-use pm_shell::versions::room;
+use gpui::{Context, Task, WeakEntity};
 use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How long nothing happened before it starts.
 const QUIET: Duration = Duration::from_secs(2);
+/// How often it looks whether the project plays, once it did.
+const LOOKS: Duration = Duration::from_millis(250);
 pub struct Ahead {
-    stop: Arc<AtomicBool>,
+    /// Ends what is drawn for it.
+    pub(super) stop: Arc<AtomicBool>,
+    /// When something happened last; `None` once it was quiet since.
+    since: Option<Instant>,
+    /// There is something left to do.
+    on: bool,
     _work: Task<()>,
+}
+impl Ahead {
+    /// It goes on now.
+    pub(super) fn is_quiet(&self) -> bool {
+        self.on && self.since.is_none()
+    }
 }
 impl Drop for Ahead {
     fn drop(&mut self) {
@@ -24,43 +37,64 @@ impl Drop for Ahead {
     }
 }
 impl Controller {
-    pub(super) fn draw_ahead(&mut self, cx: &mut Context<Self>) {
-        let stop = Arc::new(AtomicBool::new(false));
-        let ends = stop.clone();
+    /// Something happened: finds out what is new by it, once nothing more does.
+    pub(crate) fn look_ahead(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if super::fake_project::project().is_some() {
+            return;
+        }
+        let looks = self.sync.history.as_ref().is_some_and(|list| list.is_open()) || self.sync.branches.as_ref().is_some_and(|list| list.is_open());
+        if looks {
+            return;
+        }
+        if let Some(since) = self.sync.ahead.as_mut().and_then(|ahead| ahead.since.as_mut()) {
+            *since = Instant::now();
+            return;
+        }
+        if let Some(list) = &self.sync.branches {
+            list.leave_off();
+        }
+        if let Some(list) = &self.sync.history {
+            list.leave_off();
+        }
         let work = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let mut wait = QUIET;
             loop {
-                cx.background_executor().timer(QUIET).await;
-                // Playing has the machine to itself.
-                match this.update(cx, |v, _| v.playing()) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(_) => return,
+                cx.background_executor().timer(wait).await;
+                match this.update(cx, |v, cx| v.goes_ahead(cx)) {
+                    Ok(Some(next)) => wait = next,
+                    _ => return,
                 }
             }
-            let Ok(Some(work)) = this.update(cx, |v, cx| {
-                let history = v.published.as_ref().and_then(|published| history::of(&v.profile, published))?;
-                let versions = v.versions()?;
-                let (ratio, times, seen) = (v.frame_ratio(), [v.time(), v.stands()], v.sync.drawn.clone());
-                Some(cx.background_spawn(async move {
-                    let newest: Vec<_> = history.branches().ok()?.into_iter().map(|branch| branch.newest.id).collect();
-                    let stop = || ends.load(Ordering::Relaxed);
-                    if newest != seen {
-                        // What can't be read now is said when it is opened.
-                        let _ = branches::draw_first(&history, &versions, ratio, times, room(ratio), &stop);
-                        let _ = history_panel::draw_first(&history, &versions, ratio, times, room(ratio), &stop);
-                    }
-                    (!stop()).then_some(newest)
-                }))
-            }) else {
-                return;
-            };
-            let Some(newest) = work.await else { return };
-            let _ = this.update(cx, |v, cx| {
-                if std::mem::replace(&mut v.sync.drawn, newest.clone()) != newest {
-                    v.read_removed(cx);
-                }
-            });
         });
-        self.sync.ahead = Some(Ahead { stop, _work: work });
+        self.sync.ahead = Some(Ahead { stop: Arc::default(), since: Some(Instant::now()), on: true, _work: work });
+    }
+    /// Starts once it is quiet, and ends once it isn't. When to look again.
+    fn goes_ahead(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
+        let playing = self.playing();
+        let ahead = self.sync.ahead.as_mut()?;
+        let Some(since) = ahead.since else {
+            // Playing has the machine to itself.
+            if ahead.on && playing {
+                self.look_ahead(cx);
+                return None;
+            }
+            return ahead.on.then_some(LOOKS);
+        };
+        let left = if playing { QUIET } else { QUIET.saturating_sub(since.elapsed()) };
+        if !left.is_zero() {
+            return Some(left);
+        }
+        ahead.since = None;
+        self.list_branches(cx).then_some(LOOKS)
+    }
+    /// All of it is known by now; which can be brought back is asked.
+    pub(super) fn known_ahead(&mut self, cx: &mut Context<Self>) {
+        let Some(ahead) = &mut self.sync.ahead else { return };
+        ahead.on = false;
+        let newest = self.sync.branches.as_ref().map(|list| list.newest()).unwrap_or_default();
+        if std::mem::replace(&mut self.sync.drawn, newest.clone()) != newest {
+            self.read_removed(cx);
+        }
     }
 }
