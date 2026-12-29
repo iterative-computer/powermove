@@ -175,6 +175,11 @@ pub trait Integration {
     fn contributed_panels(&self, _cx: &App) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// The panel can paint its first frame. Registration alone is too early
+    /// to replace the entire editor with it.
+    fn window_panel_ready(&self, _id: &str, _cx: &App) -> bool { false }
+    /// Also covers the interval between selecting a mod and discovery.
+    fn window_panel_loading(&self, _id: &str, cx: &App) -> bool { self.panels_loading(cx) }
     /// Discovery or activation is still running for this window.
     fn panels_loading(&self, _cx: &App) -> bool { false }
     /// Titles of panels seen before, for a tab whose panel has not

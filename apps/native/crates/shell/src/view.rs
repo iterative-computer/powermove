@@ -207,6 +207,8 @@ pub struct Editor {
     /// The extension panel the host's title bar was last set for
     /// (`Self::window_panel`), `None` in the standard interface.
     window_owned: Option<String>,
+    /// A panel can be registered before its first frame, or never paint.
+    window_wait: Option<(String, std::time::Instant)>,
     /// Restore shortcut and the time its fade begins.
     maximize_hint: Option<(SharedString, std::time::Instant)>,
     /// Tabs of panels whose owner went away for a moment (an extension
@@ -456,6 +458,7 @@ impl Editor {
             native_ground_holes: Rc::default(),
             maximized_panel: None,
             window_owned: None,
+            window_wait: None,
             maximize_hint: None,
             parked: HashMap::new(),
             awaiting_panels: true,
@@ -4630,13 +4633,49 @@ impl Editor {
     /// turned off or failed to load), so a broken interface never leaves an
     /// empty window.
     pub fn window_panel(&self, cx: &App) -> Option<String> {
+        let panel = self.requested_window_panel(cx)?;
+        // While the loading view owns the window, docked panels are hidden too.
+        (self.window_owned.as_ref() == Some(&panel)
+            || self.integration.as_ref()?.window_panel_ready(&panel, cx))
+            .then_some(panel)
+    }
+
+    fn requested_window_panel(&self, cx: &App) -> Option<String> {
         let window = self.chrome.window.as_ref()?;
         let integration = self.integration.as_ref()?;
         // A web page's body stands in a dock (extension formats 1 to 3).
-        (integration.contributed_panels(cx).iter().any(|(id, _)| *id == window.panel)
-            && !integration.native_panel(&window.panel, cx)
-            || integration.panels_loading(cx))
-        .then(|| window.panel.clone())
+        let offered = integration.contributed_panels(cx).iter().any(|(id, _)| *id == window.panel);
+        (!integration.native_panel(&window.panel, cx)
+            && (offered || integration.window_panel_loading(&window.panel, cx)))
+            .then(|| window.panel.clone())
+    }
+
+    /// Keep the docks out of a pending window without trapping the person
+    /// behind a panel that never publishes. A late first frame still wins.
+    fn waiting_for_window(&mut self, panel: &str, cx: &mut Context<Self>) -> bool {
+        let now = cx.background_executor().now();
+        if let Some((id, until)) = &self.window_wait && id == panel {
+            return now < *until;
+        }
+        let limit = Duration::from_secs(3);
+        let until = now + limit;
+        self.window_wait = Some((panel.to_owned(), until));
+        let timer = cx.background_executor().timer(limit);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |v, cx| {
+                if v.window_wait.as_ref().is_some_and(|(_, deadline)| *deadline == until) {
+                    cx.notify();
+                }
+            });
+        }).detach();
+        true
+    }
+
+    /// Don't take the fallback editor's picture for a window still loading.
+    pub fn showing_requested_interface(&self) -> bool {
+        self.window_wait.is_none()
+            && self.window_owned.as_deref() == self.chrome.window.as_ref().map(|window| window.panel.as_str())
     }
 
     /// Puts the native title bar in step with who has the window, once per
@@ -4693,6 +4732,7 @@ impl Editor {
     fn render_window_interface(
         &mut self,
         panel: &str,
+        loading: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -4708,7 +4748,7 @@ impl Editor {
         let slots: Vec<(String, FocusHandle, Rect)> = self.host.as_ref().map_or(vec![], |h| {
             let slots = h.borrow();
             let slots = slots.panel_slots.borrow();
-            slots.iter().filter(|slot| slot.owner == panel)
+            slots.iter().filter(|slot| !loading && slot.owner == panel)
                 .map(|slot| (slot.id.clone(), slot.focus.clone(), slot.bounds.get())).collect()
         });
         self.panel_order = std::iter::once(panel.to_owned()).chain(slots.iter().map(|(id, ..)| id.clone())).collect();
@@ -4723,7 +4763,7 @@ impl Editor {
         if let Some(h) = &self.host {
             let h = h.borrow();
             h.viewer_tiles.borrow_mut().clear();
-            let slot = h.picture_slot.take();
+            let slot = h.picture_slot.take().filter(|_| !loading);
             h.picture_in_slot.set(slot.is_some());
             h.viewer_rect.set(slot);
             let in_panel = focus.contains_focused(w, cx);
@@ -4755,6 +4795,10 @@ impl Editor {
             i.panel_focused(panel, !within && focus.contains_focused(w, cx), cx);
             for (id, slot, _) in &slots {
                 i.panel_focused(id, slot.contains_focused(w, cx), cx);
+            }
+            if loading {
+                return Some(div().size_full().flex().items_center().justify_center()
+                    .child("Loading interface…").into_any_element());
             }
             i.panel(panel, bounds, w, cx)
         });
@@ -4836,6 +4880,7 @@ impl Render for Editor {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             self.chrome.panel_replacements.hash(&mut h);
             self.chrome.extensions.hash(&mut h);
+            self.chrome.window.as_ref().map(|window| &window.panel).hash(&mut h);
             for dock in &self.layout.docks {
                 for group in &dock.groups {
                     group.tabs.hash(&mut h);
@@ -5031,8 +5076,17 @@ impl Editor {
                 .children(toolbar_strip)
                 .into_any_element();
         }
-        if let Some(panel) = self.window_panel(cx) {
-            return self.render_window_interface(&panel, w, cx).into_any_element();
+        let warming = self.requested_window_panel(cx);
+        if let Some(panel) = &warming {
+            let ready = self.integration.as_ref().is_some_and(|i| i.window_panel_ready(panel, cx));
+            if ready {
+                self.window_wait = None;
+            }
+            if ready || self.waiting_for_window(panel, cx) {
+                return self.render_window_interface(panel, !ready, w, cx).into_any_element();
+            }
+        } else {
+            self.window_wait = None;
         }
         self.settle_window_owned(None, cx);
         let mut header_patches = self
@@ -5941,7 +5995,13 @@ impl Editor {
             self.tab_slides.begin();
         }
         if let Some(integration) = &self.integration {
-            integration.open_panels(&self.open_panels(), cx);
+            // Deferred panels mount only while both open and shown. Keep
+            // the requested panel alive alongside the docks until it paints.
+            let mut open = self.open_panels();
+            if let Some(panel) = warming.as_deref().filter(|id| !open.contains(id)) {
+                open.push(panel);
+            }
+            integration.open_panels(&open, cx);
         }
         let mut native_panels = NativePanelGeometry::default();
         self.motion.frame(w);
@@ -7436,6 +7496,9 @@ impl Editor {
                 && !shown.contains(&d.id.as_str())
             {
                 shown.push(&d.id);
+            }
+            if let Some(panel) = warming.as_deref().filter(|id| !shown.contains(id)) {
+                shown.push(panel);
             }
             integration.shown_panels(&shown, cx);
             let widths: Vec<(&str, f32)> = shown
@@ -9566,6 +9629,8 @@ mod tests {
         consume_viewer_pointer: std::cell::Cell<bool>,
         native_pexels: std::cell::Cell<bool>,
         panic_on_panel_catalog: std::cell::Cell<bool>,
+        window_ready: std::cell::Cell<bool>,
+        discovering: std::cell::Cell<bool>,
     }
     struct Stub(Rc<Kernel>);
     impl crate::integration::Integration for Stub {
@@ -9600,6 +9665,12 @@ mod tests {
             assert!(!self.0.panic_on_panel_catalog.replace(false), "test panel catalog panic");
             self.0.contributed.borrow().clone()
         }
+        fn window_panel_ready(&self, _: &str, _: &App) -> bool {
+            self.0.window_ready.get()
+        }
+        fn panels_loading(&self, _: &App) -> bool {
+            self.0.discovering.get()
+        }
         fn native_panel(&self, id: &str, _: &App) -> bool {
             id == "fixture.pexels" && self.0.native_pexels.get()
         }
@@ -9611,6 +9682,50 @@ mod tests {
             String::new()
         }
         fn drop_paths(&self, _: Vec<std::path::PathBuf>, _: &mut App) {}
+    }
+
+    #[gpui::test]
+    fn window_switches_wait_for_the_requested_panel_then_recover_if_it_stalls(cx: &mut TestAppContext) {
+        let kernel = Rc::new(Kernel::default());
+        kernel.discovering.set(true);
+        let request = |id: &str| crate::control_plane::WindowInterface {
+            panel: id.into(), navigation: false,
+        };
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut e = Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx);
+            e.integration = Some(Rc::new(Stub(kernel.clone())));
+            e.chrome.window = Some(request("desk"));
+            e
+        });
+        cx.run_until_parked();
+        let check = |id: Option<&str>, ready: bool, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |e, cx| {
+                assert_eq!(e.window_panel(cx).as_deref(), id);
+                assert_eq!(e.window_owned.as_deref(), id);
+                assert_eq!(e.showing_requested_interface(), ready);
+                assert_eq!(e.panel_rect("viewer").is_some(), id.is_none());
+            });
+        };
+        check(Some("desk"), false, cx);
+        kernel.discovering.set(false);
+        *kernel.contributed.borrow_mut() = vec![("desk".into(), "Desk".into()), ("cut".into(), "Cut".into())];
+        let show = |id: Option<&str>, ready, cx: &mut gpui::VisualTestContext| {
+            kernel.window_ready.set(ready);
+            view.update(cx, |e, cx| {
+                e.chrome.window = id.map(request);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            check(id, ready, cx);
+        };
+        show(Some("desk"), true, cx);
+        show(Some("cut"), false, cx);
+        show(None, true, cx);
+        show(Some("cut"), false, cx);
+        cx.executor().advance_clock(std::time::Duration::from_secs(4));
+        cx.run_until_parked();
+        check(None, false, cx);
+        show(Some("cut"), true, cx);
     }
 
     /// Acceptance run 24: a workspace naming a panel from an extension not

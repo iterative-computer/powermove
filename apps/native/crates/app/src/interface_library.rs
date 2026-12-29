@@ -103,6 +103,12 @@ fn card_picture(full: &image::RgbaImage) -> Option<Vec<u8>> {
     Some(jpeg)
 }
 
+/// None means the requested interface is still warming. The standard
+/// editor has a real identity too (Some(Null)).
+fn same_interface(before: Option<&Value>, now: Option<&Value>) -> bool {
+    before.is_some() && before == now
+}
+
 /// The shelf places a card's interfaces have, copies and all.
 fn places(c: &Entity<Controller>, ids: &[String], cx: &App) -> BTreeSet<String> {
     let mut places: BTreeSet<String> = ids.iter().filter_map(|id| id.strip_prefix(SHELVED)).map(str::to_owned).collect();
@@ -162,17 +168,29 @@ impl Controller {
     /// has been in sight for as long.
     pub(crate) fn picture_interface(&mut self, wait: Duration, cx: &mut Context<Self>) {
         self.builtins.interface_picture = Some(cx.spawn(async move |this, cx| {
-            let mut wait = wait;
-            loop {
-                let Ok(before) = this.read_with(cx, |c, _| c.in_sight()) else { return };
+            // Settings can request an immediate picture during the first
+            // render. Let the window present, then recheck the same card.
+            let mut wait = wait.max(Duration::from_millis(200));
+            let mut retries = 3;
+            let (still, of) = loop {
+                let Ok(before) = this.read_with(cx, |c, cx| {
+                    c.in_sight().then(|| c.interface_shown(cx))
+                }) else { return };
                 cx.background_executor().timer(wait).await;
-                let Ok(now) = this.read_with(cx, |c, _| c.in_sight()) else { return };
-                if before && now {
-                    break;
-                }
                 wait = SETTLED;
-            }
-            let Ok(Some((still, of))) = this.update(cx, |c, cx| c.interface_still(cx)) else { return };
+                let Ok(now) = this.read_with(cx, |c, cx| {
+                    c.in_sight().then(|| c.interface_shown(cx))
+                }) else { return };
+                let (Some(before), Some(now)) = (before, now) else { continue };
+                if !same_interface(before.as_ref(), now.as_ref()) {
+                    if retries == 0 { return; }
+                    retries -= 1;
+                    continue;
+                }
+                let Ok(Some(frame)) = this.update(cx, |c, cx| c.interface_still(cx)) else { return };
+                if Some(&frame.1) != now.as_ref() { return; }
+                break frame;
+            };
             let jpeg = cx.background_executor()
                 .spawn(async move { card_picture(&pm_shell::window_capture::pixels(&still)?) }).await;
             let Some(jpeg) = jpeg else { return };
@@ -197,7 +215,11 @@ impl Controller {
     }
     fn interface_shown(&self, cx: &App) -> Option<Value> {
         let editor = self.shell.as_ref()?.upgrade()?;
-        let mut fact = editor.read(cx).interface_mods_fact();
+        let editor = editor.read(cx);
+        if !editor.showing_requested_interface() {
+            return None;
+        }
+        let mut fact = editor.interface_mods_fact();
         let own = own_card(&mut fact).filter(|card| card["enabled"] == true);
         Some(own.map(|card| json!([card["place"], card["origin"], card["window"]])).unwrap_or_default())
     }
@@ -493,6 +515,17 @@ mod tests {
         // Nobody named either: each project's stays its own.
         let two = cards(vec![row("a", "A interface", Some("A"), Some(1)), row("b", "B interface", Some("B"), Some(2))], |_| String::new());
         assert_eq!(two.len(), 2);
+    }
+
+    #[test]
+    fn a_card_picture_waits_for_the_same_visible_interface() {
+        let desk = serde_json::json!(["project", null, "desk"]);
+        let standard = serde_json::Value::Null;
+        assert!(!super::same_interface(None, None));
+        assert!(!super::same_interface(None, Some(&desk)));
+        assert!(!super::same_interface(Some(&desk), Some(&standard)));
+        assert!(super::same_interface(Some(&desk), Some(&desk)));
+        assert!(super::same_interface(Some(&standard), Some(&standard)));
     }
 
     #[test]

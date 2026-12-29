@@ -1579,9 +1579,9 @@ impl Controller {
                 replacement_id.to_owned(),
                 surface["graph"].clone(),
             );
-            let ticket = cx
-                .background_executor()
-                .spawn(async move { runtime.replace(&target, &fork, &graph) });
+            let ticket = self.extensions.surface_job(builtin_id, cx, move || {
+                runtime.replace(&target, &fork, &graph)
+            });
             self.await_panel(builtin_id.to_owned(), replacement_id.to_owned(), ticket, cx);
             self.extensions
                 .panel_replacements
@@ -1890,9 +1890,9 @@ impl Controller {
         {
             self.builtins.forget_surface(builtin_id);
             let target = builtin_id.to_owned();
-            let ticket = cx
-                .background_executor()
-                .spawn(async move { runtime.restore(&target) });
+            let ticket = self.extensions.surface_job(builtin_id, cx, move || {
+                runtime.restore(&target)
+            });
             let owner = prior_replacement
                 .clone()
                 .unwrap_or_else(|| builtin_id.to_owned());
