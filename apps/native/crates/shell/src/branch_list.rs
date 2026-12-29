@@ -10,6 +10,8 @@ const ENTRY: f64 = 52.;
 const SMALL: NSSize = NSSize::new(64., 36.);
 /// Where every name begins, in the list and over one of it.
 const NAME: f64 = INSET + PAD + SMALL.width + 10.;
+/// Where what stands at a row's end ends, before its mark.
+const END: f64 = WIDE - INSET - PAD - 13. - 8.;
 /// How round what stands `PAD` within a row is.
 const WITHIN: f64 = ROUND - PAD;
 /// Under a small picture's name and over it: two lines, close together.
@@ -21,6 +23,8 @@ struct Entry {
     press: Option<Retained<Press>>,
     /// Its name, and what is said of it.
     lines: Option<[Retained<NSTextField>; 2]>,
+    /// What stands at its end.
+    aside: Option<Retained<NSTextField>>,
 }
 pub(super) struct List {
     pub(super) scroll: Retained<NSScrollView>,
@@ -122,11 +126,10 @@ fn drawn_in(picture: &Picture, shape: f64) -> Option<Retained<CALayer>> {
     }
     Some(layer)
 }
-/// What the list is made of, but for the names and pictures put in it.
+/// What the list is made of, but for the words and pictures put in it.
 fn says(spec: &Spec) -> (Vec<crate::versions::Entry>, Option<String>, Option<usize>) {
     let bare = |entry: &crate::versions::Entry| crate::versions::Entry {
         heading: entry.heading.clone(),
-        aside: entry.aside.clone(),
         current: entry.current,
         ..Default::default()
     };
@@ -139,6 +142,10 @@ fn spoken(entry: &crate::versions::Entry) -> String {
     format!("{}{here}, {}{aside}", entry.name, entry.about)
 }
 
+/// How far a row's lines may go before its `aside`.
+fn before(aside: Option<&NSTextField>) -> f64 {
+    END - aside.map_or(0., |aside| long(aside) + 10.)
+}
 fn set(view: &NSView, x: f64, y: f64) {
     view.setFrameOrigin(NSPoint::new(x, y));
 }
@@ -209,7 +216,7 @@ impl View {
         }
         self.write_name();
     }
-    /// Has the list say what was asked for last: only its names and pictures
+    /// Has the list say what was asked for last: only its words and pictures
     /// are put in where only those are others.
     fn list_again(&self) {
         let state = self.ivars();
@@ -217,12 +224,31 @@ impl View {
         {
             let mut list = state.list.borrow_mut();
             if let Some(list) = list.as_mut().filter(|list| says(&list.of) == says(&asked)) {
-                for ((row, entry), was) in list.rows.iter().zip(&asked.entries).zip(&list.of.entries) {
+                for ((row, entry), was) in list.rows.iter_mut().zip(&asked.entries).zip(&list.of.entries) {
                     if (&entry.name, &entry.about) != (&was.name, &was.about)
                         && let (Some(lines), Some(press)) = (&row.lines, &row.press)
                     {
                         say(&lines[0], &entry.name);
                         say(&lines[1], &entry.about);
+                        press.setAccessibilityLabel(Some(&NSString::from_str(&spoken(entry))));
+                    }
+                    if entry.aside != was.aside
+                        && let (Some(lines), Some(press)) = (&row.lines, &row.press)
+                    {
+                        let t = state.tokens.borrow();
+                        if let Some(old) = row.aside.take() {
+                            old.removeFromSuperview();
+                        }
+                        row.aside = self.aside(&entry.aside, row.y, &t);
+                        if let (Some(aside), Some(on)) = (&row.aside, unsafe { press.superview() }) {
+                            on.addSubview_positioned_relativeTo(aside, NSWindowOrderingMode::Below, Some(press));
+                            if was.aside.is_empty() {
+                                come_up(aside, &t);
+                            }
+                        }
+                        let right = before(row.aside.as_deref());
+                        line_of(&lines[0], NAME, row.y + first(ENTRY), LINES[0], right - NAME);
+                        line_of(&lines[1], NAME, row.y + first(ENTRY) + LINES[0], LINES[1], right - NAME);
                         press.setAccessibilityLabel(Some(&NSString::from_str(&spoken(entry))));
                     }
                     let Some(picture) = entry.picture.as_ref().filter(|_| entry.picture != was.picture) else { continue };
@@ -330,31 +356,35 @@ impl View {
             frame.addSubview(&view);
         }
         on.addSubview(&frame);
-        let mut right = WIDE - INSET - PAD;
+        let right = WIDE - INSET - PAD;
         // The one that is open says so where the others lead on.
         let (mark, side) = if entry.current { ("checkmark", 13.) } else { ("chevron.right", 10.) };
         let ink = if entry.current { NSColor::labelColor() } else { NSColor::tertiaryLabelColor() };
         let end = glyph(mark, side, &ink, mtm);
         end.setFrame(at(right - 6. - side / 2., y + (ENTRY - side) / 2., side, side));
         on.addSubview(&end);
-        right -= 13. + 8.;
         let written = spec.naming == Some(n) && spec.title.is_empty();
-        if !entry.aside.is_empty() && !written {
-            let aside = words(&entry.aside, t.text(pm_design::Text::Caption).size.into(), regular(), &self.quiet(), mtm);
-            let w = long(&aside);
-            line_of(&aside, right - w, y, ENTRY, w);
-            on.addSubview(&aside);
-            right -= w + 10.;
+        let aside = if written { None } else { self.aside(&entry.aside, y, t) };
+        if let Some(aside) = &aside {
+            on.addSubview(aside);
         }
+        let right = before(aside.as_deref());
         let [name, about] = self.lines([&entry.name, &entry.about], NAME, y + first(ENTRY), right, t);
         on.addSubview(&about);
         on.addSubview(&press);
         if written {
             self.field(on, &entry.name, spec.kind.names(), (NAME, y), WIDE - INSET - PAD, t);
-            return Entry { y, picture: Some(frame), press: None, lines: None };
+            return Entry { y, picture: Some(frame), press: None, lines: None, aside };
         }
         on.addSubview(&name);
-        Entry { y, picture: Some(frame), press: Some(press), lines: Some([name, about]) }
+        Entry { y, picture: Some(frame), press: Some(press), lines: Some([name, about]), aside }
+    }
+    /// What stands at the end of the row at `y`, unless that is nothing.
+    fn aside(&self, says: &str, y: f64, t: &Tokens) -> Option<Retained<NSTextField>> {
+        let aside = words(says, t.text(pm_design::Text::Caption).size.into(), regular(), &self.quiet(), self.mtm());
+        let w = long(&aside);
+        line_of(&aside, END - w, y, ENTRY, w);
+        (!says.is_empty()).then_some(aside)
     }
     /// The last row: a place that is still empty, or the way to other versions.
     fn new_one(&self, on: &Plain, more: &str, y: f64, spec: &Spec, t: &Tokens) -> Entry {
@@ -372,7 +402,7 @@ impl View {
         let [name, about] = self.lines([name, &from], NAME, y + first(ENTRY), WIDE - INSET - PAD, t);
         if spec.naming == Some(spec.entries.len()) {
             self.field(on, "", "Create", (NAME, y), WIDE - INSET - PAD, t);
-            return Entry { y, picture: None, press: None, lines: None };
+            return Entry { y, picture: None, press: None, lines: None, aside: None };
         }
         if from.is_empty() {
             line_of(&name, NAME, y, ENTRY, WIDE - INSET - PAD - NAME);
@@ -380,7 +410,7 @@ impl View {
         on.addSubview(&name);
         on.addSubview(&about);
         on.addSubview(&press);
-        Entry { y, picture: None, press: Some(press), lines: None }
+        Entry { y, picture: None, press: Some(press), lines: None, aside: None }
     }
     /// The field a name is written in, where the name stands in the row at `y`,
     /// and up to `right` the button that says it is done. Return does that too, and Escape leaves it.
@@ -547,7 +577,9 @@ impl View {
             if waits {
                 button.setAlphaValue(0.45);
                 button.setAccessibilityEnabled(false);
-                button.setToolTip(Some(ns_string!("First choose which to keep")));
+                if spec.choices {
+                    button.setToolTip(Some(ns_string!("First choose which to keep")));
+                }
             }
             if which == Waits::Other && !waits && !spec.other_help.is_empty() {
                 button.setToolTip(Some(&NSString::from_str(&spec.other_help)));
