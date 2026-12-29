@@ -58,12 +58,12 @@ impl Features {
     /// Only denoised Draft/Production are eligible. Authored Final, reference,
     /// orthographic and unfiltered exports must retain the caller's estimator.
     ///
-    /// `video`: consecutive frames that share reprojected history. A few
-    /// paths a pixel then resolve haze, subsurface and fibers as well as the
-    /// adaptive path does, many times faster.
-    pub fn choose(self, native: bool, temporal: bool, video: bool) -> Path {
+    /// `film`: several pictures averaged, a video's frames or a still taken a
+    /// few times. A few paths a pixel then resolve haze, subsurface and fibers
+    /// better than the adaptive path does.
+    pub fn choose(self, native: bool, temporal: bool, film: bool) -> Path {
         let scatters = self.volume || self.subsurface || self.fiber;
-        if !(video && native) && (self.dispersion || scatters) {
+        if !(film && native) && (self.dispersion || scatters) {
             return Path::Adaptive;
         }
         if native {

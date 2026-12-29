@@ -6071,6 +6071,7 @@ fn path_core(px: vec2f)->Sample {
           }
           fire_shared = fire;
           ro=point;rd=next_rd;primary=false;indirect=true;chain=select(3,0,has_env);
+          if(split_leg){film_chance=0.;}
           if(b>=3u){let q=clamp(max(tp.x,max(tp.y,tp.z)),0.05,0.95);if(rnd()>q){break;}tp/=q;}
           continue;
         }
@@ -6183,6 +6184,8 @@ fn path_core(px: vec2f)->Sample {
       let n = vec3f(0.0, 1.0, 0.0);
       let dummy = floor_material();
       rig_lighting = false;
+      // A lamp met from here on was not a candidate at the film.
+      if (split_leg) { film_chance = 0.; }
       indirect_light_sampling = indirect_single_light();
       path_share = max(tp.x, max(tp.y, tp.z));
       let origin = p + n * ray_epsilon();
@@ -6457,7 +6460,8 @@ fn path_core(px: vec2f)->Sample {
     // Keep half the first reflected emitter out of the denoiser, fading
     // to full filtering as the GGX lobe reaches a pixel. Opaque Native
     // reserves this layer for its directional camera-emission filter.
-    if (!opaque_native && mode() == 3u && b == 0u && direct_bsdf_only &&
+    // A path that haze scattered shows no lettering, only stray dots.
+    if (!opaque_native && mode() == 3u && b == 0u && leg != 2u && direct_bsdf_only &&
         m.extra.w == 0. && P.cam_pos.w <= 0. && (P.opts.w & 1u) == 0u) {
       let slope = m.spec.x * m.spec.x * f32(P.dims.y);
       reflection_detail = 0.5 * (1. - smoothstep(0.5 * P.cam_up.w, P.cam_up.w, slope));

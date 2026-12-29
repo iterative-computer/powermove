@@ -3167,6 +3167,10 @@ impl Renderer {
             if let Some(zc) = self.oidn_zc.as_mut() {
                 zc.rest();
             }
+            self.film_guide = None;
+            if let Some(window) = &mut self.window {
+                window.rest();
+            }
         }
         #[cfg(all(feature="metalfx",target_os="macos"))]
         self.rest_scalers();

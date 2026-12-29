@@ -73,6 +73,11 @@ impl Window {
         }
     }
 
+    /// Keep the pipelines, but none of the memory a frame's size asks for.
+    pub(super) fn rest(&mut self) {
+        self.between = None;
+    }
+
     fn between(&mut self, device: &wgpu::Device, size: (u32, u32)) -> [wgpu::Buffer; 3] {
         if self.between.as_ref().is_none_or(|(_, had)| *had != size) {
             self.between = None;

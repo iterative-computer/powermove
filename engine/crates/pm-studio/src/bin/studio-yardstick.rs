@@ -200,6 +200,7 @@ fn main() {
     // it: few samples, new ones each frame, averaged with the frames beside it.
     let export_lead: Option<u32> = args.iter().any(|a| a == "--export")
         .then(|| arg(&args, "--export", "8").parse().expect("frames before the judged one"));
+    let rest = args.iter().any(|a| a == "--rest");
     assert!(export_lead.is_none() || (candidate && fiber_layers.is_empty() && !args.iter().any(|a| a == "--diagnose")));
     let poses: Vec<u32> = arg(&args, "--poses", "")
         .split(',')
@@ -317,9 +318,10 @@ fn main() {
                         // The app's `Compositor::centred`: a frame is averaged with
                         // the four on either side, so go on for four more.
                         let mut film = Vec::new();
-                        let reach = 4;
+                        let reach: usize = arg(&args, "--reach", "4").parse().unwrap();
                         for step in 0..lead + 1 + reach as u32 {
-                            let turn = (lead as f32 - step as f32) * EXPORT_TURN.to_radians();
+                            // `--rest`: a still takes the same instant over and over.
+                            let turn = if rest { 0. } else { (lead as f32 - step as f32) * EXPORT_TURN.to_radians() };
                             s.camera = scene::Camera {
                                 position: last.target + (last.position - last.target).rotate_y(turn),
                                 ..last
@@ -346,7 +348,7 @@ fn main() {
                         }
                         s.camera = last;
                         let at = film.len() - 1 - reach;
-                        let side = |k: Option<usize>| k.and_then(|k| Some((&film[k].0, film[k].1.as_ref()?)));
+                        let side = |k: Option<usize>| k.and_then(|k| film.get(k)).and_then(|(picture, guide)| Some((picture, guide.as_ref()?)));
                         let pair = |k: usize| [side(at.checked_sub(k)), side(Some(at + k))];
                         let further: Vec<_> = (2..=reach).map(pair).collect();
                         let mut laid = None;

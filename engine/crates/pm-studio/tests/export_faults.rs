@@ -825,6 +825,63 @@ fn a_glowing_ball_out_of_focus_leaves_no_ring_in_haze() {
 }
 
 #[test]
+fn a_mirror_in_haze_leaves_no_specks() {
+    // What haze scattered onto polished metal and from there into a lamp skipped the
+    // filter, and twinkled all over a dark picture.
+    let mut scene = studio(vec![
+        (block(v3(-1.6, 0., -1.2), v3(1.6, 0.8, 1.2)), Material::metal(v3(0.82, 0.66, 0.56), 0.02)),
+        (ball(2.4, 0.6, 0.7), Material::dielectric(v3(0.21, 0.42, 0.11), 0.5)),
+    ]);
+    scene.meters_per_unit = 0.01;
+    scene.world.atmosphere.density = 0.02;
+    scene.world.atmosphere.color = Vec3::splat(0.9);
+    scene.world.atmosphere.anisotropy = 0.3;
+    scene.world.atmosphere.distance = 40.;
+    scene.lights = vec![Softbox::aimed(v3(0., 1., 0.), 180., 75., 8., 6., 5.4, Vec3::splat(3.1))];
+    scene.environment = (Vec3::ZERO, Vec3::ZERO);
+    scene.backdrop = Vec3::splat(0.067);
+    scene.camera = Camera::lens(v3(-4., 8.1, 8.7), v3(0., 1., 0.), 35., 0.);
+    let Some(mut r) = renderer() else { return };
+    r.set_scene(&scene, &scene.prepare());
+    let shot = render(&mut r, EXPORT, 1);
+    keep("haze specks", &shot);
+    let specks = (1..H - 1).flat_map(|y| (1..W - 1).map(move |x| (x, y))).filter(|&(x, y)| {
+        let around = (y - 1..=y + 1).flat_map(|v| (x - 1..=x + 1).map(move |u| (u, v))).filter(|&at| at != (x, y));
+        mean(shot[y * W + x]) > around.map(|(u, v)| mean(shot[v * W + u])).fold(0., f32::max) + 6.
+    }).count();
+    println!("haze specks: {specks} pixels stand out alone");
+    assert!(specks < 30, "{specks} lone bright pixels in haze");
+}
+
+#[test]
+fn lacquer_in_haze_reflects_the_floor_once() {
+    // The lamps that light the floor were counted twice in the lacquer above it,
+    // which left a bright line round everything lacquered.
+    let lacquer = Material { coat: 1., coat_roughness: 0.03, ..Material::metal(v3(0.5, 0.42, 0.1), 0.35) };
+    let mut scene = studio(vec![(ball(0., 0., 1.4), lacquer)]);
+    scene.meters_per_unit = 0.01;
+    scene.world.atmosphere.color = Vec3::splat(0.9);
+    scene.world.atmosphere.distance = 40.;
+    scene.lights = vec![Softbox::aimed(v3(0., 1., 0.), 60., 60., 9., 5., 5., Vec3::splat(8.))];
+    scene.environment = (Vec3::ZERO, Vec3::ZERO);
+    let Some(mut r) = renderer() else { return };
+    // Haze far too thin to see changes nothing.
+    let [clear, shot] = [0., 1e-4].map(|density| {
+        scene.world.atmosphere.density = density;
+        r.set_scene(&scene, &scene.prepare());
+        render(&mut r, EXPORT, 1)
+    });
+    keep("haze lacquer", &shot);
+    keep("haze lacquer clear", &clear);
+    // Along the inside of the ball's outline, where the lacquer mirrors the floor.
+    let rim = |x: usize, y: usize| (44. ..52.).contains(&(x as f32 - 240.).hypot(y as f32 - 134.));
+    let at: Vec<_> = (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| rim(x, y)).map(|(x, y)| y * W + x).collect();
+    let more = at.iter().map(|&i| mean(shot[i]) - mean(clear[i])).sum::<f32>() / at.len() as f32;
+    println!("haze lacquer: {more:.1} levels brighter, pixels");
+    assert!(more.abs() < 1.5, "a trace of haze makes lacquer {more:.1} levels brighter");
+}
+
+#[test]
 fn a_blurred_thing_behind_another_keeps_its_colour() {
     // The blurred edge of a ball took on the red of the block that stands before it.
     let mut scene = studio(vec![

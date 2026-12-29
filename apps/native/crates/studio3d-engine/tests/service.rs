@@ -1204,7 +1204,8 @@ fn production_transitions_and_same_revision_edits_reset_motion() {
             (4, 2, Path::Native, false),
             (5, 2, Path::Native, false),
             (8, 2, Path::Native, false),
-            (9, 3, Path::Adaptive, false),
+            // Haze: a still is taken as a video's frames are.
+            (9, 3, Path::Native, false),
             // Same geometry, diffuse surface and a camera pan.
             (10, 4, Path::Native, false),
             (11, 4, Path::Native, false),
@@ -2556,6 +2557,46 @@ fn native_video_hands_over_its_background_without_changing_the_frame() {
     assert!(images[..images.len() - 1].iter().all(|image| image[3] == 0), "a model layer holds the background");
     let background = behind.chunks_exact(4).filter(|p| p[3] > 0).count();
     assert!(background > 20_000, "{background}");
+}
+
+/// A still is several takes averaged, as a video's frames are. Whatever is left
+/// of the noise in it shows between two stills with other rays.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn a_still_is_as_steady_as_a_video_frame() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct Product { inner: Source }
+    impl SceneSource for Product {
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.inner.scene(req)?;
+            input.scene.shadow_catcher = true;
+            input.scene.backdrop = Vec3::splat(0.95);
+            input.scene.lights = vec![pm_studio::scene::Softbox::aimed(Vec3::ZERO, 40., 50., 6., 1.5, 1.5, Vec3::splat(12.))];
+            input.scene.camera = Camera::lens(v3(1.5, 1.8, 5.), Vec3::ZERO, 35., 0.);
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 8, max_samples: 128, noise_threshold: 0.12, max_bounces: 8,
+                caustics: true, denoise: true, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let source = Product { inner: Source::new() };
+    let [one, other] = [1, 4001].map(|salt| {
+        let mut service = StudioService::for_image_comparison();
+        let at = SceneRequest { width: 320, height: 180, ..request() };
+        let still = service.render_bottom_up_combined(&source, at, Tier::Final { samples: 128, salt, denoise: Denoise::Oidn }, &["left", "right"]).unwrap();
+        still.hardware_rt.then(|| pixels(&service, &still).remove(0))
+    });
+    let (Some(one), Some(other)) = (one, other) else { return };
+    let apart: f32 = one.iter().zip(&other).map(|(a, b)| (f32::from(*a) - f32::from(*b)).powi(2)).sum::<f32>();
+    let apart = (apart / one.len() as f32).sqrt();
+    println!("two stills are {apart:.3} levels apart");
+    // 0.51, and 0.94 when all the rays were taken at once.
+    assert!(apart < 0.7, "two stills are {apart:.3} levels apart");
 }
 
 #[cfg(all(feature = "metalfx", target_os = "macos"))]

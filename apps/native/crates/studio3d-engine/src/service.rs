@@ -83,6 +83,64 @@ fn configure_native(r: &mut Renderer, q: &crate::extract::FinalQuality, caustics
     r.set_time_seed(salt);
 }
 
+/// How often a still is taken. Nine times, as for a video's frames, come hardly
+/// closer to the truth: 4% on a phone, 2% on a chrome ball.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+const TAKES: usize = 3;
+
+/// Take the same instant [`TAKES`] times, each with other rays, and average them
+/// as [`Renderer::lay_over`] does a video's frames. `budget_ms` ends it early
+/// where it is not 0.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+fn take_film(
+    r: &mut Renderer,
+    budget_ms: u64,
+    salt: u32,
+    mut take: impl FnMut(&mut Renderer) -> Result<Vec<LayerTexture>, String>,
+    bottom_up: bool,
+) -> Result<Vec<LayerTexture>, String> {
+    let mut start = std::time::Instant::now();
+    r.export_temporal = true;
+    r.centred = true;
+    let mut film = Vec::with_capacity(TAKES);
+    let mut failed = None;
+    while film.len() < TAKES {
+        // As far apart as the frames of a 30 fps video are.
+        r.set_time_seed(salt.wrapping_add(8 * film.len() as u32));
+        match take(r) {
+            Ok(layers) => film.push((layers, r.take_film_guide())),
+            Err(error) => {
+                failed = Some(error);
+                break;
+            }
+        }
+        let spent = start.elapsed().as_millis() as u64;
+        // Not another one that would end far past the limit. The first may have
+        // had shaders to build, which says nothing about the next.
+        let more = if film.len() == 1 { 0 } else { spent / (2 * (film.len() as u64 - 1)) };
+        if budget_ms > 0 && spent + more > budget_ms {
+            break;
+        }
+        if film.len() == 1 {
+            start = std::time::Instant::now();
+        }
+    }
+    r.centred = false;
+    r.export_temporal = false;
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    let middle = film.len() / 2;
+    let layers = (0..film[middle].0.len()).map(|layer| {
+        let picture = |at: usize| film.get(at).and_then(|(layers, guide)| Some((&layers[layer].texture, guide.as_ref()?)));
+        let around: Vec<_> = (1..=middle).map(|k| [picture(middle - k), picture(middle + k)]).collect();
+        let own = &film[middle].0[layer];
+        let laid = around.split_first().zip(picture(middle)).and_then(|((beside, further), now)| r.lay_over(now, *beside, further, bottom_up));
+        LayerTexture { layer: own.layer.clone(), texture: laid.unwrap_or_else(|| own.texture.clone()) }
+    }).collect();
+    Ok(layers)
+}
+
 fn final_trace_size(
     request: &SceneRequest,
     native: bool,
@@ -984,7 +1042,8 @@ impl StudioService {
         let path = features.choose(
             instant_cycles,
             instant_export,
-            (source.is_video_sequence() || source.is_glance()) && quality.is_some_and(|q| !q.strict_custom()),
+            // A still is taken as a video's frames are, unless exact sampling is asked for.
+            (source.is_video_sequence() || source.is_glance() || !strict_sampling) && quality.is_some_and(|q| !q.strict_custom()),
         );
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         {
@@ -1728,7 +1787,12 @@ impl StudioService {
                 }
             };
             let r = self.renderer.as_mut().unwrap();
-            configure_native(r, &q, q.caustics && !(preview_final && heavy), sequence_export, salt);
+            // A picture at rest is taken the way a video frame is: several times,
+            // each cleaned by itself, then averaged. That is much closer to the
+            // truth than as many rays at once, above all along outlines.
+            // Exact sampling that somebody asked for stays exact.
+            let film = adaptive_still && !strict_sampling && std::env::var_os("STUDIO_NO_EXPORT_TEMPORAL").is_none();
+            configure_native(r, &q, q.caustics && !(preview_final && heavy), sequence_export || film, salt);
             // Consecutive video frames reuse the previous frame's denoised
             // result where the same surface is visible, within its noise.
             let follows = self.previous.as_ref()
@@ -1748,29 +1812,39 @@ impl StudioService {
             timings.prepare_ms = frame_start.elapsed().as_secs_f64() * 1000.;
             let cancel_check = || source.preview_cancelled(&request);
             let cancel_opt = cancel_non_live.then_some(&cancel_check as &dyn Fn() -> bool);
-            let ic_result = if adaptive_still {
+            let owners = split.then(|| {
+                let (background, models) = outputs.split_last().unwrap();
+                [models.iter().any(|l| l.2), background.2]
+            });
+            let layer_name = if combined_all || separate_backdrop { String::new() } else { outputs[0].0.clone() };
+            // The picture's layers: all in one, or the models and what is behind them.
+            let layers_of = |r: &mut Renderer, texture: &wgpu::Texture| match owners {
+                Some(owners) => {
+                    let [geometry, behind] = r.split_background(texture, flip_y, owners);
+                    vec![
+                        LayerTexture { layer: layer_name.clone(), texture: geometry },
+                        LayerTexture { layer: outputs.last().unwrap().0.clone(), texture: behind },
+                    ]
+                }
+                None => vec![LayerTexture { layer: layer_name.clone(), texture: own_copy(r, texture) }],
+            };
+            let ic_result = if film {
+                take_film(r, adaptive_cfg.budget_ms, salt, |r| {
+                    let scale = q.video_scale(features.native_scale(q.max_samples));
+                    let (texture, _) = r.render_instant_cycles_texture_interruptible(
+                        scale, bounces, pm_studio::oidn::Quality::Balanced, flip_y, cancel_opt,
+                    )?;
+                    Ok(layers_of(r, &texture))
+                }, flip_y)
+            } else if adaptive_still {
                 r.render_instant_cycles_adaptive_texture_interruptible(scale, bounces, oidn_q, flip_y, adaptive_cfg, cancel_opt)
+                    .map(|(texture, _)| layers_of(r, &texture))
             } else {
                 r.render_instant_cycles_texture_interruptible(scale, bounces, oidn_q, flip_y, cancel_opt)
+                    .map(|(texture, _)| layers_of(r, &texture))
             };
             match ic_result {
-                Ok((texture, _)) => {
-                    let layer_name = if combined_all || separate_backdrop {
-                        String::new()
-                    } else {
-                        outputs[0].0.clone()
-                    };
-                    let layers = if split {
-                        let (background, models) = outputs.split_last().unwrap();
-                        let owners = [models.iter().any(|l| l.2), background.2];
-                        let [geometry, behind] = r.split_background(&texture, flip_y, owners);
-                        vec![
-                            LayerTexture { layer: layer_name, texture: geometry },
-                            LayerTexture { layer: background.0.clone(), texture: behind },
-                        ]
-                    } else {
-                        vec![LayerTexture { layer: layer_name, texture: own_copy(r, &texture) }]
-                    };
+                Ok(layers) => {
                     timings.pipeline = r.timings;
                     if let Some(zc_oidn) = r.last_zc_oidn_timings.take() {
                         timings.oidn = zc_oidn;
