@@ -864,8 +864,8 @@ export function ProjectView(props: ProjectViewProps) {
       },
     });
   };
-  // Embedded media pickers use a compact header; the editor's panel has its
-  // search on top and Import Media at its foot.
+  // Embedded pickers use a compact header. The editor shows search above
+  // the media list and keeps both project actions in the footer.
   const workspace = !!props.viewMode;
   const searchField = view ? (
     <TextField
@@ -1328,6 +1328,7 @@ export function ProjectView(props: ProjectViewProps) {
           style={{
             display: "flex",
             flexDirection: "row",
+            gap: token("metrics.gap"),
             alignItems: "center",
             flexShrink: 0,
             height: token("metrics.header"),
@@ -1335,12 +1336,21 @@ export function ProjectView(props: ProjectViewProps) {
             paddingRight: token("metrics.inset"),
           }}
         >
-          <PushButton
+          <ToolbarItem
             id="media-import"
             label="Import Media"
             title="Import Media"
+            attr={{ symbol: "folder" }}
+            style={{ symbolSize: token("metrics.symbol_panel") }}
             disabled={!view || props.transportFailed}
             onClick={() => invoke("ImportFiles")}
+          />
+          <PushButton
+            id="media-new-comp"
+            label="New Composition"
+            title="New Composition"
+            disabled={!view || props.transportFailed}
+            onClick={() => invoke("NewComposition")}
           />
         </div>
       ) : null}

@@ -2496,35 +2496,55 @@ impl Owner {
     }
     fn set_enabled(&mut self, id: &str, enabled: bool) {
         self.persist_enabled(id, enabled);
-        let mut confined = false;
-        for record in &mut self.records {
-            if record["id"] == id {
-                record["enabled"] = json!(enabled);
-                confined = record["confined"] == true;
-                // What stopped it may be gone; what it is made of has not changed.
-                let stopped = ["disabled", "runtime-error", "activation-error"]
-                    .contains(&record["health"]["state"].as_str().unwrap_or_default());
-                if enabled && stopped {
-                    record["health"] = json!({"state":"ok"});
+        self.apply_switches(vec![(id.to_owned(), enabled)]);
+    }
+    /// Publish a single kernel change together. V4 surfaces run in their own
+    /// isolates, so switching them must never interrupt the shared realm.
+    fn apply_switches(&mut self, switches: Vec<(String, bool)>) {
+        if switches.is_empty() {
+            return;
+        }
+        let mut stores = false;
+        let mut rebuild = false;
+        let mut activate = Vec::new();
+        for (id, enabled) in switches {
+            let Some(record) = self.records.iter_mut().find(|r| r["id"] == id) else {
+                continue;
+            };
+            record["enabled"] = json!(enabled);
+            let stopped = ["disabled", "runtime-error", "activation-error"]
+                .contains(&record["health"]["state"].as_str().unwrap_or_default());
+            if enabled && stopped {
+                record["health"] = json!({"state":"ok"});
+            }
+            if record["confined"] == true {
+                stores = true;
+            } else if record["surface"] != true {
+                if enabled {
+                    activate.push(id);
+                } else {
+                    rebuild = true;
                 }
             }
         }
-        if confined {
+        if stores {
             self.sync_stores();
             self.publish_store();
-        } else if enabled {
+        }
+        if rebuild {
+            // Off stops timers, listeners and pending work too (PM-435).
+            // The new realm starts all enabled records, including this batch.
+            if let Some(clock) = self.retire_for_rebuild() {
+                self.boot_realm(clock);
+                return;
+            }
+        } else if !activate.is_empty() {
             let records = self.realm_plan();
             self.shared.update(|p| {
                 p.activations += 1;
                 p.ready = false;
             });
-            self.load(&records, "update", &format!(",{},\"enable\"", json!([id])));
-        } else if let Some(clock) = self.retire_for_rebuild() {
-            // Off ends everything it started (its timers, listeners and
-            // pending work), not only what it registered: the realm the
-            // trusted extensions share is rebuilt without it, as a Stop does,
-            // with nobody blamed (PM-435).
-            self.boot_realm(clock);
+            self.load(&records, "update", &format!(",{},\"enable\"", json!(activate)));
         }
         self.publish_records();
     }
@@ -2809,9 +2829,9 @@ impl Owner {
                 (record["enabled"] != enabled).then(|| (id.to_owned(), enabled))
             })
             .collect();
-        for (id, enabled) in toggled {
-            self.set_enabled(&id, enabled);
-        }
+        // This is an observation, not a new preference. Writing it back
+        // could undo a newer switch or persist a temporary runtime stop.
+        self.apply_switches(toggled);
     }
     fn stamp(&self) -> u64 {
         discovery::stamp(&self.scope.roots(&self.config.roots))
@@ -5875,6 +5895,53 @@ mod tests {
         assert_eq!(surfaces.len(), 3);
         for surface in &surfaces {
             assert_eq!(surface["hasPanel"], surface["id"] != "synthetic-effect", "{surface}");
+        }
+    }
+
+    #[test]
+    fn switching_window_surfaces_keeps_the_shared_realm_alive() {
+        let root = tempfile::tempdir().unwrap();
+        toggled_extensions(&root.path().join("extensions"));
+        let ids = ["desk", "tools", "inspector"];
+        for id in ids {
+            let dir = root.path().join("extensions").join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("manifest.json"),
+                json!({"id":id,"name":id,"version":"1.0.0","apiVersion":4,"entry":"index.tsx"}).to_string()
+            ).unwrap();
+            fs::write(dir.join("index.tsx"), "export const view = () => <text>UI</text>;").unwrap();
+        }
+        let fixture = Fixture::start(root);
+        fixture.until("all surfaces mounted", |host| host.is_ready() && host.surfaces().len() == ids.len());
+        let view = fixture.host.view();
+        for enabled in [false, true, false, true] {
+            let state = fixture.kernel.state();
+            let ops = ids.iter().map(|id| StateOp::Extension(state.extensions[*id].switched(enabled))).collect();
+            fixture.kernel.state_transaction(StateTransaction { ops, ..Default::default() })
+                .wait().unwrap().unwrap();
+            fixture.until("the entire interface follows one switch", |host| {
+                let count = host.surfaces().len();
+                assert!(count == 0 || count == ids.len(), "partially published interface: {count}");
+                host.is_ready() && count == if enabled { ids.len() } else { 0 }
+            });
+            assert_eq!(fixture.host.view(), view, "a surface never runs in the shared realm");
+        }
+        // A switch can also replace trusted contributions. Rebuild the
+        // shared realm once for both removals, then restore both together.
+        for enabled in [false, true] {
+            let state = fixture.kernel.state();
+            let ops = [("toggled", enabled), ("switcher", enabled), ("desk", !enabled)]
+                .map(|(id, on)| StateOp::Extension(state.extensions[id].switched(on)));
+            fixture.kernel.state_transaction(StateTransaction { ops: ops.into(), ..Default::default() })
+                .wait().unwrap().unwrap();
+            fixture.until("trusted and surface extensions switch together", |host| {
+                let now = host.publication();
+                host.is_ready() && now.settled
+                    && toggled_contributes(&now) == enabled
+                    && contributes(&now, "commands", "switcher.on") == enabled
+                    && host.surfaces().iter().any(|s| s["id"] == "desk") != enabled
+            });
+            assert_eq!(fixture.host.view(), view + 1);
         }
     }
 

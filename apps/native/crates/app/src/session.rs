@@ -704,6 +704,50 @@ fn earlier_copy_alert(file: &str, copies: &[String]) -> crate::alert::Alert<bool
     )
 }
 
+// The kernel can acknowledge a switch before the host thread publishes it.
+// Once enabled, even an unhealthy record has caught up and can fall back.
+fn waiting_for_window_host<'a>(
+    entry: Option<&pm_kernel::state::ExtensionEntry>,
+    mut records: impl Iterator<Item = &'a serde_json::Value>,
+) -> bool {
+    entry.is_some_and(|e| {
+        e.installed && e.enabled && !e.stopped_this_run()
+            && !records.any(|record| record["id"] == e.id && record["enabled"] == true)
+    })
+}
+
+#[cfg(test)]
+mod window_host_tests {
+    #[test]
+    fn a_saved_window_switch_waits_for_the_host_to_catch_up() {
+        use serde_json::json;
+        let mut entry = pm_kernel::state::ExtensionEntry {
+            id: "desk".into(),
+            installed: true,
+            enabled: true,
+            version: "1.0.0".into(),
+            source: pm_model::Value::Null,
+        };
+        let waiting = |entry: &pm_kernel::state::ExtensionEntry, records: &[serde_json::Value]| {
+            super::waiting_for_window_host(Some(entry), records.iter())
+        };
+        assert!(waiting(&entry, &[]));
+        assert!(waiting(&entry, &[
+            json!({"id": "other", "enabled": true}),
+            json!({"id": "desk", "enabled": false}),
+        ]));
+        assert!(!waiting(&entry, &[json!({"id": "desk", "enabled": true})]));
+        assert!(!waiting(&entry, &[json!({
+            "id": "desk", "enabled": true, "health": {"state": "activation-error"}
+        })]));
+        entry.enabled = false;
+        assert!(!waiting(&entry, &[]));
+        entry.enabled = true;
+        entry.source = pm_model::json::parse(r#"{"hostRecord":{"stopped":true}}"#).unwrap();
+        assert!(!waiting(&entry, &[]));
+    }
+}
+
 pub struct Bridge(pub Entity<Controller>);
 impl pm_shell::integration::Integration for Bridge {
     fn ui_swapped(&self, cx: &mut gpui::Context<pm_shell::view::Editor>) {
@@ -968,6 +1012,19 @@ impl pm_shell::integration::Integration for Bridge {
             });
         }
         panels
+    }
+    fn window_panel_ready(&self, id: &str, cx: &App) -> bool {
+        let panels = &self.0.read(cx).builtins;
+        panels.ready.contains(id) && panels.has_mounted_surface(id)
+    }
+    fn window_panel_loading(&self, id: &str, cx: &App) -> bool {
+        let v = self.0.read(cx);
+        let Some(host) = &v.extensions.host else { return true };
+        if v.interface_settling.is_some() || !host.publication().settled {
+            return true;
+        }
+        let state = v.kernel.state();
+        host.read_records(|records| waiting_for_window_host(state.extensions.get(id), records))
     }
     fn panels_loading(&self, cx: &App) -> bool {
         let v = self.0.read(cx);

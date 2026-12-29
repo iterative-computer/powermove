@@ -123,6 +123,9 @@ impl crate::integration::Integration for DockFixture {
                 .into_any_element(),
         )
     }
+    fn window_panel_ready(&self, id: &str, _: &App) -> bool {
+        PANELS.contains(&id)
+    }
     fn contributed_panels(&self, _: &App) -> Vec<(String, String)> {
         [
             ("ext.logos", "Commons Logos"),
