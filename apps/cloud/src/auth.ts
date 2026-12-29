@@ -19,7 +19,7 @@ async function tellSignedIn(db: Db, session: { id: string; userId: string; userA
   } catch (error) { console.error('sign-in notice', (error as Error)?.name); }
 }
 /** `sending` hears of a code on its way; `joined`, of an account just made whose address is proven. */
-export function createAuth(data: Data, env: CloudflareBindings, { sending, joined }: { sending?: (delivery: Promise<boolean>) => void; joined?: (one: { id: string; email: string }) => void } = {}) {
+export function createAuth(data: Data, env: CloudflareBindings, { sending, joined }: { sending?: (delivery: Promise<boolean>) => void; joined?: (one: { id: string; email: string; name: string }) => void } = {}) {
   return betterAuth({
     database: drizzleAdapter(data.authDb(), { provider: 'pg', schema: tables }),
     baseURL: env.APP_ORIGIN,

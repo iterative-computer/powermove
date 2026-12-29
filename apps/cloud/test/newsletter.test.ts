@@ -4,12 +4,16 @@ import { Hono } from 'hono';
 import { eq } from 'drizzle-orm';
 import type { Data } from '../src/db/client';
 import { user } from '../src/db/auth-schema';
-import { abuseCounters } from '../src/db/schema';
+import { abuseCounters, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
 import { createAuth } from '../src/auth';
 import { runGc } from '../src/gc';
-import { keepNews, leaveNews, NEWS_LEAVE, NEWS_UPTO } from '../src/newsletter';
+import { keepNews, leaveNews, NEWS_LEAVE, NEWS_UPTO, tellNews } from '../src/newsletter';
 import type { Env } from '../src/env';
 import { email as signingIn } from '../src/routes/auth-email';
+import { stripeWebhook } from '../src/routes/stripe-webhook';
+import { FAKE_WEBHOOK_SECRET } from '../scripts/fake-stripe';
+import { stripeClient } from '../src/billing/stripe';
+import { stack, subscribe } from './billing-helpers';
 import { withData } from './db';
 import { makeEnv } from './env';
 import { loopsOf } from './loops';
@@ -33,7 +37,7 @@ test('everyone with an account is put on the list, once, with nothing sent', () 
   await join('old', 9_000); await join('mara', 50); await join('nobody', 40, { emailVerified: false }); await join('theo', 30);
   await run();
   expect(on()).toEqual(['old', 'mara', 'theo']);
-  expect(loops.audience.get('mara@example.com')).toEqual({ userId: 'mara', source: 'Account', subscribed: true });
+  expect(loops.audience.get('mara@example.com')).toEqual({ userId: 'mara', source: 'Account', firstName: 'mara', userGroup: 'Free', subscribed: true });
   asked();
   // The next run goes on from there, with a look back for one that was stored late.
   await join('late', 30.5); await join('new', 1);
@@ -56,7 +60,7 @@ test('a new account is on the list as soon as it signs in, once, and its sign-in
   };
   await signIn('mara@example.com');
   const [mara] = await data.db.select({ id: user.id }).from(user);
-  expect(loops.audience.get('mara@example.com')).toEqual({ userId: mara!.id, source: 'Account', subscribed: true });
+  expect(loops.audience.get('mara@example.com')).toEqual({ userId: mara!.id, source: 'Account', userGroup: 'Free', subscribed: true });
   // Signing in again asks nothing, and the job finds everyone there.
   asked(); await signIn('mara@example.com');
   expect(asked()).toEqual([]);
@@ -75,6 +79,54 @@ test('an account Google makes is told of as well; one whose address isn’t prov
   expect(joined).toEqual(['mara@example.com']);
 }));
 
+test('the list has names and plans, and a plan that changes changes there', () => withData(async (data) => {
+  const { env, loops, join, run, asked } = setup(data), day = (days: number) => new Date(NOW + days * 24 * HOUR), of = (id: string) => loops.audience.get(`${id}@example.com`)!;
+  const home = async (id: string) => (await data.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.defaultOf, id)))[0]!.id;
+  const plan = async (id: string, status: string, updatedAt = new Date()) => data.db.insert(subscriptions).values({ id: `sub_${id}`, userId: id, workspaceId: await home(id), stripeCustomerId: `cus_${id}`, stripePriceId: 'price', plan: 'aerolite', status, currentPeriodStart: day(-1), currentPeriodEnd: day(29), stripeUpdatedAt: updatedAt, updatedAt })
+    .onConflictDoUpdate({ target: subscriptions.id, set: { status, updatedAt } });
+  await join('mara', 50, { name: '  Mara Lindqvist  Okafor ' }); await join('theo', 40, { name: 'Theo' }); await join('nameless', 30, { name: '' });
+  await plan('mara', 'active', day(-3)); await plan('theo', 'incomplete', day(-3));
+  await run();
+  expect(of('mara')).toMatchObject({ firstName: 'Mara', lastName: 'Lindqvist Okafor', userGroup: 'Aerolite' });
+  expect(of('theo')).toEqual({ userId: 'theo', source: 'Account', firstName: 'Theo', userGroup: 'Free', subscribed: true });
+  expect(of('nameless')).toEqual({ userId: 'nameless', source: 'Account', userGroup: 'Free', subscribed: true });
+  // As it changes: whoever unsubscribed stays so, and a closed account isn't brought back.
+  of('mara').subscribed = false; asked();
+  const background: Promise<unknown>[] = [];
+  const tell = async (id: string) => { tellNews({ env, var: { data }, executionCtx: { waitUntil: (one: Promise<unknown>) => void background.push(one) } } as never)(id === 'closed' ? crypto.randomUUID() : await home(id)); await Promise.all(background.splice(0)); };
+  await plan('mara', 'canceled'); await tell('mara'); await tell('closed');
+  expect(asked()).toEqual(['update mara@example.com']);
+  expect(of('mara')).toMatchObject({ firstName: 'Mara', userGroup: 'Free', subscribed: false });
+  // Loops was away: the job makes up for it.
+  await plan('theo', 'active'); loops.nextContacts.push(503, 503);
+  expect(await quiet(() => tell('theo'))).toEqual(['newsletter: left to the clean-up job']);
+  await run();
+  expect(of('theo').userGroup).toBe('Aerolite');
+  // The best plan of the workspaces someone owns; working in someone else's isn't one's own plan.
+  const [studio] = await data.db.insert(workspaces).values({ name: 'Studio' }).returning();
+  await data.db.insert(workspaceMembers).values([{ workspaceId: studio!.id, userId: 'theo', role: 'owner' }, { workspaceId: studio!.id, userId: 'nameless', role: 'member' }]);
+  await data.db.insert(subscriptions).values({ id: 'sub_studio', userId: 'theo', workspaceId: studio!.id, stripeCustomerId: 'cus_studio', stripePriceId: 'price', plan: 'aero', status: 'active', currentPeriodStart: day(-1), currentPeriodEnd: day(29), stripeUpdatedAt: new Date() });
+  await run();
+  expect([of('theo').userGroup, of('nameless').userGroup]).toEqual(['Aero', 'Free']);
+}));
+
+test('what Stripe says about a plan is on the list at once', () => withData(async (data) => {
+  const s = await stack(data, 'mara@example.com');
+  try {
+    const { subscriptionId } = await subscribe(s), env = { ...s.env, ENVIRONMENT: 'production' } as CloudflareBindings, loops = loopsOf(s.env);
+    const app = new Hono<Env>().use(async (c, next) => { c.set('data', data); await next(); }).route('/', stripeWebhook), background: Promise<unknown>[] = [];
+    const says = async (id: string, status: string) => {
+      const body = JSON.stringify({ id, type: 'customer.subscription.updated', created: Math.floor(Date.now() / 1000) + 5, data: { object: { ...s.stripe.state.subscriptions.get(subscriptionId), status } } });
+      const signature = await stripeClient(env).webhooks.generateTestHeaderStringAsync({ payload: body, secret: FAKE_WEBHOOK_SECRET });
+      expect((await app.request('/', { method: 'POST', headers: { 'stripe-signature': signature }, body }, env, { waitUntil: (one: Promise<unknown>) => void background.push(one), passThroughOnException() {}, props: {} } as unknown as ExecutionContext)).status).toBe(200);
+      await Promise.all(background.splice(0));
+      return loops.audience.get('mara@example.com')?.userGroup;
+    };
+    expect(await says('evt_on', 'active')).toBe('Aerolite');
+    expect(await says('evt_off', 'canceled')).toBe('Free');
+  } finally { await s.stop(); }
+}));
+
 test('whoever unsubscribed stays unsubscribed', () => withData(async (data) => {
   const { loops, join, run } = setup(data);
   await join('mara', 0.5);
@@ -90,7 +142,7 @@ test('an address that was on the list before its account goes with the account, 
   loops.audience.set('mara@example.com', { subscribed: false });
   await join('mara', 0.5); await join('theo', 0.5);
   await run();
-  expect(loops.audience.get('mara@example.com')).toEqual({ userId: 'mara', subscribed: false });
+  expect(loops.audience.get('mara@example.com')).toEqual({ userId: 'mara', firstName: 'mara', userGroup: 'Free', subscribed: false });
   await data.db.update(user).set({ email: 'teo@example.com' }).where(eq(user.id, 'theo'));
   await run();
   expect(on().sort()).toEqual(['mara', 'teo']);

@@ -15,7 +15,7 @@ import { requireSession } from './session';
 import { enforce } from '../abuse';
 import { projectGoneEmail } from '../email';
 import { changed } from '../live';
-import { leaveNews } from '../newsletter';
+import { leaveNews, renameNews } from '../newsletter';
 import { mail, membersOf, named, tell } from '../people';
 import { cardsOf, release } from '../billing/cardholder';
 import { endPlan, existingCustomer, forgetBilling, orUnavailable } from '../billing/checkout';
@@ -158,6 +158,7 @@ export const me = new Hono<Env>()
     await enforce(c, 'name_user', s.userId);
     const { name } = Me.SetName.Req.shape.body.parse(await readJsonLimited(c, 4096));
     await setName(c.var.data, s.userId, name);
+    renameNews(c, s.userId);
     return c.json({ name });
   })
   .put('/avatar', async (c) => {

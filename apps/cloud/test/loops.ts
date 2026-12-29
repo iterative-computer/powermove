@@ -67,7 +67,7 @@ export class FakeLoops {
   readonly outbox: Sent[] = [];
   readonly templates: Template[] = [];
   /** Everyone on the newsletter list, by address. */
-  readonly audience = new Map<string, { userId?: string; source?: string; subscribed: boolean }>();
+  readonly audience = new Map<string, { userId?: string; source?: string; firstName?: string; lastName?: string; userGroup?: string; subscribed: boolean }>();
   /** What the list's next calls answer instead. */
   readonly nextContacts: number[] = [];
   /** Every call about the list. */
@@ -112,7 +112,7 @@ export class FakeLoops {
     }
   }
 
-  private contact(path: string, { email, userId, source, ...rest }: any): Response {
+  private contact(path: string, { email, userId, source, firstName, lastName, userGroup, ...rest }: any): Response {
     this.contacts.push(`${path.split('/')[2]} ${email ?? userId}`);
     const status = this.nextContacts.shift();
     if (status) throw new Refused(status, `Not now for ${email}`);
@@ -120,15 +120,17 @@ export class FakeLoops {
     const there = [...this.audience].find(([address, one]) => address === email || (userId && one.userId === userId))?.[0];
     if (path === '/contacts/delete') { if (!there) throw new Refused(404, 'This userId was not found.'); this.audience.delete(there); return Response.json({ success: true, message: 'Contact deleted' }); }
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Refused(400, 'Invalid email');
+    const said = Object.fromEntries(Object.entries({ userId, source, firstName, lastName, userGroup }).filter(([, value]) => value !== undefined));
+    if (Object.values(said).some((value) => typeof value !== 'string')) throw new Refused(400, 'Not a string');
     if (path === '/contacts/update') {
       // By either; what isn't said stays, and whoever unsubscribed stays unsubscribed.
       const one = there ? this.audience.get(there)! : { subscribed: true };
       if (there && there !== email) this.audience.delete(there);
-      this.audience.set(email, { ...one, ...(userId && { userId }), ...(source && { source }) });
+      this.audience.set(email, { ...one, ...said });
       return Response.json({ success: true, id: this.id('contact') });
     }
     if (there) throw new Refused(409, 'Email or userId is already in your audience.');
-    this.audience.set(email, { userId, source, subscribed: true });
+    this.audience.set(email, { ...said, subscribed: true });
     return Response.json({ success: true, id: this.id('contact') });
   }
   private async block(request: Request, email: string): Promise<Response> {

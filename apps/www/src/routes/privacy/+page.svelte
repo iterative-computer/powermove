@@ -47,7 +47,7 @@
 
   <h2>Email</h2>
   <p>
-    <a href="https://loops.so/privacy" target="_blank" rel="noopener">Loops</a> sends our email: codes, invites, notices about your account and workspaces, and news. It gets your email address, the ID of your account and what the email says.
+    <a href="https://loops.so/privacy" target="_blank" rel="noopener">Loops</a> sends our email: codes, invites, notices about your account and workspaces, and news. It gets your email address, your name if we have it, your plan, the ID of your account and what the email says.
   </p>
   <p>
     We also email news about Powermove to everyone with an account. Every one of those emails has a link to unsubscribe. Unsubscribing doesn’t stop sign-in codes, and we don’t track whether you open them.
