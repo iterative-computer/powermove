@@ -6053,3 +6053,84 @@ fn a_recording_over_the_viewer_goes_with_its_comment(cx: &mut TestAppContext) {
     assert!(note.contains("→0.500") && note.contains("Ink ") && note.contains("→2.000"), "{note}");
     assert!(pm_media::probe::probe(std::path::Path::new(&movie.path)).unwrap().probe.duration_us.unwrap() > 300_000);
 }
+
+#[gpui::test]
+fn dragging_a_plane_keeps_the_grabbed_point_under_an_angled_camera(cx: &mut TestAppContext) {
+    let mut s = stage_on(
+        cx,
+        &project_of("shape")
+            .replace(r#""type":"shape""#, r#""type":"shape","threeD":true"#)
+            .replace(
+                r#""rotation":{"v":0"#,
+                r#""position.z":{"v":0,"kf":[]},"rotation.y":{"v":-20,"kf":[]},"rotation":{"v":0"#,
+            ),
+    );
+    let camera = pm_kernel::Scene3dCommand::Apply {
+        comp: None,
+        args: pm_scene3d::to_model(&serde_json::json!({
+            "operation":"add_camera","id":"cam","patch":{"p":{
+                "x":4,"y":1,"z":4,"targetX":0,"targetY":0,"targetZ":0
+            }}
+        })),
+        selection: vec![],
+        time: 0.,
+        autokey: false,
+    };
+    s.rig
+        .kernel
+        .call(
+            PROJECT,
+            Request::new(
+                Caller::native(),
+                Call::Transact {
+                    label: None,
+                    expected_revision: None,
+                    body: pm_kernel::WriteBody::Commands(vec![camera.into()]),
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    select_ids(&mut s, cx, &["l0"]);
+    let p = s.rig.kernel.published(PROJECT).unwrap();
+    let bounds = pm_kernel::QueryMirror::new(&p)
+        .queries()
+        .bounds(None, "l0", 0.5)
+        .unwrap()
+        .unwrap();
+    let project = |s: &Stage| {
+        let p = s.rig.kernel.published(PROJECT).unwrap();
+        let m = pm_kernel::QueryMirror::new(&p)
+            .queries()
+            .plane_matrix(None, "l0", 0.5, false)
+            .unwrap();
+        pm_eval::space3d::project_point(&m, bounds.x0 + 66., bounds.y0 + 40.)
+    };
+    let before = project(&s);
+    let from = s.point_of([before.0, before.1]);
+    s.drag(cx, from, point(px(94.), px(-24.)), Modifiers::command());
+    let after = project(&s);
+    assert!(
+        (after.0 - before.0 - 94.).hypot(after.1 - before.1 + 24.) < 0.01,
+        "{before:?} -> {after:?}"
+    );
+    let p = s.rig.kernel.published(PROJECT).unwrap();
+    let z = pm_kernel::QueryMirror::new(&p)
+        .queries()
+        .evaluate(None, "l0", "position.z", 0.5)
+        .unwrap();
+    assert!(z.as_f64().unwrap().abs() > 10.);
+    s.undo(cx);
+    assert_eq!(project(&s), before);
+
+    s.recorder.tool.set(Some(Tool::Anchor));
+    let original = s.pose();
+    let at = s.point_of(original.anchor);
+    s.drag(cx, at, point(px(16.), px(12.)), Modifiers::none());
+    let anchored = s.pose();
+    assert_ne!(anchored.local_anchor, original.local_anchor);
+    for (a, b) in anchored.corners.iter().zip(original.corners) {
+        assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 0.01, "{a:?} vs {b:?}");
+    }
+}

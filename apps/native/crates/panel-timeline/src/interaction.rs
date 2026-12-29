@@ -1081,6 +1081,10 @@ impl TimelineModel {
 
     /// Build a patch setting `switch` to `value`.
     pub fn switch_patch(switch: LayerSwitch, value: bool) -> LayerPatch {
+        Self::switch_patch_at(switch, value, 0.)
+    }
+
+    pub fn switch_patch_at(switch: LayerSwitch, value: bool, time: f64) -> LayerPatch {
         match switch {
             LayerSwitch::Visible => LayerPatch {
                 visible: Some(value),
@@ -1096,10 +1100,12 @@ impl TimelineModel {
             },
             LayerSwitch::MotionBlur => LayerPatch {
                 motion_blur: Some(value),
+                time,
                 ..Default::default()
             },
             LayerSwitch::ThreeD => LayerPatch {
                 three_d: Some(value),
+                time,
                 ..Default::default()
             },
             LayerSwitch::Shy => LayerPatch {
@@ -1129,8 +1135,18 @@ impl TimelineModel {
         switch: LayerSwitch,
         value: bool,
     ) -> Result<Plan, ModelError> {
+        self.set_switch_at(layers, switch, value, 0.)
+    }
+
+    fn set_switch_at(
+        &self,
+        layers: &[String],
+        switch: LayerSwitch,
+        value: bool,
+        time: f64,
+    ) -> Result<Plan, ModelError> {
         let multi = layers.len() > 1;
-        let patch = Self::switch_patch(switch, value);
+        let patch = Self::switch_patch_at(switch, value, time);
         let mut commands = Vec::new();
         for id in layers {
             let l = self
@@ -1158,6 +1174,10 @@ impl TimelineModel {
     }
 
     pub fn switch(&self, layer: &str, switch: LayerSwitch) -> Result<Plan, ModelError> {
+        self.switch_at(layer, switch, 0.)
+    }
+
+    pub fn switch_at(&self, layer: &str, switch: LayerSwitch, time: f64) -> Result<Plan, ModelError> {
         let current = self
             .switch_value(layer, switch)
             .ok_or_else(|| ModelError::UnknownId(layer.into()))?;
@@ -1168,7 +1188,7 @@ impl TimelineModel {
         } else {
             vec![layer.to_owned()]
         };
-        self.set_switch(&ids, switch, target)
+        self.set_switch_at(&ids, switch, target, time)
     }
     /// The groups around a layer, from the inside out.
     fn enclosing_groups(&self, id: &str) -> Vec<&str> {

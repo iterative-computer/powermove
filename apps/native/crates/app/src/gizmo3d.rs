@@ -147,6 +147,8 @@ struct Drag {
     screen: Point<Pixels>,
     eye: Eye,
     pivot: Vec3,
+    /// The grabbed surface may be closer to the eye than the pivot.
+    grab_units_per_pixel: f64,
     /// World length of one handle (axis length), for scaling deltas.
     length: f64,
     items: Vec<Item>,
@@ -281,17 +283,9 @@ fn parent_vector(parent_world: [f64; 16], w: Vec3) -> Vec3 {
         w
     }
 }
-/// A scene-space move as the layer's position channels: parent-local scene
-/// units for Studio layers (including 3D nulls and parented objects/lights);
-/// pixels with y and z flipped for extruded text and shapes.
+/// The parent matrix includes the pixel bridge for both flat and extruded artwork.
 fn channel_delta(item: &Item, w: Vec3) -> Vec3 {
-    if item.is_plane {
-        return parent_vector(item.parent_world, w);
-    }
-    match item.pixels {
-        Some(u) if u > 0. => [w[0] / u, -w[1] / u, -w[2] / u],
-        _ => parent_vector(item.parent_world, w),
-    }
+    parent_vector(item.parent_world, w)
 }
 /// The item's oriented world axes (accounting for any rotated parent null).
 fn world_basis(item: &Item) -> [Vec3; 3] {
@@ -2064,7 +2058,17 @@ impl GizmoSurface {
             };
             let pivot = State::pivot(&items).unwrap_or([0.; 3]);
             let axis_px = self.tokens.metrics.rotation_stem as f64 * 4. / frame.scale;
+            let grab = if handle == Handle::Plane && part.is_none() {
+                self.studio.scene.as_ref().and_then(|scene| {
+                    scene.pick_where(&eye.ray(at), |item| {
+                        item.pixels.is_some() && items.iter().any(|i| i.id == item.id)
+                    })
+                })
+            } else {
+                None
+            };
             self.studio.drag = Some(Drag {
+                grab_units_per_pixel: eye.units_per_pixel(grab.map_or(pivot, |hit| hit.point)),
                 handle,
                 origin: at,
                 screen: event.position,
@@ -2794,7 +2798,7 @@ impl GizmoSurface {
                     offset = w;
                 }
                 (Handle::Plane, _) => {
-                    let upp = eye.units_per_pixel(drag.pivot);
+                    let upp = drag.grab_units_per_pixel;
                     let (r, u) = eye.right_up();
                     let mut w = add(mul(r, d[0] * upp), mul(u, -d[1] * upp));
                     if snap {
@@ -3342,6 +3346,8 @@ mod light_marker_tests {
             parent_world,
             pixels: None,
         };
+        let extrusion = super::Item { pixels: Some(0.01), ..item.clone() };
+        assert_eq!(super::channel_delta(&extrusion, [4., 0., 0.]), local);
         let basis = super::world_basis(&item);
         assert!((basis[0][2] + 1.).abs() < 1e-9, "{basis:?}");
         assert!((basis[1][1] - 1.).abs() < 1e-9, "{basis:?}");

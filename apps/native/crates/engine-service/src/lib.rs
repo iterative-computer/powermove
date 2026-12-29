@@ -181,11 +181,10 @@ impl OverlayGeometry {
 /// the render worker against the very document and time used for the picture.
 /// It must never call GPUI, JS, or wait for the main thread.
 /// Runs on the viewer's render thread for each picture presented while not
-/// playing, with its stamp, inside the Core Animation transaction that puts
-/// the picture on screen: layers changed here reach the glass in the same
-/// display frame as the picture, never before it (the viewer's transform box
-/// over a dragged layer).
-pub type PresentSync = Arc<dyn Fn(Stamp) + Send + Sync>;
+/// playing. The stamp and media time identify the picture. Updating the
+/// viewer's transform box in this Core Animation transaction keeps it in
+/// the same display frame as the picture.
+pub type PresentSync = Arc<dyn Fn(Stamp, Ticks) + Send + Sync>;
 pub type LockedOverlayProvider =
     Arc<dyn Fn(&pm_model::Document, &str, Ticks) -> Result<OverlayGeometry> + Send + Sync>;
 #[derive(Clone, Default, PartialEq)]
@@ -5887,7 +5886,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             if let Some(sync) = present_after
                 && let Some(flight) = flights.back()
             {
-                flight.submission.present_synced(|| sync(stamp));
+                flight.submission.present_synced(|| sync(stamp, flight.spec.time));
             }
             pass.mark("submit");
             if !interrupted()
@@ -7316,10 +7315,10 @@ mod worker_tests {
         let config = shapes_config(Some(layer.clone()));
         let base = config.snapshot.clone();
         let v = service.viewer(config).unwrap();
-        let seen = Arc::new(Mutex::new(Vec::<Stamp>::new()));
+        let seen = Arc::new(Mutex::new(Vec::<(Stamp, Ticks)>::new()));
         let record = seen.clone();
         let shared = Arc::downgrade(&service.shared);
-        v.present_sync(Some(Arc::new(move |stamp| {
+        v.present_sync(Some(Arc::new(move |stamp, time| {
             // The UI must still be able to read playback state while a
             // synced present waits on Metal and updates the other layers.
             let shared = shared.upgrade().unwrap();
@@ -7330,7 +7329,7 @@ mod worker_tests {
                 }
                 std::thread::yield_now();
             }
-            record.lock().unwrap().push(stamp);
+            record.lock().unwrap().push((stamp, time));
         })))
         .unwrap();
         for revision in [base.revision + 1, base.revision + 2] {
@@ -7343,7 +7342,7 @@ mod worker_tests {
             let frame = drawn(&v).frame.unwrap();
             assert_eq!(frame.stamp.revision, revision);
             assert!(
-                seen.lock().unwrap().contains(&frame.stamp),
+                seen.lock().unwrap().contains(&(frame.stamp, frame.time)),
                 "{frame:?} was presented without its sync"
             );
             assert!(layer.presents_with_transaction());

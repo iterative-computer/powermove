@@ -543,12 +543,19 @@ test("the anchor grid cancels on Escape and places a 3D layer's pivot", async ()
         })),
       },
     },
+    numberRow("opacity", "Opacity"),
   ];
   const f = fixture(s),
     p = new Probe();
   await f.session.start();
   try {
     await p.render(<InspectorPanel session={f.session} />);
+    for (const id of ["anchor", "opacity"]) {
+      const row = p.result.nodes[p.node(`row:${id}`).children[0]];
+      expect(row.props.metadata).toMatchObject({ propertyFields: true });
+      expect(row.children.map((child) => p.result.nodes[child].props["data-pm-slot"]))
+        .toEqual(["leading", "label", "value", "trailing"]);
+    }
     await p.drive("anchor-presets:0", "click");
     expect(p.node("anchor-grid").props.anchor).toBe(
       p.node("anchor-presets:0").id,
@@ -574,7 +581,7 @@ test("the anchor grid cancels on Escape and places a 3D layer's pivot", async ()
   }
 });
 
-test("Studio scale keeps its link button beside the Scale label", async () => {
+test("Studio scale shares the transform row with a persistent stopwatch and trailing link", async () => {
   for (const linked of [true, false]) {
     const s = snapshot();
     if (s.target.kind !== "layers") throw new Error("Expected a layer");
@@ -605,12 +612,17 @@ test("Studio scale keeps its link button beside the Scale label", async () => {
       const controls = p.result.focusOrder.map(
         (id) => p.result.nodes[id].props.id,
       );
-      expect(controls.filter((id) => typeof id === "string" && (id.startsWith("value:scale:") || id === "link:scale"))).toEqual([
-        "link:scale",
+      expect(controls.filter((id) =>
+        typeof id === "string" &&
+        (id === "key:scale" || id.startsWith("value:scale:") || id === "link:scale"),
+      )).toEqual([
+        "key:scale",
         "value:scale:X",
         "value:scale:Y",
         "value:scale:Z",
+        "link:scale",
       ]);
+      expect(p.node("key:scale").props.metadata).toEqual({ symbol: "stopwatch" });
       expect(p.node("link:scale").props.value).toBe(
         linked ? "linked" : "not linked",
       );
@@ -715,6 +727,11 @@ test("camera Transform presents Position, Point of Interest and one editable Rot
       "Rotation Z",
       "Field of View",
     ]);
+    for (const id of ["position", "target", "rotation3d"]) {
+      expect(p.node(`key:${id}`).props.metadata).toEqual({ symbol: "stopwatch" });
+      const row = p.result.nodes[p.node(`row:${id}`).children[0]];
+      expect(row.props.metadata).toMatchObject({ propertyFields: true });
+    }
     const labels = p.result.accessibility.map((node) => node.label);
     expect(labels).not.toContain("Auto-Orient");
     expect(labels).not.toContain("Shot");

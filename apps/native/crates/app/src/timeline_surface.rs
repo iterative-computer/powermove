@@ -4354,10 +4354,7 @@ impl TimelineSurface {
                 vec![pressed.clone()]
             };
         let multi = initial_ids.len() > 1;
-        let mut patch = TimelineModel::switch_patch(switch, target);
-        if switch == pm_panel_timeline::LayerSwitch::MotionBlur {
-            patch.time = self.delegate.time(cx);
-        }
+        let patch = TimelineModel::switch_patch_at(switch, target, self.delegate.time(cx));
         let mut applied = BTreeSet::new();
         applied.insert(layer.clone());
         applied.insert(pressed.clone());
@@ -4891,10 +4888,7 @@ impl TimelineSurface {
                         }
                     }
                 }
-                let mut patch = TimelineModel::switch_patch(switch, target);
-                if switch == pm_panel_timeline::LayerSwitch::MotionBlur {
-                    patch.time = self.delegate.time(cx);
-                }
+                let patch = TimelineModel::switch_patch_at(switch, target, self.delegate.time(cx));
                 let mut commands = Vec::new();
                 for id in swept {
                     if self.model.switch_eligible(&id, switch)

@@ -461,7 +461,6 @@ function Field({
 }) {
   const control = row.control;
   const blocked = !!row.disabled || !!row.locked;
-  const target = session.inspect().target;
   const disabled = (binding: Binding, local?: boolean) =>
     blocked || local || !session.ready(binding.handle);
   const fields =
@@ -473,14 +472,6 @@ function Field({
   if (fields)
     return (
       <>
-        {row.id === "anchor" && fields.length > 2 && target.kind === "layers" && (
-          <AnchorPicker
-            key={target.key}
-            axis={only ?? 0}
-            session={session}
-            disabled={blocked}
-          />
-        )}
         {fields.map((axis, index) =>
           only !== undefined && index !== only ? null : (
             <NumberField
@@ -495,7 +486,7 @@ function Field({
               // Beside its mark, pixels go undrawn.
               quietUnit={only !== undefined && axis.unit === "px"}
               // The one field beside Rotation needs no angle mark.
-              prefix={only === undefined || row.id === "rotation" || (row.id === "anchor" && fields.length > 2) ? undefined : prefixOf(row, index)}
+              prefix={only === undefined || row.id === "rotation" ? undefined : prefixOf(row, index)}
               step={axis.step}
               precision={axis.precision}
               min={axis.min}
@@ -1231,20 +1222,22 @@ function Property({
   const disabled = !!row.locked || !!row.disabled;
   const axes = axesOf(row);
   const target = session.inspect().target;
-  // One persistent diamond keys the vector. Keep the axis fields and their
+  // One persistent stopwatch keys the vector. Keep the axis fields and their
   // bindings independent, with the link action beside Scale.
   if (
     !partTransform &&
     [
       "anchor",
       "position",
+      "target",
       "scale",
+      "orientation",
       "rotation",
       "rotation3d",
       "opacity",
     ].includes(row.id) &&
     axes.length > 0 &&
-    axes.length <= 2
+    axes.length <= 3
   ) {
     return (
       <div

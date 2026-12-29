@@ -6827,7 +6827,15 @@ impl crate::gizmo::Host for ControllerDelegate {
         });
     }
     fn time(&self, cx: &App) -> f64 {
-        self.0.upgrade().map_or(0., |c| c.read(cx).time())
+        self.0.upgrade().map_or(0., |c| {
+            let controller = c.read(cx);
+            let seconds = controller.time();
+            // Pause can land between frames. Evaluate handles on the same
+            // frame boundary the viewer uses for its camera and artwork.
+            crate::session::frame_start_at(controller.rate, seconds).map_or(seconds, |ticks| {
+                ticks as f64 / pm_protocol::common::TICKS_PER_SECOND as f64
+            })
+        })
     }
     fn playing(&self, cx: &App) -> bool {
         self.0.upgrade().is_some_and(|c| c.read(cx).playing())

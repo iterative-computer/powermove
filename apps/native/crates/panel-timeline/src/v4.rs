@@ -447,7 +447,7 @@ pub async fn dispatch(
                 "lock" => client.model.switch(&id, LayerSwitch::Locked)?,
                 "solo" => client.model.switch(&id, LayerSwitch::Solo)?,
                 "shy" => client.model.switch(&id, LayerSwitch::Shy)?,
-                "threeD" => client.model.switch(&id, LayerSwitch::ThreeD)?,
+                "threeD" => client.model.switch_at(&id, LayerSwitch::ThreeD, context.time)?,
                 "mute" | "audio" => client.model.mute(&id, context.time)?,
                 "effects" => client.model.toggle_effects(&id, context.time)?,
                 "matte" => {
