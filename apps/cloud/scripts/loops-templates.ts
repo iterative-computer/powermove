@@ -11,7 +11,7 @@ export const TEMPLATES = [
   { env: 'LOOPS_CODE_TEMPLATE', name: 'Powermove: a code', file: 'code.lmx' },
   { env: 'LOOPS_MESSAGE_TEMPLATE', name: 'Powermove: a message', file: 'message.lmx' },
 ] as const;
-const ENVELOPE = { subject: '{data.subject}', previewText: '{data.preview}', fromEmail: 'sign-in', replyToEmail: 'hello@iterative.computer', languageCode: 'en', emailFormat: 'styled' };
+const ENVELOPE = { subject: '{data.subject}', previewText: '{data.preview}', fromEmail: 'sign-in', replyToEmail: 'hello@iterative.computer', emailFormat: 'styled' };
 
 interface Template { id: string; name: string; draftEmailMessageId: string | null; draftEmailMessageContentRevisionId: string | null }
 export async function publishTemplates(key: string, base = loopsBase()!, from: 'Powermove' | 'Powermove Staging' = 'Powermove'): Promise<{ env: string; id: string; made: boolean }[]> {

@@ -12,6 +12,7 @@ import { tellingAfter } from './live';
 import { sweepStorage } from './sweep';
 import { reconcileAll } from './billing/webhook';
 import { refusal } from './mark';
+import { keepNews } from './newsletter';
 
 const SWEEP_MS = 5 * 60_000;
 const noLease = (sha: ReturnType<typeof sql>) => sql`not exists (
@@ -79,7 +80,7 @@ export async function runGc(data: Data, env: CloudflareBindings): Promise<void> 
   await runLapses(data, env);
   await data.db.delete(objectLeases).where(sql`${objectLeases.expiresAt} < now()`);
   await data.db.delete(desktopAuth).where(sql`${desktopAuth.expiresAt} < now() - interval '1 hour'`);
-  await data.db.delete(abuseCounters).where(sql`${abuseCounters.windowStart} < now() - case when ${abuseCounters.scope} = 'email_lift_addr' then interval '31 days' else interval '2 days' end`);
+  await data.db.delete(abuseCounters).where(sql`${abuseCounters.scope} not in ('news_upto', 'news_leave') and ${abuseCounters.windowStart} < now() - case when ${abuseCounters.scope} = 'email_lift_addr' then interval '31 days' else interval '2 days' end`);
   await data.db.delete(personChallenges).where(sql`${personChallenges.expiresAt} < now() - interval '1 hour'`);
   // A Mac that asked and was never answered.
   await data.db.delete(personKeys).where(sql`${personKeys.usableAt} is null and ${personKeys.createdAt} < now() - interval '7 days'`);
@@ -94,6 +95,7 @@ export async function runGc(data: Data, env: CloudflareBindings): Promise<void> 
     await sweepClaimed(data,env,claimed);
     if (claimed.length < 500) break;
   }
+  await keepNews(data.db, env);
 }
 
 export async function gc(_event: ScheduledEvent | null, env: CloudflareBindings): Promise<void> {

@@ -15,6 +15,7 @@ import { requireSession } from './session';
 import { enforce } from '../abuse';
 import { projectGoneEmail } from '../email';
 import { changed } from '../live';
+import { leaveNews } from '../newsletter';
 import { mail, membersOf, named, tell } from '../people';
 import { cardsOf, release } from '../billing/cardholder';
 import { endPlan, existingCustomer, forgetBilling, orUnavailable } from '../billing/checkout';
@@ -199,6 +200,7 @@ export const me = new Hono<Env>()
           );
         }
       }
+      await leaveNews(tx, s.userId);
       await tx.delete(user).where(eq(user.id, s.userId));
       // Their plans end with it, and its card comes off the others', whose plan stays. Last, when nothing else can refuse
       // the delete: what Stripe can't do now keeps the account (503 billing_unavailable).

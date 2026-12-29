@@ -3,7 +3,7 @@
   import Footer from '$lib/Footer.svelte';
   import { GITHUB } from '$lib/links';
 
-  const updated = 'December 25, 2026';
+  const updated = 'December 29, 2026';
 </script>
 
 <svelte:head>
@@ -47,7 +47,7 @@
 
   <h2>Email</h2>
   <p>
-    <a href="https://loops.so/privacy" target="_blank" rel="noopener">Loops</a> sends our email: codes, invites, notices about your account and workspaces, and news. It gets your email address and what the email says.
+    <a href="https://loops.so/privacy" target="_blank" rel="noopener">Loops</a> sends our email: codes, invites, notices about your account and workspaces, and news. It gets your email address, the ID of your account and what the email says.
   </p>
   <p>
     We also email news about Powermove to everyone with an account. Every one of those emails has a link to unsubscribe. Unsubscribing doesn’t stop sign-in codes, and we don’t track whether you open them.
@@ -93,7 +93,7 @@
 
   <h2>Deleting your account</h2>
   <p>
-    Settings › Account › Delete Account… ends your plan and deletes your account, its sign-ins, and the list of your extensions. Workspaces only you own go with it, after the same 30 days. What you pushed to other workspaces stays there. Extensions you published stay in the Store under your handle, and Stripe keeps its records of your payments.
+    Settings › Account › Delete Account… ends your plan and deletes your account, its sign-ins, and the list of your extensions, and takes you off the list for news. Workspaces only you own go with it, after the same 30 days. What you pushed to other workspaces stays there. Extensions you published stay in the Store under your handle, and Stripe keeps its records of your payments.
   </p>
 
   <h2>Updates</h2>

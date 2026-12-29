@@ -65,8 +65,12 @@ const entities = (html: string) => html.replace(/&#(\d+);/g, (_, code) => String
 export class FakeLoops {
   readonly outbox: Sent[] = [];
   readonly templates: Template[] = [];
-  /** Everyone on the marketing list. */
-  readonly audience: string[] = [];
+  /** Everyone on the newsletter list, by address. */
+  readonly audience = new Map<string, { userId?: string; source?: string; subscribed: boolean }>();
+  /** What the list's next calls answer instead. */
+  readonly nextContacts: number[] = [];
+  /** Every call about the list. */
+  readonly contacts: string[] = [];
   /** Every try to send, taken or not. */
   readonly tries: string[] = [];
   /** What the next tries answer instead: a status, or silence. `taken` ones send all the same. */
@@ -98,6 +102,7 @@ export class FakeLoops {
     const path = new URL(request.url).pathname.replace('/api/v1', ''), body = await request.json().catch(() => ({})) as any;
     try {
       if (request.method === 'POST' && path === '/transactional') return await this.send(request, body);
+      if (path === '/contacts/create' || path === '/contacts/delete') return this.contact(path, body);
       if (path === '/contacts/suppression') return await this.block(request, new URL(request.url).searchParams.get('email') ?? '');
       return Response.json(this.content(request.method, path, new URL(request.url).searchParams, body), { status: request.method === 'POST' && path === '/transactional-emails' ? 201 : 200 });
     } catch (error) {
@@ -106,6 +111,18 @@ export class FakeLoops {
     }
   }
 
+  private contact(path: string, { email, userId, source, ...rest }: any): Response {
+    this.contacts.push(`${path.split('/')[2]} ${email ?? userId}`);
+    const status = this.nextContacts.shift();
+    if (status) throw new Refused(status, `Not now for ${email}`);
+    if (Object.keys(rest).length) throw new Refused(400, 'Unknown field');
+    const there = [...this.audience].find(([address, one]) => address === email || (userId && one.userId === userId))?.[0];
+    if (path === '/contacts/delete') { if (!there) throw new Refused(404, 'This userId was not found.'); this.audience.delete(there); return Response.json({ success: true, message: 'Contact deleted' }); }
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Refused(400, 'Invalid email');
+    if (there) throw new Refused(409, 'Email or userId is already in your audience.');
+    this.audience.set(email, { userId, source, subscribed: true });
+    return Response.json({ success: true, id: this.id('contact') });
+  }
   private async block(request: Request, email: string): Promise<Response> {
     if (this.aboutBlocks === 'silence') await new Promise((resolve) => request.signal.addEventListener('abort', resolve));
     if (this.aboutBlocks) throw new Refused(Number(this.aboutBlocks) || 500, `Not now for ${email}`);
@@ -119,6 +136,8 @@ export class FakeLoops {
   private async send(request: Request, body: any): Promise<Response> {
     const key = request.headers.get('Idempotency-Key') ?? '', how = this.next.shift();
     this.tries.push(key);
+    if (key && this.keys.has(key)) throw new Refused(409, `Request with idempotency key ${key} has already been processed.`);
+    if (key) this.keys.add(key);
     if (this.down) throw new Refused(400, `Can't send to ${body.email}`);
     if (!how || how.taken) this.take(key, body);
     if (how?.status === 'silence') await new Promise((resolve) => request.signal.addEventListener('abort', resolve));
@@ -127,15 +146,13 @@ export class FakeLoops {
   private take(key: string, { email, transactionalId, dataVariables, addToAudience, ...rest }: any) {
     if (Object.keys(rest).length) throw new Refused(400, 'Unknown field');
     if (key.length > 100) throw new Refused(400, 'Idempotency key too long');
-    if (key && this.keys.has(key)) throw new Refused(409, `Request with idempotency key ${key} has already been processed.`);
     const message = this.templates.find(({ id }) => id === transactionalId)?.published;
     if (!message) throw new Refused(404, 'Transactional email not found');
-    if (key) this.keys.add(key);
     if (this.blocked.has(email)) return;
     const fill = (text: string) => render([text], dataVariables), html = render(parse(message.lmx).nodes, dataVariables);
     this.outbox.push({ to: email, from: `${message.fromName} <${message.fromEmail}@${this.domain}>`, replyTo: message.replyToEmail, subject: fill(message.subject), preview: fill(message.previewText), html,
       text: entities(html.replace(/<a href="([^"]*)">([^<]*)<\/a>/g, '$2: $1').replace(/<[^>]*>/g, '')).trim(), key, body: { email, transactionalId, dataVariables, ...(addToAudience !== undefined && { addToAudience }) } });
-    if (addToAudience) this.audience.push(email);
+    if (addToAudience) this.audience.set(email, { subscribed: true });
   }
 
   private content(method: string, path: string, query: URLSearchParams, body: any): unknown {
@@ -149,7 +166,8 @@ export class FakeLoops {
     if (kind === 'email-messages') {
       const draft = this.templates.find((one) => one.draft?.id === id)?.draft;
       if (!draft) throw new Refused(404, 'Email message not found');
-      const { expectedRevisionId, languageCode: _, emailFormat: __, ...fields } = body;
+      const { expectedRevisionId, languageCode, emailFormat: _, ...fields } = body;
+      if (languageCode) throw new Refused(400, 'Translations are not enabled for this team.');
       if (expectedRevisionId !== draft.revision) throw new Refused(409, 'Stale revision');
       if (fields.fromEmail?.includes('@')) throw new Refused(400, 'fromEmail');
       const { warnings } = parse(fields.lmx);

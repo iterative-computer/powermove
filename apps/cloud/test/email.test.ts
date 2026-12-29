@@ -16,7 +16,7 @@ async function logged<T>(run: () => Promise<T>): Promise<[T, string]> {
   try { return [await run(), JSON.stringify(lines)]; } finally { for (const spy of spies) spy.mockRestore(); }
 }
 
-test('a code is all in its mail, and nobody lands on the marketing list', async () => {
+test('a code is all in its mail, and nobody lands on the newsletter list', async () => {
   const { env, loops } = setup();
   expect(await deliver(env, 'mara@example.com', otpEmail('123456'))).toBe(true);
   expect(await deliver(env, 'mara@example.com', macCodeEmail('654321', 'Studio Mac', '3 days'))).toBe(true);
@@ -24,10 +24,9 @@ test('a code is all in its mail, and nobody lands on the marketing list', async 
   expect(code).toMatchObject({ to: 'mara@example.com', from: 'Powermove <sign-in@mail.trypowermove.com>', subject: 'Your Powermove sign-in code', preview: 'Your code is 123456. It expires in 5 minutes.' });
   for (const line of ['Your sign-in code', '123456', 'It expires in 5 minutes.', 'Powermove · trypowermove.com']) expect(code!.text).toContain(line);
   for (const line of ['Your approval code', '654321', '“Studio Mac”. 3 days later, that Mac can approve', 'never give it to anyone']) expect(mac!.text).toContain(line);
-  // The whole of what Loops is sent: no contact is made of it, and no two mails share a key.
+  // The whole of what Loops is sent: no contact is made of it.
   expect(Object.keys(code!.body)).toEqual(['email', 'transactionalId', 'dataVariables']);
-  expect(loops.audience).toEqual([]);
-  expect(code!.key).not.toBe(mac!.key);
+  expect(loops.audience.size).toBe(0);
 });
 
 test('a message has every line, and a button only when it has one', async () => {
@@ -66,23 +65,24 @@ test('an ordinary name reads as it was typed', async () => {
 });
 
 for (const [what, first] of [['too many a second', { status: 429 }], ['a fault of theirs', { status: 503 }], ['a fault after it was taken', { status: 502, taken: true }]] as const) {
-  test(`${what} is tried once more, and nobody gets two`, async () => {
+  test(`${what} is tried once more, and the code arrives`, async () => {
     const { env, loops } = setup();
     loops.next.push(first);
     expect(await deliver(env, 'mara@example.com', otpEmail('123456'))).toBe(true);
     expect(loops.tries).toHaveLength(2);
-    expect(new Set(loops.tries).size).toBe(1);
-    expect(loops.tries[0]).toMatch(/^.{36}$/);
-    expect(loops.outbox).toHaveLength(1);
+    // Loops uses a key up on a try that failed: with one, the second would be answered as if the mail were out.
+    expect(loops.tries).toEqual(['', '']);
+    // Out already, for all its error: the same code twice, and never none.
+    expect(loops.outbox.map(({ text }) => text.includes('123456'))).toEqual('taken' in first ? [true, true] : [true]);
   });
 }
 
-test('no answer in time is tried once more, and nobody gets two', async () => {
+test('no answer in time is tried once more', async () => {
   const { env, loops } = setup(), real = AbortSignal.timeout, soon = spyOn(AbortSignal, 'timeout').mockImplementation(() => real.call(AbortSignal, 300));
   try {
     loops.next.push({ status: 'silence', taken: true });
     expect(await deliver(env, 'mara@example.com', otpEmail('123456'))).toBe(true);
-    expect([soon.mock.calls, loops.tries.length, loops.outbox.length]).toEqual([[[8_000], [8_000]], 2, 1]);
+    expect([soon.mock.calls, loops.tries.length, loops.outbox.length]).toEqual([[[8_000], [8_000]], 2, 2]);
   } finally { soon.mockRestore(); }
 });
 

@@ -77,8 +77,24 @@ export const loopsBase = (base = 'https://app.loops.so'): string | null => base 
 /** Within the 30 seconds the app waits, both times together. */
 const PATIENCE_MS = 8_000;
 
+/** Asks Loops for something, twice if the first try might have gone better later. Its answer's status; null for none in time. */
+export async function callLoops(env: CloudflareBindings, path: string, body: unknown): Promise<number | null> {
+  const base = loopsBase(env.LOOPS_API_BASE);
+  if (!env.LOOPS_API_KEY || !base) return null;
+  // No `Idempotency-Key`: Loops uses it up on a try that failed too, and would then answer that the mail is out. A second
+  // copy says the same thing and does no harm; a code that never comes does.
+  const request = { method: 'POST', body: JSON.stringify(body), headers: { Authorization: `Bearer ${env.LOOPS_API_KEY}`, 'Content-Type': 'application/json' } };
+  for (const last of [false, true]) {
+    const status = await fetch(`${base}${path}`, { ...request, signal: AbortSignal.timeout(PATIENCE_MS) }).then((response) => { void response.body?.cancel().catch(() => {}); return response.status; }, () => null);
+    if (last || (status !== null && status !== 429 && status < 500)) return status;
+    // Their limit counts by the second.
+    await new Promise((resolve) => setTimeout(resolve, 1_000 + Math.random() * 500));
+  }
+  return null;
+}
+
 /** Hands a mail to Loops; whether it was taken. Taken isn't arrived: one to a blocked address is taken too (`reaches`).
-    Never sends `addToAudience`: that would put the person on the marketing list.
+    Never sends `addToAudience`: only an account puts anyone on the newsletter list (newsletter.ts).
     Staging writes to nobody but its own people, whatever it is about. */
 export async function deliver(env: CloudflareBindings, to: string, mail: Mail): Promise<boolean> {
   if (!letsIn(env, to)) return false;
@@ -86,25 +102,11 @@ export async function deliver(env: CloudflareBindings, to: string, mail: Mail): 
   // Staging's made-up people have addresses no mail can reach: one that bounced would count against the domain production sends from.
   if (isStaging(env) && /\.invalid$/i.test(to.trim())) return true;
   const kind = 'code' in mail ? 'code' : 'message', transactionalId = kind === 'code' ? env.LOOPS_CODE_TEMPLATE : env.LOOPS_MESSAGE_TEMPLATE;
-  const base = loopsBase(env.LOOPS_API_BASE);
-  if (!env.LOOPS_API_KEY || !transactionalId || !base) { console.error('email delivery unavailable'); return false; }
-  const request = {
-    method: 'POST', body: JSON.stringify({ email: to, transactionalId, dataVariables: variables(mail) }),
-    // The same for both tries, so nobody gets a mail twice.
-    headers: { Authorization: `Bearer ${env.LOOPS_API_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
-  };
-  for (const last of [false, true]) {
-    // Null when nothing came back in time: it may have been taken all the same.
-    const status = await fetch(`${base}/transactional`, { ...request, signal: AbortSignal.timeout(PATIENCE_MS) }).then((response) => { void response.body?.cancel().catch(() => {}); return response.status; }, () => null);
-    // 409: the first try with this key was taken.
-    if (status === 200 || status === 409) return true;
-    const again = !last && (status === null || status === 429 || status >= 500);
-    // Loops' own words may name the address.
-    if (!again) { console.error('email send failed', kind, status ?? 'no answer'); return false; }
-    // Their limit counts by the second.
-    await new Promise((resolve) => setTimeout(resolve, 1_000 + Math.random() * 500));
-  }
-  return false;
+  if (!env.LOOPS_API_KEY || !transactionalId || !loopsBase(env.LOOPS_API_BASE)) { console.error('email delivery unavailable'); return false; }
+  const status = await callLoops(env, '/transactional', { email: to, transactionalId, dataVariables: variables(mail) });
+  // Loops' own words may name the address.
+  if (status !== 200) console.error('email send failed', kind, status ?? 'no answer');
+  return status === 200;
 }
 
 /** Loops blocks an address once a mail to it came back or was marked as spam: it still takes mail for it, and sends none. */
