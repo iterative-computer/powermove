@@ -380,8 +380,8 @@ Never set that in production.
 
 ## Mail
 
-Sign-in codes go out through [Loops](https://loops.so) (`src/email.ts`) as transactional mail: no tracking, and nobody is put on the
-marketing list. What the mail says is in the code; how it looks is the template `emails/code.lmx`. After changing that:
+Sign-in codes go out through [Loops](https://loops.so) (`src/email.ts`) as transactional mail: no tracking, and it puts nobody on
+the newsletter list. What the mail says is in the code; how it looks is the template `emails/code.lmx`. After changing that:
 
     LOOPS_API_KEY=… bun run loops:templates
 
@@ -396,12 +396,19 @@ A change to mail is tried before anyone depends on it: a version deployed at 0% 
     bun run mail:check <new> <an address of ours>
     bunx wrangler versions deploy <new>@100%
 
-A mail that can't be handed over is tried once more with the same key, so nobody gets two; then whoever asked is told, and
-the log says `email send failed` with Loops' status, never an address.
+A mail that can't be handed over is tried once more; then whoever asked is told, and the log says `email send failed` with Loops' status, never an address.
 Loops blocks an address whose mail bounced or was marked as spam, and answers as if it had sent. So it is asked first
 (`GET https://app.loops.so/api/v1/contacts/suppression?email=…`). An account's address is let through again, once a month: they
 lift 100 in 30 days, on a paid plan. Otherwise whoever asked is told that no code can come (`email_blocked`). When Loops doesn't
 say, the code goes out.
+
+Everyone with an account is on the newsletter list at Loops (its audience) until they unsubscribe, with the link in each newsletter,
+or delete the account (`src/newsletter.ts`). The clean-up job keeps the list every six hours: it adds the accounts made since its
+last run (all of them, the first time) and takes deleted ones off. It only ever adds, so whoever unsubscribed stays unsubscribed.
+Only production does, since other stacks have made-up people. When Loops doesn't answer, it goes on from there the next time, and
+the log says `newsletter: stopped`. The newsletters themselves are written and sent by hand in Loops. Two of its settings matter
+here: open and click tracking stays off (Settings › Sending), as our privacy page says, and a workflow that starts when a contact is
+added would mail every new account.
 
 ## Local sign-in with the Google emulator
 
