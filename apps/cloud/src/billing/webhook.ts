@@ -28,18 +28,20 @@ type Apply = (tx: Db) => Promise<string | { undo: string } | null | void>;
 /** Analytics events an event's changes produce, sent only once its transaction has committed. */
 type Pending = Array<{ event: string; userId: string; properties: Record<string, unknown> }>;
 
-/** Processes a verified event once. Returns false for a replay of an event already processed. */
-export async function processEvent(data: Data, env: CloudflareBindings, event: Stripe.Event, emit?: Emit): Promise<boolean> {
+/** Processes a verified event once. Returns false for a replay of an event already processed. `touched` hears of the account
+    whose plan it was about, once that is stored. */
+export async function processEvent(data: Data, env: CloudflareBindings, event: Stripe.Event, emit?: Emit, touched?: (userId: string) => void): Promise<boolean> {
   const pending: Pending = [];
   const apply = HANDLED.has(event.type) ? await prepare(env, data.db, event, pending) : null;
   const result = await data.tx(async (tx) => {
     const fresh = await tx.insert(stripeEvents).values({ id: event.id, type: event.type }).onConflictDoNothing().returning({ id: stripeEvents.id });
-    if (fresh.length === 0) return { processed: false, owed: [] };
+    if (fresh.length === 0) return { processed: false, owed: [], of: null };
     const done = apply ? await apply(tx) : null;
-    if (done && typeof done === 'object') { await owe(tx, done.undo); return { processed: true, owed: [done.undo] }; }
-    return { processed: true, owed: done ? await undoSeconds(tx, env, done) : [] };
+    if (done && typeof done === 'object') { await owe(tx, done.undo); return { processed: true, owed: [done.undo], of: null }; }
+    return { processed: true, owed: done ? await undoSeconds(tx, env, done) : [], of: done ?? null };
   });
   if (result.processed) for (const item of pending) emit?.(item.event, item.userId, item.properties);
+  if (result.of) touched?.(result.of);
   await payBack(data, env, result.owed);
   return result.processed;
 }

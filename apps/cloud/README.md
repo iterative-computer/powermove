@@ -403,8 +403,9 @@ lift 100 in 30 days, on a paid plan. Otherwise whoever asked is told that no cod
 say, the code goes out.
 
 Everyone with an account is on the newsletter list at Loops (its audience) until they unsubscribe, with the link in each newsletter,
-or delete the account (`src/newsletter.ts`). A new account is put on it at once. The clean-up job goes over the list every six hours:
-it adds whoever Loops didn't take then (everyone, the first time) and takes deleted accounts off. It only ever adds, so whoever unsubscribed stays unsubscribed.
+or delete the account (`src/newsletter.ts`). It has their name, and their plan as the user group (Free, Aerolite or Aero), so a newsletter can go to one
+plan only. A new account is put on it at once, and so is a plan that changes. The clean-up job goes over the list every six hours:
+it adds what Loops didn't take then (everyone, the first time) and takes deleted accounts off. It only ever adds, so whoever unsubscribed stays unsubscribed.
 Only production does, since other stacks have made-up people. When Loops doesn't answer, it goes on from there the next time, and
 the log says `newsletter: stopped`. The newsletters themselves are written and sent by hand in Loops. Two of its settings matter
 here: open and click tracking stays off (Settings › Sending), as our privacy page says, and a workflow that starts when a contact is
