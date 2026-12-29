@@ -298,7 +298,7 @@ impl TransformBox {
 enum Job {
     Sync,
     RebuildPresentation,
-    Disclosure(String),
+    Disclosure(RowId),
     SelectLayer(String, Mods),
     /// A layer picked in the viewer comes into view.
     ScrollToLayer(String),
@@ -1240,8 +1240,8 @@ impl TimelineSurface {
         true
     }
 
-    pub(crate) fn toggle_disclosure(&mut self, layer: String, cx: &mut Context<Self>) {
-        self.queue.push_back(Job::Disclosure(layer));
+    pub(crate) fn toggle_disclosure(&mut self, row: RowId, cx: &mut Context<Self>) {
+        self.queue.push_back(Job::Disclosure(row));
         self.pump(cx);
     }
     pub fn set_offline_media(&mut self, offline: BTreeSet<String>, cx: &mut Context<Self>) {
@@ -2959,7 +2959,7 @@ impl TimelineSurface {
                     break;
                 };
                 let layer = match parse_row(&row.id) {
-                    Ok(RowId::Layer(id)) => id,
+                    Ok(RowId::Layer(id) | RowId::Animator { layer_id: id, .. } | RowId::Text(id) | RowId::Transform(id) | RowId::Section { layer_id: id, .. }) => id,
                     Ok(
                         RowId::Property { layer_id, .. }
                         | RowId::Effect { layer_id, .. }
@@ -3274,7 +3274,7 @@ impl TimelineSurface {
         let scene = self.scene.as_ref()?;
         let row = scene.row_at(y - ruler + self.view.scroll_y)?;
         let layer = match v4::parse_row(&row.id).ok()? {
-            RowId::Layer(id) => id,
+            RowId::Layer(id) | RowId::Animator { layer_id: id, .. } | RowId::Text(id) | RowId::Transform(id) | RowId::Section { layer_id: id, .. } => id,
             RowId::Property { layer_id, .. }
             | RowId::Effect { layer_id, .. }
             | RowId::Path { layer_id, .. } => layer_id,
@@ -3538,7 +3538,7 @@ impl TimelineSurface {
     fn on_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         let (x, _) = self.local(event.position);
         // The outline can arm a gesture before this same press bubbles to
-        // the canvas. Only the divider owns presses on the name side here.
+        // the canvas. Let the outline finish gestures it already owns.
         if x < self.view.layer_column
             && matches!(
                 self.gesture,
@@ -3757,6 +3757,25 @@ impl TimelineSurface {
             return;
         }
         if x < column && !self.key_at(x, y) {
+            // Below the last row there is no outline item to take a click.
+            // Use the same content coordinates as paint, including expanded
+            // property rows. A drag cancels this release without seeking.
+            let row_y = y - m.ruler as f64 + self.view.scroll_y;
+            if event.button == MouseButton::Left
+                && event.modifiers == Modifiers::none()
+                && x >= 0.
+                && y >= m.ruler as f64
+                && self.scene.as_ref().is_some_and(|scene| row_y >= scene.content_height())
+            {
+                self.gesture = Gesture::Pressed(Press {
+                    origin: event.position,
+                    spec: None,
+                    release: Some(Job::Apply(Plan {
+                        calls: vec![SelectionCall::Clear.user().into()],
+                        ..Default::default()
+                    })),
+                });
+            }
             return;
         }
         if self.tool.get() == pm_panel_timeline::EditTool::Split
@@ -3888,7 +3907,7 @@ impl TimelineSurface {
         if clip_hit.is_none_or(|(_, edge)| edge.is_none())
             && let Some(op) = frame.ops.iter().rev().find(|op| {
                 let right = op.bounds.x + op.bounds.width;
-                op.shape == "stagger"
+                (op.shape == "stagger" || op.id.starts_with("timing:"))
                     && y >= op.detail["hitTop"].as_f64().unwrap_or(f64::INFINITY)
                     && y <= op.detail["hitBottom"].as_f64().unwrap_or(f64::NEG_INFINITY)
                     && ((x - right).abs() < 5. || (op.bounds.x - 2. ..=right).contains(&x))
@@ -4089,7 +4108,7 @@ impl TimelineSurface {
             if y >= ruler && row_at >= 0. {
                 let mut cursor = 0.;
                 for row in self.model.rows() {
-                    let h = if matches!(row.id, RowId::Property { .. } | RowId::Effect { .. } | RowId::Path { .. }) {
+                    let h = if matches!(row.id, RowId::Property { .. } | RowId::Animator { .. } | RowId::Text(_) | RowId::Transform(_) | RowId::Section { .. } | RowId::Effect { .. } | RowId::Path { .. }) {
                         self.tokens.metrics.property_row as f64
                     } else {
                         self.tokens.metrics.track_row as f64
@@ -4334,7 +4353,10 @@ impl TimelineSurface {
                 vec![pressed.clone()]
             };
         let multi = initial_ids.len() > 1;
-        let patch = TimelineModel::switch_patch(switch, target);
+        let mut patch = TimelineModel::switch_patch(switch, target);
+        if switch == pm_panel_timeline::LayerSwitch::MotionBlur {
+            patch.time = self.delegate.time(cx);
+        }
         let mut applied = BTreeSet::new();
         applied.insert(layer.clone());
         applied.insert(pressed.clone());
@@ -4376,6 +4398,7 @@ impl TimelineSurface {
             .iter()
             .position(|row| matches!(&row.id, RowId::Layer(id) if id.as_str() == layer.as_str()));
         let label = match switch {
+            LayerSwitch::MotionBlur => if target { "Enable Motion Blur" } else { "Disable Motion Blur" },
             LayerSwitch::ThreeD => if target { "Enable 3D" } else { "Disable 3D" },
             LayerSwitch::Visible => if target { "Show Layers" } else { "Hide Layers" },
             LayerSwitch::Locked => if target { "Lock Layers" } else { "Unlock Layers" },
@@ -4867,7 +4890,10 @@ impl TimelineSurface {
                         }
                     }
                 }
-                let patch = TimelineModel::switch_patch(switch, target);
+                let mut patch = TimelineModel::switch_patch(switch, target);
+                if switch == pm_panel_timeline::LayerSwitch::MotionBlur {
+                    patch.time = self.delegate.time(cx);
+                }
                 let mut commands = Vec::new();
                 for id in swept {
                     if self.model.switch_eligible(&id, switch)
@@ -6991,11 +7017,11 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             client.adopt_view().map_err(text)?;
             Ok(vec![])
         }
-        Job::Disclosure(layer) => {
+        Job::Disclosure(row) => {
             client.sync().map_err(text)?;
             client
                 .model
-                .toggle_disclosure(&layer)
+                .toggle_row_disclosure(&row)
                 .map_err(|error| error.to_string())?;
             client.publish_view().await.map_err(text)?;
             Ok(vec![])
@@ -7595,6 +7621,10 @@ impl ModelPresenter for Presenter<'_> {
         match row {
             RowId::Layer(id) => id.clone(),
             RowId::Property { channel, .. } => channel.clone(),
+            RowId::Animator { animator, .. } => animator.clone(),
+            RowId::Text(_) => "Text".into(),
+            RowId::Transform(_) => "Transform".into(),
+            RowId::Section { section, .. } => section.clone(),
             RowId::Effect { effect, .. } => effect.clone(),
             RowId::Path { path, .. } => path.clone(),
         }
@@ -7717,7 +7747,7 @@ impl ModelPresenter for Presenter<'_> {
                         return Ok(0.);
                     }
                     Ok(
-                        q.evaluate(None, &layer.id, &format!("ta.{id}.{key}"), time)?
+                        q.evaluate_property(None, &layer.id, &format!("ta.{id}.{key}"), time)?
                             .as_f64()
                             .filter(|v| v.is_finite())
                             .unwrap_or(0.),
@@ -7871,6 +7901,7 @@ fn same_timeline_layout(old: &TimelineModel, next: &TimelineModel) -> bool {
         && std::ptr::eq(old.rows(), next.rows())
         && old.mode == next.mode
         && old.chrome == next.chrome
+        && old.visible_columns == next.visible_columns
         && old.graph_display == next.graph_display
         && old.graph_mode == next.graph_mode
         && old.graph_focus == next.graph_focus
@@ -8733,15 +8764,15 @@ impl Render for TimelineSurface {
                                 let covered = |o: &Op| {
                                     o.id.starts_with("time:")
                                         && pins.iter().filter(|p| p.shape == "cut-pin").any(|p| {
-                                            let half = pm_panel_timeline::changes::text_width(
+                                            let width = pm_panel_timeline::changes::text_width(
                                                 o.text.as_deref().unwrap_or_default(),
                                                 o.font_size,
-                                            ) / 2.;
-                                            // Where the label stands: centred,
-                                            // kept clear of its `minX`.
-                                            let left = (o.bounds.x + o.bounds.width / 2. - half)
+                                            );
+                                            // Where the label stands: beside its
+                                            // tick, kept clear of its `minX`.
+                                            let left = o.bounds.x
                                                 .max(o.detail["minX"].as_f64().unwrap_or(f64::MIN));
-                                            left < p.bounds.x + p.bounds.width + 2. && left + 2. * half > p.bounds.x - 2.
+                                            left < p.bounds.x + p.bounds.width + 2. && left + width > p.bounds.x - 2.
                                         })
                                 };
                                 paint_ops_where_with_controls(
@@ -11461,14 +11492,13 @@ fn paint_with_controls(
                 }
             }
             let y = b.y + (b.height - f32::from(height) as f64) / 2.;
-            // Centred labels (the ruler's) keep clear of `minX`.
             let x = if op.detail["align"] == "center" {
-                let x = b.x + (b.width - f32::from(line.width) as f64) / 2.;
-                x.max(op.detail["minX"].as_f64().unwrap_or(f64::MIN))
+                b.x + (b.width - f32::from(line.width) as f64) / 2.
             } else if op.detail["align"] == "right" {
                 b.x + b.width - f32::from(line.width) as f64
             } else {
-                b.x
+                // The ruler's labels keep clear of `minX`.
+                b.x.max(op.detail["minX"].as_f64().unwrap_or(f64::MIN))
             };
             let origin = at(x, y.max(b.y));
             match cut {
@@ -11725,7 +11755,7 @@ pub fn default_layer_column(m: &pm_design::Metrics) -> f64 {
 const V1_LEAST_LAYER_COLUMN: f64 = 320.;
 /// The narrowest the layer column goes: 0 when hidden via `showHeaders: false`
 /// or `gutterWidth: 0`, the explicit narrow width when overridden below 320 pt,
-/// else a layer row's number, disclosure, kind badge, name and switches.
+/// else a layer row's disclosure, kind badge, name and switches.
 pub fn least_layer_column(m: &pm_design::Metrics) -> f64 {
     if m.layer_column <= 0.5 {
         return 0.0;
@@ -11734,7 +11764,8 @@ pub fn least_layer_column(m: &pm_design::Metrics) -> f64 {
         return m.layer_column as f64;
     }
     let (gap, hit) = (m.gap as f64, m.hit as f64);
-    // Insets and the gaps between number, disclosure, badge and name.
+    // Insets, the gaps between disclosure, badge and name, and the three
+    // switches before them.
     let room = 2. * gap + 4. * gap;
     let row = room + hit + hit + m.kind_badge as f64 + 3. * hit + 4. * hit;
     row.max(V1_LEAST_LAYER_COLUMN).ceil()

@@ -285,7 +285,7 @@ pub fn effect_options(state: &pm_kernel::state::StateSnapshot) -> Vec<Value> {
     let mut seen = BTreeSet::new();
     let recent = state
         .settings
-        .get("ext.builtin.effects")
+        .get(&pm_builtins::panel_storage("fxbrowser"))
         .and_then(|v| v.get("pm.fx.recent"))
         .and_then(pm_model::Value::as_array)
         .into_iter()
@@ -407,7 +407,7 @@ mod menu_tests {
                 .0;
         }
         std::sync::Arc::make_mut(&mut state.settings).insert(
-            "ext.builtin.effects".into(),
+            pm_builtins::panel_storage("fxbrowser"),
             pm_model::json::parse(r#"{"pm.fx.recent":["missing","a","a","b"]}"#).unwrap(),
         );
         let options = effect_options(&state);

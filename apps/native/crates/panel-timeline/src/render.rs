@@ -625,6 +625,7 @@ pub struct Scene {
 
 #[derive(Clone, Debug)]
 enum VectorRow {
+    Animator { layer: String, animator: String, from: f64, active: bool, locked: bool },
     MorphPairs(Vec<MorphSpan>),
     Live { from: f64, to: f64 },
 }
@@ -1006,7 +1007,17 @@ impl Scene {
                             selected.contains(id.as_str()),
                         )
                     }
-                    RowId::Effect { .. } | RowId::Path { .. } => (
+                    RowId::Animator { layer_id, animator } => {
+                        let layer = model.index.layer(layer_id).ok_or(Error::DuplicateId)?;
+                        let active = model.reveal.active_animator.as_ref()
+                            .is_some_and(|(l, a)| l == layer_id && a == animator);
+                        vector_rows.insert(id.to_string(), VectorRow::Animator {
+                            layer: layer_id.clone(), animator: animator.clone(), from: layer.from, active,
+                            locked: layer.effectively_locked,
+                        });
+                        (RowContent::Property { state: KeyState::Static, keys: vec![] }, false)
+                    }
+                    RowId::Text(_) | RowId::Transform(_) | RowId::Section { .. } | RowId::Effect { .. } | RowId::Path { .. } => (
                         RowContent::Property {
                             state: KeyState::Static,
                             keys: vec![],
@@ -2372,6 +2383,33 @@ impl Scene {
                 let keys = preview.as_deref().unwrap_or(keys);
                 if let Some(decoration) = self.vector_rows.get(&row.id) {
                     match decoration {
+                        VectorRow::Animator { layer, animator, from, active, locked } => {
+                            if let Some(band) = self.stagger.get(layer).and_then(|bands|
+                                bands.iter().find(|b| b.animator == *animator)) {
+                                let tint = if *active { t.colors.accent } else { t.colors.secondary };
+                                let start = v.x(*from + band.start);
+                                let width = (v.x(*from + band.end) - start).max(3.);
+                                let top = y + (h - 18.) / 2.;
+                                let mut body = Op::new(format!("timing:{}", row.id), "rounded-rect",
+                                    Rect::new(start, top, width, 18.), tint);
+                                body.opacity = 0.16;
+                                body.radius = 4.;
+                                // Dragged as the clip's own timing marks are.
+                                body.detail = json!({"band":band,"hitTop":top,"hitBottom":top + 18.,
+                                    "locked":locked});
+                                ops.push(body);
+                                let inset = 4_f64.min(width / 4.);
+                                let trail = (v.x(*from + band.cascade) - v.x(*from)).clamp(0., width - 2. * inset);
+                                for n in 0..5 {
+                                    let x = start + inset + trail * n as f64 / 4.;
+                                    let mut line = Op::new(format!("timing:{}:{n}", row.id), "rect",
+                                        Rect::new(x, top + 4. + 2.5 * n as f64, (width - 2. * inset - trail).max(1.), 1.), tint);
+                                    line.opacity = 0.8;
+                                    ops.push(line);
+                                }
+                            }
+                            return;
+                        }
                         VectorRow::MorphPairs(pairs) => {
                             paint_morph_bands(&row.id, preview.as_deref(), pairs, y + h / 2., v, t, ops);
                         }
@@ -2528,13 +2566,16 @@ impl Scene {
             while i as f64 * minor <= right && ops.len() < 10_000 {
                 if !i.is_multiple_of(every) {
                     let x = v.x(i as f64 * minor);
+                    // Halfway between two labels a mark stands taller.
+                    let half = every.is_multiple_of(2) && i.is_multiple_of(every / 2);
+                    let tall = h * if half { 0.3 } else { 0.18 };
                     let mut o = Op::new(
                         format!("minor:{i}"),
-                        "circle",
-                        Rect::new(x - 1., h - 6.5, 2., 2.),
+                        "rect",
+                        Rect::new(x, h - tall, 1., tall),
                         major.0,
                     );
-                    o.opacity = major.1 * MINOR_DOT;
+                    o.opacity = major.1 * MINOR_TICK;
                     ops.push(o);
                 }
                 i += 1;
@@ -2546,8 +2587,8 @@ impl Scene {
             let x = v.x(time);
             let mut o = Op::new(
                 format!("major:{i}"),
-                "circle",
-                Rect::new(x - 1.5, h - 7., 3., 3.),
+                "rect",
+                Rect::new(x, h / 2., 1., h / 2.),
                 major.0,
             );
             o.opacity = major.1;
@@ -2563,13 +2604,13 @@ impl Scene {
                 o.opacity = t.translucency.grid as f64;
                 ops.push(o);
             }
-            // The label centres over its tick, so the numbers read as a
-            // scale; one that would cross the layer column slides right.
+            // The label stands beside its tick, clear of a playhead on it; one
+            // that would cross the layer column slides right.
             let width = label_step * v.pps;
             let mut o = Op::new(
                 format!("time:{i}"),
                 "text",
-                Rect::new(x - width / 2., 2., width, t.typography.minimum as f64),
+                Rect::new(x + 8., 2., (width - 12.).max(0.), t.typography.minimum as f64),
                 c.muted,
             );
             let seconds = time.floor() as u64;
@@ -2586,8 +2627,7 @@ impl Scene {
                 format!("{}:{:02}", seconds / 60, seconds % 60)
             });
             o.font_size = t.typography.minimum as f64;
-            o.detail =
-                json!({"tabular":true,"align":"center","minX":seen.left + m.gap as f64});
+            o.detail = json!({"tabular":true,"minX":seen.left + m.gap as f64});
             ops.push(o);
             let Some(next) = i.checked_add(1) else {
                 break;
@@ -2663,11 +2703,11 @@ const WORK_AREA_BAR: f64 = 2.;
 /// v1's bracket: a wing 6 pt long, 3 pt deep, on a 2 pt stem.
 const WORK_HANDLE: f64 = 6.;
 const WORK_AREA_WING: f64 = 3.;
-/// A minor dot's ink against a label's dot, and the least room between two.
-const MINOR_DOT: f64 = 0.55;
+/// A minor tick's ink against a label's tick, and the least room between two.
+const MINOR_TICK: f64 = 0.55;
 const MINOR_ROOM: f64 = 7.;
-/// Seconds between the ruler's minor dots: the finest whole division of the
-/// label step that leaves `MINOR_ROOM` between dots; none when even halves
+/// Seconds between the ruler's minor ticks: the finest whole division of the
+/// label step that leaves `MINOR_ROOM` between ticks; none when even halves
 /// would crowd.
 fn minor_step(label_step: f64, pps: f64, fps: f64, frames: bool) -> Option<f64> {
     if frames {
@@ -3435,6 +3475,10 @@ fn paint_keys(
 fn on_layer((row, key): (String, String)) -> Option<(String, String)> {
     match crate::v4::parse_row(&row).ok()? {
         crate::RowId::Layer(layer)
+        | crate::RowId::Animator { layer_id: layer, .. }
+        | crate::RowId::Text(layer)
+        | crate::RowId::Transform(layer)
+        | crate::RowId::Section { layer_id: layer, .. }
         | crate::RowId::Effect {
             layer_id: layer, ..
         }
@@ -4103,7 +4147,7 @@ mod drop_tests {
                 clip: None,
                 summary: std::sync::Arc::from([]),
             },
-            RowId::Property { .. } | RowId::Effect { .. } | RowId::Path { .. } => RowContent::Property {
+            RowId::Property { .. } | RowId::Animator { .. } | RowId::Text(_) | RowId::Transform(_) | RowId::Section { .. } | RowId::Effect { .. } | RowId::Path { .. } => RowContent::Property {
                 state: KeyState::Static,
                 keys: vec![],
             },

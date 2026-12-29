@@ -35,6 +35,13 @@ struct Last {
 #[derive(Clone, Debug, Default)]
 pub struct RevealState {
     pub layers: HashMap<String, Disclosure>,
+    pub(crate) open_text: HashSet<String>,
+    pub(crate) open_animators: HashSet<(String, String)>,
+    pub(crate) active_animator: Option<(String, String)>,
+    pub(crate) folded_transforms: HashSet<String>,
+    /// A layer's groups (`RowId::Section`) turned from how they start: a
+    /// group layer's Controls start open, the others closed.
+    pub(crate) toggled_sections: HashSet<(String, String)>,
     last: Option<Last>,
     /// Rows kept after deleting their final key, until a collapse or refresh.
     pub(crate) retained_empty: HashSet<(String, String)>,
@@ -104,6 +111,7 @@ impl TimelineModel {
             return Ok(());
         }
         let ids: Vec<_> = layers.iter().map(|l| l.id.clone()).collect();
+        for id in &ids { self.reveal.folded_transforms.remove(id); }
         let before: Vec<_> = layers
             .iter()
             .map(|l| {
@@ -336,6 +344,13 @@ impl TimelineModel {
                 group_collapsed: l.group_collapsed,
                 paths: None,
             });
+        self.reveal.folded_transforms.remove(layer);
+        // A property being shown opens the groups it stands in.
+        for path in paths.iter().flatten() {
+            for section in l.sections_of(path) {
+                self.reveal.toggled_sections.insert((layer.into(), section));
+            }
+        }
         d.collapsed = false;
         d.paths = paths;
         let mut parent = l.group.clone();

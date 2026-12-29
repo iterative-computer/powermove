@@ -1073,6 +1073,7 @@ impl TimelineModel {
             LayerSwitch::Visible => l.visible,
             LayerSwitch::Locked => l.locked,
             LayerSwitch::Solo => l.solo,
+            LayerSwitch::MotionBlur => l.motion_blur,
             LayerSwitch::ThreeD => l.three_d,
             LayerSwitch::Shy => l.shy,
         })
@@ -1093,6 +1094,10 @@ impl TimelineModel {
                 solo: Some(value),
                 ..Default::default()
             },
+            LayerSwitch::MotionBlur => LayerPatch {
+                motion_blur: Some(value),
+                ..Default::default()
+            },
             LayerSwitch::ThreeD => LayerPatch {
                 three_d: Some(value),
                 ..Default::default()
@@ -1111,6 +1116,7 @@ impl TimelineModel {
         };
         match switch {
             LayerSwitch::Locked => true,
+            LayerSwitch::MotionBlur => !l.effectively_locked && l.kind != "audio",
             LayerSwitch::ThreeD => !l.effectively_locked && l.can_be_3d(),
             LayerSwitch::Visible | LayerSwitch::Solo | LayerSwitch::Shy => !l.effectively_locked,
         }
@@ -1255,6 +1261,7 @@ pub enum LayerSwitch {
     Locked,
     Solo,
     ThreeD,
+    MotionBlur,
     Shy,
 }
 #[derive(Clone, Debug, PartialEq)]

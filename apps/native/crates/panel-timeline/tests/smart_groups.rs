@@ -71,11 +71,15 @@ fn smart_group_starts_compact_and_can_reveal_members() {
     model.toggle_disclosure("g").unwrap();
     let projected = v4::project_window(&model, 0, 10).unwrap();
     let rows = projected["window"]["rows"].as_array().unwrap();
-    assert_eq!(rows[1]["label"], "Fade");
-    assert_eq!(rows[1]["layer"], "a");
-    assert_eq!(rows[1]["path"], "opacity");
-    assert_eq!(rows[2]["label"], "Heading");
-    assert_eq!(rows[2]["channels"][0], "c.text");
+    assert_eq!(rows[1]["label"], "Controls");
+    assert_eq!(rows[1]["sectionOpen"], true);
+    assert_eq!(rows[2]["label"], "Fade");
+    assert_eq!(rows[2]["layer"], "a");
+    assert_eq!(rows[2]["path"], "opacity");
+    assert_eq!(rows[3]["label"], "Heading");
+    assert_eq!(rows[3]["channels"][0], "c.text");
+    assert_eq!(rows[4]["label"], "Transform");
+    assert_eq!(rows[4]["transformOpen"], false);
     assert!(!rows.iter().any(|r| r["path"] == "position.y"));
     assert_eq!(
         model.property_targets("a", &["opacity".into()]).unwrap(),
@@ -101,10 +105,11 @@ fn smart_group_starts_compact_and_can_reveal_members() {
     model
         .reveal_property('u', false, 1000, &PropertyFacts::default())
         .unwrap();
-    assert_eq!(model.rows().len(), 3);
+    assert_eq!(model.rows().len(), 6, "its controls and its own keyed Position, each under a heading");
     model
         .reveal_property('p', false, 1500, &PropertyFacts::default())
         .unwrap();
     let projected = v4::project_window(&model, 0, 10).unwrap();
-    assert_eq!(projected["window"]["rows"][1]["path"], "position.y");
+    assert!(projected["window"]["rows"].as_array().unwrap().iter()
+        .any(|row| row["layer"] == "g" && row["path"] == "position.y"));
 }

@@ -723,10 +723,12 @@ impl TimelineSurface {
             - trailing_count as f64 * f64::from(m.hit)
             - (trailing_count - 1) as f64 * f64::from(gap);
         // The meter panel spans [x - 4, x + 88], including the clip indicators.
+        // It takes room a column pulled wider than it opens gives it.
         let x = buttons_left - f64::from(gap) - 88.;
         let top = (self.tokens.metrics.ruler as f64 - 8.) / 2.;
-        self.audio.meter_place = (x - 4. >= f64::from(minimum_meter_left))
-            .then(|| Rect::new(x - 4., top - 3., 92., 14.));
+        self.audio.meter_place = (x - 4. >= f64::from(minimum_meter_left)
+            && frame.viewport.layer_column > crate::timeline_surface::default_layer_column(m))
+        .then(|| Rect::new(x - 4., top - 3., 92., 14.));
         let meter_visible = self.audio.meter_place.is_some() && !self.audio.meter_covered;
         if meter_visible {
             self.audio.meter_rect = self.audio.meter_place;

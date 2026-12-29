@@ -1520,6 +1520,14 @@ fn compile(
     if selected && node.props.get("metadata").and_then(|m| m.get("selectionRingOnly")) != Some(&Value::Bool(true)) {
         compiled.sheet = compiled.sheet.bg(rgb(t.look_ink(Slot::RowSelectedFill, Host::V4).rgb));
     }
+    // `metadata.ruled`: a row of a list parted by grooves. A `group`'s stands
+    // a shade above the rows it holds.
+    if let Some(ruled) = node.props.get("metadata").and_then(|m| m.get("ruled")).and_then(Value::as_str) {
+        compiled.sheet = compiled.sheet.shadow(pm_shell::kit::row_groove(t));
+        if ruled == "group" && !selected && compiled.sheet.background.is_none() {
+            compiled.sheet = compiled.sheet.bg(pm_shell::kit::ink(t.colors.text, 0.022));
+        }
+    }
     let header_id = node.props.get("id").and_then(Value::as_str);
     let mut disabled = node.props.get("disabled") == Some(&Value::Bool(true));
     let bare = inline_rename || (component == Some(Component::TextField) && in_colour);
@@ -1788,6 +1796,7 @@ fn compile(
             .map(|layer| SharedString::from(layer.to_owned())),
         timeline_switch: header_id.and_then(|semantic| {
             let (switch, rest) = [
+                ("timeline:motionBlur:", pm_panel_timeline::LayerSwitch::MotionBlur),
                 ("timeline:threeD:", pm_panel_timeline::LayerSwitch::ThreeD),
                 ("timeline:visibility:", pm_panel_timeline::LayerSwitch::Visible),
                 ("timeline:lock:", pm_panel_timeline::LayerSwitch::Locked),

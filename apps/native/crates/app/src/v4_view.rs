@@ -212,13 +212,22 @@ impl Outline {
         }
         false
     }
-    fn toggle_disclosure(&self, row: &str, cx: &mut App) -> bool {
-        let Ok(pm_panel_timeline::RowId::Layer(layer)) = pm_panel_timeline::v4::parse_row(row)
-        else {
+    /// The chevron of a layer or of one of its groups, by its semantic id.
+    fn toggle_disclosure(&self, id: &str, cx: &mut App) -> bool {
+        use pm_panel_timeline::{RowId, v4::parse_row};
+        let Some((kind, key)) = id.strip_prefix("timeline:").and_then(|s| s.split_once(':')) else {
             return false;
         };
+        let Ok(row) = parse_row(key) else { return false };
+        if !matches!((kind, &row),
+            ("disclosure", RowId::Layer(_)) | ("text", RowId::Text(_))
+            | ("animator", RowId::Animator { .. }) | ("transform", RowId::Transform(_))
+            | ("section", RowId::Section { .. })
+        ) {
+            return false;
+        }
         if let Some(surface) = self.surface.borrow().as_ref().and_then(WeakEntity::upgrade) {
-            surface.update(cx, |s, cx| s.toggle_disclosure(layer, cx));
+            surface.update(cx, |s, cx| s.toggle_disclosure(row, cx));
             return true;
         }
         false
@@ -3865,12 +3874,8 @@ impl SurfaceView {
             return;
         }
         if self.prepared.panel.timeline_outline
-            && let Some(row) = self
-                .prepared
-                .node(id)
-                .and_then(|node| node.semantic.as_deref())
-                .and_then(|id| id.strip_prefix("timeline:disclosure:"))
-            && self.natives.outline.toggle_disclosure(row, cx)
+            && let Some(semantic) = self.prepared.node(id).and_then(|node| node.semantic.as_deref())
+            && self.natives.outline.toggle_disclosure(semantic, cx)
         {
             return;
         }

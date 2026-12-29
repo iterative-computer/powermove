@@ -19,6 +19,7 @@ mod cut_review;
 pub use agent_host::AgentCarry;
 pub use models::{APPLICATION_AGENT_STORE, extension_name};
 pub use pm_panel_inspector::EffectClipboard;
+pub use data::panel_storage;
 pub use properties::STARTING_EXPRESSION;
 pub use settings::{MASTERING_PEAKS, RESOLUTIONS, set_notification_status};
 

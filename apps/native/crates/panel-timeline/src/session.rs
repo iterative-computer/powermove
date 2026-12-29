@@ -13,6 +13,7 @@ pub(crate) fn same_model_ui(a: &Value, b: &Value) -> bool {
         "keySelectionActive",
         "trackSnap",
         "hideShy",
+        "visibleColumns",
     ]
     .into_iter()
     .all(|key| a.get(key) == b.get(key))
@@ -31,6 +32,8 @@ impl TimelineModel {
         let hide_shy = self.hide_shy;
         let focused_group = self.focused_group.clone();
         let mut disclosure_changed = false;
+        self.visible_columns = value.get("visibleColumns").and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
         self.graph_display = if value.get("graph").and_then(Value::as_bool) == Some(true) {
             if value.get("graphCombined").and_then(Value::as_bool) == Some(true) {
                 GraphDisplay::Combined
@@ -59,6 +62,8 @@ impl TimelineModel {
         } else {
             TimelineMode::Layers
         };
+        let mut open_animators = std::collections::HashSet::new();
+        let mut sections = std::collections::HashSet::new();
         if let Some(layers) = value
             .get("nativeModel")
             .and_then(|v| v.get("disclosure"))
@@ -71,6 +76,24 @@ impl TimelineModel {
                             .filter_map(|v| v.as_str().map(str::to_owned))
                             .collect()
                     });
+                    if d.get("textOpen").and_then(Value::as_bool) == Some(true) {
+                        disclosure_changed |= self.reveal.open_text.insert(id.to_owned());
+                    } else {
+                        disclosure_changed |= self.reveal.open_text.remove(id);
+                    }
+                    if d.get("transformCollapsed").and_then(Value::as_bool).unwrap_or(false) {
+                        disclosure_changed |= self.reveal.folded_transforms.insert(id.to_owned());
+                    } else {
+                        disclosure_changed |= self.reveal.folded_transforms.remove(id);
+                    }
+                    if let Some(keys) = d.get("openAnimators").and_then(Value::as_array) {
+                        open_animators.extend(keys.iter().filter_map(Value::as_str)
+                            .map(|key| (id.to_owned(), key.to_owned())));
+                    }
+                    if let Some(keys) = d.get("toggledSections").and_then(Value::as_array) {
+                        sections.extend(keys.iter().filter_map(Value::as_str)
+                            .map(|key| (id.to_owned(), key.to_owned())));
+                    }
                     let next = Disclosure {
                         collapsed: d.get("collapsed").and_then(Value::as_bool).unwrap_or(true),
                         group_collapsed: d
@@ -85,6 +108,14 @@ impl TimelineModel {
                     }
                 }
             }
+        }
+        if sections != self.reveal.toggled_sections {
+            self.reveal.toggled_sections = sections;
+            disclosure_changed = true;
+        }
+        if open_animators != self.reveal.open_animators {
+            self.reveal.open_animators = open_animators;
+            disclosure_changed = true;
         }
         let previous_tracks = std::mem::take(&mut self.reveal.tracks);
         if let Some(comps) = value
@@ -217,6 +248,11 @@ impl TimelineModel {
         );
         timeline.insert("trackSnap", Value::Bool(!self.track_snap_disabled));
         timeline.insert("hideShy", Value::Bool(self.hide_shy));
+        // Older preview sessions could leave a hidden layer filter behind.
+        timeline.remove("layerSearch");
+        timeline.insert("visibleColumns", self.visible_columns.as_ref().map_or(Value::Null, |columns| {
+            Value::Array(columns.iter().map(|id| Value::from(id.as_str())).collect())
+        }));
         let mut native = timeline
             .get("nativeModel")
             .and_then(Value::as_object)
@@ -227,12 +263,40 @@ impl TimelineModel {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        // Use stable order so publishing another control never rewrites an unchanged group.
+        let mut animators = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for (layer, key) in &self.reveal.open_animators {
+            animators.entry(layer).or_default().push(key.as_str());
+        }
+        let mut sections = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for (layer, key) in &self.reveal.toggled_sections {
+            sections.entry(layer).or_default().push(key.as_str());
+        }
         for (id, d) in &self.reveal.layers {
             let mut value = layers
                 .get(id.as_str())
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
+            let text_open = self.reveal.open_text.contains(id);
+            if text_open || value.get("textOpen").is_some() {
+                value.insert("textOpen", Value::Bool(text_open));
+            }
+            if let Some(mut keys) = animators.remove(id) {
+                keys.sort_unstable();
+                value.insert("openAnimators", Value::Array(keys.into_iter().map(Value::from).collect()));
+            } else if value.get("openAnimators").is_some() {
+                value.insert("openAnimators", Value::Array(Vec::new()));
+            }
+            let mut keys = sections.remove(id).unwrap_or_default();
+            if !keys.is_empty() || value.get("toggledSections").is_some() {
+                keys.sort_unstable();
+                value.insert("toggledSections", Value::Array(keys.into_iter().map(Value::from).collect()));
+            }
+            let folded = self.reveal.folded_transforms.contains(id);
+            if folded || value.get("transformCollapsed").is_some() {
+                value.insert("transformCollapsed", Value::Bool(folded));
+            }
             value.insert("collapsed", Value::Bool(d.collapsed));
             value.insert("groupCollapsed", Value::Bool(d.group_collapsed));
             value.insert(

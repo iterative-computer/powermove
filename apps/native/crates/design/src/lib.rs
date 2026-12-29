@@ -1154,7 +1154,7 @@ impl Tokens {
                 curve_editor_max: 360.,
                 easing_preset_columns: 3.,
                 curve_editor_wide: 640.,
-                layer_column: 320.,
+                layer_column: 368.,
                 clip_radius: radius.sm,
                 playhead: 1.,
                 symbol_toolbar: 14.,

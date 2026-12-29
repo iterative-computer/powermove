@@ -24,6 +24,10 @@ impl ModelPresenter for Presenter {
         match row {
             RowId::Layer(id) => id.clone(),
             RowId::Property { channel, .. } => channel.clone(),
+            RowId::Transform(_) => "Transform".into(),
+            RowId::Section { section, .. } => section.clone(),
+            RowId::Text(_) => "Text".into(),
+            RowId::Animator { animator, .. } => animator.clone(),
             RowId::Effect { effect, .. } => effect.clone(),
             RowId::Path { path, .. } => path.clone(),
         }

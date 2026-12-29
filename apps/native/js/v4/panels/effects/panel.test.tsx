@@ -48,14 +48,12 @@ const STYLIZE = [
 test("every installed effect, under its category", () => {
   expect(usual.lines).toEqual([
     'TextInput "Search effects" = ""',
-    'ComboBox "Category, All" = "All" (Show Category): All | — | Blur & Sharpen | Stylize',
     'Tree "Effects"',
     ...BLUR,
     ...STYLIZE,
   ]);
   expect(usual.tabStops).toEqual([
     "Search effects",
-    "Category, All",
     "Effects",
   ]);
   expect(usual.list).toMatchObject({
@@ -131,9 +129,8 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
     [
       'Group "Effects"',
       'TextInput "Search effects" = "" disabled',
-      'ComboBox "Category, All" = "All" disabled (Show Category): All',
       'Group "No Effects"',
-      '"Installed effects and presets appear here."',
+      '"Installed effects appear here."',
     ],
   ],
   [
@@ -141,7 +138,6 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
     only({ failed: true }),
     [
       'TextInput "Search effects" = ""',
-      'ComboBox "Category, All" = "All" (Show Category): All | — | Blur & Sharpen',
       'Tree "Effects"',
       ...BLUR.map((line) => line.replace(DRAG, "(This effect couldn’t load.)")),
     ],
@@ -151,7 +147,6 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
     only({ kind: "preset" }),
     [
       'TextInput "Search effects" = ""',
-      'ComboBox "Category, All" = "All" (Show Category): All | — | Blur & Sharpen',
       'Tree "Effects"',
       ...BLUR.slice(0, 3),
       `TreeItem "Gaussian Blur, preset, Blur & Sharpen" ${DRAG}`,
@@ -166,7 +161,7 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
       'Group "Effects"',
       'TextInput "Search effects" = "absent"',
       'ComboBox "Category, All" = "All" (Show Category): All | — | Blur & Sharpen | Stylize',
-      '"No effects match “absent”"',
+        '"No effects match “absent”"',
     ],
   ],
   [
@@ -175,7 +170,7 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
     [
       'TextInput "Search effects" = "BLUR"',
       'ComboBox "Category, All" = "All" (Show Category): All | — | Blur & Sharpen | Stylize',
-      'Tree "Effects"',
+        'Tree "Effects"',
       `TreeItem "Gaussian Blur, effect, Blur & Sharpen" ${DRAG}`,
       '"Gaussian Blur"',
       '"Gaussian "',
@@ -210,7 +205,9 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
       'ComboBox "Category, Recent" = "Recent" (Show Category): All | Recent | — | Blur & Sharpen | Stylize',
       'Tree "Effects"',
       ...STYLIZE.slice(3),
+      '"Stylize"',
       ...BLUR.slice(3),
+      '"Blur & Sharpen"',
     ],
   ],
 ])("%s", async (_, arrange, expected) => {
@@ -232,7 +229,7 @@ test("60,000 effects draw only the rows in view", async () => {
   expect(now.lines.filter((line) => line.startsWith('"'))).toEqual(
     [29997, 29998, 29999, 30000, 30001, 30002].map((i) => `"Effect ${i}"`),
   );
-  expect(now.nodes.length).toBeLessThan(65);
+  expect(now.nodes.length).toBeLessThan(75);
   expect(now.list).toMatchObject({ rowCount: 60001, range: [29998, 30004] });
 });
 
@@ -251,10 +248,22 @@ test("a category's chevron leads its name and points the way it opens", async ()
   ] as const) {
     const around = (id: number) => nodes.find((n) => n.children.includes(id))!;
     const name = around(nodes.find((n) => n.text === "Blur & Sharpen")!.id);
-    const [first, second] = around(name.id).children;
-    expect(second).toBe(name.id);
+    const [first, folder, last] = around(name.id).children;
+    expect(last).toBe(name.id);
+    expect(nodes.find((n) => n.id === folder)!.props.attr).toEqual({
+      symbol: "folder",
+    });
     expect(nodes.find((n) => n.id === first)!.props.attr).toEqual({ symbol });
   }
+});
+
+test("first opened, the panel lists its categories closed", () => {
+  const { model } = fixture();
+  model.foldGroups();
+  expect(model.rows().map((row) => row.type)).toEqual(["group", "group"]);
+  model.toggle(model.rows()[0].key);
+  expect(model.rows().map((row) => row.type)).toEqual(["group", "item", "group"]);
+  model.dispose();
 });
 
 test("an effect is dragged by its id and name; nothing can be dropped here", () => {
@@ -271,6 +280,8 @@ test("an effect is dragged by its id and name; nothing can be dropped here", () 
 test("native AX labels, selected/expanded/disabled values and single list Tab stop are projected", async () => {
   const { model } = fixture();
   model.select(itemRow(model).key);
+  // The category filter stands beside the search while it is in use.
+  model.setFocus("search");
   const e = new Evaluation(surfaceWire());
   try {
     await e.render(<EffectsPanel model={model} bindings={bindings} />);
