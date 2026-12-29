@@ -40,12 +40,17 @@ fn encode(c: vec3f) -> vec3f {
 }
 
 // The filter sees nothing past the frame and tints its outermost pixels.
-// The light just inside is the better guess there.
+// The light just inside is the better guess there, but where the two are further
+// apart than that tint: something else begins there.
 fn filtered(xy: vec2i, idx: u32) -> vec3f {
   let inside = min(clamp(xy, vec2i(1), max(vec2i(Q.dims.xy) - 2, vec2i(1))), vec2i(Q.dims.xy) - 1);
   let k = u32(inside.y) * Q.dims.x + u32(inside.x);
   let same = emission_cov[k].w == emission_cov[idx].w;
-  return max(denoised[select(idx, k, same)].xyz, vec3f(0.));
+  let own = max(denoised[idx].xyz, vec3f(0.));
+  if (k == idx || !same) { return own; }
+  let within = max(denoised[k].xyz, vec3f(0.));
+  let apart = abs(own - within) / (max(own, within) + 1e-3);
+  return mix(within, own, smoothstep(.06, .15, max(apart.x, max(apart.y, apart.z))));
 }
 
 // Only for a floor held by its shade: beside the film its FloorShare and, in the
@@ -361,7 +366,12 @@ fn by_cover(p: vec2i, k: u32, clean: vec3f, full: vec3f, hidden: f32) -> vec3f {
       let j = u32(q.y) * Q.dims.x + u32(q.x);
       let kernel = f32((COVER_REACH + 1 - abs(x)) * (COVER_REACH + 1 - abs(y)));
       let c = clamp(emission_cov[j].w, 0., 1.);
-      light += kernel * (filtered(q, j) + direct(j) - full * (floor_share(film[j].w).dim * shade * (1. - c)));
+      // The shade falls off toward the surface, and outside there is more floor:
+      // by the shade here some of that floor would count as surface.
+      let floor = floor_share(film[j].w);
+      var there = shade;
+      if (c <= 0.) { there = film[j].y; } else if (floor_blur(j) > 1.) { there = floor.light; }
+      light += kernel * (filtered(q, j) + direct(j) - full * (floor.dim * there * (1. - c)));
       sum += kernel * c;
     }
   }
@@ -467,7 +477,8 @@ fn finish_floor(xy: vec2i, idx: u32, light: vec3f) -> vec3f {
     // floor_behind() has done so where a lens mixes the two.
     // There is no more floor than all the light allows.
     near = mix(near, min(floor.light, plain / max(1. - cover, 1e-3)), smoothstep(1., 2., floor_blur(idx)));
-    shade = mix(plain, near, smoothstep(0., .1, cover));
+    // The filter lets the light in front out past its blurred edge.
+    shade = mix(plain, near, smoothstep(0., mix(.1, .02, smoothstep(1., 2., floor_blur(idx))), cover));
   }
   let share = 1. - cover;
   let soft = smoothstep(1., 2., blur);

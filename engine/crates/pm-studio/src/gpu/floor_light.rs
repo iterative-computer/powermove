@@ -12,7 +12,7 @@ use crate::math::{Vec3, v3};
 
 /// Rays through each point of the map. With fewer, cleaning takes the small
 /// dark patch where something stands on the floor for noise.
-const RAYS: u32 = 8;
+const RAYS: u32 = 16;
 /// How far the maps reach from the middle of the scene, in radii of it. The
 /// near ones hold the shadows and lamp images, the far ones what fades out.
 const NEAR: f32 = 1.8;
@@ -34,10 +34,10 @@ const FADE: f32 = 0.1;
 /// The light that only reflections see, and what is far out, is as fine as the
 /// scene needs it: about this many points of the light across the near floor.
 /// It stays so while things move, until there are far more or fewer of them.
-const LIGHT: f32 = 400.;
-const LIGHT_KEPT: [f32; 2] = [280., 640.];
+const LIGHT: f32 = 800.;
+const LIGHT_KEPT: [f32; 2] = [560., 1280.];
 /// Points of the far maps stand this many times further apart.
-const COARSER: f32 = 11.;
+const COARSER: f32 = 22.;
 /// Aimed at what focuses light, this share of the photons draws it finer than
 /// all of them do when launched at the whole scene.
 pub(super) const PHOTON_SHARE: u32 = 4;

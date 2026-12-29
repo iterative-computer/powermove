@@ -153,6 +153,8 @@ def build(out, samples, denoise=False, seed=17, batch=1):
             tex = mat.node_tree.nodes.new('ShaderNodeTexImage')
             tex.image = screen
             tex.interpolation = 'Linear'
+            # A screen's picture ends at its edge: do not mix in the far one.
+            tex.extension = 'EXTEND'
             mul = mat.node_tree.nodes.new('ShaderNodeVectorMath')
             mul.operation = 'MULTIPLY'
             mul.inputs[1].default_value = vector(m['emission'])

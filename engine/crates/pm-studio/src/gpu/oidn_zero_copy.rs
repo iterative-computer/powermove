@@ -404,6 +404,11 @@ fn floor_behind(@builtin(global_invocation_id) g: vec3u) {
   let reach = i32(clamp(ceil(1.5 * blur), 2., 12.));
   var front = vec4f(0.);
   var behind = vec2f(0.);
+  // Toward what stands on the floor its shade falls off, and most of the floor
+  // seen around here is on the far side. So follow that slope beneath it.
+  var place = vec2f(0.);
+  var spread = vec3f(0.);
+  var rise = vec2f(0.);
   for (var y = -reach; y <= reach; y++) {
     for (var x = -reach; x <= reach; x++) {
       let q = clamp(vec2i(g.xy) + vec2i(x, y), vec2i(0), vec2i(Q.dims.xy) - 1);
@@ -411,13 +416,25 @@ fn floor_behind(@builtin(global_invocation_id) g: vec3u) {
       let floor = floor_share(aov[k].w);
       let kernel = f32((reach + 1 - abs(x)) * (reach + 1 - abs(y)));
       behind += kernel * vec2f(floor.light, floor.open);
+      let at = vec2f(f32(x), f32(y));
+      place += kernel * floor.open * at;
+      spread += kernel * floor.open * vec3f(at * at, at.x * at.y);
+      rise += kernel * floor.light * at;
       front += kernel * vec4f(aov[k].xyz - floor.light * floor.dim * whole - front_drawn(k), 1. - floor.open);
     }
   }
   let all = pow(f32(reach + 1), 4.);
   let wide = shade_around(floor_share(aov[i].w).dim);
+  let seen = max(behind.y, 1e-6);
+  let middle = place / seen;
+  // Where the few that see it are all in one spot there is no telling a slope.
+  let own = spread / seen - vec3f(middle * middle, middle.x * middle.y) + vec3f(1., 1., 0.);
+  let lean = rise / seen - middle * (behind.x / seen);
+  let slope = vec2f(own.y * lean.x - own.z * lean.y, own.x * lean.y - own.z * lean.x) / max(own.x * own.y - own.z * own.z, 1e-6);
+  let level = behind.x / seen;
+  let there = clamp(level - dot(slope, middle), 0., 2. * level);
   accum[i] = vec4f(max(front.xyz, vec3f(0.)) / max(front.w, .004 * all),
-                   mix(wide, behind.x / max(behind.y, 1e-6), smoothstep(.004, .03, behind.y / all)));
+                   mix(wide, there, smoothstep(.004, .03, behind.y / all)));
 }
 
 // Reads those as aov, writes the film.
@@ -439,15 +456,23 @@ fn floor_back(@builtin(global_invocation_id) g: vec3u) {
 // step on screen, so the edge of a shadow stands out by the same measure all over.
 const FLOOR_EVEN = 12;
 const FLOOR_FAINT = .012;
-fn floor_shade(at: vec2i) -> f32 {
-  // The filter sees nothing past the frame and errs on its last two pixels.
-  let inside = min(clamp(at, vec2i(2), max(vec2i(Q.dims.xy) - 3, vec2i(2))), vec2i(Q.dims.xy) - 1);
-  let k = u32(inside.y) * Q.dims.x + u32(inside.x);
-  let own = u32(at.y) * Q.dims.x + u32(at.x);
-  let i = select(own, k, ebuf[k].w <= 0.);
+fn filtered_shade(i: u32) -> f32 {
   let dim = floor_share(accum[i].w).dim;
   let whole = inv_neutral(decode_srgb(clamp(Q.backdrop.xyz, vec3f(0.), vec3f(1.))));
   return dot(aov[i].xyz, vec3f(1.)) / max(dot(whole, vec3f(1.)) * dim, 1e-6);
+}
+fn floor_shade(at: vec2i) -> f32 {
+  // The filter sees nothing past the frame and errs on its last two pixels: go
+  // on from those further in as they do.
+  let inside = min(clamp(at, vec2i(2), max(vec2i(Q.dims.xy) - 3, vec2i(2))), vec2i(Q.dims.xy) - 1);
+  let own = u32(at.y) * Q.dims.x + u32(at.x);
+  let k = u32(inside.y) * Q.dims.x + u32(inside.x);
+  if (k == own || ebuf[k].w > 0.) { return filtered_shade(own); }
+  let further = clamp(inside - 2 * (at - inside), vec2i(0), vec2i(Q.dims.xy) - 1);
+  let j = u32(further.y) * Q.dims.x + u32(further.x);
+  let shade = filtered_shade(k);
+  if (ebuf[j].w > 0.) { return shade; }
+  return max(shade + .5 * (shade - filtered_shade(j)), 0.);
 }
 // The filter draws the edge of a soft shadow a little too early or too late, the
 // same in every frame. The rays around a point tell its shade almost exactly, for
@@ -466,8 +491,10 @@ fn floor_step(p: vec2i, across: bool) -> vec3f {
   let i = u32(p.y) * Q.dims.x + u32(p.x);
   var own = accum[i].x;
   if (across) { own = floor_shade(p); }
-  var sum = own;
-  var total = 1.;
+  // Shade falls off evenly past where an average ends: at the frame, beside what
+  // stands there, where a shadow runs out. So fit a line, not a level.
+  var sum = vec2f(own, 0.);
+  var total = vec3f(1., 0., 0.);
   var changed = floor_change(p, across);
   var among = 1.;
   let axis = select(vec2i(0, 1), vec2i(1, 0), across);
@@ -481,14 +508,17 @@ fn floor_step(p: vec2i, across: bool) -> vec3f {
       if (across) { there = floor_shade(q); }
       let apart = (min(there, 1.) - min(own, 1.)) / FLOOR_FAINT;
       let weight = f32(FLOOR_EVEN + 1 - d) / f32(FLOOR_EVEN + 1) * exp(-.5 * apart * apart);
-      sum += weight * there;
-      total += weight;
+      let off = f32(d * side);
+      sum += weight * there * vec2f(1., off);
+      total += weight * vec3f(1., off, off * off);
       let like = f32(FLOOR_EVEN + 1 - d) * exp(-.5 * pow((min(there, 1.) - min(own, 1.)) / FLOOR_ALIKE, 2.)) / f32(FLOOR_EVEN + 1);
       changed += vec2f(like, like * like) * floor_change(q, across);
       among += like;
     }
   }
-  return vec3f(sum / total, changed / vec2f(among, among * among));
+  let middle = total.y / total.x;
+  let slope = (sum.y - middle * sum.x) / (total.z - middle * total.y + 4.);
+  return vec3f(sum.x / total.x - slope * middle, changed / vec2f(among, among * among));
 }
 
 // Both read the filter's output as aov, and keep the shade beside the film's
@@ -4273,6 +4303,26 @@ fn an_outline_covers_as_much_in_few_rays_as_in_many() {
             assert!(outline.len() > 100, "{}", outline.len());
             let off = outline.iter().map(|(truth, cover)| **cover - **truth).sum::<f32>() / outline.len() as f32;
             assert!(off.abs() < 0.015, "sheen {sheen}, scale {scale}: off by {off}");
+        }
+        // Frames that are averaged look at places of their own, so what a few
+        // rays miss evens out over any nine in a row.
+        let mut apart = |centred: bool, stride: u32| {
+            r.centred = centred;
+            let mut sum = vec![0f32; truth.len()];
+            for frame in 0..9 {
+                r.set_time_seed(7 + stride * frame);
+                r.render_instant_cycles_texture(1, 2, crate::oidn::Quality::Balanced, false).unwrap();
+                let film = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
+                sum.iter_mut().zip(film.chunks(4)).for_each(|(sum, c)| *sum += c[3] / 9.);
+            }
+            r.centred = false;
+            let off: Vec<_> = truth.iter().zip(&sum).filter(|(truth, _)| (0.005..0.995).contains(*truth)).map(|(truth, sum)| (sum - truth).powi(2)).collect();
+            (off.iter().sum::<f32>() / off.len() as f32).sqrt()
+        };
+        for stride in [4, 8, 10] {
+            let (same, own) = (apart(false, stride), apart(true, stride));
+            // The guide pass counts the outlines of a plain solid with rays enough.
+            assert!(own < if sheen > 0. { 0.6 * same } else { 0.015 }, "sheen {sheen}, {stride} apart: {same} became {own}");
         }
     }
 }

@@ -102,7 +102,7 @@ fn taken(side: u32, p: vec2i) -> vec3f {
   return detail_of(after[i].detail);
 }
 
-struct Found { color: vec4f, detail: vec3f, ok: bool }
+struct Found { color: vec4f, detail: vec3f, ok: bool, part: vec2f }
 
 // The surface at `point` as the frame on that side shows it.
 fn look(side: u32, point: vec3f, object: u32) -> Found {
@@ -152,7 +152,7 @@ fn look(side: u32, point: vec3f, object: u32) -> Found {
     sum += shown(side, q) * w;
     detail += taken(side, q) * w;
   }
-  return Found(clamp(sum, vec4f(0.0), vec4f(1.0)), detail, true);
+  return Found(clamp(sum, vec4f(0.0), vec4f(1.0)), detail, true, f);
 }
 
 // What this frame's pixel shows, `distance` from the eye.
@@ -164,15 +164,66 @@ fn place(p: vec2u, distance: f32) -> vec3f {
   return view.pos.xyz + normalize(view.fwd.xyz + across) * distance;
 }
 
+// An outline, or the edge of a light, is where the few rays of each frame put it,
+// give or take a part of a pixel. So let it differ by that share of the contrast
+// around here. One that slides by no more keeps its place: see above.
+const ON_LINES = 0.06;
+fn contrast(at: vec2i) -> f32 {
+  let last = vec2i(Q.dims.xy) - 1;
+  var least = vec4f(1.0);
+  var most = vec4f(0.0);
+  for (var k = 0; k < 9; k++) {
+    let c = textureLoad(picture, clamp(at + vec2i(k % 3, k / 3) - 1, vec2i(0), last), 0);
+    least = min(least, c);
+    most = max(most, c);
+  }
+  let range = most - least;
+  return max(max(range.x, range.y), max(range.z, range.w));
+}
+
+// Reading a frame between its pixels softens every line in it. Give the lines
+// here what this frame would lose by it: read it there and back, and it loses
+// that twice.
+fn there_and_back(f: f32) -> array<f32, 7> {
+  let there = catmull_rom(f);
+  let back = catmull_rom(1.0 - f);
+  var w = array<f32, 7>();
+  for (var k = 0; k < 16; k++) { w[k % 4 + k / 4] += there[k % 4] * back[k / 4]; }
+  return w;
+}
+fn lost(at: vec2i, own: vec4f, part: vec2f) -> vec4f {
+  let wx = there_and_back(part.x);
+  // Rows of the picture may run bottom up. The weights are the same both ways.
+  let wy = there_and_back(part.y);
+  let last = vec2i(Q.dims.xy) - 1;
+  var sum = vec4f(0.0);
+  for (var k = 0; k < 49; k++) {
+    sum += wx[k % 7] * wy[k / 7] * textureLoad(picture, clamp(at + vec2i(k % 7, k / 7) - 3, vec2i(0), last), 0);
+  }
+  return 0.5 * (own - sum);
+}
+// The mean of the frames on either side, as sharp as this one.
+fn both(at: vec2i, own: vec4f, a: Found, b: Found, lines: f32) -> vec4f {
+  let mean = (a.color + b.color) * 0.5;
+  let much = smoothstep(2.0, 6.0, lines * UNIT);
+  if (much <= 0.0) { return mean; }
+  return mean + much * 0.5 * (lost(at, own, a.part) + lost(at, own, b.part));
+}
+
 // Whether `change` from this frame's colour may be noise, from 0 to 1. A
 // picture on a screen or a clear reflection has none, and may change as it likes.
-fn settles(own: vec4f, change: vec4f, kept: Kept) -> f32 {
+fn settles(own: vec4f, change: vec4f, slide: vec4f, kept: Kept, lines: f32) -> f32 {
   let noise = unpack2x16float(kept.object_noise).y;
   let band = Q.k.x * noise * dot(own.xyz, LUM) / 2.2 + Q.k.y;
   // Something seen through glass or in a mirror moves its own way. It
   // changes by more than the noise, and must leave no trace at all.
   let most = max(max(abs(change.x), abs(change.y)), max(abs(change.z), abs(change.w)));
-  return 1.0 - smoothstep(1.0, 2.0, most / band);
+  // On a line go by whether it slides, too: a reflection's edge that does would
+  // be smeared, though the frames on either side make up for each other.
+  // A picture on a screen has none of that luck, and stays as sharp as it is.
+  let luck = ON_LINES * smoothstep(0.01, 0.05, noise);
+  let apart = max(most, max(max(abs(slide.x), abs(slide.y)), max(abs(slide.z), abs(slide.w))));
+  return 1.0 - min(smoothstep(1.0, 2.0, most / band), smoothstep(1.0, 2.0, apart / (band + luck * lines)));
 }
 
 @compute @workgroup_size(8, 8)
@@ -194,9 +245,9 @@ fn lay(@builtin(global_invocation_id) g: vec3u) {
     if (b.ok) { detail[2] = pack_detail(b.detail); }
     // One side alone would trail, or run ahead.
     if (a.ok && b.ok) {
-      let change = (a.color + b.color) * 0.5 - own;
-      out = own;
-      spread = add(&out, spread, own + change, settles(own, change, kept));
+      let lines = contrast(at);
+      let there = both(at, own, a, b, lines);
+      spread = add(&out, spread, there, settles(own, there - own, (a.color - b.color) * 0.5, kept, lines));
     }
   }
   laid[index] = Laid(pack2x16float(out.xy), pack2x16float(out.zw), pack2x16float(spread), detail);
@@ -215,10 +266,12 @@ fn widen(@builtin(global_invocation_id) g: vec3u) {
   let a = look(1u, point, object);
   let b = look(2u, point, object);
   if (!a.ok || !b.ok) { return; }
-  let own = textureLoad(picture, vec2i(vec2u(g.x, u32(row(i32(g.y))))), 0);
+  let at = vec2i(vec2u(g.x, u32(row(i32(g.y)))));
+  let own = textureLoad(picture, at, 0);
   var out = vec4f(unpack2x16float(laid[index].rg), unpack2x16float(laid[index].ba));
-  let there = (a.color + b.color) * 0.5;
-  laid[index].spread = pack2x16float(add(&out, unpack2x16float(laid[index].spread), there, settles(own, there - own, kept)));
+  let lines = contrast(at);
+  let there = both(at, own, a, b, lines);
+  laid[index].spread = pack2x16float(add(&out, unpack2x16float(laid[index].spread), there, settles(own, there - own, (a.color - b.color) * 0.5, kept, lines)));
   laid[index].rg = pack2x16float(out.xy);
   laid[index].ba = pack2x16float(out.zw);
   let share = 1.0 / max(1.0 / Q.k.w - 0.5, 1.0);

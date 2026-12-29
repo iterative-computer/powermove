@@ -608,6 +608,8 @@ const LEAN_PATHS: u32 = 1 << 15;
 const PATH_GUIDING: u32 = 1 << 16;
 #[cfg_attr(not(all(feature = "oidn", target_os = "macos")), allow(dead_code))]
 pub(super) const FAST_ADAPTIVE: u32 = 1 << 17;
+/// Each frame looks at places of its own within a pixel. See frame_shift().
+const OWN_PLACES: u32 = 1 << 18;
 const GUIDE_GRID_BYTES: u64 = 16384 * 16 * 4;
 /// The largest rig trace.wgsl weighs in full at a visible surface.
 const RIG_LIGHTS: u32 = 32;
@@ -6064,6 +6066,9 @@ impl Renderer {
         if self.lean_paths {
             p.opts[1] |= LEAN_PATHS;
         }
+        if self.centred {
+            p.opts[1] |= OWN_PLACES;
+        }
         if mapped {
             p.caustic = [self.bounds[3] / 160., self.photons_emitted, if self.precompute_caustics { 2. } else { 1. }, self.caustic_watch.probe_flag()];
         }
@@ -6470,10 +6475,8 @@ impl Renderer {
         if wait && !(step_timings || progress.is_some() || budget_ms > 0) {
             self.wait();
         }
-        // Once a frame has this many rays everywhere, a second look at some of it
-        // brings less than it costs. Haze always costs far more to look at again
-        // than it gains.
-        if self.refine_noted.is_some() && (self.more_rays >= 3 * asked || !clear_air) {
+        // Haze costs far more to look at again than it gains.
+        if self.refine_noted.is_some() && !clear_air {
             self.refine_noted = None;
         }
         if let Some(progress)=progress { let _=progress(spp-left,spp); }

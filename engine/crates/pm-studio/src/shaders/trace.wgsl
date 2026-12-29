@@ -2811,6 +2811,27 @@ const GGX_FRESNEL_B = array<f32,256>(
 );
 const GGX_FRESNEL_B_AVG = array<f32,16>(0.0476190, 0.0467935, 0.0457278, 0.0426717, 0.0378951, 0.0321600, 0.0263033, 0.0209327, 0.0163528, 0.0126337, 0.0097099, 0.0074579, 0.0057439, 0.0044465, 0.0034654, 0.0027218);
 // END GGX ENERGY LUT
+// What a gloss takes from the light under it, beyond f0 * GGX_ENERGY, over
+// dielectric_layer_slope(): as Cycles has it, measured on its Principled surface
+// (index of refraction 1.5) under even light. Rows and columns as above.
+const GLOSS_LAYER = array<f32,256>(
+  0.7913, 0.6134, 0.4168, 0.2842, 0.1938, 0.1316, 0.0887, 0.0590, 0.0383, 0.0244, 0.0151, 0.0089, 0.0049, 0.0027, 0.0016, 0.0022,
+  0.7545, 0.6095, 0.4160, 0.2840, 0.1938, 0.1317, 0.0887, 0.0587, 0.0386, 0.0246, 0.0151, 0.0089, 0.0049, 0.0027, 0.0016, 0.0013,
+  0.6129, 0.5524, 0.4001, 0.2780, 0.1912, 0.1308, 0.0883, 0.0587, 0.0387, 0.0247, 0.0149, 0.0088, 0.0050, 0.0027, 0.0016, 0.0013,
+  0.4928, 0.4476, 0.3546, 0.2590, 0.1829, 0.1272, 0.0870, 0.0583, 0.0382, 0.0249, 0.0151, 0.0090, 0.0051, 0.0029, 0.0017, 0.0013,
+  0.3941, 0.3579, 0.2905, 0.2249, 0.1661, 0.1191, 0.0833, 0.0569, 0.0379, 0.0251, 0.0155, 0.0093, 0.0054, 0.0031, 0.0019, 0.0015,
+  0.3103, 0.2846, 0.2321, 0.1844, 0.1422, 0.1062, 0.0767, 0.0538, 0.0368, 0.0249, 0.0157, 0.0102, 0.0062, 0.0036, 0.0023, 0.0016,
+  0.2421, 0.2234, 0.1842, 0.1483, 0.1166, 0.0895, 0.0677, 0.0499, 0.0353, 0.0234, 0.0157, 0.0105, 0.0066, 0.0040, 0.0025, 0.0019,
+  0.1892, 0.1745, 0.1452, 0.1178, 0.0941, 0.0735, 0.0572, 0.0437, 0.0318, 0.0219, 0.0152, 0.0105, 0.0069, 0.0046, 0.0029, 0.0023,
+  0.1489, 0.1366, 0.1142, 0.0933, 0.0754, 0.0593, 0.0470, 0.0370, 0.0276, 0.0196, 0.0140, 0.0100, 0.0073, 0.0051, 0.0034, 0.0025,
+  0.1188, 0.1078, 0.0900, 0.0738, 0.0599, 0.0474, 0.0380, 0.0306, 0.0231, 0.0168, 0.0125, 0.0098, 0.0074, 0.0053, 0.0037, 0.0026,
+  0.0959, 0.0861, 0.0713, 0.0583, 0.0476, 0.0376, 0.0307, 0.0250, 0.0187, 0.0143, 0.0114, 0.0091, 0.0069, 0.0051, 0.0036, 0.0026,
+  0.0786, 0.0696, 0.0570, 0.0462, 0.0373, 0.0302, 0.0248, 0.0193, 0.0155, 0.0123, 0.0098, 0.0079, 0.0061, 0.0047, 0.0035, 0.0030,
+  0.0660, 0.0574, 0.0457, 0.0373, 0.0298, 0.0239, 0.0190, 0.0157, 0.0128, 0.0100, 0.0080, 0.0062, 0.0052, 0.0041, 0.0037, 0.0034,
+  0.0558, 0.0480, 0.0377, 0.0299, 0.0237, 0.0190, 0.0154, 0.0123, 0.0101, 0.0078, 0.0064, 0.0052, 0.0047, 0.0039, 0.0038, 0.0035,
+  0.0481, 0.0406, 0.0309, 0.0243, 0.0188, 0.0153, 0.0122, 0.0094, 0.0079, 0.0063, 0.0054, 0.0045, 0.0042, 0.0037, 0.0037, 0.0034,
+  0.0420, 0.0348, 0.0258, 0.0197, 0.0154, 0.0123, 0.0093, 0.0074, 0.0063, 0.0052, 0.0046, 0.0039, 0.0037, 0.0032, 0.0032, 0.0027,
+);
 
 // Isotropic single-scatter directional albedo for correlated Smith GGX.
 fn ggx_energy(roughness:f32, cosine:f32)->f32 {
@@ -2842,8 +2863,16 @@ fn dielectric_layer_albedo_slope(roughness: f32, f0: f32, slope: f32, cosine: f3
   let i01 = r1 + p.x;
   let i11 = r1 + hi.x;
   let e = mix(mix(GGX_ENERGY[i00], GGX_ENERGY[i10], f.x), mix(GGX_ENERGY[i01], GGX_ENERGY[i11], f.x), f.y);
-  let b = mix(mix(GGX_FRESNEL_B[i00], GGX_FRESNEL_B[i10], f.x), mix(GGX_FRESNEL_B[i01], GGX_FRESNEL_B[i11], f.x), f.y);
+  let b = mix(mix(GLOSS_LAYER[i00], GLOSS_LAYER[i10], f.x), mix(GLOSS_LAYER[i01], GLOSS_LAYER[i11], f.x), f.y);
   return clamp(f0 * e + slope * b, 0., 0.999);
+}
+// What reflects more than once between the facets of a rough gloss, in shares of
+// what leaves at once. See recovered(). A gloss reflects little, so the average
+// of its Fresnel over all angles (Kulla and Conty's fit) is enough.
+fn gloss_recovered(m: Material, nv: f32) -> f32 {
+  let eta = max(m.extra.x, 1.);
+  let average = m.extra.y * (eta - 1.) / (4.08567 + 1.00071 * eta);
+  return average * (1. / max(ggx_energy(m.spec.x, nv), .05) - 1.);
 }
 fn dielectric_layer_slope(m: Material, f0: f32) -> f32 {
   if (m.extra.y <= 0.) { return 0.; }
@@ -3376,6 +3405,7 @@ fn eval_reflect_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> Refl
     let sl = sqrt(nl * nl * (1.0 - a2) + a2);
     let g2_over_4nv = (0.5 * nl) / (nl * sv + nv * sl);
     spec = F * (d_iso * g2_over_4nv);
+    if (metallic <= 0. && m.spec.w <= 0. && m.layers.y <= 0.) { spec *= 1. + gloss_recovered(m, nv); }
     sp = (0.5 * d_iso) / (nv + sv);
     if (recover) {
       multi = metal_fresnel(m, vh) * recovered_evenly(m, nv) * (d_iso * g2_over_4nv);
@@ -3797,7 +3827,7 @@ fn mirrored_lamps(count: u32) -> vec3f {
 const MIRROR_TRIES: u32 = 8u;
 // Lamps mirrored in the varnish or water film of a surface whose reflection
 // is followed on its own. That one ray finds a small lamp by luck, so aim at
-// one as well. Returns light before the film's own reflectance.
+// one as well.
 fn film_lobe(m: Material) -> Material {
   var film = m;
   film.spec.x = m.spec.z;
@@ -3806,6 +3836,15 @@ fn film_lobe(m: Material) -> Material {
 }
 fn film_pdf(m: Material, n: vec3f, v: vec3f, l: vec3f) -> f32 {
   return polished_response(film_lobe(m), n, v, l).w;
+}
+// What the coat sends from l to v, as eval_reflect_pdf() counts it, for each
+// ray sent that way.
+fn film_share(m: Material, n: vec3f, v: vec3f, l: vec3f) -> f32 {
+  let nl = dot(n, l);
+  let nv = dot(n, v);
+  if (nl <= 0. || nv <= 0.) { return 0.; }
+  let a = m.spec.z * m.spec.z;
+  return m.spec.y * fresnel_dielectric(max(dot(v, safe_normalize(v + l)), 0.), 1.5) * smith_g2(nv, nl, a) / max(smith_g1(nv, a), 1e-6);
 }
 fn film_lamps_on(m: Material) -> bool {
   return mode() == 3u && m.spec.z > 0.02 && P.counts.x > 0u && P.counts.x <= EXPORT_RIG_LIGHTS;
@@ -3844,7 +3883,7 @@ fn film_lamps(p: vec3f, n: vec3f, v: vec3f, m: Material) -> vec3f {
   let mis = select(pl * pl / (pl * pl + bounce * bounce), 1., shadowless(chosen));
   let light = s.radiance * (bounce * mis / s.pdf * total / score);
   if (dot(light, vec3f(.2126, .7152, .0722)) * P.env_zenith.w < 1e-4) { return vec3f(0.); }
-  return light * lamp_visibility(chosen, p, s.dir, s.dist);
+  return light * film_share(m, n, v, s.dir) * lamp_visibility(chosen, p, s.dir, s.dist);
 }
 fn sample_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f {
   let s = draw_rig(p, n, v, m, w);
@@ -6381,9 +6420,9 @@ fn path_core(px: vec2f)->Sample {
         if (mode() == 1u) {
           s.radiance += tp * fc * mirror_radiance(p, coat_d);
         } else {
-          split_tp = tp * fc;
+          split_tp = tp * select(fc, film_share(m, shading.coat_normal, v, coat_d), m.spec.z > 0.005);
           if (film_lamps_on(m)) {
-            s.radiance += split_tp * film_lamps(p, shading.coat_normal, v, m);
+            s.radiance += tp * film_lamps(p, shading.coat_normal, v, m);
             film_chance = film_pdf(m, shading.coat_normal, v, coat_d);
           }
           split_ro = p;
@@ -6397,7 +6436,7 @@ fn path_core(px: vec2f)->Sample {
           m.spec.w == 0. && m.emit.w == 0. && all(m.layers == vec4f(0.)) && !thin_leaf(m)) {
         break;
       }
-      tp *= 1.0 - fc;
+      tp *= select(1. - fc, under_coat_weight(m, max(dot(shading.coat_normal, v), 1e-4)), fast_split && m.spec.z > 0.005);
       m.spec.y = 0.0;
     }
     primary = false;
@@ -6912,18 +6951,53 @@ fn path_core(px: vec2f)->Sample {
   return s;
 }
 
-// Separable Blackman-Harris filter at the grid positions below. Each
-// row holds the weights for left, right, up, down (width 1.5 pixels).
-const PIXEL_OFFSETS = array<vec4f, 16>(
-  vec4f(0.05601, 0.01581, 0.33255, 0.00055),vec4f(0.01581, 0.05601, 0.00055, 0.33255),
-  vec4f(0.33255, 0.00055, 0.01581, 0.05601),vec4f(0.00055, 0.33255, 0.05601, 0.01581),
-  vec4f(0.18973, 0.00347, 0.13325, 0.00641),vec4f(0.00347, 0.18973, 0.00641, 0.13325),
-  vec4f(0.13325, 0.00641, 0.00347, 0.18973),vec4f(0.00641, 0.13325, 0.18973, 0.00347),
-  vec4f(0.30400, 0.00008, 0.15449, 0.00096),vec4f(0.00008, 0.30400, 0.00096, 0.15449),
-  vec4f(0.15449, 0.00096, 0.00008, 0.30400),vec4f(0.00096, 0.15449, 0.30400, 0.00008),
-  vec4f(0.05536, 0.03639, 0.12009, 0.01426),vec4f(0.03639, 0.05536, 0.01426, 0.12009),
-  vec4f(0.12009, 0.01426, 0.03639, 0.05536),vec4f(0.01426, 0.12009, 0.05536, 0.03639),
-);
+// What a ray gives the pixels to the left, right, above and below it, from its
+// place in its own: their part of the Blackman-Harris window (1.5 pixels wide).
+fn film_window(turn: vec3f) -> vec3f {
+  // The window's three cosines as powers of the first.
+  return vec3f(.21747) + turn * (vec3f(.45325) + turn * (vec3f(.28256) + turn * .04672));
+}
+fn film_shares(place: vec2f) -> vec4f {
+  const THIRD = 2. * PI / 3.;
+  let u = (place - .5) * THIRD;
+  let c = cos(u);
+  let s = sin(u);
+  // At this pixel, and one before and one after it.
+  let x = film_window(vec3f(c.x, -.5 * c.x - .8660254 * s.x, -.5 * c.x + .8660254 * s.x));
+  let y = film_window(vec3f(c.y, -.5 * c.y - .8660254 * s.y, -.5 * c.y + .8660254 * s.y));
+  // Over the whole window, squared.
+  return vec4f(x.yz * y.x, y.yz * x.x) * (1. / 1.15832);
+}
+// The frames of a video are laid over each other (window.wgsl). If all looked at
+// the same places in a pixel, what lies between those would never even out. Move
+// them by steps that spread any nine frames in a row evenly, at every usual frame
+// rate: the seed counts in 240ths of a second, and goes up by 4099 for each.
+fn frame_shift() -> vec2f {
+  if ((P.opts.y & 262144u) == 0u) { return vec2f(0.); }
+  let steps = ((P.dims.z - 1u) / 4099u) * vec2u(2624931583u, 305925796u);
+  return vec2f(steps >> vec2u(8u)) * (1. / 16777216.);
+}
+// A video's few rays draw an outline as unevenly as they happen to fall on either
+// side of it. Ones that only ask what is there cost next to nothing, and tell how
+// much of the pixel each side really has: see trace_pixel().
+const SIDE_LOOKS = 16u;
+const SIDE_COUNT = 256u;
+const SIDE_RAYS = 24u;
+fn counts_sides() -> bool {
+  return mode() == 3u && !opaque_native && (P.opts.y & 262144u) != 0u && P.cam_pos.w <= 0.
+      && !spec_on(67108864u) && !spec2_on(1u) && medium_majorant() <= 0.;
+}
+fn side_place(k: u32) -> vec2f {
+  return film_jitter(fract(vec2f(k * vec2u(3242174889u, 2447445414u) >> vec2u(8u)) * (1. / 16777216.) + frame_shift()));
+}
+// The object that a pixel shows at this place, as path_core() numbers it.
+fn shown_at(px: vec2f) -> u32 {
+  let ray = project_camera(px, vec2f(0.), false);
+  let limit = camera_limit(ray[0], ray[1]);
+  let h = primary_intersect_from(ray[0], ray[1], ray_epsilon(), limit);
+  if (h.tri < 0 || h.t >= limit || h.t > floor_t(ray[0], ray[1])) { return 0u; }
+  return hit_object(h) + 1u;
+}
 // Opposite pairs keep the centroid fixed. Each four-ray group covers
 // every quadrant. The full set occupies each 1/16-pixel row and column
 // once so a moving stroke advances in even increments.
@@ -7063,9 +7137,40 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   hit_aniso = false;
   glow_start();
   var i = 0u;
+  // What lies on the first ray's side of an outline: light, what is seen
+  // directly, colour, normal and rays; and how much of the pixel that side has.
+  var sides = counts_sides() && shutter.moments == 1u;
+  var side = array<vec3f, 4>();
+  var side_rays = 0u;
+  var side_share = 1.;
+  var side_known = false;
+  var side_start = vec2f(0.);
+  var beyond = vec2f(0.);
+  var asked_for = 0u;
   // The budget is the whole frame's; this moment draws its share of it.
   veiled = false;
-  while (i * shutter.moments < total_samples) {
+  while (true) {
+    if (i * shutter.moments >= total_samples) {
+      if (!sides || side_known) { break; }
+      side_known = true;
+      // What lets a ray through shows something else than its outline.
+      sides = shown_at(vec2f(gid) + side_start) == first_object;
+      if (!sides) { break; }
+      var same = 0u;
+      var looks = 0u;
+      var most = SIDE_LOOKS;
+      if (side_rays < i) { most = SIDE_COUNT; }
+      for (; looks < most; looks++) {
+        let place = side_place(looks);
+        if (shown_at(vec2f(gid) + place) == first_object) { same++; }
+        else { beyond = place; most = SIDE_COUNT; }
+      }
+      side_share = f32(same) / f32(looks);
+      // No ray went where these found something else: send one there.
+      if (same == looks || side_rays < i) { break; }
+      asked_for = i;
+      total_samples = i + 1u;
+    }
     cur_sample_idx = i;
     let place = sequence_index();
     path_sample = first_sample + place;
@@ -7109,7 +7214,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
         // share of one, besides some whole ones.
         let step = select(f32(shutter.steps), 0.5, shutter.second);
         let group = step * vec2f(0.351127, 0.234680) + f32(place / period) * vec2f(0.160615, 0.463388);
-        jitter = film_jitter(fract(PIXEL_GRID[place % period] * 0.0625 + group));
+        jitter = film_jitter(fract(PIXEL_GRID[place % period] * 0.0625 + group + frame_shift()));
+        if (asked_for > 0u && i == asked_for) { jitter = beyond; }
       }
     }
     // Exactly one of each RGB wavelength per three paths. Each stratum gets
@@ -7274,10 +7380,24 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       // Before a stored floor the guide pass draws what glows. What lies along
       // an outline goes by its own place there: see finish_floor().
       let light = dot(select(smp.emit, smp.radiance, glow_drawn_apart()), vec3f(.2126, .7152, .0722));
-      footprint += PIXEL_OFFSETS[place & 15u] * light;
+      footprint += film_shares(jitter) * light;
       footprint_light += light;
     }
     em += smp.emit;
+    if (sides) {
+      if (smp.object == first_object) {
+        side[0] += smp.radiance * select(1., min(1., sample_cap / max(lum, 1e-6)), do_clamp);
+        side[1] += smp.emit;
+        side[2] += mix(sample_albedo, sample_haze.xyz, sample_haze.w);
+        side[3] += sample_normal * (1. - sample_haze.w);
+        side_rays++;
+        if (i == 0u) { side_start = jitter; }
+      } else if (shown_at(vec2f(gid) + jitter) != smp.object) {
+        sides = false;
+      }
+      // The filter darkens an outline by as much as its light is uneven.
+      if (side_rays < i + 1u) { total_samples = max(total_samples, SIDE_RAYS); }
+    }
     // A fixed photon estimate divided by a different noisy light sum on
     // every camera ray exaggerates caustics. Pool the irradiance pairs
     // within each batch. Sky and foreground samples keep their own weights.
@@ -7290,12 +7410,27 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     }
     nbg += smp.void_hit;
     // An outline against a plain backdrop is as even as the count of rays that
-    // drew it, and few pixels hold one. Out of focus there are many, all soft.
+    // drew it, and few pixels hold one. So is a soft one, but for what glows: its
+    // light skips the filter, and beside pixels that found some of it with this
+    // many rays, the ones that found none with a few would be dots.
     if (smp.object == 0u) { misses++; }
-    if (floor_apart() && misses > 0u && misses <= i && blur_sum <= blur_n) { total_samples = max(total_samples, 48u); }
+    if (floor_apart() && misses > 0u && misses <= i && (blur_sum <= blur_n || all(em <= vec3f(0.)))) { total_samples = max(total_samples, 48u); }
     if (i == 0u && object == 0u) { nd = vec4f(smp.normal,smp.depth); }
     if (smp.object != 0u && (object == 0u || smp.depth < nd.w)) { nd = vec4f(smp.normal,smp.depth); object = smp.object; }
     i++;
+  }
+  if (sides && side_rays < i && side_share > 0. && side_share < 1.) {
+    let near = side_share * f32(i) / f32(side_rays);
+    let far = (1. - side_share) * f32(i) / f32(i - side_rays);
+    rad = far * rad + (near - far) * side[0];
+    em = far * em + (near - far) * side[1];
+    albedo_sum = far * albedo_sum + (near - far) * side[2];
+    normal_sum = far * normal_sum + (near - far) * side[3];
+    let open = select(far, near, first_object == 0u);
+    bg *= open;
+    nbg *= open;
+    receiver_count *= open;
+    receiver_sum *= open;
   }
   if (receiver_count > 0.) {
     let pooled = P.backdrop.xyz * (receiver_count * receiver.x / receiver.y);
@@ -8060,7 +8195,6 @@ fn solve_floor(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id
   seed = pcg(own_idx ^ pcg(P.dims.z * 9781u + 1u));
   tile_seed = tile_block(own);
   cur_pixel_idx = own_idx;
-  floor_rank = floor_order(own) * P.dims.w * select(1u, 3u, wide && !light);
   exposure_moment = 0u;
   exposure_moments = 1u;
   hit_aniso = false;
@@ -8069,6 +8203,7 @@ fn solve_floor(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id
   // Far out a ray seldom meets an object. With few of them, one that does is a
   // dark speck that cleaning keeps, so the small far map of shade takes more.
   let rays = P.dims.w * select(1u, 3u, wide && !light);
+  floor_rank = floor_order(own) * rays;
   let rotation = pcg(own_idx ^ 0xa511e9b3u);
   for (var i = 0u; i < rays; i++) {
     cur_sample_idx = i;
@@ -8124,14 +8259,14 @@ fn floor_gather(p: vec3f, level: i32) -> vec4f {
 fn floor_detail(count: f32, coarser_count: f32) -> f32 {
   let expected = coarser_count / 9.;
   let delta = count - expected;
-  return smoothstep(4., 16., delta * delta / max(expected, 1.));
+  return smoothstep(1., 4., delta * delta / max(expected, 1.) / select(4., 1.5, floor_solve));
 }
 // The stored light is cleaned after it is solved. Grain in it goes away then,
 // but a border blurred by the wider kernels stays blurred.
 fn floor_caustic(p: vec3f) -> vec3f {
   if (P.caustic.y <= 0.) { return vec3f(0.); }
-  let enough = select(400., 40., floor_solve);
-  let some = select(vec2f(32., 160.), vec2f(4., 24.), floor_solve);
+  let enough = select(400., 8., floor_solve);
+  let some = select(vec2f(32., 160.), vec2f(1., 6.), floor_solve);
   let fine = floor_gather(p, 0);
   if (fine.w >= enough) { return fine.xyz; }
   let medium = floor_gather(p, 1);
