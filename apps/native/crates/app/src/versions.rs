@@ -118,7 +118,7 @@ pub(crate) fn files_arrived() {
 /// One open project's versions. Everything here reads or draws: never on the
 /// main thread.
 #[derive(Clone)]
-pub(crate) struct Versions(Arc<Inner>, Option<Arc<First>>);
+pub(crate) struct Versions(Arc<Inner>, Option<Arc<First>>, Option<Arc<Read>>);
 struct Inner {
     kernel: KernelHandle,
     /// The project's session.
@@ -138,6 +138,10 @@ struct Inner {
     /// How many of those that draw go before the others.
     first: AtomicUsize,
 }
+/// The trees read last, each by what it is of.
+type Read = Mutex<VecDeque<(String, Arc<Files>)>>;
+/// How many: two sides, what both come from, and what is open.
+const TREES: usize = 4;
 /// As long as there is one, only those that have it draw.
 struct First(Arc<Inner>);
 impl Drop for First {
@@ -184,13 +188,18 @@ impl Versions {
             saved: Mutex::default(),
             drawing: Mutex::default(),
             first: AtomicUsize::new(0),
-        }), None)
+        }), None, None)
     }
     /// The same, whose pictures are drawn before all others: somebody looks at
     /// where they come.
     pub(crate) fn first(&self) -> Self {
         self.0.first.fetch_add(1, Ordering::Relaxed);
-        Self(self.0.clone(), Some(Arc::new(First(self.0.clone()))))
+        Self(self.0.clone(), Some(Arc::new(First(self.0.clone()))), self.2.clone())
+    }
+    /// The same for one comparison after another: what each read last is there
+    /// for the next, for as long as this is.
+    pub(crate) fn keeping(&self) -> Self {
+        Self(self.0.clone(), self.1.clone(), Some(Arc::default()))
     }
     /// Whether somebody waits for what is drawn: the press that asked for it
     /// doesn't hold it up.
@@ -386,23 +395,44 @@ impl Versions {
     }
     /// A state as versions hold a project.
     pub(crate) fn files(&self, state: &State) -> Result<Arc<Files>, String> {
-        match state {
-            State::Version(id) => self.0.history.files(*id).map(Arc::new).map_err(|e| e.to_string()),
-            State::Files(files) => Ok(files.clone()),
-            State::Open => self.files_of(&*self.open().map_err(|e| e.to_string())?),
+        let name = match state {
+            State::Files(files) => return Ok(files.clone()),
+            State::Version(id) => id.to_string(),
+            State::Open => {
+                let open = self.open().map_err(|e| e.to_string())?;
+                format!("{} {} {:?}", open.snapshot.doc_id, open.revision(), self.0.history.head().map_err(|e| e.to_string())?)
+            }
+        };
+        if let Some(read) = &self.2 {
+            let mut read = lock(read);
+            if let Some(at) = read.iter().position(|(one, _)| *one == name) {
+                let found = read.remove(at).expect("it is there");
+                read.push_front(found);
+                return Ok(read[0].1.clone());
+            }
         }
+        let files = match state {
+            State::Version(id) => Arc::new(self.0.history.files(*id).map_err(|e| e.to_string())?),
+            _ => self.files_of(&*self.open().map_err(|e| e.to_string())?)?,
+        };
+        if let Some(read) = &self.2 {
+            let mut read = lock(read);
+            read.push_front((name, files.clone()));
+            read.truncate(TREES);
+        }
+        Ok(files)
     }
     /// The project as it is, or was, `open`.
     pub(crate) fn files_of(&self, open: &Published) -> Result<Arc<Files>, String> {
         let history = &self.0.history;
         let head = history.head().map_err(|e| e.to_string())?;
-        let known = head.map(|id| history.files(id)).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
+        let known = head.map(|id| self.files(&State::Version(id))).transpose()?.unwrap_or_default();
         let project = open.snapshot.root().ok_or("The project is empty.")?.to_value();
         let split = shared_tree::split_known(&project, &known).map_err(|e| e.to_string())?;
         let mut now = split.files;
         // The next save says which extensions and fonts it uses.
-        let locks = known.into_iter().filter(|(path, _)| path.ends_with(".lock"));
-        now.extend(locks);
+        let locks = known.iter().filter(|(path, _)| path.ends_with(".lock"));
+        now.extend(locks.map(|(path, bytes)| (path.clone(), bytes.clone())));
         Ok(Arc::new(now))
     }
 
@@ -747,6 +777,21 @@ pub(crate) mod tests {
         };
         let request = pm_kernel::Request::new(pm_kernel::Caller::native(), call);
         actor.handle().call_blocking("p", request).unwrap();
+    }
+    #[test]
+    fn what_was_read_is_there_for_the_next_comparison_until_it_is_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, versions) = opened(dir.path(), &titles("Hello"));
+        let first = State::Version(versions.0.history.head().unwrap().unwrap());
+        let reads = versions.keeping();
+        let same = |of: &Versions, state: &State| Arc::ptr_eq(&reads.files(state).unwrap(), &of.files(state).unwrap());
+        assert!(same(&reads, &first) && same(&reads, &State::Open));
+        assert!(!same(&versions, &first), "only for those that go on from it");
+        let was = reads.files(&State::Open).unwrap();
+        edited(&actor, &versions, &titles("Goodbye"));
+        assert!(!Arc::ptr_eq(&was, &reads.files(&State::Open).unwrap()));
+        assert_eq!(reads.changes(&first, &State::Open).unwrap().len(), 1);
+        actor.shutdown();
     }
     #[test]
     fn a_version_is_drawn_as_it_was_and_never_opened() {
