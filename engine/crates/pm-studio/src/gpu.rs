@@ -2666,6 +2666,9 @@ pub struct Renderer {
     /// This video frame is averaged with the ones on either side of it later,
     /// so it keeps a [`FilmGuide`] and takes nothing from those before it.
     pub centred: bool,
+    /// How many pictures of this same instant are averaged. They share the extra
+    /// rays that one would get by itself.
+    pub takes: u32,
     #[cfg(all(feature = "oidn", target_os = "macos"))]
     film_guide: Option<FilmGuide>,
     #[cfg(all(feature = "oidn", target_os = "macos"))]
@@ -3080,6 +3083,7 @@ impl Renderer {
             quality_temporal: false,
             export_temporal: false,
             centred: false,
+            takes: 1,
             #[cfg(all(feature = "oidn", target_os = "macos"))]
             film_guide: None,
             #[cfg(all(feature = "oidn", target_os = "macos"))]

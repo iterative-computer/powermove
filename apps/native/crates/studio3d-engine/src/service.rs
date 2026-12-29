@@ -102,6 +102,7 @@ fn take_film(
     let mut start = std::time::Instant::now();
     r.export_temporal = true;
     r.centred = true;
+    r.takes = TAKES as u32;
     let mut film = Vec::with_capacity(TAKES);
     let mut failed = None;
     while film.len() < TAKES {
@@ -127,6 +128,7 @@ fn take_film(
     }
     r.centred = false;
     r.export_temporal = false;
+    r.takes = 1;
     if let Some(error) = failed {
         return Err(error);
     }

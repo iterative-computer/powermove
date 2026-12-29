@@ -319,6 +319,7 @@ fn main() {
                         // the four on either side, so go on for four more.
                         let mut film = Vec::new();
                         let reach: usize = arg(&args, "--reach", "4").parse().unwrap();
+                        r.takes = if rest { 2 * reach as u32 + 1 } else { 1 };
                         for step in 0..lead + 1 + reach as u32 {
                             // `--rest`: a still takes the same instant over and over.
                             let turn = if rest { 0. } else { (lead as f32 - step as f32) * EXPORT_TURN.to_radians() };
@@ -366,6 +367,7 @@ fn main() {
                         }
                         let pixels = r.read_picture(laid.as_ref().unwrap_or(&film[at].0));
                         r.centred = false;
+                        r.takes = 1;
                         r.export_temporal = false;
                         pixels
                     }

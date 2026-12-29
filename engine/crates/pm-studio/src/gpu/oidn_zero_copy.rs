@@ -2532,11 +2532,12 @@ impl Renderer {
         let zc = self.oidn_zc.as_ref().unwrap();
         // Only a frame that goes on to the film window gets its detail back. A
         // large one has more pixels for it, and looks the same with fewer rays.
+        // More than these take long where detail is all over, and hardly show.
         let most = match (self.centred, w * h > super::frame_doubt::LARGE) {
             (false, _) => 0.,
-            (true, false) => 48.,
+            (true, false) => 12.,
             (true, true) => 4.,
-        };
+        } / self.takes.max(1) as f32;
         // Rays spread over the whole filter borrow nothing from the pixels
         // around them, which hid part of their noise: see the film's weight below.
         let spread = self.ebuf_full && !self.can_trace_opaque_native() && !self.use_native_guides();

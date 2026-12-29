@@ -20,9 +20,11 @@ const ALL: f32 = 0.9;
 /// The same with hair in the scene. No denoiser can tell strands thinner than a
 /// pixel from noise.
 const ALL_HAIR: f32 = 0.75;
+const MOST_HAIR: u32 = 12;
 /// Most rays a frame gets, times its first ones. With them a room is as clean
-/// as Cycles leaves it after 128 samples or more.
-const MOST: u32 = 12;
+/// as Cycles leaves it after 128 samples or more. Half as many again take a third
+/// longer, for a twelfth less noise.
+const MOST: u32 = 8;
 /// The most in a frame larger than this. It has more pixels in the same place
 /// for the denoiser to go by, and takes that much longer.
 const MOST_LARGE: u32 = 4;
@@ -82,9 +84,11 @@ impl Renderer {
         let [noisy, blocks] = [0, 1].map(|i| bytemuck::cast_slice::<u8, u32>(&data)[i] as f32);
         drop(data);
         pass.readback.unmap();
-        let most = if self.width * self.height > LARGE { MOST_LARGE } else { MOST };
-        let all = if self.scene_caps2 & super::SPEC2_HAIR != 0 { ALL_HAIR } else { ALL };
+        let (all, most) = if self.scene_caps2 & super::SPEC2_HAIR != 0 { (ALL_HAIR, MOST_HAIR) } else { (ALL, MOST) };
+        let most = if self.width * self.height > LARGE { MOST_LARGE } else { most };
         let limit = if self.scene_caps & super::SPEC_TRANSMISSION != 0 { MOST_GLASS } else { most };
+        // Pictures averaged later share the rays of one.
+        let limit = limit.div_ceil(self.takes.max(1));
         missing(first, noisy / blocks.max(1.), all, most, limit)
     }
 }
@@ -123,13 +127,13 @@ mod tests {
     #[test]
     fn a_noisy_frame_gets_more_rays_and_a_clean_one_none() {
         // A laptop, lamps out of focus, a glass ball, then rooms.
-        for (noisy, first, want) in [(0., 4, 0), (0.11, 4, 0), (0.39, 4, 4), (0.74, 4, 24), (0.91, 4, 44), (1., 4, 44), (1., 8, 88)] {
+        for (noisy, first, want) in [(0., 4, 0), (0.11, 4, 0), (0.39, 4, 4), (0.74, 4, 16), (0.91, 4, 28), (1., 4, 28), (1., 8, 56)] {
             assert_eq!(missing(first, noisy, ALL, MOST, MOST), want, "{noisy} after {first}");
         }
         assert_eq!(missing(4, 1., ALL, MOST_LARGE, MOST_LARGE), 12);
         // Glass changes nothing until a frame is very noisy.
         assert_eq!(missing(4, 0.39, ALL, MOST, MOST_GLASS), 4);
         assert_eq!(missing(4, 1., ALL, MOST, MOST_GLASS), 12);
-        assert_eq!(missing(4, 0.76, ALL_HAIR, MOST, MOST), 44);
+        assert_eq!(missing(4, 0.76, ALL_HAIR, MOST_HAIR, MOST_HAIR), 44);
     }
 }
