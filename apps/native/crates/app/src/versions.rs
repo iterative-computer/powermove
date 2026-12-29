@@ -105,6 +105,17 @@ pub(crate) struct Clip {
     /// Its sound is on this Mac.
     pub here: bool,
 }
+/// One version of a composition to be played: what a viewer shows of it.
+pub(crate) struct Reel {
+    pub snapshot: pm_kernel::Snapshot,
+    pub composition: String,
+    pub media: pm_engine_service::MediaCatalog,
+    pub fonts: FontsFor,
+    /// `None`: what the window has.
+    pub resources: Option<Resources>,
+    pub rate: pm_time::Rate,
+    pub length: f64,
+}
 fn failed(why: impl std::fmt::Display) -> NoFrame {
     NoFrame::Failed(why.to_string())
 }
@@ -254,6 +265,62 @@ impl Versions {
             self.keep(&open, key, &frame);
         }
         Ok(frame)
+    }
+
+    /// How long a composition is in `state`, in seconds, and its width over its
+    /// height: read without the rest of it. `None` where it isn't there.
+    pub(crate) fn shape(&self, state: &State, composition: &str) -> Option<(f64, f64)> {
+        let path = format!("comps/{}/comp.json", shared_tree::encode_name(&composition.into()));
+        let of = |file: &[u8]| {
+            let file: serde_json::Value = serde_json::from_slice(file).ok()?;
+            let number = |key: &str| file["value"][key].as_f64();
+            Some((number("dur")?, number("w").unwrap_or(1920.) / number("h").unwrap_or(1080.)))
+        };
+        match state {
+            State::Version(id) => of(&self.0.history.file(*id, &path).ok()??),
+            State::Files(files) => of(files.get(&path)?),
+            State::Open => {
+                let open = self.open().ok()?;
+                let node = pm_kernel::model::comp_node(open.snapshot.root()?, Some(composition))?;
+                let number = |key: &str| node.get(key).and_then(crate::node_number);
+                Some((number("dur")?, number("w").unwrap_or(1920.) / number("h").unwrap_or(1080.)))
+            }
+        }
+    }
+    /// The composition that is open.
+    pub(crate) fn composition(&self) -> Option<String> {
+        self.open().ok().map(|open| open.snapshot.render_comp())
+    }
+    /// `composition` of `state`, ready to be played beside the open project: a
+    /// document of its own, for nothing of the one to pass for the other's.
+    pub(crate) fn reel(&self, state: &State, composition: &str, stop: &(dyn Fn() -> bool + Sync)) -> Result<Reel, NoFrame> {
+        static DOCUMENT: AtomicU64 = AtomicU64::new(1 << 40);
+        let open = self.open()?;
+        let want = Want { state: state.clone(), composition: Some(composition.into()), time: 0., longest: 0 };
+        let drawable = self.drawable(&open, &want)?;
+        let mut snapshot = drawable.published.snapshot.clone();
+        snapshot.doc_id = DOCUMENT.fetch_add(1, Ordering::Relaxed);
+        let published = &drawable.published;
+        let media = crate::media::for_session(&snapshot, &published.media, published.path.as_deref(), &crate::media::cache_root(&self.0.profile));
+        let others = self.others(state);
+        let resources = if others.is_empty() {
+            None
+        } else {
+            let loaded = self.0.jobs.resources(&open, true, stop).map_err(failed)?;
+            Some(self.0.started.put(&self.0.profile, loaded, &others).0)
+        };
+        if stop() {
+            return Err(NoFrame::Stopped);
+        }
+        Ok(Reel {
+            media: media.map_err(failed)?.catalog,
+            fonts: drawable.fonts.clone().unwrap_or(FontsFor::Project(open.snapshot.doc_id)),
+            resources,
+            rate: crate::session::published_rate(published),
+            length: crate::session::composition_duration(published),
+            composition: composition.into(),
+            snapshot,
+        })
     }
 
     /// The layer `id` as the timeline has it, from `from` to `to` in its
