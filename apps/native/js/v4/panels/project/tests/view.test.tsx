@@ -264,6 +264,7 @@ test("linked folders say how their link stands, in both views", async () => {
       ...(viewMode === "list" ? ['Button "Folders" open', '"Folders"', '"1"'] : []),
       ...item(`"Shots, folder, 4 items" ${link}`, '"Shots"', `"${says}"`),
       'Button "Import Media"',
+      'Button "New Composition"',
     ]);
   }
 });
@@ -279,6 +280,19 @@ test("without a project nothing can be searched or added", async () => {
     '"Open a project to see its media."',
   ]);
   expect(tabStops).toEqual(["Project media"]);
+});
+
+test("the editor disables both footer actions without a connected project", async () => {
+  for (const view of [null, projection()]) {
+    const { lines } = await show(view, {
+      viewMode: "list",
+      transportFailed: !!view,
+    });
+    expect(lines.slice(-2)).toEqual([
+      'Button "Import Media" disabled',
+      'Button "New Composition" disabled',
+    ]);
+  }
 });
 
 test("an empty folder shows the way back", async () => {
@@ -848,7 +862,7 @@ test("the search field never shows its placeholder over a filtered list", async 
   expect(find(root, "Search media").props.value).toBe("");
   await root.dispose();
 });
-test("the editor's panel is Search, the media and Import Media; the grid's rows are a column wide each", async () => {
+test("the editor offers import and new composition below the media and sizes grid rows by column", async () => {
   const { root, commits } = recorder();
   const sent: Input[] = [];
   const widths: number[] = [];
@@ -874,11 +888,21 @@ test("the editor's panel is Search, the media and Import Media; the grid's rows 
   expect(replay(commits).at(-1)!.diagnostics).toEqual([]);
   const labels = () => read(commits).lines;
   expect(labels()[1]).toBe('TextInput "Search media" = ""');
-  expect(labels().at(-1)).toBe('Button "Import Media"');
+  expect(labels().slice(-2)).toEqual([
+    'Button "Import Media"',
+    'Button "New Composition"',
+  ]);
   for (const gone of ["List", "Grid", "Search Media", "Add"])
     expect(find(root, gone)).toBeUndefined();
-  await event(root, find(root, "Import Media").id, "click");
-  expect(sent).toEqual([{ Invoke: "ImportFiles" }]);
+  const importButton = find(root, "Import Media");
+  expect(importButton.props.attr).toMatchObject({ symbol: "folder" });
+  expect(importButton.children).toEqual([]);
+  await event(root, importButton.id, "click");
+  await event(root, find(root, "New Composition").id, "click");
+  expect(sent).toEqual([
+    { Invoke: "ImportFiles" },
+    { Invoke: "NewComposition" },
+  ]);
   // In a list each row leads with its thumbnail; its name stands beside it.
   const said = (id: number): string => {
     const node = root.inspect().nodes.find((n) => n.id === id)!;

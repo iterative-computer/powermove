@@ -269,8 +269,8 @@ edited_fork!(
     edited_fork_assets,
     "assets",
     "index.tsx",
-    "<PushButton\n            id=\"media-import\"",
-    "<text>Custom Project</text><PushButton\n            id=\"media-import\"",
+    "<ToolbarItem\n            id=\"media-import\"",
+    "<text>Custom Project</text><ToolbarItem\n            id=\"media-import\"",
     "Custom Project"
 );
 edited_fork!(

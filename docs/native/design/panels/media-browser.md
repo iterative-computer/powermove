@@ -44,7 +44,7 @@ W018–W023 (A259, A412–A432, A454–A469, B019, B144).
 |---|---|
 | Header | README §2, tab group. No tools of its own: ⌘N makes a composition, ⌘I imports, ⌘F goes to Search. A media picker inside another panel keeps the compact header with **Search** and **Add** (`plus`: `New Composition…`, `New Folder`, separator, `Import Media…`, `Import Folder…`). |
 | Search row | Always shown, across the panel at `m.header` height, inset `m.inset`, placeholder `Search project`. Filters names in the current folder and below; results show the folder path in the meta line. Esc clears. |
-| Footer | `Import Media`, a system push button as wide as the panel less `m.inset` a side, under the list. |
+| Footer | A `folder` icon button with the tooltip `Import Media`, then a `New Composition` push button, separated by `m.gap`. |
 | View | A list by default: groups `Compositions`, `Folders`, `Footage`, `Audio`, each folding, a row a thumbnail, a name and a length. Every menu of the panel ends with `View as List` and `View as Grid`, the shown one checked; the choice is kept per project. |
 | Path bar | height `m.row`, inset `m.inset`: `chevron.left` + `Media` (root crumb), then ` / ` separators (`c.muted`) and folder crumbs, `t.body`; crumbs `c.secondary`, current crumb `c.text`. Crumbs are buttons and drop targets. Shown only inside a folder. |
 | Grid | columns = max(1, ⌊(W − 2·`m.inset` + `m.inset`) ÷ (`m.thumbnail_min` + `m.inset`)⌋); column gap `m.inset`, row gap `m.inset`; thumbnail width fills the column; thumbnail height = width × 9 ÷ 16. Content inset `m.inset`, top padding `m.gap`. |
@@ -102,7 +102,7 @@ W018–W023 (A259, A412–A432, A454–A469, B019, B144).
 
 Tab order: tab group → search field → path bar
 (crumbs, one stop, ←/→) → grid (one stop) → selection bar's Delete (if
-shown) → Import Media. In the grid (w1-keymap *Media selection*, A259/A413): arrows move
+shown) → Import Media → New Composition. In the grid (w1-keymap *Media selection*, A259/A413): arrows move
 focus and selection in grid order **and wrap** (↑/↓ move by a row), ⇧ +
 arrows extend, Home/End first/last, ⌘A select all media, Return/Space as §4,
 ⌫/⌦ delete (with alert rules), Esc clears selection, F2 renames a folder.
@@ -144,7 +144,7 @@ selected`, `Added {name} to the timeline`, `Showed {name} in Finder`,
 
 | Where | String |
 |---|---|
-| Footer button | `Import Media` |
+| Footer buttons | `Import Media` (tooltip and accessible label), `New Composition` |
 | Empty-space menu | `New Composition…`, `New Folder`, `Import Media…`, `Import Folder…`, `View as List`, `View as Grid` |
 | Placeholder | `Search project` |
 | Path root | `Media` |
