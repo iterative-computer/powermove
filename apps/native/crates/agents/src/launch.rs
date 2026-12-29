@@ -302,7 +302,7 @@ impl Environment {
     pub fn pin(&self, provider: Runtime) -> runtime::Pin {
         let arch = runtime::current_arch();
         match provider {
-            Runtime::Claude => self.approvals().pin(arch),
+            Runtime::Claude => self.approvals().pin(arch, self.runtime_updates.get()),
             Runtime::Codex => runtime::bundled_pin(provider, arch),
         }
     }

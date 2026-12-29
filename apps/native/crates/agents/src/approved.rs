@@ -19,6 +19,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
+    cmp::Ordering,
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
@@ -72,7 +73,7 @@ fn number(version: &str) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(number)
 }
 /// What an app may ask about approvals.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Updates {
     /// Nothing: a development, lane or profile launch.
@@ -178,8 +179,9 @@ impl Approvals {
         }
     }
     /// The Claude Code this install should run: the approved one when it is
-    /// newer than the build's own pin.
-    pub fn pin(&self, arch: Arch) -> Pin {
+    /// newer than the build's own pin. With updates off, one that isn't here
+    /// yet is left alone, unless it takes a newer one back.
+    pub fn pin(&self, arch: Arch, updates: Updates) -> Pin {
         let bundled = runtime::bundled_pin(Runtime::Claude, arch);
         let Some(release) = self.current().and_then(|a| a.claude) else {
             return bundled;
@@ -188,11 +190,12 @@ impl Approvals {
         if !newer(&release.version) {
             return bundled;
         }
-        if self.refused(&release.version) {
-            // The one already here, if it was approved too, over going back.
-            return runtime::installed_pin(&self.root, Runtime::Claude, arch)
-                .filter(|pin| newer(&pin.version))
-                .unwrap_or(bundled);
+        let here = runtime::installed_pin(&self.root, Runtime::Claude, arch).filter(|pin| newer(&pin.version));
+        let step = here.as_ref().map_or(Ordering::Greater, |pin| number(&release.version).cmp(&number(&pin.version)));
+        if self.refused(&release.version) || (updates != Updates::On && step == Ordering::Greater) {
+            // The one already here, if it was approved too and not taken
+            // back since, over going back.
+            return here.filter(|_| step != Ordering::Less).unwrap_or(bundled);
         }
         Pin {
             integrity: match arch {
@@ -202,6 +205,11 @@ impl Approvals {
             version: release.version,
             ..bundled
         }
+    }
+    /// Whether the version here is newer than the one to run: it was taken back.
+    pub fn taken_back(&self, pin: &Pin) -> bool {
+        runtime::installed_pin(&self.root, Runtime::Claude, pin.arch)
+            .is_some_and(|here| number(&here.version) > number(&pin.version))
     }
     /// An approved version that is wrong in itself (`runtime::unfit`: its
     /// checksum, its signature, its own `--version`): not downloaded again
@@ -281,8 +289,18 @@ pub(crate) mod tests {
             self.1.check(Updates::On, || Ok(file));
             self.version()
         }
+        /// Puts `version` here as the active one.
+        fn install(&self, version: &str) {
+            let tree = self.0.join(format!(".versions/claude-{version}-x"));
+            fs::create_dir_all(tree.join("bin")).unwrap();
+            fs::write(tree.join("bin/claude"), "").unwrap();
+            let installed = json!({"version":version,"appVersion":"1","integrity":"sha512-z"});
+            fs::write(tree.join("installed.json"), installed.to_string()).unwrap();
+            let _ = fs::remove_file(self.0.join("claude"));
+            std::os::unix::fs::symlink(&tree, self.0.join("claude")).unwrap();
+        }
         fn version(&self) -> String {
-            self.1.pin(Arch::Arm64).version
+            self.1.pin(Arch::Arm64, Updates::On).version
         }
     }
     impl Drop for Root {
@@ -300,8 +318,8 @@ pub(crate) mod tests {
         let root = Root::new();
         assert_eq!(root.version(), OWN);
         assert_eq!(root.take(approve(1, "999.0.1")), "999.0.1");
-        assert_eq!(root.1.pin(Arch::Arm64).integrity, "sha512-a");
-        assert_eq!(root.1.pin(Arch::X64).integrity, "sha512-b");
+        assert_eq!(root.1.pin(Arch::Arm64, Updates::On).integrity, "sha512-a");
+        assert_eq!(root.1.pin(Arch::X64, Updates::On).integrity, "sha512-b");
         assert_eq!(root.take(approve(2, "999.0.0")), "999.0.0");
         // An earlier approval again, or one of the same turn, changes nothing.
         assert_eq!(root.take(approve(1, "999.0.1")), "999.0.0");
@@ -336,7 +354,7 @@ pub(crate) mod tests {
         let _ = fs::remove_file(root.0.join(CHECKED));
         off.check(Updates::On, || panic!("asked"));
         fs::write(root.0.join(FILE), good).unwrap();
-        assert_eq!(off.pin(Arch::Arm64).version, OWN);
+        assert_eq!(off.pin(Arch::Arm64, Updates::On).version, OWN);
     }
     #[test]
     fn it_asks_once_a_day_and_again_after_no_answer() {
@@ -374,14 +392,31 @@ pub(crate) mod tests {
         root.1.refuse("999.0.1");
         assert_eq!(root.version(), OWN);
         // An approved one installed earlier stays, over going back.
-        let tree = root.0.join(".versions/claude-999.0.0-x");
-        fs::create_dir_all(tree.join("bin")).unwrap();
-        fs::write(tree.join("bin/claude"), "").unwrap();
-        fs::write(tree.join("installed.json"), r#"{"version":"999.0.0","appVersion":"1","integrity":"sha512-z"}"#).unwrap();
-        std::os::unix::fs::symlink(&tree, root.0.join("claude")).unwrap();
-        assert_eq!((root.version(), root.1.pin(Arch::Arm64).integrity), ("999.0.0".into(), "sha512-z".into()));
+        root.install("999.0.0");
+        assert_eq!((root.version(), root.1.pin(Arch::Arm64, Updates::On).integrity), ("999.0.0".into(), "sha512-z".into()));
         // The next approval is tried.
         assert_eq!(root.take(approve(2, "999.0.2")), "999.0.2");
+        // One that was itself taken back doesn't stay, whatever becomes of
+        // the version it was taken back to.
+        root.install("999.0.2");
+        assert_eq!(root.take(approve(3, "999.0.1")), OWN, "999.0.1 is set aside");
+    }
+    #[test]
+    fn with_updates_off_only_a_version_that_is_here_or_a_step_back_is_run() {
+        let root = Root::new();
+        let off = || root.1.pin(Arch::Arm64, Updates::Withdrawals).version;
+        root.take(approve(1, "999.0.1"));
+        assert_eq!(off(), OWN, "approved, but never downloaded");
+        root.install("999.0.0");
+        assert_eq!(off(), "999.0.0", "the approved one here stays");
+        root.install("999.0.1");
+        assert_eq!(off(), "999.0.1");
+        assert!(!root.1.taken_back(&root.1.pin(Arch::Arm64, Updates::Withdrawals)));
+        root.take(approve(2, "999.0.0"));
+        assert_eq!(off(), "999.0.0", "a step back is taken");
+        assert!(root.1.taken_back(&root.1.pin(Arch::Arm64, Updates::Withdrawals)));
+        root.take(signed(&json!({"sequence":3,"claude":null})).1);
+        assert_eq!(off(), OWN);
     }
     /// What `packaging/claude_runtime.py` signs (a throwaway key's), read here.
     #[test]
