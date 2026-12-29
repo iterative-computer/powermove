@@ -48,6 +48,9 @@ export class HostChannel {
       txid: ++this.sequence,
       method,
       args: copy(clean(args)),
+      // The caller answers a change of the project: its edit joins that
+      // change's undo step, or Undo would only make it answer again.
+      ...((globalThis as Data).__work?.answering?.() ? { follows: true } : {}),
     };
     const freeze = (value: any): void => {
       if (value && typeof value === "object") {

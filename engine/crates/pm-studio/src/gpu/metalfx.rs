@@ -5,7 +5,9 @@ use super::{Renderer, rt_source, storage, uniform};
 use std::{ffi::c_void, time::Instant};
 
 mod other_lens;
+mod stand_in;
 pub(super) use other_lens::OtherLens;
+pub(super) use stand_in::StandIn;
 
 unsafe extern "C" {
     fn studio_metalfx_create(
@@ -2324,7 +2326,8 @@ impl Renderer {
                 fx_mut.release_lens();
             }
             let mask = self.specialized_cap_mask(false).unwrap_or(u32::MAX);
-            let spec_mask = self.guide_cap_mask(mask, mode_opt);
+            // A picture traced by a stand-in goes with that one's guides.
+            let spec_mask = self.stand_in.guides().unwrap_or_else(|| self.guide_cap_mask(mask, mode_opt));
             // A resolved window already carries four area averages. Keep
             // one stratum of smoothing across the half-pixel boundaries.
             let stroke_softness = if spec_mask != u32::MAX && spec_mask & super::SPEC_MAPPED_EMISSION != 0

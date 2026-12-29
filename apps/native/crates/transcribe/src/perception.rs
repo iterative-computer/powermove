@@ -1442,6 +1442,17 @@ pub fn is_filler(token: &str) -> bool {
             | "huh"
     )
 }
+/// Eight sums side by side, which the compiler turns into vector code.
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let mut lanes = [0f64; 8];
+    let ((a, rest_a), (b, rest_b)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    for (x, y) in a.iter().zip(b) {
+        for k in 0..8 {
+            lanes[k] += x[k] * y[k];
+        }
+    }
+    lanes.iter().sum::<f64>() + rest_a.iter().zip(rest_b).map(|(x, y)| x * y).sum::<f64>()
+}
 /// How periodic a moment of sound is and at what pitch: normalized
 /// autocorrelation over a 40 ms window at 16 kHz, pitch 60–500 Hz.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1464,17 +1475,17 @@ pub fn pitch(pcm: &[f32], rate: f64, t: f64) -> Pitch {
         return Pitch::default();
     }
     let mut scores = Vec::with_capacity(hi - lo + 1);
+    // The delayed window's energy, slid along one sample at a time.
+    let mut el: f64 = x[lo..lo + window].iter().map(|v| v * v).sum();
     for lag in lo..=hi {
-        let (mut num, mut el) = (0., 0.);
-        for n in 0..window {
-            num += x[n] * x[n + lag];
-            el += x[n + lag] * x[n + lag];
-        }
         scores.push(if el > 1e-12 {
-            num / (e0 * el).sqrt()
+            dot(&x[..window], &x[lag..lag + window]) / (e0 * el).sqrt()
         } else {
             0.
         });
+        if let Some(next) = x.get(lag + window) {
+            el += next * next - x[lag] * x[lag];
+        }
     }
     let best = scores.iter().copied().fold(0., f64::max);
     // The first lag near the best avoids taking an octave below.

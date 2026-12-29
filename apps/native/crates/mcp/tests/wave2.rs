@@ -848,7 +848,9 @@ fn exporter_adapter_matches_frozen_tagged_options_and_results() {
         let mut s = f.session();
         let raw = s.call("export_video", fixture["arguments"].clone());
         if fixture.get("error").is_some() {
-            assert_eq!(err(raw)["message"], fixture["error"]);
+            // A refusal may go on to say what does work.
+            let refusal = err(raw)["message"].as_str().unwrap().to_owned();
+            assert!(refusal.starts_with(fixture["error"].as_str().unwrap()), "{refusal}");
             assert!(child.requests.lock().unwrap().is_empty());
             continue;
         }
@@ -1027,15 +1029,16 @@ impl EngineHook for PartialSheet {
     fn capture(&self, _: &CaptureRequest) -> Result<Value> {
         unreachable!()
     }
-    fn composition_sheet(
+    fn composition_sheets(
         &self,
-        r: &pm_mcp::media_tools::SheetRequest,
-    ) -> Result<pm_mcp::media_tools::SheetOutput> {
-        assert!(r.cells.len() > 2);
-        Ok(pm_mcp::media_tools::SheetOutput {
+        r: &[pm_mcp::media_tools::SheetRequest],
+    ) -> Result<Vec<pm_mcp::media_tools::SheetOutput>> {
+        assert!(r[0].cells.len() > 2);
+        Ok(vec![pm_mcp::media_tools::SheetOutput {
             image: image("image/jpeg"),
             completed: 2,
-        })
+            left_out: vec![],
+        }])
     }
 }
 #[test]

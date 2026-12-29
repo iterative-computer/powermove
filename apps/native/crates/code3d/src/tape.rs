@@ -9,7 +9,9 @@ pub const W: usize = 256;
 type Lane = [f32; W];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum Op {
+    // The renderer runs these by number: `look_run` in trace.wgsl.
     /// The item's index along axis `a` of the run's dimensions.
     In,
     /// A value of the enclosing tape, for a loop's body.
@@ -195,6 +197,19 @@ pub struct Program {
     loops: Vec<Loop>,
 }
 
+/// A program the renderer can run by itself at each point it sees (`look()`
+/// in trace.wgsl reads this).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Flat {
+    /// Operation | register written << 8, then up to three operands of a byte
+    /// each: a register, or a constant from `REGISTERS` on.
+    pub code: Vec<[u32; 2]>,
+    pub constants: Vec<f32>,
+    pub outputs: Vec<u8>,
+}
+/// Values the renderer holds at once for a point.
+pub const REGISTERS: usize = 32;
+
 struct Room {
     regs: Vec<Lane>,
     loops: Vec<(bool, Vec<f32>, Option<Box<Room>>)>,
@@ -212,6 +227,44 @@ impl Program {
             .map(|l| (false, vec![0.; W * l.body.outputs.len()], Some(Box::new(l.body.room()))))
             .collect();
         Room { regs, loops }
+    }
+
+    /// The same for the renderer, unless it is too long for that, loops or
+    /// reads tables.
+    pub fn flat(&self) -> Option<Flat> {
+        let mut place: HashMap<u32, u32> = HashMap::new();
+        let mut constants = Vec::new();
+        for &(slot, v) in &self.constants {
+            place.insert(slot, (REGISTERS + constants.len()) as u32);
+            constants.push(v);
+        }
+        let mut registers = 0;
+        let mut code = Vec::with_capacity(self.code.len());
+        let mut work = 0;
+        for (n, dst) in &self.code {
+            work += match n.op {
+                Op::Noise => 20,
+                Op::Cell => 90,
+                _ => 1,
+            };
+            let at = |r: u32| place.get(&r).copied();
+            let operands = match arity(n.op) {
+                _ if n.op == Op::In => n.a,
+                0 => return None,
+                _ if n.op == Op::Read => return None,
+                1 => at(n.a)?,
+                2 => at(n.a)? | at(n.b)? << 8,
+                _ => at(n.a)? | at(n.b)? << 8 | at(n.c)? << 16,
+            };
+            let to = *place.entry(*dst).or_insert_with(|| {
+                registers += 1;
+                registers - 1
+            });
+            code.push([n.op as u32 | to << 8, operands]);
+        }
+        let outputs = self.outputs.iter().map(|o| place.get(o).map(|p| *p as u8)).collect::<Option<Vec<_>>>()?;
+        let fits = registers as usize <= REGISTERS && constants.len() <= 256 - REGISTERS && work <= 3000;
+        fits.then_some(Flat { code, constants, outputs })
     }
 
     /// Operations per item, counting what loops repeat.
@@ -494,7 +547,9 @@ fn mix_bits(x: i32, y: i32, z: i32) -> u32 {
 }
 #[inline(always)]
 fn hash(a: f32, b: f32) -> f32 {
-    let h = mix_bits(a.to_bits() as i32, b.to_bits() as i32, 0x51f1);
+    // Two zeros of different sign are the same number.
+    let bits = |v: f32| if v == 0. { 0 } else { v.to_bits() as i32 };
+    let h = mix_bits(bits(a), bits(b), 0x51f1);
     (h >> 8) as f32 * (1. / 16_777_216.)
 }
 #[inline(always)]

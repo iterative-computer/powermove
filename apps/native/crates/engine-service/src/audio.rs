@@ -527,7 +527,8 @@ impl Control {
         let mut had_playback = false;
         let mut idle_since: Option<Instant> = None;
         let mut idle_trimmed = false;
-        const DEVICE_IDLE_PAUSE: Duration = Duration::from_secs(2);
+        const IDLE_TRIM: Duration = Duration::from_secs(2);
+        const DEVICE_IDLE_PAUSE: Duration = Duration::from_secs(30);
         loop {
             let share = requested.swap(u64::MAX, std::sync::atomic::Ordering::AcqRel);
             if share != u64::MAX || (!had_playback && self.playback.is_some()) {
@@ -546,8 +547,10 @@ impl Control {
                 ),
                 ..Default::default()
             });
-            // Pause the CoreAudio HAL stream after 2 s of paused silence so it
-            // stops firing 750 Hz real-time callbacks while the editor is idle.
+            // Paused silence gives back decoded audio first, then pauses the
+            // CoreAudio HAL stream so it stops firing 750 Hz real-time
+            // callbacks while the editor is idle. The device takes a moment to
+            // start again, so it keeps running through ordinary editing.
             let audio_idle = self.playback.is_some()
                 && !self.running()
                 && !self.levels_running
@@ -558,16 +561,21 @@ impl Control {
             let idle_pause_wait = if audio_idle {
                 let since = *idle_since.get_or_insert_with(Instant::now);
                 let elapsed = since.elapsed();
+                if elapsed >= IDLE_TRIM
+                    && !idle_trimmed
+                    && let Some(playback) = &self.playback
+                {
+                    playback.release_idle_cache();
+                    crate::memory::pressure_relief();
+                    idle_trimmed = true;
+                }
                 if elapsed >= DEVICE_IDLE_PAUSE {
                     if let Some(playback) = &self.playback {
                         playback.pause_device();
-                        if !idle_trimmed {
-                            playback.release_idle_cache();
-                            crate::memory::pressure_relief();
-                            idle_trimmed = true;
-                        }
                     }
                     None
+                } else if elapsed < IDLE_TRIM {
+                    Some(IDLE_TRIM - elapsed)
                 } else {
                     Some(DEVICE_IDLE_PAUSE - elapsed)
                 }
@@ -835,8 +843,13 @@ impl Control {
                             range: self.loop_range,
                         };
                         // The render thread times the Play's start (picture
-                        // and sound on one line); a play-around starts at once.
-                        let start = if matches!(command, TransportCommand::Play { .. }) {
+                        // and sound on one line); a play-around starts at once,
+                        // and so does a Play whose device is only now starting:
+                        // the picture follows it.
+                        let starting = self.start_device() || opening;
+                        let start = if matches!(command, TransportCommand::Play { .. })
+                            && !starting
+                        {
                             Start::Held(pm_audio::clock::host_now_us() + HELD_START_MAX_US)
                         } else {
                             Start::Ready
@@ -997,6 +1010,7 @@ impl Control {
                 if self.playback.is_none() && !self.open() {
                     return true;
                 }
+                let starting = self.start_device() || opening;
                 let open_done_us = profiled.then(pm_audio::clock::host_now_us).unwrap_or(0);
                 self.paused_at = from.max(0);
                 let dirty = self.dirty;
@@ -1013,7 +1027,10 @@ impl Control {
                         },
                         TransportCommand::Play { rate },
                     ],
-                    if at > 0 {
+                    // A device that is only now starting would pass over the
+                    // audio before its first buffer. It starts with that
+                    // buffer instead, and the picture follows it.
+                    if at > 0 && !starting {
                         Start::At(at as u64)
                     } else {
                         Start::Ready
@@ -1136,6 +1153,12 @@ impl Control {
         // report their individual failures before this command's failure.
         self.drain_pending_commands();
         self.record_transport_result(result);
+    }
+
+    /// Starts an output device that rested through a long pause. Whether it
+    /// was resting: its first buffer is then still to come.
+    fn start_device(&self) -> bool {
+        self.playback.as_ref().is_some_and(|p| p.resume_device())
     }
 
     /// Opens the output device. False (and a reported error) when none opens.
@@ -2044,6 +2067,112 @@ mod tests {
         drop(side);
         for cache in caches.lock().unwrap().drain(..) {
             cache.shutdown();
+        }
+    }
+
+    /// The output device rests through a long pause and takes a while to
+    /// start again. A Play that wakes it is heard from the playhead, not from
+    /// where the start it asked for would be by the device's first buffer.
+    #[test]
+    fn a_play_that_wakes_the_device_is_heard_from_the_playhead() {
+        use pm_audio::playback::DeviceSide;
+
+        let rate = 48_000u32;
+        let directory = tempfile::Builder::new()
+            .prefix("pm-node-audio-wake-")
+            .tempdir()
+            .unwrap();
+        // The level says how far into the clip a sample is: 0.1 + 0.4 a second.
+        let file = directory.path().join("ramp.wav");
+        let ramp: Vec<f32> = (0..rate as usize * 2)
+            .map(|i| 0.1 + 0.4 * i as f32 / rate as f32)
+            .collect();
+        write_wav(&file, rate, &[ramp, vec![0.0; rate as usize * 2]]);
+        let text = format!(
+            r#"{{"id":"P","compId":"C","name":"T","w":320,"h":180,"fps":30,"dur":2,"layers":[{}],"comps":{{}},"assets":{{}},"params":{{}}}}"#,
+            clip("ramp", "a").replace(r#""dur":1"#, r#""dur":2"#),
+        );
+        for forwarded in [false, true] {
+            let sides: Arc<Mutex<Vec<DeviceSide>>> = Arc::default();
+            let caches: Arc<Mutex<Vec<Arc<SourceCache>>>> = Arc::default();
+            let (opened_sides, opened_caches) = (sides.clone(), caches.clone());
+            let (_tx, rx) = channel();
+            let mut control = Control {
+                rx,
+                clock: Arc::new(Mutex::new(None)),
+                status: Arc::new(Mutex::new(AudioStatus::default())),
+                doc: Arc::new(pm_model::Document::new(Some(parse(&text).unwrap()), 1)),
+                composition: "C".into(),
+                media: MediaMap(Arc::new(std::collections::BTreeMap::from([(
+                    "a".to_string(),
+                    Some(file.clone()),
+                )]))),
+                playback: None,
+                sim: None,
+                plays: 0,
+                pending_commands: VecDeque::new(),
+                dirty: true,
+                broken: false,
+                loop_range: None,
+                last_project: None,
+                audio_scrub: false,
+                skim: SkimGrains::default(),
+                solo: None,
+                levels: Box::new(|_| {}),
+                last_levels: None,
+                levels_running: false,
+                watch_until: None,
+                warm: false,
+                warm_due: None,
+                paused_at: 0,
+                transport_running: false,
+                #[cfg(feature = "kernel")]
+                gain: None,
+                open_device: Box::new(move |format, cache, config| {
+                    opened_caches.lock().unwrap().push(cache.clone());
+                    let (playback, side) =
+                        Playback::start_headless(format, cache, config, rate, 2, 0)?;
+                    opened_sides.lock().unwrap().push(side);
+                    Ok(playback)
+                }),
+            };
+            assert!(control.open());
+            control.playback.as_ref().unwrap().pause_device();
+            let asked = pm_audio::clock::host_now_us();
+            let at = asked as i64 + crate::clock::PREROLL_US;
+            let normal = PlaybackRate::NORMAL;
+            if forwarded {
+                let play = TransportCommand::Play { rate: normal };
+                assert!(control.apply(AudioCtl::Transport(play), None));
+                assert!(control.apply(AudioCtl::StartAt { play: 1, at }, None));
+            } else {
+                let play = AudioCtl::Play { from: 0, rate: normal, at };
+                assert!(control.apply(play, None));
+            }
+            // The device's first buffer comes 400 ms after the Play.
+            let first = asked + 400_000;
+            std::thread::sleep(Duration::from_micros(
+                first.saturating_sub(pm_audio::clock::host_now_us()),
+            ));
+            let mut side = sides.lock().unwrap().pop().unwrap();
+            let mut out = vec![0.0; 256 * 2];
+            let (mut frame, mut heard) = (0u64, None);
+            while frame < u64::from(rate) && heard.is_none() {
+                side.callback(&mut out, 2, first + frame * 1_000_000 / u64::from(rate));
+                heard = out.chunks_exact(2).map(|p| p[0]).find(|s| *s > 0.09);
+                frame += 256;
+                std::thread::sleep(Duration::from_micros(256 * 1_000_000 / u64::from(rate)));
+            }
+            control.shutdown();
+            drop(side);
+            for cache in caches.lock().unwrap().drain(..) {
+                cache.shutdown();
+            }
+            let into = (heard.expect("the Play is heard") - 0.1) / 0.4;
+            assert!(
+                into < 0.02,
+                "forwarded {forwarded}: first heard {into:.3} s into the clip"
+            );
         }
     }
 

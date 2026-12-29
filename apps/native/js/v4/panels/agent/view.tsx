@@ -1283,6 +1283,14 @@ export function threadSections<T extends { thread: { busy: boolean }; depth: num
     ({ f, working }) => f.map((r) => ({ ...r, working })),
   );
 }
+/** The other projects' threads, a project's together: the project last
+ * worked in first. */
+function elsewhere(s: Snapshot) {
+  const projects = new Map<string, NonNullable<Snapshot["elsewhere"]>>();
+  for (const thread of s.elsewhere ?? [])
+    projects.set(thread.project, [...(projects.get(thread.project) ?? []), thread]);
+  return [...projects.values()].flat();
+}
 function Header({
   s,
   n,
@@ -1349,11 +1357,20 @@ function Header({
                 category: working ? "Working" : "Earlier",
                 deleteValue: `delete:${t.id}`,
               })),
+              // The other projects', each under its project's name.
+              ...(blocked ? [] : elsewhere(s)).map((t) => ({
+                label: threadName(t.title),
+                value: `bring:${t.project}:${t.id}`,
+                category: t.projectName || "Other Projects",
+              })),
             ],
           }).then((choice) => {
             if (typeof choice !== "string") return;
             if (choice === "new") send({ type: "newThread" });
-            else if (choice.startsWith("thread:")) {
+            else if (choice.startsWith("bring:")) {
+              const [, project, ...id] = choice.split(":");
+              send({ type: "bringThread", project: project!, id: id.join(":") });
+            } else if (choice.startsWith("thread:")) {
               const id = choice.slice(7);
               if (id !== s.threadId && !blocked)
                 send({ type: "switchThread", id });
@@ -2942,8 +2959,7 @@ function Trail({
           s={s}
           send={send}
           local={local}
-          live={running && i === rows.length - 1}
-          aside={r.kind === "text" && rows.slice(i + 1).some((later) => later.kind === "tools")}
+          live={running && i === rows.length - 1 && r.kind === "tools" && r.status === "running"}
         />
       ))}
     </div>
@@ -2955,7 +2971,6 @@ function Step({
   send,
   local,
   live,
-  aside = false,
   only,
 }: {
   key?: string | number;
@@ -2964,9 +2979,6 @@ function Step({
   send: Send;
   local: Local;
   live: boolean;
-  /** Words between the turn's steps ("Clip 4 is fine; moving on."): a note
-   * in the steps' voice, quieter than the reply. */
-  aside?: boolean;
   /** Which of a run of tool calls to show (a running turn's latest). */
   only?: Set<number>;
 }) {
@@ -2979,7 +2991,7 @@ function Step({
           metadata={{ rowId: r.key }}
         >
           <div style={{ ...column, gap: t("metrics.text_padding") }}>
-            <QuoteSource id={r.row.id} text={r.text} {...(aside ? { style: quiet } : {})} />
+            <QuoteSource id={r.row.id} text={r.text} />
             <ReplyCards
               value={r.row.value as Obj}
               rowId={r.row.id}
@@ -3032,8 +3044,7 @@ function Chevron({ open }: { open: boolean }) {
   );
 }
 /** A run of tool calls: what they did, counted ("Ran 3 commands · edited 2
- * files · 1 failed"); open, a row each. While the turn works the group is
- * open and its newest row runs; done, it folds to its summary. */
+ * files · 1 failed"). Opening the summary reveals individual calls. */
 function Tools({
   r,
   send,
@@ -3119,19 +3130,23 @@ function Tools({
         }}
       >
         <div style={glyphColumn}>
-          <Chevron open={open} />
+          <div
+            metadata={{ symbol: FAMILY_SYMBOL[r.details[0]?.family ?? "tool"] }}
+            style={{ color: t("colors.muted"), symbolSize: t("metrics.symbol_inline") }}
+          />
         </div>
         <text
           style={{
-            ...quiet,
+            ...faint,
             ...shrink,
             whiteSpace: "nowrap",
             textOverflow: "ellipsis",
-            color: t("colors.secondary"),
+            paddingRight: t("metrics.gap"),
           }}
         >
           {heading}
         </text>
+        <Chevron open={open} />
         <div style={{ flexGrow: 1 }} />
         {word && (
           <text
@@ -3200,9 +3215,7 @@ function ToolLine({
         ? "circle.dashed"
         : failed
           ? "exclamationmark.circle"
-          : thought
-            ? FAMILY_SYMBOL[d.family]
-            : "checkmark";
+          : FAMILY_SYMBOL[d.family];
   const exit = failed && !recovered && d.exitCode !== undefined && d.exitCode !== 0
     ? `exit ${d.exitCode}`
     : "";
@@ -3235,16 +3248,8 @@ function ToolLine({
       </div>
       <text
         style={{
-          ...quiet,
-          color: t(
-            recovered
-              ? "colors.faint"
-              : failed
-                ? "colors.muted"
-                : running
-                  ? "colors.text"
-                  : "colors.secondary",
-          ),
+          ...faint,
+          ...(recovered ? { color: t("colors.faint") } : {}),
           flexShrink: 0,
           paddingRight: t("space.xs"),
         }}
@@ -3256,9 +3261,7 @@ function ToolLine({
           {...(code ? { "data-pm-variant": "code" } : {})}
           style={{
             ...(code ? codeText : faint),
-            ...(failed
-              ? { color: t(recovered ? "colors.faint" : "colors.muted") }
-              : {}),
+            color: t(recovered ? "colors.faint" : "colors.muted"),
             ...shrink,
             whiteSpace: "nowrap",
             textOverflow: code && d.family !== "run" ? "middle" : "ellipsis",
@@ -3849,7 +3852,7 @@ function Conversation({
             </div>
             <text
               style={{
-                ...quiet,
+                ...faint,
                 flexShrink: 0,
                 fontVariantNumeric: "tabular-nums",
               }}
@@ -3888,10 +3891,10 @@ function Conversation({
                   {item(part.message, e.live!.unanswered.has(part.message.key))}
                 </div>
               ) : part.row.kind === "tools" ? (
-                <Step key={part.row.key} r={part.row} s={s} send={send} local={local} live only={part.only} />
+                <Step key={part.row.key} r={part.row} s={s} send={send} local={local} live={!!part.only} only={part.only} />
               ) : (
-                <div key={part.row.key} style={{ ...column, paddingTop: t("metrics.gap"), paddingBottom: t("metrics.gap") }}>
-                  <Step r={part.row} s={s} send={send} local={local} live aside={part.aside} />
+                <div key={part.row.key} style={{ ...column, paddingTop: t("metrics.inset"), paddingBottom: t("metrics.inset") }}>
+                  <Step r={part.row} s={s} send={send} local={local} live />
                 </div>
               ))}
             </div>
@@ -4125,10 +4128,8 @@ function LiveLine({
       </div>
       <text
         style={{
-          ...quiet,
+          ...faint,
           ...shrink,
-          color: t("colors.text"),
-          fontWeight: t("typography.medium_weight"),
           whiteSpace: "nowrap",
           textOverflow: "ellipsis",
         }}
@@ -5243,8 +5244,8 @@ function Composer({
             />
           )}
         </button>}
-        {/* The viewer's Comment tool: a click or a drag there opens a
-            comment to write, draw, attach and record on; posted, it is
+        {/* The Comment tool: a click or a drag on the picture or anything
+            else in the window opens a comment to write, draw, attach and record on; posted, it is
             attached to this message. It is the project's either way, so it
             needs no agent signed in and no room in the message. */}
         <button
@@ -5255,7 +5256,7 @@ function Composer({
           title={
             n.commenting
               ? "Commenting is on. Click to turn it off"
-              : "Click or drag on the picture to comment, draw or record (⇧C)"
+              : "Click or drag anything to comment, draw or record (⇧C)"
           }
           aria-pressed={n.commenting === true}
           preventDefault={{ keydown: ["Enter", " "] }}
@@ -5268,9 +5269,9 @@ function Composer({
           style={{
             ...hitBox,
             flexShrink: 0,
-            // On, it looks held down, in the accent of the comment pins.
-            ...(n.commenting ? { background: t("colors.selected_fill") } : {}),
-            color: t(n.commenting ? "colors.accent_text" : "colors.muted"),
+            // On, it is filled with the accent of the comment pins.
+            ...(n.commenting ? { background: t("colors.accent_text") } : {}),
+            color: t(n.commenting ? "colors.floating" : "colors.muted"),
             symbolSize: t("metrics.composer_symbol"),
           }}
         />

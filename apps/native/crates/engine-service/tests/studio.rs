@@ -1551,16 +1551,23 @@ fn a_model_written_as_code_becomes_meshes_that_follow_its_sliders_and_time() {
         json!({}),
     );
     let made = |ticks| at(ticks).instances.iter().filter(|i| i.layer == "made").cloned().collect::<Vec<_>>();
-    let high = |i: &studio::MeshInstance| i.mesh.positions.iter().fold(f32::MIN, |m, p| m.max(p.y));
+    let high = |i: &studio::MeshInstance| i.mesh.positions.iter().fold(f32::MIN, |m, p| m.max(p.y * i.world.0[5] + i.world.0[13]));
+    // Copies come as one mesh, or as one that is placed several times.
+    let copies = |made: &[studio::MeshInstance], y: f32| {
+        made.len() > 1 && made[1..].iter().all(|i| (high(i) - y).abs() < 1e-2)
+    };
     let first = made(0);
-    assert_eq!(first.len(), 2);
-    assert!((high(&first[0]) - 0.5).abs() < 1e-3 && (high(&first[1]) - 0.1).abs() < 1e-2);
+    assert!((high(&first[0]) - 0.5).abs() < 1e-3 && copies(&first, 0.1));
     let second = pm_protocol::common::TICKS_PER_SECOND as i64;
     let later = made(second);
     assert!((high(&later[0]) - 1.).abs() < 1e-3, "{}", high(&later[0]));
-    assert!((high(&later[1]) - 1.1).abs() < 1e-2, "{}", high(&later[1]));
+    assert!(copies(&later, 1.1), "{}", high(&later[1]));
     // Going back gives the same picture.
-    assert_eq!(made(0)[1].mesh.positions, first[1].mesh.positions);
+    let again = made(0);
+    assert_eq!(again.len(), first.len());
+    for (a, b) in again.iter().zip(&first) {
+        assert!(a.mesh.positions == b.mesh.positions && a.world.0 == b.world.0);
+    }
 }
 
 #[test]
@@ -4792,4 +4799,58 @@ fn a_paused_3d_frame_in_auto_ends_as_full_draws_it() {
         }
         auto.retire();
     }
+}
+
+#[test]
+fn a_hidden_model_written_as_code_leaves_the_sky_and_the_air_alone() {
+    use studio::SceneSource;
+    // Another model is made from it, so a hidden one is still built.
+    let world = |shown: bool| {
+        let mut project = pm_scene3d::from_model(&document(false, 100.).to_value().unwrap()).unwrap();
+        for (name, code, shown) in [
+            ("a", "box(1,1,1)
+sky(d=>#fff)
+volume(p=>1,{box:[[-1,-1,-1],[1,1,1]],n:8})", shown),
+            ("b", "copies(layer('a'),i=>[i*2,0,0],{n:2})", true),
+        ] {
+            let layer = pm_scene3d::service::new_layer(&project["comps"]["test"], name, name, pm_scene3d::schema::Role::Object,
+                json!({"object":{"source":{"code":code}}}), json!({}), shown, None, 0.).unwrap();
+            project["comps"]["test"]["layers"].as_array_mut().unwrap().push(layer);
+        }
+        let doc = pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&project)).snapshot().document;
+        let source = studio::DocumentSource::new(doc.clone(), Default::default());
+        let input = source.scene(&studio::SceneRequest { composition: "test".into(), revision: doc.revision(), ticks: 0, width: 64, height: 64, still: None }).unwrap();
+        assert!(input.instances.iter().any(|i| i.layer == "b"), "the copies are there");
+        input.scene.world
+    };
+    let shown = world(true);
+    assert!(shown.hdri.is_some() && shown.volumes.len() == 1);
+    let hidden = world(false);
+    assert!(hidden.hdri.is_none(), "a hidden model still paints the sky");
+    assert_eq!(hidden.volumes.len(), 0);
+}
+
+#[test]
+fn models_made_from_each_other_do_not_depend_on_the_layer_order() {
+    use studio::SceneSource;
+    let made = |order: [&str; 3]| {
+        let mut project = pm_scene3d::from_model(&document(false, 100.).to_value().unwrap()).unwrap();
+        for name in order {
+            let code = match name {
+                "a" => "box(1,1,1)",
+                "b" => "copies(layer('a'),i=>[i*2,0,0],{n:2})",
+                _ => "copies(layer('b'),i=>[0,i*2,0],{n:2})",
+            };
+            let layer = pm_scene3d::service::new_layer(&project["comps"]["test"], name, name, pm_scene3d::schema::Role::Object,
+                json!({"object":{"source":{"code":code}}}), json!({}), true, None, 0.).unwrap();
+            project["comps"]["test"]["layers"].as_array_mut().unwrap().push(layer);
+        }
+        let doc = pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&project)).snapshot().document;
+        let source = studio::DocumentSource::new(doc.clone(), Default::default());
+        let input = source.scene(&studio::SceneRequest { composition: "test".into(), revision: doc.revision(), ticks: 0, width: 64, height: 64, still: None }).unwrap();
+        input.instances.iter().filter(|i| i.layer == "c").count()
+    };
+    assert!(made(["a", "b", "c"]) > 0);
+    assert_eq!(made(["c", "b", "a"]), made(["a", "b", "c"]));
+    assert_eq!(made(["b", "c", "a"]), made(["a", "b", "c"]));
 }

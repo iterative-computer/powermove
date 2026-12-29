@@ -35,12 +35,16 @@ type TimelineJob = Pin<
             > + Send,
     >,
 >;
+/// The window's playhead in seconds and whether it plays, shared by its
+/// extensions' panels. `None` until the host says where it is.
+pub(crate) type Playhead = std::sync::Arc<std::sync::Mutex<Option<(f64, bool)>>>;
 pub(crate) struct Models {
     pub properties: Properties,
     pub timeline: Option<TimelineClient>,
     /// The window's `timeline.chrome` contributions, shown over the stored
     /// workspace in every publication this panel reads.
     pub(crate) timeline_chrome: std::sync::Arc<crate::chrome::Contributions>,
+    pub(crate) playhead: Playhead,
     pub(crate) timeline_view:
         std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<pm_panel_timeline::TimelineModel>>>>,
     pub(crate) timeline_outline:
@@ -188,6 +192,7 @@ impl Models {
             timeline: None,
             timeline_view: Default::default(),
             timeline_chrome: Default::default(),
+            playhead: Default::default(),
             timeline_outline: Default::default(),
             timeline_source,
             viewer: Default::default(),
@@ -281,7 +286,16 @@ impl pm_agents::persistence::Store for KernelStore {
 
 impl Backend {
     pub(crate) fn time(&self) -> f64 {
-        self.native.facts["time"].as_f64().unwrap_or(0.)
+        self.playhead().0
+    }
+    /// Where the playhead is and whether it plays. An extension's panel reads
+    /// the window's own; a built-in one the facts it is published with.
+    pub(crate) fn playhead(&self) -> (f64, bool) {
+        let own = crate::builtin_panel(&self.panel_id).is_none();
+        own.then(|| *self.native.playhead.shared()).flatten().unwrap_or_else(|| {
+            let facts = &self.native.facts;
+            (facts["time"].as_f64().unwrap_or(0.), facts["playing"].as_bool().unwrap_or(false))
+        })
     }
     fn field(&self, name: &str) -> String {
         format!(
@@ -378,6 +392,7 @@ impl Backend {
             Some(TimelineEditor::Property(l, p)) => Some((l.clone(), p.clone())),
             _ => None,
         };
+        let as_drawn;
         // A hosted outline decorates the same immutable model as the canvas.
         let timeline =
             if let Some(outline) = outline.as_deref().filter(|m| m.follows_publication(&p)) {
@@ -396,14 +411,20 @@ impl Backend {
                 }
                 // The canvas shows the mode the person sees: the outline
                 // beside it never lists tracks over a layers canvas (or the
-                // reverse) while this model catches up with its publication.
+                // reverse) while the canvas catches up with the publication.
+                // On a copy: this model's own mode is what its next intent
+                // publishes, and must stay the one chosen.
                 if let Some(canvas) = outline.as_deref()
                     && canvas.mode != client.model.mode
                 {
-                    client.model.mode = canvas.mode;
-                    client.model.rebuild_rows();
+                    let mut model = client.model.clone();
+                    model.mode = canvas.mode;
+                    model.rebuild_rows();
+                    as_drawn = model;
+                    &as_drawn
+                } else {
+                    &client.model
                 }
-                &client.model
             };
         // Retain modest outlines across scrolls. Only the native host mounts rows;
         // wheel input must never wait for another JS publication. Property
@@ -947,6 +968,14 @@ impl Backend {
                 }
             }
         }
+        // Threads stay with the person: the ones begun in other projects are
+        // in the list too, and go on here when chosen.
+        if !self.application {
+            let here = panel.summaries();
+            snapshot["elsewhere"] = json!(link.elsewhere().iter()
+                .filter(|t| t["project"] != panel.project() && !here.iter().any(|h| t["id"] == h.id))
+                .take(60).collect::<Vec<_>>());
+        }
         // The page's own starting suggestions (`agentStarters` on the
         // active workspace), set by an agent that shaped the interface.
         if let Some(starters) = self.native.facts["agentStarters"].as_array()
@@ -1214,7 +1243,7 @@ impl Backend {
             "shortcuts":self.native.facts["shortcuts"],
             // Settings › Project's header (poster, path, the projects open).
             "header":self.native.facts["settingsHeader"]});
-        let shortcut_rows = self.shortcut_rows()?;
+        let shortcut_rows = self.shortcut_rows();
         if let Some(rows) = publication["rows"].as_array_mut() {
             rows.extend(speech_rows.iter().cloned());
         }
@@ -2859,6 +2888,22 @@ impl Backend {
                         link.publish_now();
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
+                    if action["type"] == "bringThread" {
+                        let (Some(project), Some(id)) = (action["project"].as_str(), action["id"].as_str()) else {
+                            return Err("Which thread?".into());
+                        };
+                        let mut store = KernelStore::new(self.kernel.clone(), self.application);
+                        let archive = pm_agents::persistence::Store::get(&mut store, &format!("agentThreads.{project}"))
+                            .map_err(|e| e.to_string())?.unwrap_or_default();
+                        let record = archive["threads"].as_array().into_iter().flatten()
+                            .find(|t| t["id"] == id).ok_or("That thread was deleted")?;
+                        let now = crate::agent_host::now_ms();
+                        state.panel.bring(record, now).map_err(|e| format!("{e:?}"))?;
+                        state.panel.save(&mut store, now).map_err(|e| format!("{e:?}"))?;
+                        drop(state);
+                        link.touch();
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
                     if action["type"] == "connect" {
                         // The provider's own sign-in, as Settings › Accounts
                         // starts it; its progress comes back as `waiting`.
@@ -3697,7 +3742,7 @@ pub(crate) fn extension_kind(contributes: &[String]) -> &'static str {
     let has = |kinds: &[&str]| contributes.iter().any(|c| kinds.contains(&c.as_str()));
     if has(&["effects", "transitions"]) {
         "Effects"
-    } else if has(&["themes"]) {
+    } else if has(&["themes", "window"]) {
         "Appearance"
     } else if has(&["layers"]) {
         "Layer Types"

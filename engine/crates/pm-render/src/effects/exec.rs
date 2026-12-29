@@ -613,11 +613,11 @@ impl<'c> Gpu<'c> {
         current.map(|r| self.decode_e(r, working, decode_clip))
     }
 
-    fn fallback(&mut self, layer: &str, definition: &str) {
+    fn fallback(&mut self, layer: &str, definition: &str, failure: &pm_glsl::Failure) {
         self.unsupported.push(Unsupported {
             composition: None,
             layer: Some(layer.to_owned()),
-            feature: Feature::ShaderFallback(definition.to_owned()),
+            feature: Feature::of_failure(definition, failure),
         });
     }
 
@@ -647,7 +647,7 @@ impl<'c> Gpu<'c> {
             // WebGL draws it and the engine cannot: the fallback runner
             // draws it when one is attached, else the frame routes.
             if !self.effects.fallback.runner {
-                self.fallback(layer, &step.definition);
+                self.fallback(layer, &step.definition, &failure);
                 return None;
             }
             // Another implementation draws it: the chain's bounds end here.
@@ -990,7 +990,7 @@ impl<'c> Gpu<'c> {
                 .program(device, DefinitionKind::Transition, &step.definition, format)
         {
             if !self.effects.fallback.runner {
-                self.fallback(layer, &step.definition);
+                self.fallback(layer, &step.definition, &failure);
                 return None;
             }
             return self.runner_transition(layer, step, before, with_layer, time, failure);

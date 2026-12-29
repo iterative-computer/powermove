@@ -81,9 +81,10 @@ struct Entry {
     /// True only when the fragment source matches a compiled-in shipped
     /// built-in shader verbatim, allowing in-process translation/finish.
     trusted_builtin: bool,
-    /// Deferred source `(glsl, line_offset)` for verified compiled-in
-    /// built-ins so unused transitions and historical revisions never run
-    /// glslang on open.
+    /// Deferred source `(glsl, line_offset)`: a verified compiled-in
+    /// built-in's, so unused transitions and historical revisions never run
+    /// glslang on open, or one whose compiler failed (not its source),
+    /// translated again by the first frame that draws it.
     lazy_source: Option<(String, u32)>,
     /// Statically proven uniform-only early-return identity guard extracted
     /// from the top of `main()` (e.g. `if (res >= 0.999) { o = crisp; return; }`).
@@ -102,7 +103,11 @@ impl Entry {
         let (src, offset) = self.lazy_source.as_ref().ok_or_else(|| {
             Failure::new(pm_glsl::FailureStage::Rewrite, "no prepared program")
         })?;
-        let translated = prepare_trusted_shared(cache, context, src, *offset);
+        let translated = if self.trusted_builtin {
+            prepare_trusted_shared(cache, context, src, *offset)
+        } else {
+            cache.prepare(src, *offset)
+        };
         let prepared = translated.as_ref().as_ref().map_err(Clone::clone)?;
         Ok(self.prepared.get_or_init(|| Arc::new(prepared.clone())))
     }
@@ -1317,16 +1322,15 @@ impl Effects {
             return None;
         };
         let source_key = self.cache.key(&glsl.source, glsl.body_line_offset);
-        if let Err(f) = prepared.as_ref()
-            && f.stage.retryable()
-        {
-            // A busy or crashed compiler says nothing about this source:
-            // remembering it would refuse a healthy definition until it changes.
-            self.entries.remove(&key);
-            return definition_error(&snapshot.id, &Status::NeedsFallback(f.clone()));
-        }
+        let mut lazy_source = None;
         let (status, prepared) = match prepared.as_ref() {
             Ok(p) => (Status::Ready, Some(Arc::new(p.clone()))),
+            // A compiler that crashed or ran out of time says nothing about
+            // this source: the first frame that draws it translates it.
+            Err(f) if f.stage.retryable() => {
+                lazy_source = Some((glsl.source.clone(), glsl.body_line_offset));
+                (Status::Ready, None)
+            }
             Err(f) if f.stage.webgl_refuses() => (Status::Refused(f.clone()), None),
             Err(f) => (Status::NeedsFallback(f.clone()), None),
         };
@@ -1344,7 +1348,7 @@ impl Effects {
                 physical: physical_idiom(&glsl.source),
                 clock: reads_clock(&glsl.source),
                 trusted_builtin: false,
-                lazy_source: None,
+                lazy_source,
                 identity: Default::default(),
             },
         );
@@ -1737,16 +1741,17 @@ impl Effects {
             let forced: Option<Failure> = None;
             let built = match forced {
                 Some(f) => Err(f),
-                None => {
-                    let prepared = entry.prepared(&self.cache, &self.context)?;
-                    GpuProgram::from_prepared_cached(
-                        device,
-                        prepared,
-                        id,
-                        entry.trusted_builtin,
-                        Some(&self.cache),
-                    )
-                }
+                None => entry
+                    .prepared(&self.cache, &self.context)
+                    .and_then(|prepared| {
+                        GpuProgram::from_prepared_cached(
+                            device,
+                            prepared,
+                            id,
+                            entry.trusted_builtin,
+                            Some(&self.cache),
+                        )
+                    }),
             };
             match built {
                 Ok(p) => {
@@ -1754,7 +1759,9 @@ impl Effects {
                     entry.retry = None;
                 }
                 Err(f) => {
-                    if remembered(&f) {
+                    if f.stage.webgl_refuses() {
+                        entry.status = Status::Refused(f.clone());
+                    } else if remembered(&f) {
                         entry.status = Status::NeedsFallback(f.clone());
                     } else {
                         entry.retry = Some(retry::Retry::after(entry.retry.as_ref(), f.clone()));
@@ -1782,7 +1789,7 @@ impl Effects {
 }
 
 /// Whether a program build's failure belongs to the definition (remembered
-/// until it changes) or only to this attempt: a busy, crashed or timed-out
+/// until it changes) or only to this attempt: a crashed or timed-out
 /// compiler says nothing about the source, and remembering it kept a
 /// healthy project "waiting for a shader compiler slot" for good.
 fn remembered(f: &Failure) -> bool {
@@ -2268,11 +2275,10 @@ mod tests {
         assert_eq!(effects.chain_time(&[step], 1.5), 1.5);
     }
 
-    /// A build refused because every compiler slot was busy (prewarm at
-    /// launch, many extensions) leaves the definition ready, to be built by
-    /// the first frame that draws it; a failure of the source is kept.
+    /// A build whose compiler died leaves the definition ready, to be built
+    /// by the first frame that draws it; a failure of the source is kept.
     #[test]
-    fn a_busy_compiler_is_never_remembered_for_a_definition() {
+    fn a_compiler_that_died_is_never_remembered_for_a_definition() {
         let mut effects = Effects::new("test");
         effects.set_snapshot(&builtin_definitions()).unwrap();
         let def = builtin_definitions()
@@ -2288,11 +2294,11 @@ mod tests {
             result,
             us: 0,
         };
-        let busy = built(Err(Failure::new(
-            pm_glsl::FailureStage::CompilerBusy,
-            "all GLSL compiler process slots are occupied; retry later",
+        let died = built(Err(Failure::new(
+            pm_glsl::FailureStage::CompilerProcess,
+            "compiler exited without a complete response",
         )));
-        effects.absorb(vec![busy]);
+        effects.absorb(vec![died]);
         assert!(matches!(
             effects.status(def.kind, def.id.as_str()),
             Some(Status::Ready)
@@ -2308,10 +2314,11 @@ mod tests {
         ));
     }
 
-    /// Draws during a busy compiler build once per backoff window (100 ms,
-    /// then 200 ms), not once per draw, and a build that works ends it.
+    /// Draws while the compiler keeps dying build once per backoff window
+    /// (100 ms, then 200 ms), not once per draw, and a build that works ends
+    /// it.
     #[test]
-    fn draws_during_a_busy_compiler_build_once_per_backoff_window() {
+    fn draws_while_the_compiler_dies_build_once_per_backoff_window() {
         retry::advance(std::time::Duration::ZERO);
         use std::time::Duration;
         let gpu = pm_gpu::Gpu::new("build backoff test").unwrap();
@@ -2324,8 +2331,8 @@ mod tests {
             .find(|d| d.kind == DefinitionKind::Effect)
             .unwrap();
         effects.fail_builds = Some(Failure::new(
-            pm_glsl::FailureStage::CompilerBusy,
-            "all GLSL compiler process slots are occupied; retry later",
+            pm_glsl::FailureStage::CompilerProcess,
+            "compiler exited without a complete response",
         ));
         let draw = |effects: &mut Effects, n: usize| {
             for _ in 0..n {

@@ -1328,21 +1328,22 @@ impl Playback {
     /// Pauses the CoreAudio output stream while playback is idle so the HAL
     /// stops firing 750 Hz real-time callbacks into silence.
     pub fn pause_device(&self) {
-        if let Some(stream) = &self.stream
-            && !self.stream_paused.swap(true, Ordering::AcqRel)
+        if !self.stream_paused.swap(true, Ordering::AcqRel)
+            && let Some(stream) = &self.stream
         {
             let _ = stream.pause();
         }
     }
 
     /// Resumes a previously idle-paused CoreAudio output stream before audio
-    /// starts playing or scrubbing.
-    pub fn resume_device(&self) {
-        if let Some(stream) = &self.stream
-            && self.stream_paused.swap(false, Ordering::AcqRel)
-        {
+    /// starts playing or scrubbing. Whether it was paused: its first buffer is
+    /// then some time away, so a start chosen without it comes too early.
+    pub fn resume_device(&self) -> bool {
+        let paused = self.stream_paused.swap(false, Ordering::AcqRel);
+        if paused && let Some(stream) = &self.stream {
             let _ = stream.play();
         }
+        paused
     }
 
     /// The mix bus (project rate and speakers).

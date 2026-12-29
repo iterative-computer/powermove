@@ -12,6 +12,7 @@ pub mod locate;
 pub mod music;
 pub mod perception;
 pub mod pipeline;
+pub mod priority;
 pub mod runtime;
 pub mod store;
 pub mod speakers;

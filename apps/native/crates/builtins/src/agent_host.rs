@@ -59,6 +59,8 @@ pub(crate) struct AgentLink {
     /// Wakes the window's host: a run on a thread the panel isn't showing
     /// changes no panel publication, yet the toolbar's agent pill reads it.
     wake: Mutex<Option<Arc<crate::wakers::Wake>>>,
+    /// The threads of the person's other projects, for the thread picker.
+    elsewhere: Mutex<Arc<Vec<Value>>>,
 }
 pub type NoticeSink = dyn Fn(pm_panel_agentpanel::runtime::Notice) + Send + Sync;
 impl Default for AgentLink {
@@ -78,6 +80,7 @@ impl Default for AgentLink {
             completion: Mutex::default(),
             account_revision: AtomicU64::new(0),
             wake: Mutex::default(),
+            elsewhere: Mutex::default(),
         }
     }
 }
@@ -109,11 +112,46 @@ impl AgentLink {
             }),
         );
         *self.environment.shared() = Some(environment);
+        self.look_elsewhere();
         *self.accounts.shared() = Some(accounts.clone());
         accounts.refresh(Provider::Chatgpt);
         accounts.refresh(Provider::Claude);
         accounts.refresh_anthropic();
         accounts.refresh_aero();
+    }
+    /// The threads of every project, as last read (`look_elsewhere`).
+    pub(crate) fn elsewhere(&self) -> Arc<Vec<Value>> {
+        self.elsewhere.shared().clone()
+    }
+    /// Reads them again on a worker; the panel updates when they changed.
+    pub(crate) fn look_elsewhere(self: &Arc<Self>) {
+        let Some(profile) = self.environment().map(|e| e.profile).filter(|p| !p.as_os_str().is_empty()) else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        let read = move || {
+            let mut threads = pm_kernel::agent_storage::threads_everywhere(&profile);
+            // Home's own list knows what each project is called.
+            let projects: HashMap<String, String> = std::fs::read(profile.join("store/projects.json")).ok()
+                .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
+                .into_iter().flatten()
+                .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row["name"].as_str()?.to_owned())))
+                .collect();
+            for thread in &mut threads {
+                if let Some(name) = thread["project"].as_str().and_then(|id| projects.get(id)) {
+                    thread["projectName"] = name.as_str().into();
+                }
+            }
+            let Some(link) = weak.upgrade() else { return };
+            if **link.elsewhere.shared() != threads {
+                *link.elsewhere.shared() = Arc::new(threads);
+                link.touch();
+                link.publish();
+            }
+        };
+        if let Err(error) = std::thread::Builder::new().name("agent threads".into()).spawn(read) {
+            eprintln!("Agent threads of other projects: {error}");
+        }
     }
     pub fn set_notices(&self, sink: Arc<NoticeSink>) {
         *self.notices.shared() = Some(sink);

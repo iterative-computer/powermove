@@ -1265,13 +1265,9 @@ impl Exec<'_> {
                         Err(crate::shader_layers::exec::Missed::Disabled) => {}
                         // Held by the hang guard: the frame is not presented.
                         Err(crate::shader_layers::exec::Missed::Held) => {}
-                        Err(crate::shader_layers::exec::Missed::NeedsFallback(what)) => self.fail(
-                            plan,
-                            draw,
-                            MediaFailure::Unsupported(crate::capability::Feature::ShaderFallback(
-                                what,
-                            )),
-                        ),
+                        Err(crate::shader_layers::exec::Missed::NeedsFallback(feature)) => {
+                            self.fail(plan, draw, MediaFailure::Unsupported(feature))
+                        }
                         Err(crate::shader_layers::exec::Missed::Pending(request)) => {
                             self.effects.fallback.blocked = true;
                             if !self.fallback_pending.iter().any(|p| p.key == request.key) {

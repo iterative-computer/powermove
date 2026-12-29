@@ -377,3 +377,44 @@ fn resolve_scene_applies_camera_rotation_on_top_of_point_of_interest() {
     assert!(target[0].abs() > 1.0 && target[1].abs() > 1.0, "target={target:?}");
     assert!(up[0].abs() > 0.1, "up={up:?}");
 }
+fn plan_on(comp: &Value, args: Value) -> pm_scene3d::Result<operations::Plan> {
+    operations::plan(comp, &args, &[], &mut |p| p.to_owned())
+}
+/// An update's settings under the layer's own name, as an add takes them, used
+/// to be dropped while the update answered as if it had been made.
+#[test]
+fn an_update_applies_its_settings_or_says_why_not() {
+    let mut c = comp();
+    c["layers"] = json!([
+        {"id":"cam","type":"camera","on":true,"p":{},"d":{"definition":schema::CAMERA,"data":{"camera":{},"environment":{}}}},
+        {"id":"key","type":"light","on":true,"p":{},"d":{"definition":schema::LIGHT,"data":{"light":{"type":"area"}}}}]);
+    for (l, role) in c["layers"].as_array().unwrap().iter().zip([Role::Camera, Role::Light]) {
+        assert_eq!(schema::role(l), Some(role), "the fixture is a 3D layer: {l}");
+    }
+    let wrote = |args: Value| {
+        plan_on(&c, args).unwrap().actions.iter().filter_map(|a| match a {
+            Action::Channel { id, path, value } => Some((id.clone(), path.clone(), value.clone())),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    let fov = vec![("cam".to_owned(), "camera.fov".to_owned(), json!(24))];
+    assert_eq!(wrote(json!({"operation":"set_camera","target":"cam","patch":{"p":{"fov":24}}})), fov);
+    assert_eq!(wrote(json!({"operation":"set_camera","target":"cam","camera":{"p":{"fov":24}}})), fov);
+    assert_eq!(
+        wrote(json!({"operation":"update_light","target":"key","light":{"p":{"intensity":3}}})),
+        [("key".to_owned(), "light.intensity".to_owned(), json!(3))]
+    );
+    for (args, why) in [
+        (json!({"operation":"set_camera","target":"cam"}), "without settings"),
+        (json!({"operation":"set_camera","target":"cam","light":{"p":{}}}), "doesn't take light"),
+        (json!({"operation":"set_environment","target":"cam","camera":{"p":{}}}), "doesn't take camera"),
+        (json!({"operation":"update_light","target":"key","light":{"p":{}},"patch":{"p":{}}}), "once"),
+    ] {
+        let error = plan_on(&c, args.clone()).err().expect("refused").to_string();
+        assert!(error.contains(why), "{args}: {error}");
+    }
+    // Added with `patch`, a light has what it says too.
+    let added = plan(json!({"operation":"add_light","patch":{"type":"area","p":{"intensity":3}}})).unwrap();
+    let Action::Add { data, .. } = &added.actions[0] else { panic!("{added:?}") };
+    assert_eq!(data["light"]["type"], "area");
+}

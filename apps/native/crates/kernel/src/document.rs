@@ -1178,12 +1178,22 @@ impl DocumentStore {
     /// bounded agent run becomes a single undo step). `None` if the mark is
     /// gone or steps were undone since.
     pub fn squash_since(&mut self, mark: &HistoryMark, label: &str) -> Option<u64> {
+        self.squash_since_as(mark, label, None)
+    }
+
+    /// [`Self::squash_since`], the step being `origin`'s.
+    pub(crate) fn squash_since_as(
+        &mut self,
+        mark: &HistoryMark,
+        label: &str,
+        origin: Option<Origin>,
+    ) -> Option<u64> {
         if self.gesture.is_some() {
             return None;
         }
         self.ensure_history();
         let before_len = self.history.len();
-        let id = self.history.squash_since(mark, label)?;
+        let id = self.history.squash_since(mark, label, origin)?;
         self.history_owned = true;
         let count = before_len + 1 - self.history.len();
         self.tap(|h| Tap::Squash {
@@ -2651,6 +2661,34 @@ impl DocumentStore {
         self.set_state_token(self.history.state_token());
         self.emit(StoreEvent::HistoryChanged);
         record
+    }
+
+    /// Whether a follow-up written now has a step to join
+    /// ([`Self::kernel_join_follow_up`]) or a closure step to stand on.
+    pub(crate) fn kernel_follows_a_step(&mut self) -> bool {
+        self.ensure_history();
+        self.history.records()[..self.history.applied()]
+            .iter()
+            .any(|r| r.selection.is_none())
+    }
+
+    /// Joins the step just recorded to the one below it. `None`: it stays a
+    /// step of its own (an external step is below).
+    pub(crate) fn kernel_join_follow_up(&mut self) -> Option<(u64, u64)> {
+        let (old, new) = self.history.join_follow_up()?;
+        self.history_owned = true;
+        self.tap(|h| Tap::Squash {
+            count: 2,
+            record: h
+                .records()
+                .iter()
+                .rfind(|r| r.id == new)
+                .expect("joined")
+                .clone(),
+        });
+        self.set_state_token(new);
+        self.emit(StoreEvent::HistoryChanged);
+        Some((old, new))
     }
 
     pub(crate) fn kernel_document_selection(&mut self, before: Selection) {

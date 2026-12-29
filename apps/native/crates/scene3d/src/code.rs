@@ -83,7 +83,8 @@ fn knob(v: &Value) -> Option<Knob> {
     v.as_f64().map(Knob::Number).or_else(|| v.as_str().map(|s| Knob::Color(s.into())))
 }
 /// What the code sees, from an object's stored or evaluated channels.
-pub fn inputs(object: &Value, layers: BTreeMap<String, Arc<Geo>>) -> Inputs {
+/// `light` is for a picture that is moving, see `Inputs::light`.
+pub fn inputs(object: &Value, layers: BTreeMap<String, Arc<Geo>>, light: bool) -> Inputs {
     let node = &object["code"];
     let tracks = node["tracks"].clone();
     let moving: Vec<String> = tracks.as_object().into_iter().flatten().map(|(k, _)| k.clone()).collect();
@@ -106,6 +107,7 @@ pub fn inputs(object: &Value, layers: BTreeMap<String, Arc<Geo>>) -> Inputs {
         }),
         moving,
         layers,
+        light,
         until: None,
     }
 }
@@ -116,16 +118,20 @@ struct Kept {
     scene: Arc<Scene>,
 }
 static BUILT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
-fn same(a: &Inputs, b: &Inputs, timed: bool) -> bool {
-    a.knobs == b.knobs
+fn same(a: &Inputs, b: &Inputs, scene: &Scene) -> bool {
+    // The full shape also serves a moving picture: it is here already, and
+    // usually on the graphics chip too.
+    (!a.light || b.light || !scene.heavy)
+        && a.knobs == b.knobs
         && a.track_key == b.track_key
-        && (!timed || a.time == b.time && a.duration == b.duration)
+        && (!scene.moves || a.time == b.time)
+        && (!scene.lasts || a.duration == b.duration)
         && a.layers.len() == b.layers.len()
         && a.layers.iter().zip(&b.layers).all(|((a, x), (b, y))| a == b && (Arc::ptr_eq(x, y) || x == y))
 }
 /// Build the scene, or take the one the last frames already built.
 pub fn build(code: &str, inputs: Inputs) -> Result<Arc<Scene>> {
-    let find = |kept: &[Kept]| kept.iter().position(|k| k.code == code && same(&k.inputs, &inputs, k.scene.moves));
+    let find = |kept: &[Kept]| kept.iter().position(|k| k.code == code && same(&k.inputs, &inputs, &k.scene));
     if let Ok(mut kept) = BUILT.lock()
         && let Some(at) = find(&kept)
     {
@@ -190,7 +196,7 @@ pub fn bounds(object: &Value, time: f64, duration: f64) -> Result<crate::navigat
     }
     node["time"] = json!(time);
     node["duration"] = json!(duration);
-    let inputs = inputs(&json!({"code": node}), BTreeMap::new());
+    let inputs = inputs(&json!({"code": node}), BTreeMap::new(), true);
     let (min, max) = match build(code, inputs) {
         Ok(scene) => scene.bounds().unwrap_or_default(),
         // A model made from other layers is measured once it is drawn.
@@ -205,4 +211,24 @@ pub fn bounds(object: &Value, time: f64, duration: f64) -> Result<crate::navigat
         known.push((key, bounds));
     }
     Ok(bounds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_shape_serves_a_moving_picture_but_not_the_other_way_round() {
+        let at = |light| Inputs { time: 1., duration: 5., light, ..Inputs::default() };
+        let make = |code: &str, light| pm_code3d::build(code, &at(light)).unwrap();
+        // Tests share what is kept, so this asks the rule itself.
+        let fine = "surf((u,v)=>[u*3,sin(u*4+t),v*3],{n:400})";
+        let (coarse, full) = (make(fine, true), make(fine, false));
+        assert!(full.triangles() > 2 * coarse.triangles());
+        assert!(same(&at(false), &at(true), &full));
+        assert!(same(&at(true), &at(true), &coarse));
+        assert!(!same(&at(true), &at(false), &coarse));
+        // One that is light already is made once for both.
+        assert!(same(&at(true), &at(false), &make("surf((u,v)=>[u,sin(u+t),v])", true)));
+    }
 }

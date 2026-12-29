@@ -2301,7 +2301,7 @@ fn preview_discards_stale_illumination_on_color_and_position_cuts() {
 
     let source = Flash(Source::new());
     for tier in [Tier::QualityLive, Tier::QualityPlayback] {
-        let mut live = StudioService::default();
+        let mut live = StudioService::for_image_comparison();
         for i in 0..24 {
             let req = SceneRequest {
                 ticks: i * FRAME_30,
@@ -2316,7 +2316,7 @@ fn preview_discards_stale_illumination_on_color_and_position_cuts() {
             assert_eq!(frame.timings.reused_history, i != 0 && !cut, "frame {i}");
             if cut {
                 let actual = pixels(&live, &frame);
-                let mut clean = StudioService::default();
+                let mut clean = StudioService::for_image_comparison();
                 let reference = clean.render(&source, req, tier).unwrap();
                 let expected = pixels(&clean, &reference);
                 assert_eq!(actual.len(), 1);
@@ -3280,4 +3280,42 @@ fn a_new_size_in_play_shows_no_grain() {
         };
         assert!(off(10) < 1.6 * off(19), "{from:?} to {to:?}: {} against {}", off(10), off(19));
     }
+}
+
+/// Edited, then given up as soon as its scene has been read.
+struct GivenUp {
+    source: Source,
+    abandon: AtomicU32,
+}
+impl SceneSource for GivenUp {
+    fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        let input = self.source.scene(request);
+        self.abandon.fetch_add(1, Ordering::SeqCst);
+        input
+    }
+    fn is_interactive_preview(&self) -> bool {
+        true
+    }
+    fn is_cancellable_preview(&self) -> bool {
+        true
+    }
+    fn preview_cancelled(&self, _: &SceneRequest) -> bool {
+        self.abandon.load(Ordering::SeqCst) == 2
+    }
+}
+#[test]
+fn a_frame_given_up_partway_never_shows_in_the_next_one() {
+    let source = GivenUp { source: Source::new(), abandon: AtomicU32::new(0) };
+    let mut service = StudioService::default();
+    let tier = Tier::Final { samples: 8, salt: 0, denoise: Denoise::None };
+    let first = service.render(&source, request(), tier).unwrap();
+    let red = pixels(&service, &first);
+    // The new colour reaches the GPU, then the frame is dropped.
+    source.source.changed.store(1, Ordering::SeqCst);
+    assert!(service.render(&source, request(), tier).is_err());
+    // Undone: the picture is the first one again.
+    source.source.changed.store(0, Ordering::SeqCst);
+    source.abandon.store(5, Ordering::SeqCst);
+    let undone = service.render(&source, request(), tier).unwrap();
+    assert_eq!(red, pixels(&service, &undone));
 }

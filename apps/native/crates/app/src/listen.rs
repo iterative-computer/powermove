@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -203,6 +203,27 @@ fn ms(t: Instant) -> u64 {
 fn r2(v: f64) -> f64 {
     (v * 100.).round() / 100.
 }
+/// How a word fits its own recording, uncut. Kept: a cut nudged until it
+/// sounds right asks for the same few words every time.
+fn own_fit(aligner: &align::Aligner, w: &Played) -> Option<LetterFit> {
+    type Key = (PathBuf, Option<std::time::SystemTime>, [u64; 2], String);
+    static KEPT: Mutex<Option<HashMap<Key, Option<LetterFit>>>> = Mutex::new(None);
+    let changed = std::fs::metadata(&w.path).and_then(|m| m.modified()).ok();
+    let key = (w.path.clone(), changed, [w.source.0.to_bits(), w.source.1.to_bits()], w.said.text.clone());
+    let kept = || KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(fit) = kept().as_ref().and_then(|k| k.get(&key)) {
+        return *fit;
+    }
+    let pcm = crate::dialogue::pcm(&w.path, (w.source.0 - CONTEXT).max(0.), w.source.1 + CONTEXT)?;
+    let fit = align::letter_fits(&aligner.emissions(&pcm), &[w.said.text.as_str()])[0];
+    let mut kept = kept();
+    let kept = kept.get_or_insert_default();
+    if kept.len() >= 4096 {
+        kept.clear();
+    }
+    kept.insert(key, fit);
+    fit
+}
 /// Listens to every join in `joins` (each gets `listen`, and a problem for
 /// any join that does not sound clean); returns what it took.
 #[allow(clippy::too_many_arguments)]
@@ -322,45 +343,53 @@ pub fn joins(
     // differently whenever any join changed).
     let lap = Instant::now();
     let gap = vec![0f32; (GAP * RATE) as usize];
-    let mut heard_by: Vec<Vec<Word>> = vec![vec![]; sound.len()];
-    for (k, s) in sound.iter().enumerate() {
-        if cached[k].is_some() {
-            continue;
+    let aligner = transcription::word_aligner();
+    // The speech model and the aligner's own (two devices) hear the new
+    // windows at the same time.
+    let (heard_by, mut ems) = std::thread::scope(|both| {
+        // Six windows at a time (w242: the aligner ran window after window,
+        // about 1 s a join, 90% of a review with listen).
+        let ems = aligner.as_deref().map(|aligner| {
+            let (sound, cached) = (&sound, &cached);
+            both.spawn(move || {
+                let mut ems: Vec<Option<align::Emissions>> = Vec::with_capacity(sound.len());
+                for (chunk, base) in sound.chunks(6).zip((0..).step_by(6)) {
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .enumerate()
+                            .map(|(j, pcm)| {
+                                let need = cached[base + j].is_none();
+                                s.spawn(move || need.then(|| aligner.emissions(pcm)))
+                            })
+                            .collect();
+                        ems.extend(handles.into_iter().map(|h| h.join().unwrap_or(None)));
+                    });
+                }
+                ems
+            })
+        });
+        let heard_by: Result<Vec<Vec<Word>>, _> = sound
+            .iter()
+            .zip(&cached)
+            .map(|(s, hit)| {
+                if hit.is_some() {
+                    return Ok(vec![]);
+                }
+                let one = [&gap[..], s, &gap].concat();
+                transcription::hear(one, Arc::new(AtomicBool::new(false)))
+            })
+            .collect();
+        (heard_by, ems.and_then(|e| e.join().ok()).unwrap_or_default())
+    });
+    let heard_by = match heard_by {
+        Ok(heard) => heard,
+        Err(e) => {
+            return json!({"joins": joins.len(), "error": format!("Listening needs the speech model: {e}")});
         }
-        let mut one = Vec::with_capacity(s.len() + 2 * gap.len());
-        one.extend_from_slice(&gap);
-        one.extend_from_slice(s);
-        one.extend_from_slice(&gap);
-        match transcription::hear(one, Arc::new(AtomicBool::new(false))) {
-            Ok(w) => heard_by[k] = w,
-            Err(e) => {
-                return json!({"joins": joins.len(), "error": format!("Listening needs the speech model: {e}")});
-            }
-        }
-    }
+    };
     let hear_ms = ms(lap);
     let lap = Instant::now();
-    let aligner = transcription::word_aligner();
-    // Each new window's emissions, six windows at a time (w242: the
-    // aligner ran window after window, about 1 s a join, 90% of a review
-    // with listen).
-    let mut ems: Vec<Option<pm_transcribe::align::Emissions>> = Vec::with_capacity(sound.len());
-    if let Some(a) = aligner.as_deref() {
-        for (chunk, base) in sound.chunks(6).zip((0..).step_by(6)) {
-            let part: Vec<Option<pm_transcribe::align::Emissions>> = std::thread::scope(|s| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .enumerate()
-                    .map(|(j, pcm)| {
-                        let need = cached[base + j].is_none();
-                        s.spawn(move || need.then(|| a.emissions(pcm)))
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap_or(None)).collect()
-            });
-            ems.extend(part);
-        }
-    }
     let mut counts: HashMap<String, usize> = HashMap::new();
     for (k, join) in joins.iter_mut().enumerate() {
         let (a, b) = windows[k];
@@ -423,14 +452,7 @@ pub fn joins(
                         if !near || !suspect || fits[i].is_none() {
                             continue;
                         }
-                        let from = (w.source.0 - CONTEXT).max(0.);
-                        if let Some(pcm) = crate::dialogue::pcm(&w.path, from, w.source.1 + CONTEXT)
-                        {
-                            reference[i] = align::letter_fits(
-                                &aligner.emissions(&pcm),
-                                &[w.said.text.as_str()],
-                            )[0];
-                        }
+                        reference[i] = own_fit(aligner, w);
                     }
                     // A word nobody hears that doesn't sound like itself in its own
                     // recording either has the wrong times in the transcript: it
@@ -515,8 +537,7 @@ pub fn joins(
                             let Some(i) = (0..expected.len()).filter(|&i| p::token(&expected[i].text) == *word).min_by(|&x, &y| near(x).total_cmp(&near(y))) else { continue };
                             let Some(fit) = fits.get(i).copied().flatten() else { continue };
                             let w = here[i];
-                            let Some(pcm) = crate::dialogue::pcm(&w.path, (w.source.0 - CONTEXT).max(0.), w.source.1 + CONTEXT) else { continue };
-                            if let Some(own) = align::letter_fits(&aligner.emissions(&pcm), &[w.said.text.as_str()])[0] {
+                            if let Some(own) = own_fit(aligner, w) {
                                 held.push((word.clone(), fit.score, own.score));
                             }
                         }

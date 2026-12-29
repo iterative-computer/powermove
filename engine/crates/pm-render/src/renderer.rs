@@ -2521,8 +2521,9 @@ impl Renderer {
         let mut failures = build.failures;
         let svg_layers = build.svg_layers;
         let mut planned_unsupported = build.unsupported;
+        let job = self.effects.watchdog.policy() == crate::effects::watchdog::Policy::Job;
         if self.isolate_layers {
-            layer_failures(&mut planned_unsupported, &mut failures);
+            layer_failures(&mut planned_unsupported, &mut failures, job);
         }
         if !planned_unsupported.is_empty() {
             return Err(RenderError::Unsupported(planned_unsupported));
@@ -2707,7 +2708,7 @@ impl Renderer {
             // keeps drawing the rest of the frame instead.
             if self.isolate_layers {
                 let mut unsupported = std::mem::take(&mut exec.unsupported);
-                layer_failures(&mut unsupported, &mut exec.failures);
+                layer_failures(&mut unsupported, &mut exec.failures, job);
                 exec.unsupported = unsupported;
             }
             let held = exec.effects.watchdog.take_held();
@@ -3197,38 +3198,42 @@ fn project_settings(root: &pm_model::Node) -> Result<ColorSettings, RenderError>
 /// Why the pinned built-in programs can't draw: one sentence a person can
 /// read, then a blank line and every program's own message.
 fn pinned_failure(pinned: &[pm_protocol::error::EngineError]) -> String {
-    let process = pm_glsl::FailureStage::CompilerProcess.name();
-    let summary = if pinned.iter().any(|f| f.message.contains(process)) {
-        "Effects can't draw: the shader compiler (pm-glsl-compiler) didn't start.".to_owned()
-    } else {
-        let mut names: Vec<String> = Vec::new();
-        for f in pinned {
-            if let pm_protocol::error::ErrorScope::Definition { definition } = &f.scope {
-                let id = definition.as_str();
-                let id = id.strip_prefix("pm.history.main.").unwrap_or(id);
-                let id = id
-                    .rsplit_once('.')
-                    .filter(|(_, v)| v.parse::<u32>().is_ok())
-                    .map_or(id, |(id, _)| id);
-                if !names.iter().any(|n| n == id) {
-                    names.push(id.to_owned());
-                }
+    let mut names: Vec<String> = Vec::new();
+    for f in pinned {
+        if let pm_protocol::error::ErrorScope::Definition { definition } = &f.scope {
+            let id = definition.as_str();
+            let id = id.strip_prefix("pm.history.main.").unwrap_or(id);
+            let id = id
+                .rsplit_once('.')
+                .filter(|(_, v)| v.parse::<u32>().is_ok())
+                .map_or(id, |(id, _)| id);
+            if !names.iter().any(|n| n == id) {
+                names.push(id.to_owned());
             }
         }
-        let more = match names.len().saturating_sub(3) {
-            0 => String::new(),
-            n => format!(" and {n} more"),
-        };
-        names.truncate(3);
-        format!("Built-in effects can't draw: {}{more}.", names.join(", "))
+    }
+    let more = match names.len().saturating_sub(3) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
     };
+    names.truncate(3);
+    let summary = format!("Built-in effects can't draw: {}{more}.", names.join(", "));
     let details: Vec<_> = pinned.iter().map(|f| f.message.as_str()).collect();
     format!("{summary}\n\n{}", details.join("\n"))
 }
 
-/// Moves layer-scoped refusals into per-layer failures.
-fn layer_failures(unsupported: &mut Vec<Unsupported>, failures: &mut Vec<LayerFailure>) {
+/// Moves layer-scoped refusals into per-layer failures. A `job` keeps those
+/// that only say a compiler failed this time: its picture stands for the
+/// project, which draws them.
+fn layer_failures(
+    unsupported: &mut Vec<Unsupported>,
+    failures: &mut Vec<LayerFailure>,
+    job: bool,
+) {
     unsupported.retain(|u| {
+        if job && matches!(u.feature, Feature::ShaderUnbuilt(_)) {
+            return true;
+        }
         let Some(layer) = &u.layer else { return true };
         failures.push(LayerFailure {
             composition: u.composition.clone().unwrap_or_default(),
@@ -3451,16 +3456,6 @@ mod pinned_failure_tests {
     }
     #[test]
     fn the_status_reads_as_one_sentence_with_every_message_after_it() {
-        let missing = super::pinned_failure(&[failure(
-            "pm.history.main.blur.2",
-            "The shader of pm.history.main.blur.2 compiles in WebGL but not in the native engine's pipeline (compiler-process: cannot start pm-glsl-compiler).",
-        )]);
-        let (first, rest) = missing.split_once("\n\n").unwrap();
-        assert_eq!(
-            first,
-            "Effects can't draw: the shader compiler (pm-glsl-compiler) didn't start."
-        );
-        assert!(rest.contains("pm.history.main.blur.2"));
         let named = super::pinned_failure(&[
             failure("pm.history.main.blur.2", "a (naga-msl: x)."),
             failure("blur", "b (naga-msl: x)."),

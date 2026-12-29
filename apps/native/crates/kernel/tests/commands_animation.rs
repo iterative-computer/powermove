@@ -3,7 +3,7 @@
 //! the old app's semantics (`editing.ts`, `anim.ts`, `temporal-ease.ts`,
 //! the timeline's dialogs).
 
-mod common;
+use crate::common;
 
 use pm_kernel::commands::keyframes::{
     CopiedKey, EaseSide, EaseSpec, HandleValue, Interpolation, KeyframeSpec, ReplaceKeyframes,

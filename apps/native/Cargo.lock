@@ -6037,6 +6037,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-exports"
+version = "0.1.0"
+dependencies = [
+ "pm-captions",
+ "pm-kernel",
+ "pm-model",
+ "pm-scene3d",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "pm-expr"
 version = "0.1.0"
 dependencies = [
@@ -6188,6 +6202,7 @@ dependencies = [
  "pm-captions",
  "pm-code3d",
  "pm-design",
+ "pm-exports",
  "pm-ext-history",
  "pm-fx-defs",
  "pm-glsl",
@@ -6293,6 +6308,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "foreign-types",
+ "gif",
  "gpui-ce",
  "gpui_ce_apple",
  "gpui_ce_macos",
@@ -6317,11 +6333,11 @@ dependencies = [
  "pm-engine-service",
  "pm-eval",
  "pm-export",
+ "pm-exports",
  "pm-expr",
  "pm-ext-history",
  "pm-first-launch",
  "pm-fx-defs",
- "pm-glsl",
  "pm-gpu",
  "pm-kernel",
  "pm-mcp",
@@ -6564,10 +6580,12 @@ dependencies = [
  "libc",
  "oxc_allocator",
  "oxc_ast",
+ "oxc_ast_visit",
  "oxc_codegen",
  "oxc_parser",
  "oxc_semantic",
  "oxc_span",
+ "oxc_syntax",
  "oxc_transformer",
  "pm-memory",
  "pm-perf",

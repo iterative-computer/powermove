@@ -182,6 +182,29 @@ fn a_timeout_503_and_partial_stream_recover_once_without_replaying_a_delta() {
 }
 
 #[test]
+fn a_reply_that_started_survives_a_connection_gone_for_a_few_seconds() {
+    if !pm_aero_core::available() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("aero-outage-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let proxy = Arc::new(Proxy::default());
+    proxy.replies.lock().unwrap().extend([
+        (200, FIRST.into()),
+        (0, String::new()),
+        (0, String::new()),
+        (0, String::new()),
+        (200, LAST.into()),
+    ]);
+    assert_eq!(run(&proxy, &root, 1, "outage").unwrap(), "Hello again.");
+    let seen = proxy.seen.lock().unwrap();
+    assert_eq!(seen.len(), 5);
+    assert!(seen[1..].iter().all(|s| s.method == "GET" && s.id == seen[0].id && s.frame == "1"));
+    drop(seen);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn an_uncertain_provider_failure_keeps_the_request_id_and_project_delta_for_resend() {
     if !pm_aero_core::available() {
         return;

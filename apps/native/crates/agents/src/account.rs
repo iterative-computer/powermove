@@ -1256,15 +1256,17 @@ impl Accounts {
         let mut vars = vars.clone();
         vars.insert("BROWSER".into(), handoff.script.display().to_string());
         vars.insert("PM_SIGN_IN_PAGE".into(), handoff.page.display().to_string());
-        let mut child = Command::new(binary)
-            .args(["auth", "login", "--claudeai"])
-            .env_clear()
-            .envs(&vars)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Claude Code could not be started: {e}"))?;
+        let mut child = crate::child::own_signals(
+            Command::new(binary)
+                .args(["auth", "login", "--claudeai"])
+                .env_clear()
+                .envs(&vars)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .spawn()
+        .map_err(|e| format!("Claude Code could not be started: {e}"))?;
         // Open for as long as it waits: the code goes in here.
         let mut stdin = child.stdin.take();
         let stdout = lines(child.stdout.take());
@@ -1981,15 +1983,17 @@ impl Peer {
         args: &[&str],
         vars: BTreeMap<String, String>,
     ) -> Result<Self, String> {
-        let mut child = Command::new(binary)
-            .args(args)
-            .env_clear()
-            .envs(vars)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("The agent runtime could not be started: {e}"))?;
+        let mut child = crate::child::own_signals(
+            Command::new(binary)
+                .args(args)
+                .env_clear()
+                .envs(vars)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .spawn()
+        .map_err(|e| format!("The agent runtime could not be started: {e}"))?;
         let stdin = child.stdin.take().ok_or("Runtime stdin is unavailable")?;
         let stdout = child.stdout.take().ok_or("Runtime stdout is unavailable")?;
         let (sender, lines) = mpsc::channel();
@@ -2056,15 +2060,17 @@ fn run(
     wait: Duration,
     cancel: &AtomicBool,
 ) -> Result<(Option<i32>, String), String> {
-    let mut child = Command::new(binary)
-        .args(args)
-        .env_clear()
-        .envs(vars)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("The agent runtime could not be started: {e}"))?;
+    let mut child = crate::child::own_signals(
+        Command::new(binary)
+            .args(args)
+            .env_clear()
+            .envs(vars)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .spawn()
+    .map_err(|e| format!("The agent runtime could not be started: {e}"))?;
     let collect = |mut pipe: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
             let mut text = String::new();

@@ -1535,6 +1535,33 @@ fn undoing_a_publication_keeps_unrelated_drafts() {
     );
 }
 
+/// Someone who takes longer to approve a publish than the script has time
+/// left still gets it: the wait isn't the script's, so it doesn't publish
+/// and then fail as timed out.
+#[test]
+fn a_late_approval_does_not_run_the_script_out_of_time() {
+    let fixture = Fixture::new().with_extensions();
+    let scope = fixture.profile.path().join("aero/sessions/thread");
+    let mut tools = fixture.tools_at(&scope, Access::Project);
+    write_extension(&mut tools, "one", "export const one = 1;");
+    let body = r#"const done = await pm.extensions.publish({ extensions: [{ id: "one", action: "created", summary: "One" }] });
+await pm.project.state();
+return done;"#;
+    let mut asked = 0;
+    let published = tools.call(
+        "script",
+        &args("run", None, json!({"script": body, "timeoutSeconds": 5})),
+        &mut |_| {
+            asked += 1;
+            std::thread::sleep(Duration::from_secs(6));
+            true
+        },
+    );
+    let published = published.unwrap_or_else(|error| panic!("{}", error.message));
+    assert_eq!(asked, 1);
+    assert!(published["value"]["changeSetId"].is_string(), "{published}");
+}
+
 /// P1-4: Sol's sequence: a good edit, a rejected batch, then session Undo.
 #[test]
 fn session_undo_works_after_a_rejected_batch() {
@@ -3483,6 +3510,69 @@ fn every_agent_sees_the_same_skills_and_the_persons_copy_wins() {
     }
 }
 
+/// A whole-window interface is written in one script and published by it: at
+/// 64 KB a full editor's was refused, and the agent wrote it a second time.
+#[test]
+fn one_script_writes_a_whole_interface() {
+    let f = Fixture::new().with_extensions();
+    let mut session = McpSession::new(f.host.clone());
+    let started = session.call(
+        "start_session",
+        json!({"prompt":"Synthetic test","includeExtensionStaging":true}),
+    );
+    assert_eq!(started["isError"], false, "{started}");
+    let part: String = (0..1500).map(|n| format!("export const part{n} = (x: number) => ({{ value: x + {n} }});\n")).collect();
+    let script = format!(
+        r#"await pm.extensions.write({{
+            "mine/manifest.json": {{ id: "mine", name: "Mine", version: "1.0.0", apiVersion: 4, entry: "index.ts", author: "agent" }},
+            "mine/one.ts": String.raw`{part}`,
+            "mine/two.ts": String.raw`{part}`,
+            "mine/index.ts": `import {{ part1 }} from "./one"; import {{ part2 }} from "./two"; export function activate() {{ return [part1(1), part2(2)]; }}`,
+        }}); return await pm.extensions.publish();"#
+    );
+    assert!(script.len() > 150 * 1024, "{}", script.len());
+    let reply = session.call("run_script", json!({"script": script}));
+    let done: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(done["value"]["published"], json!(["mine created"]), "{done}");
+}
+
+/// What a script changes in an extension that already runs shows when the
+/// script ends; a new one waits to be published, and a broken edit leaves the
+/// running version alone.
+#[test]
+fn a_script_updates_the_extensions_that_already_run() {
+    let f = Fixture::new().with_extensions();
+    let mut session = McpSession::new(f.host.clone());
+    let started = session.call(
+        "start_session",
+        json!({"prompt":"Synthetic test","includeExtensionStaging":true}),
+    );
+    assert_eq!(started["isError"], false, "{started}");
+    let mut run = |script: &str| -> Value {
+        let reply = session.call("run_script", json!({"script": script}));
+        serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let written = run(
+        r#"await pm.extensions.write({
+            "mine/manifest.json": { id: "mine", name: "Mine", version: "1.0.0", apiVersion: 4, entry: "index.ts", author: "agent" },
+            "mine/index.ts": "export function activate() { return 1; }",
+        });"#,
+    );
+    assert_eq!(written["ok"], true, "{written}");
+    assert!(written["live"].is_null(), "nothing runs yet: {written}");
+    let published = run("return await pm.extensions.publish();");
+    assert_eq!(published["value"]["published"], json!(["mine created"]), "{published}");
+    assert!(published["live"].is_null(), "{published}");
+    let edited = run(r#"await pm.extensions.edit("mine/index.ts", { find: "return 1", replace: "return 2" });"#);
+    assert_eq!(edited["live"]["updated"], json!(["mine"]), "{edited}");
+    let again = run("return await pm.extensions.publish();");
+    assert_eq!(again["value"]["published"], json!([]), "it is live already: {again}");
+    let broken = run(r#"await pm.extensions.write({ "mine/manifest.json": "{" });"#);
+    assert!(broken["live"]["error"].is_string() || broken["ok"] == false, "{broken}");
+    let read = run(r#"return await pm.extensions.read("mine/index.ts");"#);
+    assert!(read["live"].is_null(), "{read}");
+    assert!(read["value"].as_str().unwrap().contains("return 2"), "{read}");
+}
 /// `pm.extensions.write` reaches the session's own extension stage and nothing
 /// outside it.
 #[test]

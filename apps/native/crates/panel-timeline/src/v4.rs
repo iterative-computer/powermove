@@ -213,7 +213,6 @@ pub async fn dispatch(
         return Ok(effects);
     }
     let action = string(intent, "type")?;
-    let mut persist = false;
     let plan = match action {
         "play" => client.model.command(
             "play",
@@ -234,7 +233,6 @@ pub async fn dispatch(
                 "Tracks" => TimelineMode::Tracks,
                 _ => return Err(Error::InvalidIntent("mode")),
             };
-            persist = true;
             Plan::default()
         }
         "view" => {
@@ -244,7 +242,6 @@ pub async fn dispatch(
                 "Graph" => GraphDisplay::Graph,
                 _ => return Err(Error::InvalidIntent("view")),
             };
-            persist = true;
             Plan::default()
         }
         // v1–3's `timeline.graph = shown`: the graph shown or not, keeping a
@@ -255,18 +252,15 @@ pub async fn dispatch(
             } else if client.model.graph_display == GraphDisplay::DopeSheet {
                 client.model.graph_display = GraphDisplay::Graph;
             }
-            persist = true;
             Plan::default()
         }
         "snap" => {
             client.model.track_snap_disabled = !client.model.track_snap_disabled;
-            persist = true;
             Plan::default()
         }
         "hideShy" => {
             client.model.hide_shy = !client.model.hide_shy;
             client.model.rebuild_rows();
-            persist = true;
             Plan::default()
         }
         "selectRow" if linked_row(intent).is_some() => {
@@ -349,7 +343,6 @@ pub async fn dispatch(
             } else {
                 client.model.disclose_track(area, lane, open);
             }
-            persist = true;
             Plan::default()
         }
         "disclosure" => {
@@ -373,7 +366,6 @@ pub async fn dispatch(
             {
                 client.model.toggle_disclosure(&id)?;
             }
-            persist = true;
             Plan::default()
         }
         // A track row's switches (Tracks mode) act on every clip on its lane.
@@ -416,7 +408,6 @@ pub async fn dispatch(
             )]);
         }
         "graphMenu" => {
-            persist = true;
             // The curves shown decide what the menu offers (Merge wants two).
             let series = client.model.graph_series().0.len();
             client.model.menu_action(
@@ -443,7 +434,6 @@ pub async fn dispatch(
                 }
             } else if layer.kind == "group" {
                 client.model.set_focused_group(Some(id))?;
-                persist = true;
                 Plan {
                     calls: vec![
                         pm_kernel::SelectionCall::Layers {
@@ -463,7 +453,6 @@ pub async fn dispatch(
             let id = string(intent, "id")?;
             if let Some(group_id) = id.strip_prefix("group:") {
                 client.model.set_focused_group(Some(group_id.to_owned()))?;
-                persist = true;
                 Plan {
                     calls: vec![
                         pm_kernel::SelectionCall::Layers {
@@ -479,7 +468,6 @@ pub async fn dispatch(
                 let mut calls = Vec::new();
                 if client.model.active_focused_group().is_some() {
                     client.model.set_focused_group(None)?;
-                    persist = true;
                     calls.push(
                         pm_kernel::SelectionCall::Layers {
                             ids: Vec::new(),
@@ -516,7 +504,6 @@ pub async fn dispatch(
                 .layer(group_id)
                 .and_then(|l| l.group.clone());
             client.model.set_focused_group(parent)?;
-            persist = true;
             Plan {
                 calls: vec![
                     pm_kernel::SelectionCall::Layers {
@@ -680,8 +667,6 @@ pub async fn dispatch(
                 "local focus/field or unclaimed key routing",
             ))?;
             // View/reveal commands are UI state; authored edits stay in the kernel.
-            persist =
-                shortcut.command.starts_with("timeline.reveal") || shortcut.command == "graph";
             client.model.command(
                 shortcut.command,
                 context.time,
@@ -713,12 +698,7 @@ pub async fn dispatch(
     };
     let effects = client.dispatch(plan).await?;
     // Whatever changed the view (a key toggling the mode too) publishes it.
-    let published = if persist {
-        client.publish_view().await
-    } else {
-        client.publish_view_if_changed().await
-    };
-    if let Err(error) = published {
+    if let Err(error) = client.publish_view().await {
         if let Some(published) = client.kernel.published(&client.project) {
             client.model.restore_ui(&published.ui_state);
         }

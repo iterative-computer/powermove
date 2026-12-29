@@ -67,6 +67,8 @@ fn role(node: &Node) -> Role {
             Some("group") => Role::Group,
             // A live status: the host also posts its label as an announcement.
             Some("status") => Role::Status,
+            // One the panel draws itself (a canvas), moved with the arrow keys.
+            Some("slider") => Role::Slider,
             _ => match node.r#type.as_str() {
                 "text" => Role::Label,
                 "input" => Role::TextInput,
@@ -96,6 +98,19 @@ fn project(surface: &Surface, source: &Node, layout: &Layout) -> accesskit::Node
     }
     if source.props.get("aria-modal").and_then(Value::as_bool) == Some(true) {
         node.set_modal();
+    }
+    if Component::of(source).is_none() && node.role() == Role::Slider {
+        let number = |key: &str| source.props.get(key).and_then(Value::as_f64);
+        if let Some(now) = number("aria-valuenow") {
+            node.set_numeric_value(now);
+            node.set_value(spoken_number(now));
+        }
+        if let Some(min) = number("aria-valuemin") {
+            node.set_min_numeric_value(min);
+        }
+        if let Some(max) = number("aria-valuemax") {
+            node.set_max_numeric_value(max);
+        }
     }
     match Component::of(source) {
         Some(Component::PopUpButton) => node.set_has_popup(HasPopup::Menu),

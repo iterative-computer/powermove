@@ -24,6 +24,7 @@ const STOCK: &[(&str, &str)] = &[
     ),
     ("reels", include_str!("../skills/reels/SKILL.md")),
     ("clips", include_str!("../skills/clips/SKILL.md")),
+    ("montage", include_str!("../skills/montage/SKILL.md")),
     (
         "add-captions",
         include_str!("../skills/add-captions/SKILL.md"),
@@ -365,6 +366,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn editor_guidance_uses_targeted_edits() {
+        let guide = find_in(None, "customize-editor").unwrap();
+        for text in [crate::AGENT_INSTRUCTIONS, crate::AGENT_CALLS, guide.text.as_str()] {
+            assert!(text.contains("targeted"));
+            for example in ["after-effects", "davinci-resolve", "flat-square", "applyPreset", "setPreset", "controls.preset"] {
+                assert!(!text.contains(example), "editor guidance suggests {example}");
+            }
+        }
+    }
+
     /// Lean guides (w254): what good looks like, the calls that get there and
     /// how to check. A skill and a clip read must fit one 16 KB return.
     #[test]
@@ -372,14 +384,16 @@ mod tests {
         for skill in library_in(None) {
             let most = match skill.name.as_str() {
                 "dialogue-pass" => 5 * 1024,
-                "reels" => 4 * 1024,
+                "reels" | "montage" => 4 * 1024,
                 // Behaviour per editor (keys, timeline, pages, workflows)
                 // and its checks, not only a look.
                 "mash-editors" => 10 * 1024,
                 // Every route to an interface change, once in every prompt.
                 "customize-editor" => 5 * 1024,
                 // Timing, look and the calls; and every kind of extension.
-                "motion" | "build-extensions" => 4608,
+                "motion" => 4608,
+                // Effects, panels and whole-window interfaces.
+                "build-extensions" => 5632,
                 _ => 2560,
             };
             assert!(

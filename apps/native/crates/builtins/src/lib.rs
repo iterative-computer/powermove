@@ -489,6 +489,8 @@ struct Broker {
     /// The window's `timeline.chrome` contributions (`chrome.rs`): shown over
     /// the stored workspace, never written into it.
     chrome: Arc<chrome::Contributions>,
+    /// Where the window's playhead is now, read by every extension's panel.
+    playhead: models::Playhead,
     /// The app's effect clipboard, given to each panel's inspector model.
     effect_clipboard: Mutex<EffectClipboard>,
     presets: Mutex<presets::Library>,
@@ -1056,134 +1058,6 @@ impl Builtins {
             run_effect(effect)?;
         }
         link.touch();
-        Ok(effect.is_some())
-    }
-    /// Onboarding's editor mash (`firstRunInterfaceMash`): a new thread in
-    /// this window's Agent panel, with Project access, on `provider` and
-    /// `model` (the provider's default when the model is empty or this
-    /// install does not list it), asking for `prompt`. Sent at once when the
-    /// provider is signed in; otherwise the request waits in the composer,
-    /// where the panel shows how to connect. Answers whether it was sent.
-    /// Call it off the main thread.
-    pub fn send_agent_request(
-        &self,
-        prompt: &str,
-        provider: &str,
-        model: &str,
-        effort: &str,
-    ) -> std::result::Result<bool, String> {
-        use pm_agents::Provider;
-        let closed = || "Open the Agent panel to send the request.".to_owned();
-        let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
-        let provider = match provider {
-            "chatgpt" => Provider::Chatgpt,
-            "claude" => Provider::Claude,
-            "compatible" => Provider::Compatible,
-            _ => Provider::Aero,
-        };
-        let (agent, link) = {
-            let backend = self.backend("agent").map_err(|_| closed())?;
-            let backend = backend.shared();
-            let agent = backend.native.agent.clone().ok_or_else(closed)?;
-            (agent, backend.native.agent_link.clone())
-        };
-        // A window that just opened is still reading its sign-ins: wait for
-        // the answer (off the main thread), so a signed-in agent gets the
-        // request instead of a draft left waiting in its composer.
-        // (Before the accounts load, it reads as signed out too: only a
-        // connection ends the wait early.)
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-        while !link.available(provider) && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-        }
-        let run_effect = |effect: &pm_panel_agentpanel::model::Effect| {
-            agent_host::run_effect(
-                &agent,
-                &link,
-                &self.broker.kernel,
-                self.broker.application,
-                effect,
-            )
-        };
-        let now = agent_host::now_ms();
-        let thread = {
-            let mut state = agent.shared();
-            state
-                .panel
-                .new_thread(&pm_kernel::new_id("agent-thread"), now)
-                .map_err(failed)?
-        };
-        let access = agent
-            .shared()
-            .panel
-            .set_access(&thread, "project")
-            .map_err(failed)?;
-        if let Some(effect) = access {
-            run_effect(&effect)?;
-        }
-        let effect = {
-            let mut state = agent.shared();
-            let catalog = link.catalog(provider);
-            // The model asked for, else the provider's own default.
-            if state
-                .panel
-                .set_provider(&thread, provider, model.to_owned(), catalog.clone())
-                .is_err()
-            {
-                let _ = state
-                    .panel
-                    .set_provider(&thread, provider, String::new(), catalog);
-            }
-            // The reasoning level picked in onboarding's composer, when
-            // the model takes it (else the model's own default stays).
-            if !effort.is_empty() {
-                let model = state.panel.session(&thread).ok().map(|s| s.settings.model.clone());
-                if let Some(model) = model {
-                    let _ = state.panel.set_model(&thread, model, effort.to_owned());
-                }
-            }
-            let effect = if link.available(provider)
-                && agent_host::admit_send(&state, &thread).is_ok()
-            {
-                Some(
-                    state
-                        .panel
-                        .send_message(
-                            &thread,
-                            prompt,
-                            &[],
-                            &pm_kernel::new_id("run"),
-                            &pm_kernel::new_id("request"),
-                            now,
-                        )
-                        .map_err(failed)?,
-                )
-            } else {
-                state
-                    .panel
-                    .set_draft_text(&thread, prompt, now)
-                    .map_err(failed)?;
-                None
-            };
-            state
-                .panel
-                .save(
-                    &mut models::KernelStore::new(
-                        self.broker.kernel.clone(),
-                        self.broker.application,
-                    ),
-                    now,
-                )
-                .map_err(failed)?;
-            effect
-        };
-        if let Some(effect) = &effect {
-            run_effect(effect)?;
-        }
-        link.touch();
-        // Onboarding watches this thread work while its steps go on.
-        *INTERFACE_FEED.lock().unwrap_or_else(|p| p.into_inner()) = Some((agent.clone(), thread.clone()));
         Ok(effect.is_some())
     }
     /// A panel's button asks the Agent (`agent.ask`): a new thread in this
@@ -2014,6 +1888,7 @@ impl Builtins {
             presets: Default::default(),
             painters: Default::default(),
             chrome: Default::default(),
+            playhead: Default::default(),
             closing: Default::default(),
         });
         let pool = RuntimePool::new(
@@ -2297,6 +2172,10 @@ impl Builtins {
     ) {
         self.broker.agent.set_environment(environment, open);
     }
+    /// The Agent's list reads the other projects' threads again.
+    pub fn refresh_agent_threads(&self) {
+        self.broker.agent.look_elsewhere();
+    }
     /// Settings › Providers' accounts (the app's key sheet saves through them).
     pub fn agent_accounts(&self) -> Option<std::sync::Arc<pm_agents::account::Accounts>> {
         self.broker.agent.accounts()
@@ -2382,9 +2261,9 @@ impl Builtins {
                 self.pool
                     .confined_realm(id, &store_helper_executable(), confinement)
             }
-            None => self
-                .pool
-                .shared_builtin_panel_realm(id, self.broker.wake.clone()),
+            // Its own isolate: a script that loops or fills its memory stops
+            // this extension, not the app's own panels.
+            None => self.pool.realm(RealmKind::V4Extension(id.into())),
         }
         .inspect_err(|_| {
             self.broker.extensions.shared().remove(id);
@@ -2576,6 +2455,13 @@ impl Builtins {
     /// `layout`, `tool`, `command`, `exportStart`, `exportComplete`) only to
     /// extension realms currently subscribed to `name`.
     pub fn emit_event(&self, name: &str, payload: &Value) {
+        let moves = matches!(name, "time" | "playback");
+        // `host.query("project")` and `host.values` asked from the event's
+        // handler answer for its time, and so does a panel that loads later:
+        // paused, no other event would tell it.
+        if moves {
+            self.broker.move_playhead(payload);
+        }
         let targets: Vec<String> = {
             let subs = self.broker.event_subs.shared();
             subs.iter()
@@ -2589,7 +2475,7 @@ impl Builtins {
         let script = format!("__pmBuiltin.emitEvent({},{})", json!(name), payload);
         for panel in targets {
             if let Ok(realm) = self.realm_of(&panel) {
-                let _ = if matches!(name, "time" | "playback") {
+                let _ = if moves {
                     realm.eval_latest(StateChannel::Control { panel: format!("{panel}@ev:{name}"), target: 0 }, script.clone())
                 } else {
                     realm.eval_discrete(script.clone())
@@ -2792,6 +2678,7 @@ impl Builtins {
             let map = Arc::make_mut(&mut *facts);
             map["time"] = json!(time);
             map["playing"] = json!(playing);
+            self.broker.move_playhead(&facts);
             facts.clone()
         };
         let backend = entry.shared().backend.clone();
@@ -2908,6 +2795,7 @@ impl Builtins {
     pub fn update_facts(&self, facts: Value) {
         let facts = Arc::new(facts);
         *self.broker.facts.shared() = facts.clone();
+        self.broker.move_playhead(&facts);
         let mut extension = None;
         for entry in self.broker.all_entries() {
             let backend = entry.shared().backend.clone();
@@ -3787,6 +3675,11 @@ impl Broker {
     }
 }
 impl Broker {
+    /// The playhead is at `at`'s `time` (and `playing`) from now on.
+    fn move_playhead(&self, at: &Value) {
+        let Some(time) = at["time"].as_f64() else { return };
+        *self.playhead.shared() = Some((time, at["playing"].as_bool().unwrap_or(false)));
+    }
     /// Hands a panel's native platform requests to the host and wakes it.
     fn forward_platform(&self, backend: &mut Backend, panel: &str, generation: u64) {
         let requests = std::mem::take(&mut backend.native.platform);
@@ -3909,6 +3802,7 @@ impl EngineProxy for Broker {
             backend_value.native.agent_link = self.agent.clone();
             backend_value.native.timeline_view = self.timeline_view.clone();
             backend_value.native.timeline_chrome = self.chrome.clone();
+            backend_value.native.playhead = self.playhead.clone();
             backend_value.native.timeline_outline = self.timeline_outline.clone();
             if let Some(model) = backend_value.model.as_mut() {
                 model.clipboard = self.effect_clipboard.shared().clone();

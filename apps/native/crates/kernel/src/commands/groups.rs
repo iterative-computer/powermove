@@ -27,12 +27,13 @@ impl LayerHost for GroupHost {
 
     fn group_object_bounds(
         &self,
-        source: &Node,
+        object: &Node,
         assets: Option<&Node>,
         local_time: f64,
     ) -> Option<([f64; 3], [f64; 3])> {
-        use pm_scene3d::geometry::{AssetGeometry, RetainedAssets, local_bounds};
+        use pm_scene3d::geometry::{AssetGeometry, RetainedAssets, object_bounds};
 
+        let source = object.get("source")?;
         let bounds = if let Some(id) = source.get("assetId").and_then(crate::model::str_of) {
             let record = assets?.get(id)?;
             let fields = pm_scene3d::node_fields(record, &["kind", "native3dBounds"]);
@@ -43,9 +44,11 @@ impl LayerHost for GroupHost {
             if source.get("nature").is_some() {
                 return Some(([0.; 3], [0.; 3]));
             }
-            let source = pm_scene3d::from_model(&source.to_value()).ok()?;
-            local_bounds(
-                &source,
+            // A model written as code is as large as its controls make it.
+            let fields = pm_scene3d::node_fields(object, &["source", "code"]);
+            let object = pm_scene3d::from_model(&Value::Object(fields)).ok()?;
+            object_bounds(
+                &object,
                 &RetainedAssets,
                 &serde_json::Value::Null,
                 local_time,

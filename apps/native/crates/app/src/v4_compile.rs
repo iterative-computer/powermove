@@ -359,6 +359,10 @@ pub struct NodeView {
     pub title: Option<SharedString>,
     pub row_count: Option<usize>,
     pub native: Option<SharedString>,
+    /// `<canvas surface="viewer.picture">`: the live picture's slot.
+    pub picture: Option<crate::picture_slot::Look>,
+    /// `<canvas surface="panel.slot">`: a panel of the editor, drawn here.
+    pub slot: Option<crate::panel_slot::Slot>,
     /// `<canvas ops>`: what an extension draws in it (`v4_draw`).
     pub draw: Option<std::sync::Arc<[crate::v4_draw::Op]>>,
     pub kit: Kit,
@@ -619,8 +623,15 @@ pub struct Prepared {
     pub presences: Vec<(Id, bool)>,
     /// The clock button and its containing transport group.
     pub timeline_time: Option<(Id, Id)>,
+    /// The controls of the timeline's head: the native level meter beside
+    /// them stays clear of where they are drawn.
+    pub head_controls: Vec<Id>,
     /// The Agent transcript's quotable text (no other panel has any).
     pub quotes: crate::v4_quote::Sources,
+    /// A `<Viewer>` is in it: the live picture's slot.
+    pub holds_picture: bool,
+    /// The panels it places (`<Panel>`): each once, where it first stands.
+    pub slots: Vec<(Id, crate::panel_slot::Slot)>,
 }
 impl NumberFacts {
     /// The shipped field's reading: the declared precision, else two places
@@ -763,6 +774,18 @@ impl Prepared {
         if let Some((time, transport)) = timeline_time {
             anchors.extend([time, transport]);
         }
+        let head_controls: Vec<Id> = match semantics.get("timeline:head").filter(|_| spec.timeline_outline) {
+            Some(&head) => nodes
+                .iter()
+                .filter(|(_, view)| view.events.click || view.control_role)
+                .filter(|(_, view)| {
+                    std::iter::successors(view.parent, |id| nodes.get(id)?.parent).any(|id| id == head)
+                })
+                .map(|(&id, _)| id)
+                .collect(),
+            None => Vec::new(),
+        };
+        anchors.extend(&head_controls);
         let header = header(&surface);
         let quotes = if spec.agent_surface {
             crate::v4_quote::Sources::of(&surface, &nodes)
@@ -770,6 +793,13 @@ impl Prepared {
             Default::default()
         };
         Self {
+            holds_picture: nodes.values().any(|node| node.picture.is_some()),
+            slots: nodes.values().fold(vec![], |mut slots: Vec<(Id, crate::panel_slot::Slot)>, node| {
+                if let Some(slot) = &node.slot && !slots.iter().any(|(_, other)| other.panel == slot.panel) {
+                    slots.push((node.id, slot.clone()));
+                }
+                slots
+            }),
             panel: spec,
             quotes,
             presences,
@@ -780,6 +810,7 @@ impl Prepared {
             has_keydown,
             anchors,
             timeline_time,
+            head_controls,
         }
     }
     pub fn node(&self, id: Id) -> Option<&NodeView> {
@@ -1871,6 +1902,13 @@ fn compile(
             .then(|| node.props.get("surface").and_then(Value::as_str))
             .flatten()
             .map(|s| s.to_owned().into()),
+        picture: (node.r#type == "canvas"
+            && node.props.get("surface").and_then(Value::as_str) == Some(crate::picture_slot::SURFACE))
+            .then(|| crate::picture_slot::Look::read(meta)),
+        slot: (node.r#type == "canvas"
+            && node.props.get("surface").and_then(Value::as_str) == Some(crate::panel_slot::SURFACE))
+            .then(|| crate::panel_slot::Slot::read(meta))
+            .flatten(),
         draw: (node.r#type == "canvas")
             .then(|| crate::v4_draw::parse(node.props.get("ops"), &|v| table.color(v)))
             .flatten(),

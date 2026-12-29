@@ -552,19 +552,9 @@ fn draw(
             draws_studio,
         );
         if *document != Some(state) {
-            let busy = |e: &str| e.contains("compiler-busy");
-            let failures = renderer
+            renderer
                 .set_document_effects(&scene.doc, &job.resources.definitions)
-                .map_err(|e| {
-                    if busy(&e) {
-                        anyhow::Error::new(crate::render::CompilerBusy)
-                    } else {
-                        anyhow::Error::msg(e)
-                    }
-                })?;
-            if failures.iter().any(|failure| busy(&failure.message)) {
-                return Err(anyhow::Error::new(crate::render::CompilerBusy));
-            }
+                .map_err(anyhow::Error::msg)?;
             #[cfg(feature = "kernel")]
             if draws_studio {
                 crate::studio::attach(renderer, scene.doc.clone(), scene.media.as_ref());

@@ -74,9 +74,10 @@ pub const HOST_ONLY: &str = "HostOnly";
 pub trait LayerHost {
     /// Local object bounds for group placement when the host has measurements
     /// without a loaded scene. Otherwise use the scene's posed geometry.
+    /// `object` is the stored object: its source, and the controls of its code.
     fn group_object_bounds(
         &self,
-        _source: &Node,
+        _object: &Node,
         _assets: Option<&Node>,
         _local_time: f64,
     ) -> Option<([f64; 3], [f64; 3])> {

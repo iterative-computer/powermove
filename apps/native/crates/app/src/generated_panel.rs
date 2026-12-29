@@ -2293,7 +2293,30 @@ impl AgentBuild {
                 .is_none_or(pm_agents::launch::grants::run_live)
     }
 }
+/// What to say when the slot of `build` closes before its panel was ready:
+/// it formed on screen, so it doesn't go without a word. None when the panel
+/// itself is there (published, only never handed over to its slot).
+fn unfinished(build: &AgentBuild, panels: &[(String, String)]) -> Option<String> {
+    let there = build.target.is_some() || panels.iter().any(|(_, title)| *title == build.title);
+    (!there).then(|| {
+        format!("The agent stopped before finishing “{}”, so its panel was closed.", build.title)
+    })
+}
 impl Controller {
+    /// An agent's panel slot closing unfinished: cancelled, failed, or its
+    /// run ended.
+    pub(crate) fn close_unfinished_build(&mut self, id: &str, cx: &mut Context<Self>) {
+        let said = self
+            .agent_panel_builds
+            .get(id)
+            .and_then(|build| unfinished(build, &self.extensions.contributed));
+        self.forget_agent_build(id);
+        if let Some(message) = said {
+            crate::v4_native::announce(&self.host.borrow().window, &message);
+            self.action_toast =
+                Some(cx.new(|cx| crate::action_toast::ToastView::notice(None, message, cx)));
+        }
+    }
     pub(crate) fn forget_agent_build(&mut self, id: &str) {
         if let Some(build) = self.agent_panel_builds.remove(id) {
             if let Some(target) = build.target {
@@ -2316,7 +2339,7 @@ pub(crate) fn sweep_agent_builds(v: &mut Controller, cx: &mut Context<Controller
                 cx.notify();
             });
         }
-        v.forget_agent_build(&id);
+        v.close_unfinished_build(&id, cx);
         cx.notify();
     }
     let running = !v.agent_panel_builds.is_empty();
@@ -2339,6 +2362,26 @@ mod slot_regression_tests {
         assert!(!slot_authorized(Some("a"), Some("b"), true));
         assert!(!slot_authorized(Some("a"), Some("a"), false));
         assert!(!slot_authorized(None, None, true));
+    }
+    #[::core::prelude::v1::test]
+    fn a_panel_closed_before_it_was_ready_is_named_to_the_person() {
+        let mut build = AgentBuild {
+            title: "Shot List".into(),
+            planned: vec![],
+            target: None,
+            finishing: false,
+            owner: None,
+            agent_run: None,
+            snapshot: None,
+            snapshot_key: None,
+        };
+        let other = [("notes".to_owned(), "Notes".to_owned())];
+        let said = unfinished(&build, &other).unwrap();
+        assert_eq!(said, "The agent stopped before finishing “Shot List”, so its panel was closed.");
+        // Published but never handed over: its panel is there.
+        assert_eq!(unfinished(&build, &[("shots".into(), "Shot List".into())]), None);
+        build.target = Some("shots".into());
+        assert_eq!(unfinished(&build, &other), None);
     }
     #[::core::prelude::v1::test]
     fn p3_hidden_builds_expire_without_rendering_panel_body() {

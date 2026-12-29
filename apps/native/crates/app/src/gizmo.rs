@@ -144,6 +144,8 @@ pub struct ViewPlacement {
     /// Looking through a 3D composition's Free View: the image covers the
     /// whole viewer body, centred, whatever the zoom and pan (3d-studio.md §4).
     pub fill: Cell<bool>,
+    /// A custom panel's `<Viewer fit="cover">` has the picture: it fills too.
+    pub cover: bool,
     local: bool,
 }
 impl Default for ViewPlacement {
@@ -155,6 +157,7 @@ impl Default for ViewPlacement {
             stage: [640., 360.],
             margin: 0.,
             fill: Cell::new(false),
+            cover: false,
             local: false,
         }
     }
@@ -334,6 +337,25 @@ pub trait Host: 'static {
     /// The composition's frame at `time` as the viewer shows it, read off
     /// the main thread; `None` while the viewer has not settled on it.
     fn still(&self, _time: f64, _: &App) -> Option<Still> {
+        None
+    }
+    /// The window as it is now, toolbar and all.
+    fn window_still(&self, _: &App) -> Option<Still> {
+        None
+    }
+    /// What of the interface `area` (window points) is on, and the area a
+    /// comment there marks: for a click, the control under it. `native` is
+    /// a control of AppKit's own there, by its name and bounds.
+    fn place_at(
+        &self,
+        _area: [f64; 4],
+        _native: Option<(String, [f64; 4])>,
+        _: &App,
+    ) -> Option<(pm_kernel::CommentPlace, [f64; 4])> {
+        None
+    }
+    /// Where that place is now, in window points; `None` off screen.
+    fn placed(&self, _: &pm_kernel::CommentPlace, _: &App) -> Option<[f64; 4]> {
         None
     }
     /// Where the files of comment `id` are kept.
@@ -1705,24 +1727,14 @@ impl GizmoSurface {
                     geometry: std::sync::Mutex::new(FrameGeometry::new(local_mirror)),
                 }
             });
-            let mut scene = frame.scene.clone();
+            let scene = frame.scene.clone();
             let mut poses = {
                 let mut geometry = frame.geometry.lock().unwrap_or_else(|error| error.into_inner());
                 read_poses(&p, time, root, &frame.layers, &mut geometry)
             };
             poses.retain(|pose| {
-                // Depth boxes are selection-specific. Only copy the
-                // base scene when a selected layer adds one.
-                let extruded = is_extruded(&p, &pose.id);
-                if extruded
-                    && let Some(sc) = scene.as_mut()
-                    && let Some(item) = extruded_item(&p, pose, time, sc.width, sc.height)
-                {
-                    Arc::make_mut(sc).items.push(item);
-                }
                 // Studio objects and extrusions have 3D handles.
-                !extruded
-                    && !is_studio(&p, &pose.id)
+                !is_studio(&p, &pose.id)
                     && !scene
                         .as_ref()
                         .is_some_and(|s| s.items.iter().any(|i| i.id == pose.id && !i.is_plane))
@@ -2518,7 +2530,7 @@ impl GizmoSurface {
                 _ => None,
             },
             Tool::Select if event.click_count == 2 => {
-                if !self.studio_pick(press, frame, true, cx) {
+                if !self.studio_pick(press, frame, Some(window.window_handle()), cx) {
                     self.double_click(press, window, cx);
                 }
                 None
@@ -2539,7 +2551,7 @@ impl GizmoSurface {
                             ..press
                         }),
                     ))
-                } else if self.studio_pick(press, frame, false, cx) || inside_selection {
+                } else if self.studio_pick(press, frame, None, cx) || inside_selection {
                     None
                 } else {
                     self.picking = Some(event.position);
@@ -3230,7 +3242,7 @@ impl GizmoSurface {
             // overlapping model take it just as it would outside the box.
             if self.studio.active()
                 && let Some(frame) = self.host.frame(self.bounds, cx)
-                && self.studio_pick(press, frame, false, cx)
+                && self.studio_pick(press, frame, None, cx)
             {
                 return;
             }
@@ -3620,6 +3632,10 @@ impl GizmoSurface {
             && !self.effect_read.in_flight()
             && !self.pen_read.in_flight()
             && self.completed_read == self.reread.ticket()
+    }
+    #[cfg(test)]
+    pub fn set_measured_scene(&mut self, scene: Scene) {
+        self.studio.scene = Some(Arc::new(scene));
     }
     #[cfg(test)]
     pub fn idle(&self) -> bool {
@@ -4885,107 +4901,6 @@ impl Render for GizmoSurface {
 }
 
 /// A Studio 3D layer (model, light, camera) by its definition.
-/// An extruded layer as a 3D item: the engine maps composition pixels into
-/// the scene with `u = 6 / height` units per pixel, x centred, y up, z out
-/// of the screen (`studio/extrusion.rs`); its depth runs back from its z.
-fn extruded_item(
-    p: &pm_kernel::Published,
-    pose: &Pose,
-    time: f64,
-    width: f64,
-    height: f64,
-) -> Option<pm_panel_studio3d::viewport::Item> {
-    let mut mirror = QueryMirror::new(p);
-    let mut q = |k: &str, d: f64| {
-        mirror
-            .queries()
-            .evaluate(None, &pose.id, k, time)
-            .ok()
-            .and_then(|v| v.as_f64())
-            .unwrap_or(d)
-    };
-    let position = [q("position.x", 0.), q("position.y", 0.), q("position.z", 0.)];
-    let rotation = [q("rotation.x", 0.), q("rotation.y", 0.), q("rotation", 0.)];
-    let scale = [q("scale.x", 100.), q("scale.y", 100.), q("scale.z", 100.)];
-    let depth = q("geo.depth", 0.).max(0.);
-    let u = 6. / height.max(1.);
-    let to_scene = |x: f64, y: f64, z: f64| [x * u - width * u / 2., 3. - y * u, -z * u];
-    let world3d = mirror.queries().world_3d(None, &pose.id, time, false).ok();
-    let [x0, y0, x1, y1] = pose.bounds;
-    let mut lo = [f64::MAX; 3];
-    let mut hi = [f64::MIN; 3];
-    let box_corners = world3d.map(|m| {
-        let mut corners = [[0.; 3]; 8];
-        for (n, slot) in corners.iter_mut().enumerate() {
-            let lx = if n & 1 == 0 { x0 } else { x1 };
-            let ly = if n & 2 == 0 { y0 } else { y1 };
-            let lz = if n & 4 == 0 { 0. } else { depth };
-            let wx = m[0] * lx + m[4] * ly + m[8] * lz + m[12];
-            let wy = m[1] * lx + m[5] * ly + m[9] * lz + m[13];
-            let wz = m[2] * lx + m[6] * ly + m[10] * lz + m[14];
-            let s = to_scene(wx, wy, wz);
-            *slot = s;
-            for a in 0..3 {
-                lo[a] = lo[a].min(s[a]);
-                hi[a] = hi[a].max(s[a]);
-            }
-        }
-        corners
-    });
-    if box_corners.is_none() {
-        for c in pose.corners {
-            for z in [position[2], position[2] + depth] {
-                let s = to_scene(c[0], c[1], z);
-                for a in 0..3 {
-                    lo[a] = lo[a].min(s[a]);
-                    hi[a] = hi[a].max(s[a]);
-                }
-            }
-        }
-    }
-    let name = p
-        .snapshot
-        .root()
-        .and_then(|root| {
-            let at = pm_kernel::model::find_layer(root, &pose.id)?;
-            let l = pm_kernel::model::layer_at(root, &at)?.to_value();
-            l.get("name").and_then(pm_model::Value::as_str).map(str::to_owned)
-        })
-        .unwrap_or_default();
-    const IDENTITY: [f64; 16] = [
-        1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
-    ];
-    Some(pm_panel_studio3d::viewport::Item {
-        id: pose.id.clone(),
-        role: pm_scene3d::schema::Role::Object,
-        is_null: false,
-        is_plane: false,
-        name,
-        locked: pose.locked,
-        world: IDENTITY,
-        parent_world: IDENTITY,
-        bounds: pm_scene3d::navigation::Bounds { min: lo, max: hi },
-        box_corners,
-        pivot: to_scene(position[0], position[1], position[2]),
-        target: None,
-        aim: None,
-        light: None,
-        shape: [0.; 3],
-        position,
-        rotation,
-        scale,
-        pixels: Some(u),
-    })
-}
-/// A text or shape layer the 3D renderer draws with depth.
-pub(crate) fn is_extruded(p: &pm_kernel::Published, id: &str) -> bool {
-    p.snapshot.root().is_some_and(|root| {
-        pm_kernel::model::find_layer(root, id)
-            .and_then(|at| pm_kernel::model::layer_at(root, &at))
-            .map(|l| pm_scene3d::from_model(&l.to_value()).unwrap_or_default())
-            .is_some_and(|l| pm_scene3d::extrusion::enabled(&l))
-    })
-}
 pub(crate) fn is_studio(p: &pm_kernel::Published, id: &str) -> bool {
     p.snapshot.root().is_some_and(|root| {
         let Some(at) = pm_kernel::model::find_layer(root, id) else {

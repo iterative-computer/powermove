@@ -1844,7 +1844,6 @@ mod instruction_tests {
             "Reuse or adapt",
             "create_project",
             "with frames",
-            "score the first render against the reference",
             "If Powermove's renderer is out of reach",
             "stand-in renderer",
         ] {

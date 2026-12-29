@@ -72,9 +72,28 @@ pub enum Feature {
     /// fallback runner (`crate::shader_layers::fallback`), so it is not
     /// headless-renderable.
     ShaderFallback(String),
+    /// A program whose compiler failed this time (it crashed or ran out of
+    /// time), which says nothing about the program: the sentence naming it.
+    /// A render job stops on it instead of leaving the program out.
+    ShaderUnbuilt(String),
     /// Text content this renderer does not draw (color vector glyphs, no
     /// configured fonts).
     Text(String),
+}
+
+impl Feature {
+    /// Why `what` isn't drawn natively, from its program's `failure`.
+    pub(crate) fn of_failure(what: &str, failure: &pm_glsl::Failure) -> Feature {
+        if failure.stage.retryable() {
+            Feature::ShaderUnbuilt(format!(
+                "the shader of {what} could not be compiled this time ({}: {})",
+                failure.stage.name(),
+                failure.message.lines().next().unwrap_or_default()
+            ))
+        } else {
+            Feature::ShaderFallback(what.to_owned())
+        }
+    }
 }
 
 impl Unsupported {
@@ -113,7 +132,9 @@ impl fmt::Display for Feature {
             Feature::Media(m) => write!(f, "media: {m}"),
             Feature::Request(r) => write!(f, "request: {r}"),
             Feature::Definition(d) => write!(f, "no definition for {d}"),
-            Feature::EffectAsset(sentence) => f.write_str(sentence),
+            Feature::EffectAsset(sentence) | Feature::ShaderUnbuilt(sentence) => {
+                f.write_str(sentence)
+            }
             Feature::ShaderFallback(d) => write!(f, "{d} needs the GLSL fallback runner"),
             Feature::Text(t) => write!(f, "text: {t}"),
         }

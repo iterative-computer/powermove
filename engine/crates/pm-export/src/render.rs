@@ -1563,16 +1563,11 @@ enum Rendered {
 
 fn check_frame_failures(
     failures: &mut Vec<pm_render::LayerFailure>,
-    isolated: bool,
     offline: &[OfflineClip],
     document: &Document,
     timeline: &Timeline,
     n: u64,
 ) -> Result<(), JobError> {
-    // A renderer that leaves failing layers out drew the rest.
-    if isolated {
-        failures.clear();
-    }
     // Offline clips render absent (their names go in the report).
     failures.retain(|failure| {
         let asset = failure
@@ -1662,7 +1657,6 @@ fn export_frames<S: Sink + Send>(
 where
     S::Output: Send,
 {
-    let isolated = renderer.isolates_layers();
     let ExportPlan {
         spec,
         timeline,
@@ -2128,7 +2122,6 @@ where
                         )?;
                         check_frame_failures(
                             &mut read.failures,
-                            isolated,
                             &offline,
                             &document,
                             &timeline,
@@ -2194,7 +2187,6 @@ where
                     };
                     if let Err(e) = check_frame_failures(
                         &mut rendered.failures,
-                        isolated,
                         &offline,
                         &document,
                         &timeline,
@@ -2324,7 +2316,6 @@ where
                 let mut f = read?;
                 check_frame_failures(
                     &mut f.failures,
-                    isolated,
                     &offline,
                     &document,
                     &timeline,

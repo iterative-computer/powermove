@@ -30,6 +30,22 @@ fn main() {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
         println!("cargo:rustc-link-lib=c++");
+        for framework in ["MetalPerformanceShaders", "MetalPerformanceShadersGraph"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rerun-if-changed=native/denoise.mm");
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let object = out.join("denoise.o");
+        let built = std::process::Command::new("xcrun")
+            .args(["clang++", "-std=c++17", "-fobjc-arc", "-mmacosx-version-min=13.0", "-O2", "-c", "native/denoise.mm", "-o"])
+            .arg(&object)
+            .status()
+            .unwrap();
+        assert!(built.success(), "denoiser bridge compile failed");
+        let library = out.join("libstudio_denoise.a");
+        assert!(std::process::Command::new("ar").arg("rcs").arg(&library).arg(&object).status().unwrap().success());
+        println!("cargo:rustc-link-search=native={}", out.display());
+        println!("cargo:rustc-link-lib=static=studio_denoise");
     }
     let dir = std::env::var("OIDN_DIR").unwrap_or_else(|_| "/opt/homebrew/opt/open-image-denoise".into());
     println!("cargo:rustc-link-search=native={dir}/lib");

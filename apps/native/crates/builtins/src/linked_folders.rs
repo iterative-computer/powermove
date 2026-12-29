@@ -10,6 +10,8 @@
 //! While the project is open the folders are watched (FSEvents, [`watch`])
 //! and synced one way, Finder → Powermove ([`plan`] + [`Builtins::sync_linked`]):
 //! - a new file becomes an asset in the folder mirroring its directory;
+//! - a file saved again (`sourceFile.mtime`, its length) is read again, so
+//!   layers show what is on disk now;
 //! - a deleted file keeps its asset, which shows as Missing; compositions
 //!   using it keep their layers;
 //! - a renamed or moved file (or folder) is followed by its identity
@@ -34,6 +36,22 @@ pub struct Stat {
     pub dev: u64,
     pub ino: u64,
     pub len: u64,
+    /// When it was last written, in milliseconds.
+    pub mtime: i64,
+}
+
+impl Stat {
+    /// An asset's `sourceFile`: the file it reads and the version it read.
+    fn record(&self) -> Value {
+        json!({"dev": self.dev, "ino": self.ino, "mtime": self.mtime})
+    }
+    /// Whether the file was written since `asset` read it. An asset that
+    /// kept no time can't tell.
+    fn newer_than(&self, asset: &Value) -> bool {
+        asset["sourceFile"]["mtime"].as_i64().is_some_and(|read| {
+            read != self.mtime || asset["size"].as_f64().is_some_and(|n| n as u64 != self.len)
+        })
+    }
 }
 
 fn stat(metadata: &std::fs::Metadata) -> Stat {
@@ -42,6 +60,7 @@ fn stat(metadata: &std::fs::Metadata) -> Stat {
         dev: metadata.dev(),
         ino: metadata.ino(),
         len: metadata.len(),
+        mtime: metadata.mtime() * 1000 + metadata.mtime_nsec() / 1_000_000,
     }
 }
 
@@ -222,6 +241,8 @@ pub struct Plan {
     /// Assets whose file was renamed or moved: (asset, new path, identity,
     /// new folder when it followed the file, new name when it followed the file).
     pub moved_assets: Vec<(String, PathBuf, Stat, Option<String>, Option<String>)>,
+    /// Assets whose file was saved again since they read it.
+    pub changed_assets: Vec<(String, PathBuf, Stat)>,
     /// Assets whose file is gone: they stay, and show as Missing.
     pub missing: Vec<String>,
 }
@@ -233,6 +254,7 @@ impl Plan {
             && self.removed_folders.is_empty()
             && self.new_files.is_empty()
             && self.moved_assets.is_empty()
+            && self.changed_assets.is_empty()
     }
 }
 
@@ -325,8 +347,14 @@ pub fn plan(project: &Value, root: &str, tree: &Tree, next_id: &mut dyn FnMut() 
         }
     }
     // New directories, parents first (BTreeMap order puts a parent first).
+    // One with no media anywhere inside waits until it has some.
+    let holding: BTreeSet<&Path> = tree
+        .files
+        .keys()
+        .flat_map(|file| file.ancestors().skip(1).take_while(|p| *p != tree.root))
+        .collect();
     for (dir, s) in &tree.dirs {
-        if dir_folder.contains_key(dir) {
+        if dir_folder.contains_key(dir) || !holding.contains(dir.as_path()) {
             continue;
         }
         let parent = dir.parent().and_then(|p| dir_folder.get(p)).cloned();
@@ -354,6 +382,12 @@ pub fn plan(project: &Value, root: &str, tree: &Tree, next_id: &mut dyn FnMut() 
         if let Some(f) = &folder {
             *holds.entry(f.clone()).or_default() += 1;
         }
+        // An item that plays its own copy of a file never follows the file.
+        if a.get("originalVersion").is_some()
+            || project["nativeMediaVersions"]["owners"].get(id).is_some()
+        {
+            continue;
+        }
         let Some(path) = a["sourcePath"].as_str().map(PathBuf::from) else {
             continue;
         };
@@ -373,7 +407,9 @@ pub fn plan(project: &Value, root: &str, tree: &Tree, next_id: &mut dyn FnMut() 
             .get(&path)
             .filter(|s| (s.dev, s.ino) == identity || !identities.contains(&identity))
         {
-            if a["sourceFile"]["ino"].as_u64() != Some(s.ino)
+            if s.newer_than(a) {
+                plan.changed_assets.push((id.clone(), path.clone(), *s));
+            } else if a["sourceFile"]["ino"].as_u64() != Some(s.ino)
                 || a["sourceFile"]["dev"].as_u64() != Some(s.dev)
             {
                 plan.moved_assets
@@ -419,6 +455,9 @@ pub fn plan(project: &Value, root: &str, tree: &Tree, next_id: &mut dyn FnMut() 
                     && let Some(n) = holds.get_mut(f)
                 {
                     *n -= 1;
+                }
+                if s.newer_than(a) {
+                    plan.changed_assets.push((id.clone(), path.clone(), s));
                 }
                 plan.moved_assets
                     .push((id.clone(), path.clone(), s, follow, rename));
@@ -475,11 +514,36 @@ pub fn plan(project: &Value, root: &str, tree: &Tree, next_id: &mut dyn FnMut() 
 /// An asset record for a linked file: what the panel and layers read, the
 /// path it is read from in place, and its identity for following renames.
 pub fn asset_record(path: &Path, folder: &str, s: Stat) -> Result<Value, String> {
-    let mut asset = crate::media_import::probe(path)?;
+    // Its times address the file's presentation, as every new import's do.
+    let mut asset = crate::media_import::probe(path, pm_media::clip::ClipTiming::Presentation)?;
+    if matches!(asset["kind"].as_str(), Some("video" | "audio")) {
+        asset["timing"] = json!(pm_media::clip::ClipTiming::imported());
+    }
     crate::media_import::mark_new_video(&mut asset, pm_render::footage::detected_camera_log(path));
     asset["folder"] = json!(folder);
-    asset["sourceFile"] = json!({"dev": s.dev, "ino": s.ino});
+    asset["sourceFile"] = s.record();
     Ok(asset)
+}
+
+/// What `asset` reads from its file, read again now that the file was saved
+/// again. Its name, folder and the person's settings are not among them.
+fn reread(asset: &Value, path: &Path, s: Stat) -> Result<Vec<(&'static str, Value)>, String> {
+    let timing = crate::media_import::asset_timing(Some(asset));
+    let now = crate::media_import::probe(path, timing)?;
+    let mut fields = vec![("sourceFile", s.record())];
+    for key in [
+        "size", "dur", "w", "h", "channels", "sampleRate", "hasAudio", "audioDur",
+    ] {
+        if let Some(value) = now.get(key) {
+            fields.push((key, value.clone()));
+        }
+    }
+    // The same tracks keep which of them the person switched off.
+    let tracks = |a: &Value| a["audioStreams"].as_array().map_or(0, Vec::len);
+    if tracks(&now) != tracks(asset) {
+        fields.push(("audioStreams", now["audioStreams"].clone()));
+    }
+    Ok(fields)
 }
 
 /// What a sync did.
@@ -488,8 +552,11 @@ pub struct Synced {
     pub failed: Vec<(String, String)>,
     pub added: usize,
     pub moved: usize,
+    pub changed: usize,
     pub missing: usize,
     pub folders: usize,
+    /// The new files' assets.
+    pub assets: Vec<String>,
 }
 
 const ATTEMPTS: usize = 40;
@@ -500,6 +567,95 @@ fn path_of(parts: &[&str]) -> Vec<pm_model::PathPart> {
         .iter()
         .map(|p| pm_model::PathPart::Key((*p).into()))
         .collect()
+}
+
+/// One member of the project to write (`None`: to remove).
+type Write = (Vec<String>, Option<Value>);
+/// Reads a new file as an asset ([`asset_record`]).
+type Reader<'a> = dyn FnMut(&Path, &str, Stat) -> Result<Value, String> + 'a;
+
+/// What `plan` writes in the project, reading the new and the changed files.
+fn writes(
+    project: &Value,
+    plan: &Plan,
+    tree: &Tree,
+    cancel: &AtomicBool,
+    read: &mut Reader,
+    done: &mut Synced,
+) -> Result<Vec<Write>, String> {
+    let mut out: Vec<Write> = vec![];
+    let mut set = |parts: &[&str], value: Value| {
+        out.push((parts.iter().map(|p| (*p).to_owned()).collect(), Some(value)));
+    };
+    for (id, name, parent, path, ino) in &plan.new_folders {
+        set(
+            &["assetFolders", id],
+            json!({"id": id, "name": name, "parent": parent,
+                "link": {"path": path.to_string_lossy(), "ino": ino, "dev": tree.dirs[path].dev}}),
+        );
+        done.folders += 1;
+    }
+    for (id, path, ino, parent, name) in &plan.moved_folders {
+        set(
+            &["assetFolders", id, "link"],
+            json!({"path": path.to_string_lossy(), "ino": ino, "dev": tree.dirs[path].dev}),
+        );
+        if let Some(parent) = parent {
+            set(&["assetFolders", id, "parent"], json!(parent));
+        }
+        if let Some(name) = name {
+            set(&["assetFolders", id, "name"], json!(name));
+        }
+        done.folders += 1;
+    }
+    for (id, path, s, folder, name) in &plan.moved_assets {
+        set(&["assets", id, "sourcePath"], json!(path.to_string_lossy()));
+        // One that was also saved again keeps the version it read until it
+        // is read again below.
+        if !plan.changed_assets.iter().any(|(changed, ..)| changed == id) {
+            set(&["assets", id, "sourceFile"], s.record());
+        }
+        if let Some(folder) = folder {
+            set(&["assets", id, "folder"], json!(folder));
+        }
+        if let Some(name) = name {
+            set(&["assets", id, "name"], json!(name));
+        }
+        done.moved += 1;
+    }
+    for (id, path, s) in &plan.changed_assets {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
+        // A file still being written fails to read; its last write brings it.
+        if let Ok(fields) = reread(&project["assets"][id], path, *s) {
+            for (key, value) in fields {
+                set(&["assets", id, key], value);
+            }
+            done.changed += 1;
+        }
+    }
+    for (path, folder) in &plan.new_files {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
+        let mut record = match read(path, folder, tree.files[path]) {
+            Ok(record) => record,
+            Err(error) => {
+                done.failed.push((base(path), error));
+                continue;
+            }
+        };
+        let id = pm_kernel::new_id("a");
+        record["id"] = json!(id);
+        set(&["assets", &id], record);
+        done.assets.push(id);
+        done.added += 1;
+    }
+    for id in &plan.removed_folders {
+        out.push((vec!["assetFolders".into(), id.clone()], None));
+    }
+    Ok(out)
 }
 
 impl Builtins {
@@ -522,6 +678,135 @@ impl Builtins {
             .ok_or("The project could not be read")?;
         let wire = crate::data::wire(&root);
         Ok((published, wire))
+    }
+
+    /// Links folders on disk into the project: Import Folder… and folders
+    /// dropped on the window. One Undo step. Blocks for reading their files;
+    /// run it on a worker. A folder the project already links is not linked
+    /// twice.
+    pub(crate) fn link_folders(
+        &self,
+        document: u64,
+        paths: &[PathBuf],
+        into: Option<&str>,
+        progress: &crate::media_import::ImportProgress,
+        cancel: &AtomicBool,
+    ) -> Result<crate::media_import::Outcome, String> {
+        let mut trees = vec![];
+        let mut unread = vec![];
+        for path in paths {
+            match path.canonicalize().ok().and_then(|root| Tree::scan(&root)) {
+                Some(tree) => trees.push(tree),
+                None => unread.push((base(path), "The folder can’t be read".to_owned())),
+            }
+        }
+        let total = trees.iter().map(|tree| tree.files.len()).sum();
+        // What was read is kept: a busy project is tried again, its files are not.
+        let mut records: HashMap<PathBuf, Result<Value, String>> = HashMap::new();
+        for attempt in 0..ATTEMPTS {
+            let (published, mut project) = self.project_json(document)?;
+            if published.entry.is_some() {
+                std::thread::sleep(WAIT);
+                continue;
+            }
+            if into.is_some_and(|into| project["assetFolders"].get(into).is_none()) {
+                return Err("The folder to import into is gone".into());
+            }
+            for map in ["assetFolders", "assets"] {
+                if !project[map].is_object() {
+                    project[map] = json!({});
+                }
+            }
+            let mut outcome = crate::media_import::Outcome {
+                failed: unread.clone(),
+                ..Default::default()
+            };
+            let mut names = vec![];
+            for tree in &trees {
+                let name = base(&tree.root);
+                let s = tree.dirs[&tree.root];
+                let (known, _) = linked(&project);
+                if known.values().any(|f| f.path == tree.root) {
+                    outcome.notes.push(format!("“{name}” is already in sync with Finder"));
+                    continue;
+                }
+                let id = pm_kernel::new_id("f");
+                project["assetFolders"][&id] = json!({"id": id, "name": name, "parent": into,
+                    "link": {"path": tree.root.to_string_lossy(), "ino": s.ino, "dev": s.dev}});
+                let plan = plan(&project, &id, tree, &mut || pm_kernel::new_id("f"));
+                let mut done = Synced::default();
+                let mut read = |path: &Path, folder: &str, s: Stat| {
+                    if !records.contains_key(path) {
+                        progress.set(records.len(), total, &base(path));
+                        records.insert(path.to_path_buf(), asset_record(path, folder, s));
+                    }
+                    let mut record = records[path].clone()?;
+                    record["folder"] = json!(folder);
+                    Ok(record)
+                };
+                let writes = match writes(&project, &plan, tree, cancel, &mut read, &mut done) {
+                    Ok(writes) => writes,
+                    Err(_) => {
+                        outcome.cancelled = true;
+                        outcome.imported.clear();
+                        outcome.assets.clear();
+                        outcome.notes.clear();
+                        return Ok(outcome);
+                    }
+                };
+                for (parts, value) in writes {
+                    let (last, parents) = parts.split_last().ok_or("Nothing to write")?;
+                    let mut at = &mut project;
+                    for part in parents {
+                        at = &mut at[part.as_str()];
+                    }
+                    match value {
+                        Some(value) => at[last.as_str()] = value,
+                        None => {
+                            at.as_object_mut().and_then(|map| map.remove(last));
+                        }
+                    }
+                }
+                for id in &done.assets {
+                    let name = project["assets"][id]["name"].as_str().unwrap_or_default();
+                    outcome.imported.push(name.to_owned());
+                }
+                outcome.assets.extend(done.assets);
+                outcome.failed.extend(done.failed);
+                outcome.notes.push(format!("“{name}” stays in sync with Finder"));
+                names.push(name);
+            }
+            progress.set(total, total, "");
+            if names.is_empty() {
+                return Ok(outcome);
+            }
+            let label = match names.as_slice() {
+                [name] => format!("Import Folder “{name}”"),
+                _ => "Import Folders".into(),
+            };
+            let restore = Call::Restore {
+                project: crate::data::model(&project)?,
+                label,
+                expected_revision: published.revision(),
+                expected_document: document,
+            };
+            let reply = self
+                .broker
+                .kernel
+                .call(
+                    &self.broker.project,
+                    Request::new(Caller::native(), restore),
+                )
+                .wait()
+                .ok_or("The project closed")?;
+            match reply.map(|ack| ack.reply) {
+                Ok(Reply::Throw(_)) | Err(_) if attempt + 1 < ATTEMPTS => std::thread::sleep(WAIT),
+                Ok(Reply::Throw(error)) => return Err(error.to_string()),
+                Err(error) => return Err(error.to_string()),
+                Ok(_) => return Ok(outcome),
+            }
+        }
+        Err("Finish the current edit, then import the folder again".into())
     }
 
     /// Syncs the linked root `root` with `tree`, outside Undo history.
@@ -549,78 +834,22 @@ impl Builtins {
             if plan.is_empty() {
                 return Ok(done);
             }
-            let mut ops: Vec<pm_model::Op> = vec![];
-            let mut set = |parts: &[&str], value: &Value| -> Result<(), String> {
-                ops.push(pm_model::Op::Leaf(pm_model::Patch::set(
-                    path_of(parts),
-                    crate::data::model(value)?,
-                )));
-                Ok(())
-            };
-            for (id, name, parent, path, ino) in &plan.new_folders {
-                set(
-                    &["assetFolders", id],
-                    &json!({"id": id, "name": name, "parent": parent,
-                        "link": {"path": path.to_string_lossy(), "ino": ino, "dev": tree.dirs[path].dev}}),
-                )?;
-                done.folders += 1;
-            }
-            for (id, path, ino, parent, name) in &plan.moved_folders {
-                set(
-                    &["assetFolders", id, "link"],
-                    &json!({"path": path.to_string_lossy(), "ino": ino, "dev": tree.dirs[path].dev}),
-                )?;
-                if let Some(parent) = parent {
-                    set(&["assetFolders", id, "parent"], &json!(parent))?;
-                }
-                if let Some(name) = name {
-                    set(&["assetFolders", id, "name"], &json!(name))?;
-                }
-                done.folders += 1;
-            }
-            for (id, path, s, folder, name) in &plan.moved_assets {
-                set(
-                    &["assets", id, "sourcePath"],
-                    &json!(path.to_string_lossy()),
-                )?;
-                set(
-                    &["assets", id, "sourceFile"],
-                    &json!({"dev": s.dev, "ino": s.ino}),
-                )?;
-                if let Some(folder) = folder {
-                    set(&["assets", id, "folder"], &json!(folder))?;
-                }
-                if let Some(name) = name {
-                    set(&["assets", id, "name"], &json!(name))?;
-                }
-                done.moved += 1;
-            }
-            for (path, folder) in &plan.new_files {
-                if cancel.load(Ordering::Acquire) {
-                    return Err("Cancelled".into());
-                }
-                // A file still being written fails to probe; the next event
-                // (its last write) brings it.
-                let mut record = match asset_record(path, folder, tree.files[path]) {
-                    Ok(record) => record,
-                    Err(error) => {
-                        if crate::media_import::classify(path).is_some_and(|(kind, _)| kind == "model") {
-                            done.failed.push((base(path), error));
-                        }
-                        continue;
-                    }
-                };
-                let id = pm_kernel::new_id("a");
-                record["id"] = json!(id);
-                set(&["assets", &id], &record)?;
-                done.added += 1;
-            }
-            for id in &plan.removed_folders {
-                ops.push(pm_model::Op::Leaf(pm_model::Patch::delete(path_of(&[
-                    "assetFolders",
-                    id,
-                ]))));
-            }
+            let writes = writes(&project, &plan, tree, cancel, &mut asset_record, &mut done)?;
+            // A file still being copied in fails to read, and its last write
+            // brings it: only a model's own fault is worth saying.
+            done.failed.retain(|(file, _)| {
+                crate::media_import::classify(Path::new(file)).is_some_and(|(kind, _)| kind == "model")
+            });
+            let ops = writes
+                .iter()
+                .map(|(parts, value)| {
+                    let path = path_of(&parts.iter().map(String::as_str).collect::<Vec<_>>());
+                    Ok(pm_model::Op::Leaf(match value {
+                        Some(value) => pm_model::Patch::set(path, crate::data::model(value)?),
+                        None => pm_model::Patch::delete(path),
+                    }))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
             if ops.is_empty() {
                 return Ok(done);
             }

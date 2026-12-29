@@ -2211,3 +2211,22 @@ fn pressure_trims_follow_rises_and_lasting_pressure() {
     assert!(!trims.wanted(Normal, at(8)));
     assert!(trims.wanted(Warning, at(8)), "a new rise after Normal");
 }
+
+#[test]
+fn a_panel_opened_after_the_shared_isolate_ran_out_of_memory_works() {
+    let f = fixture_with(|config| config.watchdog.prompt = Duration::from_secs(10));
+    let (agent, easing) = shared_panels(&f);
+    let full = agent
+        .eval("globalThis.rows=[];for(;;)rows.push(new Array(131072).fill(rows.length))")
+        .unwrap();
+    assert!(matches!(wait(full), Err(Error::Quota(_))));
+    // Easing still holds the failed isolate when the agent panel reopens.
+    close(&agent);
+    let again = f
+        .pool
+        .shared_builtin_panel_realm("agent", Arc::new(|| {}))
+        .unwrap();
+    assert_eq!(eval(&again, "'mounted'"), "mounted");
+    close(&easing);
+    close(&again);
+}

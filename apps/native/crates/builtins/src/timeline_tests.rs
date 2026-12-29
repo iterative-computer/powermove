@@ -395,6 +395,33 @@ fn the_graph_intent_sets_the_panels_view_as_asked() {
     assert_eq!(ask(json!({"type":"graph","shown":true})), Combined);
 }
 
+/// A frame drawn while the canvas still showed Layers kept that mode in the
+/// panel's own model, and the next intent (the timeline taking the keyboard
+/// on a click or a drop) wrote it back over the Tracks just chosen.
+#[test]
+fn a_canvas_a_mode_behind_never_undoes_the_mode_chosen() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    finish(panels.mount("timeline").unwrap());
+    let published = || actor.handle().published("synthetic").unwrap();
+    let mut canvas = pm_panel_timeline::TimelineModel::default();
+    canvas.sync(&published());
+    let canvas = std::sync::Arc::new(canvas);
+    assert_eq!(canvas.mode, pm_panel_timeline::TimelineMode::Layers);
+    panels.update_timeline_outline(canvas, false);
+    finish(panels.timeline_action(json!({"type":"mode","mode":"Tracks"})).unwrap());
+    for (_, ticket) in panels.publish() {
+        finish(ticket.unwrap());
+    }
+    finish(panels.timeline_action(json!({"type":"panelFocus","focused":true})).unwrap());
+    assert_eq!(
+        published().ui_state.timeline.get("mode").and_then(pm_model::Value::as_str),
+        Some("tracks")
+    );
+    panels.close();
+    actor.shutdown();
+}
+
 #[test]
 fn timeline_axis_value_typing_changes_only_that_axis() {
     let actor = actor();
