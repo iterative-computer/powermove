@@ -1,10 +1,13 @@
-/* Everyone with an account is on the newsletter list at Loops until they unsubscribe there or delete the account. The clean-up
-   job (gc.ts, every six hours) keeps the list, so neither signing in nor deleting an account waits for Loops. */
+/* Everyone with an account is on the newsletter list at Loops until they unsubscribe there or delete the account. A new account
+   is put on it at once, beside the answer to its sign-in. The clean-up job (gc.ts, every six hours) adds whoever Loops didn't
+   take then, and takes deleted accounts off, so neither signing in nor deleting an account waits for Loops. */
+import type { Context } from 'hono';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import type { Db } from './db/client';
 import { user } from './db/auth-schema';
 import { abuseCounters } from './db/schema';
 import { callLoops } from './email';
+import type { Env } from './env';
 
 /** Rows of abuse_counters that are no counters: the last account put on the list (its id and time, and 1 once there were no
     more), and the ids of deleted accounts still to be taken off. */
@@ -14,28 +17,42 @@ const PAGE = 100;
     gone through again. Asking twice is harmless. */
 const OVERLAP_MS = 60 * 60_000;
 
+type Ask = (path: string, body: unknown, fine: number[]) => Promise<number | false>;
+/** 409: that address or account is on it already, maybe one without the other. Both are said again, for deleting the
+    account to find it; whoever unsubscribed stays unsubscribed. 400: no address, says Loops. */
+async function join(ask: Ask, email: string, userId: string): Promise<boolean> {
+  const status = await ask('/contacts/create', { email, userId, source: 'Account' }, [200, 409, 400]);
+  return !!status && (status !== 409 || !!await ask('/contacts/update', { email, userId }, [200, 400]));
+}
+/** Production only: other stacks have made-up people. */
+const real = (env: CloudflareBindings) => env.ENVIRONMENT === 'production';
+
+/** For `createAuth`: puts an account just made on the list while its sign-in is answered. */
+export const joinNews = (c: Context<Env>) => (one: { id: string; email: string }): void => {
+  if (!real(c.env)) return;
+  const joining = join(async (path, body, fine) => {
+    const status = await callLoops(c.env, path, body);
+    return status !== null && fine.includes(status) && status;
+  }, one.email, one.id).then((done) => { if (!done) console.error('newsletter: left to the clean-up job'); });
+  try { c.executionCtx.waitUntil(joining); } catch { /* no execution context: it runs on its own */ }
+};
+
 /** For the transaction that deletes the account: its id is all that is kept, until it is off the list. */
 export const leaveNews = (db: Db, userId: string) => db.insert(abuseCounters).values({ scope: NEWS_LEAVE, key: userId, windowStart: new Date() });
 
 /** About three a second, `most` a run: Loops takes ten a second from us, and sign-in codes come first. Stops when Loops
-    doesn't do as asked; the next run goes on from there. Production only: other stacks have made-up people. */
+    doesn't do as asked; the next run goes on from there. */
 export async function keepNews(db: Db, env: CloudflareBindings, most = 1_500, pause = 250): Promise<void> {
-  if (env.ENVIRONMENT !== 'production') return;
+  if (!real(env)) return;
   let left = most;
   /** What Loops answered, where that is `fine`. */
-  const ask = async (path: string, body: unknown, fine: number[]): Promise<number | false> => {
+  const ask: Ask = async (path, body, fine) => {
     left--;
     await new Promise((resolve) => setTimeout(resolve, pause));
     const status = await callLoops(env, path, body), ok = status !== null && fine.includes(status);
     // Never who.
     if (!ok || status === 400) console.error(ok ? 'newsletter: one refused' : 'newsletter: stopped', path, status ?? 'no answer');
     return ok && status;
-  };
-  /** 409: that address or account is on it already, maybe one without the other. Both are said again, for deleting the
-      account to find it; whoever unsubscribed stays unsubscribed. 400: no address, says Loops. */
-  const join = async (email: string, userId: string): Promise<boolean> => {
-    const status = await ask('/contacts/create', { email, userId, source: 'Account' }, [200, 409, 400]);
-    return !!status && (status !== 409 || !!await ask('/contacts/update', { email, userId }, [200, 400]));
   };
   for (const { key } of await db.select({ key: abuseCounters.key }).from(abuseCounters).where(eq(abuseCounters.scope, NEWS_LEAVE)).limit(left)) {
     // 404: it wasn't on it.
@@ -58,7 +75,7 @@ export async function keepNews(db: Db, env: CloudflareBindings, most = 1_500, pa
       .where(sql`(${at}, ${user.id}) > (${last.at.toISOString()}::timestamptz, ${last.id})`).orderBy(asc(at), asc(user.id)).limit(size);
     let stopped = false;
     for (const one of page) {
-      stopped = one.verified && !await join(one.email, one.id);
+      stopped = one.verified && !await join(ask, one.email, one.id);
       if (stopped) break;
       last = one;
     }

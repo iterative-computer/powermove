@@ -4,8 +4,10 @@ import { bearer, emailOTP, genericOAuth, oneTimeToken, username } from 'better-a
 import { type Data, tables } from './db/client';
 import { HANDLE_RE, isReserved } from './handles';
 import { deliver, otpEmail } from './email';
-export function createAuth(data: Data, env: CloudflareBindings, trackOtpDelivery?: (delivery: Promise<boolean>) => void) {
+/** `sending` hears of a code on its way; `joined`, of an account just made whose address is proven. */
+export function createAuth(data: Data, env: CloudflareBindings, { sending, joined }: { sending?: (delivery: Promise<boolean>) => void; joined?: (one: { id: string; email: string }) => void } = {}) {
   return betterAuth({
+    databaseHooks: { user: { create: { after: async (one) => { if (one.emailVerified) joined?.(one); } } } },
     database: drizzleAdapter(data.authDb(), { provider: 'pg', schema: tables }),
     baseURL: env.APP_ORIGIN,
     basePath: '/v1/auth',
@@ -44,7 +46,7 @@ export function createAuth(data: Data, env: CloudflareBindings, trackOtpDelivery
             }
             return deliver(env, email, otpEmail(otp));
           })().catch(() => false);
-          trackOtpDelivery?.(delivery);
+          sending?.(delivery);
           await delivery;
         },
       }),

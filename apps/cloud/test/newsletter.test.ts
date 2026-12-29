@@ -1,11 +1,15 @@
 /* The newsletter list (newsletter.ts), against Loops' API as we found it to answer (loops.ts). */
 import { expect, spyOn, test } from 'bun:test';
+import { Hono } from 'hono';
 import { eq } from 'drizzle-orm';
 import type { Data } from '../src/db/client';
 import { user } from '../src/db/auth-schema';
 import { abuseCounters } from '../src/db/schema';
+import { createAuth } from '../src/auth';
 import { runGc } from '../src/gc';
 import { keepNews, leaveNews, NEWS_LEAVE, NEWS_UPTO } from '../src/newsletter';
+import type { Env } from '../src/env';
+import { email as signingIn } from '../src/routes/auth-email';
 import { withData } from './db';
 import { makeEnv } from './env';
 import { loopsOf } from './loops';
@@ -37,6 +41,38 @@ test('everyone with an account is put on the list, once, with nothing sent', () 
   expect(asked()).toEqual(['create late@example.com', 'create theo@example.com', 'update theo@example.com', 'create new@example.com']);
   expect(on()).toEqual(['old', 'mara', 'theo', 'late', 'new']);
   expect(loops.outbox).toEqual([]);
+}));
+
+test('a new account is on the list as soon as it signs in, once, and its sign-in never waits for Loops or fails with it', () => withData(async (data) => {
+  const { env, loops, run, on, asked } = setup(data), background: Promise<unknown>[] = [];
+  // The route alone: the whole app won't be production with a test's settings.
+  const app = new Hono<Env>().use(async (c, next) => { c.set('data', data); await next(); }).route('/', signingIn);
+  const context = { waitUntil: (one: Promise<unknown>) => void background.push(one), passThroughOnException() {}, props: {} } as unknown as ExecutionContext;
+  const signIn = async (email: string) => {
+    const post = (path: string, body: object) => app.request(`/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, env, context);
+    expect((await post('send', { email })).status).toBe(200);
+    expect((await post('verify', { email, otp: loops.outbox.at(-1)!.text.match(/\b\d{6}\b/)![0] })).status).toBe(200);
+    return Promise.all(background.splice(0));
+  };
+  await signIn('mara@example.com');
+  const [mara] = await data.db.select({ id: user.id }).from(user);
+  expect(loops.audience.get('mara@example.com')).toEqual({ userId: mara!.id, source: 'Account', subscribed: true });
+  // Signing in again asks nothing, and the job finds everyone there.
+  asked(); await signIn('mara@example.com');
+  expect(asked()).toEqual([]);
+  // Loops is away: the sign-in goes through all the same, and the job makes up for it.
+  loops.nextContacts.push(503, 503);
+  expect(await quiet(async () => { await signIn('theo@example.com'); })).toEqual(['newsletter: left to the clean-up job']);
+  expect(on()).toEqual(['mara']);
+  await run();
+  expect(on()).toEqual(['mara', 'theo']);
+}));
+
+test('an account Google makes is told of as well; one whose address isn’t proven isn’t', () => withData(async (data) => {
+  const joined: string[] = [], { internalAdapter } = await createAuth(data, makeEnv(data), { joined: (one) => { joined.push(one.email); } }).$context;
+  const make = (email: string, emailVerified: boolean) => internalAdapter.createOAuthUser({ email, name: email, emailVerified }, { providerId: 'google', accountId: email });
+  await make('mara@example.com', true); await make('theo@example.com', false);
+  expect(joined).toEqual(['mara@example.com']);
 }));
 
 test('whoever unsubscribed stays unsubscribed', () => withData(async (data) => {

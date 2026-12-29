@@ -6,6 +6,7 @@ import { ZodError } from 'zod';
 import type { Env } from './env';
 import type { Data } from './db/client';
 import { createAuth } from './auth';
+import { joinNews } from './newsletter';
 import { human } from './turnstile';
 import { health } from './routes/health';
 import { desktop, web } from './routes/auth-desktop';
@@ -151,7 +152,7 @@ export function createApp(deps: {
     if (c.req.param('providerId') !== 'google') return c.json({ error: 'not_found' }, 404);
     const url = new URL(c.req.url);
     url.pathname = '/v1/auth/callback/google';
-    return createAuth(c.var.data, c.env).handler(new Request(url, c.req.raw));
+    return createAuth(c.var.data, c.env, { joined: joinNews(c) }).handler(new Request(url, c.req.raw));
   });
   app.get('/v1/auth/error', (c) => createAuth(c.var.data, c.env).handler(c.req.raw));
   app.all('/v1/auth/*', (c) => c.json({ error: 'not_found' }, 404));
