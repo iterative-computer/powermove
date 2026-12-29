@@ -14,6 +14,7 @@ use crate::{
 use gpui::{AppContext as _, Context, WeakEntity};
 use pm_project_history::BranchId;
 use pm_design::Tokens;
+use pm_panel_timeline::render::Label;
 use pm_kernel::project_changes::{About, Change, Kind, Shows};
 use pm_shell::versions::{Film, Group, Mark, Picture, Row, Shown, Side};
 use std::{
@@ -241,6 +242,10 @@ pub fn row(change: &Change) -> Row {
     Row { icon: icon.into(), name: change.name.clone(), detail }
 }
 
+/// What it has in the timeline, where it has a place there.
+fn colour(change: &Change) -> Label {
+    change.layer_type.as_deref().map_or(Label::Gray, |kind| Label::for_layer(kind, None))
+}
 /// A side as far as it is known, under `caption`.
 pub fn side_of(caption: &str, frame: &Frame, t: &Tokens) -> Side {
     let shown = match frame {
@@ -434,14 +439,14 @@ impl Compared {
     }
     /// What the pictures are of, to be played; `None` where two are to choose
     /// from, or neither can be.
-    pub fn film(&self) -> Option<Film> {
+    pub fn film(&self, t: &Tokens) -> Option<Film> {
         let (shows, stands) = (self.showing(), self.stands()?);
         let (plays, live) = self.plays.as_ref().map_or((false, false), |plays| (plays.plays, plays.live));
         let seen = self.seen_in(&stands.composition);
         let mark = |at: &usize| {
             let change = &self.items()[*at].change;
             let (Row { name, detail, .. }, place) = (row(change), change.place.as_ref());
-            place.map(|place| Mark { at: place.at, runs: [place.from, place.to], name: format!("{name} · {detail}") })
+            place.map(|place| Mark { at: place.at, runs: [place.from, place.to], name: format!("{name} · {detail}"), fill: colour(change).color(t) })
         };
         Some(Film {
             length: stands.length,
@@ -1025,29 +1030,29 @@ pub mod tests {
     #[test]
     fn a_film_has_a_mark_at_every_change_of_the_composition_it_is_of() {
         let mut two = with_places();
-        assert_eq!(two.film(), None, "nothing is known of it yet");
+        assert_eq!(two.film(pm_shell::scale()), None, "nothing is known of it yet");
         two.drew(Some(0), drawn_at(at("main", 5.)));
         two.follow();
-        let film = two.film().unwrap();
+        let film = two.film(pm_shell::scale()).unwrap();
         assert_eq!((film.length, film.at, film.plays, film.live, film.lit), (12., 5., false, false, Some(0)));
         assert_eq!(film.marks.iter().map(|mark| (mark.name.as_str(), mark.at)).collect::<Vec<_>>(), [("Title · Moved", 5.), ("Subtitle · Moved", 8.), ("Grade · Moved", 3.)]);
         assert_eq!(film.marks[0].runs, [4., 6.]);
         // A mark picks its change, whose pictures are drawn before it shows.
         two.pick_mark(1);
-        assert_eq!((two.items()[two.lit.unwrap()].change.name.as_str(), two.film().unwrap().lit), ("Subtitle", Some(0)));
+        assert_eq!((two.items()[two.lit.unwrap()].change.name.as_str(), two.film(pm_shell::scale()).unwrap().lit), ("Subtitle", Some(0)));
         two.drew(two.lit, drawn_at(at("main", 8.)));
         two.follow();
-        assert_eq!((two.film().unwrap().lit, two.film().unwrap().at), (Some(1), 8.));
+        assert_eq!((two.film(pm_shell::scale()).unwrap().lit, two.film(pm_shell::scale()).unwrap().at), (Some(1), 8.));
         // One in another composition is in another film.
         two.pick(1);
         two.drew(two.lit, drawn_at(at("intro", 2.)));
         two.follow();
-        assert_eq!(two.film().unwrap().marks.iter().map(|mark| mark.name.as_str()).collect::<Vec<_>>(), ["Intro · Moved"]);
+        assert_eq!(two.film(pm_shell::scale()).unwrap().marks.iter().map(|mark| mark.name.as_str()).collect::<Vec<_>>(), ["Intro · Moved"]);
         // What stands nowhere is of no film.
         two.pick(4);
         two.drew(two.lit, Pair { stands: None, ..drawn_at(at("main", 0.)) });
         two.follow();
-        assert_eq!(two.film(), None);
+        assert_eq!(two.film(pm_shell::scale()), None);
     }
     #[test]
     fn while_it_plays_what_is_picked_shows_at_once_and_nothing_is_drawn() {
@@ -1059,14 +1064,14 @@ pub mod tests {
         two.pick(2);
         two.follow();
         assert!(two.ready());
-        let film = two.film().unwrap();
+        let film = two.film(pm_shell::scale()).unwrap();
         assert_eq!((film.at, film.plays, film.live, film.lit), (7.25, true, true, Some(1)));
         assert_eq!((two.groups(|_| Group::default()).1, two.picked(), two.ratio), (Some(2), Some(("main".into(), 8.)), ratio));
         // It still says what isn't seen of it.
         assert_eq!(two.sides("Main", "After", pm_shell::scale())[1].note, "without Pier.mov, not here yet");
         // Pressed again nothing is lit, and it plays on.
         two.unpick();
-        assert_eq!((two.film().unwrap().lit, two.film().unwrap().at, two.picked()), (None, 7.25, None));
+        assert_eq!((two.film(pm_shell::scale()).unwrap().lit, two.film(pm_shell::scale()).unwrap().at, two.picked()), (None, 7.25, None));
         assert!(same_two(&two.between(), &two.between()));
         assert!(!same_two(&two.between(), &[None, Some(State::Open)]));
     }

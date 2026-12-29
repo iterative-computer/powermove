@@ -642,8 +642,13 @@ fn moment(spans: &[[f64; 2]], values: Sides<'_>, found: &[(Vec<String>, Part)]) 
     });
     key.map(|t| now[0] + t).filter(|at| (now[0]..now[1]).contains(at)).unwrap_or_else(|| middle(now))
 }
+/// Fonts every Mac has, which a text asks for unasked: after its own, for what
+/// that doesn't have.
+const SYSTEM_FONTS: [&str; 20] = [
+    "system-ui", "ui-sans-serif", "ui-serif", "ui-monospace", "ui-rounded", "Helvetica", "Helvetica Neue", "Lucida Grande", "Arial", "Times",
+    "Times New Roman", "Courier", "Courier New", "Menlo", "Monaco", "Geneva", "Georgia", "Verdana", "Apple Symbols", "Apple Color Emoji",
+];
 /// What differs between two locks: which extensions, or which font families.
-const SYSTEM_FONTS: [&str; 5] = ["system-ui", "ui-sans-serif", "ui-serif", "ui-monospace", "ui-rounded"];
 fn entries(sides: Sides<'_>, member: &'static str, about: About) -> impl Iterator<Item = Change> {
     let all = sides.map(|file| file.and_then(|file| file.get(member)?.as_object().cloned()).unwrap_or_default());
     let mut keys: Vec<String> = vec![];
@@ -662,8 +667,7 @@ fn entries(sides: Sides<'_>, member: &'static str, about: About) -> impl Iterato
         if found[0].map(same) == found[1].map(same) {
             return None;
         }
-        // The system's own font is on every Mac, in the version that Mac has.
-        if about == About::Fonts && SYSTEM_FONTS.contains(&key.as_str()) {
+        if about == About::Fonts && SYSTEM_FONTS.iter().any(|font| font.eq_ignore_ascii_case(&key)) {
             return None;
         }
         let id = text(found[1].or(found[0]), "id").filter(|_| about == About::Extensions);
@@ -925,10 +929,14 @@ mod tests {
         let (mut before, comment) = (was.clone(), is.keys().find(|path| path.starts_with("comments/")).cloned().unwrap());
         before.insert("extensions.lock".into(), lock("a"));
         is.insert("extensions.lock".into(), lock("b"));
+        // A text brings the fonts behind its own, which nobody chose.
+        let fonts = |all: Json| json!({ "fonts": all }).to_string().into_bytes();
+        before.insert("fonts.lock".into(), fonts(json!({})));
+        is.insert("fonts.lock".into(), fonts(json!({ "Lucida Grande": {}, "helvetica": {}, "Druk": {} })));
         let resolved = String::from_utf8(is[&comment].clone()).unwrap().replace("\"open\"", "\"resolved\"");
         is.insert(comment, resolved.into_bytes());
         let changes = between(&before, &is).unwrap();
-        assert_eq!(changes.iter().map(|change| change.line.as_str()).collect::<Vec<_>>(), ["Comment resolved: “Louder here”", "Deep Glow updated"]);
+        assert_eq!(changes.iter().map(|change| change.line.as_str()).collect::<Vec<_>>(), ["Comment resolved: “Louder here”", "Deep Glow updated", "Druk added"]);
         assert_eq!(changes[0].place.as_ref().unwrap().at, 7.);
     }
 }

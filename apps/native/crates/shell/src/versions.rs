@@ -171,6 +171,8 @@ pub struct Mark {
     /// From when to when what changed is there.
     pub runs: [f64; 2],
     pub name: String,
+    /// Its colour in the timeline.
+    pub fill: u32,
 }
 
 /// Which of the two buttons has to wait for a choice.
@@ -234,9 +236,7 @@ impl Spec {
     }
     /// Whether the picture of `other` is this one's.
     pub(super) fn drawn_as(&self, other: &Self) -> bool {
-        // Clips leave the player its room.
-        (self.live(), self.film.is_some() && self.timed()) == (other.live(), other.film.is_some() && other.timed())
-            && (self.live() || self.sides == other.sides)
+        self.live() == other.live() && (self.live() || self.sides == other.sides)
     }
     pub(super) fn ratio(&self) -> f64 {
         if self.ratio > 0. { self.ratio.clamp(0.4, 2.4) } else { 16. / 9. }
@@ -341,7 +341,7 @@ pub fn small(corners: &[[f64; 2]; 4]) -> bool {
     (0.0001..0.5).contains(&(side(0) * side(1)))
 }
 /// `draw` with what it sets undone after.
-fn drawn(draw: impl FnOnce()) {
+pub(super) fn drawn(draw: impl FnOnce()) {
     NSGraphicsContext::saveGraphicsState_class();
     draw();
     NSGraphicsContext::restoreGraphicsState_class();

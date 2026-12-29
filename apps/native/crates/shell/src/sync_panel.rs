@@ -210,7 +210,7 @@ struct State {
     field: RefCell<Option<Retained<NSTextField>>>,
     tokens: RefCell<Tokens>,
     parts: RefCell<Option<Parts>>,
-    /// What plays the picture, over its foot, and the film once it is seen
+    /// What plays the picture, under it, and the film once it is seen
     /// itself. Both outlive a page that is made anew.
     bar: RefCell<Option<Bar>>,
     screen: RefCell<Option<Screen>>,
@@ -408,7 +408,9 @@ fn ground(frame: NSRect, radius: f64, mtm: MainThreadMarker) -> Retained<NSBox> 
 fn stands(spec: &Spec) -> (NSSize, f64) {
     let w = WIDE - 2. * INSET;
     let h = (w / spec.ratio()).clamp(120., 240.).round();
-    (NSSize::new(w, h), if spec.sides.len() == 2 { h + TURN } else { h })
+    let plays = if spec.film.is_some() { film_bar::ROOM } else { 0. };
+    let turns = if spec.sides.len() == 2 || spec.film.is_some() { TURN } else { 0. };
+    (NSSize::new(w, h), h + plays + turns)
 }
 
 /// The middle of `size`, in the shape of a picture.
@@ -682,7 +684,8 @@ impl View {
         let (mut size, high) = stands(spec);
         let w = size.width;
         let timed = spec.timed();
-        if timed {
+        // Nothing turns it, and nothing plays it.
+        if timed && spec.film.is_none() {
             size.height = high;
         }
         if let [mine, theirs] = spec.sides.as_slice()
@@ -712,10 +715,10 @@ impl View {
         }).collect();
         if let [(before, was), (after, is)] = strips.as_slice() {
             let caption = f64::from(t.text(pm_design::Text::Caption).size);
-            // Clear of what plays it, closer together where that is needed.
-            let (line, room) = if spec.film.is_some() { (18., size.height - film_bar::ROOM) } else { (22., size.height) };
+            // Closer together where that is needed.
+            let (line, room) = (if spec.film.is_some() { 18. } else { 22. }, size.height);
             let (tall, x) = (LANE, 14.);
-            let gap = (room - 2. * (tall + line)).clamp(4., 10.);
+            let gap = (room - 2. * (tall + line)).clamp(2., 10.);
             let mut y = ((room - 2. * (tall + line) - gap) / 2. - 2.).floor().max(0.);
             for (side, one, other) in [(before, was, is), (after, is, was)] {
                 let label = words(&side.caption, caption, regular(), &self.quiet(), mtm);
@@ -754,9 +757,13 @@ impl View {
         }
         toggle.setSelectedSegment(self.ivars().after.get().into());
         toggle.sizeToFit();
+        // Long names leave what plays it its place.
+        if spec.film.is_some() && toggle.frame().size.width > film_bar::MIDDLE {
+            (0..2).for_each(|n| toggle.setWidth_forSegment((film_bar::MIDDLE / 2. - 4.).floor(), n));
+            toggle.sizeToFit();
+        }
         let own = toggle.frame().size;
-        let (size, high) = stands(spec);
-        let y = self.top() + size.height + ((high - size.height - own.height) / 2.).round() + 1.;
+        let y = self.top() + stands(spec).1 - TURN + ((TURN - own.height) / 2.).round() + 1.;
         toggle.setFrameOrigin(NSPoint::new(((WIDE - own.width) / 2.).floor(), y));
         self.turns(&toggle, spec);
         Some(toggle)
@@ -1039,7 +1046,7 @@ impl View {
                 naming: spec.naming.filter(|at| *at == spec.at),
                 ..spec.clone()
             };
-            (rest(&was) == rest(&now) && was.ratio == now.ratio && was.sides.len() == now.sides.len(), was.drawn_as(&now))
+            (rest(&was) == rest(&now) && was.ratio == now.ratio && was.sides.len() == now.sides.len() && was.film.is_some() == now.film.is_some(), was.drawn_as(&now))
         };
         if !same {
             let high = self.build();

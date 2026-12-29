@@ -778,10 +778,6 @@ impl View {
             let picture = lifted.is_some_and(|lifted| std::ptr::eq(&*view, &*lifted.stage as &NSView));
             view.setAlphaValue(if picture { 1. } else { there });
         }
-        // It comes once there is a picture for it to stand on.
-        if let Some(bar) = &*state.bar.borrow() {
-            bar.all.setAlphaValue(ease(far, 0.8, 1.));
-        }
         let rows = list.rows.borrow();
         let (Some(flight), Some(row)) = (flight, rows.get(which)) else { return };
         for (view, gone) in &flight.first {

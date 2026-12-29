@@ -519,7 +519,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
             note: branch.by.as_ref().map(|(_, until)| format!("Can be brought back until {}", super::day(*until))).unwrap_or_default(),
             sides: if branch.newest.is_some() { two.one("As it was", t) } else { vec![] },
             ratio: two.ratio,
-            film: two.film(),
+            film: two.film(t),
             button: Some("Bring Back".into()),
             ..base
         };
@@ -557,7 +557,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
             _ => one.two.sides("Before", "Now", t),
         },
         ratio: one.two.ratio,
-        film: one.two.film(),
+        film: one.two.film(t),
         groups,
         lit,
         button: match (one.branch.current, main, new || unknown) {

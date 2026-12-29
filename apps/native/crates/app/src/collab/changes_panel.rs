@@ -181,7 +181,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
     let asks = clashes > 0;
     let base = Spec {
         ratio: known.two.ratio,
-        film: known.two.film(),
+        film: known.two.film(t),
         groups,
         lit,
         note,

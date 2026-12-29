@@ -1,25 +1,32 @@
-//! What plays the picture of a comparison, over its foot: a button, and the
-//! film's time with a mark at every change. A mark that is pressed picks its
-//! change; anywhere else the picture follows the pointer.
+//! What plays the picture of a comparison, under it, so that nothing of it is
+//! covered: the film from end to end with the stretches that changed lying in
+//! it as clips do, and a button. A mark that is pressed picks its change;
+//! anywhere else the picture follows the pointer.
 use super::{branch_list::{Stage, still}, *};
-use crate::versions::{Film, Mark};
+use crate::{appkit::native_color_alpha, versions::{Film, Mark, drawn}};
+use objc2::AnyThread;
 use objc2_quartz_core::{CALayer, kCAGravityResizeAspect};
-use pm_design::motion::Spring;
+use pm_design::{StripState, motion::Spring};
 
-/// How high both are, and how far in from the picture's edges: as round there
-/// as the picture is.
-const HIGH: f64 = 28.;
-const IN: f64 = ROUND - HIGH / 2.;
-const BETWEEN: f64 = 6.;
-/// From the capsule's ends to the film's.
-const END: f64 = HIGH / 2.;
-/// How much of the picture's foot it takes.
-pub(super) const ROOM: f64 = HIGH + 2. * IN;
+/// The film's lane, and the row it is pressed in.
+const LANE: f64 = 14.;
+const HIGH: f64 = 22.;
+/// From the lane's edge to what lies in it, which is as round as that leaves.
+const IN: f64 = 2.;
+const CLIP: f64 = 3.;
+/// From the picture to that row.
+const UNDER: f64 = 4.;
+/// How much room the row takes between the picture and what turns it.
+pub(super) const ROOM: f64 = UNDER + HIGH;
+/// What plays it, in line with what turns it, and from the panel's edge.
+const BUTTON: f64 = 28.;
+/// How much of that line it leaves in the middle.
+pub(super) const MIDDLE: f64 = WIDE - 2. * (INSET + BUTTON + 8.);
 /// Marks closer than this are one, and the pointer is on one from as far.
 const CLOSE: f64 = 9.;
-const THIN: f64 = 3.;
-const DOT: f64 = 5.;
-const LIT: f64 = 9.;
+/// The shortest change is a dot.
+const DOT: f64 = LANE - 2. * IN;
+const HEAD: f64 = 2.5;
 
 /// Marks that stand at one place of the bar, where the first of them is, by
 /// their numbers.
@@ -84,7 +91,7 @@ struct TrackState {
     lit: Cell<Animated>,
     over: Cell<Option<usize>>,
     held: Cell<Option<Held>>,
-    accent: Retained<NSColor>,
+    tokens: Tokens,
     clock: Retained<NSTextField>,
     still: bool,
 }
@@ -167,16 +174,14 @@ define_class!(
 impl Track {
     /// How long the film is on it.
     fn long(&self) -> f64 {
-        let size = self.bounds().size;
-        let clock = self.ivars().clock.frame().size.width;
-        (size.width - 2. * END - clock - 8.).max(1.)
+        (self.bounds().size.width - 2. * IN).max(1.)
     }
     fn x_of(&self, event: &NSEvent) -> f64 {
         self.convertPoint_fromView(event.locationInWindow(), None).x
     }
     fn spot_at(&self, x: f64) -> Option<usize> {
         let spots = self.ivars().spots.borrow();
-        let far = |spot: &Spot| (spot.x + END - x).abs();
+        let far = |spot: &Spot| (spot.x + IN - x).abs();
         let near = spots.iter().enumerate().min_by(|a, b| far(a.1).total_cmp(&far(b.1)));
         near.filter(|(_, spot)| far(spot) <= CLOSE).map(|(n, _)| n)
     }
@@ -197,7 +202,7 @@ impl Track {
     }
     fn scrub(&self, x: f64) {
         let state = self.ivars();
-        let at = ((x - END) / self.long()).clamp(0., 1.) * state.film.borrow().length;
+        let at = ((x - IN) / self.long()).clamp(0., 1.) * state.film.borrow().length;
         self.stand(at, false);
         let after = state.panel.load().is_none_or(|panel| panel.ivars().after.get());
         self.say("scrub", serde_json::json!({ "at": at, "after": after }));
@@ -208,7 +213,7 @@ impl Track {
     fn nudge(&self, by: f64) -> bool {
         let (at, length) = (self.ivars().film.borrow().at, self.ivars().film.borrow().length);
         let to = (at + by * (length / 50.).max(1.)).clamp(0., length);
-        self.scrub(END + share(to, length) * self.long());
+        self.scrub(IN + share(to, length) * self.long());
         self.let_go();
         true
     }
@@ -245,7 +250,7 @@ impl Track {
         };
         self.removeAllToolTips();
         for spot in &*state.spots.borrow() {
-            let on = at(END + spot.x - CLOSE, 0., 2. * CLOSE, HIGH);
+            let on = at(IN + spot.x - CLOSE, 0., 2. * CLOSE, HIGH);
             unsafe { self.addToolTipRect_owner_userData(on, self, std::ptr::null_mut()) };
         }
         self.setNeedsDisplay(true);
@@ -267,47 +272,78 @@ impl Track {
         let (film, spots) = (state.film.borrow(), state.spots.borrow());
         let (long, middle) = (self.long(), HIGH / 2.);
         let ink = |share: f64| NSColor::labelColor().colorWithAlphaComponent(share);
-        let bar = |from: f64, to: f64, high: f64, ink: &NSColor| {
+        let bar = |[from, to]: [f64; 2], high: f64, round: f64, ink: &NSColor| {
             ink.setFill();
-            let on = at(END + from, middle - high / 2., to - from, high);
-            let round = (high / 2.).min(on.size.width / 2.);
+            let on = at(IN + from, middle - high / 2., to - from, high);
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(on, round, round).fill();
         };
-        let head = f64::from(state.at.get().get()) * long;
-        bar(0., long, THIN, &ink(0.28));
-        bar(0., head.max(THIN), THIN, &ink(0.6));
+        bar([-IN, long + IN], LANE, CLIP + IN, &ink(0.08));
+        let clips: Vec<_> = film.marks.iter().map(|mark| clip(mark.runs.map(|at| share(at, film.length) * long), long)).collect();
         let grown = f64::from(state.lit.get().get()).clamp(0., 1.);
-        // How much the `n`th mark is the picked one.
+        // How much the `n`th mark is the picked one, and how much any is.
         let picked = |n: usize| if film.lit == Some(n) { grown } else if state.was.get() == Some(n) { 1. - grown } else { 0. };
-        for (n, mark) in film.marks.iter().enumerate().filter(|(n, _)| picked(*n) > 0.) {
-            let [from, to] = mark.runs.map(|at| share(at, film.length) * long);
-            bar(from, to.max(from + THIN).min(long), THIN, &state.accent.colorWithAlphaComponent(0.55 * picked(n)));
+        let any = match (state.was.get(), film.lit) {
+            (Some(_), Some(_)) => 1.,
+            (None, Some(_)) => grown,
+            (Some(_), None) => 1. - grown,
+            (None, None) => 0.,
+        };
+        let over = |n: usize| state.over.get().and_then(|over| spots.get(over)).is_some_and(|spot| spot.marks.contains(&n));
+        // The longest lie under the others, and the picked one over all.
+        let mut order: Vec<usize> = (0..clips.len()).collect();
+        let long_of = |n: &usize| (clips[*n][1] - clips[*n][0]).round();
+        order.sort_by(|a, b| picked(*a).total_cmp(&picked(*b)).then(long_of(b).total_cmp(&long_of(a))).then(clips[*a][0].total_cmp(&clips[*b][0])));
+        for n in order {
+            let how = if over(n) { StripState::Hover } else { StripState::Rest };
+            let there = if over(n) { 1. } else { 1. - 0.6 * any * (1. - picked(n)) };
+            self.clip(clips[n], middle, &state.tokens.strip(film.marks[n].fill, how), there);
         }
-        for (n, spot) in spots.iter().enumerate() {
-            let lit = spot.marks.iter().map(|mark| picked(*mark)).fold(0., f64::max);
-            let over = if state.over.get() == Some(n) { 2. } else { 0. };
-            let wide = (DOT + (LIT - DOT) * lit).max(DOT + over);
-            let dot = |ink: &NSColor| bar(spot.x - wide / 2., spot.x + wide / 2., wide, ink);
-            dot(&ink(0.9 * (1. - lit)));
-            dot(&state.accent.colorWithAlphaComponent(lit));
+        let head = (f64::from(state.at.get().get()) * long).clamp(HEAD / 2., long - HEAD / 2.);
+        // The timeline's own.
+        bar([head - HEAD / 2., head + HEAD / 2.], HIGH, HEAD / 2., &native_color(state.tokens.colors.accent));
+    }
+    /// One as it lies on the timeline, with a cut around it.
+    fn clip(&self, [from, to]: [f64; 2], middle: f64, material: &pm_design::Strip, there: f64) {
+        let on = at(IN + from, middle - DOT / 2., to - from, DOT);
+        let body = |by: f64| {
+            let on = at(on.origin.x - by, on.origin.y - by, on.size.width + 2. * by, on.size.height + 2. * by);
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(on, CLIP + by, CLIP + by)
+        };
+        let ink = |rgb: u32| native_color_alpha(rgb, there);
+        drawn(|| {
+            if let Some(context) = NSGraphicsContext::currentContext() {
+                context.setCompositingOperation(NSCompositingOperation::DestinationOut);
+            }
+            NSColor::blackColor().setFill();
+            body(1.).fill();
+        });
+        if let Some(ramp) = NSGradient::initWithStartingColor_endingColor(NSGradient::alloc(), &ink(material.top), &ink(material.bottom)) {
+            ramp.drawInBezierPath_angle(&body(0.), 90.);
         }
-        let head = head.clamp(THIN / 2., long - THIN / 2.);
-        bar(head - THIN / 2., head + THIN / 2., 16., &ink(1.));
+        let rim = body(-0.25);
+        rim.setLineWidth(0.5);
+        native_color_alpha(material.ring.0, f64::from(material.ring.1) * there).setStroke();
+        rim.stroke();
     }
 }
-
-/// Both of them, where the picture's foot is.
+/// Where a change from `from` to `to` lies on a lane `long`: all of it to be
+/// seen, however short it is.
+fn clip([from, to]: [f64; 2], long: f64) -> [f64; 2] {
+    let wide = (to - from).max(DOT).min(long);
+    let from = ((from + to - wide) / 2.).clamp(0., long - wide);
+    [from, from + wide]
+}
+/// All of it, from the picture's foot down.
 pub(super) struct Bar {
     pub(super) all: Retained<Plain>,
     button: Retained<NSButton>,
     track: Retained<Track>,
 }
 impl Bar {
-    /// Over the foot of a picture that is `on` the page.
     pub(super) fn new(panel: &View, film: &Film, t: &Tokens) -> Self {
         let mtm = panel.mtm();
         let w = WIDE - 2. * INSET;
-        let all = Plain::new(at(INSET, 0., w, ROOM), mtm);
+        let all = Plain::new(at(INSET, 0., w, ROOM + TURN), mtm);
         // Its glass throws a shadow.
         all.setClipsToBounds(false);
         let button = unsafe { NSButton::buttonWithTitle_target_action(ns_string!(""), Some(panel), Some(sel!(play:)), mtm) };
@@ -315,17 +351,16 @@ impl Bar {
         button.setBorderShape(NSControlBorderShape::Circle);
         button.setControlSize(NSControlSize::Large);
         button.setImagePosition(NSCellImagePosition::ImageOnly);
-        button.setFrame(at(IN, IN, HIGH, HIGH));
+        button.setFrame(at(0., ROOM + ((TURN - BUTTON) / 2.).round() + 1., BUTTON, BUTTON));
         all.addSubview(&button);
-        let x = IN + HIGH + BETWEEN;
-        let frame = at(0., 0., w - IN - x, HIGH);
-        let size = f64::from(t.typography.minimum);
+        let size = f64::from(t.text(pm_design::Text::Caption).size);
         let digits = NSFont::monospacedDigitSystemFontOfSize_weight(size, regular());
-        let clock = words(&time(film.length), size, regular(), &NSColor::labelColor(), mtm);
+        let clock = words(&time(film.length), size, regular(), &panel.quiet(), mtm);
         clock.setFont(Some(&digits));
         clock.setAlignment(NSTextAlignment::Right);
         let long = crate::versions::wide(&clock);
-        crate::versions::place(&clock, frame.size.width - END + 2. - long, 0., HIGH, long);
+        crate::versions::place(&clock, w - PAD - long, ROOM + 1., TURN, long);
+        all.addSubview(&clock);
         let state = TrackState {
             panel: objc2::rc::Weak::new(panel),
             film: RefCell::new(Film { length: film.length, ..Film::default() }),
@@ -335,19 +370,15 @@ impl Bar {
             lit: Cell::new(Animated::unit(1.)),
             over: Cell::default(),
             held: Cell::default(),
-            accent: native_color(t.colors.accent),
+            tokens: t.clone(),
             clock: clock.clone(),
             still: t.accessibility.reduce_motion,
         };
-        let track: Retained<Track> = unsafe { msg_send![super(Track::alloc(mtm).set_ivars(state)), initWithFrame: frame] };
-        track.addSubview(&clock);
+        let track: Retained<Track> = unsafe { msg_send![super(Track::alloc(mtm).set_ivars(state)), initWithFrame: at(0., UNDER, w, HIGH)] };
         track.setAccessibilityElement(true);
         track.setAccessibilityRole(Some(unsafe { NSAccessibilitySliderRole }));
         track.setAccessibilityLabel(Some(ns_string!("Time")));
-        let glass = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), at(x, IN, frame.size.width, HIGH));
-        glass.setCornerRadius(HIGH / 2.);
-        glass.setContentView(Some(&track));
-        all.addSubview(&glass);
+        all.addSubview(&track);
         let bar = Self { all, button, track };
         bar.plays(film.plays);
         bar.tell(film, false);
@@ -465,7 +496,7 @@ impl Screen {
     }
 }
 impl View {
-    /// Has what plays the picture stand over the one that is there.
+    /// Has what plays the picture stand under the one that is there.
     pub(super) fn play_over(&self) {
         let state = self.ivars();
         let (spec, t, parts) = (state.spec.borrow(), state.tokens.borrow(), state.parts.borrow());
@@ -491,7 +522,7 @@ impl View {
         if let Some(screen) = &*state.coming.borrow() {
             state.page.addSubview_positioned_relativeTo(&screen.all, NSWindowOrderingMode::Below, None);
         }
-        let y = on.origin.y + on.size.height - ROOM;
+        let y = on.origin.y + on.size.height;
         let mut bar = state.bar.borrow_mut();
         let fresh = bar.is_none();
         let bar = bar.get_or_insert_with(|| Bar::new(self, film, &t));
@@ -505,8 +536,11 @@ impl View {
             going.setFrameOrigin(place);
             NSAnimationContext::endGrouping();
         }
-        // Over all that is there by now.
-        state.page.addSubview(&bar.all);
+        // Over all that is there by now, but for what turns the picture.
+        match parts.as_ref().and_then(|parts| parts.toggle.as_ref()) {
+            Some(toggle) => state.page.addSubview_positioned_relativeTo(&bar.all, NSWindowOrderingMode::Below, Some(toggle)),
+            None => state.page.addSubview(&bar.all),
+        }
         if fresh {
             if !state.into.get().moving() {
                 come_up(&bar.all, &t);
@@ -579,7 +613,7 @@ impl Host {
 /// what the bar says after the last of it.
 pub fn play_changes(mtm: MainThreadMarker) -> (Vec<serde_json::Value>, String) {
     let row = |n: usize| Row { icon: "textformat".into(), name: format!("Title {n}"), detail: "Moved".into() };
-    let mark = |n: usize, at: f64| Mark { at, runs: [at, at + 1.], name: format!("Title {n}") };
+    let mark = |n: usize, at: f64| Mark { at, runs: [at, at + 1.], name: format!("Title {n}"), fill: 0 };
     let film = Film { length: 10., at: 2., marks: vec![mark(0, 2.), mark(1, 8.), mark(2, 8.1)], lit: Some(0), ..Film::default() };
     let sides = ["Main", "Red Titles"].map(|caption| Side { caption: caption.into(), ..Side::default() }).to_vec();
     let groups = vec![Group { rows: (0..3).map(row).collect(), ..Group::default() }];
@@ -591,7 +625,7 @@ pub fn play_changes(mtm: MainThreadMarker) -> (Vec<serde_json::Value>, String) {
     let track = view.ivars().bar.borrow().as_ref().expect("the bar").track.clone();
     let press = |from: f64, to: f64| {
         let event = |kind, at: f64| {
-            let on = track.convertPoint_toView(NSPoint::new(END + at / 10. * track.long(), HIGH / 2.), None);
+            let on = track.convertPoint_toView(NSPoint::new(IN + at / 10. * track.long(), HIGH / 2.), None);
             NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
                 kind, on, NSEventModifierFlags::empty(), 0., 0, None, 0, 1, 1.,
             ).expect("an event")
@@ -626,7 +660,7 @@ mod tests {
     use super::*;
 
     fn mark(at: f64) -> Mark {
-        Mark { at, runs: [at, at + 1.], name: format!("Title {at}") }
+        Mark { at, runs: [at, at + 1.], name: format!("Title {at}"), fill: 0 }
     }
     #[test]
     fn marks_at_one_place_are_one_that_names_them_all() {
@@ -637,6 +671,10 @@ mod tests {
         assert_eq!(all[1].says(&marks), "Title 5\nTitle 5.1");
         // Pressed again it goes on to the next that is there.
         assert_eq!((all[1].next(None), all[1].next(Some(0)), all[1].next(Some(2)), all[1].next(Some(3))), (0, 2, 0, 0));
+    }
+    #[test]
+    fn a_change_lies_where_it_is_and_the_shortest_is_a_dot() {
+        assert_eq!([[50., 90.], [50., 50.], [0., 1.], [199., 200.], [0., 200.]].map(|runs| clip(runs, 200.)), [[50., 90.], [46., 54.], [0., 8.], [192., 200.], [0., 200.]]);
     }
     #[test]
     fn a_row_of_many_stays_a_row() {
