@@ -19,6 +19,8 @@
 //! Only a shipping build on a shipping bundle id may start Sparkle against a
 //! public HTTPS feed. Development builds, lane and profile launches start it only
 //! against a loopback feed (a local proof), so they never contact the real feed.
+//! The same switch and the same builds let Claude Code move to a newer version
+//! Powermove approved (`pm_agents::approved`).
 //! What's New reads its release notes from the update that was installed (its
 //! appcast notes, kept when it was ready), or from the development fixture
 //! `<profile>/update-feed.json`, and never touches the network.
@@ -41,10 +43,12 @@ use pm_services::{
     storage::ServiceStorage,
     surface_backing::maintenance::{Release, ReleaseClaim, ReleaseHost, WhatsNew},
 };
+use pm_agents::approved::{Switch, Updates};
 use serde::Deserialize;
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -129,7 +133,7 @@ pub(crate) fn feed_allowed(feed: &str, has_key: bool, bundle: &str, shipping: bo
     let Ok(url) = url::Url::parse(feed) else {
         return false;
     };
-    let shipping_id = bundle == PRODUCTION_ID || bundle == pm_first_launch::BETA_BUNDLE_ID;
+    let shipping_id = shipping_id(bundle);
     let loopback = match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -142,6 +146,9 @@ pub(crate) fn feed_allowed(feed: &str, has_key: bool, bundle: &str, shipping: bo
         return matches!(url.scheme(), "http" | "https") && !shipping_id;
     }
     url.scheme() == "https" && shipping && shipping_id
+}
+fn shipping_id(bundle: &str) -> bool {
+    bundle == PRODUCTION_ID || bundle == pm_first_launch::BETA_BUNDLE_ID
 }
 /// A development, lane or profile launch: never a person's own app.
 fn development_launch() -> bool {
@@ -177,10 +184,38 @@ pub(crate) fn auto_download(state: &StateSnapshot) -> bool {
     state.settings.get(AUTO_DOWNLOAD) != Some(&pm_model::Value::Bool(false))
 }
 
+/// Whether this app may ask which Claude Code is approved now
+/// (`pm_agents::approved`): the switch, for every agent environment.
+struct RuntimeUpdates(Arc<Switch>);
+impl Default for RuntimeUpdates {
+    fn default() -> Self {
+        Self(Arc::new(runtime_updates_switch(true)))
+    }
+}
+impl Global for RuntimeUpdates {}
+pub(crate) fn runtime_updates(cx: &mut App) -> Arc<Switch> {
+    cx.default_global::<RuntimeUpdates>().0.clone()
+}
+/// What the app may ask with Download Updates Automatically `on` or off. A
+/// person's own app only, as for Sparkle's public feed. Off, a version in use
+/// can still be withdrawn.
+fn runtime_updates_for(on: bool) -> Updates {
+    let own = shipping_id(&crate::platform::bundle_id().unwrap_or_default()) && !development_launch();
+    match (own, on) {
+        (false, _) => Updates::Never,
+        (true, false) => Updates::Withdrawals,
+        (true, true) => Updates::On,
+    }
+}
+pub(crate) fn runtime_updates_switch(on: bool) -> Switch {
+    Switch::new(runtime_updates_for(on))
+}
+
 /// Applies the profile's Download Updates Automatically if it changed.
 /// Called at launch and on every state change.
 pub(crate) fn follow(state: &StateSnapshot, cx: &mut App) {
     let on = auto_download(state);
+    runtime_updates(cx).set(runtime_updates_for(on));
     if cx.try_global::<AutoDownload>().is_some_and(|a| a.0 == on) {
         return;
     }

@@ -2998,6 +2998,7 @@ fn capture_store_redesign() {
             media: None,
             keychain_prefix: String::new(),
             user_mcp: Default::default(),
+            runtime_updates: Default::default(),
         },
         Arc::new(|_| Ok(())),
     );

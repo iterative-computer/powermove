@@ -25,6 +25,7 @@ pub mod account;
 pub mod agent_surface;
 pub mod aero;
 pub mod approvals;
+pub mod approved;
 pub mod auth_import;
 pub mod child;
 pub mod citations;
