@@ -239,6 +239,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
                 title: from,
                 sides: known.two.sides(&into, "After", t),
                 button: does(&format!("Merge into {into}")),
+                held: versions::Waits::Button,
                 of_branch: true,
                 ..base
             }
@@ -928,10 +929,17 @@ impl Controller {
         Ok(())
     }
     /// Pulls, pushes or merges what the panel shows, with what was chosen.
-    fn go_on(&mut self, cx: &mut Context<Self>) {
-        let Some(mut panel) = self.sync.panel.take_if(|panel| panel.known.two.settled()) else { return };
+    /// `asks` first whether to.
+    fn go_on(&mut self, asks: bool, cx: &mut Context<Self>) {
+        let Some(panel) = self.sync.panel.take_if(|panel| panel.known.two.settled()) else { return };
         self.sync.next = None;
         self.host.borrow_mut().close_versions();
+        match panel.known.merges.clone().filter(|_| asks) {
+            Some([into, from]) => self.sure_to_merge(&from, &into, cx, move |v, cx| v.go_with(panel, cx)),
+            None => self.go_with(panel, cx),
+        }
+    }
+    fn go_with(&mut self, mut panel: Panel, cx: &mut Context<Self>) {
         let choices = panel.known.two.asks.as_ref().map(Asks::choices).unwrap_or_default();
         self.sync.then_push = panel.key.way == Way::Both && !panel.known.only_pull;
         match panel.stopped.take() {
@@ -952,7 +960,7 @@ impl Controller {
                 let branch = self.sync.panel.as_ref().and_then(Panel::branch);
                 self.keep_in(Place::Sync, at == 1, branch, cx);
             }
-            Some("go") => self.go_on(cx),
+            Some(how @ ("go" | "merge")) => self.go_on(how == "merge", cx),
             Some("undecided") => self.ask_undecided(Place::Sync, cx),
             Some("other") => {
                 let Some(mut panel) = self.sync.panel.take() else { return };
@@ -1166,7 +1174,7 @@ mod tests {
         let gone = Some(super::super::branches::tests::removed("Night Cut", Some("Ana")));
         let mut known = Known { gone, two: two(vec![]), ..Known::default() };
         let back = said(Way::Back, &known);
-        assert_eq!((back.title.as_str(), back.note.as_str(), back.button.as_deref()), ("Night Cut", "Removed by Ana · 2 hr ago", Some("Bring Back")));
+        assert_eq!((back.title.as_str(), back.note.as_str(), back.button.as_deref()), ("Night Cut", "Deleted by Ana · 2 hr ago", Some("Bring Back")));
         assert_eq!((back.sides.len(), back.people.len()), (1, 0));
         known.offline = true;
         assert_eq!(said(Way::Back, &known).button, None);

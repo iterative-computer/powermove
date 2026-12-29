@@ -607,7 +607,10 @@ impl View {
             let (leads, waits) = (which == Waits::Button, spec.waits == which);
             // Pressed too early it shows what it waits for.
             let action = if waits { sel!(undecided:) } else { action };
-            let button = self.button(title.as_deref()?, action, leads, t);
+            let button = self.button(title.as_deref()?, action, leads, spec.held == which, t);
+            if let (true, Some(held)) = (waits, button.downcast_ref::<Hold>()) {
+                held.at_once();
+            }
             if waits {
                 button.setAlphaValue(0.45);
                 button.setAccessibilityEnabled(false);

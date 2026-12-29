@@ -16,8 +16,11 @@ use super::{
 mod branch_list;
 #[path = "film_bar.rs"]
 mod film_bar;
+#[path = "hold.rs"]
+mod hold;
 use branch_list::{Flight, List};
 use film_bar::{Bar, Screen};
+use hold::Hold;
 pub use film_bar::play_changes;
 use crate::{avatar::Person, native_control::SegmentedControl};
 use objc2::Message;
@@ -325,8 +328,8 @@ define_class!(
             self.send("keep", sender.tag() as usize);
         }
         #[unsafe(method(other:))]
-        fn other(&self, _: &NSControl) {
-            self.send("other", self.which());
+        fn other(&self, from: &NSControl) {
+            self.does("other", from);
         }
         #[unsafe(method(undecided:))]
         fn undecided(&self, _: &NSControl) {
@@ -345,8 +348,8 @@ define_class!(
             self.play_or_pause();
         }
         #[unsafe(method(go:))]
-        fn go(&self, _: &NSControl) {
-            self.send("go", self.which());
+        fn go(&self, from: &NSControl) {
+            self.does("go", from);
         }
         #[unsafe(method(scrolled:))]
         fn scrolled(&self, _: &NSNotification) {
@@ -441,6 +444,17 @@ impl View {
         if !crate::synthetic_click::refuses(&command) {
             let _ = self.ivars().sender.try_send(command);
         }
+    }
+    /// What one of its buttons does; pressed and not held where it is to be
+    /// held, the person is asked first.
+    fn does(&self, action: &str, from: &NSControl) {
+        let deletes = self.ivars().spec.borrow().deletes;
+        let action = match from.downcast_ref::<Hold>() {
+            None => action,
+            Some(held) if held.full() => if deletes { "delete" } else { action },
+            Some(_) => if deletes { "remove" } else { "merge" },
+        };
+        self.send(action, self.which());
     }
     /// Which branch its buttons are for.
     fn which(&self) -> usize {
@@ -888,8 +902,18 @@ impl View {
         (all, tall, presses)
     }
     /// One of the panel's large buttons; the one that `leads` is what Return does.
-    fn button(&self, title: &str, action: objc2::runtime::Sel, leads: bool, t: &Tokens) -> Retained<NSButton> {
-        let button = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(title), Some(self), Some(action), self.mtm()) };
+    fn button(&self, title: &str, action: objc2::runtime::Sel, leads: bool, held: bool, t: &Tokens) -> Retained<NSButton> {
+        let button = if held {
+            let deletes = self.ivars().spec.borrow().deletes;
+            let button = Hold::new(title, self, action, self.mtm());
+            let ink = if deletes { NSColor::systemRedColor() } else { native_color(t.colors.accent) };
+            // On its own colour it is seen as a darker one.
+            let darker = ink.blendedColorWithFraction_ofColor(0.3, &NSColor::blackColor()).filter(|_| leads);
+            button.fills(darker.as_ref().unwrap_or(&ink));
+            Retained::into_super(button)
+        } else {
+            unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(title), Some(self), Some(action), self.mtm()) }
+        };
         button.setControlSize(NSControlSize::ExtraLarge);
         button.setBorderShape(NSControlBorderShape::Capsule);
         let weight = unsafe { if leads { NSFontWeightSemibold } else { NSFontWeightMedium } };
@@ -916,7 +940,7 @@ impl View {
             why.setFrame(at(INSET, 0., w, 20.));
             return Some(Retained::into_super(Retained::into_super(why)));
         };
-        let button = self.button(title, sel!(go:), true, t);
+        let button = self.button(title, sel!(go:), true, spec.held == Waits::Button, t);
         button.setFrame(at(INSET, 0., w, button.fittingSize().height));
         Some(Retained::into_super(Retained::into_super(button)))
     }
@@ -1272,7 +1296,7 @@ pub fn click_versions_button(mtm: MainThreadMarker) -> Vec<(crate::synthetic_cli
     }
     let sides = ["Now", "After"].map(|caption| Side { caption: caption.into(), ..Side::default() }).to_vec();
     let pull = Spec { title: "Ana Reyes".into(), button: Some("Pull".into()), sides, ..Spec::default() };
-    let merge = Spec { button: Some("Merge into Main".into()), choices: true, of_branch: true, ..pull.clone() };
+    let merge = Spec { button: Some("Merge into Main".into()), held: Waits::Button, choices: true, of_branch: true, ..pull.clone() };
     let click = |spec: Spec| {
         let (sender, sent) = async_channel::unbounded();
         let view = View::of(&spec, 600., crate::scale(), sender, mtm);
@@ -1298,6 +1322,29 @@ pub fn click_versions_button(mtm: MainThreadMarker) -> Vec<(crate::synthetic_cli
         (clicked, [agents, persons])
     };
     vec![click(pull), click(merge)]
+}
+/// What a button that is held down asks for: let go early, held until it is
+/// full, and pressed by what can't hold it. First one that merges, then one
+/// that deletes.
+pub fn hold_versions_button(mtm: MainThreadMarker) -> [[Vec<String>; 3]; 2] {
+    let merge = Spec { kind: Kind::Branches, title: "Red Titles".into(), button: Some("Open".into()), other: Some("Merge into Main".into()), held: Waits::Other, ..Spec::default() };
+    let delete = Spec { other: Some("Delete".into()), deletes: true, ..merge.clone() };
+    [merge, delete].map(|spec| {
+        let (sender, sent) = async_channel::unbounded();
+        let view = View::of(&spec, 600., crate::scale(), sender, mtm);
+        let button = hold::in_view(&view).expect("the button");
+        let asked = || std::iter::from_fn(|| sent.try_recv().ok()).filter_map(|command| Some(command.args[0].as_str()?.to_owned())).collect();
+        let hold = |seconds: f64| {
+            button.press();
+            button.go_on(seconds);
+            button.let_go();
+            button.go_on(1.);
+            asked()
+        };
+        let (short, full) = (hold(0.5), hold(1.));
+        unsafe { button.performClick(None) };
+        [short, full, asked()]
+    })
 }
 
 /// Goes through more changes than fit with the arrows, as a person does whose

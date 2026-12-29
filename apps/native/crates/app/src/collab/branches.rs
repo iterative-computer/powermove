@@ -461,7 +461,7 @@ impl Listed {
 /// Who took it away, and when; `Only on this Mac` where nobody else had it.
 pub(super) fn gone(branch: &Removed) -> String {
     match &branch.by {
-        Some((who, until)) => format!("Removed by {who} · {}", ago((until.0 - KEPT) / 1000)),
+        Some((who, until)) => format!("Deleted by {who} · {}", ago((until.0 - KEPT) / 1000)),
         None => ONLY_HERE.into(),
     }
 }
@@ -491,7 +491,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
         }
     });
     let gone = open.gone.iter().enumerate().map(|(n, gone)| Entry {
-        heading: (n == 0).then(|| "Removed".into()),
+        heading: (n == 0).then(|| "Deleted".into()),
         name: gone.branch.name.clone(),
         about: self::gone(&gone.branch),
         picture: gone.small.clone(),
@@ -541,6 +541,8 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
     let back = one.branch.current && one.gone.is_some();
     // What merges it: the button of the branch that is open, or the other one.
     let merges = if one.branch.current && !back { Waits::Button } else { Waits::Other };
+    // What Main has all of is done with.
+    let done = !main && !new && !unknown && !one.branch.current && one.gone.is_none() && one.two.items.is_some();
     Spec {
         people: one.by.iter().map(person).collect(),
         title: one.branch.name.clone(),
@@ -566,7 +568,17 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
             (true, false, true) => Some("Merge into Main".into()),
             _ => None,
         },
-        other: ((on_main || back) && !main && (new || unknown)).then(|| "Merge into Main".into()),
+        other: match (on_main || back) && !main && (new || unknown) {
+            true => Some("Merge into Main".into()),
+            false => done.then(|| "Delete".into()),
+        },
+        other_help: match one.branch.cloud {
+            _ if !done => String::new(),
+            Some(_) => format!("Deletes it for everyone. You can bring it back for {} days.", KEPT / 86_400_000),
+            None => "You can bring it back from the list of branches.".into(),
+        },
+        held: merges,
+        deletes: done,
         choices: asks,
         waits: if settled && !unknown { Waits::No } else { merges },
         menu: !main,
@@ -611,7 +623,7 @@ impl Controller {
         let elsewhere = known.is_some_and(|known| known.at != at);
         match (action, picked) {
             // One is shown and another was picked since: it isn't meant for that.
-            ("go" | "other" | "undecided", _) if elsewhere && args.len() > 1 => {}
+            ("go" | "other" | "undecided" | "merge" | "delete" | "remove", _) if elsewhere && args.len() > 1 => {}
             ("undecided", Some(_)) => self.ask_undecided(Place::Branch(at), cx),
             ("more", _) => self.name_in_list(Some(Written::New(None))),
             ("unnamed", _) => self.name_in_list(None),
@@ -679,13 +691,23 @@ impl Controller {
                 }
                 let mut answers = Answers::default();
                 asking::answer(&mut answers, asks.map(Asks::choices).unwrap_or_default());
-                // Said again to whatever else it stops at.
-                self.sync.answers = answers.clone();
                 let me = avatars::me(cx).map(|me| me.name);
                 let by = self.sync.branches.as_ref().and_then(|open| Some(open.known.picked()?.by.clone())).unwrap_or_default();
-                self.sync.pulling = Some(Whose::named(&by, me.as_deref()));
-                self.do_with_branch(Ask::Merge { from: branch.id, into: BranchId::default(), answers }, cx);
+                let whose = Whose::named(&by, me.as_deref());
+                let merge = move |v: &mut Self, cx: &mut Context<Self>| {
+                    // Said again to whatever else it stops at.
+                    v.sync.answers = answers.clone();
+                    v.sync.pulling = Some(whose);
+                    v.do_with_branch(Ask::Merge { from: branch.id, into: BranchId::default(), answers }, cx);
+                };
+                // Only what was held does it at once.
+                if action != "merge" {
+                    return merge(self, cx);
+                }
+                self.host.borrow_mut().close_versions();
+                self.sure_to_merge(&branch.name, "Main", cx, merge);
             }
+            ("delete", Some((branch, false))) if !branch.current => self.do_with_branch(Ask::RemoveBranch(branch.id), cx),
             ("ask", Some((branch, _))) => {
                 self.host.borrow_mut().close_versions();
                 let what = format!(
@@ -1022,7 +1044,7 @@ impl Controller {
             rows.push(MenuEntry::item("Bring Back", "branch.back"));
         }
         if !main && one.new > 0 && one.two.settled() {
-            rows.push(MenuEntry::item("Merge into Main", "branch.merge"));
+            rows.push(MenuEntry::item("Merge into Main…", "branch.merge"));
         }
         if one.two.asks.is_some() {
             rows.push(MenuEntry::item("Ask the Agent to Merge", "branch.ask"));
@@ -1031,7 +1053,7 @@ impl Controller {
             rows.push(MenuEntry::item("Rename…", "branch.rename"));
         }
         if !main && !current {
-            rows.push(MenuEntry::item("Remove…", "branch.remove"));
+            rows.push(MenuEntry::item("Delete…", "branch.remove"));
         }
         if !rows.is_empty() {
             self.menu_here(&rows);
@@ -1050,13 +1072,24 @@ impl Controller {
     pub(super) fn branch_from(&mut self, version: Option<ObjectId>, cx: &mut Context<Self>) {
         self.open_branches(Some(Written::New(version)), cx);
     }
+    /// Asks before a merge that wasn't held for.
+    pub(super) fn sure_to_merge(&mut self, from: &str, into: &str, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static) {
+        let (window, this) = (self.at().window, cx.entity().downgrade());
+        let title = format!("Merge “{from}” into {into}?");
+        let text = format!("What was changed in {from} becomes part of {into}. You can go back in Project History.");
+        cx.defer(move |cx| {
+            super::settings::sure(&window, title, &text, Button::new("Merge", true), cx, move |cx| {
+                let _ = this.update(cx, then);
+            });
+        });
+    }
     fn remove_branch(&mut self, branch: Branch, new: bool, cx: &mut Context<Self>) {
         let shared = branch.cloud.is_some();
         let until = pm_cloud_client::wire::Time(pm_kernel::locks::now_ms() as i64 + KEPT);
         let (window, this) = (self.at().window, cx.entity().downgrade());
         cx.defer(move |cx| {
-            let sure = Button::new("Remove", true).destructive();
-            super::settings::sure(&window, format!("Remove “{}”?", branch.name), &removing(&branch.name, shared, new, &super::full_day(until)), sure, cx, move |cx| {
+            let sure = Button::new("Delete", true).destructive();
+            super::settings::sure(&window, format!("Delete “{}”?", branch.name), &removing(&branch.name, shared, new, &super::full_day(until)), sure, cx, move |cx| {
                 let _ = this.update(cx, |v, cx| v.do_with_branch(Ask::RemoveBranch(branch.id), cx));
             });
         });
@@ -1069,7 +1102,7 @@ const KEPT: i64 = 30 * 86_400_000;
 fn removing(name: &str, shared: bool, new: bool, until: &str) -> String {
     let lost = if new { " It has changes that aren’t in Main." } else { "" };
     match shared {
-        true => format!("This removes {name} for everyone.{lost} You can bring it back until {until}."),
+        true => format!("This deletes {name} for everyone.{lost} You can bring it back until {until}."),
         false => format!("Only you have {name}.{lost} You can bring it back from the list of branches."),
     }
 }
@@ -1171,11 +1204,12 @@ pub(super) mod tests {
         assert_eq!(captions(&said(&open)), ["Main", "After"], "merging keeps its own");
     }
     #[test]
-    fn the_open_branch_only_merges_and_one_that_is_merged_only_opens() {
+    fn the_open_branch_only_merges_and_one_that_is_merged_opens_or_goes() {
         let here = said(&listed(1, vec![one("Main", "Robin", false, 0), one("Red Titles", "Ana", true, 1)]));
-        assert_eq!((here.button.as_deref(), here.other), (Some("Merge into Main"), None));
+        assert_eq!((here.button.as_deref(), here.held, here.other), (Some("Merge into Main"), Waits::Button, None));
         let done = said(&listed(1, vec![one("Main", "Robin", true, 0), one("Red Titles", "Ana", false, 0)]));
-        assert_eq!((done.button.as_deref(), done.other, done.note.as_str()), (Some("Open"), None, "Main has all of it"));
+        assert_eq!((done.button.as_deref(), done.other.as_deref(), done.note.as_str()), (Some("Open"), Some("Delete"), "Main has all of it"));
+        assert!(done.deletes && done.held == Waits::Other);
         assert!(done.groups.is_empty());
     }
     /// Puts a version in place, and nothing else.
@@ -1355,7 +1389,7 @@ pub(super) mod tests {
     #[test]
     fn removing_one_says_for_whom_and_until_when() {
         let said = |shared, new| removing("Golden Evening", shared, new, "January 24, 2027");
-        assert_eq!(said(true, false), "This removes Golden Evening for everyone. You can bring it back until January 24, 2027.");
+        assert_eq!(said(true, false), "This deletes Golden Evening for everyone. You can bring it back until January 24, 2027.");
         assert_eq!(said(false, true), "Only you have Golden Evening. It has changes that aren’t in Main. You can bring it back from the list of branches.");
     }
     #[test]
@@ -1395,7 +1429,7 @@ pub(super) mod tests {
         let short = said(&open);
         assert_eq!((short.title.as_str(), short.button.as_deref(), short.other), ("Short", Some("Bring Back"), None));
         let rows: Vec<_> = short.entries.iter().map(|entry| (entry.heading.as_deref(), &*entry.about)).skip(1).collect();
-        assert_eq!(rows, [(Some("Removed"), "Removed by Ana · 2 hr ago"), (None, "Only on this Mac")]);
+        assert_eq!(rows, [(Some("Deleted"), "Deleted by Ana · 2 hr ago"), (None, "Only on this Mac")]);
         assert!(open.picked().is_none() && open.two(2).is_some() && open.two(3).is_none());
         // One that is open or not pushed yet says the same in its place.
         let mut open = listed(0, vec![one("Main", "Robin", true, 0), one("Night Cut", "Robin", false, 1)]);
@@ -1404,12 +1438,12 @@ pub(super) mod tests {
         let ana = Removed { id: open.all[1].branch.id.clone(), ..gone("Night Cut", Some("Ana")).branch };
         assert!(!open.lacks(&ana));
         open.say_gone(&[ana]);
-        assert_eq!(said(&open).entries[1].about, "Removed by Ana · 2 hr ago");
+        assert_eq!(said(&open).entries[1].about, "Deleted by Ana · 2 hr ago");
         // The open one is one row, and comes back from there.
         (open.all[0].branch.current, open.all[1].branch.current) = (false, true);
         open.pick(1);
         let short = said(&open);
-        assert_eq!((short.entries.len(), short.note.as_str()), (2, "Removed by Ana · 2 hr ago"));
+        assert_eq!((short.entries.len(), short.note.as_str()), (2, "Deleted by Ana · 2 hr ago"));
         assert_eq!((short.button.as_deref(), short.other.as_deref()), (Some("Bring Back"), Some("Merge into Main")));
         open.all[1].new = 0;
         open.pick(1);

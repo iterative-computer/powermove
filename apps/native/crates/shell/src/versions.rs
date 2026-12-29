@@ -175,7 +175,7 @@ pub struct Mark {
     pub fill: u32,
 }
 
-/// Which of the two buttons has to wait for a choice.
+/// Which of the two buttons has to wait for a choice, or be held down.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Waits {
     #[default]
@@ -209,6 +209,10 @@ pub struct Spec {
     /// Some of it is chosen by its pictures, and one of the two waits for that.
     pub choices: bool,
     pub waits: Waits,
+    /// The one that can't be done by accident, and whether it takes the whole
+    /// branch away.
+    pub held: Waits,
+    pub deletes: bool,
     /// What there is to pick from: a list, until one of them is picked.
     pub entries: Vec<Entry>,
     pub at: usize,

@@ -39,7 +39,7 @@ fn persons(command: &Command) -> bool {
     let first = command.args.first().and_then(|arg| arg.as_str());
     match command.name.as_str() {
         "sync" if first == Some("look") => false,
-        "sync.panel" => first == Some("go"),
+        "sync.panel" => matches!(first, Some("go" | "merge")),
         name => PERSONS.contains(&name),
     }
 }

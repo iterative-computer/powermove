@@ -92,6 +92,9 @@ fn verify_shared_project_is_the_persons(mtm: objc2::MainThreadMarker) {
     }
     let clicked = pm_shell::click_versions_button(mtm);
     assert_eq!(clicked, ["Pull", "Merge into Main"].map(|title| (Clicked::Persons(title.into()), [0, 1])));
+    // Let go early it does nothing, and pressed without being held it asks.
+    let held = pm_shell::hold_versions_button(mtm).map(|asked| asked.map(|asked| asked.join(" ")));
+    assert_eq!(held, [["", "other", "merge"], ["", "delete", "remove"]]);
     // Each arrow goes on from the last, before that is shown; the changes are
     // there with nothing moving, and the one it got to is scrolled to.
     let (asked, seen, high) = pm_shell::step_through_changes(mtm);

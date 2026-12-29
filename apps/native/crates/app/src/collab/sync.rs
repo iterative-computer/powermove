@@ -146,7 +146,7 @@ fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
         Ask::Render(_) => "Asking",
         Ask::Merge { .. } => "Merging",
         Ask::GoBack(to) if to.to.is_some() => "Restoring",
-        Ask::RemoveBranch(_) => "Removing",
+        Ask::RemoveBranch(_) => "Deleting",
         Ask::RestoreBranch(_) => "Bringing Back",
         Ask::Switch(_) | Ask::NewBranch(..) => "Opening",
         _ => "Working",
