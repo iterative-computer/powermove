@@ -845,7 +845,7 @@ completion or Mac/application conformance claim.
   closed before a call is sent fails that call and every later one, saying it
   was not sent, until the client opens or creates a project or starts a session
   with context "app", because a new session otherwise acts on whichever project
-  the app shows. Listing projects and reading the Store pass. An agent run of
+  the app shows; it refuses again once that session ends. Listing projects and reading the Store pass. An agent run of
   the app works in its thread's project on any host and is told once. The app's
   own `--powermove-mcp` helpers then go on as the library's host themselves until
   the app opens again, except those of the app's own agent runs. An app that

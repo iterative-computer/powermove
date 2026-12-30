@@ -1569,31 +1569,41 @@ fn bridge_channel(
 /// a new session with no project of its own, and an edit there could reach
 /// whichever project that host shows.
 #[derive(Default)]
-pub struct HostLoss(bool);
-/// A call that settles which project a client works in, if it succeeds.
+pub struct HostLoss {
+    lost: bool,
+    /// An app session stands in for the project: the loss is back once it ends.
+    in_app_session: bool,
+}
+/// What an admitted call settles about the client's project, if it succeeds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settles(bool);
 impl HostLoss {
     pub fn note(&mut self) {
-        self.0 = true;
+        *self = Self {
+            lost: true,
+            in_app_session: false,
+        };
     }
     /// Takes over what `other` still has to tell.
     pub fn absorb(&mut self, other: &mut Self) {
-        self.0 |= std::mem::take(&mut other.0);
+        if std::mem::take(&mut other.lost) {
+            self.note();
+        }
     }
     /// Call before sending `name` to a new host. Calls that choose a project,
     /// or need none, go through; every other is refused, with a known outcome,
     /// until one that chooses has succeeded. A client may send several calls
     /// before it reads the first refusal.
     pub fn admit(&self, name: &str, args: &Value) -> Result<Settles> {
-        let settles = Settles(match name {
-            "open_project" | "create_project" => true,
+        let settles = match name {
+            "open_project" | "create_project" => Settles::OpensProject,
             // Such a session has no project, whatever the host shows.
-            "start_session" => args["context"] == "app",
-            _ => false,
-        });
-        if !self.0
-            || settles.0
+            "start_session" if args["context"] == "app" => Settles::StartsAppSession,
+            "finish_session" => Settles::EndsSession,
+            _ => Settles::Nothing,
+        };
+        if !self.lost
+            || matches!(settles, Settles::OpensProject | Settles::StartsAppSession)
             || matches!(
                 name,
                 "list_projects" | "store_search" | "store_extension" | "store_source"
@@ -1602,14 +1612,14 @@ impl HostLoss {
             return Ok(settles);
         }
         Err(Error::conflict(
-            "This call was not sent and changed nothing: the Powermove you were connected to has closed or handed over since. Open your project again (list_projects, then open_project) and check it before you continue.",
+            "This call was not sent and changed nothing: the Powermove you were connected to has closed or handed over since. Open your project again (list_projects, then open_project) and check it before you continue. For work that needs no project, start a session with context \"app\".",
         ))
     }
     /// Call with the answer to an admitted call: a project that opened is the
     /// client's own again. A failed open, or one waiting for a choice, is not.
     pub fn settle(&mut self, call: Settles, answer: &Result<Value>) {
-        if self.0
-            && call.0
+        if (self.lost || self.in_app_session)
+            && call != Settles::Nothing
             && let Ok(answer) = answer
             && answer["isError"] != true
             && !answer["content"][0]["text"]
@@ -1617,7 +1627,12 @@ impl HostLoss {
                 .and_then(|text| serde_json::from_str::<Value>(text).ok())
                 .is_some_and(|opened| opened["recoveryRequired"] == true)
         {
-            self.0 = false;
+            // After an app session, an edit would start one of its own in the
+            // project the host shows.
+            *self = Self {
+                lost: self.in_app_session && call == Settles::EndsSession,
+                in_app_session: call == Settles::StartsAppSession,
+            };
         }
     }
 }
@@ -2003,6 +2018,35 @@ mod teardown_tests {
             }
             fn invoke(&mut self, _: &str, _: Value) -> Result<Value> {
                 Ok(json!({}))
+    /// An app session needs no project, but what follows it does.
+    #[test]
+    fn an_app_session_lifts_the_refusal_only_while_it_lasts() {
+        let done = Ok(crate::success(json!({})));
+        let failed = Ok(crate::failure(Error::invalid("no")));
+        let mut loss = HostLoss::default();
+        let run = |loss: &mut HostLoss, name: &str, args: Value, answer: &Result<Value>| {
+            let call = loss.admit(name, &args)?;
+            loss.settle(call, answer);
+            Ok::<_, Error>(())
+        };
+        let app = json!({"context":"app"});
+        // Without a loss a session is only a session.
+        run(&mut loss, "start_session", app.clone(), &done).unwrap();
+        run(&mut loss, "finish_session", json!({}), &done).unwrap();
+        run(&mut loss, "run_script", json!({}), &done).unwrap();
+        loss.note();
+        run(&mut loss, "start_session", app.clone(), &done).unwrap();
+        run(&mut loss, "run_script", json!({}), &done).unwrap();
+        run(&mut loss, "finish_session", json!({}), &failed).unwrap();
+        run(&mut loss, "run_script", json!({}), &done).unwrap();
+        run(&mut loss, "finish_session", json!({}), &done).unwrap();
+        run(&mut loss, "run_script", json!({}), &done).unwrap_err();
+        // One that opened a project has it for good.
+        run(&mut loss, "start_session", app, &done).unwrap();
+        run(&mut loss, "open_project", json!({}), &done).unwrap();
+        run(&mut loss, "finish_session", json!({}), &done).unwrap();
+        run(&mut loss, "run_script", json!({}), &done).unwrap();
+    }
             }
             fn disconnect(&mut self) -> Result<()> {
                 Ok(())
