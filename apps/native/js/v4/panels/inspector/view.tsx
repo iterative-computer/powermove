@@ -1279,6 +1279,7 @@ function Property({
             ...(row.id === "opacity" && !axes[0].mixed
               ? [
                   <Slider
+                    key="slide"
                     id={`slide:${row.id}`}
                     label={row.label}
                     binding={axes[0].binding.handle}
@@ -1295,6 +1296,7 @@ function Property({
               : []),
             ...axes.map((_, index) => (
               <Field
+                key={`axis:${index}`}
                 row={row}
                 axis={index}
                 session={session}

@@ -108,6 +108,40 @@ test("text properties put Character and Text Animators above secondary transform
   expect(panel.tabStops).not.toContain("Font");
 });
 
+test("an edit that settles a mixed opacity keeps the number being typed in", async () => {
+  const value = snapshot();
+  value.sections[0].rows.unshift(numberRow("scale", "Scale"));
+  const opacity = value.sections[0].rows[1];
+  if (opacity.control.kind !== "number") throw new Error("Opacity is a number");
+  const axis = opacity.control.axes[0];
+  const f = fixture(value),
+    p = new Probe();
+  const mixed = async (on: boolean) => {
+    axis.mixed = on;
+    f.publish();
+    await f.session.settled();
+    await p.flush();
+  };
+  const slides = () =>
+    Object.values(p.result.nodes).some((n) => n.props.id === "slide:opacity");
+  axis.mixed = true;
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    const id = p.node("value:opacity:0").id;
+    expect(slides()).toBe(false);
+    await mixed(false);
+    expect(slides()).toBe(true);
+    expect(p.node("value:opacity:0").id).toBe(id);
+    await mixed(true);
+    expect(slides()).toBe(false);
+    expect(p.node("value:opacity:0").id).toBe(id);
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
+});
+
 test("without a project it says what to do", async () => {
   const empty = await show((value) => {
     value.target = { kind: "no-project" };

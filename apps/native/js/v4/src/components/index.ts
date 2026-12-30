@@ -199,7 +199,8 @@ export function PropertyFields({
       },
       fields.map((field, i) =>
         h(Cell, {
-          key: i,
+          // A field with a key keeps its editor when one before it comes or goes.
+          key: (isValidElement(field) ? field.key : null) ?? i,
           plain: isValidElement(field) && field.type === Slider,
           style: { flexBasis: token("metrics.hit"), flexGrow: 1 },
         }, field),

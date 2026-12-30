@@ -169,6 +169,22 @@ fn the_ruler_keeps_work_area_edits_without_a_visible_rail() {
 }
 
 #[test]
+fn every_ruler_height_an_interface_may_ask_for_shows_its_times_whole() {
+    for height in 16..=64 {
+        let mut t = Tokens::editor(Scheme::Dark, Accessibility::default());
+        t.metrics.ruler = height as f32;
+        let f = scene(&t).prepare(viewport(&t), &t).unwrap();
+        for label in f.ops.iter().filter(|op| op.id.starts_with("time:")) {
+            let dot = f.ops.iter().find(|op| op.id == label.id.replace("time", "major")).unwrap();
+            assert!(label.bounds.y >= 0., "{height}: {}", label.bounds.y);
+            assert!(label.bounds.y + label.bounds.height <= dot.bounds.y, "{height}");
+            assert!(dot.bounds.y + dot.bounds.height <= f64::from(height), "{height}");
+        }
+        assert!(f.ops.iter().any(|op| op.id.starts_with("time:")));
+    }
+}
+
+#[test]
 fn ruler_scissors_work_area_render_states_and_three_diamonds_are_explicit() {
     let t = tokens();
     let f = scene(&t).prepare(viewport(&t), &t).unwrap();

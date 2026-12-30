@@ -2572,6 +2572,11 @@ impl Scene {
         } else {
             (c.text, t.translucency.tick_major as f64)
         };
+        // An interface may ask for a ruler as low as 16: the times stay whole
+        // under its top, and the dots move down to clear them.
+        let label_height = t.typography.minimum as f64;
+        let label_top = (h - 26.).max(1.);
+        let dots = (h - 9.).max(label_top + label_height).min(h - 4.);
         let (label_step, frames) = self.label_step(v);
         let right = v.scroll_time + (v.width - v.layer_column) / v.pps;
         // Between two labels, smaller and fainter dots count the scale off.
@@ -2585,7 +2590,7 @@ impl Scene {
                     let mut o = Op::new(
                         format!("minor:{i}"),
                         "circle",
-                        Rect::new(x - 1., h - 8.5, 2., 2.),
+                        Rect::new(x - 1., dots + 0.5, 2., 2.),
                         major.0,
                     );
                     o.opacity = major.1 * MINOR_DOT;
@@ -2601,7 +2606,7 @@ impl Scene {
             let mut o = Op::new(
                 format!("major:{i}"),
                 "circle",
-                Rect::new(x - 1.5, h - 9., 3., 3.),
+                Rect::new(x - 1.5, dots, 3., 3.),
                 major.0,
             );
             o.opacity = major.1;
@@ -2623,7 +2628,7 @@ impl Scene {
             let mut o = Op::new(
                 format!("time:{i}"),
                 "text",
-                Rect::new(x - width / 2., h - 26., width, t.typography.minimum as f64),
+                Rect::new(x - width / 2., label_top, width, label_height),
                 c.muted,
             );
             let seconds = time.floor() as u64;
