@@ -61,10 +61,9 @@ const changed = (lines: string[]) => lines.map((line) => `~ ${line}`);
 test("one text layer: who it is, how to align it, then its values", () => {
   expect(usual.lines).toEqual([
     'Group "Properties"',
-    'Heading "Headline, text layer"',
-    "(Text)",
-    '"Headline"',
     'Button "Add Effect"',
+    'Heading "Headline, text layer"',
+    '"Headline"',
     'DisclosureTriangle "Position" open',
     ...aligns("composition"),
     'DisclosureTriangle "Appearance" open',
@@ -101,9 +100,46 @@ test("text properties put Character and Text Animators above secondary transform
       { id: "layer", title: "Layer", collapsed: false, rows: [numberRow("layer.blend", "Blend")] },
     );
   });
-  const order = ["Transform", "Opacity", "Character", "Add Text Animator", "Appearance", "Align Top"];
+  // Opacity twice: its slider, then its number, on one binding.
+  const order = ["Transform", "Opacity", "Opacity", "Character", "Add Text Animator", "Appearance", "Align Top"];
   expect(panel.tabStops.filter(name => order.includes(name))).toEqual(order);
+  expect(panel.props("slide:opacity")).toMatchObject({ min: 0, max: 100, value: 100 });
+  expect(panel.props("slide:opacity")!.binding).toBe(panel.props("value:opacity:0")!.binding);
   expect(panel.tabStops).not.toContain("Font");
+});
+
+test("an edit that settles a mixed opacity keeps the number being typed in", async () => {
+  const value = snapshot();
+  value.sections[0].rows.unshift(numberRow("scale", "Scale"));
+  const opacity = value.sections[0].rows[1];
+  if (opacity.control.kind !== "number") throw new Error("Opacity is a number");
+  const axis = opacity.control.axes[0];
+  const f = fixture(value),
+    p = new Probe();
+  const mixed = async (on: boolean) => {
+    axis.mixed = on;
+    f.publish();
+    await f.session.settled();
+    await p.flush();
+  };
+  const slides = () =>
+    Object.values(p.result.nodes).some((n) => n.props.id === "slide:opacity");
+  axis.mixed = true;
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    const id = p.node("value:opacity:0").id;
+    expect(slides()).toBe(false);
+    await mixed(false);
+    expect(slides()).toBe(true);
+    expect(p.node("value:opacity:0").id).toBe(id);
+    await mixed(true);
+    expect(slides()).toBe(false);
+    expect(p.node("value:opacity:0").id).toBe(id);
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
 });
 
 test("without a project it says what to do", async () => {
@@ -170,8 +206,8 @@ test("several layers say how many, align to each other and can be spread out", a
     const many = await show(several(count));
     expect(changes(usual, many)).toEqual([
       '- Heading "Headline, text layer"',
-      `+ Heading "${count} layers selected"`,
       '- "Headline"',
+      `+ Heading "${count} layers selected"`,
       `+ "${count} Layers" (Headline)`,
       ...changed(align("selection")),
       '+ Group "Distribute"',
@@ -187,8 +223,8 @@ test("a locked layer shows its values and changes nothing", async () => {
     if (value.target.kind === "layers") value.target.first.locked = true;
   });
   expect(changes(usual, locked)).toEqual([
-    "+ (Locked layers can’t be edited.)",
     '~ Button "Add Effect" disabled',
+    "+ (Locked layers can’t be edited.)",
     ...changed(align("composition", " disabled").slice(0, 3)),
     '~ Button "Reset Transform" disabled',
     ...changed(align("composition", " disabled").slice(3)),
@@ -212,7 +248,6 @@ test("an audio layer has nothing to align and takes no effects", async () => {
   expect(audio.lines).toEqual([
     'Group "Properties"',
     'Heading "Headline, audio layer"',
-    "(Audio)",
     '"Headline"',
     'DisclosureTriangle "Appearance" open',
     'NumberInput "Opacity" = "100 percent"',
@@ -460,8 +495,8 @@ test("selection identity, axes, order, unit actions and checkbox AX semantics", 
       "value:position:X",
       "value:position:Y",
       "key:scale",
-      "value:scale:0",
       "link:scale",
+      "value:scale:0",
       "align:top",
       "flip:horizontal",
       "flip:vertical",

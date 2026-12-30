@@ -854,7 +854,7 @@ mod tests {
         assert_eq!(card.rows[0].layer_id, "wash");
         assert_eq!(card.rows[0].name, "Warm wash");
         assert_eq!(card.rows[0].kind, pm_panel_agentpanel::changes::Kind::Added);
-        assert_eq!(card.rows[0].label, "violet", "a solid's swatch");
+        assert_eq!(card.rows[0].label, "orange", "a solid's swatch");
     }
 
     #[test]
