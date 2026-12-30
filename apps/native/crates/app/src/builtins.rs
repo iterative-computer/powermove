@@ -7808,6 +7808,7 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
             .filter(|v| v.is_finite())
             .map(|v| if round { v.round() } else { v }.clamp(low, high))
     };
+    let own_ruler = t.metrics.ruler;
     let m = &mut t.metrics;
     for (target, value) in [
         (&mut m.track_row, field("rowHeight", 22., 48., true)),
@@ -7854,8 +7855,18 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
         std::mem::swap(&mut t.colors.panel, &mut t.colors.panel_secondary);
     }
     // Column headers share the ruler's band (the outline's 20-point strip):
-    // the ruler grows by that so the rows stay level with their names.
-    t.metrics.ruler += column_header_band(&chrome);
+    // the ruler grows by that so the rows stay level with their names. In the
+    // editor's look v1's written default (24) gives way to the native ruler,
+    // and a height saved for a taller one holds the strip already.
+    let band = column_header_band(&chrome);
+    if t.aqua() && t.metrics.ruler == 24. {
+        t.metrics.ruler = own_ruler;
+    }
+    if t.aqua() && t.metrics.ruler > own_ruler {
+        t.metrics.ruler = t.metrics.ruler.max(own_ruler + band);
+    } else {
+        t.metrics.ruler += band;
+    }
     t
 }
 

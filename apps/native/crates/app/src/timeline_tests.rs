@@ -2694,7 +2694,7 @@ fn assert_navigation_painted(s: &mut Stage, origin: Point<Pixels>, time: f64) {
     assert!((clip.detail["sourceEdges"][0].as_f64().unwrap() - x).abs() < 1e-6);
 
     let ruler = frame.ops.iter().find(|op| op.id.starts_with("major:")
-        && (op.bounds.x - x).abs() < 1e-6).expect("a major ruler tick at the playhead time");
+        && (op.bounds.x + op.bounds.width / 2. - x).abs() < 1e-6).expect("a ruler mark at the playhead time");
     let grid = frame.ops.iter().find(|op| op.id.starts_with("grid:")
         && (op.bounds.x - x).abs() < 1e-6).expect("a grid line at the playhead time");
     let footer = bar.ops(None, &tokens());
@@ -2864,7 +2864,7 @@ fn timeline_navigation_starts_at_zero_with_a_negative_layer(cx: &mut TestAppCont
             let column = frame.viewport.layer_column;
             assert_eq!(frame.viewport.scroll_time, 0.);
             let zero = frame.ops.iter().find(|o| o.id == "major:0").unwrap();
-            assert_eq!(zero.bounds.x, column);
+            assert_eq!(zero.bounds.x + zero.bounds.width / 2., column);
             let clip = frame.ops.iter().find(|o| o.id == "clip:l0").unwrap();
             assert_eq!(clip.clip.unwrap().x, column);
             assert!(frame.ops.iter().any(|o| o.id == "clip-negative:l0"));

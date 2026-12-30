@@ -9501,10 +9501,11 @@ mod tests {
         assert_eq!(read("", "3"), None);
     }
 
-    /// Opacity is a bar: a pull sets the value where the pointer stands in its
-    /// well, at every step, and is one undo; Escape takes it back.
+    /// Opacity's slider sets the value at every step of a pull, which is one
+    /// undo; Escape takes it back. Asked for as a bar (`metadata.level`), its
+    /// number does the same where the pointer stands in its well.
     #[gpui::test]
-    fn a_bar_pull_follows_the_pointer_and_is_one_undo(cx: &mut gpui::TestAppContext) {
+    fn a_slider_or_a_bar_pull_follows_the_pointer_and_is_one_undo(cx: &mut gpui::TestAppContext) {
         use crate::v4_view_tests::{PROJECT, project_json, publication, rig_project, settle, window};
         use gpui::{Modifiers, MouseButton, point};
         // Placed in the picture: its opacity stands in Transform.
@@ -9519,7 +9520,18 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
-        let (view, mut vcx) = window(cx, &rig, publication(&rig), Default::default());
+        let (view, mut vcx) = window(cx, &rig, {
+            let mut first = publication(&rig);
+            let surface = std::sync::Arc::make_mut(&mut first.surface);
+            let id = *surface.nodes().iter()
+                .find(|(_, n)| n.props.get("id") == Some(&json!("value:opacity:0"))).unwrap().0;
+            let patch = [("metadata".to_owned(), json!({"level": true}))].into_iter().collect();
+            surface.apply(pm_surface::Commit {
+                base_revision: surface.revision(),
+                ops: vec![pm_surface::Op::SetProps { id, patch }],
+            }).unwrap();
+            first
+        }, Default::default());
         vcx.run_until_parked();
         let id = view.read_with(&vcx, |v, _| v.prepared.semantics["value:opacity:0"]);
         assert_eq!(view.read_with(&vcx, |v, _| v.prepared.node(id).unwrap().level), Some((0., 100.)));
@@ -9534,6 +9546,17 @@ mod tests {
                 serde_json::from_str(&pm_model::json::to_canonical_string(&layer)).unwrap();
             (layer["p"]["opacity"]["v"].as_f64().unwrap(), published.history.entries)
         };
+        let slider = view.read_with(&vcx, |v, _| v.prepared.semantics["slide:opacity"]);
+        let start = opacity();
+        let mut slide = |step: serde_json::Value| {
+            view.update(&mut vcx, |v, cx| v.slide(slider, &step, cx));
+            settle(&mut vcx, |cx| view.read_with(cx, |v, _| !v.scrub_busy && v.scrub_ops.is_empty()));
+            opacity()
+        };
+        assert_eq!(slide(json!({"drag":60.})), (60., start.1), "one open edit");
+        assert_eq!(slide(json!({"drag":null,"end":true})), start, "taken back");
+        assert_eq!(slide(json!({"drag":45.})), (45., start.1));
+        assert_eq!(slide(json!({"drag":40.,"end":true})), (40., start.1 + 1));
         let before = opacity();
         let pull = |to: f32, vcx: &mut gpui::VisualTestContext| {
             vcx.simulate_mouse_move(along(to), MouseButton::Left, Modifiers::none());

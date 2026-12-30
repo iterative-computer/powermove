@@ -501,15 +501,8 @@ function Field({
               precision={axis.precision}
               min={axis.min}
               max={axis.max}
-              // How much of the layer shows reads as a bar in its well.
-              // `slim`: three share the row, in the small size.
-              metadata={
-                row.id === "opacity" && !axis.mixed && !named
-                  ? { level: true }
-                  : slim
-                    ? { slim: true }
-                    : undefined
-              }
+              // Three share the row, in the small size.
+              metadata={slim ? { slim: true } : undefined}
               style={
                 slim
                   ? { ...style, fontSize: token("typography.minimum") }
