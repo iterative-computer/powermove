@@ -1012,7 +1012,7 @@ impl EngineJobs {
                         rasters: Some(overrides.hooks()),
                         clipboard: None,
                         vars: Some(crate::extensions::vars_source(&self.profile)),
-                        wake: Arc::new(|| {}),
+                        wake: Arc::new(crate::mcp_extensions::host_changed),
                     },
                     pm_compat_runner::host::ProjectScope {
                         excluded,

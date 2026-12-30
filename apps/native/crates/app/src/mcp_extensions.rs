@@ -18,7 +18,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -26,9 +26,16 @@ static HOSTS: Mutex<Vec<Weak<ExtensionHost>>> = Mutex::new(vec![]);
 /// Wakes the main loop of [`run`], which sleeps while there is no
 /// extension host to look after.
 static WAKE: Mutex<Option<Arc<RunLoopWake>>> = Mutex::new(None);
-/// How often a live extension host is looked at: nothing wakes this loop for
-/// its pages, batches and font requests.
+/// An extension host published something, or one of its pages did.
+static CHANGED: AtomicBool = AtomicBool::new(false);
+/// How often extension hosts are looked at while they have work, and for
+/// [`SETTLE`] after their last: nothing wakes the loop when a page has room
+/// again for the batches it refused.
 const TURN: Duration = Duration::from_millis(10);
+const SETTLE: Duration = Duration::from_secs(2);
+/// How often hosts with nothing to do are looked at: [`host_changed`] wakes
+/// the loop for their work, so this only lets go of a host that ended.
+const QUIET_TURN: Duration = Duration::from_millis(250);
 const PANEL: u64 = 1;
 const EXPORT: &str = "export:";
 
@@ -37,10 +44,26 @@ pub(crate) fn watch(host: &Arc<ExtensionHost>) {
         host.pages_shown_without_a_window();
         HOSTS.lock().unwrap().push(Arc::downgrade(host));
         // After the push: the turn this starts finds the host.
-        if let Some(wake) = WAKE.lock().unwrap().as_ref() {
-            wake.wake();
-        }
+        host_changed();
     }
+}
+
+/// Starts a turn for an extension host's new work, from any thread. Does
+/// nothing in the app, whose windows look after their own hosts.
+pub(crate) fn host_changed() {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    // Before the wake: the turn it starts sees it.
+    CHANGED.store(true, Ordering::Release);
+    if let Some(wake) = WAKE.lock().unwrap().as_ref() {
+        wake.wake();
+    }
+}
+
+/// The longest wait before the next turn: `None` until woken.
+fn next_turn(hosts: bool, since_work: Duration) -> Option<Duration> {
+    hosts.then_some(if since_work < SETTLE { TURN } else { QUIET_TURN })
 }
 
 struct Feedback {
@@ -49,7 +72,14 @@ struct Feedback {
 }
 impl SyncHandler for Feedback {
     fn event(&self, event: HostEvent) {
+        let work = matches!(
+            event,
+            HostEvent::Ready { .. } | HostEvent::ProcessTerminated | HostEvent::FontsLoaded(_)
+        );
         self.events.borrow_mut().push(event);
+        if work {
+            host_changed();
+        }
     }
     fn remote_dom(&self, payload: Value) -> pm_compat_host::Result<()> {
         self.messages
@@ -139,6 +169,8 @@ struct Owner {
     unavailable: BTreeSet<String>,
     fonts: mpsc::Sender<Faces>,
     resolved: mpsc::Receiver<Faces>,
+    /// A page refused batches at the last look.
+    waiting: bool,
 }
 impl Owner {
     fn new(host: Weak<ExtensionHost>) -> Self {
@@ -152,9 +184,16 @@ impl Owner {
             unavailable: BTreeSet::new(),
             fonts,
             resolved,
+            waiting: false,
         }
     }
+    /// Whether a page is loading, has batches it refused, or serves an export.
+    fn busy(&self) -> bool {
+        self.waiting || self.pages.iter().any(|(key, page)| !page.ready || key.starts_with(EXPORT))
+    }
+    /// One look at the host: false once it has ended.
     fn tick(&mut self) -> bool {
+        self.waiting = false;
         let Some(host) = self.host.upgrade() else {
             return false;
         };
@@ -221,6 +260,7 @@ impl Owner {
                         keys,
                         faces: crate::text_host::page_faces(&wanted),
                     });
+                    host_changed();
                 });
             }
         }
@@ -270,6 +310,7 @@ impl Owner {
                 }
                 batches.pop_front();
             }
+            self.waiting |= !batches.is_empty();
             match job {
                 Some(job) => host.return_export_batches(job, batches),
                 None => {
@@ -316,18 +357,24 @@ pub(crate) fn run(
         }
     });
     let mut owners = vec![];
+    let mut worked = Instant::now();
     while !finished.load(Ordering::Acquire) {
         objc2::rc::autoreleasepool(|_| {
             pm_text::host::serve(&mut service, broker.take_asks());
             owners.extend(HOSTS.lock().unwrap().drain(..).map(Owner::new));
+            // Taken before the look: work published during it starts another.
+            let changed = CHANGED.swap(false, Ordering::AcqRel);
             owners.retain_mut(Owner::tick);
+            if changed || owners.iter().any(Owner::busy) {
+                worked = Instant::now();
+            }
         });
         // A pool of its own: what the turn released (a closed host's web
         // views) goes now, not after a sleep that can last hours.
         objc2::rc::autoreleasepool(|_| {
             // An idle helper (one per agent session, for hours) sleeps until
             // a font ask, a new host or the worker's end wakes it.
-            wake.wait((!owners.is_empty()).then_some(TURN));
+            wake.wait(next_turn(!owners.is_empty(), worked.elapsed()));
         });
     }
     ACTIVE.store(false, Ordering::Release);
@@ -335,4 +382,42 @@ pub(crate) fn run(
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("MCP worker panicked"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts_are_looked_at_often_only_while_they_have_work() {
+        assert_eq!(next_turn(false, Duration::ZERO), None);
+        assert_eq!(next_turn(false, SETTLE), None);
+        assert_eq!(next_turn(true, Duration::ZERO), Some(TURN));
+        assert_eq!(next_turn(true, SETTLE), Some(QUIET_TURN));
+    }
+
+    /// The quiet wait is a fallback, never what a host's work waits for.
+    #[test]
+    fn a_hosts_work_ends_the_quiet_wait_at_once() {
+        let (done, waited) = mpsc::channel();
+        std::thread::spawn(move || {
+            let wake = Arc::new(RunLoopWake::for_this_thread().unwrap());
+            *WAKE.lock().unwrap() = Some(wake.clone());
+            ACTIVE.store(true, Ordering::Release);
+            let work = std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                host_changed();
+            });
+            let started = Instant::now();
+            while !CHANGED.swap(false, Ordering::AcqRel) && started.elapsed().as_secs() < 5 {
+                wake.wait(Some(Duration::from_secs(5)));
+            }
+            ACTIVE.store(false, Ordering::Release);
+            *WAKE.lock().unwrap() = None;
+            work.join().unwrap();
+            let _ = done.send(started.elapsed());
+        });
+        let waited = waited.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+    }
 }
