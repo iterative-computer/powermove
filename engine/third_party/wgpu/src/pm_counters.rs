@@ -1,6 +1,6 @@
 //! Powermove: deterministic work counters (`pm-perf`; engine/third_party/wgpu/POWERMOVE.md).
 //!
-//! The only change to upstream wgpu 30.0.1: the front API's resource
+//! One of two changes to upstream wgpu 30.0.1 (see `pm_queue_gate`): the front API's resource
 //! creations, pass commands, uploads and readbacks add to the calling
 //! thread's `pm_perf` counters. Nothing else changes.
 

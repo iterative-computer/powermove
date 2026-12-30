@@ -1362,6 +1362,34 @@ impl Renderer {
         }
         fx.ahead.as_ref().is_none_or(|ahead| ahead.job.is_finished())
     }
+    /// Frames of a scene that waits for its turn come next, at another size than
+    /// it was made for: as [`Self::expect_scaler`], but nothing is drawn until
+    /// then, so the scaler it has makes way. One is made at a time: Metal fails
+    /// when it makes many at once. Ask again before each frame until then.
+    pub fn replace_scaler(&mut self, input: (u32, u32), output: (u32, u32)) {
+        if let Some(fx) = &mut self.metalfx
+            && !fx.comes(input, output)
+            && let Some(other) = fx.ahead.take_if(|a| a.job.is_finished())
+        {
+            std::thread::spawn(move || drop(other));
+        }
+        if self.metalfx.as_ref().is_some_and(|fx| fx.ahead.is_some() && !fx.comes(input, output)) {
+            return;
+        }
+        self.expect_scaler(input, output, false);
+        if let Some(fx) = &mut self.metalfx
+            && fx.comes(input, output)
+        {
+            fx.give_way();
+        }
+    }
+    /// Never wait for a scaler again, as after `synchronous_metalfx_init`.
+    pub fn initialize_scalers_in_background(&mut self) {
+        self.synchronous_metalfx_init = false;
+        for fx in self.metalfx.iter_mut().chain(&mut self.parked_fx) {
+            fx.synchronous_init = false;
+        }
+    }
     /// Of two scalers the one for motion stays, for the next play. The larger
     /// one for stills goes, unless it is small enough to keep.
     pub(super) fn rest_scalers(&mut self) {
@@ -1523,6 +1551,33 @@ mod resize_tests {
         assert!(r.resize(640, 360).unwrap(), "the next frame makes its film again");
         r.render_instant_metalfx(1280, 720, 1, 2, 1, true).unwrap();
         assert_eq!(r.metalfx.as_ref().unwrap().context, scaler);
+    }
+
+    #[test]
+    fn a_waiting_scene_has_its_next_scaler_made_ahead() {
+        let Ok(mut r) = Renderer::new(640, 360) else { return };
+        if !r.metalfx_enabled { return; }
+        r.synchronous_metalfx_init = true;
+        let scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        r.set_scene(&scene, &scene.prepare());
+        r.render_instant_metalfx(1920, 1080, 1, 2, 1, true).unwrap();
+        r.initialize_scalers_in_background();
+        assert!(!r.metalfx.as_ref().unwrap().synchronous_init);
+        r.replace_scaler((640, 360), (1920, 1080));
+        let fx = r.metalfx.as_ref().unwrap();
+        assert!(fx.ahead.is_none() && !fx.context.is_null(), "it has this one");
+        for _ in 0..2 {
+            r.replace_scaler((640, 360), (1600, 900));
+            let fx = r.metalfx.as_ref().unwrap();
+            assert!(fx.comes((640, 360), (1600, 900)) && fx.context.is_null(), "one at a time");
+        }
+        while !r.metalfx.as_ref().unwrap().ahead.as_ref().unwrap().job.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        r.render_instant_metalfx(1600, 900, 1, 2, 1, true).unwrap();
+        let fx = r.metalfx.as_ref().unwrap();
+        assert!(fx.ahead.is_none() && !fx.context.is_null());
+        assert_eq!((fx.input_size, fx.output_size), ((640, 360), (1600, 900)));
     }
 
     #[test]

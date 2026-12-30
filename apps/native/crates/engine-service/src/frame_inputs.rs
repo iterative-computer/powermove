@@ -504,6 +504,26 @@ fn loads_model(layer: &Node) -> bool {
     model_asset_id(layer).is_some() || code().is_some_and(|code| !code.trim().is_empty())
 }
 
+/// A moment at which 3D models with much to load appear.
+#[cfg(feature = "kernel")]
+#[derive(Clone)]
+struct ShotEntry {
+    /// In the indexed composition's own seconds.
+    at: f64,
+    /// The composition they are in, when it is nested, its time then and how
+    /// fast that passes.
+    nested: Option<(String, f64, f64)>,
+}
+
+/// The first frame of a 3D shot, in the time of the composition it is in.
+#[cfg(feature = "kernel")]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NextShot {
+    /// None for the composition that plays.
+    pub nested: Option<String>,
+    pub ticks: i64,
+}
+
 /// A cheap, conservative Studio check for the viewer. Direct object spans
 /// can be indexed once per setup edition. Nested comp time remapping and
 /// paired cuts are left to the render plan.
@@ -520,9 +540,9 @@ pub(crate) struct StudioActivity {
     #[cfg(feature = "kernel")]
     lifetime: std::sync::Arc<()>,
     /// When models with much to load first appear, in order: the frames that
-    /// need everything about them at once. The composition's own, not nested.
+    /// need everything about them at once.
     #[cfg(feature = "kernel")]
-    shots: Vec<f64>,
+    shots: Vec<ShotEntry>,
     #[cfg(feature = "kernel")]
     fps: f64,
     dynamic: bool,
@@ -630,8 +650,8 @@ impl StudioActivity {
                     activity.spans.push(span);
                 }
                 #[cfg(feature = "kernel")]
-                if !paired && parents.len() == 1 && truthy(on) && loads_model(layer) {
-                    activity.shots.push(from);
+                if !paired && truthy(on) && loads_model(layer) {
+                    activity.shots.push(ShotEntry { at: from, nested: None });
                 }
                 #[cfg(feature = "kernel")]
                 if child.is_some() || Role3d::of(layer) == Some(Role3d::Object) {
@@ -652,6 +672,21 @@ impl StudioActivity {
                         continue;
                     };
                     let nested = Self::index(doc, &id, parents, remaining);
+                    if speed > 0. && !paired && truthy(on) {
+                        // What it opens on, and what appears in it later on.
+                        let opens = nested.models.iter().any(|(start, end, _)| (*start..=*end).contains(&trim));
+                        if opens {
+                            activity.shots.push(ShotEntry { at: from, nested: Some((id.clone(), trim, speed)) });
+                        }
+                        for shot in &nested.shots {
+                            let at = from + (shot.at - trim) / speed;
+                            if at < from || at >= from + dur || (opens && at == from) {
+                                continue;
+                            }
+                            let (comp, time, rate) = shot.nested.clone().unwrap_or_else(|| (id.clone(), shot.at, 1.));
+                            activity.shots.push(ShotEntry { at, nested: Some((comp, time, rate * speed)) });
+                        }
+                    }
                     for (start, end, asset) in nested.models {
                         // Invert child_time = (time - from) * speed + trim,
                         // then clip the result to the visible parent interval.
@@ -676,7 +711,7 @@ impl StudioActivity {
         #[cfg(feature = "kernel")]
         if parents.is_empty() {
             activity.index_model_entries();
-            activity.shots.sort_by(f64::total_cmp);
+            activity.shots.sort_by(|a, b| a.at.total_cmp(&b.at));
         }
         activity
     }
@@ -765,16 +800,29 @@ impl StudioActivity {
     /// The frames after `now`, and no later than `ahead`, on which models with
     /// much to load appear.
     #[cfg(feature = "kernel")]
-    pub(crate) fn next_shots(&self, now: i64, ahead: i64) -> Vec<i64> {
+    pub(crate) fn next_shots(&self, now: i64, ahead: i64) -> Vec<NextShot> {
         let second = pm_protocol::common::TICKS_PER_SECOND as f64;
-        let frame = |seconds: f64| {
-            ((seconds * self.fps - 1e-3).ceil() * second / self.fps).round() as i64
-        };
-        let first = self.shots.partition_point(|&at| frame(at) <= now);
-        let mut frames: Vec<_> = self.shots[first..].iter().map(|&at| frame(at)).take_while(|&at| at <= ahead).collect();
-        frames.dedup();
-        frames.truncate(8);
-        frames
+        let frame = |seconds: f64| (seconds * self.fps - 1e-3).ceil() / self.fps;
+        let ticks = |seconds: f64| (seconds * second).round() as i64;
+        let first = self.shots.partition_point(|shot| ticks(frame(shot.at)) <= now);
+        let mut shots: Vec<NextShot> = Vec::new();
+        for shot in &self.shots[first..] {
+            let at = frame(shot.at);
+            if ticks(at) > ahead || shots.len() == 8 {
+                break;
+            }
+            let next = match &shot.nested {
+                None => NextShot { nested: None, ticks: ticks(at) },
+                Some((comp, time, rate)) => NextShot {
+                    nested: Some(comp.clone()),
+                    ticks: ticks(time + (at - shot.at) * rate),
+                },
+            };
+            if !shots.contains(&next) {
+                shots.push(next);
+            }
+        }
+        shots
     }
 
     pub(crate) fn may_draw(&self, ticks: i64) -> bool {
@@ -1118,10 +1166,42 @@ mod tests {
         let activity = StudioActivity::new(&pm_model::Document::new(Some(parsed), 1), ROOT);
         let t = pm_protocol::common::TICKS_PER_SECOND as i64;
         let frame = (t as f64 / activity.fps) as i64;
-        assert_eq!(activity.next_shots(0, 3 * t), [t + frame, 2 * t]);
-        assert_eq!(activity.next_shots(0, 2 * t - 1), [t + frame]);
-        assert_eq!(activity.next_shots(t + frame, 3 * t), [2 * t]);
+        let own = |ticks| NextShot { nested: None, ticks };
+        assert_eq!(activity.next_shots(0, 3 * t), [own(t + frame), own(2 * t)]);
+        assert_eq!(activity.next_shots(0, 2 * t - 1), [own(t + frame)]);
+        assert_eq!(activity.next_shots(t + frame, 3 * t), [own(2 * t)]);
         assert!(activity.next_shots(2 * t, 9 * t).is_empty());
+    }
+
+    #[cfg(feature = "kernel")]
+    #[test]
+    fn next_shots_follow_nested_compositions_in_their_own_time() {
+        let object = |id: &str, from: f64, dur: f64| {
+            serde_json::json!({"id":id,"type":"shape","from":from,"dur":dur,"on":true,
+                "d":{"definition":"powermove.3d.object","data":{"object":{"source":{"assetId":id}}}}})
+        };
+        let precomp = |comp: &str, from: f64, dur: f64, trim: f64, speed: f64| {
+            serde_json::json!({"id":format!("in-{comp}"),"type":"precomp","from":from,"dur":dur,"on":true,
+                "d":{"comp":comp,"trim":trim,"speed":speed}})
+        };
+        let mut doc = project(serde_json::json!([precomp("child", 2., 4., 1., 2.)]));
+        let mut level = doc["comps"][ROOT].clone();
+        // Seen from 1 s on: `gone` never is, `there` is at once.
+        level["layers"] = serde_json::json!([
+            object("gone", 0., 0.5), object("there", 0., 9.), object("later", 3., 1.),
+            object("past", 20., 1.), precomp("grandchild", 5., 1., 0.5, 1.)
+        ]);
+        doc["comps"]["child"] = level.clone();
+        level["layers"] = serde_json::json!([object("deep", 0., 9.)]);
+        doc["comps"]["grandchild"] = level;
+        let parsed = pm_model::json::parse(&doc.to_string()).unwrap();
+        let activity = StudioActivity::new(&pm_model::Document::new(Some(parsed), 1), ROOT);
+        let t = pm_protocol::common::TICKS_PER_SECOND as i64;
+        let inside = |comp: &str, ticks| NextShot { nested: Some(comp.into()), ticks };
+        assert_eq!(activity.next_shots(0, 9 * t), [
+            inside("child", t), inside("child", 3 * t), inside("grandchild", t / 2),
+        ]);
+        assert_eq!(activity.next_shots(2 * t, 3 * t), [inside("child", 3 * t)]);
     }
 
     #[cfg(feature = "kernel")]

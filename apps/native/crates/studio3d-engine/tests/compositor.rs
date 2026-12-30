@@ -331,6 +331,16 @@ fn a_heavy_shot_is_ready_when_playback_reaches_it() {
             assert!(!renderer.needs_studio_shots(&shot), "it goes on");
         }
         draw(&mut renderer, CUT - CUT / 30);
+        // One frame before the cut, the next one after it is asked for.
+        let later = [SceneRequest { ticks: CUT * 3 / 2, ..shot[0].clone() }];
+        // Playback went down in size, and up again.
+        let smaller = [SceneRequest { width: 160, height: 120, ..shot[0].clone() }];
+        for _ in 0..200 {
+            assert!(!heavy || !renderer.needs_studio_shots(&later), "the shot of this cut stays");
+            assert!(!renderer.needs_studio_shots(&smaller), "it is the same shot");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!renderer.needs_studio_shots(&shot));
         draw(&mut renderer, CUT);
         let read = source.read.lock().unwrap();
         let first = read.iter().find(|(ticks, _)| *ticks == CUT).unwrap();
@@ -359,5 +369,137 @@ fn a_heavy_shot_is_ready_when_playback_reaches_it() {
         draw(&mut renderer, 0);
         assert_eq!(renderer.studio_counters().geometry_uploads, 2, "nothing stands by any more");
         assert!(renderer.needs_studio_shots(&shot));
+    }
+}
+
+/// Each composition shows a model of its own.
+struct Nested {
+    root: Arc<mesh::Mesh>,
+    child: Arc<mesh::Mesh>,
+    /// Which threads read the nested one.
+    read: std::sync::Mutex<Vec<Option<String>>>,
+}
+impl SceneSource for Nested {
+    fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        let root = request.composition == "Ptest-root";
+        if !root {
+            self.read.lock().unwrap().push(std::thread::current().name().map(str::to_owned));
+        }
+        let mesh = if root { &self.root } else { &self.child };
+        let mut input = Source(mesh.clone(), Arc::default()).scene(request)?;
+        input.instances.truncate(1);
+        input.instances[0].layer = if root { "left" } else { "inner" }.into();
+        Ok(input)
+    }
+}
+impl pm_studio3d_engine::compositor::Source for Nested {
+    fn final_samples(&self, _: &SceneRequest) -> Result<u32, String> { Ok(4) }
+}
+/// A 3D composition, and one nested in it from half a second to one and a half.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+struct Beside {
+    renderer: Renderer,
+    document: pm_model::Document,
+    source: Arc<Nested>,
+}
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+impl Beside {
+    fn new() -> Self {
+        use pm_studio3d_engine::{compositor::Adapter, service::Tier};
+        let mut nested = layer("nested", "precomp", json!({ "comp": "child", "w": 320, "h": 240 }), 160., 120., 1.);
+        nested["from"] = json!(0.5);
+        let mut doc = project(320, 240, 2., no_fill(), vec![
+            nested,
+            camera("camera", [0., 0., 5.], false, 2.),
+            object3d("left", "sphere", json!({}), "#FFFFFF", 64, 64, 2.),
+        ]);
+        composition(&mut doc, "child", 320, 240, 2., vec![
+            camera("camera-inner", [0., 0., 5.], false, 2.),
+            object3d("inner", "sphere", json!({}), "#FFFFFF", 64, 64, 2.),
+        ]);
+        doc["comps"]["child"]["backgroundFill"] = no_fill();
+        let document = load(&doc);
+        let mut renderer = Renderer::headless().unwrap();
+        let source = Arc::new(Nested {
+            root: Arc::new(mesh::sphere(Vec3::ZERO, 0.7, 12, 24)),
+            child: Arc::new(mesh::sphere(Vec3::ZERO, 0.8, 16, 32)),
+            read: Default::default(),
+        });
+        renderer.set_studio_source(Some(Arc::new(Adapter(source.clone()))), pm_render::scene3d::provider::Settings {
+            revision: document.revision(),
+            preview: Tier::QualityPlayback,
+            ..Default::default()
+        });
+        Self { renderer, document, source }
+    }
+    /// The scenes traced for frame `n`, and the geometry the last of them has loaded so far.
+    fn draw(&mut self, n: i64) -> (u64, u64) {
+        let mut request = RenderRequest::sized(Size::new(320, 240), Precision::Float16);
+        request.output_kind = OutputKind::Preview;
+        let time = Ticks::new(n * pm_protocol::common::TICKS_PER_SECOND / 30).unwrap();
+        let traces = self.renderer.studio_counters().traces;
+        let picture = self.renderer
+            .render(&self.document, "Ptest-root", time, &request, &pm_render::MapResolver::default())
+            .unwrap();
+        assert!(picture.failures.is_empty(), "{:?}", picture.failures);
+        assert!(self.renderer.read_rgba(&picture).unwrap().chunks_exact(4).any(|p| p[3] > 0.));
+        let counters = self.renderer.studio_counters();
+        (counters.traces - traces, counters.geometry_uploads)
+    }
+}
+/// A 3D composition nested in another with 3D of its own: playing through both
+/// loads each model once, not both again in every frame.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_nested_3d_composition_plays_beside_the_one_it_is_in() {
+    let mut beside = Beside::new();
+    // The outer one alone, both, and the outer one alone again.
+    for n in 10..15 {
+        assert_eq!(beside.draw(n), (1, 1), "frame {n}");
+        assert!(!beside.renderer.holds_studio_shots());
+    }
+    for n in 15..24 {
+        assert_eq!(beside.draw(n), (2, 1), "frame {n}");
+        assert!(beside.renderer.holds_studio_shots(), "both stay, frame {n}");
+    }
+    for n in 45..48 {
+        assert_eq!(beside.draw(n), (1, 1), "frame {n}");
+    }
+    // Short of memory, they share one again and do not ask for more each time.
+    beside.draw(20);
+    beside.renderer.release_studio_shots();
+    for n in 21..24 {
+        assert_eq!(beside.draw(n).0, 2);
+        assert!(!beside.renderer.holds_studio_shots(), "frame {n}");
+    }
+}
+
+/// The nested one is made ready before playback gets to it, and still is when a
+/// loop comes round.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_nested_3d_composition_is_ready_when_playback_reaches_it() {
+    use pm_studio3d_engine::{compositor::Adapter, service::Tier};
+    let mut beside = Beside::new();
+    beside.draw(10);
+    let shot = [SceneRequest {
+        composition: "child".into(),
+        revision: beside.document.revision(),
+        ticks: 0,
+        width: 320,
+        height: 240,
+        still: None,
+    }];
+    assert!(beside.renderer.needs_studio_shots(&shot));
+    let source = Adapter(beside.source.clone());
+    beside.renderer.expect_studio_shots(&source, &shot, Tier::QualityPlayback).unwrap();
+    for n in 11..20 {
+        assert_eq!(beside.draw(n), (if n < 15 { 1 } else { 2 }, 1), "frame {n}");
+        assert!(!beside.renderer.needs_studio_shots(&shot), "frame {n}");
+    }
+    assert_eq!(beside.source.read.lock().unwrap()[0].as_deref(), Some("pm-studio-shot"));
+    for n in [45, 46, 47, 10, 11, 15, 16] {
+        assert_eq!(beside.draw(n).1, 1, "frame {n}");
+        assert!(!beside.renderer.needs_studio_shots(&shot), "it is still there, frame {n}");
     }
 }

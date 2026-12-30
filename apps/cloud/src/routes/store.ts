@@ -37,6 +37,28 @@ function decision(value: ReturnType<typeof canReadFiles>) {
     reason: value === 'gone_removed' ? 'removed' : value === 'gone_tombstoned' ? 'tombstoned' : 'yanked',
   });
 }
+/**
+ * Remembers at the edge that a release is gone, so asking again signed out never reaches the database: apps already out
+ * there ask about an installed release that was removed every 10 minutes, which kept the database awake all day. One put
+ * back may read as gone for up to `GONE_SECONDS`.
+ */
+const GONE_SECONDS = 6 * 60 * 60;
+async function rememberGone<T>(c: Context<Env>, releaseId: string, read: () => Promise<T>): Promise<T> {
+  const edge = c.var.session ? undefined : (globalThis.caches as { default?: Cache } | undefined)?.default;
+  const key = new URL(`/gone/releases/${releaseId.toLowerCase()}`, c.req.url).href;
+  const known = await edge?.match(key);
+  if (known) {
+    throw new ApiError(await known.json());
+  }
+  try {
+    return await read();
+  } catch (error) {
+    if (edge && error instanceof ApiError && error.body.error === 'gone') {
+      await edge.put(key, Response.json(error.body, { headers: { 'Cache-Control': `public, max-age=${GONE_SECONDS}` } }));
+    }
+    throw error;
+  }
+}
 async function viewer(c: Context<Env>): Promise<Viewer> {
   const session = c.var.session;
   if (!session) {
@@ -437,7 +459,7 @@ export const storeRoutes = new Hono<Env>()
   })
   .get('/releases/:releaseId', async (c) => {
     const { releaseId } = Store.ReleaseById.Req.shape.params.parse(c.req.param());
-    const row = await releaseById(c.var.data.db, releaseId, await viewer(c), apiOf(c));
+    const row = await rememberGone(c, releaseId, async () => releaseById(c.var.data.db, releaseId, await viewer(c), apiOf(c)));
     return c.json({ ...toRelease(row.release), handle: row.owner.handle, slug: row.repo.slug });
   })
   .get('/releases/:releaseId/tree', async (c) => {
