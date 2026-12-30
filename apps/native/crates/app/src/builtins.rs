@@ -5999,7 +5999,7 @@ mod extension_edit_tests {
     use serde_json::{Value, json};
 
     #[test]
-    fn the_layers_and_tracks_switch_shows_only_where_an_interface_asks_for_it() {
+    fn the_layers_and_tracks_switch_shows_unless_an_interface_hides_it() {
         use pm_shell::control_plane::TimelineChromeOverride;
         let hidden = |show_mode_switch| {
             let look = TimelineChromeOverride { show_mode_switch, ..Default::default() };
@@ -6008,8 +6008,8 @@ mod extension_edit_tests {
                 .get("timeline:mode")
                 .is_some_and(|c| c.hidden == Some(true))
         };
-        assert!(hidden(None) && hidden(Some(false)) && !hidden(Some(true)));
-        assert_eq!(TimelineChromeOverride::default().to_camel_json()["showModeSwitch"], false);
+        assert!(!hidden(None) && hidden(Some(false)) && !hidden(Some(true)));
+        assert_eq!(TimelineChromeOverride::default().to_camel_json()["showModeSwitch"], true);
     }
 
     #[gpui::test]

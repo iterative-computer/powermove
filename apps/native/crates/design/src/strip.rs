@@ -25,10 +25,19 @@
 //! the ruler's grid reading through the body. Strips are drawn by the
 //! timeline renderer (hundreds on screen while scrolling), never a system
 //! view.
+use std::{cell::RefCell, collections::HashMap};
+
 use crate::{
     Scheme, Tokens,
     color::{mix, oklch, oklch_fit, to_oklch},
 };
+
+/// Every label in every state for a few looks; a project's own colours start over.
+const STRIPS_KEPT: usize = 512;
+type StripKey = (u32, StripState, [u32; 5]);
+thread_local! {
+    static STRIPS: RefCell<HashMap<StripKey, Strip>> = RefCell::new(HashMap::new());
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StripState {
@@ -207,7 +216,26 @@ impl Tokens {
         if self.scheme == Scheme::Dark { 600 } else { 500 }
     }
     /// The strip material for a layer colour (`colors.labels.*`) in `state`.
+    /// A timeline asks for the same few hundreds of times a frame, so each is
+    /// worked out once per look.
     pub fn strip(&self, fill: u32, state: StripState) -> Strip {
+        let veil = self.work_area_veil();
+        let look = [
+            u32::from(self.scheme == Scheme::Dark) | u32::from(self.accessibility.increase_contrast) << 1,
+            self.colors.panel,
+            self.colors.text,
+            veil.0,
+            veil.1.to_bits(),
+        ];
+        STRIPS.with_borrow_mut(|made| {
+            if made.len() >= STRIPS_KEPT {
+                made.clear();
+            }
+            *made.entry((fill, state, look)).or_insert_with(|| self.make_strip(fill, state))
+        })
+    }
+    /// Reads nothing of the tokens that `strip` does not name in its key.
+    fn make_strip(&self, fill: u32, state: StripState) -> Strip {
         let dark = self.scheme == Scheme::Dark;
         let (_, chroma, hue) = to_oklch(fill);
         // Neutral labels stay neutral; coloured ones are lifted to one chroma.

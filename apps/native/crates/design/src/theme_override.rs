@@ -503,7 +503,7 @@ mod tests {
         assert_eq!(updated.field("colors.clip_video"), Some(0x7C5BC2 as f64));
         assert_eq!(updated.colors.labels.blue, 0x1E5AA8);
         assert_eq!(updated.colors.labels.gray, 0x3A6EC4);
-        assert_eq!(updated.colors.labels.violet, 0x7C5BC2);
+        assert_eq!(updated.colors.labels.teal, 0x7C5BC2);
 
         // Final Cut Pro preset carries authentic clip label colours.
         let fcp = ThemeOverride::preset("final-cut-pro").unwrap()
