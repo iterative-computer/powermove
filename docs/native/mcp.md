@@ -850,8 +850,10 @@ completion or Mac/application conformance claim.
   own `--powermove-mcp` helpers then go on as the library's host themselves until
   the app opens again, except those of the app's own agent runs. An app that
   opens while such a helper is working on a call waits up to 60 s for it,
-  saying so, before it reports that the library couldn't open. Connection
-  teardown runs on error and preserves the original failure over cleanup errors.
+  saying so, then reports that the agent is still working and can try again. It
+  never stops such a helper, which holds `mcp/handoff.lock` until it has let go
+  of the library. Connection teardown runs on error and preserves the original
+  failure over cleanup errors.
 - `validate_effect` now follows main's typed inputs, generated-uniform
   collisions, contextual defaults, sampling, temporal/source/grid/path/LUT
   declarations, revision history and action validation, with direct source

@@ -223,6 +223,8 @@ enum Entry {
     Waiting,
     Entering,
     Failed { details: String },
+    /// An agent's call outlasted the wait for it.
+    AgentWorking,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
@@ -550,7 +552,7 @@ impl Flow {
             || self.extensions.is_some()
             || self.recent.is_some()
             || self.agent_busy
-            || matches!(self.entry, Entry::Failed { .. })
+            || matches!(self.entry, Entry::Failed { .. } | Entry::AgentWorking)
     }
     /// Puts the flow on the named frame for review, with plausible synthetic
     /// numbers. False for a name it doesn't know.
@@ -620,6 +622,13 @@ impl Flow {
     /// The library didn't open. The editor stays closed and the person can retry.
     pub fn enter_failed(&mut self, details: String) -> Vec<Effect> {
         self.entry = Entry::Failed { details };
+        self.agent_busy = false;
+        vec![]
+    }
+    /// The wait ended before the agent's call did. The agent goes on, and the
+    /// person can try again.
+    pub fn agent_still_working(&mut self) -> Vec<Effect> {
+        self.entry = Entry::AgentWorking;
         self.agent_busy = false;
         vec![]
     }
@@ -1150,8 +1159,10 @@ impl Flow {
         self.error = None;
         match (&self.entry, id) {
             (Entry::Waiting, _) => {}
-            (Entry::Entering | Entry::Failed { .. }, "quit") => return vec![Effect::Quit],
-            (Entry::Failed { .. }, "try_again") => return self.enter(),
+            (Entry::Entering | Entry::Failed { .. } | Entry::AgentWorking, "quit") => {
+                return vec![Effect::Quit];
+            }
+            (Entry::Failed { .. } | Entry::AgentWorking, "try_again") => return self.enter(),
             // Already on its way: a second click or a held Return does nothing.
             _ => return vec![],
         }
@@ -1375,11 +1386,23 @@ impl Flow {
     pub fn frame(&self) -> Frame {
         match (&self.entry, &self.onboarding) {
             (Entry::Failed { details }, _) => library_failed_frame(details),
+            (Entry::AgentWorking, _) => Frame {
+                surface: "N001".into(),
+                title: "An agent is still working".into(),
+                line: "Powermove can’t open your library until the agent’s task finishes. Try again when it’s done.".into(),
+                preview: Some("home".into()),
+                buttons: vec![
+                    Button::new("quit", "Quit Powermove").leading(),
+                    Button::new("try_again", "Try Again"),
+                ],
+                default: Some("try_again".into()),
+                ..Frame::default()
+            },
             (Entry::Waiting, None) if self.recent.is_some() => {
                 recent_frame(self.recent.as_ref().unwrap())
             }
             (Entry::Entering, _) if self.agent_busy => Frame {
-                surface: "S110".into(),
+                surface: "N003".into(),
                 title: "Opening Powermove".into(),
                 line: "An agent is still working in your library. Powermove opens when its current task finishes.".into(),
                 status: Some("Waiting for the agent…".into()),
@@ -2049,7 +2072,7 @@ struct Library {
     server: Server,
     /// A retry after a later step failed must not attach a second time.
     attached: Arc<AtomicBool>,
-    /// An agent's helper was asked for the library and hasn't answered.
+    /// An agent's helper agreed to let go of the library, after its call.
     handing_over: Arc<AtomicBool>,
 }
 struct Opened {
@@ -2259,12 +2282,15 @@ impl Driver {
                 let opened = if staged {
                     Err(anyhow::anyhow!("staged"))
                 } else {
-                    pm_shell::welcome_view::open_welcome(
-                        pm_shell::tokens(),
-                        frame,
-                        on_action.clone(),
-                        cx,
-                    )
+                    let busy = self.flow.borrow().agent_busy;
+                    let (tokens, action) = (pm_shell::tokens(), on_action.clone());
+                    if busy {
+                        pm_shell::welcome_view::open_welcome_window(
+                            tokens, frame, action, "Opening Powermove", true, cx,
+                        )
+                    } else {
+                        pm_shell::welcome_view::open_welcome(tokens, frame, action, cx)
+                    }
                 };
                 match opened {
                     Err(_) if staged => false,
@@ -2486,25 +2512,40 @@ impl Driver {
         let work = cx
             .background_executor()
             .spawn(async move { library.open(choices) });
-        // Most launches never wait, and show nothing before the editor.
-        let driver = self.clone();
-        cx.spawn(async move |cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(1))
-                .await;
-            cx.update(|cx| {
-                if driver.library.handing_over.load(Ordering::Acquire) {
-                    driver.step(Flow::waiting_for_agent, cx);
+        // Most launches never wait, and show nothing before the editor. The
+        // wait can also begin later, for a helper that starts meanwhile.
+        let done = Rc::new(std::cell::Cell::new(false));
+        cx.spawn({
+            let (driver, done) = (self.clone(), done.clone());
+            async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    if done.get() {
+                        return;
+                    }
+                    if driver.library.handing_over.load(Ordering::Acquire) {
+                        cx.update(|cx| driver.step(Flow::waiting_for_agent, cx));
+                        return;
+                    }
                 }
-            });
+            }
         })
         .detach();
         let driver = self.clone();
         cx.spawn(async move |cx| {
             let result = work.await;
+            done.set(true);
             cx.update(|cx| match result {
                 Ok(opened) => driver.opened(opened, cx),
                 Err(error) => {
+                    // From here on the person decides how long it takes.
+                    crate::telemetry::welcome_shown();
+                    if error.is::<AgentWorking>() {
+                        driver.step(Flow::agent_still_working, cx);
+                        return;
+                    }
                     let details = format!("{error:#}");
                     crate::error_log::shared(cx)
                         .borrow_mut()
@@ -2549,14 +2590,15 @@ impl Driver {
 impl Library {
     fn open(&self, choices: Option<serde_json::Value>) -> Result<Opened> {
         if !self.attached.load(Ordering::Acquire) {
-            self.handing_over.store(true, Ordering::Release);
-            let handoff = pm_mcp::transport::request_headless_handoff(
-                &self.plan.profile,
-                std::time::Duration::from_secs(5),
-            );
-            self.handing_over.store(false, Ordering::Release);
-            if let Err(error) = handoff {
-                eprintln!("Headless MCP library handoff did not complete: {error}");
+            match request_handoff(&self.plan.profile, &self.handing_over) {
+                // Nothing here may touch a library an agent is working in.
+                Ok(pm_mcp::transport::HandoffOutcome::StillWorking) => {
+                    return Err(AgentWorking.into());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("Headless MCP library handoff did not complete: {error}")
+                }
             }
         }
         let later = later_store(&self.plan, |_| Ok(()));
@@ -2564,7 +2606,7 @@ impl Library {
             eprintln!("Bringing in later changes stopped: {error:#}");
         }
         if !self.attached.load(Ordering::Acquire) {
-            attach_with_handoff(&self.kernel, &self.plan.profile)?;
+            attach_with_handoff(&self.kernel, &self.plan.profile, &self.handing_over)?;
             if let Err(error) =
                 gpui_macos::clear_incoming_drops(&self.plan.profile.join("media/received"))
             {
@@ -2667,11 +2709,38 @@ impl Library {
         .detach();
     }
 }
+/// An agent's helper keeps the library until its call ends.
+#[derive(Debug)]
+struct AgentWorking;
+impl std::fmt::Display for AgentWorking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("An agent is still working in your library.")
+    }
+}
+impl std::error::Error for AgentWorking {}
+/// Asks a headless helper for the library. `waiting` is set while only the
+/// call it is working on is in the way.
+fn request_handoff(
+    profile: &Path,
+    waiting: &AtomicBool,
+) -> pm_mcp::Result<pm_mcp::transport::HandoffOutcome> {
+    let outcome = pm_mcp::transport::await_headless_handoff(
+        profile,
+        std::time::Duration::from_secs(5),
+        || waiting.store(true, Ordering::Release),
+    );
+    waiting.store(false, Ordering::Release);
+    outcome
+}
 /// Attach the app's native library, requesting a clean handoff if a headless
 /// `--powermove-mcp` host currently holds `library.lock` (including a startup
 /// race where a headless MCP host acquires the lock right before attach, or a
 /// legacy pre-handoff `--powermove-mcp` process left over from an older build).
-fn attach_with_handoff(kernel: &pm_kernel::KernelHandle, profile: &Path) -> Result<()> {
+fn attach_with_handoff(
+    kernel: &pm_kernel::KernelHandle,
+    profile: &Path,
+    waiting: &AtomicBool,
+) -> Result<()> {
     let retry_attach = |timeout: std::time::Duration| -> Result<()> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -2689,10 +2758,10 @@ fn attach_with_handoff(kernel: &pm_kernel::KernelHandle, profile: &Path) -> Resu
         Err(first) => {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
             loop {
-                match pm_mcp::transport::request_headless_handoff(
-                    profile,
-                    std::time::Duration::from_secs(5),
-                ) {
+                match request_handoff(profile, waiting) {
+                    Ok(pm_mcp::transport::HandoffOutcome::StillWorking) => {
+                        return Err(AgentWorking.into());
+                    }
                     Ok(pm_mcp::transport::HandoffOutcome::HandedOff) => {
                         return retry_attach(std::time::Duration::from_secs(1));
                     }

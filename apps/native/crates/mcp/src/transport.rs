@@ -311,6 +311,24 @@ fn descriptor_lock(directory: &Path) -> std::io::Result<std::fs::File> {
     Ok(lock)
 }
 
+/// Held by a helper from the moment it agrees to hand the library over until
+/// it has, which a call it is working on can take minutes. It no longer listens
+/// then, and without this would pass for one that never learned to hand over.
+/// The OS releases it on a crash.
+fn handoff_lock(directory: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(directory.join("handoff.lock"))
+}
+
+fn is_handing_over(directory: &Path) -> bool {
+    handoff_lock(directory)
+        .is_ok_and(|lock| matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
 fn pid_is_dead(pid: i32) -> bool {
     unsafe extern "C" {
         fn kill(pid: i32, signal: i32) -> i32;
@@ -691,6 +709,9 @@ pub enum HandoffOutcome {
     NoHeadlessHost,
     /// A headless MCP host released `library.lock` and removed its descriptor.
     HandedOff,
+    /// A headless MCP host agreed, but its call is still running. It keeps the
+    /// library until that ends and must be left alone.
+    StillWorking,
 }
 
 fn remove_own_descriptor(file: &Path, instance: &str) {
@@ -730,6 +751,8 @@ impl ServerHandoff {
             return Ok(());
         }
         self.handler.check()?;
+        let _handing_over = handoff_lock(self.file.parent().expect("descriptor directory"))
+            .and_then(|lock| lock.lock().map(|()| lock));
         self.handoff_client.store(client_id, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         #[cfg(unix)]
@@ -1308,7 +1331,8 @@ pub fn stop_legacy_headless_lock_holder(profile: &Path, timeout: Duration) -> Re
 }
 
 /// How long a host that answers may take to finish the call it is working on
-/// before it lets go of the library. The app says meanwhile that it waits for an agent.
+/// before it lets go of the library. The app says meanwhile that it waits for
+/// an agent, and afterwards that the agent is still working.
 const HANDOFF_WAIT: Duration = Duration::from_secs(60);
 
 /// If a headless `--powermove-mcp` host currently owns this profile's MCP
@@ -1317,9 +1341,37 @@ const HANDOFF_WAIT: Duration = Duration::from_secs(60);
 /// descriptor so the GUI app can attach. A host that doesn't answer at all is
 /// given `timeout`; one that is busy with a call, [`HANDOFF_WAIT`].
 pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<HandoffOutcome> {
+    await_headless_handoff(profile, timeout, || {})
+}
+/// [`request_headless_handoff`], calling `waiting` once a helper agreed and
+/// only its call is still in the way.
+pub fn await_headless_handoff(
+    profile: &Path,
+    timeout: Duration,
+    waiting: impl Fn(),
+) -> Result<HandoffOutcome> {
+    handoff_within(profile, timeout, timeout.max(HANDOFF_WAIT), waiting)
+}
+fn handoff_within(
+    profile: &Path,
+    timeout: Duration,
+    busy: Duration,
+    waiting: impl Fn(),
+) -> Result<HandoffOutcome> {
     let directory = profile.join("mcp");
     if !directory.try_exists()? {
         return Ok(HandoffOutcome::NoHeadlessHost);
+    }
+    // Asked before, by an attempt that gave up or an app that quit since.
+    if is_handing_over(&directory) {
+        waiting();
+        let deadline = Instant::now() + busy;
+        while is_handing_over(&directory) {
+            if Instant::now() >= deadline {
+                return Ok(HandoffOutcome::StillWorking);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
     let descriptor: Value = {
         let _publication = descriptor_lock(&directory)?;
@@ -1424,9 +1476,14 @@ pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<Han
     if connect_reply["result"]["connected"] != true {
         return Err(Error::invalid("MCP host rejected handoff connection"));
     }
-    stream.set_read_timeout(Some(timeout.max(HANDOFF_WAIT)))?;
+    stream.set_read_timeout(Some(busy))?;
     write_json(&mut stream, &json!({"id":1,"method":"handoff"}))?;
-    match line(&mut reader)? {
+    waiting();
+    let reply = match line(&mut reader) {
+        Err(_) if is_handing_over(&directory) => return Ok(HandoffOutcome::StillWorking),
+        reply => reply?,
+    };
+    match reply {
         Some(bytes) => {
             let reply: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| Error::invalid("Invalid MCP handoff response"))?;
@@ -1513,6 +1570,9 @@ fn bridge_channel(
 /// whichever project that host shows.
 #[derive(Default)]
 pub struct HostLoss(bool);
+/// A call that settles which project a client works in, if it succeeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settles(bool);
 impl HostLoss {
     pub fn note(&mut self) {
         self.0 = true;
@@ -1580,9 +1640,6 @@ impl Bridge {
             loss: HostLoss::default(),
             next: 1,
         })
-/// A call that settles which project a client works in, if it succeeds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Settles(bool);
     }
     pub fn is_connected(&self) -> bool {
         self.channel.is_some()
@@ -1612,6 +1669,20 @@ pub struct Settles(bool);
         args: Value,
         mut on: Option<&mut dyn FnMut(Value)>,
     ) -> Result<Value> {
+        // A host that closed since the last request never sees this one.
+        self.drop_closed();
+        let settles = match name {
+            Some(name) => {
+                let admitted = self.loss.admit(name, &args);
+                // An app's own run works in its thread's project on any host,
+                // so it only has to hear that its session is a new one.
+                if self.agent_run.is_some() {
+                    self.loss = HostLoss::default();
+                }
+                Some(admitted?)
+            }
+            None => None,
+        };
         let id = self.next;
         self.next += 1;
         let mut request = json!({"id":id,"method":method});
@@ -1664,20 +1735,6 @@ pub struct Settles(bool);
             error
         })?;
         // A well-formed host refusal has a known outcome. Keep its exact source
-        // A host that closed since the last request never sees this one.
-        self.drop_closed();
-        let settles = match name {
-            Some(name) => {
-                let admitted = self.loss.admit(name, &args);
-                // An app's own run works in its thread's project on any host,
-                // so it only has to hear that its session is a new one.
-                if self.agent_run.is_some() {
-                    self.loss = HostLoss::default();
-                }
-                Some(admitted?)
-            }
-            None => None,
-        };
         // message and the live session; only transport/protocol loss is uncertain.
         if let Some(error) = response.get("error") {
             return Err(Error::invalid(error.as_str().unwrap_or("MCP host error")));
@@ -1859,6 +1916,18 @@ mod teardown_tests {
         assert!(!bridge.is_connected());
         // A second edit sent before that answer was read is refused as well.
         let next = bridge.invoke("apply_commands", json!({})).unwrap_err().message;
+        assert!(next.contains("was not sent"), "{next}");
+        // Opening a project looks for a host (none is here).
+        let open = bridge.invoke("open_project", json!({"projectId":"p"})).unwrap_err().message;
+        assert!(!open.contains("was not sent"), "{open}");
+        // The app's own run is pinned to its project, and told once.
+        let (mut run, worker) = bridge_to(drop);
+        run.agent_run = Some("run".into());
+        worker.join().unwrap();
+        wait_closed(&run);
+        let refused = run.invoke("apply_commands", json!({})).unwrap_err().message;
+        assert!(refused.contains("was not sent"), "{refused}");
+        let next = run.invoke("apply_commands", json!({})).unwrap_err().message;
         assert!(!next.contains("was not sent"), "{next}");
     }
     #[test]
@@ -1916,24 +1985,58 @@ mod teardown_tests {
             }
         }
     }
+    /// The library is asked for while a call runs on: the helper is left to
+    /// finish it, by this attempt and by the next.
+    #[test]
+    fn a_helper_that_outlasts_the_wait_is_still_working() {
+        struct Held(Mutex<std::sync::mpsc::Receiver<()>>);
+        impl HandoffHandler for Held {
+            fn release(&self) -> Result<()> {
+                let _ = self.0.lock().unwrap().recv();
+                Ok(())
+            }
+        }
+        struct Quiet;
+        impl ToolConnection for Quiet {
+            fn list(&mut self) -> Result<Value> {
+                Ok(json!([]))
+            }
+            fn invoke(&mut self, _: &str, _: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            fn disconnect(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let profile = tempfile::tempdir().unwrap();
+        let (finish, held) = std::sync::mpsc::channel();
+        let _host = LoopbackServer::start_headless_with(
+            profile.path(),
+            || Quiet,
+            Held(Mutex::new(held)),
+        )
+        .unwrap();
+        let (short, long) = (Duration::from_millis(300), Duration::from_secs(10));
+        let waited = AtomicUsize::new(0);
+        let ask = |busy| {
+            handoff_within(profile.path(), short, busy, || {
+                waited.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap()
+        };
+        assert_eq!(ask(short), HandoffOutcome::StillWorking);
+        // It stopped listening, which must not read as "no helper".
+        assert_eq!(ask(short), HandoffOutcome::StillWorking);
+        assert_eq!(waited.load(Ordering::SeqCst), 2, "each says that it waits");
+        finish.send(()).unwrap();
+        assert_ne!(ask(long), HandoffOutcome::StillWorking);
+    }
     /// A reply larger than the 2 MiB request cap (two 960 px frames from
     /// render_frames) reaches the agent, and the bridge keeps its channel
     /// and session (w188: it was refused as "MCP request exceeds 2 MiB" and
     /// the agent's next call had no session).
     #[test]
     fn a_reply_with_large_images_reaches_the_agent_on_the_same_session() {
-        assert!(next.contains("was not sent"), "{next}");
-        // Opening a project looks for a host (none is here).
-        let open = bridge.invoke("open_project", json!({"projectId":"p"})).unwrap_err().message;
-        assert!(!open.contains("was not sent"), "{open}");
-        // The app's own run is pinned to its project, and told once.
-        let (mut run, worker) = bridge_to(drop);
-        run.agent_run = Some("run".into());
-        worker.join().unwrap();
-        wait_closed(&run);
-        let refused = run.invoke("apply_commands", json!({})).unwrap_err().message;
-        assert!(refused.contains("was not sent"), "{refused}");
-        let next = run.invoke("apply_commands", json!({})).unwrap_err().message;
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let image = "A".repeat(3 * 1024 * 1024);

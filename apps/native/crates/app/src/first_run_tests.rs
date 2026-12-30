@@ -876,6 +876,12 @@ fn a_later_launch_that_fails_to_attach_gets_a_window() {
     assert!(flow.visible());
     titled(&flow.frame(), "Opening Powermove");
     assert_eq!(flow.action("quit"), vec![Effect::Quit]);
+    // The wait ends before the agent does: nothing failed.
+    flow.agent_still_working();
+    assert!(flow.visible());
+    titled(&flow.frame(), "An agent is still working");
+    assert_eq!(flow.action("quit"), vec![Effect::Quit]);
+    assert_eq!(flow.action("try_again"), vec![Effect::Enter(None)]);
     flow.enter_failed("locked".into());
     titled(&flow.frame(), "Your library couldn’t open");
     assert_eq!(flow.action("try_again"), vec![Effect::Enter(None)]);
