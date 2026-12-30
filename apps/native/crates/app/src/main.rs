@@ -165,6 +165,7 @@ mod raster_overrides;
 mod render_frames;
 mod recent_work;
 mod rows;
+mod run_loop_wake;
 mod session;
 mod speed_sheet;
 mod settings_window;
