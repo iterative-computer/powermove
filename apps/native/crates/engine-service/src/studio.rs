@@ -389,6 +389,15 @@ impl ViewerSource {
         Ok(changed)
     }
 
+    /// See [`pm_render::Renderer::expect_studio_shots`].
+    pub(crate) fn expect_shots(
+        self: std::sync::Arc<Self>,
+        renderer: &mut pm_render::Renderer,
+        requests: &[SceneRequest],
+    ) -> Result<(), String> {
+        renderer.expect_studio_shots(&pm_studio3d_engine::compositor::Adapter(self), requests, Tier::QualityPlayback)
+    }
+
     pub(crate) fn attach(self: &std::sync::Arc<Self>, renderer: &mut pm_render::Renderer) {
         let tier = *self
             .tier

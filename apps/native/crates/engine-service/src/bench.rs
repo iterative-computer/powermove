@@ -5,6 +5,7 @@
 //! plays a real project (a private copy: its embedded media are extracted to
 //! a scratch folder) and then seeks it at random, as the viewer does.
 //! `--from=SECONDS` starts the run there instead of at the start;
+//! `--rest=SECONDS` stays paused there that long before Play;
 //! `--loop=SECONDS` loops that much of it for the whole run;
 //! `--quality=full|half|quarter` pins the resolution (Auto by default);
 //! `--fps=24|25|30|50|60` plays at that content rate instead of the project's;
@@ -427,6 +428,14 @@ pub fn run() -> anyhow::Result<()> {
             hz,
         )?,
     };
+    // `--rest=SECONDS` looks at the first picture that long before Play.
+    let rest = Duration::from_secs_f64(arg("rest", "0").parse()?);
+    let resting = Instant::now();
+    while resting.elapsed() < rest {
+        pm_text::host::serve(&mut font_service, fonts.take_asks());
+        viewer.display_tick(pm_engine_service::trace::now() + 1. / hz, 1. / hz)?;
+        std::thread::sleep(Duration::from_secs_f64(1. / hz));
+    }
     viewer.command(TransportCommand::Play {
         rate: PlaybackRate::NORMAL,
     })?;

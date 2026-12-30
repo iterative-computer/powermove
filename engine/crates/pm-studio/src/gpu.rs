@@ -4064,6 +4064,62 @@ impl Renderer {
         self.apply_placements(scene, prepared, geometries, placements, need_upload);
     }
 
+    /// Write some of the resident meshes again where they are: `dirty` indexes
+    /// `geometries`, whose ranges are those of the last streamed upload. An
+    /// upload with `geometry_changed` false must follow, for the placements.
+    pub fn patch_geometry<F>(&mut self, geometries: &[RtGeometry], dirty: &[usize], keep_history: bool, mut fill: F)
+    where
+        F: FnMut(usize, &mut [[f32; 4]], &mut [crate::scene::GpuTri]) -> (usize, bool),
+    {
+        self.discard_replay();
+        self.photons_emitted = 0.;
+        if !keep_history {
+            self.history_valid = false;
+            self.previous_instance_worlds.clear();
+        }
+        let most = dirty.iter().map(|&i| geometries[i].vertex_count as usize / 3).max().unwrap_or(0);
+        let mut tris: Vec<crate::scene::GpuTri> = vec![bytemuck::Zeroable::zeroed(); most];
+        let mut positions = vec![[0f32; 4]; most * 3];
+        for &index in dirty {
+            let first = geometries[index].first_vertex as usize / 3;
+            let count = geometries[index].vertex_count as usize / 3;
+            let (tris, positions) = (&mut tris[..count], &mut positions[..count * 3]);
+            let mut done = 0;
+            while done < count {
+                let (written, alpha) = fill(first + done, &mut positions[done * 3..], &mut tris[done..]);
+                assert!(written > 0, "a patched mesh lies within the stream");
+                self.has_vertex_alpha |= alpha;
+                done += written;
+            }
+            self.queue.write_buffer(&self.scene_buffers[0], std::mem::size_of_val(&tris[..1]) as u64 * first as u64,
+                bytemuck::cast_slice(tris));
+            self.queue.write_buffer(&self.scene_buffers[4], 48 * first as u64, bytemuck::cast_slice(positions));
+            self.mirrors.replace_mesh(first as u32, tris, positions);
+            self.focus.replace_mesh(first as u32, tris, positions);
+        }
+        self.glow.textures_changed();
+        let Some(rt) = self.rt.as_mut() else { return };
+        // The placements are bound to the old structures until rebuilt.
+        rt.group = None;
+        if rt.blas.len() != geometries.len() {
+            return;
+        }
+        let ranges: Vec<_> = dirty.iter().map(|&i| geometries[i].clone()).collect();
+        let built = Self::build_compacted_blases(&self.device, &self.queue, &self.scene_buffers[4], &ranges, true);
+        for (&index, blas) in dirty.iter().zip(built) {
+            rt.blas[index] = blas;
+        }
+        // The parts that shadow rays meet are cut from the same triangles.
+        let touched = |split: &solids::Split| {
+            let first = split.solid.iter().chain(&split.clear).map(|r| r.start).min().unwrap_or(u32::MAX);
+            ranges.iter().any(|g| (g.first_vertex / 3..(g.first_vertex + g.vertex_count) / 3).contains(&first))
+        };
+        for part in rt.parts.iter_mut().filter(|p| touched(&p.0)) {
+            let mut made = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], std::slice::from_ref(&part.0));
+            *part = made.pop().expect("one for one");
+        }
+    }
+
     /// Upload a scene (geometry, materials, lights, camera). Resets accumulation.
     pub fn set_scene(&mut self, scene: &Scene, prepared: &Prepared) {
         self.upload_scene_buffers(scene, prepared);

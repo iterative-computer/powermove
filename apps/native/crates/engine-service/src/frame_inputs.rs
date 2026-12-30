@@ -495,6 +495,15 @@ pub(crate) fn model_asset_id(layer: &Node) -> Option<String> {
     string(source.get("assetId")?).filter(|id| !id.is_empty())
 }
 
+/// An imported model, or one written as code: not a light, or a plain shape.
+#[cfg(feature = "kernel")]
+fn loads_model(layer: &Node) -> bool {
+    let code = || {
+        string(layer.get("d")?.get("data")?.get("object")?.get("source")?.get("code")?)
+    };
+    model_asset_id(layer).is_some() || code().is_some_and(|code| !code.trim().is_empty())
+}
+
 /// A cheap, conservative Studio check for the viewer. Direct object spans
 /// can be indexed once per setup edition. Nested comp time remapping and
 /// paired cuts are left to the render plan.
@@ -510,6 +519,12 @@ pub(crate) struct StudioActivity {
     requested: Vec<String>,
     #[cfg(feature = "kernel")]
     lifetime: std::sync::Arc<()>,
+    /// When models with much to load first appear, in order: the frames that
+    /// need everything about them at once. The composition's own, not nested.
+    #[cfg(feature = "kernel")]
+    shots: Vec<f64>,
+    #[cfg(feature = "kernel")]
+    fps: f64,
     dynamic: bool,
 }
 
@@ -542,12 +557,16 @@ impl StudioActivity {
             *remaining -= layers.len();
         }
         parents.push(composition.to_owned());
+        #[cfg(feature = "kernel")]
+        let level_fps = pm_render::motion::level_fps(&comp);
         let matte_ids: BTreeSet<_> = layers
             .iter()
             .filter_map(|layer| pm_eval::node::string(layer.get("matteSource")))
             .collect();
         let mut activity = Self {
             rate: comp.rate(),
+            #[cfg(feature = "kernel")]
+            fps: level_fps,
             ..Self::default()
         };
         let mut nested = HashMap::new();
@@ -611,6 +630,10 @@ impl StudioActivity {
                     activity.spans.push(span);
                 }
                 #[cfg(feature = "kernel")]
+                if !paired && parents.len() == 1 && truthy(on) && loads_model(layer) {
+                    activity.shots.push(from);
+                }
+                #[cfg(feature = "kernel")]
                 if child.is_some() || Role3d::of(layer) == Some(Role3d::Object) {
                     let mut entry = span;
                     if let Some(cut) = fit(layer, "transitionIn", true) {
@@ -653,6 +676,7 @@ impl StudioActivity {
         #[cfg(feature = "kernel")]
         if parents.is_empty() {
             activity.index_model_entries();
+            activity.shots.sort_by(f64::total_cmp);
         }
         activity
     }
@@ -736,6 +760,21 @@ impl StudioActivity {
         }
         self.requested = ids.iter().map(|id| (*id).to_owned()).collect();
         (!self.requested.is_empty()).then(|| self.requested.clone())
+    }
+
+    /// The frames after `now`, and no later than `ahead`, on which models with
+    /// much to load appear.
+    #[cfg(feature = "kernel")]
+    pub(crate) fn next_shots(&self, now: i64, ahead: i64) -> Vec<i64> {
+        let second = pm_protocol::common::TICKS_PER_SECOND as f64;
+        let frame = |seconds: f64| {
+            ((seconds * self.fps - 1e-3).ceil() * second / self.fps).round() as i64
+        };
+        let first = self.shots.partition_point(|&at| frame(at) <= now);
+        let mut frames: Vec<_> = self.shots[first..].iter().map(|&at| frame(at)).take_while(|&at| at <= ahead).collect();
+        frames.dedup();
+        frames.truncate(8);
+        frames
     }
 
     pub(crate) fn may_draw(&self, ticks: i64) -> bool {
@@ -1057,6 +1096,32 @@ mod tests {
         assert!(lifetime.upgrade().is_some());
         drop(activity);
         assert!(lifetime.upgrade().is_none());
+    }
+
+    #[cfg(feature = "kernel")]
+    #[test]
+    fn next_shots_are_the_first_frames_with_models_to_load() {
+        let object = |id: &str, from: f64, source: serde_json::Value| {
+            serde_json::json!({"id":id,"type":"shape","from":from,"dur":1,"on":id != "off",
+                "d":{"definition":"powermove.3d.object","data":{"object":{"source":source}}}})
+        };
+        let doc = project(serde_json::json!([
+            object("code", 2., serde_json::json!({"code":"box(1,1,1)"})),
+            object("same", 2., serde_json::json!({"assetId":"model"})),
+            // Between two frames: it is first seen on the later one.
+            object("between", 1.01, serde_json::json!({"assetId":"other"})),
+            object("plain", 1.5, serde_json::json!({"type":"box"})),
+            object("off", 1.75, serde_json::json!({"assetId":"model"})),
+            object("start", 0., serde_json::json!({"assetId":"model"}))
+        ]));
+        let parsed = pm_model::json::parse(&doc.to_string()).unwrap();
+        let activity = StudioActivity::new(&pm_model::Document::new(Some(parsed), 1), ROOT);
+        let t = pm_protocol::common::TICKS_PER_SECOND as i64;
+        let frame = (t as f64 / activity.fps) as i64;
+        assert_eq!(activity.next_shots(0, 3 * t), [t + frame, 2 * t]);
+        assert_eq!(activity.next_shots(0, 2 * t - 1), [t + frame]);
+        assert_eq!(activity.next_shots(t + frame, 3 * t), [2 * t]);
+        assert!(activity.next_shots(2 * t, 9 * t).is_empty());
     }
 
     #[cfg(feature = "kernel")]

@@ -34,6 +34,13 @@ pub(crate) const CACHED_OUTPUT_FRAMES: u64 = 8;
 /// a frame dearer than its time (a scene cut in, a still decoded) may take
 /// before one is dropped.
 const PLAYING_AHEAD_SECONDS: f64 = 0.15;
+/// How long before a cut its 3D scene is begun: a garden of a million
+/// triangles takes over a second while the shot before it plays on.
+#[cfg(feature = "kernel")]
+const SHOT_AHEAD_SECONDS: f64 = 3.;
+/// Closer than this, the cut gets there first.
+#[cfg(feature = "kernel")]
+const SHOT_LEAST_SECONDS: f64 = 0.1;
 /// The frames that may wait drawn ahead when each shows for `frame` seconds:
 /// none while they are drawn at their turn only, or while memory is short.
 fn playing_ahead(frame: Option<f64>, pressure: crate::memory::Pressure) -> usize {
@@ -1209,6 +1216,11 @@ impl Engine {
             crate::memory::pressure_relief();
             maintained.released = true;
         }
+        #[cfg(feature = "kernel")]
+        if self.renderer.holds_studio_shots() && !self.keeps_studio_shots() {
+            self.renderer.release_studio_shots();
+            maintained.released = true;
+        }
         if !self.idle_released && self.last_frame.elapsed() >= Duration::from_secs(2) {
             self.release_idle_memory();
             maintained.released = true;
@@ -1227,6 +1239,11 @@ impl Engine {
             self.budgeted_extra,
             self.renderer.kept_decoders(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_studio_shots(&self) -> bool {
+        self.renderer.holds_studio_shots()
     }
 
     #[cfg(test)]
@@ -1321,6 +1338,10 @@ impl Engine {
         }
         self.renderer
             .set_memory_pressure(pressure == crate::memory::Pressure::Critical);
+        #[cfg(feature = "kernel")]
+        if pressure == crate::memory::Pressure::Critical {
+            self.renderer.release_studio_shots();
+        }
         let request = self.memory_request.swap(u64::MAX, Ordering::AcqRel);
         let mut surfaces = self.surface_bytes();
         let share = self.memory_client.grant();
@@ -1980,6 +2001,66 @@ impl Engine {
                     .warm_models(pending, 64 * 1024 * 1024);
             })
             .ok();
+    }
+
+    /// Whether 3D shots that are not on screen stay ready: until memory runs
+    /// short, or the app is out of sight for a minute.
+    #[cfg(feature = "kernel")]
+    fn keeps_studio_shots(&self) -> bool {
+        match crate::memory::pressure() {
+            crate::memory::Pressure::Critical => false,
+            // The next shot is needed in a moment either way.
+            _ if self.visible_playback => true,
+            crate::memory::Pressure::Normal => {
+                self.last_frame.elapsed() < Duration::from_secs(60) || app_in_front()
+            }
+            _ => false,
+        }
+    }
+
+    /// Playing on from `spec`, at `speed`, cuts to other 3D models may come
+    /// soon: they are loaded on another thread, and a heavy one is made as a
+    /// whole, for the frame that needs it to find it done.
+    #[cfg(feature = "kernel")]
+    pub(crate) fn expect_studio_shots(&mut self, scene: &Scene, spec: &FrameSpec, speed: f64) {
+        if speed <= 0.
+            || self.studio_source.is_none()
+            || spec.output.is_zoomed()
+            || !self.keeps_studio_shots()
+        {
+            return;
+        }
+        let ticks = |seconds: f64| (seconds * speed * pm_protocol::common::TICKS_PER_SECOND as f64) as i64;
+        let now = spec.time.get();
+        let shots = self.studio_activity(scene).next_shots(now + ticks(SHOT_LEAST_SECONDS), now + ticks(SHOT_AHEAD_SECONDS));
+        let size = spec.render_size();
+        let requests: Vec<_> = shots.into_iter().map(|ticks| crate::studio::SceneRequest {
+            composition: scene.comp.clone(),
+            revision: scene.doc.revision(),
+            ticks,
+            width: size.width,
+            height: size.height,
+            still: None,
+        }).collect();
+        if !self.renderer.needs_studio_shots(&requests) {
+            return;
+        }
+        // A source of its own: what one last read says which frame it was for.
+        let source = crate::studio::ViewerSource::new(
+            &self.renderer,
+            scene.doc.clone(),
+            scene.media.as_ref(),
+            &requests[0],
+            crate::studio::Preview::Playback,
+            self.studio_view.clone(),
+            self.fonts.as_ref(),
+            None,
+            self.studio_viewer_frame.clone(),
+            self.studio_resources.clone(),
+        );
+        if let Ok(Some(source)) = source {
+            let _ = source.expect_shots(&mut self.renderer, &requests);
+        }
     }
 
     pub(crate) fn draws_studio(&mut self, scene: &Scene, time: Ticks) -> bool {
@@ -7224,6 +7305,10 @@ fn keep_paused_decoders() -> bool {
     if std::env::var_os("PM_KEEP_PAUSED_DECODERS").is_some_and(|v| v == "0") {
         return false;
     }
+    app_in_front()
+}
+
+fn app_in_front() -> bool {
     let app = objc2_app_kit::NSRunningApplication::currentApplication();
     app.isActive() && !app.isHidden()
 }
