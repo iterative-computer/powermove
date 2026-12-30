@@ -311,8 +311,9 @@ fn descriptor_lock(directory: &Path) -> std::io::Result<std::fs::File> {
     Ok(lock)
 }
 
-/// Held by a helper from the moment it agrees to hand the library over until
-/// it has, which a call it is working on can take minutes. It no longer listens
+/// Held by a helper from the moment it agrees to hand the library over, or
+/// its client left, until it has let go: a call or an export it is working on
+/// can take minutes. It no longer listens
 /// then, and without this would pass for one that never learned to hand over.
 /// The OS releases it on a crash.
 fn handoff_lock(directory: &Path) -> std::io::Result<std::fs::File> {
@@ -322,6 +323,22 @@ fn handoff_lock(directory: &Path) -> std::io::Result<std::fs::File> {
         .truncate(false)
         .mode(0o600)
         .open(directory.join("handoff.lock"))
+}
+
+/// Marks this process as handing `profile`'s library over, or finishing with
+/// it, until the file is dropped. Someone asking holds the lock for a moment,
+/// so this tries again; another part of this process that hands over may hold
+/// it for long, and marks it for both.
+pub fn mark_handing_over(profile: &Path) -> Option<std::fs::File> {
+    let lock = handoff_lock(&profile.join("mcp")).ok()?;
+    for _ in 0..20 {
+        match lock.try_lock() {
+            Ok(()) => return Some(lock),
+            Err(std::fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+            Err(std::fs::TryLockError::Error(_)) => return None,
+        }
+    }
+    None
 }
 
 fn is_handing_over(directory: &Path) -> bool {
@@ -751,8 +768,11 @@ impl ServerHandoff {
             return Ok(());
         }
         self.handler.check()?;
-        let _handing_over = handoff_lock(self.file.parent().expect("descriptor directory"))
-            .and_then(|lock| lock.lock().map(|()| lock));
+        let _handing_over = self
+            .file
+            .parent()
+            .and_then(Path::parent)
+            .and_then(mark_handing_over);
         self.handoff_client.store(client_id, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         #[cfg(unix)]
@@ -1333,7 +1353,7 @@ pub fn stop_legacy_headless_lock_holder(profile: &Path, timeout: Duration) -> Re
 /// How long a host that answers may take to finish the call it is working on
 /// before it lets go of the library. The app says meanwhile that it waits for
 /// an agent, and afterwards that the agent is still working.
-const HANDOFF_WAIT: Duration = Duration::from_secs(60);
+pub const HANDOFF_WAIT: Duration = Duration::from_secs(60);
 
 /// If a headless `--powermove-mcp` host currently owns this profile's MCP
 /// descriptor (`"role": "mcp-headless"`, or a legacy pre-role `--powermove-mcp`
@@ -1341,18 +1361,11 @@ const HANDOFF_WAIT: Duration = Duration::from_secs(60);
 /// descriptor so the GUI app can attach. A host that doesn't answer at all is
 /// given `timeout`; one that is busy with a call, [`HANDOFF_WAIT`].
 pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<HandoffOutcome> {
-    await_headless_handoff(profile, timeout, || {})
+    await_headless_handoff(profile, timeout, timeout.max(HANDOFF_WAIT), || {})
 }
 /// [`request_headless_handoff`], calling `waiting` once a helper agreed and
-/// only its call is still in the way.
+/// only its call is still in the way, which is given `busy` to end.
 pub fn await_headless_handoff(
-    profile: &Path,
-    timeout: Duration,
-    waiting: impl Fn(),
-) -> Result<HandoffOutcome> {
-    handoff_within(profile, timeout, timeout.max(HANDOFF_WAIT), waiting)
-}
-fn handoff_within(
     profile: &Path,
     timeout: Duration,
     busy: Duration,
@@ -1576,7 +1589,12 @@ pub struct HostLoss {
 }
 /// What an admitted call settles about the client's project, if it succeeds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Settles(bool);
+pub enum Settles {
+    Nothing,
+    OpensProject,
+    StartsAppSession,
+    EndsSession,
+}
 impl HostLoss {
     pub fn note(&mut self) {
         *self = Self {
@@ -2000,24 +2018,6 @@ mod teardown_tests {
             }
         }
     }
-    /// The library is asked for while a call runs on: the helper is left to
-    /// finish it, by this attempt and by the next.
-    #[test]
-    fn a_helper_that_outlasts_the_wait_is_still_working() {
-        struct Held(Mutex<std::sync::mpsc::Receiver<()>>);
-        impl HandoffHandler for Held {
-            fn release(&self) -> Result<()> {
-                let _ = self.0.lock().unwrap().recv();
-                Ok(())
-            }
-        }
-        struct Quiet;
-        impl ToolConnection for Quiet {
-            fn list(&mut self) -> Result<Value> {
-                Ok(json!([]))
-            }
-            fn invoke(&mut self, _: &str, _: Value) -> Result<Value> {
-                Ok(json!({}))
     /// An app session needs no project, but what follows it does.
     #[test]
     fn an_app_session_lifts_the_refusal_only_while_it_lasts() {
@@ -2047,6 +2047,24 @@ mod teardown_tests {
         run(&mut loss, "finish_session", json!({}), &done).unwrap();
         run(&mut loss, "run_script", json!({}), &done).unwrap();
     }
+    /// The library is asked for while a call runs on: the helper is left to
+    /// finish it, by this attempt and by the next.
+    #[test]
+    fn a_helper_that_outlasts_the_wait_is_still_working() {
+        struct Held(Mutex<std::sync::mpsc::Receiver<()>>);
+        impl HandoffHandler for Held {
+            fn release(&self) -> Result<()> {
+                let _ = self.0.lock().unwrap().recv();
+                Ok(())
+            }
+        }
+        struct Quiet;
+        impl ToolConnection for Quiet {
+            fn list(&mut self) -> Result<Value> {
+                Ok(json!([]))
+            }
+            fn invoke(&mut self, _: &str, _: Value) -> Result<Value> {
+                Ok(json!({}))
             }
             fn disconnect(&mut self) -> Result<()> {
                 Ok(())
@@ -2063,7 +2081,7 @@ mod teardown_tests {
         let (short, long) = (Duration::from_millis(300), Duration::from_secs(10));
         let waited = AtomicUsize::new(0);
         let ask = |busy| {
-            handoff_within(profile.path(), short, busy, || {
+            await_headless_handoff(profile.path(), short, busy, || {
                 waited.fetch_add(1, Ordering::SeqCst);
             })
             .unwrap()

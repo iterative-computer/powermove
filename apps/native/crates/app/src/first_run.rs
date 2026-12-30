@@ -625,6 +625,11 @@ impl Flow {
         self.agent_busy = false;
         vec![]
     }
+    /// The agent let go of the library, which opens now.
+    pub fn agent_let_go(&mut self) -> Vec<Effect> {
+        self.agent_busy = false;
+        vec![]
+    }
     /// The wait ended before the agent's call did. The agent goes on, and the
     /// person can try again.
     pub fn agent_still_working(&mut self) -> Vec<Effect> {
@@ -2049,6 +2054,7 @@ pub fn gate(
                 server,
                 attached: Default::default(),
                 handing_over: Default::default(),
+                agent_wait: pm_mcp::transport::HANDOFF_WAIT,
             },
             finish,
             pause: Default::default(),
@@ -2074,6 +2080,8 @@ struct Library {
     attached: Arc<AtomicBool>,
     /// An agent's helper agreed to let go of the library, after its call.
     handing_over: Arc<AtomicBool>,
+    /// How long such a call is waited for.
+    agent_wait: std::time::Duration,
 }
 struct Opened {
     /// A pending capture still has media to bring in.
@@ -2518,6 +2526,7 @@ impl Driver {
         cx.spawn({
             let (driver, done) = (self.clone(), done.clone());
             async move |cx| {
+                let mut said = false;
                 loop {
                     cx.background_executor()
                         .timer(std::time::Duration::from_secs(1))
@@ -2525,9 +2534,15 @@ impl Driver {
                     if done.get() {
                         return;
                     }
-                    if driver.library.handing_over.load(Ordering::Acquire) {
-                        cx.update(|cx| driver.step(Flow::waiting_for_agent, cx));
-                        return;
+                    let waiting = driver.library.handing_over.load(Ordering::Acquire);
+                    if waiting != said {
+                        said = waiting;
+                        let change = if waiting {
+                            Flow::waiting_for_agent
+                        } else {
+                            Flow::agent_let_go
+                        };
+                        cx.update(|cx| driver.step(change, cx));
                     }
                 }
             }
@@ -2590,7 +2605,7 @@ impl Driver {
 impl Library {
     fn open(&self, choices: Option<serde_json::Value>) -> Result<Opened> {
         if !self.attached.load(Ordering::Acquire) {
-            match request_handoff(&self.plan.profile, &self.handing_over) {
+            match request_handoff(&self.plan.profile, &self.handing_over, self.agent_wait) {
                 // Nothing here may touch a library an agent is working in.
                 Ok(pm_mcp::transport::HandoffOutcome::StillWorking) => {
                     return Err(AgentWorking.into());
@@ -2606,7 +2621,12 @@ impl Library {
             eprintln!("Bringing in later changes stopped: {error:#}");
         }
         if !self.attached.load(Ordering::Acquire) {
-            attach_with_handoff(&self.kernel, &self.plan.profile, &self.handing_over)?;
+            attach_with_handoff(
+                &self.kernel,
+                &self.plan.profile,
+                &self.handing_over,
+                self.agent_wait,
+            )?;
             if let Err(error) =
                 gpui_macos::clear_incoming_drops(&self.plan.profile.join("media/received"))
             {
@@ -2723,10 +2743,12 @@ impl std::error::Error for AgentWorking {}
 fn request_handoff(
     profile: &Path,
     waiting: &AtomicBool,
+    busy: std::time::Duration,
 ) -> pm_mcp::Result<pm_mcp::transport::HandoffOutcome> {
     let outcome = pm_mcp::transport::await_headless_handoff(
         profile,
         std::time::Duration::from_secs(5),
+        busy,
         || waiting.store(true, Ordering::Release),
     );
     waiting.store(false, Ordering::Release);
@@ -2740,6 +2762,7 @@ fn attach_with_handoff(
     kernel: &pm_kernel::KernelHandle,
     profile: &Path,
     waiting: &AtomicBool,
+    busy: std::time::Duration,
 ) -> Result<()> {
     let retry_attach = |timeout: std::time::Duration| -> Result<()> {
         let deadline = std::time::Instant::now() + timeout;
@@ -2758,7 +2781,7 @@ fn attach_with_handoff(
         Err(first) => {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
             loop {
-                match request_handoff(profile, waiting) {
+                match request_handoff(profile, waiting, busy) {
                     Ok(pm_mcp::transport::HandoffOutcome::StillWorking) => {
                         return Err(AgentWorking.into());
                     }

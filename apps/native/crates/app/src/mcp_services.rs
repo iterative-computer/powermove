@@ -741,6 +741,9 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
     }
 
     fn disconnect(&mut self) -> Result<()> {
+        // An export may keep the library a while after the server is gone.
+        let _finishing = (!self.owned_servers.is_empty())
+            .then(|| pm_mcp::transport::mark_handing_over(&self.profile));
         for mut server in self.owned_servers.drain(..) {
             server.shutdown();
         }

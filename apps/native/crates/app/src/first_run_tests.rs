@@ -876,6 +876,10 @@ fn a_later_launch_that_fails_to_attach_gets_a_window() {
     assert!(flow.visible());
     titled(&flow.frame(), "Opening Powermove");
     assert_eq!(flow.action("quit"), vec![Effect::Quit]);
+    // It let go: the window stays up, and no longer says that it waits.
+    flow.agent_let_go();
+    assert_eq!(flow.frame().status.as_deref(), Some("Opening Powermove…"));
+    flow.waiting_for_agent();
     // The wait ends before the agent does: nothing failed.
     flow.agent_still_working();
     assert!(flow.visible());
@@ -2254,4 +2258,64 @@ fn onboarding_review_frames(
         (name.to_owned(), frame)
     })
     .collect()
+}
+
+/// A helper whose call outlasts the wait keeps the library and is not stopped,
+/// whichever way the app comes across it.
+#[test]
+fn an_agent_still_at_work_is_never_stopped() {
+    use std::io::BufRead as _;
+    let (_temp, home) = home();
+    let mut plan = plan(&home);
+    plan.launch = Launch::Later;
+    plan.config = None;
+    let profile = plan.profile.clone();
+    fs::create_dir_all(profile.join("store")).unwrap();
+    fs::create_dir_all(profile.join("mcp")).unwrap();
+    // Stands in for a helper that stopped listening and works on.
+    let mut helper = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import fcntl,json,os,sys,time
+library=open(sys.argv[1]+'/store/library.lock','w'); fcntl.flock(library,fcntl.LOCK_EX)
+json.dump({'pid':os.getpid()},library); library.flush()
+handoff=open(sys.argv[1]+'/mcp/handoff.lock','w'); fcntl.flock(handoff,fcntl.LOCK_EX)
+print('held',flush=True); time.sleep(60)",
+        ])
+        .arg(&profile)
+        .arg("--powermove-mcp")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut held = String::new();
+    std::io::BufReader::new(helper.stdout.take().unwrap())
+        .read_line(&mut held)
+        .unwrap();
+    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    let host = crate::mcp::Host::new(actor.handle(), profile.clone());
+    let library = Library {
+        kernel: actor.handle(),
+        tools: crate::mcp::Tools::new(host, home.join("exports")),
+        server: Default::default(),
+        attached: Default::default(),
+        handing_over: Default::default(),
+        agent_wait: std::time::Duration::from_millis(200),
+        plan,
+    };
+    let opened = library.open(None).err();
+    let attached = attach_with_handoff(
+        &library.kernel,
+        &profile,
+        &library.handing_over,
+        library.agent_wait,
+    )
+    .err();
+    let alive = helper.try_wait().unwrap().is_none();
+    let _ = helper.kill();
+    let _ = helper.wait();
+    assert_eq!(held, "held\n");
+    assert!(opened.is_some_and(|e| e.is::<AgentWorking>()));
+    assert!(attached.is_some_and(|e| e.is::<AgentWorking>()));
+    assert!(alive, "the helper was stopped");
+    actor.shutdown();
 }
