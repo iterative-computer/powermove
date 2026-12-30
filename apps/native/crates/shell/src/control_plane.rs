@@ -813,10 +813,7 @@ pub struct TimelineChromeOverride {
     pub ruler_timecode: Option<bool>,
     /// Clip bar fill per layer kind (`text`, `shape`, `video`, `image`,
     /// `audio`, `solid`, `precomp`, …) as `#rrggbb`; kinds left out keep
-    /// Powermove's type palette. Scoped to the timeline. Kinds that share a
-    /// swatch change together: video+sequence, image+captions,
-    /// solid+adjustment+effect+shader+extension; precomp and unknown kinds
-    /// share gray.
+    /// their default hue. Scoped to the timeline.
     #[serde(default, alias = "clipColors", skip_serializing_if = "Option::is_none")]
     pub clip_colors: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default, alias = "clipColorMode", skip_serializing_if = "Option::is_none")]

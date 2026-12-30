@@ -10,6 +10,37 @@ fn tokens() -> Tokens {
     Tokens::new(Scheme::Dark, Accessibility::default())
 }
 #[test]
+fn strips_use_the_outline_badge_hue_for_each_layer_kind() {
+    for scheme in [Scheme::Dark, Scheme::Light] {
+        let t = Tokens::editor(scheme, Accessibility::default());
+        for (kind, definition, label) in [
+            ("group", None, Label::Violet),
+            ("precomp", None, Label::Violet),
+            ("video", None, Label::Violet),
+            ("shape", None, Label::Violet),
+            ("extension", Some("powermove.3d.object"), Label::Violet),
+            ("extension", Some("powermove.3d.light"), Label::Red),
+            ("extension", Some("powermove.3d.camera"), Label::Red),
+            ("camera", None, Label::Red),
+            ("null", None, Label::Red),
+            ("text", None, Label::Blue),
+            ("image", None, Label::Orange),
+            ("audio", None, Label::Green),
+        ] {
+            let mut c = clip("layer");
+            c.label = Label::for_layer(kind, definition);
+            let frame = scene_with(&t, c).prepare(viewport(&t), &t).unwrap();
+            let strip = frame.ops.iter().find(|op| op.id == "clip:layer").unwrap();
+            let fill = label.color(&t);
+            assert_eq!(strip.color, fill, "{kind} {definition:?}");
+            let material = t.strip(fill, pm_design::StripState::Rest);
+            assert_eq!(strip.detail["top"], material.top);
+            assert_eq!(strip.detail["bottom"], material.bottom);
+        }
+    }
+}
+
+#[test]
 fn all_reviewed_paint_states_have_wire_snapshots_in_each_appearance() {
     let mut snapshots = vec![];
     for scheme in [Scheme::Light, Scheme::Dark] {
@@ -1359,12 +1390,14 @@ fn editor_distinguishes_audio_and_respects_explicit_colors() {
     let v = viewport(&t);
     let frame = scene.prepare(v, &t).unwrap();
     let op = |id: &str| frame.ops.iter().find(|op| op.id == id).unwrap();
-    assert_eq!(op("clip:selected").detail["top"], 0x535251);
+    let selected = t.strip(t.colors.labels.teal, pm_design::StripState::Selected);
+    let rest = t.strip(t.colors.labels.teal, pm_design::StripState::Rest);
+    assert_eq!(op("clip:selected").detail["top"], selected.top);
     assert_eq!(op("clip:selected").detail["ringWidth"], 2.);
-    assert_eq!(op("clip:locked").detail["bottom"], 0x706f6e);
+    assert_eq!(op("clip:locked").detail["bottom"], rest.bottom);
     assert_eq!(op("clip:audio").detail["top"], 0x08a06b);
     assert_eq!(op("clip-content:audio").detail["wave"], 0x6ae3b9);
-    assert_eq!(op("clip-content:selected").color, 0xffffff);
+    assert_eq!(op("clip-content:selected").color, selected.foreground);
     assert_eq!(op("clip-audio-name:audio").color, 0x021f16);
     assert_ne!(op("time-band").color, op("gutter").color);
 
@@ -1415,6 +1448,42 @@ fn clip_style_exact_fill_and_label_and_waveform_preserve_default_when_empty() {
     let wave = frame.ops.iter().find(|op| op.id == "clip-content:styled").unwrap();
     assert_eq!(wave.shape, "waveform");
     assert_eq!(wave.detail["wave"], s.material(0x123456, pm_design::StripState::Rest, &t).wave.0);
+}
+
+#[test]
+fn kind_colors_are_independent_even_when_the_default_hue_is_shared() {
+    use pm_panel_timeline::{Key, Layer, RowId, TimelineChrome, TimelineIndex, TimelineModel};
+    struct Presenter;
+    impl ModelPresenter for Presenter {
+        fn accessibility_label(&self, _: &RowId) -> String { "Layer".into() }
+        fn layer_label(&self, layer: &Layer) -> Label { Label::for_kind(&layer.kind) }
+        fn media(&self, _: &Layer) -> Media { Media::Ready }
+        fn interpolation(&self, _: &Key) -> Interpolation { Interpolation::Linear }
+    }
+    let document = pm_model::json::parse(r#"{"id":"p","compId":"c","w":640,"h":360,"fps":30,"dur":10,"layers":[
+        {"id":"s","type":"shape","from":1,"dur":4,"p":{},"d":{}},
+        {"id":"v","type":"video","from":1,"dur":4,"p":{},"d":{}},
+        {"id":"u","type":"solid","from":1,"dur":4,"p":{},"d":{}}
+    ],"assets":{},"comps":{}}"#).unwrap();
+    let store = pm_kernel::DocumentStore::new_untitled(document);
+    let mut model = TimelineModel::default();
+    model.index = std::sync::Arc::new(TimelineIndex::from_snapshot(&store.snapshot()));
+    let workspace = pm_model::json::parse(r##"{"chrome":{"timeline":{
+        "clipColors":{"shape":"#ff0000","video":"#0000ff"}
+    }}}"##).unwrap();
+    model.chrome = TimelineChrome::from_workspace(&workspace);
+    model.rebuild_rows();
+    let t = tokens();
+    for by_label in [false, true] {
+        model.chrome.label_color_mode = by_label;
+        let scene = Scene::from_model(&model, &Presenter, &t, 0.).unwrap();
+        let frame = scene.prepare(viewport(&t), &t).unwrap();
+        let fill = |id: &str| frame.ops.iter().find(|op| op.id == id).unwrap().color;
+        let violet = t.colors.labels.violet;
+        assert_eq!(fill("clip:s"), if by_label { violet } else { 0xff0000 });
+        assert_eq!(fill("clip:v"), if by_label { violet } else { 0x0000ff });
+        assert_eq!(fill("clip:u"), violet);
+    }
 }
 
 #[test]

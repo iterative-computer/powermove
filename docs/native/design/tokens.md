@@ -62,13 +62,13 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `colors.focus` | Keyboard focus ring | `#898A8D` | `#969594` | `#383A3F` | `#D9D8D7` |
 | `colors.hairline` | Opaque control and card edge (derived) | `#EBEBED` | `#272423` | `#86878B` | `#7C7A79` |
 | `colors.hover` | Pointer hover fill on rows and borderless buttons | `#ECECED` | `#282524` | `#ECECED` | `#282524` |
-| `colors.labels.blue` | Label: default for text and shape layers | `#C9D4E8` | `#3B4250` | `#C9D4E8` | `#3B4250` |
-| `colors.labels.gray` | Label: guides, nulls, cameras | `#DCDCE0` | `#3A3A3A` | `#DCDCE0` | `#3A3A3A` |
+| `colors.labels.blue` | Label: text and captions | `#C9D4E8` | `#3B4250` | `#C9D4E8` | `#3B4250` |
+| `colors.labels.gray` | Label: neutral | `#DCDCE0` | `#3A3A3A` | `#DCDCE0` | `#3A3A3A` |
 | `colors.labels.green` | Label: audio | `#C5E3D1` | `#24503A` | `#C5E3D1` | `#24503A` |
-| `colors.labels.orange` | Label: generated / solid layers | `#F7CFB6` | `#7A3A1F` | `#F7CFB6` | `#7A3A1F` |
-| `colors.labels.red` | Label: user colour | `#F2CAC7` | `#6E2B2B` | `#F2CAC7` | `#6E2B2B` |
-| `colors.labels.teal` | Label: video and image media | `#C2E2E3` | `#1F4B52` | `#C2E2E3` | `#1F4B52` |
-| `colors.labels.violet` | Label: adjustment and effect layers | `#D8CFF0` | `#4A3B6B` | `#D8CFF0` | `#4A3B6B` |
+| `colors.labels.orange` | Label: images | `#F7CFB6` | `#7A3A1F` | `#F7CFB6` | `#7A3A1F` |
+| `colors.labels.red` | Label: nulls, lights and cameras | `#F2CAC7` | `#6E2B2B` | `#F2CAC7` | `#6E2B2B` |
+| `colors.labels.teal` | Label: user colour | `#C2E2E3` | `#1F4B52` | `#C2E2E3` | `#1F4B52` |
+| `colors.labels.violet` | Label: video, groups, shapes, effects and models | `#D8CFF0` | `#4A3B6B` | `#D8CFF0` | `#4A3B6B` |
 | `colors.labels.yellow` | Label: user colour | `#EFE0B2` | `#5C4A17` | `#EFE0B2` | `#5C4A17` |
 | `colors.media_badge` | Badge fill over media (duration, offline); always dark | `#000000` | `#000000` | `#000000` | `#000000` |
 | `colors.muted` | Captions, metadata, placeholder, units | `#66676B` | `#969594` | `#57595D` | `#BAB9B8` |

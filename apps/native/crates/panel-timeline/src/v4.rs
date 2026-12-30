@@ -919,6 +919,11 @@ pub fn project_window(
                         "duration": layer.duration,
                         "fps": model.index.fps,
                     });
+                    if !model.chrome.label_color_mode
+                        && let Some(rgb) = model.chrome.clip_colors.get(&layer.kind)
+                    {
+                        value["kindColor"] = json!(format!("#{rgb:06x}"));
+                    }
                     if layer.effectively_locked {
                         value["lockRow"] = json!(
                             model

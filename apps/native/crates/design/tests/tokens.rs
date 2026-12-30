@@ -146,6 +146,11 @@ fn editor_geometry_and_gradient_strips() {
             assert!(contrast(strip.foreground, strip.under_label) >= 4.5);
         }
     }
+    let mut themed = t.clone();
+    themed.apply_patch([("colors.clip", 0x3a6ec4 as f64)]).unwrap();
+    let custom = themed.strip(themed.colors.labels.blue, StripState::Rest);
+    assert_eq!(custom, t.strip(0x3a6ec4, StripState::Rest));
+
     let silver = t.strip(t.colors.labels.gray, StripState::Rest);
     let selected = t.strip(t.colors.labels.gray, StripState::Selected);
     assert_eq!((silver.top, silver.bottom), (0x535251, 0x706f6e));

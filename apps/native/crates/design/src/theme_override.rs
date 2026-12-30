@@ -489,16 +489,18 @@ mod tests {
         assert_eq!(tokens.field("colors.clip"), Some(0x3A6EC4 as f64));
         assert_eq!(tokens.field("colors.clip_audio"), Some(0x3C8F52 as f64));
 
-        // Explicit colors.labels.blue overrides blue while preserving gray from colors.clip.
+        // Text and video aliases override their own swatches and preserve gray.
         over.patch_tokens(
             Some(Scheme::Dark),
             [
-                ("colors.labels.blue", "#1E5AA8"),
-                ("colors.clipText", "#7C5BC2"),
+                ("colors.clipText", "#1E5AA8"),
+                ("colors.clipVideo", "#7C5BC2"),
             ],
         )
         .unwrap();
         let updated = over.resolve(Scheme::Dark, Accessibility::default()).unwrap();
+        assert_eq!(updated.field("colors.clip_text"), Some(0x1E5AA8 as f64));
+        assert_eq!(updated.field("colors.clip_video"), Some(0x7C5BC2 as f64));
         assert_eq!(updated.colors.labels.blue, 0x1E5AA8);
         assert_eq!(updated.colors.labels.gray, 0x3A6EC4);
         assert_eq!(updated.colors.labels.violet, 0x7C5BC2);
