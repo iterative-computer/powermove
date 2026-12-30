@@ -466,4 +466,55 @@ mod tests {
         let waited = waited.recv_timeout(Duration::from_secs(20)).unwrap();
         assert!(waited < Duration::from_secs(2), "{waited:?}");
     }
+
+    /// What an extension host publishes wakes the loop: more than the one
+    /// wake for the host itself.
+    #[test]
+    fn a_running_hosts_work_wakes_the_loop() {
+        // On its own: the loop is the process's, and other tests start hosts.
+        if let Err(ended) = crate::headless_input::tests::alone(
+            "mcp_extensions::tests::a_running_hosts_work_wakes_the_loop",
+        ) {
+            return assert!(ended.success(), "{ended}");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let extension = root.join("extensions/synthetic");
+        std::fs::create_dir_all(&extension).unwrap();
+        std::fs::write(
+            extension.join("manifest.json"),
+            r#"{"id":"synthetic","name":"Synthetic","version":"1.0.0","apiVersion":3}"#,
+        )
+        .unwrap();
+        std::fs::write(extension.join("index.ts"), "export default function(){}").unwrap();
+        let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+        let kernel = actor.handle();
+        let project = r##"{"id":"p","name":"Film","compId":"c","w":64,"h":36,"fps":25,"dur":1,"bg":"#000000","comps":{},"layers":[],"assets":{}}"##;
+        kernel
+            .open("p", pm_kernel::OpenSource::Untitled(pm_model::json::parse(project).unwrap()))
+            .wait()
+            .unwrap()
+            .unwrap();
+        let jobs = crate::mcp_services::EngineJobs::new(
+            kernel.clone(),
+            Default::default(),
+            Default::default(),
+            root,
+            Default::default(),
+        );
+        LOOP.set(Some(Arc::new(RunLoopWake::for_this_thread().unwrap())));
+        let published = kernel.published("p").unwrap();
+        let load = std::thread::spawn(move || {
+            let loaded = jobs.resources(&published, true, &|| false).map(|_| ());
+            (jobs, loaded)
+        });
+        let (started, mut wakes) = (Instant::now(), 0);
+        while wakes < 2 && started.elapsed() < Duration::from_secs(20) {
+            wakes += usize::from(LOOP.take());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (_jobs, loaded) = load.join().unwrap();
+        loaded.unwrap();
+        assert!(wakes >= 2, "nothing woke the loop for the host's work");
+    }
 }

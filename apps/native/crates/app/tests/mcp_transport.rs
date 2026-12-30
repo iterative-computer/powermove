@@ -1489,3 +1489,110 @@ fn a_signal_ends_a_helper_waiting_for_an_app_that_stopped_answering() {
     client.child.wait().unwrap();
     assert!(signalled.elapsed() < Duration::from_secs(2), "{:?}", signalled.elapsed());
 }
+
+/// A client that died mid-script (its input ended and nobody reads its output)
+/// stops the script, which rolls back, instead of running it to its end.
+#[test]
+fn a_helper_whose_client_is_gone_stops_its_script() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_powermove-native"))
+        .args(["--powermove-mcp", "--profile"])
+        .arg(&profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    // Read here, not on a thread as `Client` does: closing it is the point.
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |id: u64, method: &str, params: Value| {
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).unwrap();
+    };
+    let mut answer = || {
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+    };
+    send(1, "initialize", json!({}));
+    answer();
+    send(2, "tools/call", json!({"name":"create_project","arguments":{"name":"Left"}}));
+    let created = answer();
+    let created: Value = serde_json::from_str(created["content"][0]["text"].as_str().unwrap()).unwrap();
+    send(3, "tools/call", json!({"name":"start_session","arguments":{"prompt":"Edit"}}));
+    assert_eq!(answer()["isError"], false);
+    let script = |then: &str| {
+        json!({"name":"run_script","arguments":{"timeoutSeconds":120,"script":format!(
+            "await pm.layers.add('solid', {{ name: 'Kept no more' }}); {then} return (await pm.layers.list()).length"
+        )}})
+    };
+    send(4, "tools/call", script("const end = Date.now() + 100000; while (Date.now() < end) await pm.project.state();"));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(output.buffer().is_empty());
+    // SAFETY: a poll of one descriptor this test holds open.
+    let answered = unsafe {
+        use std::os::fd::AsRawFd as _;
+        let mut poll = libc::pollfd { fd: output.get_ref().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        libc::poll(&raw mut poll, 1, 0)
+    };
+    assert_eq!(answered, 0, "the script ended before its client left");
+    drop(input);
+    drop(output);
+    let left = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() && left.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stopped = child.try_wait().unwrap().is_some();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(stopped, "the script ran on without its client");
+
+    let mut client = Client::new(&profile, None);
+    client.rpc("initialize", json!({}));
+    let opened = client.tool("open_project", json!({"projectId":created["projectId"]}));
+    assert_ne!(opened["recoveryRequired"], true, "{opened}");
+    client.tool("start_session", json!({"prompt":"Look"}));
+    // The same script finds only its own layer, so it does edit.
+    let layers = client.tool("run_script", script("")["arguments"].clone());
+    assert_eq!(layers["value"], 1, "{layers}");
+    client.finish();
+}
+
+/// A helper that finishes an export its client left behind keeps the library,
+/// and says so to an app that asks, until the file is done.
+#[test]
+fn a_last_export_keeps_the_library_until_it_is_done() {
+    use pm_mcp::transport::{HandoffOutcome, request_headless_handoff};
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let compiler = glsl_compiler();
+    let mut client = Client::with_env(&profile, None, &[("POWERMOVE_GLSL_COMPILER", &compiler)]);
+    client.rpc("initialize", json!({}));
+    client.tool(
+        "create_project",
+        json!({"name":"Last export","width":1920,"height":1080,"fps":30,"duration":15}),
+    );
+    client.tool("start_session", json!({"prompt":"Export"}));
+    client.tool(
+        "apply_commands",
+        json!({"commands":[{"type":"add_layer","id":"solid","layerType":"solid","name":"Solid"}]}),
+    );
+    client.tool("export_video", json!({"audio":false,"wait":false}));
+    client.input.take();
+    // Its server ends first; the export goes on.
+    let left = std::time::Instant::now();
+    while profile.join("mcp/connection.json").exists() {
+        assert!(left.elapsed() < Duration::from_secs(20), "the helper still listens");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ask = |busy| request_headless_handoff(&profile, Duration::from_secs(5), busy, || {}).unwrap();
+    assert_eq!(ask(Duration::from_millis(100)), HandoffOutcome::StillWorking);
+    assert_ne!(ask(Duration::from_secs(120)), HandoffOutcome::StillWorking);
+    assert!(client.child.wait().unwrap().success());
+    let files: Vec<_> = std::fs::read_dir(profile.join("exports"))
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .collect();
+    let [file] = &files[..] else { panic!("{files:?}") };
+    assert_eq!(&std::fs::read(file).unwrap()[4..8], b"ftyp", "not an MP4 container");
+}

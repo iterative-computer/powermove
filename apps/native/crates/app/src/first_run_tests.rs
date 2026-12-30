@@ -2301,17 +2301,37 @@ print('held',flush=True); time.sleep(60)",
         server: Default::default(),
         attached: Default::default(),
         handing_over: Default::default(),
-        agent_wait: std::time::Duration::from_millis(200),
+        agent_wait: std::time::Duration::from_millis(500),
         plan,
     };
-    let opened = library.open(None).err();
-    let attached = attach_with_handoff(
-        &library.kernel,
-        &profile,
-        &library.handing_over,
-        library.agent_wait,
-    )
-    .err();
+    // The window says that it waits while this is set.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let watched = |attempt: &dyn Fn() -> Option<anyhow::Error>| {
+        done.store(false, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let said = scope.spawn(|| {
+                let mut said = false;
+                while !done.load(Ordering::SeqCst) {
+                    said |= library.handing_over.load(Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                said
+            });
+            let error = attempt();
+            done.store(true, Ordering::SeqCst);
+            (error, said.join().unwrap())
+        })
+    };
+    let (opened, open_said) = watched(&|| library.open(None).err());
+    let (attached, attach_said) = watched(&|| {
+        attach_with_handoff(
+            &library.kernel,
+            &profile,
+            &library.handing_over,
+            library.agent_wait,
+        )
+        .err()
+    });
     let alive = helper.try_wait().unwrap().is_none();
     let _ = helper.kill();
     let _ = helper.wait();
@@ -2319,5 +2339,7 @@ print('held',flush=True); time.sleep(60)",
     assert!(opened.is_some_and(|e| e.is::<AgentWorking>()));
     assert!(attached.is_some_and(|e| e.is::<AgentWorking>()));
     assert!(alive, "the helper was stopped");
+    assert!(open_said && attach_said, "it never said that it waits");
+    assert!(!library.handing_over.load(Ordering::SeqCst), "the wait is over");
     actor.shutdown();
 }

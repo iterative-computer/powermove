@@ -260,10 +260,37 @@ impl Read for Input {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::BufRead;
 
+    /// Runs `test` (its full name) again in a process of its own, for what a
+    /// process has once: true in that one. Here, how it ended.
+    pub(crate) fn alone(test: &str) -> Result<(), std::process::ExitStatus> {
+        const ALONE: &str = "PM_TEST_ALONE";
+        if std::env::var(ALONE).is_ok_and(|name| name == test) {
+            return Ok(());
+        }
+        Err(std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(ALONE, test)
+            .status()
+            .unwrap())
+    }
+    /// A signal heard just before a call: the app never gets that call, and
+    /// this process doesn't wait for its answer.
+    #[test]
+    fn a_signal_heard_before_a_proxied_call_ends_the_process_first() {
+        const SENT: i32 = 101;
+        match alone("headless_input::tests::a_signal_heard_before_a_proxied_call_ends_the_process_first") {
+            Ok(()) => {
+                HEARD.store(true, Ordering::SeqCst);
+                let _call = proxied_call();
+                std::process::exit(SENT);
+            }
+            Err(ended) => assert_eq!(ended.code(), Some(0), "the call was sent"),
+        }
+    }
     #[test]
     fn output_is_unread_only_once_its_reader_closed() {
         use std::os::fd::AsRawFd as _;
