@@ -1314,21 +1314,20 @@ impl SceneSource for DocumentSource {
                     },
             })
             .collect();
-        for layer in resolved.scene["extrusions"]
+        let extruded: Vec<_> = resolved.scene["extrusions"]
             .as_array()
             .into_iter()
             .flatten()
-        {
-            if layer["threeD"] == true
-                && layer["extrusion"]["enabled"] == true
-                && !failures.iter().any(|f| layer["id"] == f.layer)
-            {
-                layers.push(pm_studio3d_engine::extract::AuxiliaryLayer {
-                    id: layer["id"].as_str().ok_or("Extrusion has no ID")?.into(),
-                    include_void: false,
-                });
-            }
-        }
+            .filter(|layer| {
+                layer["threeD"] == true
+                    && layer["extrusion"]["enabled"] == true
+                    && !failures.iter().any(|f| layer["id"] == f.layer)
+            })
+            .map(|layer| layer["id"].as_str().ok_or("Extrusion has no ID"))
+            .collect::<Result<_, _>>()?;
+        layers.extend(self.shown_extrusions(request, &extruded)?.into_iter().map(|id| {
+            pm_studio3d_engine::extract::AuxiliaryLayer { id: id.into(), include_void: false }
+        }));
         if !layers.iter().any(|l| l.include_void) {
             let owner = self
                 .backdrop_owner

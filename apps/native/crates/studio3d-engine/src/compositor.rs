@@ -94,6 +94,8 @@ struct Shot {
     group: Vec<String>,
     scene: RenderedScene,
     guide: Option<pm_studio::gpu::FilmGuide>,
+    /// The frame that last showed this composition, see `Pass::frames`.
+    seen: u64,
 }
 
 /// A cut that playback will reach, made ready on another thread by a service
@@ -256,9 +258,13 @@ impl Coming {
 }
 
 struct Pass {
-    /// Up to [`reach`] frames before this one, it, and as many after.
+    /// Up to [`reach`] frames before this one, it, and as many after, of every
+    /// composition in view: a cut or a nested one may show two at once.
     #[cfg(all(feature = "oidn", target_os = "macos"))]
     film: std::collections::VecDeque<Shot>,
+    /// The last frame that showed any of them, and the one begun last, counted.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    frames: [u64; 2],
     coming: Option<Coming>,
     /// Cuts that were looked at and need nothing more.
     light: Vec<(SceneRequest, Option<SceneInput>)>,
@@ -290,6 +296,8 @@ impl Pass {
         Self {
             #[cfg(all(feature = "oidn", target_os = "macos"))]
             film: Default::default(),
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            frames: [0; 2],
             coming: None,
             light: vec![],
             spare: None,
@@ -317,6 +325,10 @@ impl Pass {
         self.failures.clear();
     }
     pub fn begin_frame(&mut self) {
+        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        {
+            self.frames[1] += 1;
+        }
         self.prepared_materials = None;
         self.failures.clear();
         self.scenes.drain(..self.scenes.len().saturating_sub(1));
@@ -610,8 +622,15 @@ impl Pass {
         let Some(shifted) = self.beside(requests) else {
             return Ok(None);
         };
+        if self.frames[0] != self.frames[1] {
+            // What the last one did not show is over.
+            self.film.retain(|shot| shot.seen == self.frames[0]);
+            self.frames[0] = self.frames[1];
+        }
+        let composition = &requests[0].composition;
         if self.filmed(requests, tier, group).is_none() {
-            self.film.clear();
+            // Another composition in the same frame still needs its own.
+            self.film.retain(|shot| shot.requests[0].composition != *composition);
             if !self.shoot(requests, tier, group)? {
                 return Ok(None);
             }
@@ -655,8 +674,16 @@ impl Pass {
                 }
             }
         }
+        for shot in self.film.iter_mut().filter(|shot| shot.requests[0].composition == *composition) {
+            shot.seen = self.frames[1];
+        }
         // The next frame still needs this one, and some before it.
-        self.film.drain(..(now + 1).saturating_sub(reach));
+        let mut before = self.film.iter().take(now + 1).filter(|shot| shot.requests[0].composition == *composition).count();
+        self.film.retain(|shot| {
+            let own = before > reach && shot.requests[0].composition == *composition;
+            before -= usize::from(own);
+            !own
+        });
         Ok(Some(scene))
     }
     /// The delivered frames on either side of this one that show the same
@@ -708,6 +735,7 @@ impl Pass {
             group: group.iter().map(|id| (*id).to_owned()).collect(),
             scene,
             guide,
+            seen: self.frames[1],
         });
         Ok(true)
     }

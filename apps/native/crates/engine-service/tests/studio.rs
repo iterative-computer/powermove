@@ -2762,7 +2762,7 @@ fn shape_extrusion_and_empty_text_use_the_shared_native_scene() {
             json!({"shape":"rect","w":24,"h":20,"radius":0,"smoothing":0,"stroke":2,"strokeColor":"#00FF00","color":"#0000FF"})
         };
         content["extrusion"]=pm_scene3d::extrusion::parse(&json!({"enabled":true,"p":{"depth":8,"bevelStyle":"angular","bevelDepth":1},"surfaces":{"front":{"properties":{"emissionColor":"#FF0000","emissionIntensity":1}}}})).unwrap();
-        comp["layers"].as_array_mut().unwrap().push(json!({"id":"art","name":"Art","type":if empty{"text"}else{"shape"},"on":true,"threeD":true,"from":0,"dur":1,"p":{"position.x":{"v":32,"kf":[]},"position.y":{"v":32,"kf":[]},"opacity":{"v":100,"kf":[]}},"d":content}));
+        comp["layers"].as_array_mut().unwrap().push(json!({"id":"art","name":"Art","type":if empty{"text"}else{"shape"},"on":true,"threeD":true,"from":0,"dur":0.5,"p":{"position.x":{"v":32,"kf":[]},"position.y":{"v":32,"kf":[]},"opacity":{"v":100,"kf":[]}},"d":content}));
         let doc = pm_kernel::DocumentStore::new_untitled(
             pm_model::json::parse(&project.to_string()).unwrap(),
         )
@@ -2785,6 +2785,12 @@ fn shape_extrusion_and_empty_text_use_the_shared_native_scene() {
             source.layer_failures(&req).unwrap()
         );
         assert_eq!(scene.instances.is_empty(), empty);
+        // The compositor asks for it only while it is on. Were it named after
+        // that, no picture would seem to hold all the layers there are, and
+        // whatever follows would be drawn by the preview's quick path.
+        let over = studio::SceneRequest { ticks: pm_protocol::common::TICKS_PER_SECOND * 3 / 4, ..req.clone() };
+        let names = |req| -> Vec<_> { source.auxiliary_layers(req).unwrap().into_iter().map(|l| l.id).collect() };
+        assert_eq!([&req, &over].map(|at| names(at).contains(&"art".into())), [true, false]);
         let mut renderer = Renderer::headless().unwrap();
         renderer.set_text_fonts(Some(extrusion_test_fonts()));
         renderer.set_studio_source(

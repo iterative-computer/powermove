@@ -277,12 +277,23 @@ impl Video {
     const FRAME: i64 = pm_protocol::common::TICKS_PER_SECOND / 30;
     /// Its pictures, and the frames in the order they were got ready.
     fn pictures(frames: i64, cut: i64) -> (Vec<Vec<[f32; 4]>>, Vec<i64>) {
+        Self::pictures_of(frames, cut, false)
+    }
+    /// `nested`: the same scene shows once more, in a composition over it.
+    fn pictures_of(frames: i64, cut: i64, nested: bool) -> (Vec<Vec<[f32; 4]>>, Vec<i64>) {
         let prepared = Arc::<std::sync::Mutex<Vec<i64>>>::default();
         let meshes = Source(Arc::new(mesh::sphere(Vec3::ZERO, 0.7, 12, 24)), Arc::default());
         let source = Video { meshes, frames, cut, prepared: prepared.clone() };
         let ball = |id| object3d(id, "sphere", json!({}), "#FFFFFF", 160, 90, 1.);
         let layers = vec![camera("camera", [0., 0., 5.], false, 1.), ball("left"), ball("right")];
-        let document = load(&project(160, 90, 1., no_fill(), layers));
+        let mut document = project(160, 90, 1., no_fill(), layers.clone());
+        if nested {
+            composition(&mut document, "inner", 160, 90, 1., layers);
+            let mut inner = layer("nested", "precomp", json!({"w": 160, "h": 90}), 0., 0., 1.);
+            inner["d"]["comp"] = json!("inner");
+            document["layers"].as_array_mut().unwrap().insert(0, inner);
+        }
+        let document = load(&document);
         let mut renderer = Renderer::headless().unwrap();
         renderer.set_studio_source(
             Some(Arc::new(pm_studio3d_engine::compositor::Adapter(Arc::new(source)))),
@@ -359,6 +370,17 @@ fn video_frames_are_averaged_with_their_neighbours_within_a_shot() {
     assert!(whole[1] != cut[1], "frame 1 has neighbours on both sides in one of them only");
     let apart = whole[1].iter().zip(&cut[1]).map(|(a, b)| (a[1] - b[1]).abs()).sum::<f32>() / whole[1].len() as f32;
     assert!(apart < 0.01, "{apart}");
+}
+
+/// Two compositions in one frame each keep the frames beside it. One used to
+/// push out the other's, and every frame was traced up to five times.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn compositions_seen_together_are_each_traced_once_a_frame() {
+    let (_, prepared) = Video::pictures_of(6, 100, true);
+    for frame in 0..6 {
+        assert_eq!(prepared.iter().filter(|&&f| f == frame).count(), 2, "frame {frame}: {prepared:?}");
+    }
 }
 
 /// One ball, and from the cut on others: which thread first read each frame.

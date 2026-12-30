@@ -11,6 +11,29 @@ fn json(value: JsValue) -> Result<Value, String> {
     }
 }
 impl DocumentSource {
+    /// Those of the extruded layers `ids` that this frame shows. The compositor
+    /// asks for no others, and a picture of all it asks for must not lack any.
+    pub(super) fn shown_extrusions<'a>(&self, request: &SceneRequest, ids: &[&'a str]) -> Result<Vec<&'a str>, String> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let comp = Comp::resolve(&self.snapshot.document, &request.composition)
+            .map_err(|e| e.to_string())?;
+        let mut ev = Evaluator::new().with_expressions(Arc::new(pm_render::expr::PmExprEngine));
+        let mut scope = Scope::open(&mut ev, &comp);
+        let layers: Vec<_> = scope.layers().iter().collect();
+        let mut shown = vec![];
+        for layer in layers {
+            let id = pm_eval::node::member(Some(layer), "id");
+            if let Some(id) = ids.iter().find(|own| pm_eval::node::is_str(id, own))
+                && scope.active(&layer, super::pose_time(request, id)).map_err(|e| e.message)?
+            {
+                shown.push(*id);
+            }
+        }
+        Ok(shown)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn add_extrusions(
         &self,
