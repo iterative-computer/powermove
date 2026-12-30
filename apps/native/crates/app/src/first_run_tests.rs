@@ -898,6 +898,70 @@ fn a_later_launch_that_fails_to_attach_gets_a_window() {
     assert!(flow.visible());
     assert_eq!(flow.action("quit"), vec![Effect::Quit]);
 }
+/// Stopping an agent's task takes a click and an answer, on either screen of
+/// the wait, and Return never gives that answer.
+#[test]
+fn an_agents_task_is_stopped_only_after_the_person_confirms_it() {
+    let (_temp, home) = home();
+    let mut plan = plan(&home);
+    plan.onboard = false;
+    plan.launch = Launch::Later;
+    let mut flow = Flow::new(plan);
+    flow.start();
+    let nothing = |flow: &mut Flow, id: &str| assert!(flow.action(id).is_empty(), "{id}");
+    // Nobody waits yet.
+    nothing(&mut flow, "stop_agent");
+    nothing(&mut flow, "stop_and_open");
+    assert!(!flow.visible());
+
+    flow.waiting_for_agent();
+    assert_eq!(flow.frame().default_action(), None);
+    nothing(&mut flow, "stop_and_open");
+    nothing(&mut flow, "stop_agent");
+    titled(&flow.frame(), "Stop the agent’s task?");
+    assert_eq!(flow.frame().default_action(), Some("keep_waiting"));
+    nothing(&mut flow, "keep_waiting");
+    assert_eq!(
+        flow.frame().status.as_deref(),
+        Some("Waiting for the agent…")
+    );
+
+    // The wait running out doesn't take the question away. The answer then
+    // asks for the library again too.
+    flow.action("stop_agent");
+    flow.agent_still_working();
+    titled(&flow.frame(), "Stop the agent’s task?");
+    assert_eq!(
+        flow.action("stop_and_open"),
+        vec![Effect::Enter(None), Effect::StopAgent]
+    );
+    assert_eq!(
+        flow.frame().status.as_deref(),
+        Some("Stopping the agent’s task…")
+    );
+    assert!(flow.visible());
+    nothing(&mut flow, "stop_agent");
+    nothing(&mut flow, "stop_and_open");
+    // It couldn't be stopped: nothing stays chosen.
+    flow.agent_still_working();
+    titled(&flow.frame(), "An agent is still working");
+    flow.action("stop_agent");
+    assert_eq!(flow.action("keep_waiting"), vec![Effect::Enter(None)]);
+
+    // During the wait the library is already being asked for.
+    flow.waiting_for_agent();
+    flow.action("stop_agent");
+    assert_eq!(flow.action("stop_and_open"), vec![Effect::StopAgent]);
+    flow.agent_let_go();
+    assert_eq!(flow.frame().status.as_deref(), Some("Opening Powermove…"));
+
+    // The agent finished while the question was up: it opens.
+    flow.waiting_for_agent();
+    flow.action("stop_agent");
+    flow.agent_let_go();
+    assert_eq!(flow.frame().status.as_deref(), Some("Opening Powermove…"));
+    nothing(&mut flow, "stop_and_open");
+}
 #[test]
 fn pause_waits_for_the_worker_and_resume_cannot_start_a_second_one() {
     let (_temp, home) = home();
@@ -1368,6 +1432,8 @@ fn each_review_frame_shows_on_its_own_and_its_buttons_do_nothing() {
         ("library-failed", "Your library couldn’t open"),
         ("agent-waiting", "Opening Powermove"),
         ("agent-working", "An agent is still working"),
+        ("agent-stop", "Stop the agent’s task?"),
+        ("agent-stopping", "Opening Powermove"),
     ] {
         let mut flow = Flow::new(plan(&home));
         assert!(flow.show_for_review(name), "{name}");

@@ -226,6 +226,11 @@ enum Entry {
     /// An agent's call outlasted the wait for it.
     AgentWorking,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StopAgent {
+    Asked,
+    Chosen,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Run(Run),
@@ -238,6 +243,8 @@ pub enum Effect {
     SkipFolder,
     /// Open the library and the editor, applying the choices if there are any.
     Enter(Option<serde_json::Value>),
+    /// Stop what an agent's helper works on, which keeps the library.
+    StopAgent,
     /// Look for original-app extensions the library doesn't have (read-only).
     ScanExtensions,
     /// Bring In Extensions: copy and check them on a worker.
@@ -443,6 +450,8 @@ pub struct Flow {
     entered: bool,
     /// An agent's helper still holds the library: the one wait that shows.
     agent_busy: bool,
+    /// Whether to stop the agent's task is being asked, or was chosen.
+    stop: Option<StopAgent>,
     /// The onboarding step on screen and since when (telemetry's time on it).
     step_since: Option<(Onboard, std::time::Instant)>,
 }
@@ -491,6 +500,7 @@ impl Flow {
             recent: None,
             entered: false,
             agent_busy: false,
+            stop: None,
             step_since: None,
             plan,
         }
@@ -500,7 +510,7 @@ impl Flow {
         // Development builds: one first-launch frame on its own, for review
         // (`PM_NATIVE_REVIEW_FRAME=consent|ready|low-disk|original-running|
         // original-elsewhere|denied|library-failed|agent-waiting|
-        // agent-working`); nothing runs.
+        // agent-working|agent-stop|agent-stopping`); nothing runs.
         #[cfg(debug_assertions)]
         if let Ok(name) = std::env::var("PM_NATIVE_REVIEW_FRAME")
             && self.show_for_review(&name)
@@ -592,6 +602,15 @@ impl Flow {
                 self.agent_busy = true;
             }
             "agent-working" => self.entry = Entry::AgentWorking,
+            "agent-stop" => {
+                self.entry = Entry::AgentWorking;
+                self.stop = Some(StopAgent::Asked);
+            }
+            "agent-stopping" => {
+                self.entry = Entry::Entering;
+                self.agent_busy = true;
+                self.stop = Some(StopAgent::Chosen);
+            }
             _ => return false,
         }
         self.review = true;
@@ -613,6 +632,7 @@ impl Flow {
     fn enter(&mut self) -> Vec<Effect> {
         self.entry = Entry::Entering;
         self.agent_busy = false;
+        self.stop = None;
         vec![Effect::Enter(self.chosen.clone())]
     }
     /// The library opened and the app's first window is up: the first run is
@@ -629,15 +649,17 @@ impl Flow {
     pub fn enter_failed(&mut self, details: String) -> Vec<Effect> {
         self.entry = Entry::Failed { details };
         self.agent_busy = false;
+        self.stop = None;
         vec![]
     }
     /// The agent let go of the library, which opens now.
     pub fn agent_let_go(&mut self) -> Vec<Effect> {
         self.agent_busy = false;
+        self.stop = None;
         vec![]
     }
     /// The wait ended before the agent's call did. The agent goes on, and the
-    /// person can try again.
+    /// person can try again. A question on screen stays there.
     pub fn agent_still_working(&mut self) -> Vec<Effect> {
         self.entry = Entry::AgentWorking;
         self.agent_busy = false;
@@ -1174,6 +1196,31 @@ impl Flow {
                 return vec![Effect::Quit];
             }
             (Entry::Failed { .. } | Entry::AgentWorking, "try_again") => return self.enter(),
+            (Entry::Entering, "stop_agent") if self.agent_busy && self.stop.is_none() => {
+                self.stop = Some(StopAgent::Asked);
+                return vec![];
+            }
+            (Entry::AgentWorking, "stop_agent") => {
+                self.stop = Some(StopAgent::Asked);
+                return vec![];
+            }
+            (Entry::Entering, "keep_waiting") if self.stop == Some(StopAgent::Asked) => {
+                self.stop = None;
+                return vec![];
+            }
+            // That wait is over: this starts another.
+            (Entry::AgentWorking, "keep_waiting") => return self.enter(),
+            (Entry::Entering, "stop_and_open") if self.stop == Some(StopAgent::Asked) => {
+                self.stop = Some(StopAgent::Chosen);
+                return vec![Effect::StopAgent];
+            }
+            (Entry::AgentWorking, "stop_and_open") if self.stop == Some(StopAgent::Asked) => {
+                let mut effects = self.enter();
+                self.agent_busy = true;
+                self.stop = Some(StopAgent::Chosen);
+                effects.push(Effect::StopAgent);
+                return effects;
+            }
             // Already on its way: a second click or a held Return does nothing.
             _ => return vec![],
         }
@@ -1308,6 +1355,7 @@ impl Flow {
                     label: b.label.into(),
                     enabled: b.enabled,
                     leading: b.id == "quit",
+                    wide: false,
                 })
                 .collect(),
             default: view.default.map(str::to_owned),
@@ -1397,6 +1445,28 @@ impl Flow {
     pub fn frame(&self) -> Frame {
         match (&self.entry, &self.onboarding) {
             (Entry::Failed { details }, _) => library_failed_frame(details),
+            (Entry::Entering | Entry::AgentWorking, _) if self.stop == Some(StopAgent::Asked) => Frame {
+                surface: "N001".into(),
+                title: "Stop the agent’s task?".into(),
+                line: "Changes from its unfinished task are undone, and an unfinished export is discarded.".into(),
+                preview: Some("home".into()),
+                buttons: vec![
+                    Button::new("stop_and_open", "Stop and Open").leading(),
+                    Button::new("keep_waiting", "Keep Waiting"),
+                ],
+                default: Some("keep_waiting".into()),
+                ..Frame::default()
+            },
+            (Entry::Entering, _) if self.stop == Some(StopAgent::Chosen) => Frame {
+                surface: "N003".into(),
+                title: "Opening Powermove".into(),
+                line: "Powermove opens when the agent’s task has stopped.".into(),
+                status: Some("Stopping the agent’s task…".into()),
+                spinner: true,
+                preview: Some("home".into()),
+                buttons: vec![Button::new("quit", "Quit Powermove").leading()],
+                ..Frame::default()
+            },
             (Entry::AgentWorking, _) => Frame {
                 surface: "N001".into(),
                 title: "An agent is still working".into(),
@@ -1404,6 +1474,7 @@ impl Flow {
                 preview: Some("home".into()),
                 buttons: vec![
                     Button::new("quit", "Quit Powermove").leading(),
+                    Button::new("stop_agent", "Stop Agent and Open…").wide(),
                     Button::new("try_again", "Try Again"),
                 ],
                 default: Some("try_again".into()),
@@ -1419,7 +1490,10 @@ impl Flow {
                 status: Some("Waiting for the agent…".into()),
                 spinner: true,
                 preview: Some("home".into()),
-                buttons: vec![Button::new("quit", "Quit Powermove").leading()],
+                buttons: vec![
+                    Button::new("quit", "Quit Powermove").leading(),
+                    Button::new("stop_agent", "Stop Agent and Open…").wide(),
+                ],
                 ..Frame::default()
             },
             (Entry::Entering, None) => Frame {
@@ -2356,6 +2430,15 @@ impl Driver {
     fn apply(&self, effects: Vec<Effect>, cx: &mut gpui::App) {
         for effect in effects {
             match effect {
+                Effect::StopAgent => {
+                    let profile = self.library.plan.profile.clone();
+                    std::thread::spawn(move || {
+                        pm_mcp::transport::stop_headless_host(
+                            &profile,
+                            pm_mcp::transport::STOP_WAIT,
+                        );
+                    });
+                }
                 Effect::Connect(provider) => self.connect(provider),
                 Effect::EnterCode => self.enter_code(cx),
                 Effect::Subscribe(plan) => crate::cloud::subscribe(plan, cx),

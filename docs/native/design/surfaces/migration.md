@@ -58,10 +58,19 @@ launch that had none. The editor never opens without its library.
 **An agent has the library.** Not a failure, so there is no Details. While its call or
 export runs, title `Opening Powermove`, line `An agent is still working in your library.
 Powermove opens when its current task finishes.`, spinner with `Waiting for the agent…`,
-`Quit Powermove`. The window appears only if the wait passes a second, and the editor
-opens by itself afterwards. After 60 s, title `An agent is still working`, line `Powermove
+`Stop Agent and Open…` and, under it, `Quit Powermove`. The window appears only if the
+wait passes a second, and the editor opens by itself afterwards. After 60 s, title `An agent is still working`, line `Powermove
 can’t open your library until the agent’s task finishes. Try again when it’s done.`,
-`Quit Powermove` and `Try Again` (default).
+`Try Again` (default), `Stop Agent and Open…` and `Quit Powermove`, one to a line:
+the accent button, a plain button as wide, a link.
+
+`Stop Agent and Open…` asks first: title `Stop the agent’s task?`, line `Changes from its
+unfinished task are undone, and an unfinished export is discarded.`, `Stop and Open` and
+`Keep Waiting` (default). The question stays when the 60 s run out; `Keep Waiting` then
+starts another wait. If the agent finishes meanwhile, the editor opens. After `Stop and
+Open`: `Opening Powermove`, line `Powermove opens when the agent’s task has stopped.`,
+spinner with `Stopping the agent’s task…`, `Quit Powermove`. Stopping is never the
+primary button, and Return never presses it.
 
 **Normal path.** With nothing to review, `Your library is ready` is skipped and the editor
 opens by itself. No click is needed unless encrypted values exist (N002) or a row below

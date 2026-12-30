@@ -328,6 +328,8 @@ impl WelcomeView {
                     button,
                     if primary {
                         Size::Primary
+                    } else if button.wide {
+                        Size::Wide
                     } else {
                         Size::Regular
                     },
@@ -352,7 +354,7 @@ impl WelcomeView {
             .justify_center()
             .child(button.label.clone());
         // Headless (no AppKit): the stage's accent button, drawn.
-        element = if self.stage && primary {
+        element = if self.stage && (primary || button.wide) {
             element
                 .w(px(wt().primary_width))
                 .h(px(wt().primary_height))
@@ -1488,9 +1490,9 @@ impl WelcomeView {
             .default
             .as_ref()
             .and_then(|id| frame.buttons.iter().find(|b| &b.id == id))
-            .or_else(|| frame.buttons.iter().find(|b| !b.leading));
+            .or_else(|| frame.buttons.iter().find(|b| !b.leading && !b.wide));
         // The actions sit at one place on every frame (the owner: the next
-        // button never moves): the primary, then the links under it.
+        // button never moves): the primary, a wide button, then the links.
         let mut actions = div()
             .id("welcome-actions")
             .debug_selector(|| "welcome-actions".into())
@@ -1514,10 +1516,22 @@ impl WelcomeView {
                         .map(|button| self.button(&button, window, cx)),
                 ),
         );
+        for button in frame.buttons.iter().filter(|b| b.wide) {
+            actions = actions.child(
+                div()
+                    .id("welcome-wide")
+                    .debug_selector(|| "welcome-wide".into())
+                    .mt(px(8.))
+                    .h(px(wt().primary_height))
+                    .flex()
+                    .justify_center()
+                    .child(self.button(button, window, cx)),
+            );
+        }
         let mut links: Vec<(String, String)> = frame
             .buttons
             .iter()
-            .filter(|b| Some(&b.id) != primary.map(|p| &p.id) && b.id != "google")
+            .filter(|b| Some(&b.id) != primary.map(|p| &p.id) && b.id != "google" && !b.wide)
             .map(|b| (b.id.clone(), b.label.clone()))
             .collect();
         if frame.back.is_some() {

@@ -51,6 +51,8 @@ pub struct Button {
     pub label: String,
     pub enabled: bool,
     pub leading: bool,
+    /// A full-width plain button between the primary and the links.
+    pub wide: bool,
 }
 impl Button {
     pub fn new(id: &str, label: &str) -> Self {
@@ -59,10 +61,15 @@ impl Button {
             label: label.into(),
             enabled: true,
             leading: false,
+            wide: false,
         }
     }
     pub fn leading(mut self) -> Self {
         self.leading = true;
+        self
+    }
+    pub fn wide(mut self) -> Self {
+        self.wide = true;
         self
     }
 }
