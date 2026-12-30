@@ -1224,6 +1224,7 @@ impl ZeroCopyOidn {
                 storage(2, false),
                 storage(3, false),
                 storage(4, false),
+                storage(5, true),
             ],
         });
         let refine_pl = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2478,6 +2479,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 2, resource: self.accum.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: self.ebuf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: zc.refine_args.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: self.gbuf.as_entire_binding() },
             ],
         })
     }
@@ -2530,13 +2532,14 @@ impl Renderer {
         self.doubt_in_film = false;
         let (w, h) = (self.width, self.height);
         let zc = self.oidn_zc.as_ref().unwrap();
-        // Only a frame that goes on to the film window gets its detail back. A
-        // large one has more pixels for it, and looks the same with fewer rays.
-        // More than these take long where detail is all over, and hardly show.
-        let most = match (self.centred && !self.quick, w * h > super::frame_doubt::LARGE) {
+        // Only a frame that goes on to the film window gets its detail back.
+        // More than these take long where detail is all over, and hardly show:
+        // the frames beside it bring theirs. A still has none, and is looked at
+        // for longer.
+        let most = match (self.centred && !self.quick, self.takes > 1 && w * h <= super::frame_doubt::LARGE) {
             (false, _) => 0.,
-            (true, false) => 12.,
-            (true, true) => 4.,
+            (true, false) => 4.,
+            (true, true) => 12.,
         } / self.takes.max(1) as f32;
         // Rays spread over the whole filter borrow nothing from the pixels
         // around them, which hid part of their noise: see the film's weight below.

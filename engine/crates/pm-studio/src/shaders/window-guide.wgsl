@@ -26,6 +26,8 @@ const FLOOR_NOISE = 0.25;
 struct Kept { distance: f32, object_noise: u32, detail: u32 }
 @group(0) @binding(5) var<storage, read_write> kept: array<Kept>;
 @group(0) @binding(6) var tlas: acceleration_structure;
+// w: how far the lens spreads what a pixel shows, in pixels (see trace_pixel).
+@group(0) @binding(7) var<storage, read> lens: array<vec4f>;
 const LUM = vec3f(0.2126, 0.7152, 0.0722);
 
 fn display(light: vec3f) -> vec3f { return encode(clamp(neutral(light), vec3f(0.0), vec3f(1.0))); }
@@ -54,13 +56,17 @@ fn beside_floor(i: u32) -> bool {
 fn removed(i: u32) -> u32 {
   let cover = clamp(emission[i].w, 0.0, 1.0);
   if (cover < 0.001 || ((cover < 1.0 || beside_floor(i)) && Q.dims.z != 0u)) { return 0u; }
+  // A lens leaves no fine detail in what it spreads this far: that is noise alone.
+  // As in refine.wgsl.
+  let focus = 1.0 - smoothstep(6.0, 14.0, abs(lens[i].w));
+  if (focus <= 0.0) { return 0u; }
   let clean = max(denoised[i].xyz, vec3f(0.0));
   let shown = (clean + emission[i].xyz) / cover;
   let change = (raw[i].xyz - clean) / cover;
   let most = max(abs(change.x), max(abs(change.y), abs(change.z)));
   if (!(most > 0.0) || !(most < 1e20)) { return 0u; }
   let step = min(0.02 * (dot(shown, LUM) + 0.002) / most, 1.0);
-  return pack_detail((display(max(shown + change * step, vec3f(0.0))) - display(shown)) / step);
+  return pack_detail((display(max(shown + change * step, vec3f(0.0))) - display(shown)) / step * focus);
 }
 
 @compute @workgroup_size(8, 8)

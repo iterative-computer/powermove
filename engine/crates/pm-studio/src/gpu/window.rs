@@ -151,6 +151,7 @@ impl Renderer {
         let bound = [
             params.as_entire_binding(), self.bgsum.as_entire_binding(), self.accum.as_entire_binding(),
             denoised.as_entire_binding(), self.ebuf.as_entire_binding(), kept.as_entire_binding(), tlas.as_binding(),
+            self.gbuf.as_entire_binding(),
         ];
         let bound: Vec<_> = (0..).zip(bound).collect();
         let mut enc = self.device.create_command_encoder(&Default::default());

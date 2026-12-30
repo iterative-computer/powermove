@@ -32,6 +32,10 @@ pub(super) const LARGE: u32 = 2560 * 1440;
 /// The most with glass in the scene, whose rays take the longest. After four times
 /// the first ones the picture hardly gets any closer to a slow render.
 const MOST_GLASS: u32 = 4;
+/// The most in a frame of a video, which is averaged with four on either side
+/// (window.wgsl). They bring as many rays each, and the denoiser errs differently
+/// in every one: four times as many rays come out no closer to a slow render.
+const MOST_VIDEO: u32 = 2;
 
 /// A quick render lets the denoiser smooth what is left, but for a frame noisy
 /// nearly everywhere. A dim room without these comes out blotchy.
@@ -92,8 +96,12 @@ impl Renderer {
         let (all, most) = if self.scene_caps2 & super::SPEC2_HAIR != 0 { (ALL_HAIR, MOST_HAIR) } else { (ALL, MOST) };
         let most = if self.width * self.height > LARGE { MOST_LARGE } else { most };
         let limit = if self.scene_caps & super::SPEC_TRANSMISSION != 0 { MOST_GLASS } else { most };
-        // Pictures averaged later share the rays of one.
-        let limit = limit.div_ceil(self.takes.max(1));
+        let limit = match self.takes {
+            // A large one has fewer beside it.
+            0 | 1 if self.centred && !self.quick && self.width * self.height <= LARGE => limit.min(MOST_VIDEO),
+            // Pictures averaged later share the rays of one.
+            takes => limit.div_ceil(takes.max(1)),
+        };
         let noisy = noisy / blocks.max(1.);
         if self.quick {
             return missing(first, noisy, SOME_QUICK, ALL, MOST_QUICK, limit);

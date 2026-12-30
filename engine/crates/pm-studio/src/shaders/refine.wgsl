@@ -39,6 +39,8 @@ struct Args {
   unused: vec2u,
 }
 @group(0) @binding(4) var<storage, read_write> args: Args;
+// w: how far the lens spreads what a pixel shows, in pixels (see trace_pixel).
+@group(0) @binding(5) var<storage, read> guide: array<vec4f>;
 
 // The doubt left on fine detail in focus, which shows sooner.
 const DETAIL_DOUBT = 0.017;
@@ -65,6 +67,10 @@ fn seen(p: vec2u, by: vec2i) -> f32 {
   return dot(accum[q.y * Q.dims.x + q.x].xyz, vec3f(.2126, .7152, .0722));
 }
 
+// How much fine detail can be left in what a lens spreads this far: a glint is
+// still a small spot when it is a little out of focus. As in window-guide.wgsl.
+fn in_focus(blur: f32) -> f32 { return 1. - smoothstep(6., 14., blur); }
+
 // Each block of pixels: how bright it looks, its squared doubt, how many of its
 // pixels lie on the edge of a surface, and how much fine detail it has.
 @compute @workgroup_size(8, 8)
@@ -86,7 +92,7 @@ fn gather(@builtin(global_invocation_id) g: vec3u) {
     let mean = (seen(p, vec2i(1, 0)) + seen(p, vec2i(-1, 0)) + seen(p, vec2i(0, 1)) + seen(p, vec2i(0, -1))) * .25;
     let level = max((own + 4. * mean) * .2, 0.);
     let differs = (own - mean) * .45 / (pow(level + .02, .55) * (1. + level));
-    fine += differs * differs - 1.25 * d * d;
+    fine += (differs * differs - 1.25 * d * d) * in_focus(abs(guide[i].w));
   }
   scratch[g.y * blocks().x + g.x] = vec4f(sum / 16., edges, fine / 16.);
 }
