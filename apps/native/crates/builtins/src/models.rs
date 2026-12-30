@@ -1359,6 +1359,8 @@ impl Backend {
             }
         }
         let mut publication = json!({"revision":self.native.settings_sequence,"multiWindow":true,"updates":self.native.facts["updates"].as_bool().unwrap_or(false),"rows":accounts,"extensions":extensions,"extensionsState":"ready",
+            // Said with none of them, by the app: where there are none.
+            "extensionsEmpty":self.native.facts["workspaces"]["empty"],
             "interfaceMods":self.native.facts["interfaceMods"],
             "accountName":self.native.facts["cloud"]["identity"],
             "accountEmail":self.native.facts["cloud"]["email"],

@@ -288,6 +288,7 @@ impl Controller {
         let (places, away) = super::library::placed(cx);
         fact["places"] = places.into();
         fact["away"] = away.into();
+        fact["empty"] = json!(super::library::empty(cx));
         if self.sync.used.is_empty() {
             return fact;
         }

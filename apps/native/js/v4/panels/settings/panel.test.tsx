@@ -256,13 +256,21 @@ const extensionsPage = (installed: boolean, ...rest: string[]) =>
     'Button "Browse Store"',
   );
 test.each<[NonNullable<Publication["extensionsState"]>, string[]]>([
-  ["ready", []],
+  ["ready", ['Group "No Mods or Extensions Yet"', '"There are none on this Mac."']],
   ["loading", ['ProgressIndicator "Loading extensions…"']],
   ["error", ['Group "Extensions couldn’t be loaded."', 'Button "Try Again"']],
   ["unavailable", ['Group "Extensions are unavailable in this session."']],
 ])("Extensions, %s: the Store stays below", async (extensionsState, middle) => {
   const extensions = await show("extensions", { extensionsState });
   expect(extensions.lines).toEqual(extensionsPage(false, ...middle));
+});
+
+test("With none of them, the page says where there are none", async () => {
+  const extensionsEmpty = "There are none on this Mac or in Studio.";
+  const none = await show("extensions", { extensionsEmpty });
+  expect(none.lines).toContain(`"${extensionsEmpty}"`);
+  const one = await show("extensions", { extensionsEmpty, extensions: [extension(0)] });
+  expect(one.lines).not.toContain(`"${extensionsEmpty}"`);
 });
 
 test("60,000 extensions: an open category draws the rows around the ones in view", async () => {

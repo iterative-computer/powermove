@@ -21,9 +21,9 @@ use std::{collections::BTreeMap, sync::Mutex};
 use std::{cell::RefCell, rc::Rc};
 
 /// The states [`show`] knows; any other is a Library that isn't synced.
-pub const STATES: [&str; 18] = [
+pub const STATES: [&str; 19] = [
     "off", "free", "elsewhere", "approve", "another-mac", "paused", "on", "stays-here", "store", "removed", "together", "offline", "failed",
-    "readers", "from-mac", "conflicts", "others", "share",
+    "readers", "from-mac", "conflicts", "others", "share", "empty",
 ];
 /// The workspace made with the account, and Studio.
 pub const OWN: u32 = 1;
@@ -93,11 +93,14 @@ fn library(made: &Made) -> Library {
             "by": { "user": { "id": by, "name": if by == "ana" { "Ana Reyes" } else { "Robin" } }, "as": "owner", "at": day },
         })
     };
-    let extensions = vec![
-        line(extension(71, "kinetic-type"), "ana"),
-        line(glow(), "ana"),
-        line(extension(73, "paper-tear"), "robin"),
-    ];
+    let extensions = match &*made.state {
+        "empty" => vec![],
+        _ => vec![
+            line(extension(71, "kinetic-type"), "ana"),
+            line(glow(), "ana"),
+            line(extension(73, "paper-tear"), "robin"),
+        ],
+    };
     serde_json::from_value(json!({
         "workspaceId": id(STUDIO), "on": made.on, "included": !matches!(&*made.state, "free" | "paused"),
         "macs": macs, "extensions": extensions, "blocked": [], "cleared": [], "people": everyone(), "readers": [],
@@ -215,7 +218,9 @@ pub(super) fn seen(job: Option<&(Uuid, Ask)>) -> Seen {
     let sync = Ask::Sync(Answers::default());
     let one = |n: u32| {
         let ask = job.map_or(&sync, |(_, ask)| ask);
-        let done = if n == STUDIO { run(ask) } else { Ok(Done::Synced(Box::default())) };
+        // Nobody's has any, the person's own no more than Studio's.
+        let own = || SHOWN.lock().unwrap().as_ref().filter(|made| made.state == "empty").map(library);
+        let done = if n == STUDIO { run(ask) } else { Ok(Done::Synced(Box::new(Synced { library: own(), ..Synced::default() }))) };
         Came { workspace: workspace(n), done, joined: n == STUDIO && SHOWN.lock().unwrap().as_ref().is_some_and(|x| x.on) }
     };
     let those = [OWN, STUDIO].into_iter().filter(|n| job.is_none_or(|(workspace, _)| *workspace == id(*n)));
@@ -233,7 +238,7 @@ fn run(ask: &Ask) -> Result<Done> {
     let settled = |made: &mut Made, answers: &Answers| {
         let synced = synced(made, answers);
         // It stays settled.
-        if synced.settled() {
+        if synced.settled() && made.state != "empty" {
             made.state = "on".into();
         }
         Done::Synced(Box::new(synced))

@@ -1173,6 +1173,12 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
               explanation="No extensions match this filter."
               action={null}
             />
+          ) : counts.all + modState.mods.length === 0 ? (
+            <UI.EmptyState
+              label="No Mods or Extensions Yet"
+              explanation={model.publication.extensionsEmpty || "There are none on this Mac."}
+              action={null}
+            />
           ) : null}
         </>
       )}

@@ -91,6 +91,22 @@ pub(super) fn placed(cx: &App) -> (Map<String, Value>, Vec<Value>) {
         _ => Default::default(),
     }
 }
+/// What the list of extensions says with nothing in it, once every workspace
+/// was heard from: that none of them has any either.
+pub(super) fn empty(cx: &App) -> Option<String> {
+    person::account(cx).and_then(|_| nowhere(library_sync::status(cx)?))
+}
+fn nowhere(status: &Status) -> Option<String> {
+    let mut all = status.all.values();
+    let whose = match all.len() {
+        0 => return None,
+        1 => status.all.values().next()?.workspace.as_ref()?.name.clone(),
+        _ => "any of your workspaces".into(),
+    };
+    let has = |library: &Library| library.extensions.iter().any(|line| line.removed.is_none());
+    let none = all.all(|of| of.library().is_some_and(|library| !has(library)));
+    none.then(|| format!("There are none on this Mac or in {whose}. Anything people add to your workspaces shows up here."))
+}
 /// `row` as it waits, and with why it couldn't.
 pub(super) fn noted(row: &mut Value, cx: &App) {
     let page = &cx.global::<super::Collab>().library;
@@ -1283,6 +1299,25 @@ mod tests {
         let studio = status.all.get_mut(&id(STUDIO)).unwrap();
         studio.synced.as_mut().unwrap().library.as_mut().unwrap().people.clear();
         assert_eq!(none(&status).unwrap(), format!("{still} Add one to keep it here. | "));
+    }
+    #[test]
+    fn an_empty_list_says_where_there_are_none() {
+        assert_eq!(nowhere(&status_of("others")), None);
+        let studio = || {
+            let mut studio = status_of("others").all.remove(&id(STUDIO)).unwrap();
+            studio.synced.as_mut().unwrap().library.as_mut().unwrap().extensions.clear();
+            studio
+        };
+        let says = |whose: &str| format!("There are none on this Mac or in {whose}. Anything people add to your workspaces shows up here.");
+        let mut status = Status::default();
+        assert_eq!(nowhere(&status), None);
+        status.all.insert(id(STUDIO), studio());
+        assert_eq!(nowhere(&status), Some(says("Studio")));
+        status.all.insert(id(OWN), studio());
+        assert_eq!(nowhere(&status), Some(says("any of your workspaces")));
+        // One that wasn't heard from may have some.
+        status.all.insert(id(OWN), Of::default());
+        assert_eq!(nowhere(&status), None);
     }
     #[test]
     fn what_others_made_comes_with_a_press() {
