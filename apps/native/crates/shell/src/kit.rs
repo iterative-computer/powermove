@@ -400,7 +400,8 @@ pub enum Button {
     Destructive,
 }
 /// Reports a control (by key) hovered or left.
-type Hover = Rc<dyn Fn(u64, bool, &mut App)>;
+type Hover = Rc<dyn Fn(u64, bool, [Preset; 2], &mut App)>;
+const WASH: [Preset; 2] = [Preset::HoverIn, Preset::HoverOut];
 
 /// `d` with the style's border, no thinner than `least`, drawn by `side`
 /// (the whole edge or one of them), and its opacity.
@@ -531,9 +532,9 @@ impl Kit {
             scale: window.scale_factor(),
             washes: motion.washes(),
             values: motion.values.clone(),
-            hover: Rc::new(move |key, hovered, cx| {
+            hover: Rc::new(move |key, hovered, springs, cx| {
                 let _ = weak.update(cx, |view, cx| {
-                    access(view).hovers.hover(key, hovered, &tokens);
+                    access(view).hovers.hover_on(key, hovered, springs, &tokens);
                     cx.notify();
                 });
             }),
@@ -624,7 +625,7 @@ impl Kit {
                         .bg(ink(text, tr.hover * amount)),
                 )
             })
-            .on_hover(move |hovered, _, cx| hover(key, *hovered, cx))
+            .on_hover(move |hovered, _, cx| hover(key, *hovered, WASH, cx))
     }
     /// How far the hover on `key` has come: 0 at rest, 1 under the pointer,
     /// on the wash's springs (fast in, slow out).
@@ -634,7 +635,12 @@ impl Kit {
     /// Follows the pointer over `d` for `hovered`, drawing nothing itself.
     pub fn track_hover(&self, d: Stateful<Div>, key: u64) -> Stateful<Div> {
         let hover = self.hover.clone();
-        d.on_hover(move |hovered, _, cx| hover(key, *hovered, cx))
+        d.on_hover(move |hovered, _, cx| hover(key, *hovered, WASH, cx))
+    }
+    /// [`Self::track_hover`] for a tab: its close button is there at once.
+    pub fn track_tab(&self, d: Stateful<Div>, key: u64) -> Stateful<Div> {
+        let hover = self.hover.clone();
+        d.on_hover(move |hovered, _, cx| hover(key, *hovered, [Preset::TabIn, Preset::TabOut], cx))
     }
     /// A neutral action toast. The owner places it at the window's bottom
     /// centre and attaches its Undo listener and hover lifetime handling.

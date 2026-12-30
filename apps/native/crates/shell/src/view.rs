@@ -6653,7 +6653,7 @@ impl Editor {
                 for (ti, tab) in tabs.iter().enumerate() {
                     let closable = layout::closable(tab) && multi;
                     let hover_key = crate::kit::key(&format!("tab-{tab}"));
-                    // 0 at rest, 1 under the pointer, on the wash springs.
+                    // 0 at rest, 1 under the pointer, on the tab springs.
                     let hovered = if dragging { 0. } else { kit.hovered(hover_key) };
                     let reveal = if closable && !dragging { hovered } else { 0. };
                     let face = &faces[ti];
@@ -6752,7 +6752,7 @@ impl Editor {
                         if multi { cell.border(width) } else { cell }
                     });
                     if multi {
-                        cell = kit.track_hover(cell, hover_key);
+                        cell = kit.track_tab(cell, hover_key);
                     }
                     cell = cell
                         .w(px(drawn))

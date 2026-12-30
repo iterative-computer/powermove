@@ -21,6 +21,8 @@ fn settles_to_rest_and_stops_ticking() {
         Preset::HoverIn,
         Preset::HoverOut,
         Preset::HoverSwitch,
+        Preset::TabIn,
+        Preset::TabOut,
         Preset::Pop,
         Preset::Enter,
         Preset::Exit,
