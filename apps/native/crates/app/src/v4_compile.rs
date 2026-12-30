@@ -1906,7 +1906,7 @@ fn compile(
         })
     {
         compiled.sheet = compiled.sheet.min_h(px(34.)).rounded(px(0.))
-            .bg(rgb(if t.carbon() { 0x181514 } else { 0xfcfcfd }))
+            .bg(rgb(if t.carbon() { 0x181514 } else { t.colors.panel }))
             .shadow(pm_shell::kit::row_line(t));
     }
     if spec.timeline_outline && let Some(id) = header_id {

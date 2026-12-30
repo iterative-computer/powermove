@@ -1053,14 +1053,14 @@ impl Tokens {
     }
 
     /// The editing workspace: its own warm neutrals and materials, denser than
-    /// the app's sheets and windows ([`Tokens::new`]). Defaults come before
-    /// theme overrides and accessibility floors.
+    /// the app's sheets and windows ([`Tokens::new`]). A panel lies one small
+    /// step above the window, parted by its hairline and no shadow. Defaults
+    /// come before theme overrides and accessibility floors.
     pub fn editor(scheme: Scheme, accessibility: Accessibility) -> Self {
         let mut t = Self::new(scheme, accessibility);
         if scheme == Scheme::Dark {
             let c = &mut t.colors;
             c.window = 0x0e0d0c;
-            c.panel = 0x151211;
             c.panel_secondary = 0x14110f;
             c.viewer = c.panel;
             c.field = 0x211f1e;
@@ -1075,18 +1075,14 @@ impl Tokens {
             c.hover = 0x272524;
             c.timeline_selected = c.selected_fill;
             c.timeline_selected_hover = 0x393736;
-            t.translucency.panel = 1.;
             t.translucency.ground = c.window;
             t.translucency.hover = 0.09;
-            t.translucency.edge = 0.07;
         } else {
             let c = &mut t.colors;
-            c.window = 0xececef;
-            c.panel = 0xfcfcfd;
             c.panel_secondary = 0xf6f6f8;
             c.viewer = c.panel;
             c.field = 0xededf0;
-            c.floating = 0xfcfcfd;
+            c.floating = c.panel;
             c.text = 0x252525;
             c.secondary = 0x57565a;
             c.muted = 0x64605d;
@@ -1096,7 +1092,6 @@ impl Tokens {
             c.selected_fill = 0xd2dff0;
             c.timeline_selected = c.selected_fill;
             c.timeline_selected_hover = 0xc6d6eb;
-            t.translucency.ground = c.window;
         }
         t.aqua = true;
         t.typography.semibold_weight = 600.;
@@ -1106,7 +1101,6 @@ impl Tokens {
         m.panel_radius = 12.;
         m.status = 23.;
         m.group_radius = 9.;
-        m.header = 36.;
         m.comp_tab_height = m.hit;
         m.comp_tab_leading = 9.;
         m.comp_tab_trailing = 9.;
@@ -1126,9 +1120,9 @@ impl Tokens {
 
     /// A form group's card.
     pub fn form_card(&self) -> u32 {
-        match (self.aqua(), self.colors.panel) {
-            (true, 0x151211) => self.colors.field,
-            (true, 0xfcfcfd) => 0xffffff,
+        match (self.aqua(), self.scheme) {
+            (true, Scheme::Dark) => self.colors.field,
+            (true, Scheme::Light) => 0xffffff,
             _ => self.colors.fill,
         }
     }
@@ -1706,10 +1700,6 @@ pub mod tab {
     pub const PAD: f32 = 14.;
     /// Between neighbouring tabs.
     pub const GAP: f32 = 4.;
-    /// Docked panels share the same tab treatment, with tighter spacing
-    /// and a metrics.hit tall pill to fit short panel titles side by side.
-    pub const PANEL_PAD: f32 = 10.;
-    pub const PANEL_GAP: f32 = 2.;
     /// The pill's alpha of [`ink`]: the showing tab, and the one under the
     /// pointer at the end of its wash.
     pub const FILL: f32 = 0.08;
