@@ -322,7 +322,8 @@ struct Rt {
     /// Without and with lamps in mirrors (`SPEC2_MIRRORS`).
     opaque_native: [Option<wgpu::ComputePipeline>; 2],
     #[cfg(all(feature = "oidn", target_os = "macos"))]
-    guides_native: [Option<wgpu::ComputePipeline>; 2],
+    /// By what they draw: see [`Guides`].
+    guides_native: [Option<wgpu::ComputePipeline>; 3],
     aovs_src: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
     aovs: std::collections::HashMap<Option<u32>, wgpu::ComputePipeline>,
     resampled_src: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
@@ -376,6 +377,16 @@ struct PostPipelines {
     atrous: wgpu::ComputePipeline,
     pack: wgpu::ComputePipeline,
     temporal: wgpu::ComputePipeline,
+}
+
+/// What guides-native.wgsl draws.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Guides {
+    All,
+    /// Only the light seen directly.
+    Light,
+    /// Only how much of each pixel is covered.
+    Cover,
 }
 
 /// Lazily compiled software-BVH pipelines (skipped on hardware-RT Macs until requested).
@@ -2610,6 +2621,8 @@ pub struct Renderer {
     timeline_cap_hints: u32,
     aniso_tri_fraction: f32,
     has_vertex_alpha: bool,
+    /// Some material lets part of what is behind it through, whatever its pictures do.
+    see_through: bool,
     material_tri_counts: Vec<u32>,
     solids: solids::Solids,
     mirrors: mirrors::Mirrors,
@@ -2926,7 +2939,7 @@ impl Renderer {
                 floor_cache: None,
                 layout, module, pl, trace: None, trace_specialized: std::collections::HashMap::new(), aniso_split: None, opaque_native: [None, None],
                 #[cfg(all(feature = "oidn", target_os = "macos"))]
-                guides_native: [None, None],
+                guides_native: [None, None, None],
                 aovs_src: None, aovs: std::collections::HashMap::new(), resampled_src: None, resampled: Default::default(),
                 photons: Default::default(), group: None, tlas: None, blas: Vec::new(), parts: Vec::new(), instance_geometry: Vec::new(),
             }
@@ -3039,6 +3052,7 @@ impl Renderer {
             timeline_cap_hints: 0,
             aniso_tri_fraction: 1.0,
             has_vertex_alpha: false,
+            see_through: false,
             material_tri_counts: Vec::new(),
             solids: Default::default(),
             mirrors: Default::default(),
@@ -4389,6 +4403,8 @@ impl Renderer {
             &mut self.coverage_layers,
         );
         self.scene_caps2 = compute_scene_caps2(scene, prepared);
+        self.see_through = (self.has_vertex_alpha && self.scene_caps & SPEC_VERTEX_COLOR != 0)
+            || prepared.materials.iter().any(|m| m.extra[2] < 1. || m.policy[2] > 1.);
         self.scene_adaptive = scene.world.adaptive;
         self.even_haze = scene.world.atmosphere.density > 0. && scene.world.volumes.is_empty();
         self.aniso_tri_fraction = compute_aniso_tri_fraction(&prepared.materials, counts, self.total_tris);
@@ -5384,6 +5400,18 @@ impl Renderer {
             && !self.use_native_guides() && self.base.cam_pos[3] <= 0. && self.moment.is_none()
     }
 
+    /// How much of a pixel something out of focus covers is as grainy as the few
+    /// rays that drew it. Ones that only look can tell it far better, where all
+    /// that a ray meets is solid.
+    fn counts_cover_apart(&self) -> bool {
+        const NOT_SOLID: u32 = CAP_HIDDEN_PRIMARY | CAP_VOLUMES | CAP_TEXTURE_COLOR_ALPHA;
+        cfg!(all(feature = "oidn", target_os = "macos")) && self.uses_hardware_rt() && !self.use_native_guides()
+            && self.moment.is_none() && self.base.cam_pos[3] > 0. && self.base.backdrop[3] < 0.5
+            && !self.see_through && self.effective_scene_caps() & NOT_SOLID == 0
+            && self.scene_caps & (SPEC_TRANSMISSION | SPEC_THIN_LEAF) == 0
+            && self.scene_caps2 & (SPEC2_LOOKS | SPEC2_HAIR) == 0
+    }
+
     fn ensure_rt_trace(&mut self) {
         let Some(rt) = self.rt.as_mut() else { return };
         if rt.trace.is_none() {
@@ -5736,11 +5764,11 @@ impl Renderer {
     /// `has_glow`: the traced film already holds the light of blurred lamps, as
     /// adaptive tracing leaves it, so only the sharp part is taken from here.
     /// `light_only`: draw nothing but the light seen directly.
-    pub(super) fn encode_guides_native(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32, has_glow: bool, light_only: bool) {
+    pub(super) fn encode_guides_native(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32, has_glow: bool, only: Guides) {
         if self.rt.is_none() { return; }
         {
             let rt = self.rt.as_mut().unwrap();
-            if rt.guides_native[usize::from(light_only)].is_none() {
+            if rt.guides_native[only as usize].is_none() {
                 let module = own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
                     label: Some("guides-native.wgsl"),
                     source: wgpu::ShaderSource::Wgsl(concat!(
@@ -5749,13 +5777,16 @@ impl Renderer {
                         include_str!("shaders/droplets.wgsl"),
                     ).into()),
                 });
-                rt.guides_native[usize::from(light_only)] = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                rt.guides_native[only as usize] = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("guides_native"),
                     layout: Some(&rt.pl),
                     module: &module,
                     entry_point: Some("guides_native"),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &[("light_only", f64::from(u8::from(light_only)))],
+                        constants: &[
+                            ("light_only", f64::from(u8::from(only == Guides::Light))),
+                            ("cover_only", f64::from(u8::from(only == Guides::Cover))),
+                        ],
                         ..Default::default()
                     },
                     cache: None,
@@ -5771,7 +5802,7 @@ impl Renderer {
         let group = self.trace_group().clone();
         let rt = self.rt.as_ref().unwrap();
         let mut pass = enc.begin_compute_pass(&named_pass("studio guides"));
-        pass.set_pipeline(rt.guides_native[usize::from(light_only)].as_ref().unwrap());
+        pass.set_pipeline(rt.guides_native[only as usize].as_ref().unwrap());
         pass.set_bind_group(0, &group, &[]);
         pass.set_bind_group(1, rt.group.as_ref(), &[]);
         pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);

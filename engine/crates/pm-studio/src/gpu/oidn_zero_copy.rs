@@ -297,18 +297,29 @@ fn cover_sum(p: vec2i, across: bool) -> f32 {
   let soft = smoothstep(1., 2., blur);
   if (soft <= 0.) { return own; }
   let sigma = clamp(Q.exposure.x * blur, 0.5, 6.);
+  // What lies in focus behind something blurred has a sharp edge in its count,
+  // and that is no grain.
+  let grain = Q.exposure.y;
   let axis = select(vec2i(0, 1), vec2i(1, 0), across);
   var sum = own;
   var total = 1.;
   for (var d = 1; d <= i32(ceil(2. * sigma)); d++) {
-    let near = exp(-f32(d * d) / (2. * sigma * sigma));
     for (var side = -1; side <= 1; side += 2) {
       let q = p + axis * d * side;
       if (any(q < vec2i(0)) || any(q >= vec2i(Q.dims.xy))) { continue; }
       let k = u32(q.y) * Q.dims.x + u32(q.x);
-      // What is in focus has an edge of its own.
-      let a = near * smoothstep(0.6, 1.5, abs(blur_of(gbuf[k].w)));
-      sum += cover_at(k, across) * a;
+      // What is in focus has an edge of its own, and what nearly is has one no
+      // wider than its own blur. An empty pixel has the most of any around it.
+      let theirs = abs(blur_of(gbuf[k].w));
+      let reach = min(sigma, max(Q.exposure.x * theirs, 0.1));
+      let there = cover_at(k, across);
+      var a = exp(-f32(d * d) / (2. * reach * reach)) * smoothstep(0.6, 1.5, theirs);
+      if (grain > 0.) {
+        // Two counts of as many rays differ by about this much, squared.
+        let mean = 0.5 * (there + own);
+        a *= exp(-(there - own) * (there - own) / (2. * grain * (mean * (1. - mean) + 0.01)));
+      }
+      sum += there * a;
       total += a;
     }
   }
@@ -602,6 +613,17 @@ fn dof_spread(own: f32, lid: vec3u, vertical: bool) -> f32 {
   return select(own, front, front < -abs(own));
 }
 
+// Whether the rays of two pixels may have come to these by chance: the mean of
+// so many of anything from 0 to 1 is off by no more. See cover_sum().
+fn dof_alike(a: vec3f, b: vec3f) -> f32 {
+  if (Q.exposure.y <= 0.) { return 1.; }
+  // A normal's parts go from -1.
+  let part = select(1., .5, (Q.dims.z & 1u) != 0u);
+  let mean = clamp(.5 * part * (a + b) + 1. - part, vec3f(0.), vec3f(1.));
+  let apart = part * part * (a - b) * (a - b) / (Q.exposure.y * (mean * (1. - mean) + .01));
+  return exp(-.5 * max(apart.x, max(apart.y, apart.z)));
+}
+
 // Horizontal separable DoF-aware aux smooth: reads ONLY bgsum/gbuf, writes ONLY accum (scratch).
 @compute @workgroup_size(8, 8)
 fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) here: vec3u,
@@ -619,6 +641,7 @@ fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_
   let idx = u32(y * w + x);
   let is_normal = (Q.dims.z & 1u) != 0u;
   let b0 = dof_spread(dof_near(lid, false, 0), lid, false);
+  let own = select(bgsum[idx].xyz, gbuf[idx].xyz, is_normal);
   if (abs(b0) <= 1.25) {
     if (is_normal) {
       accum[idx] = vec4f(gbuf[idx].xyz, b0);
@@ -644,8 +667,9 @@ fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_
     } else {
       val = bgsum[nidx].xyz;
     }
-    sum += val * wt;
-    wsum += wt;
+    let kept = wt * dof_alike(val, own);
+    sum += val * kept;
+    wsum += kept;
   }
   accum[idx] = vec4f(sum / max(wsum, 1e-6), b0);
 }
@@ -688,8 +712,9 @@ fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_
     let ws = exp(-f32(d * d) * inv_2s2);
     let wd = select(smoothstep(0.6, 1.5, abs(dof_near(lid, true, d))), 1.0, d == 0 || b0 < 0.);
     let wt = ws * wd;
-    sum += tap.xyz * wt;
-    wsum += wt;
+    let kept = wt * dof_alike(tap.xyz, center.xyz);
+    sum += tap.xyz * kept;
+    wsum += kept;
   }
   let avg = sum / max(wsum, 1e-6);
   if (is_normal) {
@@ -2657,11 +2682,12 @@ impl Renderer {
     /// With `floor` the film's spare channel is taken (see `floor_v`), so that the
     /// filter's output stands in for it, and what is in the film goes by the result:
     /// see `floor_behind`. It says whether the guide pass drew blurred light there.
-    /// `reach`: how far to average, in shares of the blur.
-    fn smooth_coverage(&self, w: u32, h: u32, reach: f32, floor: Option<bool>) {
+    /// `reach`: how far to average, in shares of the blur, and how far apart two
+    /// counts may be by chance, as cover_sum() has it (0: any).
+    fn smooth_coverage(&self, w: u32, h: u32, [reach, grain]: [f32; 2], floor: Option<bool>) {
         let zc = self.oidn_zc.as_ref().unwrap();
         let scratch = zc.output.as_ref().unwrap();
-        let params = AdaptivePrepare { dims: [w, h, 0, 0], backdrop: [0.0; 4], exposure: [reach, 0., 0., 0.] };
+        let params = AdaptivePrepare { dims: [w, h, 0, 0], backdrop: [0.0; 4], exposure: [reach, grain, 0., 0.] };
         self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
         let [tiles, pixels] = [[scratch, &self.aov], [&self.accum, scratch]].map(|[written, read]| self.prepare_group(written, read));
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -2686,7 +2712,9 @@ impl Renderer {
     }
 
     /// Average the lens grain out of a blurred shot's guides: see `smooth_dof_aux_h`.
-    fn smooth_guides(&self, w: u32, h: u32, focus: f32) {
+    /// With `grain`, only out of the normals, and only what may be chance (as for
+    /// `smooth_coverage`): the filter then cleans both guides itself.
+    fn smooth_guides(&self, w: u32, h: u32, focus: f32, grain: Option<f32>) {
         let zc = self.oidn_zc.as_ref().unwrap();
         let output_buf = zc.output.as_ref().unwrap();
         let smooth_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2704,11 +2732,12 @@ impl Renderer {
         // Separable dense H + V Gaussian smooth on defocused pixels (blur_px > 1.25)
         // using distinct H (reads src, writes scratch) and V (reads scratch, writes src)
         // entry points so no buffer is both read and written in the same dispatch.
-        for (is_normal, is_vert) in [(0u32, false), (0u32, true), (1u32, false), (1u32, true)] {
+        let passes = [(0u32, false), (0u32, true), (1u32, false), (1u32, true)];
+        for (is_normal, is_vert) in passes.into_iter().skip(if grain.is_some() { 2 } else { 0 }) {
             let prep = AdaptivePrepare {
                 dims: [w, h, is_normal, 0],
                 backdrop: [0.0; 4],
-                exposure: [0.0, 0.0, focus, 0.0],
+                exposure: [0.0, grain.unwrap_or(0.0), focus, 0.0],
             };
             self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
             let mut enc = self.device.create_command_encoder(&Default::default());
@@ -3089,12 +3118,18 @@ impl Renderer {
             let mut enc = self.device.create_command_encoder(&Default::default());
             // Only the densest tiles use this ceiling. Keep lower tiers
             // unchanged for flat surfaces, textures and ordinary edges.
-            self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 }, use_adaptive, false);
+            self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 }, use_adaptive, super::Guides::All);
             self.queue.submit([enc.finish()]);
         }
         if light_apart {
             let mut enc = self.device.create_command_encoder(&Default::default());
-            self.encode_guides_native(&mut enc, 128, false, true);
+            self.encode_guides_native(&mut enc, 128, false, super::Guides::Light);
+            self.queue.submit([enc.finish()]);
+        }
+        let cover_apart = !use_adaptive && self.counts_cover_apart();
+        if cover_apart {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            self.encode_guides_native(&mut enc, 128, false, super::Guides::Cover);
             self.queue.submit([enc.finish()]);
         }
         if self.base.cam_pos[3] > 0.0
@@ -3102,12 +3137,17 @@ impl Renderer {
         {
             // The guide pass counts it with many rays (OUTLINE_COUNT), which leave
             // little to even out, and averaging makes every outline wider.
-            let reach = if use_guides { 0.1 } else { 0.3 };
+            // Else each step of the tracer adds 16, in clusters: they stray further.
+            let reach = if use_guides || cover_apart { [0.1, 4. / 128.] } else { [0.3, 16. / (16 * sample_scale.max(1)) as f32] };
             self.smooth_coverage(w, h, reach, floor_apart.then_some(use_guides && !use_adaptive));
         }
         let use_neural_aux = !use_guides && q_int >= 6;
-        if !use_neural_aux && self.base.cam_pos[3] > 0.0 {
-            self.smooth_guides(w, h, self.base.cam_fwd[3]);
+        if self.base.cam_pos[3] > 0.0 && !(use_neural_aux && use_adaptive) {
+            // Where something far out of focus lies before what is behind it, the
+            // filter takes the grain of the normals for relief, and scratches the
+            // picture with it. Its own cleaning leaves enough of that.
+            let grain = use_neural_aux.then(|| 4. / (16 * sample_scale.max(1)) as f32);
+            self.smooth_guides(w, h, self.base.cam_fwd[3], grain);
         }
         if ic_timings { self.wait(); }
         if cancelled.is_some_and(|c| c()) {
@@ -3306,7 +3346,7 @@ fn native_guides_match_mapped_normals_and_instance_tint() {
     r.set_maps(&[255, 128, 255, 255], 1, 1, 1);
     assert!(r.use_native_guides());
     let mut encoder = r.device.create_command_encoder(&Default::default());
-    r.encode_guides_native(&mut encoder, 64, false, false);
+    r.encode_guides_native(&mut encoder, 64, false, super::Guides::All);
     r.queue.submit([encoder.finish()]);
     let center = (16 * 32 + 16) * 4;
     let diagonal = std::f32::consts::FRAC_1_SQRT_2;
@@ -3392,7 +3432,7 @@ fn reflected_instances_preserve_normal_map_axes() {
             if !imported {
                 assert!(r.use_native_guides());
                 let mut enc = r.device.create_command_encoder(&Default::default());
-                r.encode_guides_native(&mut enc, 64, false, false);
+                r.encode_guides_native(&mut enc, 64, false, super::Guides::All);
                 r.queue.submit([enc.finish()]);
                 let guide = r.read_f32(&r.gbuf, 32 * 32 * 16);
                 let n = &guide[center..center + 3];
@@ -3500,7 +3540,7 @@ fn smooth_dof_aux_preserves_in_focus_and_smooths_defocused_without_race() {
     }
     r.queue.write_buffer(&r.bgsum, 0, bytemuck::cast_slice(&alb));
     r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&nrm));
-    r.smooth_guides(w, h, 0.);
+    r.smooth_guides(w, h, 0., None);
     let out_alb = r.read_f32(&r.bgsum, (pixels * 16) as u64);
     let out_nrm = r.read_f32(&r.gbuf, (pixels * 16) as u64);
     // In-focus left half must remain bit-exact untouched.
@@ -3520,6 +3560,53 @@ fn smooth_dof_aux_preserves_in_focus_and_smooths_defocused_without_race() {
             assert!((out_nrm[idx]).abs() < 0.08 && out_nrm[idx + 2] > 0.99, "defocused normal not smoothed at ({x},{y}): {:?}", &out_nrm[idx..idx + 3]);
         }
     }
+}
+
+/// Behind something far out of focus the normals are as grainy as the few rays
+/// that passed it. The filter drew that as scratches.
+#[cfg(test)]
+#[test]
+fn normals_lose_their_grain_behind_something_blurred_and_keep_their_edges() {
+    let (w, h) = (96u32, 64u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.oidn_zc
+        .as_mut()
+        .unwrap()
+        .ensure_bound(w, h, 6, false, &r.device, &r.queue, &r.oidn_mtl)
+        .expect("bind");
+    let at = |x: u32, y: u32| (y * w + x) as usize * 4;
+    let mut albedo = vec![0.0f32; (w * h) as usize * 4];
+    let mut guide = albedo.clone();
+    for y in 0..h {
+        for x in 0..w {
+            // 64 rays: some meet the veil, which faces up, the others what is
+            // behind it, a wall and from column 48 the side of a box.
+            let luck = ((x * 73 + y * 151).wrapping_mul(2654435761) >> 16) as f32 / 65536. - 0.5;
+            let veil = 0.4 + 0.12 * luck;
+            let behind = if x < 48 { [0., 1. - veil] } else { [1. - veil, 0.] };
+            let n = crate::math::v3(behind[0], veil, behind[1]).normalize();
+            albedo[at(x, y)..at(x, y) + 4].copy_from_slice(&[veil, veil, veil, 1.]);
+            guide[at(x, y)..at(x, y) + 4].copy_from_slice(&[n.x, n.y, n.z, 60.]);
+        }
+    }
+    r.queue.write_buffer(&r.bgsum, 0, bytemuck::cast_slice(&albedo));
+    r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&guide));
+    r.smooth_guides(w, h, 0.35, Some(4. / 64.));
+    let out = r.read_f32(&r.gbuf, u64::from(w * h) * 16);
+    let grain = |all: &[f32]| {
+        let rows = (14..h - 14).flat_map(|y| (14..34).map(move |x| (x, y)));
+        rows.map(|(x, y)| (all[at(x, y) + 1] - all[at(x + 1, y) + 1]).powi(2)).sum::<f32>().sqrt()
+    };
+    assert!(grain(&out) < 0.25 * grain(&guide), "grain left: {} of {}", grain(&out), grain(&guide));
+    for y in 14..h - 14 {
+        let [before, after] = [47, 48].map(|x| out[at(x, y)]);
+        assert!(before < 0.02 && after > 0.75, "the edge is gone in row {y}: {before} {after}");
+    }
+    let colours = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
+    assert_eq!(colours, albedo, "the filter cleans those itself");
 }
 
 #[cfg(test)]
@@ -3556,7 +3643,7 @@ fn a_blurred_edge_met_by_few_lens_samples_leaves_no_dots_in_the_guide() {
     }
     r.queue.write_buffer(&r.bgsum, 0, bytemuck::cast_slice(&albedo));
     r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&guide));
-    r.smooth_guides(w, h, 0.35);
+    r.smooth_guides(w, h, 0.35, None);
     let out = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
     let mut worst = 0f32;
     for y in 14..h - 14 {
@@ -3596,7 +3683,7 @@ fn blurred_coverage_loses_its_grain_and_sharp_coverage_stays_exact() {
     }
     r.queue.write_buffer(&r.ebuf, 0, bytemuck::cast_slice(&emission));
     r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&guide));
-    r.smooth_coverage(w, h, 0.3, None);
+    r.smooth_coverage(w, h, [0.3, 0.], None);
     let out = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
     for y in 14..h - 14 {
         for x in 0..40 {
@@ -3610,6 +3697,55 @@ fn blurred_coverage_loses_its_grain_and_sharp_coverage_stays_exact() {
     // The temporal filter reads the blur next, in pixels.
     let blur = r.read_f32(&r.gbuf, u64::from(w * h) * 16);
     assert!(blur.chunks(4).all(|p| p[3].abs() <= 16.), "a mark was left in the blur");
+}
+
+/// An empty pixel has the most blur of what is around it. That spread the sharp
+/// outline of one thing over the empty pixels beside it, as a dark halo, wherever
+/// another one far out of focus came near.
+#[cfg(test)]
+#[test]
+fn an_outline_stays_sharp_beside_something_far_out_of_focus() {
+    let (w, h) = (160u32, 64u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.oidn_zc
+        .as_mut()
+        .unwrap()
+        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_mtl)
+        .expect("bind");
+    let at = |x: u32, y: u32| (y * w + x) as usize * 4;
+    let mut emission = vec![0.0f32; (w * h) as usize * 4];
+    let mut guide = emission.clone();
+    for y in 0..h {
+        for x in 0..w {
+            // Nearly in focus up to column 72, then nothing, then a soft edge as
+            // 128 rays count it. A few of those also pass over the first.
+            let ramp = (x as f32 - 76.).clamp(0., 60.) / 60.;
+            let noise = ((x * 7 + y * 13) % 5) as f32 / 4. - 0.5;
+            let soft = ramp + noise * 0.08 * (ramp * (1. - ramp) * 4.).sqrt();
+            emission[at(x, y) + 3] = if x < 72 { 1. } else { soft.clamp(0., 1.) };
+            guide[at(x, y) + 3] = match x {
+                ..60 => 1.2,
+                60..72 => if (x + y) % 3 == 0 { 60. } else { 1.2 },
+                _ if soft > 0. => 60.,
+                _ => -1e-3,
+            };
+        }
+    }
+    r.queue.write_buffer(&r.ebuf, 0, bytemuck::cast_slice(&emission));
+    r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&guide));
+    r.smooth_coverage(w, h, [0.1, 4. / 128.], None);
+    let out = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
+    let grain = |all: &[f32]| (14..h - 14).map(|y| (all[at(106, y) + 3] - 0.5).abs()).sum::<f32>() / (h - 28) as f32;
+    for y in 14..h - 14 {
+        for x in 0..76 {
+            let (cover, was) = (out[at(x, y) + 3], emission[at(x, y) + 3]);
+            assert!((cover - was).abs() < 0.01, "the outline moved at ({x},{y}): {was} to {cover}");
+        }
+    }
+    assert!(grain(&out) < 0.6 * grain(&emission), "grain left: {} of {}", grain(&out), grain(&emission));
 }
 
 #[cfg(test)]
@@ -4309,8 +4445,8 @@ fn an_outline_covers_as_much_in_few_rays_as_in_many() {
             ..Default::default()
         },
     }];
-    // The tracer finds the outlines of a cloth itself. On a plain solid the guide
-    // pass does (guides-native.wgsl).
+    // The guide pass counts the outlines of both (guides-native.wgsl): all that it
+    // does for a cloth, which the tracer draws.
     for sheen in [0.8, 0.] {
         s.materials = vec![Material { specular: 0., sheen, ..Material::dielectric(Vec3::splat(0.6), 1.) }];
         r.set_scene(&s, &s.prepare());
@@ -4351,8 +4487,8 @@ fn an_outline_covers_as_much_in_few_rays_as_in_many() {
         };
         for stride in [4, 8, 10] {
             let (same, own) = (apart(false, stride), apart(true, stride));
-            // The guide pass counts the outlines of a plain solid with rays enough.
-            assert!(own < if sheen > 0. { 0.6 * same } else { 0.015 }, "sheen {sheen}, {stride} apart: {same} became {own}");
+            // The guide pass has rays enough in every one of them.
+            assert!(own.max(same) < 0.015, "sheen {sheen}, {stride} apart: {same} became {own}");
         }
     }
 }

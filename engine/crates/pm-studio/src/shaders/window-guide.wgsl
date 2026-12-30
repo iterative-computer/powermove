@@ -55,7 +55,7 @@ fn beside_floor(i: u32) -> bool {
 // display curve rather than the curve.
 fn removed(i: u32) -> u32 {
   let cover = clamp(emission[i].w, 0.0, 1.0);
-  if (cover < 0.001 || ((cover < 1.0 || beside_floor(i)) && Q.dims.z != 0u)) { return 0u; }
+  if (cover < 1.0 || (Q.dims.z != 0u && beside_floor(i))) { return 0u; }
   // A lens leaves no fine detail in what it spreads this far: that is noise alone.
   // As in refine.wgsl.
   let focus = 1.0 - smoothstep(6.0, 14.0, abs(lens[i].w));

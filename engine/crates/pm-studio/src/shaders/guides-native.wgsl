@@ -115,6 +115,24 @@ fn trace_primary(ro: vec3f, rd: vec3f) -> Hit {
   return Hit(x.t, i32(x.primitive_index + x.instance_custom_data), x.barycentrics, x.instance_index);
 }
 
+// The nearest thing that ends a ray from the camera: one passes the back of a
+// one-sided surface, as in trace.wgsl. Its distance, or nothing's.
+fn trace_solid(ro: vec3f, rd: vec3f) -> f32 {
+  var start = ro;
+  var gone = 0.;
+  for (var i = 0; i < 8; i++) {
+    let hit = trace_primary(start, rd);
+    if (hit.tri < 0) { return BIG; }
+    let tri = u32(hit.tri);
+    if ((u32(materials[u32(tris[tri].uv2m.z)].base.policy.y) & 4u) != 0u) { return gone + hit.t; }
+    let p0 = pos[3u * tri].xyz;
+    if (dot(rd, normal_to_world(hit.inst, cross(pos[3u * tri + 1u].xyz - p0, pos[3u * tri + 2u].xyz - p0))) < 0.) { return gone + hit.t; }
+    gone += hit.t;
+    start = ro + rd * gone;
+  }
+  return BIG;
+}
+
 struct GuideSurface {
   albedo: vec3f, normal: vec3f, emission: vec3f, blurred: vec3f, object: u32,
 }
@@ -190,6 +208,9 @@ fn guide_surface(hit: Hit, rd: vec3f, blur: f32) -> GuideSurface {
 const LUMA = vec3f(0.2126, 0.7152, 0.0722);
 // Draw only the light seen directly, for a film whose tracer kept all else.
 override light_only = false;
+// Count only how much of each pixel an outline covers, for a film whose tracer
+// kept all else, out of focus.
+override cover_only = false;
 // The colour of the surfaces in a pixel, for surface_colour() in oidn-pack.wgsl.
 // Bits that make an ordinary number.
 fn pack_colour(c: vec3f) -> f32 {
@@ -300,6 +321,30 @@ fn guides_native(
   workgroupBarrier();
 
   if (!in_bounds) { return; }
+
+  if (cover_only) {
+    // The whole tile takes the rays, or what the first ones found would decide.
+    if ((atomicLoad(&wg_outline) & 3u) != 3u) { return; }
+    hits = 0.;
+    nearest = BIG;
+    for (var k = 0u; k < OUTLINE_COUNT; k++) {
+      let ray = guide_ray(idx, k, vec2f(gid.xy), has_film);
+      let t = trace_solid(ray[0], ray[1]);
+      if (t >= BIG || t > floor_t(ray[0], ray[1])) { continue; }
+      hits += 1.;
+      if (t < nearest) {
+        nearest = t;
+        lens_blur = blur_radius_pixels(dot(ray[0] - P.cam_pos.xyz + t * ray[1], P.cam_fwd.xyz));
+      }
+    }
+    ebuf[idx].w = hits / f32(OUTLINE_COUNT);
+    // As below: the tracer's rays all passed by what one of these met.
+    if (hits > 0. && !(bgsum[idx].w > 0.)) {
+      bgsum[idx].w = bitcast<f32>(bitcast<u32>(nearest) & ~1u);
+      gbuf[idx].w = lens_blur * max(1., P.iris.w);
+    }
+    return;
+  }
 
   // Phase 2:
   // - Dense micro-geometry tiles (speaker grilles, dense keycaps, foliage; >=10
