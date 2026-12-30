@@ -45,6 +45,7 @@ fn a_panel_of_live_fields_follows_the_selection_and_edits_it() {
     let kernel = actor.handle();
     let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     let graph = json!({
+        "confined": false,
         "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": PANEL},
         "edges": {
             "powermove:bundle": {"./index.tsx":"index.tsx"},
@@ -138,6 +139,7 @@ fn a_list_reads_values_opens_a_menu_and_drags_in_one_undo_step() {
     let kernel = actor.handle();
     let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     let graph = json!({
+        "confined": false,
         "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": LIST},
         "edges": {
             "powermove:bundle": {"./index.tsx":"index.tsx"},
@@ -214,6 +216,7 @@ fn an_extension_starts_and_follows_exports() {
     let actor = actor();
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = json!({
+        "confined": false,
         "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": EXPORTER},
         "edges": {
             "powermove:bundle": {"./index.tsx":"index.tsx"},
@@ -331,6 +334,7 @@ fn a_panel_imports_media_and_gets_it_back_or_the_reason() {
     let actor = actor();
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = json!({
+        "confined": false,
         "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": IMPORTER},
         "edges": {
             "powermove:bundle": {"./index.tsx":"index.tsx"},

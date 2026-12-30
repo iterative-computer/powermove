@@ -1012,6 +1012,7 @@ fn edit(project: &Value, dice: &mut Dice) -> Command {
             area: [0.; 4],
             layer: Some(layer),
             anchor: None,
+            place: None,
             text: "Look".into(),
             author: CommentAuthor::person(),
             at: dice.roll(1000) as f64,
@@ -1026,6 +1027,7 @@ fn edit(project: &Value, dice: &mut Dice) -> Command {
                 text: "Yes".into(),
                 author: CommentAuthor::person(),
                 at: dice.roll(1000) as f64,
+                files: Vec::new(),
             }
             .into(),
             _ => CommentCommand::SetResolved {

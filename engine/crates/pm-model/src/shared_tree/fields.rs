@@ -756,6 +756,8 @@ pub static COMMENT: Record = Record {
         ("box", Share),
         ("layer", Share),
         ("anchor", Share),
+        // The part of the app it is on, in place of the picture.
+        ("interface", Open),
         ("ink", Share),
         ("createdAt", Share),
         ("updatedAt", Share),
@@ -787,6 +789,7 @@ static COMMENT_FILE: Record = Record {
         ("name", Share),
         ("type", Share),
         ("note", Share),
+        ("messageId", Share),
         ("sha256", Share),
         ("length", Share),
         ("path", MacWhile(&["name", "type", "sha256"])),

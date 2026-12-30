@@ -97,6 +97,15 @@ name = "kill_soak"
 name = "large_project"
 
 [[test]]
+name = "project_files"
+
+[[test]]
+name = "project_fonts"
+
+[[test]]
+name = "project_merge"
+
+[[test]]
 name = "scene3d_native_import"
 
 [[test]]

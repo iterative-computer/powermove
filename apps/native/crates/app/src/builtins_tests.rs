@@ -308,6 +308,7 @@ fn a_panel_told_the_time_reads_the_same_time() {
         const read = async () => { const p = (await host.query('project')).value; timeline.chrome({ rowHeight: p.playing ? 30 + p.time : 30 }); };
         events.on('time', read); events.on('playback', read); read(); }";
     let graph = json!({
+        "confined": false,
         "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": source},
         "edges": {"powermove:bundle": {"./index.tsx": "index.tsx"}}
     });
@@ -331,6 +332,7 @@ fn a_panel_told_the_time_reads_the_same_time() {
     // first read gives where it is all the same.
     runtime.emit_event("time", &json!({ "time": 4., "playing": false }));
     let late = json!({
+        "confined": false,
         "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx":
             "export async function activate({ host, timeline }) {
                 const p = (await host.query('project')).value; timeline.chrome({ rowHeight: 40 + p.time }); }"},
