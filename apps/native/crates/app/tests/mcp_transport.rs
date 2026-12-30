@@ -1596,3 +1596,88 @@ fn a_last_export_keeps_the_library_until_it_is_done() {
     let [file] = &files[..] else { panic!("{files:?}") };
     assert_eq!(&std::fs::read(file).unwrap()[4..8], b"ftyp", "not an MP4 container");
 }
+
+/// The person has the app stop an agent's task: its script rolls back, its
+/// exports leave no file, and the agent goes on with the app.
+#[test]
+fn a_stopped_task_lets_go_of_the_library_and_the_agent_stays() {
+    use pm_mcp::transport::{HandoffOutcome, request_headless_handoff, stop_headless_host};
+    let compiler = glsl_compiler();
+    let begin = || {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let mut client =
+            Client::with_env(&profile, None, &[("POWERMOVE_GLSL_COMPILER", &compiler)]);
+        client.rpc("initialize", json!({}));
+        let id = client.tool(
+            "create_project",
+            json!({"name":"Stopped","width":1920,"height":1080,"fps":30,"duration":120}),
+        )["projectId"]
+            .clone();
+        client.tool("start_session", json!({"prompt":"Work"}));
+        (root, profile, client, id)
+    };
+    // As the app does: it waits on one thread, and is told to stop on another.
+    let take = |profile: &std::path::Path| {
+        std::thread::scope(|scope| {
+            let asked = scope.spawn(|| {
+                request_headless_handoff(
+                    profile,
+                    Duration::from_secs(5),
+                    Duration::from_secs(60),
+                    || {},
+                )
+                .unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(1500));
+            assert!(!asked.is_finished(), "nothing was in the way");
+            let began = std::time::Instant::now();
+            stop_headless_host(profile, Duration::from_secs(30));
+            assert_eq!(asked.join().unwrap(), HandoffOutcome::HandedOff);
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "it wasn't told to stop"
+            );
+        });
+    };
+    let layers = json!({"script":"return (await pm.layers.list()).length"});
+
+    let (_script, profile, mut client, project) = begin();
+    std::thread::scope(|scope| {
+        let client = &mut client;
+        let ran = scope.spawn(move || {
+            client.rpc(
+                "tools/call",
+                json!({"name":"run_script","arguments":{"timeoutSeconds":120,"script":
+                    "await pm.layers.add('solid', { name: 'Undone' }); const end = Date.now() + 100000; while (Date.now() < end) await pm.project.state();"}}),
+            )
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        take(&profile);
+        let ran = ran.join().unwrap();
+        assert!(
+            ran["isError"] == true && ran.to_string().contains("rolled back"),
+            "{ran}"
+        );
+    });
+    // The same helper goes on, here as the host again.
+    client.tool("open_project", json!({"projectId":project}));
+    client.tool("start_session", json!({"prompt":"Look"}));
+    assert_eq!(client.tool("run_script", layers)["value"], 0);
+    client.finish();
+
+    let (_export, profile, mut client, _) = begin();
+    client.tool(
+        "apply_commands",
+        json!({"commands":[{"type":"add_layer","id":"solid","layerType":"solid","name":"Solid"}]}),
+    );
+    client.tool("export_video", json!({"audio":false,"wait":false}));
+    take(&profile);
+    let files = std::fs::read_dir(profile.join("exports")).map_or(0, |files| files.count());
+    assert_eq!(files, 0, "a cancelled export left a file");
+    assert_eq!(
+        client.tool("list_projects", json!({}))["projects"][0]["name"],
+        "Stopped"
+    );
+    client.finish();
+}

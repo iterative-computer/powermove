@@ -443,6 +443,11 @@ impl pm_mcp::transport::HandoffHandler for HeadlessHandoff {
         Ok(())
     }
 
+    fn stop(&self) {
+        crate::headless_input::stop_hosted_call();
+        self.export_jobs.cancel_running();
+    }
+
     fn release(&self) -> Result<()> {
         let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
         match std::mem::replace(&mut *mode, HeadlessMode::HandedOff) {
@@ -742,8 +747,19 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
 
     fn disconnect(&mut self) -> Result<()> {
         // An export may keep the library a while after the server is gone.
-        let _finishing = (!self.owned_servers.is_empty())
-            .then(|| pm_mcp::transport::mark_handing_over(&self.profile));
+        let _finishing = (!self.owned_servers.is_empty()).then(|| {
+            let exports = match &*self.mode.lock().unwrap_or_else(|e| e.into_inner()) {
+                HeadlessMode::Headless(runtime) => {
+                    Some(runtime.tools.automation.lock().unwrap().export_jobs.clone())
+                }
+                _ => None,
+            };
+            pm_mcp::transport::mark_handing_over(&self.profile, move || {
+                if let Some(exports) = &exports {
+                    exports.cancel_running();
+                }
+            })
+        });
         for mut server in self.owned_servers.drain(..) {
             server.shutdown();
         }

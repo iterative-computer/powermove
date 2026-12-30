@@ -107,6 +107,15 @@ impl Drop for HostedCall {
         CLIENT.lock().unwrap_or_else(|e| e.into_inner()).running = None;
     }
 }
+/// The person has the app stop what this process works on for its client,
+/// which stays: a script halts and rolls back.
+pub fn stop_hosted_call() {
+    let client = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lost) = &client.running {
+        eprintln!("Powermove host: the app was told not to wait; stopping the call");
+        lost.store(true, Ordering::Release);
+    }
+}
 /// Whether nobody reads what is written to `fd`, a pipe or a socket.
 fn unread(fd: libc::c_int) -> bool {
     let mut poll = libc::pollfd {

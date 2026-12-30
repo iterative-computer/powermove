@@ -851,9 +851,16 @@ completion or Mac/application conformance claim.
   host and is told once. The app's own `--powermove-mcp` helpers then go on as
   the library's host themselves until the app opens again, except those of the
   app's own agent runs. An app that opens while such a helper is working on a
-  call waits up to 60 s for it, saying so, then reports that the agent is still
-  working and can try again. It never stops such a helper, which holds
-  `mcp/handoff.lock` until it has let go of the library. A helper whose client
+  call or an export waits up to 60 s for it, saying so, then reports that the agent
+  is still working and can try again. A helper that exports beside its calls
+  answers `busy` and serves on until the export is done; one that agreed holds
+  `mcp/handoff.lock` until it has let go of the library. The app never stops
+  such a helper by itself. When the person confirms Stop Agent and Open, it
+  names the helper's PID in `mcp/handoff.stop`: the running script halts and
+  rolls back, exports are cancelled, and the helper goes on with its client. A
+  helper that hasn't let go 10 s later is ended, and its project then offers
+  recovery, as after a crash. As with every handover, edits
+  of a session the client hasn't finished are undone. A helper whose client
   is gone (its input ended and nobody reads its output) halts the script it
   runs, which rolls back, and finishes its exports. Connection teardown runs on
   error and preserves the original failure over cleanup errors.

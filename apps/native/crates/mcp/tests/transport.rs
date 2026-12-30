@@ -676,29 +676,180 @@ fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
 }
 
 #[test]
-fn headless_handoff_refusal_keeps_server_alive() {
-    use pm_mcp::transport::HandoffHandler;
+fn a_host_that_is_exporting_serves_on_and_is_waited_for() {
+    use pm_mcp::transport::{HandoffHandler, HandoffOutcome, request_headless_handoff};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    struct BusyHandoff;
-    impl HandoffHandler for BusyHandoff {
+    struct Exporting(Arc<AtomicBool>);
+    impl HandoffHandler for Exporting {
         fn check(&self) -> Result<()> {
-            Err(pm_mcp::Error::invalid("busy exporting"))
+            if self.0.load(Ordering::SeqCst) {
+                return Err(pm_mcp::Error::invalid("busy exporting"));
+            }
+            Ok(())
         }
         fn release(&self) -> Result<()> {
-            panic!("release must not run when check refuses");
+            assert!(
+                !self.0.load(Ordering::SeqCst),
+                "it let go during the export"
+            );
+            Ok(())
         }
     }
 
     let profile = Profile::new();
-    let mut headless =
-        LoopbackServer::start_headless_with(&profile.0, || Connection, BusyHandoff).unwrap();
-    let err = ask_for_library(&profile.0, Duration::from_secs(2))
-        .expect_err("busy handoff must be refused");
-    assert!(err.message.contains("busy exporting"), "{err}");
+    let exporting = Arc::new(AtomicBool::new(true));
+    let mut headless = LoopbackServer::start_headless_with(
+        &profile.0,
+        || Connection,
+        Exporting(exporting.clone()),
+    )
+    .unwrap();
+    let waited = AtomicBool::new(false);
+    let ask = |busy| {
+        request_headless_handoff(&profile.0, Duration::from_secs(2), busy, || {
+            waited.store(true, Ordering::SeqCst);
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        ask(Duration::from_millis(300)),
+        HandoffOutcome::StillWorking
+    );
+    assert!(waited.load(Ordering::SeqCst), "it never said that it waits");
     assert!(profile.descriptor().exists());
     assert!(pm_mcp::transport::has_running_host(&profile.0).unwrap());
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        exporting.store(false, Ordering::SeqCst);
+    });
+    assert_eq!(ask(Duration::from_secs(20)), HandoffOutcome::HandedOff);
+    ends.join().unwrap();
     headless.shutdown();
+}
+
+/// What the person's Stop reaches: an export that refuses the handoff, and a
+/// call the handoff waits for. Only a fresh request, for this very process.
+#[test]
+fn a_request_to_stop_reaches_a_host_before_and_during_its_handoff() {
+    use pm_mcp::transport::{HandoffHandler, HandoffOutcome, request_headless_handoff};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant, SystemTime};
+
+    /// Exports until stopped once, then works on a call until stopped again.
+    struct Working(Arc<AtomicUsize>);
+    impl HandoffHandler for Working {
+        fn check(&self) -> Result<()> {
+            if self.0.load(Ordering::SeqCst) == 0 {
+                return Err(pm_mcp::Error::invalid("busy exporting"));
+            }
+            Ok(())
+        }
+        fn stop(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn release(&self) -> Result<()> {
+            let began = Instant::now();
+            while self.0.load(Ordering::SeqCst) < 2 && began.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        }
+    }
+    let profile = Profile::new();
+    let stopped = Arc::new(AtomicUsize::new(0));
+    let _host =
+        LoopbackServer::start_headless_with(&profile.0, || Connection, Working(stopped.clone()))
+            .unwrap();
+    let request = profile.0.join("mcp/handoff.stop");
+    let write = |pid: u32| fs::write(&request, json!({"pid":pid}).to_string()).unwrap();
+    let ask =
+        |busy| request_headless_handoff(&profile.0, Duration::from_secs(2), busy, || {}).unwrap();
+    let brief = Duration::from_millis(400);
+
+    write(std::process::id() + 1);
+    assert_eq!(ask(brief), HandoffOutcome::StillWorking);
+    assert_eq!(
+        stopped.load(Ordering::SeqCst),
+        0,
+        "meant for another process"
+    );
+    write(std::process::id());
+    fs::File::options()
+        .write(true)
+        .open(&request)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(120))
+        .unwrap();
+    assert_eq!(ask(brief), HandoffOutcome::StillWorking);
+    assert_eq!(
+        stopped.load(Ordering::SeqCst),
+        0,
+        "left behind by an earlier app"
+    );
+
+    write(std::process::id());
+    assert_eq!(ask(brief), HandoffOutcome::StillWorking);
+    assert_eq!(stopped.load(Ordering::SeqCst), 1, "one request, one stop");
+    assert!(!request.exists());
+    // It agreed and no longer listens.
+    write(std::process::id());
+    assert_ne!(ask(Duration::from_secs(10)), HandoffOutcome::StillWorking);
+    assert_eq!(stopped.load(Ordering::SeqCst), 2);
+    assert!(!request.exists());
+}
+
+/// A helper that is stuck is ended, once the person chose to stop it. The app
+/// itself, or anything else that isn't a helper, never is.
+#[test]
+fn a_helper_that_does_not_stop_is_ended_and_nothing_else_is() {
+    use pm_mcp::transport::stop_headless_host;
+    use std::io::BufRead as _;
+    use std::time::{Duration, Instant};
+
+    let holding = |profile: &Profile, flag: &str| {
+        fs::create_dir_all(profile.0.join("store")).unwrap();
+        let mut child = Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl,json,os,signal,sys,time
+signal.signal(signal.SIGTERM,signal.SIG_IGN)
+library=open(sys.argv[1]+'/store/library.lock','w'); json.dump({'pid':os.getpid()},library); library.flush()
+handoff=open(sys.argv[1]+'/mcp/handoff.lock','w'); fcntl.flock(handoff,fcntl.LOCK_EX)
+print('held',flush=True); time.sleep(60)",
+            ])
+            .arg(&profile.0)
+            .arg(flag)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut held = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut held)
+            .unwrap();
+        assert_eq!(held, "held\n");
+        child
+    };
+    let profile = Profile::new();
+    let mut stuck = holding(&profile, "--powermove-mcp");
+    let began = Instant::now();
+    stop_headless_host(&profile.0, Duration::from_millis(300));
+    assert!(
+        began.elapsed() >= Duration::from_millis(300),
+        "it had no time to stop"
+    );
+    assert!(!stuck.wait().unwrap().success());
+    assert!(!profile.0.join("mcp/handoff.stop").exists());
+
+    let profile = Profile::new();
+    let mut app = holding(&profile, "--gui");
+    stop_headless_host(&profile.0, Duration::from_millis(100));
+    let alive = app.try_wait().unwrap().is_none();
+    let _ = app.kill();
+    let _ = app.wait();
+    assert!(alive, "it ended what isn't a helper");
+    assert!(!profile.0.join("mcp/handoff.stop").exists());
 }
 
 #[test]

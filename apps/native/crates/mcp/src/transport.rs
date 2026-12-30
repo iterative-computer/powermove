@@ -326,19 +326,70 @@ fn handoff_lock(directory: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Marks this process as handing `profile`'s library over, or finishing with
-/// it, until the file is dropped. Someone asking holds the lock for a moment,
+/// it, until the result is dropped. Someone asking holds the lock for a moment,
 /// so this tries again; another part of this process that hands over may hold
-/// it for long, and marks it for both.
-pub fn mark_handing_over(profile: &Path) -> Option<std::fs::File> {
-    let lock = handoff_lock(&profile.join("mcp")).ok()?;
+/// it for long, and marks it for both. `stop` runs if the person has the app
+/// stop what still keeps the library ([`stop_headless_host`]).
+pub fn mark_handing_over(profile: &Path, stop: impl Fn() + Send + 'static) -> Option<HandingOver> {
+    let directory = profile.join("mcp");
+    let lock = handoff_lock(&directory).ok()?;
     for _ in 0..20 {
         match lock.try_lock() {
-            Ok(()) => return Some(lock),
+            Ok(()) => {
+                let (over, ended) = std::sync::mpsc::channel::<()>();
+                let _ = thread::Builder::new()
+                    .name("mcp-stop-watch".into())
+                    .spawn(move || {
+                        while ended.recv_timeout(Duration::from_millis(100))
+                            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        {
+                            if take_stop_request(&directory) {
+                                stop();
+                            }
+                        }
+                    });
+                return Some(HandingOver {
+                    _lock: lock,
+                    _over: over,
+                });
+            }
             Err(std::fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
             Err(std::fs::TryLockError::Error(_)) => return None,
         }
     }
     None
+}
+
+/// See [`mark_handing_over`].
+pub struct HandingOver {
+    _lock: std::fs::File,
+    /// Ends the watch for a request to stop.
+    _over: std::sync::mpsc::Sender<()>,
+}
+
+/// Names the helper that is to stop its work. A file, because a helper that
+/// hands over no longer listens.
+const STOP_REQUEST: &str = "handoff.stop";
+/// A request the app left behind says nothing about later work.
+const STOP_REQUEST_AGE: Duration = Duration::from_secs(30);
+
+fn stop_request_is_for(file: &Path, pid: u32) -> bool {
+    std::fs::read(file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|request| request["pid"] == pid)
+}
+
+/// Whether this process was asked to stop its work, once per request.
+fn take_stop_request(directory: &Path) -> bool {
+    let file = directory.join(STOP_REQUEST);
+    if !stop_request_is_for(&file, std::process::id()) {
+        return false;
+    }
+    let recent = std::fs::metadata(&file)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age < STOP_REQUEST_AGE));
+    std::fs::remove_file(&file).is_ok() && recent
 }
 
 fn is_handing_over(directory: &Path) -> bool {
@@ -713,6 +764,9 @@ pub trait HandoffHandler: Send + Sync + 'static {
     fn check(&self) -> Result<()> {
         Ok(())
     }
+    /// The person chose not to wait for what [`Self::check`] refuses over or
+    /// [`Self::release`] waits for: stop it. Runs beside either.
+    fn stop(&self) {}
     /// Called after the listener has stopped accepting and all other client
     /// connections have disconnected, to flush state and release `library.lock`.
     fn release(&self) -> Result<()>;
@@ -726,8 +780,9 @@ pub enum HandoffOutcome {
     NoHeadlessHost,
     /// A headless MCP host released `library.lock` and removed its descriptor.
     HandedOff,
-    /// A headless MCP host agreed, but its call is still running. It keeps the
-    /// library until that ends and must be left alone.
+    /// A headless MCP host's call or export is still running. It keeps the
+    /// library until that ends and must be left alone, unless the person says
+    /// otherwise ([`stop_headless_host`]).
     StillWorking,
 }
 
@@ -759,6 +814,9 @@ struct ServerHandoff {
 
 impl ServerHandoff {
     fn check(&self) -> Result<()> {
+        if self.file.parent().is_some_and(take_stop_request) {
+            self.handler.stop();
+        }
         self.handler.check()
     }
 
@@ -772,7 +830,10 @@ impl ServerHandoff {
             .file
             .parent()
             .and_then(Path::parent)
-            .and_then(mark_handing_over);
+            .and_then(|profile| {
+                let handler = self.handler.clone();
+                mark_handing_over(profile, move || handler.stop())
+            });
         self.handoff_client.store(client_id, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         #[cfg(unix)]
@@ -916,7 +977,11 @@ fn connection_with_handoff<T: ToolConnection + Send + 'static>(
                     continue;
                 };
                 if let Err(error) = handoff.check() {
-                    write_json(&mut stream, &json!({"id":id,"error":error.message}))?;
+                    // It keeps serving, and can be asked again.
+                    write_json(
+                        &mut stream,
+                        &json!({"id":id,"error":error.message,"busy":true}),
+                    )?;
                     continue;
                 }
                 if let Some(mut active) = session.take() {
@@ -1261,7 +1326,7 @@ impl Drop for LoopbackServer {
         self.shutdown();
     }
 }
-fn is_legacy_headless_mcp_process(pid: i32) -> bool {
+fn is_headless_mcp_process(pid: i32) -> bool {
     if pid <= 0 || pid == std::process::id() as i32 {
         return false;
     }
@@ -1307,14 +1372,20 @@ fn pid_has_exited(pid: i32) -> bool {
 }
 
 fn terminate_legacy_headless_mcp(pid: i32, timeout: Duration) -> bool {
-    if !is_legacy_headless_mcp_process(pid) {
+    if !is_headless_mcp_process(pid) {
         return false;
     }
+    // SIGTERM = 15 on Darwin and Linux.
+    signal_and_wait(pid, 15, timeout)
+}
+
+/// Whether `pid`, a process already known to be a helper, ended in time.
+fn signal_and_wait(pid: i32, signal: i32, timeout: Duration) -> bool {
     unsafe extern "C" {
         fn kill(pid: i32, signal: i32) -> i32;
     }
-    // SIGTERM = 15 on Darwin and Linux.
-    let _ = unsafe { kill(pid, 15) };
+    // SAFETY: a plain call; the caller checked what the pid is.
+    let _ = unsafe { kill(pid, signal) };
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
         if pid_has_exited(pid) {
@@ -1330,17 +1401,7 @@ fn terminate_legacy_headless_mcp(pid: i32, timeout: Duration) -> bool {
 /// Never touches a GUI app process (only same-UID processes with
 /// `--powermove-mcp` in argv).
 pub fn stop_legacy_headless_lock_holder(profile: &Path, timeout: Duration) -> Result<bool> {
-    let Ok(bytes) = std::fs::read(profile.join("store/library.lock")) else {
-        return Ok(false);
-    };
-    let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
-        return Ok(false);
-    };
-    let Some(pid) = record["pid"]
-        .as_u64()
-        .and_then(|n| i32::try_from(n).ok())
-        .filter(|p| *p > 0)
-    else {
+    let Some(pid) = recorded_pid(&profile.join("store/library.lock")) else {
         return Ok(false);
     };
     if !terminate_legacy_headless_mcp(pid, timeout) {
@@ -1348,6 +1409,74 @@ pub fn stop_legacy_headless_lock_holder(profile: &Path, timeout: Duration) -> Re
     }
     let _ = has_running_host(profile);
     Ok(true)
+}
+
+/// The `pid` a lock or descriptor file names.
+fn recorded_pid(file: &Path) -> Option<i32> {
+    let record: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    record["pid"]
+        .as_u64()
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|pid| *pid > 0)
+}
+
+/// How long a helper asked to stop may take before the app ends it.
+pub const STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// Stops what keeps a helper from letting go of the library, because the
+/// person chose to: its script halts and rolls back, and its exports are
+/// cancelled. The helper lives on for its client. One that hasn't let go
+/// after `patience` is ended. Never touches the app. Returns once the helper
+/// no longer keeps the library.
+pub fn stop_headless_host(profile: &Path, patience: Duration) {
+    let directory = profile.join("mcp");
+    let library = profile.join("store/library.lock");
+    let Some(pid) = recorded_pid(&library).filter(|pid| is_headless_mcp_process(*pid)) else {
+        return;
+    };
+    // Its record stays in the library's lock after it let go.
+    let keeps = || {
+        recorded_pid(&library) == Some(pid)
+            && !pid_is_dead(pid)
+            && (is_handing_over(&directory)
+                || recorded_pid(&directory.join("connection.json")) == Some(pid))
+    };
+    let request = directory.join(STOP_REQUEST);
+    let asked = std::fs::remove_file(&request)
+        .or_else(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&request)?
+                .write_all(json!({"pid":pid}).to_string().as_bytes())
+        });
+    // One that can't be asked is ended at once.
+    let deadline = Instant::now()
+        + if asked.is_ok() {
+            patience
+        } else {
+            Duration::ZERO
+        };
+    while keeps() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    if keeps() && is_headless_mcp_process(pid) {
+        eprintln!("The agent's helper (PID {pid}) didn't stop its work; ending it");
+        // SIGTERM lets it close its projects if it can, SIGKILL doesn't ask.
+        let _ = signal_and_wait(pid, 15, Duration::from_secs(2))
+            || signal_and_wait(pid, 9, Duration::from_secs(2));
+    }
+    if stop_request_is_for(&request, pid as u32) {
+        let _ = std::fs::remove_file(&request);
+    }
 }
 
 /// How long a host that answers may take to finish the call it is working on
@@ -1485,12 +1614,28 @@ pub fn request_headless_handoff(
     if connect_reply["result"]["connected"] != true {
         return Err(Error::invalid("MCP host rejected handoff connection"));
     }
-    stream.set_read_timeout(Some(busy))?;
-    write_json(&mut stream, &json!({"id":1,"method":"handoff"}))?;
-    waiting();
-    let reply = match line(&mut reader) {
-        Err(_) if is_handing_over(&directory) => return Ok(HandoffOutcome::StillWorking),
-        reply => reply?,
+    let deadline = Instant::now() + busy;
+    let reply = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        stream.set_read_timeout(Some(left.max(Duration::from_millis(100))))?;
+        write_json(&mut stream, &json!({"id":1,"method":"handoff"}))?;
+        waiting();
+        let reply = match line(&mut reader) {
+            Err(_) if is_handing_over(&directory) => return Ok(HandoffOutcome::StillWorking),
+            reply => reply?,
+        };
+        // An export runs beside its calls, which it goes on answering.
+        let exporting = reply
+            .as_ref()
+            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+            .is_some_and(|reply| reply["busy"] == true);
+        if !exporting {
+            break reply;
+        }
+        if Instant::now() >= deadline {
+            return Ok(HandoffOutcome::StillWorking);
+        }
+        thread::sleep(Duration::from_millis(250));
     };
     match reply {
         Some(bytes) => {
