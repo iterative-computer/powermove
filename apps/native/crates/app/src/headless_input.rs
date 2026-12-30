@@ -85,7 +85,8 @@ static WAKE: AtomicI32 = AtomicI32::new(-1);
 static PROXIED: AtomicBool = AtomicBool::new(false);
 static HEARD: AtomicBool = AtomicBool::new(false);
 
-/// Held while the running app, not this process, works on a call.
+/// Held while this process waits for the running app: to work on a call, or
+/// only to answer. Not nested.
 pub struct ProxiedCall(());
 pub fn proxied_call() -> ProxiedCall {
     PROXIED.store(true, Ordering::SeqCst);

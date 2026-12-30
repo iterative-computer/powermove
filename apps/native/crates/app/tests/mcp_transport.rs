@@ -1435,3 +1435,44 @@ fn a_signal_ends_a_helper_whose_call_the_app_is_running() {
     client.child.wait().unwrap();
     assert!(signalled.elapsed() < Duration::from_secs(2), "{:?}", signalled.elapsed());
 }
+
+/// The same for a helper the app hasn't answered yet: nothing of its own needs
+/// closing, so it doesn't wait for the app either.
+#[test]
+fn a_signal_ends_a_helper_waiting_for_an_app_that_stopped_answering() {
+    struct Stuck(mpsc::Sender<()>);
+    impl pm_mcp::transport::ToolConnection for Stuck {
+        fn list(&mut self) -> pm_mcp::Result<Value> {
+            let _ = self.0.send(());
+            std::thread::sleep(Duration::from_secs(4));
+            Ok(json!([]))
+        }
+        fn invoke(&mut self, _: &str, _: Value) -> pm_mcp::Result<Value> {
+            Ok(pm_mcp::success(json!({})))
+        }
+        fn disconnect(&mut self) -> pm_mcp::Result<()> {
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let (tx, started) = mpsc::channel();
+    let _app =
+        pm_mcp::transport::LoopbackServer::start_with(&profile, move || Stuck(tx.clone())).unwrap();
+    let mut client = Client::new(&profile, None);
+    client.rpc("initialize", json!({}));
+    client.tool("list_projects", json!({}));
+    writeln!(
+        client.input.as_mut().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/list","params":{}})
+    )
+    .unwrap();
+    started.recv_timeout(Duration::from_secs(20)).unwrap();
+    let signalled = std::time::Instant::now();
+    let pid = client.child.id().to_string();
+    assert!(Command::new("/bin/kill").args(["-TERM", &pid]).status().unwrap().success());
+    client.child.wait().unwrap();
+    assert!(signalled.elapsed() < Duration::from_secs(2), "{:?}", signalled.elapsed());
+}

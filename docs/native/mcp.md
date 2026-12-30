@@ -841,7 +841,12 @@ completion or Mac/application conformance claim.
   its staged sources; the same connection can start a new run. No old snapshot
   is restored into the replacement. The stdio bridge rereads the descriptor and
   credentials on the next explicit request after a broken connection, creates
-  a new server session, and never replays the failed mutation. Connection
+  a new server session, and never replays the failed mutation. A host found
+  closed before a call is sent fails that call once, saying it was not sent;
+  only listing, opening or creating a project passes, because a new session
+  otherwise acts on whichever project the app shows. The app's own
+  `--powermove-mcp` helpers then go on as the library's host themselves until
+  the app opens again, except those of the app's own agent runs. Connection
   teardown runs on error and preserves the original failure over cleanup errors.
 - `validate_effect` now follows main's typed inputs, generated-uniform
   collisions, contextual defaults, sampling, temporal/source/grid/path/LUT
