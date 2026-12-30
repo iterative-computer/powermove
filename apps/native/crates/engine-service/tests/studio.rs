@@ -2791,6 +2791,8 @@ fn shape_extrusion_and_empty_text_use_the_shared_native_scene() {
         let over = studio::SceneRequest { ticks: pm_protocol::common::TICKS_PER_SECOND * 3 / 4, ..req.clone() };
         let names = |req| -> Vec<_> { source.auxiliary_layers(req).unwrap().into_iter().map(|l| l.id).collect() };
         assert_eq!([&req, &over].map(|at| names(at).contains(&"art".into())), [true, false]);
+        // Nor is a video frame laid over one beside it that shows other layers.
+        assert_eq!([&req, &over].map(|at| source.layers_on(at).contains(&"art".into())), [true, false]);
         let mut renderer = Renderer::headless().unwrap();
         renderer.set_text_fonts(Some(extrusion_test_fonts()));
         renderer.set_studio_source(

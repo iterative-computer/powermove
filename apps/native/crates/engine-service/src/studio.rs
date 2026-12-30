@@ -465,6 +465,10 @@ impl SceneSource for ViewerSource {
         self.read(|s| Ok(s.same_shot(one, other))).unwrap_or(true)
     }
 
+    fn layers_on(&self, request: &SceneRequest) -> Vec<String> {
+        self.read(|s| Ok(s.layers_on(request))).unwrap_or_default()
+    }
+
     fn layer_failures(
         &self,
         request: &SceneRequest,

@@ -711,7 +711,8 @@ impl Pass {
                 Some(moved)
             });
             let moved = moved.collect::<Option<Vec<_>>>()?;
-            self.source.same_shot(&moved[moved.len() / 2], &requests[requests.len() / 2]).then_some(moved)
+            let (there, here) = (&moved[moved.len() / 2], &requests[requests.len() / 2]);
+            (self.source.same_shot(there, here) && self.source.layers_on(there) == self.source.layers_on(here)).then_some(moved)
         }))
     }
     /// Trace a frame ahead of its picture, if it can be.

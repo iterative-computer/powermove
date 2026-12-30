@@ -33,6 +33,9 @@ pub trait SceneSource: Send + Sync {
     /// False across a cut to another camera: neither the picture of the frame
     /// before nor the blur of this one reaches over it.
     fn same_shot(&self, _one: &SceneRequest, _other: &SceneRequest) -> bool { true }
+    /// The 3D layers that are on at a time. Where these change, a video frame
+    /// cannot be laid over the one beside it.
+    fn layers_on(&self, _request: &SceneRequest) -> Vec<String> { vec![] }
     /// False while a viewer looks around the scene on its own (Viewport),
     /// rather than through the composition's camera.
     fn through_shot(&self, _request: &SceneRequest) -> bool { true }

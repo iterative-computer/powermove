@@ -92,7 +92,10 @@ fn gather(@builtin(global_invocation_id) g: vec3u) {
     let mean = (seen(p, vec2i(1, 0)) + seen(p, vec2i(-1, 0)) + seen(p, vec2i(0, 1)) + seen(p, vec2i(0, -1))) * .25;
     let level = max((own + 4. * mean) * .2, 0.);
     let differs = (own - mean) * .45 / (pow(level + .02, .55) * (1. + level));
-    fine += (differs * differs - 1.25 * d * d) * in_focus(abs(guide[i].w));
+    // Out of focus, the sun in something polished makes a large bright disc that
+    // few rays find. The denoiser draws a ragged blob from those few.
+    let tells = max(in_focus(abs(guide[i].w)), smoothstep(1., 2., l));
+    fine += (differs * differs - 1.25 * d * d) * tells;
   }
   scratch[g.y * blocks().x + g.x] = vec4f(sum / 16., edges, fine / 16.);
 }

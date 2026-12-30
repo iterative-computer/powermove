@@ -1265,6 +1265,18 @@ impl SceneSource for DocumentSource {
             _ => true,
         }
     }
+    fn layers_on(&self, request: &SceneRequest) -> Vec<String> {
+        let Ok(resolved) = self.resolve(request) else { return vec![] };
+        let list = |key: &str| resolved.scene[key].as_array().into_iter().flatten();
+        let on = |o: &&serde_json::Value| val(&o["p"]["visible"]) != false;
+        let mut layers: Vec<_> = list("objects").filter(on).filter_map(|o| o["id"].as_str().map(str::to_owned)).collect();
+        let extruded: Vec<_> = list("extrusions")
+            .filter(|l| l["threeD"] == true && l["extrusion"]["enabled"] == true)
+            .filter_map(|l| l["id"].as_str())
+            .collect();
+        layers.extend(self.shown_extrusions(request, &extruded).unwrap_or_default().into_iter().map(str::to_owned));
+        layers
+    }
     fn layer_failures(
         &self,
         request: &SceneRequest,
