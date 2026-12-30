@@ -1,7 +1,7 @@
 //! Main-thread services for windowless MCP extension realms. The production
 //! applier lays out hidden measurement elements; no editor or window is shown.
+use crate::run_loop_wake::{RunLoopWake, WakeOnDrop};
 use objc2::MainThreadMarker;
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
 use pm_compat_host::{
     DomPanelHost, HostEvent, MacDomHost, PanelSlot, PanelSpec, Rect, StoreDataStores, SyncHandler,
     Trust,
@@ -18,10 +18,17 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    time::Duration,
 };
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOSTS: Mutex<Vec<Weak<ExtensionHost>>> = Mutex::new(vec![]);
+/// Wakes the main loop of [`run`], which sleeps while there is no
+/// extension host to look after.
+static WAKE: Mutex<Option<Arc<RunLoopWake>>> = Mutex::new(None);
+/// How often a live extension host is looked at: nothing wakes this loop for
+/// its pages, batches and font requests.
+const TURN: Duration = Duration::from_millis(10);
 const PANEL: u64 = 1;
 const EXPORT: &str = "export:";
 
@@ -29,6 +36,10 @@ pub(crate) fn watch(host: &Arc<ExtensionHost>) {
     if ACTIVE.load(Ordering::Acquire) {
         host.pages_shown_without_a_window();
         HOSTS.lock().unwrap().push(Arc::downgrade(host));
+        // After the push: the turn this starts finds the host.
+        if let Some(wake) = WAKE.lock().unwrap().as_ref() {
+            wake.wake();
+        }
     }
 }
 
@@ -285,24 +296,42 @@ pub(crate) fn run(
     let mut service = pm_text::host::FontService::new().map_err(anyhow::Error::msg)?;
     let broker = pm_text::host::FontBroker::new();
     broker.set_generation(service.generation());
-    // The bounded main-loop turn below admits and serves every font ask.
-    broker.set_wake(Arc::new(|| {}));
+    let wake = Arc::new(RunLoopWake::for_this_thread()?);
+    // Each ask is queued before its wake, so the turn it starts serves it.
+    broker.set_wake({
+        let wake = wake.clone();
+        Arc::new(move || wake.wake())
+    });
     let fonts = RenderFonts::new(broker.clone());
+    *WAKE.lock().unwrap() = Some(wake.clone());
     ACTIVE.store(true, Ordering::Release);
-    let worker = std::thread::spawn(move || work(fonts));
+    let finished = Arc::new(AtomicBool::new(false));
+    let worker = std::thread::spawn({
+        // Dropped last, by a panic too: this thread then stops waiting.
+        // `JoinHandle::is_finished` turns true only after that wake.
+        let done = WakeOnDrop::new(finished.clone(), wake.clone());
+        move || {
+            let _done = done;
+            work(fonts)
+        }
+    });
     let mut owners = vec![];
-    while !worker.is_finished() {
+    while !finished.load(Ordering::Acquire) {
         objc2::rc::autoreleasepool(|_| {
             pm_text::host::serve(&mut service, broker.take_asks());
             owners.extend(HOSTS.lock().unwrap().drain(..).map(Owner::new));
             owners.retain_mut(Owner::tick);
-            NSRunLoop::mainRunLoop().runMode_beforeDate(
-                unsafe { NSDefaultRunLoopMode },
-                &NSDate::dateWithTimeIntervalSinceNow(0.01),
-            );
+        });
+        // A pool of its own: what the turn released (a closed host's web
+        // views) goes now, not after a sleep that can last hours.
+        objc2::rc::autoreleasepool(|_| {
+            // An idle helper (one per agent session, for hours) sleeps until
+            // a font ask, a new host or the worker's end wakes it.
+            wake.wait((!owners.is_empty()).then_some(TURN));
         });
     }
     ACTIVE.store(false, Ordering::Release);
+    *WAKE.lock().unwrap() = None;
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("MCP worker panicked"))?
