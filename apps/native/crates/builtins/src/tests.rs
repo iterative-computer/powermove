@@ -5680,7 +5680,7 @@ fn add_extra_usage_reaches_the_app_only_while_a_pack_is_offered() {
     assert!(backend.native.platform.is_empty());
 }
 /// Settings › General › Timeline › Hover to Scrub: the app's skimming choice
-/// (View ▸ Skimming), on until turned off, shown with or without a project,
+/// (View ▸ Skimming), off by default, shown with or without a project,
 /// written through the app, and republished when the menu changes it.
 #[test]
 fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
@@ -5700,20 +5700,20 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
             .cloned()
             .unwrap()
     };
-    // Never chosen: on, as hovering has always scrubbed.
+    // A new profile starts with skimming off.
     let first = backend.settings_snapshot().unwrap();
     let row = skim(&first);
     assert_eq!(row["control"], "switch");
     assert_eq!(row["section"], "general");
     assert_eq!(row["label"], "Hover to Scrub");
-    assert_eq!(row["value"], true);
+    assert_eq!(row["value"], false);
     assert!(row["binding"].as_str().is_some_and(|b| !b.is_empty()));
-    // Turned off in Settings: the app is told, and the row shows it at once.
+    // Enabling it in Settings updates the app and the row immediately.
     backend.native.platform.clear();
     let models::NativeCommand::Value(after) = backend
         .native_command(
             "panel.settings",
-            &json!({"revision":first["revision"],"action":{"type":"write","id":"timeline.skimming","value":false}}),
+            &json!({"revision":first["revision"],"action":{"type":"write","id":"timeline.skimming","value":true}}),
         )
         .unwrap()
     else {
@@ -5721,9 +5721,9 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
     };
     assert_eq!(
         backend.native.platform,
-        [("command".to_owned(), json!({ "name": "skimmingOff" }))]
+        [("command".to_owned(), json!({ "name": "skimmingOn" }))]
     );
-    assert_eq!(skim(&after)["value"], false);
+    assert_eq!(skim(&after)["value"], true);
     // Only on or off.
     let latest = backend.settings_snapshot().unwrap();
     assert!(
@@ -5734,11 +5734,11 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
             )
             .is_err()
     );
-    // View ▸ Skimming turned it back on: a new publication shows it.
-    std::sync::Arc::make_mut(&mut backend.native.facts)["skimming"] = json!(true);
+    // Turning it off in the View menu updates Settings.
+    std::sync::Arc::make_mut(&mut backend.native.facts)["skimming"] = json!(false);
     let menu = backend.settings_snapshot().unwrap();
     assert_ne!(menu["revision"], latest["revision"]);
-    assert_eq!(skim(&menu)["value"], true);
+    assert_eq!(skim(&menu)["value"], false);
 }
 /// Settings › General › Interface's switches: off until turned on, shown
 /// without a project, written through the app.
