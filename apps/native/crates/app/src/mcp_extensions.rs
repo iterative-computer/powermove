@@ -21,13 +21,43 @@ use std::{
     time::{Duration, Instant},
 };
 
-static ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOSTS: Mutex<Vec<Weak<ExtensionHost>>> = Mutex::new(vec![]);
-/// Wakes the main loop of [`run`], which sleeps while there is no
-/// extension host to look after.
-static WAKE: Mutex<Option<Arc<RunLoopWake>>> = Mutex::new(None);
-/// An extension host published something, or one of its pages did.
-static CHANGED: AtomicBool = AtomicBool::new(false);
+/// The main loop of [`run`], which sleeps while there is no extension host to
+/// look after.
+static LOOP: Pump = Pump::new();
+
+/// Tells a sleeping loop of new work, from any thread.
+struct Pump {
+    /// Set while the loop runs.
+    wake: Mutex<Option<Arc<RunLoopWake>>>,
+    /// An extension host published something, or one of its pages did.
+    changed: AtomicBool,
+}
+impl Pump {
+    const fn new() -> Self {
+        Self {
+            wake: Mutex::new(None),
+            changed: AtomicBool::new(false),
+        }
+    }
+    fn set(&self, wake: Option<Arc<RunLoopWake>>) {
+        *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = wake;
+    }
+    fn running(&self) -> bool {
+        self.wake.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+    fn notify(&self) {
+        if let Some(wake) = self.wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            // Before the wake: the turn it starts sees it.
+            self.changed.store(true, Ordering::Release);
+            wake.wake();
+        }
+    }
+    fn take(&self) -> bool {
+        self.changed.swap(false, Ordering::AcqRel)
+    }
+}
+
 /// How often extension hosts are looked at while they have work, and for
 /// [`SETTLE`] after their last: nothing wakes the loop when a page has room
 /// again for the batches it refused.
@@ -40,7 +70,7 @@ const PANEL: u64 = 1;
 const EXPORT: &str = "export:";
 
 pub(crate) fn watch(host: &Arc<ExtensionHost>) {
-    if ACTIVE.load(Ordering::Acquire) {
+    if LOOP.running() {
         host.pages_shown_without_a_window();
         HOSTS.lock().unwrap().push(Arc::downgrade(host));
         // After the push: the turn this starts finds the host.
@@ -51,14 +81,7 @@ pub(crate) fn watch(host: &Arc<ExtensionHost>) {
 /// Starts a turn for an extension host's new work, from any thread. Does
 /// nothing in the app, whose windows look after their own hosts.
 pub(crate) fn host_changed() {
-    if !ACTIVE.load(Ordering::Acquire) {
-        return;
-    }
-    // Before the wake: the turn it starts sees it.
-    CHANGED.store(true, Ordering::Release);
-    if let Some(wake) = WAKE.lock().unwrap().as_ref() {
-        wake.wake();
-    }
+    LOOP.notify();
 }
 
 /// The longest wait before the next turn: `None` until woken.
@@ -326,17 +349,28 @@ impl Owner {
     }
 }
 
+/// AppKit and the font registry, started by the first font ask or extension
+/// host: a helper that only passes calls on to the app needs neither, and
+/// there is one per agent session, for hours.
+fn start_services(
+    mtm: MainThreadMarker,
+    broker: &pm_text::host::FontBroker,
+) -> Result<pm_text::host::FontService, String> {
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Prohibited);
+    app.finishLaunching();
+    let service = pm_text::host::FontService::new()?;
+    broker.set_generation(service.generation());
+    Ok(service)
+}
+
 pub(crate) fn run(
     work: impl FnOnce(RenderFonts) -> anyhow::Result<()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let mtm =
         MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("MCP services require main"))?;
-    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Prohibited);
-    app.finishLaunching();
-    let mut service = pm_text::host::FontService::new().map_err(anyhow::Error::msg)?;
+    let mut service = None;
     let broker = pm_text::host::FontBroker::new();
-    broker.set_generation(service.generation());
     let wake = Arc::new(RunLoopWake::for_this_thread()?);
     // Each ask is queued before its wake, so the turn it starts serves it.
     broker.set_wake({
@@ -344,8 +378,7 @@ pub(crate) fn run(
         Arc::new(move || wake.wake())
     });
     let fonts = RenderFonts::new(broker.clone());
-    *WAKE.lock().unwrap() = Some(wake.clone());
-    ACTIVE.store(true, Ordering::Release);
+    LOOP.set(Some(wake.clone()));
     let finished = Arc::new(AtomicBool::new(false));
     let worker = std::thread::spawn({
         // Dropped last, by a panic too: this thread then stops waiting.
@@ -360,10 +393,20 @@ pub(crate) fn run(
     let mut worked = Instant::now();
     while !finished.load(Ordering::Acquire) {
         objc2::rc::autoreleasepool(|_| {
-            pm_text::host::serve(&mut service, broker.take_asks());
+            let asks = broker.take_asks();
             owners.extend(HOSTS.lock().unwrap().drain(..).map(Owner::new));
+            if service.is_none() && !(asks.is_empty() && owners.is_empty()) {
+                match start_services(mtm, &broker) {
+                    Ok(started) => service = Some(started),
+                    Err(error) => eprintln!("MCP font service: {error}"),
+                }
+            }
+            // Without a service the asks are dropped, which answers them.
+            if let Some(service) = &mut service {
+                pm_text::host::serve(service, asks);
+            }
             // Taken before the look: work published during it starts another.
-            let changed = CHANGED.swap(false, Ordering::AcqRel);
+            let changed = LOOP.take();
             owners.retain_mut(Owner::tick);
             if changed || owners.iter().any(Owner::busy) {
                 worked = Instant::now();
@@ -377,8 +420,7 @@ pub(crate) fn run(
             wake.wait(next_turn(!owners.is_empty(), worked.elapsed()));
         });
     }
-    ACTIVE.store(false, Ordering::Release);
-    *WAKE.lock().unwrap() = None;
+    LOOP.set(None);
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("MCP worker panicked"))?
@@ -401,19 +443,23 @@ mod tests {
     fn a_hosts_work_ends_the_quiet_wait_at_once() {
         let (done, waited) = mpsc::channel();
         std::thread::spawn(move || {
+            // Its own, not the process's: other tests start extension hosts.
+            let pump = Arc::new(Pump::new());
+            pump.notify();
+            assert!(!pump.take(), "nothing runs yet");
             let wake = Arc::new(RunLoopWake::for_this_thread().unwrap());
-            *WAKE.lock().unwrap() = Some(wake.clone());
-            ACTIVE.store(true, Ordering::Release);
-            let work = std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(50));
-                host_changed();
+            pump.set(Some(wake.clone()));
+            let work = std::thread::spawn({
+                let pump = pump.clone();
+                move || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    pump.notify();
+                }
             });
             let started = Instant::now();
-            while !CHANGED.swap(false, Ordering::AcqRel) && started.elapsed().as_secs() < 5 {
+            while !pump.take() && started.elapsed().as_secs() < 5 {
                 wake.wait(Some(Duration::from_secs(5)));
             }
-            ACTIVE.store(false, Ordering::Release);
-            *WAKE.lock().unwrap() = None;
             work.join().unwrap();
             let _ = done.send(started.elapsed());
         });

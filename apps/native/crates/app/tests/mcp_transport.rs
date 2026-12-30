@@ -107,17 +107,27 @@ fn bundled_mcp_does_not_register_as_the_editor() {
         .replace("powermove-native", "Powermove");
     std::fs::write(contents.join("Info.plist"), plist).unwrap();
 
-    // Exercise the exact command already saved by external clients. AppKit
-    // has finished launching by the time the stdio server responds.
+    // Exercise the exact command already saved by external clients.
     let mut command = Command::new(editor);
     command.args(["--powermove-mcp", "--profile"]).arg(root.path().join("profile"));
     let mut client = Client::spawn(command);
     client.rpc("initialize", json!({}));
-    let info = Command::new("/usr/bin/lsappinfo")
-        .args(["info", &client.child.id().to_string()])
-        .output()
-        .unwrap();
-    let info = String::from_utf8(info.stdout).unwrap();
+    let pid = client.child.id().to_string();
+    let info = || {
+        let info = Command::new("/usr/bin/lsappinfo").args(["info", &pid]).output().unwrap();
+        String::from_utf8(info.stdout).unwrap()
+    };
+    // Nothing has needed AppKit yet, so it isn't an app at all.
+    let idle = info();
+    assert!(!idle.contains("pm-mcp") && !idle.contains(id), "{idle}");
+    // Text does: AppKit has finished launching once its first font is found.
+    client.tool("create_project", json!({"name":"Text"}));
+    client.tool("start_session", json!({"prompt":"Set text"}));
+    client.tool(
+        "apply_commands",
+        json!({"commands":[{"type":"add_layer","id":"t","layerType":"text","name":"t","content":{"text":"Hi"}}]}),
+    );
+    let info = info();
     assert!(info.contains("/Contents/Helpers/pm-mcp"), "{info}");
     assert!(!info.contains(id), "{info}");
     client.finish();

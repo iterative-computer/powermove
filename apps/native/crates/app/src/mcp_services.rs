@@ -510,6 +510,9 @@ impl AdaptiveSession {
         &self,
         launch: Option<PathBuf>,
     ) -> anyhow::Result<(HeadlessRuntime, pm_mcp::transport::LoopbackServer)> {
+        // Only a host transcribes: a helper of the running app never needs
+        // the speech models or the Keychain.
+        crate::transcription::install(&self.profile);
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
             journal_root: Some(self.profile.join("journals")),
             backup_root: Some(self.profile.join("backups")),

@@ -657,7 +657,6 @@ fn main() -> Result<()> {
             !migrating,
             "Open Powermove once to finish copying your library"
         );
-        transcription::install(&profile);
         return mcp_services::headless(profile, exports, launch, agent_run, false);
     }
     std::fs::create_dir_all(&profile)?;
