@@ -2372,7 +2372,7 @@ mod tests {
             asked.push(title.to_owned());
             false
         });
-        assert_eq!(asked, ["Allow Aero to push this project to everyone it’s shared with?"]);
+        assert_eq!(asked, ["Push this project to everyone it’s shared with?"]);
         let said = error.unwrap_err().message;
         assert!(said.contains("said no") && !said.contains("Ask the user"), "{said}");
     }

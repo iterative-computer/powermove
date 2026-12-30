@@ -111,21 +111,23 @@ pub(super) fn question(tool: &str, op: &str, args: &Value, staging: Option<&Path
         ("panel", "begin" | "build") => {
             let title = plain(&args["title"], 80);
             let title = if title.is_empty() { title } else { format!("**{title}**") };
-            join("Let Aero build a panel in your workspace?", &[title])
+            join("Let Aero build a panel for you?", &[title])
         }
         ("panel", "interact" | "pointer") => join(
             "Let Aero click and type in your panels?",
             &["Only inside Powermove. What it changes can be undone.".into()],
         ),
         ("panel", "set_layout") => {
-            let workspace = plain(&args["name"], 80);
-            let body = if workspace.is_empty() {
+            let layout = plain(&args["name"], 80);
+            let body = if layout.is_empty() {
                 String::new()
             } else {
-                format!("Adds a workspace called **{workspace}** and opens it. Your others stay.")
+                format!("Adds a layout called **{layout}** and opens it. Your others stay.")
             };
             join("Let Aero arrange your panels?", &[body])
         }
+        ("project", "push") => "Push this project to everyone it’s shared with?".into(),
+        ("project", "library") => "Sync your Library now?".into(),
         ("undo", "extension") => join(
             "Undo something Aero saved to Powermove?",
             &["It goes back to how it was before that change.".into()],
