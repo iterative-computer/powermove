@@ -1307,10 +1307,15 @@ pub fn stop_legacy_headless_lock_holder(profile: &Path, timeout: Duration) -> Re
     Ok(true)
 }
 
+/// How long a host that answers may take to finish the call it is working on
+/// before it lets go of the library. The app shows that it is opening.
+const HANDOFF_WAIT: Duration = Duration::from_secs(60);
+
 /// If a headless `--powermove-mcp` host currently owns this profile's MCP
 /// descriptor (`"role": "mcp-headless"`, or a legacy pre-role `--powermove-mcp`
 /// process), ask it to flush, release `store/library.lock`, and remove its
-/// descriptor so the GUI app can attach.
+/// descriptor so the GUI app can attach. A host that doesn't answer at all is
+/// given `timeout`; one that is busy with a call, [`HANDOFF_WAIT`].
 pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<HandoffOutcome> {
     let directory = profile.join("mcp");
     if !directory.try_exists()? {
@@ -1419,6 +1424,7 @@ pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<Han
     if connect_reply["result"]["connected"] != true {
         return Err(Error::invalid("MCP host rejected handoff connection"));
     }
+    stream.set_read_timeout(Some(timeout.max(HANDOFF_WAIT)))?;
     write_json(&mut stream, &json!({"id":1,"method":"handoff"}))?;
     match line(&mut reader)? {
         Some(bytes) => {
@@ -1523,7 +1529,7 @@ impl HostLoss {
         }
         self.0 = false;
         Err(Error::conflict(
-            "This call was not sent and changed nothing: the Powermove that had your project open has closed or handed over since. Open your project again (list_projects, then open_project) and check it before you continue.",
+            "This call was not sent and changed nothing: the Powermove you were connected to has closed or handed over since. Open your project again (list_projects, then open_project) and check it before you continue.",
         ))
     }
     /// Call with the answer to `name`: a project that opened is the client's

@@ -725,3 +725,25 @@ fn legacy_headless_descriptor_without_role_is_stopped_but_non_mcp_process_is_unt
     let _ = gui_like.kill();
     let _ = gui_like.wait();
 }
+
+/// The app waits for a helper that is finishing a call, longer than for one
+/// that doesn't answer at all.
+#[test]
+fn a_busy_headless_host_is_waited_for() {
+    use pm_mcp::transport::{HandoffHandler, HandoffOutcome, request_headless_handoff};
+    use std::time::Duration;
+
+    struct Finishing;
+    impl HandoffHandler for Finishing {
+        fn release(&self) -> Result<()> {
+            std::thread::sleep(Duration::from_millis(1500));
+            Ok(())
+        }
+    }
+    let profile = Profile::new();
+    let _host = LoopbackServer::start_headless_with(&profile.0, || Connection, Finishing).unwrap();
+    assert_eq!(
+        request_headless_handoff(&profile.0, Duration::from_millis(500)).unwrap(),
+        HandoffOutcome::HandedOff
+    );
+}
