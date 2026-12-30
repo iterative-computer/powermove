@@ -871,6 +871,19 @@ fn a_later_launch_that_fails_to_attach_gets_a_window() {
     let mut flow = Flow::new(plan);
     assert_eq!(flow.start(), vec![Effect::Enter(None)]);
     assert!(!flow.visible());
+    // An agent at work in the library is the one wait that shows.
+    flow.waiting_for_agent();
+    assert!(flow.visible());
+    titled(&flow.frame(), "Opening Powermove");
+    assert_eq!(flow.action("quit"), vec![Effect::Quit]);
+    flow.enter_failed("locked".into());
+    titled(&flow.frame(), "Your library couldn’t open");
+    assert_eq!(flow.action("try_again"), vec![Effect::Enter(None)]);
+    flow.entered();
+    flow.waiting_for_agent();
+    assert!(!flow.visible(), "a late word never reopens the window");
+    let mut flow = Flow::new(flow.plan.clone());
+    flow.start();
     flow.enter_failed("locked".into());
     assert!(flow.visible());
     assert_eq!(flow.action("quit"), vec![Effect::Quit]);

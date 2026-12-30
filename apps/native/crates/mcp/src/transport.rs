@@ -1308,7 +1308,7 @@ pub fn stop_legacy_headless_lock_holder(profile: &Path, timeout: Duration) -> Re
 }
 
 /// How long a host that answers may take to finish the call it is working on
-/// before it lets go of the library. The app shows that it is opening.
+/// before it lets go of the library. The app says meanwhile that it waits for an agent.
 const HANDOFF_WAIT: Duration = Duration::from_secs(60);
 
 /// If a headless `--powermove-mcp` host currently owns this profile's MCP
