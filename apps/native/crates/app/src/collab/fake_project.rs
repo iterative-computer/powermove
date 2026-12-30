@@ -42,8 +42,8 @@ pub fn project() -> Option<Arc<Made>> {
 }
 
 /// The states with a question, and what each asks.
-const ASKS: [&str; 16] = [
-    "from-here", "from-here-many", "secrets", "old-secrets", "old-files", "no-small-copy", "stays-here", "takes-out", "merge-takes-out", "undone", "joins", "keep-together", "exists", "guests-read",
+const ASKS: [&str; 17] = [
+    "from-here", "from-here-many", "secrets", "old-secrets", "old-files", "no-small-copy", "stays-here", "lacks", "takes-out", "merge-takes-out", "undone", "joins", "keep-together", "exists", "guests-read",
     "guest-change", "conflicts",
 ];
 
@@ -164,6 +164,7 @@ fn question(state: &str) -> Option<Question> {
         ]),
         "no-small-copy" => Question::NoSmallCopy(vec![file(3, "Scan 0142.dpx", 212_000_000)]),
         "stays-here" => Question::StaysHere(vec!["Rig on “Camera 2”".into()]),
+        "lacks" => Question::Lacks(vec!["deep-glow".into(), "progressive-blur".into()]),
         "takes-out" => Question::TakesOut(TakenOut {
             restore: "1".into(),
             names: vec!["Lower Third".into(), "Title".into()],

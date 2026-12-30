@@ -270,6 +270,22 @@ fn sample_entry(id: &str, name: &str, version: &str, bytes: usize) -> Entry {
     }
 }
 
+/// A push says which extensions a project uses that this Mac hasn't got: what
+/// the app draws by itself is none of them.
+#[test]
+fn what_the_app_draws_itself_is_never_missing() {
+    let project = json!({"id": "film", "compId": "root", "comps": {}, "layers": [
+        {"id": "a", "type": "solid", "fx": [{"type": "blur"}, {"type": "shadow"}, {"type": "gradient"}, {"type": "deep-glow.effect"}]},
+        {"id": "b", "type": "extension", "d": {"definition": "powermove.3d.camera"}},
+        {"id": "c", "type": "solid", "fx": [{"type": "progressive-blur"}]},
+    ]});
+    let profile = tempfile::tempdir().unwrap();
+    let inventory = Inventory { profile: profile.path().into(), project: "film".into(), ..Inventory::default() };
+    let held = pm_ext_history::History::new(profile.path()).lock().unwrap();
+    let document = pm_model::Document::new(Some(pm_model::json::parse(&project.to_string()).unwrap()), 1);
+    let lock = inventory.lock_under(&held, document.root(), &serde_json::Value::Null).unwrap();
+    assert_eq!(lock.missing, ["deep-glow", "progressive-blur"]);
+}
 #[test]
 fn project_extensions_leave_builtin_3d_out_of_portable_exports() {
     let items = pm_protocol::definitions::BUILTIN_3D_IDS

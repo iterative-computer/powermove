@@ -497,6 +497,11 @@ impl Shared<'_> {
             push.answers.reply(Question::StaysHere(unknown.clone()))?;
             self.tell(unknown)?;
         }
+        let lacks = self.lacks(uses, lock)?;
+        if !lacks.is_empty() {
+            push.answers.reply(Question::Lacks(lacks.clone()))?;
+            self.tell_lacks(lacks)?;
+        }
         let out = self.history.taken_out(&open.project)?;
         if let Some(out) = out.filter(|out| !told.contains(&out.restore)) {
             let restore = out.restore.clone();
@@ -666,6 +671,22 @@ impl Shared<'_> {
             sidecar.other.insert("onDrive".into(), serde_json::json!(kept));
         })?;
         Ok(())
+    }
+    /// Extensions the project uses that aren't on this Mac and that nobody
+    /// sent: `lock`, the list it has now, names none that provides them. Those
+    /// the person was told of aren't among them.
+    pub(super) fn lacks(&self, uses: &Uses, lock: &Lock) -> Result<Vec<String>> {
+        let told = self.sidecar_list("lacks")?;
+        let of = |definition: &str, id: &str| definition.split('.').next() == Some(id);
+        let sent = |id: &str| {
+            let mut entries = lock.entries.values();
+            entries.any(|entry| entry.id.as_str() == id || entry.provides.iter().any(|x| of(x, id)))
+        };
+        let lacks: BTreeSet<_> = uses.missing.iter().filter(|id| !told.contains(*id) && !sent(id)).cloned().collect();
+        Ok(lacks.into_iter().collect())
+    }
+    pub(super) fn tell_lacks(&self, extensions: Vec<String>) -> Result<()> {
+        self.add_to_sidecar("lacks", extensions)
     }
     /// The fields the person was told stay on this Mac.
     pub(super) fn told(&self) -> Result<BTreeSet<String>> {

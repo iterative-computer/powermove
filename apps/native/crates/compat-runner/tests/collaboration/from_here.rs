@@ -366,3 +366,36 @@ fn a_shared_project_never_takes_the_place_of_ones_own_file() {
     copy.here.shared(By::Person, |shared| shared.receive(&project, pull)).unwrap();
     same(&one, &copy);
 }
+
+/// Sam shares a project before the extension it draws with is on Sam's Mac.
+/// Both hear of it, once, and it goes along as soon as Sam has it.
+#[test]
+fn an_extension_the_sharers_mac_doesnt_have_is_said_to_both() {
+    let world = World::start();
+    let (sam, ada) = (MacAt::new(&world, &world.person("Sam", Some("aero"))), MacAt::new(&world, &world.person("Ada", None)));
+    let one = sam.open(&sam.file("film.pmv", &project("film", &[layer("a", Some("glow.look"))])));
+    let workspace = Some(&sam.1.workspace);
+    let Pushed::Ask(asked) = one.try_push(&Answers::default(), workspace) else { panic!("sent") };
+    assert!(matches!(&asked.question, Question::Lacks(lacks) if *lacks == ["glow"]), "{asked:?}");
+    one.push_as(workspace, |question| matches!(question, Question::Lacks(_)).then_some(Reply::Yes));
+    one.edit(|project| project["name"] = json!("film two"));
+    one.push();
+
+    one.share_with(&sam, &ada);
+    let shared = ada.cloud().shared_projects().unwrap().remove(0).project;
+    let file = receive(&ada.cloud(), &ada.profile(), &shared, &ada.0.path().join("Projects")).unwrap().0;
+    let two = ada.open(&file);
+    let pull = Pull { answers: &Answers::default() };
+    let Pulled::Done(arrived) = two.here.shared(By::Person, |x| x.receive(&shared, pull)).unwrap() else { panic!("not here") };
+    let names = |arrived: &Arrived| arrived.missing.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+    assert_eq!(names(&arrived), ["glow"]);
+    one.edit(|project| project["name"] = json!("film three"));
+    one.push();
+    assert!(names(&two.pull()).is_empty());
+
+    sam.extension("glow", &[("index.js", "// glow")]);
+    assert_eq!(one.state().going.iter().map(|goes| goes.id.as_str()).collect::<Vec<_>>(), ["glow"]);
+    one.push_as(None, |question| matches!(question, Question::Joins { .. } | Question::GuestsRead(_)).then_some(Reply::Yes));
+    assert!(names(&two.pull()).is_empty());
+    assert_eq!(two.extension("glow", "index.js"), "// glow");
+}

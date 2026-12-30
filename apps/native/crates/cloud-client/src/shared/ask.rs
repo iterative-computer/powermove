@@ -94,6 +94,10 @@ pub enum Question {
     /// Data this version of the app doesn't know and won't send: the others
     /// won't have it. [`Reply::Yes`].
     StaysHere(Vec<String>),
+    /// Extensions the project uses that aren't on this Mac and that nobody
+    /// sent: it goes without them, and draws without them everywhere.
+    /// [`Reply::Yes`].
+    Lacks(Vec<String>),
     /// The person brought back an earlier version, and this work of others
     /// isn't in it: they lose it too. [`Reply::Yes`].
     TakesOut(TakenOut),
@@ -215,6 +219,7 @@ impl Question {
             Self::OldFiles(files) => json!({ "kind": "oldFiles", "files": files }),
             Self::NoSmallCopy(files) => json!({ "kind": "noSmallCopy", "files": files }),
             Self::StaysHere(fields) => json!({ "kind": "staysHere", "fields": fields }),
+            Self::Lacks(extensions) => json!({ "kind": "extensionsNotOnThisMac", "extensions": extensions }),
             Self::TakesOut(out) => {
                 json!({ "kind": "takesOut", "restore": out.restore, "names": out.names, "others": out.others, "by": out.by })
             }

@@ -105,6 +105,16 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
             words.yes = Some(("Push the Rest", Some(Say::Reply(Reply::Yes))));
             words
         }
+        Question::Lacks(extensions) => {
+            let rows = extensions.iter().map(|id| Row::new(called(id), "", "")).collect();
+            let mut words = Words::new(
+                "Some Extensions Aren’t on This Mac",
+                "This project uses them, but this Mac can’t send what it doesn’t have, so nobody else will see what they draw. Add them here and push again to send them.",
+            )
+            .rows("", rows);
+            words.yes = Some(("Push Without Them", Some(Say::Reply(Reply::Yes))));
+            words
+        }
         Question::TakesOut(out) => takes_out(
             out,
             "The version you brought back is from before this. Pushing takes it out for everyone. Undo the restore to keep it.",

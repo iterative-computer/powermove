@@ -9,7 +9,7 @@ use super::{
     lines::author,
     lock::{EXTENSIONS, FONTS, FromStore, Lock, canonical},
     media::{self, Kind, Named, Places, named},
-    small,
+    lock_value, small,
     together::{Links, SHELF},
 };
 use crate::{
@@ -336,7 +336,7 @@ impl Shared<'_> {
                 locked.entries.insert(id, entry);
             }
         }
-        let (plans, missing) =
+        let (plans, mut missing) =
             self.plan(&link, &refs, &uses, &links, &before, &mut locked, pull.answers, &mut conflicts)?;
 
         let merges = from.is_some() && base != Some(cloud) && base != from;
@@ -414,6 +414,13 @@ impl Shared<'_> {
         stage.ready(to, there.then_some(cloud), &label, brought, writes)?;
         if self.finish(pull.answers)?.is_none() {
             return Ok(Round::Again);
+        }
+        // What nobody sent, as far as this window can say, and once.
+        let now = lock_value(self.history.file(to, EXTENSIONS)?.as_deref());
+        if let Ok(uses) = self.mac.uses(&now) {
+            let lacks = self.lacks(&uses, &locked)?;
+            missing.extend(lacks.iter().filter_map(ExtensionId::new));
+            self.tell_lacks(lacks)?;
         }
         Ok(Round::Done(Pulled::Done(Arrived {
             label,
