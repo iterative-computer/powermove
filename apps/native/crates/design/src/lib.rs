@@ -755,9 +755,6 @@ pub struct Tokens {
     /// choice, not a token: never serialized or themed.
     #[serde(skip)]
     pub even_side_panels: bool,
-    /// The compact editor ruler places the work area above its time ticks.
-    #[serde(skip)]
-    compact_ruler: bool,
     #[serde(skip)]
     aqua: bool,
     /// The theme's control recipes, resolved for these tokens' scope
@@ -1006,10 +1003,6 @@ macro_rules! patchable {
     }};
 }
 impl Tokens {
-    pub fn compact_timeline_ruler(&self) -> bool {
-        self.compact_ruler && self.metrics.ruler >= 28.
-    }
-
     /// The ground around the composition in the viewer: the panel tint over
     /// the window ground, as the viewer's own header bar shows it, so the
     /// canvas sits inside its panel instead of in a darker hole.
@@ -1106,7 +1099,6 @@ impl Tokens {
             t.translucency.ground = c.window;
         }
         t.aqua = true;
-        t.compact_ruler = true;
         t.typography.semibold_weight = 600.;
         t.typography.timecode = 12.;
         let m = &mut t.metrics;
@@ -1119,10 +1111,11 @@ impl Tokens {
         m.comp_tab_leading = 9.;
         m.comp_tab_trailing = 9.;
         m.comp_tab_gap = t.space.sm;
-        m.layer_column = 468.;
+        m.layer_column = 380.;
         m.track_row = 28.;
         m.property_row = m.track_row;
-        m.ruler = 28.;
+        // The ruler's band is a header like every other panel's.
+        m.ruler = m.header;
         m.media_row_thumb_width = 40.;
         m.media_row_thumb_height = m.field;
         t.enforce_accessibility();
@@ -1148,13 +1141,6 @@ impl Tokens {
     /// The editor's own materials. Increase Contrast draws the plain ones.
     pub fn aqua(&self) -> bool {
         self.aqua && !self.accessibility.increase_contrast
-    }
-
-    /// The pill behind the showing tab of a panel stack, as alpha of
-    /// [`tab::ink`]. The editor names its panels in plain text: the showing one
-    /// is told by its ink and weight.
-    pub fn panel_tab_fill(&self) -> f32 {
-        if self.aqua() { 0. } else { tab::FILL }
     }
 
     pub fn new(scheme: Scheme, accessibility: Accessibility) -> Self {
@@ -1480,7 +1466,6 @@ impl Tokens {
             },
             viewer_patched: false,
             even_side_panels: false,
-            compact_ruler: false,
             aqua: false,
         };
         tokens.enforce_accessibility();
@@ -1552,7 +1537,7 @@ impl Tokens {
     /// Resolves friendly clip-colour aliases to their canonical patchable token name.
     pub fn canonical_token_name(name: &str) -> &str {
         match name {
-            "colors.clip_video" | "colors.clipVideo" => "colors.labels.violet",
+            "colors.clip_video" | "colors.clipVideo" => "colors.labels.teal",
             "colors.clip_audio" | "colors.clipAudio" => "colors.labels.green",
             "colors.clip" | "colors.clip_text" | "colors.clipText" | "colors.clip_title" => "colors.labels.blue",
             other => other,
@@ -1562,7 +1547,7 @@ impl Tokens {
     pub fn resolve_token_targets(name: &str) -> &'static [&'static str] {
         match name {
             "colors.clip" => &["colors.labels.blue", "colors.labels.gray"],
-            "colors.clip_video" | "colors.clipVideo" => &["colors.labels.violet"],
+            "colors.clip_video" | "colors.clipVideo" => &["colors.labels.teal"],
             "colors.clip_audio" | "colors.clipAudio" => &["colors.labels.green"],
             "colors.clip_text" | "colors.clipText" | "colors.clip_title" => {
                 &["colors.labels.blue"]
@@ -1723,7 +1708,7 @@ pub mod tab {
     pub const GAP: f32 = 4.;
     /// Docked panels share the same tab treatment, with tighter spacing
     /// and a metrics.hit tall pill to fit short panel titles side by side.
-    pub const PANEL_PAD: f32 = 7.;
+    pub const PANEL_PAD: f32 = 10.;
     pub const PANEL_GAP: f32 = 2.;
     /// The pill's alpha of [`ink`]: the showing tab, and the one under the
     /// pointer at the end of its wash.

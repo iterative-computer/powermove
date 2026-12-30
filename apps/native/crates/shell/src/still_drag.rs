@@ -239,7 +239,7 @@ impl PanelDrag {
             width: face.width(),
             size: face.size,
             radius: t.radius.nested(t.metrics.panel_radius, (t.metrics.header - t.metrics.hit) / 2.),
-            ground: pm_design::color::mix(strip.ground, tab::ink(t.scheme), t.panel_tab_fill()),
+            ground: pm_design::color::mix(strip.ground, tab::ink(t.scheme), tab::FILL),
             ink: t.colors.text,
         })
     }
@@ -532,7 +532,7 @@ impl Editor {
                         .h(px(m.hit))
                         .rounded(px(radius))
                         .when(active == Some(face.id.as_str()), |d| {
-                            d.bg(tint(tab::ink(t.scheme), t.panel_tab_fill()))
+                            d.bg(tint(tab::ink(t.scheme), tab::FILL))
                         })
                         .child(face.inside(width, t, w)),
                 );

@@ -6125,9 +6125,7 @@ impl Controller {
         if tl.show_graph_toggle == Some(false) {
             hide(&mut out, "timeline:graph-options");
         }
-        // Layers or Tracks is chosen in Timeline Options; an interface that
-        // wants the switch in the header too asks for it.
-        if tl.show_mode_switch != Some(true) {
+        if tl.show_mode_switch == Some(false) {
             hide(&mut out, "timeline:mode");
         }
         if tl.show_comp_tabs == Some(false) {
@@ -7810,7 +7808,6 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
             .filter(|v| v.is_finite())
             .map(|v| if round { v.round() } else { v }.clamp(low, high))
     };
-    let own_ruler = t.metrics.ruler;
     let m = &mut t.metrics;
     for (target, value) in [
         (&mut m.track_row, field("rowHeight", 22., 48., true)),
@@ -7857,15 +7854,8 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
         std::mem::swap(&mut t.colors.panel, &mut t.colors.panel_secondary);
     }
     // Column headers share the ruler's band (the outline's 20-point strip):
-    // the ruler grows by that so the rows stay level with their names. In the
-    // editor's look a height saved for the taller ruler before it holds the
-    // strip already.
-    let band = column_header_band(&chrome);
-    if t.compact_timeline_ruler() {
-        t.metrics.ruler = t.metrics.ruler.max(own_ruler + band);
-    } else {
-        t.metrics.ruler += band;
-    }
+    // the ruler grows by that so the rows stay level with their names.
+    t.metrics.ruler += column_header_band(&chrome);
     t
 }
 

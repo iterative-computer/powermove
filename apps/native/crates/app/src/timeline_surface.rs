@@ -3503,12 +3503,8 @@ impl TimelineSurface {
             }
         }
     }
-    /// Leave the time labels and ticks available for scrubbing below the
-    /// compact work-area brackets. The closer handle wins.
+    /// The work area's handle under the pointer; the closer one wins.
     fn work_handle_at(&self, x: f64, y: f64) -> Option<Spec> {
-        if self.tokens.compact_timeline_ruler() && y > WORK_BAR_STRIP {
-            return None;
-        }
         let frame = self.frame.as_ref()?;
         if y < 0. || y >= self.tokens.metrics.ruler as f64 || x < self.view.layer_column {
             return None;
@@ -8763,9 +8759,9 @@ impl Render for TimelineSurface {
                                                 o.text.as_deref().unwrap_or_default(),
                                                 o.font_size,
                                             );
-                                            // Where the label stands: beside its
-                                            // tick, kept clear of its `minX`.
-                                            let left = o.bounds.x
+                                            // Where the label stands: over its
+                                            // dot, kept clear of its `minX`.
+                                            let left = (o.bounds.x + (o.bounds.width - width) / 2.)
                                                 .max(o.detail["minX"].as_f64().unwrap_or(f64::MIN));
                                             left < p.bounds.x + p.bounds.width + 2. && left + width > p.bounds.x - 2.
                                         })
@@ -11549,9 +11545,10 @@ fn paint_with_controls(
             } else if op.detail["align"] == "right" {
                 b.x + b.width - f32::from(line.width) as f64
             } else {
-                // The ruler's labels keep clear of `minX`.
-                b.x.max(op.detail["minX"].as_f64().unwrap_or(f64::MIN))
-            };
+                b.x
+            }
+            // The ruler's labels keep clear of `minX`.
+            .max(op.detail["minX"].as_f64().unwrap_or(f64::MIN));
             let origin = at(x, y.max(b.y));
             match cut {
                 // Nothing past the room: the fade has ended there.

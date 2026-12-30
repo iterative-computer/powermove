@@ -138,15 +138,18 @@ pub enum Label {
     Gray,
 }
 impl Label {
-    /// The outline badge and strip share a hue, including Studio 3D roles.
+    /// A layer's hue says what it is made of; its badge and strip share it.
     pub fn for_kind(kind: &str) -> Self {
         match kind {
-            "null" | "camera" | "light" | "camera3d" | "light3d" => Self::Red,
-            "video" | "sequence" | "precomp" | "group" | "shape" | "solid" | "adjustment"
-            | "effect" | "shader" | "extension" | "model3d" => Self::Violet,
-            "image" => Self::Orange,
+            "text" | "captions" => Self::Blue,
+            "video" | "sequence" => Self::Teal,
+            "image" => Self::Yellow,
             "audio" => Self::Green,
-            _ => Self::Blue,
+            // What holds other layers, and what is made here rather than filmed.
+            "precomp" | "group" => Self::Violet,
+            "shape" | "solid" | "effect" | "shader" | "extension" | "model3d" => Self::Orange,
+            // No picture of their own: nulls, cameras, lights, adjustments.
+            _ => Self::Gray,
         }
     }
     pub fn for_layer(kind: &str, definition: Option<&str>) -> Self {
@@ -2492,7 +2495,7 @@ impl Scene {
         let step = if frames {
             (apart / (v.pps / self.fps)).ceil() / self.fps
         } else {
-            [1., 5., 10., 15., 30., 60., 120., 300., 600., 1800., 3600.]
+            [1., 2., 5., 10., 15., 30., 60., 120., 300., 600., 1800., 3600.]
                 .into_iter()
                 .find(|s| s * v.pps >= apart)
                 .unwrap_or(3600.)
@@ -2502,12 +2505,6 @@ impl Scene {
     fn ruler(&self, v: Viewport, t: &Tokens, ops: &mut Vec<Op>, seen: Seen) {
         let (m, c) = (t.metrics, &t.colors);
         let h = m.ruler as f64;
-        let compact = t.compact_timeline_ruler();
-        if compact {
-            let bg = Rect::new(v.layer_column, 0., (v.width - v.layer_column).max(0.), h);
-            let band = if t.carbon() { 0x292625 } else if t.aqua() { c.panel } else { c.panel_secondary };
-            ops.push(Op::new("time-band", "rect", bg, band));
-        }
         // The ruler and the band over the layer column are one piece: its
         // foot is one hairline across the panel.
         let (edge, edge_alpha) = t.line();
@@ -2526,7 +2523,7 @@ impl Scene {
             && let Some(r) = span(v.x(self.work_area.0), v.x(self.work_area.1), 0., h, v)
         {
             let mut o = Op::new("work-area", "rect", r, c.text);
-            o.opacity = if compact { 0. } else { WORK_AREA_WASH };
+            o.opacity = WORK_AREA_WASH;
             ops.push(o);
         }
         // Its two handles always stand at its edges, as v1's brackets: a
@@ -2547,8 +2544,8 @@ impl Scene {
             o.detail = json!({"outerEdge":edge});
             ops.push(o);
             // Inward: right of the in point, left of the out point.
-            let top = if compact { 1. } else { h / 2. };
-            let foot = if compact { 7. } else { h - m.border as f64 };
+            let top = h / 2.;
+            let foot = h - m.border as f64;
             let stem = Rect::new(
                 if edge == "in" { x } else { x - WORK_AREA_BAR },
                 top,
@@ -2572,8 +2569,6 @@ impl Scene {
         // tracks; no tick marks. Increase Contrast makes the dot solid.
         let major = if t.accessibility.increase_contrast {
             (c.secondary, 1.)
-        } else if t.aqua() {
-            (if t.carbon() { 0x94949d } else { 0x535353 }, 1.)
         } else {
             (c.text, t.translucency.tick_major as f64)
         };
@@ -2587,21 +2582,13 @@ impl Scene {
             while i as f64 * minor <= right && ops.len() < 10_000 {
                 if !i.is_multiple_of(every) {
                     let x = v.x(i as f64 * minor);
-                    // Halfway between two labels a mark stands taller.
-                    let half = every.is_multiple_of(2) && i.is_multiple_of(every / 2);
-                    let tall = match (compact, half) {
-                        (true, true) => 8.,
-                        (true, false) => 4.,
-                        (false, true) => h * 0.3,
-                        (false, false) => h * 0.18,
-                    };
                     let mut o = Op::new(
                         format!("minor:{i}"),
-                        "rect",
-                        Rect::new(x, h - tall, 1., tall),
+                        "circle",
+                        Rect::new(x - 1., h - 8.5, 2., 2.),
                         major.0,
                     );
-                    o.opacity = major.1 * if t.aqua() { 0.8 } else { MINOR_TICK };
+                    o.opacity = major.1 * MINOR_DOT;
                     ops.push(o);
                 }
                 i += 1;
@@ -2613,8 +2600,8 @@ impl Scene {
             let x = v.x(time);
             let mut o = Op::new(
                 format!("major:{i}"),
-                "rect",
-                if compact { Rect::new(x, h - 12., 1., 12.) } else { Rect::new(x, h / 2., 1., h / 2.) },
+                "circle",
+                Rect::new(x - 1.5, h - 9., 3., 3.),
                 major.0,
             );
             o.opacity = major.1;
@@ -2628,20 +2615,16 @@ impl Scene {
                     c.text,
                 );
                 o.opacity = t.translucency.grid as f64;
-                if t.aqua() {
-                    o.color = if t.carbon() { 0x302e2d } else { 0xd0cdcb };
-                    o.opacity = 1.;
-                }
                 ops.push(o);
             }
-            // The label stands beside its tick, clear of a playhead on it; one
-            // that would cross the layer column slides right.
+            // The label centres over its dot, so the numbers read as a
+            // scale; one that would cross the layer column slides right.
             let width = label_step * v.pps;
             let mut o = Op::new(
                 format!("time:{i}"),
                 "text",
-                Rect::new(x + 8., 2., (width - 12.).max(0.), t.typography.minimum as f64),
-                if compact { c.secondary } else { c.muted },
+                Rect::new(x - width / 2., h - 26., width, t.typography.minimum as f64),
+                c.muted,
             );
             let seconds = time.floor() as u64;
             o.text = Some(if self.timecode {
@@ -2657,15 +2640,8 @@ impl Scene {
                 format!("{}:{:02}", seconds / 60, seconds % 60)
             });
             o.font_size = t.typography.minimum as f64;
-            o.detail = json!({"tabular":true,"minX":seen.left + m.gap as f64});
-            if compact && t.aqua() {
-                // Beside its mark, in the ruler's fixed-width figures.
-                o.bounds.x = x + 5.;
-                o.bounds.width = (width - 8.).max(0.);
-                // A taller ruler keeps the time by its mark, at the foot.
-                o.bounds.y = (h - 23.).max(2.);
-                o.detail = json!({"tabular":true,"mono":true});
-            }
+            o.detail =
+                json!({"tabular":true,"align":"center","minX":seen.left + m.gap as f64 + 4.});
             ops.push(o);
             let Some(next) = i.checked_add(1) else {
                 break;
@@ -2742,7 +2718,7 @@ const WORK_AREA_BAR: f64 = 2.;
 const WORK_HANDLE: f64 = 6.;
 const WORK_AREA_WING: f64 = 3.;
 /// A minor tick's ink against a label's tick, and the least room between two.
-const MINOR_TICK: f64 = 0.55;
+const MINOR_DOT: f64 = 0.55;
 const MINOR_ROOM: f64 = 7.;
 /// Seconds between the ruler's minor ticks: the finest whole division of the
 /// label step that leaves `MINOR_ROOM` between ticks; none when even halves
@@ -2754,6 +2730,7 @@ fn minor_step(label_step: f64, pps: f64, fps: f64, frames: bool) -> Option<f64> 
     }
     let divisions: &[f64] = match label_step as u64 {
         1 => &[10., 5., 2.],
+        2 => &[4., 2.],
         5 => &[5.],
         10 => &[10., 5., 2.],
         15 => &[3.],

@@ -6329,19 +6329,12 @@ impl Editor {
                 },
                 FontWeight,
             );
-            // The editor's active tab is named as a lone panel's heading is.
-            let active_weight = if t.aqua() && tab_style.font_weight.is_none() {
-                FontWeight(t.typography.semibold_weight)
-            } else {
-                label_weight
-            };
             let faces: Vec<TabFace> = tabs
                 .iter()
                 .enumerate()
                 .map(|(ti, tab)| {
                     let title = tab_title(tab);
                     let (icon, badge) = tab_decoration(tab);
-                    let label_weight = if ti == active { active_weight } else { label_weight };
                     let icon_width = icon.map_or(0., |_| m.symbol_inline + t.space.xs);
                     let badge_width = badge.map_or(0., |text| {
                         measure_tab_text(text, t.typography.minimum, label_weight, w)
@@ -6713,11 +6706,10 @@ impl Editor {
                     let title = tab_title(tab);
                     // Under the pointer a fainter pill than the showing tab's,
                     // so only one tab ever reads as selected.
-                    // The editor's names have no pill: they light up instead.
-                    let fill = if !multi || t.aqua() {
+                    let fill = if !multi {
                         0.
                     } else if selected {
-                        t.panel_tab_fill()
+                        pm_design::tab::FILL
                     } else {
                         pm_design::tab::FILL_HOVER * hovered
                     };

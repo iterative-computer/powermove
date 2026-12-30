@@ -723,10 +723,10 @@ impl Prepared {
                         if meta["recipe"] == "kind-badge" {
                             if table.tokens.aqua() {
                                 let (ground, ink) =
-                                    kind_badge(meta["kind"].as_str().unwrap_or(""), table.tokens.carbon());
+                                    kind_badge(meta["kind"].as_str().unwrap_or(""), &table.tokens);
                                 if fill.is_none() { view.style = view.style.bg(rgb(ground)); }
                                 view.style = view.style.text_color(rgb(ink)).shadow(vec![BoxShadow {
-                                    color: rgba(0xffffff26).into(), offset: point(px(0.), px(1.)),
+                                    color: rgba(if table.tokens.carbon() { 0xffffff26 } else { 0xffffff99 }).into(), offset: point(px(0.), px(1.)),
                                     blur_radius: px(0.), spread_radius: px(0.), inset: true,
                                 }]);
                             }
@@ -1393,18 +1393,16 @@ fn control_material(
     sheet
 }
 
-/// A layer's badge by what it is: its ground and its mark.
-fn kind_badge(kind: &str, carbon: bool) -> (u32, u32) {
-    use pm_panel_timeline::render::Label;
-    let (ground, ink) = match Label::for_kind(kind) {
-        Label::Red => (0x583534, 0xec9c96),
-        Label::Violet if matches!(kind, "video" | "sequence" | "precomp" | "group") => (0x48385c, 0xccb6f4),
-        Label::Violet => (0x4c3864, 0xcab2ec),
-        Label::Orange => (0x543c24, if carbon { 0xe0b088 } else { 0xdbb890 }),
-        Label::Green => (0x184840, if carbon { 0x7acebb } else { 0x87c9bd }),
-        _ => (0x324566, 0xd7e8ff),
+/// A kind badge's ground and ink: its strip's own tint, with the name's dark
+/// shade on the light panel and a pale tint of the hue on the dark one.
+fn kind_badge(kind: &str, t: &Tokens) -> (u32, u32) {
+    let fill = pm_panel_timeline::render::Label::for_kind(kind).color(t);
+    let ink = if t.scheme == pm_design::Scheme::Dark {
+        pm_design::color::mix(fill, 0xffffff, 0.62)
+    } else {
+        t.strip(fill, pm_design::StripState::Rest).foreground
     };
-    (if carbon { 0x393736 } else { ground }, ink)
+    (fill, ink)
 }
 
 /// A row's switch that is off: fx, motion blur, 3D, solo, shy.
