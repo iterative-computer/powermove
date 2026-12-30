@@ -632,6 +632,13 @@ impl AdaptiveSession {
         self.hosted = matches!(*mode, HeadlessMode::Headless(_));
         // The app works on; only this client of it ends with a signal.
         let _proxied = (!self.hosted).then(crate::headless_input::proxied_call);
+        // Its own work stops when the client goes, as the app's would.
+        let _hosted = match &*mode {
+            HeadlessMode::Headless(runtime) => Some(crate::headless_input::hosted_call(
+                pm_mcp::transport::ToolConnection::lost_flag(&runtime.connection),
+            )),
+            _ => None,
+        };
         let answer = call(&mut mode, args);
         self.loss.settle(settles, &answer);
         answer

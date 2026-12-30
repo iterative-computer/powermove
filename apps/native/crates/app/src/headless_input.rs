@@ -81,6 +81,56 @@ pub fn route_signals() {
             }
         });
 }
+/// The client is gone: it closed this process's input and no longer reads its
+/// output. Input that merely ended may be a batch whose answers are awaited.
+struct Client {
+    gone: bool,
+    /// Set for the call that is running, which halts and rolls back.
+    running: Option<std::sync::Arc<AtomicBool>>,
+}
+static CLIENT: std::sync::Mutex<Client> = std::sync::Mutex::new(Client {
+    gone: false,
+    running: None,
+});
+/// Held while this process works on a call itself.
+pub struct HostedCall(());
+pub fn hosted_call(lost: Option<std::sync::Arc<AtomicBool>>) -> HostedCall {
+    let mut client = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lost) = lost.as_ref().filter(|_| client.gone) {
+        lost.store(true, Ordering::Release);
+    }
+    client.running = lost;
+    HostedCall(())
+}
+impl Drop for HostedCall {
+    fn drop(&mut self) {
+        CLIENT.lock().unwrap_or_else(|e| e.into_inner()).running = None;
+    }
+}
+/// Whether nobody reads what is written to `fd`, a pipe or a socket.
+fn unread(fd: libc::c_int) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        // macOS reports no closed reader when asked for nothing, and takes a
+        // half-closed socket for a closed one when asked for POLLHUP.
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, and no wait.
+    unsafe { libc::poll(&raw mut poll, 1, 0) == 1 && poll.revents & (libc::POLLHUP | libc::POLLERR) != 0 }
+}
+/// After the input ended, until this process does.
+fn watch_client() {
+    while !unread(libc::STDOUT_FILENO) {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let mut client = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    client.gone = true;
+    if let Some(lost) = &client.running {
+        eprintln!("Powermove host: the client is gone; stopping its call");
+        lost.store(true, Ordering::Release);
+    }
+}
 static WAKE: AtomicI32 = AtomicI32::new(-1);
 static PROXIED: AtomicBool = AtomicBool::new(false);
 static HEARD: AtomicBool = AtomicBool::new(false);
@@ -158,6 +208,10 @@ pub fn stdin() -> std::io::BufReader<Input> {
                 let mut chunk = vec![0; 64 * 1024];
                 match stdin.read(&mut chunk) {
                     Ok(0) | Err(_) => {
+                        // Calls sent before may fill the queue for long.
+                        let _ = std::thread::Builder::new()
+                            .name("pm-host-client".into())
+                            .spawn(watch_client);
                         let _ = forward.send(None);
                         return;
                     }
@@ -210,6 +264,19 @@ mod tests {
     use super::*;
     use std::io::BufRead;
 
+    #[test]
+    fn output_is_unread_only_once_its_reader_closed() {
+        use std::os::fd::AsRawFd as _;
+        let (reader, writer) = std::io::pipe().unwrap();
+        assert!(!unread(writer.as_raw_fd()));
+        drop(reader);
+        assert!(unread(writer.as_raw_fd()));
+        let (theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        theirs.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!unread(ours.as_raw_fd()), "it still reads the answers");
+        drop(theirs);
+        assert!(unread(ours.as_raw_fd()));
+    }
     #[test]
     fn a_stop_reads_as_end_of_file_after_what_came_before() {
         let (tx, rx) = mpsc::sync_channel(4);
