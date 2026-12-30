@@ -477,6 +477,10 @@ struct AdaptiveSession {
     client: Option<(String, String)>,
     fonts: pm_render::text::host::RenderFonts,
     mode: Arc<Mutex<HeadlessMode>>,
+    /// The host that had the client's project is gone, and it isn't told.
+    loss: pm_mcp::transport::HostLoss,
+    /// This process is the host the client last worked with.
+    hosted: bool,
     /// Kept on the stdio thread (never dropped inside a LoopbackServer handoff
     /// thread) so `LoopbackServer::shutdown()` can join cleanly on EOF.
     owned_servers: Vec<pm_mcp::transport::LoopbackServer>,
@@ -496,6 +500,8 @@ impl AdaptiveSession {
             client: None,
             fonts,
             mode: Arc::new(Mutex::new(HeadlessMode::Idle)),
+            loss: Default::default(),
+            hosted: false,
             owned_servers: Vec::new(),
         }
     }
@@ -590,8 +596,41 @@ impl AdaptiveSession {
     fn start_eager(&mut self, launch: Option<PathBuf>) -> anyhow::Result<()> {
         let (runtime, server) = self.start_headless(launch)?;
         self.owned_servers.push(server);
+        self.hosted = true;
         *self.mode.lock().unwrap() = HeadlessMode::Headless(runtime);
         Ok(())
+    }
+
+    /// Notices a host that closed or handed over since the last call.
+    fn notice_loss(&mut self, mode: &mut HeadlessMode) {
+        match mode {
+            HeadlessMode::Proxy(bridge) => {
+                bridge.drop_closed();
+                self.loss.absorb(bridge.loss());
+            }
+            HeadlessMode::HandedOff if std::mem::take(&mut self.hosted) => self.loss.note(),
+            _ => {}
+        }
+    }
+
+    /// `call` on the host this session is attached to, once the client knows
+    /// of any host it lost.
+    fn on_host(
+        &mut self,
+        name: &str,
+        call: impl FnOnce(&mut HeadlessMode) -> Result<Value>,
+    ) -> Result<Value> {
+        let mode_arc = self.mode.clone();
+        let mut mode = mode_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.notice_loss(&mut mode);
+        self.loss.admit(name)?;
+        self.ensure_attached(&mut mode)?;
+        self.hosted = matches!(*mode, HeadlessMode::Headless(_));
+        // The app works on; only this client of it ends with a signal.
+        let _proxied = (!self.hosted).then(crate::headless_input::proxied_call);
+        let answer = call(&mut mode);
+        self.loss.settle(name, &answer);
+        answer
     }
 
     fn ensure_attached(&mut self, mode: &mut HeadlessMode) -> Result<()> {
@@ -661,39 +700,38 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
 
     fn list(&mut self) -> Result<Value> {
         let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        if let HeadlessMode::Proxy(bridge) = &mut *mode {
+            bridge.drop_closed();
+        }
         match &mut *mode {
-            HeadlessMode::Idle | HeadlessMode::HandedOff => Ok(pm_mcp::script::listing()),
-            HeadlessMode::Proxy(bridge) => bridge.list(),
+            HeadlessMode::Proxy(bridge) if bridge.is_connected() => bridge.list(),
+            HeadlessMode::Idle | HeadlessMode::HandedOff | HeadlessMode::Proxy(_) => {
+                Ok(pm_mcp::script::listing())
+            }
             HeadlessMode::Headless(runtime) => runtime.connection.list(),
         }
     }
 
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value> {
-        let mode_arc = self.mode.clone();
-        let mut mode = mode_arc.lock().unwrap_or_else(|e| e.into_inner());
-        self.ensure_attached(&mut mode)?;
-        match &mut *mode {
+        self.on_host(name, |mode| match mode {
             HeadlessMode::Proxy(bridge) => bridge.invoke(name, args),
             HeadlessMode::Headless(runtime) => runtime.connection.invoke(name, args),
             HeadlessMode::Idle | HeadlessMode::HandedOff => {
                 Err(Error::unavailable("MCP host failed to attach"))
             }
-        }
+        })
     }
 
     /// A call's progress lines: through the bridge to a running host (the
     /// headless host in this process has no channel back mid-call).
     fn invoke_progress(&mut self, name: &str, args: Value, on: &mut dyn FnMut(Value)) -> Result<Value> {
-        let mode_arc = self.mode.clone();
-        let mut mode = mode_arc.lock().unwrap_or_else(|e| e.into_inner());
-        self.ensure_attached(&mut mode)?;
-        match &mut *mode {
+        self.on_host(name, |mode| match mode {
             HeadlessMode::Proxy(bridge) => bridge.invoke_progress(name, args, on),
             HeadlessMode::Headless(runtime) => runtime.connection.invoke(name, args),
             HeadlessMode::Idle | HeadlessMode::HandedOff => {
                 Err(Error::unavailable("MCP host failed to attach"))
             }
-        }
+        })
     }
 
     fn disconnect(&mut self) -> Result<()> {

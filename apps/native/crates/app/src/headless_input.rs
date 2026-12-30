@@ -8,7 +8,7 @@
 //! recovery. Here a signal closes the input, and the host takes the path it
 //! takes at end-of-file: clients rolled back, exports drained, projects closed.
 use std::io::Read;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -19,8 +19,8 @@ static STOP: std::sync::OnceLock<mpsc::SyncSender<Option<Vec<u8>>>> = std::sync:
 const CLOSE_LIMIT: Duration = Duration::from_secs(15);
 
 /// Call first in `main`: TERM, INT and HUP go to one thread, which logs who
-/// sent them and closes the input. A process that never takes
-/// [`stdin`] (a client proxy) still ends at once, as before.
+/// sent them and closes the input. A client proxy (a process that never takes
+/// [`stdin`], or one inside a [`proxied_call`]) ends at once.
 pub fn route_signals() {
     crate::platform::ignore_user_signals();
     // A handler that notes the signal and who sent it (`si_pid`, w227: an
@@ -46,7 +46,6 @@ pub fn route_signals() {
     let _ = std::thread::Builder::new()
         .name("pm-host-signals".into())
         .spawn(move || {
-            let mut heard = false;
             loop {
                 let mut byte = 0u8;
                 // SAFETY: reads one byte from the pipe made above.
@@ -56,15 +55,19 @@ pub fn route_signals() {
                 }
                 let signal = SIGNAL.load(Ordering::SeqCst);
                 let sender = SENDER.load(Ordering::SeqCst);
-                // A second signal, or nothing to close: end now.
-                let Some(stop) = STOP.get().filter(|_| !heard) else {
+                // A second signal, or nothing to close: end now. So does a
+                // call the app is running: it halts and rolls back a script
+                // whose client is gone, and closing the input would wait.
+                // Set before looking for a call, which looks for it in turn.
+                let heard = HEARD.swap(true, Ordering::SeqCst);
+                let proxying = PROXIED.load(Ordering::SeqCst);
+                let Some(stop) = STOP.get().filter(|_| !heard && !proxying) else {
                     eprintln!(
                         "Powermove host: signal {signal} from {}; ending now",
                         who(sender)
                     );
                     crate::quit_limit::stop_jobs_and_exit(0);
                 };
-                heard = true;
                 eprintln!(
                     "Powermove host: signal {signal} from {}, closing its projects",
                     who(sender)
@@ -79,6 +82,24 @@ pub fn route_signals() {
         });
 }
 static WAKE: AtomicI32 = AtomicI32::new(-1);
+static PROXIED: AtomicBool = AtomicBool::new(false);
+static HEARD: AtomicBool = AtomicBool::new(false);
+
+/// Held while the running app, not this process, works on a call.
+pub struct ProxiedCall(());
+pub fn proxied_call() -> ProxiedCall {
+    PROXIED.store(true, Ordering::SeqCst);
+    // Told to end already: the app never gets this call.
+    if HEARD.load(Ordering::SeqCst) {
+        crate::quit_limit::stop_jobs_and_exit(0);
+    }
+    ProxiedCall(())
+}
+impl Drop for ProxiedCall {
+    fn drop(&mut self) {
+        PROXIED.store(false, Ordering::SeqCst);
+    }
+}
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 static SENDER: AtomicI32 = AtomicI32::new(0);
 extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {

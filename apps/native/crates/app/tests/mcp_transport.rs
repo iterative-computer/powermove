@@ -1300,6 +1300,12 @@ fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
     })
     .unwrap();
 
+    // The app may show another project: an edit isn't sent there unasked.
+    let edit = json!({"name":"run_script","arguments":{"code":"1"}});
+    let refused = client.rpc("tools/call", edit.clone());
+    assert!(refused["isError"] == true && refused.to_string().contains("was not sent"), "{refused}");
+    // Told once.
+    assert_eq!(client.rpc("tools/call", edit)["isError"], false);
     // The same MCP stdio session continues seamlessly by proxying to the GUI app.
     let reply = client.tool("list_projects", json!({}));
     assert_eq!(reply["source"], "gui-after-handoff");
@@ -1314,4 +1320,108 @@ fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
         .shell(pm_kernel::session::ShellCall::ReleaseLibrary)
         .wait();
     probe.shutdown();
+}
+
+/// A client that connects while the app is open keeps working once it quits.
+#[test]
+fn a_client_that_joined_the_app_goes_on_by_itself_after_the_app_closes() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let serve = || {
+        pm_mcp::transport::LoopbackServer::start_with(&profile, || MockGuiTool { tag: "gui-app" })
+            .unwrap()
+    };
+    let mut app = serve();
+    let mut client = Client::new(&profile, None);
+    client.rpc(
+        "initialize",
+        json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
+    );
+    let tools = client.rpc("tools/list", json!({}));
+    assert_eq!(client.tool("list_projects", json!({}))["source"], "gui-app");
+
+    app.shutdown();
+    // An edit would reach a host that never had this client's project.
+    let refused = client.rpc(
+        "tools/call",
+        json!({"name":"apply_commands","arguments":{"commands":[]}}),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("was not sent"), "{refused}");
+    // The next call is served by this process, with the same tools.
+    let created = client.tool("create_project", json!({"name":"After the app"}));
+    assert!(created["projectId"].is_string(), "{created}");
+    assert_eq!(client.rpc("tools/list", json!({})), tools);
+    client.finish();
+
+    // Reading the library needs no warning, and a closed app no goodbye.
+    let mut app = serve();
+    let mut reader = Client::new(&profile, None);
+    let mut idle = Client::new(&profile, None);
+    for client in [&mut reader, &mut idle] {
+        client.rpc("initialize", json!({}));
+        assert_eq!(client.tool("list_projects", json!({}))["source"], "gui-app");
+    }
+    app.shutdown();
+    assert!(reader.tool("list_projects", json!({}))["projects"].is_array());
+    reader.finish();
+    idle.finish();
+}
+
+/// An agent run belongs to the app that started it: without that app its tool
+/// server ends, and never takes the library for itself.
+#[test]
+fn an_agent_runs_helper_never_becomes_the_host() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let status = Command::new(env!("CARGO_BIN_EXE_powermove-native"))
+        .args(["--powermove-mcp", "--agent-run", "synthetic", "--profile"])
+        .arg(&profile)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    assert!(!profile.join("store/library.lock").exists());
+}
+
+/// A cancelled agent's helper ends at its first signal even while the app
+/// works on its call, so the app sees its client go and halts the script.
+#[test]
+fn a_signal_ends_a_helper_whose_call_the_app_is_running() {
+    struct Busy(mpsc::Sender<()>);
+    impl pm_mcp::transport::ToolConnection for Busy {
+        fn list(&mut self) -> pm_mcp::Result<Value> {
+            Ok(json!([]))
+        }
+        fn invoke(&mut self, _: &str, _: Value) -> pm_mcp::Result<Value> {
+            let _ = self.0.send(());
+            std::thread::sleep(Duration::from_secs(4));
+            Ok(pm_mcp::success(json!({})))
+        }
+        fn disconnect(&mut self) -> pm_mcp::Result<()> {
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let (tx, started) = mpsc::channel();
+    let _app =
+        pm_mcp::transport::LoopbackServer::start_with(&profile, move || Busy(tx.clone())).unwrap();
+    let mut client = Client::new(&profile, None);
+    client.rpc("initialize", json!({}));
+    writeln!(
+        client.input.as_mut().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"run_script","arguments":{}}})
+    )
+    .unwrap();
+    started.recv_timeout(Duration::from_secs(20)).unwrap();
+    let signalled = std::time::Instant::now();
+    let pid = client.child.id().to_string();
+    assert!(Command::new("/bin/kill").args(["-TERM", &pid]).status().unwrap().success());
+    client.child.wait().unwrap();
+    assert!(signalled.elapsed() < Duration::from_secs(2), "{:?}", signalled.elapsed());
 }

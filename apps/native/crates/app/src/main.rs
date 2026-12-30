@@ -633,11 +633,20 @@ fn main() -> Result<()> {
     );
     let exports = export_folder(&profile, std::env::var_os("HOME"));
     if mcp_mode {
-        if pm_mcp::transport::has_running_host(&profile)? {
-            anyhow::ensure!(
-                launch.is_none(),
-                "Open projects in the running app before attaching MCP"
-            );
+        let running = pm_mcp::transport::has_running_host(&profile)?;
+        anyhow::ensure!(
+            !running || launch.is_none(),
+            "Open projects in the running app before attaching MCP"
+        );
+        let migrating = plan.launch == pm_first_launch::Launch::Migrate;
+        // The app's own runs end with it, and a library still being copied is
+        // the app's alone: neither helper may ever become the host. Any other
+        // works through the app while it is open and by itself afterwards.
+        anyhow::ensure!(
+            running || agent_run.is_none(),
+            "The Powermove that started this agent run has closed"
+        );
+        if running && (agent_run.is_some() || migrating) {
             return std::thread::spawn(move || pm_mcp::transport::proxy_stdio(&profile, agent_run))
                 .join()
                 .map_err(|_| anyhow::anyhow!("MCP proxy panicked"))?
@@ -645,7 +654,7 @@ fn main() -> Result<()> {
         }
         // A library made here would stop the first launch copy from ever running.
         anyhow::ensure!(
-            plan.launch != pm_first_launch::Launch::Migrate,
+            !migrating,
             "Open Powermove once to finish copying your library"
         );
         transcription::install(&profile);
