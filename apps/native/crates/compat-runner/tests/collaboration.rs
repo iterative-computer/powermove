@@ -1535,7 +1535,7 @@ impl MacAt {
 }
 fn yes_to_all(question: &Question) -> Option<Reply> {
     Some(match question {
-        Question::Joins { .. } | Question::GuestsRead(_) | Question::KeepTogether { .. } => Reply::Yes,
+        Question::Joins { .. } | Question::GuestsRead(_) | Question::KeepTogether { .. } | Question::Lacks(_) => Reply::Yes,
         _ => return None,
     })
 }
