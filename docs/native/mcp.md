@@ -845,17 +845,18 @@ completion or Mac/application conformance claim.
   closed before a call is sent fails that call and every later one, saying it
   was not sent, until the client opens or creates a project or starts a session
   with context "app", because a new session otherwise acts on whichever project
-  the app shows; it refuses again once that session ends. Listing projects and reading the Store pass. An agent run of
-  the app works in its thread's project on any host and is told once. The app's
-  own `--powermove-mcp` helpers then go on as the library's host themselves until
-  the app opens again, except those of the app's own agent runs. An app that
-  opens while such a helper is working on a call waits up to 60 s for it,
-  saying so, then reports that the agent is still working and can try again. It
-  never stops such a helper, which holds `mcp/handoff.lock` until it has let go
-  of the library. A helper whose client is gone (its input ended and nobody
-  reads its output) halts the script it runs, which rolls back, and finishes
-  its exports. Connection teardown runs on error and preserves the original
-  failure over cleanup errors.
+  the app shows; it refuses again once that session ends. Listing projects,
+  reading the Store and reading what a script can use (`run_script` with only
+  `types`) pass. An agent run of the app works in its thread's project on any
+  host and is told once. The app's own `--powermove-mcp` helpers then go on as
+  the library's host themselves until the app opens again, except those of the
+  app's own agent runs. An app that opens while such a helper is working on a
+  call waits up to 60 s for it, saying so, then reports that the agent is still
+  working and can try again. It never stops such a helper, which holds
+  `mcp/handoff.lock` until it has let go of the library. A helper whose client
+  is gone (its input ended and nobody reads its output) halts the script it
+  runs, which rolls back, and finishes its exports. Connection teardown runs on
+  error and preserves the original failure over cleanup errors.
 - `validate_effect` now follows main's typed inputs, generated-uniform
   collisions, contextual defaults, sampling, temporal/source/grid/path/LUT
   declarations, revision history and action validation, with direct source

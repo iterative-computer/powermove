@@ -1317,6 +1317,9 @@ fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
     // Nor is one sent before that answer was read.
     let again = client.rpc("tools/call", edit.clone());
     assert!(again["isError"] == true && again.to_string().contains("was not sent"), "{again}");
+    // Reading what a script can use needs no project.
+    let types = json!({"name":"run_script","arguments":{"types":["overview"]}});
+    assert_eq!(client.rpc("tools/call", types)["isError"], false);
     // Once a project is open, edits reach it.
     assert_eq!(client.tool("open_project", json!({"projectId":"p"}))["tool"], "open_project");
     assert_eq!(client.rpc("tools/call", edit)["isError"], false);

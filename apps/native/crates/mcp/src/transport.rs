@@ -1626,6 +1626,11 @@ impl HostLoss {
                 name,
                 "list_projects" | "store_search" | "store_extension" | "store_source"
             )
+            // The declarations a script can use, without a script.
+            || (name == "run_script"
+                && args["types"].is_array()
+                && args["script"].is_null()
+                && args["fix"].is_null())
         {
             return Ok(settles);
         }
@@ -1998,6 +2003,7 @@ mod teardown_tests {
         let unsent = Err(Error::unavailable("library is open elsewhere"));
         let none = json!({});
         let app = json!({"context":"app"});
+        let types = json!({"types":["overview"]});
         for (name, args, answer, clears) in [
             ("open_project", &none, &opened, true),
             ("create_project", &none, &opened, true),
@@ -2008,6 +2014,7 @@ mod teardown_tests {
             ("create_project", &none, &unsent, false),
             ("list_projects", &none, &opened, false),
             ("store_search", &none, &opened, false),
+            ("run_script", &types, &opened, false),
         ] {
             let mut loss = HostLoss::default();
             loss.note();
@@ -2016,6 +2023,15 @@ mod teardown_tests {
             for edit in ["run_script", "start_session"] {
                 assert_eq!(loss.admit(edit, &none).is_ok(), clears, "{name} {answer:?}");
             }
+        }
+        // Declarations beside a script don't make it a read.
+        let mut loss = HostLoss::default();
+        loss.note();
+        for edit in [
+            json!({"types":["overview"],"script":"1"}),
+            json!({"types":["overview"],"fix":[{"find":"1","replace":"2"}]}),
+        ] {
+            loss.admit("run_script", &edit).unwrap_err();
         }
     }
     /// An app session needs no project, but what follows it does.
