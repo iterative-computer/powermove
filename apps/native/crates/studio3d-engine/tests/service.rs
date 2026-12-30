@@ -3342,3 +3342,112 @@ fn a_frame_given_up_partway_never_shows_in_the_next_one() {
     let undone = service.render(&source, request(), tier).unwrap();
     assert_eq!(red, pixels(&service, &undone));
 }
+
+/// A sheet that waves beside a mirror and a glass ball.
+struct Waving {
+    rest: Source,
+    ball: Arc<mesh::Mesh>,
+    sheet: Material,
+}
+impl SceneSource for Waving {
+    fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        let frame = request.ticks / FRAME_30;
+        // From frame 10 it is finer: it no longer fits where it was.
+        let n = if frame < 10 { 24u32 } else { 30 };
+        let mut sheet = mesh::Mesh::default();
+        for y in 0..=n {
+            for x in 0..=n {
+                let (u, v) = (x as f32 / n as f32, y as f32 / n as f32);
+                let wave = (u * 6. + frame as f32 * 0.7).sin() * 0.15;
+                sheet.positions.push(v3(u * 2.4 - 1.2, -0.8 + wave, v * 1.6 - 0.8));
+                sheet.normals.push(v3(-(u * 6. + frame as f32 * 0.7).cos() * 0.375, 1., 0.).normalize());
+                sheet.uvs.push([u, v]);
+            }
+        }
+        for y in 0..n {
+            for x in 0..n {
+                let a = y * (n + 1) + x;
+                sheet.indices.extend([[a, a + n + 1, a + 1], [a + 1, a + n + 1, a + n + 2]]);
+            }
+        }
+        let mut input = self.rest.scene(request)?;
+        input.scene.materials = vec![Material::metal(Vec3::splat(0.9), 0.02), Material::glass(Vec3::splat(1.), 0.), self.sheet];
+        for (i, instance) in input.instances.iter_mut().enumerate() {
+            instance.mesh = self.ball.clone();
+            instance.material = i;
+        }
+        input.instances.push(MeshInstance {
+            layer: "sheet".into(),
+            mesh: Arc::new(sheet),
+            material: 2,
+            material_palette: None,
+            attributes: None,
+            primary_visible: true,
+            world: Transform::default(),
+        });
+        Ok(input)
+    }
+}
+/// What does not move stays on the GPU as it is, and the picture is that of a
+/// scene uploaded whole.
+#[test]
+fn a_waving_sheet_is_written_in_place_and_draws_the_same() {
+    let mut lamp = Material::dielectric(Vec3::splat(0.6), 0.5);
+    lamp.emission = v3(6., 3., 1.);
+    let sheets = [
+        Material::dielectric(v3(0.2, 0.4, 0.8), 0.6),
+        Material::metal(Vec3::splat(0.9), 0.02),
+        Material::glass(Vec3::splat(1.), 0.),
+        lamp,
+    ];
+    for (kind, sheet) in sheets.into_iter().enumerate() {
+        let source = Waving { rest: Source::new(), ball: Arc::new(mesh::sphere(Vec3::ZERO, 0.7, 24, 48)), sheet };
+        let tier = Tier::Final { samples: 8, salt: 3, denoise: Denoise::None };
+        let at = |frame: i64| SceneRequest { ticks: frame * FRAME_30, width: 160, height: 120, ..request() };
+        let mut playing = StudioService::for_image_comparison();
+        let mut before = None;
+        for frame in [0, 1, 2, 3, 10, 11, 3] {
+            let uploads = playing.geometry_uploads();
+            let built = playing.blas_builds();
+            let picture = playing.render(&source, at(frame), tier).unwrap();
+            if !picture.hardware_rt { return; }
+            let drawn = pixels(&playing, &picture);
+            assert_eq!(playing.geometry_uploads(), uploads + 1);
+            let whole = [0, 10].contains(&frame) || before == Some(11);
+            // Only the sheet's own structure is built again.
+            assert!(whole || playing.blas_builds() - built == 1, "sheet {kind} at frame {frame}");
+            let mut fresh = StudioService::for_image_comparison();
+            let expected = fresh.render(&source, at(frame), tier).unwrap();
+            assert!(drawn == pixels(&fresh, &expected), "sheet {kind} at frame {frame}");
+            before = Some(frame);
+        }
+    }
+}
+/// In play, what a moving mesh leaves in place keeps its history: a wall
+/// beside it is as free of grain as one with nothing moving near it.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_waving_sheet_in_play_leaves_the_rest_steady() {
+    let source = Waving {
+        rest: Source::new(),
+        ball: Arc::new(mesh::sphere(Vec3::ZERO, 0.7, 24, 48)),
+        sheet: Material::dielectric(v3(0.2, 0.4, 0.8), 0.6),
+    };
+    let mut service = StudioService::for_image_comparison();
+    let mut last: Option<Vec<Vec<u8>>> = None;
+    let mut change = 0.;
+    for frame in 0..10 {
+        let at = SceneRequest { ticks: frame * FRAME_30, width: 640, height: 480, ..request() };
+        let picture = service.render(&source, at, Tier::QualityPlayback).unwrap();
+        if !picture.hardware_rt { return; }
+        let drawn = pixels(&service, &picture);
+        if let Some(last) = &last && frame > 6 {
+            // The top quarter of the balls, away from the sheet.
+            let rows = 640 * 4 * 200;
+            let sum: u64 = drawn[0][..rows].iter().zip(&last[0][..rows]).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+            change = f64::max(change, sum as f64 / rows as f64);
+        }
+        last = Some(drawn);
+    }
+    assert!(change < 1., "{change}");
+}

@@ -1632,6 +1632,7 @@ fn plan_on_store(
                 let message_id = pm_kernel::new_id("message");
                 data = json!({"id":id,"messageId":message_id});
                 CommentCommand::Reply {
+                    files: vec![],
                     id,
                     message_id,
                     text: required(&c, "text")?,

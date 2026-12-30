@@ -11,7 +11,7 @@
 //!   "createdAt": ms, "updatedAt": ms, "resolvedAt": ms, "resolvedBy": "…",
 //!   "messages": [{ "id", "author": "user" | "agent", "name", "text", "at" }],
 //!   "ink": [[x, y, x, y, …], …],
-//!   "files": [{ "name", "type", "path", "note" }] }
+//!   "files": [{ "name", "type", "path", "note", "messageId" }] }
 //! ```
 //! `box` is in composition pixels; its size is 0 × 0 for a point. `ink` is
 //! what the person drew on the picture, in the same pixels. A comment on the
@@ -20,7 +20,8 @@
 //! panel (or `toolbar`, `statusBar`, `window`), the control in it when one was
 //! clicked, and the place in points from the panel's top left, which was
 //! `size` large; its `ink` is in the same points. `files` are kept
-//! beside the project in the profile; a recording's `note` says which moment
+//! beside the project in the profile. A reply's files carry its `messageId`.
+//! Files without it belong to the opening message. For recordings, a recording's `note` says which moment
 //! of the project each of its seconds shows.
 
 use pm_model::{Map, PathPart, Value};
@@ -54,7 +55,7 @@ impl CommentAuthor {
 
 /// The most numbers a comment's drawing keeps, every stroke together.
 pub const INK_MAX: usize = 20_000;
-/// The most files one comment keeps.
+/// The most files one message keeps.
 pub const FILES_MAX: usize = 6;
 
 /// A file kept with a comment: one the person attached, or what they
@@ -118,6 +119,7 @@ pub enum CommentCommand {
     Reply {
         id: String,
         message_id: String,
+        files: Vec<CommentFile>,
         text: String,
         author: CommentAuthor,
         at: f64,
@@ -153,6 +155,33 @@ fn message(id: &str, author: &CommentAuthor, text: &str, at: f64) -> Result<Valu
     m.insert("text", values::s(text));
     m.insert("at", Value::Number(at));
     Ok(Value::Object(m))
+}
+
+fn append_files(thread: &mut Map, files: &[CommentFile], message_id: Option<&str>) -> Result<(), CommandError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    if files.len() > FILES_MAX {
+        return Err(CommandError::Invalid(format!("A comment carries at most {FILES_MAX} files")));
+    }
+    let entries = files.iter().map(|f| {
+        let mut file = Map::new();
+        file.insert("name", values::s(&f.name));
+        file.insert("type", values::s(&f.mime));
+        file.insert("path", values::s(&f.path));
+        if let Some(note) = &f.note {
+            file.insert("note", values::s(note));
+        }
+        if let Some(id) = message_id {
+            file.insert("messageId", values::s(id));
+        }
+        Value::Object(file)
+    });
+    match thread.get_mut("files").and_then(Value::as_array_mut) {
+        Some(kept) => kept.extend(entries),
+        None => { thread.insert("files", Value::Array(entries.collect())); }
+    }
+    Ok(())
 }
 
 impl CommentCommand {
@@ -248,30 +277,14 @@ impl CommentCommand {
                 if !strokes.is_empty() {
                     m.insert("ink", Value::Array(strokes.iter().map(|s| numbers(s)).collect()));
                 }
-                if new.files.len() > FILES_MAX {
-                    return Err(CommandError::Invalid(format!(
-                        "A comment carries at most {FILES_MAX} files"
-                    )));
-                }
-                if !new.files.is_empty() {
-                    let files = new.files.iter().map(|f| {
-                        let mut file = Map::new();
-                        file.insert("name", values::s(&f.name));
-                        file.insert("type", values::s(&f.mime));
-                        file.insert("path", values::s(&f.path));
-                        if let Some(note) = &f.note {
-                            file.insert("note", values::s(note));
-                        }
-                        Value::Object(file)
-                    });
-                    m.insert("files", Value::Array(files.collect()));
-                }
+                append_files(&mut m, &new.files, None)?;
                 threads.push(Value::Object(m));
             }
-            CommentCommand::Reply { id, message_id, text, author, at } => {
+            CommentCommand::Reply { id, message_id, text, author, at, files } => {
                 let i = find(&threads, id)?;
                 let reply = message(message_id, author, text, *at)?;
                 let thread = values::obj(&mut threads[i]);
+                append_files(thread, files, Some(message_id))?;
                 match thread.get_mut("messages").and_then(Value::as_array_mut) {
                     Some(messages) => messages.push(reply),
                     None => {
@@ -369,6 +382,9 @@ mod tests {
                 CommentCommand::Reply {
                     id: "c1".into(),
                     message_id: "m2".into(),
+                    files: vec![CommentFile {
+                        name: "Frame.png".into(), mime: "image/png".into(), path: "Frame.png".into(), note: None,
+                    }],
                     text: "Lifted the shadows".into(),
                     author: agent.clone(),
                     at: 2000.,
@@ -383,6 +399,8 @@ mod tests {
         assert_eq!(values::text(t, "resolvedBy"), Some("Claude"));
         assert_eq!(t.get("messages").unwrap().as_array().unwrap().len(), 2);
 
+        let files = t.get("files").unwrap().as_array().unwrap();
+        assert_eq!(values::text(files.last().unwrap(), "messageId"), Some("m2"));
         // Undo takes the agent's whole step back: the thread is open again.
         s.undo().unwrap();
         assert_eq!(values::text(&threads(&s)[0], "status"), Some("open"));

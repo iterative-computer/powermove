@@ -1335,8 +1335,8 @@ interface CommentPin {
   updatedAt: string;
   /** The person drew on it. files has "Annotated frame.png", the frame with the drawing; one on the interface always has it: the whole window as they saw it. */
   drawing: boolean;
-  /** What came with it, on this Mac. A recording (video/mp4) shows the viewer (or the whole window, for one on the interface) while the person works, draws and speaks; its note maps recording seconds → project seconds. Watch and listen to it before editing. */
-  files: { name: string; type: string; path: string; note: string | null }[];
+  /** What came with it, on this Mac. Reply attachments include their messageId. A recording (video/mp4) shows the viewer (or the whole window, for one on the interface) while the person works, draws and speaks; its note maps recording seconds → project seconds. Watch and listen to it before editing. */
+  files: { name: string; type: string; path: string; note: string | null; messageId?: string }[];
 }
 interface CommentSummary extends CommentPin { author: "user" | "agent"; preview: string; replies: number }
 interface CommentThread extends CommentPin {

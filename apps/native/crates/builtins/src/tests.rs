@@ -3081,6 +3081,7 @@ mod effect_registry;
 mod expressions;
 mod text_animators;
 mod live_panels;
+mod property_settings;
 mod vector_panels;
 mod trim_paths;
 
@@ -5680,7 +5681,7 @@ fn add_extra_usage_reaches_the_app_only_while_a_pack_is_offered() {
     assert!(backend.native.platform.is_empty());
 }
 /// Settings › General › Timeline › Hover to Scrub: the app's skimming choice
-/// (View ▸ Skimming), on until turned off, shown with or without a project,
+/// (View ▸ Skimming), off by default, shown with or without a project,
 /// written through the app, and republished when the menu changes it.
 #[test]
 fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
@@ -5700,20 +5701,20 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
             .cloned()
             .unwrap()
     };
-    // Never chosen: on, as hovering has always scrubbed.
+    // A new profile starts with skimming off.
     let first = backend.settings_snapshot().unwrap();
     let row = skim(&first);
     assert_eq!(row["control"], "switch");
     assert_eq!(row["section"], "general");
     assert_eq!(row["label"], "Hover to Scrub");
-    assert_eq!(row["value"], true);
+    assert_eq!(row["value"], false);
     assert!(row["binding"].as_str().is_some_and(|b| !b.is_empty()));
-    // Turned off in Settings: the app is told, and the row shows it at once.
+    // Enabling it in Settings updates the app and the row immediately.
     backend.native.platform.clear();
     let models::NativeCommand::Value(after) = backend
         .native_command(
             "panel.settings",
-            &json!({"revision":first["revision"],"action":{"type":"write","id":"timeline.skimming","value":false}}),
+            &json!({"revision":first["revision"],"action":{"type":"write","id":"timeline.skimming","value":true}}),
         )
         .unwrap()
     else {
@@ -5721,9 +5722,9 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
     };
     assert_eq!(
         backend.native.platform,
-        [("command".to_owned(), json!({ "name": "skimmingOff" }))]
+        [("command".to_owned(), json!({ "name": "skimmingOn" }))]
     );
-    assert_eq!(skim(&after)["value"], false);
+    assert_eq!(skim(&after)["value"], true);
     // Only on or off.
     let latest = backend.settings_snapshot().unwrap();
     assert!(
@@ -5734,11 +5735,11 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
             )
             .is_err()
     );
-    // View ▸ Skimming turned it back on: a new publication shows it.
-    std::sync::Arc::make_mut(&mut backend.native.facts)["skimming"] = json!(true);
+    // Turning it off in the View menu updates Settings.
+    std::sync::Arc::make_mut(&mut backend.native.facts)["skimming"] = json!(false);
     let menu = backend.settings_snapshot().unwrap();
     assert_ne!(menu["revision"], latest["revision"]);
-    assert_eq!(skim(&menu)["value"], true);
+    assert_eq!(skim(&menu)["value"], false);
 }
 /// Settings › General › Interface's switches: off until turned on, shown
 /// without a project, written through the app.
@@ -8609,6 +8610,17 @@ fn settings_extensions_use_host_health_and_only_reload_an_enabled_error() {
     }));
 }
 
+fn transform_rows(snapshot: &Value) -> &[Value] {
+    snapshot["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|section| section["id"] == "transform")
+        .unwrap()["rows"]
+        .as_array()
+        .unwrap()
+}
+
 #[test]
 fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     let actor = actor();
@@ -8620,19 +8632,8 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     );
     let mut presenter = properties::Properties::default();
     let plane = presenter.snapshot(&mut model, 0., false).unwrap();
-    let transform = |snapshot: &Value| {
-        snapshot["sections"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|section| section["id"] == "transform")
-            .unwrap()["rows"]
-            .clone()
-    };
     assert!(
-        transform(&plane)
-            .as_array()
-            .unwrap()
+        transform_rows(&plane)
             .iter()
             .all(|r| r["id"] != "orientation")
     );
@@ -8652,11 +8653,9 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     model.sync(kernel.published("synthetic").unwrap());
 
     let projection = presenter.snapshot(&mut model, 0., false).unwrap();
-    let rows = transform(&projection);
+    let rows = transform_rows(&projection);
     let row = |id: &str| {
-        rows.as_array()
-            .unwrap()
-            .iter()
+        rows.iter()
             .find(|r| r["id"] == id)
             .unwrap()
     };
@@ -8671,13 +8670,40 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     }
     assert_eq!(row("rotation3d")["label"], "Rotation");
     assert!(
-        rows.as_array()
-            .unwrap()
-            .iter()
+        rows.iter()
             .all(|r| r["id"] != "orientation"),
         "untouched orientation row should be hidden in favor of unified Rotation"
     );
-    let perspective = &row("perspective")["control"]["axes"][0];
+    assert!(rows.iter().all(|r| r["id"] != "perspective"));
+}
+
+#[test]
+fn properties_3d_perspective_is_editable_only_for_camera_selections() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let project = json!({
+        "id":"synthetic", "compId":"c", "w":640, "h":360, "fps":30, "dur":10,
+        "assets":{}, "comps":{}, "layers":[
+            {"id":"cam","type":"camera","threeD":true,"p":{"opacity":{"v":100,"kf":[]},"perspective":{"v":50,"kf":[]}},"d":{}},
+            {"id":"shape","type":"shape","threeD":true,"p":{"opacity":{"v":100,"kf":[]},"perspective":{"v":50,"kf":[]}},"d":{}}
+        ]
+    });
+    kernel
+        .open("synthetic", OpenSource::Untitled(data::model(&project).unwrap()))
+        .wait()
+        .unwrap()
+        .unwrap();
+    select_layer(&kernel, "cam");
+    let mut model = pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(),
+        Default::default(),
+    );
+    let mut presenter = properties::Properties::default();
+    let camera = presenter.snapshot(&mut model, 0., false).unwrap();
+    let perspective = &transform_rows(&camera)
+        .iter()
+        .find(|row| row["id"] == "perspective")
+        .unwrap()["control"]["axes"][0];
     assert_eq!(perspective["value"], 50.);
     assert_eq!(perspective["unit"], "mm");
     let request = presenter
@@ -8694,7 +8720,7 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     model.sync(kernel.published("synthetic").unwrap());
     assert_eq!(
         model
-            .layer("a")
+            .layer("cam")
             .unwrap()
             .get("p")
             .unwrap()
@@ -8705,6 +8731,24 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
             .as_f64(),
         Some(35.)
     );
+    kernel
+        .call(
+            "synthetic",
+            Request::new(
+                Caller::native(),
+                SelectionCall::Layers {
+                    ids: vec!["cam".into(), "shape".into()],
+                    add: false,
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    model.sync(kernel.published("synthetic").unwrap());
+    let mixed = presenter.snapshot(&mut model, 0., false).unwrap();
+    assert_eq!(mixed["target"]["first"]["type"], "camera");
+    assert!(transform_rows(&mixed).iter().all(|row| row["id"] != "perspective"));
 }
 
 #[test]

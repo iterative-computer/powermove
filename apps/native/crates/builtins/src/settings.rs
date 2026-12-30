@@ -495,9 +495,9 @@ impl Backend {
         rows
     }
     /// Settings › General › Timeline: hover-to-scrub (View ▸ Skimming), this
-    /// Mac's choice, shown with or without a project. On until turned off.
+    /// Mac's choice, shown with or without a project. Off by default.
     pub(crate) fn timeline_rows(&mut self) -> Vec<Value> {
-        let on = self.native.facts["skimming"].as_bool().unwrap_or(true);
+        let on = self.native.facts["skimming"].as_bool().unwrap_or(false);
         let mut row = json!({"id":"timeline.skimming","section":"general","group":"Playback",
             "label":"Hover to Scrub","control":"switch","value":on,
             "detail":"Show the frame under the pointer as it moves over the timeline. The playhead stays put until you click."});

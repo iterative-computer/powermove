@@ -1395,12 +1395,13 @@ fn control_material(
 
 /// A layer's badge by what it is: its ground and its mark.
 fn kind_badge(kind: &str, carbon: bool) -> (u32, u32) {
-    let (ground, ink) = match kind {
-        "null" | "camera" | "camera3d" | "light3d" => (0x583534, 0xec9c96),
-        "video" | "precomp" | "group" => (0x48385c, 0xccb6f4),
-        "image" => (0x543c24, if carbon { 0xe0b088 } else { 0xdbb890 }),
-        "audio" => (0x184840, if carbon { 0x7acebb } else { 0x87c9bd }),
-        "shape" | "solid" | "adjustment" | "shader" | "extension" | "model3d" => (0x4c3864, 0xcab2ec),
+    use pm_panel_timeline::render::Label;
+    let (ground, ink) = match Label::for_kind(kind) {
+        Label::Red => (0x583534, 0xec9c96),
+        Label::Violet if matches!(kind, "video" | "sequence" | "precomp" | "group") => (0x48385c, 0xccb6f4),
+        Label::Violet => (0x4c3864, 0xcab2ec),
+        Label::Orange => (0x543c24, if carbon { 0xe0b088 } else { 0xdbb890 }),
+        Label::Green => (0x184840, if carbon { 0x7acebb } else { 0x87c9bd }),
         _ => (0x324566, 0xd7e8ff),
     };
     (if carbon { 0x393736 } else { ground }, ink)

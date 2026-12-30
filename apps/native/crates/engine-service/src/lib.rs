@@ -877,6 +877,16 @@ impl View {
             self.dirty = true;
         }
     }
+    /// How large its 3D is drawn while it plays.
+    #[cfg(feature = "kernel")]
+    fn playing_scale(&self, runtime: &Runtime) -> f64 {
+        if self.quality == Quality::Auto {
+            runtime.studio_auto.scale()
+        } else {
+            self.quality.scale(&runtime.auto, Moment::Playing)
+        }
+    }
+
     /// How the renderer draws this viewer's next picture: a `capture` is the
     /// export's, and one that moves keeps 3D interactive.
     fn look(&self, capture: bool, playing: bool, scrubbing: bool) -> render::Look {
@@ -1124,6 +1134,9 @@ struct Shared {
     /// Test record: the engine's idle release is in effect.
     #[cfg(test)]
     idle_released: std::sync::atomic::AtomicBool,
+    /// Test record: a 3D shot that is not on screen is ready.
+    #[cfg(test)]
+    shot_ready: std::sync::atomic::AtomicBool,
 }
 impl Shared {
     fn supersede(&self) {
@@ -2153,6 +2166,8 @@ impl EngineService {
             idle_timeouts: Default::default(),
             #[cfg(test)]
             idle_released: Default::default(),
+            #[cfg(test)]
+            shot_ready: Default::default(),
         });
         // A font installed or removed while a project is open: every viewer
         // draws again with fonts of the new generation, and the frame its
@@ -5289,7 +5304,19 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             } else {
                 None
             };
+            // Finishing a picture at rest takes a second in a large scene, and
+            // Play may be pressed meanwhile just before a cut to another 3D
+            // shot: that is made ready beside it.
+            #[cfg(feature = "kernel")]
+            let next_shots = studio_job.and_then(|_| {
+                let scale = state.views.get(&id)?.playing_scale(runtime.get(&id)?);
+                Some(FrameSpec { scale, ..FrameSpec::exact(spec.time, spec.output) })
+            });
             drop(state);
+            #[cfg(feature = "kernel")]
+            if let Some(spec) = next_shots {
+                engine.expect_studio_shots(&scene, &spec, 1.);
+            }
             let trace = Arc::new(Mutex::new(trace::Trace {
                 worker_start: now,
                 target: due.unwrap_or(0.),
@@ -5944,7 +5971,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         r.prepared_for.replace(stamp) != Some(stamp)
                     });
                     #[cfg(feature = "kernel")]
-                    engine.prepare_studio_ahead(&scene, spec.time, at);
+                    {
+                        let speed = runtime.get(&id).map_or(1., |r| {
+                            let rate = r.transport.rate();
+                            f64::from(rate.num) / f64::from(rate.den)
+                        });
+                        engine.expect_studio_shots(&scene, &spec, speed);
+                        engine.prepare_studio_ahead(&scene, spec.time, at);
+                    }
                     if (large_scene || engine.has_visual_media(&scene))
                         && !shared.disk.rendered(&scene, at)
                     {
@@ -6045,7 +6079,33 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 .views
                 .values()
                 .any(|v| !v.surface_queries.is_empty() || !v.picker_samples.is_empty());
+            // The same for a picture at rest that took no drawing.
+            #[cfg(feature = "kernel")]
+            let resting = state.views.iter().find_map(|(id, v)| {
+                if runtime.values().any(|r| r.transport.running()) {
+                    return None;
+                }
+                let r = runtime.get(id)?;
+                let (stamp, time) = r.last?;
+                let still = !v.capture && !v.hidden && !v.dirty && !v.editing && !v.recent_edit
+                    && v.skim.is_none() && !r.scrub
+                    && stamp == v.stamp && v.studio_preview == studio::Preview::Refine;
+                still.then(|| {
+                    let scale = v.playing_scale(r);
+                    let scene = Scene {
+                        doc: v.config.snapshot.document.clone(),
+                        comp: v.config.composition.clone(),
+                        media: v.paths.clone(),
+                        content: v.content,
+                    };
+                    (scene, FrameSpec { scale, ..FrameSpec::exact(time, v.config.output) })
+                })
+            });
             drop(state);
+            #[cfg(feature = "kernel")]
+            if let Some((scene, spec)) = resting {
+                engine.expect_studio_shots(&scene, &spec, 1.);
+            }
             let tap = shared.scopes.lock().unwrap().clone();
             let timeout = engine
                 .flush_scopes(tap.as_ref().map(|(_, tap)| tap))
@@ -6074,6 +6134,11 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             #[cfg(test)]
             shared.idle_released.store(
                 engine.is_idle_released(),
+                std::sync::atomic::Ordering::Release,
+            );
+            #[cfg(test)]
+            shared.shot_ready.store(
+                engine.holds_studio_shots(),
                 std::sync::atomic::Ordering::Release,
             );
             pass.mark("idle release");
@@ -7594,6 +7659,46 @@ mod worker_tests {
             assert!(std::time::Instant::now() < deadline, "{:?}", v.status());
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Paused just before a cut to a large 3D shot, that shot is made ready,
+    /// and it stays so once the worker's idle memory went.
+    #[cfg(feature = "kernel")]
+    #[test]
+    fn a_heavy_3d_shot_is_ready_before_play_is_pressed() {
+        let mut config = shapes_config(None);
+        let comp = config.composition.clone();
+        let mut project =
+            pm_scene3d::from_model(&config.snapshot.document.to_value().unwrap()).unwrap();
+        for (name, code, from) in [
+            ("near", "box(1,1,1)", 0.),
+            ("heavy", "for(i of 0..5){surf((u,v)=>[u*2-1,i+sin(u*9)*.1,v*2-1],{n:[200,200]})}", 2.),
+        ] {
+            let layer = pm_scene3d::service::new_layer(
+                &project["comps"][&comp], name, name, pm_scene3d::schema::Role::Object,
+                serde_json::json!({"object":{"source":{"code":code}}}), serde_json::json!({}),
+                true, None, from,
+            )
+            .unwrap();
+            project["comps"][&comp]["layers"].as_array_mut().unwrap().push(layer);
+        }
+        config.snapshot =
+            pm_kernel::document::DocumentStore::new_untitled(pm_scene3d::to_model(&project)).snapshot();
+        config.composition = config.snapshot.open_comp().unwrap();
+        let service = EngineService::start(pm_gpu::Gpu::new("shot-ready-test").unwrap()).unwrap();
+        let ready = || service.shared.shot_ready.load(std::sync::atomic::Ordering::Acquire);
+        let v = service.viewer(config).unwrap();
+        v.studio_preview(studio::Preview::Refine).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "{:?}", v.status());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(v.status().error, None);
+        idle_released(&service, &v);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(ready(), "it went with the idle memory");
+        v.retire();
     }
 
     /// Released after two seconds at rest, the worker sleeps: no idle wait

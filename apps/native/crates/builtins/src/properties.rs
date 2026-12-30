@@ -10,6 +10,8 @@ use pm_panel_inspector::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 mod colour;
+mod reset;
+mod settings;
 mod vector;
 mod outliner;
 mod smart_groups;
@@ -19,6 +21,7 @@ mod text_weight_tests;
 #[derive(Default)]
 pub struct Properties {
     adapter: V4Adapter,
+    clipboard: Option<settings::Clipboard>,
     key: String,
     handles: BTreeMap<String, String>,
     /// What each font family offers for variation, read once (CoreText
@@ -42,6 +45,8 @@ pub struct Properties {
     vector_stagger_seed: u64,
     vector_picker: Option<Vec<Value>>,
     vector_defaults: BTreeMap<String, Value>,
+    /// Initial values also apply after a sparse vector channel has been authored.
+    vector_reset: BTreeMap<String, Value>,
     /// Commands a row action asks the app to run (a sheet, another panel's
     /// view); the backend sends them on.
     pub(crate) commands: Vec<(String, Vec<Value>)>,
@@ -303,6 +308,9 @@ impl Properties {
         time: f64,
         playing: bool,
     ) -> Result<Value, String> {
+        if self.document != Some(model.document_id()) {
+            self.clipboard = None;
+        }
         if self.document != Some(model.document_id()) || self.selection != model.selected_layers() {
             self.adapter.retire();
             self.handles.clear();
@@ -322,6 +330,7 @@ impl Properties {
         self.part_names.clear();
         self.part_asset = None;
         self.vector_defaults.clear();
+        self.vector_reset.clear();
         let target = if let Some(id) = model.primary() {
             let layer = model.layer_node(id).map_err(|e| e.to_string())?;
             let kind = layer.get("type").and_then(node_string).unwrap_or("");
@@ -721,16 +730,16 @@ impl Properties {
                             1.,
                         ));
                     }
-                    groups.extend([
-                        (
-                            "rotation3d",
-                            "Rotation",
-                            vec!["rotation.x", "rotation.y", "rotation"],
-                            "°",
-                            1.,
-                        ),
-                        ("perspective", "Perspective", vec!["perspective"], "mm", 1.),
-                    ]);
+                    groups.push((
+                        "rotation3d",
+                        "Rotation",
+                        vec!["rotation.x", "rotation.y", "rotation"],
+                        "°",
+                        1.,
+                    ));
+                    if target["sharedType"] == "camera" {
+                        groups.push(("perspective", "Perspective", vec!["perspective"], "mm", 1.));
+                    }
                 } else {
                     groups.push(("rotation", "Rotation", vec!["rotation"], "°", 1.));
                 }
@@ -1521,6 +1530,7 @@ impl Properties {
             }
         }
         self.smart_groups(model, time, &mut target, &mut sections)?;
+        self.settings_availability(model, &mut sections);
         self.labels = sections
             .iter()
             .flat_map(|section| {
@@ -4135,6 +4145,9 @@ impl Properties {
         intent: &Value,
         time: f64,
     ) -> Result<Option<Request>, String> {
+        if matches!(intent["type"].as_str(), Some("copy-settings" | "paste-settings")) {
+            return self.transfer_settings(model, caller, intent, time);
+        }
         if intent["type"] == "row-action" && intent["action"] == "toggle-smart-control" {
             return self.toggle_control(model, caller, intent).map(Some);
         }
@@ -4856,6 +4869,34 @@ impl Properties {
                 pm_model::json::parse(&intent["value"].to_string()).map_err(|e| e.to_string())?;
             return self.write(model, caller, handle, value, time).map(Some);
         }
+        let mut reset_value = None;
+        if intent["type"] == "row-action" && intent["action"] == "reset" {
+            let channel = synthetic_channel.as_deref().unwrap_or(path);
+            if self.vector_defaults.contains_key(channel) {
+                // Unauthored vector style fields already inherit their defaults.
+                return Ok(None);
+            }
+            if let Some(value) = self.reset_value(model, channel)? {
+                // An untouched surface field has no channel to clear. Only
+                // materialize it if the creation preset differs from inheritance.
+                if let Some((side, name)) = channel.strip_prefix("ms.").and_then(|s| s.split_once('.')) {
+                    let layer = model.primary().ok_or("No selected layer")?;
+                    let record = studio_record(model.layer_node(layer).map_err(|e| e.to_string())?);
+                    if !pm_panel_studio3d::extrude::has_override(&record, side, name) {
+                        if pm_panel_studio3d::extrude::surface_value(&record, side, name) == value {
+                            return Ok(None);
+                        }
+                        return self.write(model, caller, handle, super::data::model(&value)?, time).map(Some);
+                    }
+                }
+                let value = super::data::model(&value)?;
+                // Selectors and switches are typed controls, not keyframe channels.
+                if channel.starts_with("3d.") || channel == "25d.dof.enabled" {
+                    return self.write(model, caller, handle, value, time).map(Some);
+                }
+                reset_value = Some(value);
+            }
+        }
         let group;
         let has_group = group_channels.as_ref().is_some_and(|c| c.len() > 1)
             || synthetic_channel.is_some();
@@ -4940,7 +4981,7 @@ impl Properties {
             match intent["action"].as_str() {
                 Some("add-key") => V4Action::AddKey,
                 Some("remove-animation") => V4Action::RemoveAnimation,
-                Some("reset") => V4Action::Reset(None),
+                Some("reset") => V4Action::Reset(reset_value),
                 Some("remove-expression") => V4Action::Expression(None),
                 Some("link") => V4Action::LinkScale,
                 Some("separate-dimensions") => V4Action::SeparateDimensions,

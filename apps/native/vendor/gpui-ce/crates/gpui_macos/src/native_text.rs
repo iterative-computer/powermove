@@ -381,6 +381,26 @@ define_class!(
             }
         }
 
+        // A plain NSTextView disables Paste for an image-only clipboard.
+        // Check advertised types only. Reading the image belongs to the handler.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            if item.action() == Some(objc2::sel!(paste:))
+                && self.isEditable()
+                && self.ivars().borrow().upgrade().is_some_and(|s| s.paste.borrow().is_some())
+                && NSPasteboard::generalPasteboard().types().is_some_and(|types| {
+                    types.iter().any(|kind| unsafe {
+                        &*kind == NSPasteboardTypePNG || &*kind == NSPasteboardTypeTIFF
+                            || &*kind == NSPasteboardTypeFileURL
+                    })
+                })
+            {
+                true
+            } else {
+                unsafe { msg_send![super(self), validateMenuItem: item] }
+            }
+        }
+
         #[unsafe(method(paste:))]
         fn paste(&self, sender: Option<&AnyObject>) {
             let claimed = self.ivars().borrow().upgrade().is_some_and(|s| {

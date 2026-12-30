@@ -360,3 +360,102 @@ fn video_frames_are_averaged_with_their_neighbours_within_a_shot() {
     let apart = whole[1].iter().zip(&cut[1]).map(|(a, b)| (a[1] - b[1]).abs()).sum::<f32>() / whole[1].len() as f32;
     assert!(apart < 0.01, "{apart}");
 }
+
+/// One ball, and from the cut on others: which thread first read each frame.
+struct Cut {
+    before: Arc<mesh::Mesh>,
+    after: Arc<mesh::Mesh>,
+    read: std::sync::Mutex<Vec<(i64, Option<String>)>>,
+}
+const CUT: i64 = pm_protocol::common::TICKS_PER_SECOND;
+impl SceneSource for Cut {
+    fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        self.read.lock().unwrap().push((request.ticks, std::thread::current().name().map(str::to_owned)));
+        let mesh = if request.ticks < CUT { &self.before } else { &self.after };
+        Source(mesh.clone(), Arc::default()).scene(request)
+    }
+}
+impl pm_studio3d_engine::compositor::Source for Cut {
+    fn final_samples(&self, _: &SceneRequest) -> Result<u32, String> { Ok(4) }
+}
+/// A heavy shot is made while the one before it plays, and its first frame
+/// uploads nothing. A light one leaves the service in place.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_heavy_shot_is_ready_when_playback_reaches_it() {
+    use pm_studio3d_engine::compositor::Adapter;
+    let document = load(&project(320, 240, 2., no_fill(), vec![
+        camera("camera", [0., 0., 5.], false, 1.),
+        object3d("left", "sphere", json!({}), "#FFFFFF", 64, 64, 2.),
+        object3d("right", "sphere", json!({}), "#FFFFFF", 64, 64, 2.),
+    ]));
+    for (heavy, edited) in [(true, false), (false, false), (true, true)] {
+        let mut renderer = Renderer::headless().unwrap();
+        let source = Arc::new(Cut {
+            before: Arc::new(mesh::sphere(Vec3::ZERO, 0.7, 12, 24)),
+            after: Arc::new(if heavy { mesh::sphere(Vec3::ZERO, 0.8, 300, 400) } else { mesh::sphere(Vec3::ZERO, 0.8, 12, 24) }),
+            read: Default::default(),
+        });
+        let settings = pm_render::scene3d::provider::Settings {
+            revision: document.revision(),
+            preview: pm_studio3d_engine::service::Tier::QualityPlayback,
+            ..Default::default()
+        };
+        renderer.set_studio_source(Some(Arc::new(Adapter(source.clone()))), settings);
+        let mut request = RenderRequest::sized(Size::new(320, 240), Precision::Float16);
+        request.output_kind = OutputKind::Preview;
+        let draw = |renderer: &mut Renderer, ticks: i64| {
+            let frame = renderer
+                .render(&document, "Ptest-root", Ticks::new(ticks).unwrap(), &request, &pm_render::MapResolver::default())
+                .unwrap();
+            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+            assert!(renderer.read_rgba(&frame).unwrap().chunks_exact(4).any(|p| p[3] > 0.));
+        };
+        draw(&mut renderer, 0);
+        let shot = [SceneRequest {
+            composition: "Ptest-root".into(),
+            revision: document.revision(),
+            ticks: CUT,
+            width: 320,
+            height: 240,
+            still: None,
+        }];
+        assert!(renderer.needs_studio_shots(&shot));
+        renderer.expect_studio_shots(&Adapter(source.clone()), &shot, settings.preview).unwrap();
+        assert!(!renderer.needs_studio_shots(&shot), "it is under way");
+        if edited {
+            // As pressing Play does, too.
+            renderer.set_studio_source(Some(Arc::new(Adapter(source.clone()))), settings);
+            assert!(!renderer.needs_studio_shots(&shot), "it goes on");
+        }
+        draw(&mut renderer, CUT - CUT / 30);
+        draw(&mut renderer, CUT);
+        let read = source.read.lock().unwrap();
+        let first = read.iter().find(|(ticks, _)| *ticks == CUT).unwrap();
+        assert_eq!(first.1.as_deref(), Some("pm-studio-shot"));
+        drop(read);
+        let uploads = if heavy { 1 } else { 2 };
+        assert_eq!(renderer.studio_counters().geometry_uploads, uploads, "heavy {heavy} edited {edited}");
+        draw(&mut renderer, CUT + CUT / 30);
+        assert_eq!(renderer.studio_counters().geometry_uploads, uploads);
+        assert_eq!(renderer.holds_studio_shots(), heavy, "the shot before stands by");
+        if !heavy {
+            continue;
+        }
+        // Back over the cut, again and again, also after a rest: neither shot
+        // is loaded a second time.
+        for _ in 0..2 {
+            draw(&mut renderer, 0);
+            assert_eq!(renderer.studio_counters().geometry_uploads, 1);
+            renderer.release_idle_targets();
+            assert!(!renderer.needs_studio_shots(&shot), "it is still there");
+            draw(&mut renderer, CUT);
+            assert_eq!(renderer.studio_counters().geometry_uploads, 1);
+        }
+        renderer.release_studio_shots();
+        assert!(!renderer.holds_studio_shots());
+        draw(&mut renderer, 0);
+        assert_eq!(renderer.studio_counters().geometry_uploads, 2, "nothing stands by any more");
+        assert!(renderer.needs_studio_shots(&shot));
+    }
+}

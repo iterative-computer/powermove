@@ -17,6 +17,7 @@ pub fn clip(id: &str) -> Clip {
         from: 0.125,
         duration: 5.375,
         label: Label::Teal,
+        kind_color: None,
         selected: false,
         locked: false,
         hidden: false,

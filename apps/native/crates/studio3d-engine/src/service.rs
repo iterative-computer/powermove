@@ -243,7 +243,8 @@ fn same_geometry(a: &Extracted, b: &Extracted) -> bool {
             && bytemuck::cast_slice::<_, u8>(&a.prepared.nodes[a.tlas_capacity..])
                 == bytemuck::cast_slice::<_, u8>(&b.prepared.nodes[b.tlas_capacity..]);
     }
-    a.geometry_digest == b.geometry_digest
+    // A scene updated in part has no digest of the whole.
+    a.digest_ready && b.digest_ready && a.geometry_digest == b.geometry_digest
 }
 pub mod calibration;
 #[cfg(all(feature = "oidn", target_os = "macos"))]
@@ -500,6 +501,8 @@ pub struct StudioService {
     photon_layer_worlds: Vec<Option<[f64; 16]>>,
     resource_start: usize,
     geometry_uploads: u64,
+    /// Those of them that wrote every mesh anew.
+    replaced: u64,
     scene_updates: u64,
     texture_uploads: u64,
     // Retain the uploaded images, rather than another flattened copy.
@@ -546,12 +549,24 @@ impl StudioService {
         Some(pm_render::scene3d::provider::FocusGrid { width, height, points })
     }
 
-    /// See [`pm_render::scene3d::provider::Backend::release_at_rest`].
-    pub fn release_at_rest(&mut self) {
+    /// Let go of what only the next frame needs. The scene stays.
+    pub(crate) fn rest(&mut self) {
         if let Some(renderer) = &mut self.renderer {
             renderer.release_at_rest();
             self.last_trace_size = None;
         }
+    }
+
+    /// How many triangles the scene on the GPU has, and how often all of it was
+    /// replaced.
+    pub(crate) fn holds(&self) -> (usize, u64) {
+        let triangles = self.geometry_identity.as_ref().map_or(0, |g| g.extracted.triangle_count);
+        (triangles, self.replaced)
+    }
+
+    /// See [`pm_render::scene3d::provider::Backend::release_at_rest`].
+    pub fn release_at_rest(&mut self) {
+        self.rest();
         // Quick to make again, and hundreds of megabytes at 1080p.
         #[cfg(feature = "oidn")]
         DENOISER.with(|slot| {
@@ -609,6 +624,21 @@ impl StudioService {
             shared_device: Some((device, queue)),
             ..Self::default()
         })
+    }
+
+    /// The device this renders on, also before its first frame.
+    pub(crate) fn gpu(&self) -> Option<(wgpu::Device, wgpu::Queue)> {
+        self.shared_device.clone().or_else(|| {
+            self.renderer.as_ref().map(|r| (r.device().clone(), r.queue().clone()))
+        })
+    }
+
+    /// Never wait for a scaler again, as after `synchronous_metalfx_init`.
+    pub(crate) fn initialize_in_background(&mut self) {
+        self.synchronous_metalfx_init = false;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.synchronous_metalfx_init = false;
+        }
     }
 
     fn ensure_renderer(&mut self, width: u32, height: u32) -> Result<&mut Renderer, String> {
@@ -894,8 +924,13 @@ impl StudioService {
         // compare all geometry bytes once, preserving reuse even for a caller
         // that replaces an Arc with byte-identical data. Dynamic resources are
         // still compared exactly every frame, independently of revision IDs.
-        if self.geometry_identity.is_some()
+        let patch = self.geometry_identity.as_ref()
+            .filter(|old| !same_meshes && self.geometry_uploads != 0
+                && GeometryIdentity::same_layout(&old.extracted, &extracted))
+            .and_then(|old| extracted.patch_of(&old.extracted));
+        if self.geometry_identity.as_ref().is_some_and(|old| old.extracted.digest_ready)
             && !same_meshes
+            && patch.is_none()
             && let Some(owned) = std::sync::Arc::get_mut(&mut extracted)
         {
             owned.ensure_rt_digest();
@@ -903,12 +938,14 @@ impl StudioService {
         let geometry_changed = self.geometry_identity.as_ref().is_none_or(|old| {
             if same_meshes {
                 !GeometryIdentity::same_layout(&old.extracted, &extracted)
+            } else if let Some(dirty) = &patch {
+                !dirty.is_empty()
             } else {
                 !same_geometry(&old.extracted, &extracted)
             }
         });
         if !reused
-            && same_meshes
+            && (same_meshes || patch.is_some())
             && !geometry_changed
             && let Some(old) = &self.geometry_identity
             && let Some(owned) = std::sync::Arc::get_mut(&mut extracted)
@@ -1252,7 +1289,17 @@ impl StudioService {
                         extracted.world_generation,
                     );
                 }
-                let need_world = geometry_changed
+                // Meshes that kept their places are written over the old ones.
+                let replaced = geometry_changed && patch.is_none();
+                if let Some(dirty) = patch.as_ref().filter(|dirty| !dirty.is_empty()) {
+                    // An export's history has always started again here. While
+                    // playing, it is what keeps everything else free of grain.
+                    let keep_history = matches!(tier, Tier::QualityLive | Tier::QualityPlayback);
+                    r.patch_geometry(&instancing.geometries, dirty, keep_history, |tri_start, out_pos, out_tris| {
+                        stream.fill_range(tri_start, out_pos, out_tris, None)
+                    });
+                }
+                let need_world = replaced
                     || r.uploaded_world_generation() != Some(extracted.world_generation);
                 let world_upload = if need_world {
                     Some(
@@ -1309,7 +1356,7 @@ impl StudioService {
                     &instancing.geometries,
                     &instancing.placements,
                     instancing.top_nodes,
-                    geometry_changed,
+                    replaced,
                     extracted.triangle_count,
                     extracted.position_count,
                     world_upload,
@@ -1344,6 +1391,7 @@ impl StudioService {
                 );
             }
             self.geometry_uploads += u64::from(geometry_changed);
+            self.replaced += u64::from(geometry_changed && patch.is_none());
         }
         self.scene_updates += u64::from(changed || geometry_changed);
         if !reused {

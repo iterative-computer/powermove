@@ -1,12 +1,15 @@
 //! Typed Studio seam. Full-scene transport is shared by all layer outputs;
 //! masking, effects, opacity and blending remain ordinary compositor passes.
 use crate::{
-    extract::{SceneRequest, SceneSource},
+    extract::{SceneInput, SceneRequest, SceneSource},
     service::{RenderedScene, StudioService, Tier},
 };
 use pm_render::scene3d::provider::{Backend, Source as RenderSource};
 pub use pm_render::scene3d::provider::{Counters, Settings};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+};
 
 pub trait Source: SceneSource {
     /// An offline job can finish initializing the denoiser before its first frame.
@@ -93,10 +96,177 @@ struct Shot {
     guide: Option<pm_studio::gpu::FilmGuide>,
 }
 
+/// A cut that playback will reach, made ready on another thread by a service
+/// of its own.
+struct Coming {
+    composition: String,
+    revision: u64,
+    /// The first frame of the cut being looked at.
+    at: Arc<AtomicI64>,
+    /// How far playback is: nothing before it needs to be made any more.
+    reached: Arc<AtomicI64>,
+    worker: std::thread::JoinHandle<Looked>,
+}
+#[derive(Default)]
+struct Looked {
+    /// Cuts to little: now that it is loaded, the frame itself does the rest.
+    light: Vec<(SceneRequest, Option<SceneInput>)>,
+    shot: Option<(SceneRequest, StudioService)>,
+    /// What stood by until now, if nothing took its place.
+    spare: Option<Spare>,
+}
+/// The service of the shot on the other side of a cut: one made ready before
+/// playback gets there, or the one that was playing. Going over the cut, either
+/// way, goes on with it, where one service would load each shot over the other.
+/// What it draws is compared with the scene as ever: after an edit it may have
+/// more to do, never the wrong picture.
+struct Spare {
+    shows: Frames,
+    service: StudioService,
+}
+/// The frames that show the shot a service holds, as far as is known.
+struct Frames {
+    composition: String,
+    ticks: std::ops::Range<i64>,
+}
+impl Frames {
+    fn any(composition: String) -> Self {
+        Self { composition, ticks: i64::MIN..i64::MAX }
+    }
+    fn has(&self, request: &SceneRequest) -> bool {
+        self.composition == request.composition && self.ticks.contains(&request.ticks)
+    }
+    /// Around `ticks`, those that `other` has are not here.
+    fn without(&mut self, other: &Self, ticks: i64) {
+        if self.composition != other.composition {
+            return;
+        }
+        if other.ticks.start > ticks {
+            self.ticks.end = self.ticks.end.min(other.ticks.start);
+        } else if other.ticks.end <= ticks {
+            self.ticks.start = self.ticks.start.max(other.ticks.end);
+        }
+    }
+}
+/// What a larger scene takes to upload is seen as a pause.
+const LIGHT_TRIANGLES: usize = 150_000;
+const LIGHT_MAP_BYTES: usize = 32 << 20;
+/// A larger scene than this is not held on the GPU next to the one playing.
+const COMING_TRIANGLES: usize = 3_000_000;
+/// A shot is still worth taking over this long after its first frame.
+const COMING_LATE: i64 = pm_protocol::common::TICKS_PER_SECOND as i64;
+const GIVEN_UP: i64 = i64::MAX;
+
+impl Coming {
+    /// `requests` are the first frames of the next cuts, in order. `first`:
+    /// nothing in 3D was drawn yet, so even a small scene has much to set up.
+    fn new(
+        gpu: (wgpu::Device, wgpu::Queue),
+        source: Arc<dyn Source>,
+        requests: Vec<SceneRequest>,
+        tier: Tier,
+        first: bool,
+        spare: Option<Spare>,
+    ) -> Option<Self> {
+        let start = requests.first()?;
+        let (composition, revision) = (start.composition.clone(), start.revision);
+        let at = Arc::new(AtomicI64::new(start.ticks));
+        let reached = Arc::new(AtomicI64::new(i64::MIN));
+        let (looking, playing) = (at.clone(), reached.clone());
+        let worker = std::thread::Builder::new()
+            .name("pm-studio-shot".into())
+            .spawn(move || {
+                let mut looked = Looked { spare, ..Default::default() };
+                for request in requests {
+                    if playing.load(Ordering::Acquire) >= looking.load(Ordering::Acquire) {
+                        break;
+                    }
+                    looking.store(request.ticks, Ordering::Release);
+                    let given_up = || playing.load(Ordering::Acquire) == GIVEN_UP;
+                    // Two shots are held at a time, not three.
+                    let spare = &mut looked.spare;
+                    match Self::look(&gpu, source.as_ref(), &request, tier, first, &given_up, &mut || *spare = None) {
+                        Ok(Ok(service)) => {
+                            looked.shot = Some((request, service));
+                            break;
+                        }
+                        Ok(Err(input)) => looked.light.push((request, Some(input))),
+                        // Its own frame reports what is wrong with it.
+                        Err(_) => looked.light.push((request, None)),
+                    }
+                }
+                looked
+            })
+            .ok()?;
+        Some(Self { composition, revision, at, reached, worker })
+    }
+    /// Loads the scene of `request`. Unless it is light, draws it too, which
+    /// leaves everything the frames after it need: models, pictures and
+    /// structures on the GPU, pipelines and scaler.
+    fn look(
+        (device, queue): &(wgpu::Device, wgpu::Queue),
+        source: &dyn Source,
+        request: &SceneRequest,
+        tier: Tier,
+        first: bool,
+        given_up: &dyn Fn() -> bool,
+        make_room: &mut dyn FnMut(),
+    ) -> Result<Result<StudioService, SceneInput>, String> {
+        let start = std::time::Instant::now();
+        // Those are captured by the compositor itself.
+        if source.needs_materials(request)? {
+            return Err("live materials".into());
+        }
+        let input = source.moving_scene(request)?;
+        let triangles: usize = input.instances.iter().map(|i| i.mesh.indices.len()).sum();
+        let maps: usize = input.maps.iter().flat_map(|m| m.layers.iter()).map(|l| l.len()).sum();
+        if triangles > COMING_TRIANGLES || (!first && triangles <= LIGHT_TRIANGLES && maps <= LIGHT_MAP_BYTES) {
+            return Ok(Err(input));
+        }
+        let mut layers: Vec<String> = Vec::new();
+        let beside = source.auxiliary_layers(request)?.into_iter().map(|l| l.id);
+        for id in input.instances.iter().map(|i| i.layer.clone()).chain(beside) {
+            if !layers.contains(&id) {
+                layers.push(id);
+            }
+        }
+        if given_up() {
+            return Err("given up".into());
+        }
+        make_room();
+        let loaded = start.elapsed();
+        let mut service = StudioService::with_device(device.clone(), queue.clone(), request.width, request.height)?;
+        service.synchronous_metalfx_init = true;
+        let group: Vec<&str> = layers.iter().map(String::as_str).collect();
+        service.render_bottom_up_combined(source, request.clone(), tier, &group)?;
+        service.initialize_in_background();
+        if std::env::var_os("STUDIO_TIMINGS").is_some() {
+            eprintln!("STUDIO_SHOT_AHEAD ticks={} triangles={triangles} load_ms={:.1} total_ms={:.1}",
+                request.ticks, loaded.as_secs_f64() * 1000., start.elapsed().as_secs_f64() * 1000.);
+        }
+        Ok(Ok(service))
+    }
+    /// What it found, waiting for it.
+    fn finish(self) -> Looked {
+        self.worker.join().unwrap_or_default()
+    }
+    fn give_up(self) {
+        self.reached.store(GIVEN_UP, Ordering::Release);
+    }
+}
+
 struct Pass {
     /// Up to [`reach`] frames before this one, it, and as many after.
     #[cfg(all(feature = "oidn", target_os = "macos"))]
     film: std::collections::VecDeque<Shot>,
+    coming: Option<Coming>,
+    /// Cuts that were looked at and need nothing more.
+    light: Vec<(SceneRequest, Option<SceneInput>)>,
+    spare: Option<Spare>,
+    /// What `service` holds.
+    shows: Frames,
+    /// The frame it drew last, how much was in it and how often that changed.
+    drawn: Option<(i64, usize, u64)>,
     source: Arc<dyn Source>,
     service: Option<StudioService>,
     /// The scenes this frame rendered, one per motion-blur sample, so that
@@ -120,6 +290,11 @@ impl Pass {
         Self {
             #[cfg(all(feature = "oidn", target_os = "macos"))]
             film: Default::default(),
+            coming: None,
+            light: vec![],
+            spare: None,
+            shows: Frames::any(String::new()),
+            drawn: None,
             source,
             service: None,
             scenes: vec![],
@@ -266,12 +441,106 @@ impl Pass {
                 && fits(kept)
         })
     }
+    /// Those of the first frames of the next cuts, in order, that nothing is
+    /// known of, up to the one that stands by.
+    fn unknown<'a>(&self, requests: &'a [SceneRequest]) -> impl Iterator<Item = &'a SceneRequest> {
+        requests
+            .iter()
+            .take_while(|r| !self.spare.as_ref().is_some_and(|s| {
+                s.shows.composition == r.composition && s.shows.ticks.start == r.ticks
+            }))
+            .filter(|&r| !self.light.iter().any(|(l, _)| l == r))
+    }
+    /// Let go of the shots that are not on screen.
+    fn forget_shots(&mut self) {
+        if let Some(coming) = self.coming.take() {
+            coming.give_up();
+        }
+        self.light.clear();
+        if let Some(spare) = self.spare.take() {
+            Self::retire(spare);
+        }
+        self.shows = Frames::any(String::new());
+    }
+    /// Hundreds of megabytes: not in a frame's time.
+    fn retire(spare: Spare) {
+        let _ = std::thread::Builder::new().name("pm-studio-retire".into()).spawn(move || drop(spare));
+    }
+    /// Take what the worker found, if it is done or `wait` says to wait for it.
+    fn collect_coming(&mut self, wait: bool) {
+        let Some(coming) = self.coming.take_if(|c| wait || c.worker.is_finished()) else { return };
+        let composition = coming.composition.clone();
+        let found = coming.finish();
+        self.light.extend(found.light);
+        let spare = found.shot.map(|(first, service)| Spare {
+            shows: Frames { composition, ticks: first.ticks..i64::MAX },
+            service,
+        });
+        // One that came to stand by meanwhile is of a shot just left.
+        let Some(spare) = spare.or(found.spare.filter(|_| self.spare.is_none())) else { return };
+        if self.shows.composition == spare.shows.composition && self.shows.ticks.contains(&spare.shows.ticks.start) {
+            self.shows.ticks.end = spare.shows.ticks.start;
+        }
+        if let Some(before) = self.spare.replace(spare) {
+            Self::retire(before);
+        }
+    }
+    /// Go on with the service that has this frame's shot, if one stands by.
+    /// While it is still being made, that does just what this frame would have
+    /// to: wait for it.
+    fn take_over(&mut self, request: &SceneRequest) {
+        let start = std::time::Instant::now();
+        let mut wait = false;
+        if let Some(coming) = &self.coming
+            && coming.composition == request.composition
+        {
+            coming.reached.store(request.ticks, Ordering::Release);
+            let past = request.ticks - coming.at.load(Ordering::Acquire);
+            wait = coming.revision == request.revision && (0..=COMING_LATE).contains(&past);
+        }
+        self.collect_coming(wait);
+        self.light.retain(|(r, _)| r.composition == request.composition && r.ticks > request.ticks);
+        if self.shows.has(request) {
+            return;
+        }
+        let (Some(spare), Some(service)) = (self.spare.as_mut().filter(|s| s.shows.has(request)), self.service.as_mut()) else {
+            if self.shows.composition != request.composition {
+                self.shows = Frames::any(request.composition.clone());
+                self.drawn = None;
+            }
+            return;
+        };
+        std::mem::swap(&mut spare.service, service);
+        std::mem::swap(&mut spare.shows, &mut self.shows);
+        spare.service.rest();
+        self.drawn = None;
+        if std::env::var_os("STUDIO_TIMINGS").is_some() {
+            eprintln!("STUDIO_SHOT_TAKEN ticks={} waited_ms={:.1}", request.ticks, start.elapsed().as_secs_f64() * 1000.);
+        }
+    }
+    /// Learn from a frame just drawn which frames show the shot held now.
+    fn note_drawn(&mut self, request: &SceneRequest) {
+        let Some((triangles, replaced)) = self.service.as_ref().map(StudioService::holds) else { return };
+        let before = self.drawn.replace((request.ticks, triangles, replaced));
+        let Some((ticks, had, count)) = before else { return };
+        if count == replaced || ticks == request.ticks || had.max(triangles) <= LIGHT_TRIANGLES {
+            let known = &mut self.shows.ticks;
+            *known = known.start.min(request.ticks)..known.end.max(request.ticks + 1);
+            return;
+        }
+        // Another shot was loaded over the last one, somewhere between them.
+        self.shows.ticks = if ticks < request.ticks { request.ticks..i64::MAX } else { i64::MIN..ticks };
+        if let Some(spare) = &self.spare {
+            self.shows.without(&spare.shows, request.ticks);
+        }
+    }
     /// Trace the scene once for every layer, or with `group` joined in one picture.
     fn trace(&mut self, request: &SceneRequest, tier: Tier, group: &[&str]) -> Result<usize, String> {
         // Another request's scene from an earlier frame was not checked.
         if std::mem::take(&mut self.carried) {
             self.scenes.clear();
         }
+        self.take_over(request);
         let rendered = match self.centred(std::slice::from_ref(request), tier, group)? {
             Some(rendered) => rendered,
             None => {
@@ -279,6 +548,7 @@ impl Pass {
                 self.render_shot(std::slice::from_ref(request), tier, group)?.ok_or("Studio rendered no frame")?
             }
         };
+        self.note_drawn(request);
         let joined = rendered.layers.first().is_some_and(|l| l.layer.is_empty());
         self.keep(KeptScene {
             tier,
@@ -649,6 +919,13 @@ fn note_failures(known: &mut Vec<pm_render::LayerFailure>, failures: &[pm_render
         }
     }
 }
+impl Drop for Pass {
+    fn drop(&mut self) {
+        if let Some(coming) = self.coming.take() {
+            coming.give_up();
+        }
+    }
+}
 impl Backend for Pass {
     fn focus_grid(&mut self, request: &SceneRequest) -> Option<pm_render::scene3d::provider::FocusGrid> {
         self.service.as_mut()?.focus_grid(request)
@@ -656,9 +933,34 @@ impl Backend for Pass {
     fn expect_motion(&mut self, width: u32, height: u32, moving: bool) -> bool {
         self.service.as_mut().is_none_or(|s| s.expect_motion(width, height, moving))
     }
+    fn expect_shots(&mut self, source: &dyn std::any::Any, requests: &[SceneRequest], tier: Tier) {
+        let Some(gpu) = self.service.as_ref().and_then(StudioService::gpu) else { return };
+        if tier == Tier::QualityPlayback
+            && self.needs_shots(requests)
+            && let Some(source) = source.downcast_ref::<Adapter>()
+        {
+            let new = self.unknown(requests).cloned().collect();
+            let first = self.service.as_ref().is_none_or(|s| s.geometry_uploads() == 0);
+            self.coming = Coming::new(gpu, source.0.clone(), new, tier, first, self.spare.take());
+        }
+    }
+    fn needs_shots(&mut self, requests: &[SceneRequest]) -> bool {
+        self.collect_coming(false);
+        self.coming.is_none() && self.unknown(requests).next().is_some()
+    }
+    fn release_shots(&mut self) {
+        self.forget_shots();
+    }
+    fn holds_shots(&self) -> bool {
+        self.coming.is_some() || self.spare.is_some()
+    }
     fn release_at_rest(&mut self) {
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         self.film.clear();
+        self.collect_coming(false);
+        if let Some(spare) = &mut self.spare {
+            spare.service.rest();
+        }
         self.scenes.drain(..self.scenes.len().saturating_sub(1));
         if let Some(service) = &mut self.service {
             service.release_at_rest();

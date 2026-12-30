@@ -65,6 +65,7 @@ export interface LayerRow extends RowBase {
   layerKind?: string;
   smartGroup?: boolean;
   storedLabelColor?: string | null;
+  kindColor?: string;
   labelColorMode?: boolean;
   labelColor?:
     | "blue"

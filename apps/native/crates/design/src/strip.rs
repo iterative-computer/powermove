@@ -244,7 +244,7 @@ impl Tokens {
             level: (0x225841, 0.94),
         }
     }
-    // The dark editor reserves colour for audio and explicit layer labels.
+    // Neutral labels and audio use dedicated dark editor gradients.
     // Selection changes the rim only, keeping the gradient stable during edits.
     fn editor_strip(&self, audio: bool, state: StripState) -> Strip {
         let selected = state == StripState::Selected;
@@ -281,7 +281,9 @@ impl Tokens {
 
     /// The strip material for a layer colour (`colors.labels.*`) in `state`.
     pub fn strip(&self, fill: u32, state: StripState) -> Strip {
-        let labels = &self.colors.labels;
+        // Only the stock gray and green fills use fixed gradients. A theme can
+        // assign the same custom hue to several labels, including gray.
+        let labels = &crate::LABELS[usize::from(self.scheme != Scheme::Dark)];
         if self.carbon() && (fill == labels.gray || fill == labels.green) {
             return self.editor_strip(fill == labels.green, state);
         }

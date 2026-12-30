@@ -63,6 +63,7 @@ struct Recorder {
     lease: RefCell<Option<Entity<u8>>>,
     /// Files dropped on the viewer.
     files: RefCell<Vec<std::path::PathBuf>>,
+    chosen: RefCell<Vec<std::path::PathBuf>>,
     svg_drop_point: Cell<Option<[f64; 2]>>,
     /// Where each outline was placed over the viewer.
     placements: RefCell<Vec<Option<crate::gizmo_layer::Placement>>>,
@@ -170,6 +171,11 @@ impl Host for Recording {
     }
     fn comment_folder(&self, id: &str, _: &App) -> Option<std::path::PathBuf> {
         Some(self.0.folder.borrow().as_ref()?.join(id))
+    }
+    fn choose_files(&self, _: &mut App) -> Option<async_channel::Receiver<Vec<std::path::PathBuf>>> {
+        let (tx, rx) = async_channel::bounded(1);
+        tx.try_send(self.0.chosen.take()).unwrap();
+        Some(rx)
     }
     // One panel at 100, 300 with one control in it.
     fn window_still(&self, _: &App) -> Option<crate::gizmo::Still> {
@@ -891,6 +897,8 @@ fn a_held_turn_draws_the_box_turned_as_it_will_be(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_anchor_tool_moves_the_anchor_and_keeps_the_picture(cx: &mut TestAppContext) {
     let mut s = stage(cx);
+    s.surface
+        .update(&mut s.vcx, |g, _| g.set_snapping_for_test(false));
     s.recorder.tool.set(Some(Tool::Anchor));
     let before = s.pose();
     let at = s.point_of(before.anchor);
@@ -958,6 +966,52 @@ fn shift_locks_a_move_to_its_dominant_axis(cx: &mut TestAppContext) {
         after.position,
         [before.position[0] + 40., before.position[1]]
     );
+}
+#[gpui::test]
+fn viewer_snapping_off_leaves_rotation_free_unless_a_modifier_is_held(cx: &mut TestAppContext) {
+    for group in [false, true] {
+        let mut s = stage_on(cx, &pair());
+        s.surface
+            .update(&mut s.vcx, |g, _| g.set_snapping_for_test(false));
+        let (grip, centre) = if group {
+            select_ids(&mut s, cx, &["l0", "l1"]);
+            let (grip, centre, _) = s
+                .surface
+                .read_with(&s.vcx, |g, _| g.group_points())
+                .unwrap();
+            (grip, centre)
+        } else {
+            (s.points().2, s.pose().anchor)
+        };
+        // The same drag should land at three distinct angles.
+        let [x, y] = [grip[0] - centre[0], grip[1] - centre[1]];
+        let (sin, cos) = 26.25_f64.to_radians().sin_cos();
+        let by = point(
+            px((cos * x - sin * y - x) as f32),
+            px((sin * x + cos * y - y) as f32),
+        );
+        for (mods, expected) in [
+            (Modifiers::none(), 26.25),
+            (Modifiers::shift(), 30.),
+            (Modifiers::command(), 45.),
+            (
+                Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                45.,
+            ),
+        ] {
+            let at = s.point_of(grip);
+            s.drag(cx, at, by, mods);
+            let angle = s.pose().rotation;
+            assert!(
+                (angle - expected).abs() < 0.01,
+                "group={group}: {angle} vs {expected}"
+            );
+            s.undo(cx);
+        }
+    }
 }
 #[gpui::test]
 fn shift_rotates_in_fifteen_degree_steps(cx: &mut TestAppContext) {
@@ -3342,14 +3396,17 @@ fn stage_with_studio_layers(cx: &mut TestAppContext, with_model: bool) -> Stage 
     });
     s
 }
-#[gpui::test]
-fn studio_text_accepts_clicks_between_glyphs_and_double_clicks_to_edit(cx: &mut TestAppContext) {
-    let project = project_of("text")
-        .replace(r#""type":"text""#, r#""type":"text","threeD":true"#)
-        .replace(
-            r#""w":100,"h":100"#,
-            r#""text":"A B","size":40,"extrusion":{"enabled":true}"#,
-        );
+fn studio_text_stage(cx: &mut TestAppContext, extruded: bool) -> (Stage, [f64; 2]) {
+    // The second layer ensures a surface query even when the title is flat.
+    let mut project: serde_json::Value = serde_json::from_str(&pair()).unwrap();
+    let title = &mut project["layers"][0];
+    title["type"] = "text".into();
+    title["threeD"] = true.into();
+    title["d"] = serde_json::json!({"text":"A B","size":40,"extrusion":{"enabled":extruded}});
+    let shape = &mut project["layers"][1];
+    shape["threeD"] = true.into();
+    shape["d"]["extrusion"] = serde_json::json!({"enabled":true});
+    let project = project.to_string();
     let mut s = unposed(cx, &project);
     select(&s, &[]);
     s.refresh(cx);
@@ -3368,15 +3425,16 @@ fn studio_text_accepts_clicks_between_glyphs_and_double_clicks_to_edit(cx: &mut 
         })
     })
     .unwrap();
-    let title = &scene.items[0];
+    let title = scene.items.iter().find(|i| i.id == "l0").unwrap();
     let at = scene.eye(None).project(title.pivot).unwrap().0;
     s.surface
         .update(&mut s.vcx, |g, _| g.set_measured_scene(scene));
+    (s, [at[0] + 30., at[1] + 15.])
+}
+
+fn studio_surface_miss(s: &Stage) {
     let (sender, reply) = async_channel::bounded(1);
     s.recorder.surface_pick.set(Some(reply));
-    let between = [at[0] + 30., at[1] + 15.];
-    click(&mut s, cx, between, Modifiers::none(), 1);
-    assert!(s.recorder.surface_pick.take().is_none());
     sender
         .try_send(Ok(pm_engine_service::SurfaceReply {
             stamp: pm_engine_service::Stamp {
@@ -3390,6 +3448,32 @@ fn studio_text_accepts_clicks_between_glyphs_and_double_clicks_to_edit(cx: &mut 
             grid: None,
         }))
         .unwrap();
+}
+
+#[gpui::test]
+fn studio_flat_text_double_click_edits_after_a_surface_miss(cx: &mut TestAppContext) {
+    let (mut s, at) = studio_text_stage(cx, false);
+    select(&s, &["l0"]);
+    studio_surface_miss(&s);
+    click(&mut s, cx, at, Modifiers::none(), 2);
+    assert!(s.recorder.surface_pick.take().is_none());
+    settle(cx, |_| s.recorder.input.borrow().is_some());
+    let input = s.recorder.input.borrow().clone().unwrap();
+    assert_eq!(input.value(), "A B");
+    assert_eq!(input.selection(), (0, 3));
+    input.replace_value("New title");
+    input.send(TextEvent::Changed(input.value()));
+    settle(cx, |_| {
+        layer_value(&s.rig.kernel, "l0").and_then(|l| text_of(&l)).as_deref() == Some("New title")
+    });
+}
+
+#[gpui::test]
+fn studio_text_accepts_clicks_between_glyphs_and_double_clicks_to_edit(cx: &mut TestAppContext) {
+    let (mut s, between) = studio_text_stage(cx, true);
+    studio_surface_miss(&s);
+    click(&mut s, cx, between, Modifiers::none(), 1);
+    assert!(s.recorder.surface_pick.take().is_none());
     settle(cx, |_| selected(&s) == ["l0"]);
     click(&mut s, cx, between, Modifiers::none(), 2);
     settle(cx, |_| s.recorder.input.borrow().is_some());
@@ -5878,8 +5962,8 @@ fn a_comment_on_the_interface_follows_its_panel(cx: &mut TestAppContext) {
     let place = thread.place.clone().unwrap();
     assert_eq!((place.panel.as_str(), place.control_name.as_deref()), ("timeline", Some("Add Keyframe")));
     assert_eq!(thread.area, [20., 40., 40., 20.]);
-    assert_eq!(thread.files.len(), 1, "the window as it was: {:?}", thread.files);
-    assert!(std::path::Path::new(&thread.files[0].path).is_file());
+    assert_eq!(thread.messages[0].files.len(), 1, "the window as it was: {:?}", thread.messages[0].files);
+    assert!(std::path::Path::new(&thread.messages[0].files[0].path).is_file());
     // Its pin is where the panel is now.
     s.recorder.panel_shift.set(50.);
     over.update(vcx, |_, cx| cx.notify());
@@ -5977,11 +6061,11 @@ fn a_drawn_comment_keeps_its_frame_and_files_on_the_thread(cx: &mut TestAppConte
     assert_eq!(thread.ink.len(), 1);
     let (first, last) = (thread.ink[0][0], *thread.ink[0].last().unwrap());
     assert_eq!((first, last), ([100., 100.], [180., 100.]));
-    let names: Vec<_> = thread.files.iter().map(|f| f.name.as_str()).collect();
+    let names: Vec<_> = thread.messages[0].files.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["Annotated frame.png", "notes.txt"]);
-    assert!(thread.files.iter().all(|f| std::path::Path::new(&f.path).is_file()));
+    assert!(thread.messages[0].files.iter().all(|f| std::path::Path::new(&f.path).is_file()));
     // The line is in the frame, at the frame's own size.
-    let frame = image::open(&thread.files[0].path).unwrap().into_rgba8();
+    let frame = image::open(&thread.messages[0].files[0].path).unwrap().into_rgba8();
     assert_eq!(frame.dimensions(), (320, 180));
     let red = frame.get_pixel(70, 50).0;
     assert!(red[0] > 200 && red[2] < 120, "{red:?}");
@@ -6016,15 +6100,120 @@ fn pasted_images_and_files_stay_with_the_comment(cx: &mut TestAppContext) {
     comment(&mut s, cx, "", 1);
     let thread = s.comments.read_with(&s.vcx, |c, _| c.threads()[0].clone());
     assert_eq!(thread.messages[0].text, "See the attached files.");
-    let names: Vec<_> = thread.files.iter().map(|f| f.name.as_str()).collect();
+    let names: Vec<_> = thread.messages[0].files.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["Pasted image.png", "Pasted image 2.png", "notes.txt"]);
-    for file in &thread.files[..2] {
+    for file in &thread.messages[0].files[..2] {
         assert_eq!(file.mime, "image/png");
         assert_eq!(std::fs::read(&file.path).unwrap(), png);
     }
-    assert_eq!(std::fs::read_to_string(&thread.files[2].path).unwrap(), "Notes");
+    assert_eq!(std::fs::read_to_string(&thread.messages[0].files[2].path).unwrap(), "Notes");
     assert_eq!(folders(&kept), 1);
     assert_eq!(s.recorder.posted.get(), 1);
+}
+
+#[gpui::test]
+fn reply_attachments_stay_with_their_message_across_retry_and_discard(cx: &mut TestAppContext) {
+    use crate::platform::AttachmentPaste;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
+    use objc2_foundation::{NSData, NSString};
+
+    let two = project().replace(
+        r#""comps":{}"#,
+        r##""comps":{"c2":{"id":"c2","name":"Inner","w":640,"h":360,"fps":30,"dur":2,"bg":"#000000","layers":[]}}"##,
+    );
+    let mut s = stage_on(cx, &two);
+    let kept = drop_comment(&mut s, cx);
+    let original = tempfile::tempdir().unwrap();
+    let notes = original.path().join("notes.txt");
+    std::fs::write(&notes, "Original").unwrap();
+    s.comments.update(&mut s.vcx, |c, cx| c.attach(vec![notes.clone()], cx));
+    s.vcx.run_until_parked();
+    // A second pin or click cannot displace the draft while a send is pending.
+    let too_long = "x".repeat(pm_kernel::commands::comments::MESSAGE_MAX + 1);
+    s.comments.update(&mut s.vcx, |c, cx| {
+        c.submit(&too_long, cx);
+        c.show("other".into(), cx);
+        c.begin([0.; 4], cx);
+        assert!(c.opened().is_none() && !c.drafting());
+    });
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle() && c.drafting()));
+    comment(&mut s, cx, "Opening comment", 1);
+    let id = s.comments.read_with(&s.vcx, |c, _| c.threads()[0].id.clone());
+    s.comments.update(&mut s.vcx, |c, cx| c.show(id, cx));
+    s.vcx.run_until_parked();
+    assert!(s.vcx.debug_bounds("comment.attach").is_some());
+
+    let tx = s.comments.update(&mut s.vcx, |c, cx| c.paste_queue(cx).unwrap());
+    let board = NSPasteboard::pasteboardWithName(&NSString::from_str("com.powermove.tests.paste.reply"));
+    board.clearContents();
+    let png = crate::comment_attach::encode_png(2, 2, &[255; 16]).unwrap();
+    board.setData_forType(Some(&NSData::with_bytes(&png)), unsafe { NSPasteboardTypePNG });
+    tx.try_send(AttachmentPaste::Image {
+        board: board.name().to_string(),
+        change_count: board.changeCount(),
+    }).unwrap();
+    std::fs::write(&notes, "First reply").unwrap();
+    tx.try_send(AttachmentPaste::Files(vec![notes.clone()])).unwrap();
+    s.vcx.run_until_parked();
+    board.clearContents();
+    assert!(s.comments.read_with(&s.vcx, |c, cx| c.writing(cx)));
+
+    // Switching compositions parks the reply until its thread is visible again.
+    for comp_id in ["c2", "c"] {
+        let document = s.rig.kernel.published(PROJECT).unwrap().snapshot.doc_id;
+        let open = Call::OpenComposition { comp_id: comp_id.into(), document };
+        s.rig.kernel.call(PROJECT, Request::new(Caller::native(), open)).wait().unwrap().unwrap();
+        s.comments.update(&mut s.vcx, |c, cx| c.refresh(cx));
+        let comments = s.comments.clone();
+        settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle() && c.threads().is_empty() == (comp_id == "c2")));
+        assert!(s.comments.read_with(&s.vcx, |c, cx| c.writing(cx)));
+    }
+
+    // A rejected send keeps both copies available for the retry.
+    s.comments.update(&mut s.vcx, |c, cx| c.submit(&too_long, cx));
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle()));
+    assert_eq!(s.comments.read_with(&s.vcx, |c, _| c.threads()[0].messages.len()), 1);
+    s.comments.update(&mut s.vcx, |c, cx| c.submit("", cx));
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle() && c.threads()[0].messages.len() == 2));
+
+    // A delayed paste from the previous message must not reach this one.
+    tx.try_send(AttachmentPaste::Files(vec![notes.clone()])).unwrap();
+    s.vcx.run_until_parked();
+    assert!(!s.comments.read_with(&s.vcx, |c, cx| c.writing(cx)));
+    std::fs::write(&notes, "Second reply").unwrap();
+    s.recorder.chosen.borrow_mut().push(notes.clone());
+    let clip = bounds(&mut s.vcx, "comment.attach").center();
+    s.vcx.simulate_click(clip, Modifiers::none());
+    s.vcx.run_until_parked();
+    s.comments.update(&mut s.vcx, |c, cx| c.submit("Updated notes", cx));
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle() && c.threads()[0].messages.len() == 3));
+
+    s.comments.update(&mut s.vcx, |c, cx| c.attach(vec![notes.clone()], cx));
+    s.vcx.run_until_parked();
+    assert_eq!(folders(&kept), 4);
+    let remove = bounds(&mut s.vcx, "comment.remove.0").center();
+    s.vcx.simulate_click(remove, Modifiers::none());
+    s.vcx.run_until_parked();
+    assert!(!s.comments.read_with(&s.vcx, |c, cx| c.writing(cx)));
+    assert!(notes.is_file());
+    s.comments.update(&mut s.vcx, |c, cx| c.attach(vec![notes.clone()], cx));
+    s.vcx.run_until_parked();
+    s.comments.update(&mut s.vcx, |c, cx| c.close(cx));
+    s.vcx.run_until_parked();
+    assert_eq!(folders(&kept), 3);
+    assert!(notes.is_file());
+    let messages = s.comments.read_with(&s.vcx, |c, _| c.threads()[0].messages.clone());
+    assert_eq!(std::fs::read_to_string(&messages[0].files[0].path).unwrap(), "Original");
+    assert_eq!(messages[1].text, "See the attached files.");
+    assert_eq!(messages[1].files.len(), 2);
+    assert_eq!(std::fs::read(&messages[1].files[0].path).unwrap(), png);
+    assert_eq!(std::fs::read_to_string(&messages[1].files[1].path).unwrap(), "First reply");
+    assert_eq!(messages[2].files.len(), 1);
+    assert_eq!(std::fs::read_to_string(&messages[2].files[0].path).unwrap(), "Second reply");
 }
 
 /// Another composition opened while a comment is written: its card waits with
@@ -6126,7 +6315,7 @@ fn a_recording_over_the_viewer_goes_with_its_comment(cx: &mut TestAppContext) {
     let thread = s.comments.read_with(&s.vcx, |c, _| c.threads()[0].clone());
     assert_eq!(thread.messages[0].text, "Apply the changes in my recording.");
     assert!(thread.ink.is_empty());
-    let movie = &thread.files[0];
+    let movie = &thread.messages[0].files[0];
     assert_eq!((movie.name.as_str(), movie.mime.as_str()), ("Recording.mp4", "video/mp4"));
     let note = movie.note.as_deref().unwrap();
     assert!(note.contains("→0.500") && note.contains("Ink ") && note.contains("→2.000"), "{note}");

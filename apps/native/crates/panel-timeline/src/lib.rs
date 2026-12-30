@@ -155,6 +155,8 @@ pub struct TimelineChrome {
     pub beats: Vec<u64>,
     pub downbeats: Vec<u64>,
     pub label_color_mode: bool,
+    /// Per-kind overrides are independent even when two kinds share a default hue.
+    pub clip_colors: HashMap<String, u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -207,6 +209,18 @@ impl TimelineChrome {
             toolbar_density,
             columns,
             show_column_headers: matches!(field("showColumnHeaders"), Some(pm_model::Value::Bool(true))),
+            clip_colors: field("clipColors")
+                .and_then(|v| v.as_object())
+                .into_iter()
+                .flatten()
+                .filter_map(|(kind, value)| {
+                    let hex = value.as_str()?.trim().trim_start_matches('#');
+                    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    Some((kind.to_string_lossy(), u32::from_str_radix(hex, 16).ok()?))
+                })
+                .collect(),
             label_color_mode: field("clipColorMode").and_then(|v| v.as_str()) == Some("label"),
         }
     }

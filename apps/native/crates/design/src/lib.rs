@@ -1552,9 +1552,9 @@ impl Tokens {
     /// Resolves friendly clip-colour aliases to their canonical patchable token name.
     pub fn canonical_token_name(name: &str) -> &str {
         match name {
-            "colors.clip" | "colors.clip_video" | "colors.clipVideo" => "colors.labels.blue",
+            "colors.clip_video" | "colors.clipVideo" => "colors.labels.violet",
             "colors.clip_audio" | "colors.clipAudio" => "colors.labels.green",
-            "colors.clip_text" | "colors.clipText" | "colors.clip_title" => "colors.labels.violet",
+            "colors.clip" | "colors.clip_text" | "colors.clipText" | "colors.clip_title" => "colors.labels.blue",
             other => other,
         }
     }
@@ -1562,10 +1562,10 @@ impl Tokens {
     pub fn resolve_token_targets(name: &str) -> &'static [&'static str] {
         match name {
             "colors.clip" => &["colors.labels.blue", "colors.labels.gray"],
-            "colors.clip_video" | "colors.clipVideo" => &["colors.labels.blue"],
+            "colors.clip_video" | "colors.clipVideo" => &["colors.labels.violet"],
             "colors.clip_audio" | "colors.clipAudio" => &["colors.labels.green"],
             "colors.clip_text" | "colors.clipText" | "colors.clip_title" => {
-                &["colors.labels.violet"]
+                &["colors.labels.blue"]
             }
             _ => &[],
         }

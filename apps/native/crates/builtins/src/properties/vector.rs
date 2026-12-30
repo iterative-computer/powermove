@@ -382,6 +382,7 @@ impl Properties {
             .binding_state(&binding, time)
             .ok()
             .filter(|state| !state.value.is_null());
+        self.vector_reset.insert(address.into(), fallback.clone());
         if state.is_none() && vector_default_patch(address, &fallback).is_some() {
             self.vector_defaults
                 .insert(address.into(), fallback.clone());

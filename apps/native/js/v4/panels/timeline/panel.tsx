@@ -754,7 +754,7 @@ function Layer({
               recipe: "kind-badge",
               kind: row.smartGroup ? "group" : row.layerKind ?? null,
               timelineLayer: row.layer,
-              storedLabelColor: row.labelColorMode ? row.storedLabelColor ?? null : null,
+              storedLabelColor: row.labelColorMode ? row.storedLabelColor ?? null : row.kindColor ?? null,
               designTodo: row.layerKind ? null : "native-schema-kind",
             }}
             style={{

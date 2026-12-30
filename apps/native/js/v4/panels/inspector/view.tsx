@@ -204,7 +204,7 @@ export const distributeButtons: {
   },
 ];
 export { rowMenu } from "./property-menu";
-import { rowMenu } from "./property-menu";
+import { rowMenu, settingsMenu } from "./property-menu";
 
 function activate(event: SurfaceEvent, run: () => void) {
   if (event.key === "Enter" || event.key === " ") {
@@ -3373,6 +3373,15 @@ export function InspectorPanel({
             <Fragment key={part.id}>
               <DisclosureGroup
                 id={`section:${part.id}`}
+                onHeadingPointerDown={section.copyable || section.pasteable ? (event) => {
+                  if (event.button !== 2) return;
+                  session.nativeRequest({
+                    type: "section-menu",
+                    section: section.id,
+                    anchor: event.currentTarget,
+                    items: settingsMenu(section, "Settings"),
+                  });
+                } : undefined}
                 label={part.title}
                 open={quiet || (!section.collapsed && !(animators && unopened))}
                 inert={quiet}

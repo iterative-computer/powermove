@@ -327,7 +327,8 @@ export class InspectorSession {
       // reply is the new projection. Apply it, or the group never opens.
       const value = ack?.value;
       if (
-        (intent.type === "collapse" ||
+        (intent.type === "copy-settings" ||
+          intent.type === "collapse" ||
           intent.type === "vector-action" ||
           (intent.type === "set-value" &&
             (intent.row.startsWith("vector-control.") ||
@@ -442,16 +443,27 @@ export class InspectorSession {
             animator: request.animator,
             item: choice,
           });
-        } else if (request.type === "row-menu") {
+        } else if (request.type === "row-menu" || request.type === "section-menu") {
           const item = request.items.find(
             (item) => item.action === choice && item.enabled,
           );
-          if (item)
+          if (!item) return;
+          if (item.action === "copy-settings" || item.action === "paste-settings") {
+            if (current.kind !== "layers") return;
+            await this.dispatch({
+              type: item.action,
+              target: current.key,
+              ...(request.type === "section-menu"
+                ? { section: request.section }
+                : { property: request.row }),
+            });
+          } else if (request.type === "row-menu") {
             await this.dispatch({
               type: "row-action",
               row: request.row,
               action: item.action,
             });
+          }
         }
       })
       .catch(this.onError);

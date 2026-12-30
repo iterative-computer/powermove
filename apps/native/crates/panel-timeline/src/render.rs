@@ -138,28 +138,19 @@ pub enum Label {
     Gray,
 }
 impl Label {
-    /// A clip's material by layer kind, not by the layer's own swatch, so every
-    /// text clip is the same slate and every audio clip the same green (v1's
-    /// type-keyed clip palette). The outline's kind badge shares it.
+    /// The outline badge and strip share a hue, including Studio 3D roles.
     pub fn for_kind(kind: &str) -> Self {
         match kind {
-            "text" => Self::Blue,
-            "shape" => Self::Red,
-            "video" | "sequence" => Self::Teal,
-            "image" | "captions" => Self::Yellow,
+            "null" | "camera" | "light" | "camera3d" | "light3d" => Self::Red,
+            "video" | "sequence" | "precomp" | "group" | "shape" | "solid" | "adjustment"
+            | "effect" | "shader" | "extension" | "model3d" => Self::Violet,
+            "image" => Self::Orange,
             "audio" => Self::Green,
-            "solid" | "adjustment" | "effect" | "shader" | "extension" => Self::Violet,
-            _ => Self::Gray,
+            _ => Self::Blue,
         }
     }
-    /// Studio 3D layers are `extension` layers told apart by their definition
-    /// (3d-studio.md §1): models on blue, lights and cameras on gray.
     pub fn for_layer(kind: &str, definition: Option<&str>) -> Self {
-        match display_kind(kind, definition) {
-            "model3d" => Self::Blue,
-            "light3d" | "camera3d" => Self::Gray,
-            other => Self::for_kind(other),
-        }
+        Self::for_kind(display_kind(kind, definition))
     }
     /// The `colors.labels.*` field name.
     pub fn name(self) -> &'static str {
@@ -297,6 +288,7 @@ pub struct Clip {
     pub from: f64,
     pub duration: f64,
     pub label: Label,
+    pub kind_color: Option<u32>,
     pub selected: bool,
     pub locked: bool,
     /// The layer is switched off: the clip draws at half strength.
@@ -717,15 +709,12 @@ impl Scene {
     }
     fn clip_fill(&self, clip: &Clip, t: &Tokens) -> u32 {
         self.clip_styles.get(&clip.id).and_then(|s| s.fill)
-            .or_else(|| self.label_mode.then(|| self.label_colors.get(&clip.id)).flatten()
-                .and_then(|s| label_color(s, t)))
-            .unwrap_or_else(|| {
-                if t.aqua() && clip.label != Label::Green {
-                    t.colors.labels.gray
-                } else {
-                    clip.label.color(t)
-                }
+            .or_else(|| if self.label_mode {
+                self.label_colors.get(&clip.id).and_then(|s| label_color(s, t))
+            } else {
+                clip.kind_color
             })
+            .unwrap_or_else(|| clip.label.color(t))
     }
     fn clip_material(&self, clip: &Clip, state: pm_design::StripState, t: &Tokens) -> pm_design::Strip {
         let fill = self.clip_fill(clip, t);
@@ -986,6 +975,7 @@ impl Scene {
                                     from,
                                     duration,
                                     label: p.layer_label(layer),
+                                    kind_color: model.chrome.clip_colors.get(&layer.kind).copied(),
                                     selected: selected.contains(id.as_str()),
                                     locked: layer.effectively_locked,
                                     hidden: !layer.visible,
@@ -1085,6 +1075,7 @@ impl Scene {
                     from,
                     duration,
                     label: p.layer_label(layer),
+                    kind_color: model.chrome.clip_colors.get(&layer.kind).copied(),
                     selected: selected.contains(item.id.as_str()),
                     locked: layer.effectively_locked,
                     hidden: !layer.visible,
@@ -1136,6 +1127,7 @@ impl Scene {
                             from,
                             duration,
                             label: Label::for_kind("audio"),
+                            kind_color: model.chrome.clip_colors.get("audio").copied(),
                             selected: selected.contains(id.as_str()),
                             locked: layer.effectively_locked,
                             hidden: false,

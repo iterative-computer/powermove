@@ -2187,7 +2187,7 @@ impl GizmoSurface {
         let in_text = !matches!(tool, Tool::Hand | Tool::Zoom)
             && self
                 .text_session()
-                .is_some_and(|s| s.contains(at, frame.scale));
+                .is_some_and(|s| s.contains(&self.studio, at, frame.scale));
         let ruler = self.rulers_cursor(position, frame);
         // A 3D handle under the pointer lights up (3d-studio.md §5).
         if matches!(tool, Tool::Select) && self.studio_hover(at, frame) {
@@ -2615,7 +2615,7 @@ impl GizmoSurface {
             },
             Tool::Select if event.click_count == 2 => {
                 if !self.studio_pick(press, frame, Some(window.window_handle()), cx) {
-                    self.double_click(press, window, cx);
+                    self.double_click(press, window.window_handle(), cx);
                 }
                 None
             }
@@ -2648,15 +2648,16 @@ impl GizmoSurface {
     }
     /// Select-tool double-click: edit text, descend into a group, or open a
     /// precomp (viewer.ts). Studio 3D layers took theirs in `studio_pick`.
-    fn double_click(&mut self, press: Press, window: &mut Window, cx: &mut Context<Self>) {
+    fn double_click(&mut self, press: Press, handle: AnyWindowHandle, cx: &mut Context<Self>) {
         let (kernel, project) = (self.kernel.clone(), self.project.clone());
-        let handle = window.window_handle();
+        let free = self.studio.free_look;
+        let scene = self.studio.scene.clone();
         cx.spawn(async move |this, cx| {
             let action = cx
                 .background_executor()
                 .spawn(async move {
                     let p = kernel.published(&project)?;
-                    double_click_action(&p, press)
+                    double_click_action(&p, press, free, scene.as_deref())
                 })
                 .await;
             match action {
@@ -3117,8 +3118,9 @@ impl GizmoSurface {
         let mods = Mods {
             shift: event.modifiers.shift,
             alt: event.modifiers.alt,
-            snap: snapping_suspended(self.snapping_enabled, event.modifiers.platform || event.modifiers.control),
+            command: event.modifiers.platform || event.modifiers.control,
         };
+        let align = !snapping_suspended(self.snapping_enabled, mods.command);
         // Moves align with the composition and other layers; Command
         // bypasses, and a Shift-locked axis stays put. A resize lands the
         // edges its handle moves on the same targets.
@@ -3126,7 +3128,7 @@ impl GizmoSurface {
         let mut guides = vec![];
         let mut at = at;
         if let Hit::Handle(index) = drag.hit
-            && !mods.snap
+            && align
             && let Some(points) = drag.snaps.clone()
         {
             // One layer's own box, or a selection's group box, which scales
@@ -3153,7 +3155,7 @@ impl GizmoSurface {
             }
         }
         if drag.hit == Hit::Body
-            && !mods.snap
+            && align
             && let Some(points) = drag.snaps.clone()
         {
             let delta = locked_delta(origin, at, mods.shift);
@@ -3688,6 +3690,10 @@ impl GizmoSurface {
         })
         .detach();
     }
+    #[cfg(test)]
+    pub(crate) fn set_snapping_for_test(&mut self, enabled: bool) {
+        self.snapping_enabled = enabled;
+    }
     /// The common box's rotate handle and centre.
     #[cfg(test)]
     pub fn group_points(&self) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
@@ -3958,7 +3964,7 @@ fn group_commands(drag: &Drag, origin: [f64; 2], at: [f64; 2], mods: Mods) -> Ve
             let angle = |p: [f64; 2]| (p[1] - centre[1]).atan2(p[0] - centre[0]);
             let mut turn =
                 ((angle(at) - angle(origin)).to_degrees() + 180.).rem_euclid(360.) - 180.;
-            if mods.snap {
+            if mods.command {
                 turn = (turn / 45.).round() * 45.;
             } else if mods.shift {
                 turn = (turn / 15.).round() * 15.;
@@ -4050,8 +4056,8 @@ fn set(id: &str, channel: &str, value: f64, time: f64) -> Command {
 struct Mods {
     shift: bool,
     alt: bool,
-    /// Command or Control.
-    snap: bool,
+    /// Command or Control, independent of the viewer's alignment setting.
+    command: bool,
 }
 /// Shift locks a move's dominant axis.
 fn locked_delta(origin: [f64; 2], at: [f64; 2], shift: bool) -> [f64; 2] {
@@ -4075,7 +4081,7 @@ fn turned_to(pose: &Pose, origin: [f64; 2], at: [f64; 2], mods: Mods) -> f64 {
     };
     let turn = (angle(at) - angle(origin)).to_degrees();
     let mut degrees = pose.rotation + (turn + 180.).rem_euclid(360.) - 180.;
-    if mods.snap {
+    if mods.command {
         degrees = (degrees / 45.).round() * 45.;
     } else if mods.shift {
         degrees = (degrees / 15.).round() * 15.;
@@ -4148,7 +4154,7 @@ fn commands(
                     pose.local_anchor[0] + end[0] - start[0],
                     pose.local_anchor[1] + end[1] - start[1],
                 ];
-                if mods.snap {
+                if mods.command {
                     // Command lands on the box's corners, edges and centre.
                     let nearest = |value: f64, low: f64, high: f64| {
                         [low, (low + high) / 2., high]
@@ -4436,15 +4442,29 @@ pub(crate) fn focused_group(p: &pm_kernel::Published) -> Option<String> {
         })
         .then(|| id.to_owned())
 }
-fn double_click_action(p: &pm_kernel::Published, press: Press) -> Option<DoubleClick> {
+fn double_click_action(
+    p: &pm_kernel::Published,
+    press: Press,
+    free: bool,
+    scene: Option<&Scene>,
+) -> Option<DoubleClick> {
     let root = p.snapshot.root()?;
     let focus = focused_group(p);
     let pick_opts = pm_kernel::PickOptions {
         include_locked: false,
         focus_group: focus.clone(),
     };
-    let hit = viewer_pick(p, press, &pick_opts)?
-    .layer_id;
+    let hit = match viewer_pick(p, press, &pick_opts) {
+        Some(hit) => hit.layer_id,
+        // The viewport may already have measured the text even when the
+        // regular picker cannot get glyph outlines for this frame.
+        None if !free && focus.is_none() => {
+            let scene = scene?;
+            let ray = scene.eye(None).ray(press.at);
+            Some(scene.pick_where(&ray, |i| i.is_text && i.is_plane && !i.locked)?.id)
+        }
+        None => return None,
+    };
     let layers = pm_kernel::model::list_layers(root, None);
     let group_of = |id: &str| {
         layers
@@ -4461,7 +4481,9 @@ fn double_click_action(p: &pm_kernel::Published, press: Press) -> Option<DoubleC
         });
     };
     // Studio 3D layers answer their own double-click.
-    if is_studio(p, &hit) {
+    if is_studio(p, &hit)
+        || (free && scene.is_some_and(|s| s.items.iter().any(|item| item.id == hit)))
+    {
         return None;
     }
     let info = layers.iter().find(|l| l.id == hit)?;
