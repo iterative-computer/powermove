@@ -500,3 +500,24 @@ fn vector_panels_controls_build_typed_commands_and_ghosts_stay_view_only() {
         layer_id, frames: 3, order: StaggerOrder::Random { seed: 4 }
     } if layer_id == "svg"));
 }
+
+#[test]
+fn properties_reset_vector_width_to_its_inspector_default() {
+    let actor = setup();
+    let kernel = actor.handle();
+    let mut model = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
+    let mut properties = properties::Properties::default();
+    let width = |snapshot: Value| {
+        section(&snapshot, "vector-stroke")["rows"].as_array().unwrap().iter()
+            .find(|r| r["id"] == "g.p.strokeWidth").unwrap()["control"]["axes"][0]["value"]
+            .as_f64().unwrap()
+    };
+    assert_eq!(width(properties.snapshot(&mut model, 0., false).unwrap()), 6.);
+    let request = properties.intent(&mut model, Caller::native(),
+        &json!({"type":"row-action","row":"g.p.strokeWidth","action":"reset"}), 0.)
+        .unwrap().unwrap();
+    let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+    assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+    model.sync(kernel.published("synthetic").unwrap());
+    assert_eq!(width(properties.snapshot(&mut model, 0., false).unwrap()), 0.);
+}

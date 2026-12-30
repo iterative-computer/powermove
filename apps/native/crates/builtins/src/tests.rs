@@ -3081,6 +3081,7 @@ mod effect_registry;
 mod expressions;
 mod text_animators;
 mod live_panels;
+mod property_settings;
 mod vector_panels;
 mod trim_paths;
 

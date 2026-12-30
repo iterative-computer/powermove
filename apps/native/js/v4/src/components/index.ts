@@ -798,6 +798,7 @@ export function DisclosureGroup(
     onChange: (open: boolean) => void;
     /** Keep the chevron visible while expanded. */
     alwaysShowChevron?: boolean;
+    onHeadingPointerDown?: (event: SurfaceEvent) => void;
     /** The heading's own ink. */
     headingStyle?: Style;
     /** Parted from what is above by a hairline across the panel, not a gap. */
@@ -819,6 +820,7 @@ export function DisclosureGroup(
     accessory,
     leading,
     alwaysShowChevron,
+    onHeadingPointerDown,
     headingStyle,
     ruled,
     inert,
@@ -854,6 +856,7 @@ export function DisclosureGroup(
           disabled: props.disabled,
           "aria-expanded": open,
           "aria-controls": id,
+          ...(onHeadingPointerDown ? { onPointerDown: onHeadingPointerDown } : {}),
           ...(alwaysShowChevron || ruled
             ? {
                 metadata: kitMetadata(

@@ -1969,6 +1969,7 @@ mod tests {
             files: vec![],
         };
         let reply = pm_kernel::CommentCommand::Reply {
+            files: vec![],
             id: "one".into(),
             message_id: "r".into(),
             text: "Lifted it.".into(),

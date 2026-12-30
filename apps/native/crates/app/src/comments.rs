@@ -64,6 +64,7 @@ pub(crate) struct Message {
     pub name: String,
     pub text: String,
     pub at: f64,
+    pub files: Vec<CommentFile>,
 }
 /// One thread of the open composition.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,7 +82,6 @@ pub(crate) struct Thread {
     pub messages: Vec<Message>,
     /// What was drawn, moved with `area`.
     pub ink: Vec<Stroke>,
-    pub files: Vec<CommentFile>,
     /// Where in the interface it is: `area` and `ink` are then in points from
     /// the panel's top left until the panel is found on screen.
     pub place: Option<CommentPlace>,
@@ -182,6 +182,37 @@ pub(crate) fn read_interface(p: &Published) -> Vec<Thread> {
 /// What a stored thread says, wherever it is: `area`, and its drawing moved
 /// by `by`.
 fn thread(t: &pm_model::Node, i: usize, area: [f64; 4], by: [f64; 2]) -> Option<Thread> {
+    let entries = array(t.get("messages"));
+    let mut messages: Vec<_> = entries.iter().map(|m| Message {
+        agent: string(m, "author").as_deref() == Some("agent"),
+        name: string(m, "name").unwrap_or_default(),
+        text: string(m, "text").unwrap_or_default(),
+        at: number(m, "at"),
+        files: vec![],
+    }).collect();
+    // Files without a messageId belong to the opening comment.
+    let mut indices = std::collections::HashMap::new();
+    let files = array(t.get("files"));
+    if files.iter().any(|f| f.get("messageId").is_some()) {
+        for (i, m) in entries.iter().enumerate() {
+            if let Some(id) = m.get("id").and_then(crate::node_string) {
+                indices.insert(id, i);
+            }
+        }
+    }
+    for f in files {
+        let (Some(name), Some(path)) = (string(f, "name"), string(f, "path")) else { continue };
+        let index = f.get("messageId").and_then(crate::node_string)
+            .and_then(|id| indices.get(id).copied()).unwrap_or(0);
+        if let Some(message) = messages.get_mut(index) {
+            message.files.push(CommentFile {
+                name,
+                path,
+                mime: string(f, "type").unwrap_or_default(),
+                note: string(f, "note"),
+            });
+        }
+    }
     Some(Thread {
         id: string(t, "id")?,
         number: i + 1,
@@ -190,32 +221,13 @@ fn thread(t: &pm_model::Node, i: usize, area: [f64; 4], by: [f64; 2]) -> Option<
         layer: None,
         layer_name: None,
         area,
-        messages: array(t.get("messages"))
-            .iter()
-            .map(|m| Message {
-                agent: string(m, "author").as_deref() == Some("agent"),
-                name: string(m, "name").unwrap_or_default(),
-                text: string(m, "text").unwrap_or_default(),
-                at: number(m, "at"),
-            })
-            .collect(),
+        messages,
         ink: array(t.get("ink"))
             .iter()
             .filter_map(|s| {
                 let flat = s.to_value();
                 let flat: Vec<f64> = flat.as_array()?.iter().filter_map(pm_model::Value::as_f64).collect();
                 Some(flat.chunks_exact(2).map(|p| [p[0] + by[0], p[1] + by[1]]).collect())
-            })
-            .collect(),
-        files: array(t.get("files"))
-            .iter()
-            .filter_map(|f| {
-                Some(CommentFile {
-                    name: string(f, "name")?,
-                    mime: string(f, "type").unwrap_or_default(),
-                    path: string(f, "path")?,
-                    note: string(f, "note"),
-                })
             })
             .collect(),
         place: None,
@@ -417,10 +429,23 @@ fn bring(media: PastedMedia, folder: &Path, room: usize) -> Result<Vec<CommentFi
     }
 }
 
+/// Each message owns its unsent files, even within the same thread.
+#[derive(Clone)]
+struct Attachments {
+    id: String,
+    files: Vec<CommentFile>,
+    folder: Option<Arc<Folder>>,
+}
+impl Attachments {
+    fn reply() -> Self {
+        Self { id: pm_kernel::new_id("message"), files: vec![], folder: None }
+    }
+}
+
 /// A comment being written.
 #[derive(Clone)]
 struct Draft {
-    id: String,
+    attachments: Attachments,
     /// The composition it was started in: the comment stays there when
     /// another one is opened meanwhile.
     comp: Option<String>,
@@ -429,11 +454,9 @@ struct Draft {
     /// The composition's size in pixels.
     size: [f64; 2],
     ink: Vec<Stroke>,
-    files: Vec<CommentFile>,
     /// What they recorded, and how many seconds it runs.
     take: Option<(CommentFile, f64)>,
     still: Option<Still>,
-    folder: Option<Arc<Folder>>,
     /// On the interface: where. `area` and `ink` are window points.
     place: Option<CommentPlace>,
 }
@@ -443,7 +466,7 @@ impl Draft {
         !self.ink.is_empty() || self.carries()
     }
     fn carries(&self) -> bool {
-        !self.files.is_empty() || self.take.is_some()
+        !self.attachments.files.is_empty() || self.take.is_some()
     }
     /// The words of a comment posted without any.
     fn wordless(&self) -> Option<&'static str> {
@@ -451,7 +474,7 @@ impl Draft {
             Some("Apply the changes in my recording.")
         } else if !self.ink.is_empty() {
             Some("See my drawing.")
-        } else if !self.files.is_empty() {
+        } else if !self.attachments.files.is_empty() {
             Some("See the attached files.")
         } else {
             None
@@ -511,6 +534,7 @@ pub struct CommentsSurface {
     shown: bool,
     threads: Vec<Thread>,
     draft: Option<Draft>,
+    reply: Option<Attachments>,
     /// The area the Comment tool is dragging out.
     marking: Option<[f64; 4]>,
     open: Option<String>,
@@ -545,6 +569,7 @@ impl CommentsSurface {
             shown: shown(),
             threads: vec![],
             draft: None,
+            reply: None,
             marking: None,
             open: None,
             seek: false,
@@ -584,6 +609,7 @@ impl CommentsSurface {
         self.film.is_some()
             || self.busy.is_some()
             || self.draft.as_ref().is_some_and(Draft::worked)
+            || self.has_reply_files()
             || self.typed(cx)
     }
     pub(crate) fn unfinished(&self, cx: &mut Context<Self>) {
@@ -689,9 +715,14 @@ impl CommentsSurface {
                     }
                 }
                 Some(_) => {}
-                // Asked for before its composition is open: it is coming.
-                None if self.seek => {}
-                None => self.open = None,
+                // The thread can disappear while another composition is open.
+                // Keep unsent replies and their temporary files until it returns.
+                None if self.seek || self.writing(cx) => {}
+                None => {
+                    self.open = None;
+                    self.reply = None;
+                    self.field = None;
+                }
             }
         }
         if had != self.threads {
@@ -755,11 +786,12 @@ impl CommentsSurface {
         native: Option<(String, [f64; 4])>,
         cx: &mut Context<Self>,
     ) {
-        if self.open.is_some() && self.typed(cx) {
+        if self.busy.is_some() || (self.open.is_some() && self.writing(cx)) {
             self.host.report(UNFINISHED.into(), cx);
             return;
         }
         self.open = None;
+        self.reply = None;
         let mut place = None;
         if self.scope == Scope::Interface {
             let Some((at, marked)) = self.host.place_at(area, native, cx) else { return };
@@ -783,14 +815,16 @@ impl CommentsSurface {
         } else {
             let id = pm_kernel::new_id("comment");
             self.draft = Some(Draft {
-                folder: self.host.comment_folder(&id, cx).map(Folder::new),
-                id,
+                attachments: Attachments {
+                    folder: self.host.comment_folder(&id, cx).map(Folder::new),
+                    id,
+                    files: vec![],
+                },
                 comp,
                 area,
                 time,
                 size,
                 ink: vec![],
-                files: vec![],
                 take: None,
                 still: None,
                 place,
@@ -847,13 +881,14 @@ impl CommentsSurface {
         if self.film.is_some()
             || self.busy.is_some()
             || self.draft.as_ref().is_some_and(Draft::worked)
-            || elsewhere && self.typed(cx)
+            || elsewhere && (self.typed(cx) || self.has_reply_files())
         {
             self.host.report(UNFINISHED.into(), cx);
             return;
         }
         self.draft = None;
         if elsewhere {
+            self.reply = Some(Attachments::reply());
             self.field = None;
         }
         self.open = Some(id);
@@ -874,6 +909,14 @@ impl CommentsSurface {
         if self.busy.is_some() {
             return true;
         }
+        if self.has_reply_files() {
+            self.ask("Discard this reply and its files?", "Discard", Self::discard, cx);
+            return true;
+        }
+        if self.open.is_some() && self.typed(cx) {
+            self.ask("Discard this reply?", "Discard", Self::discard, cx);
+            return true;
+        }
         if self.draft.as_ref().is_some_and(Draft::carries) {
             self.ask("Discard this comment and its files?", "Discard", Self::discard, cx);
             return true;
@@ -885,6 +928,7 @@ impl CommentsSurface {
     fn discard(&mut self, cx: &mut Context<Self>) {
         self.seek = false;
         self.pressed = None;
+        self.reply = None;
         if self.draft.take().is_some() | self.open.take().is_some() {
             self.field = None;
             cx.notify();
@@ -1026,8 +1070,8 @@ impl CommentsSurface {
         self.pressed = None;
         cx.notify();
         let Some(draft) = &self.draft else { return };
-        let Some(folder) = draft.folder.clone() else { return };
-        let (id, time, scope) = (draft.id.clone(), draft.time, self.scope);
+        let Some(folder) = draft.attachments.folder.clone() else { return };
+        let (id, time, scope) = (draft.attachments.id.clone(), draft.time, self.scope);
         let write = film.recorder.finish(folder.path.join(RECORDING));
         self.busy = Some("Saving the recording…");
         pm_shell::typing::expect();
@@ -1042,7 +1086,7 @@ impl CommentsSurface {
             let taken = cx.background_executor().spawn(async move { write() }).await;
             let _ = this.update(cx, |s, cx| {
                 s.busy = None;
-                match (taken, s.draft.as_mut().filter(|d| d.id == id)) {
+                match (taken, s.draft.as_mut().filter(|d| d.attachments.id == id)) {
                     (Ok(take), Some(draft)) => {
                         let file = CommentFile {
                             name: RECORDING.into(),
@@ -1090,14 +1134,33 @@ impl CommentsSurface {
         }
         cx.notify();
     }
+    fn attachments(&self) -> Option<&Attachments> {
+        self.draft.as_ref().map(|d| &d.attachments).or(self.reply.as_ref())
+    }
+    fn attachments_mut(&mut self) -> Option<&mut Attachments> {
+        self.draft.as_mut().map(|d| &mut d.attachments).or(self.reply.as_mut())
+    }
+    fn has_reply_files(&self) -> bool {
+        self.reply.as_ref().is_some_and(|a| !a.files.is_empty())
+    }
+    fn slots_left(&self) -> usize {
+        let taken = self.draft.as_ref().is_some_and(|d| d.take.is_some());
+        self.attachments().map_or(0, |a| FILES.saturating_sub(a.files.len() + usize::from(taken)))
+    }
+
     /// The card's paperclip.
     fn choose(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.attachments().map(|a| a.id.clone()) else { return };
         let Some(chosen) = self.host.choose_files(cx) else { return };
         cx.spawn(async move |this, cx| {
             if let Ok(paths) = chosen.recv().await
                 && !paths.is_empty()
             {
-                let _ = this.update(cx, |s, cx| s.attach(paths, cx));
+                let _ = this.update(cx, |s, cx| {
+                    if s.attachments().is_some_and(|a| a.id == id) {
+                        s.attach(paths, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -1114,12 +1177,12 @@ impl CommentsSurface {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<async_channel::Sender<AttachmentPaste>> {
-        let id = self.draft.as_ref()?.id.clone();
+        let id = self.attachments()?.id.clone();
         let (tx, rx) = async_channel::unbounded();
         cx.spawn(async move |this, cx| {
             while let Ok(media) = rx.recv().await {
                 let Ok(task) = this.update(cx, |s, cx| {
-                    if s.draft.as_ref()?.id != id {
+                    if s.attachments()?.id != id {
                         return None;
                     }
                     s.attach_media(media, cx)
@@ -1138,17 +1201,24 @@ impl CommentsSurface {
         source: AttachmentPaste,
         cx: &mut Context<Self>,
     ) -> Option<Task<()>> {
-        let draft = self.draft.as_ref()?;
+        let attachments = self.attachments()?;
         if self.busy.is_some() || self.film.is_some() {
             self.host.report("Wait for the current operation to finish before attaching files.".into(), cx);
             return None;
         }
-        let Some(folder) = draft.folder.clone() else {
-            self.host.report("This comment has no folder for attachments.".into(), cx);
-            return None;
+        let id = attachments.id.clone();
+        let folder = match attachments.folder.clone() {
+            Some(folder) => folder,
+            None => {
+                let Some(folder) = self.host.comment_folder(&id, cx).map(Folder::new) else {
+                    self.host.report("This comment has no folder for attachments.".into(), cx);
+                    return None;
+                };
+                self.attachments_mut()?.folder = Some(folder.clone());
+                folder
+            }
         };
-        let id = draft.id.clone();
-        let room = FILES.saturating_sub(draft.files.len() + usize::from(draft.take.is_some()));
+        let room = self.slots_left();
         self.busy = Some("Attaching…");
         cx.notify();
         Some(cx.spawn(async move |this, cx| {
@@ -1158,8 +1228,8 @@ impl CommentsSurface {
                 .await;
             let _ = this.update(cx, |s, cx| {
                 s.busy = None;
-                match (brought, s.draft.as_mut().filter(|d| d.id == id)) {
-                    (Ok(files), Some(draft)) => draft.files.extend(files),
+                match (brought, s.attachments_mut().filter(|a| a.id == id)) {
+                    (Ok(files), Some(a)) => a.files.extend(files),
                     (Err(error), Some(_)) => s.host.report(error, cx),
                     _ => {}
                 }
@@ -1245,26 +1315,29 @@ impl CommentsSurface {
     fn dismiss(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         let typed = self.typed(cx);
         let writing = self.draft.as_ref().is_some_and(|d| d.worked() || self.bounds.get().contains(&at));
-        if !typed && !writing && self.busy.is_none() {
+        if !typed && !writing && !self.has_reply_files() && self.busy.is_none() {
             self.close(cx);
         }
     }
 
     /// Writes the draft as a new thread, or a reply to the open one.
     pub(crate) fn submit(&mut self, text: &str, cx: &mut Context<Self>) {
-        let mut text = text.trim().to_owned();
+        let entered = text.trim();
+        let mut text = entered.to_owned();
         if self.film.is_some() || self.busy.is_some() {
             return;
         }
         if text.is_empty() {
             match self.draft.as_ref().and_then(Draft::wordless) {
                 Some(words) => text = words.into(),
+                None if self.has_reply_files() => text = "See the attached files.".into(),
                 None => return,
             }
         }
         self.hold_still(cx);
         if let Some(draft) = self.draft.take() {
             self.field = None;
+            self.busy = Some("Sending…");
             let (kept, words, accent) = (draft.clone(), text.clone(), self.tokens.colors.accent);
             self.write(
                 move |p| {
@@ -1284,7 +1357,7 @@ impl CommentsSurface {
                         }
                         None => draft.ink,
                     };
-                    let mut files = draft.files;
+                    let mut files = draft.attachments.files;
                     files.extend(draft.take.map(|(file, _)| file));
                     if let Some(still) = still {
                         files.insert(0, CommentFile {
@@ -1294,9 +1367,9 @@ impl CommentsSurface {
                             note: None,
                         });
                     }
-                    let folder = if files.is_empty() { None } else { draft.folder };
+                    let folder = if files.is_empty() { None } else { draft.attachments.folder };
                     let command = CommentCommand::Add(Box::new(NewComment {
-                        id: draft.id,
+                        id: draft.attachments.id,
                         message_id: pm_kernel::new_id("message"),
                         comp: draft.comp,
                         time: draft.time,
@@ -1312,20 +1385,44 @@ impl CommentsSurface {
                     }));
                     (command, folder)
                 },
-                Some((kept, words)),
+                move |s, ok, cx| {
+                    s.busy = None;
+                    if ok {
+                        s.host.comment_posted(cx);
+                    } else {
+                        s.field = None;
+                        (s.draft, s.words) = (Some(kept), words);
+                    }
+                    cx.notify();
+                },
                 cx,
             );
-        } else if let Some(id) = self.open.clone() {
-            if let Some((_, field, _)) = &self.field {
-                field.update(cx, |f, cx| f.replace_text("", cx));
-            }
+        } else if let (Some(id), Some(reply)) = (self.open.clone(), self.reply.clone()) {
+            // Keep the field and copies intact until the write succeeds.
+            self.busy = Some("Sending…");
+            let sent = entered.to_owned();
             self.write(
                 move |_| {
+                    let Attachments { id: message_id, files, folder } = reply;
+                    let folder = folder.filter(|_| !files.is_empty());
                     let (author, at) = (CommentAuthor::person(), millis());
-                    let message_id = pm_kernel::new_id("message");
-                    (CommentCommand::Reply { id, message_id, text, author, at }, None)
+                    (CommentCommand::Reply { id, message_id, text, files, author, at }, folder)
                 },
-                None,
+                move |s, ok, cx| {
+                    s.busy = None;
+                    if ok && s.reply.is_some() {
+                        s.reply = Some(Attachments::reply());
+                        if let Some((_, field, _)) = &s.field {
+                            field.update(cx, |f, cx| {
+                                if f.editing_text().trim() == sent {
+                                    f.replace_text("", cx);
+                                }
+                            });
+                            s.bind_paste(field, cx);
+                        }
+                    }
+                    cx.notify();
+                },
                 cx,
             );
         }
@@ -1333,27 +1430,35 @@ impl CommentsSurface {
     }
     pub fn resolve(&mut self, id: String, resolved: bool, cx: &mut Context<Self>) {
         if resolved && self.open.as_ref() == Some(&id) {
+            if self.writing(cx) {
+                self.unfinished(cx);
+                return;
+            }
             self.close(cx);
         }
         let author = CommentAuthor::person();
         self.write(
             move |_| (CommentCommand::SetResolved { id, resolved, author, at: millis() }, None),
-            None,
+            |_, _, _| {},
             cx,
         );
     }
     pub fn delete(&mut self, id: String, cx: &mut Context<Self>) {
         if self.open.as_ref() == Some(&id) {
+            if self.writing(cx) {
+                self.unfinished(cx);
+                return;
+            }
             self.close(cx);
         }
-        self.write(move |_| (CommentCommand::Remove { id }, None), None, cx);
+        self.write(move |_| (CommentCommand::Remove { id }, None), |_, _, _| {}, cx);
     }
     /// Keep attachment files only after the project accepts the comment.
     /// Restore the draft and its words on failure.
     fn write(
         &mut self,
         plan: impl FnOnce(&Published) -> (CommentCommand, Option<Arc<Folder>>) + Send + 'static,
-        draft: Option<(Draft, String)>,
+        finish: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
         let (kernel, project) = (self.kernel.clone(), self.project.clone());
@@ -1385,18 +1490,9 @@ impl CommentsSurface {
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                match result {
-                    Ok(()) if draft.is_some() => s.host.comment_posted(cx),
-                    Ok(()) => {}
-                    Err(error) => {
-                        if let Some((draft, words)) = draft.filter(|_| s.draft.is_none()) {
-                            s.open = None;
-                            s.field = None;
-                            (s.draft, s.words) = (Some(draft), words);
-                            cx.notify();
-                        }
-                        s.host.report(error, cx);
-                    }
+                finish(s, result.is_ok(), cx);
+                if let Err(error) = result {
+                    s.host.report(error, cx);
                 }
                 s.refresh(cx);
             });
@@ -1431,6 +1527,16 @@ impl CommentsSurface {
             .cloned()
             .collect()
     }
+    fn bind_paste(&self, field: &Entity<TextField>, cx: &mut Context<Self>) {
+        if let Some(tx) = self.paste_queue(cx) {
+            field.update(cx, |f, _| {
+                f.set_paste_handler(Rc::new(move || {
+                    crate::platform::comment_pasteboard().is_some_and(|media| tx.try_send(media).is_ok())
+                }));
+            });
+        }
+    }
+
     /// The card's field, made anew when what it writes changes.
     fn field(
         &mut self,
@@ -1460,13 +1566,7 @@ impl CommentsSurface {
             field.set_placeholder(hint);
             field
         });
-        if new && let Some(tx) = self.paste_queue(cx) {
-            field.update(cx, |f, _| {
-                f.set_paste_handler(Rc::new(move || {
-                    crate::platform::comment_pasteboard().is_some_and(|media| tx.try_send(media).is_ok())
-                }));
-            });
-        }
+        self.bind_paste(&field, cx);
         let events = cx.subscribe(&field, |s: &mut Self, _, event: &TextEvent, cx| match event {
             TextEvent::Submitted(text) => s.submit(text, cx),
             TextEvent::Key("escape") | TextEvent::Cancelled => {
@@ -1586,7 +1686,7 @@ impl CommentsSurface {
         let field = self.field(target, window, cx);
         let typed = field.as_ref().is_some_and(|f| !f.read(cx).value().trim().is_empty());
         let ready = self.busy.is_none()
-            && (typed || new && self.draft.as_ref().is_some_and(|d| d.wordless().is_some()));
+            && (typed || self.has_reply_files() || new && self.draft.as_ref().is_some_and(|d| d.wordless().is_some()));
         let height = field.as_ref().map_or(t.metrics.hit, |f| {
             f.read(cx).composer_height_capped(window, LINES)
         });
@@ -1623,12 +1723,14 @@ impl CommentsSurface {
             t.metrics.control / 2.,
         );
         let words = div().h(px(height)).children(field.clone());
+        let chips = self.draft_chips(kit, cx);
+        let [attach, clear, record] = self.draft_tools(kit, cx);
         if !new {
-            // A reply is one line beside its Send, in a well.
-            return div()
+            let row = div()
                 .flex()
                 .items_end()
                 .gap(px(t.space.sm))
+                .children(attach)
                 .child(
                     words
                         .flex_1()
@@ -1636,9 +1738,16 @@ impl CommentsSurface {
                         .well(&t, t.radius.nested(t.metrics.popover_radius, t.space.sm)),
                 )
                 .child(send);
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(t.space.sm))
+                .children(chips)
+                .children(self.busy.map(|status| {
+                    div().text_role(&t, Text::Caption).text_color(rgb(t.colors.muted)).child(status)
+                }))
+                .child(row);
         }
-        let chips = self.draft_chips(kit, cx);
-        let [attach, clear, record] = self.draft_tools(kit, cx);
         div()
             .flex()
             .flex_col()
@@ -1679,13 +1788,16 @@ impl CommentsSurface {
     /// Attach, Clear Drawing once something is drawn, and Record.
     fn draft_tools(&self, kit: &Kit, cx: &mut Context<Self>) -> [Option<AnyElement>; 3] {
         let t = &self.tokens;
-        let Some(draft) = &self.draft else { return [None, None, None] };
-        let (idle, taken) = (self.busy.is_none(), draft.take.is_some());
-        let full = draft.files.len() + usize::from(taken) >= FILES;
+        let idle = self.busy.is_none();
+        let full = self.slots_left() == 0;
         let clip = kit
             .icon_button("comment-attach", "paperclip", "Attach Files", false)
+            .debug_selector(|| "comment.attach".into())
             .when(full || !idle, |d| d.opacity(0.4))
-            .when(!full && idle, |d| d.on_click(cx.listener(|s, _, _, cx| s.choose(cx))));
+            .when(!full && idle, |d| d.on_click(cx.listener(|s, _, _, cx| s.choose(cx))))
+            .into_any_element();
+        let Some(draft) = &self.draft else { return [Some(clip), None, None] };
+        let taken = draft.take.is_some();
         // Powermove mobile's record button: an accent waveform on a raised
         // disc.
         let record = kit.wash(
@@ -1716,13 +1828,13 @@ impl CommentsSurface {
                 .on_click(cx.listener(|s, _, _, cx| s.clear_ink(cx)))
                 .into_any_element()
         });
-        [Some(clip.into_any_element()), clear, Some(record.into_any_element())]
+        [Some(clip), clear, Some(record.into_any_element())]
     }
     /// What goes with the comment being written, each with its remove.
     fn draft_chips(&self, kit: &Kit, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(draft) = &self.draft else { return vec![] };
+        let Some(attachments) = self.attachments() else { return vec![] };
         let mut chips = vec![];
-        if let Some((file, seconds)) = &draft.take {
+        if let Some((file, seconds)) = self.draft.as_ref().and_then(|d| d.take.as_ref()) {
             let label = format!("Recording · {}", crate::comment_controls::clock(*seconds));
             let remove = kit.icon_button("comment-take-remove", "xmark", "Remove Recording", false).on_click(
                 cx.listener(|s, _, _, cx| {
@@ -1736,13 +1848,17 @@ impl CommentsSurface {
             );
             chips.push(self.chip("comment-take".into(), "waveform", label, file, Some(remove.into_any_element()), kit));
         }
-        for (i, file) in draft.files.iter().enumerate() {
+        for (i, file) in attachments.files.iter().enumerate() {
             let path = file.path.clone();
             let remove = kit
                 .icon_button(format!("comment-file-remove-{i}"), "xmark", format!("Remove {}", file.name), false)
+                .debug_selector(move || format!("comment.remove.{i}").into())
                 .on_click(cx.listener(move |s, _, _, cx| {
-                    if let Some(draft) = &mut s.draft {
-                        draft.files.retain(|f| f.path != path);
+                    if s.busy.is_none()
+                        && let Some(a) = s.attachments_mut()
+                        && let Some(index) = a.files.iter().position(|f| f.path == path)
+                    {
+                        a.files.remove(index);
                         // The copy, never the file it was made of.
                         let _ = std::fs::remove_file(&path);
                     }
@@ -1878,22 +1994,21 @@ impl CommentsSurface {
                             })),
                     );
                 let now = millis();
+                let rows = self.reply.as_ref().map_or(0, |a| a.files.len());
+                let height = rows as f32 * (t.metrics.control + t.space.sm);
                 let messages = div()
                     .id("comment-messages")
                     .flex()
                     .flex_col()
                     .gap(px(t.space.md))
                     .px(px(t.space.xs))
-                    .max_h(px((room - 140.).clamp(80., 280.)))
+                    .max_h(px((room - 140. - height).clamp(80., 280.)))
                     .overflow_y_scroll()
-                    .children(thread.messages.iter().map(|m| self.message(m, now)))
-                    .children((!thread.files.is_empty()).then(|| {
-                        div().flex().flex_col().gap(px(t.space.xs)).children(
-                            thread.files.iter().enumerate().map(|(i, f)| {
-                                let id = format!("comment-kept-{i}");
-                                self.chip(id, file_symbol(f), f.name.clone(), f, None, &kit)
-                            }),
-                        )
+                    .children(thread.messages.iter().enumerate().map(|(i, m)| {
+                        self.message(m, now).children(m.files.iter().enumerate().map(|(j, f)| {
+                            let id = format!("comment-kept-{i}-{j}");
+                            self.chip(id, file_symbol(f), f.name.clone(), f, None, &kit)
+                        }))
                     }));
                 div()
                     .flex()
@@ -1954,7 +2069,7 @@ const RECORDING: &str = "Recording.mp4";
 /// Writes the frame `draft` is about, marked up; `None` when the viewer
 /// never settled on it. Blocking.
 fn frame_of(draft: &Draft, accent: u32) -> Option<PathBuf> {
-    let folder = &draft.folder.as_ref()?.path;
+    let folder = &draft.attachments.folder.as_ref()?.path;
     let mut picture = draft.still.as_ref()?()?;
     comment_attach::mark_up(&mut picture, draft.size, draft.area, &draft.ink, accent);
     let png = comment_attach::encode_png(picture.width(), picture.height(), picture.as_raw()).ok()?;

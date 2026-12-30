@@ -4067,7 +4067,15 @@ impl Kernel {
             .get(id)
             .map(|ui| ui.to_session())
             .unwrap_or_else(|| (*session.meta).clone());
-        let meta = with_workspace(file_metadata(meta, p.store()), p.workspace());
+        let mut meta = with_workspace(file_metadata(meta, p.store()), p.workspace());
+        // Save As and opening an existing file both come here with the file's
+        // lock. Retire the old copy warning in the entry and in the UI state
+        // that would otherwise write it back on close. Library copies with
+        // recovery media also use file_metadata, but keep their copy record.
+        let was_copy = meta
+            .as_object_mut()
+            .and_then(|m| m.remove("copyOf"))
+            .is_some();
         let summary = entry_summary(p.store().root());
         let writer = self
             .library
@@ -4076,6 +4084,12 @@ impl Kernel {
         writer
             .save_file_entry(id, &summary, meta.clone(), self.compacting)
             .map_err(failure)?;
+        if was_copy
+            && let Some(ui) = std::sync::Arc::make_mut(&mut self.state.ui).get_mut(id)
+            && let Some(fields) = std::sync::Arc::make_mut(&mut ui.session).as_object_mut()
+        {
+            fields.remove("copyOf");
+        }
         self.sessions.get_mut(id).unwrap().meta = std::sync::Arc::new(meta);
         Ok(())
     }

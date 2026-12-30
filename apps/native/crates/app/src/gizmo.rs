@@ -3118,8 +3118,9 @@ impl GizmoSurface {
         let mods = Mods {
             shift: event.modifiers.shift,
             alt: event.modifiers.alt,
-            snap: snapping_suspended(self.snapping_enabled, event.modifiers.platform || event.modifiers.control),
+            command: event.modifiers.platform || event.modifiers.control,
         };
+        let align = !snapping_suspended(self.snapping_enabled, mods.command);
         // Moves align with the composition and other layers; Command
         // bypasses, and a Shift-locked axis stays put. A resize lands the
         // edges its handle moves on the same targets.
@@ -3127,7 +3128,7 @@ impl GizmoSurface {
         let mut guides = vec![];
         let mut at = at;
         if let Hit::Handle(index) = drag.hit
-            && !mods.snap
+            && align
             && let Some(points) = drag.snaps.clone()
         {
             // One layer's own box, or a selection's group box, which scales
@@ -3154,7 +3155,7 @@ impl GizmoSurface {
             }
         }
         if drag.hit == Hit::Body
-            && !mods.snap
+            && align
             && let Some(points) = drag.snaps.clone()
         {
             let delta = locked_delta(origin, at, mods.shift);
@@ -3689,6 +3690,10 @@ impl GizmoSurface {
         })
         .detach();
     }
+    #[cfg(test)]
+    pub(crate) fn set_snapping_for_test(&mut self, enabled: bool) {
+        self.snapping_enabled = enabled;
+    }
     /// The common box's rotate handle and centre.
     #[cfg(test)]
     pub fn group_points(&self) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
@@ -3959,7 +3964,7 @@ fn group_commands(drag: &Drag, origin: [f64; 2], at: [f64; 2], mods: Mods) -> Ve
             let angle = |p: [f64; 2]| (p[1] - centre[1]).atan2(p[0] - centre[0]);
             let mut turn =
                 ((angle(at) - angle(origin)).to_degrees() + 180.).rem_euclid(360.) - 180.;
-            if mods.snap {
+            if mods.command {
                 turn = (turn / 45.).round() * 45.;
             } else if mods.shift {
                 turn = (turn / 15.).round() * 15.;
@@ -4051,8 +4056,8 @@ fn set(id: &str, channel: &str, value: f64, time: f64) -> Command {
 struct Mods {
     shift: bool,
     alt: bool,
-    /// Command or Control.
-    snap: bool,
+    /// Command or Control, independent of the viewer's alignment setting.
+    command: bool,
 }
 /// Shift locks a move's dominant axis.
 fn locked_delta(origin: [f64; 2], at: [f64; 2], shift: bool) -> [f64; 2] {
@@ -4076,7 +4081,7 @@ fn turned_to(pose: &Pose, origin: [f64; 2], at: [f64; 2], mods: Mods) -> f64 {
     };
     let turn = (angle(at) - angle(origin)).to_degrees();
     let mut degrees = pose.rotation + (turn + 180.).rem_euclid(360.) - 180.;
-    if mods.snap {
+    if mods.command {
         degrees = (degrees / 45.).round() * 45.;
     } else if mods.shift {
         degrees = (degrees / 15.).round() * 15.;
@@ -4149,7 +4154,7 @@ fn commands(
                     pose.local_anchor[0] + end[0] - start[0],
                     pose.local_anchor[1] + end[1] - start[1],
                 ];
-                if mods.snap {
+                if mods.command {
                     // Command lands on the box's corners, edges and centre.
                     let nearest = |value: f64, low: f64, high: f64| {
                         [low, (low + high) / 2., high]

@@ -124,6 +124,8 @@ export type Control =
   /** A read-only fact in the value column (`Font  Not installed`). */
   | { kind: "status"; value: string };
 export interface Row {
+  copyable?: boolean;
+  pasteable?: boolean;
   id: string;
   label: string;
   control: Control;
@@ -201,6 +203,8 @@ export interface Finish {
   glint: string | null;
 }
 export interface Section {
+  copyable?: boolean;
+  pasteable?: boolean;
   id: string;
   title: string;
   collapsed: boolean;
@@ -273,7 +277,9 @@ export type Alignment =
   | "top"
   | "vcenter"
   | "bottom";
+export type SettingsAction = "copy-settings" | "paste-settings";
 export type RowAction =
+  | SettingsAction
   | "pick-focus"
   | "toggle-smart-control"
   | "add-key"
@@ -287,6 +293,7 @@ export type RowAction =
   | "remove-animator-property"
   | `ease:${string}`;
 export type Intent =
+  | { type: SettingsAction; target: string; section?: string; property?: string }
   | { type: "key"; row: string; removeAnimation: boolean }
   | { type: "row-action"; row: string; action: RowAction }
   | { type: "align"; alignment: Alignment }
@@ -329,6 +336,7 @@ export interface MenuItem {
   separatorBefore?: boolean;
 }
 export type NativeRequest =
+  | { type: "section-menu"; anchor: number; section: string; items: MenuItem[] }
   | { type: "add-effect-menu"; anchor: number; target: string }
   | { type: "new-layer-menu"; anchor: number; items: (string | null)[] }
   | { type: "row-menu"; anchor: number; row: string; items: MenuItem[] }
