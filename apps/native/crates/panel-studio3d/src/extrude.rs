@@ -44,6 +44,11 @@ fn apply(p: &Published, time: f64, args: Value) -> Command {
     }
     .into()
 }
+/// Paste geometry even when the destination's controls are still hidden.
+pub fn geometry_patch(p: &Published, time: f64, layer: &str, patch: Value) -> Command {
+    apply(p, time, json!({"operation":"set_extrusion","target":layer,"patch":patch}))
+}
+
 fn static_value(v: &Value) -> &Value {
     v.get("v").unwrap_or(v)
 }

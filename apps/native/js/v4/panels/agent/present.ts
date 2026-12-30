@@ -272,7 +272,7 @@ const NAMED: Record<string, string> = {
   list_effects: "listed effects",
   list_extensions: "listed extensions",
   check_extension: "checked an extension",
-  publish_extensions: "published extensions",
+  publish_extensions: "saved to Powermove",
   fork_builtin_extension: "forked a built-in extension",
   stage_fork_rebase: "rebased an extension",
   read_docs: "read the docs",
@@ -749,6 +749,114 @@ interface Step {
   row: Row;
   v: Obj;
 }
+// Older recordings store only the operation label, newer ones may also
+// have an op. Skip bookkeeping and prefer a change over its setup reads.
+const TRACE_ACTIONS: Record<string, string> = {
+  "get 3d scene": "Checked 3D scene",
+  "edit 3d": "Edited 3D scene",
+  "get panel layout": "Checked panel layout",
+  "get panel state": "Checked panel controls",
+  "interact panel": "Used panel controls",
+  "computer use panel": "Tested panel controls",
+  "capture panel": "Captured panel",
+  "get workspace state": "Checked workspace layout",
+  "list commands": "Checked available commands",
+  "store search": "Searched the store",
+  "publish extensions": "Updated extensions",
+  "read timeline": "Read timeline",
+  "get timeline": "Read timeline",
+  "list media": "Checked project media",
+  "update layer": "Updated layer",
+  "delete layers": "Deleted layers",
+  "update composition": "Updated composition",
+  "add composition": "Added composition",
+  "run delete composition": "Removed composition",
+  "script.watch": "Watched footage",
+};
+function traceCaption(trace: ScriptTrace): string {
+  let read = "";
+  for (const step of trace.steps) {
+    if (!step.ok) continue;
+    if (step.op === "script.watch" && /^Watched /.test(step.label)) return step.label;
+    const key = (step.op || step.label).toLowerCase().replace(/_/g, " ");
+    const action = Object.hasOwn(TRACE_ACTIONS, key) ? TRACE_ACTIONS[key] : "";
+    if (!action) continue;
+    if (/^(Edited|Updated|Added|Deleted|Tested|Used)/.test(action)) return action;
+    if (!read || key === "get 3d scene" || (read === "Read timeline" && key === "get panel state"))
+      read = action;
+  }
+  return read;
+}
+
+// Summarize familiar commands without copying arguments, home directories,
+// environment assignments or script bodies onto the collapsed line.
+function commandCaption(command: string): string {
+  const inDocs = /\/api["']?\s*(?:;|&&)/.test(command);
+  for (const part of command.split("⏎", 1)[0]!.split(/\s*(?:;|&&)\s*/)) {
+    const cmd = part.split("|", 1)[0]!.trim();
+    if (/^(?:bun|npm|pnpm|yarn|cargo) (?:run )?test\b/.test(cmd)) return "Ran tests";
+    const wait = cmd.match(/^sleep (\d+(?:\.\d+)?)s?$/);
+    if (wait) return `Waited ${wait[1]}s`;
+    if (/^python3?\b/.test(cmd)) return "Ran Python script";
+    if (/^node\s/.test(cmd)) return "Ran Node script";
+    if (/^git status\b/.test(cmd)) return "Checked Git status";
+    if (/^git diff\b/.test(cmd)) return "Reviewed changes";
+    const search = /^(?:rg|grep)\s/.test(cmd);
+    if (!search && !/^(?:cat|head|tail|sed -n)\s/.test(cmd)) continue;
+    const file = cmd.match(/(?:^|[\s/"'])([\w.-]+\.(?:[cm]?[jt]sx?|rs|py|md|css|html|json))["']?$/i)?.[1];
+    if (file) return (search ? "Searched " : "Read ") + file;
+    if (search) return inDocs ? "Searched API docs" : "Searched files";
+  }
+  if (/(?:^|;|&&)\s*ls(?:\s|$)/.test(command)) return "Listed files";
+  if (command === "pwd") return "Checked working folder";
+  return "";
+}
+
+function targetCaption(v: Obj, detail: string): string {
+  const name = short(v.toolName);
+  if (name === "get_3d_scene") return "Checked 3D scene";
+  if (name === "get_timeline") return "Read timeline";
+  const subject = str(v.subjectName);
+  if (subject) return capital(toolAction(name)) + " · " + subject;
+  if (!detail) return "";
+  if (/^(bash|shell|exec_command|command_execution)$/.test(name)) return commandCaption(detail);
+  if (/^(read|edit|write)(_file)?$/.test(name) && !/[,\n⏎]/.test(detail)) {
+    const verb = name.startsWith("read") ? "Read" : name.startsWith("write") ? "Wrote" : "Edited";
+    return verb + " " + basename(detail);
+  }
+  if (name === "capture_panel" && /^[\w -]+$/.test(detail))
+    return detail === "window" ? "Captured window" : "Captured " + detail + " panel";
+  return "";
+}
+
+function compactCaption(captions: string[], fallback: string): string {
+  const unique = [...new Set(captions)];
+  const [first, second] = unique;
+  if (!first) return fallback;
+  if (!second) return first;
+  // Leave room for the disclosure and status in the narrow dock.
+  const pair = first.length + second.length <= (unique.length === 2 ? 42 : 36);
+  const label = pair ? first + " · " + second.replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase()) : first;
+  const more = unique.length - (pair ? 2 : 1);
+  return more ? label + " +" + more : label;
+}
+
+// In the narrow turn header, lead with a named task before generic counts.
+function turnSummary(steps: Obj[]): string {
+  const summary = workSummary(steps);
+  if (!/^(Inspected the project|Ran \d+ commands?|Made \d+ edits|Edited the composition)\b/.test(summary))
+    return summary;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const v = steps[i]!;
+    if (v.kind !== "tool" || !isScriptTool(v.toolName) || v.status !== "done") continue;
+    const label = str(v.detail).trim();
+    if (!label || label === v.toolName || looksLikeScript(label)) continue;
+    const rest = summary.split(" · ").filter((part) => part.toLowerCase() !== label.toLowerCase());
+    return [label, ...rest].join(" · ");
+  }
+  return summary;
+}
+
 function groupedToolRow(work: Step[]): ToolsRow {
   const steps = work.filter((s) => s.v.kind === "tool");
   const thoughts = work.filter((s) => s.v.kind === "thought");
@@ -810,7 +918,9 @@ function groupedToolRow(work: Step[]): ToolsRow {
         ]
           .filter(Boolean)
           .join(" · ");
-  const scriptIntents: string[] = [];
+  const intents: string[] = [];
+  const actions: string[] = [];
+  const supporting: string[] = [];
   const details: ToolDetail[] = work
     .map((s): ToolDetail => {
       const v = s.v;
@@ -857,19 +967,22 @@ function groupedToolRow(work: Step[]): ToolsRow {
         str(v.subjectName) ||
         (rawDetail ? rawDetail.replace(/\s+/g, " ") : "");
       let rowCall = rawDetail;
+      let caption = "";
+      let named = false;
       if (script) {
         const cleanDetail = looksLikeScript(rawDetail) ? "" : rawDetail;
-        const generic = /^(run script|script|edited the composition)$/i.test(
-          rowVerb.trim(),
-        );
+        const generic = /^(run script|script|edited the composition|(?:mcp__powermove__)?run_script)$/i.test(rowVerb.trim());
         const intent =
           cleanDetail ||
-          (trace?.undo && !/^run script$/i.test(trace.undo) ? trace.undo : "");
+          (trace?.undo && !/^(?:run script|only the interface changed|the script's changes|another edit landed|one undo step)/i.test(trace.undo)
+            && !looksLikeScript(trace.undo) ? trace.undo : "");
         if (generic && intent) {
           rowVerb = intent;
           rowLabel = intent;
-          scriptIntents.push(intent);
+          caption = intent;
+          named = true;
         } else if (generic && trace?.steps.length) {
+          caption = traceCaption(trace);
           rowVerb = trace.steps[0]!.label;
           rowLabel = rowVerb;
         } else if (generic) {
@@ -889,7 +1002,8 @@ function groupedToolRow(work: Step[]): ToolsRow {
                       : "Edited the composition";
           rowLabel = rowVerb;
         } else if (!looksLikeScript(rowVerb)) {
-          scriptIntents.push(rowVerb);
+          caption = rowVerb;
+          named = true;
         }
         // Never leak raw script source into the inline target or call box.
         if (
@@ -910,6 +1024,15 @@ function groupedToolRow(work: Step[]): ToolsRow {
         if (looksLikeScript(rowCall) || rowCall === rowVerb) {
           rowCall = "";
         }
+        if (obj(v.effects).lookup === true && !caption) caption = "Read API docs";
+      } else {
+        caption = targetCaption(v, rawDetail);
+      }
+      if (caption && v.status === "done") {
+        if (named) intents.push(caption);
+        else if (/^(?:Captured window|Read API docs|Waited |Ran (?:Python|Node) script)/.test(caption))
+          supporting.push(caption);
+        else actions.push(caption);
       }
       return {
         sourceId: s.row.id,
@@ -954,18 +1077,15 @@ function groupedToolRow(work: Step[]): ToolsRow {
     } else if (thinking) {
       title = "Thinking";
     }
-  } else if (steps.length > 0 && steps.every((s) => isScriptTool(s.v.toolName))) {
-    const uniqueIntents = [...new Set(scriptIntents.filter(Boolean))];
-    if (uniqueIntents.length === 1) {
-      title = uniqueIntents[0]!;
-    }
+  } else if (status === "done" || status === "partial") {
+    title = compactCaption([...intents, ...actions, ...supporting], summary);
   }
   const anyFailed = failedCount > 0 || recoveredSteps.size > 0;
   const toolDetails = details.filter((d) => d.kind === "tool");
   const tooltip =
     status !== "running" && steps.length > 1
       ? [
-          title,
+          summary,
           ...toolDetails.map((d) =>
             anyFailed
               ? `${
@@ -1270,7 +1390,7 @@ const liveWork = (key: string, s: Snapshot, items: Message[], unanswered: Set<st
   kind: "work",
   key,
   label: s.elapsedMs === null ? "Working" : `Working for ${workDuration(s.elapsedMs)}`,
-  summary: workSummary(items.flatMap((m) => m.steps.map((row) => row.value as Obj))),
+  summary: turnSummary(items.flatMap((m) => m.steps.map((row) => row.value as Obj))),
   items,
   said: items.filter((m) => m.role === "user"),
   live: { unanswered },
@@ -1305,11 +1425,10 @@ export function foldedMessage(text: string): string | null {
   return kept.join("\n").trimEnd();
 }
 /** One thing a running turn shows: a message whole, or one row of its trace
- * (`only`: which of a run of tool calls; `aside`: words the agent has worked on
- * since). */
+ * (`only`: which of a run of tool calls). */
 export type Latest =
   | { kind: "message"; message: Message }
-  | { kind: "row"; message: Message; row: Activity; only?: Set<number>; aside?: boolean };
+  | { kind: "row"; message: Message; row: Activity; only?: Set<number> };
 /** How many of a running turn's latest steps stand in view. */
 export const LATEST_STEPS = 4;
 /**
@@ -1326,10 +1445,11 @@ export function latestWork(items: Message[], keep = LATEST_STEPS): Latest[] {
       out.push({ kind: "message", message });
       continue;
     }
-    let aside = false;
     for (const row of activity(message.steps).reverse()) {
-      if (row.kind === "tools") {
-        aside = true;
+      // A finished batch takes one line, so a burst of commands doesn't
+      // push the agent's last update out of the rolling window.
+      if (row.kind === "tools" && (row.status !== "done" ||
+          row.details.some((d) => d.needsModel || d.task || d.recovered))) {
         const only = new Set<number>();
         for (let i = row.details.length - 1; i >= 0; i--) {
           const d = row.details[i]!;
@@ -1343,7 +1463,7 @@ export function latestWork(items: Message[], keep = LATEST_STEPS): Latest[] {
         if (only.size) out.push({ kind: "row", message, row, only });
       } else if (row.kind === "question") out.push({ kind: "row", message, row });
       else if (left > 0) {
-        out.push({ kind: "row", message, row, aside });
+        out.push({ kind: "row", message, row });
         left--;
       }
     }
@@ -1405,7 +1525,7 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
         : grouped.durationMs === undefined
           ? "Work"
           : `Worked for ${workDuration(grouped.durationMs)}`,
-      summary: workSummary(work),
+      summary: turnSummary(work),
       items: grouped.work,
       said: grouped.work.filter((m) => m.role === "user"),
       ...(grouped.stopped ? { stopped: true } : {}),
@@ -1459,6 +1579,7 @@ const KNOWN_MODELS: Record<string, string> = {
   "claude-sonnet-5-5": "Claude Sonnet 5.5",
   "claude-haiku-5-5": "Claude Haiku 5.5",
   "claude-fable-5-2": "Claude Fable 5.2",
+  "gpt-6.3-astra": "GPT-6.3 Astra",
   "gpt-6.2-sol": "GPT-6.2 Sol",
   "gpt-6.1-sol": "GPT-6.1 Sol",
   "gpt-6-sol": "GPT-6 Sol",

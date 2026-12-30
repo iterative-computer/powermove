@@ -21,6 +21,8 @@ use std::{
 struct Window {
     kernel: KernelHandle,
     docks: Mutex<Value>,
+    /// The panel that has the whole window.
+    owner: Mutex<Value>,
     calls: Mutex<Vec<(String, Value)>>,
 }
 const PANELS: &[(&str, &str)] = &[
@@ -49,7 +51,7 @@ impl Window {
 impl SurfaceHook for Window {
     fn call(&self, tool: &str, _: Option<&str>, args: &Value) -> Result<Value> {
         self.calls.lock().unwrap().push((tool.into(), args.clone()));
-        let layout = || json!({"workspace":{"id":"w1","name":"Standard"},"docks":self.docks.lock().unwrap().clone(),
+        let layout = || json!({"workspace":{"id":"w1","name":"Standard"},"docks":self.docks.lock().unwrap().clone(),"window":self.owner.lock().unwrap().clone(),
             "registeredPanels":PANELS.iter().map(|(id, title)| json!({"id":id,"title":title})).collect::<Vec<_>>()});
         Ok(match tool {
             "get_panel_layout" => layout(),
@@ -173,6 +175,7 @@ fn fixture() -> Fixture {
         .unwrap();
     let window = Arc::new(Window {
         kernel: actor.handle(),
+        owner: Mutex::default(),
         docks: Mutex::new(json!([
             {"id":"left","size":280,"panels":[{"id":"assets","title":"Project","collapsed":false,"flex":true,"size":null}]},
             {"id":"center","size":null,"panels":[{"id":"viewer","title":"Viewer","collapsed":false,"flex":true,"size":null}]},
@@ -261,6 +264,12 @@ fn every_surface_reads_acts_places_and_forks_or_says_why_not() {
     let toolbar = list.iter().find(|x| x["id"] == "toolbar").unwrap();
     assert!(toolbar["extend"].as_str().unwrap().contains("toolbar.contribute"));
 
+    // An interface with the whole window is what is on screen, docked or not.
+    *f.window.owner.lock().unwrap() = json!("pexels.browser");
+    let state = script(&mut s, "return Object.fromEntries((await pm.ui.surfaces()).filter((x) => x.kind === 'panel').map((x) => [x.id, x.state]));");
+    assert_eq!((&state["pexels.browser"], &state["timeline"], &state["color"]), (&json!("shown"), &json!("collapsed"), &json!("closed")));
+    *f.window.owner.lock().unwrap() = Value::Null;
+
     // Reads: a panel's controls, the layout as one object, commands, settings.
     let read = script(
         &mut s,
@@ -345,6 +354,15 @@ fn an_in_app_agent_binds_keys_and_keeps_the_persons_other_keys() {
     let keymap = script(&mut s, "return await pm.ui.read('keymap');");
     assert_eq!(keymap["preset"], "premiere-pro");
     assert_eq!(keymap["own"].as_array().unwrap().len(), 3);
+    assert!(keymap.get("presets").is_none());
+    for change in [
+        "await pm.commands.run('shortcuts' as never, [{op:'preset',value:'final-cut-pro'}]);",
+        "await pm.commands.run('shortcuts' as never, [{op:'set',value:{preset:'after-effects',bindings:[]}}]);",
+    ] {
+        let error = script_error(&mut s, change);
+        assert!(error.contains("pm.ui.bind"), "{error}");
+    }
+    assert_eq!(script(&mut s, "return await pm.ui.read('keymap');"), keymap);
     // The same through act.
     script(&mut s, "return await pm.ui.act('keymap', 'bind', { keys: ['alt+b'], command: 'split' });");
     s.finish(true).unwrap();

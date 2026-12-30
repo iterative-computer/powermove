@@ -20,6 +20,7 @@ const PACK: &[(&str, &str)] = &[
         "EXTENSIONS.md",
         include_str!("../../../js/v4/api-pack/EXTENSIONS.md"),
     ),
+    ("PANEL-API.md", pm_mcp::script::PANEL_API),
     ("HANDOFF.md", HANDOFF_GUIDE),
     (
         "v4/builtin.ts",
@@ -43,6 +44,7 @@ const PACK: &[(&str, &str)] = &[
     ),
     ("v4/ui.ts", include_str!("../../../js/v4/src/ui.ts")),
     ("v4/hooks.ts", include_str!("../../../js/v4/src/hooks.ts")),
+    ("v4/live.tsx", include_str!("../../../js/v4/src/live.tsx")),
     (
         "v4/protocol.ts",
         include_str!("../../../js/v4/src/protocol.ts"),

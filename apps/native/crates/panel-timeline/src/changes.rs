@@ -1019,6 +1019,7 @@ mod tests {
             from,
             duration,
             label: Label::Teal,
+            kind_color: None,
             selected: false,
             locked: false,
             hidden: false,

@@ -1,7 +1,7 @@
 //! Forced quits around recovery: the work of every session comes back, and
 //! a session never leaves its journal where another project's open would try
 //! to replay it. Synthetic projects only.
-mod common;
+use crate::common;
 use common::TempDir;
 use pm_kernel::{journal, persistence::DiskFormat, session::*, *};
 use pm_model::Value;

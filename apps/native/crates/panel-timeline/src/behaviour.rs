@@ -155,6 +155,26 @@ impl TimelineModel {
         }
         Ok(Plan::edit(commands, self.index.revision))
     }
+    /// Turn the entire vector on or off in one undoable edit. When some
+    /// dimensions already have keys, leave static dimensions untouched.
+    pub fn property_stopwatch(&self, targets: &[(String, String)], time: f64) -> Result<Plan, ModelError> {
+        finite(time)?;
+        let mut animated = vec![];
+        for (layer, path) in targets {
+            self.require_channel(layer, path)?;
+            if self.index.channel(layer, path).is_some_and(|c| !c.keys.is_empty()) {
+                animated.push(PropertyCommand::ToggleStopwatch {
+                    layer_id: layer.clone(), channel: path.clone(), time,
+                }.into());
+            }
+        }
+        if animated.is_empty() {
+            self.property_diamond(targets, time)
+        } else {
+            Ok(Plan::edit(animated, self.index.revision))
+        }
+    }
+
     pub fn stopwatch(&self, layer: &str, channel: &str, time: f64) -> Result<Plan, ModelError> {
         self.require_channel(layer, channel)?;
         finite(time)?;
@@ -204,6 +224,32 @@ impl TimelineModel {
             self.index.revision,
         ))
     }
+    pub fn toggle_effects(&self, layer: &str, time: f64) -> Result<Plan, ModelError> {
+        use pm_kernel::commands::{EffectCommand, effects::EffectPatch};
+        let l = self.index.layer(layer).ok_or_else(|| ModelError::UnknownId(layer.into()))?;
+        if l.effectively_locked || l.effects.is_empty() {
+            return Ok(Plan::default());
+        }
+        let enabled = !self.index.effects_enabled(layer);
+        let edits = l.effects.iter().map(|(id, _)| EffectCommand::Set {
+            layer_id: layer.into(),
+            effect: id.clone(),
+            patch: EffectPatch { enabled: Some(enabled), time, ..Default::default() },
+        }.into()).collect();
+        Ok(Plan::edit(edits, self.index.revision))
+    }
+
+    pub fn set_matte_source(&self, layer: &str, source: Option<String>, time: f64) -> Result<Plan, ModelError> {
+        let l = self.index.layer(layer).ok_or_else(|| ModelError::UnknownId(layer.into()))?;
+        if l.effectively_locked || l.kind == "audio" {
+            return Ok(Plan::default());
+        }
+        Ok(Plan::edit(vec![LayerCommand::Set {
+            layer_id: layer.into(),
+            patch: LayerPatch { matte_source: Some(source), time, ..Default::default() },
+        }.into()], self.index.revision))
+    }
+
     pub fn toggle_motion_blur(&self, layer: &str, time: f64) -> Result<Plan, ModelError> {
         let l = self
             .index
@@ -863,57 +909,47 @@ impl TimelineModel {
         }
         Ok(plan)
     }
-    /// Finds a closeable gap `(gap_start, gap_end)` on `(area, lane)` containing
-    /// `click_time` — empty space between clips (or before the first clip) with
-    /// at least one unlocked clip after it on that track.
+    /// A leading or internal gap whose right edge can move.
     pub fn track_gap(
         &self,
         area: crate::tracks::Area,
         lane: usize,
         click_time: f64,
     ) -> Option<(f64, f64)> {
+        self.gap_limits(area, lane, click_time).map(|(start, end, _)| (start, end))
+    }
+
+    /// Find both edges and the first lock in a single pass. A ripple
+    /// stops there so later clips cannot move across a stationary clip.
+    fn gap_limits(
+        &self,
+        area: crate::tracks::Area,
+        lane: usize,
+        click_time: f64,
+    ) -> Option<(f64, f64, f64)> {
         if !click_time.is_finite() || click_time < 0. {
             return None;
         }
-        let layout = self.track_layout();
-        let mut spans: Vec<(f64, f64, bool)> = layout
-            .items
-            .iter()
-            .filter(|i| i.area == area && i.lane == lane && i.parent.is_none())
-            .filter_map(|i| {
-                let l = self.index.layer(&i.id)?;
-                Some((i.from, i.from + i.duration, l.effectively_locked))
-            })
-            .collect();
-        if spans.is_empty() {
-            return None;
+        let mut start = 0.0_f64;
+        let mut end = f64::INFINITY;
+        let mut stop = f64::INFINITY;
+        for item in &self.track_layout().items {
+            if item.area != area || item.lane != lane || item.parent.is_some() {
+                continue;
+            }
+            let out = item.from + item.duration;
+            if out < click_time - 1e-6 {
+                start = start.max(out);
+            } else if item.from > click_time + 1e-6 {
+                end = end.min(item.from);
+                if self.index.layer(&item.id)?.effectively_locked {
+                    stop = stop.min(item.from);
+                }
+            } else {
+                return None;
+            }
         }
-        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // Point must not lie inside any clip on this track.
-        if spans
-            .iter()
-            .any(|&(s, e, _)| click_time >= s - 1e-6 && click_time <= e + 1e-6)
-        {
-            return None;
-        }
-        let gap_start = spans
-            .iter()
-            .filter(|&&(.., e, _)| e <= click_time + 1e-6)
-            .map(|&(_, e, _)| e)
-            .fold(0.0_f64, f64::max);
-        let gap_end = spans
-            .iter()
-            .filter(|&&(s, _, _)| s >= click_time - 1e-6)
-            .map(|&(s, _, _)| s)
-            .reduce(f64::min)?;
-        if gap_end - gap_start <= 1e-6 {
-            return None;
-        }
-        // Need at least one unlocked clip starting at or after the gap's end.
-        let has_movable = spans
-            .iter()
-            .any(|&(s, _, locked)| !locked && s >= gap_end - 1e-6);
-        has_movable.then_some((gap_start, gap_end))
+        (end < stop && end - start > 1e-6).then_some((start, end, stop))
     }
     /// Closes the gap on `(area, lane)` containing `click_time` (Ripple Delete
     /// on a gap), keeping every clip on its track.
@@ -923,7 +959,7 @@ impl TimelineModel {
         lane: usize,
         click_time: f64,
     ) -> Result<Plan, ModelError> {
-        let Some((gap_start, gap_end)) = self.track_gap(area, lane, click_time) else {
+        let Some((gap_start, gap_end, stop)) = self.gap_limits(area, lane, click_time) else {
             return Ok(Plan::default());
         };
         let layout = self.track_layout();
@@ -935,12 +971,8 @@ impl TimelineModel {
                 i.area == area
                     && i.lane == lane
                     && i.parent.is_none()
-                    && i.from >= gap_end - 1e-6
-            })
-            .filter(|i| {
-                self.index
-                    .layer(&i.id)
-                    .is_some_and(|l| !l.effectively_locked)
+                    && i.from >= gap_end
+                    && i.from < stop
             })
             .map(|i| i.id.clone())
             .collect();

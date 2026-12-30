@@ -103,7 +103,6 @@ fn controls_discovery_compact_and_topics() {
         "namespace controls",
         "function inventory()",
         "function setMany(",
-        "function preset(",
         "function mount(",
         "function unmount(",
         "function reset(",
@@ -122,7 +121,7 @@ fn controls_discovery_compact_and_topics() {
 }
 
 #[test]
-fn controls_styling_liquid_glass_presets_mount_and_reset_via_script() {
+fn controls_styling_liquid_glass_mount_and_reset_via_script() {
     let (_dir, mut session) = new_session();
 
     // 1. Inventory exposes real controls and protected targets.
@@ -179,7 +178,7 @@ fn controls_styling_liquid_glass_presets_mount_and_reset_via_script() {
     let resolved_typed: ResolvedControlStyle = serde_json::from_value(resolved_val).unwrap();
     assert!(resolved_typed.wants_flat_native_replacement());
 
-    // 3. Style glass.popover solid + setMany + presets.
+    // 3. Style glass.popover solid + setMany.
     let (ok, batch_body) = run_script(
         &mut session,
         r##"
@@ -210,40 +209,40 @@ fn controls_styling_liquid_glass_presets_mount_and_reset_via_script() {
         Some(8.0)
     );
 
-    let (ok, presets_body) = run_script(
+    let (ok, styles_body) = run_script(
         &mut session,
         r##"
-        await pm.controls.preset("after-effects");
+        await pm.controls.set("toolbar.*", {material:"flat", shape:"square"});
         const aeTools = await pm.controls.get("toolbar.tools");
         const aeSettings = await pm.controls.get("toolbar.settings");
-        await pm.controls.preset("liquid-glass");
+        await pm.controls.set("glass.popover", {material:"liquidGlass", shape:"capsule"});
         const lgPopover = await pm.controls.get("glass.popover");
         return { aeTools, aeSettings, lgPopover };
         "##,
     );
-    assert!(ok, "{presets_body}");
+    assert!(ok, "{styles_body}");
     assert_eq!(
-        presets_body["value"]["aeTools"]["resolved"]["material"],
+        styles_body["value"]["aeTools"]["resolved"]["material"],
         json!("flat")
     );
     assert_eq!(
-        presets_body["value"]["aeTools"]["resolved"]["shape"],
+        styles_body["value"]["aeTools"]["resolved"]["shape"],
         json!("square")
     );
     assert_eq!(
-        presets_body["value"]["aeSettings"]["protected"],
+        styles_body["value"]["aeSettings"]["protected"],
         json!(true)
     );
     assert_eq!(
-        presets_body["value"]["aeSettings"]["resolved"]["hasOverride"],
+        styles_body["value"]["aeSettings"]["resolved"]["hasOverride"],
         json!(false)
     );
     assert_eq!(
-        presets_body["value"]["lgPopover"]["resolved"]["material"],
+        styles_body["value"]["lgPopover"]["resolved"]["material"],
         json!("liquidGlass")
     );
     assert_eq!(
-        presets_body["value"]["lgPopover"]["resolved"]["shape"],
+        styles_body["value"]["lgPopover"]["resolved"]["shape"],
         json!("capsule")
     );
 
@@ -379,11 +378,11 @@ fn atomic_set_many_script_rollback_and_editor_access_gating() {
         json!(false)
     );
 
-    // Script rollback: mutate via preset + mount, then throw -> rolls back completely.
+    // Script rollback: mutate style + mount, then throw -> rolls back completely.
     let (ok, throw_body) = run_script(
         &mut session,
         r##"
-        await pm.controls.preset("after-effects");
+        await pm.controls.set("toolbar.*", {material:"flat", shape:"square"});
         await pm.controls.mount("toolbar.ext", { id: "temp", kind: "button", label: "Temp" });
         throw new Error("boom");
         "##,
@@ -401,7 +400,7 @@ fn atomic_set_many_script_rollback_and_editor_access_gating() {
         r##"
         try {
             await pm.change("Controls sub-tx", async () => {
-                await pm.controls.preset("liquid-glass");
+                await pm.controls.set("glass.popover", {material:"liquidGlass", shape:"capsule"});
                 throw new Error("inner");
             });
         } catch (_) {}
@@ -427,7 +426,6 @@ fn atomic_set_many_script_rollback_and_editor_access_gating() {
     for mutating_script in [
         r##"return await pm.controls.set("toolbar.tools", { material: "flat" });"##,
         r##"return await pm.controls.setMany({ "toolbar.tools": { material: "flat" } });"##,
-        r##"return await pm.controls.preset("after-effects");"##,
         r##"return await pm.controls.mount("toolbar.ext", { id: "x", kind: "button", label: "X" });"##,
         r##"return await pm.controls.unmount("toolbar.ext");"##,
         r##"return await pm.controls.reset();"##,
@@ -469,7 +467,7 @@ fn controls_validation_rejects_invalid_inputs_cleanly() {
 }
 
 #[test]
-fn editor_presets_timeline_mode_chrome_mounts_and_davinci_resolve_workspace() {
+fn targeted_timeline_mode_and_chrome_mounts() {
     let (_dir, mut session) = new_session();
 
     // 1. Inventory exposes chrome rails + timeline:mode and "chrome." mount prefix.
@@ -495,38 +493,7 @@ fn editor_presets_timeline_mode_chrome_mounts_and_davinci_resolve_workspace() {
         "inventory missing chrome. mount prefix: {prefixes:?}"
     );
 
-    // 2. New control presets ("davinci-resolve", "premiere-pro", "blender", "capcut").
-    let (ok, presets_body) = run_script(
-        &mut session,
-        r##"
-        await pm.controls.preset("davinci-resolve");
-        const drTools = await pm.controls.get("toolbar.tools");
-        const drMode = await pm.controls.get("timeline:mode");
-        await pm.controls.preset("premiere-pro");
-        const prTools = await pm.controls.get("toolbar.tools");
-        await pm.controls.preset("blender");
-        const blTools = await pm.controls.get("toolbar.tools");
-        await pm.controls.preset("capcut");
-        const ccTools = await pm.controls.get("toolbar.tools");
-        await pm.controls.reset();
-        return { drTools, drMode, prTools, blTools, ccTools };
-        "##,
-    );
-    assert!(ok, "{presets_body}");
-    assert_eq!(presets_body["value"]["drTools"]["resolved"]["material"], json!("flat"));
-    assert_eq!(presets_body["value"]["drTools"]["resolved"]["fill"], json!("#1F1F23"));
-    assert_eq!(presets_body["value"]["drTools"]["resolved"]["activeFill"], json!("#E05252"));
-    assert_eq!(presets_body["value"]["drMode"]["resolved"]["variant"], json!("underline"));
-    assert_eq!(presets_body["value"]["drMode"]["resolved"]["accent"], json!("#E05252"));
-    assert_eq!(presets_body["value"]["drMode"]["resolved"]["fill"], json!("#18181B"));
-    assert_eq!(presets_body["value"]["drMode"]["resolved"]["selectedFill"], json!("#26262C"));
-    assert_eq!(presets_body["value"]["prTools"]["resolved"]["fill"], json!("#202020"));
-    assert_eq!(presets_body["value"]["prTools"]["resolved"]["activeFill"], json!("#2D8CEB"));
-    assert_eq!(presets_body["value"]["blTools"]["resolved"]["fill"], json!("#282828"));
-    assert_eq!(presets_body["value"]["blTools"]["resolved"]["activeFill"], json!("#4772B3"));
-    assert_eq!(presets_body["value"]["ccTools"]["resolved"]["fill"], json!("#1E1E22"));
-    assert_eq!(presets_body["value"]["ccTools"]["resolved"]["activeFill"], json!("#00D4C8"));
-    assert_eq!(presets_body["value"]["ccTools"]["resolved"]["radius"].as_f64(), Some(8.0));
+    assert!(inv.get("validPresets").is_none());
 
     // 3. Colon-separated timeline:mode + chrome.* mounts validate cleanly.
     let (ok, mount_body) = run_script(
@@ -552,35 +519,65 @@ fn editor_presets_timeline_mode_chrome_mounts_and_davinci_resolve_workspace() {
     assert_eq!(mount_body["value"]["left"]["component"]["target"], json!("chrome.leftRail"));
     assert_eq!(mount_body["value"]["right"]["component"]["target"], json!("chrome.rightRail"));
 
-    // 4. applyPreset("davinci-resolve") sets flat Resolve controls, proper active workspace in list, and clean cmd+alt+k.
-    let (ok, dr_ws_body) = run_script(
-        &mut session,
-        r##"
-        await pm.workspace.activate("edit");
-        const applied = await pm.workspace.applyPreset("davinci-resolve");
-        const list = await pm.workspace.list();
-        const mode = await pm.controls.get("timeline:mode");
-        const tools = await pm.controls.get("toolbar.tools");
-        const km = await pm.keymap.get();
-        return { applied, list, mode, tools, km };
-        "##,
-    );
-    assert!(ok, "{dr_ws_body}");
-    assert_eq!(
-        dr_ws_body["value"]["applied"]["activeWorkspaceId"],
-        json!("davinci-resolve")
-    );
-    let list = dr_ws_body["value"]["list"].as_array().unwrap();
-    let dr_entry = list
-        .iter()
-        .find(|w| w["id"] == "davinci-resolve")
-        .expect("davinci-resolve must be present in workspace list");
-    assert_eq!(dr_entry["name"], json!("DaVinci Resolve"));
-    assert_eq!(dr_entry["active"], json!(true));
-    assert_eq!(dr_ws_body["value"]["mode"]["resolved"]["variant"], json!("underline"));
-    assert_eq!(dr_ws_body["value"]["tools"]["resolved"]["material"], json!("flat"));
-    assert_eq!(dr_ws_body["value"]["tools"]["resolved"]["fill"], json!("#1F1F23"));
-    assert_eq!(dr_ws_body["value"]["km"]["preset"], json!("davinci-resolve"));
+}
+
+#[test]
+fn agent_api_has_no_editor_preset_selectors() {
+    let (_dir, mut session) = new_session();
+    for topic in ["control", "controls", "workspace", "keymap", "compact"] {
+        let docs = read_types(&mut session, topic);
+        for selector in ["applyPreset", "ControlPresetName", "validPresets", "function preset(", "setPreset", "function presets("] {
+            assert!(!docs.contains(selector), "{topic} advertises {selector}");
+        }
+    }
+    let (ok, body) = run_script(&mut session, r#"
+        return ["preset" in pm.controls, "applyPreset" in pm.workspace,
+            "presets" in pm.keymap, "setPreset" in pm.keymap,
+            "presets" in await pm.ui.read("keymap")];
+    "#);
+    assert!(ok, "{body}");
+    assert_eq!(body["value"], json!([false, false, false, false, false]));
+    for script in [
+        "await pm.controls.preset('liquid-glass');",
+        "await pm.workspace.applyPreset('after-effects');",
+        "await pm.keymap.setPreset('premiere-pro');",
+        "await pm.keymap.presets();",
+    ] {
+        let (ok, body) = run_script(&mut session, script);
+        assert!(!ok, "{script}: {body}");
+    }
+}
+
+#[test]
+fn workspace_aliases_and_bulk_edits_cannot_select_editor_presets() {
+    let (_dir, mut session) = new_session();
+    let (ok, before) = run_script(&mut session, "return [await pm.workspace.list(), await pm.keymap.get()];");
+    assert!(ok, "{before}");
+    for id in ["after-effects", "premiere-pro", "davinci-resolve", "final-cut-pro", "fcp", "fcpx"] {
+        let script = format!("await pm.workspace.activate('{id}');");
+        let (ok, body) = run_script(&mut session, &script);
+        assert!(!ok, "{id}: {body}");
+    }
+    for script in [
+        "await pm.workspace.duplicate('after-effects');",
+        "await pm.workspace.reset('fcpx');",
+        "await pm.workspace.import({id:'premiere-pro'}, true);",
+        "await pm.workspace.importJson(JSON.stringify({id:'fcp'}), true);",
+        "await pm.workspace.import({id:'custom',interfaceMod:{version:1,keymap:{preset:'premiere-pro'}}}, true);",
+        "await pm.keymap.set({preset:'premiere-pro',bindings:[]} as any);",
+        "await pm.keymap.bind({command:'layout.applyPreset',args:['after-effects'],keys:'cmd+t'});",
+        "await pm.controls.mount('chrome.topBar', {id:'bar',kind:'row',children:[{id:'button',kind:'button',command:'controls.preset',commandArgs:'blender'}]});",
+        "await pm.controls.mount('chrome.topBar', {id:'pages',kind:'tabBar',options:[{id:'fcp',label:'FCP',command:'workspace.switch'}]});",
+    ] {
+        let (ok, body) = run_script(&mut session, script);
+        assert!(!ok, "{script}: {body}");
+    }
+    let (ok, after) = run_script(&mut session, "return [await pm.workspace.list(), await pm.keymap.get()];");
+    assert!(ok, "{after}");
+    assert_eq!(before["value"], after["value"]);
+    let (ok, saved) = run_script(&mut session, "return await pm.keymap.set({bindings:[]});");
+    assert!(ok, "{saved}");
+    assert_eq!(saved["value"]["preset"], before["value"][1]["preset"]);
 }
 
 #[test]
@@ -590,7 +587,7 @@ fn portable_workspace_export_reset_and_import_restores_full_interface_mod() {
     let (ok, roundtrip) = run_script(
         &mut session,
         r##"
-        await pm.workspace.applyPreset("after-effects");
+        await pm.workspace.activate("edit");
         await pm.theme.setMode("dark");
         await pm.theme.patch({ "colors.accent": "#2D8CEB", "colors.window": "#1A1B1E" }, { scheme: "dark" });
         await pm.theme.applyCss("/* portable-mod */");
@@ -617,7 +614,7 @@ fn portable_workspace_export_reset_and_import_restores_full_interface_mod() {
         const parsedExport = JSON.parse(exported);
 
         // Reset UI back to stock Powermove.
-        await pm.workspace.applyPreset("powermove");
+        await pm.workspace.activate("design");
         await pm.controls.reset();
         await pm.theme.reset();
         await pm.chrome.toolbar.set({ order: null, style: null, displayMode: null, centered: null, toolSegments: null, hidden: null });
@@ -681,7 +678,7 @@ fn portable_workspace_export_reset_and_import_restores_full_interface_mod() {
         v["restoredTopBar"]["component"]["component"]["id"],
         json!("portable.badge")
     );
-    assert_eq!(v["restoredKm"]["preset"], json!("after-effects"));
+    assert_eq!(v["restoredKm"]["preset"], v["parsedExport"]["interfaceMod"]["keymap"]["preset"]);
 
     // Forbidden protected targets inside an imported interfaceMod are rejected cleanly.
     let (ok_bad, bad_body) = run_script(

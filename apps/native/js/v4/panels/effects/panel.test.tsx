@@ -35,27 +35,29 @@ const BLUR = [
   '"Blur & Sharpen"',
   '"1"',
   `TreeItem "Gaussian Blur, effect, Blur & Sharpen" ${DRAG}`,
+  '"fx"',
   '"Gaussian Blur"',
+  'Button "Add Gaussian Blur"',
 ];
 const STYLIZE = [
   'TreeItem "Stylize, 1 effects, expanded" open',
   '"Stylize"',
   '"1"',
   `TreeItem "Glow, effect, Stylize" ${DRAG}`,
+  '"fx"',
   '"Glow"',
+  'Button "Add Glow"',
 ];
 
 test("every installed effect, under its category", () => {
   expect(usual.lines).toEqual([
     'TextInput "Search effects" = ""',
-    'ComboBox "Category, All" = "All" (Show Category): All | — | Blur & Sharpen | Stylize',
     'Tree "Effects"',
     ...BLUR,
     ...STYLIZE,
   ]);
   expect(usual.tabStops).toEqual([
     "Search effects",
-    "Category, All",
     "Effects",
   ]);
   expect(usual.list).toMatchObject({
@@ -70,13 +72,12 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
     ({ model }) => model.select(itemRow(model).key),
     [
       `~ TreeItem "Gaussian Blur, effect, Blur & Sharpen" selected ${DRAG}`,
-      '+ Button "Add Gaussian Blur"',
     ],
   ],
   [
     "so can the one under the pointer",
     ({ model }) => model.hover(itemRow(model).key),
-    ['+ Button "Add Gaussian Blur"'],
+    [],
   ],
   [
     "and the one the keyboard is on",
@@ -84,7 +85,7 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
       model.focused = itemRow(model).key;
       model.setFocus("list");
     },
-    ['+ Button "Add Gaussian Blur"'],
+    [],
   ],
   [
     "with no layer to add to, Add says so",
@@ -94,7 +95,8 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
     },
     [
       `~ TreeItem "Gaussian Blur, effect, Blur & Sharpen" selected ${DRAG}`,
-      '+ Button "Add Gaussian Blur" disabled (Select a layer first)',
+      '~ Button "Add Gaussian Blur" disabled (Select a layer first)',
+      '- Button "Add Glow"',
     ],
   ],
   [
@@ -105,7 +107,6 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
     },
     [
       `~ TreeItem "Glow, effect, Stylize" selected ${DRAG}`,
-      '+ Button "Add Glow"',
     ],
   ],
   [
@@ -115,7 +116,9 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
       '- TreeItem "Blur & Sharpen, 1 effects, expanded"',
       '+ TreeItem "Blur & Sharpen, 1 effects, collapsed" closed',
       '- TreeItem "Gaussian Blur, effect, Blur & Sharpen"',
+      '- "fx"',
       '- "Gaussian Blur"',
+      '- Button "Add Gaussian Blur"',
     ],
   ],
 ])("%s", async (_, arrange, expected) => {
@@ -131,9 +134,8 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
     [
       'Group "Effects"',
       'TextInput "Search effects" = "" disabled',
-      'ComboBox "Category, All" = "All" disabled (Show Category): All',
       'Group "No Effects"',
-      '"Installed effects and presets appear here."',
+      '"Installed effects appear here."',
     ],
   ],
   [
@@ -141,9 +143,8 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
     only({ failed: true }),
     [
       'TextInput "Search effects" = ""',
-      'ComboBox "Category, All" = "All" (Show Category): All | — | Blur & Sharpen',
       'Tree "Effects"',
-      ...BLUR.map((line) => line.replace(DRAG, "(This effect couldn’t load.)")),
+      ...BLUR.slice(0, -1).map((line) => line.replace(DRAG, "(This effect couldn’t load.)")),
     ],
   ],
   [
@@ -151,12 +152,12 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
     only({ kind: "preset" }),
     [
       'TextInput "Search effects" = ""',
-      'ComboBox "Category, All" = "All" (Show Category): All | — | Blur & Sharpen',
       'Tree "Effects"',
       ...BLUR.slice(0, 3),
       `TreeItem "Gaussian Blur, preset, Blur & Sharpen" ${DRAG}`,
       'Button "Animation preset" disabled',
       '"Gaussian Blur"',
+      'Button "Add Gaussian Blur"',
     ],
   ],
   [
@@ -177,10 +178,12 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
       'ComboBox "Category, All" = "All" (Show Category): All | — | Blur & Sharpen | Stylize',
       'Tree "Effects"',
       `TreeItem "Gaussian Blur, effect, Blur & Sharpen" ${DRAG}`,
+      '"fx"',
       '"Gaussian Blur"',
       '"Gaussian "',
       '"Blur"',
       '"Blur & Sharpen"',
+      'Button "Add Gaussian Blur"',
     ],
   ],
   [
@@ -209,12 +212,25 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
       'TextInput "Search effects" = ""',
       'ComboBox "Category, Recent" = "Recent" (Show Category): All | Recent | — | Blur & Sharpen | Stylize',
       'Tree "Effects"',
-      ...STYLIZE.slice(3),
-      ...BLUR.slice(3),
+      ...STYLIZE.slice(3, -1),
+      '"Stylize"',
+      ...STYLIZE.slice(-1),
+      ...BLUR.slice(3, -1),
+      '"Blur & Sharpen"',
+      ...BLUR.slice(-1),
     ],
   ],
 ])("%s", async (_, arrange, expected) => {
   expect((await show(arrange)).lines).toEqual(expected);
+});
+
+test("first opened, the panel lists its categories closed", () => {
+  const { model } = fixture();
+  model.foldGroups();
+  expect(model.rows().map((row) => row.type)).toEqual(["group", "group"]);
+  model.toggle(model.rows()[0].key);
+  expect(model.rows().map((row) => row.type)).toEqual(["group", "item", "group"]);
+  model.dispose();
 });
 
 test("60,000 effects draw only the rows in view", async () => {
@@ -229,10 +245,11 @@ test("60,000 effects draw only the rows in view", async () => {
     });
     model.setViewport(30000, 2);
   });
-  expect(now.lines.filter((line) => line.startsWith('"'))).toEqual(
+  expect(now.lines.filter((line) => line.startsWith('"Eff'))).toEqual(
     [29997, 29998, 29999, 30000, 30001, 30002].map((i) => `"Effect ${i}"`),
   );
-  expect(now.nodes.length).toBeLessThan(65);
+  // Each visible effect includes its persistent Add action.
+  expect(now.nodes.length).toBeLessThan(65 + 4 * 6);
   expect(now.list).toMatchObject({ rowCount: 60001, range: [29998, 30004] });
 });
 
@@ -251,8 +268,8 @@ test("a category's chevron leads its name and points the way it opens", async ()
   ] as const) {
     const around = (id: number) => nodes.find((n) => n.children.includes(id))!;
     const name = around(nodes.find((n) => n.text === "Blur & Sharpen")!.id);
-    const [first, second] = around(name.id).children;
-    expect(second).toBe(name.id);
+    const [first, , last] = around(name.id).children;
+    expect(last).toBe(name.id);
     expect(nodes.find((n) => n.id === first)!.props.attr).toEqual({ symbol });
   }
 });
@@ -271,6 +288,7 @@ test("an effect is dragged by its id and name; nothing can be dropped here", () 
 test("native AX labels, selected/expanded/disabled values and single list Tab stop are projected", async () => {
   const { model } = fixture();
   model.select(itemRow(model).key);
+  model.setFocus("search");
   const e = new Evaluation(surfaceWire());
   try {
     await e.render(<EffectsPanel model={model} bindings={bindings} />);
@@ -420,7 +438,7 @@ test("Increase Contrast adds token-only outlines, with no literal visual values"
   }
 });
 
-test("native scope, disclosure and hover observations update the same model and keep Add conditional", async () => {
+test("native scope, disclosure and hover observations update the same model and keep Add visible for a selected layer", async () => {
   const { model } = fixture();
   model.setTarget({ id: "layer", effects: [] });
   const e = new Evaluation(surfaceWire());
@@ -434,11 +452,11 @@ test("native scope, disclosure and hover observations update the same model and 
     expect(model.rows()).toHaveLength(1);
     await e.event(ids.scope, "change", { value: "all" });
     const row = itemRow(model);
-    expect(e.find(ids.add(row.key))).toBeUndefined();
+    expect(e.find(ids.add(row.key))).toBeDefined();
     await e.event(ids.row(row.key), "pointermove");
     expect(e.find(ids.add(row.key))).toBeDefined();
     await e.event(ids.list, "pointermove");
-    expect(e.find(ids.add(row.key))).toBeUndefined();
+    expect(e.find(ids.add(row.key))).toBeDefined();
     await e.event(ids.row(row.parent!), "click");
     expect(model.rows().some((other) => other.key === row.key)).toBe(false);
   } finally {

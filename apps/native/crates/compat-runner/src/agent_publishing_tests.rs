@@ -5,6 +5,7 @@ use pm_ext_history::{History, Lock};
 use pm_mcp::extensions::*;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     sync::Mutex as StdMutex,
@@ -846,4 +847,49 @@ fn an_undo_goes_only_where_the_agent_changed_something() {
         assert!(refused.message.contains(why), "{}", refused.message);
         assert_eq!(read(&from), "by the agent");
     }
+}
+
+#[test]
+fn a_publication_takes_what_changed_and_leaves_untouched_forks_as_drafts() {
+    let f = Fixture::new();
+    extension(&f.live(), "kept", "export const v = 1;");
+    extension(&f.live(), "gone", "export const v = 1;");
+    let stage = f.stage("run-1");
+    let of = |changes: &[Value]| -> Vec<(String, String)> {
+        changes.iter().map(|c| (c["id"].as_str().unwrap().into(), c["action"].as_str().unwrap().into())).collect()
+    };
+    let said = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+        rows.iter().map(|(id, action)| (id.to_string(), action.to_string())).collect()
+    };
+    let mine = BTreeSet::from(["kept".to_owned()]);
+    assert_eq!(requested(&stage, &[], &mine).unwrap(), (vec![], BTreeSet::new()));
+
+    extension(&stage.staging, "panel-a", "export function view() {}");
+    fs::write(stage.staging.join("kept/index.tsx"), "export const v = 2;").unwrap();
+    for id in ["fork-a", "fork-b"] {
+        extension(&stage.staging, id, "export const stock = 1;");
+        fs::create_dir_all(stage.staging.join(id).join(FORK_BASE)).unwrap();
+        fs::write(stage.staging.join(id).join(FORK_BASE).join("index.tsx"), "export const stock = 1;").unwrap();
+    }
+    fs::write(stage.staging.join("fork-b/index.tsx"), "export const stock = 2;").unwrap();
+
+    // Nothing named: all that changed, but the fork nobody has edited.
+    let (changes, drafts) = requested(&stage, &[], &mine).unwrap();
+    assert_eq!(of(&changes), said(&[("fork-b", "created"), ("kept", "updated"), ("panel-a", "created")]));
+    assert_eq!(drafts, BTreeSet::from(["fork-a".to_owned()]));
+    // An id is enough, a wrong action is put right, the rest stays staged.
+    let (changes, drafts) = requested(&stage, &[json!("panel-a"), change("kept", "created")], &mine).unwrap();
+    assert_eq!(of(&changes), said(&[("panel-a", "created"), ("kept", "updated")]));
+    assert_eq!(changes[0]["summary"], "panel-a");
+    assert_eq!(drafts, BTreeSet::from(["fork-a".to_owned(), "fork-b".to_owned()]));
+    // "created" stays so over one this session didn't publish: it is refused.
+    let (changes, _) = requested(&stage, &[change("kept", "created")], &BTreeSet::new()).unwrap();
+    assert_eq!(of(&changes), said(&[("kept", "created")]));
+    // Taking one away needs no deleting by hand.
+    let (changes, _) = requested(&stage, &[change("gone", "removed")], &mine).unwrap();
+    assert_eq!(of(&changes), said(&[("gone", "removed")]));
+
+    let error = requested(&stage, &[json!("panel-z")], &mine).unwrap_err();
+    assert!(error.message.contains("panel-z is not in the staging folder") && error.message.contains("panel-a"), "{}", error.message);
+    assert!(requested(&stage, &[json!("../live")], &mine).is_err());
 }

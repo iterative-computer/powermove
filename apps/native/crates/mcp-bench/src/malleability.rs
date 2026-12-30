@@ -25,73 +25,30 @@ fn run_ok(session: &mut BenchSession, script: &str) -> Result<Value, String> {
     Ok(out.body["value"].clone())
 }
 
-fn m01_resolve_to_ae_preset_switch() -> Result<(), String> {
+fn m01_targeted_control_isolation() -> Result<(), String> {
     let mut s = BenchSession::new("bench-m01")?;
-    let val = run_ok(
-        &mut s,
-        r##"
-        await pm.workspace.applyPreset("davinci-resolve");
-        await pm.controls.mount("chrome.bottomBar", { id: "resolve.pages", kind: "badge", label: "Pages" }, "replace");
-        await pm.controls.mount("toolbar.ext", { id: "resolve.ext", kind: "button", label: "Cut", accessibilityLabel: "Cut" }, "replace");
+    let val = run_ok(&mut s, r##"
+        const before = JSON.stringify([await pm.keymap.get(), await pm.layout.get()]);
+        await pm.controls.mount("chrome.bottomBar", { id: "pages", kind: "badge", label: "Pages" }, "replace");
         await pm.controls.set("toolbar.tools", { material: "flat", fill: "#1F1F23" });
-        await pm.chrome.statusBar.set({ visible: false, hideDefaults: true, items: [{ id: "dr", text: "Resolve" }] });
         await pm.chrome.timeline.set({ columns: ["visibility", "label"], showColumnHeaders: true });
-
-        // Switch directly to AE WITHOUT manual pm.controls.reset().
-        const applied = await pm.workspace.applyPreset("after-effects");
-        const controls = await pm.controls.get();
-        const statusBar = await pm.chrome.statusBar.get();
-        const timeline = await pm.chrome.timeline.get();
-        const toolbar = await pm.chrome.toolbar.get();
-        const keymap = await pm.keymap.get();
-        const layout = await pm.layout.get();
-        return { applied, controls, statusBar, timeline, toolbar, keymap, layout };
-        "##,
-    )?;
-
-    let mut errs = Vec::new();
-    let comps = val["controls"]["components"].as_object();
-    if comps.is_some_and(|c| c.contains_key("chrome.bottomBar")) {
-        errs.push("stale chrome.bottomBar component remained after preset switch".to_owned());
-    }
-    if comps.is_some_and(|c| c.keys().any(|k| k.starts_with("toolbar."))) {
-        errs.push("stale toolbar.* component remained after preset switch".to_owned());
-    }
-    if !val["statusBar"]["visible"].is_null()
-        || val["statusBar"]["hideDefaults"] != json!(false)
-        || val["statusBar"]["items"].as_array().is_some_and(|a| !a.is_empty())
+        const after = JSON.stringify([await pm.keymap.get(), await pm.layout.get()]);
+        return {
+            intact: before === after,
+            controls: await pm.controls.get(),
+            toolbar: await pm.controls.get("toolbar.tools"),
+            timeline: await pm.chrome.timeline.get(),
+            preset: "preset" in pm.controls || "applyPreset" in pm.workspace || "setPreset" in pm.keymap,
+        };
+    "##)?;
+    if val["intact"] != true || val["preset"] != false
+        || val["controls"]["components"]["chrome.bottomBar"].is_null()
+        || val["toolbar"]["resolved"]["material"] != "flat"
+        || val["timeline"]["showColumnHeaders"] != true
     {
-        errs.push(format!("status_bar was not reset: {}", val["statusBar"]));
+        return Err(format!("Targeted edits changed unrelated UI or did not apply: {val}"));
     }
-    if !val["timeline"]["columns"].is_null()
-        || val["timeline"]["showColumnHeaders"] != json!(false)
-    {
-        errs.push(format!("timeline chrome was not reset: {}", val["timeline"]));
-    }
-    if val["toolbar"]["hideExtensionItems"] != json!(true) {
-        errs.push(format!(
-            "toolbar.hide_extension_items != Some(true) (hideExtensionItems={})",
-            val["toolbar"]["hideExtensionItems"]
-        ));
-    }
-    if val["applied"]["activeWorkspaceId"] != json!("after-effects") {
-        errs.push(format!(
-            "active_workspace_id != after-effects ({})",
-            val["applied"]["activeWorkspaceId"]
-        ));
-    }
-    if val["keymap"]["preset"] != json!("after-effects") {
-        errs.push(format!("keymap != after-effects ({})", val["keymap"]["preset"]));
-    }
-    if val["layout"]["fullWidthBottom"] != json!(true) {
-        errs.push(format!("fullWidthBottom != true ({})", val["layout"]["fullWidthBottom"]));
-    }
-
-    if errs.is_empty() {
-        Ok(())
-    } else {
-        Err(errs.join("; "))
-    }
+    Ok(())
 }
 
 fn m02_tool_segments_reorder_subset_and_reject() -> Result<(), String> {
@@ -318,12 +275,12 @@ return { setRes, got };
     Ok(())
 }
 
-fn m06_workspace_persistence_and_preset_lookup() -> Result<(), String> {
+fn m06_workspace_persistence_and_lookup() -> Result<(), String> {
     let mut s = BenchSession::new("bench-m06")?;
     let val = run_ok(
         &mut s,
         r#"
-        const applied = await pm.workspace.applyPreset("davinci-resolve");
+        const applied = await pm.workspace.activate("edit");
         const got = await pm.workspace.get();
         const exported = await pm.workspace.exportJson();
         const created = await pm.workspace.create({ name: "M06 Custom" });
@@ -335,7 +292,7 @@ fn m06_workspace_persistence_and_preset_lookup() -> Result<(), String> {
         await pm.workspace.delete(created);
         const list3 = await pm.workspace.list();
         return {
-            appliedId: applied.activeWorkspaceId,
+            appliedId: applied.id,
             gotId: got.id,
             exportedLen: exported.length,
             created,
@@ -346,14 +303,14 @@ fn m06_workspace_persistence_and_preset_lookup() -> Result<(), String> {
         };
         "#,
     )?;
-    if val["appliedId"] != json!("davinci-resolve")
-        || val["gotId"] != json!("davinci-resolve")
+    if val["appliedId"] != json!("edit")
+        || val["gotId"] != json!("edit")
         || val["exportedLen"].as_u64().unwrap_or(0) == 0
         || val["hasCreated"] != json!(true)
         || val["hasDup"] != json!(true)
         || val["deletedBoth"] != json!(true)
     {
-        return Err(format!("workspace CRUD/preset check failed: {val}"));
+        return Err(format!("workspace CRUD check failed: {val}"));
     }
     Ok(())
 }
@@ -395,30 +352,30 @@ fn m07_ts_and_ui_component_validation(decls: &str) -> Result<(), String> {
         "##,
         // After Effects 1-shot
         r##"
-        await pm.workspace.applyPreset("after-effects");
-        await pm.controls.preset("after-effects");
+        await pm.workspace.activate("edit");
+        await pm.controls.set("toolbar.tools", { material: "flat", shape: "square", radius: 2 });
         await pm.theme.setMode("dark");
         await pm.theme.patch({ "colors.accent": "#2D8CEB", "colors.window": "#161616" }, { scheme: "dark" });
-        await pm.keymap.setPreset("after-effects");
+        await pm.keymap.bind({ command: "toolText", keys: ["cmd+t"] });
         await pm.chrome.toolbar.set({ order: ["tools", "add", "title"], toolSegments: ["toolSelect", "toolHand", "toolZoom", "toolRotate", "toolAnchor", "toolShape", "toolPen", "toolText"] });
         await pm.chrome.timeline.set({ columns: ["visibility", "audio", "solo", "lock", "label"], showColumnHeaders: true });
         "##,
         // DaVinci Resolve 1-shot
         r##"
-        await pm.workspace.applyPreset("davinci-resolve");
-        await pm.controls.preset("davinci-resolve");
+        await pm.workspace.activate("edit");
+        await pm.controls.set("timeline:mode", { variant: "underline" });
         await pm.theme.patch({ "colors.accent": "#E64B3D" }, { scheme: "dark" });
         await pm.controls.mount("chrome.bottomBar", { id: "dr.pages", kind: "tabBar", options: [{ id: "cut", label: "Cut" }, { id: "edit", label: "Edit", active: true }] }, "replace");
         "##,
         // Blender 1-shot
         r##"
-        await pm.controls.preset("blender");
+        await pm.controls.set("toolbar.tools", { material: "flat" });
         await pm.theme.patch({ "colors.accent": "#4772B3" }, { scheme: "dark" });
         await pm.controls.mount("chrome.leftRail", { id: "bl.tools", kind: "column", children: [{ id: "bl.sel", kind: "iconButton", icon: "cursorarrow", accessibilityLabel: "Select" }] }, "replace");
         "##,
         // CapCut 1-shot
         r##"
-        await pm.controls.preset("capcut");
+        await pm.controls.set("toolbar.tools", { radius: 8 });
         await pm.theme.patch({ "colors.accent": "#00D4C8" }, { scheme: "dark" });
         await pm.chrome.timeline.set({ rowHeight: 36, clipRadius: 8 });
         "##,
@@ -675,7 +632,7 @@ fn m10_workspace_interface_mod_roundtrip() -> Result<(), String> {
     let val = run_ok(
         &mut s,
         r##"
-        await pm.workspace.applyPreset("after-effects");
+        await pm.workspace.activate("edit");
         await pm.theme.setMode("dark");
         await pm.theme.patch({ "colors.accent": "#2D8CEB", "colors.window": "#161616" }, { scheme: "dark" });
         await pm.chrome.panelHeaders.set("inspector", { title: "M10 Inspector", badge: "AE" });
@@ -684,7 +641,7 @@ fn m10_workspace_interface_mod_roundtrip() -> Result<(), String> {
         await pm.controls.mount("chrome.topBar", { id: "m10.badge", kind: "badge", label: "AE" }, "replace");
         const exported = await pm.workspace.export();
 
-        await pm.workspace.applyPreset("powermove");
+        await pm.workspace.activate("design");
         await pm.controls.reset();
         await pm.theme.reset();
         await pm.chrome.toolbar.set({ order: null, style: null, displayMode: null, centered: null, toolSegments: null, hidden: null });
@@ -728,12 +685,12 @@ fn m10_workspace_interface_mod_roundtrip() -> Result<(), String> {
 
 fn m11_one_shot_ae_transformation(decls: &str) -> Result<(), String> {
     let ae_1shot = r##"
-await pm.workspace.applyPreset("after-effects");
+await pm.workspace.activate("edit");
 await pm.layout.set({ fullWidthBottom: true });
 await pm.theme.setMode("dark");
 await pm.theme.patch({ "colors.accent": "#2D8CEB", "colors.window": "#161616", "colors.panel": "#232323" }, { scheme: "dark" });
-await pm.keymap.setPreset("after-effects");
-await pm.controls.preset("after-effects");
+await pm.keymap.bind({ command: "toolText", keys: ["cmd+t"] });
+await pm.controls.set("toolbar.tools", { material: "flat", shape: "square", radius: 2 });
 await pm.chrome.toolbar.set({
     order: ["tools", "add", "title", "flexibleSpace", "export", "settings"],
     hideExtensionItems: true,
@@ -845,7 +802,6 @@ fn m13_editor_only_access_gating() -> Result<(), String> {
     for op in [
         r#"return await pm.controls.set("toolbar.tools", { material: "flat" });"#,
         r#"return await pm.controls.setMany({ "toolbar.tools": { material: "flat" } });"#,
-        r#"return await pm.controls.preset("after-effects");"#,
         r#"return await pm.controls.mount("toolbar.ext", { id: "x", kind: "button", label: "X", accessibilityLabel: "X" });"#,
         r#"return await pm.controls.unmount("toolbar.ext");"#,
         r#"return await pm.controls.reset();"#,
@@ -906,9 +862,9 @@ pub fn run() -> ScenarioReport {
     let scenarios = vec![
         scenario(
             "M01",
-            "Resolve -> AE preset switch without manual controls.reset()",
-            "presets_and_isolation",
-            m01_resolve_to_ae_preset_switch(),
+            "Targeted changes preserve unrelated controls, layout and keymap",
+            "control_isolation",
+            m01_targeted_control_isolation(),
         ),
         scenario(
             "M02",
@@ -936,9 +892,9 @@ pub fn run() -> ScenarioReport {
         ),
         scenario(
             "M06",
-            "Workspace persistence & preset lookup + full workspace CRUD",
+            "Workspace persistence & lookup + full workspace CRUD",
             "workspace_crud",
-            m06_workspace_persistence_and_preset_lookup(),
+            m06_workspace_persistence_and_lookup(),
         ),
         scenario(
             "M07",

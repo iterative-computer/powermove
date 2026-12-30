@@ -55,6 +55,10 @@ pub(super) struct AudioState {
     /// Position of the audio meter panel in timeline-local coordinates when
     /// the layer column is wide enough to show it.
     meter_rect: Option<Rect>,
+    /// Where the layer column has room for it, shown or not.
+    meter_place: Option<Rect>,
+    /// A control of the head (an extension's own) is drawn there: no meter.
+    meter_covered: bool,
     /// True when `playback.rs` drives the live meter through a CALayer overlay
     /// (S3: zero GPUI repaints during playback).
     native_meter: bool,
@@ -653,6 +657,20 @@ impl TimelineSurface {
     pub fn audio_meter_rect(&self) -> Option<Rect> {
         self.audio.meter_rect
     }
+    /// Where the meter goes when nothing of the head is in its way.
+    pub fn audio_meter_place(&self) -> Option<Rect> {
+        self.audio.meter_place
+    }
+    /// Takes the meter away while one of the head's controls is in its place.
+    pub fn set_audio_meter_covered(&mut self, covered: bool, cx: &mut Context<Self>) {
+        if self.audio.meter_covered != covered {
+            self.audio.meter_covered = covered;
+            if covered {
+                self.audio.meter_rect = None;
+            }
+            cx.notify();
+        }
+    }
     /// Monotonic counter incremented when the user clicks the clip-latch reset.
     pub fn audio_meter_reset_gen(&self) -> u64 {
         self.audio.meter_reset_gen
@@ -705,11 +723,15 @@ impl TimelineSurface {
             - trailing_count as f64 * f64::from(m.hit)
             - (trailing_count - 1) as f64 * f64::from(gap);
         // The meter panel spans [x - 4, x + 88], including the clip indicators.
+        // It takes room a column pulled wider than it opens gives it.
         let x = buttons_left - f64::from(gap) - 88.;
-        let meter_visible = x - 4. >= f64::from(minimum_meter_left);
+        let top = (self.tokens.metrics.ruler as f64 - 8.) / 2.;
+        self.audio.meter_place = (x - 4. >= f64::from(minimum_meter_left)
+            && frame.viewport.layer_column > crate::timeline_surface::default_layer_column(m))
+        .then(|| Rect::new(x - 4., top - 3., 92., 14.));
+        let meter_visible = self.audio.meter_place.is_some() && !self.audio.meter_covered;
         if meter_visible {
-            let top = (self.tokens.metrics.ruler as f64 - 8.) / 2.;
-            self.audio.meter_rect = Some(Rect::new(x - 4., top - 3., 92., 14.));
+            self.audio.meter_rect = self.audio.meter_place;
             frame.ops.push(op(
                 "audio-meter-panel".into(),
                 Rect::new(x - 4., top - 3., 92., 14.),
@@ -1643,6 +1665,37 @@ mod gesture_tests {
                 assert!(surface.audio.meters.iter().all(|m| !m.clipped));
             }
         });
+    }
+    /// The standard head leaves the meter its room. One an extension draws has
+    /// its own buttons there: the meter goes, and comes back with the room.
+    #[gpui::test]
+    fn the_meter_is_never_drawn_over_the_heads_controls(cx: &mut TestAppContext) {
+        use crate::v4_view_tests::bounds;
+        let mut s = stage_audio(cx);
+        let options = bounds(&mut s.vcx, "timeline:options");
+        let over = |s: &crate::timeline_tests::Stage, area| {
+            s.view.read_with(&s.vcx, |view, _| view.head_control_over(area))
+        };
+        assert!(over(&s, options), "the options button's own place is taken");
+        assert!(!over(&s, options - point(px(4000.), px(0.))));
+        let meters = |s: &mut crate::timeline_tests::Stage| {
+            s.surface.update(&mut s.vcx, |surface, cx| {
+                let mut frame = AudioFrame {
+                    viewport: surface.frame.as_ref().unwrap().viewport,
+                    ops: Vec::new(),
+                };
+                frame.viewport.layer_column = 480.;
+                surface.audio_frame(&mut frame, cx);
+                let drawn = frame.ops.iter().filter(|o| o.id.starts_with("audio-")).count();
+                (surface.audio_meter_place(), surface.audio_meter_rect(), drawn)
+            })
+        };
+        let (place, shown, drawn) = meters(&mut s);
+        assert!(place.is_some() && shown == place && drawn > 0);
+        s.surface.update(&mut s.vcx, |surface, cx| surface.set_audio_meter_covered(true, cx));
+        assert_eq!(meters(&mut s), (place, None, 0));
+        s.surface.update(&mut s.vcx, |surface, cx| surface.set_audio_meter_covered(false, cx));
+        assert_eq!(meters(&mut s), (place, shown, drawn));
     }
     #[gpui::test]
     fn meters_clear_graph_options_and_shy_buttons(cx: &mut TestAppContext) {

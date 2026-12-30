@@ -73,6 +73,8 @@ export interface Snapshot {
   threadTitle?: string;
   /** Every thread of this project, the latest first (the thread picker). */
   threads?: ThreadSummary[];
+  /** The other projects' threads, the latest first: chosen, one goes on here. */
+  elsewhere?: { project: string; projectName?: string; id: string; title: string; updatedAt: number }[];
   runId: string | null;
   starting?: boolean;
   /** Messages waiting for the turn to end, in sending order (shown above the composer). */
@@ -304,6 +306,8 @@ export type Action =
       id: string;
     }
   | { type: "queueSave" | "queueCancel" }
+  /** Goes on here with another project's thread. */
+  | { type: "bringThread"; project: string; id: string }
   | { type: "disclose"; id: string; open: boolean }
   | { type: "setAccess"; access: Access }
   | { type: "setProvider"; provider: string; model?: string }

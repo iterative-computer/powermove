@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Lists the Cargo build folders of this repository's worktrees, and removes idle ones.
+
+  tools/clean-builds                    report only: size, days idle, and what would go
+  tools/clean-builds --delete           remove build folders idle for 3 days or more
+  tools/clean-builds --idle-days 1      another limit
+
+It only ever removes a folder that Cargo marked as its own (CACHEDIR.TAG), that
+sits in a worktree of this repository, and that no running program has open.
+Cargo rebuilds it on the next build. Sources, branches and worktrees stay.
+"""
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+CARGO_TAG = "Signature: 8a477f597d28d172789f06886806bc55"
+# Cargo workspaces, and the one crate that builds on its own.
+PLACES = ("target", "apps/native/target", "engine/target", "apps/native/crates/surface/standalone/target",
+          "apps/native/crates/modeling-cli/target")
+
+
+def worktrees(repo):
+    out = subprocess.check_output(["git", "-C", repo, "worktree", "list", "--porcelain"], text=True)
+    return [Path(line[9:]) for line in out.splitlines() if line.startswith("worktree ")]
+
+
+def is_cargo_target(path):
+    try:
+        tag = path / "CACHEDIR.TAG"
+        return not path.is_symlink() and path.is_dir() and tag.read_text().startswith(CARGO_TAG)
+    except OSError:
+        return False
+
+
+def last_used(path):
+    """The newest change in the folders every build writes to."""
+    newest = path.stat().st_mtime
+    for pattern in ("*", "*/*", "*/.fingerprint/*", "*/*/.fingerprint/*"):
+        for item in path.glob(pattern):
+            try:
+                newest = max(newest, item.lstat().st_mtime)
+            except OSError:
+                pass
+    return newest
+
+
+def size(path):
+    out = subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True).stdout
+    return int(out.split()[0]) * 1024 if out else 0
+
+
+def in_use(path):
+    # Any output is a program with a file open in there. A failed check counts as in use.
+    try:
+        return bool(subprocess.run(["lsof", "-t", "+D", str(path)], capture_output=True, text=True, timeout=120).stdout)
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--delete", action="store_true")
+    parser.add_argument("--idle-days", type=float, default=3)
+    parser.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent), help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.idle_days < 0:
+        parser.error("--idle-days cannot be negative")
+
+    found = [tree / place for tree in worktrees(args.repo) for place in PLACES if is_cargo_target(tree / place)]
+    freed = 0
+    for path in found:
+        idle = (time.time() - last_used(path)) / 86400
+        bytes_ = size(path)
+        if idle < args.idle_days:
+            verdict = "keep"
+        elif not args.delete:
+            verdict = "would remove"
+        elif in_use(path) or (time.time() - last_used(path)) / 86400 < args.idle_days:
+            verdict = "in use, kept"
+        else:
+            shutil.rmtree(path)
+            verdict = "removed"
+        if verdict in ("removed", "would remove"):
+            freed += bytes_
+        print(f"{bytes_ / 1e9:6.1f} GB  {idle:5.1f} days idle  {verdict:13} {path}")
+    print(f"{freed / 1e9:6.1f} GB  {'freed' if args.delete else 'to free with --delete'}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

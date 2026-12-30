@@ -3,7 +3,7 @@
 //! frame under it, with audio grains following the pointer, while the
 //! playhead stays where it is. Clicking moves the playhead to the skimmer;
 //! Space plays from it. View ▸ Skimming (⌥S) and Audio Skimming (⌥⇧S)
-//! turn them off; the choice is the person's, kept in the profile.
+//! toggle the options saved in the profile. Skimming starts off.
 use crate::session::Controller;
 use gpui::{App, Context};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ pub struct Skimming {
 impl Default for Skimming {
     fn default() -> Self {
         Self {
-            on: true,
+            on: false,
             audio: true,
             at: None,
         }
@@ -188,4 +188,21 @@ pub fn review_sweep(editor: gpui::WeakEntity<Controller>, rest: &str, cx: &mut A
         let _ = cx.update(|cx| timeline.update(cx, |t, cx| t.review_hover(None, cx)));
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_to_scrub_defaults_off_and_loads_a_saved_opt_in() {
+        let profile = tempfile::tempdir().unwrap();
+        assert_eq!(load(profile.path()), None);
+        assert!(!Skimming::default().on);
+
+        let path = prefs_path(profile.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, r#"{"skimming":true,"audioSkimming":false}"#).unwrap();
+        assert_eq!(load(profile.path()), Some((true, false)));
+    }
 }

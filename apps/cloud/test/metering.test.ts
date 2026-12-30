@@ -12,7 +12,7 @@ import { modelById } from '../src/aero/catalogue';
 import { CREDIT_NANO_USD } from './pricing';
 import { HOLD_TTL_MS, anthropicRaw, inputBound, openaiRaw } from '../src/aero/meter';
 import { imageTokens } from '../src/aero/images';
-import { displayCredits } from '../src/billing/ledger';
+import { available, displayCredits } from '../src/billing/ledger';
 import type { Data } from '../src/db/client';
 import type { Script } from '../scripts/ai-simulator';
 
@@ -237,7 +237,7 @@ test('parallel requests near zero: each sees the others’ holds, so together th
     } finally { await s.stop(); }
   }));
 
-test('holds: a running request reserves its whole hold; one that never settled counts in full as spent', async () =>
+test('holds: a running request’s hold is reserved but still shown as left; one that never settled counts in full as spent', async () =>
   withData(async (data) => {
     const s = await stack(data);
     try {
@@ -246,8 +246,11 @@ test('holds: a running request reserves its whole hold; one that never settled c
       const insert = (id: string, hold: number, proven: number, expires: Date) => data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'hold', usage: 'inference', idempotencyKey: `request:${s.user.id}:${id}`, credits: 0, model: 'anthropic/claude-opus-5-5', holdNanoUsd: hold, costNanoUsd: proven, holdExpiresAt: expires, ...period });
       await insert('live', 100 * CREDIT_NANO_USD, 0, new Date(Date.now() + HOLD_TTL_MS));
       await insert('dead', 200 * CREDIT_NANO_USD, 0, new Date(Date.now() - 1000));
-      // The live hold reserves its 100; the one that never settled counts its whole 200 as spent.
-      expect((await billing(s)).credits).toEqual({ included: 1000, used: 200, remaining: 700 });
+      // The one that never settled counts its whole 200 as spent. The live hold's 100 isn't spent: a balance that
+      // counted it would drop while Aero works and jump back when the request settles.
+      expect((await billing(s)).credits).toEqual({ included: 1000, used: 200, remaining: 800 });
+      // It is still reserved: another request can't spend it.
+      expect((await available(data.db, s.user.workspaceId, { start: period.periodStart!, end: period.periodEnd! }, CREDIT_NANO_USD)).planNano).toBe(700 * CREDIT_NANO_USD);
     } finally { await s.stop(); }
   }));
 

@@ -103,7 +103,7 @@ export function renditions(runtime: {
     .filter(Boolean)
     .join(" · ");
 }
-export function meta(row: Row): string {
+export function meta(row: Row, durationOnTile = false): string {
   if ("Folder" in row.data) {
     const n = row.data.Folder.items;
     return `${n} ${n === 1 ? "item" : "items"}`;
@@ -113,7 +113,7 @@ export function meta(row: Row): string {
     return [
       dimensions(c),
       c.fps === null ? null : `${c.fps} fps`,
-      c.duration === null ? null : clock(c.duration),
+      durationOnTile || c.duration === null ? null : clock(c.duration),
     ]
       .filter(Boolean)
       .join(" · ");
@@ -357,11 +357,34 @@ export function menuEntries(
   });
 }
 
+/** The panel's two layouts: source-list rows, or a grid of thumbnails. */
+export type ViewMode = "list" | "grid";
+/** A menu row that chooses the panel's layout: no project command. */
+export interface ViewEntry {
+  view: ViewMode;
+  label: string;
+  checked: boolean;
+  enabled: true;
+  separatorBefore: boolean;
+}
+export type ProjectMenuEntry = NativeMenuEntry | ViewEntry;
+/** Every menu of the panel ends with its layout, the shown one checked. */
+export function viewEntries(shown: ViewMode): ViewEntry[] {
+  return (["list", "grid"] as const).map((view) => ({
+    view,
+    label: view === "list" ? "View as List" : "View as Grid",
+    checked: view === shown,
+    enabled: true,
+    separatorBefore: view === "list",
+  }));
+}
+
 export function projectMenuOptions(
-  entries: NativeMenuEntry[],
-): (NativeMenuEntry | null)[] {
+  entries: ProjectMenuEntry[],
+): (ProjectMenuEntry | null)[] {
   return entries.flatMap((entry) =>
-    entry.command === "SelectUnusedMedia" && entry.separatorBefore
+    ("view" in entry || entry.command === "SelectUnusedMedia") &&
+    entry.separatorBefore
       ? [null, entry]
       : [entry],
   );

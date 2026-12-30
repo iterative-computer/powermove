@@ -96,6 +96,24 @@ impl FrameFit {
     }
 }
 
+/// One coordinate in the layer's local anchor point grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnchorAlignment {
+    Start,
+    Center,
+    End,
+}
+
+impl AnchorAlignment {
+    fn coordinate(self, start: f64, end: f64) -> f64 {
+        match self {
+            Self::Start => start,
+            Self::Center => (start + end) / 2.,
+            Self::End => end,
+        }
+    }
+}
+
 /// Transform commands. Locked layers are skipped.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -117,6 +135,13 @@ pub enum TransformCommand {
     /// Vertically center Anchor Point (`anchor.y`) in layer content without
     /// moving the picture or changing `anchor.x` (e.g. keeping text alignment).
     CenterAnchorVertical { layer_ids: Vec<String>, time: f64 },
+    /// Set the anchor on the layer's XY bounds, retaining its depth.
+    SetAnchor {
+        layer_ids: Vec<String>,
+        x: AnchorAlignment,
+        y: AnchorAlignment,
+        time: f64,
+    },
     /// Align the selected layers' projected anchor extent to the composition
     /// frame (preserving relative spacing across multi-layer selections).
     /// Position writes form one undo step.
@@ -148,6 +173,7 @@ impl TransformCommand {
             TransformCommand::Nudge { .. } => "Nudge",
             TransformCommand::CenterAnchor { .. }
             | TransformCommand::CenterAnchorVertical { .. } => "Center Anchor Point",
+            TransformCommand::SetAnchor { .. } => "Set Anchor Point",
             TransformCommand::Align { mode, .. } => mode.label(),
             TransformCommand::Distribute { spread, .. } => spread.label(),
             TransformCommand::Frame { fit, .. } => fit.label(),
@@ -156,6 +182,7 @@ impl TransformCommand {
     }
 
     pub(super) fn plan(&self, cx: &mut Cx<'_>) -> Result<(), CommandError> {
+        use AnchorAlignment::Center;
         match self {
             TransformCommand::Nudge {
                 layer_ids,
@@ -164,10 +191,13 @@ impl TransformCommand {
                 time,
             } => nudge(cx, layer_ids, *dx, *dy, *time),
             TransformCommand::CenterAnchor { layer_ids, time } => {
-                center_anchor_axes(cx, layer_ids, *time, true, true)
+                set_anchor(cx, layer_ids, *time, Some(Center), Center, true)
             }
             TransformCommand::CenterAnchorVertical { layer_ids, time } => {
-                center_anchor_axes(cx, layer_ids, *time, false, true)
+                set_anchor(cx, layer_ids, *time, None, Center, false)
+            }
+            TransformCommand::SetAnchor { layer_ids, x, y, time } => {
+                set_anchor(cx, layer_ids, *time, Some(*x), *y, false)
             }
             TransformCommand::Align {
                 layer_ids,
@@ -392,14 +422,15 @@ fn kernel_mode(m: AlignMode) -> pm_edit::align::Mode {
     }
 }
 
-/// `centerAnchor`: the anchor moves to the center of the layer's bounds and
-/// the position compensates through the layer matrix, so the picture stays.
-fn center_anchor_axes(
+/// Move the anchor within the layer's bounds and compensate position through
+/// the local transform so the artwork stays put, including under a parent.
+fn set_anchor(
     cx: &mut Cx<'_>,
     layer_ids: &[String],
     time: f64,
-    center_x: bool,
-    center_y: bool,
+    horizontal: Option<AnchorAlignment>,
+    vertical: AnchorAlignment,
+    center_depth: bool,
 ) -> Result<(), CommandError> {
     let time = values::finite(time, "time")?;
     for id in layer_ids {
@@ -415,7 +446,7 @@ fn center_anchor_axes(
         let mut measure = cx.measure(is_text)?;
         let mut host = cx.bounds_host(cx.layer_node(&loc)?);
         let index = loc.index;
-        let centered = cx.kernel(loc.comp_id.as_deref(), |edit| {
+        let placement = cx.kernel(loc.comp_id.as_deref(), |edit| {
             edit.read(|s| {
                 let l = &s.layers()[index];
                 let Some(b) = s.bounds(l, time, &mut *measure, &mut *host)? else {
@@ -423,15 +454,20 @@ fn center_anchor_axes(
                 };
                 let cur_ax = s.channel(l, "anchor.x", time)?.to_number();
                 let cur_ay = s.channel(l, "anchor.y", time)?.to_number();
-                let next_x = if center_x { (b.x0 + b.x1) / 2.0 } else { cur_ax };
-                let next_y = if center_y { (b.y0 + b.y1) / 2.0 } else { cur_ay };
+                let next_x = horizontal.map_or(cur_ax, |a| a.coordinate(b.x0, b.x1));
+                let next_y = vertical.coordinate(b.y0, b.y1);
                 let dx = next_x - cur_ax;
                 let dy = next_y - cur_ay;
                 let x = s.channel(l, "position.x", time)?.to_number();
                 let y = s.channel(l, "position.y", time)?.to_number();
+                let mut out = Vec::with_capacity(6);
+                if horizontal.is_some() {
+                    out.push(("anchor.x", next_x));
+                }
+                out.push(("anchor.y", next_y));
                 if pm_eval::node::truthy(pm_eval::node::member(Some(l), "threeD")) {
                     let cur_az = s.value3d(l, "anchor.z", time, 0.0)?;
-                    let next_z = if center_x && center_y {
+                    let next_z = if center_depth {
                         b.z.map_or(cur_az, |(z0, z1)| (z0 + z1) / 2.0)
                     } else {
                         cur_az
@@ -439,14 +475,7 @@ fn center_anchor_axes(
                     let dz = next_z - cur_az;
                     let m = s.local3d(l, time)?;
                     let z = s.value3d(l, "position.z", time, 0.0)?;
-                    let mut out = Vec::with_capacity(6);
-                    if center_x {
-                        out.push(("anchor.x", next_x));
-                    }
-                    if center_y {
-                        out.push(("anchor.y", next_y));
-                    }
-                    if center_x && center_y {
+                    if center_depth {
                         out.push(("anchor.z", next_z));
                     }
                     out.push(("position.x", x + m[0] * dx + m[4] * dy + m[8] * dz));
@@ -455,13 +484,6 @@ fn center_anchor_axes(
                     Ok(Some(out))
                 } else {
                     let m = s.local_matrix(l, time)?;
-                    let mut out = Vec::with_capacity(4);
-                    if center_x {
-                        out.push(("anchor.x", next_x));
-                    }
-                    if center_y {
-                        out.push(("anchor.y", next_y));
-                    }
                     out.push(("position.x", x + m[0] * dx + m[2] * dy));
                     out.push(("position.y", y + m[1] * dx + m[3] * dy));
                     Ok(Some(out))
@@ -469,7 +491,7 @@ fn center_anchor_axes(
             })
         })?;
         cx.check_fonts()?;
-        let Some(values) = centered else { continue };
+        let Some(values) = placement else { continue };
         for (channel, value) in values {
             let mut c = SetProperty::new(id.clone(), channel, value, time);
             c.preserve_hand_edits = false;

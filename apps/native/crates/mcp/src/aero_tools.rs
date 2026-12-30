@@ -25,13 +25,88 @@ const UNCHECKED: &str = "The project check couldn't run for this edit, so it was
 /// ops, PM-734) is never refused; what it introduced is the model's.
 const KEPT_WITH_PROBLEMS: &str = "This edit introduced the problems listed in problems. It is applied (one Undo takes it back): fix them, or undo the edit, before finishing.";
 
+#[path = "aero_tools/consent.rs"]
+mod consent;
 #[path = "aero_tools/files.rs"]
 mod files;
-/// A read, write or list of a session's staged extension files.
-pub(crate) fn staged_file(stage: &crate::extensions::Stage, op: &str, args: &Value) -> Result<Value> {
+/// A script's work on its session's staged extension files.
+pub(crate) fn staged_file(
+    stage: &crate::extensions::Stage,
+    published: &std::collections::BTreeSet<String>,
+    op: &str,
+    args: &Value,
+) -> Result<Value> {
+    use crate::extensions::parts;
+    let path = args["path"].as_str().unwrap_or("");
+    let source = |path: &str| -> Result<String> {
+        let file = files::call(stage, "read", &json!({"path": path}))?;
+        Ok(file["text"].as_str().unwrap_or_default().to_owned())
+    };
+    // A folder's own files, without a fork's untouched originals.
+    let inside = || -> Result<Vec<String>> {
+        let items = files::call(stage, "list", &json!({"path": path}))?;
+        Ok(items["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["path"].as_str())
+            .filter(|path| !path.split('/').any(|part| part.starts_with('.')))
+            .map(str::to_owned)
+            .collect())
+    };
     match op {
-        "read" | "write" | "list" => files::call(stage, op, args),
-        _ => Err(Error::invalid("Choose write, read or files.")),
+        "list" => files::call(stage, op, args),
+        "read" => match args["parts"].as_array() {
+            Some(wanted) => Ok(json!({"path": path, "text": parts::read(path, &source(path)?, wanted)?})),
+            None => files::call(stage, op, args),
+        },
+        "write" => {
+            files::call(stage, op, args)?;
+            Ok(parts::report(path, args["text"].as_str().unwrap_or_default()))
+        }
+        "edit" => {
+            let edits = args["edits"].as_array().ok_or_else(|| Error::invalid("Pass a list of edits."))?;
+            let before = source(path)?;
+            let (text, failed) = parts::edit(path, &before, edits);
+            if text != before {
+                files::call(stage, "write", &json!({"path": path, "text": text}))?;
+            }
+            let mut out = parts::report(path, &text);
+            if !failed.is_empty() {
+                out["failed"] = json!(failed);
+            }
+            Ok(out)
+        }
+        // A file's parts in full, or every file of an extension by its own.
+        "map" => {
+            if path.contains('/') && parts::is_code(path) {
+                return Ok(json!({"text": parts::map(path, &source(path)?, true)}));
+            }
+            let mut text = String::new();
+            for file in inside()?.iter().filter(|file| parts::is_code(file)) {
+                text.push_str(&parts::map(file, &source(file)?, false));
+            }
+            Ok(json!({"text": text}))
+        }
+        "search" => {
+            let wanted = args["text"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| Error::invalid("Say what text to find."))?;
+            let files = if path.contains('/') && parts::is_code(path) { vec![path.to_owned()] } else { inside()? };
+            let mut text = String::new();
+            let mut left = 60;
+            for file in files.iter().filter(|file| parts::is_code(file)) {
+                text.push_str(&parts::search(file, &source(file)?, wanted, &mut left));
+            }
+            Ok(json!({"text": text}))
+        }
+        "changes" => {
+            let asked = args["extensions"].as_array().cloned().unwrap_or_default();
+            let (changes, drafts) = crate::extensions::requested(stage, &asked, published)?;
+            Ok(json!({"changes": changes, "drafts": drafts}))
+        }
+        _ => Err(Error::invalid("Choose read, write, edit, map, search or list.")),
     }
 }
 
@@ -325,11 +400,15 @@ impl Tools {
         match pm_agents::aero::permission(self.access, tool, input.op) {
             Permission::Allow => {}
             Permission::Approve
-                if approve(&match (tool, input.op) {
-                    ("project", "push") => "Allow Aero to push this project to everyone it’s shared with?".into(),
-                    ("project", "library") => "Allow Aero to sync your extensions now?".into(),
-                    (tool, op) => format!("Allow Aero to {tool} {op}?"),
-                }) => {}
+                if {
+                    let question = consent::question(
+                        tool,
+                        input.op,
+                        &input.args,
+                        self.stage().ok().map(|stage| stage.staging.as_path()),
+                    );
+                    self.session.ask(|| approve(&question))
+                } => {}
             Permission::Approve => {
                 return Err(Error::invalid(
                     "The person was asked, and said no. Leave it; don’t ask again unless they bring it up.",

@@ -112,7 +112,13 @@ fn capture_builtin_panels() {
         }
         for (name, scheme) in [("dark", Scheme::Dark), ("light", Scheme::Light)] {
             objc2::rc::autoreleasepool(|_| {
-                let mut tokens = Tokens::new(scheme, Accessibility::default());
+                // As the app dresses them: Settings and Export in their own
+                // windows, the rest in the editor.
+                let mut tokens = if matches!(panel, "settings" | "export") {
+                    Tokens::new(scheme, Accessibility::default())
+                } else {
+                    Tokens::editor(scheme, Accessibility::default())
+                };
                 let r = if let Ok(path) = std::env::var("PM_PANEL_CAPTURE_PROJECT") {
                     if std::path::Path::new(&path)
                         .extension()
@@ -960,7 +966,7 @@ impl gpui::Render for ThreadsCaptureFrame {
                 .child(self.view.clone().cached(content))
                 .into_any_element()
         } else {
-            crate::builtins::fixed_body_view("agent", &self.view)
+            crate::builtins::fixed_body_view("agent", &self.view, false)
         };
         gpui::div()
             .size_full()

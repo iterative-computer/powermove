@@ -146,7 +146,8 @@ fn wallpaper(s: &Settings, w: f64, h: f64) -> String {
 }
 
 /// The picture of `option` in a picker of `kind` ("appearance": system,
-/// light, dark; "projects": tabs, windows), for an appearance that is
+/// light, dark; "projects": tabs, windows; "interface": one that has no
+/// picture yet, on a plain ground and to the tile's edges), for an appearance that is
 /// `dark`: the tile alone (the ring is drawn around it, `image`).
 pub(super) fn svg(kind: &str, option: &str, dark: bool) -> String {
     let here = if dark { Scheme::Dark } else { Scheme::Light };
@@ -154,7 +155,8 @@ pub(super) fn svg(kind: &str, option: &str, dark: bool) -> String {
     let ours = Colors::of(here);
     let p = s.picker;
     let (w, h) = (s.picker_width as f64, s.picker_height as f64);
-    let radius = s.picker_radius as f64;
+    let plain = kind == "interface";
+    let radius = if plain { 0. } else { s.picker_radius as f64 };
     // The mini window: centred, most of the tile.
     let (ww, wh) = (w * 0.64, h * 0.66);
     let (wx, wy) = ((w - ww) / 2., (h - wh) / 2. + h * 0.04);
@@ -168,6 +170,7 @@ pub(super) fn svg(kind: &str, option: &str, dark: bool) -> String {
             dark = window(&s, wx, wy, ww, wh, Scheme::Dark, 0),
             light = window(&s, wx, wy, ww, wh, Scheme::Light, 0),
         ),
+        ("interface", _) => window(&s, wx, wy, ww, wh, here, 0),
         ("projects", "tabs") => window(&s, wx, wy, ww, wh, here, 2),
         // Separate windows: one behind another.
         ("projects", _) => {
@@ -202,7 +205,11 @@ pub(super) fn svg(kind: &str, option: &str, dark: bool) -> String {
         so = p.window_shadow,
         ha = w * 0.58,
         hb = w * 0.42,
-        paper = wallpaper(&s, w, h),
+        paper = if plain {
+            format!(r#"<rect width="{w}" height="{h}" fill="{}"/>"#, css(ours.panel_secondary))
+        } else {
+            wallpaper(&s, w, h)
+        },
         ew = w - 0.5,
         eh = h - 0.5,
         ink = css(ours.text),
@@ -258,6 +265,7 @@ mod tests {
             ("appearance", "system"),
             ("appearance", "light"),
             ("appearance", "dark"),
+            ("interface", ""),
             ("projects", "tabs"),
             ("projects", "windows"),
         ] {

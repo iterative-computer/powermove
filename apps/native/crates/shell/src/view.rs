@@ -204,6 +204,11 @@ pub struct Editor {
     #[cfg(test)]
     native_ground_holes: Rc<RefCell<Vec<Rect>>>,
     maximized_panel: Option<String>,
+    /// The extension panel the host's title bar was last set for
+    /// (`Self::window_panel`), `None` in the standard interface.
+    window_owned: Option<String>,
+    /// A panel can be registered before its first frame, or never paint.
+    window_wait: Option<(String, std::time::Instant)>,
     /// Restore shortcut and the time its fade begins.
     maximize_hint: Option<(SharedString, std::time::Instant)>,
     /// Tabs of panels whose owner went away for a moment (an extension
@@ -224,6 +229,8 @@ pub struct Editor {
     /// launch): restored once the extensions are ready, never an error.
     pending_restores: Vec<String>,
     dismissed_panels: BTreeSet<String>,
+    /// Whether the open composition has a 3D scene, once the app has said.
+    scene_3d: Option<bool>,
     /// Docking area of the last render, in window points.
     dock_bounds: Rect,
     /// What the last render could not fit: tab titles drawn cut short
@@ -302,9 +309,29 @@ pub struct Editor {
     pub suspended_mods: std::collections::BTreeMap<String, serde_json::Value>,
     pub studio_name: Option<String>,
     pub interface_baseline: Option<crate::interface_mod::InterfaceBaseline>,
+    /// The project the interface belongs to; `None` for one used in every
+    /// project (Settings ▸ Mods & Extensions, Use in All Projects).
+    pub interface_project: Option<String>,
+    /// What the interface is called, when it was given a name.
+    pub interface_title: Option<String>,
+    /// The interface it is a copy of (`PersistedInterfaceMod::origin`).
+    pub interface_origin: Option<String>,
+    /// Its picture in Settings (`InterfaceShelf::picture`).
+    pub interface_picture: Option<String>,
+    /// The interface's page (`layout`, `id`, `record`) as it was last seen in
+    /// a project it is used in. Pages are each project's own: this one goes
+    /// with the interface into the next.
+    pub interface_page: Option<serde_json::Value>,
+    /// The project this window shows, whose own interface it can have.
+    pub open_project: Option<String>,
+    /// The theme and shortcuts of this window's interface while a window
+    /// with another interface is in front: both are the whole app's.
+    aside_look: Option<(pm_design::ThemeOverride, crate::keymap::Keymap)>,
     /// Derived app-side difference labels, not an additional source of truth.
     pub interface_app_changes: Vec<String>,
     interface_mod_revision: std::cell::Cell<u64>,
+    /// The revision whose project copy is on the shelf.
+    shelved_revision: std::cell::Cell<u64>,
     component_cmd_tx: Option<async_channel::Sender<Command>>,
     component_notify_tx: Option<async_channel::Sender<bool>>,
     mounted_values: Rc<RefCell<serde_json::Map<String, serde_json::Value>>>,
@@ -430,12 +457,15 @@ impl Editor {
             #[cfg(test)]
             native_ground_holes: Rc::default(),
             maximized_panel: None,
+            window_owned: None,
+            window_wait: None,
             maximize_hint: None,
             parked: HashMap::new(),
             awaiting_panels: true,
             absent: Default::default(),
             pending_restores: Vec::new(),
             dismissed_panels: workspace::dismissed_panels(&record),
+            scene_3d: None,
             dock_bounds: Rect::default(),
             fit_clipped: vec![],
             fit_scrolling: vec![],
@@ -482,9 +512,17 @@ impl Editor {
             controls: Default::default(),
             suspended_mods: Default::default(),
             studio_name: None,
+            interface_project: None,
+            interface_title: None,
+            interface_origin: None,
+            interface_picture: None,
+            interface_page: None,
+            open_project: None,
+            aside_look: None,
             interface_baseline: None,
             interface_app_changes: Vec::new(),
             interface_mod_revision: std::cell::Cell::new(1),
+            shelved_revision: std::cell::Cell::new(0),
             component_cmd_tx: None,
             component_notify_tx: None,
             mounted_values: Rc::default(),
@@ -515,6 +553,9 @@ impl Editor {
             h.apply_control_styles(&self.controls);
             h.apply_toolbar_override(&self.chrome.toolbar);
         }
+        // The toolbar is as `chrome.toolbar` says again: the next frame
+        // takes it away for an interface that has the window.
+        self.window_owned = None;
         if persist {
             self.persist_interface_mod();
         }
@@ -525,9 +566,11 @@ impl Editor {
             return;
         };
         let mod_path = crate::interface_mod::PersistedInterfaceMod::path_for_session(session_path);
-        let Some(persisted) = crate::interface_mod::PersistedInterfaceMod::load(&mod_path) else {
+        let Some(mut persisted) = crate::interface_mod::PersistedInterfaceMod::load(&mod_path)
+        else {
             return;
         };
+        let retired = persisted.retire_editor_preset();
         if let Some(theme_override) = persisted.theme {
             if let Err(err) = crate::theme::set_override(theme_override) {
                 eprintln!("Warning: could not apply persisted theme override: {}", err.0);
@@ -540,6 +583,11 @@ impl Editor {
         self.suspended_mods = persisted.suspended_mods;
         self.interface_baseline = persisted.baseline;
         self.studio_name = persisted.studio_name;
+        self.interface_project = persisted.project;
+        self.interface_title = persisted.title;
+        self.interface_origin = persisted.origin;
+        self.interface_picture = persisted.picture;
+        self.interface_page = persisted.page;
         let keymap_table = persisted.keymap.and_then(|km_val| {
             match crate::keymap::parse(&km_val).and_then(crate::keymap::set_active_keymap) {
                 Ok(table) => Some(table),
@@ -549,7 +597,7 @@ impl Editor {
                 }
             }
         });
-        self.sync_chrome_and_host(keymap_table, false);
+        self.sync_chrome_and_host(keymap_table, retired);
     }
 
     /// Persists the live interface mod bundle beside `session.json` when `session_path` is set.
@@ -565,9 +613,57 @@ impl Editor {
         bundle.suspended_mods = self.suspended_mods.clone();
         bundle.studio_name = self.studio_name.clone();
         bundle.baseline = self.interface_baseline.clone();
+        bundle.project = self.interface_project.clone();
+        bundle.title = self.interface_title.clone();
+        bundle.origin = self.interface_origin.clone();
+        bundle.picture = self.interface_picture.clone();
+        bundle.page = self.interface_page.clone();
         if let Err(err) = bundle.save_atomic(&mod_path) {
             eprintln!("Warning: could not persist interface-mod.json: {err}");
         }
+    }
+
+    /// Whether the open project's own interface changed since it was last put
+    /// on the shelf; asking answers for that change once. Every window writes
+    /// the one live file, so a project's interface is safe only on the shelf.
+    /// One for every project stands there only while another window's covers it.
+    pub fn interface_to_shelve(&self) -> bool {
+        let Some(project) = &self.open_project else { return false };
+        let theirs = match &self.interface_project {
+            Some(owner) => owner == project,
+            None => self.interface_shelf().is_some_and(|shelf| shelf.read(None).is_some()),
+        };
+        let now = self.interface_mod_revision.get();
+        theirs && self.shelved_revision.replace(now) != now
+    }
+
+    /// The interfaces of the projects not on screen (`None` without a profile).
+    pub fn interface_shelf(&self) -> Option<crate::interface_mod::InterfaceShelf> {
+        self.session_path.as_deref().map(crate::interface_mod::InterfaceShelf::beside)
+    }
+
+    /// Another window's interface takes the app's theme and shortcuts: this
+    /// one keeps its own for when it is in front again.
+    pub fn set_look_aside(&mut self) {
+        if self.aside_look.is_none() {
+            self.aside_look = Some((crate::theme::current_override(), crate::keymap::active_keymap()));
+        }
+    }
+    /// Whether `take_look_back` has something to do.
+    pub fn look_is_aside(&self) -> bool {
+        self.aside_look.is_some()
+    }
+    /// This window is in front with its own theme and shortcuts again. A
+    /// window of the same interface just forgets its copy (`apply: false`):
+    /// they share what the app shows.
+    pub fn take_look_back(&mut self, apply: bool, cx: &mut Context<Self>) {
+        let Some((theme, keymap)) = self.aside_look.take().filter(|_| apply) else { return };
+        if let Err(err) = crate::theme::set_override(theme) {
+            eprintln!("Warning: could not return to this window's theme: {}", err.0);
+        }
+        let table = crate::keymap::set_active_keymap(keymap).ok();
+        self.sync_chrome_and_host(table, false);
+        cx.notify();
     }
 
     /// Returns the live Settings › Mods & Extensions snapshot for this editor window.
@@ -590,6 +686,38 @@ impl Editor {
             && let Some(map) = fact.as_object_mut()
         {
             map.insert("agentStarters".into(), starters.clone());
+        }
+        // Whose it is matters only with a project to compare it with.
+        if self.open_project.is_some()
+            && let Some(card) = crate::interface_mod::own_card(&mut fact)
+        {
+            card["everywhere"] = self.interface_project.is_none().into();
+        }
+        // What the app names it by, and tells it apart from the others by.
+        if let Some(card) = crate::interface_mod::own_card(&mut fact) {
+            let off = self.suspended_mods.get("mod.studio").filter(|_| card["enabled"] == false);
+            card["title"] = match off {
+                Some(saved) => saved["title"].clone(),
+                None => self.interface_title.clone().into(),
+            };
+            card["origin"] = match off {
+                Some(saved) => saved["origin"].clone(),
+                None => self.interface_origin.clone().into(),
+            };
+            card["picture"] = match off {
+                Some(saved) => saved["picture"].clone(),
+                None => self.interface_picture.clone().into(),
+            };
+            if off.is_none() {
+                let mut drawn: std::collections::BTreeSet<_> = self.chrome.extensions.clone();
+                drawn.extend(self.chrome.panel_replacements.values().cloned());
+                card["window"] = self.chrome.window.as_ref().map(|window| window.panel.clone()).into();
+                card["extensions"] = drawn.into_iter().collect::<Vec<_>>().into();
+            } else if let Some(saved) = off {
+                card["window"] = saved["state"]["plane"]["chrome"]["window"]["panel"].clone();
+                card["extensions"] = saved["extensions"].clone();
+            }
+            card["place"] = crate::interface_mod::place::of(self.interface_project.as_deref()).into();
         }
         fact
     }
@@ -644,10 +772,24 @@ impl Editor {
                     if let Ok(bundle) = serde_json::from_value::<crate::interface_mod::PersistedInterfaceMod>(
                         saved["bundle"].clone(),
                     ) {
-                        self.apply_persisted_interface_mod(bundle, None, cx)?;
+                        self.apply_persisted_interface_mod(bundle, cx)?;
                         return Ok(());
                     }
                 }
+            }
+            crate::interface_mod::PREVIOUS_LOOK => {
+                // Only the look comes back; the keys stay as they are now.
+                if enabled && let Some(saved) = self.suspended_mods.get(id) {
+                    let mut bundle: crate::interface_mod::PersistedInterfaceMod =
+                        serde_json::from_value(saved["bundle"].clone())
+                            .map_err(|e| e.to_string())?;
+                    let plane = self.control_plane();
+                    bundle.keymap = Some(crate::keymap::to_value(&plane.keymap));
+                    bundle.suspended_mods = self.suspended_mods.clone();
+                    bundle.suspended_mods.remove(id);
+                    return self.apply_persisted_interface_mod(bundle, cx);
+                }
+                return Ok(());
             }
             "mod.flat-chrome" => {
                 if !enabled {
@@ -746,11 +888,10 @@ impl Editor {
         Ok(())
     }
 
-    /// Applies a persisted/blended interface mod bundle (used by Settings Switch & Onboarding).
-    pub fn apply_persisted_interface_mod(
+    /// Restore a saved interface mod without switching workspaces.
+    fn apply_persisted_interface_mod(
         &mut self,
         bundle: crate::interface_mod::PersistedInterfaceMod,
-        workspace_preset: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         bundle.validate()?;
@@ -758,6 +899,8 @@ impl Editor {
             self.interface_baseline = Some(crate::interface_mod::InterfaceBaseline::new(
                 self.control_plane(), serde_json::Value::Null, self.studio_name.clone(),
             ));
+            // Chosen by the person, not made in a project: every project's.
+            self.interface_project = None;
         }
         if let Some(theme) = bundle.theme {
             crate::theme::set_override(theme).map_err(|e| e.0)?;
@@ -774,30 +917,11 @@ impl Editor {
         self.controls = bundle.controls;
         self.suspended_mods = bundle.suspended_mods;
         self.studio_name = bundle.studio_name;
-        if let Some(ws) = workspace_preset {
-            let _ = self.apply_workspace_preset(ws);
-        }
         self.sync_chrome_and_host(keymap_table, true);
         cx.notify();
         Ok(())
     }
 
-    fn apply_workspace_preset(&mut self, preset_id: &str) -> Result<(), String> {
-        let target_id = if preset_id == "default" {
-            crate::workspace::FALLBACK
-        } else {
-            preset_id
-        };
-        if let Some(mut rec) = crate::workspace::preset(target_id)
-            .or_else(|| crate::workspace::named_preset_record(target_id))
-        {
-            if !self.chrome.timeline.is_empty() {
-                rec["chrome"] = serde_json::json!({"timeline": self.chrome.timeline.to_camel_json()});
-            }
-            self.activate_record(rec);
-        }
-        Ok(())
-    }
     /// Shows `text` in the status bar for a moment.
     fn notify_status(&mut self, text: String, cx: &mut Context<Self>) {
         let at = std::time::Instant::now();
@@ -923,6 +1047,7 @@ impl Editor {
             layout::Near::Tab(d, g) => (title(d, g), "tab"),
             layout::Near::Above(d, g) => (title(d, g), "above"),
             layout::Near::Below(d, g) => (title(d, g), "below"),
+            layout::Near::Side(d, g, right) => (title(d, g), if right { "right" } else { "left" }),
             layout::Near::Dock(d) => (
                 dock_label(drag.original.docks.get(d).map_or("", |d| d.id.as_str())),
                 "dock",
@@ -1021,6 +1146,14 @@ impl Editor {
         }
     }
 
+    /// Split Side Panels Evenly was turned on: the side columns start out even.
+    pub fn even_out_sides(&mut self, cx: &mut Context<Self>) {
+        if self.layout.even_out_sides() {
+            self.save();
+        }
+        cx.notify();
+    }
+
     /// Snapshots host facts needed by [`crate::control_plane::EditorControlPlane::execute`].
     pub fn execute_context(
         &self,
@@ -1046,14 +1179,18 @@ impl Editor {
 
     /// The UI on screen this frame.
     fn shown_control_plane(&self) -> crate::control_plane::EditorControlPlane {
+        let (theme, keymap) = self
+            .aside_look
+            .clone()
+            .unwrap_or_else(|| (crate::theme::current_override(), crate::keymap::active_keymap()));
         crate::control_plane::EditorControlPlane {
             layout: self.kept_layout().clone(),
             maximized_panel: self.maximized_panel.clone(),
             active_tool: self.tool.clone(),
             active_shape_variant: "rect".into(),
             chrome: self.chrome.clone(),
-            theme: crate::theme::current_override(),
-            keymap: crate::keymap::active_keymap(),
+            theme,
+            keymap,
             workspaces: self.workspaces.records.clone(),
             active_workspace_id: self.layout.workspace.clone(),
             default_workspace_id: self.workspaces.default.clone(),
@@ -1385,6 +1522,9 @@ impl Editor {
         for chrome in std::iter::once(&mut self.chrome)
             .chain(self.ink.pending.as_mut().map(|pending| &mut pending.chrome))
         {
+            if before.window != next.window {
+                chrome.window = next.window.clone();
+            }
             if before.toolbar != next.toolbar {
                 chrome.toolbar = next.toolbar.clone();
             }
@@ -1418,6 +1558,7 @@ impl Editor {
         if let Some(h) = &self.host {
             h.borrow_mut().apply_toolbar_override(&self.chrome.toolbar);
         }
+        self.window_owned = None;
         self.sync_hidden_panel_headers_from_chrome();
         self.save();
         cx.notify();
@@ -1653,6 +1794,18 @@ impl Editor {
         self.dismissed_panels = workspace::dismissed_panels(&record);
         self.parked.retain(|id, _| self.layout.find(id).is_some());
         self.record = record;
+        self.follow_scene();
+    }
+    /// The Outliner stands with a 3D scene, unless the person closed it here.
+    fn follow_scene(&mut self) {
+        let Some(scene) = self.scene_3d else { return };
+        if scene && self.dismissed_panels.contains(layout::OUTLINER) {
+            return;
+        }
+        self.layout.follow_scene(scene);
+        if let Some(pending) = self.ink.pending.as_mut() {
+            pending.layout.follow_scene(scene);
+        }
     }
     /// Shows workspace `record` in this window and makes it the active one.
     fn activate_record(&mut self, record: serde_json::Value) {
@@ -1719,16 +1872,14 @@ impl Editor {
             self.pending.drain(..=i);
             return;
         }
-        if target != self.record {
+        let replaced = self.workspaces.project.as_ref().is_some_and(|p| {
+            self.workspaces.deleted(p) || workspace::kept(p.clone()).as_ref() != Some(p)
+        });
+        if target != self.record || replaced {
             self.pending.clear();
-            if self
-                .workspaces
-                .project
-                .as_ref()
-                .is_some_and(|p| self.workspaces.deleted(p))
-            {
-                // Another window deleted this project's workspace: it moves
-                // to the fallback, and the project keeps that one.
+            if replaced {
+                // Another window deleted this project's workspace, or it was
+                // an editor preset's: the project keeps what stands in for it.
                 self.activate_record(target);
                 return;
             }
@@ -2000,7 +2151,10 @@ impl Editor {
     /// Collapse a dock group's tab/header strip when its lone panel is marked
     /// hidden, or when every panel in a multi-tab group is explicitly marked hidden.
     fn group_header_hidden(&self, group: &crate::layout::Group) -> bool {
-        (group.tabs.len() == 1 && self.hidden_panel_headers.contains(group.active()))
+        // A standalone timeline owns the ruler strip. Keep the dock tabs
+        // when another panel shares its group so either can be selected.
+        (group.tabs.len() == 1 && group.active() == "timeline" && !group.collapsed)
+            || (group.tabs.len() == 1 && self.hidden_panel_headers.contains(group.active()))
             || (!group.tabs.is_empty()
                 && group
                     .tabs
@@ -2099,13 +2253,24 @@ impl Editor {
         }
         if (self.dragging_panel() || matches!(self.gesture, Some(Gesture::Resize(..))))
             && matches!((kind, verb),
-                ("panel", "registered" | "show" | "restore" | "park")
+                ("panel", "registered" | "show" | "restore" | "park" | "scene")
                 | ("panels", "waiting" | "ready"))
         {
             self.deferred_panel_commands.push(name.to_owned());
             return true;
         }
         if (kind, verb) == ("panel", "restore") && self.dismissed_panels.contains(rest) {
+            return true;
+        }
+        // panel:scene:on|off — whether the open composition has a 3D scene.
+        // It is the composition's, so nothing is saved until the person
+        // rearranges something.
+        if (kind, verb) == ("panel", "scene") {
+            if self.scene_3d.replace(rest == "on") != Some(rest == "on") {
+                self.slides.armed = true;
+                self.follow_scene();
+                cx.notify();
+            }
             return true;
         }
         // A command that rearranges the docks moves panels to their new places.
@@ -2151,6 +2316,22 @@ impl Editor {
         }
         if kind == "panel" && matches!(verb, "toggle" | "show" | "activate") {
             crate::telemetry::panel_requested(rest);
+        }
+        // An agent's layout that is still inking in replaces the one shown.
+        // It takes this panel's coming or going too: one published meanwhile
+        // would otherwise show for that moment and vanish at the swap.
+        if kind == "panel"
+            && let Some(pending) = self.ink.pending.as_mut()
+        {
+            let _ = match verb {
+                "restore" if panels.contains(rest) => pending.layout.restore_panel(rest, &panels),
+                "show" if panels.contains(rest) => pending.layout.show_panel(rest, &panels),
+                "toggle" if panels.contains(rest) && !self.layout.open_panels().contains(&rest) => {
+                    pending.layout.show_panel(rest, &panels)
+                }
+                "close" | "remove" => pending.layout.close_panel(rest),
+                _ => Ok(()),
+            };
         }
         let result = match (kind, verb) {
             ("panel", "toggle") => {
@@ -2255,7 +2436,7 @@ impl Editor {
                 gpui_macos::feel::note_now("panel.close");
                 self.layout.close_panel(rest).map(|_| {
                     self.parked.remove(rest);
-                    if !layout::PANELS.contains(&rest) {
+                    if layout::dismissible(rest) {
                         self.dismissed_panels.insert(rest.to_owned());
                     }
                 })
@@ -2340,7 +2521,7 @@ impl Editor {
                     for t in self.layout.docks[d].groups[g].tabs.clone() {
                         if t != rest && layout::closable(&t) {
                             self.parked.remove(&t);
-                            if !layout::PANELS.contains(&t.as_str()) {
+                            if layout::dismissible(&t) {
                                 self.dismissed_panels.insert(t);
                             }
                         }
@@ -3417,7 +3598,7 @@ impl Editor {
             // reports no leaving.
             self.split_hover = None;
             if resized && self.layout != *original {
-                if !d.horizontal {
+                if !d.horizontal && d.group.is_none() {
                     let draft = self.layout.clone();
                     self.sync_workspaces(cx);
                     if self.layout.workspace == draft.workspace {
@@ -3542,6 +3723,7 @@ impl Editor {
             "tab" => format!("{name} tabbed with {near}"),
             "above" => format!("Moved {name} above {near}"),
             "below" => format!("Moved {name} below {near}"),
+            "left" | "right" => format!("Moved {name} to the {kind} of {near}"),
             _ => format!("Moved {name} → {near}"),
         };
         self.notify_status(message, cx);
@@ -3684,7 +3866,17 @@ impl Editor {
     }
     /// The window-point rect of the stack showing panel `id` (tab strip
     /// included) in the last layout pass; `None` when it isn't on screen.
+    /// An interface that has the whole window is the only panel on screen,
+    /// with those it has placed in itself.
     pub fn panel_rect(&self, id: &str) -> Option<Rect> {
+        if let Some(owner) = &self.window_owned {
+            let placed = || {
+                let host = self.host.as_ref()?.borrow();
+                let slots = host.panel_slots.borrow();
+                slots.iter().find(|slot| slot.id == id && slot.owner == *owner).map(|slot| slot.bounds.get())
+            };
+            return if owner == id { Some(self.dock_bounds) } else { placed() };
+        }
         self.geometry
             .panels
             .iter()
@@ -3699,6 +3891,56 @@ impl Editor {
                         .is_none_or(|maximized| maximized == id)
             })
             .map(|p| p.rect)
+    }
+    /// The part of the window called `id`: a panel on screen, or `toolbar`,
+    /// `statusBar`, `window`.
+    pub fn region(&self, id: &str) -> Option<Rect> {
+        let (w, h, top) = {
+            let host = self.host.as_ref()?.try_borrow().ok()?;
+            let size = host.gpui.bounds().size;
+            (size.width as f32, size.height as f32, host.toolbar_inset())
+        };
+        let docks = self.dock_bounds.y + self.dock_bounds.h;
+        match id {
+            "window" => Some(Rect { x: 0., y: 0., w, h }),
+            "toolbar" => (top > 0.).then_some(Rect { x: 0., y: 0., w, h: top }),
+            "statusBar" => {
+                (h - docks >= 12. && self.window_owned.is_none()).then_some(Rect { x: 0., y: docks, w, h: h - docks })
+            }
+            _ => self.panel_rect(id),
+        }
+    }
+    /// What of the window a point is on: its id, what it is called and where
+    /// it is.
+    pub fn region_at(&self, at: [f32; 2], cx: &App) -> Option<(String, String, Rect)> {
+        let on = |r: Rect| (r.x..r.x + r.w).contains(&at[0]) && (r.y..r.y + r.h).contains(&at[1]);
+        let mut panels: Vec<String> = match &self.window_owned {
+            Some(owner) => {
+                let host = self.host.as_ref()?.try_borrow().ok()?;
+                let slots = host.panel_slots.borrow();
+                slots.iter().filter(|s| s.owner == *owner).map(|s| s.id.clone()).chain([owner.clone()]).collect()
+            }
+            None => self
+                .geometry
+                .panels
+                .iter()
+                .filter_map(|p| {
+                    let group = self.layout.placed(p)?;
+                    group.tabs.get(group.active).map(|tab| tab.to_string())
+                })
+                .collect(),
+        };
+        panels.extend(["toolbar", "statusBar", "window"].map(str::to_owned));
+        panels.into_iter().find_map(|id| {
+            let rect = self.region(&id).filter(|r| on(*r))?;
+            let name = match id.as_str() {
+                "toolbar" => "Toolbar".to_owned(),
+                "statusBar" => "Status Bar".to_owned(),
+                "window" => "Window".to_owned(),
+                _ => self.panels(cx).title(&id).to_owned(),
+            };
+            Some((id, name, rect))
+        })
     }
     pub fn interface_dock_bounds(&self) -> BTreeMap<String, Rect> {
         self.geometry.side_docks.iter().filter_map(|(index, rect)|
@@ -3746,7 +3988,7 @@ impl Editor {
         if !studio.is_empty() {
             workspace["extensions"] = studio.into();
         }
-        serde_json::json!({"workspace":workspace,"docks":docks})
+        serde_json::json!({"workspace":workspace,"docks":docks,"window":self.window_owned})
     }
     /// How the last drawn layout fits the window, for an agent checking
     /// its own interface: every shown panel's size, the ones too small to
@@ -3845,6 +4087,7 @@ impl Editor {
             full_width_bottom: self.layout.full_width_bottom,
             horizontal_docks: self.layout.horizontal_docks.clone(),
             row_groups: self.layout.row_groups.clone(),
+            row_widths: self.layout.row_widths.clone(),
             closed: Default::default(),
         };
         layout.validate()?;
@@ -3921,6 +4164,11 @@ impl Editor {
             },
             format!("panel:maximize:{id}"),
         )];
+        if id == "timeline" {
+            let tracks = self.integration.as_ref()
+                .is_some_and(|integration| integration.checked(cx).contains("timeline.toggleMode"));
+            items.splice(0..0, timeline_mode_entries(tracks));
+        }
         // Any panel can join this one as a tab: a closed one opens here, an
         // open one moves here. The viewer takes no tabs.
         if layout::stacks(id) {
@@ -4026,11 +4274,34 @@ impl Editor {
             .context_menu(&items, f32::from(position.x), f32::from(position.y));
     }
 }
-/// A token colour at an alpha (`translucency.*`, `Tokens::edge`, `Tokens::line`).
+fn timeline_mode_entries(tracks: bool) -> [MenuEntry; 3] {
+    // The View menu and panel menu share one command. Only the other
+    // mode can dispatch it, so selecting the current mode never flips it.
+    let choice = |label, current| MenuEntry {
+        checked: current,
+        enabled: !current,
+        ..MenuEntry::item(label, "timeline.toggleMode")
+    };
+    [choice("Layers", !tracks), choice("Tracks", tracks), MenuEntry::separator()]
+}
+
+#[cfg(test)]
+#[test]
+fn timeline_menu_marks_the_active_mode_and_only_switches_to_the_other() {
+    for tracks in [false, true] {
+        let items = timeline_mode_entries(tracks);
+        for (item, current) in items.iter().zip([!tracks, tracks]) {
+            assert_eq!(item.checked, current);
+            assert_ne!(item.enabled, current);
+            assert_eq!(item.command, "timeline.toggleMode");
+        }
+    }
+}
+
 /// Space between neighbouring tab pills.
-const TAB_SPACING: f32 = pm_design::tab::GAP;
+const TAB_SPACING: f32 = pm_design::tab::PANEL_GAP;
 const TAB_EDGE_FADE: f32 = 16.;
-const TAB_PADDING: f32 = pm_design::tab::PAD;
+const TAB_PADDING: f32 = pm_design::tab::PANEL_PAD;
 
 /// The tabs any part of which shows at `offset`: the first index and how many.
 fn visible_tabs(widths: &[f32], offset: f32, viewport: f32) -> (usize, usize) {
@@ -4298,8 +4569,8 @@ impl Editor {
         if let Some(integration) = &self.integration {
             integration.shown_panels(&[], cx);
         }
-        let t = &self.tokens;
-        let (ground, ground_alpha) = t.ground();
+        // Home is not the editing workspace: its ground is every window's.
+        let (ground, ground_alpha) = crate::theme::window_tokens(&self.tokens).ground();
         // The sidebar column's ground is the host's (`Host::sync_sidebar`):
         // the same tint is painted everywhere else, the title bar included.
         let clear = self
@@ -4359,6 +4630,229 @@ impl Editor {
             .children(self.integration.as_ref().and_then(|i| i.action_toast(cx)))
     }
 }
+impl Editor {
+    /// The extension panel that is the window's interface now
+    /// (`pm.chrome.window`): `None` in the standard interface, and when
+    /// nothing provides the panel (its extension was removed,
+    /// turned off or failed to load), so a broken interface never leaves an
+    /// empty window.
+    pub fn window_panel(&self, cx: &App) -> Option<String> {
+        let panel = self.requested_window_panel(cx)?;
+        // While the loading view owns the window, docked panels are hidden too.
+        (self.window_owned.as_ref() == Some(&panel)
+            || self.integration.as_ref()?.window_panel_ready(&panel, cx))
+            .then_some(panel)
+    }
+
+    fn requested_window_panel(&self, cx: &App) -> Option<String> {
+        let window = self.chrome.window.as_ref()?;
+        let integration = self.integration.as_ref()?;
+        // A web page's body stands in a dock (extension formats 1 to 3).
+        let offered = integration.contributed_panels(cx).iter().any(|(id, _)| *id == window.panel);
+        (!integration.native_panel(&window.panel, cx)
+            && (offered || integration.window_panel_loading(&window.panel, cx)))
+            .then(|| window.panel.clone())
+    }
+
+    /// Keep the docks out of a pending window without trapping the person
+    /// behind a panel that never publishes. A late first frame still wins.
+    fn waiting_for_window(&mut self, panel: &str, cx: &mut Context<Self>) -> bool {
+        let now = cx.background_executor().now();
+        if let Some((id, until)) = &self.window_wait && id == panel {
+            return now < *until;
+        }
+        let limit = Duration::from_secs(3);
+        let until = now + limit;
+        self.window_wait = Some((panel.to_owned(), until));
+        let timer = cx.background_executor().timer(limit);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |v, cx| {
+                if v.window_wait.as_ref().is_some_and(|(_, deadline)| *deadline == until) {
+                    cx.notify();
+                }
+            });
+        }).detach();
+        true
+    }
+
+    /// Don't take the fallback editor's picture for a window still loading.
+    pub fn showing_requested_interface(&self) -> bool {
+        self.window_wait.is_none()
+            && self.window_owned.as_deref() == self.chrome.window.as_ref().map(|window| window.panel.as_str())
+    }
+
+    /// Puts the native title bar in step with who has the window, once per
+    /// change and after this frame: AppKit lays the window out again.
+    fn settle_window_owned(&mut self, panel: Option<&str>, cx: &mut Context<Self>) {
+        if let Some(host) = &self.host {
+            *host.borrow().window_panel.borrow_mut() = panel.map(str::to_owned);
+        }
+        if self.window_owned.as_deref() == panel {
+            return;
+        }
+        self.window_owned = panel.map(str::to_owned);
+        let owned = panel.is_some();
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| {
+                if let Some(host) = &this.host {
+                    let toolbar = match this.chrome.window.as_ref().filter(|_| owned) {
+                        Some(window) => window.toolbar(&this.chrome.toolbar),
+                        None => this.chrome.toolbar.clone(),
+                    };
+                    host.borrow_mut().apply_toolbar_override(&toolbar);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The last child of the window's content: every `<Viewer>` has been laid
+    /// out, so the picture's place for this frame is known.
+    fn settle_picture(&self, built_in: Option<Rect>) -> Option<impl IntoElement + use<>> {
+        let host = self.host.clone()?;
+        Some(
+            canvas(
+                move |_, _, _| {
+                    let h = host.borrow();
+                    let slot = h.picture_slot.get().filter(|_| built_in.is_none());
+                    if slot.is_some() {
+                        h.viewer_corners.set([false, false]);
+                    }
+                    h.viewer_rect.set(built_in.or(slot));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_0(),
+        )
+    }
+
+    /// One extension panel as the whole window (`pm.chrome.window`): no
+    /// docks, headers or status bar. The window controls, the way around the
+    /// app and Settings stay in the title bar (`WindowInterface::toolbar`),
+    /// which AppKit draws above this content, and an empty part of its strip still moves the window.
+    fn render_window_interface(
+        &mut self,
+        panel: &str,
+        loading: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.settle_window_owned(Some(panel), cx);
+        self.painted_header_tabs.borrow_mut().clear();
+        let t = self.tokens.clone();
+        let m = t.metrics;
+        let viewport = w.viewport_size();
+        let bounds = Rect { x: 0., y: 0., w: viewport.width.into(), h: viewport.height.into() };
+        self.dock_bounds = bounds;
+        self.geometry = Geometry::default();
+        // The editor's panels it has placed in itself.
+        let slots: Vec<(String, FocusHandle, Rect)> = self.host.as_ref().map_or(vec![], |h| {
+            let slots = h.borrow();
+            let slots = slots.panel_slots.borrow();
+            slots.iter().filter(|slot| !loading && slot.owner == panel)
+                .map(|slot| (slot.id.clone(), slot.focus.clone(), slot.bounds.get())).collect()
+        });
+        self.panel_order = std::iter::once(panel.to_owned()).chain(slots.iter().map(|(id, ..)| id.clone())).collect();
+        for (id, focus, _) in &slots {
+            self.panel_focus.insert(id.clone(), focus.clone());
+        }
+        let focus = self
+            .panel_focus
+            .entry(panel.to_owned())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true).tab_index(0))
+            .clone();
+        if let Some(h) = &self.host {
+            let h = h.borrow();
+            h.viewer_tiles.borrow_mut().clear();
+            let slot = h.picture_slot.take().filter(|_| !loading);
+            h.picture_in_slot.set(slot.is_some());
+            h.viewer_rect.set(slot);
+            let in_panel = focus.contains_focused(w, cx);
+            h.canvas_focus.set(slot.is_some() && w.focused(cx).is_none_or(|f| f == self.focus || f == focus));
+            h.publish_menu_state(&self.menu_state_with_focus(w, cx));
+            h.keyboard_control_focus.set(control_has_keyboard(
+                w.focused(cx).is_some_and(|f| {
+                    f != self.focus && f != focus && !slots.iter().any(|(_, slot, _)| *slot == f)
+                }),
+                !in_panel,
+            ));
+        }
+        let content = self.integration.clone().and_then(|i| {
+            i.publish_panel_header_regions(vec![], cx);
+            // The docked panels stay open behind it, but the Agent goes to
+            // its popover, unless the interface has a place for it: docked, it
+            // could not be seen.
+            let shown: Vec<&str> =
+                std::iter::once(panel).chain(slots.iter().map(|(id, ..)| id.as_str())).collect();
+            let mut open = self.open_panels();
+            open.retain(|id| *id != "agent" && !shown.contains(id));
+            open.extend(&shown);
+            i.open_panels(&open, cx);
+            i.shown_panels(&shown, cx);
+            let widths: Vec<(&str, f32)> = std::iter::once((panel, bounds.w))
+                .chain(slots.iter().map(|(id, _, at)| (id.as_str(), at.w))).collect();
+            i.shown_widths(&widths, cx);
+            let within = slots.iter().any(|(_, slot, _)| slot.contains_focused(w, cx));
+            i.panel_focused(panel, !within && focus.contains_focused(w, cx), cx);
+            for (id, slot, _) in &slots {
+                i.panel_focused(id, slot.contains_focused(w, cx), cx);
+            }
+            if loading {
+                return Some(div().size_full().flex().items_center().justify_center()
+                    .child("Loading interface…").into_any_element());
+            }
+            i.panel(panel, bounds, w, cx)
+        });
+        let (ground, ground_alpha) = t.ground();
+        let host = self.host.clone();
+        div()
+            .id("editor")
+            .role(Role::Group)
+            .accessibility_id("shell.editor")
+            .aria_label("Powermove editor")
+            .size_full()
+            .relative()
+            .font_family(pm_design::TEXT_FONT)
+            .text_size(px(t.typography.body))
+            .text_color(rgb(t.colors.text))
+            .track_focus(&self.focus)
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        if let Some(host) = &host {
+                            host.borrow().stage_native_panels(&NativePanelGeometry::default());
+                        }
+                        window.paint_quad(PaintQuad::new(bounds).background(tint(ground, ground_alpha)));
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                if let Some(i) = &this.integration {
+                    i.drop_paths(paths.paths().to_vec(), cx);
+                }
+            }))
+            .child(Self::titlebar_band(m.titlebar))
+            .child(
+                div()
+                    .id(SharedString::from(format!("group-{panel}")))
+                    .role(Role::Group)
+                    .accessibility_id(format!("shell.panel.{panel}"))
+                    .track_focus(&focus)
+                    .absolute()
+                    .size_full()
+                    .overflow_hidden()
+                    .children(content),
+            )
+            .children(self.integration.as_ref().and_then(|i| i.action_toast(cx)))
+            .children(self.settle_picture(None))
+    }
+}
 /// Whether a control (a button, field or list) has the keyboard, so Return
 /// and the arrows are its own. The viewer's canvas is not a control: after a
 /// click on a layer there, Return edits a text layer and the arrows nudge
@@ -4390,6 +4884,7 @@ impl Render for Editor {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             self.chrome.panel_replacements.hash(&mut h);
             self.chrome.extensions.hash(&mut h);
+            self.chrome.window.as_ref().map(|window| &window.panel).hash(&mut h);
             for dock in &self.layout.docks {
                 for group in &dock.groups {
                     group.tabs.hash(&mut h);
@@ -4437,7 +4932,18 @@ impl Render for Editor {
             .absolute()
             .size_0()
         });
-        div().relative().size_full().child(scene).children(keep).children(self.drag_overlay(w, cx))
+        // The Comment tool marks anything in the window.
+        let commenting = self.host.as_ref().is_some_and(|h| h.try_borrow().is_ok_and(|h| h.commenting()));
+        let pointer = commenting.then(|| {
+            canvas(|_, _, _| (), |_, _, w, _| w.set_window_cursor_style(CursorStyle::Crosshair)).absolute().size_0()
+        });
+        div()
+            .relative()
+            .size_full()
+            .child(scene)
+            .children(keep)
+            .children(pointer)
+            .children(self.drag_overlay(w, cx))
     }
 }
 
@@ -4574,6 +5080,19 @@ impl Editor {
                 .children(toolbar_strip)
                 .into_any_element();
         }
+        let warming = self.requested_window_panel(cx);
+        if let Some(panel) = &warming {
+            let ready = self.integration.as_ref().is_some_and(|i| i.window_panel_ready(panel, cx));
+            if ready {
+                self.window_wait = None;
+            }
+            if ready || self.waiting_for_window(panel, cx) {
+                return self.render_window_interface(panel, !ready, w, cx).into_any_element();
+            }
+        } else {
+            self.window_wait = None;
+        }
+        self.settle_window_owned(None, cx);
         let mut header_patches = self
             .integration
             .as_ref()
@@ -4604,7 +5123,7 @@ impl Editor {
             self.controls.resolve(&t, "banner", "statusBar", "chrome.statusBar");
         let effective_status_h = status_bar_style.height.unwrap_or(m.status);
         let status_visible =
-            self.chrome.status_bar.visible != Some(false) && !status_bar_style.hidden;
+            self.chrome.status_bar.visible.unwrap_or(true) && !status_bar_style.hidden;
         let status_h = if status_visible { effective_status_h } else { 0. };
 
         let vw = f32::from(viewport.width);
@@ -4741,7 +5260,14 @@ impl Editor {
             x: dock_left,
             y: dock_top,
             w: (vw - dock_left - dock_right).max(0.),
-            h: (middle_bottom - dock_top - m.dock_gap).max(0.),
+            // The status bar is quiet text on the window's ground, so the
+            // panels stand right on it. A bare window edge keeps the gap.
+            h: (middle_bottom - dock_top - if t.aqua() && status_visible && bottom_bar_h == 0. {
+                m.border
+            } else {
+                m.dock_gap
+            })
+            .max(0.),
         };
         // Freeze content measurements during a splitter drag, so every delta
         // uses the same starting geometry. Explicitly resized heights win below.
@@ -4996,7 +5522,11 @@ impl Editor {
         };
         if let Some(h) = &self.host {
             let h = h.borrow();
-            h.viewer_rect.set(viewer);
+            // A custom panel's `<Viewer>` claims the picture as it is laid out
+            // (`settle_picture`); until then it stays where it was.
+            let slot = h.picture_slot.take();
+            h.picture_in_slot.set(viewer.is_none() && slot.is_some());
+            h.viewer_rect.set(viewer.or(slot));
             // The canvas inside the viewer (its gizmos) has a focus handle of
             // its own: a click on a layer there leaves the keyboard with the
             // canvas, not with a control (PM-480).
@@ -5469,7 +5999,13 @@ impl Editor {
             self.tab_slides.begin();
         }
         if let Some(integration) = &self.integration {
-            integration.open_panels(&self.open_panels(), cx);
+            // Deferred panels mount only while both open and shown. Keep
+            // the requested panel alive alongside the docks until it paints.
+            let mut open = self.open_panels();
+            if let Some(panel) = warming.as_deref().filter(|id| !open.contains(id)) {
+                open.push(panel);
+            }
+            integration.open_panels(&open, cx);
         }
         let mut native_panels = NativePanelGeometry::default();
         self.motion.frame(w);
@@ -5778,26 +6314,38 @@ impl Editor {
             // The strip stands as far in from the panel's edge as its tabs
             // stand from the header's top: the first pill is concentric with
             // the panel's corner.
-            let tab_inset = ((m.header - m.control) / 2.).max(0.);
+            let tab_inset = ((m.header - m.hit) / 2.).max(0.);
             let tab_radius = t.radius.nested(m.panel_radius, tab_inset);
             let tab_style = tab_style.with_stock_radius(tab_radius);
-            // A stack's tabs are the window's tabs (`pm_design::tab`): a
-            // regular title. A lone panel's title is its header's.
-            let label_size = tab_style.font_size.unwrap_or(t.typography.title);
+            // Preserve a lone panel's heading. Stacks use compact labels.
+            let label_size = tab_style.font_size.unwrap_or(if multi {
+                t.typography.body
+            } else {
+                t.typography.title
+            });
             let label_weight = tab_style.font_weight.map_or(
                 if multi {
                     FontWeight::NORMAL
+                } else if t.aqua() {
+                    FontWeight(t.typography.semibold_weight)
                 } else {
                     FontWeight(t.typography.medium_weight)
                 },
                 FontWeight,
             );
+            // The editor's active tab is named as a lone panel's heading is.
+            let active_weight = if t.aqua() && tab_style.font_weight.is_none() {
+                FontWeight(t.typography.semibold_weight)
+            } else {
+                label_weight
+            };
             let faces: Vec<TabFace> = tabs
                 .iter()
                 .enumerate()
                 .map(|(ti, tab)| {
                     let title = tab_title(tab);
                     let (icon, badge) = tab_decoration(tab);
+                    let label_weight = if ti == active { active_weight } else { label_weight };
                     let icon_width = icon.map_or(0., |_| m.symbol_inline + t.space.xs);
                     let badge_width = badge.map_or(0., |text| {
                         measure_tab_text(text, t.typography.minimum, label_weight, w)
@@ -5893,7 +6441,16 @@ impl Editor {
                 // A panel is a borderless surface: its edge is the elevation's
                 // hairline, its corner continuous.
                 .corner(&t, m.panel_radius)
-                .elevated(&t, pm_design::Elevation::Panel)
+                // The composition is a native layer behind this transparent
+                // GPUI surface. Outset shadows also fill their caster, so
+                // they would multiply both the image and its surround.
+                // The editor's hairline is drawn over the body instead (`rim`).
+                .when(!(is_viewer && native), |p| {
+                    p.shadow(crate::kit::shadows(&t, pm_design::Elevation::Panel)
+                        .into_iter()
+                        .filter(|shadow| !t.aqua() || !shadow.inset)
+                        .collect())
+                })
                 // During push-off a header can extend into the dock gap.
                 // Its body clips separately; the dock still clips both.
                 .when(header_offset <= (shown.h - m.header).max(0.), |p| {
@@ -6117,11 +6674,9 @@ impl Editor {
                 let mut span_x = p.rect.x + if multi { tab_inset - offset } else { m.inset };
                 let mut spans = vec![];
                 for (ti, tab) in tabs.iter().enumerate() {
-                    let closable = layout::closable(tab) && multi;
                     let hover_key = crate::kit::key(&format!("tab-{tab}"));
                     // 0 at rest, 1 under the pointer, on the wash springs.
                     let hovered = if dragging { 0. } else { kit.hovered(hover_key) };
-                    let reveal = if closable && !dragging { hovered } else { 0. };
                     let face = &faces[ti];
                     let drawn = if multi {
                         track.widths[ti]
@@ -6159,14 +6714,14 @@ impl Editor {
                     let keyboard_id = tab.clone();
                     let menu_id = tab.clone();
                     let selected = ti == active;
-                    let close_id = tab.clone();
                     let title = tab_title(tab);
                     // Under the pointer a fainter pill than the showing tab's,
                     // so only one tab ever reads as selected.
-                    let fill = if !multi {
+                    // The editor's names have no pill: they light up instead.
+                    let fill = if !multi || t.aqua() {
                         0.
                     } else if selected {
-                        pm_design::tab::FILL
+                        t.panel_tab_fill()
                     } else {
                         pm_design::tab::FILL_HOVER * hovered
                     };
@@ -6192,14 +6747,13 @@ impl Editor {
                         .flex_none()
                         .flex()
                         .items_center()
-                        .h(px(if multi { m.control } else { m.hit }))
+                        .h(px(m.hit))
                         .when(multi, |s| {
                             s.rounded(px(tab_style.radius)).when(fill > 0.004, |s| {
                                 s.bg(tint(pm_design::tab::ink(t.scheme), fill))
                             })
                         })
-                        .when(slide != 0., |s| s.left(px(slide)))
-;
+                        .when(slide != 0., |s| s.left(px(slide)));
                     if multi {
                         let fill = tab_style.selected_fill.filter(|_| selected).or(tab_style.fill);
                         if let Some(fill) = fill {
@@ -6225,7 +6779,11 @@ impl Editor {
                         .w(px(drawn))
                         .when(truncated && !dragging, |s| s.tooltip(tooltip(&t, &title)))
                         .child(if multi {
-                            face.inside(drawn, reveal, &t, w)
+                            let mut face = face.clone();
+                            if t.aqua() && !selected && tab_style.text_color.is_none() {
+                                face.ink = tint(pm_design::color::mix(c.secondary, c.text, hovered), 1.);
+                            }
+                            face.inside(drawn, &t, w)
                         } else {
                             div()
                                 .size_full()
@@ -6237,51 +6795,8 @@ impl Editor {
                                 })
                                 .child(face.content(&t, w))
                         });
-                    // Always there for the keyboard (Tab reaches it, and it
-                    // shows while focused); seen only with the hover.
-                    if closable && !dragging {
-                        cell = cell.child(
-                            div()
-                                .id(format!("close-{tab}"))
-                                .aria_label(format!("Close {title}"))
-                                .role(Role::Button)
-                                .tab_index(0)
-                                .absolute()
-                                .top(px((m.control - pm_design::tab::CLOSE) / 2.))
-                                .right(px(pm_design::tab::CLOSE_PAD))
-                                .size(px(pm_design::tab::CLOSE))
-                                .rounded(px(t
-                                    .radius
-                                    .nested(tab_radius, (m.control - pm_design::tab::CLOSE) / 2.)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .opacity(reveal)
-                                .focus_style(|s| s.opacity(1.))
-                                .hover_style(|s| {
-                                    s.bg(tint(pm_design::tab::ink(t.scheme), pm_design::tab::FILL))
-                                })
-                                .child(crate::symbol::symbol(
-                                    "xmark",
-                                    (m.symbol_inline - 5.).max(8.),
-                                    crate::symbol::Weight::Semibold,
-                                    c.secondary,
-                                    w,
-                                ))
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    if reveal >= 0.5 {
-                                        cx.stop_propagation();
-                                    }
-                                })
-                                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                                    if reveal < 0.5 && !event.is_keyboard() {
-                                        return;
-                                    }
-                                    cx.stop_propagation();
-                                    this.shell_command(&format!("panel:close:{close_id}"), cx);
-                                })),
-                        );
-                    }
+                    // Closing lives in the panel menu. Keep the whole title
+                    // readable and draggable, including under the pointer.
                     row = row.child(
                         cell.on_mouse_down(
                             MouseButton::Left,
@@ -6339,12 +6854,12 @@ impl Editor {
                         .min_w(px(0.))
                         .flex_shrink(1.)
                         .overflow_hidden()
-                        .h(px(m.control))
+                        .h(px(m.hit))
                         .child(
                             div()
                                 .relative()
                                 .w(px(strip_width))
-                                .h(px(m.control))
+                                .h(px(m.hit))
                                 .overflow_hidden()
                                 .overflow_fade(fade_sides(
                                     offset.clamp(0., TAB_EDGE_FADE),
@@ -6717,7 +7232,31 @@ impl Editor {
                 panel = panel.child(header);
                 None
             };
+            // Every panel has one hairline all round. Rows, a picture and a
+            // panel's own ground reach its sides, so it is drawn over them.
+            let rim = || {
+                (t.aqua() && panel_style.shadow != Some(false)).then(|| {
+                    let edge = crate::kit::shadows(&t, pm_design::Elevation::Panel)
+                        .into_iter()
+                        .filter(|shadow| shadow.inset)
+                        .collect();
+                    let side = || {
+                        let side = div().absolute().inset_0().corner(&t, m.panel_radius);
+                        if panel_style.explicit_radius { side.rounded(px(panel_style.radius)) } else { side }
+                    };
+                    // The native composition stops a border short of the panel's
+                    // sides: that strip is the viewer's own ground.
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .when(is_viewer && native, |d| {
+                            d.child(side().border(px(m.border)).border_color(rgb(c.viewer)))
+                        })
+                        .child(side().shadow(edge))
+                })
+            };
             if collapsed {
+                panel = panel.children(rim());
                 if let Some(bounds) = self.geometry.side_docks.get(&p.dock) {
                     let mut local = shown;
                     local.x -= bounds.x;
@@ -6902,22 +7441,9 @@ impl Editor {
                 // Actions run only with an app attached (the bare shell has no importer).
                 if let Some((label, command)) = action.filter(|_| self.integration.is_some()) {
                     empty = empty.child(
-                        div()
-                            .id(format!("empty-action-{id}"))
-                            .role(Role::Button)
-                            .aria_label(label)
+                        crate::kit::well_button(&t, format!("empty-action-{id}"), label, true)
                             .tab_index(100)
                             .mt(px(m.gap))
-                            .h(px(m.control))
-                            .px(px(m.inset))
-                            .flex()
-                            .items_center()
-                            .rounded(px(m.control_radius))
-                            .bg(rgb(c.field))
-                            .hover_style(|s| s.bg(rgb(c.hover)))
-                            .text_size(px(t.typography.reading))
-                            .text_color(rgb(c.text))
-                            .child(label)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let cmd = Command {
                                     name: command.into(),
@@ -6933,6 +7459,7 @@ impl Editor {
             if let Some(header) = stuck_header {
                 panel = panel.child(header);
             }
+            panel = panel.children(rim());
             if let Some(bounds) = self.geometry.side_docks.get(&p.dock) {
                 let mut local = shown;
                 local.x -= bounds.x;
@@ -6973,6 +7500,9 @@ impl Editor {
                 && !shown.contains(&d.id.as_str())
             {
                 shown.push(&d.id);
+            }
+            if let Some(panel) = warming.as_deref().filter(|id| !shown.contains(id)) {
+                shown.push(panel);
             }
             integration.shown_panels(&shown, cx);
             let widths: Vec<(&str, f32)> = shown
@@ -7638,12 +8168,7 @@ impl Editor {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(px(m.inset))
-                    .border_b_1()
-                    .border_color(rgb(float_header_style
-                        .border_color
-                        .or(floating_style.border_color)
-                        .unwrap_or(c.separator)));
+                    .px(px(m.inset));
                 if let Some(fill) = float_header_style.fill {
                     float_hdr = float_hdr.bg(rgb(fill));
                 }
@@ -7760,6 +8285,7 @@ impl Editor {
         let status_surface = self.integration.as_ref().and_then(|i| {
             i.status_bar_surface(status_state, status_bounds, &self.workspace_focus, chrome_mounts, w, cx)
         });
+        let root = root.children(self.settle_picture(viewer));
         if !status_visible {
             return root.into_any_element();
         }
@@ -7880,8 +8406,8 @@ impl Editor {
         .flex()
         .items_center()
         .gap(px(m.inset))
-        .px(px(m.inset + m.gap))
-        .text_size(px(t.typography.minimum))
+        .px(px(if t.aqua() { t.space.xl } else { m.inset + m.gap }))
+        .text_size(px(if t.aqua() { t.typography.minimum.min(10.) } else { t.typography.minimum }))
         .text_color(rgb(c.muted));
         if let Some(fill) = status_bar_style.fill {
             status_bar = status_bar.bg(rgb(fill));
@@ -8814,6 +9340,56 @@ mod keyboard_tests {
         }).unwrap();
     }
 
+    /// The Outliner comes with a 3D scene, under Project, and goes with
+    /// it. It comes back where the person left it, or not at all once they
+    /// closed it, until they open it again.
+    #[::core::prelude::v1::test]
+    fn the_outliner_comes_and_goes_with_a_3d_scene() {
+        let mut cx = app();
+        let window = cx.open_window(size(px(1000.), px(800.)), |_, cx| {
+            cx.new(|cx| Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx))
+        }).unwrap();
+        window.update(&mut cx, |v, _, cx| {
+            let before = v.layout.clone();
+            let saved = v.record.clone();
+            v.shell_command("panel:scene:off", cx);
+            assert_eq!(v.layout, before);
+            v.shell_command("panel:scene:on", cx);
+            let place = |v: &Editor, id: &str| v.layout.find(id);
+            let (dock, group, _) = place(v, "outliner").expect("it came");
+            let project = place(v, "assets").unwrap();
+            assert_eq!((project.0, project.1 + 1), (dock, group), "under Project");
+            let properties = place(v, "inspector").unwrap();
+            assert_ne!(properties.0, dock, "Properties keeps its height");
+            assert_eq!(v.record, saved, "the scene is no edit of the workspace");
+            // Moved beside Properties, it returns there.
+            v.shell_command("panel:tabwith:inspector:outliner", cx);
+            let tabbed = place(v, "outliner").unwrap();
+            assert_eq!((tabbed.0, tabbed.1), { let p = place(v, "inspector").unwrap(); (p.0, p.1) });
+            v.shell_command("panel:scene:off", cx);
+            assert_eq!(place(v, "outliner"), None);
+            v.shell_command("panel:scene:on", cx);
+            assert_eq!(place(v, "outliner"), Some(tabbed));
+            // Closed by the person, it stays away, in the saved workspace too.
+            v.shell_command("panel:close:outliner", cx);
+            let closed = v.record.clone();
+            for scene in ["off", "on"] {
+                v.shell_command(&format!("panel:scene:{scene}"), cx);
+                assert_eq!(place(v, "outliner"), None);
+            }
+            v.show_record(closed);
+            assert_eq!(place(v, "outliner"), None);
+            v.shell_command("panel:toggle:outliner", cx);
+            assert!(place(v, "outliner").is_some());
+            v.shell_command("panel:scene:off", cx);
+            v.shell_command("panel:scene:on", cx);
+            assert!(place(v, "outliner").is_some());
+            // Another workspace has it as soon as it shows.
+            v.show_record(saved);
+            assert!(place(v, "outliner").is_some());
+        }).unwrap();
+    }
+
     #[::core::prelude::v1::test]
     fn dismissed_extension_panels_survive_workspace_reload_until_explicitly_opened() {
         let mut cx = app();
@@ -9005,7 +9581,7 @@ mod keyboard_tests {
             .unwrap();
     }
     #[::core::prelude::v1::test]
-    fn keyboard_close_does_not_activate_the_removed_parent_tab() {
+    fn closing_a_tab_behind_leaves_the_showing_tab_active() {
         let mut cx = app();
         let window = cx
             .open_window(size(px(1440.), px(900.)), |_, cx| {
@@ -9022,27 +9598,10 @@ mod keyboard_tests {
         window
             .update(&mut cx, |v, w, cx| {
                 w.focus(&v.panel_focus["assets"], cx);
-                // Project tab, Close Project, Effect Controls tab, Close Effect Controls.
-                for _ in 0..4 {
-                    w.focus_next(cx);
-                }
+                // Closing is in the panel's menu, not a button on its tab.
+                v.shell_command("panel:close:layer-effects", cx);
             })
             .unwrap();
-        cx.run_until_parked();
-        cx.update_window(window.into(), |_, w, cx| {
-            let keystroke = Keystroke::parse("enter").unwrap();
-            w.dispatch_event(
-                KeyDownEvent {
-                    keystroke: keystroke.clone(),
-                    is_held: false,
-                    prefer_character_input: false,
-                }
-                .to_platform_input(),
-                cx,
-            );
-            w.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
-        })
-        .unwrap();
         cx.run_until_parked();
         window
             .update(&mut cx, |v, _, _| {
@@ -9075,6 +9634,8 @@ mod tests {
         consume_viewer_pointer: std::cell::Cell<bool>,
         native_pexels: std::cell::Cell<bool>,
         panic_on_panel_catalog: std::cell::Cell<bool>,
+        window_ready: std::cell::Cell<bool>,
+        discovering: std::cell::Cell<bool>,
     }
     struct Stub(Rc<Kernel>);
     impl crate::integration::Integration for Stub {
@@ -9109,6 +9670,12 @@ mod tests {
             assert!(!self.0.panic_on_panel_catalog.replace(false), "test panel catalog panic");
             self.0.contributed.borrow().clone()
         }
+        fn window_panel_ready(&self, _: &str, _: &App) -> bool {
+            self.0.window_ready.get()
+        }
+        fn panels_loading(&self, _: &App) -> bool {
+            self.0.discovering.get()
+        }
         fn native_panel(&self, id: &str, _: &App) -> bool {
             id == "fixture.pexels" && self.0.native_pexels.get()
         }
@@ -9120,6 +9687,50 @@ mod tests {
             String::new()
         }
         fn drop_paths(&self, _: Vec<std::path::PathBuf>, _: &mut App) {}
+    }
+
+    #[gpui::test]
+    fn window_switches_wait_for_the_requested_panel_then_recover_if_it_stalls(cx: &mut TestAppContext) {
+        let kernel = Rc::new(Kernel::default());
+        kernel.discovering.set(true);
+        let request = |id: &str| crate::control_plane::WindowInterface {
+            panel: id.into(), navigation: false,
+        };
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut e = Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx);
+            e.integration = Some(Rc::new(Stub(kernel.clone())));
+            e.chrome.window = Some(request("desk"));
+            e
+        });
+        cx.run_until_parked();
+        let check = |id: Option<&str>, ready: bool, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |e, cx| {
+                assert_eq!(e.window_panel(cx).as_deref(), id);
+                assert_eq!(e.window_owned.as_deref(), id);
+                assert_eq!(e.showing_requested_interface(), ready);
+                assert_eq!(e.panel_rect("viewer").is_some(), id.is_none());
+            });
+        };
+        check(Some("desk"), false, cx);
+        kernel.discovering.set(false);
+        *kernel.contributed.borrow_mut() = vec![("desk".into(), "Desk".into()), ("cut".into(), "Cut".into())];
+        let show = |id: Option<&str>, ready, cx: &mut gpui::VisualTestContext| {
+            kernel.window_ready.set(ready);
+            view.update(cx, |e, cx| {
+                e.chrome.window = id.map(request);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            check(id, ready, cx);
+        };
+        show(Some("desk"), true, cx);
+        show(Some("cut"), false, cx);
+        show(None, true, cx);
+        show(Some("cut"), false, cx);
+        cx.executor().advance_clock(std::time::Duration::from_secs(4));
+        cx.run_until_parked();
+        check(None, false, cx);
+        show(Some("cut"), true, cx);
     }
 
     /// Acceptance run 24: a workspace naming a panel from an extension not
@@ -9207,6 +9818,82 @@ mod tests {
                 assert_eq!(workspace::record_name(&v.record), "With project");
             })
             .unwrap();
+    }
+
+    /// A project saved on an editor preset's workspace from an earlier
+    /// version opens on Design, and keeps it. The preset's look comes off
+    /// once, with its keys left; Settings can put the look back on.
+    #[gpui::test]
+    fn an_editor_preset_from_an_earlier_version_gives_way_to_powermoves_look(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::interface_mod::{PREVIOUS_LOOK, PersistedInterfaceMod};
+        let mut old = crate::control_plane::EditorControlPlane::default();
+        old.apply_named_preset("premiere-pro").unwrap();
+        let mut stored = serde_json::json!(PersistedInterfaceMod::from_control_plane(&old));
+        stored.as_object_mut().unwrap().remove("presetsRetired");
+        stored["keymap"] = serde_json::json!({"preset": "premiere-pro", "bindings": []});
+        let dir = std::env::temp_dir().join(format!("pm-preset-retired-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("interface-mod.json");
+        std::fs::write(&file, stored.to_string()).unwrap();
+
+        let mut record = workspace::named_preset_record("premiere-pro").unwrap();
+        record["builtin"] = true.into();
+        let kernel = Rc::new(Kernel::default());
+        *kernel.store.borrow_mut() = Rc::new(workspace::Store {
+            records: workspace::seeded(std::slice::from_ref(&record)),
+            current: Some("premiere-pro".into()),
+            project: Some(record.clone()),
+            project_id: Some("p".into()),
+            ..Default::default()
+        });
+        let (stub, session) = (kernel.clone(), dir.join("session.json"));
+        let window = cx.add_window(|_, cx| {
+            let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
+            let mut e = Editor::new(tokens, None, cx);
+            e.integration = Some(Rc::new(Stub(stub)));
+            e.session_path = Some(session);
+            e.hydrate_interface_mod();
+            e
+        });
+        window
+            .update(cx, |v, _, cx| {
+                let stock = pm_design::ThemeOverride::default();
+                assert_eq!(crate::theme::current_override(), stock);
+                assert!(v.controls.is_empty() && v.chrome.panel_headers.is_empty());
+                let q = |v: &Editor| {
+                    let table = crate::keymap::effective(&v.control_plane().keymap);
+                    table.into_iter().find(|b| b.chord == "q").map(|b| b.command)
+                };
+                assert_eq!(q(v).as_deref(), Some("rippleTrimIn"));
+                assert!(PersistedInterfaceMod::load(&file).unwrap().presets_retired);
+
+                v.sync_workspaces(cx);
+                v.sync_workspaces(cx);
+                assert_eq!(v.layout.workspace, "design");
+                assert!(matches!(kernel.writes.borrow().as_slice(), [
+                    workspace::Write::Active { before, after }
+                ] if *before == record && workspace::record_id(after) == Some("design")));
+
+                let card = |v: &Editor| {
+                    let mods = v.interface_mods_fact()["mods"].clone();
+                    mods.as_array().unwrap().iter().any(|m| m["id"] == PREVIOUS_LOOK)
+                };
+                assert!(card(v));
+                v.toggle_interface_mod(PREVIOUS_LOOK, true, cx).unwrap();
+                assert_eq!(crate::theme::current_override(), old.theme);
+                assert_eq!(v.controls, old.controls);
+                assert_eq!(q(v).as_deref(), Some("rippleTrimIn"));
+                assert_eq!(v.layout.workspace, "design");
+                assert!(!card(v), "it is Your interface now");
+                let mut again = PersistedInterfaceMod::load(&file).unwrap();
+                assert!(!again.retire_editor_preset(), "asked for, so it stays");
+                let _ = crate::theme::set_override(stock);
+                let _ = crate::keymap::set_active_keymap(Default::default());
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Acceptance run 24: a new tab (Home until its project opens) shows the
@@ -9474,6 +10161,48 @@ mod tests {
                     v.apply_control_plane_now(&pending, cx).unwrap();
                     assert!(v.layout.full_width_bottom);
                 }
+            })
+            .unwrap();
+    }
+
+    /// A panel published while an agent's new layout is still inking in stays
+    /// open when that layout lands, and one closed meanwhile stays closed.
+    #[gpui::test]
+    fn a_panel_opened_during_a_layouts_swap_outlives_it(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| {
+            Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx)
+        });
+        window
+            .update(cx, |v, _, cx| {
+                let host = crate::control_plane::HostProfile::LIVE_MCP;
+                let known = v.panels(cx);
+                let closed = crate::layout::PANELS
+                    .iter()
+                    .find(|id| known.contains(id) && v.layout.find(id).is_none());
+                let new = closed.expect("a panel that is not open").to_string();
+                let mut plane = v.control_plane();
+                let ctx = v.execute_context(cx);
+                let wide = serde_json::json!({"spec": {"fullWidthBottom": true}});
+                plane.execute("layout.set", &wide, &ctx, host).unwrap();
+                v.ink.edit(plane, crate::ui_ink::Regions::All, std::time::Instant::now());
+
+                assert!(v.shell_command(&format!("panel:restore:{new}"), cx));
+                assert!(v.shell_command("panel:close:inspector", cx));
+                let pending = v.ink.pending.take().unwrap();
+                v.apply_control_plane_now(&pending, cx).unwrap();
+                assert!(v.layout.full_width_bottom, "the agent's layout landed");
+                assert!(v.layout.find(&new).is_some(), "{new} vanished at the swap");
+                assert!(v.layout.find("inspector").is_none());
+
+                // Going back to a layout without it, still wanting it: the
+                // window shows it, so only the layout on its way needs it.
+                let mut before = v.control_plane();
+                before.layout.close_panel(&new).unwrap();
+                v.ink.edit(before, crate::ui_ink::Regions::All, std::time::Instant::now());
+                assert!(v.shell_command(&format!("panel:restore:{new}"), cx));
+                let pending = v.ink.pending.take().unwrap();
+                v.apply_control_plane_now(&pending, cx).unwrap();
+                assert!(v.layout.find(&new).is_some());
             })
             .unwrap();
     }
@@ -9761,7 +10490,7 @@ mod tests {
             "agent",
             "inspector",
             "assets",
-            "timeline",
+            // A lone timeline has no header to drag: its ruler is its top.
             "fxbrowser",
             "fixture.notes",
         ] {
@@ -10358,7 +11087,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn dock_tabs_visible_range_follows_a_fractional_offset() {
         let widths = [72., 72., 120., 72., 64.];
-        assert_eq!(super::visible_tabs(&widths, 0., 150.), (0, 2));
+        assert_eq!(super::visible_tabs(&widths, 0., 72. * 2. + super::TAB_SPACING), (0, 2));
         let (first, count) = super::visible_tabs(&widths, 40.5, 150.);
         assert_eq!(first, 0, "a tab partly scrolled out still shows");
         assert!(count >= 2);
@@ -11020,7 +11749,7 @@ mod tests {
         assert!(cx.debug_bounds("unfold-timeline").is_none());
     }
 
-    /// A timeline folded to its header (a double-click on it) has no body on
+    /// A timeline folded to its header has no body on
     /// screen: the window no longer names it shown, so the app leaves none
     /// of it (its native playhead and timecode) on the ground below the
     /// header, and its row goes to the columns above. A person saw an empty
@@ -11041,28 +11770,11 @@ mod tests {
         cx.run_until_parked();
         let last = || frames.borrow().last().cloned().expect("a frame");
         assert!(last().iter().any(|id| id == "timeline"));
-        let (header, viewer) = view.read_with(cx, |v, _| {
-            (
-                v.panel_header_rect("timeline").unwrap(),
-                v.panel_rect("viewer").unwrap(),
-            )
+        let viewer = view.read_with(cx, |v, _| v.panel_rect("viewer").unwrap());
+        view.update(cx, |v, cx| {
+            assert!(v.layout.toggle_collapsed("timeline"));
+            cx.notify();
         });
-        // The header's own area, right of its title.
-        let at = gpui::point(px(header.x + header.w * 0.6), px(header.y + header.h / 2.));
-        for click_count in 1..=2 {
-            cx.simulate_event(gpui::MouseDownEvent {
-                position: at,
-                button: gpui::MouseButton::Left,
-                click_count,
-                ..Default::default()
-            });
-            cx.simulate_event(gpui::MouseUpEvent {
-                position: at,
-                button: gpui::MouseButton::Left,
-                click_count,
-                ..Default::default()
-            });
-        }
         cx.run_until_parked();
         let shown = last();
         assert!(!shown.iter().any(|id| id == "timeline"), "{shown:?}");
@@ -12735,6 +13447,7 @@ fn panel_slot_aliases(
         "layer-effects" => (&["layerEffects.top"], &["layerEffects.bottom"]),
         "agent" => (&["agent.top"], &["agent.bottom"]),
         "easing" => (&["easing.top"], &["easing.bottom"]),
+        "outliner" => (&["outliner.top"], &["outliner.bottom"]),
         "color" => (&["color.top"], &["color.bottom"]),
         "timeline" => (&["timeline.top", "timeline.header"], &["timeline.bottom"]),
         "viewer" => (&["viewer.top"], &["viewer.bottom"]),
@@ -13457,13 +14170,11 @@ mod chrome_rail_tests {
                 assert!(v.workspaces.get(&dup_id).is_none());
                 assert!(v.workspaces.trashed.iter().any(|t| t == &dup_id));
 
-                // 4. Onboarding's named preset must write the whole workspace,
-                // not just the shell's theme and controls.
+                // Restoring a saved mod keeps the active workspace.
                 let before = v.control_plane();
-                v.apply_persisted_interface_mod(Default::default(), Some("after-effects"), cx).unwrap();
+                v.apply_persisted_interface_mod(Default::default(), cx).unwrap();
                 v.sync_workspaces(cx);
-                assert_eq!(v.layout.workspace, "after-effects");
-                assert!(v.layout.full_width_bottom);
+                assert_eq!(v.layout.workspace, before.active_workspace_id);
                 assert_eq!(v.interface_baseline.as_ref().unwrap().plane.active_workspace_id,
                     before.active_workspace_id);
                 assert_eq!(v.workspaces.project.as_ref().unwrap()["density"], "compact");

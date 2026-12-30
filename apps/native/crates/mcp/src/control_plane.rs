@@ -114,11 +114,11 @@ pub struct TimelineChromeState {
     pub show_timecode: bool,
     #[serde(default = "default_true_bool")]
     pub show_zoom_slider: bool,
-    #[serde(default = "default_true_bool")]
+    #[serde(default)]
     pub show_footer: bool,
     #[serde(default = "default_true_bool")]
     pub show_graph_toggle: bool,
-    #[serde(default = "default_true_bool")]
+    #[serde(default)]
     pub show_mode_switch: bool,
     #[serde(default = "default_true_bool")]
     pub show_comp_tabs: bool,
@@ -223,9 +223,9 @@ impl Default for TimelineChromeState {
             show_transport: true,
             show_timecode: true,
             show_zoom_slider: true,
-            show_footer: true,
+            show_footer: false,
             show_graph_toggle: true,
-            show_mode_switch: true,
+            show_mode_switch: false,
             show_comp_tabs: true,
             show_empty_prompt: true,
             columns: None,
@@ -340,6 +340,17 @@ impl McpSession {
         self.control_plane.capture_snapshot(host_snapshot)
     }
 
+    /// The window as it was, plus the panels of what the running script
+    /// published: publishing isn't undone by a rollback, so its panel would
+    /// otherwise vanish while its extension stayed installed.
+    fn keep_published(&self, host_snap: &Value) -> Value {
+        let mut snap = host_snap.clone();
+        if !self.script_published.is_empty() && snap.is_object() {
+            snap["keepPanels"] = json!(self.script_published);
+        }
+        snap
+    }
+
     /// Restores UI state (and any host-side UI snapshot) atomically.
     pub(crate) fn restore_ui_snapshot(&mut self, snap: &UiControlSnapshot) -> Result<()> {
         if let Some(host_snap) = &snap.host_snapshot {
@@ -351,7 +362,8 @@ impl McpSession {
                 .services
                 .clone();
             if let Some(services) = service
-                && let Some(res) = services.restore_ui_snapshot(project.as_deref(), host_snap)
+                && let Some(res) =
+                    services.restore_ui_snapshot(project.as_deref(), &self.keep_published(host_snap))
             {
                 res?;
             }
@@ -1601,7 +1613,6 @@ pub fn is_mutating_control_op(op: &str) -> bool {
             "tools.getDefaults"
                 | "workspace.export"
                 | "workspace.exportJson"
-                | "keymap.presets"
                 | "keymap.listCommands"
                 | "keymap.conflicts"
                 | "fonts.measure"
@@ -1630,6 +1641,7 @@ pub(crate) fn is_visible_ui_op(op: &str) -> bool {
             "workspace.",
             "panels.",
             "timelineUi.",
+            "interfaceMod.",
         ]
         .iter()
         .any(|prefix| op.starts_with(prefix))
@@ -1652,7 +1664,7 @@ mod visible_ui_ops {
     }
     #[test]
     fn interface_mutations_count_reads_and_behaviour_do_not() {
-        for op in ["controls.set", "chrome.toolbar.set", "theme.patch", "layout.set", "workspace.applyPreset", "panels.replace", "timelineUi.set"] {
+        for op in ["controls.set", "chrome.toolbar.set", "theme.patch", "layout.set", "workspace.activate", "panels.replace", "timelineUi.set"] {
             assert!(is_visible_ui_op(op), "{op}");
         }
         for op in ["controls.inventory", "layout.get", "workspace.list", "keymap.bind", "tools.set", "viewport.set", "panels.slots", "extensions.staging"] {

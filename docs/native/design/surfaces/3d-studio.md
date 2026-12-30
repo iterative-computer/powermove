@@ -18,7 +18,7 @@ What's below refines what the source already does; §12 lists the gaps.
 
 | Rule | Spec |
 |---|---|
-| Quiet at rest | A 3D composition adds almost nothing to the 2D editor (owner decision, 2026-11-13): no 3D toolbar, no camera inset, no lighting panel. The status capsule shows only while it has news; `View camera` only while looking around |
+| Quiet at rest | A 3D composition adds almost nothing to the 2D editor (owner decision, 2026-11-13): no 3D toolbar, no camera inset, no lighting panel. The one exception (owner decision, 2026-12-29) is the [Outliner](../panels/outliner.md), which stands under Project while the composition has a 3D scene. The status capsule shows only while it has news; `View camera` only while looking around |
 | Exact under the hand | Handles draw on the frame they're pressed and never wait for the renderer. The engine answers picks and projected points; the host draws every handle |
 | One colour language | Accent is selection. Axis colours are data. Material swatches and light colours are content. Nothing else in this family has colour |
 | Numbers stay put | Values are the inspector's tabular wells. No value floats beside the pointer |
@@ -123,7 +123,8 @@ handles when every selected layer is 3D, and the 2D rules in viewer-chrome.md
 | Element | Spec |
 |---|---|
 | Selection outline | Viewer-chrome bounding box recipe, following the object's projected bounds: `m.gizmo_keyline` `c.accent` with the `c.media_badge` keyline. Multi-select: one outline each, handles at the shared pivot |
-| Hover hint | Viewer-chrome hover outline, on the part under the pointer |
+| Hover hint | Viewer-chrome hover outline, on the object a click would select (the part, while picking one) and on a row's object while the pointer is over it in the Outliner or the timeline |
+| Click | Selects the object the rendered surface shows there, inside the selected object's box too: only a move past the drag threshold moves the selection. Something under `m.hit` wide on screen takes a click up to half that away. ⌘-click, double-click, or a click on the model whose part is selected picks the part |
 | Axis line | `m.gizmo_keyline × 2`, length `m.rotation_stem × 4`, from the pivot |
 | Axis colours | X `c.scope_red`, Y `c.scope_green`, Z `c.scope_blue`. Data, so conventional colours stand. Each axis also carries its letter at `t.minimum` beyond the tip, so colour isn't the only cue |
 | Move | Arrow tip `m.gizmo_handle` on each axis; plane squares `m.inset`, axis colour at `m.pasteboard_opacity` |
@@ -210,6 +211,13 @@ the well. Section titles are the inspector's. Field names are Title Case.
 
 Everything keyframeable uses `SceneField`: AX `Add keyframe for {label}` or `Remove keyframe
 for {label}`, at the same state as any inspector diamond.
+
+### Part
+
+Only while one part of a model is selected. The tree of parts is the
+[Outliner](../panels/outliner.md)'s. A heading row has the part's name, `Reset`
+once it was changed, its name and group (`pencil`), its eye and `Select Whole
+Model` (`xmark`); under it Position, Rotation and Scale.
 
 ### Model
 

@@ -1543,7 +1543,7 @@ globalThis.__compat = {
   },
   sync() {
     this.realm.task(() => {
-      this.realm.receive(runtime.engine("kernel.publication", {}));
+      this.realm.receive(runtime.engine("kernel.publication", {}), true);
       void this.projectFonts();
     });
   },

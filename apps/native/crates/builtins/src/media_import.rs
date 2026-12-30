@@ -336,7 +336,9 @@ pub struct ImportRequest {
     /// Layer ▸ Add 3D Layer ▸ Import 3D Model…: each imported model becomes
     /// a 3D layer once its asset lands.
     pub add_3d: bool,
-    /// Import Folder: chosen folders stay folders in the Project panel.
+    /// Import Folder: chosen folders stay folders in the Project panel, in
+    /// sync with the ones in Finder ([`crate::linked_folders`]). Folders
+    /// another app handed over as temporary files are copied instead.
     pub keep_folders: bool,
     /// How far the import has come, for the toolbar's task pill.
     pub progress: ImportProgress,
@@ -372,7 +374,7 @@ impl ImportProgress {
     pub fn read(&self) -> (usize, usize, String) {
         self.0.lock().map(|p| p.clone()).unwrap_or_default()
     }
-    fn set(&self, done: usize, total: usize, file: &str) {
+    pub(crate) fn set(&self, done: usize, total: usize, file: &str) {
         if let Ok(mut p) = self.0.lock() {
             *p = (done, total, file.to_owned());
         }
@@ -867,6 +869,9 @@ const ADMIT_ATTEMPTS: usize = 8;
 /// it out on this worker: 10 seconds, in steps.
 const EDIT_WAITS: usize = 100;
 const EDIT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+/// A panel's drag that took no step for this long was left open: it is kept as
+/// it stands and the import goes on.
+const EDIT_LEFT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Builtins {
     /// Blocks the caller for probing, copying and the actor's reply. Run it on
@@ -893,6 +898,15 @@ impl Builtins {
                 .map(|a| a.to_value())
                 .unwrap_or(Value::Null))
         };
+        if request.keep_folders
+            && request.received.is_none()
+            && request.replace.is_none()
+            && !request.paths.is_empty()
+            && request.paths.iter().all(|path| path.is_dir())
+        {
+            let into = request.folder.as_deref();
+            return self.link_folders(document, &request.paths, into, &request.progress, cancel);
+        }
         let originals = request.originals.clone();
         if let Some(replaced) = request.replace.clone() {
             let chosen = request.paths.first().cloned();
@@ -1448,6 +1462,14 @@ impl Builtins {
                         outcome.cancelled = true;
                         return Ok(outcome);
                     }
+                    // A panel's drag whose release never arrived would hold
+                    // every import back for good.
+                    let settle = pm_kernel::GestureCall::Settle { idle: EDIT_LEFT };
+                    let _ = self
+                        .broker
+                        .kernel
+                        .call(&project, Request::new(Caller::native(), settle))
+                        .wait();
                     if waits >= EDIT_WAITS {
                         return Err(EDIT_OPEN.into());
                     }
@@ -2739,6 +2761,28 @@ mod tests {
             runtime,
         };
         (fixture, session)
+    }
+    /// A panel's live edit that was never let go (its release went missing)
+    /// refused every import after ten seconds, for as long as the app ran.
+    #[test]
+    fn an_import_ends_a_drag_a_panel_left_open_and_comes_in() {
+        let f = fixture();
+        let kernel = f.actor.handle();
+        let panel = Caller::realm(7, 1, pm_kernel::Origin::Interface);
+        let begin = pm_kernel::GestureCall::Begin { label: "Tilt".into() };
+        let left = kernel.call("p", Request::new(panel, begin)).wait().unwrap().unwrap();
+        assert!(matches!(left.reply, Reply::Gesture(_)));
+        let request = ImportRequest {
+            paths: vec![write(&f.root, "Screen.png", PNG)],
+            ..Default::default()
+        };
+        let document = kernel.published("p").unwrap().snapshot.doc_id;
+        let outcome = f
+            .runtime
+            .import_media(document, &f.root, request, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(outcome.assets.len(), 1, "{}", outcome.summary());
+        f.actor.shutdown();
     }
     /// Projects opened in turn keep their own items: media imported into
     /// one, and the archive and library stores it fills, never show up in
@@ -4796,8 +4840,12 @@ mod tests {
     }
 }
 
-/// Probe a linked original without retaining or copying its bytes.
-pub fn probe(path: &Path) -> Result<serde_json::Value, String> {
+/// Probe a linked original without retaining or copying its bytes. Lengths
+/// are measured as an asset with `timing` reads the file.
+pub fn probe(
+    path: &Path,
+    timing: pm_media::clip::ClipTiming,
+) -> Result<serde_json::Value, String> {
     let (kind, _) = classify(path).ok_or("Unsupported media")?;
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     if kind == "model" {
@@ -4808,7 +4856,7 @@ pub fn probe(path: &Path) -> Result<serde_json::Value, String> {
             "native3dSourceFormat":extension(path),"size":size,"sourcePath":path,"persisted":true}),
         );
     }
-    let (record, _) = metadata(path, kind, size, Default::default())?;
+    let (record, _) = metadata(path, kind, size, timing)?;
     Ok(crate::data::wire(&record))
 }
 

@@ -1095,6 +1095,21 @@ fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), Comm
                     initialized = true;
                 }
             }
+            // Only the first interactive conversion of flat artwork. A disabled
+            // switch on an existing 3D layer retains its authored pose.
+            if cx.origin().is_human()
+                && matches!(layer_type.as_str(), "text" | "shape")
+                && layer.get("threeD").is_none()
+                && !layer.get("followPath").is_some_and(Value::is_truthy)
+                && !layer.get("parent").is_some_and(Value::is_truthy)
+                && !layer.get("group").is_some_and(Value::is_truthy)
+                && let Some(pose) = camera_facing_pose(cx, &loc, &transform, p.time)
+            {
+                for (key, value) in pose.channels() {
+                    set_channel_number(&mut transform, key, value);
+                }
+                initialized = true;
+            }
             if initialized {
                 cx.replace(at("p"), Value::Object(transform))?;
             }
@@ -1332,6 +1347,69 @@ fn is_studio_3d_layer(layer: &Value) -> bool {
         .and_then(|d| d.get("definition"))
         .and_then(Value::as_str)
         .is_some_and(|def| def.starts_with("powermove.3d."))
+}
+
+/// Lift the existing 2D artwork onto a plane through the shot's aim point.
+/// The camera basis cancels its rotation, and the span at that depth keeps
+/// every pixel in place. This is a one-time pose, never a camera constraint.
+fn camera_facing_pose(
+    cx: &Cx<'_>,
+    loc: &crate::model::LayerLoc,
+    transform: &Map,
+    time: f64,
+) -> Option<pm_eval::space3d::Pose3d> {
+    use pm_eval::space3d::{inverse3d, multiply, pixel_to_scene, translation};
+    for (key, default) in CHANNELS_3D.into_iter().chain(PLANAR_CHANNELS) {
+        if key == "opacity" {
+            continue;
+        }
+        let channel = transform.get(key)?;
+        if channel.get("expr").is_some_and(Value::is_truthy)
+            || channel
+                .get("kf")
+                .and_then(Value::as_array)
+                .is_some_and(|keys| !keys.is_empty())
+            || (CHANNELS_3D.iter().any(|(k, _)| *k == key)
+                && channel.get("v")?.as_f64()? != default)
+        {
+            return None;
+        }
+    }
+    let id = loc.comp_id.as_deref();
+    let comp = pm_eval::Comp::at_node(cx.root(), cx.comp_node(id).ok()?, id.unwrap_or(""), 0);
+    let layer = comp.layers().get(loc.index)?;
+    let mut eval = super::scene3d::scene_evaluator();
+    let mut scope = pm_eval::Scope::open(&mut eval, &comp);
+    let camera = scope.active_camera_3d(time).ok()??;
+    let (width, height) = comp_dimensions(cx, id);
+    let [forward, right, up] = camera.basis();
+    let [x, y, z] = camera.target;
+    let span = if camera.ortho {
+        camera.ortho_height
+    } else {
+        let [a, b, c] = camera.position;
+        let distance = (x - a).hypot(y - b).hypot(z - c);
+        2. * distance * (camera.fov.to_radians() / 2.).tan()
+    };
+    let unit = span / (height * camera.zoom);
+    if !unit.is_finite() || unit <= 0. {
+        return None;
+    }
+    let mut facing = translation(x, y, z);
+    for (column, axis) in [right, up.map(|v| -v), forward].iter().enumerate() {
+        for i in 0..3 {
+            facing[4 * column + i] = axis[i] * unit;
+        }
+    }
+    let centered = multiply(&facing, &translation(-width / 2., -height / 2., 0.));
+    let to_pixels = inverse3d(&pixel_to_scene(width, height))?;
+    let local = scope.local3d(layer, time).ok()?;
+    let world = multiply(&multiply(&to_pixels, &centered), &local);
+    let pose = scope.pose_values3d(layer, &world, time, None).ok()?;
+    pose.channels()
+        .iter()
+        .all(|(_, v)| v.is_finite())
+        .then_some(pose)
 }
 
 fn set_channel_number(transform: &mut Map, key: &str, value: f64) {

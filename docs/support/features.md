@@ -77,7 +77,7 @@ Panels, effects, transitions, themes and keymaps are extensions. Install more fr
 ## Your layout
 
 - Rearrange panels, open more from Window › Panel Library, and save layouts.
-- Keyboard shortcuts with presets for After Effects, Premiere Pro, Final Cut Pro and DaVinci Resolve. Change any of them in Settings › Shortcuts, and import or export them.
+- Customize keyboard shortcuts in Settings › Shortcuts. Check for conflicts, reset your changes, or import and export shortcut files.
 - Light, dark, or match your system.
 - Open projects in tabs or in separate windows.
 

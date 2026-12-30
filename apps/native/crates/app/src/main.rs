@@ -44,6 +44,7 @@ mod entry;
 mod effect_lab;
 mod error_log;
 mod export_coordinator;
+mod extension_exports;
 mod render_queue;
 mod render_request;
 mod expression_sheet;
@@ -72,16 +73,20 @@ mod generated_panel;
 mod comment_attach;
 mod comment_controls;
 mod comment_recording;
+mod comment_layer;
 mod comments;
 mod gizmo;
 mod gizmo_layer;
 #[cfg(all(test, target_os = "macos"))]
 mod gpui_memory_tests;
 mod infinite_drag;
+mod interface_library;
 mod interface_motion;
 mod interpret_sheet;
 mod interaction_work;
 mod keyframe_sheets;
+mod panel_slot;
+mod picture_slot;
 mod poster;
 mod version_extensions;
 mod versions;
@@ -168,6 +173,7 @@ mod raster_overrides;
 mod render_frames;
 mod recent_work;
 mod rows;
+mod run_loop_wake;
 mod session;
 mod speed_sheet;
 #[cfg(feature = "staging")]
@@ -876,6 +882,7 @@ fn main() -> Result<()> {
                     }
                 })
                 .detach();
+                pm_shell::fonts::install(cx);
                 playback::install(&entity, cx);
                 #[cfg(debug_assertions)]
                 memory_review::install(&entity, service.clone(), cx);

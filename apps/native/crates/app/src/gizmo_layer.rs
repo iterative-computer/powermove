@@ -455,6 +455,8 @@ pub enum Depicts {
     /// None in particular (a cleared outline): shown at once.
     Now,
     Revision(u64),
+    /// A projected 3D outline needs the same camera sample as the picture.
+    Frame(u64, i64),
     /// The revision the kernel gives this drag step, once it answers
     /// (`Lock::resolve`): the pointer's outline waits for it off the main
     /// thread.
@@ -510,6 +512,13 @@ struct Locked {
     lands: bool,
     /// The time whose picture waits for what the main thread draws with it.
     held: Option<i64>,
+    picture: Option<(pm_engine_service::Stamp, i64)>,
+    /// Keep the playhead outline while skimming so leaving the timeline
+    /// can restore it even though neither selection nor playhead changed.
+    projected: Option<Drawing>,
+    // Selection and predicted handles can change without a new frame.
+    projected_shown: bool,
+    shown_time: Option<(u64, i64)>,
     /// The revisions of the drawings shown, in order.
     #[cfg(test)]
     shown: Vec<Option<u64>>,
@@ -527,6 +536,10 @@ impl Locked {
     fn show(&mut self, revision: Option<u64>, d: &Drawing, via: &str) {
         #[cfg(test)]
         self.shown.push(revision);
+        self.shown_time = match d.depicts {
+            Depicts::Frame(revision, time) => Some((revision, time)),
+            _ => None,
+        };
         if crate::diag::enabled() {
             crate::diag::line(serde_json::json!({
                 "gizmo_box": revision, "via": via, "at": pm_engine_service::trace::now(),
@@ -542,6 +555,43 @@ impl Locked {
             _ => layer.clear(),
         }
     }
+    // Pictures and pose reads can skip different revisions during a drag.
+    // Keep the last available handles until a newer read is ready, but never
+    // put one camera sample's handles over another sample's picture.
+    fn picture(&mut self, stamp: pm_engine_service::Stamp, time: i64) {
+        self.picture = Some((stamp, time));
+        if self.shown_time.is_some_and(|(_, shown)| shown != time) {
+            self.shown_time = None;
+            self.projected_shown = false;
+            if let Some(layer) = self.layer.as_mut() {
+                layer.clear();
+            }
+        }
+        self.show_projected(false);
+    }
+
+    fn pending_projection(&self) -> Option<(u64, i64)> {
+        let Depicts::Frame(r, time) = self.projected.as_ref()?.depicts else {
+            return None;
+        };
+        (!self.projected_shown).then_some((r, time))
+    }
+
+    fn show_projected(&mut self, overdue: bool) {
+        let Some((r, time)) = self.pending_projection() else { return };
+        if let Some((stamp, t)) = self.picture {
+            if t != time || (!overdue && r > stamp.revision) {
+                return;
+            }
+        } else if !overdue {
+            return;
+        }
+        let drawing = self.projected.take().unwrap();
+        self.show(Some(r), &drawing, "frame");
+        self.projected = Some(drawing);
+        self.projected_shown = true;
+    }
+
     /// The newest waiting drawing whose revision is known and at most
     /// `revision` (any known one for `None`), now. A step not answered yet
     /// keeps waiting, and so does one of another time.
@@ -572,7 +622,17 @@ impl Lock {
     /// names none), else with that picture.
     pub fn draw(&self, d: Drawing) {
         let mut l = self.0.0.lock().unwrap();
+        l.projected = None;
         match d.depicts {
+            Depicts::Frame(r, time) => {
+                l.waiting.clear();
+                // Once a slow frame has timed out, keep drawing selection
+                // changes and predicted handles for it without another wait.
+                let already_visible = l.shown_time == Some((r, time));
+                l.projected = Some(d);
+                l.projected_shown = false;
+                l.show_projected(already_visible);
+            }
             Depicts::Now => {
                 l.waiting.clear();
                 l.show(None, &d, "now");
@@ -621,14 +681,19 @@ impl Lock {
             .retain(|w| w.revision.is_some() || w.step.is_none_or(|s| s > step));
     }
     /// Render thread, inside the transaction presenting a picture of
-    /// `revision` at `time`: the newest drawing of that revision or an
-    /// earlier one.
-    pub fn presented(&self, revision: u64, time: i64) {
+    /// `stamp` at `time`: the newest drawing of its revision or an earlier
+    /// one.
+    fn presents(&self, stamp: pm_engine_service::Stamp, time: i64) {
         let mut l = self.0.0.lock().unwrap();
         l.lands |= !same(l.on_screen, time);
         l.on_screen = time;
         l = self.0.1.wait_timeout_while(l, HELD_AT_MOST, |l| l.held.is_some_and(|held| same(held, time))).unwrap().0;
-        l.show_through(Some(revision), "present");
+        l.picture(stamp, time);
+        l.show_through(Some(stamp.revision), "present");
+    }
+    #[cfg(test)]
+    pub fn presented(&self, revision: u64, time: i64) {
+        self.presents(pm_engine_service::Stamp { generation: 1, doc_id: 1, revision, sequence: 1 }, time);
     }
     /// Main thread: the picture of `time` goes on screen with the frame that
     /// is drawn once it is ready ([`Self::pictures`]), when [`Self::let_go`]
@@ -664,7 +729,7 @@ impl Lock {
                         "gizmo_present": stamp.revision, "sequence": stamp.sequence,
                     }));
                 }
-                Lock(lock).presented(stamp.revision, time.get());
+                Lock(lock).presents(stamp, time.get());
             }
         })
     }
@@ -672,6 +737,9 @@ impl Lock {
     pub fn restart(&self) {
         let mut l = self.0.0.lock().unwrap();
         (l.finished, l.lands) = (None, false);
+        l.picture = None;
+        l.shown_time = None;
+        l.projected = None;
         l.show_through(None, "restart");
     }
     /// Whether the picture on screen is the one of the frame that starts at
@@ -681,7 +749,14 @@ impl Lock {
     }
     /// Since when the oldest drawing has waited.
     pub fn waiting_since(&self) -> Option<Instant> {
-        self.0.0.lock().unwrap().waiting.front().map(|w| w.drawing.since)
+        let l = self.0.0.lock().unwrap();
+        l.waiting.front().map(|w| w.drawing.since).or_else(|| {
+            let (_, time) = l.pending_projection()?;
+            if l.picture.is_some_and(|(_, t)| t != time) {
+                return None;
+            }
+            Some(l.projected.as_ref()?.since)
+        })
     }
     /// Main thread: every waiting drawing's picture is overdue (a failed
     /// frame, a hidden viewer): the newest of a known revision shows now; a
@@ -690,6 +765,7 @@ impl Lock {
         let mut l = self.0.0.lock().unwrap();
         l.lands = false;
         l.show_through(None, "overdue");
+        l.show_projected(true);
         l.waiting.clear();
     }
     #[cfg(test)]
@@ -1022,6 +1098,65 @@ mod tests {
         drop(lock);
         sync(stamp(3), time);
     }
+    #[test]
+    fn projected_boxes_wait_for_the_camera_sample_even_at_the_same_revision() {
+        use pm_protocol::common::Ticks;
+        let lock = Lock::default();
+        let sync = lock.sync();
+        let stamp = pm_engine_service::Stamp { generation: 1, doc_id: 1, revision: 7, sequence: 1 };
+        sync(stamp, Ticks::ZERO);
+        let frame = |time| Drawing { depicts: Depicts::Frame(7, time), ..outline(Some(7)) };
+        lock.draw(frame(0));
+        lock.draw(frame(10));
+        lock.draw(frame(20));
+        lock.retired(7, 0);
+        sync(stamp, Ticks::new(10).unwrap());
+        assert_eq!(lock.shown(), [Some(7)]);
+        assert_eq!(lock.0.0.lock().unwrap().shown_time, None);
+        sync(stamp, Ticks::new(20).unwrap());
+        assert_eq!(lock.shown(), [Some(7), Some(7)]);
+        assert_eq!(lock.0.0.lock().unwrap().shown_time, Some((7, 20)));
+        sync(stamp, Ticks::ZERO);
+        assert_eq!(lock.0.0.lock().unwrap().shown_time, None);
+        sync(stamp, Ticks::new(20).unwrap());
+        assert_eq!(lock.0.0.lock().unwrap().shown_time, Some((7, 20)));
+        assert_eq!(lock.shown().len(), 3);
+        // The next picture beats its pose read. A predicted Studio drag
+        // can still draw new positions using the previous read's revision.
+        sync(pm_engine_service::Stamp { revision: 8, ..stamp }, Ticks::new(20).unwrap());
+        assert_eq!(lock.0.0.lock().unwrap().shown_time, Some((7, 20)));
+        lock.draw(frame(20));
+        assert_eq!(lock.shown().len(), 4);
+        sync(stamp, Ticks::ZERO);
+        assert!(lock.waiting_since().is_none());
+        lock.flush();
+        assert_eq!(lock.0.0.lock().unwrap().shown_time, None);
+    }
+
+    #[test]
+    fn a_projected_box_waits_for_its_revision_or_the_overdue_timeout() {
+        use pm_protocol::common::Ticks;
+        let lock = Lock::default();
+        let sync = lock.sync();
+        let stamp = pm_engine_service::Stamp { generation: 1, doc_id: 1, revision: 4, sequence: 1 };
+        let frame = |r| Drawing { depicts: Depicts::Frame(r, 0), ..outline(Some(r)) };
+        sync(stamp, Ticks::ZERO);
+        lock.draw(frame(5));
+        assert!(lock.shown().is_empty());
+        sync(pm_engine_service::Stamp { revision: 6, ..stamp }, Ticks::ZERO);
+        assert_eq!(lock.shown(), [Some(5)]);
+        lock.draw(frame(7));
+        assert!(lock.waiting_since().is_some());
+        lock.flush();
+        assert_eq!(lock.shown(), [Some(5), Some(7)]);
+        assert!(lock.waiting_since().is_none());
+        // A new selection at the timed-out frame must replace the old box.
+        lock.draw(frame(7));
+        assert_eq!(lock.shown(), [Some(5), Some(7), Some(7)]);
+        sync(pm_engine_service::Stamp { revision: 7, ..stamp }, Ticks::ZERO);
+        assert_eq!(lock.shown().len(), 3);
+    }
+
     fn step(step: u64) -> Drawing {
         Drawing {
             depicts: Depicts::Step(step),

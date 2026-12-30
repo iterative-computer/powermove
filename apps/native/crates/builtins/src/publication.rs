@@ -330,6 +330,21 @@ fn layer_differs_only_in_properties(a: &Node, b: &Node) -> bool {
     true
 }
 
+/// The Outliner shows names, kinds, order, nesting, eyes, locks and parts:
+/// moving, animating or trimming a layer leaves it as it was.
+fn outliner_doc_unchanged(old_root: &Node, new_root: &Node, comp: Option<&str>) -> bool {
+    let (Some(old), Some(new)) =
+        (pm_kernel::model::comp_node(old_root, comp), pm_kernel::model::comp_node(new_root, comp))
+    else {
+        return false;
+    };
+    same_layer_array(old.get("layers"), new.get("layers"), |a, b| {
+        ["id", "type", "name", "group", "parent", "threeD", "on", "lock", "d"]
+            .into_iter()
+            .all(|field| same_node(a.get(field), b.get(field)))
+    })
+}
+
 fn assets_comp_unchanged(old_comp: &Node, new_comp: &Node) -> bool {
     if same_node(Some(old_comp), Some(new_comp)) {
         return true;
@@ -403,7 +418,7 @@ impl Inputs {
                 "frameFailed",
             ],
             "timeline" => &["playing"],
-            "layer-effects" | "color" | "assets" | "fxbrowser" | "easing" => &[],
+            "layer-effects" | "color" | "assets" | "fxbrowser" | "easing" | "outliner" => &[],
             _ => return None,
         };
         let published = backend.published()?;
@@ -444,7 +459,7 @@ impl Inputs {
             true
         } else {
             match panel {
-                "assets" => true,
+                "assets" | "outliner" => true,
                 "layer-effects" | "color" => {
                     Arc::ptr_eq(&self.state.registries, &current.state.registries)
                 }
@@ -504,6 +519,7 @@ impl Inputs {
             }
             "viewer" => viewer_doc_unchanged(old_root, new_root),
             "assets" => assets_doc_unchanged(old_root, new_root),
+            "outliner" => outliner_doc_unchanged(old_root, new_root, new.snapshot.open_comp().as_deref()),
             _ => false,
         }
     }
@@ -635,6 +651,7 @@ mod tests {
             "color",
             "viewer",
             "easing",
+            "outliner",
             "timeline",
             "inspector",
         ];
@@ -737,6 +754,9 @@ mod tests {
         assert!(!vw_n.unchanged(&snap("viewer"), "viewer", false));
         assert!(!le_n.unchanged(&snap("layer-effects"), "layer-effects", false));
         assert!(fx_n.unchanged(&snap("fxbrowser"), "fxbrowser", false));
+        let ou = snap("outliner");
+        apply_patch(&kernel, &["comps", "c1", "layers", "1", "name"], json!("Again"));
+        assert!(!ou.unchanged(&snap("outliner"), "outliner", false));
 
         // 5. Selected keyframes invalidate easing when their layer changes.
         kernel
@@ -837,7 +857,7 @@ mod tests {
 
     /// Every panel that may skip a publication, with the payload it would show.
     fn payloads(kernel: &pm_kernel::KernelHandle) -> Vec<(&'static str, Inputs, Value)> {
-        ["assets", "fxbrowser", "layer-effects", "color", "viewer", "easing"]
+        ["assets", "fxbrowser", "layer-effects", "color", "viewer", "easing", "outliner"]
             .into_iter()
             .map(|panel| {
                 let identity = pm_surface::host_api::Identity {
@@ -852,6 +872,7 @@ mod tests {
                     "fxbrowser" => b.target(),
                     "viewer" => b.viewer_snapshot(),
                     "easing" => b.easing_state(),
+                    "outliner" => b.outliner_state(),
                     _ => b.projection(),
                 };
                 let mut shown = shown.unwrap_or_else(|e| json!({ "error": e }));

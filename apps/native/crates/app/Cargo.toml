@@ -31,6 +31,7 @@ dev-cloud-origin = [
 pm-environment = { path = "../environment" }
 pm-fx-defs = { path = "../../../../engine/crates/pm-fx-defs" }
 pm-mcp = { path = "../mcp" }
+pm-exports = { path = "../exports" }
 pm-ext-history = { path = "../ext-history" }
 pm-project-history = { path = "../project-history" }
 pm-cloud-client = { path = "../cloud-client" }
@@ -59,6 +60,7 @@ foreign-types = "0.5"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-foundation = "0.3"
+objc2-core-foundation = "0.3"
 objc2-quartz-core = "0.3"
 objc2-core-graphics = "0.3"
 block2 = "0.6"
@@ -68,6 +70,7 @@ serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 blake3 = "1"
 tempfile = "3"
+gif = "0.14"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 sha2 = "0.10"
 base64 = "0.22"

@@ -501,3 +501,14 @@ fn a_named_topic_is_what_was_asked_and_whole() {
     let effects = topic(&registry, "effects").unwrap();
     assert!(effects.len() < 9_000 && effects.contains("vignette"), "{}", effects.len());
 }
+
+/// A whole-window interface goes in one script: at 64 KB a full editor's was
+/// refused after it had been written, and the agent wrote it a second time.
+#[test]
+fn one_script_holds_a_whole_interface() {
+    let page = json!({ "script": format!("return {:?}.length", "x".repeat(200 * 1024)) });
+    assert!(crate::session::script::validate_script_args(&page).is_ok());
+    let over = json!({ "script": "x".repeat(SOURCE_BYTES + 1) });
+    assert!(crate::session::script::validate_script_args(&over).is_err());
+    assert!(spec_for(&builtin())["description"].as_str().unwrap().contains("256 KB of source"));
+}

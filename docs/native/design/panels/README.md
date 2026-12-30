@@ -14,6 +14,7 @@ string or a behaviour.
 |---|---|---|
 | [timeline.md](timeline.md) | `timeline` | Timeline |
 | [inspector.md](inspector.md) | `inspector` | Properties |
+| [outliner.md](outliner.md) | `outliner` | Outliner |
 | [effect-controls.md](effect-controls.md) | `layer-effects` | Effect Controls |
 | [viewer-chrome.md](viewer-chrome.md) | `viewer` | Viewer (no visible title) |
 | [media-browser.md](media-browser.md) | `assets` | Project |

@@ -1,5 +1,6 @@
+import { CompositionTabs, type TabAction, type Tab } from "./tabs";
 import { showsFlyHint } from "./contract";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useState } from "preact/hooks";
 import {
   EmptyState,
   PopUpButton,
@@ -27,6 +28,8 @@ export interface ViewerActions {
    * is for worker/headless change delivery; native hosts must not echo a write. */
   drive: (element: string, argument?: Json) => void;
   open: () => void;
+  tabMenu?: (id: string, canClose: boolean, group: boolean) => Promise<string | null>;
+  tabSettings?: (id: string) => void;
   /** Runs one of the app's commands (`play`, `gotoStart`, `toggleLoop`…). */
   command: (name: string) => void;
 }
@@ -257,6 +260,61 @@ function RenderStatus({
  * neutral placeholders; metadata is inspection data, never a rendering recipe.
  * All output is provisional until Opus review. See README for exact section gates.
  */
+/** Keep open compositions stable as the active composition changes.
+ * Names and focused group ancestry always come from the viewer snapshot. */
+function OpenCompositions({ model, actions }: {
+  model: NonNullable<ViewerSnapshot["model"]>; actions: ViewerActions;
+}) {
+  const active = model.composition ?? "root";
+  const [opened, setOpened] = useState([active]);
+  const names = new Map(model.compositions?.map(c => [c.id, c.name]));
+  const ids = opened.filter(id => id === active || names.has(id));
+  if (!ids.includes(active)) ids.push(active);
+  // Reconcile once per navigation. A tab being closed must stay closed
+  // while the host is still publishing the next active composition.
+  useLayoutEffect(() => {
+    setOpened(previous => {
+      const next = previous.filter(id => id === active || names.has(id));
+      if (!next.includes(active)) next.push(active);
+      return next.length === previous.length && next.every((id, i) => id === previous[i]) ? previous : next;
+    });
+  }, [active]);
+  const groups = model.focusedGroups ?? [];
+  const tabs: Tab[] = ids.flatMap((id): Tab[] => [
+    { id, name: names.get(id) || (id === active ? model.name : "Composition"),
+      active: id === active && !groups.length, showClose: ids.length > 1 },
+    ...(id === active ? groups.map((g, i) => ({
+      id: "group:" + g.id, name: g.name, kind: "group" as const,
+      active: i === groups.length - 1, showClose: true,
+    })) : []),
+  ]);
+  const activate = (id: string) => {
+    if (id !== active) actions.drive("viewer.composition.open", id);
+    else if (groups.length) actions.drive("viewer.group.focus", null);
+  };
+  const send = async (intent: TabAction) => {
+    if (intent.type !== "tab" && intent.type !== "tabMenu" && intent.type !== "tabContext") return;
+    const id = intent.id;
+    const group = id.startsWith("group:");
+    const action = intent.type === "tabContext" ? await actions.tabMenu?.(id, ids.length > 1, group)
+      : intent.type === "tabMenu" ? intent.action : intent.close ? "close" : "open";
+    if (!action) return;
+    if (group) {
+      const index = groups.findIndex(g => "group:" + g.id === id);
+      if (index >= 0) actions.drive("viewer.group.focus", groups[index - (action === "close" ? 1 : 0)]?.id ?? null);
+    } else if (action === "new") actions.command("newComposition");
+    else if (action === "settings") actions.tabSettings?.(id);
+    else if (action === "open") activate(id);
+    else if (action === "closeOthers") { setOpened([id]); activate(id); }
+    else if (action === "close" && ids.length > 1) {
+      const remaining = ids.filter(other => other !== id);
+      if (active === id) activate(remaining[Math.min(ids.indexOf(id), remaining.length - 1)]!);
+      setOpened(remaining);
+    }
+  };
+  return <CompositionTabs tabs={tabs} send={send} />;
+}
+
 export function ViewerPanel({
   state,
   actions,
@@ -284,13 +342,14 @@ export function ViewerPanel({
   // 3D compositions add no toolbar (3d-studio.md §2): looking around is the
   // viewer's own gesture. While away from the shot the stage is the editor
   // view: the zoom slot names it, and one control, top-left, returns.
-  const hasPath = !source && !!(m.trail?.ids.length || m.focusedGroups?.length);
+  const showTabs = !!actions.tabMenu && !source && !transport;
+  const hasPath = !showTabs && !source && !!(m.trail?.ids.length || m.focusedGroups?.length);
   const free = !source && m.studio?.look === "free";
   const zoomValue = m.fit ? "fit" : m.shownZoom;
   // The native pop-up shows its selected row, so Fit names its zoom.
   const zoomOptions = [
     { v: "fit", label: m.fit ? zoomTitle(m) : "Fit" },
-    ...zoomPresets.map((v) => ({ v, label: `${percent(v)} %` })),
+    ...zoomPresets.map((v) => ({ v, label: `${percent(v)}%` })),
     ...[
       ["viewer.zoom.in", "Zoom In"],
       ["viewer.zoom.out", "Zoom Out"],
@@ -317,7 +376,7 @@ export function ViewerPanel({
   const channels = state.host.channels ?? "viewer.showRGB";
   const popups = (
     <>
-      <PopUpButton
+      {(!showTabs || channels !== "viewer.showRGB") && <PopUpButton
         id="viewer.channels"
         data-pm-variant="inline"
         binding="viewer.channels"
@@ -332,7 +391,7 @@ export function ViewerPanel({
         }}
       >
         {channelViews.find((c) => c.v === channels)?.label ?? "RGB"}
-      </PopUpButton>
+      </PopUpButton>}
       {free ? (
         <text
           id="viewer.zoom"
@@ -354,7 +413,7 @@ export function ViewerPanel({
           title="Zoom"
           value={zoomValue}
           display={zoomTitle(m)}
-          widthSample="Fit (100 %)"
+          widthSample="Fit (100%)"
           options={zoomOptions}
           style={popupStyle}
           onChange={(event) => {
@@ -520,8 +579,8 @@ export function ViewerPanel({
             ...row,
             height: token("metrics.header"),
             gap: token("metrics.gap"),
-            paddingLeft: token("metrics.inset"),
-            paddingRight: token("metrics.gap"),
+            paddingLeft: token("space.md"),
+            paddingRight: token("space.md"),
           }}
         >
           <div
@@ -535,6 +594,23 @@ export function ViewerPanel({
             }}
           >
             {dimension}
+            {showTabs && <OpenCompositions key={m.project} model={m} actions={actions} />}
+            {showTabs && m.selectedName ? (
+              <div id="viewer.selected" role="presentation" style={{ ...row, minWidth: 0, gap: token("metrics.gap"), overflow: "hidden" }}>
+                <text style={{ color: token("colors.secondary"), fontSize: token("typography.body"), flexShrink: 0 }}>›</text>
+                <text title={m.selectedName} style={{ color: token("colors.secondary"), fontSize: token("typography.body"),
+                  overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {m.selectedName}
+                </text>
+              </div>
+            ) : null}
+            {!showTabs && !dimension && !source && !transport && !hasPath && (
+              <Breadcrumb
+                id="viewer.crumb.root"
+                label={m.name || "Composition"}
+                separator={false}
+              />
+            )}
             {hasPath && (
               <div
                 id="viewer.path"

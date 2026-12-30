@@ -560,8 +560,9 @@ export class CompatRealm {
       workspace: publication.workspace ?? this.publication.workspace,
     };
   }
-  /** Host mailbox publication while local raw writes are still pending. */
-  receive(publication: PublicationDelta): void {
+  /** Host mailbox publication while local raw writes are still pending.
+   * `ownTask`: the running task does nothing but take it. */
+  receive(publication: PublicationDelta, ownTask = false): void {
     this.live();
     // A mailbox may overtake an acknowledgement lost in transport. Resolve that
     // immutable request before treating its acknowledged writes as new local intent.
@@ -610,7 +611,7 @@ export class CompatRealm {
         : this.publication.workspace,
     );
     for (const event of publication.events ?? [])
-      this.emit(event.name, event.value);
+      this.emit(event.name, event.value, ownTask);
     if (failed) throw failure;
   }
 
@@ -736,9 +737,17 @@ export class CompatRealm {
     on("overlay", () => events.emit("overlay", undefined));
   }
   /** Native publications name either a legacy topic or a stable kernel event. */
-  private emit(name: string, value: any): void {
-    if (name.includes(":")) this.kernel.events.emit(name, value);
-    this.busEmit(name, value, undefined);
+  private emit(name: string, value: any, ownTask = false): void {
+    const deliver = () => {
+      if (name.includes(":")) this.kernel.events.emit(name, value);
+      this.busEmit(name, value, undefined);
+    };
+    // What a listener writes in answer to a change joins that change's undo
+    // step (see `__work.changed` and the channel's `follows`).
+    const work = (globalThis as Data).__work;
+    if (name === "project:changed" && work?.changed)
+      work.changed(deliver, ownTask);
+    else deliver();
   }
   /** A native undo reached this realm's closure outside any realm call. */
   runExternal(next: NonNullable<Reply["continuation"]>): void {

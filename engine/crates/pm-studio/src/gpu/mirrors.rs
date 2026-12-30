@@ -68,6 +68,22 @@ impl Mirrors {
         }
     }
 
+    /// The mesh whose first triangle is `first` now has these instead.
+    pub fn replace_mesh(&mut self, first: u32, tris: &[GpuTri], positions: &[[f32; 4]]) {
+        if self.parts.len() > MAX_PARTS {
+            return;
+        }
+        let mut one = Self::default();
+        one.begin_triangles(&[RtGeometry { first_vertex: 0, vertex_count: 3 * tris.len() as u32 }]);
+        one.add_triangles(tris, positions);
+        for p in &mut one.parts {
+            p.first += first;
+        }
+        let from = self.parts.partition_point(|p| p.first < first);
+        let to = self.parts.partition_point(|p| p.first < first + tris.len() as u32);
+        self.parts.splice(from..to, one.parts);
+    }
+
     /// `placements` is empty for a scene in one piece.
     pub fn update(&mut self, materials: &[GpuMaterial], geometries: &[RtGeometry], placements: &[RtPlacement]) {
         self.seen.clear();

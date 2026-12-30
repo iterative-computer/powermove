@@ -2804,6 +2804,10 @@ impl Renderer {
         let opaque_native = self.can_trace_opaque_native();
         let q_int = match quality {
             _ if opaque_native && self.base.cam_pos[3] <= 0.0 && self.light_count >= 3 && self.base.opts[1] & 1 == 0 => 6,
+            // A glaze or lacquer shows faint, soft reflections that no guide
+            // holds. From an export's few rays the lighter filter draws them
+            // as streaks, other ones in every frame.
+            crate::oidn::Quality::Balanced if self.export_temporal && self.scene_caps & super::SPEC_CLEARCOAT != 0 => 6,
             crate::oidn::Quality::Fast => 4,
             crate::oidn::Quality::Balanced => 5,
             crate::oidn::Quality::High => 6,

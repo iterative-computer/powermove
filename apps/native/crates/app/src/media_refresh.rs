@@ -13,7 +13,9 @@ pub struct Inputs {
     media: MediaTable,
 }
 /// Asset members that select bytes. A rename or folder move changes neither.
-const STORAGE_FIELDS: [&str; 4] = ["originalVersion", "sourcePath", "path", "playbackProxy"];
+/// A linked file saved again keeps its path and changes `sourceFile`.
+const STORAGE_FIELDS: [&str; 5] =
+    ["originalVersion", "sourcePath", "path", "playbackProxy", "sourceFile"];
 impl Inputs {
     pub fn published(p: &Published) -> Self {
         Self {

@@ -12,6 +12,7 @@ use pm_kernel::{
 };
 use pm_mcp::{Error, Result, SurfaceHook};
 use pm_panel_timeline::GraphDisplay;
+use pm_shell::interface_mod::ShelvedInterface;
 use pm_shell::{
     control_plane::UiSnapshot,
     layout,
@@ -540,6 +541,57 @@ async fn settle(call: &Call, target: &Target, cx: &mut AsyncApp) -> Result<()> {
     .await?;
     call.live()
 }
+/// Before a capture: a window behind others stands still on the window server,
+/// so its picture would be an old one. It draws while the result is held.
+/// `None` when the window can be seen, which costs nothing.
+async fn drawn(
+    call: &Call,
+    target: &Target,
+    cx: &mut AsyncApp,
+) -> Result<Option<gpui_macos::DrawUnseen>> {
+    let unseen = target.with(cx, |_, _, window, _| {
+        Ok(pm_shell::appkit::ns_window(window).and_then(|w| gpui_macos::draw_unseen(&w)))
+    })?;
+    if unseen.is_some() {
+        // Panels behind their placeholders until now show themselves first.
+        until(call, target, cx, Duration::from_secs(3), |c, editor, cx| {
+            let editor = editor.read(cx);
+            c.read(cx).home
+                || c.read(cx).builtins.ready.iter().all(|id| {
+                    editor.panel_rect(id).is_none() || c.read(cx).builtins.views.contains_key(id)
+                })
+        })
+        .await?;
+        settle(call, target, cx).await?;
+        cx.background_executor().timer(PRESENTED).await;
+        call.live()?;
+    }
+    Ok(unseen)
+}
+/// Long enough for a covered window's frames to reach the window server.
+const PRESENTED: Duration = Duration::from_millis(250);
+/// Whether an extension draws this panel: its handlers ask the host and draw
+/// again when the answers come, so one publication is not yet the result.
+fn authored(target: &Target, panel: &str, cx: &mut AsyncApp) -> bool {
+    target
+        .with(cx, |c, _, _, cx| {
+            let c = c.read(cx);
+            Ok(pm_builtins::builtin_panel(panel).is_none() || c.extensions.forks.values().any(|(built_in, _)| built_in == panel))
+        })
+        .unwrap_or(false)
+}
+/// Waits until the panel has stopped drawing for a moment, so the state an
+/// agent gets back from its click is the one the click leads to.
+async fn quiet(call: &Call, target: &Target, panel: &str, cx: &mut AsyncApp) -> Result<()> {
+    let deadline = Instant::now() + SETTLE;
+    while Instant::now() < deadline {
+        let last = target.settled(cx, |c, _, _, cx| Ok(shown(c, panel, cx)))?;
+        if !until(call, target, cx, ACTION, |c, _, cx| shown(c, panel, cx) != last).await? {
+            break;
+        }
+    }
+    settle(call, target, cx).await
+}
 /// How long a publication may take to compile before a read goes ahead.
 const SETTLE: Duration = Duration::from_secs(1);
 /// How long an action may take to publish its result before a read goes
@@ -614,7 +666,7 @@ async fn handle(
         "list_commands" => target.with(cx, |c, _, _, cx| {
             let c = c.read(cx);
             Ok(crate::agent_commands::list(
-                &c.unavailable_commands(),
+                &c.unavailable_commands(cx),
                 &c.checked_commands(cx),
                 args["query"].as_str().unwrap_or_default(),
             ))
@@ -627,9 +679,9 @@ async fn handle(
                 // through the shell, not a second implementation of the switch.
                 let test_toggle = cfg!(debug_assertions)
                     && std::env::var_os("PM_TEST_INTERFACE_MOD").is_some()
-                    && command == "modToggle";
+                    && matches!(command.as_str(), "modToggle" | "modScope");
                 if !test_toggle {
-                    crate::agent_commands::check(&command, &c.read(cx).unavailable_commands())
+                    crate::agent_commands::check(&command, &c.read(cx).unavailable_commands(cx))
                         .map_err(Error::invalid)?;
                 }
                 if command == crate::extensions::SET_ENABLED
@@ -639,7 +691,7 @@ async fn handle(
                     })
                     || matches!(command.as_str(), "look.choose" | "look.reset")
                 {
-                    c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
+                    c.update(cx, |ctrl, cx| begin_agent_interface(ctrl, cx));
                 }
                 let revision = c.read(cx).published.as_ref().map(|p| p.revision());
                 // As its menu row or palette row runs it: through the shell.
@@ -769,7 +821,8 @@ async fn handle(
                         } else { e.release_agent_panel(&id); cx.notify(); }
                     });
                     c.update(cx, |v, cx| {
-                        v.forget_agent_build(&id); cx.notify();
+                        if event == "ready" { v.forget_agent_build(&id) } else { v.close_unfinished_build(&id, cx) }
+                        cx.notify();
                     });
                     Ok(())
                 })?;
@@ -785,7 +838,7 @@ async fn handle(
                 } else {
                     "Saved as a new studio and shown in this window: its extensions are on while it is active. Choosing another layout in Window ▸ Layout turns off the ones it turned on."
                 };
-                c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
+                c.update(cx, |ctrl, cx| begin_agent_interface(ctrl, cx));
                 let (id, name) = editor
                     .update(cx, |e, cx| e.save_agent_layout(&name, docks, studio, cx))
                     .map_err(|e| Error::invalid(e.to_string()))?;
@@ -884,6 +937,14 @@ async fn handle(
                 if !registered(editor, &panel, cx) {
                     return Err(Error::invalid("Unknown panel ID."));
                 }
+                if let Some(owner) = editor.read(cx).window_panel(cx).filter(|owner| *owner != panel) {
+                    if editor.read(cx).panel_rect(&panel).is_some() {
+                        return Ok(());
+                    }
+                    return Err(Error::invalid(format!(
+                        "The {owner} interface has the whole window, so no docked panel can be seen. Read and act on {owner}, or give the window back with pm.chrome.window.set({{ panel: null }})."
+                    )));
+                }
                 gpui_macos::feel::note_now("panel");
                 c.read(cx)
                     .host
@@ -937,6 +998,9 @@ async fn handle(
             })
             .await?;
             settle(call, &target, cx).await?;
+            if authored(&target, &panel, cx) {
+                quiet(call, &target, &panel, cx).await?;
+            }
             let mut out = target.settled(cx, |c, editor, _, cx| {
                 if stamp(c, editor, &panel, cx) != before {
                     return Ok(json!({"panelId":panel,"actionSent":true,"panelChanged":true,
@@ -949,6 +1013,7 @@ async fn handle(
         }
         "capture_panel" if matches!(panel.as_str(), "window" | "toolbar") => {
             settle(call, &target, cx).await?;
+            let _drawing = drawn(call, &target, cx).await?;
             let shot = target.with(cx, |c, _, window, cx| {
                 capturable(call, c, cx)?;
                 let ns = pm_shell::appkit::ns_window(window)
@@ -970,6 +1035,7 @@ async fn handle(
                 .await
         }
         "capture_panel" => {
+            let _drawing = drawn(call, &target, cx).await?;
             let lower = panel.trim().to_ascii_lowercase();
             if matches!(
                 lower.as_str(),
@@ -2786,7 +2852,7 @@ async fn handle_control(
                 || patch.get("layerColumn").or_else(|| patch.get("layer_column")).is_some();
             if tracks_columns {
                 let _ = target.with(cx, |c, _, _, cx| {
-                    c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
+                    c.update(cx, |ctrl, cx| begin_agent_interface(ctrl, cx));
                     Ok(())
                 });
             }
@@ -2867,6 +2933,14 @@ async fn handle_capture_ui_snapshot(
     }))
 }
 
+/// Those of `ids` that are open in the window now.
+fn panels_shown(editor: &Editor, ids: &[String]) -> Vec<String> {
+    ids.iter()
+        .filter(|id| editor.layout.find(id).is_some())
+        .cloned()
+        .collect()
+}
+
 async fn handle_restore_ui_snapshot(
     call: &Call,
     snapshot: &Value,
@@ -2879,8 +2953,23 @@ async fn handle_restore_ui_snapshot(
         Ok(s) => s,
         Err(e) => return Some(Err(Error::invalid(format!("Invalid UI snapshot: {e}")))),
     };
+    // Panels of extensions the failed script published: those stay installed,
+    // so one that was already on screen stays there too.
+    let keep: Vec<String> = snapshot["keepPanels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
     let res = target.with(cx, |c, editor, _, cx| {
-        restore_live_snapshot(windows, c, editor, &parsed, cx)
+        let shown = panels_shown(editor.read(cx), &keep);
+        restore_live_snapshot(windows, c, editor, &parsed, cx)?;
+        editor.update(cx, |e, cx| {
+            for id in shown {
+                e.run_shell_command(&format!("panel:restore:{id}"), cx);
+            }
+        });
+        Ok(())
     });
     if res.is_ok() {
         let _ = settle(call, &target, cx).await;
@@ -2938,6 +3027,14 @@ async fn handle_extension_ready_health(
         true
     })
     .await;
+    // The new code's first drawing, not the last of what it replaced.
+    let drawn = target.with(cx, |c, _, _, cx| {
+        let forks = &c.read(cx).extensions.forks;
+        Ok(ids.iter().map(|id| forks.get(id).map_or_else(|| id.clone(), |(panel, _)| panel.clone())).collect::<Vec<_>>())
+    });
+    for panel in drawn.unwrap_or_default() {
+        let _ = quiet(call, &target, &panel, cx).await;
+    }
     Some(target.with(cx, |c, _, _, cx| {
         let c = c.read(cx);
         let errors: Vec<Value> = c
@@ -3118,8 +3215,7 @@ fn live_interface_tree(
         facts.toolbar_bounds = host.interface_toolbar_bounds();
     }
     facts.dock_bounds = e.interface_dock_bounds().into_iter().map(|(id, rect)|(id,json!(rect))).collect();
-    let ws_chrome = read_kernel_workspace(ctrl)
-        .and_then(|w| w.get("chrome").and_then(|c| c.get("timeline")).cloned())
+    let ws_chrome = shown_workspace_timeline(ctrl, plane.chrome.timeline.is_empty())
         .or_else(|| windows.borrow().extra_ui.get(&c.entity_id()).and_then(|e|e.timeline_chrome.clone()))
         .unwrap_or(Value::Null);
     facts.timeline = Some(timeline_chrome_response(&ws_chrome, &plane.chrome.timeline));
@@ -3227,14 +3323,34 @@ fn dispatch_control_sync(
     args: &Value,
     cx: &mut App,
 ) -> Result<Value> {
+    match op {
+        "interfaceMod.list" => return Ok(saved_interfaces(c, cx)),
+        "interfaceMod.use" => {
+            use_saved_interface(c, editor, args, cx)?;
+            return Ok(saved_interfaces(c, cx));
+        }
+        _ => {}
+    }
     let tracks_mod = is_interface_mutation(op) || op == "interfaceMod.begin";
     let fresh = tracks_mod && editor.read(cx).interface_baseline.is_none();
     if tracks_mod {
-        c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
+        c.update(cx, |ctrl, cx| begin_agent_interface(ctrl, cx));
     }
     let result = match op {
         "interfaceMod.begin" => Ok(json!({"fresh": fresh})),
         "interfaceMod.refresh" => Ok(Value::Null),
+        // What Settings > Mods & Extensions calls the open project's interface.
+        "chrome.name.set" => match args["name"].as_str().map(str::trim) {
+            Some(name) if (1..=60).contains(&name.chars().count()) => {
+                editor.update(cx, |e, cx| {
+                    e.interface_title = Some(name.to_owned());
+                    e.persist_interface_mod();
+                    cx.notify();
+                });
+                Ok(json!({"name": name}))
+            }
+            _ => Err(Error::invalid("Name the interface in 1 to 60 characters: pm.chrome.name.set(\"After Effects\")")),
+        },
         _ => dispatch_control_sync_inner(windows, c, editor, op, args, cx),
     };
     if fresh && result.is_err() {
@@ -3271,8 +3387,7 @@ fn dispatch_plane_control(
         let ws_chrome = c
             .and_then(|c| {
                 let ctrl = c.read(cx);
-                read_kernel_workspace(ctrl)
-                    .and_then(|w| w.get("chrome").and_then(|c| c.get("timeline")).cloned())
+                shown_workspace_timeline(ctrl, editor.read(cx).chrome.timeline.is_empty())
                     .or_else(|| {
                         windows
                             .borrow()
@@ -3303,7 +3418,7 @@ fn dispatch_plane_control(
         {
             let chrome = plane.chrome.timeline.to_camel_json();
             if c.read(cx).session.is_some() {
-                c.update(cx, |ctrl, cx| write_kernel_timeline_chrome(ctrl, &chrome, cx))?;
+                c.update(cx, |ctrl, cx| write_kernel_timeline_chrome(ctrl, &chrome, cx))?.detach();
                 if let Ok(ws_model) = json_to_model(&json!({ "chrome": { "timeline": chrome } })) {
                     let tokens = editor.read(cx).tokens.clone();
                     let next_tokens = crate::builtins::timeline_chrome(tokens, &ws_model);
@@ -3519,15 +3634,26 @@ fn read_kernel_workspace(c: &Controller) -> Option<Value> {
     Some(model_to_json(&published.workspace))
 }
 
+/// The timeline chrome the project's workspace holds, as the timeline shows
+/// it: what an interface left there waits while that interface is off
+/// (`pm_builtins::Builtins::show_interface_timeline`).
+fn shown_workspace_timeline(c: &Controller, interface_off: bool) -> Option<Value> {
+    let workspace = read_kernel_workspace(c)?;
+    if interface_off && !workspace["interfaceMod"].is_null() {
+        return None;
+    }
+    workspace.get("chrome")?.get("timeline").cloned()
+}
+
 fn write_kernel_workspace_record(
     c: &Controller, record: &Value, cx: &mut Context<Controller>,
-) -> Result<()> {
-    let Some(project) = c.session.as_ref().map(|s| s.project.clone()) else { return Ok(()); };
+) -> Result<Task<()>> {
+    let Some(project) = c.session.as_ref().map(|s| s.project.clone()) else { return Ok(Task::ready(())); };
     let kernel = c.kernel.clone();
     let next = json_to_model(record)?;
     let marker = c.shell.as_ref().and_then(WeakEntity::upgrade)
         .map(|e| e.read(cx).interface_baseline.clone());
-    cx.spawn(async move |this, cx| {
+    Ok(cx.spawn(async move |this, cx| {
         for _ in 0..8 {
             let Some(Ok(ack)) = kernel.call(&project, Request::new(Caller::native(),
                 pm_kernel::WorkspaceCall::Get)).await else { return; };
@@ -3545,17 +3671,17 @@ fn write_kernel_workspace_record(
                 pm_kernel::WorkspaceCall::Replace { expected, next: next.clone() })).await else { return; };
             if matches!(ack.reply, pm_kernel::Reply::Workspace(now) if now == next) { return; }
         }
-    }).detach();
-    Ok(())
+    }))
 }
 
+/// The write as a task: detach it, or wait for it.
 pub(crate) fn write_kernel_timeline_chrome(
     c: &Controller,
     next_timeline: &Value,
     cx: &mut Context<Controller>,
-) -> Result<()> {
+) -> Result<Task<()>> {
     let Some(project) = c.session.as_ref().map(|s| s.project.clone()) else {
-        return Ok(());
+        return Ok(Task::ready(()));
     };
     let kernel = c.kernel.clone();
     let next_timeline = next_timeline.clone();
@@ -3563,7 +3689,7 @@ pub(crate) fn write_kernel_timeline_chrome(
     if !next_timeline.is_null() {
         let _ = json_to_model(&next_timeline)?;
     }
-    cx.spawn(async move |this, cx| {
+    Ok(cx.spawn(async move |this, cx| {
         for _ in 0..8 {
             let Some(ack) = kernel
                 .call(
@@ -3626,9 +3752,7 @@ pub(crate) fn write_kernel_timeline_chrome(
                 return;
             }
         }
-    })
-    .detach();
-    Ok(())
+    }))
 }
 
 fn timeline_chrome_response(chrome: &Value, persisted: &pm_shell::control_plane::TimelineChromeOverride) -> Value {
@@ -4618,7 +4742,7 @@ struct LiveUiSnapshot {
 /// project editing state (playhead, selection, viewer, tool, timeline scroll).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
-struct InterfaceAppState {
+pub(crate) struct InterfaceAppState {
     panel_replacements: BTreeMap<String, String>,
     keymap_setting: Option<Value>,
     timeline_chrome: Option<Value>,
@@ -4714,7 +4838,7 @@ fn legacy_interface_extension(ctrl: &Controller, id: &str, live_owner: bool) -> 
     // A creative effect with a settings panel or a command is not a legacy
     // interface mod. Require actual chrome/looks, not generic panel metadata.
     let chrome = |m: &Value| m["contributes"].as_array().is_some_and(|kinds| kinds.iter().any(|kind|
-        matches!(kind.as_str(), Some("themes" | "looks" | "toolbar" | "status" | "statusBar" |
+        matches!(kind.as_str(), Some("window" | "themes" | "looks" | "toolbar" | "status" | "statusBar" |
             "menus" | "palette" | "keybindings" | "panelHeaders" | "timelineChrome"))));
     if !live_owner && !record.as_ref().is_some_and(chrome) && !manifest.as_ref().is_some_and(chrome) {
         return false;
@@ -4730,14 +4854,23 @@ fn legacy_interface_extension(ctrl: &Controller, id: &str, live_owner: bool) -> 
 }
 
 fn capture_interface_app(ctrl: &Controller, cx: &mut Context<Controller>) -> InterfaceAppState {
+    if let Some(settling) = &ctrl.interface_settling {
+        return (**settling).clone();
+    }
     let state = ctrl.kernel.state();
     let setting = |key: &str| state.settings.get(key).map(model_to_json);
     let enabled_extensions: std::collections::BTreeSet<_> = state.extensions.iter()
         .filter(|(_, entry)| entry.enabled && entry.installed)
         .map(|(id, _)| id.clone()).collect();
     let live_owners = live_interface_owners(ctrl);
+    // One that waits in Settings to be chosen is no part of what shows now.
+    let window = ctrl.shell.as_ref().and_then(WeakEntity::upgrade)
+        .and_then(|editor| editor.read(cx).chrome.window.as_ref().map(|window| window.panel.clone()));
+    let unused: std::collections::BTreeSet<String> = ctrl.window_extensions().into_keys()
+        .filter(|id| window.as_ref() != Some(id)).collect();
     let interface_extensions: std::collections::BTreeSet<String> = enabled_extensions.iter()
         .filter(|id| interface_extension(ctrl, id) || live_owners.contains(*id))
+        .filter(|id| !unused.contains(*id))
         .cloned().collect();
     let extra = ctrl.bridge_windows.as_ref().and_then(|windows|
         windows.borrow().extra_ui.get(&cx.entity_id()).cloned()
@@ -4789,7 +4922,9 @@ impl InterfaceAppState {
     fn changes_since(&self, before: &Self) -> Vec<String> {
         let mut parts = Vec::new();
         if self.panel_replacements != before.panel_replacements { parts.push("panels".into()); }
-        if self.active_look != before.active_look { parts.push("looks".into()); }
+        // Never chosen and chosen as it is are the same look.
+        let look = |app: &Self| app.active_look.clone().filter(|look| !look.is_null() && look != "default");
+        if look(self) != look(before) { parts.push("looks".into()); }
         if !self.added_interfaces(before).is_empty() { parts.push("extensions / forks".into()); }
         if self.columns != before.columns { parts.push("timeline columns".into()); }
         if self.timeline_chrome != before.timeline_chrome
@@ -4806,10 +4941,7 @@ impl InterfaceAppState {
 /// Compare the record fields that affect the workspace independently of
 /// transient publication metadata and of timeline chrome (reported separately).
 fn workspace_appearance(record: &Option<Value>) -> Value {
-    record.as_ref().map(|r| json!({
-        "id": r["id"], "layout": pm_shell::workspace::layout(r), "density": r["density"],
-        "interfaceMod": r["interfaceMod"],
-    })).unwrap_or_default()
+    record.as_ref().map(pm_shell::interface_mod::page_looks).unwrap_or_default()
 }
 
 fn legacy_stock_state(
@@ -4924,6 +5056,812 @@ pub(crate) fn begin_interface_mod(ctrl: &mut Controller, cx: &mut Context<Contro
     });
 }
 
+/// An agent is about to change the interface: the change belongs to the open
+/// project. One used in every project stays as it is for the others, and
+/// this project goes on with its own copy.
+pub(crate) fn begin_agent_interface(ctrl: &mut Controller, cx: &mut Context<Controller>) {
+    let Some(editor) = ctrl.shell.as_ref().and_then(WeakEntity::upgrade) else { return; };
+    let (project, owner) = {
+        let e = editor.read(cx);
+        (e.open_project.clone(), e.interface_project.clone())
+    };
+    if project.is_some() && project != owner {
+        shelve_interface(ctrl, &editor, cx);
+        editor.update(cx, |e, _| {
+            e.interface_project = project;
+            // From here on it is this project's, not the one it came from.
+            e.interface_origin = None;
+        });
+    }
+    if editor.read(cx).interface_baseline.is_none() {
+        // A new one begins: the one switched off here keeps its place in
+        // Settings, and nothing of it is this one's.
+        let off = editor.read(cx).suspended_mods.get("mod.studio").filter(|saved| saved.get("state").is_some()).cloned();
+        if let (Some(saved), Some(shelf)) = (off, editor.read(cx).interface_shelf())
+            && keep_spare(&shelf, None, &ShelvedInterface { on: false, saved }).is_ok()
+        {
+            editor.update(cx, |e, _| e.suspended_mods.remove("mod.studio"));
+        }
+        editor.update(cx, |e, _| {
+            e.interface_title = None;
+            e.interface_origin = None;
+            e.interface_picture = None;
+        });
+    } else if editor.read(cx).interface_origin.is_some() {
+        editor.update(cx, |e, _| e.interface_origin = None);
+    }
+    begin_interface_mod(ctrl, cx);
+}
+
+/// Whether `other` brings back everything `kept` would, under its name: when
+/// in doubt it does not, as one version too many can be deleted and a lost one
+/// cannot be brought back.
+fn stands_for(other: &Value, kept: &Value) -> bool {
+    let restores = |saved: &Value| {
+        let mut state = saved["state"].clone();
+        // What the app had installed or thrown away then is not the interface's.
+        if let Some(app) = state["app"].as_object_mut() {
+            app.remove("enabled_extensions");
+            app.remove("registered_extension_panels");
+        }
+        if let Some(plane) = state["plane"].as_object_mut() {
+            plane.remove("workspace_trash");
+        }
+        (state, saved["extensions"].clone())
+    };
+    (kept["title"].is_null() || kept["title"] == other["title"]) && restores(other) == restores(kept)
+}
+
+/// Puts an interface its project has no place for any more among the spares,
+/// unless the same one still stands somewhere else than `place`.
+fn keep_spare(
+    shelf: &pm_shell::interface_mod::InterfaceShelf, place: Option<&str>, kept: &ShelvedInterface,
+) -> std::io::Result<()> {
+    let known = shelf.all().iter().any(|(at, other)| Some(at.as_str()) != place && stands_for(&other.saved, &kept.saved));
+    if known {
+        return Ok(());
+    }
+    let mut kept = ShelvedInterface { on: false, saved: kept.saved.clone() };
+    if let Some(saved) = kept.saved.as_object_mut() {
+        saved.remove("origin");
+    }
+    shelf.spare(&kept).map(|_| ())
+}
+
+impl Controller {
+    /// What an interface is called in Settings: the name it was given, else
+    /// what made it (the panel that has the window, the editor it copies),
+    /// else its project.
+    fn interface_called(&self, title: &Value, window: &Value, extensions: &Value, project: Option<&str>) -> String {
+        if let Some(title) = title.as_str().map(str::trim).filter(|title| !title.is_empty()) {
+            return title.to_owned();
+        }
+        let state = self.kernel.state();
+        let name = |id: &str| state.extensions.get(id).and_then(pm_builtins::extension_name);
+        if let Some(name) = window.as_str().and_then(name) {
+            // The panel is the window; the interface is what it shows.
+            return name.strip_suffix(" Window").map(str::to_owned).unwrap_or(name);
+        }
+        let names: Vec<String> = extensions.as_array().into_iter().flatten()
+            .filter_map(|id| name(id.as_str()?)).collect();
+        pm_shell::keymap::PRESETS.iter().map(|(_, editor)| *editor)
+            .find(|editor| names.iter().any(|name| name.contains(editor)))
+            .map(str::to_owned)
+            .or_else(|| project.map(|project| format!("{project} interface")))
+            .unwrap_or_else(|| "Interface changes".into())
+    }
+
+    /// The projects Home knows, by id.
+    fn project_names(&self) -> HashMap<String, String> {
+        std::fs::read(self.profile.join("store/projects.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
+            .into_iter().flatten()
+            .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row["name"].as_str()?.to_owned())))
+            .collect()
+    }
+
+    /// Settings' list of interfaces, a card each (`interface_library`): the
+    /// window's own by its name and every other one the person has, each with
+    /// the project it was made in.
+    pub(crate) fn listed_interfaces(&mut self, mut fact: Value) -> Value {
+        use pm_shell::interface_mod::{InterfaceShelf, place};
+        if !fact.is_object() {
+            return fact;
+        }
+        let changes = InterfaceShelf::changes();
+        if self.builtins.shelved_interfaces.0 != changes {
+            let shelf = InterfaceShelf::beside(&self.profile.join("session.json"));
+            let shelved = shelf.all();
+            let projects = if shelved.is_empty() { HashMap::new() } else { self.project_names() };
+            let rows = shelved.into_iter().map(|(at, ShelvedInterface { saved, on })| {
+                let project = place::project(&at).and_then(|id| projects.get(&id).cloned())
+                    .or_else(|| saved["madeIn"].as_str().map(str::to_owned));
+                let made = match &project {
+                    _ if at == place::EVERYWHERE => "Used in all projects".to_owned(),
+                    Some(project) => format!("Made in {project}"),
+                    None => saved["subtitle"].as_str().unwrap_or_default().to_owned(),
+                };
+                let name = self.interface_called(
+                    &saved["title"], &saved["state"]["plane"]["chrome"]["window"]["panel"],
+                    &saved["extensions"], project.as_deref(),
+                );
+                let since = shelf.since(&at).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                json!({
+                    "id": format!("{SHELVED}{at}"), "name": name, "subtitle": made, "kind": "chrome",
+                    "enabled": false, "place": at, "origin": saved["origin"], "project": project,
+                    "picture": saved["picture"], "since": since.map(|t| t.as_secs()), "used": on,
+                    "window": saved["state"]["plane"]["chrome"]["window"]["panel"],
+                    "unnamed": project.is_some_and(|project| name == format!("{project} interface")),
+                })
+            }).collect();
+            self.builtins.shelved_interfaces = (changes, rows);
+        }
+        let project = self.published.is_some().then(|| self.project_name());
+        let mut seen = std::collections::BTreeSet::new();
+        let own = self.shell_place();
+        // Made in this project, and every other one has a copy.
+        let copied = own.is_some() && self.builtins.shelved_interfaces.1.iter()
+            .any(|row| row["place"] == place::EVERYWHERE && row["origin"].as_str() == own.as_deref());
+        let mut named = None;
+        if let Some(card) = pm_shell::interface_mod::own_card(&mut fact) {
+            let drawn: std::collections::BTreeSet<&str> = card["extensions"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str)
+                .chain(self.extensions.panel_replacements.values().map(String::as_str)).collect();
+            let name = self.interface_called(&card["title"], &card["window"], &json!(drawn), project.as_deref());
+            seen.extend([&card["origin"], &card["place"]].into_iter().filter_map(Value::as_str).map(str::to_owned));
+            if copied && card["enabled"] == true {
+                card["everywhere"] = json!(true);
+            }
+            let everywhere = card["everywhere"] == true;
+            let shown = if everywhere { "In all projects" } else { "In this project" };
+            let what = card["subtitle"].as_str().unwrap_or_default().replace("extensions / forks", "panels").to_lowercase();
+            card["subtitle"] = json!(match (card["enabled"] == true, what.is_empty()) {
+                (true, false) => format!("{shown}: {what}"),
+                (true, true) => shown.to_owned(),
+                _ if everywhere => "Off".to_owned(),
+                _ => "Off in this project".to_owned(),
+            });
+            card["unnamed"] = json!(project.as_ref().is_some_and(|project| name == format!("{project} interface")));
+            card["project"] = match card["origin"].as_str() {
+                Some(origin) => self.builtins.shelved_interfaces.1.iter()
+                    .find(|row| row["place"] == origin).map(|row| row["project"].clone()).unwrap_or_default(),
+                None if own.is_some() && card["place"].as_str() == own.as_deref() => json!(project),
+                None => Value::Null,
+            };
+            named = (card["enabled"] == true).then(|| name.clone());
+            card["name"] = json!(name);
+        }
+        if let Some(name) = named {
+            fact["activeName"] = json!(name);
+        }
+        let mut rows = Vec::new();
+        for row in &self.builtins.shelved_interfaces.1 {
+            let at = row["place"].as_str().unwrap_or_default();
+            // The window's own, one it is a copy of, or a copy of one listed.
+            if own.as_deref() == Some(at) || seen.contains(at) {
+                continue;
+            }
+            if let Some(origin) = row["origin"].as_str()
+                && (seen.contains(origin) || self.builtins.shelved_interfaces.1.iter().any(|other| other["place"] == origin))
+            {
+                continue;
+            }
+            rows.push(row.clone());
+        }
+        if let Some(mods) = fact["mods"].as_array_mut() {
+            mods.extend(rows);
+            // Installed ones no interface of the person's is made of yet.
+            let used: std::collections::BTreeSet<String> = mods.iter()
+                .chain(&self.builtins.shelved_interfaces.1)
+                .filter_map(|row| row["window"].as_str().map(str::to_owned)).collect();
+            mods.extend(self.window_extensions().into_iter().filter(|(id, _)| !used.contains(id)).map(|(id, name)| json!({
+                "id": format!("{WINDOW}{id}"), "name": name, "subtitle": "Installed", "kind": "chrome",
+                "enabled": false, "installed": true,
+            })));
+        }
+        self.interface_cards(&mut fact);
+        fact
+    }
+
+    /// The extensions that are on and declare a whole-window interface, by
+    /// id, each with what its interface is called.
+    pub(crate) fn window_extensions(&self) -> std::collections::BTreeMap<String, String> {
+        self.kernel.state().extensions.iter()
+            .filter(|(_, entry)| entry.installed && entry.enabled)
+            .filter(|(_, entry)| entry.source.get("hostRecord").map(model_to_json)
+                .is_some_and(|record| pm_mcp::extensions::is_window_manifest(&record)))
+            .map(|(id, _)| (id.clone(), self.interface_called(&Value::Null, &json!(id), &Value::Null, None)))
+            .collect()
+    }
+
+    /// The place on the shelf of the open project's own interface.
+    fn shell_place(&self) -> Option<String> {
+        self.session.as_ref().map(|session| pm_shell::interface_mod::place::of(Some(&session.project)))
+    }
+}
+
+/// A Settings card of an interface that is not the window's: its place on the
+/// shelf follows.
+pub(crate) const SHELVED: &str = "mod.shelf:";
+/// One an installed extension declares and nobody used yet: its id follows.
+pub(crate) const WINDOW: &str = "mod.window:";
+
+/// Settings' list of interfaces, as an agent reads it.
+fn saved_interfaces(c: &Entity<Controller>, cx: &mut App) -> Value {
+    c.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
+    let rows = c.read(cx).builtins.interface_mods["mods"].as_array().cloned().unwrap_or_default();
+    rows.iter().map(|row| json!({
+        "id": row["id"], "name": row["name"], "detail": row["subtitle"], "on": row["enabled"] == true,
+        "allProjects": row["enabled"] == true && row["everywhere"] == true,
+    })).collect()
+}
+
+/// Shows one of Settings' interfaces by its name or id, in every project
+/// unless told `allProjects: false`; `null` is Powermove's own.
+fn use_saved_interface(c: &Entity<Controller>, editor: &Entity<Editor>, args: &Value, cx: &mut App) -> Result<()> {
+    let rows = saved_interfaces(c, cx);
+    let rows = rows.as_array().map(Vec::as_slice).unwrap_or_default();
+    let Some(wanted) = args["name"].as_str().map(str::trim) else {
+        let on = rows.iter().find(|row| row["on"] == true);
+        return on.and_then(|row| row["id"].as_str()).map_or(Ok(()), |id| toggle_interface_mod_live(c, editor, id, false, cx));
+    };
+    let called = |row: &&Value| row["id"] == wanted || row["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(wanted));
+    let near = |row: &&Value| row["name"].as_str().is_some_and(|name| name.to_lowercase().contains(&wanted.to_lowercase()));
+    let Some(row) = rows.iter().find(called).or_else(|| rows.iter().find(near)) else {
+        let names: Vec<&str> = rows.iter().filter_map(|row| row["name"].as_str()).collect();
+        return Err(Error::invalid(format!("No saved interface is called \"{wanted}\". Saved: {}.",
+            if names.is_empty() { "none".into() } else { names.join(", ") })));
+    };
+    use_interface(c, editor, row["id"].as_str().unwrap_or_default(), row["on"] == true, args["allProjects"].as_bool(), cx)
+}
+
+/// Shows the interface `id` of Settings' list in every project, or in the
+/// open one alone. Not said which (`everywhere`), the window's own (`on` or
+/// off now) stays where it is used and another one is for every project.
+pub(crate) fn use_interface(
+    c: &Entity<Controller>, editor: &Entity<Editor>, id: &str, on: bool, everywhere: Option<bool>, cx: &mut App,
+) -> Result<()> {
+    if let Some(at) = id.strip_prefix(SHELVED) {
+        return show_shelved(c, editor, at, everywhere != Some(false), cx);
+    }
+    if let Some(extension) = id.strip_prefix(WINDOW) {
+        return show_window_extension(c, editor, extension, everywhere != Some(false), cx);
+    }
+    if !on {
+        toggle_interface_mod_live(c, editor, id, true, cx)?;
+    }
+    match everywhere {
+        Some(everywhere) if editor.read(cx).open_project.is_some() => use_interface_everywhere(c, editor, everywhere, cx),
+        _ => Ok(()),
+    }
+}
+
+/// Another interface comes in place of `kept`, `owner`'s: that one, and the one
+/// every project has when the next is for all (`replaces_all`), stay in the list.
+fn make_way(
+    shelf: &pm_shell::interface_mod::InterfaceShelf, project: Option<&str>, owner: Option<&str>,
+    kept: Option<&ShelvedInterface>, replaces_all: bool, everywhere: bool,
+) -> std::io::Result<()> {
+    use pm_shell::interface_mod::place;
+    if owner == project || (everywhere && owner.is_none()) {
+        if let Some(kept) = kept {
+            keep_spare(shelf, Some(&place::of(owner)), kept)?;
+        }
+        shelf.write(owner, None)?;
+    } else {
+        shelf.write(owner, kept)?;
+    }
+    if replaces_all && let Some(all) = shelf.read(None) {
+        keep_spare(shelf, Some(place::EVERYWHERE), &all)?;
+    }
+    Ok(())
+}
+
+/// An installed extension's interface takes the window for the first time:
+/// a new interface begins on Powermove's own, with nothing of the one before.
+fn show_window_extension(
+    c: &Entity<Controller>, editor: &Entity<Editor>, id: &str, everywhere: bool, cx: &mut App,
+) -> Result<()> {
+    let (shelf, project, owner) = {
+        let e = editor.read(cx);
+        (e.interface_shelf(), e.open_project.clone(), e.interface_project.clone())
+    };
+    let Some(shelf) = shelf else { return Err(Error::invalid("This window keeps no interfaces.")); };
+    let Some(name) = c.read(cx).window_extensions().remove(id) else {
+        return Err(Error::invalid("That interface's extension is not installed or is off."));
+    };
+    if !everywhere && project.is_none() {
+        return Err(Error::invalid("Open a project first."));
+    }
+    let kept = c.update(cx, |ctrl, cx| kept_interface(ctrl, editor, cx));
+    make_way(&shelf, project.as_deref(), owner.as_deref(), kept.as_ref(), everywhere, everywhere)
+        .map_err(|e| Error::invalid(format!("Could not keep this project's interface: {e}")))?;
+    for other in other_editors(c, cx) {
+        other.update(cx, |e, _| e.set_look_aside());
+    }
+    if kept.is_some_and(|kept| kept.on) {
+        switch_interface_mod(c, editor, "mod.studio", false, true, cx)?;
+    }
+    editor.update(cx, |e, _| {
+        e.suspended_mods.remove("mod.studio");
+        e.interface_project = project.filter(|_| !everywhere);
+        (e.interface_title, e.interface_origin, e.interface_picture) = (Some(name), None, None);
+    });
+    c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
+    let mut plane = editor.read(cx).control_plane();
+    plane.chrome.window = Some(pm_shell::control_plane::WindowInterface { panel: id.to_owned(), navigation: true });
+    editor.update(cx, |e, cx| e.apply_control_plane(&plane, cx)).map_err(Error::invalid)?;
+    editor.update(cx, |e, _| e.persist_interface_mod());
+    c.update(cx, |ctrl, cx| {
+        ctrl.sync_shell_after_control_plane(editor, cx);
+        refresh_interface_mod(ctrl, cx);
+    });
+    if !everywhere {
+        return Ok(());
+    }
+    // The live one's file counts now, as in `put_on`.
+    let _ = shelf.write(None, None);
+    let result = other_windows_follow(c, editor, cx);
+    interface_window_activated(c, true, cx);
+    result
+}
+
+/// Settings switched another interface on: every project has it now, but one
+/// with its own (not `everywhere`: the open project alone). A copy: the
+/// project it was made in goes on with its own, and the ones it takes the
+/// place of stay in the list.
+fn show_shelved(
+    c: &Entity<Controller>, editor: &Entity<Editor>, at: &str, everywhere: bool, cx: &mut App,
+) -> Result<()> {
+    use pm_shell::interface_mod::place;
+    let (shelf, project, owner) = {
+        let e = editor.read(cx);
+        (e.interface_shelf(), e.open_project.clone(), e.interface_project.clone())
+    };
+    let Some(shelf) = shelf else { return Err(Error::invalid("This window keeps no interfaces.")); };
+    let Some(mut next) = shelf.at(at) else { return Err(Error::invalid("That interface is gone.")); };
+    let everywhere = everywhere || at == place::EVERYWHERE;
+    if !everywhere && project.is_none() {
+        return Err(Error::invalid("Open a project first."));
+    }
+    let failed = |e: std::io::Error| Error::invalid(format!("Could not keep this project's interface: {e}"));
+    let kept = c.update(cx, |ctrl, cx| kept_interface(ctrl, editor, cx));
+    make_way(&shelf, project.as_deref(), owner.as_deref(), kept.as_ref(), everywhere && at != place::EVERYWHERE, everywhere)
+        .map_err(failed)?;
+    next.on = true;
+    if next.saved["title"].is_null() {
+        // It keeps the name it was chosen by.
+        let row = c.read(cx).builtins.shelved_interfaces.1.iter().find(|row| row["place"] == at).cloned();
+        if let Some(row) = row {
+            next.saved["title"] = row["name"].clone();
+        }
+    }
+    if place::project(at).is_some() && next.saved["origin"].is_null() {
+        next.saved["origin"] = json!(at);
+    }
+    for other in other_editors(c, cx) {
+        other.update(cx, |e, _| e.set_look_aside());
+    }
+    put_on(c, editor, kept.is_some_and(|kept| kept.on), false, Some((project.filter(|_| !everywhere), next)), cx)?;
+    // A spare is in use again.
+    if at != place::EVERYWHERE && place::project(at).is_none() {
+        shelf.put(at, None).map_err(failed)?;
+    }
+    c.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
+    if !everywhere {
+        return Ok(());
+    }
+    let result = other_windows_follow(c, editor, cx);
+    interface_window_activated(c, true, cx);
+    result
+}
+
+/// Of the extensions turned on since the interface began, those it draws
+/// with. The others (installed meanwhile for their own sake) stay on when the
+/// project's interface goes.
+fn drawn_with(
+    ctrl: &Controller,
+    current: &pm_shell::interface_mod::InterfaceBaseline,
+    app: &InterfaceAppState,
+    ids: Vec<String>,
+) -> Vec<String> {
+    let owners = live_interface_owners(ctrl);
+    ids.into_iter()
+        .filter(|id| {
+            current.plane.chrome.window.as_ref().is_some_and(|window| window.panel == *id)
+                || app.panel_replacements.values().any(|panel| panel == id)
+                || legacy_interface_extension(ctrl, id, owners.contains(id))
+        })
+        .collect()
+}
+
+/// Every extension a saved interface draws with: what it turned on, and what
+/// its window, page and stand-ins name. One saved while its extensions were
+/// still starting lists too few.
+fn extensions_named(
+    ctrl: &Controller, saved: &Value, target: &pm_shell::interface_mod::InterfaceBaseline, app: &InterfaceAppState,
+) -> Vec<String> {
+    let mut ids: std::collections::BTreeSet<String> =
+        serde_json::from_value(saved["extensions"].clone()).unwrap_or_default();
+    let chrome = &target.plane.chrome;
+    let state = ctrl.kernel.state();
+    ids.extend(
+        chrome.extensions.iter()
+            .chain(chrome.panel_replacements.values())
+            .chain(chrome.window.iter().map(|window| &window.panel))
+            .chain(app.panel_replacements.values())
+            .filter(|id| state.extensions.get(*id).is_some_and(|entry| entry.installed))
+            .cloned(),
+    );
+    ids.into_iter().collect()
+}
+
+/// The page the window is on, to go with its interface into other projects.
+fn page_now(ctrl: &Controller, e: &Editor) -> Value {
+    let plane = e.control_plane();
+    json!({
+        "id": plane.active_workspace_id, "layout": plane.layout,
+        "record": read_kernel_workspace(ctrl).filter(pm_shell::workspace::usable),
+    })
+}
+
+/// Puts the window on the interface's page in a project that was on another.
+/// One that has the whole window needs none.
+fn show_interface_page(c: &Entity<Controller>, editor: &Entity<Editor>, cx: &mut App) -> Result<()> {
+    let (page, mut plane) = {
+        let e = editor.read(cx);
+        if e.interface_baseline.is_none() || e.chrome.window.is_some() {
+            return Ok(());
+        }
+        let Some(page) = e.interface_page.clone() else { return Ok(()); };
+        (page, e.control_plane())
+    };
+    let Ok(layout) = serde_json::from_value::<pm_shell::layout::Layout>(page["layout"].clone()) else { return Ok(()); };
+    if layout.validate().is_err() || page["id"] == plane.active_workspace_id.as_str() && layout == plane.layout {
+        return Ok(());
+    }
+    plane.layout = layout;
+    if let Some(id) = page["id"].as_str() {
+        plane.active_workspace_id = id.to_owned();
+    }
+    let record = Some(&page["record"]).filter(|record| pm_shell::workspace::usable(record));
+    if let Some(record) = record && let Some(id) = pm_shell::workspace::record_id(record)
+        && !plane.workspaces.iter().any(|known| pm_shell::workspace::record_id(known) == Some(id))
+    {
+        plane.workspaces.push(record.clone());
+    }
+    editor.update(cx, |e, cx| e.apply_control_plane(&plane, cx)).map_err(Error::invalid)?;
+    if let Some(record) = record {
+        c.update(cx, |ctrl, cx| write_kernel_workspace_record(ctrl, record, cx))?.detach();
+    }
+    sync_editor_to_controller(c, editor, cx);
+    Ok(())
+}
+
+/// The window's interface as it is kept for later: complete with what it
+/// turns on, or as the Settings switch left it when it is off. `None` for
+/// Powermove's own.
+fn kept_interface(
+    ctrl: &Controller, editor: &Entity<Editor>, cx: &mut Context<Controller>,
+) -> Option<ShelvedInterface> {
+    let (baseline, off, fact) = {
+        let e = editor.read(cx);
+        (e.interface_baseline.clone(), e.suspended_mods.get("mod.studio").cloned(), e.interface_mods_fact())
+    };
+    if fact["hasMods"] != true {
+        return off.map(|saved| ShelvedInterface { on: false, saved });
+    }
+    let mut current = capture_interface_mod(ctrl, editor, cx);
+    let page = {
+        let e = editor.read(cx);
+        let here = ctrl.session.as_ref().map(|session| session.project.as_str()) == e.open_project.as_deref();
+        e.interface_page.clone().filter(|_| !here)
+    };
+    // The window is in the next project already, on that one's page.
+    if let Some(page) = page
+        && let Ok(layout) = serde_json::from_value::<pm_shell::layout::Layout>(page["layout"].clone())
+    {
+        current.plane.layout = layout;
+        if let Some(id) = page["id"].as_str() {
+            current.plane.active_workspace_id = id.to_owned();
+        }
+        current.app["workspace_record"] = page["record"].clone();
+    }
+    let app: InterfaceAppState = serde_json::from_value(current.app.clone()).ok()?;
+    let (_, _, ids, mut saved) = suspend_interface_state(&current, &app, baseline, &fact);
+    saved["extensions"] = json!(drawn_with(ctrl, &current, &app, ids));
+    sign_interface(ctrl, editor.read(cx), &mut saved);
+    Some(ShelvedInterface { on: true, saved })
+}
+
+/// What a kept interface is called, where it was made and what it copies.
+fn sign_interface(ctrl: &Controller, e: &Editor, saved: &mut Value) {
+    saved["title"] = json!(e.interface_title);
+    saved["origin"] = json!(e.interface_origin);
+    saved["picture"] = json!(e.interface_picture);
+    if ctrl.published.is_some() {
+        saved["madeIn"] = json!(ctrl.project_name());
+    }
+}
+
+/// Writes the window's interface where its project (or every project) finds
+/// it, without taking it off the screen.
+pub(crate) fn shelve_interface(
+    ctrl: &Controller, editor: &Entity<Editor>, cx: &mut Context<Controller>,
+) {
+    let Some(shelf) = editor.read(cx).interface_shelf() else { return; };
+    let owner = editor.read(cx).interface_project.clone();
+    let kept = kept_interface(ctrl, editor, cx);
+    if let Err(error) = shelf.write(owner.as_deref(), kept.as_ref()) {
+        eprintln!("Warning: could not keep the project's interface: {error}");
+    }
+}
+
+/// What a window that now shows `project` does about its interface, whose
+/// `owner` is a project or, `None`, all of them.
+#[derive(Debug, PartialEq)]
+enum InterfaceMove {
+    Stay,
+    /// Puts away what it has and shows this one (`None`: Powermove's own).
+    Show(Option<(Option<String>, ShelvedInterface)>),
+}
+fn interface_move(
+    project: &str,
+    owner: Option<&str>,
+    has_interface: bool,
+    shelved: impl Fn(Option<&str>) -> Option<ShelvedInterface>,
+) -> InterfaceMove {
+    if owner == Some(project) {
+        return InterfaceMove::Stay;
+    }
+    if let Some(own) = shelved(Some(project)) {
+        return InterfaceMove::Show(Some((Some(project.to_owned()), own)));
+    }
+    // The one for every project is on screen already.
+    if owner.is_none() && has_interface {
+        return InterfaceMove::Stay;
+    }
+    match shelved(None) {
+        Some(all) => InterfaceMove::Show(Some((None, all))),
+        None if owner.is_some() && has_interface => InterfaceMove::Show(None),
+        None => InterfaceMove::Stay,
+    }
+}
+
+/// The window shows `project` now: its own interface, else the one the person
+/// uses in every project, else Powermove's.
+pub(crate) fn enter_project_interface(
+    c: &Entity<Controller>, editor: &Entity<Editor>, project: &str, cx: &mut App,
+) -> Result<()> {
+    let (owner, shelf) = {
+        let e = editor.read(cx);
+        (e.interface_project.clone(), e.interface_shelf())
+    };
+    let kept = c.update(cx, |ctrl, cx| kept_interface(ctrl, editor, cx));
+    editor.update(cx, |e, cx| {
+        e.open_project = Some(project.to_owned());
+        cx.notify();
+    });
+    let Some(shelf) = shelf else { return Ok(()); };
+    let next = match interface_move(project, owner.as_deref(), kept.is_some(), |id| shelf.read(id)) {
+        InterfaceMove::Stay => {
+            // An interface reset while its project was away belongs to nobody.
+            if owner.as_deref() != Some(project) && kept.is_none() {
+                let _ = shelf.write(owner.as_deref(), None);
+                editor.update(cx, |e, _| e.interface_project = None);
+            }
+            if kept.is_some_and(|kept| kept.on) {
+                show_interface_page(c, editor, cx)?;
+            }
+            c.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
+            return Ok(());
+        }
+        InterfaceMove::Show(next) => next,
+    };
+    // The others keep the theme and shortcuts they have.
+    for other in other_editors(c, cx) {
+        other.update(cx, |e, _| e.set_look_aside());
+    }
+    shelf.write(owner.as_deref(), kept.as_ref())
+        .map_err(|e| Error::invalid(format!("Could not keep the other project's interface: {e}")))?;
+    put_on(c, editor, kept.is_some_and(|kept| kept.on), true, next, cx)?;
+    c.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
+    Ok(())
+}
+
+/// The window takes `next` (whose it is, and the interface) in place of what
+/// it shows, which is kept already. `moved`: the window came from another
+/// project, so what it put back there says nothing of this one.
+fn put_on(
+    c: &Entity<Controller>, editor: &Entity<Editor>, showing: bool, moved: bool,
+    next: Option<(Option<String>, ShelvedInterface)>, cx: &mut App,
+) -> Result<()> {
+    if showing {
+        switch_interface_mod(c, editor, "mod.studio", false, true, cx)?;
+        if moved {
+            c.update(cx, |ctrl, _| ctrl.interface_settling = None);
+        }
+    }
+    let (owner, on) = match next {
+        Some((owner, shelved)) => {
+            editor.update(cx, |e, _| e.suspended_mods.insert("mod.studio".into(), shelved.saved));
+            (owner, shelved.on)
+        }
+        None => {
+            editor.update(cx, |e, _| e.suspended_mods.remove("mod.studio"));
+            (None, false)
+        }
+    };
+    editor.update(cx, |e, _| e.interface_project = owner.clone());
+    if on {
+        toggle_interface_mod_live(c, editor, "mod.studio", true, cx)?;
+    }
+    editor.update(cx, |e, _| e.persist_interface_mod());
+    // On screen again, it is the live one's file that counts: a copy left
+    // here would come back after the person resets it.
+    if owner.is_none() && let Some(shelf) = editor.read(cx).interface_shelf() {
+        let _ = shelf.write(None, None);
+    }
+    Ok(())
+}
+
+/// Settings' Use in All Projects: the open project's interface becomes every
+/// project's, or this project's alone again.
+pub(crate) fn use_interface_everywhere(
+    c: &Entity<Controller>, editor: &Entity<Editor>, everywhere: bool, cx: &mut App,
+) -> Result<()> {
+    let (project, owner, shelf) = {
+        let e = editor.read(cx);
+        (e.open_project.clone(), e.interface_project.clone(), e.interface_shelf())
+    };
+    let Some(project) = project else {
+        return Err(Error::invalid("Open a project first."));
+    };
+    if !everywhere && owner.as_deref() == Some(project.as_str()) {
+        // Made here and used everywhere as a copy: the copy goes.
+        let own = pm_shell::interface_mod::place::of(Some(&project));
+        if let Some(shelf) = shelf && shelf.read(None).is_some_and(|all| all.saved["origin"] == own.as_str()) {
+            shelf.write(None, None)
+                .map_err(|e| Error::invalid(format!("Could not change where the interface is used: {e}")))?;
+            for (other, shell) in other_windows(c, cx) {
+                if shell.read(cx).interface_project.is_none()
+                    && other.update(cx, |ctrl, cx| kept_interface(ctrl, &shell, cx)).is_some()
+                {
+                    interface_window_activated(&other, true, cx);
+                    put_on(&other, &shell, true, false, None, cx)?;
+                    other.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
+                }
+            }
+            c.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
+            interface_window_activated(c, true, cx);
+        }
+        return Ok(());
+    }
+    let next = (!everywhere).then_some(project);
+    if owner == next {
+        return Ok(());
+    }
+    if let Some(shelf) = shelf {
+        // Another one was every project's: it stays in the list, unless this
+        // is a later state of it.
+        if everywhere && let Some(all) = shelf.read(None) {
+            let title = editor.read(cx).interface_title.clone();
+            let own = pm_shell::interface_mod::place::of(owner.as_deref());
+            if all.saved["origin"] != own.as_str() && (title.is_none() || all.saved["title"].as_str() != title.as_deref()) {
+                keep_spare(&shelf, Some(pm_shell::interface_mod::place::EVERYWHERE), &all)
+                    .map_err(|e| Error::invalid(format!("Could not keep the other interface: {e}")))?;
+            }
+        }
+        // It leaves the place it had, and stands in for one put away there.
+        shelf.write(owner.as_deref(), None).and_then(|()| shelf.write(next.as_deref(), None))
+            .map_err(|e| Error::invalid(format!("Could not change where the interface is used: {e}")))?;
+    }
+    editor.update(cx, |e, cx| {
+        e.interface_project = next;
+        // What it was a copy of may be the one that just made way.
+        e.interface_origin = None;
+        e.persist_interface_mod();
+        cx.notify();
+    });
+    c.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
+    let result = other_windows_follow(c, editor, cx);
+    // The window it was changed in is still in front, with its own theme.
+    interface_window_activated(c, true, cx);
+    result
+}
+
+/// Use in All Projects changed: every project open in another window without
+/// an interface of its own takes this one, or goes back to Powermove's.
+fn other_windows_follow(c: &Entity<Controller>, editor: &Entity<Editor>, cx: &mut App) -> Result<()> {
+    let Some(shelf) = editor.read(cx).interface_shelf() else { return Ok(()); };
+    let owner = editor.read(cx).interface_project.clone();
+    let kept = c.update(cx, |ctrl, cx| kept_interface(ctrl, editor, cx));
+    let mut covered = false;
+    for (other, shell) in other_windows(c, cx) {
+        let (theirs, project) = {
+            let e = shell.read(cx);
+            (e.interface_project.clone(), e.open_project.clone())
+        };
+        let Some(project) = project else { continue };
+        if theirs.is_some() {
+            covered = true;
+            continue;
+        }
+        // Its theme and shortcuts are the ones that change now.
+        interface_window_activated(&other, true, cx);
+        if owner.is_some() {
+            // What it shows belongs to the other project from here on.
+            if other.update(cx, |ctrl, cx| kept_interface(ctrl, &shell, cx)).is_none() {
+                continue;
+            }
+            shell.update(cx, |e, _| e.interface_project = owner.clone());
+        } else if let Some(kept) = &kept
+            && let Some(theirs) = other.update(cx, |ctrl, cx| kept_interface(ctrl, &shell, cx))
+        {
+            // Another one was every project's until now.
+            for editor in other_editors(&other, cx) {
+                editor.update(cx, |e, _| e.set_look_aside());
+            }
+            put_on(&other, &shell, theirs.on, false, Some((None, kept.clone())), cx)?;
+            other.update(cx, |ctrl, cx| refresh_interface_mod(ctrl, cx));
+            continue;
+        } else {
+            // Taken from the shelf, as a project that opens takes it.
+            shelf.write(None, kept.as_ref())
+                .map_err(|e| Error::invalid(format!("Could not change where the interface is used: {e}")))?;
+        }
+        enter_project_interface(&other, &shell, &project, cx)?;
+    }
+    if let Some(owner) = &owner {
+        return shelf.write(Some(owner), kept.as_ref())
+            .map_err(|e| Error::invalid(format!("Could not keep the project's interface: {e}")));
+    }
+    // A project with its own interface writes the live file too: the one for
+    // every project is safe only on the shelf then.
+    let _ = shelf.write(None, kept.as_ref().filter(|_| covered));
+    Ok(())
+}
+
+/// The app's other windows and their shells.
+pub(crate) fn other_windows(c: &Entity<Controller>, cx: &App) -> Vec<(Entity<Controller>, Entity<Editor>)> {
+    let Some(windows) = c.read(cx).bridge_windows.clone() else { return vec![]; };
+    windows.borrow().list.iter()
+        .filter_map(|(other, _)| other.upgrade())
+        .filter(|other| other != c)
+        .filter_map(|other| {
+            let shell = other.read(cx).shell.as_ref().and_then(WeakEntity::upgrade)?;
+            Some((other, shell))
+        })
+        .collect()
+}
+fn other_editors(c: &Entity<Controller>, cx: &App) -> Vec<Entity<Editor>> {
+    other_windows(c, cx).into_iter().map(|(_, shell)| shell).collect()
+}
+
+/// The window came to the front: the app's theme and shortcuts are its
+/// interface's. Its project's copy is written when it goes behind.
+pub(crate) fn interface_window_activated(c: &Entity<Controller>, active: bool, cx: &mut App) {
+    let Some(editor) = c.read(cx).shell.as_ref().and_then(WeakEntity::upgrade) else { return; };
+    if !active {
+        if editor.read(cx).interface_project.is_some() {
+            c.update(cx, |ctrl, cx| shelve_interface(ctrl, &editor, cx));
+        }
+        return;
+    }
+    if !editor.read(cx).look_is_aside() {
+        return;
+    }
+    let owner = editor.read(cx).interface_project.clone();
+    for other in other_editors(c, cx) {
+        other.update(cx, |e, cx| if e.interface_project == owner {
+            e.take_look_back(false, cx);
+        } else {
+            e.set_look_aside();
+        });
+    }
+    editor.update(cx, |e, cx| e.take_look_back(true, cx));
+}
+
 /// Recompute the app-side card on host publications, including fork-only mods.
 pub(crate) fn refresh_interface_mod(ctrl: &mut Controller, cx: &mut Context<Controller>) {
     let Some(editor) = ctrl.shell.as_ref().and_then(WeakEntity::upgrade) else { return; };
@@ -4936,7 +5874,19 @@ pub(crate) fn refresh_interface_mod(ctrl: &mut Controller, cx: &mut Context<Cont
     let changes = baseline.and_then(|b| serde_json::from_value::<InterfaceAppState>(b.app).ok())
         .map(|before| app.changes_since(&before))
         .unwrap_or_else(|| legacy_changes(&app, known_legacy));
+    // Between two projects the window is on neither's page for sure.
+    let page = {
+        let e = editor.read(cx);
+        (e.interface_baseline.is_some() && e.open_project.is_some()
+            && ctrl.session.as_ref().map(|session| &session.project) == e.open_project.as_ref())
+            .then(|| page_now(ctrl, e))
+            .filter(|page| e.interface_page.as_ref() != Some(page))
+    };
     let fact = editor.update(cx, |e, cx| {
+        if let Some(page) = page {
+            e.interface_page = Some(page);
+            e.persist_interface_mod();
+        }
         if e.interface_app_changes != changes {
             e.interface_app_changes = changes;
             e.persist_interface_mod();
@@ -4944,7 +5894,14 @@ pub(crate) fn refresh_interface_mod(ctrl: &mut Controller, cx: &mut Context<Cont
         }
         e.interface_mods_fact()
     });
+    if editor.read(cx).interface_to_shelve() {
+        shelve_interface(ctrl, &editor, cx);
+    }
+    let fact = ctrl.listed_interfaces(fact);
     if ctrl.builtins.interface_mods != fact {
+        if crate::interface_library::looks_changed(&ctrl.builtins.interface_mods, &fact) {
+            ctrl.picture_interface(crate::interface_library::SETTLED, cx);
+        }
         ctrl.builtins.interface_mods = fact;
         cx.notify();
     }
@@ -4994,11 +5951,24 @@ fn finish_interface_restore(
         target.active_look.as_ref(), target.look_requests.as_ref(),
     );
     crate::looks::restore(selection, cx);
-    if let Some(record) = &target.workspace_record {
-        write_kernel_workspace_record(ctrl, record, cx)?;
+    let recorded = if let Some(record) = &target.workspace_record {
+        write_kernel_workspace_record(ctrl, record, cx)?
     } else {
-        write_kernel_timeline_chrome(ctrl, &target.timeline_chrome.clone().unwrap_or(Value::Null), cx)?;
+        write_kernel_timeline_chrome(ctrl, &target.timeline_chrome.clone().unwrap_or(Value::Null), cx)?
+    };
+    // Until those are written, what the kernel says is still the interface
+    // that just left: a switch meanwhile goes by what this one restores.
+    let mut settled = target.clone();
+    settled.enabled_extensions = current.enabled_extensions.clone();
+    settled.interface_extensions = current.interface_extensions.clone();
+    for id in switch_ids {
+        for ids in [&mut settled.enabled_extensions, &mut settled.interface_extensions] {
+            if enabled { ids.insert(id.clone()); } else { ids.remove(id); }
+        }
     }
+    settled.registered_extension_panels = current.registered_extension_panels.clone();
+    let settling = std::rc::Rc::new(settled);
+    ctrl.interface_settling = Some(settling.clone());
     if let Some(windows) = &ctrl.bridge_windows {
         let mut windows = windows.borrow_mut();
         let extra = windows.extra_ui.entry(cx.entity_id()).or_default();
@@ -5019,7 +5989,14 @@ fn finish_interface_restore(
     let marker = ctrl.shell.as_ref().and_then(WeakEntity::upgrade)
         .map(|e| e.read(cx).interface_baseline.clone());
     cx.spawn(async move |this, cx| {
-        if let Some(Err(error)) = pending.await {
+        let written = pending.await;
+        recorded.await;
+        let _ = this.update(cx, |ctrl, _| {
+            if ctrl.interface_settling.as_ref().is_some_and(|now| std::rc::Rc::ptr_eq(now, &settling)) {
+                ctrl.interface_settling = None;
+            }
+        });
+        if let Some(Err(error)) = written {
             let _ = this.update(cx, |ctrl, cx| {
                 ctrl.message = format!("Could not save interface mod switch: {error}");
                 cx.notify();
@@ -5081,19 +6058,23 @@ fn suspend_interface_state(
 pub(crate) fn toggle_interface_mod_live(
     c: &Entity<Controller>, editor: &Entity<Editor>, id: &str, enabled: bool, cx: &mut App,
 ) -> Result<()> {
+    switch_interface_mod(c, editor, id, enabled, false, cx)
+}
+
+/// `leaving`: the window goes to another project, so what the person
+/// installed meanwhile stays on, and so does what another window still uses.
+fn switch_interface_mod(
+    c: &Entity<Controller>, editor: &Entity<Editor>, id: &str, enabled: bool, leaving: bool, cx: &mut App,
+) -> Result<()> {
+    if let Some(at) = id.strip_prefix(SHELVED) {
+        // Off is what it is while another stands in the window.
+        return if enabled { show_shelved(c, editor, at, true, cx) } else { Ok(()) };
+    }
+    if let Some(extension) = id.strip_prefix(WINDOW) {
+        return if enabled { show_window_extension(c, editor, extension, true, cx) } else { Ok(()) };
+    }
     if id != "mod.studio" {
-        let preset = id.starts_with("mod.preset.");
-        if preset && !enabled {
-            return toggle_interface_mod_live(c, editor, "mod.studio", false, cx);
-        }
-        if preset && enabled {
-            c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
-        }
         editor.update(cx, |e, cx| e.toggle_interface_mod(id, enabled, cx)).map_err(Error::invalid)?;
-        if preset {
-            let keymap = editor.read(cx).control_plane().keymap;
-            persist_keymap_sync(c, &keymap, cx);
-        }
         c.update(cx, |ctrl, cx| ctrl.sync_shell_after_control_plane(editor, cx));
         return Ok(());
     }
@@ -5123,7 +6104,7 @@ pub(crate) fn toggle_interface_mod_live(
             serde_json::from_value(saved["state"].clone()).map_err(|e| Error::invalid(e.to_string()))?;
         let app: InterfaceAppState = serde_json::from_value(target.app.clone())
             .map_err(|e| Error::invalid(e.to_string()))?;
-        let ids: Vec<String> = serde_json::from_value(saved["extensions"].clone()).unwrap_or_default();
+        let ids = extensions_named(c.read(cx), &saved, &target, &app);
         (target, app, ids, None, Some(current.clone()))
     } else {
         let full_suspended = baseline.is_none()
@@ -5144,7 +6125,17 @@ pub(crate) fn toggle_interface_mod_live(
             current.plane.keymap = bundle.keymap.as_ref().and_then(|v| pm_shell::keymap::parse(v).ok()).unwrap_or_default();
             current.studio_name = bundle.studio_name;
         }
-        let (target, app, ids, saved) = suspend_interface_state(&current, &current_app, baseline, &fact);
+        let (target, app, mut ids, mut saved) = suspend_interface_state(&current, &current_app, baseline, &fact);
+        sign_interface(c.read(cx), editor.read(cx), &mut saved);
+        // Another window goes on with the same interface (its project is still
+        // open there): the extensions it draws with stay on.
+        if leaving {
+            ids = drawn_with(c.read(cx), &current, &current_app, ids);
+            let owner = editor.read(cx).interface_project.clone();
+            if other_editors(c, cx).iter().any(|other| other.read(cx).interface_project == owner) {
+                ids.clear();
+            }
+        }
         // If an earlier Off saved a complete mod but leaked some chrome,
         // finish recovering it without overwriting the saved customization.
         let saved = if full_suspended { suspended.unwrap_or(saved) } else { saved };
@@ -5198,7 +6189,12 @@ pub(crate) fn toggle_interface_mod_live(
         e.interface_app_changes = if enabled { target_app.changes_since(&current_app) } else { Vec::new() };
         match saved {
             Some(saved) => { e.suspended_mods.insert(id.into(), saved); }
-            None => { e.suspended_mods.remove(id); }
+            None => {
+                let was = e.suspended_mods.remove(id).unwrap_or_default();
+                e.interface_title = was["title"].as_str().map(str::to_owned);
+                e.interface_origin = was["origin"].as_str().map(str::to_owned);
+                e.interface_picture = was["picture"].as_str().map(str::to_owned);
+            }
         }
         e.persist_interface_mod();
         cx.notify();
@@ -5378,7 +6374,7 @@ fn restore_live_snapshot(
                 .and_then(|w| w.get("chrome").and_then(|c| c.get("timeline")).cloned())
                 .unwrap_or(Value::Null);
             if target_chrome != current_chrome {
-                write_kernel_timeline_chrome(ctrl, &target_chrome, cx)?;
+                write_kernel_timeline_chrome(ctrl, &target_chrome, cx)?.detach();
             }
         }
         ctrl.emit_tool_state_events();
@@ -5507,6 +6503,98 @@ mod interface_mod_revert_tests {
     use super::*;
 
     #[::core::prelude::v1::test]
+    fn only_the_same_interface_stands_for_one_that_leaves_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = pm_shell::interface_mod::InterfaceShelf::beside(&dir.path().join("session.json"));
+        let kept = ShelvedInterface { on: true, saved: json!({
+            "name": "One", "title": "Paper", "origin": "p:a", "extensions": ["a"],
+            "state": {
+                "plane": {"chrome": {"window": "a"}, "theme": {"accent": "#111111"}, "keymap": {}, "controls": {}, "layout": {}, "workspace_trash": []},
+                "app": {"keymap_setting": null, "enabled_extensions": ["a"], "registered_extension_panels": []},
+            },
+        }) };
+        let spares = || shelf.all().len();
+        keep_spare(&shelf, None, &kept).unwrap();
+        assert_eq!(spares(), 1);
+        // The same again, whatever was installed or labelled since.
+        let mut same = kept.clone();
+        same.saved["name"] = json!("Two");
+        same.saved["picture"] = json!("two.png");
+        same.saved["state"]["app"]["enabled_extensions"] = json!(["a", "b"]);
+        keep_spare(&shelf, None, &same).unwrap();
+        assert_eq!(spares(), 1);
+        // Any part of it that differs would be lost with it.
+        for (n, (path, value)) in [
+            ("/state/plane/theme", json!({"accent": "#222222"})),
+            ("/state/plane/keymap", json!({"split": "s"})),
+            ("/state/plane/controls", json!({"slider": {}})),
+            ("/state/plane/layout", json!({"root": 1})),
+            ("/state/app/keymap_setting", json!("after-effects")),
+            ("/title", json!("Ink")),
+        ].into_iter().enumerate() {
+            let mut other = kept.clone();
+            *other.saved.pointer_mut(path).unwrap() = value;
+            keep_spare(&shelf, None, &other).unwrap();
+            assert_eq!(spares(), n + 2, "{path}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_interface_another_one_replaces_stays_in_the_list() {
+        use pm_shell::interface_mod::place;
+        let one = |name: &str| ShelvedInterface { on: true, saved: json!({"title": name, "state": {}}) };
+        let titles = |shelf: &pm_shell::interface_mod::InterfaceShelf| {
+            let mut titles: Vec<_> = shelf.all().into_iter()
+                .map(|(at, it)| (place::project(&at).is_some() || at == place::EVERYWHERE, it.saved["title"].as_str().unwrap().to_owned(), it.on)).collect();
+            titles.sort();
+            titles
+        };
+        let fresh = || {
+            let dir = tempfile::tempdir().unwrap();
+            let shelf = pm_shell::interface_mod::InterfaceShelf::beside(&dir.path().join("session.json"));
+            (dir, shelf)
+        };
+        // The project's own makes way: off, but still there to choose.
+        let (_dir, shelf) = fresh();
+        shelf.write(None, Some(&one("All"))).unwrap();
+        make_way(&shelf, Some("a"), Some("a"), Some(&one("Own")), false, false).unwrap();
+        assert_eq!(titles(&shelf), [(false, "Own".into(), false), (true, "All".into(), true)]);
+        // For this project alone: every other one keeps the one they share.
+        let (_dir, shelf) = fresh();
+        make_way(&shelf, Some("a"), None, Some(&one("All")), false, false).unwrap();
+        assert_eq!(titles(&shelf), [(true, "All".into(), true)]);
+        // For all of them: the shared one and the project's own both stay.
+        let (_dir, shelf) = fresh();
+        shelf.write(None, Some(&one("All"))).unwrap();
+        make_way(&shelf, Some("a"), Some("a"), Some(&one("Own")), true, true).unwrap();
+        assert!(titles(&shelf).contains(&(false, "All".into(), false)));
+        assert!(titles(&shelf).contains(&(false, "Own".into(), false)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_project_shows_its_own_interface_then_every_projects_then_powermoves() {
+        let one = |name: &str| ShelvedInterface { on: true, saved: json!({"name": name}) };
+        let none = |_: Option<&str>| None;
+        let own_b = |id: Option<&str>| (id == Some("b")).then(|| one("b"));
+        let all = |id: Option<&str>| id.is_none().then(|| one("all"));
+        // Made in A: gone in B, there again in A.
+        assert_eq!(interface_move("b", Some("a"), true, none), InterfaceMove::Show(None));
+        assert_eq!(interface_move("a", Some("a"), true, none), InterfaceMove::Stay);
+        // B has its own, whatever is on screen.
+        for owner in [None, Some("a")] {
+            assert_eq!(
+                interface_move("b", owner, true, own_b),
+                InterfaceMove::Show(Some((Some("b".into()), one("b"))))
+            );
+        }
+        // Equipped in Settings: it stays, and returns after A's own.
+        assert_eq!(interface_move("b", None, true, none), InterfaceMove::Stay);
+        assert_eq!(interface_move("c", Some("a"), true, all), InterfaceMove::Show(Some((None, one("all")))));
+        // Powermove's own interface asks for nothing.
+        assert_eq!(interface_move("b", None, false, none), InterfaceMove::Stay);
+    }
+
+    #[::core::prelude::v1::test]
     fn ownership_excludes_preexisting_and_non_interface_extensions() {
         let before = InterfaceAppState {
             enabled_extensions: ["preexisting-ui", "old-effect"].map(str::to_owned).into(),
@@ -5530,6 +6618,10 @@ mod interface_mod_revert_tests {
         assert!(!legacy_fork_manifest(&json!({"replaces":["not-a-builtin"]})));
         assert!(!pm_mcp::extensions::is_interface_manifest(&json!({"replaces":["old-effect"],"contributes":["effects"]})));
         assert!(pm_mcp::extensions::is_interface_manifest(&json!({"contributes":["themes"]})));
+        assert!(pm_mcp::extensions::is_interface_manifest(&json!({"contributes":["window"]})));
+        assert!(pm_mcp::extensions::is_window_manifest(&json!({"contributes":["commands","window"]})));
+        assert!(!pm_mcp::extensions::is_window_manifest(&json!({"contributes":["panels"]})));
+        assert_eq!(crate::publish::category(&json!({"contributes":["window"]})), "panels");
         assert!(!pm_mcp::extensions::is_interface_manifest(&json!({"contributes":["effects","transitions","layers","media"]})));
     }
 
@@ -5680,7 +6772,7 @@ mod interface_mod_revert_tests {
 
     #[::core::prelude::v1::test]
     fn tracks_interface_changes_but_not_editing_or_readonly_ops() {
-        for op in ["layout.movePanel", "workspace.import", "workspace.applyPreset", "workspace.activate", "theme.patch", "chrome.statusBar.set",
+        for op in ["layout.movePanel", "workspace.import", "workspace.activate", "theme.patch", "chrome.statusBar.set",
             "keymap.bind", "panels.replace", "controls.mount", "ext.theme.patch"] {
             assert!(is_interface_mutation(op), "{op}");
         }

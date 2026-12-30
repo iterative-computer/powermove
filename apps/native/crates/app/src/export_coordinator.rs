@@ -160,6 +160,15 @@ pub fn cancel_export(id: pm_promedia::tasks::TaskId) -> bool {
     }
     true
 }
+/// The rows of exports an agent or an extension asked for.
+fn tool_rows() -> &'static Mutex<std::collections::HashSet<u64>> {
+    static ROWS: std::sync::OnceLock<Mutex<std::collections::HashSet<u64>>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(Default::default)
+}
+/// Whether the row is an agent's or an extension's, not the person's own.
+pub(crate) fn asked_by_tool(id: pm_promedia::tasks::TaskId) -> bool {
+    tool_rows().lock().unwrap().contains(&id.0)
+}
 /// An agent's export as a Background Task: listed beside the person's, with its
 /// progress, and cancellable there.
 pub struct AgentExport {
@@ -169,17 +178,18 @@ pub struct AgentExport {
 impl AgentExport {
     #[cfg(test)]
     pub fn start(title: &str, project: &str, frames: u64) -> Result<Self, String> {
-        Self::start_with_cancel(title, project, frames, Arc::default())
+        Self::start_with_cancel(title, "Agent", project, frames, Arc::default())
     }
     pub fn start_with_cancel(
         title: &str,
+        by: &str,
         project: &str,
         frames: u64,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         Self::begin_with_cancel(
             TaskSpec {
-                title: format!("{title} (Agent)"),
+                title: format!("{title} ({by})"),
                 kind: TaskKind::Export,
                 unit: ProgressUnit::Frames,
                 priority: 0,
@@ -204,6 +214,7 @@ impl AgentExport {
             .start_next()
             .filter(|t| t.id == id)
             .ok_or("Export task did not start")?;
+        tool_rows().lock().unwrap().insert(id.0);
         cancellers()
             .lock()
             .unwrap()
@@ -383,6 +394,7 @@ impl Controller {
             job.progress.store(1, Ordering::Release);
         }
         self.builtins.export_job = Some(job.clone());
+        self.follow_exports(cx);
         self.sync_export_toolbar();
         let activity = self.engine.export_activity();
         let tasks = self.builtins.export_tasks.clone();
@@ -892,6 +904,9 @@ async fn execute(
     }
     if let Some(ticket) = ticket {
         cancellers().lock().unwrap().remove(&ticket.id.0);
+        if let Ok(finished) = &result {
+            crate::extension_exports::wrote(ticket.id, &finished.path);
+        }
         let settled = {
             let mut tasks = tasks.lock().unwrap();
             if result.as_ref().is_err_and(|e| e.message == "cancelled") {

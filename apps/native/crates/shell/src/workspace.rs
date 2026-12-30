@@ -76,18 +76,18 @@ pub fn preset(id: &str) -> Option<Value> {
             vec![
                 dock(
                     "left",
-                    Some(DEFAULT_LEFT),
+                    Some(286.),
                     vec![panel("assets", None), tab("layer-effects")],
                 ),
                 viewer(),
                 dock(
                     "bottom",
-                    Some(DEFAULT_TIMELINE),
+                    None,
                     vec![panel("timeline", None)],
                 ),
                 dock(
                     "right",
-                    Some(DEFAULT_RIGHT),
+                    Some(322.),
                     vec![
                         panel("inspector", None),
                         panel("fxbrowser", Some(DEFAULT_EFFECTS)),
@@ -223,7 +223,7 @@ pub fn preset(id: &str) -> Option<Value> {
 /// sizes and panels), then any built-in they lack. Malformed entries are kept
 /// for recovery but never offered.
 pub fn seeded(stored: &[Value]) -> Vec<Value> {
-    let mut out: Vec<Value> = stored.to_vec();
+    let mut out: Vec<Value> = stored.iter().cloned().filter_map(kept).collect();
     for id in BUILTIN {
         if !out.iter().any(|r| record_id(r) == Some(id)) {
             out.extend(preset(id));
@@ -397,7 +397,37 @@ fn editor_record(id: &str) -> Option<Value> {
     let layout: Layout = presets::section(id, "layout")?;
     let base = record(id, text("name")?, "compact", text("accent")?, vec![]);
     let mut record = write(&layout, &base);
-    record["builtin"] = json!(true);
+    // Only a record from when these were Powermove's own is built in (`kept`).
+    record["builtin"] = json!(false);
+    Some(record)
+}
+
+/// `record` as it lasts past the editor presets Powermove used to ship: one of
+/// theirs is gone (`None`), unless the person rearranged its panels. Then it
+/// is their own workspace, without the preset's timeline look.
+pub fn kept(mut record: Value) -> Option<Value> {
+    let Some(id) = record_id(&record)
+        .filter(|id| is_builtin(&record) && presets::EDITORS.contains(id))
+        .map(str::to_owned)
+    else {
+        return Some(record);
+    };
+    let panels = |record: &Value| -> Vec<(String, Vec<Vec<String>>)> {
+        let docks = layout(record).docks.into_iter();
+        docks.map(|d| (d.id, d.groups.into_iter().map(|g| g.tabs).collect())).collect()
+    };
+    if panels(&record) == panels(&editor_record(&id)?) {
+        return None;
+    }
+    record["builtin"] = json!(false);
+    if let Some(mut timeline) = record
+        .pointer("/chrome/timeline")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+    {
+        let shipped = presets::section(&id, "timeline").unwrap_or_default();
+        crate::interface_mod::subtract(&mut timeline, &shipped);
+        write_timeline_chrome(&mut record, &timeline);
+    }
     Some(record)
 }
 
@@ -585,6 +615,8 @@ pub fn layout(record: &Value) -> Layout {
         full_width_bottom,
         horizontal_docks,
         row_groups,
+        row_widths: record.pointer("/layout/rowWidths")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
         closed,
     }
 }
@@ -758,6 +790,11 @@ pub fn write(layout: &Layout, record: &Value) -> Value {
         l.remove("rowGroups");
         l.remove("row_groups");
     }
+    if !layout.row_widths.is_empty() {
+        l.insert("rowWidths".into(), json!(layout.row_widths));
+    } else {
+        l.remove("rowWidths");
+    }
     out.insert("layout".into(), Value::Object(l));
     Value::Object(out)
 }
@@ -873,7 +910,7 @@ impl Store {
                 // `WS.remove` moves to the fallback.
                 return self.fallback();
             }
-            return p.clone();
+            return kept(p.clone()).unwrap_or_else(|| self.fallback());
         }
         // A project with no workspace of its own (a new one) starts with the
         // workspace picked in this window, else the default workspace, a
@@ -888,7 +925,8 @@ impl Store {
             if let Some(record) = self.get(id).filter(|r| !is_builtin(r)).cloned() {
                 return record;
             }
-            if let Some(record) = preset(id).or_else(|| preset(FALLBACK)) {
+            let shipped = BUILTIN.contains(&id).then(|| preset(id)).flatten();
+            if let Some(record) = shipped.or_else(|| preset(FALLBACK)) {
                 return record;
             }
         }
@@ -1310,7 +1348,7 @@ mod workspace_restore_tests {
             ("premiere-pro", "Premiere Pro"),
             ("davinci-resolve", "DaVinci Resolve"),
         ] {
-            let rec = preset(id).expect("named preset record");
+            let rec = named_preset_record(id).expect("named preset record");
             assert_eq!(record_id(&rec), Some(id));
             assert_eq!(record_name(&rec), expected_name);
             assert!(usable(&rec));
@@ -1327,6 +1365,48 @@ mod workspace_restore_tests {
                 "{id} missing from offered()"
             );
             assert_eq!(record_name(&store.active(Some(id))), expected_name);
+        }
+    }
+
+    /// A workspace from when Powermove shipped editor presets gives way to
+    /// Design, unless its panels were rearranged: that one is the person's.
+    #[test]
+    fn a_shipped_editor_workspace_goes_and_a_rearranged_one_stays() {
+        for id in presets::EDITORS {
+            let mut shipped = named_preset_record(id).unwrap();
+            shipped["builtin"] = json!(true);
+            shipped["chrome"]["timeline"] = json!({"showTransport": false, "rowHeight": 41.});
+            // Dragging a divider is not rearranging.
+            let mut resized = layout(&shipped);
+            resized.docks[0].size = Some(333.);
+            let resized = write(&resized, &shipped);
+            let store = |record: &Value| Store {
+                records: seeded(std::slice::from_ref(record)),
+                current: Some(id.into()),
+                default: Some(id.into()),
+                project: Some(record.clone()),
+                project_id: Some("p".into()),
+                ..Default::default()
+            };
+            for record in [&shipped, &resized] {
+                let store = store(record);
+                assert!(store.get(id).is_none(), "{id}");
+                assert_eq!(record_id(&store.active(None)), Some(FALLBACK), "{id}");
+                let fresh = Store { project: None, ..store.clone() };
+                assert_eq!(record_id(&fresh.active(None)), Some(FALLBACK), "{id}");
+                let home = Store { project: None, project_id: None, ..store };
+                assert_eq!(record_id(&home.active(Some(id))), Some(FALLBACK), "{id}");
+            }
+            let mut moved = layout(&shipped);
+            moved.docks[0].groups[0].tabs.push("notes".into());
+            let moved = store(&write(&moved, &shipped)).active(None);
+            assert_eq!(record_id(&moved), Some(id));
+            assert!(!is_builtin(&moved) && layout(&moved).find("notes").is_some(), "{id}");
+            assert_eq!(moved["chrome"]["timeline"]["rowHeight"], 41., "{id}");
+            if id == "final-cut-pro" {
+                assert_eq!(moved["chrome"]["timeline"]["showTransport"], true);
+            }
+            assert_eq!(kept(moved.clone()), Some(moved), "{id} settles");
         }
     }
 }

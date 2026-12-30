@@ -1127,6 +1127,34 @@ impl Panel {
         self.follow.switch_thread();
         Ok(())
     }
+    /// Goes on here with a thread of another project: what was said and its
+    /// settings, none of what belongs to that project (a run, a result to
+    /// undo, a message still waiting to be sent).
+    pub fn bring(&mut self, thread: &Value, now: u64) -> Result<()> {
+        let id = thread["id"].as_str().ok_or(Error::Invalid("thread id"))?;
+        if self.archive.thread(id).is_some() {
+            return self.switch(id);
+        }
+        self.no_apply()?;
+        let mut record = json!({"composerDraft":"","attachments":[],"scope":"workspace","updatedAt":now});
+        for key in ["id", "title", "conversation", "provider", "model", "reasoningEffort", "approvalMode", "lastRunId"] {
+            if !thread[key].is_null() {
+                record[key] = thread[key].clone();
+            }
+        }
+        for row in record["conversation"].as_array_mut().into_iter().flatten() {
+            if matches!(row["delivery"].as_str(), Some("queued" | "steering")) {
+                row["delivery"] = json!("failed");
+            }
+        }
+        let mut session = Session::from_record(&record)?;
+        session.catalog = self.session(self.active_id())?.catalog.clone();
+        self.archive.adopt(record).map_err(host)?;
+        self.retired_runs.extend(session.last_run.clone());
+        self.sessions.insert(id.into(), session);
+        self.follow.switch_thread();
+        Ok(())
+    }
     /// Project a task-owned run without transferring ownership to ProviderRuns.
     pub fn start_subthread(
         &mut self,
@@ -1198,9 +1226,15 @@ impl Panel {
         }
         let record = self.archive.create(id, now).map_err(host)?.clone();
         let actual = record["id"].as_str().expect("validated").to_owned();
-        if !self.sessions.contains_key(&actual) {
+        if let Some(s) = self.sessions.get(&actual) {
+            // A blank chat reused as the new one starts on Auto as well,
+            // whatever it was on: Full access goes with its consent.
+            if s.run.is_none() {
+                self.set_access(&actual, "auto")?;
+            }
+        } else {
             let mut session = Session::from_record(&record)?;
-            // New chats start on Auto; saved/reused chats keep their choice.
+            // New chats start on Auto; a chat with words in it keeps its choice.
             settings.access = Access::Project;
             settings.approval = ApprovalMode::Auto;
             session.settings = settings;

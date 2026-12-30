@@ -38,10 +38,10 @@ const STILL: NonNullable<ViewerSnapshot["host"]["source"]> = {
   epoch: "1",
 };
 const ZOOMS =
-  "5 % | 12.5 % | 25 % | 50 % | 100 % | 200 % | 400 % | 800 % | Zoom In | Zoom Out | Actual Size | Fit Composition";
+  "5% | 12.5% | 25% | 50% | 100% | 200% | 400% | 800% | Zoom In | Zoom Out | Actual Size | Fit Composition";
 const POPUPS = [
   'ComboBox "Channels, RGB" = "RGB" (Channels): RGB | Red | Green | Blue | Alpha | Alpha Overlay',
-  `ComboBox "Zoom, Fit, 54 percent" = "Fit (54 %)" (Zoom): Fit (54 %) | ${ZOOMS}`,
+  `ComboBox "Zoom, Fit, 54 percent" = "Fit (54%)" (Zoom): Fit (54%) | ${ZOOMS}`,
   'ComboBox "Preview resolution, Auto, currently Half" = "Auto" (Preview Resolution): Auto | Full | Half | Quarter',
   '"Auto (Half)"',
 ];
@@ -129,7 +129,7 @@ test.each<[string, (s: ViewerSnapshot) => void, string[]]>([
     [
       '- ComboBox "Zoom, Fit, 54 percent"',
       `+ ComboBox "Zoom, 54 percent" = "0.543" (Zoom): Fit | ${ZOOMS}`,
-      '+ "54 %"',
+      '+ "54%"',
     ],
   ],
   [
@@ -304,23 +304,23 @@ test("popup copy is exact; custom zoom has no invented menu item", async () => {
   const zoom = root.inspect().nodes.find((n) => n.props.id === "viewer.zoom")!;
   expect((zoom.props.options as any[]).map((o) => o.label)).toEqual([
     "Fit",
-    "5 %",
-    "12.5 %",
-    "25 %",
-    "50 %",
-    "100 %",
-    "200 %",
-    "400 %",
-    "800 %",
+    "5%",
+    "12.5%",
+    "25%",
+    "50%",
+    "100%",
+    "200%",
+    "400%",
+    "800%",
     "Zoom In",
     "Zoom Out",
     "Actual Size",
     "Fit Composition",
   ]);
   expect(zoom.props.value).toBe(0.54321);
-  expect(zoomTitle(state.model!)).toBe("54 %");
+  expect(zoomTitle(state.model!)).toBe("54%");
   state.model!.shownZoom = 0.125;
-  expect(zoomTitle(state.model!)).toBe("12.5 %");
+  expect(zoomTitle(state.model!)).toBe("12.5%");
   expect(resolutionTitle(state.model!)).toBe("Auto (Half)");
   state.model!.effectiveQuality = 1;
   expect(resolutionTitle(state.model!)).toBe("Auto");
@@ -498,6 +498,8 @@ test("with a timeline in the workspace the viewer shows no transport or timecode
   expect(ids.some((id) => id.startsWith("viewer.transport"))).toBe(false);
   expect(ids).not.toContain("viewer.time");
   expect(ids).not.toContain("viewer.duration");
+  expect(root.inspect().nodes.find((n) => n.props.id === "viewer.crumb.root")?.props.label)
+    .toBe("Launch Film");
   // The view's own controls stay.
   expect(ids).toContain("viewer.zoom");
   await root.dispose();
@@ -685,5 +687,32 @@ test("long composition and group names clip independently and keep their full ti
     for (const appearance of frame.appearances)
       expect(appearance.diagnostics).toEqual([]);
   }
+  await root.dispose();
+});
+
+test("docked viewer owns composition tabs, switching, close and add", async () => {
+  const state = fixture();
+  state.host.transport = null;
+  const comps = [{ id:"main", name:"Main", parents:[] }, { id:"loop", name:"Loop", parents:["main"] }];
+  const { root, commits } = recorder();
+  const seen: unknown[] = [];
+  const controls: ViewerActions = {
+    ...actions, tabMenu: async id => id === "main" ? "new" : "settings", tabSettings: id => seen.push(["settings",id]),
+    command: command => seen.push(command), drive: (id,arg) => seen.push([id,arg]),
+  };
+  for (const comp of comps)
+    await root.render(<ViewerPanel state={{...state, model:{...state.model!, composition:comp.id, name:comp.name, compositions:comps}}} actions={controls}/>);
+  const find = (id: string) => root.inspect().nodes.find(n=>n.props.id===id)!;
+  expect(find("viewer.path")).toBeUndefined();
+  expect(find("timeline:tab:loop").props["aria-selected"]).toBe(true);
+  await root.drive(find("timeline:tab:main").id, "click", {});
+  await root.drive(find("timeline:tab:main").id,"pointerdown",{button:2});
+  await root.drive(find("timeline:tab:loop").id,"pointerdown",{button:2});
+  await root.drive(find("timeline:tab-close:main").id,"click",{});
+  expect(find("timeline:tab:main")).toBeUndefined();
+  expect(seen).toEqual([["viewer.composition.open","main"],"newComposition",["settings","loop"]]);
+  const result = replay(commits).at(-1);
+  expect(result.accepted).toBe(true);
+  for (const appearance of result.appearances) expect(appearance.diagnostics).toEqual([]);
   await root.dispose();
 });

@@ -58,9 +58,23 @@ fn id(id: &str) -> String {
 }
 
 #[test]
+fn motion_blur_switch_round_trips_and_undo_restores_the_previous_value() {
+    let (_actor, mut c) = client();
+    let toggle = json!({"type":"switch","id":id("a:[]"),"name":"motionBlur"});
+    for state in [true, false] {
+        dispatch(&mut c, toggle.clone()).unwrap();
+        assert_eq!(c.model.switch_value("a:[]", LayerSwitch::MotionBlur), Some(state));
+        assert_eq!(TimelineModel::switch_patch(LayerSwitch::MotionBlur, state).motion_blur, Some(state));
+    }
+    block_on(c.call(pm_kernel::HistoryCall::Undo.into())).unwrap();
+    assert_eq!(c.model.switch_value("a:[]", LayerSwitch::MotionBlur), Some(true));
+}
+
+#[test]
 fn stable_ids_roundtrip_arbitrary_imported_punctuation_without_collisions() {
     let rows = [
         RowId::Layer("a:[]\"🙂".into()),
+        RowId::Transform("a:[]\"🙂".into()),
         RowId::Property {
             layer_id: "a:[]\"🙂".into(),
             channel: "fx.layer:opacity".into(),
@@ -169,6 +183,66 @@ fn disclosure_is_idempotent_for_explicit_open_and_uses_native_row_index() {
     assert_eq!(result["window"]["rows"][1]["path"], "opacity");
     assert_eq!(c.model.index.layer_ordinal("b"), Some(1));
 }
+#[test]
+fn text_and_transform_disclose_independently_and_reset_is_one_undo() {
+    let value = parse(r#"{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":10,"work":[0,10],"comps":{},"assets":{},"layers":[
+        {"id":"title","name":"Title","type":"text","from":0,"dur":5,"on":true,"collapsed":true,
+        "d":{"text":"Headline","size":72,"tracking":1,"animators":[
+            {"id":"a","name":"Fade","mode":"stagger","p":{"duration":{"v":0.5,"kf":[]}}},
+            {"id":"b","name":"Rise","mode":"stagger","p":{"duration":{"v":0.8,"kf":[]},"y":{"v":77,"kf":[]}}}
+        ]},
+        "p":{"anchor.x":{"kf":[],"v":0},"anchor.y":{"kf":[],"v":0},"position.x":{"kf":[],"v":11},"position.y":{"kf":[],"v":12},
+        "scale.x":{"kf":[],"v":80},"scale.y":{"kf":[],"v":70},"rotation":{"kf":[],"v":45},"opacity":{"kf":[],"v":55}}}
+    ]}"#).unwrap();
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    block_on(kernel.open("P", OpenSource::Untitled(value))).unwrap().unwrap();
+    let mut c = TimelineClient::new(kernel, "P", Caller::native()).unwrap();
+    let property = |path: &str| RowId::Property { layer_id: "title".into(), channel: path.into() };
+    dispatch(&mut c, json!({"type":"disclosure","id":id("title"),"open":true})).unwrap();
+    assert_eq!(c.model.row_position(&RowId::Text("title".into())), Some(1));
+    assert_eq!(c.model.row_position(&RowId::Transform("title".into())), Some(2));
+    assert_eq!(c.model.rows().len(), 3);
+    dispatch(&mut c, json!({"type":"textDisclosure","layer":"title","open":true})).unwrap();
+    assert!(c.model.row_position(&property("c.text")).is_some());
+    assert!(c.model.row_position(&property("c.size")).is_none());
+    assert!(c.model.row_position(&property("ta.b.duration")).is_none());
+    let rise = RowId::Animator { layer_id: "title".into(), animator: "b".into() };
+    assert_eq!(v4::parse_row(&v4::row_id(&rise)).unwrap(), rise);
+    assert_eq!(c.model.row_position(&rise), Some(4));
+    dispatch(&mut c, json!({"type":"animatorDisclosure","layer":"title","animator":"b","open":true})).unwrap();
+    assert!(c.model.row_position(&property("ta.b.duration")).is_some());
+    let mut observer = TimelineClient::new(c.kernel.clone(), "P", Caller::native()).unwrap();
+    assert!(observer.model.row_position(&property("ta.b.duration")).is_some());
+    assert!(c.model.row_position(&property("ta.a.duration")).is_none());
+    assert!(c.model.row_position(&property("position")).is_none());
+    dispatch(&mut c, json!({"type":"transformDisclosure","layer":"title","open":true})).unwrap();
+    assert!(c.model.row_position(&property("position")).is_some());
+    dispatch(&mut c, json!({"type":"animatorDisclosure","layer":"title","animator":"b","open":false})).unwrap();
+    observer.sync().unwrap();
+    assert!(observer.model.row_position(&property("ta.b.duration")).is_none());
+    assert!(observer.model.row_position(&property("position")).is_some());
+    dispatch(&mut c, json!({"type":"textDisclosure","layer":"title","open":false})).unwrap();
+    assert!(c.model.row_position(&property("c.text")).is_none());
+    assert!(c.model.row_position(&property("position")).is_some());
+    dispatch(&mut c, json!({"type":"resetTransform","layer":"title"})).unwrap();
+    let number = |c: &TimelineClient, path: &str| c.model.index.channel("title", path).unwrap().value.to_value().as_f64();
+    assert_eq!(number(&c, "scale.x"), Some(100.));
+    assert_eq!(number(&c, "rotation"), Some(0.));
+    block_on(c.call(pm_kernel::HistoryCall::Undo.into())).unwrap();
+    assert_eq!(number(&c, "scale.x"), Some(80.));
+    assert_eq!(number(&c, "rotation"), Some(45.));
+}
+
+#[test]
+fn matte_column_sets_and_clears_a_real_layer_link() {
+    let (_actor, mut c) = client();
+    dispatch(&mut c, json!({"type":"switch","id":id("b"),"name":"matte","source":"a:[]"})).unwrap();
+    assert_eq!(c.model.index.matte_source("b").as_deref(), Some("a:[]"));
+    dispatch(&mut c, json!({"type":"switch","id":id("b"),"name":"matte","source":null})).unwrap();
+    assert_eq!(c.model.index.matte_source("b"), None);
+}
+
 #[test]
 fn visibility_switch_is_a_real_kernel_edit_with_undo() {
     let (_actor, mut c) = client();
@@ -649,7 +723,7 @@ fn numeric_key_time_uses_composition_time_beyond_strip_and_refuses_collision() {
 }
 
 fn position_client() -> (KernelActor, TimelineClient) {
-    let value = parse(r#"{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":10,"work":[0,10],"comps":{},"assets":{},"layers":[{"id":"p","type":"shape","name":"Position","collapsed":false,"from":0,"dur":10,"p":{"position.x":{"v":0,"kf":[{"i":"x","t":0.125,"v":1,"custom":"keep"}]},"position.y":{"v":0,"kf":[{"i":"y","t":0.125,"v":2},{"i":"subframe","t":0.125001,"v":3}]}}}]}"#).unwrap();
+    let value = parse(r#"{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":10,"work":[0,10],"comps":{},"assets":{},"layers":[{"id":"p","type":"shape","name":"Position","separateDimensions":true,"collapsed":false,"from":0,"dur":10,"p":{"position.x":{"v":0,"kf":[{"i":"x","t":0.125,"v":1,"custom":"keep"}]},"position.y":{"v":0,"kf":[{"i":"y","t":0.125,"v":2},{"i":"subframe","t":0.125001,"v":3}]}}}]}"#).unwrap();
     let actor = KernelActor::spawn(KernelConfig::default());
     block_on(actor.handle().open("P", OpenSource::Untitled(value)))
         .unwrap()
@@ -1887,4 +1961,31 @@ fn deleting_on_a_magnetic_storyline_closes_the_gap() {
     dispatch(&mut plain, json!({"type":"command","command":"delete"})).unwrap();
     v4::window(&mut plain, 0, 10).unwrap();
     assert_eq!(from_of(&plain, "c"), 8., "without the storyline the gap stays");
+}
+
+#[test]
+fn folding_transform_keeps_outline_and_canvas_in_sync_without_a_document_edit() {
+    let value = parse(r#"{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":5,"layers":[{"id":"t","name":"Headline","type":"text","dur":5,"from":0,"collapsed":true,"p":{"position.x":{"v":1,"kf":[]},"position.y":{"v":2,"kf":[]},"opacity":{"v":100,"kf":[]}}}]}"#).unwrap();
+    let actor = KernelActor::spawn(KernelConfig::default());
+    block_on(actor.handle().open("P", OpenSource::Untitled(value))).unwrap().unwrap();
+    let mut c = TimelineClient::new(actor.handle(), "P", Caller::native()).unwrap();
+    let revision = c.model.index.revision;
+    dispatch(&mut c, json!({"type":"disclosure","id":id("t"),"open":true})).unwrap();
+    assert_eq!(c.model.rows().len(), 3);
+    assert_eq!(c.model.rows()[1].id, RowId::Text("t".into()));
+    assert_eq!(c.model.rows()[2].id, RowId::Transform("t".into()));
+    for open in [true, false, true] {
+        dispatch(&mut c, json!({"type":"transformDisclosure","layer":"t","open":open})).unwrap();
+        let canvas = TimelineClient::new(actor.handle(), "P", Caller::native()).unwrap();
+        assert_eq!(canvas.model.rows(), c.model.rows());
+        assert_eq!(c.model.rows().len(), if open { 5 } else { 3 });
+        assert_eq!(c.model.index.revision, revision);
+    }
+    for open in [false, true] {
+        dispatch(&mut c, json!({"type":"disclosure","id":id("t"),"open":open})).unwrap();
+    }
+    assert_eq!(c.model.rows().len(), 3, "reopening a layer folds both Text and Transform");
+    dispatch(&mut c, json!({"type":"transformDisclosure","layer":"t","open":true})).unwrap();
+    dispatch(&mut c, json!({"type":"stopwatch","layer":"t","path":"position"})).unwrap();
+    assert!(c.model.track_channels("t","position").iter().all(|ch| ch.keys.len()==1));
 }

@@ -19,6 +19,7 @@ mod cut_review;
 pub use agent_host::AgentCarry;
 pub use models::{APPLICATION_AGENT_STORE, extension_name};
 pub use pm_panel_inspector::EffectClipboard;
+pub use data::panel_storage;
 pub use properties::STARTING_EXPRESSION;
 pub use settings::{MASTERING_PEAKS, RESOLUTIONS, set_notification_status};
 
@@ -61,6 +62,7 @@ pub mod media_import;
 pub mod svg_import;
 mod models;
 mod properties;
+pub use properties::anchor_preset;
 mod publication;
 mod settings;
 pub mod speech;
@@ -312,14 +314,15 @@ pub struct RetainedAsset {
 /// out at the narrowest column.
 fn project_layout(grid: bool, width: Option<f64>, m: &pm_design::Metrics) -> Value {
     if !grid {
-        return json!({"columns": 1, "rowHeight": m.row});
+        return json!({"columns": 1, "rowHeight": m.inspector_row + 2. * m.border});
     }
     let (inset, min) = (f64::from(m.inset), f64::from(m.thumbnail_min));
     let width = width.filter(|w| w.is_finite() && *w > 0.).unwrap_or(min);
     let columns = (((width + inset) / (min + inset)).floor() as usize).max(1);
     let thumb_width = ((width - (columns - 1) as f64 * inset) / columns as f64).max(min / 2.);
     let thumb_height = (thumb_width * 9. / 16.).round();
-    let row_height = thumb_height + f64::from(m.gap) + 2. * f64::from(m.field) + inset;
+    // One two-line caption and the same gap used by ProjectView::renderCard.
+    let row_height = thumb_height + f64::from(m.media_inset + m.inspector_row) + inset;
     json!({
         "columns": columns,
         "rowHeight": row_height,
@@ -353,7 +356,7 @@ mod project_layout_tests {
         let m = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()).metrics;
         let list = super::project_layout(false, Some(900.), &m);
         assert_eq!(list["columns"], 1);
-        assert_eq!(list["rowHeight"].as_f64(), Some(f64::from(m.row)));
+        assert_eq!(list["rowHeight"].as_f64(), Some(f64::from(m.inspector_row + 2. * m.border)));
         let (inset, min) = (f64::from(m.inset), f64::from(m.thumbnail_min));
         // Widths inside the panel's margins.
         for (width, columns) in [
@@ -371,6 +374,7 @@ mod project_layout_tests {
                 "width {width}: {thumb}"
             );
             let height = grid["thumbHeight"].as_f64().unwrap();
+            assert_eq!(grid["rowHeight"], height + f64::from(m.media_inset + m.inspector_row) + inset);
             assert!(
                 (height - thumb * 9. / 16.).abs() <= 1.,
                 "width {width}: {height}"
@@ -431,6 +435,8 @@ fn opened_assets(p: &pm_kernel::Published) -> std::collections::BTreeSet<String>
 }
 type DropLookup = fn(&[std::path::PathBuf]) -> Option<Arc<dyn media_import::ReceivedMedia>>;
 
+type AnchorLookup = fn(&pm_kernel::Published, &[String], f64) -> Option<[u8; 2]>;
+
 struct Broker {
     /// Third-party v4 surface extensions mounted in this window.
     extensions: Mutex<std::collections::BTreeSet<String>>,
@@ -457,6 +463,7 @@ struct Broker {
     publications: Mutex<BTreeMap<String, Publication>>,
     platform: Mutex<Vec<PlatformRequest>>,
     drop_lookup: Mutex<Option<DropLookup>>,
+    anchor_lookup: Mutex<Option<AnchorLookup>>,
     errors: Mutex<Vec<String>>,
     facts: Mutex<Arc<Value>>,
     status_bar: Mutex<Value>,
@@ -490,6 +497,8 @@ struct Broker {
     /// The window's `timeline.chrome` contributions (`chrome.rs`): shown over
     /// the stored workspace, never written into it.
     chrome: Arc<chrome::Contributions>,
+    /// Where the window's playhead is now, read by every extension's panel.
+    playhead: models::Playhead,
     /// The app's effect clipboard, given to each panel's inspector model.
     effect_clipboard: Mutex<EffectClipboard>,
     presets: Mutex<presets::Library>,
@@ -1849,6 +1858,7 @@ impl Builtins {
             publications: Default::default(),
             platform: Default::default(),
             drop_lookup: Default::default(),
+            anchor_lookup: Default::default(),
             errors: Default::default(),
             facts: Mutex::new(Arc::new(json!({}))),
             status_bar: Mutex::new(Value::Null),
@@ -1887,6 +1897,7 @@ impl Builtins {
             presets: Default::default(),
             painters: Default::default(),
             chrome: Default::default(),
+            playhead: Default::default(),
             closing: Default::default(),
         });
         let pool = RuntimePool::new(
@@ -2170,6 +2181,10 @@ impl Builtins {
     ) {
         self.broker.agent.set_environment(environment, open);
     }
+    /// The Agent's list reads the other projects' threads again.
+    pub fn refresh_agent_threads(&self) {
+        self.broker.agent.look_elsewhere();
+    }
     /// Settings › Providers' accounts (the app's key sheet saves through them).
     pub fn agent_accounts(&self) -> Option<std::sync::Arc<pm_agents::account::Accounts>> {
         self.broker.agent.accounts()
@@ -2450,6 +2465,13 @@ impl Builtins {
     /// `layout`, `tool`, `command`, `exportStart`, `exportComplete`) only to
     /// extension realms currently subscribed to `name`.
     pub fn emit_event(&self, name: &str, payload: &Value) {
+        let moves = matches!(name, "time" | "playback");
+        // `host.query("project")` and `host.values` asked from the event's
+        // handler answer for its time, and so does a panel that loads later:
+        // paused, no other event would tell it.
+        if moves {
+            self.broker.move_playhead(payload);
+        }
         let targets: Vec<String> = {
             let subs = self.broker.event_subs.shared();
             subs.iter()
@@ -2463,7 +2485,7 @@ impl Builtins {
         let script = format!("__pmBuiltin.emitEvent({},{})", json!(name), payload);
         for panel in targets {
             if let Ok(realm) = self.realm_of(&panel) {
-                let _ = if matches!(name, "time" | "playback") {
+                let _ = if moves {
                     realm.eval_latest(StateChannel::Control { panel: format!("{panel}@ev:{name}"), target: 0 }, script.clone())
                 } else {
                     realm.eval_discrete(script.clone())
@@ -2666,6 +2688,7 @@ impl Builtins {
             let map = Arc::make_mut(&mut *facts);
             map["time"] = json!(time);
             map["playing"] = json!(playing);
+            self.broker.move_playhead(&facts);
             facts.clone()
         };
         let backend = entry.shared().backend.clone();
@@ -2705,13 +2728,19 @@ impl Builtins {
             .flatten()
             .map(|realm| realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()"))
     }
-    pub fn publish_part_groups(&self) -> Option<Result<Ticket<Evaluation>>> {
+    /// The panels that show a model's part names, when those changed.
+    pub fn publish_part_groups(&self) -> Vec<Result<Ticket<Evaluation>>> {
         let revision = part_organizer::revision();
         let last = self.parts_published.swap(revision, std::sync::atomic::Ordering::AcqRel);
-        (last != revision)
-            .then(|| self.realms.shared().get("inspector").cloned())
-            .flatten()
+        if last == revision {
+            return vec![];
+        }
+        let realms = self.realms.shared();
+        ["inspector", "outliner"]
+            .into_iter()
+            .filter_map(|panel| realms.get(panel))
             .map(|realm| realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()"))
+            .collect()
     }
     pub fn take_publications(&self) -> Vec<Publication> {
         std::mem::take(&mut *self.broker.publications.shared())
@@ -2774,6 +2803,13 @@ impl Builtins {
             (self.broker.wake)();
         }
     }
+    /// Whether the window shows an interface with a timeline of its own: off,
+    /// the timeline such an interface left in the workspace doesn't show.
+    pub fn show_interface_timeline(&self, on: bool) {
+        if self.broker.chrome.show_interface(on) {
+            (self.broker.wake)();
+        }
+    }
     /// Realms contributing timeline chrome, whether or not their manifest
     /// declared that optional service.
     pub fn timeline_chrome_owners(&self) -> std::collections::BTreeSet<String> {
@@ -2782,6 +2818,7 @@ impl Builtins {
     pub fn update_facts(&self, facts: Value) {
         let facts = Arc::new(facts);
         *self.broker.facts.shared() = facts.clone();
+        self.broker.move_playhead(&facts);
         let mut extension = None;
         for entry in self.broker.all_entries() {
             let backend = entry.shared().backend.clone();
@@ -2815,7 +2852,7 @@ impl Builtins {
             let mut backend = backend.shared();
             if backend.native.originals != originals {
                 backend.native.originals.clone_from(&originals);
-                if backend.panel_id == "inspector" {
+                if matches!(backend.panel_id.as_str(), "inspector" | "outliner") {
                     backend.last_publication = None;
                 }
             }
@@ -3167,6 +3204,11 @@ impl Builtins {
         let backend = entry.backend.try_lock().ok()?;
         backend.native.properties.layers_of(handle)
     }
+    /// Use the viewer's font-aware geometry when opening the pivot picker.
+    pub fn set_anchor_lookup(&self, lookup: AnchorLookup) {
+        *self.broker.anchor_lookup.shared() = Some(lookup);
+    }
+
     /// The host supplies ownership for paths it materialized from a native drag.
     pub fn set_drop_lookup(&self, lookup: DropLookup) {
         *self.broker.drop_lookup.shared() = Some(lookup);
@@ -3666,6 +3708,11 @@ impl Broker {
     }
 }
 impl Broker {
+    /// The playhead is at `at`'s `time` (and `playing`) from now on.
+    fn move_playhead(&self, at: &Value) {
+        let Some(time) = at["time"].as_f64() else { return };
+        *self.playhead.shared() = Some((time, at["playing"].as_bool().unwrap_or(false)));
+    }
     /// Hands a panel's native platform requests to the host and wakes it.
     fn forward_platform(&self, backend: &mut Backend, panel: &str, generation: u64) {
         let requests = std::mem::take(&mut backend.native.platform);
@@ -3788,6 +3835,7 @@ impl EngineProxy for Broker {
             backend_value.native.agent_link = self.agent.clone();
             backend_value.native.timeline_view = self.timeline_view.clone();
             backend_value.native.timeline_chrome = self.chrome.clone();
+            backend_value.native.playhead = self.playhead.clone();
             backend_value.native.timeline_outline = self.timeline_outline.clone();
             if let Some(model) = backend_value.model.as_mut() {
                 model.clipboard = self.effect_clipboard.shared().clone();
@@ -4475,12 +4523,30 @@ impl EngineProxy for Broker {
                 }
                 .map_err(Error::Host)
             }
+            "inspector.anchorPreset" if panel == "inspector" => {
+                let mut backend = entry.backend.shared();
+                backend.sync().map_err(Error::Host)?;
+                let time = backend.time();
+                let model = backend.ensure_model().map_err(Error::Host)?;
+                let published = model.published();
+                let layers = model.selected_layers();
+                let lookup = *self.anchor_lookup.shared();
+                let preset = match lookup {
+                    Some(read) => read(published, layers, time),
+                    None => {
+                        let mut mirror = pm_kernel::QueryMirror::new(published);
+                        anchor_preset(mirror.queries(), layers, time).ok().flatten()
+                    }
+                };
+                Ok(json!(preset))
+            }
             "inspector.snapshot" => entry
                 .backend
                 .shared()
                 .inspector_snapshot()
                 .map_err(Error::Host),
             "timeline.easing.library" => Ok(timeline_easing::inspect(&self.kernel)),
+            "outliner.state" => entry.backend.shared().outliner_state().map_err(Error::Host),
             "easing.state" => entry.backend.shared().easing_state().map_err(Error::Host),
             "timeline.frame" => entry
                 .backend
@@ -4610,7 +4676,7 @@ fn inspector_platform<'a>(panel: &str, request: &'a Value) -> Result<(&'a str, V
             Some("animator-add-menu") => return Ok(("contextMenu", input["items"].clone())),
             Some("vector-menu") => return Ok(("contextMenu", input["items"].clone())),
             Some("audio-menu") => return Ok(("contextMenu", input["items"].clone())),
-            Some("row-menu") => {
+            Some("row-menu" | "section-menu") => {
                 let items = input["items"]
                     .as_array()
                     .ok_or(Error::Invalid("row menu"))?;

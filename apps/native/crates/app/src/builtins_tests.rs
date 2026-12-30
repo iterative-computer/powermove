@@ -144,6 +144,11 @@ panel_test!(
     "fxbrowser",
     "Effects"
 );
+panel_test!(
+    outliner_mounts_binds_updates_and_exposes_ax,
+    "outliner",
+    "Outliner"
+);
 panel_test!(agent_mounts_binds_updates_and_exposes_ax, "agent", "Agent");
 panel_test!(
     settings_mounts_binds_updates_and_exposes_ax,
@@ -176,6 +181,16 @@ fn timeline_chrome_follows_the_workspace_and_the_theme_surface() {
         t.metrics.clip_radius, 5.,
         "main's clip bars cap the corner at 5"
     );
+    // The editor's own look keeps the names of the columns in the ruler: a
+    // height saved before they stood there holds them, and none is added.
+    let editor = Tokens::editor(Scheme::Dark, Accessibility::default());
+    let ruler = |height: f32| {
+        let ws = format!(r#"{{"chrome":{{"timeline":{{"rulerHeight":{height},"showColumnHeaders":true,"columns":[]}}}}}}"#);
+        crate::builtins::timeline_chrome(editor.clone(), &pm_model::json::parse(&ws).unwrap()).metrics.ruler
+    };
+    let own = editor.metrics.ruler;
+    assert!(editor.compact_timeline_ruler());
+    assert_eq!((ruler(own), ruler(42.)), (own + 20., own + 20.));
     // v1's written default gives way to the native column; another width is kept.
     let gutter = |w: f64| {
         let ws = pm_model::json::parse(&format!(
@@ -265,6 +280,64 @@ fn timeline_chrome_contributions_decode_like_the_stored_workspace() {
         assert!(Instant::now() < deadline, "the contribution never left");
         thread::sleep(Duration::from_millis(5));
     }
+    runtime.close();
+    actor.shutdown();
+}
+
+/// A panel that shows the time reads the project when it hears `time`: while
+/// playing, that read gives the time the event told, though the window's whole
+/// facts only move when playback stops.
+#[test]
+fn a_panel_told_the_time_reads_the_same_time() {
+    use serde_json::json;
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let project = pm_model::json::parse(
+        r##"{"id":"clock","name":"Clock","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
+    )
+    .unwrap();
+    kernel.open("clock", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    let runtime = Builtins::new(kernel.clone(), "clock", || {}).unwrap();
+    let base = pm_design::Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+    let shown = || {
+        let p = runtime.timeline_published(kernel.published("clock").unwrap());
+        crate::builtins::timeline_chrome(base.clone(), &p.workspace).metrics.track_row
+    };
+    // What the read gives is shown as the timeline's row height.
+    let source = "export function activate({ host, events, timeline }) {
+        const read = async () => { const p = (await host.query('project')).value; timeline.chrome({ rowHeight: p.playing ? 30 + p.time : 30 }); };
+        events.on('time', read); events.on('playback', read); read(); }";
+    let graph = json!({
+        "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": source},
+        "edges": {"powermove:bundle": {"./index.tsx": "index.tsx"}}
+    });
+    runtime.update_facts(json!({ "time": 0., "playing": false }));
+    settle(runtime.mount_extension("clock-ext", &graph, None).unwrap());
+    let reaches = |row: f32| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shown() != row {
+            assert!(Instant::now() < deadline, "read {} not {row}: {:?}", shown(), runtime.take_errors());
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    reaches(30.);
+    runtime.emit_event("time", &json!({ "time": 4., "playing": true }));
+    reaches(34.);
+    runtime.emit_event("time", &json!({ "time": 8., "playing": true }));
+    reaches(38.);
+    runtime.emit_event("playback", &json!({ "time": 8., "playing": false, "rate": 1. }));
+    reaches(30.);
+    // One that loads after the playhead came to rest hears of no event: its
+    // first read gives where it is all the same.
+    runtime.emit_event("time", &json!({ "time": 4., "playing": false }));
+    let late = json!({
+        "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx":
+            "export async function activate({ host, timeline }) {
+                const p = (await host.query('project')).value; timeline.chrome({ rowHeight: 40 + p.time }); }"},
+        "edges": {"powermove:bundle": {"./index.tsx": "index.tsx"}}
+    });
+    settle(runtime.mount_extension("late-ext", &late, None).unwrap());
+    reaches(44.);
     runtime.close();
     actor.shutdown();
 }
@@ -372,7 +445,7 @@ fn extension_ui_surfaces_mount_collect_menus_and_revert_timeline_chrome() {
                         .find(|node| {
                             node.props
                                 .get("id")
-                                .is_some_and(|id| id == "timeline:header")
+                                .is_some_and(|id| id == "timeline:head")
                         })
                         .and_then(|header| header.props.get("style"))
                         .map(|style| style["paddingLeft"].clone());

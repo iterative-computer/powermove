@@ -271,6 +271,8 @@ pub struct MetalRenderer {
     smoothed_shadows_pipeline_state: metal::RenderPipelineState,
     quads_pipeline_state: metal::RenderPipelineState,
     smoothed_quads_pipeline_state: metal::RenderPipelineState,
+    /// Quads and smoothed quads that clear what is under them (P-ERASE-QUAD).
+    erasing_quads_pipeline_states: [metal::RenderPipelineState; 2],
     underlines_pipeline_state: metal::RenderPipelineState,
     monochrome_sprites_pipeline_state: metal::RenderPipelineState,
     polychrome_sprites_pipeline_state: metal::RenderPipelineState,
@@ -494,6 +496,8 @@ struct CachedMetalPipelines {
     smoothed_shadows_pipeline_state: metal::RenderPipelineState,
     quads_pipeline_state: metal::RenderPipelineState,
     smoothed_quads_pipeline_state: metal::RenderPipelineState,
+    /// Quads and smoothed quads that clear what is under them (P-ERASE-QUAD).
+    erasing_quads_pipeline_states: [metal::RenderPipelineState; 2],
     underlines_pipeline_state: metal::RenderPipelineState,
     monochrome_sprites_pipeline_state: metal::RenderPipelineState,
     polychrome_sprites_pipeline_state: metal::RenderPipelineState,
@@ -586,6 +590,13 @@ fn cached_metal_pipelines(device: &metal::Device) -> CachedMetalPipelines {
         smoothed_quads_shader,
         MTLPixelFormat::BGRA8Unorm,
     );
+    let erasing_quads_pipeline_states = [
+        (&quads_library, quads_shader),
+        (&smoothed_quads_library, smoothed_quads_shader),
+    ]
+    .map(|(library, shader)| {
+        build_erasing_pipeline_state(device, library, shader, MTLPixelFormat::BGRA8Unorm)
+    });
     let (underlines_shader, underlines_library) = pipeline("underlines");
     let underlines_pipeline_state = build_pipeline_state(
         device,
@@ -666,6 +677,7 @@ fn cached_metal_pipelines(device: &metal::Device) -> CachedMetalPipelines {
         smoothed_shadows_pipeline_state,
         quads_pipeline_state,
         smoothed_quads_pipeline_state,
+        erasing_quads_pipeline_states,
         underlines_pipeline_state,
         monochrome_sprites_pipeline_state,
         polychrome_sprites_pipeline_state,
@@ -779,6 +791,7 @@ impl MetalRenderer {
             smoothed_shadows_pipeline_state,
             quads_pipeline_state,
             smoothed_quads_pipeline_state,
+            erasing_quads_pipeline_states,
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
@@ -813,6 +826,7 @@ impl MetalRenderer {
             smoothed_shadows_pipeline_state,
             quads_pipeline_state,
             smoothed_quads_pipeline_state,
+            erasing_quads_pipeline_states,
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
@@ -1719,9 +1733,10 @@ impl MetalRenderer {
                         &scene_uniforms,
                         command_encoder,
                     ),
-                RenderCommand::Batch(PrimitiveBatch::Quads { range, smoothed }) => self.draw_quads(
+                RenderCommand::Batch(PrimitiveBatch::Quads { range, smoothed, erases }) => self.draw_quads(
                     &scene.quads[range.clone()],
                     *smoothed,
+                    *erases,
                     instance_buffer,
                     &mut instance_offset,
                     &scene_uniforms,
@@ -2612,6 +2627,7 @@ impl MetalRenderer {
         &self,
         quads: &[Quad],
         smoothed: bool,
+        erases: bool,
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         scene_uniforms: &SceneUniforms,
@@ -2628,7 +2644,9 @@ impl MetalRenderer {
             return false;
         }
 
-        let pipeline = if smoothed {
+        let pipeline = if erases {
+            &self.erasing_quads_pipeline_states[usize::from(smoothed)]
+        } else if smoothed {
             &self.smoothed_quads_pipeline_state
         } else {
             &self.quads_pipeline_state
@@ -3062,6 +3080,39 @@ fn build_pipeline_state(
     color_attachment.set_alpha_blend_operation(metal::MTLBlendOperation::Add);
     color_attachment.set_source_rgb_blend_factor(metal::MTLBlendFactor::SourceAlpha);
     color_attachment.set_source_alpha_blend_factor(metal::MTLBlendFactor::One);
+    color_attachment.set_destination_rgb_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
+    color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
+
+    device
+        .new_render_pipeline_state(&descriptor)
+        .expect("could not create render pipeline state")
+}
+
+/// Removes colour and opacity by the fragment's alpha and adds none.
+fn build_erasing_pipeline_state(
+    device: &metal::DeviceRef,
+    library: &metal::LibraryRef,
+    shader: &NativeShader,
+    pixel_format: metal::MTLPixelFormat,
+) -> metal::RenderPipelineState {
+    let vertex_fn = library
+        .get_function(shader.vertex_entry, None)
+        .unwrap_or_else(|error| panic!("error locating {}: {error}", shader.vertex_entry));
+    let fragment_fn = library
+        .get_function(shader.fragment_entry, None)
+        .unwrap_or_else(|error| panic!("error locating {}: {error}", shader.fragment_entry));
+
+    let descriptor = metal::RenderPipelineDescriptor::new();
+    descriptor.set_label(shader.label);
+    descriptor.set_vertex_function(Some(vertex_fn.as_ref()));
+    descriptor.set_fragment_function(Some(fragment_fn.as_ref()));
+    let color_attachment = descriptor.color_attachments().object_at(0).unwrap();
+    color_attachment.set_pixel_format(pixel_format);
+    color_attachment.set_blending_enabled(true);
+    color_attachment.set_rgb_blend_operation(metal::MTLBlendOperation::Add);
+    color_attachment.set_alpha_blend_operation(metal::MTLBlendOperation::Add);
+    color_attachment.set_source_rgb_blend_factor(metal::MTLBlendFactor::Zero);
+    color_attachment.set_source_alpha_blend_factor(metal::MTLBlendFactor::Zero);
     color_attachment.set_destination_rgb_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
     color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
 
@@ -3750,6 +3801,39 @@ mod tests {
             }
         }
         assert_ne!(flat.get_pixel(8, 8), flat.get_pixel(46, 24), "the group is drawn");
+    }
+
+    #[test]
+    fn an_erasing_quad_clears_only_what_is_under_it() {
+        let mut renderer = MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())));
+        let area = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(w), ScaledPixels(h)),
+        };
+        let window = area(0., 0., 48., 48.);
+        for smoothing in [0., 0.6] {
+            let quad = |bounds, color, radius: f32, padding| Quad {
+                bounds,
+                content_mask: ContentMask { bounds: window, ..Default::default() },
+                background: solid_background(color).into(),
+                corner_radii: Corners::all(ScaledPixels(radius)),
+                corner_smoothing: smoothing,
+                padding,
+                ..Default::default()
+            };
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(window, hsla(0., 1., 0.5, 1.), 0., 0));
+            scene.insert_primitive(quad(area(8., 8., 32., 32.), hsla(0., 0., 0., 1.), 10., 1));
+            scene.insert_primitive(quad(area(20., 20., 8., 8.), hsla(0., 0., 1., 1.), 0., 0));
+            scene.finish();
+            let image = renderer
+                .render_scene_to_image(&scene, size(DevicePixels(48), DevicePixels(48)))
+                .unwrap();
+            assert_eq!(pixel(&image, 2, 2), [255, 0, 0, 255], "outside is untouched");
+            assert_eq!(pixel(&image, 8, 8), [255, 0, 0, 255], "outside the rounded corner");
+            assert_eq!(pixel(&image, 14, 24), [0, 0, 0, 0], "the area is clear again");
+            assert_eq!(pixel(&image, 24, 24), [255; 4], "what follows draws over it");
+        }
     }
 
     /// Pixel spot-check helpers for the generated-shader contract tests below.

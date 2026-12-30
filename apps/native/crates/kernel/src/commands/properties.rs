@@ -113,9 +113,9 @@ pub enum PropertyCommand {
         time: f64,
     },
     /// Reset (channel-row menu): keys and expression removed, then the
-    /// channel's default. Transform channels default from the shipped reset
-    /// table; content and effect channels from `default`, which the caller
-    /// resolves like every definition. With neither the static value stays.
+    /// channel's default. A caller-supplied default takes precedence over
+    /// the reset table and the shipped layer definition. Without a known
+    /// default, preserve the static value.
     Reset {
         layer_id: String,
         channel: String,
@@ -181,8 +181,10 @@ fn reset(
             width: values::num(&comp, "w")?,
             height: values::num(&comp, "h")?,
         };
-        let value =
-            pm_fx_defs::builtins().reset_default(values::text(&layer, "type")?, &key, context)?;
+        let defs = pm_fx_defs::builtins();
+        let kind = values::text(&layer, "type")?;
+        let value = defs.reset_default(kind, &key, context)
+            .or_else(|| defs.layer_defaults.get(kind)?.get(&key)?.resolve(context))?;
         pm_model::json::parse(&value.to_string()).ok()
     });
     keyframes::KeyframeCommand::Replace(Box::new(keyframes::ReplaceKeyframes {
@@ -795,6 +797,14 @@ pub fn expression_diagnostic(source: &str) -> Option<String> {
         Err(other) => Some(other.to_string()),
         Ok(()) => None,
     }
+}
+
+/// Also names nothing answers to (`foo`, `thisComp`), which parse and then
+/// fail on every frame, leaving the property at its old value. Checked where
+/// an agent writes an expression; a project that holds one still opens.
+pub fn expression_name_diagnostic(source: &str) -> Option<String> {
+    let units: Vec<u16> = source.encode_utf16().collect();
+    pm_expr::expression_diagnostic_utf16(&units, pm_expr::Dialect::Native)
 }
 
 /// `setExpression(command)`.

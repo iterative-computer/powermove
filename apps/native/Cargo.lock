@@ -5761,6 +5761,7 @@ name = "pm-agents"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "ed25519-dalek",
  "flate2",
  "libc",
  "pm-aero-core",
@@ -6076,6 +6077,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-exports"
+version = "0.1.0"
+dependencies = [
+ "pm-captions",
+ "pm-kernel",
+ "pm-model",
+ "pm-scene3d",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "pm-expr"
 version = "0.1.0"
 dependencies = [
@@ -6233,6 +6248,7 @@ dependencies = [
  "pm-compat-runner",
  "pm-design",
  "pm-environment",
+ "pm-exports",
  "pm-ext-history",
  "pm-fx-defs",
  "pm-glsl",
@@ -6339,6 +6355,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "foreign-types",
+ "gif",
  "gpui-ce",
  "gpui_ce_apple",
  "gpui_ce_macos",
@@ -6348,6 +6365,7 @@ dependencies = [
  "metal",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
@@ -6365,6 +6383,7 @@ dependencies = [
  "pm-environment",
  "pm-eval",
  "pm-export",
+ "pm-exports",
  "pm-expr",
  "pm-ext-history",
  "pm-first-launch",
@@ -6630,10 +6649,12 @@ dependencies = [
  "libc",
  "oxc_allocator",
  "oxc_ast",
+ "oxc_ast_visit",
  "oxc_codegen",
  "oxc_parser",
  "oxc_semantic",
  "oxc_span",
+ "oxc_syntax",
  "oxc_transformer",
  "pm-memory",
  "pm-perf",

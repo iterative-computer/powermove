@@ -1198,7 +1198,7 @@ impl Controller {
             Action::Comments => {
                 let shown = !crate::comments::shown();
                 pm_shell::set_viewer_preference(crate::comments::SHOWN, shown);
-                if let Some(c) = self.builtins.comments.clone() {
+                for c in [self.builtins.comments.clone(), self.builtins.interface_comments.clone()].into_iter().flatten() {
                     c.update(cx, |c, cx| c.set_shown(shown, cx));
                 }
                 self.apply_viewer_options();
@@ -1260,6 +1260,7 @@ impl Controller {
         lines: Vec<OverlayLine>,
         at: Option<crate::gizmo_layer::Placement>,
     ) {
+        let bare = self.bare_picture;
         let host = self.host.borrow();
         let Some(parent) = crate::gizmo_layer::layer_of(&host.viewer_view()) else {
             return;
@@ -1278,8 +1279,8 @@ impl Controller {
                 crate::gizmo_layer::Depicts::Now
             },
             time,
-            lines,
-            marks: self.gizmo_marks.clone(),
+            lines: if bare { Vec::new() } else { lines },
+            marks: if bare { Vec::new() } else { self.gizmo_marks.clone() },
             at,
             scale,
             since: std::time::Instant::now(),

@@ -1058,6 +1058,7 @@ fn an_extension_is_placed_by_what_it_contributes() {
     assert_eq!(kind(&["effects", "hooks"]), "Effects");
     assert_eq!(kind(&["panels", "commands"]), "Panels");
     assert_eq!(kind(&["themes", "panels", "commands"]), "Appearance");
+    assert_eq!(kind(&["window", "commands"]), "Appearance");
     assert_eq!(kind(&["layers", "commands"]), "Layer Types");
     assert_eq!(kind(&["panels", "hooks"]), "Panels");
     assert_eq!(kind(&["hooks"]), "Editor Tools");
@@ -2692,6 +2693,73 @@ fn collapsed_properties_dispose_native_binding_capabilities() {
     assert_eq!(kernel.published("synthetic").unwrap().revision(), before);
 }
 
+/// Composition and the parts the panel cuts out of a section (Background,
+/// Stroke) stay closed however often Properties is read or drawn again.
+#[test]
+fn closed_property_sections_stay_closed() {
+    let actor = actor();
+    let published = actor.handle().published("synthetic").unwrap();
+    let mut model = pm_panel_inspector::Inspector::new(published, Default::default());
+    let mut presenter = properties::Properties::default();
+    let first = presenter.snapshot(&mut model, 0., false).unwrap();
+    assert_eq!(first["sections"][0]["id"], "composition");
+    assert_eq!(first["sections"][0]["collapsed"], false);
+    assert!(first.get("folds").is_none());
+    for section in ["composition", "part:background"] {
+        let closed = json!({"type":"collapse","section":section,"collapsed":true});
+        assert!(presenter.intent(&mut model, pm_kernel::Caller::native(), &closed, 0.).unwrap().is_none());
+    }
+    for _ in 0..2 {
+        let next = presenter.snapshot(&mut model, 0., false).unwrap();
+        assert_eq!(next["sections"][0]["collapsed"], true);
+        assert_eq!(next["folds"], json!({"background": true}));
+    }
+}
+
+/// An opened sound shows its gain and fades, an effect its registered name
+/// and settings: rows with a value to edit, though nothing has keys yet.
+#[test]
+fn timeline_groups_name_and_bind_what_they_hold() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let project = pm_model::json::parse(&json!({
+        "id": "P", "name": "Groups", "w": 32, "h": 18, "fps": 30, "dur": 4, "comps": {},
+        "assets": {"s": {"id":"s","type":"audio","name":"Song.wav","duration":4}},
+        "layers": [
+            {"id":"song","type":"audio","name":"Song","from":0,"dur":4,"d":{"asset":"s"}},
+            {"id":"plate","type":"solid","name":"Plate","from":0,"dur":4,"d":{"w":8,"h":8,"color":"#ff0000"},
+             "p":{"opacity":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]}},
+             "fx":[{"id":"f1","type":"blur","on":true,"p":{"amount":{"v":4,"kf":[]}}}]}]
+    }).to_string()).unwrap();
+    kernel.open("P", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    let identity = pm_surface::host_api::Identity {
+        realm: "groups-timeline".into(), generation: 1, project: "P".into(),
+    };
+    let mut backend = data::Backend::new(kernel, identity, "timeline", false).unwrap();
+    let request = json!({"first": 0, "visible": 40});
+    backend.timeline_frame(&request).unwrap();
+    {
+        let model = &mut backend.native.timeline.as_mut().unwrap().model;
+        for (layer, sections) in [("song", vec!["audio"]), ("plate", vec!["effects", "fx:f1"])] {
+            model.toggle_disclosure(layer).unwrap();
+            for section in sections {
+                model.set_section_open(layer, section, true).unwrap();
+            }
+        }
+    }
+    let frame = backend.timeline_frame(&request).unwrap();
+    let rows = frame["window"]["rows"].as_array().unwrap();
+    let row = |label: &str| rows.iter().find(|r| r["label"] == label)
+        .unwrap_or_else(|| panic!("no {label}: {rows:?}"));
+    for (label, section) in [("Audio", "audio"), ("Effects", "effects"), ("Gaussian Blur", "fx:f1")] {
+        assert_eq!(row(label)["section"], section);
+    }
+    for label in ["Gain", "Fade In", "Fade Out", "Blurriness"] {
+        assert!(row(label)["axes"][0]["numeric"]["value"].is_number(), "{label}: {}", row(label));
+    }
+    actor.shutdown();
+}
+
 #[test]
 fn legacy_project_notes_are_neither_published_nor_editable_in_settings() {
     let dir = tempfile::tempdir().unwrap();
@@ -3016,6 +3084,8 @@ mod effect_delta;
 mod effect_registry;
 mod expressions;
 mod text_animators;
+mod live_panels;
+mod property_settings;
 mod vector_panels;
 mod trim_paths;
 
@@ -4700,6 +4770,222 @@ fn properties_omit_3d_scene_for_an_empty_composition() {
     );
 }
 
+#[test]
+fn inspector_anchor_preset_moves_the_pivot_and_position_together() {
+    let actor = actor();
+    let kernel = actor.handle();
+    select_layer(&kernel, "a");
+    let mut presenter = properties::Properties::default();
+    let mut model = pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(),
+        Default::default(),
+    );
+    // Enabling 3D populates the saved layer's missing transform channels.
+    let enable = model
+        .set(
+            Caller::native(),
+            pm_panel_inspector::Binding::Layer {
+                layer: "a".into(),
+                field: "threeD".into(),
+            },
+            true.into(),
+            0.,
+        )
+        .unwrap();
+    kernel.call("synthetic", enable).wait().unwrap().unwrap();
+    model.sync(kernel.published("synthetic").unwrap());
+    presenter.snapshot(&mut model, 0., false).unwrap();
+    let preset = |x| json!({"type":"anchor-preset","row":"anchor","x":x,"y":2});
+    assert!(
+        presenter
+            .intent(&mut model, Caller::native(), &preset(3), 0.)
+            .is_err()
+    );
+    let request = presenter
+        .intent(&mut model, Caller::native(), &preset(2), 0.)
+        .unwrap()
+        .unwrap();
+    let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+    assert!(
+        !matches!(ack.reply, pm_kernel::Reply::Throw(_)),
+        "{:?}",
+        ack.reply
+    );
+    let published = kernel.published("synthetic").unwrap();
+    assert_eq!(
+        published.history.undo_label.as_deref(),
+        Some("Set Anchor Point")
+    );
+    let mut mirror = pm_kernel::QueryMirror::new(&published);
+    assert_eq!(
+        anchor_preset(mirror.queries(), model.selected_layers(), 0.).unwrap(),
+        Some([2, 2])
+    );
+    // The first open after the command must show the actual stored pivot.
+    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    finish(panels.mount("inspector").unwrap());
+    let initial = publication(&panels, |p| has(p, "id", "anchor-presets:0"));
+    let trigger = initial.surface.nodes().values().find(|node| {
+        node.props.get("id").and_then(Value::as_str) == Some("anchor-presets:0")
+    }).unwrap();
+    assert_eq!(trigger.props["aria-haspopup"], "dialog");
+    finish(panels.event(
+        "inspector", initial.generation, initial.surface.revision(), trigger.id,
+        "click", EventDetail::default(),
+    ).unwrap());
+    let open = publication(&panels, |p| has(p, "id", "anchor-grid"));
+    let selected: Vec<_> = open.surface.nodes().values()
+        .filter(|node| node.props.get("aria-pressed") == Some(&Value::Bool(true)))
+        .filter_map(|node| node.props.get("id")?.as_str())
+        .filter(|id| id.starts_with("anchor-preset:"))
+        .collect();
+    assert_eq!(selected, ["anchor-preset:2:2"]);
+    let mut value = |path| {
+        mirror
+            .queries()
+            .evaluate(None, "a", path, 0.)
+            .unwrap()
+            .as_f64()
+            .unwrap()
+    };
+    assert_eq!(value("position.x") - value("anchor.x"), 320.);
+    assert_eq!(value("position.y") - value("anchor.y"), 180.);
+}
+
+#[test]
+fn inspector_anchor_grid_reads_all_presets_and_rejects_a_custom_pivot() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let project = pm_model::json::parse(r#"{
+        "id":"synthetic","compId":"c","w":640,"h":360,"fps":30,"dur":10,
+        "assets":{},"comps":{},"layers":[{
+            "id":"a","type":"solid","name":"Card","from":0,"dur":10,"on":true,
+            "p":{"anchor.x":{"v":0,"kf":[]},"anchor.y":{"v":0,"kf":[]},
+                 "position.x":{"v":320,"kf":[]},"position.y":{"v":180,"kf":[]},
+                 "scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]}},
+            "d":{"w":120,"h":64},"fx":[]
+        }]
+    }"#).unwrap();
+    kernel.open("synthetic", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    select_layer(&kernel, "a");
+    let layers = ["a".to_string()];
+    for y in 0..3 {
+        for x in 0..3 {
+            let mut model = pm_panel_inspector::Inspector::new(
+                kernel.published("synthetic").unwrap(),
+                Default::default(),
+            );
+            let mut presenter = properties::Properties::default();
+            presenter.snapshot(&mut model, 0., false).unwrap();
+            let intent = json!({"type":"anchor-preset","row":"anchor","x":x,"y":y});
+            let request = presenter.intent(&mut model, Caller::native(), &intent, 0.).unwrap().unwrap();
+            let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+            assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+            let mut mirror = pm_kernel::QueryMirror::new(&kernel.published("synthetic").unwrap());
+            assert_eq!(anchor_preset(mirror.queries(), &layers, 0.).unwrap(), Some([x, y]));
+        }
+    }
+    let mut model = pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(),
+        Default::default(),
+    );
+    let request = model.set(
+        Caller::native(),
+        pm_panel_inspector::Binding::Property(pm_panel_inspector::PropertyId::new("a", "anchor.x")),
+        pm_model::Value::Number(3.5), 0.,
+    ).unwrap();
+    kernel.call("synthetic", request).wait().unwrap().unwrap();
+    let mut mirror = pm_kernel::QueryMirror::new(&kernel.published("synthetic").unwrap());
+    assert_eq!(anchor_preset(mirror.queries(), &layers, 0.).unwrap(), None);
+}
+
+#[test]
+fn studio_scale_toggle_preserves_xyz_proportions_and_explicit_unlinking() {
+    let actor = actor();
+    let kernel = actor.handle();
+    let caller = Caller::native();
+    let run = |request| {
+        let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+        assert!(
+            !matches!(ack.reply, pm_kernel::Reply::Throw(_)),
+            "{:?}",
+            ack.reply
+        );
+    };
+    run(Request::new(
+        caller,
+        pm_kernel::Call::Transact {
+            label: None,
+            expected_revision: None,
+            body: pm_kernel::WriteBody::Commands(vec![
+                pm_kernel::Scene3dCommand::Apply {
+                    comp: None,
+                    args: data::model(&json!({
+                        "operation":"add_object", "id":"box",
+                        "object":{"source":{"primitive":"box"}}
+                    }))
+                    .unwrap(),
+                    selection: vec![],
+                    time: 0.,
+                    autokey: false,
+                }
+                .into(),
+            ]),
+        },
+    ));
+    select_layer(&kernel, "box");
+    let mut presenter = properties::Properties::default();
+    let mut model = pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(),
+        Default::default(),
+    );
+    let toggle = json!({"type":"row-action","row":"scale","action":"link"});
+    enum Step {
+        Set(usize, f64),
+        Toggle,
+        Done,
+    }
+    for (linked, expected, edit) in [
+        (true, [100.; 3], Step::Set(1, 100.38)),
+        (true, [100.38; 3], Step::Toggle),
+        (false, [100.38; 3], Step::Set(0, 50.19)),
+        (false, [50.19, 100.38, 100.38], Step::Toggle),
+        (true, [50.19, 100.38, 100.38], Step::Set(2, 200.)),
+        (true, [100., 200., 200.], Step::Done),
+    ] {
+        let published = kernel.published("synthetic").unwrap();
+        model.sync(published.clone());
+        let snapshot = presenter.snapshot(&mut model, 0., false).unwrap();
+        let row = snapshot["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s["rows"].as_array().unwrap())
+            .find(|r| r["id"] == "scale")
+            .unwrap();
+        assert_eq!(row["linked"], linked);
+        let timeline = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
+        assert_eq!(timeline.layer("box").unwrap().scale_linked, linked);
+        let axes = &row["control"]["axes"];
+        for (i, value) in expected.iter().enumerate() {
+            assert!((axes[i]["value"].as_f64().unwrap() - value).abs() < 1e-6);
+        }
+        match edit {
+            Step::Set(axis, value) => {
+                let handle = axes[axis]["binding"]["handle"].as_str().unwrap();
+                run(presenter
+                    .write(&mut model, caller, handle, value.into(), 0.)
+                    .unwrap());
+            }
+            Step::Toggle => run(presenter
+                .intent(&mut model, caller, &toggle, 0.)
+                .unwrap()
+                .unwrap()),
+            Step::Done => {}
+        }
+    }
+}
+
 /// 3d-studio.md §8 through the Properties presenter: each role's sections,
 /// a channel row writing like any property, and pop-ups and checkboxes
 /// going through the Studio's typed edits.
@@ -5360,7 +5646,7 @@ fn powermove_account_rows_and_actions_reach_the_app_through_settings() {
     }
 }
 /// Settings › General › Timeline › Hover to Scrub: the app's skimming choice
-/// (View ▸ Skimming), on until turned off, shown with or without a project,
+/// (View ▸ Skimming), off by default, shown with or without a project,
 /// written through the app, and republished when the menu changes it.
 #[test]
 fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
@@ -5380,20 +5666,20 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
             .cloned()
             .unwrap()
     };
-    // Never chosen: on, as hovering has always scrubbed.
+    // A new profile starts with skimming off.
     let first = backend.settings_snapshot().unwrap();
     let row = skim(&first);
     assert_eq!(row["control"], "switch");
     assert_eq!(row["section"], "general");
     assert_eq!(row["label"], "Hover to Scrub");
-    assert_eq!(row["value"], true);
+    assert_eq!(row["value"], false);
     assert!(row["binding"].as_str().is_some_and(|b| !b.is_empty()));
-    // Turned off in Settings: the app is told, and the row shows it at once.
+    // Enabling it in Settings updates the app and the row immediately.
     backend.native.platform.clear();
     let models::NativeCommand::Value(after) = backend
         .native_command(
             "panel.settings",
-            &json!({"revision":first["revision"],"action":{"type":"write","id":"timeline.skimming","value":false}}),
+            &json!({"revision":first["revision"],"action":{"type":"write","id":"timeline.skimming","value":true}}),
         )
         .unwrap()
     else {
@@ -5401,9 +5687,9 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
     };
     assert_eq!(
         backend.native.platform,
-        [("command".to_owned(), json!({ "name": "skimmingOff" }))]
+        [("command".to_owned(), json!({ "name": "skimmingOn" }))]
     );
-    assert_eq!(skim(&after)["value"], false);
+    assert_eq!(skim(&after)["value"], true);
     // Only on or off.
     let latest = backend.settings_snapshot().unwrap();
     assert!(
@@ -5414,16 +5700,20 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
             )
             .is_err()
     );
-    // View ▸ Skimming turned it back on: a new publication shows it.
-    std::sync::Arc::make_mut(&mut backend.native.facts)["skimming"] = json!(true);
+    // Turning it off in the View menu updates Settings.
+    std::sync::Arc::make_mut(&mut backend.native.facts)["skimming"] = json!(false);
     let menu = backend.settings_snapshot().unwrap();
     assert_ne!(menu["revision"], latest["revision"]);
-    assert_eq!(skim(&menu)["value"], true);
+    assert_eq!(skim(&menu)["value"], false);
 }
-/// Settings › General › Interface › Reduce Interface Motion: off until
-/// turned on, shown without a project, written through the app.
+/// Settings › General › Interface's switches: off until turned on, shown
+/// without a project, written through the app.
 #[test]
-fn reduce_interface_motion_is_a_general_switch_the_app_saves() {
+fn interface_choices_are_general_switches_the_app_saves() {
+    interface_switch("interface.reduceMotion", "Reduce Interface Motion", ["reduceMotionOn", "reduceMotionOff"]);
+    interface_switch("interface.evenSidePanels", "Split Side Panels Evenly", ["evenSidePanelsOn", "evenSidePanelsOff"]);
+}
+fn interface_switch(id: &str, label: &str, [turn_on, turn_off]: [&str; 2]) {
     let actor = actor();
     let identity = pm_surface::host_api::Identity {
         realm: "settings".into(),
@@ -5436,23 +5726,23 @@ fn reduce_interface_motion_is_a_general_switch_the_app_saves() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|r| r["id"] == "interface.reduceMotion")
+            .find(|r| r["id"] == id)
             .cloned()
             .unwrap()
     };
     let first = backend.settings_snapshot().unwrap();
     assert_eq!(row(&first)["section"], "general");
-    assert_eq!(row(&first)["label"], "Reduce Interface Motion");
+    assert_eq!(row(&first)["label"], label);
     assert_eq!(row(&first)["control"], "switch");
     assert_eq!(row(&first)["value"], false);
     assert!(row(&first)["binding"].as_str().is_some_and(|b| !b.is_empty()));
     let mut latest = first;
-    for (on, command) in [(true, "reduceMotionOn"), (false, "reduceMotionOff")] {
+    for (on, command) in [(true, turn_on), (false, turn_off)] {
         backend.native.platform.clear();
         let models::NativeCommand::Value(after) = backend
             .native_command(
                 "panel.settings",
-                &json!({"revision":latest["revision"],"action":{"type":"write","id":"interface.reduceMotion","value":on}}),
+                &json!({"revision":latest["revision"],"action":{"type":"write","id":id,"value":on}}),
             )
             .unwrap()
         else {
@@ -5470,7 +5760,7 @@ fn reduce_interface_motion_is_a_general_switch_the_app_saves() {
         backend
             .native_command(
                 "panel.settings",
-                &json!({"revision":latest["revision"],"action":{"type":"write","id":"interface.reduceMotion","value":"yes"}}),
+                &json!({"revision":latest["revision"],"action":{"type":"write","id":id,"value":"yes"}}),
             )
             .is_err()
     );
@@ -6560,8 +6850,8 @@ fn a_curve_is_added_on_its_channel_in_one_undo_step() {
     assert_eq!(all[1]["p"]["channel"]["v"], 3);
 }
 
-/// Settings › Shortcuts: the app's page reaches the publication with its
-/// preset row, and every action on it goes to the app, which owns the keymap.
+/// Settings offers individual shortcut edits and file actions. Old preset
+/// choices must not reach the app, even from a stale publication.
 #[test]
 fn the_shortcuts_page_publishes_the_apps_page_and_hands_its_actions_to_the_app() {
     let actor = actor();
@@ -6571,8 +6861,9 @@ fn the_shortcuts_page_publishes_the_apps_page_and_hands_its_actions_to_the_app()
         project: "synthetic".into(),
     };
     let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
-    backend.native.facts = json!({"shortcuts":{"preset":"after-effects","changed":false,"stamp":1,
-        "presets":[{"v":"after-effects","label":"After Effects"},{"v":"premiere-pro","label":"Premiere Pro"}],
+    backend.native.facts = json!({
+        "interfaceMods":{"mods":[{"id":"mod.studio","enabled":true,"versions":[{"id":"mod.shelf:spare-1","name":"Today"}]}]},
+        "shortcuts":{"changed":false,"stamp":1,
         "rows":[{"id":"rippleTrimIn","menu":"Layer","label":"Ripple Trim In Point to Playhead",
             "keys":["⌥⇧["],"chords":["alt+shift+["],"changed":false,"fixed":false,"recording":false}],
         "conflicts":[]}}).into();
@@ -6587,9 +6878,9 @@ fn the_shortcuts_page_publishes_the_apps_page_and_hands_its_actions_to_the_app()
             .cloned()
             .unwrap_or_else(|| panic!("no {id} row"))
     };
-    assert_eq!(row("shortcuts.preset")["control"], "choice");
-    assert_eq!(row("shortcuts.preset")["value"], "after-effects");
-    assert!(row("shortcuts.preset")["binding"].is_string());
+    assert!(publication["rows"].as_array().unwrap().iter().all(|row| {
+        !matches!(row["id"].as_str(), Some("shortcuts.preset" | "theme.preset" | "workspace.preset"))
+    }));
     assert_eq!(
         row("shortcuts.resetAll")["disabled"],
         true,
@@ -6597,10 +6888,6 @@ fn the_shortcuts_page_publishes_the_apps_page_and_hands_its_actions_to_the_app()
     );
     let revision = publication["revision"].clone();
     for (action, op) in [
-        (
-            json!({"type":"write","id":"shortcuts.preset","value":"premiere-pro"}),
-            "preset",
-        ),
         (
             json!({"type":"row","id":"shortcuts.import","action":"shortcuts.import"}),
             "import",
@@ -6646,23 +6933,52 @@ fn the_shortcuts_page_publishes_the_apps_page_and_hands_its_actions_to_the_app()
             .is_err(),
         "a command the page does not list is refused"
     );
-    // So does a preset chosen on an older publication.
     backend.native.platform.clear();
-    backend
-        .native_command(
-            "panel.settings",
-            &json!({"revision":0,"action":{"type":"write","id":"shortcuts.preset","value":"premiere-pro"}}),
-        )
-        .expect("a stale preset choice applies");
-    // A preset the page does not offer is refused here.
-    assert!(
-        backend
-            .native_command(
-                "panel.settings",
-                &json!({"revision":revision,"action":{"type":"write","id":"shortcuts.preset","value":"avid"}}),
-            )
-            .is_err()
-    );
+    for action in [
+        json!({"type":"write","id":"shortcuts.preset","value":"premiere-pro"}),
+        json!({"type":"write","id":"theme.preset","value":"after-effects"}),
+        json!({"type":"write","id":"workspace.preset","value":"davinci-resolve"}),
+        json!({"type":"shortcut","op":"preset","value":"final-cut-pro","id":"rippleTrimIn"}),
+        json!({"type":"mod.toggle","id":"mod.preset.blender","enabled":true}),
+    ] {
+        for seen in [json!(0), revision.clone()] {
+            assert!(
+                backend.native_command(
+                    "panel.settings",
+                    &json!({"revision":seen,"action":action}),
+                ).is_err(),
+                "accepted {action} at {seen}"
+            );
+        }
+    }
+    assert!(backend.native.platform.is_empty());
+    backend.native_command(
+        "panel.settings",
+        &json!({"revision":revision,"action":{"type":"mod.toggle","id":"mod.studio","enabled":false}}),
+    ).expect("a saved interface can still be turned off");
+    assert!(backend.native.platform.iter().any(|(_, command)|
+        command["name"] == "modToggle" && command["args"] == json!(["mod.studio", false])
+    ));
+    // The cards: any listed one or a version of it, from whatever page the
+    // person saw, and Powermove's own; nothing else.
+    for (action, name, args) in [
+        (json!({"type":"mod.use","id":"standard"}), "modUse", json!(["standard", null])),
+        (json!({"type":"mod.use","id":"mod.shelf:spare-1","everywhere":false}), "modUse", json!(["mod.shelf:spare-1", false])),
+        (json!({"type":"mod.rename","id":"mod.studio"}), "modRename", json!(["mod.studio"])),
+        (json!({"type":"mod.delete","id":"mod.studio"}), "modDelete", json!(["mod.studio"])),
+    ] {
+        backend.native.platform.clear();
+        backend.native_command("panel.settings", &json!({"revision":0,"action":action})).unwrap();
+        assert!(backend.native.platform.iter().any(|(_, c)| c["name"] == name && c["args"] == args), "{action}");
+    }
+    for action in [
+        json!({"type":"mod.delete","id":"standard"}),
+        json!({"type":"mod.use","id":"mod.shelf:project-61"}),
+    ] {
+        backend.native.platform.clear();
+        assert!(backend.native_command("panel.settings", &json!({"revision":0,"action":action})).is_err(), "{action}");
+        assert!(backend.native.platform.is_empty());
+    }
 }
 
 #[test]
@@ -6744,11 +7060,16 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     };
     let select = |value| json!({"type":"set-value","row":"3d.part.select","value":value});
     let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
+    let has_part = |p: &Value| {
+        p["sections"].as_array().unwrap().iter().any(|section| section["id"] == "3d.part")
+    };
+    assert!(!has_part(&p), "the tree of parts is the Outliner's");
+    send(&mut presenter, select(json!("0")), 0.);
+
+    let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
     let section = parts(&p);
-    assert_eq!(section["title"], "Parts");
+    assert_eq!(section["title"], "Part");
     assert_eq!(section["parts"]["layer"], "model");
-    assert_eq!(section["parts"]["active"], Value::Null);
-    assert_eq!(section["rows"], json!([]));
     let item = section["parts"]["items"][0].clone();
     let name = item["label"].as_str().unwrap();
     assert_eq!(
@@ -6758,9 +7079,6 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
             "alias":item["alias"],"raw":item["raw"],"material":item["material"],"swatch":item["swatch"],"group":"",
         })
     );
-    send(&mut presenter, select(json!("0")), 0.);
-
-    let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
     assert_eq!(parts(&p)["parts"]["active"], "0");
     assert_eq!(parts(&p)["parts"]["activeName"], name);
     assert_eq!(parts(&p)["parts"]["editableLabels"], true);
@@ -6985,8 +7303,102 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     );
     send(&mut presenter, select(Value::Null), 1.);
     let p = presenter.snapshot(&mut inspector(), 1., false).unwrap();
-    assert_eq!(parts(&p)["parts"]["active"], Value::Null);
-    assert_eq!(parts(&p)["rows"], json!([]));
+    assert!(!has_part(&p));
+}
+
+/// The Outliner: a scene's layers under what carries them, a model's parts
+/// with it, and each row's selection, eye and name as one request.
+#[test]
+fn the_outliner_lists_a_3d_scene_and_its_model_parts() {
+    let actor = actor();
+    let kernel = actor.handle();
+    let run = |request| {
+        let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Phone.glb");
+    let corners = [[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]];
+    std::fs::write(&file, pm_scene3d::import::quads_glb(&[("Body", corners), ("Glass", corners)])).unwrap();
+    let native = Caller::native();
+    let mut presenter = properties::Properties::default();
+    presenter.part_profile = Some(dir.path().into());
+    presenter.originals.insert("a1".into(), file);
+    let inspector = || pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(), Default::default());
+    let tree = |presenter: &mut properties::Properties| presenter.scene_tree(&mut inspector(), 0.).unwrap();
+    let field = |tree: &Value, field: &str| -> Vec<Value> {
+        tree["rows"].as_array().unwrap().iter().map(|row| row[field].clone()).collect()
+    };
+    assert_eq!(tree(&mut presenter), json!({"open":true,"rows":[],"part":null}), "no 3D scene");
+    for args in [
+        json!({"operation":"add_light","id":"lamp","light":{"type":"area"}}),
+        json!({"operation":"add_object","id":"phone","object":{"source":{"assetId":"a1"},"useSourceMaterials":true}}),
+    ] {
+        run(Request::new(native, pm_kernel::Call::Transact {
+            label: None, expected_revision: None,
+            body: pm_kernel::WriteBody::Commands(vec![pm_kernel::Scene3dCommand::Apply {
+                comp: None, args: data::model(&args).unwrap(), selection: vec![], time: 0., autokey: false,
+            }.into()]),
+        }));
+    }
+    let send = |presenter: &properties::Properties, action: Value| {
+        run(presenter.scene_intent(&inspector(), native, &action, 0.).unwrap());
+    };
+    let shown = tree(&mut presenter);
+    let ids = field(&shown, "id");
+    let at = |id: &str| ids.iter().position(|v| v == id).unwrap();
+    assert_eq!(ids.len(), 2, "2D layers aren't the scene's: {shown}");
+    assert_eq!((&shown["rows"][at("lamp")]["kind"], &shown["rows"][at("phone")]["kind"]),
+        (&json!("light3d"), &json!("model3d")));
+    assert_eq!(shown["rows"][at("lamp")]["parts"], json!([]));
+    let parts = shown["rows"][at("phone")]["parts"].as_array().unwrap().clone();
+    assert_eq!(parts.len(), 3, "the file's own top, then its two objects");
+
+    // A parent carries its rows.
+    run(Request::new(native, pm_kernel::Call::Transact {
+        label: None, expected_revision: None,
+        body: pm_kernel::WriteBody::Commands(vec![pm_kernel::LayerCommand::Set {
+            layer_id: "lamp".into(),
+            patch: pm_kernel::commands::layers::LayerPatch {
+                parent: Some(pm_kernel::commands::layers::ParentChange {
+                    parent: Some("phone".into()), time: 0.,
+                }),
+                ..Default::default()
+            },
+        }.into()]),
+    }));
+    let shown = tree(&mut presenter);
+    assert_eq!(field(&shown, "id"), ["phone", "lamp"]);
+    assert_eq!(field(&shown, "depth"), [0, 1]);
+    assert_eq!(field(&shown, "children"), [1, 0]);
+
+    let key = parts[1]["v"].as_str().unwrap();
+    send(&presenter, json!({"type":"select","layers":["phone"],"part":key}));
+    let shown = tree(&mut presenter);
+    assert_eq!(field(&shown, "selected"), [true, false]);
+    assert_eq!(shown["part"], json!({"layer":"phone","key":key}));
+    send(&presenter, json!({"type":"visible","layer":"phone","part":key,"value":false}));
+    let shown = tree(&mut presenter);
+    assert_eq!(shown["rows"][0]["parts"][1]["visible"], false);
+    assert_eq!(shown["rows"][0]["parts"][0]["visible"], true);
+    run(Request::new(native, pm_kernel::HistoryCall::Undo));
+    assert_eq!(tree(&mut presenter)["rows"][0]["parts"][1]["visible"], true, "one Undo step");
+
+    send(&presenter, json!({"type":"select","layers":["phone","lamp"]}));
+    let shown = tree(&mut presenter);
+    assert_eq!((field(&shown, "selected"), &shown["part"]), (vec![json!(true), json!(true)], &Value::Null));
+    send(&presenter, json!({"type":"visible","layer":"lamp","value":false}));
+    send(&presenter, json!({"type":"rename","layer":"lamp","name":" Key Light "}));
+    let shown = tree(&mut presenter);
+    assert_eq!((&shown["rows"][1]["visible"], &shown["rows"][1]["label"]), (&json!(false), &json!("Key Light")));
+    for wrong in [
+        json!({"type":"rename","layer":"lamp","name":" "}),
+        json!({"type":"visible","layer":"gone","value":true}),
+        json!({"type":"select","layers":["phone","lamp"],"part":key}),
+    ] {
+        assert!(presenter.scene_intent(&inspector(), native, &wrong, 0.).is_err(), "{wrong}");
+    }
 }
 
 /// Playing, Properties shows a keyframed value at the playhead: the time the
@@ -7076,7 +7488,7 @@ fn timeline_expanded_properties_follow_the_playhead_during_scrub() {
             .values()
             .find(|n| {
                 n.props.get("id").and_then(Value::as_str)
-                    == Some(&format!("timeline:diamond:{row_id}"))
+                    == Some(&format!("timeline:key:{row_id}"))
             })
             .map(|n| Value::Object(n.props.clone()).to_string())
             .ok_or_else(|| format!("missing diamond node; ids={ids:?}"))?;
@@ -7432,6 +7844,27 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
     let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":0,"playing":false,"stage":[640.,360.]}));
     finish(panels.mount("easing").unwrap());
+    // The controls stand behind the header's button.
+    let closed = publication(&panels, |p| has(p, "id", "easing:details"));
+    let details = closed
+        .surface
+        .nodes()
+        .values()
+        .find(|n| n.props.get("id").and_then(Value::as_str) == Some("easing:details"))
+        .unwrap()
+        .id;
+    finish(
+        panels
+            .event(
+                "easing",
+                closed.generation,
+                closed.surface.revision(),
+                details,
+                "click",
+                Default::default(),
+            )
+            .unwrap(),
+    );
     let mounted = publication(&panels, |p| has(p, "id", "easing:save-preset"));
     let publication = &mounted;
     let components: Vec<(String, String)> = publication
@@ -7462,7 +7895,15 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
                 .map(str::to_owned)
         })
         .collect();
-    for label in ["Expo Out", "Easy Ease", "Apply curve", "Influence and interpolation"] {
+    for label in [
+        "Expo Out",
+        "Outgoing influence (%)",
+        "Incoming influence (%)",
+        "Interpolation",
+        "Mirror curve",
+        "Preset group",
+        "More easing tools",
+    ] {
         assert!(labels.iter().any(|l| l == label), "{label}: {labels:?}");
     }
     // Saving a named preset opens the editor, then persists through the same
@@ -8241,6 +8682,17 @@ fn settings_extensions_use_host_health_and_only_reload_an_enabled_error() {
     }));
 }
 
+fn transform_rows(snapshot: &Value) -> &[Value] {
+    snapshot["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|section| section["id"] == "transform")
+        .unwrap()["rows"]
+        .as_array()
+        .unwrap()
+}
+
 #[test]
 fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     let actor = actor();
@@ -8252,19 +8704,8 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     );
     let mut presenter = properties::Properties::default();
     let plane = presenter.snapshot(&mut model, 0., false).unwrap();
-    let transform = |snapshot: &Value| {
-        snapshot["sections"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|section| section["id"] == "transform")
-            .unwrap()["rows"]
-            .clone()
-    };
     assert!(
-        transform(&plane)
-            .as_array()
-            .unwrap()
+        transform_rows(&plane)
             .iter()
             .all(|r| r["id"] != "orientation")
     );
@@ -8284,11 +8725,9 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     model.sync(kernel.published("synthetic").unwrap());
 
     let projection = presenter.snapshot(&mut model, 0., false).unwrap();
-    let rows = transform(&projection);
+    let rows = transform_rows(&projection);
     let row = |id: &str| {
-        rows.as_array()
-            .unwrap()
-            .iter()
+        rows.iter()
             .find(|r| r["id"] == id)
             .unwrap()
     };
@@ -8303,13 +8742,40 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     }
     assert_eq!(row("rotation3d")["label"], "Rotation");
     assert!(
-        rows.as_array()
-            .unwrap()
-            .iter()
+        rows.iter()
             .all(|r| r["id"] != "orientation"),
         "untouched orientation row should be hidden in favor of unified Rotation"
     );
-    let perspective = &row("perspective")["control"]["axes"][0];
+    assert!(rows.iter().all(|r| r["id"] != "perspective"));
+}
+
+#[test]
+fn properties_3d_perspective_is_editable_only_for_camera_selections() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let project = json!({
+        "id":"synthetic", "compId":"c", "w":640, "h":360, "fps":30, "dur":10,
+        "assets":{}, "comps":{}, "layers":[
+            {"id":"cam","type":"camera","threeD":true,"p":{"opacity":{"v":100,"kf":[]},"perspective":{"v":50,"kf":[]}},"d":{}},
+            {"id":"shape","type":"shape","threeD":true,"p":{"opacity":{"v":100,"kf":[]},"perspective":{"v":50,"kf":[]}},"d":{}}
+        ]
+    });
+    kernel
+        .open("synthetic", OpenSource::Untitled(data::model(&project).unwrap()))
+        .wait()
+        .unwrap()
+        .unwrap();
+    select_layer(&kernel, "cam");
+    let mut model = pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(),
+        Default::default(),
+    );
+    let mut presenter = properties::Properties::default();
+    let camera = presenter.snapshot(&mut model, 0., false).unwrap();
+    let perspective = &transform_rows(&camera)
+        .iter()
+        .find(|row| row["id"] == "perspective")
+        .unwrap()["control"]["axes"][0];
     assert_eq!(perspective["value"], 50.);
     assert_eq!(perspective["unit"], "mm");
     let request = presenter
@@ -8326,7 +8792,7 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     model.sync(kernel.published("synthetic").unwrap());
     assert_eq!(
         model
-            .layer("a")
+            .layer("cam")
             .unwrap()
             .get("p")
             .unwrap()
@@ -8337,6 +8803,24 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
             .as_f64(),
         Some(35.)
     );
+    kernel
+        .call(
+            "synthetic",
+            Request::new(
+                Caller::native(),
+                SelectionCall::Layers {
+                    ids: vec!["cam".into(), "shape".into()],
+                    add: false,
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    model.sync(kernel.published("synthetic").unwrap());
+    let mixed = presenter.snapshot(&mut model, 0., false).unwrap();
+    assert_eq!(mixed["target"]["first"]["type"], "camera");
+    assert!(transform_rows(&mixed).iter().all(|row| row["id"] != "perspective"));
 }
 
 #[test]
@@ -8916,7 +9400,7 @@ fn v4_surface_catalog_excludes_settings_and_accepts_safe_panel_slots() {
     );
     assert_eq!(surfaces["excluded"], json!(["settings"]));
     let listed_slots = surfaces["slots"].as_array().unwrap();
-    assert_eq!(listed_slots.len(), 46);
+    assert_eq!(listed_slots.len(), 48);
     for slot in BUILTIN_SLOTS {
         assert!(is_valid_slot(slot), "{slot}");
         assert!(listed_slots.contains(&json!(slot)), "{slot}");
@@ -9832,6 +10316,7 @@ const REFUSED_PLATFORM: &[&str] = &[
     "effectMenu",
     "focus",
     "fontMenu",
+    "list.show",
     "partMenu",
     "partPick",
     "media.settings",
@@ -9881,6 +10366,8 @@ const REFUSED_PLATFORM: &[&str] = &[
     "ext.chrome.toolbar",
     "ext.chrome.toolbar.get",
     "ext.chrome.toolbar.set",
+    "ext.chrome.window.get",
+    "ext.chrome.window.set",
     "ext.controls.get",
     "ext.controls.inventory",
     "ext.controls.mount",
@@ -9955,7 +10442,9 @@ const REFUSED_ENGINE: &[&str] = &[
     "export.destinationObserve",
     "export.observe",
     "export.queueObserve",
+    "inspector.anchorPreset",
     "inspector.snapshot",
+    "outliner.state",
     "platform.activatePanel",
     "platform.announce",
     "platform.contextMenu",

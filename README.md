@@ -255,6 +255,8 @@ build/dev/Powermove.app/Contents/MacOS/powermove-native --profile "$HOME/Powermo
 
 `bundle-dev.sh` assembles a development `Powermove.app` with helpers, bundle resources, and your installed `claude` and `codex` CLIs. Development builds require an explicit `--profile` directory so they never touch your real library.
 
+Each worktree keeps its own build folders, several gigabytes each. `tools/clean-builds` lists the ones no build has touched for three days, and `tools/clean-builds --delete` removes them.
+
 ### Tests and other workspaces
 
 ```sh

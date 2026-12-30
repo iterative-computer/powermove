@@ -10,7 +10,10 @@ use pm_panel_inspector::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 mod colour;
+mod reset;
+mod settings;
 mod vector;
+mod outliner;
 mod smart_groups;
 #[cfg(test)]
 mod text_weight_tests;
@@ -18,6 +21,7 @@ mod text_weight_tests;
 #[derive(Default)]
 pub struct Properties {
     adapter: V4Adapter,
+    clipboard: Option<settings::Clipboard>,
     key: String,
     handles: BTreeMap<String, String>,
     /// What each font family offers for variation, read once (CoreText
@@ -44,6 +48,8 @@ pub struct Properties {
     vector_stagger_seed: u64,
     vector_picker: Option<Vec<Value>>,
     vector_defaults: BTreeMap<String, Value>,
+    /// Initial values also apply after a sparse vector channel has been authored.
+    vector_reset: BTreeMap<String, Value>,
     /// Commands a row action asks the app to run (a sheet, another panel's
     /// view); the backend sends them on.
     pub(crate) commands: Vec<(String, Vec<Value>)>,
@@ -305,6 +311,9 @@ impl Properties {
         time: f64,
         playing: bool,
     ) -> Result<Value, String> {
+        if self.document != Some(model.document_id()) {
+            self.clipboard = None;
+        }
         if self.document != Some(model.document_id()) || self.selection != model.selected_layers() {
             self.adapter.retire();
             self.handles.clear();
@@ -334,6 +343,7 @@ impl Properties {
         self.part_names.clear();
         self.part_asset = None;
         self.vector_defaults.clear();
+        self.vector_reset.clear();
         let target = if let Some(id) = model.primary() {
             let layer = model.layer_node(id).map_err(|e| e.to_string())?;
             let kind = layer.get("type").and_then(node_string).unwrap_or("");
@@ -639,7 +649,7 @@ impl Properties {
                 }
             }
             if !content.is_empty() && !vector_shape {
-                let mut section = json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(false),"rows":content});
+                let mut section = json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(kind == "text"),"rows":content});
                 // The picture placed in the frame, beside the box it fills
                 // (Layer ▸ Transform's three).
                 if matches!(kind, "image" | "video" | "precomp") {
@@ -735,16 +745,16 @@ impl Properties {
                             1.,
                         ));
                     }
-                    groups.extend([
-                        (
-                            "rotation3d",
-                            "Rotation",
-                            vec!["rotation.x", "rotation.y", "rotation"],
-                            "°",
-                            1.,
-                        ),
-                        ("perspective", "Perspective", vec!["perspective"], "mm", 1.),
-                    ]);
+                    groups.push((
+                        "rotation3d",
+                        "Rotation",
+                        vec!["rotation.x", "rotation.y", "rotation"],
+                        "°",
+                        1.,
+                    ));
+                    if target["sharedType"] == "camera" {
+                        groups.push(("perspective", "Perspective", vec!["perspective"], "mm", 1.));
+                    }
                 } else {
                     groups.push(("rotation", "Rotation", vec!["rotation"], "°", 1.));
                 }
@@ -1524,13 +1534,14 @@ impl Properties {
                 }
             }
             sections.push(
-                json!({"id":"composition","title":"Composition","collapsed":false,"rows":rows}),
+                json!({"id":"composition","title":"Composition","collapsed":self.collapsed.get("composition").copied().unwrap_or(false),"rows":rows}),
             );
             if let Some(section) = self.scene_section(model)? {
                 sections.push(section);
             }
         }
         self.smart_groups(model, time, &mut target, &mut sections)?;
+        self.settings_availability(model, &mut sections);
         self.labels = sections
             .iter()
             .flat_map(|section| {
@@ -1555,6 +1566,13 @@ impl Properties {
             })
             .collect();
         let mut snapshot = json!({"target":target,"sections":sections,"playing":playing,"time":time});
+        // The parts the panel cuts out of a section fold on their own.
+        let folds: serde_json::Map<String, Value> = self.collapsed.iter()
+            .filter_map(|(id, folded)| Some((id.strip_prefix("part:")?.to_owned(), json!(folded))))
+            .collect();
+        if !folds.is_empty() {
+            snapshot["folds"] = folds.into();
+        }
         if let Some(items) = self.vector_picker.take() {
             snapshot["vectorPicker"] = json!(items);
         }
@@ -1656,9 +1674,9 @@ impl Properties {
                     bound.push(binding.clone());
                     expression = expression.or(state.expression);
                 }
-                // Use the shared field's precision for camera framing. Keep
-                // the compact values used by the other Studio transforms.
-                let shown = if role == Role::Camera {
+                // Keep fractional percentages visible when comparing linked
+                // axes. The field handles precision, as it does for cameras.
+                let shown = if role == Role::Camera || id == "scale" {
                     value
                 } else if value.abs() >= 10. {
                     value.round()
@@ -1690,6 +1708,10 @@ impl Properties {
                     self.row_channels.remove(id);
                 }
                 let mut row = json!({"id":id,"label":label,"locked":!model.editable(layer),"animation":animation,"control":{"kind":"number","axes":axes}});
+                if id == "scale" {
+                    let layer_node = model.layer_node(layer).map_err(|e| e.to_string())?;
+                    row["linked"] = json!(pm_kernel::model::scale_linked(layer_node));
+                }
                 if let Some(record) = &camera {
                     if id == "position" {
                         row["separateDimensions"] =
@@ -1838,18 +1860,9 @@ impl Properties {
         rows
     }
 
-    /// Pick one node and expose its transform and source material slot.
-    fn part_sections(
-        &mut self,
-        model: &mut Inspector,
-        layer: &str,
-        record: &Value,
-        time: f64,
-    ) -> Result<Vec<Value>, String> {
-        let object = &record["d"]["data"]["object"];
-        let Some(asset) = object["source"]["assetId"].as_str() else {
-            return Ok(vec![]);
-        };
+    /// A model's parts: its file's, then any the project names that the file
+    /// does not have.
+    fn listed_parts(&mut self, asset: &str, object: &Value) -> Vec<pm_scene3d::geometry::ModelPart> {
         if !self.model_parts.contains_key(asset) {
             let parts = self.originals.get(asset).and_then(|path| {
                 let name = path.file_name()?.to_str()?;
@@ -1863,8 +1876,6 @@ impl Properties {
                 self.model_parts.insert(asset.to_owned(), parts);
             }
         }
-        let active = pm_panel_studio3d::properties::active_part(&model.published().selection)
-            .and_then(|(selected, key)| (selected == layer).then(|| key.to_owned()));
         let mut parts = self.model_parts.get(asset).cloned().unwrap_or_default();
         if let Some(saved) = object["parts"].as_object() {
             for (key, part) in saved {
@@ -1883,25 +1894,25 @@ impl Properties {
                 }
             }
         }
-        if parts.is_empty() {
-            return Ok(vec![]);
-        }
-        let selected = active
-            .as_deref()
-            .and_then(|key| parts.iter().find(|part| part.key == key));
-        self.part_asset = Some(asset.into());
+        // Names and groups are given to the whole model at once.
+        self.part_layouts.entry(asset.into()).or_default().refresh(&parts);
+        parts
+    }
+
+    /// Those parts as rows of a panel.
+    fn part_items(
+        &mut self,
+        model: &mut Inspector,
+        layer: &str,
+        asset: &str,
+        object: &Value,
+        parts: &[pm_scene3d::geometry::ModelPart],
+        time: f64,
+    ) -> Result<Vec<Value>, String> {
         let layout = self.part_layouts.entry(asset.into()).or_default();
-        layout.refresh(&parts);
-        let editable = layout.editable();
-        let can_undo = layout.can_undo();
         let saved = &object["parts"];
         let defaults =
             pm_scene3d::schema::properties("part", None).map_err(|error| error.to_string())?;
-        self.part_names.extend(
-            parts
-                .iter()
-                .map(|part| (part.key.clone(), part.name.clone())),
-        );
         let mut children = BTreeMap::new();
         for parent in parts.iter().filter_map(|part| part.parent.as_deref()) {
             *children.entry(parent).or_insert(0) += 1;
@@ -1939,20 +1950,46 @@ impl Properties {
                 })
             })
             .collect();
-        let rows = selected
-            .map(|part| {
-                self.part_transform_rows(
-                    model,
-                    &saved[&part.key],
-                    &defaults,
-                    layer,
-                    &part.key,
-                    time,
-                )
-            })
-            .unwrap_or_default();
+        Ok(items)
+    }
+
+    /// The selected part: its transform and source material slot.
+    fn part_sections(
+        &mut self,
+        model: &mut Inspector,
+        layer: &str,
+        record: &Value,
+        time: f64,
+    ) -> Result<Vec<Value>, String> {
+        let object = &record["d"]["data"]["object"];
+        let Some(asset) = object["source"]["assetId"].as_str() else {
+            return Ok(vec![]);
+        };
+        let active = pm_panel_studio3d::properties::active_part(&model.published().selection)
+            .and_then(|(selected, key)| (selected == layer).then(|| key.to_owned()));
+        let parts = self.listed_parts(asset, object);
+        if parts.is_empty() {
+            return Ok(vec![]);
+        }
+        let selected = active
+            .as_deref()
+            .and_then(|key| parts.iter().find(|part| part.key == key));
+        self.part_asset = Some(asset.into());
+        let saved = &object["parts"];
+        let defaults =
+            pm_scene3d::schema::properties("part", None).map_err(|error| error.to_string())?;
+        // The tree is the Outliner's: Properties has the selected part alone.
+        let one: Vec<_> = selected.into_iter().cloned().collect();
+        let items = self.part_items(model, layer, asset, object, &one, time)?;
+        self.part_names.extend(parts.iter().map(|part| (part.key.clone(), part.name.clone())));
+        let layout = self.part_layouts.entry(asset.into()).or_default();
+        let (editable, can_undo) = (layout.editable(), layout.can_undo());
+        let Some(shown) = selected else {
+            return Ok(vec![]);
+        };
+        let rows = self.part_transform_rows(model, &saved[&shown.key], &defaults, layer, &shown.key, time);
         let mut sections = vec![json!({
-            "id":"3d.part", "title":"Parts", "collapsed":self.collapsed.get("3d.part").copied().unwrap_or(false),
+            "id":"3d.part", "title":"Part", "collapsed":self.collapsed.get("3d.part").copied().unwrap_or(false),
             "parts":{
                 "layer":layer, "active":selected.map(|p| &p.key), "activeName":selected.map(|p| &p.name),
                 "activeEdited":selected.is_some_and(|p| pm_scene3d::part_material::edited(&saved[&p.key], &defaults)),
@@ -4144,6 +4181,9 @@ impl Properties {
         intent: &Value,
         time: f64,
     ) -> Result<Option<Request>, String> {
+        if matches!(intent["type"].as_str(), Some("copy-settings" | "paste-settings")) {
+            return self.transfer_settings(model, caller, intent, time);
+        }
         if intent["type"] == "row-action" && intent["action"] == "toggle-smart-control" {
             return self.toggle_control(model, caller, intent).map(Some);
         }
@@ -4445,6 +4485,9 @@ impl Properties {
             }
             return Ok(None);
         }
+        if intent["type"] == "section-action" && intent["action"] == "reset-transform" {
+            return model.reset_transform(caller, time).map(Some).map_err(|e| e.to_string());
+        }
         if intent["type"] == "section-action" && intent["action"] == "release-precomp" {
             let layer_id = model.primary().ok_or("No selected layer")?.to_owned();
             return Ok(Some(Request::new(
@@ -4478,6 +4521,29 @@ impl Properties {
                             time,
                         },
                     )]),
+                },
+            )));
+        }
+        if intent["type"] == "anchor-preset" {
+            use pm_kernel::commands::transform::{AnchorAlignment, TransformCommand};
+            let axis = |key: &str| match intent[key].as_u64() {
+                Some(0) => Ok(AnchorAlignment::Start),
+                Some(1) => Ok(AnchorAlignment::Center),
+                Some(2) => Ok(AnchorAlignment::End),
+                _ => Err("Invalid anchor preset"),
+            };
+            let command = TransformCommand::SetAnchor {
+                layer_ids: model.selected_layers().to_vec(),
+                x: axis("x")?,
+                y: axis("y")?,
+                time,
+            };
+            return Ok(Some(Request::new(
+                caller,
+                pm_kernel::Call::Transact {
+                    label: Some(command.label()),
+                    expected_revision: Some(model.revision()),
+                    body: pm_kernel::WriteBody::Commands(vec![command.into()]),
                 },
             )));
         }
@@ -4580,6 +4646,11 @@ impl Properties {
                 "rotation3d" => "rotation.x",
                 _ => row,
             });
+        // The rows as they are now, for a panel that draws its own
+        // (`powermove/live`): the reply is the snapshot.
+        if intent["type"] == "read" {
+            return Ok(None);
+        }
         if intent["type"] == "collapse" {
             self.collapsed.insert(
                 intent["section"].as_str().ok_or("section")?.into(),
@@ -4840,6 +4911,34 @@ impl Properties {
                 pm_model::json::parse(&intent["value"].to_string()).map_err(|e| e.to_string())?;
             return self.write(model, caller, handle, value, time).map(Some);
         }
+        let mut reset_value = None;
+        if intent["type"] == "row-action" && intent["action"] == "reset" {
+            let channel = synthetic_channel.as_deref().unwrap_or(path);
+            if self.vector_defaults.contains_key(channel) {
+                // Unauthored vector style fields already inherit their defaults.
+                return Ok(None);
+            }
+            if let Some(value) = self.reset_value(model, channel)? {
+                // An untouched surface field has no channel to clear. Only
+                // materialize it if the creation preset differs from inheritance.
+                if let Some((side, name)) = channel.strip_prefix("ms.").and_then(|s| s.split_once('.')) {
+                    let layer = model.primary().ok_or("No selected layer")?;
+                    let record = studio_record(model.layer_node(layer).map_err(|e| e.to_string())?);
+                    if !pm_panel_studio3d::extrude::has_override(&record, side, name) {
+                        if pm_panel_studio3d::extrude::surface_value(&record, side, name) == value {
+                            return Ok(None);
+                        }
+                        return self.write(model, caller, handle, super::data::model(&value)?, time).map(Some);
+                    }
+                }
+                let value = super::data::model(&value)?;
+                // Selectors and switches are typed controls, not keyframe channels.
+                if channel.starts_with("3d.") || channel == "25d.dof.enabled" {
+                    return self.write(model, caller, handle, value, time).map(Some);
+                }
+                reset_value = Some(value);
+            }
+        }
         let group;
         let has_group = group_channels.as_ref().is_some_and(|c| c.len() > 1)
             || synthetic_channel.is_some();
@@ -4924,7 +5023,7 @@ impl Properties {
             match intent["action"].as_str() {
                 Some("add-key") => V4Action::AddKey,
                 Some("remove-animation") => V4Action::RemoveAnimation,
-                Some("reset") => V4Action::Reset(None),
+                Some("reset") => V4Action::Reset(reset_value),
                 Some("remove-expression") => V4Action::Expression(None),
                 Some("link") => V4Action::LinkScale,
                 Some("separate-dimensions") => V4Action::SeparateDimensions,
@@ -5230,6 +5329,39 @@ mod layer_drag_profile {
         fixture::report(["Inspector sync", "Properties snapshot"], &samples);
         fixture::assert_budget(&samples, [0, 1]);
     }
+}
+
+/// Compare the evaluated pivot with the same local bounds used by SetAnchor.
+/// A custom pivot or mixed selection doesn't occupy any one grid cell.
+pub fn anchor_preset(
+    q: &mut pm_kernel::QueryContext,
+    layers: &[String],
+    time: f64,
+) -> Result<Option<[u8; 2]>, pm_kernel::QueryError> {
+    fn axis(value: f64, start: f64, end: f64) -> Option<u8> {
+        [(1, (start + end) / 2.), (0, start), (2, end)]
+            .into_iter()
+            .find_map(|(index, v)| ((value - v).abs() < 1e-5).then_some(index))
+    }
+    let mut shared = None;
+    for layer in layers {
+        let Some(b) = q.bounds_with_boxes(None, layer, time)? else {
+            return Ok(None);
+        };
+        let x = q.evaluate(None, layer, "anchor.x", time)?.as_f64();
+        let y = q.evaluate(None, layer, "anchor.y", time)?.as_f64();
+        let (Some(x), Some(y)) = (
+            x.and_then(|v| axis(v, b.x0, b.x1)),
+            y.and_then(|v| axis(v, b.y0, b.y1)),
+        ) else {
+            return Ok(None);
+        };
+        if shared.is_some_and(|previous| previous != [x, y]) {
+            return Ok(None);
+        }
+        shared = Some([x, y]);
+    }
+    Ok(shared)
 }
 
 #[cfg(test)]

@@ -24,6 +24,12 @@ pub(crate) async fn take_fence(host: &Host, executor: &gpui::BackgroundExecutor)
 
 /// The running app's tool host, for Aero's runs and completion checks.
 static AUTOMATION: std::sync::OnceLock<Arc<Mutex<Automation>>> = std::sync::OnceLock::new();
+static EXPORTS: std::sync::OnceLock<Arc<pm_exports::Service>> = std::sync::OnceLock::new();
+/// The export service extensions use, once the engine is connected. It never
+/// waits for an agent's call.
+pub(crate) fn exports() -> Option<Arc<pm_exports::Service>> {
+    EXPORTS.get().cloned()
+}
 static COMPLETION_HOST: std::sync::OnceLock<Arc<Host>> = std::sync::OnceLock::new();
 pub(crate) fn aero_launcher() -> pm_agents::aero::Launcher {
     pm_agents::aero::Launcher(Arc::new(|request, scope, token| {
@@ -82,18 +88,24 @@ pub mod agent_scripts {
 pub struct Tools {
     pub host: Arc<Host>,
     pub automation: Arc<Mutex<Automation>>,
+    /// Set as the engine connects: until then nothing can render.
+    pub exports: Arc<std::sync::OnceLock<Arc<pm_exports::Service>>>,
 }
 impl Tools {
     /// Aero and completion checks work through this host (once, at startup).
     pub fn keep(&self) {
         let _ = AUTOMATION.set(self.automation.clone());
         let _ = COMPLETION_HOST.set(self.host.clone());
+        if let Some(exports) = self.exports.get() {
+            let _ = EXPORTS.set(exports.clone());
+        }
     }
     pub fn new(host: Arc<Host>, exports: PathBuf) -> Self {
         let mut automation = Automation::attached(host.clone(), exports);
         automation.services = Some(Arc::new(crate::mcp_services::LiveBridgeServices));
         Self {
             automation: Arc::new(Mutex::new(automation)),
+            exports: Default::default(),
             host,
         }
     }

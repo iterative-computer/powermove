@@ -160,7 +160,7 @@ fn every_drop_lands_where_its_preview_showed() {
 
 /// Over a body, its top and bottom 30% dock above and below, its middle joins
 /// its tabs, or in the viewer (no tabs) does nothing, so a hand crossing it
-/// moves nothing; a panel's left and right edges never make a new column.
+/// moves nothing. Its sides split the row horizontally.
 #[test]
 fn a_panels_parts_dock_above_it_join_it_and_dock_below_it() {
     let t = tokens();
@@ -176,9 +176,9 @@ fn a_panels_parts_dock_above_it_join_it_and_dock_below_it() {
         l.drop_target_for(&g, bounds, (x, y), &t, "inspector", false).map(|p| p.target)
     };
     let (vd, vg, _) = l.find("viewer").unwrap();
-    for zone in ["left", "right", "middle"] {
-        assert_eq!(at(zone), None, "{zone}");
-    }
+    assert_eq!(at("middle"), None);
+    assert_eq!(at("left"), Some(DropTarget::Split { dock: vd, group: vg }));
+    assert_eq!(at("right"), Some(DropTarget::Split { dock: vd, group: vg + 1 }));
     assert_eq!(
         at("top"),
         Some(DropTarget::Split { dock: vd, group: vg })
@@ -210,6 +210,8 @@ fn a_panel_moved_down_its_own_dock_stays_in_it() {
     let t = tokens();
     for bounds in SIZES {
         let mut l = Layout::preset("design");
+        // This fixture needs the right dock to reach the window bottom.
+        l.full_width_bottom = false;
         // Effects is the dock's last panel here, as the owner had it.
         l.close_panel("agent").unwrap();
         let g = l.geometry(bounds, &t);
@@ -387,7 +389,7 @@ fn a_short_window_shrinks_the_timeline_too() {
 fn the_top_edge_docks_a_band_above_the_columns() {
     let t = tokens();
     let bounds = SIZES[1];
-    let l = Layout::preset("design");
+    let l = Layout { full_width_bottom: false, ..Layout::preset("design") };
     let g = l.geometry(bounds, &t);
     let viewer = rect_of(&l, bounds, "viewer");
     let mid = viewer.x + viewer.w / 2.;
@@ -486,7 +488,9 @@ fn a_double_click_puts_two_panels_back_at_their_heights() {
 fn a_drop_changes_only_the_panel_it_was_aimed_at() {
     let t = tokens();
     let bounds = SIZES[1];
-    let l = Layout::preset("design");
+    // Exercise both a cross-column split and a reorder within a column.
+    let mut l = Layout { full_width_bottom: false, ..Layout::preset("design") };
+    l.move_panel_to("agent", DropTarget::Split { dock: 3, group: 2 }).unwrap();
     let g = l.geometry(bounds, &t);
     let height = |l: &Layout, id: &str| rect_of(l, bounds, id).h;
     let aim = |id: &str, below: bool| {

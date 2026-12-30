@@ -106,8 +106,11 @@ fn band(row: NSRect, width: f64) -> NSRect {
         NSSize::new(width - 2. * sidebar_inset(), row.size.height - gap),
     )
 }
+/// Powermove's own colours whatever theme or interface is on: Settings is
+/// where one is taken off, and its cards are drawn once and kept, so a theme
+/// arriving while it is open would colour them in part.
 fn dark_colors() -> pm_design::Colors {
-    crate::theme::tokens(pm_design::Scheme::Dark, crate::tokens().accessibility).colors
+    pm_design::Tokens::new(pm_design::Scheme::Dark, crate::tokens().accessibility).colors
 }
 fn dark_veil() -> f64 {
     st().dark_veil as f64
@@ -124,8 +127,8 @@ pub fn is_settings(window: &NSWindow) -> bool {
 }
 
 /// The page's ground and the lighter face of a group on it. In dark they are
-/// the app's own panel and soft fill, so Settings and the main window are one
-/// palette; in light the system's paper pair already matches it.
+/// the app's own panel and soft fill, so Settings and the standard window are
+/// one palette; in light the system's paper pair already matches it.
 pub fn form_background(group: bool) -> Retained<NSColor> {
     let window = NSColor::windowBackgroundColor();
     let under_page = NSColor::underPageBackgroundColor();

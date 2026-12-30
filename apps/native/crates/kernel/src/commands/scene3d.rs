@@ -352,7 +352,17 @@ fn apply(
                     }
                 }
                 normalize_key_ids(&mut layer);cx.put_layer(&loc,layer)?;
-                if enable_three_d { LayerCommand::Set {layer_id:id,patch:LayerPatch{three_d:Some(true),..Default::default()}}.plan(cx)?; }
+                if enable_three_d {
+                    LayerCommand::Set {
+                        layer_id: id,
+                        patch: LayerPatch {
+                            three_d: Some(true),
+                            time,
+                            ..Default::default()
+                        },
+                    }
+                    .plan(cx)?;
+                }
             }
             Action::RenderQuality { quality } => {
                 let quality = pm_scene3d::quality::validate(quality).map_err(invalid)?;

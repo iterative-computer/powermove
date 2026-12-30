@@ -151,10 +151,10 @@ test('settling a crossing hold: an uncertain bill takes the whole hold with its 
       await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'hold', usage: 'inference', idempotencyKey: `request:${s.user.id}:req-extra-stranded`, credits: 0, model: 'openai/gpt-6-luna', holdNanoUsd: 5 * CREDIT_NANO_USD, extraNanoUsd: 3 * CREDIT_NANO_USD, holdExpiresAt: new Date(Date.now() - 1000), ...period });
       expect(await sweepHolds(data.db)).toBe(1);
       expect(await rowFor(data, s, 'stranded')).toMatchObject({ kind: 'spend', costNanoUsd: 5 * CREDIT_NANO_USD, extraNanoUsd: 3 * CREDIT_NANO_USD });
-      // A live hold reserves its extra part.
+      // A live hold's extra part isn't spent yet: the balance shown stays put.
       const before = (await billing(s)).extra.remaining;
       await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'hold', usage: 'inference', idempotencyKey: `request:${s.user.id}:req-extra-live`, credits: 0, model: 'openai/gpt-6-luna', holdNanoUsd: 10 * CREDIT_NANO_USD, extraNanoUsd: 10 * CREDIT_NANO_USD, holdExpiresAt: new Date(Date.now() + HOLD_TTL_MS), ...period });
-      expect((await billing(s)).extra.remaining).toBe(before - 10);
+      expect((await billing(s)).extra.remaining).toBe(before);
     } finally { await s.stop(); }
   }));
 

@@ -2,7 +2,7 @@
 //! document: a reply carries a document only when its revision moved, and then
 //! as operations against the last one sent, or whole when those can't express it.
 use pm_kernel::{
-    Ack, Call, Caller, Direction, EditCall, HistoryCall, KernelHandle, Origin, Published,
+    Ack, Call, Caller, ChangeCause, Direction, EditCall, HistoryCall, KernelHandle, Origin, Published,
     QueryMirror, Reply, Request, SelectionCall, WorkspaceCall, WriteBody, Writer,
     state::{StateOp, StateTransaction},
 };
@@ -480,6 +480,20 @@ pub struct KernelAdapter {
     /// An export's realm: its extensions' storage as the export started.
     pinned_storage: Option<Value>,
     names: StorageNames,
+    /// The running call answers a change the realm was told of
+    /// ([`Request::follows`]).
+    follows: bool,
+}
+/// Whether Undo and Redo alone took the project from `sent` to `p`.
+fn navigated(p: &Published, sent: &Sent) -> bool {
+    let mut changes = p
+        .changes
+        .iter()
+        .filter(|c| c.doc_id == p.snapshot.doc_id && c.revision > sent.revision)
+        .peekable();
+    sent.document_id == p.snapshot.doc_id
+        && changes.peek().is_some_and(|c| c.base_revision == sent.revision)
+        && changes.all(|c| matches!(c.cause, ChangeCause::Undo { .. } | ChangeCause::Redo { .. }))
 }
 /// What an export's extensions are told when they try to change the project.
 const FROZEN: &str = "An export's extensions cannot change the project or its history";
@@ -503,6 +517,7 @@ impl KernelAdapter {
             frozen: None,
             pinned_storage: None,
             names: StorageNames::default(),
+            follows: false,
         }
     }
     pub fn with_storage_names(mut self, names: StorageNames) -> Self {
@@ -807,7 +822,8 @@ impl KernelAdapter {
                     }
                 }
             }
-            events.push(json!({"name":"project:changed","value":{"kind":"values"}}));
+            let kind = if navigated(&p, &sent) { "history" } else { "values" };
+            events.push(json!({"name":"project:changed","value":{"kind":kind}}));
         }
         if selection != sent.selection {
             out["selection"] = selection.clone();
@@ -865,7 +881,9 @@ impl KernelAdapter {
         if self.frozen.is_some() {
             return Err(Error::Host(FROZEN.into()));
         }
-        let request = Request::new(self.caller, call).with_txid(txid);
+        let request = Request::new(self.caller, call)
+            .with_txid(txid)
+            .following(self.follows);
         let ack = self
             .kernel
             .call_blocking(&self.project, request)
@@ -935,6 +953,7 @@ impl KernelAdapter {
             }
             return Ok(reply.clone());
         }
+        self.follows = request["follows"] == true;
         let reply = match self.call_uncached(request, txid, time) {
             Ok(value) => value,
             Err(error) => {

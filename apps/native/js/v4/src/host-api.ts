@@ -6,6 +6,17 @@ export interface EditCommand {
   command: string;
   args: Json;
 }
+export interface PropertyValue {
+  value: Json;
+  keyframes?: { time: number; value: Json }[];
+}
+/** The most layers the host reads in one `layer.values`. */
+const VALUE_LAYERS = 64;
+export interface LayerValues {
+  time: number;
+  /** By layer id, then by property path. */
+  layers: Record<string, Record<string, PropertyValue>>;
+}
 export interface HostIdentity {
   realm: string;
   generation: number;
@@ -208,6 +219,28 @@ export class HostClient {
       count,
     });
     return ack.value as { peaks?: number[]; pending?: boolean };
+  }
+  /** What layers' properties are at `time` (the playhead when left out), by
+   * the same paths `set_property` writes, 3D layers' own included:
+   * `camera.fov`, `light.intensity`, `position.z`. `paths` reads only those.
+   * Keyframe times are composition seconds; an unkeyed property lists none. */
+  async values(
+    layers: string[],
+    options: { paths?: string[]; time?: number } = {},
+  ): Promise<LayerValues> {
+    const read = async (from: number, time = options.time) => {
+      const ack = await this.command("layer.values", {
+        ...options,
+        layers: layers.slice(from, from + VALUE_LAYERS),
+        ...(time === undefined ? {} : { time }),
+      });
+      return ack.value as unknown as LayerValues;
+    };
+    // The host reads so many at a time; all of them at the first ones' time.
+    const values = await read(0);
+    for (let from = VALUE_LAYERS; from < layers.length; from += VALUE_LAYERS)
+      Object.assign(values.layers, (await read(from, values.time)).layers);
+    return values;
   }
   /** Selects clips by id (`add` keeps the rest selected), as clicking them does. */
   select(ids: string[], add = false) {

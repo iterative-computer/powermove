@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { TimelinePanel } from "../panel";
+import { CompositionTabs } from "../../viewer/tabs";
 import type { Intent } from "../model";
 import { frame, states } from "./fixtures";
 import { createRoot, type SurfaceRoot } from "../../../src/renderer";
@@ -27,8 +27,8 @@ test("pill reserves close space and reveals it only for active or hovered tabs",
   const { root } = recorder();
   const actions: Intent[] = [];
   await root.render(
-    <TimelinePanel
-      frame={states["rename-and-tabs"]()}
+    <CompositionTabs
+      tabs={states["rename-and-tabs"]().tabs}
       send={(a) => actions.push(a)}
     />,
   );
@@ -48,7 +48,7 @@ test("pill reserves close space and reveals it only for active or hovered tabs",
   expect(close().props["aria-hidden"]).toBe(true);
   await drive(root, "timeline:tab-close:end");
   expect(actions).toEqual([{ type: "tab", id: "end", close: true }]);
-  await root.render(<TimelinePanel frame={frame()} send={() => {}} />);
+  await root.render(<CompositionTabs tabs={frame().tabs} send={() => {}} />);
   expect(byId(root, "timeline:tab-close:launch")).toBeUndefined();
   await root.dispose();
 });
@@ -57,8 +57,8 @@ test("right-click and Control-click open the composition menu without activation
   const { root } = recorder();
   const actions: Intent[] = [];
   await root.render(
-    <TimelinePanel
-      frame={states["rename-and-tabs"]()}
+    <CompositionTabs
+      tabs={states["rename-and-tabs"]().tabs}
       send={(a) => actions.push(a)}
     />,
   );
@@ -89,8 +89,8 @@ test("tab keyboard activation ignores keys aimed at its nested close button", as
   const { root } = recorder();
   const actions: Intent[] = [];
   await root.render(
-    <TimelinePanel
-      frame={states["rename-and-tabs"]()}
+    <CompositionTabs
+      tabs={states["rename-and-tabs"]().tabs}
       send={(a) => actions.push(a)}
     />,
   );

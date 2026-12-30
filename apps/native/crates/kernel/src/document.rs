@@ -2863,6 +2863,34 @@ impl DocumentStore {
         record
     }
 
+    /// Whether a follow-up written now has a step to join
+    /// ([`Self::kernel_join_follow_up`]) or a closure step to stand on.
+    pub(crate) fn kernel_follows_a_step(&mut self) -> bool {
+        self.ensure_history();
+        self.history.records()[..self.history.applied()]
+            .iter()
+            .any(|r| r.selection.is_none())
+    }
+
+    /// Joins the step just recorded to the one below it. `None`: it stays a
+    /// step of its own (an external step is below).
+    pub(crate) fn kernel_join_follow_up(&mut self) -> Option<(u64, u64)> {
+        let (old, new) = self.history.join_follow_up()?;
+        self.history_owned = true;
+        self.tap(|h| Tap::Squash {
+            count: 2,
+            record: h
+                .records()
+                .iter()
+                .rfind(|r| r.id == new)
+                .expect("joined")
+                .clone(),
+        });
+        self.set_state_token(new);
+        self.emit(StoreEvent::HistoryChanged);
+        Some((old, new))
+    }
+
     pub(crate) fn kernel_document_selection(&mut self, before: Selection) {
         self.ensure_history();
         let revision = self.revision();

@@ -25,6 +25,7 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
       }),
     },
     {
+      anchorPreset: () => env.native("inspector.anchorPreset"),
       request: (request) => platform("inspector", request),
     },
     {

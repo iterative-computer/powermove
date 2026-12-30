@@ -62,13 +62,13 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `colors.focus` | Keyboard focus ring | `#898A8D` | `#969594` | `#383A3F` | `#D9D8D7` |
 | `colors.hairline` | Opaque control and card edge (derived) | `#EBEBED` | `#272423` | `#86878B` | `#7C7A79` |
 | `colors.hover` | Pointer hover fill on rows and borderless buttons | `#ECECED` | `#282524` | `#ECECED` | `#282524` |
-| `colors.labels.blue` | Label: default for text and shape layers | `#C9D4E8` | `#3B4250` | `#C9D4E8` | `#3B4250` |
-| `colors.labels.gray` | Label: guides, nulls, cameras | `#DCDCE0` | `#3A3A3A` | `#DCDCE0` | `#3A3A3A` |
+| `colors.labels.blue` | Label: text and captions | `#C9D4E8` | `#3B4250` | `#C9D4E8` | `#3B4250` |
+| `colors.labels.gray` | Label: neutral | `#DCDCE0` | `#3A3A3A` | `#DCDCE0` | `#3A3A3A` |
 | `colors.labels.green` | Label: audio | `#C5E3D1` | `#24503A` | `#C5E3D1` | `#24503A` |
-| `colors.labels.orange` | Label: generated / solid layers | `#F7CFB6` | `#7A3A1F` | `#F7CFB6` | `#7A3A1F` |
-| `colors.labels.red` | Label: user colour | `#F2CAC7` | `#6E2B2B` | `#F2CAC7` | `#6E2B2B` |
-| `colors.labels.teal` | Label: video and image media | `#C2E2E3` | `#1F4B52` | `#C2E2E3` | `#1F4B52` |
-| `colors.labels.violet` | Label: adjustment and effect layers | `#D8CFF0` | `#4A3B6B` | `#D8CFF0` | `#4A3B6B` |
+| `colors.labels.orange` | Label: images | `#F7CFB6` | `#7A3A1F` | `#F7CFB6` | `#7A3A1F` |
+| `colors.labels.red` | Label: nulls, lights and cameras | `#F2CAC7` | `#6E2B2B` | `#F2CAC7` | `#6E2B2B` |
+| `colors.labels.teal` | Label: user colour | `#C2E2E3` | `#1F4B52` | `#C2E2E3` | `#1F4B52` |
+| `colors.labels.violet` | Label: video, groups, shapes, effects and models | `#D8CFF0` | `#4A3B6B` | `#D8CFF0` | `#4A3B6B` |
 | `colors.labels.yellow` | Label: user colour | `#EFE0B2` | `#5C4A17` | `#EFE0B2` | `#5C4A17` |
 | `colors.media_badge` | Badge fill over media (duration, offline); always dark | `#000000` | `#000000` | `#000000` | `#000000` |
 | `colors.muted` | Captions, metadata, placeholder, units | `#66676B` | `#969594` | `#57595D` | `#BAB9B8` |
@@ -140,6 +140,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.curve_editor` | The curve editor's least graph height | 200 | 200 | 200 | 200 |
 | `metrics.curve_editor_max` | The curve editor's greatest graph height in a wide panel | 360 | 360 | 360 | 360 |
 | `metrics.curve_editor_wide` | The curve editor's greatest width in a wide panel | 640 | 640 | 640 | 640 |
+| `metrics.curve_strip` | The Easing curve's height before its controls are opened | 83 | 83 | 83 | 83 |
 | `metrics.dock_gap` | Space between docked panels and to the window edge | 8 | 8 | 8 | 8 |
 | `metrics.dock_reach` | How far outside a dock a dragged panel still drops into it | 28 | 28 | 28 | 28 |
 | `metrics.drag_opacity` | Opacity of a drag source left in place | 0.5 | 0.5 | 0.5 | 0.5 |
@@ -179,7 +180,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.keyframe` | Keyframe diamond size | 9 | 9 | 9 | 9 |
 | `metrics.kind_badge` | Layer-kind badge square in the timeline and Project list | 18 | 18 | 18 | 18 |
 | `metrics.label_column` | Most an inspector row's label takes before its value | 120 | 120 | 120 | 120 |
-| `metrics.layer_column` | Timeline layer list column width | 320 | 320 | 320 | 320 |
+| `metrics.layer_column` | Timeline layer list column width | 368 | 368 | 368 | 368 |
 | `metrics.list_gap` | Space between adjacent hoverable or selectable list rows: highlights never touch | 2 | 2 | 2 | 2 |
 | `metrics.mark_bracket` | Width of In and Out brackets on rulers and scrubbers | 6 | 6 | 6 | 6 |
 | `metrics.media_badge_height` | Height of a Project tile's duration and status badges | 16 | 16 | 16 | 16 |
@@ -256,6 +257,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.text_padding` | Vertical text padding in bubbles, the composer and code blocks | 8 | 8 | 8 | 8 |
 | `metrics.thumbnail_min` | Minimum Project grid thumbnail width | 120 | 120 | 120 | 120 |
 | `metrics.timeline_indent` | Timeline layer nesting indent per depth, capped at four levels | 12 | 12 | 12 | 12 |
+| `metrics.timeline_value_column` | Width of a timeline property row's values | 152 | 152 | 152 | 152 |
 | `metrics.titlebar` | Title bar band of a plain panel window; content starts below it | 28 | 28 | 28 | 28 |
 | `metrics.toolbar` | Unified toolbar height | 52 | 52 | 52 | 52 |
 | `metrics.toolbar_title_line` | Document title line height | 14 | 14 | 14 | 14 |

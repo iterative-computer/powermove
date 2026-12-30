@@ -402,6 +402,20 @@ fn text_size_control_resizes_each_selected_layer_about_its_anchor() {
 
     let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
+    // Character starts closed.
+    finish(
+        panels
+            .realms
+            .lock()
+            .unwrap()
+            .get("inspector")
+            .unwrap()
+            .eval("__pmBuiltin.command('panel.inspector',{\"type\":\"collapse\",\"section\":\"content\",\"collapsed\":false})")
+            .unwrap(),
+    );
+    for (_, ticket) in panels.publish() {
+        finish(ticket.unwrap());
+    }
     let publication = panels.take_publications().pop().unwrap();
     let field = publication
         .surface

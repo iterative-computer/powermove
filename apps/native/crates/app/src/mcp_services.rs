@@ -211,6 +211,12 @@ pub(crate) fn connect_engine_with_executable(
     let _ = jobs.app_host.set(Arc::downgrade(&tools.host));
     let mut automation = tools.automation.lock().unwrap();
     automation.export_child = jobs.clone();
+    let _ = tools.exports.set(Arc::new(pm_exports::Service::new(
+        automation.export_jobs.clone(),
+        jobs.clone(),
+        tools.host.clone(),
+        automation.exports.clone(),
+    )));
     automation.media_importer = Some(jobs.clone());
     automation.speech = Some(crate::agent_speech::AgentSpeech::new(
         tools.host.kernel.clone(),
@@ -1258,6 +1264,56 @@ impl EngineJobs {
         )
     }
 }
+/// A gif's frame rate unless one is asked for.
+const GIF_FPS: f64 = 15.;
+/// The frames in `folder` (PNG files, in name order) as one looping gif at
+/// `out`, a frame at a time. Its delays are whole hundredths of a second: each
+/// is the distance to the next frame's true time, so a long gif keeps time.
+fn write_gif(folder: &std::path::Path, out: &std::path::Path, fps: f64, stop: &dyn Fn() -> bool) -> Result<()> {
+    let mut frames: Vec<PathBuf> = std::fs::read_dir(folder)?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|e| e == "png"))
+        .collect();
+    frames.sort();
+    let mut encoder: Option<gif::Encoder<std::io::BufWriter<std::fs::File>>> = None;
+    for (index, path) in frames.iter().enumerate() {
+        if stop() {
+            return Err(failed("cancelled"));
+        }
+        let picture = image::open(path).map_err(failed)?.to_rgba8();
+        let (width, height) = (
+            u16::try_from(picture.width()).map_err(failed)?,
+            u16::try_from(picture.height()).map_err(failed)?,
+        );
+        let encoder = match &mut encoder {
+            Some(encoder) => encoder,
+            None => {
+                let file = std::io::BufWriter::new(std::fs::File::create(out)?);
+                let mut made = gif::Encoder::new(file, width, height, &[]).map_err(failed)?;
+                made.set_repeat(gif::Repeat::Infinite).map_err(failed)?;
+                encoder.insert(made)
+            }
+        };
+        let mut pixels = picture.into_raw();
+        // A gif's pixel is there or not.
+        let mut clear = false;
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel[3] = if pixel[3] < 128 { 0 } else { 255 };
+            clear |= pixel[3] == 0;
+        }
+        let mut frame = gif::Frame::from_rgba_speed(width, height, &mut pixels, 10);
+        let at = |n: usize| (n as f64 * 100. / fps).round();
+        frame.delay = (at(index + 1) - at(index)) as u16;
+        if clear {
+            frame.dispose = gif::DisposalMethod::Background;
+        }
+        encoder.write_frame(&frame).map_err(failed)?;
+    }
+    if encoder.is_none() {
+        return Err(failed("The composition drew no frames"));
+    }
+    Ok(())
+}
 /// An agent's export as the Export sheet's options
 /// ([`pm_builtins::delivery::agent_options`]): the composition's size and
 /// rate, with the sheet's options the agent gave laid over them.
@@ -1269,11 +1325,20 @@ pub(crate) fn sheet_options(
     for (key, value) in [
         // A still of either kind is the sheet's Still Frame (a jpeg is
         // converted once written).
-        ("format", json!(if matches!(agent.format.as_str(), "png" | "jpeg") { "still" } else { agent.format.as_str() })),
+        // A gif is made from the frames of an image sequence.
+        ("format", json!(match agent.format.as_str() {
+            "png" | "jpeg" => "still",
+            "png-sequence" | "gif" => "png",
+            format => format,
+        })),
         ("width", project["w"].clone()),
         ("height", project["h"].clone()),
-        ("fps", project["fps"].clone()),
-        ("range", json!(agent.range)),
+        ("fps", if agent.format == "gif" {
+            json!(project["fps"].as_f64().unwrap_or(30.).min(GIF_FPS))
+        } else {
+            project["fps"].clone()
+        }),
+        ("range", json!(if agent.span.is_some() { "work" } else { agent.range.as_str() })),
         ("mblur", json!(agent.motion_blur)),
         ("audio", json!(agent.audio)),
         ("alpha", json!(agent.alpha)),
@@ -1321,9 +1386,11 @@ impl EngineJobs {
             .as_array()
             .and_then(|w| Some((w.first()?.as_f64()?, w.get(1)?.as_f64()?)))
             .filter(|(a, b)| b > a);
+        let duration = project["dur"].as_f64().unwrap_or(0.);
         let (start, end) = match (options.range.as_str(), work) {
+            _ if let Some((start, end)) = options.span => (start, end.min(duration)),
             ("work", Some(span)) => span,
-            _ => (0., project["dur"].as_f64().unwrap_or(0.)),
+            _ => (0., duration),
         };
         if end <= start {
             return Err(Error::invalid("The composition is empty: nothing to export."));
@@ -1469,6 +1536,19 @@ impl ExportChild for EngineJobs {
             Some(publication) => publication.clone(),
             None => self.published(frozen)?,
         };
+        // Only part of it: some seconds, or some layers.
+        let published = if request.options.span.is_some() || !request.options.layers.is_empty() {
+            let mut part = published;
+            let snapshot = pm_mcp::automation::export_projection(
+                &part.snapshot,
+                request.options.span,
+                &request.options.layers,
+            )?;
+            Arc::make_mut(&mut part).snapshot = snapshot;
+            part
+        } else {
+            published
+        };
         let project = &frozen.project;
         if pm_mcp::services::AUDIO_FORMATS.contains(&request.options.format.as_str()) {
             return self.audio_export(request, &published);
@@ -1511,7 +1591,8 @@ impl ExportChild for EngineJobs {
             pm_protocol::priority::ExportFormat::H264 => "H.264".to_owned(),
             pm_protocol::priority::ExportFormat::Hevc { ten_bit, .. } => format!("HEVC {}-bit", if *ten_bit { 10 } else { 8 }),
             _ if request.options.format == "jpeg" => "JPEG".to_owned(),
-            _ if request.options.format == "png" => "PNG".to_owned(),
+            _ if request.options.format == "gif" => "GIF".to_owned(),
+            _ if request.options.format.starts_with("png") => "PNG".to_owned(),
             other => format!("{other:?}"),
         };
         // The captions the file should show, read back once it is written
@@ -1567,17 +1648,37 @@ impl ExportChild for EngineJobs {
         let replace = request.options.replace;
         // A jpeg still is written as png beside it, then converted.
         let jpeg = request.options.format == "jpeg";
+        let animation = request.options.format == "gif";
+        let sequence = request.options.format == "png-sequence";
         let shown = pm_mcp::services::export_file_name(
             &request.directory,
             &name,
-            if jpeg { "jpg" } else { options.format.extension() },
+            match request.options.format.as_str() {
+                "jpeg" => "jpg",
+                "gif" => "gif",
+                // A folder of its frames.
+                "png-sequence" => "",
+                _ => options.format.extension(),
+            },
             replace,
         );
-        let destination = request.directory.join(if jpeg {
-            format!(".{}.png", shown.trim_end_matches(".jpg"))
-        } else {
-            shown.clone()
-        });
+        if sequence && request.directory.join(&shown).exists() {
+            return Err(Error::invalid(format!(
+                "“{shown}” is already there, and a folder is never replaced: give the image sequence another name."
+            )));
+        }
+        // A gif's frames are drawn out of sight first.
+        let frames_of_gif = animation
+            .then(|| {
+                std::fs::create_dir_all(self.cache.as_path())?;
+                tempfile::tempdir_in(self.cache.as_path())
+            })
+            .transpose()?;
+        let destination = match &frames_of_gif {
+            Some(folder) => folder.path().join("frame"),
+            None if jpeg => request.directory.join(format!(".{}.png", shown.trim_end_matches(".jpg"))),
+            None => request.directory.join(&shown),
+        };
         // Caption files beside the video, as a person's export writes them.
         let sidecar = match options.captions_sidecar.as_str() {
             "srt" => Some(pm_captions::CaptionFormat::Srt),
@@ -1607,7 +1708,7 @@ impl ExportChild for EngineJobs {
         // Listed in Background Tasks beside the person's exports, where it can
         // be watched and cancelled.
         let task = crate::export_coordinator::AgentExport::start_with_cancel(
-            &name, &frozen.project_id, plan.frames, request.cancel.clone(),
+            &name, &request.by, &frozen.project_id, plan.frames, request.cancel.clone(),
         )
         .map_err(failed)?;
         // Cancel in Background Tasks ends the wait for extensions too.
@@ -1679,6 +1780,17 @@ impl ExportChild for EngineJobs {
         let fps = settings_rate.num as f64 / settings_rate.den as f64;
         let seconds = plan.frames as f64 / fps.max(1e-6);
         let result = finished(handle).and_then(|(path, notes)| {
+            if animation {
+                // Beside its place first: a gif cut off is never left there,
+                // and one it replaces goes to the export archive.
+                let out = request.directory.join(&shown);
+                let overwrite = if replace { pm_export::Overwrite::Replace } else { pm_export::Overwrite::Fail };
+                let output = pm_export::atomic::AtomicOutput::new(&out, overwrite, None).map_err(failed)?;
+                write_gif(&path, output.temp_path(), fps, &|| task.cancelled())
+                    .map_err(|error| if task.cancelled() { cancelled() } else { error })?;
+                output.commit().map_err(failed)?;
+                return Ok((out, notes));
+            }
             if !jpeg {
                 return Ok((path, notes));
             }

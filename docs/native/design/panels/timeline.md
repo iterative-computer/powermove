@@ -62,6 +62,7 @@ Left to right; leading inset `m.inset`, items separated by `m.gap`.
 | Mode control | GPUI segmented control (README §2 tab group recipe), labels `Layers` · `Tracks`, `t.minimum` `t.medium_weight`. Tooltips `Use layer timeline (After Effects)` / `Use track timeline (Premiere)`. |
 | View control | GPUI segmented control, three icon segments at `m.symbol_inline`: Dope Sheet (`chart.bar.doc.horizontal`), Dope Sheet and Graph (`rectangle.split.1x2`), Graph Editor (custom `bezier` symbol). Selected segment per README; **not** an accent fill (v1.2.0 filled the active view in accent — dropped, accent is a mark). Tooltips `Dope Sheet`, `Dope Sheet and Graph`, `Graph Editor (⇧F3)`. |
 | Graph options | borderless icon button `ellipsis.circle`, shown only when view ≠ Dope Sheet. Opens an `NSMenu`: `Value Graph` ✓ / `Speed Graph` ✓ (radio), separator, `Merge Selected Curves` ✓ (disabled with < 2 curves), `Fit Selected Curves` (disabled with no graph). Tooltip `Graph Options`. |
+| Timeline options | borderless icon button `ellipsis`, last in the bar. Opens an `NSMenu` at the button: `Layers` / `Tracks` (radio), separator, `Columns` ▸ (a check per column), `Graph Editor` ✓, separator, `Snap to Keyframes` ✓, separator, `Reset Timeline Layout`. |
 | Trailing inset | README §2 trailing rule |
 
 Play and current time start at the header's content inset in Layers and Tracks.
@@ -138,6 +139,13 @@ No index, no badge (language §15: track names stay).
   tabular `c.muted`, 4 pt right of the tick, baseline 4 pt below the ruler top
   + cap height. Label format: `0:05` under a minute, `1:05` beyond, frames
   (`0:05:12`) only when one frame ≥ 40 pt.
+- The editor's look (`compact_timeline_ruler`) stands each label beside its
+  tick at the ruler's foot, so a taller ruler keeps the two together, and the
+  names of the columns stand level with them. A height saved with a workspace
+  holds that row of names; it grows only when they don't fit.
+- An interface saved with a project leaves its timeline there (columns, their
+  names, row and ruler heights). While that interface is off, the timeline is
+  the editor's own: one ruler, the rows right under it.
 - Minor ticks: 3 pt `c.separator`, at the largest of {1 frame, ¼ s, 1 s, 5 s}
   that keeps ≥ 8 pt between ticks. Label spacing ≥ 60 pt.
 - **Work area**: `c.accent_wash` bed spanning the ruler height between in/out;

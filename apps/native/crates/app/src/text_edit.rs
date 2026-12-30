@@ -19,7 +19,7 @@
 //! - Command-B / I, Command-Shift-> / < (Option: by ten), Command-Option-L/T/R;
 //! - Return with one text layer selected, or a double-click on one with the
 //!   Select tool, edits it.
-use super::{GizmoSurface, inverse_point, transform};
+use super::{GizmoSurface, project_plane, studio3d};
 use gpui::{prelude::*, *};
 use gpui_macos::native_text::TextEvent;
 use pm_kernel::{
@@ -409,7 +409,8 @@ pub fn first_line(text: &str) -> String {
 pub struct TextPose {
     pub revision: u64,
     pub layout: Layout,
-    pub matrix: [f64; 6],
+    plane: [f64; 9],
+    offset: [f64; 2],
     pub text: String,
     pub font: String,
     pub weight: f64,
@@ -456,17 +457,15 @@ pub fn read_text(p: &pm_kernel::Published, id: &str, time: f64) -> Option<TextPo
         .unwrap_or_default();
     // Fonts come from the registry when the layout needs them; the caret
     // follows typography anchoring as the painted glyphs do.
-    let (layout, matrix, values) = crate::text_host::query(p, |q| {
+    let (layout, plane, offset, values) = crate::text_host::query(p, |q| {
         let layout = q.text_layout(None, id, time)?;
-        let mut matrix = q.world_matrix(None, id, time)?;
-        let [x, y] = q.text_font_offset(None, id, time).unwrap_or([0., 0.]);
-        matrix[4] += matrix[0] * x + matrix[2] * y;
-        matrix[5] += matrix[1] * x + matrix[3] * y;
+        let plane = q.plane_matrix(None, id, time, false)?;
+        let offset = q.text_font_offset(None, id, time).unwrap_or([0., 0.]);
         let values: Vec<Option<Value>> = ["c.text", "c.font", "c.weight", "c.size", "c.italic"]
             .iter()
             .map(|key| q.evaluate(None, id, key, time).ok())
             .collect();
-        Ok((layout, matrix, values))
+        Ok((layout, plane, offset, values))
     })
     .ok()?;
     let layout = Layout::parse(&layout)?;
@@ -491,7 +490,8 @@ pub fn read_text(p: &pm_kernel::Published, id: &str, time: f64) -> Option<TextPo
     Some(TextPose {
         revision: p.revision(),
         layout,
-        matrix,
+        plane,
+        offset,
         text,
         font,
         weight: value("c.weight").and_then(|v| v.as_f64()).unwrap_or(400.),
@@ -557,25 +557,50 @@ pub struct TextSession {
     finishing: bool,
     reading: u64,
 }
+fn text_scale(plane: &[f64; 9], [x, y]: [f64; 2]) -> f64 {
+    let (Some(a), Some(b)) = (project_plane(plane, [x, y]), project_plane(plane, [x + 1., y])) else {
+        return 1.;
+    };
+    (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-6)
+}
+
 impl TextSession {
     pub fn active(&self) -> bool {
         !self.finishing
     }
-    /// Composition point → the text's local space.
-    fn local(&self, at: [f64; 2]) -> Option<[f64; 2]> {
-        inverse_point(&self.pose.as_ref()?.matrix, at)
+    // Flat layers use their composition transform in the shot. Extrusions
+    // and Free View use the same eye and front face as viewport picking.
+    fn plane(&self, studio: &studio3d::State) -> Option<[f64; 9]> {
+        let pose = self.pose.as_ref()?;
+        let mut plane = pose.plane;
+        if let Some(item) = studio.scene.as_ref().and_then(|scene| {
+            scene.items.iter().find(|i| i.id == self.layer && (studio.free_look || !i.is_plane))
+        }) {
+            plane = studio.eye()?.front_plane(&item.world);
+        }
+        let [x, y] = pose.offset;
+        for i in 0..3 {
+            plane[6 + i] += plane[i] * x + plane[3 + i] * y;
+        }
+        Some(plane)
     }
-    fn index_at(&self, at: [f64; 2]) -> Option<usize> {
-        let local = self.local(at)?;
-        Some(self.pose.as_ref()?.layout.index_at(local[0], local[1]))
+    fn index_at(&self, studio: &studio3d::State, at: [f64; 2]) -> Option<usize> {
+        let inverse = pm_eval::space3d::inverse_plane(&self.plane(studio)?)?;
+        let [x, y] = project_plane(&inverse, at)?;
+        Some(self.pose.as_ref()?.layout.index_at(x, y))
     }
     /// Within the frame, with a display-sized slack.
-    pub fn contains(&self, at: [f64; 2], scale: f64) -> bool {
-        let (Some(pose), Some(local)) = (&self.pose, self.local(at)) else {
+    pub(super) fn contains(&self, studio: &studio3d::State, at: [f64; 2], scale: f64) -> bool {
+        let (Some(pose), Some(plane)) = (&self.pose, self.plane(studio)) else {
+            return false;
+        };
+        let Some(local) = pm_eval::space3d::inverse_plane(&plane)
+            .and_then(|inverse| project_plane(&inverse, at))
+        else {
             return false;
         };
         let f = pose.layout.frame();
-        let linear = (pose.matrix[0].hypot(pose.matrix[1])).max(1e-6);
+        let linear = text_scale(&plane, local);
         let slack = HIT_SLACK / scale.max(0.02) / linear;
         local[0] >= f.x - slack
             && local[0] <= f.x + f.w + slack
@@ -719,6 +744,15 @@ impl GizmoSurface {
             }
         }
         let label = if fresh { None } else { Some("Edit Text") };
+        // Selecting the string doesn't need a measured layout. Don't let a
+        // late font reply select the replacement text after typing starts.
+        let mut entry = entry;
+        let mut selection = (0, 0);
+        if entry == Some(Entry::All) && let Some(input) = &input {
+            input.set_selection(0, usize::MAX);
+            selection = input.selection();
+            entry = None;
+        }
         let mut session = TextSession {
             layer: layer.clone(),
             fresh,
@@ -732,7 +766,7 @@ impl GizmoSurface {
             text_step: false,
             written: initial,
             last_write_revision: None,
-            selection: (0, 0),
+            selection,
             dragging: None,
             sticky: None,
             misspelled: vec![],
@@ -774,7 +808,7 @@ impl GizmoSurface {
             }
             match entry {
                 Some(Entry::Caret(at)) => {
-                    let index = s.index_at(at).unwrap_or(pose.layout.length);
+                    let index = s.index_at(&self.studio, at).unwrap_or(pose.layout.length);
                     input.set_selection(index, index);
                 }
                 Some(Entry::All) => input.set_selection(0, usize::MAX),
@@ -983,10 +1017,10 @@ impl GizmoSurface {
         let Some(s) = self.text.as_mut().filter(|s| s.active()) else {
             return false;
         };
-        if !s.contains(at, scale) {
+        if !s.contains(&self.studio, at, scale) {
             return false;
         }
-        let (Some(input), Some(index)) = (s.input.clone(), s.index_at(at)) else {
+        let (Some(input), Some(index)) = (s.input.clone(), s.index_at(&self.studio, at)) else {
             return true;
         };
         s.refocus = !input.focused();
@@ -1022,7 +1056,7 @@ impl GizmoSurface {
         let Some(anchor) = s.dragging else {
             return false;
         };
-        if let (Some(index), Some(input)) = (s.index_at(at), s.input.clone()) {
+        if let (Some(index), Some(input)) = (s.index_at(&self.studio, at), s.input.clone()) {
             input.set_selection(anchor.min(index), anchor.max(index));
         }
         true
@@ -1035,10 +1069,10 @@ impl GizmoSurface {
         let Some(s) = self.text.as_mut().filter(|s| s.active()) else {
             return false;
         };
-        if !s.contains(at, scale) {
+        if !s.contains(&self.studio, at, scale) {
             return false;
         }
-        if let (Some(input), Some(index)) = (s.input.clone(), s.index_at(at)) {
+        if let (Some(input), Some(index)) = (s.input.clone(), s.index_at(&self.studio, at)) {
             let (start, end) = s.selection;
             let word = if start != end && (start..=end).contains(&index) {
                 (start, end)
@@ -1107,8 +1141,20 @@ impl GizmoSurface {
             return;
         };
         let Some(pose) = &s.pose else { return };
+        let Some(plane) = s.plane(&self.studio) else { return };
+        let rect = pose.layout.frame();
+        // A frame crossing the eye cannot be painted as a finite quad.
+        if [rect.x, rect.x + rect.w].iter().any(|&x| {
+            [rect.y, rect.y + rect.h].iter().any(|&y| project_plane(&plane, [x, y]).is_none())
+        }) {
+            if let Some(input) = &s.input {
+                input.stage_caret(None);
+                input.stage_input_rect(None);
+            }
+            return;
+        }
         let to_window = |p: [f64; 2]| {
-            let c = transform(&pose.matrix, p);
+            let c = project_plane(&plane, p).unwrap_or_default();
             point(
                 frame.origin.x + px((c[0] * frame.scale) as f32),
                 frame.origin.y + px((c[1] * frame.scale) as f32),
@@ -1135,7 +1181,7 @@ impl GizmoSurface {
         };
         let t = &self.tokens;
         let layout = &pose.layout;
-        let linear = pose.matrix[0].hypot(pose.matrix[1]).max(1e-6);
+        let linear = text_scale(&plane, [rect.x + rect.w * 0.5, rect.y + rect.h * 0.5]);
         let unit = 1. / (frame.scale * linear);
         // editing.md: the bounds as a 1 pt secondary dashed line, selection in
         // accent at 30 %, the system's own insertion point.

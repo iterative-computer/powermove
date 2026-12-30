@@ -106,6 +106,9 @@ fn cards(
             contributed.push((id.clone(), title.clone()));
         }
     }
+    // A whole window's interface is chosen in Settings, not docked.
+    let windows = v.window_extensions();
+    contributed.retain(|(id, _)| !windows.contains_key(id));
     let from_store = |id: &str| v.extensions.stores.contains_key(id);
     let stored = workspace::layout(&record);
     let shown = shown.unwrap_or(&stored);
@@ -1576,9 +1579,9 @@ impl Controller {
                 replacement_id.to_owned(),
                 surface["graph"].clone(),
             );
-            let ticket = cx
-                .background_executor()
-                .spawn(async move { runtime.replace(&target, &fork, &graph) });
+            let ticket = self.extensions.surface_job(builtin_id, cx, move || {
+                runtime.replace(&target, &fork, &graph)
+            });
             self.await_panel(builtin_id.to_owned(), replacement_id.to_owned(), ticket, cx);
             self.extensions
                 .panel_replacements
@@ -1755,6 +1758,7 @@ impl Controller {
         let (replacements, wanted) = editor.read_with(cx, |e, _| {
             let mut wanted: std::collections::BTreeSet<String> = e.chrome.extensions.clone();
             wanted.extend(e.chrome.panel_replacements.values().cloned());
+            wanted.extend(e.chrome.window.iter().map(|window| window.panel.clone()));
             (e.chrome.panel_replacements.clone(), wanted)
         });
         // Which built-in each mod panel stood in for, before this pass.
@@ -1886,9 +1890,9 @@ impl Controller {
         {
             self.builtins.forget_surface(builtin_id);
             let target = builtin_id.to_owned();
-            let ticket = cx
-                .background_executor()
-                .spawn(async move { runtime.restore(&target) });
+            let ticket = self.extensions.surface_job(builtin_id, cx, move || {
+                runtime.restore(&target)
+            });
             let owner = prior_replacement
                 .clone()
                 .unwrap_or_else(|| builtin_id.to_owned());

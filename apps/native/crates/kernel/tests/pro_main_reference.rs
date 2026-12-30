@@ -1,4 +1,4 @@
-mod pro_fixture;
+use crate::pro_fixture;
 use pm_kernel::commands::pro_edit::{Edge, ProEditCommand};
 use pro_fixture::*;
 #[test]

@@ -255,3 +255,32 @@ test("malformed publications do not consume cursors or invoke accessors", async 
   expect(invoked).toBe(0);
   expect(seen).toEqual([[], ["valid"]]);
 });
+test("values of more layers than the host reads at once come back whole, at one time", async () => {
+  const reads: { layers: string[]; paths?: string[]; time?: number }[] = [];
+  const client = new HostClient(identity, async (request) => {
+    const { args } = request.operation as unknown as {
+      args: (typeof reads)[number];
+    };
+    reads.push(args);
+    return {
+      ...ack(request),
+      value: {
+        // The playhead moves on between two reads.
+        time: args.time ?? reads.length,
+        layers: Object.fromEntries(
+          args.layers.map((id) => [id, { opacity: { value: 100 } }]),
+        ),
+      },
+    };
+  });
+  const ids = Array.from({ length: 150 }, (_, n) => `layer${n}`);
+  const { time, layers } = await client.values(ids, { paths: ["opacity"] });
+  expect(Object.keys(layers)).toEqual(ids);
+  expect(time).toBe(1);
+  expect(reads.map((read) => read.layers.length)).toEqual([64, 64, 22]);
+  expect(reads.map((read) => read.time)).toEqual([undefined, 1, 1]);
+  expect(reads.every((read) => read.paths?.[0] === "opacity")).toBe(true);
+  reads.length = 0;
+  expect((await client.values(ids, { time: 4 })).time).toBe(4);
+  expect(reads.map((read) => read.time)).toEqual([4, 4, 4]);
+});

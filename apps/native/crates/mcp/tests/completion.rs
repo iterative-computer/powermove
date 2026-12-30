@@ -726,3 +726,119 @@ fn verification_rechecks_new_media_until_ready_without_rechecking_unchanged_asse
     assert!(ready["errors"].as_array().unwrap().is_empty(), "{ready}");
     assert_eq!(*registry.checked.lock().unwrap(), vec!["new", "new"]);
 }
+
+/// A window that opens a panel as its extension is published, as the app does.
+#[derive(Default)]
+struct PanelWindow(Mutex<std::collections::BTreeSet<String>>);
+impl PanelWindow {
+    fn open(&self) -> Vec<String> {
+        self.0.lock().unwrap().iter().cloned().collect()
+    }
+}
+impl pm_mcp::McpServices for PanelWindow {
+    fn control_call(
+        &self,
+        _: Option<&str>,
+        op: &str,
+        args: &serde_json::Value,
+    ) -> Option<pm_mcp::Result<serde_json::Value>> {
+        (op == "layout.open").then(|| {
+            self.0.lock().unwrap().insert(args["id"].as_str().unwrap_or("assets").into());
+            Ok(json!({}))
+        })
+    }
+    fn capture_ui_snapshot(&self, _: Option<&str>) -> Option<pm_mcp::Result<serde_json::Value>> {
+        Some(Ok(json!({ "panels": self.open() })))
+    }
+    fn restore_ui_snapshot(
+        &self,
+        _: Option<&str>,
+        snapshot: &serde_json::Value,
+    ) -> Option<pm_mcp::Result<()>> {
+        let ids = |key: &str| -> std::collections::BTreeSet<String> {
+            serde_json::from_value(snapshot[key].clone()).unwrap_or_default()
+        };
+        let mut open = self.0.lock().unwrap();
+        let kept: Vec<String> = ids("keepPanels").intersection(&open).cloned().collect();
+        *open = ids("panels");
+        open.extend(kept);
+        Some(Ok(()))
+    }
+    fn extension_ready_health(
+        &self,
+        _: Option<&str>,
+        ids: &[String],
+    ) -> Option<pm_mcp::Result<serde_json::Value>> {
+        self.0.lock().unwrap().extend(ids.iter().cloned());
+        Some(Ok(json!([])))
+    }
+}
+/// A script that publishes a panel and then fails: the extension is
+/// installed, so its panel stays on screen while the script's own layout
+/// changes go, the agent is told so, and running the script again works.
+#[test]
+fn a_failed_script_keeps_the_panel_it_published_and_can_run_again() {
+    let (root, host, id) = fixture();
+    let window = Arc::new(PanelWindow::default());
+    host.lock().unwrap().services = Some(window.clone());
+    host.lock().unwrap().extensions = Some(Arc::new(Extensions(root.path().into())));
+    let mut session = owned_session(&host, &id);
+    let run = |session: &mut McpSession, ending: &str| -> serde_json::Value {
+        let script = format!(
+            r#"await pm.layout.open("notes");
+await pm.extensions.write({{
+  "shot-list/manifest.json": {{ id: "shot-list", name: "Shot List", version: "1.0.0", apiVersion: 4, entry: "index.tsx" }},
+  "shot-list/index.tsx": "export const view = () => null;",
+}});
+const done = await pm.extensions.publish({{ extensions: [{{ id: "shot-list", action: "created", summary: "Shot list" }}] }});
+{ending}"#
+        );
+        let answer = session.call("run_script", json!({ "script": script }));
+        serde_json::from_str(answer["content"][0]["text"].as_str().unwrap())
+            .unwrap_or_else(|_| panic!("{answer}"))
+    };
+    let failed = run(&mut session, r#"throw new Error("later step");"#);
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["rolledBack"], true, "{failed}");
+    assert!(root.path().join("live/shot-list/index.tsx").exists());
+    assert_eq!(window.open(), ["shot-list"], "its panel stays, the script's layout doesn't");
+    assert_eq!(failed["published"], json!(["shot-list"]), "{failed}");
+    let note = failed["note"].as_str().unwrap();
+    assert!(note.contains("stays installed: shot-list"), "{note}");
+
+    // The same script again, as a fix of its later step sends it.
+    let again = run(&mut session, "return done;");
+    assert_eq!(again["ok"], true, "{again}");
+    assert!(again["value"]["note"].as_str().unwrap().starts_with("Already published"), "{again}");
+    assert_eq!(window.open(), ["notes", "shot-list"]);
+    // And with a change to what it published, still called "created".
+    let edited = session.call(
+        "run_script",
+        json!({"script": r#"await pm.extensions.write({ "shot-list/index.tsx": "export const view = () => 1;" });
+return await pm.extensions.publish({ extensions: [{ id: "shot-list", action: "created", summary: "Shot list" }] });"#}),
+    );
+    assert_eq!(edited["isError"], false, "{edited}");
+    let live = std::fs::read_to_string(root.path().join("live/shot-list/index.tsx")).unwrap();
+    assert!(live.contains("=> 1"), "{live}");
+}
+/// An extension this session didn't publish isn't taken over by a new one
+/// that happens to have its id.
+#[test]
+fn creating_over_someone_elses_extension_is_still_refused() {
+    let (root, host, id) = fixture();
+    let theirs = root.path().join("live/shot-list");
+    std::fs::create_dir_all(&theirs).unwrap();
+    let manifest = json!({"id":"shot-list","name":"Mine","version":"1.0.0","apiVersion":4,"entry":"index.tsx"});
+    std::fs::write(theirs.join("manifest.json"), manifest.to_string()).unwrap();
+    std::fs::write(theirs.join("index.tsx"), "export const mine = true;").unwrap();
+    host.lock().unwrap().extensions = Some(Arc::new(Extensions(root.path().into())));
+    let mut session = owned_session(&host, &id);
+    let answer = session.call(
+        "run_script",
+        json!({"script": r#"await pm.extensions.write({ "shot-list/index.tsx": "export const view = () => null;" });
+return await pm.extensions.publish({ extensions: [{ id: "shot-list", action: "created", summary: "Shot list" }] });"#}),
+    );
+    assert_eq!(answer["isError"], true, "{answer}");
+    assert!(answer.to_string().contains("as created, but it was updated"), "{answer}");
+    assert_eq!(std::fs::read_to_string(theirs.join("index.tsx")).unwrap(), "export const mine = true;");
+}

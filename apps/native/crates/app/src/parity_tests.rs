@@ -1389,7 +1389,9 @@ fn import_folder_is_live_in_the_file_menu_and_keeps_the_folders_as_media_folders
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
-    assert_eq!(outcome.imported, ["wide.png", "close.png"]);
+    let mut imported = outcome.imported.clone();
+    imported.sort();
+    assert_eq!(imported, ["close.png", "wide.png"]);
     let read = |published: &Published| {
         let root = published.snapshot.root().unwrap().to_value();
         let named = |map: &str, name: &str| {

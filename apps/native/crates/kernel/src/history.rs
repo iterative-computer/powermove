@@ -840,6 +840,10 @@ pub struct History {
     /// The file guard's verdict on document states it has judged, by state
     /// token, each with the outside-write count it was judged under.
     guard_states: GuardStates,
+    /// Steps a follow-up joined ([`Self::join_follow_up`]): old id to the id
+    /// of the step that holds it now, so a mark or an Undo button made
+    /// before still names it.
+    joined: std::collections::HashMap<u64, u64>,
 }
 /// Shared by a history and its snapshots: whether a document state (named
 /// by its token, judged under an outside-write count) needs the native
@@ -890,6 +894,7 @@ impl History {
             base_token: next_token(),
             guard_states: Default::default(),
             retired: Vec::new(),
+            joined: Default::default(),
         }
     }
 
@@ -1016,6 +1021,7 @@ impl History {
         self.total_bytes = 0;
         self.cursor = 0;
         self.base_token = next_token();
+        self.joined.clear();
         self.guard_states
             .lock()
             .expect("guard states")
@@ -1280,8 +1286,59 @@ impl History {
     pub(crate) fn position(&self, mark: &HistoryMark) -> Option<usize> {
         match mark.top_id {
             None => Some(0),
-            Some(id) => Some(self.entries.iter().position(|r| r.id == id)? + 1),
+            Some(id) => {
+                let id = self.current_id(id);
+                Some(self.entries.iter().position(|r| r.id == id)? + 1)
+            }
         }
+    }
+
+    /// The id the step `id` has now, if follow-ups joined it since.
+    pub(crate) fn current_id(&self, mut id: u64) -> u64 {
+        while let Some(&now) = self.joined.get(&id) {
+            id = now;
+        }
+        id
+    }
+
+    /// Whether a follow-up has a step to join: the newest applied step that
+    /// is not a selection is a document step.
+    pub(crate) fn follow_up_target(&self, below: usize) -> Option<usize> {
+        let at = self.entries[..below]
+            .iter()
+            .rposition(|r| r.selection.is_none())?;
+        self.entries[at].is_document().then_some(at)
+    }
+
+    /// Joins the step just pushed to the document step below it, which keeps
+    /// its label, origin and selection: one Undo takes back an edit together
+    /// with what an extension wrote in answer to it. Selections made between
+    /// the two stay steps above it. Returns the step's old and new id.
+    pub(crate) fn join_follow_up(&mut self) -> Option<(u64, u64)> {
+        let top = self.entries.len().checked_sub(1)?;
+        if self.cursor != self.entries.len() || !self.entries[top].is_document() {
+            return None;
+        }
+        let at = self.follow_up_target(top)?;
+        let follow_up = self.entries.pop()?;
+        let above = self.entries.split_off(at + 1);
+        let step = self.entries.pop()?;
+        self.total_bytes -= follow_up.bytes + step.bytes;
+        self.cursor = self.entries.len();
+        let (old, label, origin) = (step.id, step.label.clone(), step.origin);
+        let selection = step.document_selection.clone();
+        let new = self.push_combined(&[step, follow_up], label, origin);
+        if let Some(selection) = selection {
+            let bytes = selection.0.encoded_bytes() + selection.1.encoded_bytes();
+            let step = self.entries.last_mut().expect("pushed");
+            step.document_selection = Some(selection);
+            step.bytes += bytes;
+            self.total_bytes += bytes;
+        }
+        self.entries.extend(above);
+        self.cursor = self.entries.len();
+        self.joined.insert(old, new);
+        Some((old, new))
     }
 
     /// `squash(mark, label)`: combines every record pushed since `mark` into
@@ -1302,6 +1359,12 @@ impl History {
             self.total_bytes -= r.bytes;
         }
         self.cursor = self.entries.len();
+        let origin = origin.unwrap_or(tail[0].origin);
+        Some(self.push_combined(&tail, label.to_owned(), origin))
+    }
+
+    /// Pushes `tail` (consecutive document steps, taken off the stack) as one.
+    fn push_combined(&mut self, tail: &[HistoryRecord], label: String, origin: Origin) -> u64 {
         let forward: Vec<Op> = tail.iter().flat_map(|r| r.forward.iter()).collect();
         let inverse: Vec<Op> = tail.iter().rev().flat_map(|r| r.inverse.iter()).collect();
         // Whole-value forms join only when every step has one and together
@@ -1324,16 +1387,9 @@ impl History {
             None
         };
         let revision = tail.last().map_or(0, |r| r.revision);
-        let id = self.push(
-            label.to_owned(),
-            origin.unwrap_or(tail[0].origin),
-            forward,
-            inverse,
-            saved,
-            revision,
-        );
+        let id = self.push(label, origin, forward, inverse, saved, revision);
         self.step_fonts(FontStep::joined(tail.iter().filter_map(|r| r.fonts.as_ref())));
-        Some(id)
+        id
     }
 
     /// Squash only contiguous records owned by a turn, preserving every

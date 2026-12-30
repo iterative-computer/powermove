@@ -41,11 +41,12 @@ export const CONTRIBUTION_KINDS = [
   'hooks',
   'toolbar',
   'tools',
-  'slots'
+  'slots',
+  'window'
 ] as const;
 export type ContributionKind = (typeof CONTRIBUTION_KINDS)[number];
 /** The apiVersion 4 surface API's contributions: apps that run apiVersion 3 don't know them. */
-export const SURFACE_CONTRIBUTIONS = ['toolbar', 'tools', 'slots'] as const satisfies readonly ContributionKind[];
+export const SURFACE_CONTRIBUTIONS = ['toolbar', 'tools', 'slots', 'window'] as const satisfies readonly ContributionKind[];
 
 export type ExtensionAuthor = 'powermove' | 'user' | 'agent';
 export type ExtensionScope = 'builtin' | 'user' | 'project';

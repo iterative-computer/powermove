@@ -193,6 +193,7 @@ pub fn panel_symbol(id: &str) -> &'static str {
         "transcript" => "textformat",
         "mixer" => "speaker.wave.2",
         "easing" => "point.topleft.down.to.point.bottomright.curvepath",
+        "outliner" => "list.bullet.indent",
         "color" => "paintpalette",
         "scopes" => "waveform.path.ecg",
         "gradient" => "circle.lefthalf.filled",

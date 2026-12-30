@@ -2,10 +2,12 @@
 //! probing, byte retention and the kernel's reply all wait on a worker.
 use crate::{platform, session::Controller};
 use gpui::{App, Context};
-use pm_builtins::media_import::{ImportProgress, ImportRequest, SvgPlacement, extensions};
-use serde_json::json;
+use pm_builtins::media_import::{ImportProgress, ImportRequest, Outcome, SvgPlacement, extensions};
+use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     path::PathBuf,
+    rc::Rc,
     sync::{Arc, atomic::AtomicBool},
 };
 
@@ -34,6 +36,84 @@ pub(crate) fn lookup_received_drop(
 pub(crate) struct ExtensionImport {
     pub answer: u64,
     pub file: u64,
+}
+
+/// Who hears how a queued batch ended.
+pub(crate) enum ImportCaller {
+    Extension(ExtensionImport),
+    /// A panel's `media.importFiles`: one answer for all its batches.
+    Files(Rc<RefCell<FilesImport>>),
+}
+
+/// `media.importFiles` while its batches run.
+pub(crate) struct FilesImport {
+    /// Batches that have not ended.
+    left: usize,
+    assets: Vec<String>,
+    /// Files that could not be imported, and why.
+    failed: Vec<(String, String)>,
+    /// What stopped a whole batch.
+    error: Option<String>,
+    #[allow(clippy::type_complexity)]
+    reply: Option<Box<dyn FnOnce(Result<Value, String>)>>,
+}
+
+impl FilesImport {
+    /// One batch ended. The last one answers: what is in the project now and
+    /// what could not be read, or, when nothing came in, why.
+    fn ended(&mut self, result: Result<&Outcome, &str>, assets: impl FnOnce(&[String]) -> Value) {
+        match result {
+            Ok(outcome) => {
+                self.assets.extend(outcome.assets.iter().cloned());
+                self.failed.extend(outcome.failed.iter().cloned());
+                if outcome.cancelled {
+                    self.error.get_or_insert_with(|| "Import cancelled".into());
+                }
+            }
+            Err(error) => {
+                self.error.get_or_insert_with(|| error.to_owned());
+            }
+        }
+        self.left = self.left.saturating_sub(1);
+        if self.left > 0 {
+            return;
+        }
+        let Some(reply) = self.reply.take() else { return };
+        if self.assets.is_empty() {
+            let failed = self.failed.iter().map(|(file, why)| format!("{file}: {why}"));
+            let why: Vec<String> = self.error.take().into_iter().chain(failed).collect();
+            if !why.is_empty() {
+                return reply(Err(why.join(" · ")));
+            }
+        }
+        // A batch that stopped after another came in.
+        let stopped = self.error.take().map(|why| json!({"name": null, "error": why}));
+        let failed: Vec<Value> = self
+            .failed
+            .iter()
+            .map(|(name, error)| json!({"name": name, "error": error}))
+            .chain(stopped)
+            .collect();
+        reply(Ok(json!({"assets": assets(&self.assets), "failed": failed})));
+    }
+}
+
+/// What `media.importFiles` says of each asset, from the project's own record.
+fn imported_assets(published: Option<&pm_kernel::Published>, ids: &[String]) -> Value {
+    let assets = published.and_then(|p| p.snapshot.root()).and_then(|root| root.get("assets"));
+    ids.iter()
+        .map(|id| {
+            let record = assets.and_then(|assets| assets.get(id));
+            let field = |name: &str| {
+                let value = record.and_then(|record| record.get(name)).map(|node| node.to_value());
+                let text = value.as_ref().and_then(|v| v.as_str()).map(Value::from);
+                text.or_else(|| value.as_ref().and_then(|v| v.as_f64()).map(Value::from))
+                    .unwrap_or(Value::Null)
+            };
+            json!({"id": id, "name": field("name"), "kind": field("kind"),
+                "duration": field("dur"), "width": field("w"), "height": field("h")})
+        })
+        .collect()
 }
 
 impl Controller {
@@ -178,8 +258,7 @@ impl Controller {
                 && !paths.is_empty()
             {
                 let _ = this.update(cx, |v, cx| {
-                    // v1: the folder's media are imported (copied into the
-                    // library) as media folders that keep its structure.
+                    // The folder is linked: it stays in sync with Finder.
                     v.import(
                         ImportRequest {
                             paths,
@@ -974,6 +1053,96 @@ impl Controller {
         self.imports.push_back((request, None));
         self.next_import(cx);
     }
+    /// `media.importFiles` from a panel: files and folders into the Project
+    /// panel (`folder`), or placed at the playhead too, answered once they
+    /// are in the project. Numbered images come in one by one: a panel asks
+    /// for files, and no sheet of the app's opens over it.
+    pub(crate) fn import_files_for_panel(
+        &mut self,
+        paths: Vec<PathBuf>,
+        folder: Option<String>,
+        place: bool,
+        reply: impl FnOnce(Result<Value, String>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(document) = self.published.as_ref().map(|p| p.snapshot.doc_id) else {
+            return reply(Err("Open a project before importing media".into()));
+        };
+        let at = place.then(|| self.time());
+        let scan = cx.background_executor().spawn(async move {
+            let (found, gone): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.exists());
+            let (captions, media): (Vec<_>, Vec<_>) =
+                found.into_iter().partition(|p| at.is_some() && crate::captions_panel::is_caption_file(p));
+            (plan_import(media, true), captions, gone)
+        });
+        cx.spawn(async move |this, cx| {
+            let (plan, captions, gone) = scan.await;
+            let _ = this.update(cx, |v, cx| {
+                if v.published.as_ref().is_none_or(|p| p.snapshot.doc_id != document) {
+                    return reply(Err("The project closed before the import began".into()));
+                }
+                for path in captions {
+                    v.import_captions(path, at.unwrap_or_default(), cx);
+                }
+                let kept = (!plan.kept.is_empty()).then(|| ImportRequest {
+                    paths: plan.kept,
+                    folder: folder.clone(),
+                    keep_folders: true,
+                    ..Default::default()
+                });
+                let files = (!plan.files.is_empty()).then(|| ImportRequest {
+                    paths: plan.files,
+                    folder,
+                    place_at: at,
+                    place_index: at.map(|_| 0),
+                    // A 3D model asked for as media brings no layer with it.
+                    models: at.is_none(),
+                    ..Default::default()
+                });
+                let batches: Vec<ImportRequest> = kept.into_iter().chain(files).collect();
+                let name = |p: &PathBuf| {
+                    p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+                };
+                let answer = Rc::new(RefCell::new(FilesImport {
+                    left: batches.len().max(1),
+                    assets: vec![],
+                    failed: gone.iter().map(|p| (name(p), "There is no file at that path".into())).collect(),
+                    error: None,
+                    reply: Some(Box::new(reply)),
+                }));
+                if batches.is_empty() {
+                    answer.borrow_mut().ended(Ok(&Outcome::default()), |_| json!([]));
+                    return;
+                }
+                for batch in batches {
+                    v.imports.push_back((batch, Some(ImportCaller::Files(answer.clone()))));
+                }
+                v.next_import(cx);
+            });
+        })
+        .detach();
+    }
+    /// Tells whoever asked for a batch how it ended.
+    fn answer_caller(&mut self, caller: &ImportCaller, result: Result<&Outcome, &str>) {
+        match caller {
+            ImportCaller::Extension(import) => match result {
+                Ok(outcome) => match outcome.assets.first() {
+                    Some(id) => self.answer_import(import, Ok(id)),
+                    None => self.answer_import(import, Err(&outcome.summary())),
+                },
+                Err(error) => self.answer_import(import, Err(error)),
+            },
+            ImportCaller::Files(answer) => {
+                let latest = self
+                    .session
+                    .as_ref()
+                    .and_then(|session| self.kernel.published(&session.project));
+                answer
+                    .borrow_mut()
+                    .ended(result, |ids| imported_assets(latest.as_deref(), ids));
+            }
+        }
+    }
     /// `assets.import` from an extension: the held file into the Project panel,
     /// no layer, answering the realm with the new asset's id.
     /// `assets.importUrl`: main's media download (public HTTPS, five
@@ -1072,7 +1241,7 @@ impl Controller {
             layer_definition,
             ..Default::default()
         };
-        self.imports.push_back((request, Some(import)));
+        self.imports.push_back((request, Some(ImportCaller::Extension(import))));
         self.next_import(cx);
     }
     /// A `.cube` or `.3dl` an extension imports: checked and kept as Apply
@@ -1149,9 +1318,10 @@ impl Controller {
     }
     /// Abandons queued batches; an extension waiting on one hears why.
     fn drop_imports(&mut self, reason: &str) {
-        for (_, extension) in std::mem::take(&mut self.imports) {
-            if let Some(extension) = extension {
-                self.answer_import(&extension, Err(reason));
+        self.import_wait = None;
+        for (_, caller) in std::mem::take(&mut self.imports) {
+            if let Some(caller) = caller {
+                self.answer_caller(&caller, Err(reason));
             }
         }
     }
@@ -1308,10 +1478,57 @@ impl Controller {
         })
         .detach();
     }
-    fn next_import(&mut self, cx: &mut Context<Self>) {
-        if self.importing.is_some() {
+    /// An agent's call holds the project (`try_operation`): the import takes
+    /// the next free moment, and is given up only when none comes.
+    fn wait_to_import(
+        &mut self,
+        document: u64,
+        waited: Option<std::time::Instant>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = std::time::Instant::now();
+        let since = waited.unwrap_or(now);
+        self.import_wait = Some((since, document));
+        if now - since >= IMPORT_PATIENCE {
+            const BUSY: &str =
+                "The project stayed busy, so nothing was imported. Import again when it is free.";
+            self.drop_imports(BUSY);
+            self.errors.borrow_mut().push("Import", BUSY);
+            self.message = BUSY.into();
+            cx.notify();
             return;
         }
+        if waited.is_none() {
+            self.message = "Waiting to import…".into();
+            cx.notify();
+        }
+        // Held for less than an agent's calls retry for, then let go a while
+        // so a call that needs another to end can finish.
+        if (now - since).as_millis() % 3000 < 1000 {
+            self.mcp.request_turn(IMPORT_LOOK * 4);
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(IMPORT_LOOK).await;
+            let _ = this.update(cx, |v, cx| {
+                let Some((since, document)) = v.import_wait else { return };
+                if v.published.as_ref().is_none_or(|p| p.snapshot.doc_id != document) {
+                    return v.drop_imports("The project closed before the import began");
+                }
+                v.import_wait = None;
+                v.start_import(Some(since), cx);
+            });
+        })
+        .detach();
+    }
+    fn next_import(&mut self, cx: &mut Context<Self>) {
+        // One already waiting takes the queue when it gets its turn.
+        if self.importing.is_some() || self.import_wait.is_some() {
+            return;
+        }
+        self.start_import(None, cx);
+    }
+    /// `waited`: since when this batch has waited for its turn.
+    fn start_import(&mut self, waited: Option<std::time::Instant>, cx: &mut Context<Self>) {
         let (Some(published), Some(runtime)) =
             (self.published.clone(), self.builtins.runtime.clone())
         else {
@@ -1337,13 +1554,7 @@ impl Controller {
         // Close and quit wait for this fence, so an import never lands half way.
         let Some(operation) = self.mcp.try_operation() else {
             self.imports.push_front((request, extension));
-            self.drop_imports(
-                "A project operation is in progress. Try importing again when it finishes.",
-            );
-            self.message =
-                "A project operation is in progress. Try importing again when it finishes.".into();
-            cx.notify();
-            return;
+            return self.wait_to_import(published.snapshot.doc_id, waited, cx);
         };
         let cancel = Arc::new(AtomicBool::new(false));
         self.importing = Some(cancel.clone());
@@ -1371,14 +1582,8 @@ impl Controller {
             drop(operation);
             let _ = this.update(cx, |v, cx| {
                 v.importing = None;
-                if let Some(extension) = &extension {
-                    match &result {
-                        Ok(outcome) => match outcome.assets.first() {
-                            Some(id) => v.answer_import(extension, Ok(id)),
-                            None => v.answer_import(extension, Err(&outcome.summary())),
-                        },
-                        Err(error) => v.answer_import(extension, Err(error)),
-                    }
+                if let Some(caller) = &extension {
+                    v.answer_caller(caller, result.as_ref().map_err(String::as_str));
                 }
                 v.message = match result {
                     Ok(outcome) => {
@@ -1490,6 +1695,9 @@ fn stage_pasted_svg(text: &str) -> Result<(tempfile::TempDir, PathBuf), String> 
     Ok((dir, path))
 }
 
+/// How often a waiting import looks for its turn, and for how long.
+const IMPORT_LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+const IMPORT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long the pill says "Done" after the last import ends (v1's 3.4 s).
 const TASK_DONE_SHOWN: std::time::Duration = std::time::Duration::from_millis(3400);
 /// The pill for an import: files read of `total` (`done`, the file being
@@ -1516,6 +1724,58 @@ pub(crate) fn import_task(
         progress,
         finished: false,
         cancel: Some(("Cancel Import".into(), "cancelImport".into())),
+    }
+}
+#[cfg(test)]
+mod files_import_tests {
+    use super::*;
+    /// The answer of an import of `left` batches that end as `ends`.
+    fn answered(failed: &[(&str, &str)], ends: &[Result<Outcome, &str>]) -> Result<Value, String> {
+        let heard = Rc::new(RefCell::new(None));
+        let hears = heard.clone();
+        let mut import = FilesImport {
+            left: ends.len(),
+            assets: vec![],
+            failed: failed.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+            error: None,
+            reply: Some(Box::new(move |result| *hears.borrow_mut() = Some(result))),
+        };
+        for (i, end) in ends.iter().enumerate() {
+            assert!(heard.borrow().is_none(), "answered before batch {i} ended");
+            import.ended(end.as_ref().map_err(|e| *e), |ids| json!(ids));
+        }
+        heard.take().expect("answered")
+    }
+    fn came(assets: &[&str], failed: &[(&str, &str)]) -> Outcome {
+        Outcome {
+            assets: assets.iter().map(|a| a.to_string()).collect(),
+            failed: failed.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn a_panels_import_answers_once_with_what_came_in_and_what_did_not() {
+        let both = answered(
+            &[("gone.png", "no file")],
+            &[Ok(came(&["a"], &[])), Ok(came(&["b"], &[("x.txt", "not media")]))],
+        );
+        assert_eq!(
+            both.unwrap(),
+            json!({"assets": ["a", "b"], "failed": [
+                {"name": "gone.png", "error": "no file"}, {"name": "x.txt", "error": "not media"}]})
+        );
+        // One batch refused: said beside what came in.
+        let part = answered(&[], &[Ok(came(&["a"], &[])), Err("busy")]).unwrap();
+        assert_eq!(part["failed"], json!([{"name": null, "error": "busy"}]));
+    }
+    #[test]
+    fn a_panels_import_that_brings_nothing_says_why() {
+        assert_eq!(answered(&[], &[Err("Finish the current edit")]).unwrap_err(), "Finish the current edit");
+        assert_eq!(answered(&[], &[Ok(came(&[], &[("x.txt", "not media")]))]).unwrap_err(), "x.txt: not media");
+        let stopped = Outcome { cancelled: true, ..Default::default() };
+        assert_eq!(answered(&[], &[Ok(stopped)]).unwrap_err(), "Import cancelled");
+        // Nothing asked for, nothing wrong.
+        assert_eq!(answered(&[], &[Ok(Outcome::default())]).unwrap(), json!({"assets": [], "failed": []}));
     }
 }
 #[cfg(test)]

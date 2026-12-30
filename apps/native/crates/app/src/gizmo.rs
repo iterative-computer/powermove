@@ -144,6 +144,8 @@ pub struct ViewPlacement {
     /// Looking through a 3D composition's Free View: the image covers the
     /// whole viewer body, centred, whatever the zoom and pan (3d-studio.md §4).
     pub fill: Cell<bool>,
+    /// A custom panel's `<Viewer fit="cover">` has the picture: it fills too.
+    pub cover: bool,
     local: bool,
 }
 impl Default for ViewPlacement {
@@ -155,6 +157,7 @@ impl Default for ViewPlacement {
             stage: [640., 360.],
             margin: 0.,
             fill: Cell::new(false),
+            cover: false,
             local: false,
         }
     }
@@ -336,6 +339,25 @@ pub trait Host: 'static {
     fn still(&self, _time: f64, _: &App) -> Option<Still> {
         None
     }
+    /// The window as it is now, toolbar and all.
+    fn window_still(&self, _: &App) -> Option<Still> {
+        None
+    }
+    /// What of the interface `area` (window points) is on, and the area a
+    /// comment there marks: for a click, the control under it. `native` is
+    /// a control of AppKit's own there, by its name and bounds.
+    fn place_at(
+        &self,
+        _area: [f64; 4],
+        _native: Option<(String, [f64; 4])>,
+        _: &App,
+    ) -> Option<(pm_kernel::CommentPlace, [f64; 4])> {
+        None
+    }
+    /// Where that place is now, in window points; `None` off screen.
+    fn placed(&self, _: &pm_kernel::CommentPlace, _: &App) -> Option<[f64; 4]> {
+        None
+    }
     /// Where the files of comment `id` are kept.
     fn comment_folder(&self, _id: &str, _: &App) -> Option<std::path::PathBuf> {
         None
@@ -399,15 +421,99 @@ pub trait Host: 'static {
         None
     }
 }
-/// 3D drag frame for moving a 3D child cleanly inside a 3D-rotated parent/group.
+/// Screen axes in the layer's parent space, per unit of projection depth.
 #[derive(Clone, Copy, Debug)]
 struct Drag3d {
-    /// Inverse of the layer's `parent3d` matrix (maps world XYZ deltas into parent-local XYZ).
-    parent_inv: [f64; 16],
-    /// Perspective scale `(1.0 + world_z / focal)` at the layer's anchor.
-    depth_scale: f64,
-    /// True when the parent space has non-zero 3D tilt (X/Y rotation or Z coupling).
-    parent_tilted: bool,
+    right: [f64; 3],
+    down: [f64; 3],
+    anchor_depth: f64,
+    /// Local artwork axes in position-channel space, including scale and tilt.
+    axes: [[f64; 3]; 2],
+}
+
+impl Drag3d {
+    fn new(
+        parent_inv: [f64; 16],
+        world: [f64; 16],
+        shot: Option<pm_eval::space3d::Camera3d>,
+        anchor_depth: f64,
+    ) -> Self {
+        let (right, down) = if let Some(camera) = shot {
+            let [_, right, up] = camera.basis();
+            let span = if camera.ortho {
+                camera.ortho_height
+            } else {
+                2. * (camera.fov.to_radians() / 2.).tan()
+            };
+            // The pixel-to-scene bridge spans six units vertically and flips Y and Z.
+            let scale = span / (pm_eval::space3d::scene_units_per_pixel(1.) * camera.zoom);
+            let pixels = |[x, y, z]: [f64; 3]| [x * scale, -y * scale, -z * scale];
+            (pixels(right), pixels(up.map(|v| -v)))
+        } else {
+            ([1., 0., 0.], [0., 1., 0.])
+        };
+        let local = |v: [f64; 3]| {
+            std::array::from_fn(|i| {
+                parent_inv[i] * v[0] + parent_inv[i + 4] * v[1] + parent_inv[i + 8] * v[2]
+            })
+        };
+        Self {
+            right: local(right),
+            down: local(down),
+            anchor_depth,
+            axes: [0, 4].map(|i| local([world[i], world[i + 1], world[i + 2]])),
+        }
+    }
+
+    fn delta(
+        &self,
+        plane: Option<&[f64; 9]>,
+        bounds: [f64; 4],
+        origin: [f64; 2],
+        delta: [f64; 2],
+    ) -> [f64; 3] {
+        // The inverse homography's W is reciprocal depth at the grabbed
+        // pixel. A tilted plane can have very different depths at its edges.
+        let depth = plane
+            .and_then(pm_eval::space3d::inverse_plane)
+            // The pointer can be on another selected layer or in a gap.
+            // Never extrapolate a tilted plane out towards its horizon.
+            .filter(|m| {
+                let (x, y) = pm_eval::space3d::project_point(m, origin[0], origin[1]);
+                let [left, top, right, bottom] = bounds;
+                (left..=right).contains(&x) && (top..=bottom).contains(&y)
+            })
+            .map(|m| (m[2] * origin[0] + m[5] * origin[1] + m[8]).recip())
+            .filter(|w| w.is_finite() && *w > 1e-4)
+            .unwrap_or(self.anchor_depth);
+        std::array::from_fn(|i| depth * (self.right[i] * delta[0] + self.down[i] * delta[1]))
+    }
+}
+
+#[cfg(test)]
+mod drag_depth_tests {
+    use super::Drag3d;
+
+    #[test]
+    fn a_multi_drag_uses_surface_depth_only_on_the_layer_under_the_pointer() {
+        // The first plane's vanishing point is at the second one's centre.
+        let planes = [
+            [1., 0., 0.01, 0., 1., 0., 0., 0., 1.],
+            [2., 0., 0.01, 0., 1., 0., 100., 0., 1.],
+        ];
+        let identity = pm_eval::space3d::IDENTITY4;
+        let drag = Drag3d::new(identity, identity, None, 1.);
+        let moves = |x| planes.map(|plane| {
+            drag.delta(Some(&plane), [-20., -20., 20., 20.], [x, 0.], [10., 0.])[0]
+        });
+        assert_eq!(moves(50.), [10., 10.]);
+        let [first, second] = moves(99.999);
+        assert_eq!(first, 10.);
+        assert!((second - 10.).abs() < 0.001);
+        let [first, second] = moves(10.);
+        assert!((first - 10. / 0.9).abs() < 1e-8);
+        assert_eq!(second, 10.);
+    }
 }
 
 /// One selected layer's pose at the current time, in composition pixels.
@@ -457,6 +563,21 @@ pub struct Pose {
     pub rotation: f64,
 }
 impl Pose {
+    /// Move the anchor or compensate a resize along the actual layer plane.
+    fn compensate(&self, out: &mut Vec<Command>, shift: [f64; 2], time: f64) {
+        let d = if let Some(drag) = self.drag_3d {
+            std::array::from_fn(|i| drag.axes[0][i] * shift[0] + drag.axes[1][i] * shift[1])
+        } else {
+            let [x, y] = apply(self.linear, shift);
+            [x, y, 0.]
+        };
+        out.push(set(&self.id, "position.x", round(self.position[0] + d[0], 3), time));
+        out.push(set(&self.id, "position.y", round(self.position[1] + d[1], 3), time));
+        // Write Z even when returning exactly to the original position.
+        if self.drag_3d.is_some_and(|drag| drag.axes.iter().any(|axis| axis[2].abs() > 1e-10)) {
+            out.push(set(&self.id, "position.z", round(self.position_z + d[2], 3), time));
+        }
+    }
     /// This layer moved by `delta` in the composition (a locked one stays).
     fn moved(&self, delta: [f64; 2]) -> Pose {
         let mut pose = self.clone();
@@ -601,18 +722,20 @@ struct StudioFrame {
     geometry: std::sync::Mutex<FrameGeometry>,
 }
 
-/// Selection can return to the same group while the document and time are
+/// Selection can return to a group or a projected layer while document and time are
 /// unchanged. Reuse its projected bounds along with the scene and layer index.
 struct FrameGeometry {
+    shot: OnceLock<Option<pm_eval::space3d::Camera3d>>,
     query: QueryMirror,
-    groups: std::collections::HashMap<String, Option<Pose>>,
+    projected_poses: std::collections::HashMap<String, Option<Pose>>,
 }
 
 impl FrameGeometry {
     fn new(query: QueryMirror) -> Self {
         Self {
             query,
-            groups: Default::default(),
+            shot: OnceLock::new(),
+            projected_poses: Default::default(),
         }
     }
 }
@@ -712,8 +835,10 @@ pub struct GizmoSurface {
     step_input: Option<f64>,
     /// The document revision the drawn outline shows (`Host::revision`).
     depicts: Option<u64>,
-    /// The playhead's time the poses were read at.
+    /// The playhead's time the poses were read at, and whether a camera
+    /// projects them.
     posed_at: Option<f64>,
+    projected: bool,
     /// The drag steps drawn so far (`Depicts::Step`), and the one the drawn
     /// outline belongs to while a move or a turn drags.
     steps: u64,
@@ -850,54 +975,6 @@ pub(crate) fn project_plane(m: &[f64; 9], p: [f64; 2]) -> Option<[f64; 2]> {
     let y = (m[1] * p[0] + m[4] * p[1] + m[7]) / w;
     (x.is_finite() && y.is_finite()).then_some([x, y])
 }
-/// Legacy focal length in pixels (the outermost 3D group owns perspective).
-fn comp_focal_length(
-    root: &pm_model::Node,
-    list: &[pm_kernel::model::LayerInfo],
-    id: &str,
-    mirror: &mut QueryMirror,
-    time: f64,
-) -> f64 {
-    let comp = pm_kernel::model::comp_node(root, None).unwrap_or(root);
-    let w = comp
-        .get("w")
-        .and_then(|v| v.to_value().as_f64())
-        .unwrap_or(1920.0);
-    let mut owner = id.to_owned();
-    let mut cur = list
-        .iter()
-        .find(|l| l.id == id)
-        .and_then(|l| l.group.as_deref());
-    let mut guard = 0usize;
-    while let Some(g) = cur {
-        guard += 1;
-        if guard > 64 {
-            break;
-        }
-        let is_g3d = pm_kernel::model::find_layer(root, g)
-            .and_then(|at| pm_kernel::model::layer_at(root, &at))
-            .and_then(|n| n.get("threeD"))
-            .and_then(|v| v.to_value().as_bool())
-            == Some(true);
-        if is_g3d {
-            owner = g.to_owned();
-        }
-        cur = list
-            .iter()
-            .find(|l| l.id == g)
-            .and_then(|l| l.group.as_deref());
-    }
-    let perspective = mirror
-        .queries()
-        .evaluate(None, &owner, "perspective", time)
-        .ok()
-        .and_then(|v| v.as_f64())
-        .filter(|v| v.is_finite())
-        .unwrap_or(50.0)
-        .max(0.001);
-    w.max(1.0) * perspective / 36.0
-}
-
 /// Active non-group descendants of `group_id` in `list`.
 fn group_descendants(list: &[pm_kernel::model::LayerInfo], group_id: &str) -> Vec<String> {
     let parent_group: std::collections::HashMap<&str, Option<&str>> = list
@@ -1091,10 +1168,16 @@ fn read_poses(
     list: &[pm_kernel::LayerInfo],
     geometry: &mut FrameGeometry,
 ) -> Vec<Pose> {
-    let FrameGeometry { query: mirror, groups } = geometry;
+    let FrameGeometry { query: mirror, projected_poses, shot } = geometry;
     let selected = p.selection.layers();
     if selected.is_empty() {
         return vec![];
+    }
+    if let [id] = selected && let Some(pose) = projected_poses.get(id) {
+        return pose.iter().cloned().map(|mut pose| {
+            pose.root = true;
+            pose
+        }).collect();
     }
     let roots = (selected.len() > 1).then(|| crate::layer_commands::transform_roots(list, selected));
     let layers: std::collections::HashMap<_, _> =
@@ -1102,12 +1185,18 @@ fn read_poses(
     let comp = p.snapshot.open_comp();
     let nodes = pm_kernel::model::comp_node(root, comp.as_deref()).and_then(|comp| comp.get("layers"));
     let layer_node = |id: &str| nodes?.at(layers.get(id)?.index);
+    let camera = || {
+        let node = pm_kernel::model::comp_node(root, comp.as_deref())?;
+        let comp = pm_eval::Comp::at_node(root, node, comp.as_deref().unwrap_or(""), p.snapshot.revision);
+        let mut eval = pm_kernel::commands::scene3d::scene_evaluator();
+        pm_eval::Scope::open(&mut eval, &comp).active_camera_3d(time).ok().flatten()
+    };
     let mut poses = vec![];
     for id in selected {
         let Some(row) = layers.get(id.as_str()) else { continue };
         let (locked, kind) = (row.effectively_locked, row.kind.as_str());
         let transform_root = roots.as_ref().is_none_or(|roots| roots.contains(id.as_str()));
-        if let Some(cached) = groups.get(id) {
+        if let Some(cached) = projected_poses.get(id) {
             if let Some(mut pose) = cached.clone() {
                 pose.root = transform_root;
                 poses.push(pose);
@@ -1132,7 +1221,7 @@ fn read_poses(
         {
             // The frame key includes font availability. Do not cache a
             // measurement failure that could recover while a registry is live.
-            groups.insert(id.clone(), None);
+            projected_poses.insert(id.clone(), None);
         }
         let Ok(Some(bounds)) = bounds else {
             continue;
@@ -1213,11 +1302,6 @@ fn read_poses(
         } else {
             0.
         };
-        let local_anchor_z = if own_3d {
-            number("anchor.z").unwrap_or(0.)
-        } else {
-            0.
-        };
         let scale_z = if own_3d {
             Some(number("scale.z").unwrap_or(100.))
         } else {
@@ -1239,27 +1323,11 @@ fn read_poses(
                     &world_pos,
                     &pm_eval::space3d::translation(0.0, 0.0, -position_z),
                 );
-                if let Some(parent_inv) = pm_eval::space3d::inverse3d(&parent3d) {
-                    let parent_tilted = parent3d[2].abs() > 1e-4
-                        || parent3d[6].abs() > 1e-4
-                        || parent3d[8].abs() > 1e-4
-                        || parent3d[9].abs() > 1e-4;
-                    let focal = comp_focal_length(root, list, id, mirror, time);
-                    let world3d = mirror.queries().world_3d(None, id, time, false).ok();
-                    let wz = if let Some(w3) = &world3d {
-                        w3[2] * local_anchor[0]
-                            + w3[6] * local_anchor[1]
-                            + w3[10] * local_anchor_z
-                            + w3[14]
-                    } else {
-                        world_pos[14]
-                    };
-                    let depth_scale = (1.0 + wz / focal).max(0.05);
-                    drag_3d = Some(Drag3d {
-                        parent_inv,
-                        depth_scale,
-                        parent_tilted,
-                    });
+                if let Some(parent_inv) = pm_eval::space3d::inverse3d(&parent3d)
+                    && let Ok(world) = mirror.queries().world_3d(None, id, time, false)
+                {
+                    let depth = plane_pos.map_or(1., |m| m[2] * px + m[5] * py + m[8]);
+                    drag_3d = Some(Drag3d::new(parent_inv, world, *shot.get_or_init(camera), depth.max(1e-4)));
                 }
             }
             let anchor_3d = plane_pos
@@ -1443,8 +1511,8 @@ fn read_poses(
             scale: [sx, sy],
             rotation,
         };
-        if kind == "group" {
-            groups.insert(id.clone(), Some(pose.clone()));
+        if kind == "group" || is_3d {
+            projected_poses.insert(id.clone(), Some(pose.clone()));
         }
         poses.push(pose);
     }
@@ -1488,6 +1556,7 @@ impl GizmoSurface {
             step_input: None,
             depicts: None,
             posed_at: None,
+            projected: false,
             steps: 0,
             drawn_step: None,
             reread: SingleFlight::default(),
@@ -1712,24 +1781,14 @@ impl GizmoSurface {
                     geometry: std::sync::Mutex::new(FrameGeometry::new(local_mirror)),
                 }
             });
-            let mut scene = frame.scene.clone();
+            let scene = frame.scene.clone();
             let mut poses = {
                 let mut geometry = frame.geometry.lock().unwrap_or_else(|error| error.into_inner());
                 read_poses(&p, time, root, &frame.layers, &mut geometry)
             };
             poses.retain(|pose| {
-                // Depth boxes are selection-specific. Only copy the
-                // base scene when a selected layer adds one.
-                let extruded = is_extruded(&p, &pose.id);
-                if extruded
-                    && let Some(sc) = scene.as_mut()
-                    && let Some(item) = extruded_item(&p, pose, time, sc.width, sc.height)
-                {
-                    Arc::make_mut(sc).items.push(item);
-                }
                 // Studio objects and extrusions have 3D handles.
-                !extruded
-                    && !is_studio(&p, &pose.id)
+                !is_studio(&p, &pose.id)
                     && !scene
                         .as_ref()
                         .is_some_and(|s| s.items.iter().any(|i| i.id == pose.id && !i.is_plane))
@@ -1835,6 +1894,7 @@ impl GizmoSurface {
                         s.drawn_step = None;
                         s.depicts = read_revision;
                         s.posed_at = Some(time);
+                        s.projected = scene.is_some();
                     }
                     let had = s.studio.scene.is_some();
                     // Flight belongs to the composition it began in. Stop its
@@ -2023,6 +2083,10 @@ impl GizmoSurface {
         };
         let depicts = match (self.drawn_step, self.depicts) {
             (Some(step), _) if self.draws_live_outline() => crate::gizmo_layer::Depicts::Step(step),
+            (_, Some(revision)) if self.projected && let Some(at) = posed_at => {
+                let time = (at * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i64;
+                crate::gizmo_layer::Depicts::Frame(revision, time)
+            }
             (_, Some(revision)) => crate::gizmo_layer::Depicts::Revision(revision),
             _ => crate::gizmo_layer::Depicts::Now,
         };
@@ -2141,7 +2205,7 @@ impl GizmoSurface {
         let in_text = !matches!(tool, Tool::Hand | Tool::Zoom)
             && self
                 .text_session()
-                .is_some_and(|s| s.contains(at, frame.scale));
+                .is_some_and(|s| s.contains(&self.studio, at, frame.scale));
         let ruler = self.rulers_cursor(position, frame);
         // A 3D handle under the pointer lights up (3d-studio.md §5).
         if matches!(tool, Tool::Select) && self.studio_hover(at, frame) {
@@ -2179,6 +2243,25 @@ impl GizmoSurface {
             self.hover_pick(HoverAsk::At(press), cx);
         } else {
             self.unhover(cx);
+        }
+        // Among 3D objects the rendered surface says what is under the
+        // pointer, inside the selected one's box too.
+        if matches!(tool, Tool::Select)
+            && self.studio.scene.as_ref().is_some_and(|scene| {
+                scene.items.iter().any(|i| !i.is_plane) || self.studio.free_look
+            })
+            && self.controls
+            && ruler.is_none()
+            && !in_text
+            && self.text_session().is_none()
+            && self.marquee.is_none()
+            && self.studio.part_pick.is_none()
+            && !self.host.playing(cx)
+            && self.studio.hover.is_none()
+        {
+            self.studio_hover_ask(at, frame, cx);
+        } else {
+            self.studio_hover_layer(None, cx);
         }
         // viewer.ts updateStageCursor: each tool's own cursor; with Select,
         // a handle's resize or rotate cursor, and move inside the selection.
@@ -2287,11 +2370,23 @@ impl GizmoSurface {
     /// while playing (the gizmos stay down) or over a gesture.
     fn ask_timeline_row(&mut self, cx: &mut Context<Self>) {
         match self.timeline_row.clone() {
+            Some(id)
+                if self.studio.scene.as_ref().is_some_and(|scene| {
+                    scene.items.iter().any(|i| i.id == id && !i.is_plane)
+                }) =>
+            {
+                self.unhover(cx);
+                let shown = (!self.host.playing(cx) && !self.studio.busy()).then_some(id);
+                self.studio_hover_layer(shown, cx);
+            }
             Some(id) if !self.host.playing(cx) && self.drag.is_none() => {
                 let time = self.host.time(cx);
                 self.hover_pick(HoverAsk::Layer(id, time), cx);
             }
-            _ => self.unhover(cx),
+            _ => {
+                self.unhover(cx);
+                self.studio_hover_layer(None, cx);
+            }
         }
     }
     /// What a click at `press` would select (or the layer asked for),
@@ -2425,6 +2520,7 @@ impl GizmoSurface {
             let this = cx.entity();
             cx.defer(move |cx| this.update(cx, |s, cx| s.look_at(None, cx)));
         }
+        self.studio_hover_leave(cx);
         // Space held over the viewer: the hand, whatever the tool.
         if self.space_hand {
             self.panning = Some((event.position, event.position));
@@ -2574,8 +2670,8 @@ impl GizmoSurface {
                 _ => None,
             },
             Tool::Select if event.click_count == 2 => {
-                if !self.studio_pick(press, frame, true, cx) {
-                    self.double_click(press, window, cx);
+                if !self.studio_pick(press, frame, Some(window.window_handle()), cx) {
+                    self.double_click(press, window.window_handle(), cx);
                 }
                 None
             }
@@ -2595,7 +2691,7 @@ impl GizmoSurface {
                             ..press
                         }),
                     ))
-                } else if self.studio_pick(press, frame, false, cx) || inside_selection {
+                } else if self.studio_pick(press, frame, None, cx) || inside_selection {
                     None
                 } else {
                     self.picking = Some(event.position);
@@ -2608,15 +2704,16 @@ impl GizmoSurface {
     }
     /// Select-tool double-click: edit text, descend into a group, or open a
     /// precomp (viewer.ts). Studio 3D layers took theirs in `studio_pick`.
-    fn double_click(&mut self, press: Press, window: &mut Window, cx: &mut Context<Self>) {
+    fn double_click(&mut self, press: Press, handle: AnyWindowHandle, cx: &mut Context<Self>) {
         let (kernel, project) = (self.kernel.clone(), self.project.clone());
-        let handle = window.window_handle();
+        let free = self.studio.free_look;
+        let scene = self.studio.scene.clone();
         cx.spawn(async move |this, cx| {
             let action = cx
                 .background_executor()
                 .spawn(async move {
                     let p = kernel.published(&project)?;
-                    double_click_action(&p, press)
+                    double_click_action(&p, press, free, scene.as_deref())
                 })
                 .await;
             match action {
@@ -3011,6 +3108,7 @@ impl GizmoSurface {
                 self.hover(event.position, cx);
             } else {
                 self.unhover(cx);
+                self.studio_hover_leave(cx);
             }
             return;
         }
@@ -3076,8 +3174,9 @@ impl GizmoSurface {
         let mods = Mods {
             shift: event.modifiers.shift,
             alt: event.modifiers.alt,
-            snap: snapping_suspended(self.snapping_enabled, event.modifiers.platform || event.modifiers.control),
+            command: event.modifiers.platform || event.modifiers.control,
         };
+        let align = !snapping_suspended(self.snapping_enabled, mods.command);
         // Moves align with the composition and other layers; Command
         // bypasses, and a Shift-locked axis stays put. A resize lands the
         // edges its handle moves on the same targets.
@@ -3085,7 +3184,7 @@ impl GizmoSurface {
         let mut guides = vec![];
         let mut at = at;
         if let Hit::Handle(index) = drag.hit
-            && !mods.snap
+            && align
             && let Some(points) = drag.snaps.clone()
         {
             // One layer's own box, or a selection's group box, which scales
@@ -3112,7 +3211,7 @@ impl GizmoSurface {
             }
         }
         if drag.hit == Hit::Body
-            && !mods.snap
+            && align
             && let Some(points) = drag.snaps.clone()
         {
             let delta = locked_delta(origin, at, mods.shift);
@@ -3137,7 +3236,7 @@ impl GizmoSurface {
         // project): each unlocked layer moves by exactly the composition
         // offset, or turns to exactly the rotation the step writes.
         let moved = match drag.hit {
-            Hit::Body => {
+            Hit::Body if drag.draws_own_outline() => {
                 let d = locked_delta(origin, at, mods.shift);
                 let delta = [d[0] + offset[0], d[1] + offset[1]];
                 Some(drag.poses.iter().map(|pose| pose.moved(delta)).collect())
@@ -3286,7 +3385,7 @@ impl GizmoSurface {
             // overlapping model take it just as it would outside the box.
             if self.studio.active()
                 && let Some(frame) = self.host.frame(self.bounds, cx)
-                && self.studio_pick(press, frame, false, cx)
+                && self.studio_pick(press, frame, None, cx)
             {
                 return;
             }
@@ -3647,6 +3746,10 @@ impl GizmoSurface {
         })
         .detach();
     }
+    #[cfg(test)]
+    pub(crate) fn set_snapping_for_test(&mut self, enabled: bool) {
+        self.snapping_enabled = enabled;
+    }
     /// The common box's rotate handle and centre.
     #[cfg(test)]
     pub fn group_points(&self) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
@@ -3676,6 +3779,10 @@ impl GizmoSurface {
             && !self.effect_read.in_flight()
             && !self.pen_read.in_flight()
             && self.completed_read == self.reread.ticket()
+    }
+    #[cfg(test)]
+    pub fn set_measured_scene(&mut self, scene: Scene) {
+        self.studio.scene = Some(Arc::new(scene));
     }
     #[cfg(test)]
     pub fn idle(&self) -> bool {
@@ -3913,7 +4020,7 @@ fn group_commands(drag: &Drag, origin: [f64; 2], at: [f64; 2], mods: Mods) -> Ve
             let angle = |p: [f64; 2]| (p[1] - centre[1]).atan2(p[0] - centre[0]);
             let mut turn =
                 ((angle(at) - angle(origin)).to_degrees() + 180.).rem_euclid(360.) - 180.;
-            if mods.snap {
+            if mods.command {
                 turn = (turn / 45.).round() * 45.;
             } else if mods.shift {
                 turn = (turn / 15.).round() * 15.;
@@ -4005,8 +4112,8 @@ fn set(id: &str, channel: &str, value: f64, time: f64) -> Command {
 struct Mods {
     shift: bool,
     alt: bool,
-    /// Command or Control.
-    snap: bool,
+    /// Command or Control, independent of the viewer's alignment setting.
+    command: bool,
 }
 /// Shift locks a move's dominant axis.
 fn locked_delta(origin: [f64; 2], at: [f64; 2], shift: bool) -> [f64; 2] {
@@ -4030,7 +4137,7 @@ fn turned_to(pose: &Pose, origin: [f64; 2], at: [f64; 2], mods: Mods) -> f64 {
     };
     let turn = (angle(at) - angle(origin)).to_degrees();
     let mut degrees = pose.rotation + (turn + 180.).rem_euclid(360.) - 180.;
-    if mods.snap {
+    if mods.command {
         degrees = (degrees / 45.).round() * 45.;
     } else if mods.shift {
         degrees = (degrees / 15.).round() * 15.;
@@ -4064,19 +4171,18 @@ fn commands(
         let id = &pose.id;
         match drag.hit {
             Hit::Body => {
-                if pose.own_3d
-                    && let Some(d3) = pose.drag_3d
-                    && d3.parent_tilted
-                {
-                    let wx = delta[0] * d3.depth_scale;
-                    let wy = delta[1] * d3.depth_scale;
-                    let inv = &d3.parent_inv;
-                    let dx = inv[0] * wx + inv[4] * wy;
-                    let dy = inv[1] * wx + inv[5] * wy;
-                    let dz = inv[2] * wx + inv[6] * wy;
+                if let Some(d3) = pose.drag_3d {
+                    let [dx, dy, dz] = d3.delta(
+                        pose.plane.as_ref().filter(|_| !pose.screen_box),
+                        pose.bounds,
+                        origin,
+                        delta,
+                    );
                     out.push(set(id, "position.x", pose.position[0] + dx, t));
                     out.push(set(id, "position.y", pose.position[1] + dy, t));
-                    out.push(set(id, "position.z", pose.position_z + dz, t));
+                    if d3.right[2].abs() + d3.down[2].abs() > 1e-10 {
+                        out.push(set(id, "position.z", pose.position_z + dz, t));
+                    }
                 } else {
                     let d = pose
                         .plane_pos
@@ -4097,16 +4203,14 @@ fn commands(
                 out.push(set(id, "rotation", turned_to(pose, origin, at, mods), t));
             }
             Hit::Anchor => {
-                let Some(to_local) = inverse_linear(pose.linear) else {
+                let (Some(start), Some(end)) = (pose.to_local(origin), pose.to_local(at)) else {
                     continue;
                 };
-                let moved = apply(pose.to_parent, delta);
-                let mut anchor = apply(to_local, moved);
-                anchor = [
-                    pose.local_anchor[0] + anchor[0],
-                    pose.local_anchor[1] + anchor[1],
+                let mut anchor = [
+                    pose.local_anchor[0] + end[0] - start[0],
+                    pose.local_anchor[1] + end[1] - start[1],
                 ];
-                if mods.snap {
+                if mods.command {
                     // Command lands on the box's corners, edges and centre.
                     let nearest = |value: f64, low: f64, high: f64| {
                         [low, (low + high) / 2., high]
@@ -4124,25 +4228,10 @@ fn commands(
                 out.push(set(id, "anchor.y", round(anchor[1], 3), t));
                 if !mods.alt {
                     // Position compensates so the picture stays put; Option lets it go.
-                    let shift = apply(
-                        pose.linear,
-                        [
-                            anchor[0] - pose.local_anchor[0],
-                            anchor[1] - pose.local_anchor[1],
-                        ],
-                    );
-                    out.push(set(
-                        id,
-                        "position.x",
-                        round(pose.position[0] + shift[0], 3),
-                        t,
-                    ));
-                    out.push(set(
-                        id,
-                        "position.y",
-                        round(pose.position[1] + shift[1], 3),
-                        t,
-                    ));
+                    pose.compensate(&mut out, [
+                        anchor[0] - pose.local_anchor[0],
+                        anchor[1] - pose.local_anchor[1],
+                    ], t);
                 }
             }
             Hit::Handle(index) => {
@@ -4256,26 +4345,11 @@ fn resize(
         pivot[0] - pose.local_anchor[0],
         pivot[1] - pose.local_anchor[1],
     ];
-    let correction = apply(
-        pose.linear,
-        [fixed[0] * (1. - kept_x), fixed[1] * (1. - kept_y)],
-    );
     let mut cmds = vec![
         set(&pose.id, "scale.x", round(scale_x, 3), t),
         set(&pose.id, "scale.y", round(scale_y, 3), t),
-        set(
-            &pose.id,
-            "position.x",
-            round(pose.position[0] + correction[0], 3),
-            t,
-        ),
-        set(
-            &pose.id,
-            "position.y",
-            round(pose.position[1] + correction[1], 3),
-            t,
-        ),
     ];
+    pose.compensate(&mut cmds, [fixed[0] * (1. - kept_x), fixed[1] * (1. - kept_y)], t);
     if uniform_scale
         && let Some(sz) = pose.scale_z
     {
@@ -4301,23 +4375,12 @@ fn resize_shape(
         (pivot[0] - centre[0]) * (1. - (width + shape.stroke) / span_x.max(1e-9)),
         (pivot[1] - centre[1]) * (1. - (height + shape.stroke) / span_y.max(1e-9)),
     ];
-    let correction = apply(pose.linear, moved);
-    vec![
+    let mut commands = vec![
         set(&pose.id, "c.w", round(width, 3), t),
         set(&pose.id, "c.h", round(height, 3), t),
-        set(
-            &pose.id,
-            "position.x",
-            round(pose.position[0] + correction[0], 3),
-            t,
-        ),
-        set(
-            &pose.id,
-            "position.y",
-            round(pose.position[1] + correction[1], 3),
-            t,
-        ),
-    ]
+    ];
+    pose.compensate(&mut commands, moved, t);
+    commands
 }
 fn geometry_query<T>(
     p: &pm_kernel::Published,
@@ -4435,15 +4498,29 @@ pub(crate) fn focused_group(p: &pm_kernel::Published) -> Option<String> {
         })
         .then(|| id.to_owned())
 }
-fn double_click_action(p: &pm_kernel::Published, press: Press) -> Option<DoubleClick> {
+fn double_click_action(
+    p: &pm_kernel::Published,
+    press: Press,
+    free: bool,
+    scene: Option<&Scene>,
+) -> Option<DoubleClick> {
     let root = p.snapshot.root()?;
     let focus = focused_group(p);
     let pick_opts = pm_kernel::PickOptions {
         include_locked: false,
         focus_group: focus.clone(),
     };
-    let hit = viewer_pick(p, press, &pick_opts)?
-    .layer_id;
+    let hit = match viewer_pick(p, press, &pick_opts) {
+        Some(hit) => hit.layer_id,
+        // The viewport may already have measured the text even when the
+        // regular picker cannot get glyph outlines for this frame.
+        None if !free && focus.is_none() => {
+            let scene = scene?;
+            let ray = scene.eye(None).ray(press.at);
+            Some(scene.pick_where(&ray, |i| i.is_text && i.is_plane && !i.locked)?.id)
+        }
+        None => return None,
+    };
     let layers = pm_kernel::model::list_layers(root, None);
     let group_of = |id: &str| {
         layers
@@ -4460,7 +4537,9 @@ fn double_click_action(p: &pm_kernel::Published, press: Press) -> Option<DoubleC
         });
     };
     // Studio 3D layers answer their own double-click.
-    if is_studio(p, &hit) {
+    if is_studio(p, &hit)
+        || (free && scene.is_some_and(|s| s.items.iter().any(|item| item.id == hit)))
+    {
         return None;
     }
     let info = layers.iter().find(|l| l.id == hit)?;
@@ -4980,107 +5059,6 @@ impl Render for GizmoSurface {
 }
 
 /// A Studio 3D layer (model, light, camera) by its definition.
-/// An extruded layer as a 3D item: the engine maps composition pixels into
-/// the scene with `u = 6 / height` units per pixel, x centred, y up, z out
-/// of the screen (`studio/extrusion.rs`); its depth runs back from its z.
-fn extruded_item(
-    p: &pm_kernel::Published,
-    pose: &Pose,
-    time: f64,
-    width: f64,
-    height: f64,
-) -> Option<pm_panel_studio3d::viewport::Item> {
-    let mut mirror = QueryMirror::new(p);
-    let mut q = |k: &str, d: f64| {
-        mirror
-            .queries()
-            .evaluate(None, &pose.id, k, time)
-            .ok()
-            .and_then(|v| v.as_f64())
-            .unwrap_or(d)
-    };
-    let position = [q("position.x", 0.), q("position.y", 0.), q("position.z", 0.)];
-    let rotation = [q("rotation.x", 0.), q("rotation.y", 0.), q("rotation", 0.)];
-    let scale = [q("scale.x", 100.), q("scale.y", 100.), q("scale.z", 100.)];
-    let depth = q("geo.depth", 0.).max(0.);
-    let u = 6. / height.max(1.);
-    let to_scene = |x: f64, y: f64, z: f64| [x * u - width * u / 2., 3. - y * u, -z * u];
-    let world3d = mirror.queries().world_3d(None, &pose.id, time, false).ok();
-    let [x0, y0, x1, y1] = pose.bounds;
-    let mut lo = [f64::MAX; 3];
-    let mut hi = [f64::MIN; 3];
-    let box_corners = world3d.map(|m| {
-        let mut corners = [[0.; 3]; 8];
-        for (n, slot) in corners.iter_mut().enumerate() {
-            let lx = if n & 1 == 0 { x0 } else { x1 };
-            let ly = if n & 2 == 0 { y0 } else { y1 };
-            let lz = if n & 4 == 0 { 0. } else { depth };
-            let wx = m[0] * lx + m[4] * ly + m[8] * lz + m[12];
-            let wy = m[1] * lx + m[5] * ly + m[9] * lz + m[13];
-            let wz = m[2] * lx + m[6] * ly + m[10] * lz + m[14];
-            let s = to_scene(wx, wy, wz);
-            *slot = s;
-            for a in 0..3 {
-                lo[a] = lo[a].min(s[a]);
-                hi[a] = hi[a].max(s[a]);
-            }
-        }
-        corners
-    });
-    if box_corners.is_none() {
-        for c in pose.corners {
-            for z in [position[2], position[2] + depth] {
-                let s = to_scene(c[0], c[1], z);
-                for a in 0..3 {
-                    lo[a] = lo[a].min(s[a]);
-                    hi[a] = hi[a].max(s[a]);
-                }
-            }
-        }
-    }
-    let name = p
-        .snapshot
-        .root()
-        .and_then(|root| {
-            let at = pm_kernel::model::find_layer(root, &pose.id)?;
-            let l = pm_kernel::model::layer_at(root, &at)?.to_value();
-            l.get("name").and_then(pm_model::Value::as_str).map(str::to_owned)
-        })
-        .unwrap_or_default();
-    const IDENTITY: [f64; 16] = [
-        1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
-    ];
-    Some(pm_panel_studio3d::viewport::Item {
-        id: pose.id.clone(),
-        role: pm_scene3d::schema::Role::Object,
-        is_null: false,
-        is_plane: false,
-        name,
-        locked: pose.locked,
-        world: IDENTITY,
-        parent_world: IDENTITY,
-        bounds: pm_scene3d::navigation::Bounds { min: lo, max: hi },
-        box_corners,
-        pivot: to_scene(position[0], position[1], position[2]),
-        target: None,
-        aim: None,
-        light: None,
-        shape: [0.; 3],
-        position,
-        rotation,
-        scale,
-        pixels: Some(u),
-    })
-}
-/// A text or shape layer the 3D renderer draws with depth.
-pub(crate) fn is_extruded(p: &pm_kernel::Published, id: &str) -> bool {
-    p.snapshot.root().is_some_and(|root| {
-        pm_kernel::model::find_layer(root, id)
-            .and_then(|at| pm_kernel::model::layer_at(root, &at))
-            .map(|l| pm_scene3d::from_model(&l.to_value()).unwrap_or_default())
-            .is_some_and(|l| pm_scene3d::extrusion::enabled(&l))
-    })
-}
 pub(crate) fn is_studio(p: &pm_kernel::Published, id: &str) -> bool {
     p.snapshot.root().is_some_and(|root| {
         let Some(at) = pm_kernel::model::find_layer(root, id) else {
