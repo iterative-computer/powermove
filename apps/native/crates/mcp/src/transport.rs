@@ -1359,13 +1359,9 @@ pub const HANDOFF_WAIT: Duration = Duration::from_secs(60);
 /// descriptor (`"role": "mcp-headless"`, or a legacy pre-role `--powermove-mcp`
 /// process), ask it to flush, release `store/library.lock`, and remove its
 /// descriptor so the GUI app can attach. A host that doesn't answer at all is
-/// given `timeout`; one that is busy with a call, [`HANDOFF_WAIT`].
-pub fn request_headless_handoff(profile: &Path, timeout: Duration) -> Result<HandoffOutcome> {
-    await_headless_handoff(profile, timeout, timeout.max(HANDOFF_WAIT), || {})
-}
-/// [`request_headless_handoff`], calling `waiting` once a helper agreed and
-/// only its call is still in the way, which is given `busy` to end.
-pub fn await_headless_handoff(
+/// given `timeout`. `waiting` is called once it agreed and only its call is
+/// still in the way, which is given `busy` to end.
+pub fn request_headless_handoff(
     profile: &Path,
     timeout: Duration,
     busy: Duration,
@@ -2097,7 +2093,7 @@ mod teardown_tests {
         let (short, long) = (Duration::from_millis(300), Duration::from_secs(10));
         let waited = AtomicUsize::new(0);
         let ask = |busy| {
-            await_headless_handoff(profile.path(), short, busy, || {
+            request_headless_handoff(profile.path(), short, busy, || {
                 waited.fetch_add(1, Ordering::SeqCst);
             })
             .unwrap()

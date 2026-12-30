@@ -1279,7 +1279,13 @@ fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
 
     // GUI app requests handoff, attaches library.lock cleanly, and binds its app-role bridge.
     let outcome =
-        pm_mcp::transport::request_headless_handoff(&profile, Duration::from_secs(5)).unwrap();
+        pm_mcp::transport::request_headless_handoff(
+            &profile,
+            Duration::from_secs(5),
+            pm_mcp::transport::HANDOFF_WAIT,
+            || {},
+        )
+        .unwrap();
     assert_eq!(outcome, pm_mcp::transport::HandoffOutcome::HandedOff);
     assert!(
         !profile.join("mcp/connection.json").exists(),

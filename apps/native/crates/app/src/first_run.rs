@@ -2745,7 +2745,7 @@ fn request_handoff(
     waiting: &AtomicBool,
     busy: std::time::Duration,
 ) -> pm_mcp::Result<pm_mcp::transport::HandoffOutcome> {
-    let outcome = pm_mcp::transport::await_headless_handoff(
+    let outcome = pm_mcp::transport::request_headless_handoff(
         profile,
         std::time::Duration::from_secs(5),
         busy,

@@ -564,9 +564,18 @@ fn the_eval_host_and_proxy_work_under_the_runners_long_run_path() {
     let _ = fs::remove_dir_all(&base);
 }
 
+/// As the app asks a helper for the library.
+fn ask_for_library(
+    profile: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Result<pm_mcp::transport::HandoffOutcome> {
+    use pm_mcp::transport::{HANDOFF_WAIT, request_headless_handoff};
+    request_headless_handoff(profile, timeout, HANDOFF_WAIT, || {})
+}
+
 #[test]
 fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
-    use pm_mcp::transport::{HandoffHandler, HandoffOutcome, request_headless_handoff};
+    use pm_mcp::transport::{HandoffHandler, HandoffOutcome};
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpStream,
@@ -591,7 +600,7 @@ fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
         serde_json::from_slice(&fs::read(app_profile.descriptor()).unwrap()).unwrap();
     assert_eq!(app_desc["role"], "app");
     assert_eq!(
-        request_headless_handoff(&app_profile.0, Duration::from_secs(2)).unwrap(),
+        ask_for_library(&app_profile.0, Duration::from_secs(2)).unwrap(),
         HandoffOutcome::NoHeadlessHost
     );
     assert!(app_profile.descriptor().exists());
@@ -650,7 +659,7 @@ fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
     // Authenticated handoff releases the lock and removes connection.json so
     // an app-role server can bind immediately.
     assert_eq!(
-        request_headless_handoff(&profile.0, Duration::from_secs(2)).unwrap(),
+        ask_for_library(&profile.0, Duration::from_secs(2)).unwrap(),
         HandoffOutcome::HandedOff
     );
     assert_eq!(released.load(Ordering::SeqCst), 1);
@@ -668,7 +677,7 @@ fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
 
 #[test]
 fn headless_handoff_refusal_keeps_server_alive() {
-    use pm_mcp::transport::{HandoffHandler, request_headless_handoff};
+    use pm_mcp::transport::HandoffHandler;
     use std::time::Duration;
 
     struct BusyHandoff;
@@ -684,7 +693,7 @@ fn headless_handoff_refusal_keeps_server_alive() {
     let profile = Profile::new();
     let mut headless =
         LoopbackServer::start_headless_with(&profile.0, || Connection, BusyHandoff).unwrap();
-    let err = request_headless_handoff(&profile.0, Duration::from_secs(2))
+    let err = ask_for_library(&profile.0, Duration::from_secs(2))
         .expect_err("busy handoff must be refused");
     assert!(err.message.contains("busy exporting"), "{err}");
     assert!(profile.descriptor().exists());
@@ -694,7 +703,7 @@ fn headless_handoff_refusal_keeps_server_alive() {
 
 #[test]
 fn legacy_headless_descriptor_without_role_is_stopped_but_non_mcp_process_is_untouched() {
-    use pm_mcp::transport::{HandoffOutcome, request_headless_handoff};
+    use pm_mcp::transport::HandoffOutcome;
     use std::time::Duration;
 
     // 1. Legacy descriptor (no `role` field) owned by a same-user `--powermove-mcp` process.
@@ -707,7 +716,7 @@ fn legacy_headless_descriptor_without_role_is_stopped_but_non_mcp_process_is_unt
         .unwrap();
     profile.write(&descriptor(legacy_mcp.id(), port));
     assert_eq!(
-        request_headless_handoff(&profile.0, Duration::from_secs(2)).unwrap(),
+        ask_for_library(&profile.0, Duration::from_secs(2)).unwrap(),
         HandoffOutcome::HandedOff
     );
     let status = legacy_mcp.wait().unwrap();
@@ -723,7 +732,7 @@ fn legacy_headless_descriptor_without_role_is_stopped_but_non_mcp_process_is_unt
         .unwrap();
     profile.write(&descriptor(gui_like.id(), port));
     assert_eq!(
-        request_headless_handoff(&profile.0, Duration::from_secs(2)).unwrap(),
+        ask_for_library(&profile.0, Duration::from_secs(2)).unwrap(),
         HandoffOutcome::NoHeadlessHost
     );
     assert!(gui_like.try_wait().unwrap().is_none());
@@ -736,7 +745,7 @@ fn legacy_headless_descriptor_without_role_is_stopped_but_non_mcp_process_is_unt
 /// that doesn't answer at all.
 #[test]
 fn a_busy_headless_host_is_waited_for() {
-    use pm_mcp::transport::{HandoffHandler, HandoffOutcome, request_headless_handoff};
+    use pm_mcp::transport::{HandoffHandler, HandoffOutcome};
     use std::time::Duration;
 
     struct Finishing;
@@ -749,7 +758,7 @@ fn a_busy_headless_host_is_waited_for() {
     let profile = Profile::new();
     let _host = LoopbackServer::start_headless_with(&profile.0, || Connection, Finishing).unwrap();
     assert_eq!(
-        request_headless_handoff(&profile.0, Duration::from_millis(500)).unwrap(),
+        ask_for_library(&profile.0, Duration::from_millis(500)).unwrap(),
         HandoffOutcome::HandedOff
     );
 }
