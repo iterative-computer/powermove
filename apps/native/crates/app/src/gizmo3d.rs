@@ -384,7 +384,7 @@ impl State {
             scene.editor_lens
         }
     }
-    fn eye(&self) -> Option<Eye> {
+    pub(super) fn eye(&self) -> Option<Eye> {
         let scene = self.scene.as_ref()?;
         let mut eye = scene.eye(self.free_look.then(|| self.view()).flatten());
         if self.editing_camera() {
@@ -2277,6 +2277,9 @@ impl GizmoSurface {
                                 .min_by(|a, b| a.distance.total_cmp(&b.distance));
                             if let Some(hit) = hit {
                                 activate(s, hit.id, cx);
+                            } else if let Some(handle) = double_click {
+                                // Flat text in camera view uses the regular picker.
+                                s.double_click(press, handle, cx);
                             } else {
                                 s.pick(press, cx);
                             }
@@ -2284,6 +2287,8 @@ impl GizmoSurface {
                         Err(hit) => {
                             if let Some(id) = hit.and_then(|h| unlocked(h.id)) {
                                 activate(s, id, cx);
+                            } else if let Some(handle) = double_click {
+                                s.double_click(press, handle, cx);
                             }
                         }
                     }

@@ -153,6 +153,27 @@ impl Eye {
             z,
         ))
     }
+    /// Local XY on a layer's front face to homogeneous viewer pixels.
+    pub fn front_plane(&self, world: &[f64; 16]) -> [f64; 9] {
+        let (forward, right, up) = basis(self.pose);
+        let focal = self.height * 0.5 / self.half();
+        let mut plane = [0.; 9];
+        for (column, start) in [0, 4, 12].into_iter().enumerate() {
+            let mut v = [world[start], world[start + 1], world[start + 2]];
+            if column == 2 {
+                v = sub(v, self.pose.position);
+            }
+            let w = if self.ortho() {
+                if column == 2 { 1. } else { 0. }
+            } else {
+                dot(v, forward)
+            };
+            plane[column * 3] = self.width * 0.5 * w + focal * dot(v, right);
+            plane[column * 3 + 1] = self.height * 0.5 * w - focal * dot(v, up);
+            plane[column * 3 + 2] = w;
+        }
+        plane
+    }
     /// The ray through a composition pixel.
     pub fn ray(&self, px: [f64; 2]) -> Ray {
         let (f, r, u) = basis(self.pose);
@@ -1496,6 +1517,14 @@ mod tests {
             ..scene.shot
         };
         for eye in [scene.eye(None), scene.eye(Some(free))] {
+            let plane = eye.front_plane(&title.world);
+            let point = transform_aim(&title.world, &[40., 12., 0.]);
+            let [x, y] = eye.project(point).unwrap().0;
+            let (px, py) = pm_eval::space3d::project_point(&plane, 40., 12.);
+            assert!((x - px).hypot(y - py) < 1e-8);
+            let inverse = pm_eval::space3d::inverse_plane(&plane).unwrap();
+            let (u, v) = pm_eval::space3d::project_point(&inverse, x, y);
+            assert!((u - 40.).hypot(v - 12.) < 1e-8);
             let at = eye.project(title.pivot).unwrap().0;
             assert_eq!(scene.pick(&eye.ray(at)).unwrap().id, "title");
             assert!(scene.pick(&eye.ray([1., 1.])).is_none());

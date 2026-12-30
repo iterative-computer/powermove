@@ -2187,7 +2187,7 @@ impl GizmoSurface {
         let in_text = !matches!(tool, Tool::Hand | Tool::Zoom)
             && self
                 .text_session()
-                .is_some_and(|s| s.contains(at, frame.scale));
+                .is_some_and(|s| s.contains(&self.studio, at, frame.scale));
         let ruler = self.rulers_cursor(position, frame);
         // A 3D handle under the pointer lights up (3d-studio.md §5).
         if matches!(tool, Tool::Select) && self.studio_hover(at, frame) {
@@ -2615,7 +2615,7 @@ impl GizmoSurface {
             },
             Tool::Select if event.click_count == 2 => {
                 if !self.studio_pick(press, frame, Some(window.window_handle()), cx) {
-                    self.double_click(press, window, cx);
+                    self.double_click(press, window.window_handle(), cx);
                 }
                 None
             }
@@ -2648,15 +2648,16 @@ impl GizmoSurface {
     }
     /// Select-tool double-click: edit text, descend into a group, or open a
     /// precomp (viewer.ts). Studio 3D layers took theirs in `studio_pick`.
-    fn double_click(&mut self, press: Press, window: &mut Window, cx: &mut Context<Self>) {
+    fn double_click(&mut self, press: Press, handle: AnyWindowHandle, cx: &mut Context<Self>) {
         let (kernel, project) = (self.kernel.clone(), self.project.clone());
-        let handle = window.window_handle();
+        let free = self.studio.free_look;
+        let scene = self.studio.scene.clone();
         cx.spawn(async move |this, cx| {
             let action = cx
                 .background_executor()
                 .spawn(async move {
                     let p = kernel.published(&project)?;
-                    double_click_action(&p, press)
+                    double_click_action(&p, press, free, scene.as_deref())
                 })
                 .await;
             match action {
@@ -4436,15 +4437,29 @@ pub(crate) fn focused_group(p: &pm_kernel::Published) -> Option<String> {
         })
         .then(|| id.to_owned())
 }
-fn double_click_action(p: &pm_kernel::Published, press: Press) -> Option<DoubleClick> {
+fn double_click_action(
+    p: &pm_kernel::Published,
+    press: Press,
+    free: bool,
+    scene: Option<&Scene>,
+) -> Option<DoubleClick> {
     let root = p.snapshot.root()?;
     let focus = focused_group(p);
     let pick_opts = pm_kernel::PickOptions {
         include_locked: false,
         focus_group: focus.clone(),
     };
-    let hit = viewer_pick(p, press, &pick_opts)?
-    .layer_id;
+    let hit = match viewer_pick(p, press, &pick_opts) {
+        Some(hit) => hit.layer_id,
+        // The viewport may already have measured the text even when the
+        // regular picker cannot get glyph outlines for this frame.
+        None if !free && focus.is_none() => {
+            let scene = scene?;
+            let ray = scene.eye(None).ray(press.at);
+            Some(scene.pick_where(&ray, |i| i.is_text && i.is_plane && !i.locked)?.id)
+        }
+        None => return None,
+    };
     let layers = pm_kernel::model::list_layers(root, None);
     let group_of = |id: &str| {
         layers
@@ -4461,7 +4476,9 @@ fn double_click_action(p: &pm_kernel::Published, press: Press) -> Option<DoubleC
         });
     };
     // Studio 3D layers answer their own double-click.
-    if is_studio(p, &hit) {
+    if is_studio(p, &hit)
+        || (free && scene.is_some_and(|s| s.items.iter().any(|item| item.id == hit)))
+    {
         return None;
     }
     let info = layers.iter().find(|l| l.id == hit)?;

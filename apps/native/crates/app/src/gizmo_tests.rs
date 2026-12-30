@@ -3342,14 +3342,17 @@ fn stage_with_studio_layers(cx: &mut TestAppContext, with_model: bool) -> Stage 
     });
     s
 }
-#[gpui::test]
-fn studio_text_accepts_clicks_between_glyphs_and_double_clicks_to_edit(cx: &mut TestAppContext) {
-    let project = project_of("text")
-        .replace(r#""type":"text""#, r#""type":"text","threeD":true"#)
-        .replace(
-            r#""w":100,"h":100"#,
-            r#""text":"A B","size":40,"extrusion":{"enabled":true}"#,
-        );
+fn studio_text_stage(cx: &mut TestAppContext, extruded: bool) -> (Stage, [f64; 2]) {
+    // The second layer ensures a surface query even when the title is flat.
+    let mut project: serde_json::Value = serde_json::from_str(&pair()).unwrap();
+    let title = &mut project["layers"][0];
+    title["type"] = "text".into();
+    title["threeD"] = true.into();
+    title["d"] = serde_json::json!({"text":"A B","size":40,"extrusion":{"enabled":extruded}});
+    let shape = &mut project["layers"][1];
+    shape["threeD"] = true.into();
+    shape["d"]["extrusion"] = serde_json::json!({"enabled":true});
+    let project = project.to_string();
     let mut s = unposed(cx, &project);
     select(&s, &[]);
     s.refresh(cx);
@@ -3368,15 +3371,16 @@ fn studio_text_accepts_clicks_between_glyphs_and_double_clicks_to_edit(cx: &mut 
         })
     })
     .unwrap();
-    let title = &scene.items[0];
+    let title = scene.items.iter().find(|i| i.id == "l0").unwrap();
     let at = scene.eye(None).project(title.pivot).unwrap().0;
     s.surface
         .update(&mut s.vcx, |g, _| g.set_measured_scene(scene));
+    (s, [at[0] + 30., at[1] + 15.])
+}
+
+fn studio_surface_miss(s: &Stage) {
     let (sender, reply) = async_channel::bounded(1);
     s.recorder.surface_pick.set(Some(reply));
-    let between = [at[0] + 30., at[1] + 15.];
-    click(&mut s, cx, between, Modifiers::none(), 1);
-    assert!(s.recorder.surface_pick.take().is_none());
     sender
         .try_send(Ok(pm_engine_service::SurfaceReply {
             stamp: pm_engine_service::Stamp {
@@ -3390,6 +3394,32 @@ fn studio_text_accepts_clicks_between_glyphs_and_double_clicks_to_edit(cx: &mut 
             grid: None,
         }))
         .unwrap();
+}
+
+#[gpui::test]
+fn studio_flat_text_double_click_edits_after_a_surface_miss(cx: &mut TestAppContext) {
+    let (mut s, at) = studio_text_stage(cx, false);
+    select(&s, &["l0"]);
+    studio_surface_miss(&s);
+    click(&mut s, cx, at, Modifiers::none(), 2);
+    assert!(s.recorder.surface_pick.take().is_none());
+    settle(cx, |_| s.recorder.input.borrow().is_some());
+    let input = s.recorder.input.borrow().clone().unwrap();
+    assert_eq!(input.value(), "A B");
+    assert_eq!(input.selection(), (0, 3));
+    input.replace_value("New title");
+    input.send(TextEvent::Changed(input.value()));
+    settle(cx, |_| {
+        layer_value(&s.rig.kernel, "l0").and_then(|l| text_of(&l)).as_deref() == Some("New title")
+    });
+}
+
+#[gpui::test]
+fn studio_text_accepts_clicks_between_glyphs_and_double_clicks_to_edit(cx: &mut TestAppContext) {
+    let (mut s, between) = studio_text_stage(cx, true);
+    studio_surface_miss(&s);
+    click(&mut s, cx, between, Modifiers::none(), 1);
+    assert!(s.recorder.surface_pick.take().is_none());
     settle(cx, |_| selected(&s) == ["l0"]);
     click(&mut s, cx, between, Modifiers::none(), 2);
     settle(cx, |_| s.recorder.input.borrow().is_some());

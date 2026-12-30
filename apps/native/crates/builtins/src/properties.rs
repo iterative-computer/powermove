@@ -721,16 +721,16 @@ impl Properties {
                             1.,
                         ));
                     }
-                    groups.extend([
-                        (
-                            "rotation3d",
-                            "Rotation",
-                            vec!["rotation.x", "rotation.y", "rotation"],
-                            "°",
-                            1.,
-                        ),
-                        ("perspective", "Perspective", vec!["perspective"], "mm", 1.),
-                    ]);
+                    groups.push((
+                        "rotation3d",
+                        "Rotation",
+                        vec!["rotation.x", "rotation.y", "rotation"],
+                        "°",
+                        1.,
+                    ));
+                    if target["sharedType"] == "camera" {
+                        groups.push(("perspective", "Perspective", vec!["perspective"], "mm", 1.));
+                    }
                 } else {
                     groups.push(("rotation", "Rotation", vec!["rotation"], "°", 1.));
                 }

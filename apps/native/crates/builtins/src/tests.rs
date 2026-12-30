@@ -8609,6 +8609,17 @@ fn settings_extensions_use_host_health_and_only_reload_an_enabled_error() {
     }));
 }
 
+fn transform_rows(snapshot: &Value) -> &[Value] {
+    snapshot["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|section| section["id"] == "transform")
+        .unwrap()["rows"]
+        .as_array()
+        .unwrap()
+}
+
 #[test]
 fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     let actor = actor();
@@ -8620,19 +8631,8 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     );
     let mut presenter = properties::Properties::default();
     let plane = presenter.snapshot(&mut model, 0., false).unwrap();
-    let transform = |snapshot: &Value| {
-        snapshot["sections"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|section| section["id"] == "transform")
-            .unwrap()["rows"]
-            .clone()
-    };
     assert!(
-        transform(&plane)
-            .as_array()
-            .unwrap()
+        transform_rows(&plane)
             .iter()
             .all(|r| r["id"] != "orientation")
     );
@@ -8652,11 +8652,9 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     model.sync(kernel.published("synthetic").unwrap());
 
     let projection = presenter.snapshot(&mut model, 0., false).unwrap();
-    let rows = transform(&projection);
+    let rows = transform_rows(&projection);
     let row = |id: &str| {
-        rows.as_array()
-            .unwrap()
-            .iter()
+        rows.iter()
             .find(|r| r["id"] == id)
             .unwrap()
     };
@@ -8671,13 +8669,40 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     }
     assert_eq!(row("rotation3d")["label"], "Rotation");
     assert!(
-        rows.as_array()
-            .unwrap()
-            .iter()
+        rows.iter()
             .all(|r| r["id"] != "orientation"),
         "untouched orientation row should be hidden in favor of unified Rotation"
     );
-    let perspective = &row("perspective")["control"]["axes"][0];
+    assert!(rows.iter().all(|r| r["id"] != "perspective"));
+}
+
+#[test]
+fn properties_3d_perspective_is_editable_only_for_camera_selections() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let project = json!({
+        "id":"synthetic", "compId":"c", "w":640, "h":360, "fps":30, "dur":10,
+        "assets":{}, "comps":{}, "layers":[
+            {"id":"cam","type":"camera","threeD":true,"p":{"opacity":{"v":100,"kf":[]},"perspective":{"v":50,"kf":[]}},"d":{}},
+            {"id":"shape","type":"shape","threeD":true,"p":{"opacity":{"v":100,"kf":[]},"perspective":{"v":50,"kf":[]}},"d":{}}
+        ]
+    });
+    kernel
+        .open("synthetic", OpenSource::Untitled(data::model(&project).unwrap()))
+        .wait()
+        .unwrap()
+        .unwrap();
+    select_layer(&kernel, "cam");
+    let mut model = pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(),
+        Default::default(),
+    );
+    let mut presenter = properties::Properties::default();
+    let camera = presenter.snapshot(&mut model, 0., false).unwrap();
+    let perspective = &transform_rows(&camera)
+        .iter()
+        .find(|row| row["id"] == "perspective")
+        .unwrap()["control"]["axes"][0];
     assert_eq!(perspective["value"], 50.);
     assert_eq!(perspective["unit"], "mm");
     let request = presenter
@@ -8694,7 +8719,7 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
     model.sync(kernel.published("synthetic").unwrap());
     assert_eq!(
         model
-            .layer("a")
+            .layer("cam")
             .unwrap()
             .get("p")
             .unwrap()
@@ -8705,6 +8730,24 @@ fn properties_expose_editable_3d_transforms_when_enabled_on_a_saved_layer() {
             .as_f64(),
         Some(35.)
     );
+    kernel
+        .call(
+            "synthetic",
+            Request::new(
+                Caller::native(),
+                SelectionCall::Layers {
+                    ids: vec!["cam".into(), "shape".into()],
+                    add: false,
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    model.sync(kernel.published("synthetic").unwrap());
+    let mixed = presenter.snapshot(&mut model, 0., false).unwrap();
+    assert_eq!(mixed["target"]["first"]["type"], "camera");
+    assert!(transform_rows(&mixed).iter().all(|row| row["id"] != "perspective"));
 }
 
 #[test]
