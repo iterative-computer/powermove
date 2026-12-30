@@ -1366,6 +1366,8 @@ fn each_review_frame_shows_on_its_own_and_its_buttons_do_nothing() {
         ("original-running", "Quit the original app to continue"),
         ("original-elsewhere", "The original app might still be open"),
         ("library-failed", "Your library couldn’t open"),
+        ("agent-waiting", "Opening Powermove"),
+        ("agent-working", "An agent is still working"),
     ] {
         let mut flow = Flow::new(plan(&home));
         assert!(flow.show_for_review(name), "{name}");

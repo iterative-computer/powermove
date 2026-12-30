@@ -30,7 +30,10 @@ no-reverse/no-archive-Restore-UI decision.
 The library, and the MCP server after it, attach only after this. `--powermove-mcp`
 refuses while a copy is pending, because a library made first would block the copy.
 If the library can't open, the editor stays closed: the Welcome window says so, with
-Details, `Try Again` and `Quit`. A failed later merge doesn't stop the launch. It goes to
+Details, `Try Again` and `Quit`. If an agent's `--powermove-mcp` helper is working on a
+call or finishing an export, the window says that it waits, for up to 60 s, and then that
+the agent is still working, with `Try Again` and `Quit`. The helper is never stopped
+([mcp.md](mcp.md)). A failed later merge doesn't stop the launch. It goes to
 Window ▸ Error Log and the status bar, and resumes next launch.
 
 ## Bootstrap

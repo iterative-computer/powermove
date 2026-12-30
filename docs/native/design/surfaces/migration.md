@@ -55,6 +55,14 @@ If Powermove is open in another window or on another account, quit it, then try
 again.`, Details, `Quit Powermove` and `Try Again`. This also opens the window on a
 launch that had none. The editor never opens without its library.
 
+**An agent has the library.** Not a failure, so there is no Details. While its call or
+export runs, title `Opening Powermove`, line `An agent is still working in your library.
+Powermove opens when its current task finishes.`, spinner with `Waiting for the agent…`,
+`Quit Powermove`. The window appears only if the wait passes a second, and the editor
+opens by itself afterwards. After 60 s, title `An agent is still working`, line `Powermove
+can’t open your library until the agent’s task finishes. Try again when it’s done.`,
+`Quit Powermove` and `Try Again` (default).
+
 **Normal path.** With nothing to review, `Your library is ready` is skipped and the editor
 opens by itself. No click is needed unless encrypted values exist (N002) or a row below
 has something to say.

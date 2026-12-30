@@ -499,7 +499,8 @@ impl Flow {
     pub fn start(&mut self) -> Vec<Effect> {
         // Development builds: one first-launch frame on its own, for review
         // (`PM_NATIVE_REVIEW_FRAME=consent|ready|low-disk|original-running|
-        // original-elsewhere|denied|library-failed`); nothing runs.
+        // original-elsewhere|denied|library-failed|agent-waiting|
+        // agent-working`); nothing runs.
         #[cfg(debug_assertions)]
         if let Ok(name) = std::env::var("PM_NATIVE_REVIEW_FRAME")
             && self.show_for_review(&name)
@@ -586,6 +587,11 @@ impl Flow {
                     details: "The library is in use by another copy of Powermove.".into(),
                 }
             }
+            "agent-waiting" => {
+                self.entry = Entry::Entering;
+                self.agent_busy = true;
+            }
+            "agent-working" => self.entry = Entry::AgentWorking,
             _ => return false,
         }
         self.review = true;
