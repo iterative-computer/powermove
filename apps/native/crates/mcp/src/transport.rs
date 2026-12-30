@@ -182,6 +182,25 @@ impl Stream {
         use std::os::fd::AsRawFd;
         socket!(self, stream => stream.as_raw_fd())
     }
+
+    /// Whether the other end has closed. Nothing is read, and an open
+    /// connection with nothing to say answers at once.
+    fn peer_closed(&self) -> bool {
+        let mut byte = 0u8;
+        loop {
+            // SAFETY: peeks at most one byte into a local; nothing is consumed.
+            let n = unsafe {
+                libc::recv(self.fd(), (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT)
+            };
+            if n >= 0 {
+                return n == 0;
+            }
+            match std::io::Error::last_os_error().kind() {
+                std::io::ErrorKind::Interrupted => {}
+                kind => return kind != std::io::ErrorKind::WouldBlock,
+            }
+        }
+    }
 }
 
 /// While a call runs, watches its client: an end of its socket (the agent's
@@ -1483,12 +1502,56 @@ fn bridge_channel(
     }
     Ok((stream, reader))
 }
+/// Whether a client still has to be told that the host holding its project is
+/// gone. The next host gives it a new session with no project of its own, and
+/// an edit there could reach whichever project that host shows.
+#[derive(Default)]
+pub struct HostLoss(bool);
+impl HostLoss {
+    pub fn note(&mut self) {
+        self.0 = true;
+    }
+    /// Takes over what `other` still has to tell.
+    pub fn absorb(&mut self, other: &mut Self) {
+        self.0 |= std::mem::take(&mut other.0);
+    }
+    /// Call before sending `name` to a new host. Calls that list or choose a
+    /// project go through; any other is refused once, with a known outcome.
+    pub fn admit(&mut self, name: &str) -> Result<()> {
+        if !self.0 || name == "list_projects" || Self::chooses(name) {
+            return Ok(());
+        }
+        self.0 = false;
+        Err(Error::conflict(
+            "This call was not sent and changed nothing: the Powermove that had your project open has closed or handed over since. Open your project again (list_projects, then open_project) and check it before you continue.",
+        ))
+    }
+    /// Call with the answer to `name`: a project that opened is the client's
+    /// own again. A failed open, or one waiting for a choice, is not.
+    pub fn settle(&mut self, name: &str, answer: &Result<Value>) {
+        if self.0
+            && Self::chooses(name)
+            && let Ok(answer) = answer
+            && answer["isError"] != true
+            && !answer["content"][0]["text"]
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .is_some_and(|opened| opened["recoveryRequired"] == true)
+        {
+            self.0 = false;
+        }
+    }
+    fn chooses(name: &str) -> bool {
+        matches!(name, "open_project" | "create_project")
+    }
+}
 pub struct Bridge {
     profile: PathBuf,
     agent_run: Option<String>,
     /// The client's name and version, said again on a reconnect.
     client: Option<(String, String)>,
     channel: Option<(Stream, BufReader<Stream>)>,
+    loss: HostLoss,
     next: u64,
 }
 impl Bridge {
@@ -1498,11 +1561,27 @@ impl Bridge {
             channel: Some(bridge_channel(profile, agent_run.as_deref(), None)?),
             agent_run,
             client: None,
+            loss: HostLoss::default(),
             next: 1,
         })
     }
     pub fn is_connected(&self) -> bool {
         self.channel.is_some()
+    }
+    /// Lets go of a channel whose host closed since the last request, which
+    /// had its answer: nothing is in doubt.
+    pub fn drop_closed(&mut self) {
+        if self
+            .channel
+            .take_if(|(stream, _)| stream.peer_closed())
+            .is_some()
+        {
+            self.loss.note();
+        }
+    }
+    /// What this client still has to be told, for the host that follows.
+    pub fn loss(&mut self) -> &mut HostLoss {
+        &mut self.loss
     }
     fn request(&mut self, method: &str, name: Option<&str>, args: Value) -> Result<Value> {
         self.request_with(method, name, args, None)
@@ -1525,6 +1604,11 @@ impl Bridge {
         }
         if on.is_some() {
             request["progress"] = json!(true);
+        }
+        // A host that closed since the last request never sees this one.
+        self.drop_closed();
+        if let Some(name) = name {
+            self.loss.admit(name)?;
         }
         // Reconnect only on a later explicit request. An uncertain mutation is
         // never replayed; a fresh channel creates a fresh server-side session.
@@ -1558,6 +1642,8 @@ impl Bridge {
             && let Some((stream, _)) = self.channel.take()
         {
             let _ = stream.shutdown(std::net::Shutdown::Both);
+            // The next host won't know this client's project either.
+            self.loss.note();
         }
         let response = outcome.map_err(|mut error: Error| {
             error.message=format!("{}; MCP host outcome is unknown. Inspect before repeating edits. The failed request was not replayed.",error.message);
@@ -1568,7 +1654,11 @@ impl Bridge {
         if let Some(error) = response.get("error") {
             return Err(Error::invalid(error.as_str().unwrap_or("MCP host error")));
         }
-        Ok(response["result"].clone())
+        let answer = Ok(response["result"].clone());
+        if let Some(name) = name {
+            self.loss.settle(name, &answer);
+        }
+        answer
     }
 }
 impl ToolConnection for Bridge {
@@ -1594,8 +1684,12 @@ impl ToolConnection for Bridge {
         self.request_with("tools/call", Some(name), args, Some(on))
     }
     fn disconnect(&mut self) -> Result<()> {
-        if let Some((stream, _)) = self.channel.take() {
-            stream.shutdown(std::net::Shutdown::Both)?;
+        if let Some((stream, _)) = self.channel.take()
+            && let Err(error) = stream.shutdown(std::net::Shutdown::Both)
+            // The host closed first: there is nothing left to end.
+            && error.kind() != std::io::ErrorKind::NotConnected
+        {
+            return Err(error.into());
         }
         Ok(())
     }
@@ -1691,6 +1785,7 @@ mod teardown_tests {
             agent_run: None,
             client: None,
             channel: Some((stream, reader)),
+            loss: HostLoss::default(),
             next: 1,
         };
         assert_eq!(
@@ -1700,6 +1795,92 @@ mod teardown_tests {
         assert!(bridge.channel.is_some());
         assert_eq!(bridge.list().unwrap(), json!({"ok":true}));
         worker.join().unwrap();
+    }
+    fn bridge_to(worker: impl FnOnce(TcpStream) + Send + 'static) -> (Bridge, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = thread::spawn(move || worker(listener.accept().unwrap().0));
+        let stream = Stream::Tcp(TcpStream::connect(address).unwrap());
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        let bridge = Bridge {
+            profile: PathBuf::from("/nonexistent/pm-mcp-bridge-test"),
+            agent_run: None,
+            client: None,
+            channel: Some((stream, reader)),
+            loss: HostLoss::default(),
+            next: 1,
+        };
+        (bridge, worker)
+    }
+    fn wait_closed(bridge: &Bridge) {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !bridge.channel.as_ref().unwrap().0.peer_closed() {
+            assert!(std::time::Instant::now() < end, "the close never arrived");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    #[test]
+    fn a_host_that_closed_between_calls_is_reported_once_as_not_sent() {
+        let (mut bridge, worker) = bridge_to(drop);
+        worker.join().unwrap();
+        wait_closed(&bridge);
+        let refused = bridge.invoke("apply_commands", json!({})).unwrap_err().message;
+        assert!(refused.contains("was not sent"), "{refused}");
+        assert!(!refused.contains("unknown"), "{refused}");
+        assert!(!bridge.is_connected());
+        // Told once: the next call looks for a host (none is here).
+        let next = bridge.invoke("apply_commands", json!({})).unwrap_err().message;
+        assert!(!next.contains("was not sent"), "{next}");
+    }
+    #[test]
+    fn a_host_lost_during_a_call_leaves_its_outcome_unknown() {
+        let (mut bridge, worker) = bridge_to(|stream| {
+            let mut reader = BufReader::new(stream);
+            line(&mut reader).unwrap().unwrap();
+        });
+        let lost = bridge.invoke("apply_commands", json!({})).unwrap_err().message;
+        assert!(lost.contains("outcome is unknown"), "{lost}");
+        // What follows would reach a host that never had this project.
+        let next = bridge.invoke("get_timeline", json!({})).unwrap_err().message;
+        assert!(next.contains("was not sent"), "{next}");
+        worker.join().unwrap();
+    }
+    #[test]
+    fn an_open_idle_host_is_not_taken_for_closed() {
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let (mut bridge, worker) = bridge_to(move |_stream| {
+            let _ = ended.recv();
+        });
+        bridge.drop_closed();
+        assert!(bridge.is_connected());
+        bridge.loss.admit("apply_commands").unwrap();
+        end.send(()).unwrap();
+        worker.join().unwrap();
+        wait_closed(&bridge);
+        bridge.disconnect().expect("a host that closed first leaves nothing to end");
+    }
+    #[test]
+    fn a_lost_host_is_forgotten_only_once_a_project_opened() {
+        let opened = Ok(crate::success(json!({"projectId":"p"})));
+        let recovering = Ok(crate::success(json!({"projectId":"p","recoveryRequired":true})));
+        let failed = Ok(crate::failure(Error::invalid("no such project")));
+        let unsent = Err(Error::unavailable("library is open elsewhere"));
+        for (name, answer, clears) in [
+            ("open_project", &opened, true),
+            ("create_project", &opened, true),
+            ("open_project", &recovering, false),
+            ("open_project", &failed, false),
+            ("create_project", &unsent, false),
+            ("list_projects", &opened, false),
+        ] {
+            let mut loss = HostLoss::default();
+            loss.note();
+            loss.admit(name).unwrap();
+            loss.settle(name, answer);
+            assert_eq!(loss.admit("run_script").is_ok(), clears, "{name} {answer:?}");
+            loss.admit("run_script").expect("told once");
+        }
     }
     /// A reply larger than the 2 MiB request cap (two 960 px frames from
     /// render_frames) reaches the agent, and the bridge keeps its channel
@@ -1730,6 +1911,7 @@ mod teardown_tests {
             agent_run: None,
             client: None,
             channel: Some((stream, reader)),
+            loss: HostLoss::default(),
             next: 1,
         };
         let frames = bridge

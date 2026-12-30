@@ -358,7 +358,7 @@ fn running_stdio_proxy_reconnects_new_descriptor_without_replaying_or_inheriting
         failed["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("not replayed")
+            .contains("was not sent and changed nothing")
     );
     assert_eq!(first.load(Ordering::SeqCst), 1);
     let second = Arc::new(AtomicUsize::new(0));
