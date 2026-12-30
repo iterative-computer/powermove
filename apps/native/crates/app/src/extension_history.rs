@@ -24,6 +24,9 @@ const LINK_POLL: Duration = Duration::from_secs(30);
 /// How long a folder that couldn't be recorded (too large, unreadable, a
 /// damaged history) waits before it is read again, unless it changes.
 const RETRY: Duration = Duration::from_secs(10 * 60);
+/// The longest a release that keeps failing to link waits between tries (it
+/// may never link: the Store removed it).
+const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
 const FIRST: &str = "History started";
 const EDITED: &str = "Edited on this Mac";
 
@@ -167,13 +170,17 @@ fn relink_renamed(
 #[derive(Default)]
 struct Links {
     done: BTreeSet<(String, String, String)>,
-    waiting: BTreeMap<(String, String, String), Instant>,
+    waiting: BTreeMap<(String, String, String), (Instant, Duration)>,
+}
+/// How long a release waits after another failed try: twice the last wait.
+fn next_wait(last: Option<Duration>) -> Duration {
+    last.map_or(RETRY, |last| (last * 2).min(LONGEST))
 }
 /// Links each extension whose history doesn't know its Store release yet
 /// (`store_install::link_release`): a Store install by its marker, one this
 /// Mac published by its provenance. Each release is looked at once; one that
-/// failed (offline, the Store can't send it yet) waits `RETRY`, not every
-/// poll.
+/// failed (offline, the Store can't send it yet) waits `RETRY`, then twice
+/// as long each time: every try is a request the Store's database wakes for.
 fn link(profile: &Path, origin: &'static str, links: &mut Links) {
     let provenance = crate::publish::provenance(profile);
     for (id, folder) in pm_ext_history::folders(&[profile.join("extensions")]) {
@@ -202,7 +209,7 @@ fn link(profile: &Path, origin: &'static str, links: &mut Links) {
             || links
                 .waiting
                 .get(&which)
-                .is_some_and(|at| at.elapsed() < RETRY)
+                .is_some_and(|(at, wait)| at.elapsed() < *wait)
         {
             continue;
         }
@@ -212,7 +219,8 @@ fn link(profile: &Path, origin: &'static str, links: &mut Links) {
                 links.done.insert(which);
             }
             Err(_) => {
-                links.waiting.insert(which, Instant::now());
+                let last = links.waiting.get(&which).map(|(_, wait)| *wait);
+                links.waiting.insert(which, (Instant::now(), next_wait(last)));
             }
         }
     }
@@ -464,6 +472,20 @@ mod tests {
     use std::fs;
     fn kernel() -> std::sync::Mutex<pm_kernel::Kernel> {
         std::sync::Mutex::new(pm_kernel::Kernel::new(pm_kernel::KernelConfig::default()))
+    }
+
+    /// A release the Store removed never links: asked for every 10 minutes by
+    /// one open app, it kept the Store's database awake all day.
+    #[test]
+    fn a_release_that_never_links_is_asked_for_less_and_less() {
+        let (mut wait, mut spent, mut tries) = (None, Duration::ZERO, 0);
+        while spent < Duration::from_secs(7 * 24 * 60 * 60) {
+            let next = next_wait(wait);
+            assert!(next >= RETRY && next <= LONGEST);
+            (wait, spent, tries) = (Some(next), spent + next, tries + 1);
+        }
+        assert!(tries < 16, "{tries}");
+        assert_eq!(wait, Some(LONGEST));
     }
 
     #[test]
