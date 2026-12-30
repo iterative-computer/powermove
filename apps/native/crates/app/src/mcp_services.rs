@@ -468,16 +468,17 @@ fn wait_for_running_host(profile: &Path, timeout: Duration) -> Result<bool> {
     }
 }
 
+/// An outside client's session. An agent run of the app never has one: its
+/// helper ends with the app (`proxy_stdio`).
 struct AdaptiveSession {
     profile: PathBuf,
     exports: PathBuf,
-    agent_run: Option<String>,
     /// The client's name and version (`initialize`), handed to each host
     /// this session attaches to.
     client: Option<(String, String)>,
     fonts: pm_render::text::host::RenderFonts,
     mode: Arc<Mutex<HeadlessMode>>,
-    /// The host that had the client's project is gone, and it isn't told.
+    /// The host that had the client's project is gone, and it opened none since.
     loss: pm_mcp::transport::HostLoss,
     /// This process is the host the client last worked with.
     hosted: bool,
@@ -490,13 +491,11 @@ impl AdaptiveSession {
     fn new(
         profile: PathBuf,
         exports: PathBuf,
-        agent_run: Option<String>,
         fonts: pm_render::text::host::RenderFonts,
     ) -> Self {
         Self {
             profile,
             exports,
-            agent_run,
             client: None,
             fonts,
             mode: Arc::new(Mutex::new(HeadlessMode::Idle)),
@@ -562,9 +561,6 @@ impl AdaptiveSession {
         match init {
             Ok((tools, server)) => {
                 let mut connection = tools.connect();
-                if let Some(run) = self.agent_run.as_deref() {
-                    pm_mcp::transport::ToolConnection::bind_agent_run(&mut connection, run);
-                }
                 if let Some((name, version)) = &self.client {
                     pm_mcp::transport::ToolConnection::bind_client(&mut connection, name, version);
                 }
@@ -593,7 +589,7 @@ impl AdaptiveSession {
     fn join_host(&self) -> Result<pm_mcp::transport::Bridge> {
         let _proxied = crate::headless_input::proxied_call();
         let mut bridge =
-            pm_mcp::transport::Bridge::open(&self.profile, self.agent_run.clone())?;
+            pm_mcp::transport::Bridge::open(&self.profile, None)?;
         if let Some((name, version)) = &self.client {
             pm_mcp::transport::ToolConnection::bind_client(&mut bridge, name, version);
         }
@@ -625,18 +621,19 @@ impl AdaptiveSession {
     fn on_host(
         &mut self,
         name: &str,
-        call: impl FnOnce(&mut HeadlessMode) -> Result<Value>,
+        args: Value,
+        call: impl FnOnce(&mut HeadlessMode, Value) -> Result<Value>,
     ) -> Result<Value> {
         let mode_arc = self.mode.clone();
         let mut mode = mode_arc.lock().unwrap_or_else(|e| e.into_inner());
         self.notice_loss(&mut mode);
-        self.loss.admit(name)?;
+        let settles = self.loss.admit(name, &args)?;
         self.ensure_attached(&mut mode)?;
         self.hosted = matches!(*mode, HeadlessMode::Headless(_));
         // The app works on; only this client of it ends with a signal.
         let _proxied = (!self.hosted).then(crate::headless_input::proxied_call);
-        let answer = call(&mut mode);
-        self.loss.settle(name, &answer);
+        let answer = call(&mut mode, args);
+        self.loss.settle(settles, &answer);
         answer
     }
 
@@ -690,17 +687,9 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
             HeadlessMode::Idle | HeadlessMode::HandedOff => {}
         }
     }
-    fn bind_agent_run(&mut self, token: &str) {
-        self.agent_run = Some(token.to_owned());
-        if let HeadlessMode::Headless(runtime) =
-            &mut *self.mode.lock().unwrap_or_else(|e| e.into_inner())
-        {
-            runtime.connection.bind_agent_run(token);
-        }
-    }
     fn instructions(&self) -> Option<String> {
         pm_mcp::transport::client_instructions(
-            self.agent_run.is_some(),
+            false,
             self.client.as_ref().map(|(name, _)| name.as_str()),
         )
     }
@@ -723,7 +712,7 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
     }
 
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value> {
-        self.on_host(name, |mode| match mode {
+        self.on_host(name, args, |mode, args| match mode {
             HeadlessMode::Proxy(bridge) => bridge.invoke(name, args),
             HeadlessMode::Headless(runtime) => runtime.connection.invoke(name, args),
             HeadlessMode::Idle | HeadlessMode::HandedOff => {
@@ -735,7 +724,7 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
     /// A call's progress lines: through the bridge to a running host (the
     /// headless host in this process has no channel back mid-call).
     fn invoke_progress(&mut self, name: &str, args: Value, on: &mut dyn FnMut(Value)) -> Result<Value> {
-        self.on_host(name, |mode| match mode {
+        self.on_host(name, args, |mode, args| match mode {
             HeadlessMode::Proxy(bridge) => bridge.invoke_progress(name, args, on),
             HeadlessMode::Headless(runtime) => runtime.connection.invoke(name, args),
             HeadlessMode::Idle | HeadlessMode::HandedOff => {
@@ -771,7 +760,6 @@ pub fn headless(
     profile: PathBuf,
     exports: PathBuf,
     launch: Option<PathBuf>,
-    agent_run: Option<String>,
     eval: bool,
 ) -> anyhow::Result<()> {
     crate::mcp_extensions::run(move |fonts| -> anyhow::Result<()> {
@@ -826,7 +814,7 @@ pub fn headless(
             actor.shutdown();
             return result.and(drained).and(closed).map_err(Into::into);
         }
-        let mut session = AdaptiveSession::new(profile, exports, agent_run, fonts);
+        let mut session = AdaptiveSession::new(profile, exports, fonts);
         if launch.is_some() {
             session.start_eager(launch)?;
         }

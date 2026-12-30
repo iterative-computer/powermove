@@ -597,7 +597,7 @@ fn main() -> Result<()> {
         transcription::install(&profile);
         cloud::headless_account(profile.clone());
         pm_agents::skills::install(&profile);
-        return mcp_services::headless(profile, exports, launch, None, true);
+        return mcp_services::headless(profile, exports, launch, true);
     }
     // A person's app is never started with a profile or a lane flag.
     let development = args.iter().any(|a| a == "--profile")
@@ -657,7 +657,7 @@ fn main() -> Result<()> {
             !migrating,
             "Open Powermove once to finish copying your library"
         );
-        return mcp_services::headless(profile, exports, launch, agent_run, false);
+        return mcp_services::headless(profile, exports, launch, false);
     }
     std::fs::create_dir_all(&profile)?;
     transcription::install(&profile);

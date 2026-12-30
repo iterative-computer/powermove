@@ -301,6 +301,9 @@ fn running_stdio_proxy_reconnects_new_descriptor_without_replaying_or_inheriting
             Ok(json!([]))
         }
         fn invoke(&mut self, name: &str, _: Value) -> Result<Value> {
+            if name == "open_project" {
+                return Ok(pm_mcp::success(json!({"projectId":"p"})));
+            }
             if name == "start_session" {
                 self.active = true;
                 return Ok(pm_mcp::success(json!({"started":true})));
@@ -368,6 +371,9 @@ fn running_stdio_proxy_reconnects_new_descriptor_without_replaying_or_inheriting
         calls: counter.clone(),
     })
     .unwrap();
+    assert_eq!(call(8, "tools/call", "mutate")["result"]["isError"], true);
+    assert_eq!(second.load(Ordering::SeqCst), 0);
+    assert_eq!(call(9, "tools/call", "open_project")["result"]["isError"], false);
     let fresh = call(5, "tools/call", "mutate");
     assert_eq!(
         fresh["result"]["content"][0]["text"],

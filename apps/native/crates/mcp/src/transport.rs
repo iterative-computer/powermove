@@ -1508,9 +1508,9 @@ fn bridge_channel(
     }
     Ok((stream, reader))
 }
-/// Whether a client still has to be told that the host holding its project is
-/// gone. The next host gives it a new session with no project of its own, and
-/// an edit there could reach whichever project that host shows.
+/// Whether the host holding a client's project is gone. The next host gives it
+/// a new session with no project of its own, and an edit there could reach
+/// whichever project that host shows.
 #[derive(Default)]
 pub struct HostLoss(bool);
 impl HostLoss {
@@ -1521,22 +1521,35 @@ impl HostLoss {
     pub fn absorb(&mut self, other: &mut Self) {
         self.0 |= std::mem::take(&mut other.0);
     }
-    /// Call before sending `name` to a new host. Calls that list or choose a
-    /// project go through; any other is refused once, with a known outcome.
-    pub fn admit(&mut self, name: &str) -> Result<()> {
-        if !self.0 || name == "list_projects" || Self::chooses(name) {
-            return Ok(());
+    /// Call before sending `name` to a new host. Calls that choose a project,
+    /// or need none, go through; every other is refused, with a known outcome,
+    /// until one that chooses has succeeded. A client may send several calls
+    /// before it reads the first refusal.
+    pub fn admit(&self, name: &str, args: &Value) -> Result<Settles> {
+        let settles = Settles(match name {
+            "open_project" | "create_project" => true,
+            // Such a session has no project, whatever the host shows.
+            "start_session" => args["context"] == "app",
+            _ => false,
+        });
+        if !self.0
+            || settles.0
+            || matches!(
+                name,
+                "list_projects" | "store_search" | "store_extension" | "store_source"
+            )
+        {
+            return Ok(settles);
         }
-        self.0 = false;
         Err(Error::conflict(
             "This call was not sent and changed nothing: the Powermove you were connected to has closed or handed over since. Open your project again (list_projects, then open_project) and check it before you continue.",
         ))
     }
-    /// Call with the answer to `name`: a project that opened is the client's
-    /// own again. A failed open, or one waiting for a choice, is not.
-    pub fn settle(&mut self, name: &str, answer: &Result<Value>) {
+    /// Call with the answer to an admitted call: a project that opened is the
+    /// client's own again. A failed open, or one waiting for a choice, is not.
+    pub fn settle(&mut self, call: Settles, answer: &Result<Value>) {
         if self.0
-            && Self::chooses(name)
+            && call.0
             && let Ok(answer) = answer
             && answer["isError"] != true
             && !answer["content"][0]["text"]
@@ -1546,9 +1559,6 @@ impl HostLoss {
         {
             self.0 = false;
         }
-    }
-    fn chooses(name: &str) -> bool {
-        matches!(name, "open_project" | "create_project")
     }
 }
 pub struct Bridge {
@@ -1570,6 +1580,9 @@ impl Bridge {
             loss: HostLoss::default(),
             next: 1,
         })
+/// A call that settles which project a client works in, if it succeeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settles(bool);
     }
     pub fn is_connected(&self) -> bool {
         self.channel.is_some()
@@ -1611,11 +1624,6 @@ impl Bridge {
         if on.is_some() {
             request["progress"] = json!(true);
         }
-        // A host that closed since the last request never sees this one.
-        self.drop_closed();
-        if let Some(name) = name {
-            self.loss.admit(name)?;
-        }
         // Reconnect only on a later explicit request. An uncertain mutation is
         // never replayed; a fresh channel creates a fresh server-side session.
         if self.channel.is_none() {
@@ -1656,13 +1664,27 @@ impl Bridge {
             error
         })?;
         // A well-formed host refusal has a known outcome. Keep its exact source
+        // A host that closed since the last request never sees this one.
+        self.drop_closed();
+        let settles = match name {
+            Some(name) => {
+                let admitted = self.loss.admit(name, &args);
+                // An app's own run works in its thread's project on any host,
+                // so it only has to hear that its session is a new one.
+                if self.agent_run.is_some() {
+                    self.loss = HostLoss::default();
+                }
+                Some(admitted?)
+            }
+            None => None,
+        };
         // message and the live session; only transport/protocol loss is uncertain.
         if let Some(error) = response.get("error") {
             return Err(Error::invalid(error.as_str().unwrap_or("MCP host error")));
         }
         let answer = Ok(response["result"].clone());
-        if let Some(name) = name {
-            self.loss.settle(name, &answer);
+        if let Some(settles) = settles {
+            self.loss.settle(settles, &answer);
         }
         answer
     }
@@ -1827,7 +1849,7 @@ mod teardown_tests {
         }
     }
     #[test]
-    fn a_host_that_closed_between_calls_is_reported_once_as_not_sent() {
+    fn a_host_that_closed_between_calls_refuses_until_a_project_opens() {
         let (mut bridge, worker) = bridge_to(drop);
         worker.join().unwrap();
         wait_closed(&bridge);
@@ -1835,7 +1857,7 @@ mod teardown_tests {
         assert!(refused.contains("was not sent"), "{refused}");
         assert!(!refused.contains("unknown"), "{refused}");
         assert!(!bridge.is_connected());
-        // Told once: the next call looks for a host (none is here).
+        // A second edit sent before that answer was read is refused as well.
         let next = bridge.invoke("apply_commands", json!({})).unwrap_err().message;
         assert!(!next.contains("was not sent"), "{next}");
     }
@@ -1860,7 +1882,7 @@ mod teardown_tests {
         });
         bridge.drop_closed();
         assert!(bridge.is_connected());
-        bridge.loss.admit("apply_commands").unwrap();
+        bridge.loss.admit("apply_commands", &json!({})).unwrap();
         end.send(()).unwrap();
         worker.join().unwrap();
         wait_closed(&bridge);
@@ -1872,20 +1894,26 @@ mod teardown_tests {
         let recovering = Ok(crate::success(json!({"projectId":"p","recoveryRequired":true})));
         let failed = Ok(crate::failure(Error::invalid("no such project")));
         let unsent = Err(Error::unavailable("library is open elsewhere"));
-        for (name, answer, clears) in [
-            ("open_project", &opened, true),
-            ("create_project", &opened, true),
-            ("open_project", &recovering, false),
-            ("open_project", &failed, false),
-            ("create_project", &unsent, false),
-            ("list_projects", &opened, false),
+        let none = json!({});
+        let app = json!({"context":"app"});
+        for (name, args, answer, clears) in [
+            ("open_project", &none, &opened, true),
+            ("create_project", &none, &opened, true),
+            ("start_session", &app, &opened, true),
+            ("start_session", &app, &failed, false),
+            ("open_project", &none, &recovering, false),
+            ("open_project", &none, &failed, false),
+            ("create_project", &none, &unsent, false),
+            ("list_projects", &none, &opened, false),
+            ("store_search", &none, &opened, false),
         ] {
             let mut loss = HostLoss::default();
             loss.note();
-            loss.admit(name).unwrap();
-            loss.settle(name, answer);
-            assert_eq!(loss.admit("run_script").is_ok(), clears, "{name} {answer:?}");
-            loss.admit("run_script").expect("told once");
+            let call = loss.admit(name, args).unwrap();
+            loss.settle(call, answer);
+            for edit in ["run_script", "start_session"] {
+                assert_eq!(loss.admit(edit, &none).is_ok(), clears, "{name} {answer:?}");
+            }
         }
     }
     /// A reply larger than the 2 MiB request cap (two 960 px frames from
@@ -1894,6 +1922,18 @@ mod teardown_tests {
     /// the agent's next call had no session).
     #[test]
     fn a_reply_with_large_images_reaches_the_agent_on_the_same_session() {
+        assert!(next.contains("was not sent"), "{next}");
+        // Opening a project looks for a host (none is here).
+        let open = bridge.invoke("open_project", json!({"projectId":"p"})).unwrap_err().message;
+        assert!(!open.contains("was not sent"), "{open}");
+        // The app's own run is pinned to its project, and told once.
+        let (mut run, worker) = bridge_to(drop);
+        run.agent_run = Some("run".into());
+        worker.join().unwrap();
+        wait_closed(&run);
+        let refused = run.invoke("apply_commands", json!({})).unwrap_err().message;
+        assert!(refused.contains("was not sent"), "{refused}");
+        let next = run.invoke("apply_commands", json!({})).unwrap_err().message;
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let image = "A".repeat(3 * 1024 * 1024);
