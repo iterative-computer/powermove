@@ -317,33 +317,6 @@ function Head({ frame: f, send, banded }: { frame: TimelineFrame; send: Send; ba
     </div>
   );
 }
-/** Exact timeline §2 glyph table; unknown kinds remain neutral until schema
- * presentation supplies a symbol. */
-export function kindSymbol(kind: string): string | null {
-  return (
-    (
-      {
-        text: "textformat",
-        shape: "square.on.circle",
-        video: "film",
-        image: "photo",
-        audio: "speaker.wave.2",
-        adjustment: "slider.horizontal.3",
-        null: "xmark.square",
-        camera: "camera",
-        group: "square.stack",
-        precomp: "rectangle.stack",
-        captions: "captions.bubble",
-        solid: "square.fill",
-        shader: "wand.and.rays",
-        extension: "wand.and.rays",
-        model3d: "cube",
-        light3d: "lightbulb",
-        camera3d: "camera",
-      } as Record<string, string>
-    )[kind] ?? null
-  );
-}
 function formatShortTime(seconds: number): string {
   const s = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
   const mins = Math.floor(s / 60);
@@ -757,7 +730,7 @@ function Layer({
               symbol: row.smartGroup
                 ? "square.stack.3d.up"
                 : row.layerKind
-                  ? kindSymbol(row.layerKind)
+                  ? UI.kindSymbol(row.layerKind)
                   : null,
             }}
             metadata={{

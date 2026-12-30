@@ -102,6 +102,37 @@ pub fn well_fill(t: &Tokens) -> Rgba {
     if t.aqua() { rgb(t.colors.field) } else { ink(t.colors.text, t.translucency.hover) }
 }
 
+/// The fill of a value you drag, step or pick (a number, a menu, a colour): the
+/// editor's stand up from the panel as small keys, lit from above. A field
+/// that is only typed in (Search) keeps `well_fill` and is set into it.
+pub fn value_fill(t: &Tokens) -> Background {
+    let (top, foot) = match (t.aqua(), t.scheme) {
+        (false, _) => return well_fill(t).into(),
+        (true, pm_design::Scheme::Light) => (0xffffff, 0xfafafb),
+        (true, pm_design::Scheme::Dark) => (0x2b2826, 0x252220),
+    };
+    linear_gradient(180., linear_color_stop(rgb(top), 0.), linear_color_stop(rgb(foot), 1.))
+}
+/// Its edge: a hairline round it, light along its top on the dark panel, and
+/// the short shadow it casts.
+pub fn value_edge(t: &Tokens) -> Vec<BoxShadow> {
+    if !t.aqua() {
+        return well_edge(t);
+    }
+    if t.carbon() {
+        return vec![
+            shadow(ink(0xffffff, 0.07), 1., 0., 0., true),
+            shadow(ink(0x000000, 0.5), 0., 0., 0.5, false),
+            shadow(ink(0x000000, 0.3), 1., 2., 0., false),
+        ];
+    }
+    vec![
+        shadow(ink(0x1a1a22, 0.13), 0., 0., 0.5, false),
+        shadow(ink(0x1a1a22, 0.1), 0.5, 1.5, 0., false),
+        shadow(ink(0x1a1a22, 0.05), 1.5, 4., -1., false),
+    ]
+}
+
 /// The edge of a control that stands on a panel (a button, a chosen segment). The editor's controls are flat: one even hairline, no light or drop.
 pub fn control_edge(t: &Tokens) -> Vec<BoxShadow> {
     if t.carbon() {
@@ -242,6 +273,10 @@ pub trait Recipes: Styled + Sized {
     fn well(self, t: &Tokens, radius: f32) -> Self {
         self.bg(well_fill(t)).shadow(well_edge(t)).rounded(px(radius))
     }
+    /// A value's own well (`value_fill`): raised in the editor.
+    fn value_well(self, t: &Tokens, radius: f32) -> Self {
+        self.bg(value_fill(t)).shadow(value_edge(t)).rounded(px(radius))
+    }
     /// A corner of the radius scale; `lg` and larger surfaces are continuous.
     fn corner(self, t: &Tokens, radius: f32) -> Self {
         let me = self.rounded(px(radius));
@@ -351,7 +386,7 @@ pub fn level_bar(t: &Tokens, fraction: f32) -> Div {
         // A neutral grey, never the accent: a step up from the well in the
         // dark look and down from it in the light one, so the look's text
         // reads on the bar as on the empty well.
-        bar.bg(rgb(if t.scheme == pm_design::Scheme::Dark { 0x4b4846 } else { 0xcbcbd1 }))
+        bar.bg(rgb(if t.scheme == pm_design::Scheme::Dark { 0x403c39 } else { 0xe6e6ea }))
     };
     div().absolute().top(px(lip)).bottom(px(lip)).left(px(lip)).right(px(lip)).child(bar)
 }

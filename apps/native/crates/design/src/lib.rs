@@ -924,9 +924,6 @@ impl Colors {
 }
 pub const TEXT_FONT: &str = ".SystemUIFont";
 pub const MONO_FONT: &str = "SF Mono";
-/// The editor's numbers: property values and the ruler. The app carries it
-/// (`pm_shell::fonts`).
-pub const VALUE_FONT: &str = "IBM Plex Mono";
 /// The installed monospaced face for rendered code and version labels.
 /// AppKit text editors use this as the fallback for SF Mono.
 pub const CODE_FONT: &str = "Menlo";

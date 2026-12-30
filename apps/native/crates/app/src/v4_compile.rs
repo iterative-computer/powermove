@@ -86,7 +86,7 @@ pub(crate) fn segmented_well(surface: &Surface, node: &Node) -> bool {
 }
 /// `style` as a value well: its fill, its edge and its corners.
 fn walled(style: StyleRefinement, t: &pm_design::Tokens) -> StyleRefinement {
-    style.well(t, t.metrics.inner_radius)
+    style.value_well(t, t.metrics.inner_radius)
 }
 /// Typed per-panel surface metadata shared by `v4_compile` and `v4_view`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -725,10 +725,7 @@ impl Prepared {
                                 let (ground, ink) =
                                     kind_badge(meta["kind"].as_str().unwrap_or(""), &table.tokens);
                                 if fill.is_none() { view.style = view.style.bg(rgb(ground)); }
-                                view.style = view.style.text_color(rgb(ink)).shadow(vec![BoxShadow {
-                                    color: rgba(if table.tokens.carbon() { 0xffffff26 } else { 0xffffff99 }).into(), offset: point(px(0.), px(1.)),
-                                    blur_radius: px(0.), spread_radius: px(0.), inset: true,
-                                }]);
+                                view.style = view.style.text_color(rgb(ink)).shadow(badge_edge(&table.tokens));
                             }
                             if let Some(ink) = style.and_then(|s| s.text_color) { view.style = view.style.text_color(rgb(ink)); }
                             if let Some(badge) = style.and_then(|s| s.badge.as_ref()) {
@@ -1319,11 +1316,12 @@ fn control_material(
                 }
 
             }
-        } else if id == "inspector:layer-icon" && t.scheme == pm_design::Scheme::Light {
-            sheet = sheet.text_color(rgb(0x275f9b));
         } else if component == Some(Component::DisclosureGroup) && kit_flag(node, "ruled") {
-            // The heading's own band parts the sections.
-            sheet = sheet.border_t(px(0.)).pb(px(0.));
+            // A heading stands with its own values: the line is over it, and
+            // the room is under them.
+            if !kit_flag(node, "inert") {
+                sheet = sheet.pb(px(t.space.md));
+            }
         } else if id.starts_with("agent-")
             && node.props.get("metadata").and_then(|m| m.get("docked")) == Some(&Value::Bool(true)) {
             match id {
@@ -1403,6 +1401,17 @@ fn kind_badge(kind: &str, t: &Tokens) -> (u32, u32) {
         t.strip(fill, pm_design::StripState::Rest).foreground
     };
     (fill, ink)
+}
+
+/// The light along a badge's top.
+fn badge_edge(t: &Tokens) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: rgba(if t.carbon() { 0xffffff26 } else { 0xffffff99 }).into(),
+        offset: point(px(0.), px(1.)),
+        blur_radius: px(0.),
+        spread_radius: px(0.),
+        inset: true,
+    }]
 }
 
 /// A row's switch that is off: fx, motion blur, 3D, solo, shy.
@@ -1744,6 +1753,7 @@ fn compile(
                 .flex_row()
                 .items_center()
                 .justify_center()
+                .mr(px(t.metrics.gap))
                 .w(px(aside));
         }
         Some("names-action") => {
@@ -1768,7 +1778,9 @@ fn compile(
                 .and_then(|row| row.props.get("metadata"))
                 .is_some_and(|m| m["propertyFields"] == true);
             let column = if property {
-                t.metrics.label_column - t.metrics.hit - t.metrics.gap
+                // Properties' rows leave room for the icon after a name.
+                t.metrics.label_column - t.metrics.hit
+                    - if property_indent.is_some() { t.metrics.gap } else { 0. }
             } else {
                 t.metrics.label_column
             };
@@ -1778,7 +1790,7 @@ fn compile(
                 let base = t.metrics.gap + t.metrics.kind_badge + 2. * t.metrics.timeline_indent;
                 (t.metrics.label_column + base - left).max(column)
             } else {
-                column - if beside { aside } else { 0. }
+                column - if beside { aside + t.metrics.gap } else { 0. }
             };
             compiled.sheet = compiled
                 .sheet
@@ -1872,7 +1884,8 @@ fn compile(
                 .flex_none()
                 .flex_row()
                 .items_center()
-                .pr(px(if ruled { t.metrics.inset } else { t.metrics.gap }));
+                // By the edge of the icon that ends it, not of its press area.
+                .pr(px(if ruled { t.metrics.inset - hang } else { t.metrics.gap }));
         }
         _ => {}
     }
@@ -1891,23 +1904,17 @@ fn compile(
     let disabled = node.props.get("disabled") == Some(&Value::Bool(true))
         || control_style.as_ref().is_some_and(|cs| cs.disabled);
     compiled.sheet = control_material(compiled.sheet, t, node, panel_name, component, bare, control_style.as_ref());
-    let slides = level_of(node, component).is_some()
-        || (slot == Some("cell")
-            && node.children.iter().filter_map(|id| surface.node(*id)).any(|n| level_of(n, Component::of(n)).is_some()));
-    if slides && t.aqua() && compiled.sheet.box_shadow.is_some() {
-        compiled.sheet = compiled.sheet.shadow(pm_shell::kit::level_edge(t));
+    // Several actions that share one control (line up, flip).
+    if node.props.get("metadata").and_then(|m| m.get("well")) == Some(&Value::Bool(true)) {
+        compiled.sheet = walled(compiled.sheet, t);
     }
-    // With actions the disclosure has a heading wrapper. Otherwise its
-    // button spans the row itself. Draw the rule once, below either shape.
-    if t.aqua()
-        && (slot == Some("heading") || component == Some(Component::DisclosureButton))
-        && node.parent.and_then(|p| surface.node(p)).is_some_and(|p| {
-            Component::of(p) == Some(Component::DisclosureGroup) && kit_flag(p, "ruled")
-        })
+    // The badge of the layer that Properties shows, as on its timeline row.
+    if !spec.timeline_outline
+        && t.aqua()
+        && let Some(meta) = node.props.get("metadata").filter(|m| m["recipe"] == "kind-badge")
     {
-        compiled.sheet = compiled.sheet.min_h(px(34.)).rounded(px(0.))
-            .bg(rgb(if t.carbon() { 0x181514 } else { t.colors.panel }))
-            .shadow(pm_shell::kit::row_line(t));
+        let (ground, ink) = kind_badge(meta["kind"].as_str().unwrap_or(""), t);
+        compiled.sheet = compiled.sheet.bg(rgb(ground)).text_color(rgb(ink)).shadow(badge_edge(t));
     }
     if spec.timeline_outline && let Some(id) = header_id {
         compiled.sheet = timeline_geometry(compiled.sheet, id, t);

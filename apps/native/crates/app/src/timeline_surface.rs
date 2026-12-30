@@ -11458,9 +11458,6 @@ fn paint_with_controls(
             if let Some(weight) = op.detail["weight"].as_f64() {
                 font.weight = FontWeight(weight as f32);
             }
-            if op.detail["mono"] == true {
-                font.family = pm_design::VALUE_FONT.into();
-            }
             let text_color = if !controls.is_empty()
                 && (op.id.starts_with("clip-content:") || op.id.starts_with("clip-negative:"))
             {

@@ -5690,7 +5690,7 @@ impl SurfaceView {
                     .h(px(t.metrics.field))
                     .rounded(px(t.metrics.inner_radius))
                     .when(!node.segment, |d| {
-                        d.bg(pm_shell::kit::well_fill(t)).shadow(pm_shell::kit::well_edge(t))
+                        d.bg(pm_shell::kit::value_fill(t)).shadow(pm_shell::kit::value_edge(t))
                     })
                     .overflow_hidden()
             } else if node.segment && node.component == Some(Component::Checkbox) {
@@ -5702,7 +5702,8 @@ impl SurfaceView {
                     .flex()
                     .items_center()
             } else if control.read(cx).stretches() {
-                // A segmented control its panel lets grow fills its row.
+                // A segmented control or a slider its panel lets grow fills
+                // its row, and its knob's shadow falls past it.
                 div().w_full()
             } else if control.read(cx).is_search() {
                 // A search field takes the room its row has. The editor's is
@@ -8100,7 +8101,9 @@ impl SurfaceView {
                     pm_shell::pill::turn_degrees(amount)
                 }
             });
-            let weight = if self.prepared.panel.status_bar {
+            // A menu's arrows as AppKit draws them in the pop-ups beside it.
+            let menu = symbol == "chevron.up.chevron.down";
+            let weight = if self.prepared.panel.status_bar || menu {
                 pm_shell::symbol::Weight::Medium
             } else {
                 pm_shell::symbol::Weight::Regular
@@ -8195,17 +8198,12 @@ impl SurfaceView {
         }
         if let Some(number) = node.number.filter(|_| self.draws_number(node)) {
             let shown = self.scrub_readout(node.id).unwrap_or(number.value);
-            if t.aqua() {
-                element = element
-                    .font_family(pm_design::VALUE_FONT)
-                    .font_weight(FontWeight::NORMAL);
-            }
-            element = element.child(number.text(shown));
+            element = element.font_features(pm_shell::text::figures()).child(number.text(shown));
             if let Some(unit) = &node.unit {
                 element = element.child(
                     div()
                         .ml(px(pm_shell::text::unit_gap(unit, t.space.hair)))
-                        .when(!t.aqua(), |d| d.text_color(rgb(t.colors.muted)))
+                        .text_color(rgb(t.colors.muted))
                         .child(unit.clone()),
                 );
             }

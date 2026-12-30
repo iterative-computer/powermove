@@ -61,10 +61,9 @@ const changed = (lines: string[]) => lines.map((line) => `~ ${line}`);
 test("one text layer: who it is, how to align it, then its values", () => {
   expect(usual.lines).toEqual([
     'Group "Properties"',
-    'Heading "Headline, text layer"',
-    "(Text)",
-    '"Headline"',
     'Button "Add Effect"',
+    'Heading "Headline, text layer"',
+    '"Headline"',
     'DisclosureTriangle "Position" open',
     ...aligns("composition"),
     'DisclosureTriangle "Appearance" open',
@@ -101,8 +100,11 @@ test("text properties put Character and Text Animators above secondary transform
       { id: "layer", title: "Layer", collapsed: false, rows: [numberRow("layer.blend", "Blend")] },
     );
   });
-  const order = ["Transform", "Opacity", "Character", "Add Text Animator", "Appearance", "Align Top"];
+  // Opacity twice: its slider, then its number, on one binding.
+  const order = ["Transform", "Opacity", "Opacity", "Character", "Add Text Animator", "Appearance", "Align Top"];
   expect(panel.tabStops.filter(name => order.includes(name))).toEqual(order);
+  expect(panel.props("slide:opacity")).toMatchObject({ min: 0, max: 100, value: 100 });
+  expect(panel.props("slide:opacity")!.binding).toBe(panel.props("value:opacity:0")!.binding);
   expect(panel.tabStops).not.toContain("Font");
 });
 
@@ -170,8 +172,8 @@ test("several layers say how many, align to each other and can be spread out", a
     const many = await show(several(count));
     expect(changes(usual, many)).toEqual([
       '- Heading "Headline, text layer"',
-      `+ Heading "${count} layers selected"`,
       '- "Headline"',
+      `+ Heading "${count} layers selected"`,
       `+ "${count} Layers" (Headline)`,
       ...changed(align("selection")),
       '+ Group "Distribute"',
@@ -187,8 +189,8 @@ test("a locked layer shows its values and changes nothing", async () => {
     if (value.target.kind === "layers") value.target.first.locked = true;
   });
   expect(changes(usual, locked)).toEqual([
-    "+ (Locked layers can’t be edited.)",
     '~ Button "Add Effect" disabled',
+    "+ (Locked layers can’t be edited.)",
     ...changed(align("composition", " disabled").slice(0, 3)),
     '~ Button "Reset Transform" disabled',
     ...changed(align("composition", " disabled").slice(3)),
@@ -212,7 +214,6 @@ test("an audio layer has nothing to align and takes no effects", async () => {
   expect(audio.lines).toEqual([
     'Group "Properties"',
     'Heading "Headline, audio layer"',
-    "(Audio)",
     '"Headline"',
     'DisclosureTriangle "Appearance" open',
     'NumberInput "Opacity" = "100 percent"',
@@ -460,8 +461,8 @@ test("selection identity, axes, order, unit actions and checkbox AX semantics", 
       "value:position:X",
       "value:position:Y",
       "key:scale",
-      "value:scale:0",
       "link:scale",
+      "value:scale:0",
       "align:top",
       "flip:horizontal",
       "flip:vertical",
