@@ -520,6 +520,27 @@ impl StudioService {
         true
     }
 
+    /// The scene waits for its turn, and its moving frames will have this size:
+    /// playback may have changed it since the scene was made ready.
+    pub(crate) fn expect_size(&mut self, width: u32, height: u32) {
+        #[cfg(all(feature = "metalfx", target_os = "macos"))]
+        if let (Some(renderer), Some(scene)) = (&mut self.renderer, &self.geometry_identity) {
+            let dense = scene.extracted.triangle_count >= DENSE_TRIANGLES;
+            renderer.replace_scaler(interactive_size(width, height, dense, true), (width, height));
+        }
+        if self.last_size().is_some_and(|size| size != (width, height)) {
+            // The first frame of a cut, not of a scene that changed its size
+            // as it played: that one waits to gather a history of its own.
+            self.previous_tier = None;
+        }
+        let _ = (width, height);
+    }
+
+    /// The size of the last picture.
+    pub(crate) fn last_size(&self) -> Option<(u32, u32)> {
+        self.previous.as_ref().map(|(request, _)| (request.width, request.height))
+    }
+
     /// Top-left normalized composition coordinates, pinhole camera, world-space
     /// point/normal. Synchronizes the immutable scene without tracing a frame.
     pub fn pick_surface(&mut self, source: &dyn SceneSource, request: SceneRequest, tier: Tier, x:f32, y:f32) -> Result<Option<SurfaceHit>, String> {
@@ -570,6 +591,8 @@ impl StudioService {
         self.synchronous_metalfx_init = false;
         if let Some(renderer) = &mut self.renderer {
             renderer.synchronous_metalfx_init = false;
+            #[cfg(all(feature = "metalfx", target_os = "macos"))]
+            renderer.initialize_scalers_in_background();
         }
     }
 
@@ -730,7 +753,7 @@ impl StudioService {
         }
         let prepare_start = std::time::Instant::now();
         let input = if matches!(tier, Tier::QualityLive | Tier::QualityPlayback) {
-            source.moving_scene(&request)?
+            source.moving_scene(&request, self.geometry_identity.as_ref().map_or(&[], |held| &held.instances))?
         } else {
             source.scene(&request)?
         };

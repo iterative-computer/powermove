@@ -39,7 +39,12 @@ pub trait SceneSource: Send + Sync {
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String>;
     /// The same scene while someone scrubs, looks around or plays it. Very
     /// fine shapes that are worked out anew for every picture may be coarser.
-    fn moving_scene(&self, request: &SceneRequest) -> Result<SceneInput, String> { self.scene(request) }
+    /// `held` is what the last picture left on the GPU: a scene with the same
+    /// meshes in the same order loads nothing, so one that something has just
+    /// left may keep it, too small to be seen.
+    fn moving_scene(&self, request: &SceneRequest, _held: &[MeshInstance]) -> Result<SceneInput, String> {
+        self.scene(request)
+    }
     /// Optional layer transforms before rounding for the GPU. They only hint
     /// which layers to guard when capturing light paths for moving objects.
     fn layer_motion_hints(&self, _request: &SceneRequest, _layers: &[String]) -> Vec<Option<[f64; 16]>> {

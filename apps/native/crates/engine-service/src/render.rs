@@ -2032,15 +2032,36 @@ impl Engine {
         }
         let ticks = |seconds: f64| (seconds * speed * pm_protocol::common::TICKS_PER_SECOND as f64) as i64;
         let now = spec.time.get();
-        let shots = self.studio_activity(scene).next_shots(now + ticks(SHOT_LEAST_SECONDS), now + ticks(SHOT_AHEAD_SECONDS));
+        let (least, ahead) = (ticks(SHOT_LEAST_SECONDS), ticks(SHOT_AHEAD_SECONDS));
+        let activity = self.studio_activity(scene);
+        // The shot of a cut this near may be waiting to be taken: one made
+        // for a later cut would take its place.
+        if !activity.next_shots(now, now + least).is_empty() {
+            return;
+        }
+        let shots = activity.next_shots(now + least, now + ahead);
         let size = spec.render_size();
-        let requests: Vec<_> = shots.into_iter().map(|ticks| crate::studio::SceneRequest {
-            composition: scene.comp.clone(),
-            revision: scene.doc.revision(),
-            ticks,
-            width: size.width,
-            height: size.height,
-            still: None,
+        let extent = |comp: &str| {
+            let comp = pm_eval::Comp::resolve(&scene.doc, comp).ok()?;
+            let side = |key| pm_eval::node::number(comp.node().get(key)).filter(|v| *v >= 1.);
+            Some((side("w")?, side("h")?))
+        };
+        let own = if shots.iter().any(|shot| shot.nested.is_some()) { extent(&scene.comp) } else { None };
+        let requests: Vec<_> = shots.into_iter().map(|shot| {
+            // A nested one is drawn at its own size, as much smaller as this one.
+            let (width, height) = shot.nested.as_deref().and_then(|comp| {
+                let ((w, h), (outer_w, outer_h)) = (extent(comp)?, own?);
+                let scaled = |side: f64, outer: f64, drawn: u32| ((side / outer * f64::from(drawn)).round() as u32).max(1);
+                Some((scaled(w, outer_w, size.width), scaled(h, outer_h, size.height)))
+            }).unwrap_or((size.width, size.height));
+            crate::studio::SceneRequest {
+                composition: shot.nested.unwrap_or_else(|| scene.comp.clone()),
+                revision: scene.doc.revision(),
+                ticks: shot.ticks,
+                width,
+                height,
+                still: None,
+            }
         }).collect();
         if !self.renderer.needs_studio_shots(&requests) {
             return;

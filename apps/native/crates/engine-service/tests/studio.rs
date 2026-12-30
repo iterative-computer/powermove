@@ -498,6 +498,74 @@ fn viewer_tiers_reach_the_retained_native_backend_without_document_edits() {
     assert_eq!(pm_model::json::to_canonical_string(&doc.to_value().unwrap()), original);
     assert_eq!(studio::Preview::parse("fast").unwrap(),studio::Preview::Fast);
 }
+/// Playing past the end of an object loads nothing, and shows what playing from
+/// there does: neither the object, nor its light or shadow.
+#[test]
+fn an_object_that_leaves_while_playing_reloads_nothing_and_is_gone() {
+    use pm_scene3d::{schema::Role, service::new_layer};
+    const SIZE: u32 = 256;
+    let mut comp = json!({"id":"test","w":SIZE,"h":SIZE,"fps":30,"dur":3,"backgroundFill":{"type":"none"},"layers":[]});
+    let mut add = |id: &str, role, data, props, dur: f64| {
+        let mut layer = new_layer(&comp, id, id, role, data, props, true, None, 0.).unwrap();
+        layer["dur"] = json!(dur);
+        comp["layers"].as_array_mut().unwrap().push(layer);
+    };
+    let at = |x: f64, y: f64, z: f64| json!({"position.x":x,"position.y":y,"position.z":z});
+    let object = |source: Value, material: Value| json!({"object":{"source":source,"material":{"p":material}}});
+    add("camera", Role::Camera, json!({"camera":{"p":{"fov":41.,"targetX":0,"targetY":0,"targetZ":0}}}), at(0., 2., 6.), 3.);
+    add("sun", Role::Light, json!({"light":{"type":"sun","p":{"intensity":3}}}), at(3., 6., 3.), 3.);
+    add("floor", Role::Object, object(json!({"primitive":"box","parameters":{"width":8,"height":0.2,"depth":8}}), json!({"color":"#BBBBBB","roughness":0.4})), at(0., -1.2, 0.), 3.);
+    add("lamp", Role::Object, object(json!({"primitive":"sphere","parameters":{"radius":0.8}}), json!({"color":"#FF0000","emissive":"#FF0000","emissiveIntensity":4})), at(-1.2, 0., 0.), 0.5);
+    add("ball", Role::Object, object(json!({"primitive":"sphere","parameters":{"radius":0.8}}), json!({"color":"#F3F3F3","roughness":0.05,"metalness":1})), at(1.2, 0., 0.), 3.);
+    let doc = pm_kernel::DocumentStore::new_untitled(
+        pm_model::json::parse(&json!({"id":"project","compId":"test","comps":{"test":comp},"assets":{}}).to_string()).unwrap(),
+    )
+    .snapshot()
+    .document;
+    let scene = studio::SceneRequest {
+        composition: "test".into(), revision: doc.revision(), ticks: 0, width: SIZE, height: SIZE, still: None,
+    };
+    let mut request = RenderRequest::sized(Size::new(SIZE, SIZE), Precision::Float16);
+    request.output_kind = OutputKind::Preview;
+    // The mean of the last pictures in blocks, which leaves little of the grain.
+    // Edges have settled by then, whichever frame playback started on.
+    let play = |first: i64| {
+        let mut renderer = Renderer::headless().unwrap();
+        studio::attach_with_preview(&mut renderer, doc.clone(), &Default::default(), &scene, studio::Preview::Playback).unwrap();
+        let mut blocks = vec![[0.; 4]; 16 * 16];
+        let mut uploads = vec![];
+        for n in first..76 {
+            let time = Ticks::new(n * pm_protocol::common::TICKS_PER_SECOND / 30).unwrap();
+            let frame = renderer.render(&doc, "test", time, &request, &pm_render::MapResolver::default()).unwrap();
+            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+            uploads.push(renderer.studio_counters().geometry_uploads);
+            if n == 10 || n >= 60 {
+                let sum = if n == 10 { 1. } else { 1. / 16. };
+                if n == 60 { blocks.fill([0.; 4]); }
+                for (i, p) in renderer.read_rgba(&frame).unwrap().chunks_exact(4).enumerate() {
+                    let (x, y) = (i as u32 % SIZE / 16, i as u32 / SIZE / 16);
+                    for c in 0..4 { blocks[(y * 16 + x) as usize][c] += p[c] * sum / 256.; }
+                }
+            }
+            if n == 10 {
+                assert!(blocks.iter().any(|b| b[0] > 1.5 * b[1] && b[0] > 0.5), "the lamp shows at first");
+            }
+        }
+        (blocks, uploads)
+    };
+    let (past, uploads) = play(10);
+    assert!(uploads.iter().all(|n| *n == 1), "{uploads:?}");
+    // Two that never saw it differ by the grain alone.
+    let ([from, other], most) = ([play(20).0, play(24).0], |a: &[[f32; 4]], b: &[[f32; 4]]| {
+        a.iter().flatten().zip(b.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max)
+    });
+    let red = |blocks: &[[f32; 4]]| blocks.iter().map(|b| b[0] - b[1]).fold(0f32, f32::max);
+    let (differs, grain) = (most(&past, &from), most(&from, &other));
+    println!("differs {differs} grain {grain} red {} of {}", red(&past), red(&from));
+    assert!(differs < 0.002 + 1.5 * grain, "a block differs by {differs}, by {grain} without it");
+    assert!(red(&past) < red(&from) + 0.002, "its light is still there");
+}
+
 #[test]
 fn metal_native_document_reflection_final_repeat_and_service_export() {
     let gpu = pm_gpu::Gpu::new("studio integration").unwrap();

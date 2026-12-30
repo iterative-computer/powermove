@@ -8,7 +8,8 @@ wgpu source). Each workspace's `Cargo.lock` then lists `wgpu` 30.0.1 without a
 registry source or checksum and with `pm-perf` among its dependencies.
 `wgpu-core`, `wgpu-hal` and `wgpu-types` are unchanged from crates.io.
 
-The only change: deterministic work counters (`pm-perf`, `docs/engine/perfbench.md`).
+Two changes: a gate around `Queue::compact_blas` (last section), and
+deterministic work counters (`pm-perf`, `docs/engine/perfbench.md`).
 
 - `src/pm_counters.rs` (new): re-exports `pm_perf`'s counters and computes a
   texture descriptor's bytes.
@@ -22,7 +23,7 @@ The only change: deterministic work counters (`pm-perf`, `docs/engine/perfbench.
 Each line calls `pm_perf::add`: an increment of a const-initialized
 thread-local cell, plus (only while a bench has turned on
 `pm_perf::count_globally`, never in the app) a relaxed atomic add to a
-process-wide total. Behavior is otherwise upstream's.
+process-wide total.
 
 Two of the counts are more than measurements: the renderer reads the passes
 begun on its thread (`begin_render_pass`, `begin_compute_pass`) to submit a
@@ -45,6 +46,21 @@ Not counted: `create_texture_from_hal` and `create_buffer_from_hal` (they wrap
 memory made elsewhere, such as IOSurface imports), and anything done below
 wgpu (`wgpu-hal` or Metal directly, as `pm-gpu`'s `decode_in`, `bridge_out`
 and `device.rs` do). To move to a new wgpu: copy the new release's crate here, re-apply
-the marked lines (`grep -rn "Powermove: pm-perf" src`), keep `pm_counters.rs`, and
+the marked lines (`grep -rn "Powermove:" src`), keep `pm_counters.rs` (and
+`pm_queue_gate.rs`, unless the lock order below is fixed by then), and
 refresh both lock files (`cargo update -p wgpu` in `engine` and in `apps/native`):
 the two patch entries point at this one folder, so the update is made once.
+
+## Queue gate
+
+In wgpu-core 30.0.1 `Queue::compact_blas` takes the pending writes' lock and
+then the command indices', and everything that submits takes them the other way
+around. With a 3D shot being made on one thread (which compacts its meshes)
+while playback submits on another, both waited forever.
+
+`src/pm_queue_gate.rs` (new; `mod pm_queue_gate;` in `src/lib.rs`) is a
+read-write lock taken in `src/backend/wgpu_core.rs`: for writing by
+`compact_blas`, for reading by what takes both locks in core (`submit`,
+`map_async`, `present`). Submissions still pass each other, and a compaction only
+records commands, so it holds them up for microseconds.
+`apps/native/crates/studio3d-engine/tests/queue_locks.rs` hangs without it.
