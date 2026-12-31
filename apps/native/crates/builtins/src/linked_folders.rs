@@ -874,6 +874,10 @@ impl Builtins {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[path = "linked_folders/linux.rs"]
+pub mod watch;
+
 #[cfg(target_os = "macos")]
 pub mod watch {
     //! FSEvents on a folder tree, delivered on a private dispatch queue.
