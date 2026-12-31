@@ -1377,7 +1377,7 @@ test("nobody who can: the sheet says why, and the host can turn it to them", asy
   await f.root.dispose();
 });
 
-const nike = (links = 1): NonNullable<ExportSnapshot["send"]> => ({
+const alder = (links = 1): NonNullable<ExportSnapshot["send"]> => ({
   title: "Launch Film",
   links: ["Alder", "Dana at Meridian", "Test Screening"].slice(0, links).map((client, i) => ({
     id: `link-${i + 1}`,
@@ -1400,7 +1400,7 @@ const sent = (f: { requests: { operation: unknown }[] }, command = "export.send"
   f.requests.map((r) => r.operation as any).filter((op) => op.command === command).map((op) => op.args);
 test("a video goes to the only client with one press, told what is done", async () => {
   const s = initial();
-  s.send = nike();
+  s.send = alder();
   const f = await mounted(s);
   // Until they turn to it, the sheet is one row longer.
   expect(read(f.commits).lines.filter((l) => !ready.lines.includes(l))).toEqual([
@@ -1426,7 +1426,7 @@ test("a video goes to the only client with one press, told what is done", async 
 });
 test("of several clients none is picked for them; a typed name makes a link", async () => {
   const s = initial();
-  s.send = nike(3);
+  s.send = alder(3);
   const f = await mounted(s);
   f.model.goTo("link");
   await Bun.sleep(5);
@@ -1451,7 +1451,7 @@ test("of several clients none is picked for them; a typed name makes a link", as
 test("what stands in the way is said with the way out, before anything is drawn", async () => {
   const s = initial();
   const problem = { title: "Review links need Aero.", note: "Your client needs nothing.", actions: [{ id: "workspace", label: "See Plans…" }] };
-  s.send = { ...nike(0), problem };
+  s.send = { ...alder(0), problem };
   const f = await mounted(s);
   f.model.goTo("link");
   f.model.draft(() => (f.model.link.client = "Alder"));
@@ -1461,7 +1461,7 @@ test("what stands in the way is said with the way out, before anything is drawn"
   await event(f.root, named(f.root, "export.link.workspace").id, "click");
   expect(sent(f, "export.send.press")).toEqual([{ action: "workspace" }]);
   // Only 4K is too much here.
-  s.send = { ...nike(0), cant: { "most.all": { title: "Too large in 4K.", note: "Send it in 1080p.", actions: [] } } };
+  s.send = { ...alder(0), cant: { "most.all": { title: "Too large in 4K.", note: "Send it in 1080p.", actions: [] } } };
   await f.model.connect("export.fixture");
   await f.publish(s);
   expect(f.model.canSend).toBe(true);
@@ -1472,7 +1472,7 @@ test("what stands in the way is said with the way out, before anything is drawn"
 });
 test("the host turns the sheet to a link, chosen", async () => {
   const s = initial();
-  s.send = nike(3);
+  s.send = alder(3);
   const f = await mounted(s);
   await f.model.connect("export.fixture");
   s.send = { ...s.send, wanted: 1, to: "link-3" };

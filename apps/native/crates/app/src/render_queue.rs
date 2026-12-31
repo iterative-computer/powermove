@@ -723,12 +723,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let id = |n: u8| Uuid::new(&format!("7a37bb09-0bbb-404a-ae16-8883a046ebb{n}")).unwrap();
-        let nike = |video| ToClient {
+        let alder = |video| ToClient {
             account: "me".into(), document: "film".into(), review: id(0), video: id(video),
             number: 0, client: "Alder".into(), stopped: None,
         };
         let mut queue = Queue::load(path.clone());
-        let first = queue.add_send(json!({"name":"Film"}), nike(1)).unwrap();
+        let first = queue.add_send(json!({"name":"Film"}), alder(1)).unwrap();
         let export = queue.add(json!({"name":"Mine"})).unwrap();
         queue.send_numbered(first, 3).unwrap();
         assert!(queue.draw_send(first).unwrap());
@@ -745,7 +745,7 @@ mod tests {
         fs::write(queue.send_file(first), "video").unwrap();
         queue.send_drawn(first).unwrap();
         // While it goes up, an export draws, and a second one for a client waits.
-        let second = queue.add_send(json!({"name":"Film"}), nike(2)).unwrap();
+        let second = queue.add_send(json!({"name":"Film"}), alder(2)).unwrap();
         assert_eq!(queue.take_pending().unwrap().unwrap().0, export);
         assert!(!queue.draw_send(second).unwrap());
         queue.finish(export, "Done", String::new()).unwrap();
