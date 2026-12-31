@@ -179,7 +179,7 @@ mod mac {
             renderer.set_document_effects(&job.document, &options.definitions)?;
             let Solid { quality, scale } = Solid::default();
             let sequence = pm_studio_scene::is_sequence(&job.settings);
-            pm_studio_scene::attach_with_export_options(
+            pm_studio_scene::attach_frames(
                 &mut renderer,
                 job.document.clone(),
                 &job.media,
@@ -188,6 +188,7 @@ mod mac {
                 scale,
                 Some(mac.fonts.clone()),
                 sequence,
+                pm_studio_scene::frames(&job.settings),
             )?;
             Ok(renderer)
         };

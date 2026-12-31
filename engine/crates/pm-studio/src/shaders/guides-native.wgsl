@@ -115,6 +115,24 @@ fn trace_primary(ro: vec3f, rd: vec3f) -> Hit {
   return Hit(x.t, i32(x.primitive_index + x.instance_custom_data), x.barycentrics, x.instance_index);
 }
 
+// The nearest thing that ends a ray from the camera: one passes the back of a
+// one-sided surface, as in trace.wgsl. Its distance, or nothing's.
+fn trace_solid(ro: vec3f, rd: vec3f) -> f32 {
+  var start = ro;
+  var gone = 0.;
+  for (var i = 0; i < 8; i++) {
+    let hit = trace_primary(start, rd);
+    if (hit.tri < 0) { return BIG; }
+    let tri = u32(hit.tri);
+    if ((u32(materials[u32(tris[tri].uv2m.z)].base.policy.y) & 4u) != 0u) { return gone + hit.t; }
+    let p0 = pos[3u * tri].xyz;
+    if (dot(rd, normal_to_world(hit.inst, cross(pos[3u * tri + 1u].xyz - p0, pos[3u * tri + 2u].xyz - p0))) < 0.) { return gone + hit.t; }
+    gone += hit.t;
+    start = ro + rd * gone;
+  }
+  return BIG;
+}
+
 struct GuideSurface {
   albedo: vec3f, normal: vec3f, emission: vec3f, blurred: vec3f, object: u32,
 }
@@ -188,11 +206,25 @@ fn guide_surface(hit: Hit, rd: vec3f, blur: f32) -> GuideSurface {
 }
 
 const LUMA = vec3f(0.2126, 0.7152, 0.0722);
+// Draw only the light seen directly, for a film whose tracer kept all else.
+override light_only = false;
+// Count only how much of each pixel an outline covers, for a film whose tracer
+// kept all else, out of focus.
+override cover_only = false;
+// The colour of the surfaces in a pixel, for surface_colour() in oidn-pack.wgsl.
+// Bits that make an ordinary number.
+fn pack_colour(c: vec3f) -> f32 {
+  let q = vec3u(round(sqrt(clamp(c, vec3f(0.), vec3f(1.))) * vec3f(1023., 1023., 511.)));
+  return bitcast<f32>(0x40000000u | (q.x << 19u) | (q.y << 9u) | q.z);
+}
 const RIM_COUNT = 256u;
+const OUTLINE_COUNT = 128u;
 
 var<workgroup> wg_obj_min: atomic<u32>;
 var<workgroup> wg_obj_max: atomic<u32>;
 var<workgroup> wg_obj_mixed: atomic<u32>;
+// Whether rays of the tile met something, passed it by, and met it out of focus.
+var<workgroup> wg_outline: atomic<u32>;
 
 @compute @workgroup_size(8, 8)
 fn guides_native(
@@ -206,6 +238,7 @@ fn guides_native(
     atomicStore(&wg_obj_min, 0xffffffffu);
     atomicStore(&wg_obj_max, 0u);
     atomicStore(&wg_obj_mixed, 0u);
+    atomicStore(&wg_outline, 0u);
   }
   workgroupBarrier();
 
@@ -220,7 +253,10 @@ fn guides_native(
   var emit_sum = vec3f(0.0);
   var defocused_emit = vec3f(0.0);
   var hits = 0.0;
-  var lens_blur = 0.;
+  // How blurred the nearest surface is. Below nothing where no ray meets any, which
+  // the tracer's may have: cover_empty() then goes by what is around.
+  var lens_blur = -1e-3;
+  var shallowest = BIG;
   var first_obj = 0u;
   var first_n = vec3f(0.0);
   var albedo_min = vec3f(1e9);
@@ -230,6 +266,7 @@ fn guides_native(
   var normal_min_dot = 1.0;
   var obj_mixed = false;
   var taken = 0u;
+  var nearest = BIG;
 
   // Phase 1: 8 stratified Blackman-Harris + DoF rays for every in-bounds pixel.
   let init_count = min(8u, max_count);
@@ -247,8 +284,9 @@ fn guides_native(
       if (hit.tri >= 0 && hit.t <= tf) {
         let depth = dot(ro - P.cam_pos.xyz, P.cam_fwd.xyz) + hit.t * dot(rd, P.cam_fwd.xyz);
         let blur = blur_radius_pixels(depth);
-        if (hits == 0.) { lens_blur = blur; }
+        if (depth < shallowest) { shallowest = depth; lens_blur = blur; }
         hits += 1.0;
+        nearest = min(nearest, hit.t);
         let sf = guide_surface(hit, rd, blur);
         base = sf.albedo;
         n = sf.normal;
@@ -272,6 +310,7 @@ fn guides_native(
       emit_max = max(emit_max, emitted);
       normal_min_dot = min(normal_min_dot, dot(first_n, n));
     }
+    atomicOr(&wg_outline, select(0u, 1u, hits > 0.) | select(0u, 2u, hits < f32(init_count)) | select(0u, 4u, lens_blur > 1.));
     atomicMin(&wg_obj_min, first_obj);
     atomicMax(&wg_obj_max, first_obj);
     // Multiple key walls or embossed marks can share a single mesh ID.
@@ -282,6 +321,30 @@ fn guides_native(
   workgroupBarrier();
 
   if (!in_bounds) { return; }
+
+  if (cover_only) {
+    // The whole tile takes the rays, or what the first ones found would decide.
+    if ((atomicLoad(&wg_outline) & 3u) != 3u) { return; }
+    hits = 0.;
+    nearest = BIG;
+    for (var k = 0u; k < OUTLINE_COUNT; k++) {
+      let ray = guide_ray(idx, k, vec2f(gid.xy), has_film);
+      let t = trace_solid(ray[0], ray[1]);
+      if (t >= BIG || t > floor_t(ray[0], ray[1])) { continue; }
+      hits += 1.;
+      if (t < nearest) {
+        nearest = t;
+        lens_blur = blur_radius_pixels(dot(ray[0] - P.cam_pos.xyz + t * ray[1], P.cam_fwd.xyz));
+      }
+    }
+    ebuf[idx].w = hits / f32(OUTLINE_COUNT);
+    // As below: the tracer's rays all passed by what one of these met.
+    if (hits > 0. && !(bgsum[idx].w > 0.)) {
+      bgsum[idx].w = bitcast<f32>(bitcast<u32>(nearest) & ~1u);
+      gbuf[idx].w = lens_blur * max(1., P.iris.w);
+    }
+    return;
+  }
 
   // Phase 2:
   // - Dense micro-geometry tiles (speaker grilles, dense keycaps, foliage; >=10
@@ -296,7 +359,9 @@ fn guides_native(
       any(albedo_max - albedo_min >= vec3f(0.05)) ||
       any(emit_max - emit_min >= vec3f(0.05));
   let base_target = select(select(init_count, tex_count, pixel_detail), edge_count, tile_edge);
-  var target_count = select(base_target, max_count, dense_micro);
+  // The finished picture is put right by the colours that this pass finds, and
+  // one ray too many beside a blazing rim shows: see print_luck() in oidn-pack.wgsl.
+  var target_count = select(base_target, max_count, dense_micro || (light_only && base_target > init_count));
   // Along the rim of a light far brighter than white, one stray ray still
   // shows as a grey dot, and nothing smooths direct light later.
   var glow_min = dot(emit_min, LUMA);
@@ -314,8 +379,9 @@ fn guides_native(
     if (hit.tri >= 0 && hit.t <= tf) {
       let depth = dot(ro - P.cam_pos.xyz, P.cam_fwd.xyz) + hit.t * dot(rd, P.cam_fwd.xyz);
       let blur = blur_radius_pixels(depth);
-      if (hits == 0.) { lens_blur = blur; }
+      if (depth < shallowest) { shallowest = depth; lens_blur = blur; }
       hits += 1.0;
+      nearest = min(nearest, hit.t);
       let sf = guide_surface(hit, rd, blur);
       base = sf.albedo;
       n = sf.normal;
@@ -333,6 +399,26 @@ fn guides_native(
     }
   }
 
+  if (light_only) {
+    ebuf[idx] = vec4f(emit_sum / f32(taken) * P.env_zenith.w, ebuf[idx].w);
+    let seen = f32(taken);
+    // And how much of the pixel anything covers under the whole footprint: see
+    // finish_floor() in oidn-pack.wgsl.
+    if ((atomicLoad(&wg_outline) & 3u) == 3u) {
+      for (; taken < OUTLINE_COUNT; taken++) {
+        let ray = guide_ray(idx, taken, vec2f(gid.xy), has_film);
+        let hit = trace_primary(ray[0], ray[1]);
+        if (hit.tri >= 0 && hit.t <= floor_t(ray[0], ray[1])) { hits += 1.; }
+      }
+    }
+    if (has_film) {
+      // None where something else is there: see pack_shares() in trace.wgsl.
+      let none = vec2f(bitcast<f32>(0x0d0d0d0du));
+      let shares = select(ebuf[w * h + idx].xy, none, P.caustic.w > 0.);
+      ebuf[w * h + idx] = vec4f(shares, pack_colour(albedo_sum / seen), hits / f32(taken));
+    }
+    return;
+  }
   // Focused emission stays exact. A large lens footprint can cross many
   // texels, so send the noisy out-of-focus portion through the HDR filter.
   let inv_n = 1.0 / f32(taken);
@@ -341,13 +427,31 @@ fn guides_native(
     if (P.counts.w == 0u) { accum[idx] = vec4f(color.xyz + defocused_emit * inv_n * P.env_zenith.w, color.w); }
     emit_sum = max(emit_sum - defocused_emit, vec3f(0.0));
   }
-  let cov = clamp(hits * inv_n, 0.0, 1.0);
-  if (P.cam_pos.w > 0. && has_film) {
-    let blur = select(smoothstep(0.35, 1.6, lens_blur),
-                      smoothstep(2., 6., lens_blur), P.backdrop.w > 0.);
-    ebuf[w*h+idx] = vec4f(ebuf[w*h+idx].xy, blur, cov);
+  // Where the film holds the floor too, its light is measured against the rays
+  // that drew it. Only in what the lens blurs, and later passes even out, do
+  // more rays tell the two apart any better.
+  var cov = clamp(hits * inv_n, 0.0, 1.0);
+  // Out of focus an outline is as wide as the blur, and too few rays leave it
+  // grainy. Ones that only ask whether something is there cost next to nothing.
+  // The whole tile takes them, or what the first ones found would decide.
+  if (atomicLoad(&wg_outline) == 7u) {
+    for (var k = taken; k < OUTLINE_COUNT; k++) {
+      let ray = guide_ray(idx, k, vec2f(gid.xy), has_film);
+      let hit = trace_primary(ray[0], ray[1]);
+      if (hit.tri >= 0 && hit.t <= floor_t(ray[0], ray[1])) { hits += 1.; }
+    }
+    cov = clamp(hits / f32(max(taken, OUTLINE_COUNT)), 0., 1.);
   }
-  bgsum[idx] = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), bgsum[idx].w);
-  gbuf[idx] = vec4f(safe_normalize(normal_sum), 0.0);
+  if (P.backdrop.w >= .5) { cov = mix(ebuf[idx].w, cov, smoothstep(1., 2., lens_blur)); }
+  if (P.cam_pos.w > 0. && has_film) {
+    let drawn = defocused_emit * inv_n * P.env_zenith.w;
+    ebuf[w*h+idx] = vec4f(drawn.xy, smoothstep(0.35, 1.6, lens_blur), drawn.z);
+  }
+  // Where the few traced rays all passed an outline by, one of these did not:
+  // without a distance split-background.wgsl would take the pixel for empty.
+  var distance_away = bgsum[idx].w;
+  if (hits > 0.0 && !(distance_away > 0.0)) { distance_away = bitcast<f32>(bitcast<u32>(nearest) & ~1u); }
+  bgsum[idx] = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), distance_away);
+  gbuf[idx] = vec4f(safe_normalize(normal_sum), lens_blur * max(1., P.iris.w));
   ebuf[idx] = vec4f(emit_sum * inv_n * P.env_zenith.w, cov);
 }

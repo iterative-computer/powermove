@@ -868,6 +868,15 @@ impl Renderer {
         self.clear_draw_reuse();
     }
 
+    /// Frames without 3D follow: they are drawn as if no Studio source were
+    /// attached, but what it holds stays for the next frame that has some,
+    /// for which the source is attached again.
+    pub fn park_studio(&mut self) {
+        if self.options3d.studio.take().is_some() {
+            self.clear_draw_reuse();
+        }
+    }
+
     pub fn studio_counters(&self) -> crate::scene3d::provider::Counters {
         self.scene3d
             .provider

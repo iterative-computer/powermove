@@ -5,7 +5,7 @@
 use super::{ScrubDrag, ScrubOp, SurfaceView};
 use crate::v4_compile::Kit;
 use gpui::{
-    Bounds, Context, IntoElement, MouseDownEvent, MouseMoveEvent, Pixels, Point, Styled, Window,
+    Bounds, Context, IntoElement, MouseDownEvent, MouseMoveEvent, Pixels, Point, SharedString, Styled, Window,
     canvas, point, px,
 };
 use pm_shell::ease;
@@ -58,6 +58,8 @@ pub(super) enum GradeDrag {
         range: [f64; 2],
         live: f64,
     },
+    /// A ramp's stop, moved along it or pulled off.
+    Stops(crate::v4_ramp::Held),
     /// A wheel's master strip: the value where the press began, how far
     /// the knob travels (points) over its range, and the value now.
     Master {
@@ -128,6 +130,7 @@ fn side(kit: &Kit, width: f32, t: &pm_design::Tokens) -> f32 {
         // v1's: the pad two controls tall, the bar one.
         Kit::Pad { .. } => 2. * m.control,
         Kit::Ramp { .. } => m.control,
+        Kit::Stops(_) => crate::v4_ramp::height(t),
         _ => width.clamp(m.grade_wheel, m.grade_wheel_max),
     }
 }
@@ -142,6 +145,7 @@ impl SurfaceView {
                 | Kit::Curve { .. }
                 | Kit::Pad { .. }
                 | Kit::Ramp { .. }
+                | Kit::Stops(_)
                 | Kit::Ease {
                     thumbnail: false,
                     ..
@@ -290,6 +294,16 @@ impl SurfaceView {
                 let unit = at.map(|m| ramp_unit(m, range));
                 Box::new(move |b, window, _| {
                     grade::paint_ramp(b, start, end, unit, look, &tokens, window)
+                })
+            }
+            (Kit::Stops(ramp), drag) => {
+                let ramp = ramp.clone();
+                let held = match drag {
+                    Some(GradeDrag::Stops(held)) => Some(held.clone()),
+                    _ => None,
+                };
+                Box::new(move |b, window, _| {
+                    crate::v4_ramp::paint(b, &ramp, held.as_ref(), look, &tokens, window)
                 })
             }
             (
@@ -522,6 +536,46 @@ impl SurfaceView {
                 cx.notify();
                 return;
             }
+        }
+        // A stop: picked by the press, its colour opened by a double-click. A
+        // press beside the stops places one, which the same drag moves.
+        if let Kit::Stops(ramp) = &kit {
+            let Some((held, new)) = crate::v4_ramp::Held::press(ramp, bounds, event.position, &t)
+            else {
+                return;
+            };
+            self.control_sample(id, "input", json!(held.index), cx);
+            if event.click_count == 2 && !new {
+                self.scrub = None;
+                let part = SharedString::from(format!("{binding}#stop:{}:color", held.index));
+                let color = held.live[held.index].color.map(|v| v as f32);
+                self.open_colour_of(id, Some((part, crate::colour_model::Color(color))), window, cx);
+                return;
+            }
+            if new {
+                let name = self.undo_name(id);
+                self.scrub_ops.push_back(ScrubOp::Begin(name));
+                self.scrub_ops.push_back(ScrubOp::Value(binding.clone(), json!(held.live)));
+            }
+            self.scrub = Some(ScrubDrag {
+                bar: None,
+                local_commit: None,
+                id,
+                semantic: self.prepared.node(id).and_then(|n| n.semantic.clone()),
+                start: event.position,
+                number: Default::default(),
+                motion: pm_surface::kit::NumericMotion::new(0., 0.),
+                infinite: crate::infinite_drag::InfiniteDrag::new(),
+                binding: Some(binding),
+                active: new,
+                grade: Some(GradeDrag::Stops(held)),
+                grade_original: Some(original_kit),
+            });
+            if new {
+                self.scrub_pump(cx);
+            }
+            cx.notify();
+            return;
         }
         if event.click_count == 2 {
             let neutral = match &kit {
@@ -834,6 +888,19 @@ impl SurfaceView {
                 };
                 *live = ramp_value(unit_in(bounds, event.position).0, *range);
                 json!(live)
+            }
+            Some(GradeDrag::Stops(held)) => {
+                let Some(bounds) = self.grade_drawn.borrow().get(&drag.id).copied() else {
+                    return;
+                };
+                held.drag(
+                    bounds,
+                    event.position,
+                    event.modifiers.shift,
+                    event.modifiers.alt,
+                    &self.table.tokens,
+                );
+                json!(held.live)
             }
             Some(GradeDrag::Master {
                 from,

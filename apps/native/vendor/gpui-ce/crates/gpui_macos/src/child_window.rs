@@ -340,8 +340,10 @@ pub fn follows_policy(window: &NSWindow) -> bool {
 /// `cancel` is dropped unused. In a development lane launch
 /// ([`hold_sheets_while_inactive`]) a sheet asked for while the app is
 /// inactive waits, attached to nothing and with no window moved, and begins
-/// when the app becomes active (or its minimised window comes back); if it
-/// never begins (forgotten by its owner, its window closed) `cancel` runs,
+/// when the app becomes active (or its minimised window comes back). On a
+/// window held behind the first run (`hold_windows`) it waits the same way
+/// until that window is shown: AppKit would slide the window on screen for
+/// it. If it never begins (forgotten by its owner, its window closed) `cancel` runs,
 /// so whatever waits on its answer hears that it was cancelled. Returns
 /// whether it began now.
 pub fn sheet(
@@ -356,9 +358,17 @@ pub fn sheet(
         held::push(parent, sheet, Box::new(begin), Box::new(cancel));
         return false;
     }
+    if crate::held_place(parent).is_some() {
+        behind::push(parent, sheet, Box::new(begin), Box::new(cancel));
+        return false;
+    }
     let _ = (parent, sheet, cancel);
     begin();
     true
+}
+/// The held windows have been shown: the sheets that waited for them begin.
+pub(crate) fn begin_waiting_sheets() {
+    behind::begin();
 }
 
 /// Development lane launches only: from now on, a sheet asked for while the
@@ -385,8 +395,12 @@ pub fn would_hold() -> bool {
 }
 
 /// Whether a sheet waits to go on `parent` (a view that shows one sheet at a
-/// time asks this as well as `attachedSheet`). Always false in a normal launch.
+/// time asks this as well as `attachedSheet`). In a normal launch only a window held
+/// behind the first run has one.
 pub fn sheet_pending(parent: &NSWindow) -> bool {
+    if behind::pending_on(parent) {
+        return true;
+    }
     #[cfg(debug_assertions)]
     {
         held::pending_on(parent)
@@ -399,8 +413,9 @@ pub fn sheet_pending(parent: &NSWindow) -> bool {
 }
 
 /// The owner closed or dismissed a sheet before it began: its waiting entry
-/// goes and its `cancel` runs. Nothing in a normal launch.
+/// goes and its `cancel` runs.
 pub fn forget_sheet(sheet: &NSWindow) {
+    behind::forget(|w| w.sheet_is(sheet));
     #[cfg(debug_assertions)]
     held::forget(|h| h.sheet_is(sheet));
     #[cfg(not(debug_assertions))]
@@ -409,6 +424,7 @@ pub fn forget_sheet(sheet: &NSWindow) {
 
 /// A window is going away: every sheet waiting to go on it is cancelled.
 pub fn forget_sheets_on(parent: &NSWindow) {
+    behind::forget(|w| w.parent_is(parent));
     #[cfg(debug_assertions)]
     held::forget(|h| h.parent_is(parent));
     #[cfg(not(debug_assertions))]
@@ -420,6 +436,64 @@ pub fn forget_sheets_on(parent: &NSWindow) {
 #[cfg(debug_assertions)]
 pub fn restore_observed() -> bool {
     held::RESTORE.with(|o| o.borrow().is_some())
+}
+
+/// The sheets asked for on windows held behind the first run.
+mod behind {
+    use super::*;
+
+    thread_local! {
+        static WAITING: RefCell<Vec<Waiting>> = const { RefCell::new(Vec::new()) };
+    }
+    pub(super) struct Waiting {
+        parent: Weak<NSWindow>,
+        sheet: Weak<NSWindow>,
+        begin: Box<dyn FnOnce()>,
+        cancel: Box<dyn FnOnce()>,
+    }
+    impl Waiting {
+        pub(super) fn sheet_is(&self, w: &NSWindow) -> bool {
+            self.sheet.load().is_none_or(|s| std::ptr::eq(&*s, w))
+        }
+        pub(super) fn parent_is(&self, w: &NSWindow) -> bool {
+            self.parent.load().is_none_or(|p| std::ptr::eq(&*p, w))
+        }
+    }
+    pub(super) fn push(
+        parent: &NSWindow,
+        sheet: &NSWindow,
+        begin: Box<dyn FnOnce()>,
+        cancel: Box<dyn FnOnce()>,
+    ) {
+        let waiting = Waiting {
+            parent: Weak::from(parent),
+            sheet: Weak::from(sheet),
+            begin,
+            cancel,
+        };
+        WAITING.with(|w| w.borrow_mut().push(waiting));
+    }
+    pub(super) fn pending_on(parent: &NSWindow) -> bool {
+        WAITING.with(|w| w.borrow().iter().any(|w| w.parent_is(parent)))
+    }
+    /// The matching ones never begin: each owner hears it was cancelled,
+    /// once the list is free (it may close another).
+    pub(super) fn forget(matches: impl Fn(&Waiting) -> bool) {
+        let gone: Vec<Waiting> =
+            WAITING.with(|w| w.borrow_mut().extract_if(.., |w| matches(w)).collect());
+        for waiting in gone {
+            (waiting.cancel)();
+        }
+    }
+    pub(super) fn begin() {
+        for waiting in WAITING.with(|w| std::mem::take(&mut *w.borrow_mut())) {
+            if waiting.parent.load().is_some() && waiting.sheet.load().is_some() {
+                (waiting.begin)();
+            } else {
+                (waiting.cancel)();
+            }
+        }
+    }
 }
 
 /// The development lane's waiting sheets.

@@ -835,8 +835,8 @@ fn native_hdri_light_is_even_and_unbiased() {
     let noise = (spread / 256.).sqrt() / mean;
     eprintln!("native {mean} reference {expected} noise {noise}");
     assert!((mean / expected - 1.).abs() < 0.03, "native {mean}, reference {expected}");
-    // Independent picks of the same eight directions scatter by 0.37.
-    assert!(noise < 0.3, "noise {noise} of the mean");
+    // Eight tries a sample, spread evenly. Independent picks scatter by 0.37.
+    assert!(noise < 0.1, "noise {noise} of the mean");
 }
 
 /// Exports a 64-pixel frame sixteen times and holds each patch (name, columns,
@@ -1031,11 +1031,13 @@ fn exports_keep_faint_reflections_in_a_glaze() {
         };
         let Some(long) = frames(false, 128, 0..1) else { return };
         let mut error = |export| {
-            let f = frames(export, 1, 1..9).unwrap();
+            // The least rays an export gets. Eight frames can differ from the
+            // next eight by more than this gains.
+            let f = frames(export, 2, 1..49).unwrap();
             f.iter().map(|f| {
                 (50..130).flat_map(|y| (120..200).map(move |x| (y * 320 + x) * 4 + 1))
                     .map(|i| f64::from(f[i].abs_diff(long[0][i]))).sum::<f64>() / 6400.
-            }).sum::<f64>() / 8.
+            }).sum::<f64>() / 48.
         };
         let (light, export) = (error(false), error(true));
         eprintln!("lens {lens}: error {light}, exported {export}");

@@ -55,7 +55,9 @@ pub fn agent_options(asked: &serde_json::Map<String, Value>) -> Result<Options, 
     }
     options(&sheet)
 }
-/// "3D Final, about 6 min" for an export of `frames` at `width`×`height`.
+/// How the summary introduces the time 3D takes.
+pub const ESTIMATE: &str = "3D render: ";
+/// "3D render: about 6 min" for an export of `frames` at `width`×`height`.
 pub fn studio_estimate(
     comp: &pm_model::Node,
     options: &Options,
@@ -94,31 +96,36 @@ pub fn studio_estimate(
         summary["studioQuality"] = crate::data::wire(&quality.to_value());
     }
     let comp = summary;
-    let choice = options.opaque.get("studioQuality").and_then(Value::as_str);
-    let (policy, label) = pm_panel_studio3d::properties::export_quality(&comp, choice)?;
+    let mut policy = pm_panel_studio3d::properties::export_quality(&comp)?;
+    if high(options) {
+        policy = pm_scene3d::quality::high();
+    }
     let scale=if options.opaque.get("studioReducedSize").and_then(Value::as_bool)==Some(true){0.75}else{1.};
     let per = pm_panel_studio3d::properties::estimate_seconds_per_frame(&policy, width*scale, height*scale);
     Some(format!(
-        "3D {label}, {}",
+        "{ESTIMATE}{}",
         pm_panel_studio3d::properties::about(per * frames as f64)
     ))
 }
+/// Whether these options ask for High 3D quality.
+pub(crate) fn high(options: &pm_promedia::export_panel::Options) -> bool {
+    options.opaque.get("studioRender").and_then(Value::as_str) == Some("high")
+}
 /// The measured Studio estimate (the viewer's `studioExportEstimate`) for
-/// this export, in the sheet's words: "3D Final, about 2–3 min" when it's
-/// ready for this size and length, "3D Final, measuring…" while it runs.
+/// this export, in the sheet's words: "3D render: about 2–3 min" when it's
+/// ready for this size and length, "3D render: measuring…" while it runs.
 /// `None` when there's nothing measured for this export (the sheet keeps the
 /// rough figure).
 pub fn measured_estimate_scaled(
     state: &Value,
-    preset: &str,
-    label: &str,
     width: u32,
     height: u32,
     frames: u64,
     render_scale:f64,
+    high: bool,
 ) -> Option<String> {
     match state["status"].as_str()? {
-        "queued" | "measuring" => Some(format!("3D {label}, measuring…")),
+        "queued" | "measuring" => Some(format!("{ESTIMATE}measuring…")),
         "ready" => {
             let e = &state["estimate"];
             // A measurement of another size or length: this one is coming.
@@ -126,19 +133,21 @@ pub fn measured_estimate_scaled(
                 || e["height"].as_u64() != Some(height as u64)
                 || e["frames"].as_u64() != Some(frames)
                 || (e["renderScale"].as_f64().unwrap_or(1.)-render_scale).abs()>1e-6
+                || e["high"].as_bool().unwrap_or(false) != high
             {
-                return Some(format!("3D {label}, measuring…"));
+                return Some(format!("{ESTIMATE}measuring…"));
             }
-            let row = e["presets"].as_array()?.iter().find(|r| r["preset"] == preset)?;
+            let row = &e["render"];
             let lo = row["totalMs"]["min"].as_f64()? / 1000.;
             let hi = row["totalMs"]["max"].as_f64()? / 1000.;
             let about = |s: f64| pm_panel_studio3d::properties::about(s);
             // A number keeps its unit on one line (no-break space).
             let keep = |t: String| t.replace(' ', "\u{a0}");
-            Some(if (hi - lo) / hi.max(1.) < 0.25 {
+            // Ends that round to the same words are one figure, not "2–2 min".
+            Some(if (hi - lo) / hi.max(1.) < 0.25 || about(lo) == about(hi) {
                 let a = about((lo + hi) / 2.);
                 let rest = a.trim_start_matches("about ");
-                format!("3D {label}, about {}", keep(rest.to_owned()))
+                format!("{ESTIMATE}about {}", keep(rest.to_owned()))
             } else {
                 // A range already says "about": "11–63 min", "38 min–3.2 h".
                 let (a, b) = (about(lo), about(hi));
@@ -146,9 +155,9 @@ pub fn measured_estimate_scaled(
                 let unit = |t: &str| t.rsplit(' ').next().unwrap_or("").to_owned();
                 let n = |t: &str| t.split(' ').next().unwrap_or("").to_owned();
                 if unit(a) == unit(b) {
-                    format!("3D {label}, {}–{}", n(a), keep(b.to_owned()))
+                    format!("{ESTIMATE}{}–{}", n(a), keep(b.to_owned()))
                 } else {
-                    format!("3D {label}, {}–{}", keep(a.to_owned()), keep(b.to_owned()))
+                    format!("{ESTIMATE}{}–{}", keep(a.to_owned()), keep(b.to_owned()))
                 }
             })
         }
@@ -1303,11 +1312,11 @@ mod estimate_tests {
     fn the_3d_estimate_says_what_the_whole_composition_said() {
         let options: pm_promedia::export_panel::Options = serde_json::from_value(json!({"format":"mp4","scale":1,"width":640,"height":360,"fps":30,"range":"all","quality":"high","mblur":false,"audio":true,"alpha":false,"captionsBurn":false,"captionsSidecar":"none"})).unwrap();
         let whole = |comp: &serde_json::Value| {
-            let (policy, label) = pm_panel_studio3d::properties::export_quality(comp, None)?;
+            let policy = pm_panel_studio3d::properties::export_quality(comp)?;
             let per =
                 pm_panel_studio3d::properties::estimate_seconds_per_frame(&policy, 640., 360.);
             Some(format!(
-                "3D {label}, {}",
+                "3D render: {}",
                 pm_panel_studio3d::properties::about(per * 90.)
             ))
         };
@@ -1320,7 +1329,11 @@ mod estimate_tests {
             let quality = comp.get("studioQuality").cloned();
             let mut expected = comp.clone();
             if let Some(name) = quality.as_ref().and_then(|q| q.as_str()) {
-                expected["studioQuality"] = pm_scene3d::quality::preset(name).unwrap();
+                expected["studioQuality"] = {
+                    let mut old = pm_scene3d::quality::standard();
+                    old["preset"] = json!(name);
+                    old
+                };
             }
             let mut stored = comp.clone();
             if let Some(q) = &quality {
@@ -1341,20 +1354,21 @@ mod estimate_tests {
     }
     fn ready(min: f64, max: f64) -> serde_json::Value {
         json!({"status":"ready","estimate":{"width":1920,"height":1080,"frames":120,
-            "presets":[{"preset":"final","totalMs":{"min":min,"max":max}}]}})
+            "render":{"totalMs":{"min":min,"max":max}}}})
     }
     #[test]
     fn the_sheet_says_measuring_then_the_measured_range() {
         let say = |s: &serde_json::Value, w| {
-            measured_estimate_scaled(s, "final", "Final", w, 1080, 120, 1.)
+            measured_estimate_scaled(s, w, 1080, 120, 1., false)
         };
-        assert_eq!(say(&json!({"status":"queued"}), 1920).unwrap(), "3D Final, measuring…");
-        assert_eq!(say(&json!({"status":"measuring","completed":3,"total":8}), 1920).unwrap(), "3D Final, measuring…");
-        assert_eq!(say(&ready(660_000., 3_780_000.), 1920).unwrap(), "3D Final, 11–63\u{a0}min");
-        assert_eq!(say(&ready(2_280_000., 11_520_000.), 1920).unwrap(), "3D Final, 38\u{a0}min–3.2\u{a0}h");
-        assert_eq!(say(&ready(400_000., 440_000.), 1920).unwrap(), "3D Final, about 7\u{a0}min");
+        assert_eq!(say(&json!({"status":"queued"}), 1920).unwrap(), "3D render: measuring…");
+        assert_eq!(say(&json!({"status":"measuring","completed":3,"total":8}), 1920).unwrap(), "3D render: measuring…");
+        assert_eq!(say(&ready(660_000., 3_780_000.), 1920).unwrap(), "3D render: 11–63\u{a0}min");
+        assert_eq!(say(&ready(2_280_000., 11_520_000.), 1920).unwrap(), "3D render: 38\u{a0}min–3.2\u{a0}h");
+        assert_eq!(say(&ready(400_000., 440_000.), 1920).unwrap(), "3D render: about 7\u{a0}min");
+        assert_eq!(say(&ready(95_000., 140_000.), 1920).unwrap(), "3D render: about 2\u{a0}min");
         // Another size's measurement: the new one is on its way.
-        assert_eq!(say(&ready(660_000., 3_780_000.), 960).unwrap(), "3D Final, measuring…");
+        assert_eq!(say(&ready(660_000., 3_780_000.), 960).unwrap(), "3D render: measuring…");
         // Nothing measured, or a failure: the static guess stays.
         assert_eq!(say(&json!({"status":"idle"}), 1920), None);
         assert_eq!(say(&json!({"status":"failed","message":"x"}), 1920), None);
@@ -1366,12 +1380,18 @@ mod scale_estimate_tests {
     #[test]
     fn changing_scale_invalidates_the_previous_estimate() {
         let mut state=serde_json::json!({"status":"ready","estimate":{"width":1920,"height":1080,"frames":30,
-            "renderScale":0.75,"presets":[{"preset":"final","totalMs":{"min":30000,"max":32000}}]}});
-        let say=|s:&serde_json::Value,scale|super::measured_estimate_scaled(s,"final","Final",1920,1080,30,scale).unwrap();
+            "renderScale":0.75,"render":{"totalMs":{"min":30000,"max":32000}}}});
+        let say=|s:&serde_json::Value,scale|super::measured_estimate_scaled(s,1920,1080,30,scale,false).unwrap();
         assert!(say(&state,0.75).contains("about"));
         assert!(say(&state,1.).contains("measuring"));
         state["estimate"].as_object_mut().unwrap().remove("renderScale");
         assert!(say(&state,1.).contains("about"));
         assert!(say(&state,0.75).contains("measuring"));
+        // So does choosing High.
+        let high=|s:&serde_json::Value|super::measured_estimate_scaled(s,1920,1080,30,1.,true).unwrap();
+        assert!(high(&state).contains("measuring"));
+        state["estimate"]["high"]=true.into();
+        assert!(high(&state).contains("about"));
+        assert!(say(&state,1.).contains("measuring"));
     }
 }

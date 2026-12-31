@@ -71,80 +71,6 @@ pub(crate) fn open(
     })
     .unwrap()
 }
-/// Onboarding's agent step on Free with Aero's plan card, drawn offscreen
-/// in light and dark (`--stage-capture <folder> offer`): what the step shows
-/// a signed-in person on Free, with the plan the backend offers.
-pub fn offer_stills(out: std::path::PathBuf) -> anyhow::Result<()> {
-    use crate::first_run::{AeroPlan, Choices, step_frame};
-    use pm_services::surface_backing::onboarding::Step as Onboard;
-    std::fs::create_dir_all(&out)?;
-    let base = Choices {
-        aero: AeroPlan::from_fact(&serde_json::json!({"state":"ready","subscribed":false,
-            "plans":[{"id":"aerolite","name":"Aerolite","priceCents":999,"credits":1000}]})),
-        ..Choices::default()
-    };
-    // Aero chosen (the card), then each other row position chosen, then the
-    // pointer over an unchosen row (window points of the middle row).
-    let chosen = |agent: &str| Choices {
-        agent: agent.into(),
-        agent_picked: agent != "aero",
-        aero: base.aero.clone(),
-        ..Choices::default()
-    };
-    let shots: [(&str, &str, Option<(f32, f32)>); 4] = [
-        ("onboarding-offer", "aero", None),
-        ("onboarding-rows-middle", "claude", None),
-        ("onboarding-rows-last", "chatgpt", None),
-        ("onboarding-rows-hover", "aero", Some((280., 330.))),
-    ];
-    for (name, agent, pointer) in shots {
-        let frame = step_frame(
-            Onboard::Agent,
-            &chosen(agent),
-            &Default::default(),
-            Some("ana@example.com"),
-            None,
-        );
-        for scheme in [Scheme::Light, Scheme::Dark] {
-            let tokens = Tokens::new(scheme, Accessibility::default());
-            let mut cx = headless();
-            let frame = frame.clone();
-            let window = cx
-                .open_window(size(px(560.), px(900.)), move |_, cx| {
-                    cx.new(|cx| WelcomeView::new(tokens, frame, Rc::new(|_, _| {}), cx))
-                })
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            for pass in 0..3 {
-                cx.update_window(window.into(), |_, w, cx| {
-                    if let (1, Some((x, y))) = (pass, pointer) {
-                        w.dispatch_event(
-                            PlatformInput::MouseMove(MouseMoveEvent {
-                                position: point(px(x), px(y)),
-                                pressed_button: None,
-                                modifiers: Modifiers::default(),
-                            }),
-                            cx,
-                        );
-                    }
-                    w.refresh();
-                    w.draw(cx).clear(cx);
-                })
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-                cx.run_until_parked();
-            }
-            let image = cx
-                .capture_screenshot(window.into())
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let look = if scheme == Scheme::Dark {
-                "dark"
-            } else {
-                "light"
-            };
-            image.save(out.join(format!("{name}-{look}.png")))?;
-        }
-    }
-    Ok(())
-}
 pub(crate) fn frame_at(
     cx: &mut HeadlessAppContext,
     window: WindowHandle<Stage>,
@@ -414,6 +340,95 @@ fn thread_cpu() -> f64 {
     ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
 }
 
+/// Onboarding's pages in order, each with how long it plays before its still:
+/// the intro (three moments of one frame), the prompt box and its menu, a
+/// request on its way to dots, and setup with the editor being built.
+pub(crate) fn pages() -> Vec<(&'static str, u64, Option<Frame>)> {
+    use crate::{
+        first_run::{AeroPlan, Choices, step_frame},
+        first_run_request::{Ask, Standing},
+    };
+    use pm_services::surface_backing::onboarding::Step;
+    use pm_shell::welcome::Build;
+    let signed: std::collections::BTreeMap<String, String> =
+        [("claude".to_owned(), "Connected".to_owned())].into();
+    let none = Default::default();
+    let away: std::collections::BTreeMap<String, String> =
+        ["claude", "chatgpt"].map(|p| (p.to_owned(), crate::first_run::REOPEN.to_owned())).into();
+    let offer = AeroPlan::from_fact(&serde_json::json!({"state":"ready","subscribed":false,
+        "plans":[{"id":"aerolite","name":"Aerolite","priceCents":999,"credits":1000}]}));
+    let on = AeroPlan::On("Aerolite".into());
+    let model = |id: &str, label: &str, default| pm_agents::account::Model {
+        id: id.into(),
+        label: label.into(),
+        efforts: ["low", "medium", "high", "xhigh", "max"].map(str::to_owned).to_vec(),
+        default,
+        aliases: vec![],
+        default_effort: None,
+    };
+    let models = std::collections::BTreeMap::from([(
+        "claude".to_owned(),
+        vec![
+            model("opus", "Opus 5.6", true),
+            model("fable", "Fable 5.2", false),
+            model("sonnet", "Sonnet 5.6", false),
+            model("haiku", "Haiku 5.5", false),
+        ],
+    )]);
+    let step = |step, ask: &Ask, accounts, choices: &Choices| {
+        let standing = Standing {
+            accounts,
+            models: &models,
+            powermove: matches!(step, Step::Transcription).then_some("Ana"),
+            aero: &choices.aero,
+        };
+        Some(step_frame(step, choices, ask, &standing, None))
+    };
+    let choices = Choices::default();
+    let cloud = |aero: &AeroPlan| Choices {
+        aero: aero.clone(),
+        speech_source: Some("cloud".into()),
+        ..Choices::default()
+    };
+    let mut asked = Ask { menu: 1, waiting: true, ..Ask::default() };
+    asked.write("Make it light, with a bigger timeline");
+    let mut typed = Ask::default();
+    typed.write("Make it light, with a bigger timeline");
+    let mut picking = Ask { menu: 2, ..Ask::default() };
+    picking.write("Make it light, with a bigger timeline");
+    let mut building = Ask::default();
+    building.write("Make it light, with a bigger timeline");
+    let _ = building.send("claude", Default::default(), false);
+    let ready = |viewing| {
+        let mut ask = Ask { build: Build::Ready, sent: 1, menu: 2, viewing, ..Ask::default() };
+        ask.live = pm_shell::welcome_view::editor_picture()
+            .map(|image| pm_shell::welcome::LiveImage(image, 2.));
+        ask
+    };
+    let buying = Ask { buying: true, sent: 1, build: Build::Working, ..Ask::default() };
+    vec![
+        ("01-this-is-powermove", 1700, None),
+        ("02-prompt-alone", 2900, None),
+        ("03-make-the-interface", 3200, None),
+        ("04-connect-a-subscription", 700, step(Step::Welcome, &asked, &none, &choices)),
+        ("04-finish-in-browser", 700, step(Step::Welcome, &asked, &away, &choices)),
+        ("05-connected", 900, step(Step::Welcome, &typed, &signed, &choices)),
+        ("05-models", 700, step(Step::Welcome, &picking, &signed, &choices)),
+        ("06-words-lift", 400, step(Step::Building, &building, &signed, &choices)),
+        ("07-words-to-dots", 700, step(Step::Building, &building, &signed, &choices)),
+        ("08-building", 4300, step(Step::Building, &building, &signed, &choices)),
+        ("09-account", 1500, step(Step::Account, &building, &signed, &choices)),
+        ("10-speech-local", 1500, step(Step::Transcription, &building, &signed, &choices)),
+        ("11-speech-cloud", 1000, step(Step::Transcription, &building, &signed, &cloud(&offer))),
+        ("12-speech-buying", 800, step(Step::Transcription, &buying, &signed, &cloud(&offer))),
+        ("13-speech-subscribed", 800, step(Step::Transcription, &building, &signed, &cloud(&on))),
+        ("14-editor-ready", 1200, step(Step::Transcription, &ready(false), &signed, &choices)),
+        ("15-yours", 3000, step(Step::Transcription, &ready(true), &signed, &choices)),
+        ("16-done-building", 2500, step(Step::Workspace, &building, &signed, &choices)),
+        ("17-done", 2800, step(Step::Workspace, &ready(false), &signed, &choices)),
+    ]
+}
+
 /// The Welcome in its real window (`--stage-capture <folder> window`): the
 /// window the first run shows once the wave has drawn it, with its AppKit
 /// title bar and controls, at the Welcome and at each step. The window
@@ -422,8 +437,6 @@ fn thread_cpu() -> f64 {
 /// AppKit draws the window of an app that is not active in its inactive
 /// look (grey window buttons).
 pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> anyhow::Result<()> {
-    use crate::first_run::{step_frame, welcome_frame};
-    use pm_services::surface_backing::onboarding::Step;
     use pm_shell::stage::native_window;
     std::fs::create_dir_all(&out)?;
     gpui_macos::allow_offscreen_windows();
@@ -453,11 +466,17 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
             })
         }
         let first = tokens.clone();
+        let shown = Rc::new(std::cell::RefCell::new(None::<Entity<WelcomeView>>));
+        let made = shown.clone();
         let window = native_window::open(
             stage.clone(),
             None,
             bounds,
-            move |_, cx| card(welcome_frame(), first, cx),
+            move |_, cx| {
+                let first = card(welcome_frame(), first, cx);
+                *made.borrow_mut() = Some(first.clone());
+                first
+            },
             Rc::new(|_, _| true),
             cx,
         )
@@ -470,6 +489,8 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
         }
         native_window::show(window.into(), cx);
         let _ = window.update(cx, |_, w, _| {
+            // As with VoiceOver on, so an id given twice shows up here.
+            w.set_a11y_forced(true);
             if let Some(ns) = pm_shell::appkit::ns_window(w) {
                 use objc2_app_kit::NSWindowButton;
                 let enabled = |b| ns.standardWindowButton(b).is_some_and(|b| b.isEnabled());
@@ -483,51 +504,19 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
                 );
             }
         });
-        // (still, step, the timeline chosen, the Powermove account signed in)
-        let shots = [
-            ("1-welcome", None, "layers", None),
-            ("3-agent", Some(Step::Agent), "layers", None),
-            ("3d-agent-downloading", Some(Step::Agent), "layers", None),
-            ("3e-agent-installing", Some(Step::Agent), "layers", None),
-            ("3f-agent-in-browser", Some(Step::Agent), "layers", None),
-            ("3b-agent-signed-in", Some(Step::Agent), "layers", Some("ana@example.com")),
-            ("4-speech-model", Some(Step::Transcription), "layers", None),
-            ("5-all-set", Some(Step::Workspace), "layers", None),
-            ("6-opening", Some(Step::Starting), "layers", None),
-        ];
         cx.spawn(async move |cx| {
-            for (name, step, timeline, powermove) in shots {
-                if let Some(step) = step {
-                    let tokens = tokens.clone();
+            for (name, wait, frame) in pages() {
+                if let Some(frame) = frame {
+                    let shown = shown.clone();
                     let _ = cx.update(|cx| {
-                        let next = card(
-                            step_frame(
-                                step,
-                                &crate::first_run::Choices {
-                                    timeline: timeline.into(),
-                                    ..Default::default()
-                                },
-                                // A runtime's first download, under way.
-                                &match name {
-                                    "3d-agent-downloading" => [("claude".to_owned(), "7%".to_owned())].into(),
-                                    "3e-agent-installing" => [("claude".to_owned(), "Installing…".to_owned())].into(),
-                                    "3f-agent-in-browser" => [("claude".to_owned(), crate::first_run::IN_BROWSER.to_owned())].into(),
-                                    _ => Default::default(),
-                                },
-                                powermove,
-                                None,
-                            ),
-                            tokens,
-                            cx,
-                        );
-                        stage.update(cx, |s, cx| s.set_card(next.clone(), cx));
-                        let _ = window
-                            .update(cx, |_, w, cx| next.update(cx, |c, cx| c.hold_focus(w, cx)));
+                        if let Some(card) = shown.borrow().clone() {
+                            card.update(cx, |c, cx| c.set_frame(frame, cx));
+                        }
                     });
                 }
-                // The step's change and its controls settle.
+                // The page plays as far as its still.
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(1500))
+                    .timer(std::time::Duration::from_millis(wait))
                     .await;
                 let _ = cx.update(|cx| {
                     let _ = window.update(cx, |_, w, _| {

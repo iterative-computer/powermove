@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 pm-model = { path = "../pm-model" }
 pm-time = { path = "../pm-time" }
+# Gradient stops: what a keyed ramp is between its keys.
+pm-fx-defs = { path = "../pm-fx-defs" }
 # Deterministic work counters (no dependencies; builds for wasm32).
 pm-perf = { path = "../pm-perf" }
 # Level 1 text layout (units for text animators, text bounds) without the

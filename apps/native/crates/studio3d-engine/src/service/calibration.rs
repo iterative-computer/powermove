@@ -1,4 +1,5 @@
-//! Worker-only, interruptible calibration using the actual export sampling rule.
+//! Worker-only calibration. It times small frames made just as an export makes
+//! them, or, where exports sample progressively, passes of that.
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,6 +30,29 @@ pub struct Measurement {
     pub beauty_layers: f64,
 }
 impl StudioService {
+    /// Milliseconds one export frame takes to prepare and to render. `None` where
+    /// exports sample progressively: see [`Self::begin_calibration`].
+    pub fn time_export_frame(
+        &mut self,
+        source: &dyn SceneSource,
+        request: SceneRequest,
+        samples: u32,
+    ) -> Result<Option<[f64; 2]>, String> {
+        if !cfg!(feature = "oidn") {
+            return Ok(None);
+        }
+        self.held_frame = None;
+        self.centred = source.is_video_sequence();
+        let start = std::time::Instant::now();
+        let tier = Tier::Final { samples, salt: 0, denoise: Denoise::Oidn };
+        let timings = self.render(source, request, tier)?.timings;
+        if !matches!(timings.export_path, Some(Path::Native | Path::Temporal)) {
+            return Ok(None);
+        }
+        let _ = self.device().unwrap().poll(wgpu::PollType::wait_indefinitely());
+        let total = start.elapsed().as_secs_f64() * 1000.;
+        Ok(Some([timings.prepare_ms, (total - timings.prepare_ms).max(0.)]))
+    }
     pub fn begin_calibration(
         &mut self,
         source: &dyn SceneSource,
@@ -436,9 +460,8 @@ mod tests {
                 max_bounces: 4,
                 caustics: false,
                 denoise: false,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
     }

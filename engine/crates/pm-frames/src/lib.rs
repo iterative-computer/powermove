@@ -292,7 +292,7 @@ fn give_3d(
         pm_studio_scene::fits(renderer, &job.document, side(size.width), side(size.height))
             .map_err(Stop::NoRoom)?;
     }
-    pm_studio_scene::attach_with_export_options(
+    pm_studio_scene::attach_frames(
         renderer,
         job.document.clone(),
         &job.media,
@@ -301,6 +301,7 @@ fn give_3d(
         solid.scale,
         Some(fonts),
         pm_studio_scene::is_sequence(&job.settings),
+        pm_studio_scene::frames(&job.settings),
     )
     .map_err(|why| Stop::Failed(format!("3D: {why}")))
 }

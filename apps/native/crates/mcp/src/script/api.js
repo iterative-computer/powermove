@@ -10710,6 +10710,10 @@
         name: {
           set: async (name) => control("chrome.name.set", { name }),
         },
+        tweaks: {
+          list: async () => control("interfaceMod.tweaks.list", {}),
+          mount: async (name, target, spec) => control("interfaceMod.tweaks.mount", { name, target, spec }),
+        },
         interfaces: {
           list: async () => control("interfaceMod.list", {}),
           use: async (name, options) => control("interfaceMod.use", { ...options, name: name ?? null }),

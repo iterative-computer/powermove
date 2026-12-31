@@ -657,7 +657,7 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
   // Denoise premultiplied foreground over black on transparent layers.
   // A hidden studio backdrop would otherwise leak into every partial pixel.
   let backdrop_lin = decode_srgb(F.backdrop.xyz);
-  let visible_sky = map_count() > 0u && world_row(1u).z > 0.5;
+  let visible_sky = sky_on_film();
   var normal = vec3f(0.0, 1.0, 0.0);
   var diffuse = select(backdrop_lin, vec3f(0.82), visible_sky);
   var specular = vec3f(0.04);

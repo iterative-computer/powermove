@@ -90,7 +90,8 @@ fn every_native_segmented_control_is_the_glass_one() {
     // button and the first-launch choice cards are other controls.
     for file in &sources {
         let name = file.file_name().unwrap().to_string_lossy().to_string();
-        if matches!(name.as_str(), "kit.rs" | "welcome_view.rs") || name.contains("test") {
+        let welcome = file.components().any(|c| matches!(c.as_os_str().to_str(), Some("welcome_view" | "welcome_view.rs")));
+        if name == "kit.rs" || welcome || name.contains("test") {
             continue;
         }
         let text = std::fs::read_to_string(file).unwrap();

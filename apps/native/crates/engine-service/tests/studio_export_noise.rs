@@ -7,6 +7,7 @@
 //! [PM_NOISE_W=960 PM_NOISE_H=540] [PM_NOISE_PNG=1: lossless frames]
 //! [PM_NOISE_TRIM=1: leave out layers that are not on during the range, e.g.
 //! those whose extension effects this harness has no definitions for]
+//! [PM_NOISE_BLUR=1: every 3D layer has motion blur]
 
 use pm_export::render::{
     ExportJob, MediaPaths, Unrestricted, plan_export_for, run_export_into, sink_for,
@@ -61,7 +62,8 @@ fn export(project_path: &Path, output: &Path, fonts: RenderFonts) {
     let project = open_project(project_path, Default::default()).unwrap();
     let comp = var("PM_NOISE_COMP").unwrap_or_else(|| project.open_comp.clone().unwrap());
     let mut document = project.document;
-    if var("PM_NOISE_TRIM").is_some() {
+    let (trim, blur) = (var("PM_NOISE_TRIM").is_some(), var("PM_NOISE_BLUR").is_some());
+    if trim || blur {
         let from = first as f64 / fps as f64;
         let to = (first + frames) as f64 / fps as f64;
         let text = pm_model::json::to_canonical_string(&document.to_value().unwrap());
@@ -70,7 +72,17 @@ fn export(project_path: &Path, output: &Path, fonts: RenderFonts) {
             let start = layer["from"].as_f64().unwrap_or(0.);
             start < to && start + layer["dur"].as_f64().unwrap_or(f64::MAX) > from
         };
-        root["comps"][&comp]["layers"].as_array_mut().unwrap().retain(on);
+        let layers = root["comps"][&comp]["layers"].as_array_mut().unwrap();
+        if trim {
+            layers.retain(on);
+        }
+        if blur {
+            for layer in layers {
+                if layer.to_string().contains("\"definition\":\"powermove.3d.") {
+                    layer["mblur"] = true.into();
+                }
+            }
+        }
         document = pm_model::Document::new(Some(pm_model::json::parse(&root.to_string()).unwrap()), 1);
     }
     let doc = Arc::new(document);
@@ -118,8 +130,13 @@ fn export(project_path: &Path, output: &Path, fonts: RenderFonts) {
     fonts.sync(&mut renderer, &mut None);
     let quality = var("PM_NOISE_QUALITY")
         .map(|q| serde_json::from_str(&q).unwrap_or(serde_json::Value::String(q)));
-    studio::attach_with_export_options(
+    let schedule = pm_export::schedule::FrameSchedule::new(
+        at(first).get(), at(first + frames).get(), pm_time::Rate::new(fps, 1).unwrap(),
+    )
+    .unwrap();
+    studio::attach_frames(
         &mut renderer, doc.clone(), &media, &comp, quality, 1., Some((&fonts).into()), frames > 1,
+        (frames > 1).then_some(schedule),
     )
     .unwrap();
     let job = ExportJob {

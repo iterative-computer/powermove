@@ -22,6 +22,7 @@ pm-protocol = { path = "../../../../engine/crates/pm-protocol" }
 pm-render = { path = "../../../../engine/crates/pm-render" }
 pm-scene3d = { path = "../scene3d", optional = true }
 pm-studio3d-engine = { path = "../studio3d-engine" }
+pm-time = { path = "../../../../engine/crates/pm-time" }
 serde = { version = "1", features = ["derive"] }
 # Outlines come back to the bit.
 serde_json = { version = "1", features = ["float_roundtrip"] }

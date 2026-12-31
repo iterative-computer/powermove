@@ -58,15 +58,15 @@ impl Features {
     /// Only denoised Draft/Production are eligible. Authored Final, reference,
     /// orthographic and unfiltered exports must retain the caller's estimator.
     ///
-    /// `video`: consecutive frames that share reprojected history. A few
-    /// paths a pixel then resolve haze, subsurface and fibers as well as the
-    /// adaptive path does, many times faster.
-    pub fn choose(self, draft: bool, native: bool, temporal: bool, video: bool) -> Path {
+    /// `film`: several pictures averaged, a video's frames or a still taken a
+    /// few times. A few paths a pixel then resolve haze, subsurface and fibers
+    /// better than the adaptive path does.
+    pub fn choose(self, native: bool, temporal: bool, film: bool) -> Path {
         let scatters = self.volume || self.subsurface || self.fiber;
-        if !draft && !(video && native) && (self.dispersion || scatters) {
+        if !(film && native) && (self.dispersion || scatters) {
             return Path::Adaptive;
         }
-        if native && !draft {
+        if native {
             return Path::Native;
         }
         if temporal {
@@ -100,18 +100,14 @@ impl Features {
         }
     }
 
-    /// A native frame already takes several samples per pixel. With a
-    /// small local light rig, tracing fresh bounces is cheaper than merging
-    /// reservoirs and avoids carrying indirect-light errors across a pan.
-    /// Keep reuse for large rigs, instancing and single-sample motion.
-    pub fn cache_indirect(self, path: Path, moving: bool) -> bool {
-        let large = self.instanced || self.many_lights;
-        let reuse = match path {
-            Path::Adaptive => false,
-            Path::Native => moving && large,
-            Path::Temporal => large || self.local_lighting,
-        };
-        reuse && !self.environment
+    /// Whether rays share the light they gather with those around and before
+    /// them. Previews with their single ray need it. A native frame has more:
+    /// shared, they repeat one another's noise, in the frames beside it too,
+    /// which are joined to it later. On their own they come much closer.
+    pub fn cache_indirect(self, path: Path) -> bool {
+        path == Path::Temporal
+            && (self.instanced || self.many_lights || self.local_lighting)
+            && !self.environment
             && self.motion_safe()
             && std::env::var_os("STUDIO_NO_RESTIR_GI").is_none()
     }
@@ -130,14 +126,13 @@ impl Features {
         requested.max(n).min(ceiling)
     }
 
-    pub fn temporal_samples(self, draft: bool) -> u32 {
-        if !draft
-            && (self.detailed
-                || self.many_lights
-                || self.volume
-                || self.subsurface
-                || self.fiber
-                || self.dispersion)
+    pub fn temporal_samples(self) -> u32 {
+        if self.detailed
+            || self.many_lights
+            || self.volume
+            || self.subsurface
+            || self.fiber
+            || self.dispersion
         {
             2
         } else {
@@ -163,24 +158,20 @@ mod tests {
             local_lighting: true,
             ..lit
         };
-        assert!(!mixed.cache_indirect(Path::Native, true));
-        assert!(!mixed.cache_indirect(Path::Temporal, true));
+        assert!(!mixed.cache_indirect(Path::Temporal));
         let indoor = Features {
             local_lighting: true,
             ..simple
         };
         assert!(!indoor.temporal_motion(1920, 1080));
-        assert!(!indoor.cache_indirect(Path::Native, false));
-        assert!(!indoor.cache_indirect(Path::Native, true));
         let enabled = std::env::var_os("STUDIO_NO_RESTIR_GI").is_none();
-        assert_eq!(indoor.cache_indirect(Path::Temporal, true), enabled);
+        assert_eq!(indoor.cache_indirect(Path::Temporal), enabled);
         for large in [
             Features { many_lights: true, ..indoor },
             Features { instanced: true, ..indoor },
         ] {
-            assert_eq!(large.cache_indirect(Path::Native, true), enabled);
-            assert!(!large.cache_indirect(Path::Native, false));
-            assert!(!large.cache_indirect(Path::Adaptive, true));
+            assert_eq!(large.cache_indirect(Path::Temporal), enabled);
+            assert!(!large.cache_indirect(Path::Native) && !large.cache_indirect(Path::Adaptive));
         }
     }
     #[test]
@@ -188,14 +179,14 @@ mod tests {
         let mut s = crate::scene::preset("hero", "blue", 0.).unwrap();
         let mut p = s.prepare_for_rt();
         let choose =
-            |scene: &Scene, p: &Prepared| Features::inspect(scene, p).choose(false, true, true, false);
+            |scene: &Scene, p: &Prepared| Features::inspect(scene, p).choose(true, true, false);
         assert_eq!(choose(&s, &p), Path::Native);
         p.materials[0].spec[3] = 1.;
         p.materials[0].base[3] = 0.;
         p.materials[0].layers[2] = 0.7;
         assert_eq!(choose(&s, &p), Path::Adaptive);
-        assert_eq!(Features::inspect(&s, &p).choose(false, true, true, true), Path::Native);
-        assert_eq!(Features::inspect(&s, &p).choose(false, false, true, true), Path::Adaptive);
+        assert_eq!(Features::inspect(&s, &p).choose(true, true, true), Path::Native);
+        assert_eq!(Features::inspect(&s, &p).choose(false, true, true), Path::Adaptive);
         assert_eq!(Features::inspect(&s, &p).floor(4, 8), 8);
         p.materials[0].layers[2] = 0.;
         p.materials[0].emit[3] = 0.2;
@@ -208,7 +199,7 @@ mod tests {
         s.world.atmosphere.density = 0.1;
         assert_eq!(choose(&s, &p), Path::Adaptive);
         let video =
-            |scene: &Scene, p: &Prepared| Features::inspect(scene, p).choose(false, true, true, true);
+            |scene: &Scene, p: &Prepared| Features::inspect(scene, p).choose(true, true, true);
         assert_eq!(video(&s, &p), Path::Native);
         s.world.volumes.push(crate::environment::Volume {
             shape: crate::environment::VolumeShape::Sphere,
@@ -229,11 +220,7 @@ mod tests {
         assert_eq!(video(&s, &p), Path::Native);
         assert_eq!(choose(&s, &p), Path::Adaptive);
         assert_eq!(
-            Features::inspect(&s, &p).choose(true, false, true, false),
-            Path::Temporal
-        );
-        assert_eq!(
-            Features::default().choose(false, false, false, false),
+            Features::default().choose(false, false, false),
             Path::Adaptive
         );
     }

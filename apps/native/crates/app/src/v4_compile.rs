@@ -290,6 +290,8 @@ pub enum Kit {
         midpoint: Option<f64>,
         range: [f64; 2],
     },
+    /// A ramp of colour stops.
+    Stops(crate::v4_ramp::Ramp),
 }
 #[derive(Clone, Debug)]
 pub struct NodeView {
@@ -1285,7 +1287,9 @@ fn control_material(
         let id = header_id.unwrap_or_default();
         let media_item = id.starts_with("media:") && node.props.get("metadata")
             .and_then(|m| m.get("selectionRingOnly")) == Some(&Value::Bool(false));
-        let row = media_item || id.starts_with("media-group:") || id.starts_with("timeline:row:")
+        // The Outliner's rows are the Project list's.
+        let scene_item = component == Some(Component::TreeItem) && id.starts_with("outliner:");
+        let row = media_item || scene_item || id.starts_with("media-group:") || id.starts_with("timeline:row:")
             || id.starts_with("timeline:heading:") || id.starts_with("fxbrowser:row:")
             || (matches!(panel_name, "assets" | "project" | "effects")
                 && matches!(component, Some(Component::ListItem | Component::TreeItem)));
@@ -1304,6 +1308,8 @@ fn control_material(
                 }
                 if media_item || id.starts_with("media-group:") {
                     sheet = sheet.h(px(34.)).my(px(0.)).rounded(px(0.));
+                } else if scene_item {
+                    sheet = sheet.h(px(34.)).m(px(0.)).gap(px(0.)).rounded(px(0.));
                 } else if id.starts_with("fxbrowser:row:") {
                     // The Project list's rows: ruled across the whole panel.
                     sheet = sheet.h(px(34.)).m(px(0.)).rounded(px(0.))
@@ -1366,13 +1372,13 @@ fn control_material(
             } else {
                 sheet = sheet.bg(well_fill(t)).shadow(well_edge(t));
             }
-        } else if id == "media-footer" {
+        } else if matches!(id, "media-footer" | "outliner:footer") {
             sheet = sheet.h(px(42.)).px(px(12.));
             sheet = sheet.shadow(pm_shell::kit::row_rule(t, true));
-        } else if id == "media-search" || id == "fxbrowser:search" {
+        } else if matches!(id, "media-search" | "fxbrowser:search" | "outliner:search") {
             let fill = if t.carbon() { rgb(0x171413) } else { well_fill(t) };
             sheet = sheet.h(px(26.)).rounded(px(t.metrics.inner_radius)).bg(fill).shadow(well_edge(t));
-        } else if segment_selected || id == "media-new-comp"
+        } else if segment_selected || matches!(id, "media-new-comp" | "outliner:original")
             || (selected && id.starts_with("timeline:tab:"))
             || (component == Some(Component::PushButton) && sheet.background.is_some()) {
             let base = if sheet.background == Some(rgb(t.colors.accent).into()) {
@@ -1383,7 +1389,8 @@ fn control_material(
                 // The viewer names its composition; nothing is drawn round it.
                 sheet.background = None;
                 sheet.box_shadow = None;
-            } else if id.starts_with("timeline:tab:") || id == "media-new-comp" {
+            } else if id.starts_with("timeline:tab:")
+                || matches!(id, "media-new-comp" | "outliner:original") {
                 sheet = sheet.rounded(px(6.)).px(px(9.)).text_size(px(t.typography.body));
             }
         }
@@ -2499,6 +2506,23 @@ fn kit(node: &Node, component: Option<Component>, panel: &Panel, table: &TokenTa
                     range: [number("min", 0.), number("max", 100.)],
                 }
             }
+        }
+        Some(Component::RampEditor) => {
+            let option = |key: &str| {
+                node.props
+                    .get("metadata")
+                    .and_then(|m| m.get("pmKit"))
+                    .and_then(|k| k.get(key))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.)
+            };
+            Kit::Stops(crate::v4_ramp::Ramp {
+                stops: value
+                    .and_then(|v| pm_fx_defs::handles::validate_stops(v).ok())
+                    .unwrap_or_default(),
+                blend: pm_fx_defs::ramp::Blend::from_value(option("blend")),
+                picked: option("picked").max(0.) as usize,
+            })
         }
         Some(Component::CurveEditor) => Kit::Curve {
             values: numbers(value),

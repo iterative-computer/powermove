@@ -2413,8 +2413,9 @@ impl GizmoSurface {
                         return;
                     }
                     s.studio_select_part(id.clone(), &hit.part.key, cx);
-                    s.host
-                        .focus_part(&id, hit.part.material.map(|slot| slot as u64), cx);
+                    // After this update: Properties' facts read these gizmos.
+                    let (host, slot) = (s.host.clone(), hit.part.material.map(|slot| slot as u64));
+                    cx.defer(move |cx| host.focus_part(&id, slot, cx));
                 }
                 None => s.studio_select(id, false, cx),
             });

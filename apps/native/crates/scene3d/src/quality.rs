@@ -1,39 +1,53 @@
-//! Per-composition Studio quality. Export overrides resolve without writing it.
-//! Final is the delivery preset. Production, which it replaced, still reads as
-//! Final, and so does a Final saved with its old 512–1024 samples.
+//! Studio 3D has one quality, and a higher one an export may ask for. A
+//! composition stores a policy only where someone set numbers of their own;
+//! exports can set theirs without writing it.
+//! The presets there used to be (Draft, Preview, Production, Final, Cinema)
+//! are still read, in files and in requests, and all mean the one quality.
 use crate::{Error, Result, fail};
 use serde_json::{Value, json};
-pub fn preset(name: &str) -> Result<Value> {
-    let name = if name == "production" { "final" } else { name };
-    let (noise, min, max, time, bounces, caustics, blur) = match name {
-        "draft" => (0.12, 4, 16, 0.5, 4, false, 1),
-        "preview" => (0.06, 16, 64, 2., 6, false, 2),
-        "final" => (0.12, 8, 128, 3., 8, true, 2),
-        "cinema" => (0.01, 256, 2048, 60., 12, true, 4),
-        _ => return fail("Unknown Studio quality preset"),
-    };
-    let mut quality=json!({"preset":name,"noiseThreshold":noise,"minSamples":min,"maxSamples":max,"timeLimitSeconds":time,"maxBounces":bounces,"caustics":caustics,"denoise":true,"motionBlurSamples":blur});
-    if name=="final" { quality["perceptualNoise"]=json!(true);quality["edgeSamplesMultiplier"]=json!(2);quality["diffuseBounces"]=json!(4);quality["glossyBounces"]=json!(8);quality["transmissionBounces"]=json!(8); }
-    if name=="cinema" { quality["perceptualNoise"]=json!(true);quality["edgeSamplesMultiplier"]=json!(4);quality["diffuseBounces"]=json!(8);quality["glossyBounces"]=json!(12);quality["transmissionBounces"]=json!(12); }
-    Ok(quality)
+const RETIRED: [&str; 5] = ["draft", "preview", "production", "final", "cinema"];
+pub const HIGH: &str = "high";
+/// The quality everything 3D renders with.
+pub fn standard() -> Value {
+    json!({"preset":"final","noiseThreshold":0.12,"minSamples":8,"maxSamples":128,"timeLimitSeconds":3.,
+        "maxBounces":8,"caustics":true,"denoise":true,"motionBlurSamples":2,"perceptualNoise":true,
+        "edgeSamplesMultiplier":2,"diffuseBounces":4,"glossyBounces":8,"transmissionBounces":8})
+}
+/// An export that shows what its rays found rather than what the denoiser makes of
+/// few of them. A pixel gets between these many, by how noisy its surroundings are.
+pub fn high() -> Value {
+    let mut out = standard();
+    out["preset"] = json!(HIGH);
+    out["minSamples"] = json!(32);
+    out["maxSamples"] = json!(4096);
+    out["diffuseBounces"] = json!(8);
+    // Every pass through glass counts as one here.
+    for key in ["maxBounces", "glossyBounces", "transmissionBounces"] {
+        out[key] = json!(16);
+    }
+    out
+}
+fn named(name: &str) -> Result<Value> {
+    if name == HIGH { Ok(high()) } else if RETIRED.contains(&name) { Ok(standard()) } else { fail("Unknown Studio quality") }
 }
 pub fn get(comp: &Value) -> Result<Value> {
     saved(comp.get("studioQuality"))
 }
-/// What a stored policy renders with, or Final where none is stored. Final is
-/// its name: the numbers saved beside it may be from before it changed.
+/// What a stored policy renders with. A preset is only its name: the numbers
+/// saved beside it are from when there was a choice.
 pub fn saved(policy: Option<&Value>) -> Result<Value> {
-    let Some(policy) = policy else { return preset("final") };
+    let Some(policy) = policy else { return Ok(standard()) };
     let policy = validate(policy.clone())?;
     match policy["preset"].as_str() {
-        Some(name @ ("production" | "final")) => preset(name),
-        _ => Ok(policy),
+        Some("custom") => Ok(policy),
+        Some(name) => named(name),
+        None => Ok(standard()),
     }
 }
 /// Samples past which a small denoised still gains nothing one can see.
 const LOOK_SAMPLES: f64 = 32.;
-/// `update` is a preset's name, a patch, or "look": the current quality for a
-/// small still, never finer than it needs.
+/// `update` is a patch, or "look": the current quality for a small still,
+/// never finer than it needs. A retired preset's name is the one quality.
 pub fn resolve(current: &Value, update: &Value) -> Result<Value> {
     if let Some(name) = update.as_str() {
         if name == "look" {
@@ -45,16 +59,16 @@ pub fn resolve(current: &Value, update: &Value) -> Result<Value> {
             }
             return validate(out);
         }
-        return preset(name);
+        return named(name);
     }
     let patch = update
         .as_object()
-        .ok_or_else(|| Error("Expected Studio quality preset or patch".into()))?;
+        .ok_or_else(|| Error("Expected Studio quality settings".into()))?;
     let mut out = if let Some(name) = patch.get("preset").and_then(Value::as_str) {
         if name == "custom" {
             current.clone()
         } else {
-            preset(name)?
+            named(name)?
         }
     } else {
         current.clone()
@@ -85,9 +99,9 @@ pub fn validate(v: Value) -> Result<Value> {
     )?;
     if !v["preset"]
         .as_str()
-        .is_some_and(|s| ["draft", "preview", "production", "final", "cinema", "custom"].contains(&s))
+        .is_some_and(|s| s == "custom" || s == HIGH || RETIRED.contains(&s))
     {
-        return fail("Invalid Studio quality preset");
+        return fail("Invalid Studio quality");
     }
     for (key, lo, hi, integer) in [
         ("noiseThreshold", 0., 1., false),
@@ -124,7 +138,7 @@ mod tests {
     use super::*;
     #[test]
     fn a_look_takes_fewer_samples_and_keeps_everything_else() {
-        let full = preset("production").unwrap();
+        let full = standard();
         let look = resolve(&full, &json!("look")).unwrap();
         assert_eq!(look["maxSamples"], 32);
         let mut back = look.clone();
@@ -133,10 +147,39 @@ mod tests {
         assert_eq!(back, full);
         // A quality already below it is left alone, and so is one that
         // would show its grain.
-        let draft = preset("draft").unwrap();
-        assert!(resolve(&draft, &json!("look")).unwrap()["maxSamples"].as_f64() <= draft["maxSamples"].as_f64());
+        let small = resolve(&full, &json!({"maxSamples": 16})).unwrap();
+        assert_eq!(resolve(&small, &json!("look")).unwrap(), small);
         let mut raw = full;
         raw["denoise"] = json!(false);
         assert_eq!(resolve(&raw, &json!("look")).unwrap(), raw);
+    }
+    #[test]
+    fn high_keeps_the_look_and_takes_more_samples() {
+        let high = resolve(&standard(), &json!("high")).unwrap();
+        assert_eq!(saved(Some(&high)).unwrap(), high);
+        assert!(high["maxSamples"].as_u64() > standard()["maxSamples"].as_u64());
+        for (key, value) in standard().as_object().unwrap() {
+            if key.ends_with("Bounces") {
+                assert!(high[key].as_u64() > value.as_u64(), "{key}");
+            } else if !["preset", "minSamples", "maxSamples"].contains(&key.as_str()) {
+                assert_eq!(&high[key], value, "{key}");
+            }
+        }
+    }
+    #[test]
+    fn every_retired_preset_is_the_one_quality_and_own_numbers_stay() {
+        for name in RETIRED {
+            // As a file saved it, with the numbers it had then.
+            let mut stored = standard();
+            stored["preset"] = json!(name);
+            stored["maxSamples"] = json!(2048);
+            stored["caustics"] = json!(false);
+            assert_eq!(saved(Some(&stored)).unwrap(), standard(), "{name}");
+            assert_eq!(resolve(&stored, &json!(name)).unwrap(), standard(), "{name}");
+        }
+        let own = resolve(&standard(), &json!({"maxSamples": 512})).unwrap();
+        assert_eq!(own["preset"], "custom");
+        assert_eq!(saved(Some(&own)).unwrap(), own);
+        assert!(resolve(&standard(), &json!("ultra")).is_err());
     }
 }

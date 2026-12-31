@@ -29,6 +29,8 @@ fn compacting_beside_submissions_does_not_wait_forever() {
             submit_queue.write_buffer(&buffer, 0, &[n as u8; 256]);
             let encoder = submit_device.create_command_encoder(&Default::default());
             submit_queue.submit([encoder.finish()]);
+            // This submits what is pending, too.
+            submit_queue.on_submitted_work_done(|| {});
             if n % 100 == 0 {
                 submit_queue.write_buffer(&buffer, 0, &[1; 256]);
                 buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});

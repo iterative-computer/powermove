@@ -2,7 +2,7 @@
 //! masking, effects, opacity and blending remain ordinary compositor passes.
 use crate::{
     extract::{SceneInput, SceneRequest, SceneSource},
-    service::{RenderedScene, StudioService, Tier},
+    service::{LayersApart, RenderedScene, StudioService, Tier},
 };
 use pm_render::scene3d::provider::{Backend, Source as RenderSource};
 pub use pm_render::scene3d::provider::{Counters, Settings};
@@ -24,6 +24,11 @@ pub trait Source: SceneSource {
     fn within_shot(&self, request: &SceneRequest) -> Result<SceneRequest, String> {
         Ok(request.clone())
     }
+
+    /// How far the delivered frames on either side of the one at `ticks` lie
+    /// from it, or `None` where the export starts or ends, and for whatever is
+    /// not delivered frame after frame.
+    fn frames_beside(&self, _ticks: i64) -> [Option<i64>; 2] { [None; 2] }
 
     fn needs_materials(&self, _request: &SceneRequest) -> Result<bool, String> {
         Ok(false)
@@ -58,12 +63,37 @@ struct KeptScene {
     interactive: bool,
     /// The layers joined in its one picture, or none when each has its own.
     group: Vec<String>,
+    /// Others of the frame's layers have a picture of their own.
+    apart: bool,
     scene: RenderedScene,
 }
 impl KeptScene {
     fn shows(&self, layer: &str) -> bool {
         self.scene.layers.iter().any(|l| l.layer == layer)
             || self.scene.failures.iter().any(|f| f.layer == layer)
+    }
+}
+
+/// A delivered video frame as it was traced, before its neighbours are laid
+/// over it. See `Pass::centred`.
+#[cfg(feature = "oidn")]
+struct Shot {
+    /// One, or every moment of a motion-blurred frame.
+    requests: Vec<SceneRequest>,
+    tier: Tier,
+    group: Vec<String>,
+    scene: RenderedScene,
+    guide: Option<pm_studio::gpu::FilmGuide>,
+    /// The frame that last showed this composition, see `Pass::frames`.
+    seen: u64,
+}
+
+#[cfg(feature = "oidn")]
+impl Shot {
+    /// Whether it is a frame of the same film: a composition may have one for
+    /// each of its layers.
+    fn of(&self, composition: &str, group: &[&str]) -> bool {
+        self.requests[0].composition == composition && self.group.iter().map(String::as_str).eq(group.iter().copied())
     }
 }
 
@@ -83,7 +113,7 @@ struct Coming {
 struct Looked {
     /// Cuts to little: now that it is loaded, the frame itself does the rest.
     light: Vec<(SceneRequest, Option<SceneInput>)>,
-    shot: Option<(SceneRequest, StudioService)>,
+    shot: Option<(SceneRequest, StudioService, Option<pm_render::Renderer>)>,
     /// What stood by until now, if nothing took its place.
     spare: Option<Spare>,
 }
@@ -95,9 +125,21 @@ struct Looked {
 struct Spare {
     shows: Frames,
     service: StudioService,
+    /// What draws its live surfaces, if not the one that draws those on screen:
+    /// it has their pictures, text and programs.
+    capture: Option<pm_render::Renderer>,
     /// It was on screen until now, and still holds what only its next frame
     /// needed. That goes after a frame or two: the GPU may be drawing with it.
     tired: Option<u8>,
+}
+impl Spare {
+    /// See [`StudioService::rest`].
+    fn rest(&mut self) {
+        self.service.rest();
+        if let Some(capture) = &mut self.capture {
+            capture.release_idle_targets();
+        }
+    }
 }
 /// The frames that show the shot a service holds, as far as is known.
 struct Frames {
@@ -178,9 +220,9 @@ impl Coming {
                     let spare = &mut looked.spare;
                     // Nested in the one playing, say: it needs a service of its own.
                     let first = first || request.composition != playing_in;
-                    match Self::look(&gpu, source.as_ref(), &request, tier, first, &given_up, &mut || *spare = None) {
-                        Ok(Ok(service)) => {
-                            looked.shot = Some((request, service));
+                    match Self::look(&gpu, &source, &request, tier, first, &given_up, &mut || *spare = None) {
+                        Ok(Ok((service, capture))) => {
+                            looked.shot = Some((request, service, capture));
                             break;
                         }
                         Ok(Err(input)) => looked.light.push((request, Some(input))),
@@ -198,21 +240,32 @@ impl Coming {
     /// structures on the GPU, pipelines and scaler.
     fn look(
         (device, queue): &(wgpu::Device, wgpu::Queue),
-        source: &dyn Source,
+        source: &Arc<dyn Source>,
         request: &SceneRequest,
         tier: Tier,
         first: bool,
         given_up: &dyn Fn() -> bool,
         make_room: &mut dyn FnMut(),
-    ) -> Result<Result<StudioService, SceneInput>, String> {
+    ) -> Result<Result<(StudioService, Option<pm_render::Renderer>), SceneInput>, String> {
         let start = std::time::Instant::now();
-        // Those are captured by the compositor itself.
+        // What its surfaces show is part of the scene, and the first picture of
+        // that takes the longest: it is drawn here, by a renderer that goes
+        // with the shot.
+        let mut capture = None;
         if source.needs_materials(request)? {
-            return Err("live materials".into());
+            let mut renderer = capture_renderer(device, queue);
+            capture_materials(&mut renderer, source, request, tier)?;
+            capture = (renderer.material_capture_stats().captures > 0).then_some(renderer);
         }
+        if given_up() {
+            return Err("given up".into());
+        }
+        let captured = start.elapsed();
+        let source = source.as_ref();
         let input = source.moving_scene(request, &[])?;
         let triangles: usize = input.instances.iter().map(|i| i.mesh.indices.len()).sum();
         let maps: usize = input.maps.iter().flat_map(|m| m.layers.iter()).map(|l| l.len()).sum();
+        let first = first || capture.is_some();
         if triangles > COMING_TRIANGLES || (!first && triangles <= LIGHT_TRIANGLES && maps <= LIGHT_MAP_BYTES) {
             return Ok(Err(input));
         }
@@ -231,13 +284,19 @@ impl Coming {
         let mut service = StudioService::with_device(device.clone(), queue.clone(), request.width, request.height)?;
         service.synchronous_metalfx_init = true;
         let group: Vec<&str> = layers.iter().map(String::as_str).collect();
+        service.standing_by = true;
         service.render_bottom_up_combined(source, request.clone(), tier, &group)?;
+        // The first frame with a history has a pipeline of its own.
+        if !given_up() {
+            service.render_bottom_up_combined(source, request.clone(), tier, &group)?;
+        }
+        service.standing_by = false;
         service.initialize_in_background();
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
-            eprintln!("STUDIO_SHOT_AHEAD ticks={} triangles={triangles} load_ms={:.1} total_ms={:.1}",
-                request.ticks, loaded.as_secs_f64() * 1000., start.elapsed().as_secs_f64() * 1000.);
+            eprintln!("STUDIO_SHOT_AHEAD ticks={} triangles={triangles} surfaces_ms={:.1} load_ms={:.1} total_ms={:.1}",
+                request.ticks, captured.as_secs_f64() * 1000., loaded.as_secs_f64() * 1000., start.elapsed().as_secs_f64() * 1000.);
         }
-        Ok(Ok(service))
+        Ok(Ok((service, capture)))
     }
     /// What it found, waiting for it.
     fn finish(self) -> Looked {
@@ -248,7 +307,46 @@ impl Coming {
     }
 }
 
+/// Draws what surfaces show live.
+fn capture_renderer(device: &wgpu::Device, queue: &wgpu::Queue) -> pm_render::Renderer {
+    let mut renderer = pm_render::Renderer::new(device.clone(), queue.clone());
+    // Live screen precomps (e.g. UI mockups with dozens of image layers)
+    // easily exceed the 48 MiB default; keep enough still cache to avoid
+    // re-decoding from disk across cuts and scrubs.
+    renderer.set_image_cache_budget(256 << 20);
+    renderer
+}
+/// The pictures of `request`'s live surfaces, for `source` to answer with.
+/// Whether they changed.
+fn capture_materials(
+    renderer: &mut pm_render::Renderer,
+    source: &Arc<dyn Source>,
+    request: &SceneRequest,
+    tier: Tier,
+) -> Result<bool, String> {
+    renderer.set_studio_source(
+        Some(Arc::new(Adapter(source.clone()))),
+        Settings {
+            revision: request.revision,
+            preview: tier,
+            ..Default::default()
+        },
+    );
+    renderer.begin_material_capture_batch();
+    let changed = source.prepare_materials(renderer, request, tier);
+    renderer.end_material_capture_batch();
+    changed
+}
+
 struct Pass {
+    /// Up to [`reach`] frames before this one, it, and as many after, of every
+    /// picture in view: a cut or a nested composition may show two at once, and
+    /// layers may be drawn apart.
+    #[cfg(feature = "oidn")]
+    film: std::collections::VecDeque<Shot>,
+    /// The last frame that showed any of them, and the one begun last, counted.
+    #[cfg(feature = "oidn")]
+    frames: [u64; 2],
     coming: Option<Coming>,
     /// Cuts that were looked at and need nothing more.
     light: Vec<(SceneRequest, Option<SceneInput>)>,
@@ -281,10 +379,16 @@ struct Pass {
     /// The request whose materials the source holds, and whether they are
     /// captured for a fast preview and for final output.
     prepared_materials: Option<(SceneRequest, bool, bool)>,
+    /// The request [`Self::take_over`] was called for, ahead of its trace.
+    arrived: Option<SceneRequest>,
 }
 impl Pass {
     pub fn new(source: Arc<dyn Source>) -> Self {
         Self {
+            #[cfg(feature = "oidn")]
+            film: Default::default(),
+            #[cfg(feature = "oidn")]
+            frames: [0; 2],
             coming: None,
             light: vec![],
             spare: None,
@@ -303,17 +407,25 @@ impl Pass {
             failures: vec![],
             capture: None,
             prepared_materials: None,
+            arrived: None,
         }
     }
     pub fn replace_source(&mut self, source: Arc<dyn Source>) {
         self.source = source;
+        #[cfg(feature = "oidn")]
+        self.film.clear();
         self.prepared_materials = None;
         self.scenes.clear();
         self.splat_cache = None;
         self.failures.clear();
     }
     pub fn begin_frame(&mut self) {
+        #[cfg(feature = "oidn")]
+        {
+            self.frames[1] += 1;
+        }
         self.prepared_materials = None;
+        self.arrived = None;
         self.failures.clear();
         self.scenes.drain(..self.scenes.len().saturating_sub(1));
         self.scenes
@@ -326,7 +438,7 @@ impl Pass {
             if self.paired && self.traced_in[1].len() < 2 {
                 self.paired = false;
                 if let Some(spare) = &mut self.spare {
-                    spare.service.rest();
+                    spare.rest();
                 }
             }
         }
@@ -351,6 +463,15 @@ impl Pass {
         }
     }
     fn prepare_materials(&mut self, request: &SceneRequest, tier: Tier) -> Result<(), String> {
+        // The shot that begins here may have come with what draws them.
+        if !matches!(tier, Tier::Final { .. })
+            && self.prepared_materials.as_ref().is_none_or(|(prepared, ..)| prepared != request)
+            && self.arrived.as_ref() != Some(request)
+            && self.source.needs_materials(request)?
+        {
+            self.take_over(request, tier);
+            self.arrived = Some(request.clone());
+        }
         let service = self.service.as_ref();
         let gpu = service.and_then(|s| s.device().cloned().zip(s.queue().cloned()));
         let (device, queue) = gpu.ok_or("Studio service is not attached")?;
@@ -374,27 +495,15 @@ impl Pass {
             self.prepared_materials = prepared;
             return Ok(());
         }
-        let capture = self.capture.get_or_insert_with(|| {
-            let mut renderer = pm_render::Renderer::new(device.clone(), queue.clone());
-            // Live screen precomps (e.g. UI mockups with dozens of image layers)
-            // easily exceed the 48 MiB default; keep enough still cache to avoid
-            // re-decoding from disk across cuts and scrubs.
-            renderer.set_image_cache_budget(256 << 20);
-            renderer
-        });
-        capture.set_studio_source(
-            Some(Arc::new(Adapter(self.source.clone()))),
-            Settings {
-                revision: request.revision,
-                preview: tier,
-                ..Default::default()
-            },
-        );
+        // The shot after this one has a renderer of its own for that, or will.
+        let ahead = self.coming.is_some()
+            || self.spare.as_ref().is_some_and(|s| {
+                s.capture.is_some() && s.shows.composition == request.composition && s.shows.ticks.start > request.ticks
+            });
+        let capture = self.capture.get_or_insert_with(|| capture_renderer(device, queue));
+        capture.set_next_shot_captured(ahead);
         let material_start = std::time::Instant::now();
-        capture.begin_material_capture_batch();
-        let changed = self.source.prepare_materials(capture, request, tier);
-        capture.end_material_capture_batch();
-        let changed = changed?;
+        let changed = capture_materials(capture, &self.source, request, tier)?;
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
             eprintln!("STUDIO_MATERIAL_TIMING ticks={} screen_precomp_ms={:.3}", request.ticks, material_start.elapsed().as_secs_f64()*1000.);
         }
@@ -420,7 +529,14 @@ impl Pass {
     }
     /// Get the materials and splats of `request` ready.
     fn prepare(&mut self, request: &SceneRequest, tier: Tier) -> Result<(), String> {
-        self.prepare_materials(request, tier)?;
+        // A frame traced ahead has had its materials.
+        #[cfg(feature = "oidn")]
+        let ahead = self.film.iter().any(|shot| shot.tier == tier && shot.requests == [request.clone()]);
+        #[cfg(not(feature = "oidn"))]
+        let ahead = false;
+        if !ahead {
+            self.prepare_materials(request, tier)?;
+        }
         if self
             .splat_cache
             .as_ref()
@@ -448,15 +564,21 @@ impl Pass {
     /// Those of the first frames of the next cuts, in order, that nothing is
     /// known of, up to the one that stands by.
     fn unknown<'a>(&self, requests: &'a [SceneRequest]) -> impl Iterator<Item = &'a SceneRequest> {
+        // Not after the last frame drawn: a loop will go back there, or frames
+        // drawn ahead of the playhead have gone over the cut already.
+        let drawn = self.drawn.map(|(ticks, ..)| ticks);
+        let behind = move |r: &SceneRequest| r.composition == self.shows.composition && drawn.is_some_and(|at| r.ticks <= at);
         requests
             .iter()
-            .take_while(|r| !self.spare.as_ref().is_some_and(|s| {
+            .filter(move |r| !(behind(r) && self.shows.has(r)))
+            .take_while(move |r| !self.spare.as_ref().is_some_and(|s| {
+                (behind(r) && s.shows.has(r)) ||
                 s.shows.composition == r.composition
                     && (s.shows.ticks.start == r.ticks
                         || (r.composition != self.shows.composition && s.shows.has(r)))
             }))
             // Playback may have changed the size of its pictures since.
-            .filter(|&r| !self.light.iter().any(|(l, _)| {
+            .filter(move |&r| !self.light.iter().any(|(l, _)| {
                 l.composition == r.composition && l.revision == r.revision && l.ticks == r.ticks
             }))
     }
@@ -505,9 +627,10 @@ impl Pass {
         let Some(coming) = self.coming.take_if(|c| wait || c.worker.is_finished()) else { return };
         let found = coming.finish();
         self.light.extend(found.light);
-        let spare = found.shot.map(|(first, service)| Spare {
+        let spare = found.shot.map(|(first, service, capture)| Spare {
             shows: Frames { ticks: self.first_ticks(&first)..i64::MAX, composition: first.composition },
             service,
+            capture,
             tired: None,
         });
         // Both services are needed in every frame: the cut can wait.
@@ -548,7 +671,7 @@ impl Pass {
             *frames = frames.saturating_sub(1);
             if *frames == 0 {
                 spare.tired = None;
-                spare.service.rest();
+                spare.rest();
             }
         }
         if !self.traced_in[0].contains(&request.composition) {
@@ -575,10 +698,16 @@ impl Pass {
             if self.shows.composition != request.composition {
                 self.shows = Frames::any(request.composition.clone());
                 self.drawn = None;
+            } else {
+                self.go_back(request, tier);
             }
             return;
         };
         std::mem::swap(&mut spare.service, service);
+        // Without one of its own it goes on with the one there is.
+        if spare.capture.is_some() {
+            std::mem::swap(&mut spare.capture, &mut self.capture);
+        }
         std::mem::swap(&mut spare.shows, &mut self.shows);
         if together {
             self.paired = true;
@@ -607,6 +736,20 @@ impl Pass {
         {
             return false;
         }
+        if !self.set_aside(request) {
+            return false;
+        }
+        self.paired = true;
+        self.short = None;
+        self.drawn = None;
+        if std::env::var_os("STUDIO_TIMINGS").is_some() {
+            eprintln!("STUDIO_PAIRED ticks={} composition={}", request.ticks, request.composition);
+        }
+        true
+    }
+    /// The service held now stands by with its scene, and a new one goes on with
+    /// `request`. False when that is not to be had.
+    fn set_aside(&mut self, request: &SceneRequest) -> bool {
         let Some(service) = self.service.as_mut().filter(|s| (1..=COMING_TRIANGLES).contains(&s.holds().0)) else {
             return false;
         };
@@ -618,18 +761,45 @@ impl Pass {
         let before = Spare {
             service: std::mem::replace(service, new),
             shows: std::mem::replace(&mut self.shows, Frames::any(request.composition.clone())),
+            // Both show the same composition's surfaces, or it makes one.
+            capture: None,
             tired: None,
         };
         if let Some(before) = self.spare.replace(before) {
             Self::retire(before);
         }
-        self.paired = true;
-        self.short = None;
+        true
+    }
+    /// Over a cut that was come across before, to a shot that nothing holds.
+    /// Someone goes back and forth over it: rather than each being loaded over
+    /// the other every time, the one held now stays.
+    fn go_back(&mut self, request: &SceneRequest, tier: Tier) {
+        // Between the two frames that a cut was found between, either may show.
+        let another = self.drawn.is_some_and(|(ticks, ..)| {
+            let last = SceneRequest { ticks, ..request.clone() };
+            !self.source.same_shot(&last, request) || self.source.layers_on(&last) != self.source.layers_on(request)
+        });
+        if !another
+            || !matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
+            || self.paired
+            || self.about_to_cut()
+            || self.short.is_some_and(|at| at.elapsed() < SHARED_FOR)
+        {
+            return;
+        }
+        let left = self.shows.ticks.clone();
+        if !self.set_aside(request) {
+            return;
+        }
+        // It has the frames on the other side of the one that was left.
+        self.shows.ticks = if request.ticks < left.start { i64::MIN..left.start } else { left.end..i64::MAX };
+        if let Some(spare) = &mut self.spare {
+            spare.tired = Some(FRAMES_IN_FLIGHT);
+        }
         self.drawn = None;
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
-            eprintln!("STUDIO_PAIRED ticks={} composition={}", request.ticks, request.composition);
+            eprintln!("STUDIO_SHOT_KEPT ticks={}", request.ticks);
         }
-        true
     }
     /// Learn from a frame just drawn which frames show the shot held now.
     fn note_drawn(&mut self, request: &SceneRequest) {
@@ -647,30 +817,243 @@ impl Pass {
             self.shows.without(&spare.shows, request.ticks);
         }
     }
+    /// `group`'s picture, where an export takes one for it alone: other 3D
+    /// layers of the frame are not in it.
+    fn apart(&self, request: &SceneRequest, tier: Tier, group: &[&str]) -> Option<LayersApart> {
+        if !matches!(tier, Tier::Final { .. })
+            || !self.source.final_quality(request).ok().flatten()
+                .is_some_and(|q| q.high || self.source.is_video_sequence())
+        {
+            return None;
+        }
+        let order = self.source.layers_on(request);
+        let first = order.iter().position(|id| group.contains(&id.as_str()))?;
+        if order.iter().all(|id| group.contains(&id.as_str())) {
+            return None;
+        }
+        Some(LayersApart {
+            shown: group.iter().map(|id| (*id).to_owned()).collect(),
+            above: order[..first].to_vec(),
+        })
+    }
     /// Trace the scene once for every layer, or with `group` joined in one picture.
     fn trace(&mut self, request: &SceneRequest, tier: Tier, group: &[&str]) -> Result<usize, String> {
         // Another request's scene from an earlier frame was not checked.
         if std::mem::take(&mut self.carried) {
             self.scenes.clear();
         }
-        self.take_over(request, tier);
-        let service = self.service.as_mut().unwrap();
-        let rendered = if group.is_empty() {
-            service.render_bottom_up(self.source.as_ref(), request.clone(), tier)?
-        } else {
-            service.render_bottom_up_combined(self.source.as_ref(), request.clone(), tier, group)?
+        if self.arrived.take().as_ref() != Some(request) {
+            self.take_over(request, tier);
+        }
+        let rendered = match self.centred(std::slice::from_ref(request), tier, group)? {
+            Some(rendered) => rendered,
+            None => {
+                self.prepare_materials(request, tier)?;
+                self.render_shot(std::slice::from_ref(request), tier, group)?.ok_or("Studio rendered no frame")?
+            }
         };
-        self.report(&rendered, tier);
         self.note_drawn(request);
         let joined = rendered.layers.first().is_some_and(|l| l.layer.is_empty());
         self.keep(KeptScene {
             tier,
             interactive: self.source.is_interactive_preview(),
             group: group.iter().filter(|_| joined).map(|id| (*id).to_owned()).collect(),
+            apart: rendered.layers.len() == 1 && self.apart(request, tier, group).is_some(),
             scene: rendered,
         });
         self.traces += 1;
         Ok(self.scenes.len() - 1)
+    }
+    /// Trace one frame: one moment of it, or `None` if it cannot be exposed
+    /// over several.
+    fn render_shot(&mut self, requests: &[SceneRequest], tier: Tier, group: &[&str]) -> Result<Option<RenderedScene>, String> {
+        let source = self.source.clone();
+        let apart = requests.last().and_then(|request| self.apart(request, tier, group));
+        self.service.as_mut().ok_or("Studio service is not attached")?.apart = apart;
+        let rendered = match requests {
+            [request] => {
+                let service = self.service.as_mut().ok_or("Studio service is not attached")?;
+                Some(if group.is_empty() {
+                    service.render_bottom_up(source.as_ref(), request.clone(), tier)?
+                } else {
+                    service.render_bottom_up_combined(source.as_ref(), request.clone(), tier, group)?
+                })
+            }
+            #[cfg(feature = "oidn")]
+            _ => {
+                let mut service = self.service.take().ok_or("Studio service is not attached")?;
+                let gpu = service.device().cloned().zip(service.queue().cloned());
+                let rendered = service.render_exposure(source.as_ref(), requests, tier, group, &mut |request| {
+                    let (device, queue) = gpu.as_ref().ok_or("Studio service is not attached")?;
+                    self.prepare_materials_on(device, queue, request, tier)
+                });
+                self.service = Some(service);
+                rendered?
+            }
+            #[cfg(not(feature = "oidn"))]
+            _ => None,
+        };
+        if let Some(rendered) = &rendered {
+            self.report(rendered, tier);
+        }
+        Ok(rendered)
+    }
+    #[cfg(not(feature = "oidn"))]
+    fn centred(&mut self, _: &[SceneRequest], _: Tier, _: &[&str]) -> Result<Option<RenderedScene>, String> {
+        Ok(None)
+    }
+    /// A delivered video frame averaged with the two before and the two after it,
+    /// which takes tracing two frames ahead. `None` for anything else.
+    ///
+    /// Every frame is traced once: the ones after this are asked for next.
+    #[cfg(feature = "oidn")]
+    fn centred(&mut self, requests: &[SceneRequest], tier: Tier, group: &[&str]) -> Result<Option<RenderedScene>, String> {
+        if !matches!(tier, Tier::Final { .. })
+            || !self.source.is_video_sequence()
+            || std::env::var_os("STUDIO_NO_EXPORT_TEMPORAL").is_some()
+        {
+            return Ok(None);
+        }
+        let Some(shifted) = self.beside(requests) else {
+            return Ok(None);
+        };
+        if self.frames[0] != self.frames[1] {
+            // What the last one did not show is over.
+            self.film.retain(|shot| shot.seen == self.frames[0]);
+            self.frames[0] = self.frames[1];
+        }
+        let composition = &requests[0].composition;
+        if self.filmed(requests, tier, group).is_none() {
+            // Another picture in the same frame still needs its own.
+            self.film.retain(|shot| !shot.of(composition, group));
+            if !self.shoot(requests, tier, group)? {
+                return Ok(None);
+            }
+        }
+        let request = &requests[0];
+        let reach = pm_studio::memory::reach(request.width, request.height);
+        // The frames before this one, from near to far, and those after it.
+        let shifted = [0, 1].map(|side| {
+            let first = shifted[side].clone();
+            std::iter::successors(first, |last| self.beside(last)?[side].take()).take(reach).collect::<Vec<_>>()
+        });
+        // What the frames after cannot show is told when they are asked for.
+        for after in &shifted[1] {
+            if self.filmed(after, tier, group).is_none() && !matches!(self.shoot(after, tier, group), Ok(true)) {
+                break;
+            }
+        }
+        let now = self.filmed(requests, tier, group).ok_or("Studio lost a frame of the export")?;
+        let around: Vec<[Option<usize>; 2]> =
+            (0..reach).map(|k| [0, 1].map(|side| self.filmed(shifted[side].get(k)?, tier, group))).collect();
+        let shot = &self.film[now];
+        let mut scene = RenderedScene {
+            request: requests[requests.len() - 1].clone(),
+            layers: shot.scene.layers.iter().map(|l| crate::service::LayerTexture { layer: l.layer.clone(), texture: l.texture.clone() }).collect(),
+            samples: shot.scene.samples,
+            adapter: shot.scene.adapter.clone(),
+            hardware_rt: shot.scene.hardware_rt,
+            timings: shot.scene.timings.clone(),
+            failures: shot.scene.failures.clone(),
+        };
+        if let Some(own) = &shot.guide {
+            let service = self.service.as_mut().ok_or("Studio service is not attached")?;
+            for layer in &mut scene.layers {
+                let around: Vec<_> = around.iter().map(|sides| sides.map(|side| {
+                    let shot = &self.film[side?];
+                    let picture = shot.scene.layers.iter().find(|l| l.layer == layer.layer)?;
+                    Some((&picture.texture, shot.guide.as_ref()?))
+                })).collect();
+                if let Some(laid) = service.lay_over((&layer.texture, own), around[0], &around[1..], true) {
+                    layer.texture = laid;
+                }
+            }
+        }
+        for shot in self.film.iter_mut().filter(|shot| shot.of(composition, group)) {
+            shot.seen = self.frames[1];
+        }
+        // The next frame still needs this one, and some before it.
+        let mut before = self.film.iter().take(now + 1).filter(|shot| shot.of(composition, group)).count();
+        self.film.retain(|shot| {
+            let own = before > reach && shot.of(composition, group);
+            before -= usize::from(own);
+            !own
+        });
+        Ok(Some(scene))
+    }
+    /// The delivered frames on either side of this one that show the same
+    /// shot, or `None` if this is not a delivered frame.
+    #[cfg(feature = "oidn")]
+    fn beside(&self, requests: &[SceneRequest]) -> Option<[Option<Vec<SceneRequest>>; 2]> {
+        // The frame's own time. A sample of a frame that is blurred some other
+        // way is not a frame.
+        let own = match requests {
+            [request] if request.still.is_none() => request.ticks,
+            [_] | [] => return None,
+            [first, .., last] => first.ticks + (last.ticks - first.ticks) / 2,
+        };
+        let steps = self.source.frames_beside(own);
+        if steps == [None; 2] {
+            return None;
+        }
+        Some(steps.map(|step| {
+            let moved = requests.iter().map(|request| {
+                let mut moved = request.clone();
+                moved.ticks += step?;
+                if let Some(still) = &mut moved.still {
+                    Arc::make_mut(still).ticks += step?;
+                }
+                Some(moved)
+            });
+            let moved = moved.collect::<Option<Vec<_>>>()?;
+            let (there, here) = (&moved[moved.len() / 2], &requests[requests.len() / 2]);
+            (self.source.same_shot(there, here) && self.source.layers_on(there) == self.source.layers_on(here)).then_some(moved)
+        }))
+    }
+    /// Trace a frame ahead of its picture, if it can be.
+    #[cfg(feature = "oidn")]
+    fn shoot(&mut self, requests: &[SceneRequest], tier: Tier, group: &[&str]) -> Result<bool, String> {
+        if let [request] = requests {
+            self.prepare_materials(request, tier)?;
+        }
+        let alone = self.beside(requests).is_none_or(|sides| sides.iter().any(Option::is_none));
+        let service = self.service.as_mut().ok_or("Studio service is not attached")?;
+        service.centred = true;
+        service.alone = alone;
+        let rendered = self.render_shot(requests, tier, group);
+        let service = self.service.as_mut().unwrap();
+        service.centred = false;
+        let guide = service.take_film_guide();
+        let Some(scene) = rendered? else { return Ok(false) };
+        self.film.push_back(Shot {
+            requests: requests.to_vec(),
+            tier,
+            group: group.iter().map(|id| (*id).to_owned()).collect(),
+            scene,
+            guide,
+            seen: self.frames[1],
+        });
+        Ok(true)
+    }
+    /// Where the film holds this frame. Frame times are rounded, so those of
+    /// one worked out from another's may be a tick off.
+    #[cfg(feature = "oidn")]
+    fn filmed(&self, requests: &[SceneRequest], tier: Tier, group: &[&str]) -> Option<usize> {
+        let near = |a: &SceneRequest, b: &SceneRequest| {
+            let still = |r: &SceneRequest| r.still.as_ref().map(|s| (s.ticks, s.moving.clone()));
+            let alike = SceneRequest { ticks: b.ticks, still: b.still.clone(), ..a.clone() } == *b;
+            alike && (a.ticks - b.ticks).abs() <= 2 && match (still(a), still(b)) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.1 == b.1 && (a.0 - b.0).abs() <= 2,
+                _ => false,
+            }
+        };
+        self.film.iter().position(|shot| {
+            shot.tier == tier
+                && shot.of(&requests[0].composition, group)
+                && shot.requests.len() == requests.len()
+                && shot.requests.iter().zip(requests).all(|(a, b)| near(a, b))
+        })
     }
     fn report(&self, rendered: &RenderedScene, tier: Tier) {
         let request = &rendered.request;
@@ -748,8 +1131,9 @@ impl Pass {
             return Ok(color);
         }
         // A picture of a whole group has no layers of its own to hand out.
-        let at = match self.kept(request, tier, |kept| kept.group.is_empty() || kept.shows(layer)) {
+        let at = match self.kept(request, tier, |kept| (kept.group.is_empty() && !kept.apart) || kept.shows(layer)) {
             Some(at) => at,
+            None if self.apart(request, tier, &[layer]).is_some() => self.trace(request, tier, &[layer])?,
             None => self.trace(request, tier, &[])?,
         };
         self.carried = false;
@@ -804,24 +1188,17 @@ impl Pass {
         tier: Tier,
     ) -> Result<Option<wgpu::Texture>, String> {
         let requests = requests.iter().map(|r| self.traced(r, tier)).collect::<Result<Vec<_>, _>>()?;
-        let Some(mut service) = self.service.take() else {
-            return Ok(None);
+        let rendered = match self.centred(&requests, tier, layers)? {
+            Some(rendered) => Some(rendered),
+            None => self.render_shot(&requests, tier, layers)?,
         };
-        let source = self.source.clone();
-        let gpu = service.device().cloned().zip(service.queue().cloned());
-        let rendered = service.render_exposure(source.as_ref(), &requests, tier, layers, &mut |request| {
-            let (device, queue) = gpu.as_ref().ok_or("Studio service is not attached")?;
-            self.prepare_materials_on(device, queue, request, tier)
-        });
-        self.service = Some(service);
-        let Some(rendered) = rendered? else {
+        let Some(rendered) = rendered else {
             return Ok(None);
         };
         // Nothing else in the frame asks for this picture.
         self.scenes.clear();
         self.carried = false;
         self.traces += 1;
-        self.report(&rendered, tier);
         Ok(rendered.layers.first().map(|l| l.texture.clone()))
     }
     fn render_layers_texture(
@@ -842,7 +1219,7 @@ impl Pass {
         let joined = |kept: &KeptScene| kept.group.iter().map(String::as_str).eq(layers.iter().copied());
         let at = match self
             .kept(request, tier, joined)
-            .or_else(|| self.kept(request, tier, |_| true))
+            .or_else(|| self.kept(request, tier, |kept| !kept.apart))
         {
             Some(at) => at,
             None => self.trace(request, tier, layers)?,
@@ -915,9 +1292,11 @@ impl Backend for Pass {
         self.coming.is_some() || self.spare.is_some()
     }
     fn release_at_rest(&mut self) {
+        #[cfg(feature = "oidn")]
+        self.film.clear();
         self.collect_coming(false);
         if let Some(spare) = &mut self.spare {
-            spare.service.rest();
+            spare.rest();
         }
         self.scenes.drain(..self.scenes.len().saturating_sub(1));
         if let Some(service) = &mut self.service {
@@ -968,7 +1347,7 @@ impl Backend for Pass {
         {
             let capture = self
                 .capture
-                .get_or_insert_with(|| pm_render::Renderer::new(device.clone(), queue.clone()));
+                .get_or_insert_with(|| capture_renderer(device, queue));
             capture.prewarm(document);
             let _ = self.source.prewarm_materials(capture, request);
             capture.prewarm_programs(document);

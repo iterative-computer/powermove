@@ -155,7 +155,7 @@ mod mac {
         let mut here = Renderer::new(gpu.device, gpu.queue);
         here.set_text_fonts(Some(fonts()));
         here.set_document_effects(&job.document, &[]).unwrap();
-        pm_studio_scene::attach_with_export_options(
+        pm_studio_scene::attach_frames(
             &mut here,
             job.document.clone(),
             &job.media,
@@ -164,6 +164,7 @@ mod mac {
             0.75,
             Some(Fonts::new(fonts)),
             pm_studio_scene::is_sequence(&job.settings),
+            pm_studio_scene::frames(&job.settings),
         )
         .unwrap();
         let mut here = Frames::new(job, here).unwrap();

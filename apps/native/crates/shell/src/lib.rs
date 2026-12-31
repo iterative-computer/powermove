@@ -31,6 +31,7 @@ pub use control_plane::{
     StatusBarOverride, ToolbarOverride, UiSnapshot, WorkspaceSummary,
 };
 pub mod interface_mod;
+pub mod interface_tweaks;
 pub use interface_mod::{ChromeOverrides, INTERFACE_MOD_VERSION, PersistedInterfaceMod};
 #[cfg(target_os = "macos")]
 pub mod ease;

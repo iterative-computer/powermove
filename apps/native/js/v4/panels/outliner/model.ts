@@ -58,6 +58,8 @@ export interface Line {
   swatch?: string | null;
   /** Unset: nothing is under it. */
   open?: boolean;
+  /** At the row's end: how many it holds, else what it is or is made of. */
+  detail: string;
   visible: boolean;
   /** Something that carries it is hidden, so it is not drawn either. */
   dimmed: boolean;
@@ -79,6 +81,20 @@ export const marks: Record<string, string> = {
   group: "square.stack",
   null: "xmark.square",
   extension: "wand.and.rays",
+};
+/** What a layer with nothing under it says it is. */
+const kinds: Record<string, string> = {
+  model3d: "Model",
+  light3d: "Light",
+  camera3d: "Camera",
+  text: "Text",
+  shape: "Shape",
+  solid: "Solid",
+  image: "Image",
+  video: "Video",
+  precomp: "Composition",
+  group: "Group",
+  null: "Null",
 };
 export const layerKey = (id: string) => `layer:${id}`;
 export const partKey = (layer: string, part: string) => `part:${layer}:${part}`;
@@ -156,6 +172,8 @@ export function lines(state: SceneState, view: View): Line[] {
       depth: row.depth,
       mark: row.kind,
       open: row.children || parts.length ? open : undefined,
+      detail:
+        String(row.children + parts.length || "") || (kinds[row.kind] ?? ""),
       visible: row.visible,
       dimmed: off,
       locked: row.locked,
@@ -169,6 +187,10 @@ export function lines(state: SceneState, view: View): Line[] {
   }
   return out;
 }
+
+/** A part's material, unless its name says it already ("Glass #2"). */
+const madeOf = ({ label, material = "" }: Part) =>
+  label.replace(/ #\d+$/, "") === material ? "" : material;
 
 function partLines(
   row: SceneRow,
@@ -191,6 +213,7 @@ function partLines(
     mark: "part",
     swatch: part.swatch,
     open,
+    detail: open === undefined ? madeOf(part) : String(part.children),
     visible: part.visible,
     dimmed: off || !row.visible,
     locked: row.locked,
@@ -220,6 +243,7 @@ function partLines(
         depth: row.depth + 1,
         mark: "folder",
         open,
+        detail: String(inside.length),
         visible: true,
         dimmed: off || !row.visible,
         locked: row.locked,

@@ -159,7 +159,11 @@ fn compose(@builtin(global_invocation_id) g: vec3u) {
   var c = Q.backdrop.xyz * shade * void_a;
   if (scene_n > 0.0) {
     let mean = (d.xyz + ebuf[i].xyz / scene_n * unexpose()) * Q.k.x;
-    c += encode(clamp(neutral(mean), vec3f(0.0), vec3f(1.0))) * (scene_n / n);
+    // The shadow is a black veil on the backdrop, and part of what stands before
+    // it: see over_backdrop() in oidn-pack.wgsl.
+    let cover = scene_n / n;
+    let front = cover + void_a * (1. - shade);
+    c += encode(clamp(neutral(mean * (cover / front)), vec3f(0.0), vec3f(1.0))) * front;
   }
   dst[i] = vec4f(c, scene_n / n + void_a);
 }
