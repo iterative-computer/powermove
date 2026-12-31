@@ -6,7 +6,7 @@ use crate::{
     runtime::{SharedCompletion, complete, ticket},
     *,
 };
-pub use sandbox::{PlatformStoreSandbox, STORE_SEATBELT, StoreSandbox};
+pub use sandbox::{PlatformStoreSandbox, STORE_SEATBELT, StoreSandbox, require_walls};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},

@@ -3,17 +3,21 @@
 //! none). A few frames where a cue should show are decoded from the file and
 //! their text recognized on this Mac (Vision); a cue whose words are not
 //! there, or that runs off the frame, is a blocking finding.
+#[cfg(target_os = "macos")]
 use objc2::{
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject, Bool},
 };
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
     CGImageByteOrderInfo,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSDictionary, NSRect, NSString};
 use serde_json::{Value, json};
 
+#[cfg(target_os = "macos")]
 #[link(name = "Vision", kind = "framework")]
 unsafe extern "C" {}
 
@@ -151,6 +155,7 @@ pub(crate) fn same_word(a: &str, b: &str) -> bool {
 /// The lines of text in one RGBA8 frame: each line's text and its box
 /// (fractions of the frame from the top left). Empty when the recognizer
 /// isn't there or fails.
+#[cfg(target_os = "macos")]
 fn read(pixels: &[u8], w: u32, h: u32) -> Vec<(String, [f64; 4])> {
     let (w, h) = (w as usize, h as usize);
     if w < 16 || h < 16 || pixels.len() < w * h * 4 {
@@ -225,6 +230,11 @@ fn read(pixels: &[u8], w: u32, h: u32) -> Vec<(String, [f64; 4])> {
             })
             .collect()
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read(_: &[u8], _: u32, _: u32) -> Vec<(String, [f64; 4])> {
+    vec![]
 }
 
 /// What one frame of the file showed against the cue expected there: the
@@ -306,7 +316,8 @@ pub(crate) fn read_frames(path: &std::path::Path, times: &[f64], size: (u32, u32
 /// `None` when there is nothing to check; otherwise the check's result:
 /// `ok`, how many cues were read back and seen, and the findings.
 pub fn check(path: &std::path::Path, cues: &[Expected], size: (u32, u32)) -> Option<Value> {
-    if cues.is_empty() || size.0 == 0 || size.1 == 0 {
+    // Without the recognizer nothing was checked, which is no finding.
+    if !cfg!(target_os = "macos") || cues.is_empty() || size.0 == 0 || size.1 == 0 {
         return None;
     }
     // Recognition needs no more than about 1280 px on the long side.

@@ -2565,7 +2565,7 @@ impl Driver {
                     request::set_onboarding_up(true);
                     // The app's windows open unseen: off every display,
                     // drawing, never taking the keys, until setup ends.
-                    gpui_macos::hold_windows();
+                    crate::gpui_system::hold_windows();
                     (driver.finish)(cx);
                     driver.watch_interface(cx);
                 }
@@ -2674,7 +2674,7 @@ impl Driver {
         if self.started.replace(true) {
             // The app's first window, at work behind the steps: it comes
             // forward as they leave.
-            gpui_macos::release_held_windows();
+            crate::gpui_system::release_held_windows();
         } else {
             (self.finish)(cx);
         }
@@ -2715,7 +2715,7 @@ impl Library {
         if !self.attached.load(Ordering::Acquire) {
             attach_with_handoff(&self.kernel, &self.plan.profile)?;
             if let Err(error) =
-                gpui_macos::clear_incoming_drops(&self.plan.profile.join("media/received"))
+                crate::gpui_system::clear_incoming_drops(&self.plan.profile.join("media/received"))
             {
                 eprintln!("Could not clear unfinished media drops: {error}");
             }

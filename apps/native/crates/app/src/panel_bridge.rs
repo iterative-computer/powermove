@@ -541,6 +541,10 @@ async fn settle(call: &Call, target: &Target, cx: &mut AsyncApp) -> Result<()> {
     .await?;
     call.live()
 }
+#[cfg(target_os = "macos")]
+type Drawing = gpui_macos::DrawUnseen;
+#[cfg(not(target_os = "macos"))]
+type Drawing = std::convert::Infallible;
 /// Before a capture: a window behind others stands still on the window server,
 /// so its picture would be an old one. It draws while the result is held.
 /// `None` when the window can be seen, which costs nothing.
@@ -548,9 +552,15 @@ async fn drawn(
     call: &Call,
     target: &Target,
     cx: &mut AsyncApp,
-) -> Result<Option<gpui_macos::DrawUnseen>> {
+) -> Result<Option<Drawing>> {
     let unseen = target.with(cx, |_, _, window, _| {
-        Ok(pm_shell::os_window(window).and_then(|w| gpui_macos::draw_unseen(&w)))
+        #[cfg(target_os = "macos")]
+        return Ok(pm_shell::os_window(window).and_then(|w| gpui_macos::draw_unseen(&w)));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            Ok(None)
+        }
     })?;
     if unseen.is_some() {
         // Panels behind their placeholders until now show themselves first.
@@ -952,7 +962,7 @@ async fn handle(
                         "The {owner} interface has the whole window, so no docked panel can be seen. Read and act on {owner}, or give the window back with pm.chrome.window.set({{ panel: null }})."
                     )));
                 }
-                gpui_macos::feel::note_now("panel");
+                crate::gpui_system::feel::note_now("panel");
                 c.read(cx)
                     .host
                     .borrow()
@@ -1320,7 +1330,7 @@ async fn handle(
                     break;
                 }
                 if let Step::Type(text) = &step {
-                    gpui_macos::feel::note_now("key");
+                    crate::gpui_system::feel::note_now("key");
                     pm_shell::synthetic_key::type_text(&ns_window, key_monitor.as_ref(), text);
                     cx.background_executor().timer(EVENT_PACING).await;
                     continue;
@@ -1332,7 +1342,7 @@ async fn handle(
                         outcome = Err(Error::invalid(format!("{chord} runs {command}, which only the person does. Use pm.sharing.")));
                         break;
                     }
-                    gpui_macos::feel::note_now("key");
+                    crate::gpui_system::feel::note_now("key");
                     // As a real press: the shell's keys first (the person's
                     // keymap and every extension's keys). A Command chord they
                     // don't take is the menu bar's key equivalent, which a key
@@ -1392,14 +1402,14 @@ async fn handle(
                                 _ => "",
                             };
                             // Untraced, nothing reads the clock here.
-                            let feel = gpui_macos::feel::enabled();
+                            let feel = crate::gpui_system::feel::enabled();
                             let now = if feel || pm_engine_service::trace::enabled() {
-                                gpui_macos::feel::now()
+                                crate::gpui_system::feel::now()
                             } else {
                                 0.
                             };
                             if feel && !kind.is_empty() {
-                                gpui_macos::feel::note(now, kind);
+                                crate::gpui_system::feel::note(now, kind);
                             }
                             crate::session::DISPATCHING.set(Some(now));
                             window.dispatch_event(event, cx);

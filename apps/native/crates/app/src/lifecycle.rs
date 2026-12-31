@@ -369,7 +369,7 @@ fn hold_quit(blocker: Blocker, quitting: bool, cx: &mut App) {
 /// `pm_shell::bring_forward`, except a development lane launched in the
 /// background, which takes no focus.
 fn bring_forward(window: &pm_shell::OsWindowRef) {
-    if !gpui_macos::child_window::would_hold() {
+    if !crate::gpui_system::child_window::would_hold() {
         pm_shell::bring_forward(window);
     }
 }
@@ -379,7 +379,7 @@ pub fn begin_quit(cx: &mut App) {
     // answer: its unseen Save question took Cancel and ended the quit (w265,
     // with "Agent changed 1 thing" pending). It quits unattended instead, as
     // a quit signal does; the journals keep unsaved work for the next open.
-    if gpui_macos::child_window::would_hold() {
+    if crate::gpui_system::child_window::would_hold() {
         cx.global_mut::<QuitCoordinator>().terminating = true;
     }
     let q = cx.global::<QuitCoordinator>();
@@ -589,7 +589,7 @@ fn next_quit(cx: &mut App) {
 /// watching) or a development lane in the background.
 fn hide_for_quit(cx: &mut App) {
     let q = cx.global_mut::<QuitCoordinator>();
-    if q.hidden || q.terminating || gpui_macos::child_window::would_hold() {
+    if q.hidden || q.terminating || crate::gpui_system::child_window::would_hold() {
         return;
     }
     q.hidden = true;
@@ -1190,10 +1190,10 @@ impl Controller {
     /// This window in front (its tab selected), so what a close waits on is
     /// seen. Not in a development lane launch, which never takes the front.
     fn show_window(&self) {
-        if !gpui_macos::child_window::would_hold() {
+        if !crate::gpui_system::child_window::would_hold() {
             // Hidden (Hide Powermove): it comes forward when the person shows the app.
             let window = objc2::rc::Weak::from(&*self.host.borrow().window);
-            gpui_macos::child_window::when_shown(move || {
+            crate::gpui_system::child_window::when_shown(move || {
                 if let Some(window) = window.load() {
                     pm_shell::show_in_tab_group(&window);
                     window.makeKeyAndOrderFront(None);

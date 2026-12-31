@@ -136,7 +136,10 @@ impl Execution {
 }
 /// A thread's CPU time (user and system), readable from another thread.
 #[derive(Clone, Copy)]
-struct ThreadClock(#[cfg(target_os = "macos")] libc::mach_port_t);
+struct ThreadClock(
+    #[cfg(target_os = "macos")] libc::mach_port_t,
+    #[cfg(target_os = "linux")] libc::clockid_t,
+);
 impl ThreadClock {
     /// The calling thread's clock.
     fn current() -> Option<Self> {
@@ -146,7 +149,14 @@ impl ThreadClock {
             let port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
             (port != 0).then_some(Self(port))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            let mut clock = 0;
+            // SAFETY: the calling thread and an out pointer.
+            let status = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
+            (status == 0).then_some(Self(clock))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         None
     }
     fn cpu(&self) -> Option<Duration> {
@@ -172,7 +182,14 @@ impl ThreadClock {
             };
             (status == libc::KERN_SUCCESS).then(|| time(info.user_time) + time(info.system_time))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: an out pointer; a thread that ended answers with an error.
+            (unsafe { libc::clock_gettime(self.0, &mut time) } == 0)
+                .then(|| Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         None
     }
 }

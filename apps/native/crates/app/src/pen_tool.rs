@@ -777,19 +777,28 @@ impl GizmoSurface {
     }
 
     pub(super) fn pen_cursor_style(&self, at: [f64; 2], scale: f64) -> CursorStyle {
-        use objc2::AnyThread;
-        use objc2_app_kit::{NSCursor, NSImage};
-        use objc2_foundation::{NSData, NSPoint, NSSize};
+        #[cfg(target_os = "macos")]
+        use {
+            objc2::AnyThread,
+            objc2_app_kit::{NSCursor, NSImage},
+            objc2_foundation::{NSData, NSPoint, NSSize},
+        };
         if self.pen.as_ref().is_some_and(|p| p.locked) {
             return CursorStyle::OperationNotAllowed;
         }
+        #[cfg(not(target_os = "macos"))]
+        return CursorStyle::Crosshair;
+        #[cfg(target_os = "macos")]
         let mark = if self.pen_drag.is_none() {
             self.pen_cursor(at, scale)
         } else {
             PenCursor::Pen
         } as u8;
+        #[cfg(target_os = "macos")]
         let accent = self.tokens.colors.accent;
+        #[cfg(target_os = "macos")]
         let key = (u64::from(accent) << 8) | u64::from(mark);
+        #[cfg(target_os = "macos")]
         gpui_macos::register_cursor(key, || {
             let png = pm_shell::icons::pen_cursor_png(mark, accent)?;
             let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&png))?;
@@ -891,7 +900,7 @@ impl GizmoSurface {
                 (_, Some(pose), Some(Hover::Segment(segment))) => PointerEdit::Segment {
                     target: pose.targets[segment.target].clone(),
                     segment,
-                    bend: tool.edits_points() && (tool == Tool::Bend || event.modifiers.platform),
+                    bend: tool.edits_points() && (tool == Tool::Bend || event.modifiers.secondary()),
                 },
                 (Tool::Pen, _, None) => {
                     let Some(draw) = self.begin_placement(
@@ -1174,7 +1183,7 @@ impl GizmoSurface {
             PointerEdit::Move {
                 points, snap_from, ..
             } => {
-                let delta = if mods.platform {
+                let delta = if mods.secondary() {
                     self.guides.clear();
                     delta
                 } else {

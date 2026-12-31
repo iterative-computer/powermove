@@ -276,9 +276,22 @@ fn clone_tree(from: &Path, to: &Path, root: bool, files: &mut usize) -> Result<(
     Ok(())
 }
 /// `<sys/clonefile.h>`: clone a link itself, never its target.
+#[cfg(target_os = "macos")]
 const CLONE_NOFOLLOW: u32 = 0x0001;
 /// An APFS clone (shared blocks, its own copy of the metadata); a plain copy
 /// on a volume without clones.
+#[cfg(not(target_os = "macos"))]
+fn clone_file(from: &Path, to: &Path) -> Result<()> {
+    if fs::symlink_metadata(from)?.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(from)?, to)?;
+    } else {
+        fs::copy(from, to)?;
+    }
+    Ok(())
+}
+/// An APFS clone (shared blocks, its own copy of the metadata); a plain copy
+/// on a volume without clones.
+#[cfg(target_os = "macos")]
 fn clone_file(from: &Path, to: &Path) -> Result<()> {
     let (a, b) = (c_path(from)?, c_path(to)?);
     // SAFETY: two owned NUL-terminated paths; CLONE_NOFOLLOW clones a link itself.

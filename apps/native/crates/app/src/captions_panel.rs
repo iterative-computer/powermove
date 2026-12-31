@@ -681,7 +681,7 @@ impl Controller {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let received = gpui_macos::ReceivedDrop::for_paths(std::slice::from_ref(&path));
+        let received = crate::gpui_system::ReceivedDrop::for_paths(std::slice::from_ref(&path));
         let task = cx.background_executor().spawn(async move {
             let _received = received;
             let text = decode_text(std::fs::read(&path).ok()?);
@@ -1247,7 +1247,7 @@ fn render(
                             let modifiers = e.modifiers();
                             let mode = if modifiers.shift {
                                 SelectionMode::Extend
-                            } else if modifiers.platform {
+                            } else if modifiers.secondary() {
                                 SelectionMode::Toggle
                             } else {
                                 SelectionMode::Replace

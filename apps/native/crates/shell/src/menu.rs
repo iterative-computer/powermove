@@ -918,6 +918,12 @@ pub fn accelerator(s: &str) -> (String, u64) {
     }
     (key, mods)
 }
+#[cfg(not(target_os = "macos"))]
+pub fn glyphs(chord: &str) -> String {
+    crate::keymap::shortcut_label(chord)
+}
+
+#[cfg(target_os = "macos")]
 /// Human-readable shortcut (`⇧⌘K`) for a W1 chord or Electron accelerator.
 pub fn glyphs(chord: &str) -> String {
     if chord.is_empty() {

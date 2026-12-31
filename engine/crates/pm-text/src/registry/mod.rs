@@ -18,11 +18,36 @@ mod coretext;
 #[cfg(all(target_os = "macos", feature = "system"))]
 pub(crate) use coretext::accepts;
 #[cfg(all(target_os = "macos", feature = "system"))]
-pub use coretext::{CoreTextRegistry, FontMemoryUsage, installed_family_axes};
+pub use coretext::{CoreTextRegistry, installed_family_axes};
 
 use crate::font::{FontDesc, WebDescriptors};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// Byte lengths of font payloads retained by this registry. The category
+/// totals can overlap because a `FontBytes` value is shared across maps;
+/// `unique_full_bytes` counts each backing value once by its stable identity.
+/// Mapped file lengths describe mappings, not resident physical pages.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FontMemoryUsage {
+    pub files: usize,
+    pub file_bytes: u64,
+    pub table_fonts: usize,
+    pub table_font_bytes: u64,
+    pub blobs: usize,
+    pub blob_bytes: u64,
+    pub sources: usize,
+    pub source_bytes: u64,
+    pub project_faces: usize,
+    pub project_face_bytes: u64,
+    pub faces: usize,
+    pub face_bytes: u64,
+    pub subsets: usize,
+    pub subset_bytes: u64,
+    pub unique_full_bytes: u64,
+    pub total_unique_payload_bytes: u64,
+}
 
 /// A blob key from content: the first 16 bytes of SHA-256, hex.
 pub fn content_key(bytes: &[u8]) -> String {

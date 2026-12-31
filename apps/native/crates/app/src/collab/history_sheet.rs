@@ -49,6 +49,7 @@ pub enum Chosen {
 
 /// "14:02" and the day it is under: "Today", "Yesterday", "Dec 3", as this
 /// Mac writes them.
+#[cfg(target_os = "macos")]
 pub(super) fn when(at: i64) -> (String, String) {
     use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};
     let date = NSDate::dateWithTimeIntervalSince1970(at as f64);
@@ -60,6 +61,11 @@ pub(super) fn when(at: i64) -> (String, String) {
     day.setTimeStyle(NSDateFormatterStyle::NoStyle);
     day.setDoesRelativeDateFormatting(true);
     (time.stringFromDate(&date).to_string(), day.stringFromDate(&date).to_string())
+}
+#[cfg(target_os = "linux")]
+pub(super) fn when(at: i64) -> (String, String) {
+    use crate::platform::{Date, date};
+    (date(Date::Clock, at), date(Date::RelativeDay, at))
 }
 /// A version's quiet line, as Settings › Extensions › History writes one.
 fn meta(entry: &Entry) -> String {

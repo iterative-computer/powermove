@@ -1478,7 +1478,6 @@ impl Renderer {
 
     /// Draws text with the fonts of `generation`, kept from before or made
     /// now; see [`crate::text::TextContext::switch_fonts`].
-    #[cfg(target_os = "macos")]
     pub(crate) fn switch_text_fonts(
         &mut self,
         generation: u64,
