@@ -1051,7 +1051,7 @@ fn test_guard() {
 
     /// An adaptive still clears the whole grid, which holds the stored paths
     /// as well. The next moving frame must not replay what is left of them.
-    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[cfg(feature = "oidn")]
     #[test]
     fn an_adaptive_still_between_moving_frames_drops_the_stored_paths() {
         use crate::math::{Vec3, v3};

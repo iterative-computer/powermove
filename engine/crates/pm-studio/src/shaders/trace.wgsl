@@ -6529,9 +6529,11 @@ fn path_core(px: vec2f)->Sample {
         let fiber_energy = fabric_fit(m).z;
         if (fiber_energy > 0.) { base_weight *= 1. - fiber_energy; }
         gi_coeff = tp * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) * base_weight * coat_atten / max(w.diff * PI, 1e-6);
-        if (gi_try_reuse_diffuse(p, n, ng, gi_coeff, m.spec.x, s.object, (u32(m.policy.y) & 2u) != 0u, &s.radiance)) {
-          break;
-        }
+        // A pointer to a part of a struct is something Vulkan's shaders can't be handed.
+        var light = s.radiance;
+        let reused = gi_try_reuse_diffuse(p, n, ng, gi_coeff, m.spec.x, s.object, (u32(m.policy.y) & 2u) != 0u, &light);
+        s.radiance = light;
+        if (reused) { break; }
       }
       let diff_u = select(rnd2(), camera_direction(3u), use_qmc);
       view_blur = 1.;
@@ -6599,7 +6601,11 @@ fn path_core(px: vec2f)->Sample {
     rd = l;
   }
   glint.width = 0.;
-  if (leg == 0u) { gi_finalize(&s.radiance); }
+  if (leg == 0u) {
+    var light = s.radiance;
+    gi_finalize(&light);
+    s.radiance = light;
+  }
   }
   // Out here, where the loop above need not make room for it.
   if (mirror_aiming()) {

@@ -13,12 +13,11 @@ mod glow;
 mod glow_aim;
 mod photon_replay;
 mod solids;
-#[cfg(all(feature="oidn",target_os="macos"))]
+#[cfg(feature = "oidn")]
 mod floor_light;
 mod focus;
 mod mirrors;
-#[cfg(any(feature = "metalfx", feature = "oidn"))]
-#[cfg(target_os = "macos")]
+#[cfg(any(feature = "oidn", all(feature = "metalfx", target_os = "macos")))]
 mod motion;
 #[cfg_attr(not(all(feature = "metalfx", target_os = "macos")), allow(dead_code))]
 mod caustic_watch;
@@ -40,9 +39,9 @@ pub fn photon_replay_in_previews() -> bool {
 pub use query::SurfacePick;
 #[cfg(all(feature="metalfx",target_os="macos"))]
 mod metalfx;
-#[cfg(all(feature="oidn",target_os="macos"))]
+#[cfg(feature = "oidn")]
 mod oidn_zero_copy;
-#[cfg(all(feature="oidn",target_os="macos"))]
+#[cfg(feature = "oidn")]
 pub use oidn_zero_copy::AdaptiveConfig;
 
 #[repr(C)]
@@ -287,7 +286,7 @@ struct Rt {
     aniso_split: Option<AnisoSplit>,
     /// Without and with lamps in mirrors (`SPEC2_MIRRORS`).
     opaque_native: [Option<wgpu::ComputePipeline>; 2],
-    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[cfg(feature = "oidn")]
     guides_native: Option<wgpu::ComputePipeline>,
     aovs_src: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
     aovs: std::collections::HashMap<Option<u32>, wgpu::ComputePipeline>,
@@ -572,7 +571,7 @@ const NATIVE_GUIDES: u32 = 1 << 13;
 const EMITTER_BOUNDS: u32 = 1 << 14;
 const LEAN_PATHS: u32 = 1 << 15;
 const PATH_GUIDING: u32 = 1 << 16;
-#[cfg_attr(not(all(feature = "oidn", target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(feature = "oidn"), allow(dead_code))]
 pub(super) const FAST_ADAPTIVE: u32 = 1 << 17;
 const GUIDE_GRID_BYTES: u64 = 16384 * 16 * 4;
 /// The largest rig trace.wgsl weighs in full at a visible surface.
@@ -2519,7 +2518,7 @@ pub struct Renderer {
     /// `exposure()` in trace.wgsl.
     moment: Option<(u32, u32)>,
     /// Photons in the map its last traced moment left.
-    #[cfg(all(feature="oidn",target_os="macos"))]
+    #[cfg(feature = "oidn")]
     exposure_photons: f32,
     /// Bounces, clamp and caustic map of the native trace that did, for
     /// refine_native() to continue.
@@ -2535,7 +2534,7 @@ pub struct Renderer {
     solids: solids::Solids,
     mirrors: mirrors::Mirrors,
     focus: focus::Focus,
-    #[cfg(all(feature="oidn",target_os="macos"))]
+    #[cfg(feature = "oidn")]
     floor_light: floor_light::FloorLight,
     /// Let quick exports solve the studio floor's light once per frame. See
     /// floor_light.rs. Off, every ray works it out by itself.
@@ -2617,15 +2616,15 @@ pub struct Renderer {
     parked_fx:Option<metalfx::MetalFX>,
     #[cfg(all(feature="metalfx",feature="oidn",target_os="macos"))]
     settling:Option<metalfx::Settling>,
-    #[cfg(all(feature="oidn",target_os="macos"))]
-    oidn_mtl: [Option<oidn_zero_copy::SharedMetalBuffer>; 3],
-    #[cfg(all(feature="oidn",target_os="macos"))]
-    aov_mtl: Option<oidn_zero_copy::SharedMetalBuffer>,
-    #[cfg(all(feature="oidn",target_os="macos"))]
+    #[cfg(feature = "oidn")]
+    oidn_shared: [Option<crate::denoise::SharedBuffer>; 3],
+    #[cfg(feature = "oidn")]
+    aov_shared: Option<crate::denoise::SharedBuffer>,
+    #[cfg(feature = "oidn")]
     oidn_zc:Option<oidn_zero_copy::ZeroCopyOidn>,
-    #[cfg(all(feature="oidn",target_os="macos"))]
+    #[cfg(feature = "oidn")]
     oidn_zc_failed: bool,
-    #[cfg(all(feature="oidn",target_os="macos"))]
+    #[cfg(feature = "oidn")]
     pub last_zc_oidn_timings: Option<crate::oidn::FilterTimings>,
     pub metalfx_enabled:bool,
     /// Set before the first frame for pixel comparisons across independent
@@ -2735,7 +2734,8 @@ impl Renderer {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("pm-studio"),
             required_limits: limits,
-            required_features: if rt_ok { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() },
+            required_features: (if rt_ok { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() })
+                | (adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD),
             // SAFETY: ray queries are wgpu's experimental feature; Studio only
             // traces opaque triangles through one instance, the tested path.
             experimental_features: if rt_ok { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
@@ -2824,7 +2824,7 @@ impl Renderer {
             Rt {
                 floor_cache: None,
                 layout, module, pl, trace: None, trace_specialized: std::collections::HashMap::new(), aniso_split: None, opaque_native: [None, None],
-                #[cfg(all(feature = "oidn", target_os = "macos"))]
+                #[cfg(feature = "oidn")]
                 guides_native: None,
                 aovs_src: None, aovs: std::collections::HashMap::new(), resampled_src: None, resampled: Default::default(),
                 photons: Default::default(), group: None, tlas: None, blas: Vec::new(), parts: Vec::new(), instance_geometry: Vec::new(),
@@ -2874,13 +2874,13 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        #[cfg(all(feature="oidn",target_os="macos"))]
+        #[cfg(feature = "oidn")]
         let ((accum, accum_mtl), (bgsum, bgsum_mtl), (gbuf, gbuf_mtl)) = (
-            oidn_zero_copy::create_shared_buffer(&device, &queue, "accum", pixels * 16, rw),
-            oidn_zero_copy::create_shared_buffer(&device, &queue, "bgsum", pixels * 16, rw),
-            oidn_zero_copy::create_shared_buffer(&device, &queue, "gbuf", pixels * 16, rw),
+            crate::denoise::create_shared_buffer(&device, &queue, "accum", pixels * 16, rw),
+            crate::denoise::create_shared_buffer(&device, &queue, "bgsum", pixels * 16, rw),
+            crate::denoise::create_shared_buffer(&device, &queue, "gbuf", pixels * 16, rw),
         );
-        #[cfg(not(all(feature="oidn",target_os="macos")))]
+        #[cfg(not(feature = "oidn"))]
         let (accum, bgsum, gbuf) = (
             buf("accum", pixels * 16, rw),
             buf("bgsum", pixels * 16, rw),
@@ -2925,7 +2925,7 @@ impl Renderer {
             detail_samples: 128,
             note_doubt: false,
             moment: None,
-            #[cfg(all(feature="oidn",target_os="macos"))]
+            #[cfg(feature = "oidn")]
             exposure_photons: 0.,
             refine_noted: None,
             readback: buf("readback", 64, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
@@ -2939,7 +2939,7 @@ impl Renderer {
             solids: Default::default(),
             mirrors: Default::default(),
             focus: Default::default(),
-            #[cfg(all(feature="oidn",target_os="macos"))]
+            #[cfg(feature = "oidn")]
             floor_light: Default::default(),
             store_floor_light: true,
             total_tris: 0,
@@ -2998,11 +2998,11 @@ impl Renderer {
             #[cfg(all(feature="metalfx",target_os="macos"))] metalfx:None,
             #[cfg(all(feature="metalfx",target_os="macos"))] parked_fx:None,
             #[cfg(all(feature="metalfx",feature="oidn",target_os="macos"))] settling:None,
-            #[cfg(all(feature="oidn",target_os="macos"))] oidn_mtl:[accum_mtl,bgsum_mtl,gbuf_mtl],
-            #[cfg(all(feature="oidn",target_os="macos"))] aov_mtl:None,
-            #[cfg(all(feature="oidn",target_os="macos"))] oidn_zc:None,
-            #[cfg(all(feature="oidn",target_os="macos"))] oidn_zc_failed: false,
-            #[cfg(all(feature="oidn",target_os="macos"))] last_zc_oidn_timings: None,
+            #[cfg(feature = "oidn")] oidn_shared:[accum_mtl,bgsum_mtl,gbuf_mtl],
+            #[cfg(feature = "oidn")] aov_shared:None,
+            #[cfg(feature = "oidn")] oidn_zc:None,
+            #[cfg(feature = "oidn")] oidn_zc_failed: false,
+            #[cfg(feature = "oidn")] last_zc_oidn_timings: None,
             last_surface:None,
             film_released: false,
             metalfx_enabled:metalfx_ok&&cfg!(all(feature="metalfx",target_os="macos"))&&std::env::var_os("STUDIO_NO_METALFX").is_none(),
@@ -3052,7 +3052,7 @@ impl Renderer {
         if let Some(compaction) = &mut self.compaction {
             compaction.release(&self.device);
         }
-        #[cfg(all(feature="oidn",target_os="macos"))]
+        #[cfg(feature = "oidn")]
         {
             self.floor_light.rest();
             if let Some(zc) = self.oidn_zc.as_mut() {
@@ -3067,23 +3067,23 @@ impl Renderer {
         // Drop the bindings before replacing their buffers, so they cannot
         // keep a complete old target alive alongside the replacement.
         self.trace_group=None;
-        #[cfg(all(feature="oidn",target_os="macos"))]
+        #[cfg(feature = "oidn")]
         if let Some(zc) = self.oidn_zc.as_mut() {
             zc.unbind_shared_buffers();
         }
         let rw=wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::COPY_SRC;
         let buffer=|label,size,usage|self.device.create_buffer(&wgpu::BufferDescriptor{label:Some(label),size,usage,mapped_at_creation:false});
-        #[cfg(all(feature="oidn",target_os="macos"))]
+        #[cfg(feature = "oidn")]
         {
-            let (a, am) = oidn_zero_copy::create_shared_buffer(&self.device, &self.queue, "accum", pixels*16, rw);
-            let (b, bm) = oidn_zero_copy::create_shared_buffer(&self.device, &self.queue, "bgsum", pixels*16, rw);
-            let (g, gm) = oidn_zero_copy::create_shared_buffer(&self.device, &self.queue, "gbuf", pixels*16, rw);
+            let (a, am) = crate::denoise::create_shared_buffer(&self.device, &self.queue, "accum", pixels*16, rw);
+            let (b, bm) = crate::denoise::create_shared_buffer(&self.device, &self.queue, "bgsum", pixels*16, rw);
+            let (g, gm) = crate::denoise::create_shared_buffer(&self.device, &self.queue, "gbuf", pixels*16, rw);
             self.accum = a;
             self.bgsum = b;
             self.gbuf = g;
-            self.oidn_mtl = [am, bm, gm];
+            self.oidn_shared = [am, bm, gm];
         }
-        #[cfg(not(all(feature="oidn",target_os="macos")))]
+        #[cfg(not(feature = "oidn"))]
         {
             self.accum=buffer("accum",pixels*16,rw);
             self.bgsum=buffer("bgsum",pixels*16,rw);
@@ -3092,8 +3092,8 @@ impl Renderer {
         self.ebuf=buffer("ebuf",(pixels*16).max(64),rw);
         self.ebuf_full=false;
         self.aov=buffer("aov",64,rw);
-        #[cfg(all(feature="oidn",target_os="macos"))]
-        { self.aov_mtl=None; }
+        #[cfg(feature = "oidn")]
+        { self.aov_shared=None; }
         self.display=[buffer("display a",64,rw),buffer("display b",64,rw)];
         self.packed=buffer("packed",64,rw);
         self.readback=buffer("readback",64,wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST);
@@ -3139,7 +3139,7 @@ impl Renderer {
         self.ebuf = next;
         self.ebuf_full = true;
         self.trace_group = None;
-        #[cfg(all(feature="oidn",target_os="macos"))]
+        #[cfg(feature = "oidn")]
         if let Some(zc) = self.oidn_zc.as_mut() {
             zc.invalidate_pack_groups();
         }
@@ -3253,11 +3253,11 @@ impl Renderer {
         let needed = u64::from(self.width) * u64::from(self.height) * 32;
         if self.aov.size() < needed {
             let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            #[cfg(feature = "oidn")]
             {
-                (self.aov, self.aov_mtl) = oidn_zero_copy::create_shared_buffer(&self.device, &self.queue, "aov", needed.max(64), rw);
+                (self.aov, self.aov_shared) = crate::denoise::create_shared_buffer(&self.device, &self.queue, "aov", needed.max(64), rw);
             }
-            #[cfg(not(all(feature = "oidn", target_os = "macos")))]
+            #[cfg(not(feature = "oidn"))]
             {
                 self.aov = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("aov"),
@@ -3294,7 +3294,7 @@ impl Renderer {
             });
             // A different post path may promote the readback buffer
             // between a texture-only render and the next CPU frame.
-            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            #[cfg(feature = "oidn")]
             if let Some(zc) = self.oidn_zc.as_mut() {
                 zc.invalidate_pack_groups();
             }
@@ -5104,7 +5104,7 @@ impl Renderer {
         self.caustics && self.caustics_enabled && !live && self.light_count > 0
     }
 
-    #[cfg(not(all(feature="oidn",target_os="macos")))]
+    #[cfg(not(feature = "oidn"))]
     fn stores_floor_light(&self) -> bool { false }
 
     /// The path tracer's mask. It also notes what later passes of the same
@@ -5249,7 +5249,7 @@ impl Renderer {
     fn use_native_guides(&self) -> bool {
         // Only the Metal OIDN path dispatches the separate guide pass.
         // Other builds need inline lighting even with hardware ray queries.
-        if !cfg!(all(feature = "oidn", target_os = "macos")) {
+        if !cfg!(feature = "oidn") {
             return false;
         }
         // That pass sees one moment. The others need the guides traced with them.
@@ -5617,7 +5617,7 @@ impl Renderer {
         }
     }
 
-    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[cfg(feature = "oidn")]
     /// `has_glow`: the traced film already holds the light of blurred lamps, as
     /// adaptive tracing leaves it, so only the sharp part is taken from here.
     pub(super) fn encode_guides_native(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32, has_glow: bool) {
@@ -6258,7 +6258,7 @@ impl Renderer {
         if cache_floor {
             self.ensure_film_storage(FLOOR_CACHE_BYTES);
         }
-        #[cfg(all(feature="oidn",target_os="macos"))]
+        #[cfg(feature = "oidn")]
         {
             self.plan_floor_light();
             self.ensure_floor_light();
@@ -6311,7 +6311,7 @@ impl Renderer {
                 if !replayed {
                     photon_count = self.budgeted_photons(photon_count);
                     let aimed = self.stores_floor_light() && self.focus.found();
-                    #[cfg(all(feature="oidn",target_os="macos"))]
+                    #[cfg(feature = "oidn")]
                     if aimed {
                         photon_count /= floor_light::PHOTON_SHARE;
                     }
@@ -6343,7 +6343,7 @@ impl Renderer {
             if cache_floor && first {
                 self.cache_floor();
             }
-            #[cfg(all(feature="oidn",target_os="macos"))]
+            #[cfg(feature = "oidn")]
             if first && self.stores_floor_light() {
                 let p = self.trace_params(&kernel, 1, bounces, clamp, true, mapped);
                 self.solve_floor_light(p, photons);
@@ -6491,7 +6491,7 @@ impl Renderer {
         elapsed
     }
 
-    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[cfg(feature = "oidn")]
     pub(super) fn encode_aovs_for_oidn(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32) {
         let prev = self.guide_samples;
         self.guide_samples = samples.clamp(1, 64);
@@ -6506,7 +6506,7 @@ impl Renderer {
     /// viewer frames. Smooth areas converge at `min_samples`, while high-variance
     /// close-up detail (knurling, metallic bevels, grilles, sharp shadows) climbs
     /// to `max_samples` at 100% SIMD occupancy within `trace_budget_ms`.
-    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[cfg(feature = "oidn")]
     pub fn trace_adaptive_variable(
         &mut self,
         config: AdaptiveConfig,
@@ -6790,7 +6790,7 @@ impl Renderer {
     /// Trace the active pixel list once and add the glow. With `parts` the list
     /// is traced a part at a time, each waited for, and `false` means that
     /// `cancelled` stopped it between two of them. The picture is the same.
-    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[cfg(feature = "oidn")]
     #[allow(clippy::too_many_arguments)]
     fn trace_list(
         &mut self,

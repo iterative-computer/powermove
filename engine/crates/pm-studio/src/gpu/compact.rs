@@ -336,7 +336,7 @@ impl Compaction {
 }
 
 impl Renderer {
-    #[cfg_attr(not(all(feature = "oidn", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(not(feature = "oidn"), allow(dead_code))]
     pub(super) fn ensure_compact_pipeline(
         &mut self,
         specialize_mask: Option<u32>,
@@ -468,7 +468,7 @@ impl Renderer {
         }
     }
 
-    #[cfg_attr(not(all(feature = "oidn", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(not(feature = "oidn"), allow(dead_code))]
     pub(super) fn read_compact_active_count(&self) -> Result<u32, String> {
         let Some(compact) = self.compaction.as_ref() else { return Ok(0); };
         let slice = compact.count_readback.slice(..16);
@@ -633,7 +633,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[cfg(feature = "oidn")]
     #[test]
     fn a_frame_that_can_stop_early_is_the_same_picture() {
         let scene = crate::scene::preset("hero", "starlight", 0.).unwrap();

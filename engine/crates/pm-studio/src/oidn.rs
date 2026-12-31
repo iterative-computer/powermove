@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 type Device = *mut c_void;
 type Filter = *mut c_void;
 const DEVICE_TYPE_CPU: i32 = 1;
-mod metal;
+mod card;
 const FORMAT_FLOAT3: i32 = 3;
 const QUALITY_HIGH: i32 = 6;
 
@@ -57,6 +57,8 @@ pub enum Backend {
     #[default]
     Cpu,
     Metal,
+    /// Any other graphics card.
+    Card,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum DevicePreference {
@@ -80,7 +82,7 @@ pub struct FilterTimings {
 
 pub struct Denoiser {
     device: Cell<Device>,
-    metal: RefCell<Option<metal::Metal>>,
+    card: RefCell<Option<card::Card>>,
     backend: Cell<Backend>,
     cpu_fallback: Cell<bool>,
     timings: Cell<FilterTimings>,
@@ -128,10 +130,10 @@ impl Denoiser {
         Self::new_with_device(preference)
     }
     pub fn new_with_device(preference: DevicePreference) -> Result<Self, String> {
-        let metal = if matches!(preference, DevicePreference::Cpu) {
+        let card = if matches!(preference, DevicePreference::Cpu) {
             None
         } else {
-            match metal::Metal::new() {
+            match card::Card::new() {
                 Ok(m) => Some(m),
                 Err(error) => {
                     if matches!(preference, DevicePreference::Metal) {
@@ -141,12 +143,12 @@ impl Denoiser {
                 }
             }
         };
-        let available = metal.is_some();
+        let available = card.is_some();
         let d = Self {
             device: Cell::new(std::ptr::null_mut()),
-            metal: RefCell::new(metal),
+            card: RefCell::new(card),
             backend: Cell::new(if available {
-                Backend::Metal
+                crate::denoise::BACKEND
             } else {
                 Backend::Cpu
             }),
@@ -168,11 +170,11 @@ impl Denoiser {
         if self.quality.get() != QUALITY_HIGH || self.half_guides.get() {
             return;
         }
-        let mut metal = self.metal.borrow_mut();
-        if let Some(m) = metal.as_mut()
+        let mut card = self.card.borrow_mut();
+        if let Some(m) = card.as_mut()
             && m.prepare_full(w as usize, h as usize).is_err()
         {
-            metal.take();
+            card.take();
             self.backend.set(Backend::Cpu);
             self.cpu_fallback.set(true);
         }
@@ -298,7 +300,7 @@ impl Denoiser {
             return Err("Open Image Denoise error 6: cancelled".into());
         }
         let result = {
-            let mut backend = self.metal.borrow_mut();
+            let mut backend = self.card.borrow_mut();
             backend.as_mut().map(|m| {
                 m.run(
                     colors,
@@ -328,7 +330,7 @@ impl Denoiser {
                     }
                     // GPU output publication is transactional; original layers
                     // remain intact if any allocation/filter/readback fails.
-                    self.metal.borrow_mut().take();
+                    self.card.borrow_mut().take();
                     self.backend.set(Backend::Cpu);
                     self.cpu_fallback.set(true);
                     self.ensure_cpu()?;
@@ -673,7 +675,7 @@ fn expand_guide(input: &[f32], size: (usize, usize), w: usize, h: usize, normal:
 
 impl Drop for Denoiser {
     fn drop(&mut self) {
-        drop(self.metal.get_mut().take());
+        drop(self.card.get_mut().take());
         drop(self.filter.get_mut().take());
         if !self.device.get().is_null() {
             unsafe { oidnReleaseDevice(self.device.get()) };

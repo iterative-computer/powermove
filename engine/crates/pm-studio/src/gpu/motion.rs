@@ -34,7 +34,7 @@ pub(super) fn motion_delta(old: &[f32; 12], current: &[f32; 12], eye: [f32; 4]) 
 }
 
 /// The change of every placement, or nothing while the scene stands still.
-#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[cfg(feature = "oidn")]
 pub(super) fn motion_deltas(old: &[[f32; 12]], current: &[[f32; 12]], eye: [f32; 4]) -> Vec<[f32; 12]> {
     if old.len() != current.len() || old == current {
         return Vec::new();

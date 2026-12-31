@@ -6798,6 +6798,7 @@ dependencies = [
 name = "pm-studio"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
  "glam",
  "image",

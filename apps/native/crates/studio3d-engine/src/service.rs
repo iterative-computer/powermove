@@ -30,6 +30,17 @@ const DENSE_TRIANGLES: usize = 250_000;
 const GLANCE_SAMPLES: u32 = 8;
 const GLANCE_MS: u64 = 1500;
 
+/// Whether this build has MetalFX, which previews, drafts and the heaviest
+/// scenes with several layers take on a Mac.
+const SCALER: bool = cfg!(all(feature = "metalfx", target_os = "macos"));
+
+/// Without it a draft takes the way of every other export, with the few
+/// samples a draft has: smoother than the Mac's draft, never rougher.
+fn here(mut q: crate::extract::FinalQuality) -> crate::extract::FinalQuality {
+    q.fast_denoise &= SCALER;
+    q
+}
+
 /// A focus blur wider than this many pixels needs the native denoiser.
 const SHALLOW_BLUR_PX: f32 = 2.;
 
@@ -62,7 +73,7 @@ const SETTLED_SAMPLING: pm_studio::gpu::AdaptiveConfig = pm_studio::gpu::Adaptiv
 
 /// Draw fresh paths on every video frame. The export history averages them,
 /// where a repeated pattern would stay on screen.
-#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[cfg(feature = "oidn")]
 fn frame_salt(salt: u32, ticks: i64) -> u32 {
     if std::env::var_os("STUDIO_FIXED_SALT").is_some() {
         return salt;
@@ -71,7 +82,7 @@ fn frame_salt(salt: u32, ticks: i64) -> u32 {
 }
 
 /// What every native trace sets on the renderer, whichever way it is driven.
-#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[cfg(feature = "oidn")]
 fn configure_native(r: &mut Renderer, q: &crate::extract::FinalQuality, caustics: bool, video: bool, salt: u32) {
     r.live = false;
     r.sampling_policy = q.sampling;
@@ -185,7 +196,7 @@ fn same_geometry(a: &Extracted, b: &Extracted) -> bool {
     a.digest_ready && b.digest_ready && a.geometry_digest == b.geometry_digest
 }
 pub mod calibration;
-#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[cfg(feature = "oidn")]
 mod exposure;
 mod motion;
 use pm_studio::strategy::{Features, Path};
@@ -707,7 +718,7 @@ impl StudioService {
         let mut quality = if matches!(tier, Tier::Final { .. }) {
             source
                 .final_quality(&request)?
-                .map(|q| q.validate())
+                .map(|q| q.validate().map(here))
                 .transpose()?
         } else {
             None
@@ -739,11 +750,14 @@ impl StudioService {
         };
         // A build without Open Image Denoise cleans these frames with the
         // engine's own guided filter (Quality preview already takes it below).
+        // Not one that draws for another machine: the pictures would differ.
         #[cfg(not(feature = "oidn"))]
-        let denoise = if denoise == Denoise::Oidn {
-            Denoise::Guided
-        } else {
-            denoise
+        let denoise = match denoise {
+            Denoise::Oidn if !cfg!(target_os = "macos") => {
+                return Err("3D needs Open Image Denoise, which this build has not".into());
+            }
+            Denoise::Oidn => Denoise::Guided,
+            other => other,
         };
         if matches!(
             tier,
@@ -833,7 +847,7 @@ impl StudioService {
         // compiles a `mode=3` RT pipeline, or stalls behind full-res OIDN.
         // Exports, captures, and MCP stills (`!interactive_preview`) keep full
         // native zero-copy Metal OIDN.
-        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        #[cfg(feature = "oidn")]
         let mut instant_cycles = matches!(tier, Tier::Final { .. })
             && !interactive_preview
             && (denoise == Denoise::Oidn || settled)
@@ -842,7 +856,7 @@ impl StudioService {
             && request.width >= 128
             && request.height >= 72
             && std::env::var_os("STUDIO_FORCE_OIDN").is_none();
-        #[cfg(not(all(feature = "oidn", target_os = "macos")))]
+        #[cfg(not(feature = "oidn"))]
         let instant_cycles = false;
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         let mut instant_export = matches!(tier, Tier::Final { .. })
@@ -996,16 +1010,16 @@ impl StudioService {
             || !matches!(tier, Tier::QualityRefine { .. });
         let features = Features::inspect(&input.scene, &extracted.prepared);
         let heavy = features.many_lights || extracted.triangle_count >= DENSE_TRIANGLES;
-        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        #[cfg(feature = "oidn")]
         if instant_cycles && !combined_all && outputs.len() != 1 {
             // A video frame can also hand over its background separately,
             // e.g. when text or an adjustment layer sits between it and the
-            // models. Cities keep the several times faster temporal path, and
-            // an adaptive frame has no void mask to split it by.
+            // models. Cities keep the several times faster temporal path where
+            // there is one, and an adaptive frame has no void mask to split it by.
             instant_cycles = source.is_video_sequence()
                 && !strict_sampling
                 && failures.is_empty()
-                && !heavy
+                && !(heavy && SCALER)
                 && owns_only_background(&outputs, extracted.layers.len())
                 && (separate_backdrop || outputs.len() == 2);
         }
@@ -1020,7 +1034,7 @@ impl StudioService {
             instant_export,
             (source.is_video_sequence() || source.is_glance()) && quality.is_some_and(|q| !q.strict_custom()),
         );
-        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        #[cfg(feature = "oidn")]
         {
             instant_cycles &= path == Path::Native;
         }
@@ -1080,7 +1094,7 @@ impl StudioService {
         let (mut width, mut height) = match tier {
             Tier::QualityLive | Tier::QualityPlayback if input.view.orthographic_span.is_none() => {
                 let dense = extracted.triangle_count >= DENSE_TRIANGLES;
-                let reconstruct = !live_guided && cfg!(all(feature = "metalfx", target_os = "macos"));
+                let reconstruct = !live_guided && SCALER;
                 interactive_size(request.width, request.height, dense, reconstruct)
             }
             Tier::Final { .. } if instant_export => final_trace_size(
@@ -1099,6 +1113,10 @@ impl StudioService {
         }
         // Resolve device fallbacks before resizing. Even a temporary size
         // change drops the buffers that carry history between video frames.
+        #[cfg(all(feature = "oidn", not(target_os = "macos")))]
+        if instant_cycles {
+            renderer.ensure_zero_copy_oidn()?;
+        }
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         if instant_cycles && !renderer.has_zero_copy_oidn() {
             instant_cycles = false;
@@ -1680,9 +1698,9 @@ impl StudioService {
         if matches!(tier, Tier::Final { .. }) {
             timings.export_path = Some(Path::Adaptive);
         }
-        #[cfg_attr(not(all(feature = "oidn", target_os = "macos")), allow(unused_mut))]
+        #[cfg_attr(not(feature = "oidn"), allow(unused_mut))]
         let mut oidn_adaptive_fallback = false;
-        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        #[cfg(feature = "oidn")]
         if instant_cycles && !temporal_motion {
             if width != request.width || height != request.height {
                 width = request.width;
@@ -1855,7 +1873,8 @@ impl StudioService {
                         failures,
                     });
                 }
-                Err(error) if error == pm_studio::SUPERSEDED => {
+                // Elsewhere there is nothing to fall back on that looks the same.
+                Err(error) if error == pm_studio::SUPERSEDED || !cfg!(target_os = "macos") => {
                     return Err(error);
                 }
                 Err(error) => {
@@ -2526,7 +2545,7 @@ impl StudioService {
     }
 }
 
-#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[cfg(feature = "oidn")]
 fn native_bounces(q: crate::extract::FinalQuality, preview: bool, heavy: bool, moving: bool) -> u32 {
     if q.custom || q.strict_custom() {
         q.max_bounces
@@ -2542,7 +2561,7 @@ fn native_bounces(q: crate::extract::FinalQuality, preview: bool, heavy: bool, m
 /// The compositor can defer submitting all shutter samples until the last
 /// render returns. Queue the copy before a later render reuses this ring slot,
 /// even when each sample has only one layer.
-#[cfg(all(any(feature = "metalfx", feature = "oidn"), target_os = "macos"))]
+#[cfg(any(feature = "oidn", all(feature = "metalfx", target_os = "macos")))]
 fn own_copy(r: &Renderer, source: &wgpu::Texture) -> wgpu::Texture {
     let texture = r.device().create_texture(&wgpu::TextureDescriptor {
         label: Some("Studio compositor layer"),
@@ -2576,7 +2595,7 @@ fn can_group_geometry(layers: &[&str], outputs: &[(String, u32, bool)], objects:
 }
 
 /// The last output holds no geometry, only what lies behind it.
-#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[cfg(feature = "oidn")]
 fn owns_only_background(outputs: &[(String, u32, bool)], objects: usize) -> bool {
     outputs.len() == objects + 1
         && outputs.last().is_some_and(|(_, mask, _)| *mask as usize == objects)
@@ -2877,7 +2896,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[cfg(feature = "oidn")]
     #[test]
     fn native_custom_depth_survives_preview_and_motion_budgets() {
         let mut q = crate::extract::FinalQuality {

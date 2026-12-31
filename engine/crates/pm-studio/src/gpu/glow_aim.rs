@@ -104,7 +104,7 @@ impl Renderer {
     }
 }
 
-#[cfg(all(test, feature = "oidn", target_os = "macos"))]
+#[cfg(all(test, feature = "oidn"))]
 mod tests {
     use super::super::glow::tests::{mean_and_noise, street};
     use super::*;

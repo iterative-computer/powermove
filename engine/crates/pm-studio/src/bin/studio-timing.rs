@@ -22,7 +22,7 @@ fn main()->Result<(),String>{
         renderer.trace(1,8,true,64);renderer.post_only(0);
         for preset in presets.split(',') {
             if matches!(preset, "instant-cycles" | "instant-cycles-fast") {
-                #[cfg(all(feature = "oidn", target_os = "macos"))]
+                #[cfg(feature = "oidn")]
                 {
                     let quality = if preset == "instant-cycles-fast" { Quality::Fast } else { Quality::Balanced };
                     let bounces = if preset == "instant-cycles-fast" { 6u32 } else { 8u32 };
