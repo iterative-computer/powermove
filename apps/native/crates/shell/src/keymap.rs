@@ -172,7 +172,7 @@ pub fn platform_chord(chord: &str) -> String {
 /// A reassigned Command key supersedes its old twin, even if they now name
 /// different commands. Keep the table's ordered fallbacks on the same key.
 #[cfg(not(target_os = "macos"))]
-pub fn platform_bindings(mut table: Vec<Binding>) -> Vec<Binding> {
+pub fn platform_assignments(mut table: Vec<Binding>) -> Vec<Binding> {
     use std::collections::HashMap;
     let mut owners = HashMap::new();
     let commands: HashMap<_, _> = table
@@ -203,14 +203,17 @@ pub fn platform_bindings(mut table: Vec<Binding>) -> Vec<Binding> {
         let owner = owners.entry(platform_chord(&b.chord)).or_insert(rank);
         *owner = (*owner).max(rank);
     }
-    table.retain_mut(|b| {
-        let chord = platform_chord(&b.chord);
-        if priority(b) != owners[&chord] {
-            return false;
-        }
-        b.chord = chord;
-        true
-    });
+    table.retain(|b| priority(b) == owners[&platform_chord(&b.chord)]);
+    table
+}
+
+/// Give the resolver physical chords. Settings keeps the portable spelling.
+#[cfg(not(target_os = "macos"))]
+pub fn platform_bindings(table: Vec<Binding>) -> Vec<Binding> {
+    let mut table = platform_assignments(table);
+    for binding in &mut table {
+        binding.chord = platform_chord(&binding.chord);
+    }
     table
 }
 
@@ -354,6 +357,8 @@ fn menu_bar_keys() -> Vec<(String, String, String)> {
         .into_iter()
         .flat_map(|(_, items)| items)
         .filter(|i| i.role.is_some() || crate::menu::is_equivalent(&i.command))
+        .filter(|i| cfg!(target_os = "macos") || i.role.is_none()
+            || matches!(i.role, Some("performMiniaturize:" | crate::menu::QUIT_ACTION)))
         .filter_map(|i| Some((normalize(&i.chord)?, i.command, i.label)))
         .collect()
 }
@@ -826,9 +831,14 @@ mod tests {
         assert_eq!(s.commands[0].0, "timeline.keyProperty:s");
         assert_eq!(s.commands[1].0, "toggleAudioSkimming");
         // Option-Command-H: Toggle Hold Keyframe, then the menu bar's Hide Others.
-        let h = at("cmd+alt+h").expect("⌥⌘H is shared");
-        assert_eq!(h.commands, [("timeline.toggleHold".to_owned(), vec![])]);
-        assert_eq!(h.menu.as_deref(), Some("Hide Others"));
+        #[cfg(target_os = "macos")]
+        {
+            let h = at("cmd+alt+h").expect("⌥⌘H is shared");
+            assert_eq!(h.commands, [("timeline.toggleHold".to_owned(), vec![])]);
+            assert_eq!(h.menu.as_deref(), Some("Hide Others"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(at("cmd+alt+h").is_none());
         // A Control alias of the same command is not a conflict.
         assert!(at("ctrl+s").is_none());
     }
