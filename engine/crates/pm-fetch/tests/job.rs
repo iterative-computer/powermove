@@ -191,6 +191,7 @@ fn a_link_knows_no_network() {
 fn what_it_does_ends_in_a_code() {
     for (mode, reason) in [
         ("stops", "cannot_draw 19"),
+        ("no room", "memory"),
         ("no video", "crashed"),
         ("link", "crashed"),
         ("link out", "crashed"),

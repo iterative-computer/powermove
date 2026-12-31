@@ -64,9 +64,10 @@ A project draws its 3D in one of two ways, as on a Mac:
 
 - **Studio** (`pm-studio`), the path tracer. All of it is WGSL. A card without
   ray tracing, or one started with `STUDIO_NO_RT=1`, walks the tracer's own
-  tree and draws the same picture. The Mac's export draws at full size,
-  denoises and keeps what it knows from frame to frame, and so does this one,
-  with the same passes. MetalFX is for previews and drafts; a draft made here
+  tree. That is much slower and keeps nothing for what moves; the picture is
+  the same but for its noise and its edges. The Mac's export draws at full
+  size, denoises and keeps what it knows from frame to frame, and so does this
+  one, with the same passes. MetalFX is for previews and drafts; a draft made here
   is denoised like the rest.
 - **The old scenes** (`"render3d": "electron"`) are rasterized. Their edges are
   weighted inside the tile on a Mac and by a pass over the samples here

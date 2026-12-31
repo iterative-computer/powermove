@@ -92,6 +92,10 @@ fn main() {
             say("frames 100\ndrawn 19\nstopped 22 19 0123456789abcdef 0123456789abcdef -");
             exit(1);
         }
+        "no room" => {
+            say("frames 100\nstopped 45 - 0123456789abcdef 0123456789abcdef -");
+            exit(1);
+        }
         "talks" => {
             let noise = vec![b'x'; 1 << 20];
             for _ in 0..200 {
