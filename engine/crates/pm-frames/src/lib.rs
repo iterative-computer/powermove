@@ -47,6 +47,8 @@ pub enum Stop {
     CannotDraw(Vec<Problem>),
     /// This file isn't the one it was when the export was asked for.
     Changed(String),
+    /// The card has too little memory.
+    NoRoom(String),
     /// Drawing went wrong.
     Failed(String),
 }
@@ -59,6 +61,7 @@ impl std::fmt::Display for Stop {
             Stop::NoFile(what) => f.write_str(&texts(what)),
             Stop::CannotDraw(what) => write!(f, "cannot draw: {}", texts(what)),
             Stop::Changed(name) => write!(f, "{name} changed since the export was started"),
+            Stop::NoRoom(why) => f.write_str(why),
             Stop::Failed(why) => write!(f, "failed: {why}"),
         }
     }
@@ -282,6 +285,12 @@ fn give_3d(
     fonts: Fonts,
 ) -> Result<(), Stop> {
     renderer.set_draws_3d(draws_3d());
+    if draws_3d() && renderer.has_3d(&job.document, &job.composition) {
+        let side = |pixels: u32| ((pixels as f32 * solid.scale).ceil() as u32).max(1);
+        let size = job.settings.size;
+        pm_studio_scene::fits(renderer, side(size.width), side(size.height))
+            .map_err(Stop::NoRoom)?;
+    }
     pm_studio_scene::attach_with_export_options(
         renderer,
         job.document.clone(),

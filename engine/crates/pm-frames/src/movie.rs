@@ -43,6 +43,8 @@ pub enum Code {
     Changed = 24,
     Draw = 30,
     Sound = 31,
+    /// One picture took longer than this machine gives it.
+    TooSlow = 32,
     /// No card that draws.
     NoCard = 40,
     /// No card that encodes, or its driver is too old.
@@ -51,6 +53,8 @@ pub enum Code {
     NoTenBit = 43,
     /// The card does not encode pictures of this size.
     Size = 44,
+    /// The card has too little memory for the 3D in it.
+    NoRoom = 45,
     Encode = 50,
     DiskFull = 51,
     /// The file could not be written, for another reason than a full disk.
@@ -90,6 +94,7 @@ impl From<Stop> for Stopped {
             Stop::NoFile(places) => (Code::NoFile, places),
             Stop::CannotDraw(places) => (Code::CannotDraw, places),
             Stop::Changed(_) => (Code::Changed, vec![]),
+            Stop::NoRoom(_) => (Code::NoRoom, vec![]),
             Stop::Failed(_) => (Code::Draw, vec![]),
         };
         Self {

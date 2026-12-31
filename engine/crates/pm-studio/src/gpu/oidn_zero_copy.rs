@@ -3982,3 +3982,29 @@ fn an_exposure_averages_its_moments() {
         assert!((right - 0.5).abs() < 0.03, "{scale} of {moments}: right {right}");
     }
 }
+
+#[cfg(all(test, not(target_os = "macos")))]
+#[test]
+fn a_picture_takes_less_memory_than_is_asked_for_it() {
+    use crate::{memory, oidn::Quality, scene};
+    assert!(memory::needed(8192, 4320).is_err());
+    let used = |w: u32, h: u32| {
+        let mut r = Renderer::new(w, h).expect("GPU");
+        let scene = scene::preset("hero", "blue", 0.).unwrap();
+        r.set_scene(&scene, &scene.prepare());
+        r.export_temporal = true;
+        for _ in 0..2 {
+            r.render_instant_cycles_texture(1, 2, Quality::High, false).unwrap();
+        }
+        let report = r.device.generate_allocator_report().expect("Vulkan says what it gave");
+        assert!(memory::fits(&r.device, w, h).is_ok());
+        (report.total_allocated_bytes, memory::needed(w, h).unwrap())
+    };
+    let (small, large) = (used(320, 180), used(640, 360));
+    let a_pixel = (large.0 - small.0) as f64 / f64::from(640 * 360 - 320 * 180);
+    println!("{} and {} bytes, {a_pixel:.0} for each pixel", small.0, large.0);
+    assert!(small.0 < small.1 && large.0 < large.1);
+    // The part that grows with the picture, without the scene's.
+    let asked = (large.1 - small.1) as f64 / f64::from(640 * 360 - 320 * 180);
+    assert!(a_pixel < asked, "{a_pixel:.0} bytes a pixel, and {asked:.0} are asked for");
+}

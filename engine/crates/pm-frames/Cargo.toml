@@ -30,6 +30,7 @@ serde.workspace = true
 # A number comes back as it was written.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = { workspace = true, features = ["std"] }
+wgpu = { version = "30", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 pm-glsl = { path = "../pm-glsl" }
@@ -42,4 +43,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 [[test]]
 # Runs on the main thread (the CoreText font registry).
 name = "pack"
+harness = false
+
+[[test]]
+name = "solid"
 harness = false

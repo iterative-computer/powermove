@@ -1451,6 +1451,13 @@ impl Renderer {
         self.draws_3d = draws;
     }
 
+    /// Whether `composition` has layers that are refused where 3D is.
+    pub fn has_3d(&self, document: &Document, composition: &str) -> bool {
+        let effects = self.effect_host.is_none().then_some(&self.effects);
+        let list = capability::unsupported_for(document, composition, None, effects, true, false);
+        list.iter().any(|u| u.feature == Feature::LayerType("3D".into()))
+    }
+
     /// The fonts text and captions layers lay out with (`None`: those
     /// layers are unsupported and route to the legacy renderer). Dropping
     /// or replacing them clears the glyph and raster caches.

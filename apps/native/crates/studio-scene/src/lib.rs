@@ -560,6 +560,10 @@ pub fn attach_with_quality(
 ) -> Result<(), String> {
     attach_with_export_options(renderer, doc, media, composition, Some(quality), 1., None, false)
 }
+/// Whether 3D can be drawn at this size, and `renderer`'s card has room for it.
+pub fn fits(renderer: &pm_render::Renderer, width: u32, height: u32) -> Result<(), String> {
+    pm_studio3d_engine::memory::fits(renderer.device(), width, height)
+}
 /// Whether an export draws one frame after another, each from the last.
 pub fn is_sequence(settings: &pm_protocol::priority::ExportSettings) -> bool {
     let (rate, range) = (settings.frame_rate, settings.range);

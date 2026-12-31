@@ -499,3 +499,31 @@ impl Memory {
         self.0
     }
 }
+
+#[cfg(test)]
+#[test]
+fn what_the_renderer_writes_is_in_the_memory_the_denoiser_gets() {
+    use std::os::unix::fs::FileExt;
+    let r = crate::gpu::Renderer::new(16, 16).expect("GPU");
+    if !r.device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD) {
+        return;
+    }
+    let desc = wgpu::BufferDescriptor {
+        label: Some("shared"),
+        size: 4096,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    };
+    let (buffer, (fd, bytes)) = exported(&r.device, &desc).unwrap();
+    assert!(bytes >= 4096);
+    let wrote: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    r.queue.write_buffer(&buffer, 0, &wrote);
+    r.queue.submit([]);
+    r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    // Software Vulkan's descriptor is a file in memory.
+    let mut read = vec![0; 4096];
+    match std::fs::File::from(fd).read_exact_at(&mut read, 0) {
+        Ok(()) => assert!(read == wrote),
+        Err(e) => println!("the descriptor is no file: {e}"),
+    }
+}
