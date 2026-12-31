@@ -81,13 +81,6 @@ impl Preferences {
     }
 
     pub(crate) fn edit(&mut self, op: &str, id: &str, value: &Value) -> Result<(), String> {
-        if op == "tweak.reset" {
-            self.changes.retain(|_, item| {
-                item.enabled = false;
-                item.mount.is_some()
-            });
-            return Ok(());
-        }
         if op == "tweak.keep" {
             self.close_panels = !value.as_bool().ok_or("Expected a switch value")?;
             return Ok(());
@@ -286,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn deletion_survives_restart_and_reset_restores_the_stock_list() {
+    fn deletion_survives_restart() {
         let tmp = std::env::temp_dir().join(format!("pm-tweaks-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let session = tmp.join("session.json");
@@ -325,8 +318,6 @@ mod tests {
                 .edit("tweak.toggle", "rightRail", &json!(true))
                 .is_err()
         );
-        prefs.edit("tweak.reset", "", &Value::Null).unwrap();
-        assert_eq!(prefs.items(), Preferences::default().items());
         std::fs::remove_dir_all(tmp).unwrap();
     }
 }

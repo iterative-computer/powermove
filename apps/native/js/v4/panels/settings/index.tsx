@@ -977,12 +977,6 @@ function InterfaceSettings({ model }: { model: SettingsModel }) {
         </div>
       </Group>
     )}
-    {stock && facts?.tweaks && !query && (
-      <div metadata={{settingsLayout:"line"}}>
-        <Button label="Reset Tweaks" disabled={!model.services}
-          onClick={() => void model.perform({type:"tweak.reset"})} />
-      </div>
-    )}
   </>;
 }
 
@@ -1184,7 +1178,13 @@ function Extensions({ model, bindings, section }: SettingsPanelProps & { section
   if (section === "interface") {
     return <>
       <InterfaceSettings model={model} />
-      {visibleCategories.map(category => <ExtensionRows key={category} category={category} model={model} />)}
+      {/* The cards and tweaks are the interface. The extensions behind them
+          are found by searching, as plain rows. */}
+      {model.query.trim() ? visibleCategories.map(category => (
+        <Group key={category} title={category}>
+          <ExtensionList category={category} model={model} flat />
+        </Group>
+      )) : null}
     </>;
   }
   const openStore = (

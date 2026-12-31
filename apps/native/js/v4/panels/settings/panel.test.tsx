@@ -1198,7 +1198,7 @@ test("Effects follows registry groups, scopes packs once, and keeps switches whe
   model.dispose();
 });
 
-test("stock tweak actions stay beside the title, including Delete and recovery after the last deletion", async () => {
+test("stock tweak actions stay beside the title, including Delete", async () => {
   const facts = {
     revision: 1, activeName: "Powermove", activeSubtitle: "", hasMods: false,
     accent: "#FFFFFF", windowBg: "#161618", panelBg: "#242428", flatChrome: false,
@@ -1228,13 +1228,11 @@ test("stock tweak actions stay beside the title, including Delete and recovery a
   model.publish({ ...model.publication, revision: 10, interfaceMods: { ...facts, tweaks: [] } });
   await render();
   expect(root.inspect().nodes.some(n => n.props.label === "Manage Quick Edits")).toBe(false);
-  await event(root, find(root, "Reset Tweaks", "push-button").id, "click");
   await event(root, find(root, "Keep open extension panels", "switch").id, "change", { value: false });
   expect(actions).toEqual([
     { type: "tweak.rename", id: "rightRail", name: "My tools" },
     { type: "tweak.toggle", id: "rightRail", enabled: false },
     { type: "tweak.delete", id: "rightRail" },
-    { type: "tweak.reset" },
     { type: "tweak.keep", enabled: false },
   ]);
   read(commits);
@@ -1254,10 +1252,19 @@ test("interface packages stay separate from panel and effect filters", async () 
   model.show("extensions");
   expect(model.extensionCounts.all).toBe(2);
   model.filterExtensions("Fixture", "Effects");
+  const { root } = recorder();
+  const render = () => root.render(<SettingsPanel model={model} bindings={bindings} />);
+  const groups = () => root.inspect().nodes.filter((n) =>
+    (n.props.metadata as { settingsLayout?: string } | undefined)?.settingsLayout === "disclosureRow");
+  // Browsing shows the interfaces and tweaks alone, no lists to open.
+  model.show("interface");
+  await render();
+  expect(groups()).toEqual([]);
+  expect(root.inspect().nodes.some((n) => n.props.label === "Details for Moonlight")).toBe(false);
   await model.search("Moonlight");
   expect(model.visibleSections).toEqual(["interface"]);
-  const { root } = recorder();
-  await root.render(<SettingsPanel model={model} bindings={bindings} />);
+  await render();
+  expect(groups()).toEqual([]);
   expect(find(root, "Details for Moonlight")).toBeDefined();
   model.openExtension("fixture-0");
   expect(model.active).toBe("interface");
