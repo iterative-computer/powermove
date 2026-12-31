@@ -1,0 +1,726 @@
+//! A client's comments in the editor. The switch in the viewer's header turns
+//! to the review link, the very video they watched ([`super::flip`]), with
+//! what they drew on its picture and their comments at their moments on the
+//! timeline ([`super::pins`]). The one that is open is a sheet of glass over
+//! the picture ([`NoteCard`]), which comes along to the editor's own edit and
+//! says nothing there about where in it the comment would be.
+use super::{fix::{Agent, Fix}, flip::{self, Flip}, links, sending, stand_in};
+use crate::{collab, comments::CommentsSurface, session::Controller, takes_panel::document_id};
+use gpui::{prelude::*, *};
+use pm_cloud_client::wire::{Uuid, reviews::{May, NoteState, Review, ReviewNote, ReviewVideo, Visitor}};
+use pm_design::{Tokens, motion::{Animated, Clock, POINT_PRECISION, Spring}};
+use pm_shell::avatar::{Avatar, Person};
+use pm_shell::note_card::{Act, Button, Card, Foot, Lead, Mark, NoteCard, PEN, Seen};
+use pm_shell::note_switch::{NoteSwitch, Row, Turned};
+use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
+
+/// What somebody drew shows while the video is this near it (seconds).
+const NEAR: f64 = 0.5;
+/// How long their hand takes to draw it again.
+const DRAWS: Duration = Duration::from_millis(450);
+const LINE: f32 = 4.;
+
+/// What a button of the card does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Do {
+    Dismiss,
+    /// To one's own edit, to see to it oneself.
+    Fix,
+    Agent,
+    Stop,
+    Done,
+    Refuse,
+    Keep,
+    See,
+    Reopen,
+    Send,
+}
+/// What there is to look at, as it is now.
+pub struct Now {
+    pub review: Review,
+    pub video: ReviewVideo,
+    /// The video's, by where they are in it: first those about all of it.
+    pub notes: Vec<ReviewNote>,
+    /// The link is looked at.
+    pub flip: Option<Flip>,
+    /// Every link of this composition that has a video.
+    pub links: Vec<Review>,
+}
+impl Now {
+    fn sends(&self) -> bool {
+        self.review.may == May::Send
+    }
+    /// The client is at an older video than their last.
+    fn newest(&self) -> bool {
+        links::seen(&self.review).first().is_some_and(|newest| newest.id == self.video.id)
+    }
+    fn next_number(&self) -> u32 {
+        self.review.videos.iter().map(|video| video.number).max().unwrap_or(0) + 1
+    }
+    /// The next one nobody saw to, from the one at `from` on.
+    fn next_open(&self, from: usize) -> Option<&ReviewNote> {
+        let all = self.notes.len();
+        (0..all).map(|i| &self.notes[(from + i) % all]).find(|note| note.state == NoteState::Open)
+    }
+    pub fn seconds(&self, note: &ReviewNote) -> Option<f64> {
+        Some(self.video.film.frame_rate.seconds(note.frame?))
+    }
+}
+
+pub struct ClientNotes {
+    editor: WeakEntity<Controller>,
+    host: Rc<dyn crate::gizmo::Host>,
+    /// The editor's own comments, which belong to their own edit.
+    own: Entity<CommentsSurface>,
+    tokens: Tokens,
+    /// What was looked at last.
+    review: Option<Uuid>,
+    video: Option<Uuid>,
+    open: Option<Uuid>,
+    /// All is seen to: what the client will be told.
+    ending: bool,
+    card: Option<(Entity<NoteCard>, Subscription)>,
+    does: Vec<Do>,
+    others: Vec<Agent>,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Where the card stands, in the viewer: which corner, or where a hand
+    /// put it.
+    place: Animated<2>,
+    corner: usize,
+    placed: Option<[f32; 2]>,
+    held: bool,
+    clock: Clock,
+    /// When the open one's drawing began to be drawn again.
+    draws: Option<(Uuid, Instant)>,
+    /// Whose result was gone to.
+    shown: Option<Uuid>,
+}
+pub(super) fn person(of: &Visitor) -> Person {
+    let Visitor { name, face, colour, .. } = of;
+    Person { name: name.clone(), avatar: Avatar::Face { face: face.clone(), colour: colour.clone() } }
+}
+/// `0:02.4`: where in the video a comment is.
+pub fn moment(seconds: f64) -> String {
+    let tenths = (seconds.max(0.) * 10.).round() as u64;
+    let (minutes, rest) = (tenths / 600, format!("{:02}.{}", tenths / 10 % 60, tenths % 10));
+    if minutes >= 60 { format!("{}:{:02}:{rest}", minutes / 60, minutes % 60) } else { format!("{minutes}:{rest}") }
+}
+
+impl ClientNotes {
+    pub fn new(editor: WeakEntity<Controller>, host: Rc<dyn crate::gizmo::Host>, own: Entity<CommentsSurface>, tokens: Tokens, cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<links::Links>(|s, cx| {
+            s.hear(cx);
+            cx.notify();
+        }).detach();
+        cx.observe_global::<collab::Collab>(|s, cx| s.hear(cx)).detach();
+        #[cfg(debug_assertions)]
+        cx.observe_global::<stand_in::Stand>(|_, cx| cx.notify()).detach();
+        Self {
+            editor, host, own, tokens, review: None, video: None, open: None, ending: false, card: None, does: vec![], others: vec![],
+            bounds: Default::default(), place: Animated::new([0.; 2], Spring::SNAP, POINT_PRECISION), corner: 0, placed: None, held: false,
+            clock: Clock::default(), draws: None, shown: None,
+        }
+    }
+    pub fn tokens(&self) -> &Tokens {
+        &self.tokens
+    }
+    pub fn open(&self) -> Option<&Uuid> {
+        self.open.as_ref()
+    }
+    /// `None` where the composition has no link with a video.
+    pub fn now(&self, cx: &App) -> Option<Now> {
+        let editor = self.editor.upgrade()?;
+        let editor = editor.read(cx);
+        let published = editor.published.as_deref()?;
+        let flip = stand_in::flip(editor, cx);
+        let looked_at = flip.as_ref().map(|flip| links::review(&flip.review, cx)).unwrap_or(None);
+        let comp = looked_at.map(|review| review.comp).or_else(|| published.snapshot.open_comp().map(|comp| comp.to_string()))?;
+        let mut links = links::of(&document_id(published)?, cx);
+        links.retain(|review| review.comp == comp && !links::seen(review).is_empty());
+        let (review, video) = flip.as_ref().map(|flip| (&flip.review, &flip.video)).map_or((self.review.as_ref(), self.video.as_ref()), |(a, b)| (Some(a), Some(b)));
+        let review = links.iter().find(|one| Some(&one.id) == review).or(links.first())?.clone();
+        let videos = links::seen(&review);
+        let video = (*videos.iter().find(|one| Some(&one.id) == video).or(videos.first())?).clone();
+        let mut notes = links::notes(&review.id, cx);
+        notes.retain(|note| note.video_id == video.id);
+        notes.sort_by_key(|note| (note.frame, note.at.0));
+        Some(Now { review, video, notes, flip, links })
+    }
+    /// Says once that a client wrote, and has stopped for now.
+    fn hear(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = self.editor.upgrade().and_then(|editor| document_id(editor.read(cx).published.as_deref()?)) else { return };
+        let Some(lists) = collab::lists(cx) else { return };
+        let of = |notice: &&pm_cloud_client::wire::people::Notice| {
+            notice.kind == "review_round" && notice.read_at.is_none() && notice.detail.review.as_ref().is_some_and(|round| round.document_id == document)
+        };
+        let mut rounds: Vec<_> = lists.notices.iter().filter(of).filter_map(|notice| Some((notice.created_at.0, notice.id.clone(), notice.detail.review.clone()?))).collect();
+        rounds.sort_by_key(|(at, ..)| *at);
+        // Of several there were meanwhile, the last.
+        let mut news = None;
+        for (_, notice, round) in rounds {
+            if links::is_news(&document, &notice, cx) {
+                news = Some(round);
+            }
+        }
+        let Some(round) = news else { return };
+        let (says, this) = (collab::notices::round(&round), cx.entity().downgrade());
+        let editor = self.editor.clone();
+        cx.defer(move |cx| {
+            let _ = editor.update(cx, |v, cx| {
+                v.action_toast = Some(cx.new(|cx| crate::action_toast::ToastView::closable(says, ("Show", move |cx: &mut App| {
+                    let _ = this.update(cx, |s, cx| s.look(Some((&round.id, &round.video_id)), cx));
+                }), |_| {}, cx)));
+                cx.notify();
+            });
+        });
+    }
+    /// Turns to what the client saw, at the comment that is open or the first
+    /// one nobody saw to: to `of`, a link and its video, or the last looked at.
+    pub fn look(&mut self, of: Option<(&Uuid, &Uuid)>, cx: &mut Context<Self>) {
+        if let Some((review, video)) = of
+            && self.video.replace(video.clone()).as_ref() != Some(video)
+        {
+            self.review = Some(review.clone());
+            self.open = None;
+        }
+        // The one that is looked at now is another.
+        let Some(now) = self.at(of, cx) else { return };
+        self.ending = false;
+        let kept = now.notes.iter().position(|note| Some(&note.id) == self.open.as_ref());
+        let note = kept.map(|at| &now.notes[at]).or_else(|| now.next_open(0));
+        self.open = note.map(|note| note.id.clone());
+        self.ending = note.is_none() && !now.notes.is_empty() && now.newest() && now.sends();
+        (self.review, self.video) = (Some(now.review.id.clone()), Some(now.video.id.clone()));
+        let frame = note.and_then(|note| note.frame);
+        self.settle_down();
+        self.draws = None;
+        let _ = self.editor.update(cx, |v, cx| {
+            v.action_toast = None;
+            stand_in::enter(v, &now.review, &now.video, frame, cx);
+        });
+        cx.notify();
+    }
+    /// What there is, once `of` is looked at.
+    fn at(&self, of: Option<(&Uuid, &Uuid)>, cx: &App) -> Option<Now> {
+        let mut now = self.now(cx)?;
+        if let Some((review, video)) = of {
+            now.review = links::review(review, cx)?;
+            now.video = links::seen(&now.review).into_iter().find(|one| one.id == *video)?.clone();
+            now.notes = links::notes(review, cx);
+            now.notes.retain(|note| note.video_id == *video);
+            now.notes.sort_by_key(|note| (note.frame, note.at.0));
+        }
+        Some(now)
+    }
+    /// Back to the editor's own edit, just as it was left.
+    pub fn back(&mut self, cx: &mut Context<Self>) {
+        if self.now(cx).is_none_or(|now| now.flip.is_none()) {
+            return;
+        }
+        self.ending = false;
+        self.settle_down();
+        let _ = self.editor.update(cx, |v, cx| stand_in::leave(v, cx));
+        cx.notify();
+    }
+    pub fn turn(&mut self, cx: &mut Context<Self>) {
+        match self.now(cx) {
+            Some(now) if now.flip.is_some() => self.back(cx),
+            Some(_) => self.look(None, cx),
+            None => {}
+        }
+    }
+    /// It goes back to its corner.
+    fn settle_down(&mut self) {
+        self.placed = None;
+    }
+    pub fn open_note(&mut self, id: &Uuid, cx: &mut Context<Self>) {
+        let Some(now) = self.now(cx) else { return };
+        let Some(note) = now.notes.iter().find(|note| note.id == *id) else { return };
+        if self.open.replace(id.clone()).as_ref() != Some(id) {
+            self.draws = None;
+        }
+        self.ending = false;
+        if now.flip.is_some() && let Some(frame) = note.frame {
+            let _ = self.editor.update(cx, |v, cx| stand_in::go(v, frame, cx));
+        }
+        cx.notify();
+    }
+    /// The one before (-1) or after it; the first, where none is open.
+    pub fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+        let Some(now) = self.now(cx).filter(|now| !now.notes.is_empty()) else { return };
+        let all = now.notes.len() as isize;
+        let at = now.notes.iter().position(|note| Some(&note.id) == self.open.as_ref());
+        let next = at.map_or(if by < 0 { all - 1 } else { 0 }, |at| (at as isize + by).rem_euclid(all));
+        self.open_note(&now.notes[next as usize].id.clone(), cx);
+    }
+    /// Whether there was one to put away.
+    pub fn close(&mut self, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        self.open.take().is_some() | std::mem::take(&mut self.ending)
+    }
+    fn say(&self, now: &Now, note: &Uuid, state: NoteState, cx: &mut Context<Self>) {
+        let editor = self.editor.clone();
+        links::see_to(&now.review.id, note, state, None, cx, move |why, cx| {
+            let _ = editor.update(cx, |v, cx| v.note(why, cx));
+        });
+    }
+    /// The editor's word on the open one, and on to the next.
+    pub fn settle(&mut self, state: NoteState, cx: &mut Context<Self>) {
+        let Some(now) = self.now(cx).filter(Now::sends) else { return };
+        let Some(at) = now.notes.iter().position(|note| Some(&note.id) == self.open.as_ref()) else { return };
+        self.say(&now, &now.notes[at].id, state, cx);
+        let next = now.notes.iter().enumerate().cycle().skip(at + 1).take(now.notes.len() - 1).find(|(_, note)| note.state == NoteState::Open);
+        match next {
+            Some((_, next)) => self.open_note(&next.id.clone(), cx),
+            None => {
+                self.open = None;
+                self.ending = now.newest();
+            }
+        }
+        cx.notify();
+    }
+    /// The agent works on the editor's own edit, so that is where it goes.
+    fn fix(&mut self, agent: usize, cx: &mut Context<Self>) {
+        let (Some(now), Some(open)) = (self.now(cx), self.open.clone()) else { return };
+        let Some(agent) = stand_in::agents(cx).into_iter().nth(agent) else { return };
+        self.back(cx);
+        self.shown = None;
+        let _ = self.editor.update(cx, |v, cx| stand_in::start(v, &now.review.id, &open, &agent, cx));
+        cx.notify();
+    }
+    /// What stands on the card, and what its buttons do.
+    fn says(&self, now: &Now, cx: &mut Context<Self>) -> Option<(Card, Vec<Do>)> {
+        let agents = stand_in::agents(cx);
+        let by = agents.first().map_or("Agent", |agent| agent.name.as_str()).to_owned();
+        let name = |what: Do| match what {
+            Do::Dismiss => "Dismiss".to_owned(),
+            Do::Fix => "Fix".into(),
+            Do::Agent => format!("Fix with {by}"),
+            Do::Stop => "Stop".into(),
+            Do::Done => "Done".into(),
+            Do::Refuse => "Don’t Keep".into(),
+            Do::Keep => "Keep".into(),
+            Do::See => "See in Mine".into(),
+            Do::Reopen => "Reopen".into(),
+            Do::Send => format!("Send V{}…", now.next_number()),
+        };
+        let buttons = |all: &[(Do, bool)]| all.iter().map(|(what, leads)| Button {
+            title: name(*what),
+            leads: *leads,
+            others: if *what == Do::Agent { agents.iter().skip(1).map(|agent| name_of(agent)).collect() } else { vec![] },
+        }).collect::<Vec<_>>();
+        let does = |all: &[(Do, bool)]| all.iter().map(|(what, _)| *what).collect::<Vec<_>>();
+        if self.ending {
+            let all = [(Do::Send, true)];
+            let foot = Foot { buttons: buttons(&all), ..Foot::default() };
+            return Some((Card {
+                lead: Lead::Check,
+                title: "All done".into(),
+                detail: format!("{} sees these with V{}", now.review.client, now.next_number()),
+                closes: true,
+                ticks: now.notes.iter().map(|note| (note.text.clone(), note.state == NoteState::Done)).collect(),
+                foot,
+                ..Card::default()
+            }, does(&all)));
+        }
+        let at = now.notes.iter().position(|note| Some(&note.id) == self.open.as_ref())?;
+        let note = &now.notes[at];
+        let theirs = now.flip.is_some();
+        let fix = stand_in::fix(&note.id, cx).filter(|_| now.sends());
+        let place = now.seconds(note).map_or("Whole video".to_owned(), moment);
+        let sees = now.flip.as_ref().is_some_and(|flip| matches!(flip.picture, flip::Picture::There | flip::Picture::Loading));
+        let seen = if sees || note.frame.is_none() { None } else { links::still(&now.review.id, note, cx) };
+        let film = &now.video.film;
+        let mut foot = Foot::default();
+        let all: Vec<(Do, bool)> = match &fix {
+            _ if !now.sends() => vec![],
+            Some(Fix::Works) => {
+                foot.works = Some(by.clone());
+                vec![(Do::Stop, false)]
+            }
+            Some(Fix::Ready { says, changes, after, .. }) => {
+                (foot.says, foot.changes) = (says.clone(), changes.clone());
+                if theirs {
+                    vec![(Do::See, true)]
+                } else {
+                    foot.after = Some(*after);
+                    vec![(Do::Refuse, false), (Do::Keep, true)]
+                }
+            }
+            Some(Fix::Nothing { says, .. }) if note.state == NoteState::Open => {
+                foot.says = says.clone();
+                vec![(Do::Dismiss, false), (Do::Done, true)]
+            }
+            _ if note.state != NoteState::Open => vec![(Do::Reopen, false)],
+            other => {
+                if let Some(Fix::Failed { says }) = other {
+                    foot.says = says.clone();
+                }
+                // In the link there is nothing to be done with, so one goes to
+                // where it is; there it is said that it is done.
+                let own = if theirs { Do::Fix } else { Do::Done };
+                if agents.is_empty() { vec![(Do::Dismiss, false), (own, true)] } else { vec![(Do::Dismiss, false), (own, false), (Do::Agent, true)] }
+            }
+        };
+        foot.buttons = buttons(&all);
+        Some((Card {
+            lead: Lead::Face(person(&note.by), match note.state {
+                NoteState::Open => Mark::None,
+                NoteState::Done => Mark::Done,
+                NoteState::Dismissed => Mark::Dismissed,
+            }),
+            title: if note.by.name.is_empty() { "Someone".into() } else { note.by.name.clone() },
+            // Beside one's own edit it is said whose time that is.
+            detail: if theirs { place } else { format!("V{} · {place}", now.video.number) },
+            count: Some((at + 1, now.notes.len())),
+            closes: true,
+            seen: seen.map(|picture| Seen { picture, ratio: f64::from(film.width) / f64::from(film.height.max(1)), ink: note.ink.clone() }),
+            text: note.text.clone(),
+            replies: note.replies.iter().map(|reply| (person(&reply.by), reply.text.clone())).collect(),
+            ticks: vec![],
+            foot,
+        }, does(&all)))
+    }
+    fn act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        match act {
+            Act::Back => self.step(-1, cx),
+            Act::Next => self.step(1, cx),
+            Act::Close => drop(self.close(cx)),
+            Act::Picture => self.look(None, cx),
+            Act::Side(after) => {
+                if let Some(open) = self.open.clone() {
+                    let _ = self.editor.update(cx, |v, cx| stand_in::compare(v, &open, after, cx));
+                }
+            }
+            Act::Tick(n) => {
+                let Some(now) = self.now(cx) else { return };
+                if let Some(note) = now.notes.get(n) {
+                    self.say(&now, &note.id, if note.state == NoteState::Done { NoteState::Dismissed } else { NoteState::Done }, cx);
+                }
+            }
+            Act::Moved(x, y) => {
+                let at = self.placed.unwrap_or(self.place.value);
+                self.placed = Some([at[0] + x, at[1] + y]);
+                self.held = true;
+                cx.notify();
+            }
+            Act::Placed => self.held = false,
+            Act::Gone => {
+                self.card = None;
+                self.settle_down();
+                cx.notify();
+            }
+            Act::Other(n) => self.fix(n + 1, cx),
+            Act::Button(n) => {
+                let Some(what) = self.does.get(n).copied() else { return };
+                self.press(what, window, cx);
+            }
+        }
+    }
+    fn press(&mut self, what: Do, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(now), open) = (self.now(cx), self.open.clone()) else { return };
+        if what == Do::Send {
+            self.close(cx);
+            let _ = self.editor.update(cx, |v, cx| sending::open(v, Some(now.review.id), window, cx));
+            return;
+        }
+        let Some(open) = open else { return };
+        match what {
+            Do::Dismiss => self.settle(NoteState::Dismissed, cx),
+            Do::Done => self.settle(NoteState::Done, cx),
+            Do::Reopen => self.say(&now, &open, NoteState::Open, cx),
+            Do::Fix => self.back(cx),
+            Do::Agent => self.fix(0, cx),
+            Do::Stop => stand_in::stop(&open, cx),
+            Do::Refuse => drop(self.editor.update(cx, |v, cx| stand_in::refuse(v, &open, cx))),
+            Do::Keep => {
+                let _ = self.editor.update(cx, |v, cx| stand_in::keep(v, &open, cx));
+                self.settle(NoteState::Done, cx);
+            }
+            Do::See => {
+                self.back(cx);
+                self.shown = None;
+            }
+            Do::Send => {}
+        }
+        cx.notify();
+    }
+    /// For checks: presses what is called so on the card, and says what is.
+    #[cfg(debug_assertions)]
+    pub fn pressed(&self, name: &str, cx: &App) -> Vec<String> {
+        self.card.as_ref().map(|(card, _)| card.read(cx).pressed(name)).unwrap_or_default()
+    }
+    /// The card, with what there is to say on it.
+    fn the_card(&mut self, now: &Now, room: (f32, f32), window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<NoteCard>> {
+        let shows = !now.flip.as_ref().is_some_and(|flip| flip.plays);
+        let said = if shows { self.says(now, cx) } else { None };
+        if let Some((card, does)) = said {
+            self.does = does;
+            let first = self.card.is_none();
+            if first {
+                let card = cx.new(|cx| NoteCard::new(window, cx));
+                let pressed = cx.subscribe_in(&card, window, |s: &mut Self, _, act: &Act, window, cx| s.act(*act, window, cx));
+                self.card = Some((card, pressed));
+            }
+            let t = self.tokens.clone();
+            self.card.as_ref()?.0.update(cx, |shown, cx| {
+                shown.show(card, room, &t);
+                shown.open(true);
+                cx.notify();
+            });
+        } else if let Some((card, _)) = &self.card {
+            card.update(cx, |card, cx| {
+                card.open(false);
+                cx.notify();
+            });
+        }
+        self.card.as_ref().map(|(card, _)| card.clone())
+    }
+    /// The corner of the picture where a card `size` large covers least of
+    /// `ink`; beside the picture, where there is room for it.
+    fn stands(&self, picture: [f32; 4], view: [f32; 2], size: [f32; 2], ink: Option<[f32; 4]>) -> (usize, [f32; 2]) {
+        let gap = self.tokens.space.md;
+        let [x, y, w, h] = picture;
+        let least = |at: f32, room: f32, own: f32| at.min(room - own - gap).max(gap);
+        let right = if x + w + gap + size[0] + gap <= view[0] { x + w + gap } else { x + w - gap - size[0] };
+        let left = if x - gap - size[0] >= gap { x - gap - size[0] } else { x + gap };
+        let corners = [[right, y + gap], [left, y + gap], [right, y + h - gap - size[1]], [left, y + h - gap - size[1]]]
+            .map(|[x, y]| [least(x, view[0], size[0]), least(y, view[1], size[1])]);
+        let covers = |at: [f32; 2]| ink.map_or(0., |[l, t, r, b]| {
+            let side = |from: f32, own: f32, l: f32, r: f32| ((from + own).min(r) - from.max(l)).max(0.);
+            side(at[0], size[0], l, r) * side(at[1], size[1], t, b)
+        });
+        let cost = |n: usize| covers(corners[n]) + if n == self.corner { 0. } else { 1. + n as f32 * 0.1 };
+        let best = (0..4).min_by(|a, b| cost(*a).total_cmp(&cost(*b))).unwrap_or(0);
+        (best, corners[best])
+    }
+}
+fn name_of(agent: &Agent) -> String {
+    format!("Fix with {}", agent.name)
+}
+/// The box round `ink`, in the picture's own points, with room for the line.
+fn bounds_of(ink: &[Vec<Point<Pixels>>]) -> Option<[f32; 4]> {
+    let mut all = ink.iter().flatten().map(|at| [f32::from(at.x), f32::from(at.y)]);
+    let first = all.next()?;
+    let [l, t, r, b] = all.fold([first[0], first[1], first[0], first[1]], |[l, t, r, b], [x, y]| [l.min(x), t.min(y), r.max(x), b.max(y)]);
+    Some([l - 12., t - 12., r + 12., b + 12.])
+}
+/// What a hand drew, as far as it got: `there` of all its way.
+pub(super) fn paint(strokes: Vec<Vec<Point<Pixels>>>, there: f32, line: f32, alpha: f32) -> AnyElement {
+    canvas(|_, _, _| (), move |bounds, _, window, _| {
+        let far = |a: &Point<Pixels>, b: &Point<Pixels>| f32::from(b.x - a.x).hypot(f32::from(b.y - a.y));
+        // A tap takes as long as a short line.
+        let long = |stroke: &Vec<Point<Pixels>>| stroke.windows(2).map(|two| far(&two[0], &two[1])).sum::<f32>().max(24.);
+        let mut left = strokes.iter().map(long).sum::<f32>() * there;
+        let ink = pm_shell::kit::ink(PEN, alpha);
+        for stroke in &strokes {
+            if left <= 0. {
+                break;
+            }
+            let own = long(stroke);
+            if let [tap] = stroke.as_slice() {
+                let r = line * 1.6 * (left / own).min(1.);
+                let at = bounds.origin + *tap;
+                window.paint_quad(quad(Bounds::centered_at(at, size(px(2. * r), px(2. * r))), px(r), ink, px(0.), ink, Default::default()));
+                left -= own;
+                continue;
+            }
+            let mut path = PathBuilder::stroke(px(line));
+            let mut room = left;
+            path.move_to(bounds.origin + stroke[0]);
+            for (n, two) in stroke.windows(2).enumerate() {
+                let step = far(&two[0], &two[1]);
+                if step >= room {
+                    let part = if step > 0. { room / step } else { 0. };
+                    path.line_to(bounds.origin + two[0] + (two[1] - two[0]) * part);
+                    break;
+                }
+                room -= step;
+                // Round where the hand's points are apart: through their middles.
+                match stroke.get(n + 2) {
+                    Some(next) => path.curve_to(bounds.origin + (two[1] + *next) * 0.5, bounds.origin + two[1]),
+                    None => path.line_to(bounds.origin + two[1]),
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, ink);
+            }
+            left -= own;
+        }
+    }).absolute().inset_0().into_any_element()
+}
+impl Render for ClientNotes {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(editor) = self.editor.upgrade() {
+            self.tokens = editor.read(cx).host.borrow().tokens.clone();
+        }
+        let t = self.tokens.clone();
+        let (cell, this) = (self.bounds.clone(), cx.entity().downgrade());
+        let place = canvas(move |bounds, _, cx| {
+            if cell.replace(bounds) != bounds {
+                cx.defer(move |cx| drop(this.update(cx, |_, cx| cx.notify())));
+            }
+        }, |_, _, _, _| {}).absolute().inset_0();
+        let now = self.now(cx);
+        let theirs = now.as_ref().is_some_and(|now| now.flip.is_some());
+        let root = div().id("client-notes").size_full().relative().overflow_hidden().font_family(pm_design::TEXT_FONT).child(place)
+            .children((!theirs).then(|| self.own.clone()));
+        let bounds = self.bounds.get();
+        let Some((now, frame)) = now.zip(self.host.frame(bounds, cx)).filter(|_| bounds.size.width > px(0.)) else {
+            self.card = None;
+            return root;
+        };
+        // The result of a fix is looked at where it is.
+        if !theirs && let Some(open) = self.open.clone() && self.shown.as_ref() != Some(&open)
+            && let Some(Fix::Ready { at, .. } | Fix::Nothing { at, .. }) = stand_in::fix(&open, cx)
+        {
+            self.shown = Some(open);
+            if let Some(at) = at {
+                let editor = self.editor.clone();
+                cx.defer(move |cx| drop(editor.update(cx, |v, cx| stand_in::show(v, at, cx))));
+            }
+        }
+        let from = frame.origin - bounds.origin;
+        let picture = [f32::from(from.x), f32::from(from.y), (frame.size[0] * frame.scale) as f32, (frame.size[1] * frame.scale) as f32];
+        let on = |note: &ReviewNote| -> Vec<Vec<Point<Pixels>>> {
+            note.ink.iter().map(|stroke| stroke.iter().map(|[x, y]| point(px(picture[0] + *x as f32 * picture[2]), px(picture[1] + *y as f32 * picture[3]))).collect()).collect()
+        };
+        let mut layers = vec![];
+        let mut covered = None;
+        if let Some(flip) = now.flip.as_ref().filter(|flip| matches!(flip.picture, flip::Picture::There)) {
+            let rate = now.video.film.frame_rate;
+            let line = (LINE * picture[2].min(picture[3]) / 480.).clamp(2., 6.);
+            for note in now.notes.iter().filter(|note| !note.ink.is_empty()) {
+                let open = Some(&note.id) == self.open.as_ref();
+                if note.frame.is_none_or(|at| (rate.seconds(at) - rate.seconds(flip.frame)).abs() > NEAR) {
+                    if open {
+                        self.draws = None;
+                    }
+                    continue;
+                }
+                let strokes = on(note);
+                if !open {
+                    layers.push(paint(strokes, 1., line, if flip.plays { 1. } else { 0.35 }));
+                    continue;
+                }
+                covered = bounds_of(&strokes);
+                let since = match &self.draws {
+                    Some((id, since)) if *id == note.id => *since,
+                    _ => self.draws.insert((note.id.clone(), Instant::now())).1,
+                };
+                let way = (since.elapsed().as_secs_f32() / DRAWS.as_secs_f32()).min(1.);
+                let still = t.accessibility.reduce_motion || way >= 1.;
+                if !still {
+                    window.request_animation_frame();
+                }
+                // A hand sets off at once, and slows down as it gets there.
+                layers.push(paint(strokes, if still { 1. } else { 1. - (1. - way).powi(2) }, line, 1.));
+            }
+        }
+        let view = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
+        let gap = t.space.md;
+        let wide = (view[0] - 2. * gap).min(NoteCard::WIDE);
+        // Too small for one: the comments are on the timeline.
+        let card = if wide >= NoteCard::LEAST && view[1] >= 180. { self.the_card(&now, (wide, view[1] - 2. * gap), window, cx) } else { self.card = None; None };
+        let dt = self.clock.tick(Instant::now()).min(1. / 58.);
+        root.children(layers).children(card.map(|card| {
+            let (high, there) = { let card = card.read(cx); (card.high(), card.there()) };
+            let to = match self.placed {
+                // Moved by hand it never leaves the viewer.
+                Some(at) => {
+                    let most = [view[0] - wide - gap, view[1] - high - gap];
+                    let at = [0, 1].map(|n| at[n].min(most[n]).max(gap));
+                    self.placed = Some(at);
+                    at
+                }
+                None => {
+                    let (corner, to) = self.stands(picture, view, [wide, high], covered);
+                    self.corner = corner;
+                    to
+                }
+            };
+            if there == 0. || self.held || t.accessibility.reduce_motion {
+                self.place.snap(to);
+            } else if self.place.target != to {
+                self.place.animate_to(to, Spring::perceptual(0.42, 0.16));
+            }
+            if self.place.step(dt) {
+                window.request_animation_frame();
+            } else {
+                self.clock.rest();
+            }
+            let [x, y] = self.place.value;
+            let margin = NoteCard::MARGIN;
+            div().absolute().left(px(x - margin)).top(px(y - margin))
+                .child(div().id("client-card").absolute().left(px(margin)).top(px(margin)).w(px(wide)).h(px(high)).occlude())
+                .child(card)
+        }))
+    }
+}
+
+/// Mine | Review Link in the viewer's header, where there is a link.
+pub struct Switch {
+    notes: Entity<ClientNotes>,
+    control: Option<Entity<NoteSwitch>>,
+    /// The videos the rows of its menu are.
+    of: Vec<Option<(Uuid, Uuid)>>,
+}
+impl Switch {
+    pub fn new(notes: Entity<ClientNotes>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&notes, |_, _, cx| cx.notify()).detach();
+        cx.observe_global::<links::Links>(|_, cx| cx.notify()).detach();
+        Self { notes, control: None, of: vec![] }
+    }
+    fn turned(&mut self, to: Turned, cx: &mut Context<Self>) {
+        let of = match to {
+            Turned::To(n) => match self.of.get(n) {
+                Some(Some(of)) => Some(of.clone()),
+                _ => return,
+            },
+            Turned::Theirs(_) => None,
+        };
+        self.notes.update(cx, |notes, cx| match to {
+            Turned::Theirs(false) => notes.back(cx),
+            _ => notes.look(of.as_ref().map(|(review, video)| (review, video)), cx),
+        });
+    }
+}
+impl Render for Switch {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let notes = self.notes.read(cx);
+        let t = notes.tokens.clone();
+        let Some(now) = notes.now(cx) else {
+            self.control = None;
+            return div();
+        };
+        // Whose it is, where there is more than one client.
+        let several = now.links.len() > 1;
+        let name = if several { format!("{} V{}", now.review.client, now.video.number) } else { format!("V{}", now.video.number) };
+        let (mut rows, mut of) = (vec![], vec![]);
+        for link in &now.links {
+            if several {
+                rows.push(Row::Client(link.client.clone()));
+                of.push(None);
+            }
+            let notes = links::notes(&link.id, cx);
+            for video in links::seen(link) {
+                let open = notes.iter().filter(|note| note.video_id == video.id && note.state == NoteState::Open).count() as u32;
+                rows.push(Row::Video { title: format!("V{} · {}", video.number, collab::day(video.at)), open, looked_at: video.id == now.video.id });
+                of.push(Some((link.id.clone(), video.id.clone())));
+            }
+        }
+        self.of = of;
+        if self.control.is_none() {
+            let control = cx.new(|cx| NoteSwitch::new(window, cx));
+            cx.subscribe(&control, |s: &mut Self, _, to: &Turned, cx| s.turned(*to, cx)).detach();
+            self.control = Some(control);
+        }
+        let Some(control) = self.control.clone() else { return div() };
+        control.update(cx, |control, cx| {
+            control.show(now.flip.is_some(), &name, rows, &t);
+            cx.notify();
+        });
+        // The switch is what stands in the middle: the name is beside it.
+        div().w(px(control.read(cx).switch_wide())).child(control)
+    }
+}

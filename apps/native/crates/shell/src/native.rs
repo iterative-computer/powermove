@@ -7,7 +7,7 @@ mod coedit_presence;
 mod morph;
 #[path = "sync_panel.rs"]
 mod sync_panel;
-pub use sync_panel::{click_versions_button, hold_versions_button, play_changes, step_through_changes, step_through_versions};
+pub use sync_panel::{note_card, note_switch, click_versions_button, hold_versions_button, play_changes, step_through_changes, step_through_versions};
 #[path = "comment_press.rs"]
 mod comment_press;
 #[path = "flowchart.rs"]

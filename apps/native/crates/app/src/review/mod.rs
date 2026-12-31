@@ -9,4 +9,12 @@
 pub mod fix;
 pub mod flip;
 pub mod links;
+pub mod notes;
+pub mod pins;
 pub mod sending;
+mod stand_in;
+
+/// The viewer and the timeline are the client's.
+pub fn looks_at_link(controller: &crate::session::Controller, cx: &gpui::App) -> bool {
+    stand_in::flip(controller, cx).is_some()
+}

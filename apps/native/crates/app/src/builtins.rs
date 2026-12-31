@@ -486,6 +486,11 @@ pub struct Host {
     /// v4 extensions' viewer overlays (`overlays.viewer`).
     pub overlays: Option<Entity<crate::viewer_overlays::ViewerOverlays>>,
     pub comments: Option<Entity<crate::comments::CommentsSurface>>,
+    /// A client's comments on what they were sent, their switch in the
+    /// viewer's header, and their pins on the timeline.
+    pub(crate) client_notes: Option<Entity<crate::review::notes::ClientNotes>>,
+    client_switch: Option<Entity<crate::review::notes::Switch>>,
+    client_pins: Option<Entity<crate::review::pins::Pins>>,
     /// Comments on the interface, in a window over this one while in use.
     pub interface_comments: Option<Entity<crate::comments::CommentsSurface>>,
     pub(crate) comment_layer: Option<WindowHandle<crate::comment_layer::Layer>>,
@@ -797,13 +802,18 @@ impl Controller {
                 Rc::new(ControllerDelegate(cx.entity().downgrade()));
             let (kernel, tokens) = (self.kernel.clone(), self.host.borrow().tokens.clone());
             let comments = cx.new(|_| {
-                crate::comments::CommentsSurface::new(kernel, project.clone(), tokens, host)
+                crate::comments::CommentsSurface::new(kernel, project.clone(), tokens.clone(), host.clone())
             });
+            let editor = cx.entity().downgrade();
+            let clients = cx.new(|cx| crate::review::notes::ClientNotes::new(editor, host, comments.clone(), tokens, cx));
             self.builtins
                 .natives
                 .views
                 .borrow_mut()
-                .insert("viewer.comments".into(), comments.clone().into());
+                .insert("viewer.comments".into(), clients.clone().into());
+            self.builtins.client_switch = Some(cx.new(|cx| crate::review::notes::Switch::new(clients.clone(), cx)));
+            self.builtins.client_notes = Some(clients);
+            self.builtins.client_pins = None;
             comments.update(cx, |c, cx| c.refresh(cx));
             self.builtins.comments = Some(comments);
             let host: Rc<dyn crate::gizmo::Host> =
@@ -1371,6 +1381,7 @@ impl Controller {
             }
         }
         self.sync_viewer_stage();
+        self.follow_client(cx);
         let due = self.builtins.clock.due(time, playing);
         // Scrubbing the ruler, Properties (and Timeline when it has expanded
         // property rows) follow the time as they do in playback (each new
@@ -1509,6 +1520,12 @@ impl Controller {
     }
     /// The document, the playhead or the tool moved: the viewer's comments
     /// follow.
+    /// What a client wrote follows the video while the link is looked at.
+    fn follow_client(&self, cx: &mut Context<Self>) {
+        if crate::review::looks_at_link(self, cx) && let Some(notes) = &self.builtins.client_notes {
+            App::notify(cx, notes.entity_id());
+        }
+    }
     pub(crate) fn refresh_comments(&self, cx: &mut Context<Self>) {
         for comments in [&self.builtins.comments, &self.builtins.interface_comments].into_iter().flatten() {
             comments.update(cx, |c, cx| c.refresh(cx));
@@ -3267,7 +3284,8 @@ impl Controller {
                             .min_h(px(0.))
                             .w_full()
                             .overflow_hidden()
-                            .child(fixed_body_view(id, &view, !fixed)),
+                            .child(fixed_body_view(id, &view, !fixed))
+                            .children(self.client_pins(id, cx)),
                     )
                     .children(bottom_slot)
                     .child(keep)
@@ -3671,6 +3689,11 @@ impl Controller {
             })
             .collect()
     }
+    /// The clients' comments over the timeline's own body.
+    fn client_pins(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Entity<crate::review::pins::Pins>> {
+        let (notes, timeline) = (self.builtins.client_notes.clone()?, self.builtins.timeline.clone().filter(|_| id == "timeline")?);
+        Some(self.builtins.client_pins.get_or_insert_with(|| cx.new(|cx| crate::review::pins::Pins::new(notes, timeline, cx))).clone())
+    }
     pub fn builtin_header(
         &mut self,
         id: &str,
@@ -3703,8 +3726,10 @@ impl Controller {
         // is laid out only by the style it is given, so one there, asked for
         // the full width of a box sized by it, came out with none and the
         // panel's + and menu did not show. Drawn in place instead.
+        let switch = self.builtins.client_switch.clone().filter(|_| id == "viewer");
+        let high = self.host.borrow().tokens.metrics.header;
         if tabbed {
-            return Some(div().flex().flex_none().h_full().child(header).into_any_element());
+            return Some(div().flex().flex_none().h_full().items_center().children(switch).child(header).into_any_element());
         }
         // Alone in its row: cached, drawn again only when its panel changes
         // (it observes the panel), not with every frame the window draws.
@@ -3714,9 +3739,11 @@ impl Controller {
         });
         Some(
             div()
+                .relative()
                 .w_full()
                 .when_some(agent_pad, |d, (left, right)| d.pl(px(left)).pr(px(right)))
                 .child(header.cached(StyleRefinement::default().w_full()))
+                .children(switch.map(|switch| div().absolute().top_0().left_0().w_full().h(px(high)).flex().items_center().justify_center().child(switch)))
                 .into_any_element(),
         )
     }
