@@ -471,6 +471,7 @@ fn a_heavy_shot_is_ready_when_playback_reaches_it() {
         draw(&mut renderer, CUT + CUT / 30);
         assert_eq!(renderer.studio_counters().geometry_uploads, uploads);
         assert_eq!(renderer.holds_studio_shots(), heavy, "the shot before stands by");
+        assert!(!renderer.needs_studio_shots(&shot), "it is on screen");
         if !heavy {
             continue;
         }

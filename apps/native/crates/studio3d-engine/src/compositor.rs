@@ -262,7 +262,13 @@ impl Coming {
         let mut service = StudioService::with_device(device.clone(), queue.clone(), request.width, request.height)?;
         service.synchronous_metalfx_init = true;
         let group: Vec<&str> = layers.iter().map(String::as_str).collect();
+        service.standing_by = true;
         service.render_bottom_up_combined(source, request.clone(), tier, &group)?;
+        // The first frame with a history has a pipeline of its own.
+        if !given_up() {
+            service.render_bottom_up_combined(source, request.clone(), tier, &group)?;
+        }
+        service.standing_by = false;
         service.initialize_in_background();
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
             eprintln!("STUDIO_SHOT_AHEAD ticks={} triangles={triangles} load_ms={:.1} total_ms={:.1}",
@@ -503,15 +509,21 @@ impl Pass {
     /// Those of the first frames of the next cuts, in order, that nothing is
     /// known of, up to the one that stands by.
     fn unknown<'a>(&self, requests: &'a [SceneRequest]) -> impl Iterator<Item = &'a SceneRequest> {
+        // Not after the last frame drawn: a loop will go back there, or frames
+        // drawn ahead of the playhead have gone over the cut already.
+        let drawn = self.drawn.map(|(ticks, ..)| ticks);
+        let behind = move |r: &SceneRequest| r.composition == self.shows.composition && drawn.is_some_and(|at| r.ticks <= at);
         requests
             .iter()
-            .take_while(|r| !self.spare.as_ref().is_some_and(|s| {
+            .filter(move |r| !(behind(r) && self.shows.has(r)))
+            .take_while(move |r| !self.spare.as_ref().is_some_and(|s| {
+                (behind(r) && s.shows.has(r)) ||
                 s.shows.composition == r.composition
                     && (s.shows.ticks.start == r.ticks
                         || (r.composition != self.shows.composition && s.shows.has(r)))
             }))
             // Playback may have changed the size of its pictures since.
-            .filter(|&r| !self.light.iter().any(|(l, _)| {
+            .filter(move |&r| !self.light.iter().any(|(l, _)| {
                 l.composition == r.composition && l.revision == r.revision && l.ticks == r.ticks
             }))
     }

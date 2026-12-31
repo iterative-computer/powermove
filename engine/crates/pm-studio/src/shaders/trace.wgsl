@@ -5827,7 +5827,21 @@ fn passes_through(opacity: f32, primary: bool) -> bool {
   return true;
 }
 
+// Whether pixels take their light from neighbours: see gpu/share.rs.
+fn shares_light() -> bool { return mode() == 2u && (P.opts.y & 1048576u) != 0u; }
+var<private> borrows: bool = false;
+var<private> traced_after: bool = false;
+// What a matte surface reflects in all, in 23 bits plus 1, or 0 for any other.
+var<private> lent: f32 = 0.;
+fn matte_reflectance(m: Material) -> f32 {
+  if (m.spec.x < .3 || m.spec.w * (1. - m.base.w) > 0. || m.spec.y > .5 || m.layers.y > 0. || is_hair(m) || thin_leaf(m)) { return 0.; }
+  let c = m.base.xyz * (1. - m.base.w) + mix(vec3f(.04), m.base.xyz, m.base.w);
+  let q = vec3u(sqrt(clamp(c, vec3f(.01), vec3f(1.))) * vec3f(255., 255., 127.) + .5);
+  return 1. + f32(q.x | (q.y << 8u) | (q.z << 16u));
+}
+
 fn path(px: vec2f) -> Sample {
+  lent = 0.;
   veil = -1.;
   receiver_energy = vec2f(0.);
   receiver_ray = vec3f(0.);
@@ -6622,6 +6636,10 @@ fn path_core(px: vec2f)->Sample {
     }
     if ((u32(m.policy.y) & 8u) != 0u || last_look) { break; }
     let was_primary = primary;
+    if (shares_light() && was_primary) {
+      lent = matte_reflectance(m);
+      if (borrows && lent > 0.) { break; }
+    }
     glow_shared = false;
     prev_glow_sampled = false;
     fire_shared = false;
@@ -7829,6 +7847,11 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     // Read the projection before overwriting the scratch plane.
     if (mode() == 2u && (P.opts.y & 16384u) != 0u && accum[idx].x > 0.5) { l2 = -accum[idx].x; }
     else if (mode() == 2u) { l2 = shadow_vis_sum; }
+    if (shares_light()) {
+      if (traced_after) { l2 = min(ebuf[idx].w, l2); }
+      else if (lent > 0. && borrows) { rad = vec3f(-lent, 0., 0.); }
+      else if (lent > 0. && l2 >= 0.) { l2 = 1. + lent; }
+    }
     accum[idx] = vec4f(rad, n);
     glow_finish(idx, 1.);
     bgsum[idx] = vec4f(bg, nbg);
@@ -7873,8 +7896,33 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   }
 }
 
+// gpu/share.rs: a quarter of the pixels first, then the others, which stop at a
+// matte surface. Kept apart so that each part of the GPU has one kind of work.
+fn shared_pixel(gid: vec2u) -> vec2u {
+  let nowhere = vec2u(0xffffffffu);
+  let head = P.dims.x * P.dims.y;
+  if (ebuf[head].x > 0.) {
+    // Those that found nothing to share.
+    let slot = gid.y * 64u + gid.x;
+    let row = head + 1u + slot;
+    let at = u32(ebuf[row].x);
+    if (at == 0u) { return nowhere; }
+    ebuf[row] = vec4f(0.);
+    traced_after = true;
+    return vec2u((at - 1u) % P.dims.x, (at - 1u) / P.dims.x);
+  }
+  let cells = (P.dims.xy + 1u) / 2u;
+  let rows = (cells.y + 7u) / 8u * 8u;
+  let part = gid.y / rows;
+  let cell = vec2u(gid.x, gid.y % rows);
+  if (any(cell >= cells)) { return nowhere; }
+  borrows = part != 0u;
+  return 2u * cell + SHARE_ORDER[(P.dims.z + part) & 3u];
+}
+
 // A second look visits only the tiles that refine.wgsl listed.
 fn second_look(gid: vec2u) -> vec2u {
+  if (shares_light()) { return shared_pixel(gid); }
   if (!exposure().second) { return gid; }
   let list = 2u * P.dims.x * P.dims.y + 256u;
   let slot = (gid.y / 8u) * 256u + gid.x / 8u;

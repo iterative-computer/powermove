@@ -12,12 +12,17 @@ mod emitters;
 mod glow;
 mod glow_aim;
 mod photon_replay;
+mod share;
 mod solids;
 #[cfg(all(feature="oidn",target_os="macos"))]
 mod floor_light;
 #[cfg(all(feature = "oidn", target_os = "macos"))]
 mod frame_doubt;
 mod focus;
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+mod ink;
+mod kept;
+pub use kept::KeptMeshes;
 mod mirrors;
 #[cfg(any(feature = "metalfx", feature = "oidn"))]
 #[cfg(target_os = "macos")]
@@ -136,6 +141,7 @@ const SCENE = 3u;
 const CLEAR = 2u;
 const SOLID_SHADOW = 4u;
 const SHADOW = 12u;
+const INK = 16u;
 const BLOCKS = 0xffffffu;
 
 fn intersect_from(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool) -> Hit {
@@ -195,6 +201,7 @@ fn unguarded_kernel(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor, q
 }
 
 const TRACE_WGSL: &str = concat!(
+    include_str!("shaders/share-order.wgsl"),
     include_str!("shaders/trace.wgsl"),
     "\n",
     include_str!("shaders/droplets.wgsl"),
@@ -2567,6 +2574,7 @@ pub struct Renderer {
     /// Trace one path per pixel while history does the averaging, in playback
     /// and export. Glossy and glass surfaces otherwise ask for up to six.
     pub lean_paths: bool,
+    share: Option<share::Share>,
     /// Average noisy highlights closer to linear light in the temporal
     /// denoiser. Rare bright reflections keep more of their energy. They
     /// also fade more slowly, so moving lights in playback leave it off.
@@ -2587,6 +2595,10 @@ pub struct Renderer {
     history_valid: bool,
     previous_camera: [[f32;4];4],
     current_instance_worlds: Vec<[f32; 12]>,
+    kept_meshes: Option<KeptMeshes>,
+    /// Streamed uploads that kept nothing of the last one.
+    pub whole_uploads: u64,
+    renumber: Option<wgpu::ComputePipeline>,
     previous_instance_worlds: Vec<[f32; 12]>,
     /// Instant Neural mode (opts.x == 2): full Cycles BSDF + bounces + ReSTIR DI
     /// + Halton jitter fed into MetalFX Temporal Denoised Scaler.
@@ -2772,6 +2784,8 @@ pub struct Renderer {
     short_lived: bool,
     #[cfg(all(feature = "metalfx", target_os = "macos"))]
     stand_in: metalfx::StandIn,
+    #[cfg(all(feature = "metalfx", target_os = "macos"))]
+    ink: ink::Ink,
     pub last_surface:Option<u64>,
     /// See [`Renderer::release_at_rest`].
     film_released: bool,
@@ -3033,6 +3047,7 @@ impl Renderer {
             reuse_photon_paths: true,
             light_motion: None,
             lean_paths: false,
+            share: None,
             preserve_highlights: false,
             export_filter: false,
             photon_budget: PhotonBudget::Complete,
@@ -3044,6 +3059,9 @@ impl Renderer {
             history: [buf("history a", 64, rw), buf("history b", 64, rw)],
             history_index: 0, history_valid: false, previous_camera: [[0.;4];4],
             current_instance_worlds: Vec::new(),
+            kept_meshes: None,
+            whole_uploads: 0,
+            renumber: None,
             previous_instance_worlds: Vec::new(),
             instant_neural: false,
             instant_cycles: false,
@@ -3165,6 +3183,8 @@ impl Renderer {
             short_lived: false,
             #[cfg(all(feature = "metalfx", target_os = "macos"))]
             stand_in: Default::default(),
+            #[cfg(all(feature = "metalfx", target_os = "macos"))]
+            ink: Default::default(),
             resampled_gi: std::env::var_os("STUDIO_NO_RESTIR_GI").is_none(),
             has_gi_surfaces: false,
             photons_emitted: 0.0,
@@ -3467,6 +3487,15 @@ impl Renderer {
 
     pub fn uploaded_world_generation(&self) -> Option<u64> {
         self.uploaded_world_generation
+    }
+
+    /// Whether an upload of other meshes finds this world on the GPU, behind as
+    /// many rows of `lights` and `instances`: it can then come without one.
+    pub fn holds_world(&self, generation: u64, lights: usize, instances: usize) -> bool {
+        self.uploaded_world_generation == Some(generation)
+            && self.scene_buffers.len() == 5
+            && self.light_count as usize == lights
+            && self.instance_count as usize == instances
     }
 
     /// Only sky orientation, power or background visibility changed. The
@@ -3831,7 +3860,10 @@ impl Renderer {
         let dynamic_prefix = &prepared.sdata[..dynamic_len.min(prepared.sdata.len())];
         let mut world_upload = world_upload;
         let mut reserved_rows = 0;
-        if need_upload || self.uploaded_world_generation != Some(world_generation) {
+        let world_there = (need_upload && world_upload.is_none()
+            && self.holds_world(world_generation, prepared.lights.len(), placements.len()))
+            .then(|| self.scene_buffers[3].clone());
+        if (need_upload && world_there.is_none()) || self.uploaded_world_generation != Some(world_generation) {
             self.streamed_map_row = None;
             if let Some(wu) = &mut world_upload {
                 let limit = self.device.limits().max_storage_buffer_binding_size as usize / 16;
@@ -3847,6 +3879,12 @@ impl Renderer {
             // apps' work included, so do without those that only save memory.
             let brief = self.moving && self.short_lived && triangle_count <= BRIEF_TRIANGLES;
             self.short_lived = self.moving;
+            let mut kept = if material_tri_counts.as_ref().is_some_and(|c| c.len() == prepared.materials.len()) {
+                self.take_kept(geometries, placements, triangle_count)
+            } else {
+                self.kept_meshes = None;
+                None
+            };
             self.photons_emitted = 0.;
             self.invalidate_resampling();
             self.trace_group = None;
@@ -3857,8 +3895,11 @@ impl Renderer {
                 rt.parts.clear();
             }
             self.scene_buffers.clear();
-            self.history_valid = false;
-            self.previous_instance_worlds.clear();
+            if kept.is_none() {
+                self.whole_uploads += 1;
+                self.history_valid = false;
+                self.previous_instance_worlds.clear();
+            }
             self.current_instance_worlds = placements.iter().map(|p| p.transform).collect();
             self.instance_count = placements.len() as u32;
 
@@ -3871,13 +3912,13 @@ impl Renderer {
             let tris_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("tris"),
                 size: tri_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
             let pos_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("positions"),
                 size: pos_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | pos_extra,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC | pos_extra,
                 mapped_at_creation: false,
             });
 
@@ -3888,10 +3929,16 @@ impl Renderer {
                 .filter(|c| c.len() == prepared.materials.len())
                 .unwrap_or_else(|| vec![0u32; prepared.materials.len()]);
             let mut has_vertex_alpha = false;
-            self.solids.begin_triangles();
-            self.mirrors.begin_triangles(geometries);
-            self.focus.begin_triangles(&prepared.materials, geometries);
-            if triangle_count > 0 {
+            if let Some(kept) = &kept {
+                // What is kept may have them still.
+                has_vertex_alpha = self.has_vertex_alpha
+                    | self.copy_kept(kept, &prepared.materials, geometries, &tris_buf, &pos_buf, &mut fill_chunk);
+            } else {
+                self.solids.begin_triangles();
+                self.mirrors.begin_triangles(geometries);
+                self.focus.begin_triangles(&prepared.materials, geometries);
+            }
+            if triangle_count > 0 && kept.is_none() {
                 const CHUNK_TRIS: usize = 16_384;
                 let chunk_cap = triangle_count.min(CHUNK_TRIS);
                 let slot_count = if triangle_count > CHUNK_TRIS { 2 } else { 1 };
@@ -3991,7 +4038,7 @@ impl Renderer {
             self.light_count = prepared.lights.len() as u32;
             if let Some(wu) = world_upload {
                 self.update_env_texture_from_world_upload(wu);
-            } else {
+            } else if world_there.is_none() {
                 self.update_env_texture(prepared);
             }
             let t_after_env = Instant::now();
@@ -4116,7 +4163,10 @@ impl Renderer {
                 let fx_handle: Option<std::thread::ScopedJoinHandle<'_, Result<(), String>>> = None;
 
                 let t_sdata = Instant::now();
-                let sdata_buf = if let Some(wu) = world_upload {
+                let sdata_buf = if let Some(there) = world_there {
+                    queue.write_buffer(&there, 0, bytemuck::cast_slice(dynamic_prefix));
+                    there
+                } else if let Some(wu) = world_upload {
                     Self::create_sdata_buffer_streamed(device, queue, dynamic_prefix, wu, reserved_rows)
                 } else {
                     Self::create_scene_buffer(
@@ -4132,8 +4182,13 @@ impl Renderer {
                     && !geometries.is_empty()
                     && !placements.is_empty()
                 {
-                    let blases = Self::build_compacted_blases(device, queue, &pos_buf, geometries, brief);
-                    let parts = Self::build_parts(device, queue, &pos_buf, solids.splits());
+                    let (blases, parts) = match &mut kept {
+                        Some(kept) => kept.structures(device, queue, &pos_buf, geometries, solids.splits()),
+                        None => (
+                            Self::build_compacted_blases(device, queue, &pos_buf, geometries, brief, brief),
+                            Self::build_parts(device, queue, &pos_buf, solids.splits(), brief),
+                        ),
+                    };
                     let (tlas, group) = Self::build_tlas_and_group(
                         device, queue, &rt.layout, &blases, &parts, placements, solids, &self.glow);
                     Some((blases, parts, tlas, group))
@@ -4282,17 +4337,23 @@ impl Renderer {
             return;
         }
         let ranges: Vec<_> = dirty.iter().map(|&i| geometries[i].clone()).collect();
-        let built = Self::build_compacted_blases(&self.device, &self.queue, &self.scene_buffers[4], &ranges, true);
+        let built = Self::build_compacted_blases(&self.device, &self.queue, &self.scene_buffers[4], &ranges, true, self.moving);
         for (&index, blas) in dirty.iter().zip(built) {
             rt.blas[index] = blas;
         }
+        if self.moving {
+            for g in &ranges {
+                self.solids.loosen(g.first_vertex / 3);
+            }
+            rt.parts.retain(|(split, _)| self.solids.splits().contains(split));
+        }
         // The parts that shadow rays meet are cut from the same triangles.
         let touched = |split: &solids::Split| {
-            let first = split.solid.iter().chain(&split.clear).map(|r| r.start).min().unwrap_or(u32::MAX);
+            let first = split.first();
             ranges.iter().any(|g| (g.first_vertex / 3..(g.first_vertex + g.vertex_count) / 3).contains(&first))
         };
         for part in rt.parts.iter_mut().filter(|p| touched(&p.0)) {
-            let mut made = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], std::slice::from_ref(&part.0));
+            let mut made = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], std::slice::from_ref(&part.0), self.moving);
             *part = made.pop().expect("one for one");
         }
     }
@@ -4475,6 +4536,7 @@ impl Renderer {
         pos_buf: &wgpu::Buffer,
         geometries: &[RtGeometry],
         brief: bool,
+        passing: bool,
     ) -> Vec<wgpu::Blas> {
         let sizes: Vec<_> = geometries
             .iter()
@@ -4488,7 +4550,7 @@ impl Renderer {
             .collect();
         let compact_flags = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
             | wgpu::AccelerationStructureFlags::ALLOW_COMPACTION;
-        let fast_flags = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE;
+        let fast_flags = Self::mesh_flags(passing);
         let t_blas = Instant::now();
         // Compact meshes large enough for compaction to save meaningful VRAM,
         // keeping the single-BLAS-per-encoder path (avoiding Metal multi-BLAS
@@ -4633,11 +4695,22 @@ impl Renderer {
         compacted_blases
     }
 
+    /// Of a mesh in its shape of this picture only, the rays do not win back what
+    /// the better tree costs to build.
+    fn mesh_flags(passing: bool) -> wgpu::AccelerationStructureFlags {
+        if passing {
+            wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD
+        } else {
+            wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+        }
+    }
+
     fn build_parts(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pos_buf: &wgpu::Buffer,
         splits: &[solids::Split],
+        passing: bool,
     ) -> Vec<(solids::Split, [wgpu::Blas; 2])> {
         let build = |triangles: &[std::ops::Range<u32>]| {
             let corners: Vec<u32> = triangles.iter().flat_map(|r| 3 * r.start..3 * r.end).collect();
@@ -4658,7 +4731,7 @@ impl Renderer {
             let blas = device.create_blas(
                 &wgpu::CreateBlasDescriptor {
                     label: Some("shadow part"),
-                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                    flags: Self::mesh_flags(passing),
                     update_mode: wgpu::AccelerationStructureUpdateMode::Build,
                 },
                 wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
@@ -4765,10 +4838,10 @@ impl Renderer {
             rt.group = None;
             rt.tlas = None;
             rt.blas.clear();
-            rt.blas = Self::build_compacted_blases(&self.device, &self.queue, &self.scene_buffers[4], geometries, false);
+            rt.blas = Self::build_compacted_blases(&self.device, &self.queue, &self.scene_buffers[4], geometries, false, false);
         }
         if rebuild || !kept {
-            rt.parts = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], solids.splits());
+            rt.parts = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], solids.splits(), false);
         }
         rt.instance_geometry.clear();
         rt.instance_geometry.extend(placements.iter().map(|p| p.geometry as u32));
@@ -4785,9 +4858,15 @@ impl Renderer {
 
     /// A texture edit can open a hole in an instance that was solid before.
     fn refresh_shadow_masks(&mut self) {
+        if self.rt.as_ref().is_some_and(|rt| rt.tlas.is_some()) && self.solids.refresh(&self.opaque_layers) {
+            self.rebuild_instances();
+        }
+    }
+
+    /// The same meshes in the same places, with new masks.
+    fn rebuild_instances(&mut self) {
         let Some(rt) = self.rt.as_mut() else { return };
         let Some(tlas) = rt.tlas.as_mut() else { return };
-        if !self.solids.refresh(&self.opaque_layers) { return; }
         let masks = self.solids.masks();
         if rt.instance_geometry.is_empty() {
             // The whole scene as one mesh (see build_rt).
@@ -4803,7 +4882,7 @@ impl Renderer {
             let i = slot.as_ref()?;
             Some(RtPlacement { geometry: geometry as usize, transform: i.transform, triangle_offset: i.custom_data })
         }).collect();
-        rt.parts = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], self.solids.splits());
+        rt.parts = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], self.solids.splits(), false);
         let (tlas, group) = Self::build_tlas_and_group(
             &self.device, &self.queue, &rt.layout, &rt.blas, &rt.parts, &placements, &self.solids, &self.glow);
         rt.group = Some(group);
@@ -6096,6 +6175,7 @@ impl Renderer {
         if mode_opt == 0 {
             return None;
         }
+        if pass_times::many() { pass_times::print(); }
         self.film_reset = false;
         self.timings = Default::default();
         self.refresh_shadow_masks();
@@ -6108,6 +6188,11 @@ impl Renderer {
         if project_emitters {
             p.opts[1] |= EMITTER_BOUNDS;
         }
+        let shares = spp == 1 && self.can_share_light(&kernel, mapped);
+        if shares {
+            p.opts[1] |= share::SHARED_LIGHT;
+            self.ensure_share();
+        }
         self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
         let group = self.trace_group().clone();
         if project_emitters {
@@ -6119,7 +6204,11 @@ impl Renderer {
                 resampling::IndirectTransport { bounces, clamp, photons: mapped },
             )
         });
-        self.encode_trace(enc, &kernel, &group, reservoirs.as_ref(), None);
+        if shares {
+            self.encode_shared_trace(enc, &kernel, &group);
+        } else {
+            self.encode_trace(enc, &kernel, &group, reservoirs.as_ref(), None);
+        }
         if let Some(pipeline) = &kernel.glow_add {
             self.encode_glow_add(enc, pipeline, &group);
         }
@@ -6416,7 +6505,7 @@ impl Renderer {
         let mapped = photons && !self.caustic_watch.muted();
         let use_rt = self.uses_hardware_rt();
         if !use_rt { self.ensure_sw(); }
-        if reset { pass_times::print(); }
+        if reset || pass_times::many() { pass_times::print(); }
         let mode_opt = self.trace_mode();
         let path_guiding = mode_opt == 0 && !mapped && spp >= 32 && bounces >= 2
             && std::env::var_os("STUDIO_NO_PATH_GUIDING").is_none();

@@ -199,6 +199,9 @@ pub(super) struct MetalFX {
     pack_layout: wgpu::BindGroupLayout,
     pack_params: wgpu::Buffer,
     pack_groups: [Option<wgpu::BindGroup>; FRAME_RING_SLOTS],
+    /// What `Renderer::draw_ink` draws into, and a single empty pixel.
+    ink: Option<wgpu::TextureView>,
+    no_ink: wgpu::TextureView,
     packed: wgpu::Buffer,
     readback: wgpu::Buffer,
     pub(super) ray_queries: bool,
@@ -804,6 +807,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
                     },
                     count: None,
                 },
+                tex_entry(5),
             ],
         });
         let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
@@ -876,6 +880,8 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             pack_layout,
             pack_params,
             pack_groups: std::array::from_fn(|_| None),
+            ink: None,
+            no_ink: surface(device, "no ink", wgpu::TextureFormat::Rgba16Float, (1, 1), wgpu::TextureUsages::empty()).create_view(&Default::default()),
             packed,
             readback: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("MetalFX readback"),
@@ -1206,6 +1212,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view(&self.inputs[7])) },
                 wgpu::BindGroupEntry { binding: 3, resource: self.packed.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view(self.frame_images[slot].as_ref().unwrap())) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(self.ink.as_ref().unwrap_or(&self.no_ink)) },
             ],
         })
     }
@@ -1775,18 +1782,30 @@ mod resize_tests {
         let p = scene.prepare();
         let inst = p.instancing.as_ref().unwrap();
         r.set_instanced_scene(&scene, &p, &inst.geometries, &inst.placements, inst.top_nodes, true);
-        let mut green = |samples: u32| {
-            r.trace_instant_neural(samples, 3, 64, true);
+        let mut green = |samples: u32, lean: bool| {
+            r.lean_paths = lean;
+            if lean {
+                r.instant_neural = true;
+                let mut enc = r.device.create_command_encoder(&Default::default());
+                r.encode_single_trace_pass(&mut enc, samples, 3, 64).unwrap();
+                r.queue.submit([enc.finish()]);
+            } else {
+                r.trace_instant_neural(samples, 3, 64, true);
+            }
+            assert_eq!(r.share.is_some(), lean, "whether pixels share their light");
             let pixels = r.read_f32(&r.accum, 64 * 36 * 16);
             let values: Vec<f32> = pixels.chunks_exact(4).map(|p| p[1] / samples as f32).collect();
             let mean = values.iter().sum::<f32>() / values.len() as f32;
             let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / values.len() as f32;
             (mean, variance.sqrt() / mean)
         };
-        let (reference, _) = green(64);
-        let (mean, noise) = green(1);
-        assert!((mean / reference - 1.).abs() < 0.02, "{mean} against {reference}");
-        assert!(noise < 0.25, "relative noise {noise}");
+        let (reference, _) = green(64, false);
+        // Playback lights one pixel in four, and the rest from those.
+        for lean in [false, true] {
+            let (mean, noise) = green(1, lean);
+            assert!((mean / reference - 1.).abs() < 0.02, "{mean} against {reference}, lean {lean}");
+            assert!(noise < 0.25, "relative noise {noise}, lean {lean}");
+        }
     }
 
     #[test]
@@ -2252,7 +2271,8 @@ impl Renderer {
                 u32::from(neural)
                     | (u32::from(texture_only) << 1)
                     | (u32::from(neural && self.samples > 2 && self.output_all_objects) << 2)
-                    | (u32::from(stable) << 3),
+                    | (u32::from(stable) << 3)
+                    | (u32::from(self.has_ink()) << 4),
             ],
             backdrop: self.backdrop,
         }
@@ -2655,6 +2675,16 @@ impl Renderer {
             });
             fx_mut.invalidate_pack_groups();
         }
+        let mut enc = stable_enc.unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
+        if self.has_ink() {
+            self.draw_ink(&mut enc, (ow, oh));
+            let view = self.ink.view();
+            let fx = self.metalfx.as_mut().unwrap();
+            if fx.ink.as_ref() != view {
+                fx.ink = view.cloned();
+                fx.invalidate_pack_groups();
+            }
+        }
         let use_stable_pack = neural && self.export_filter && self.metalfx.as_ref().unwrap().stable_valid;
         let slot = {
             let fx_mut = self.metalfx.as_mut().unwrap();
@@ -2675,7 +2705,6 @@ impl Renderer {
             self.queue
                 .write_buffer(&fx.pack_params, 0, bytemuck::bytes_of(&params));
         }
-        let mut enc = stable_enc.unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
         {
             let mut pass = enc.begin_compute_pass(&super::named_pass("studio metalfx pack"));
             pass.set_pipeline(&fx.pack);

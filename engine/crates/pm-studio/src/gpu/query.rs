@@ -28,7 +28,8 @@ impl Query {
             entries: &[storage(0, false), uniform(1)],
         });
         let source = if ray_queries {
-            rt_source()
+            // What is drawn over the picture can be picked too.
+            rt_source().replacen("const SCENE = 3u;", "const SCENE = 19u;", 1)
         } else {
             trace_source()
         };

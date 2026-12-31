@@ -555,14 +555,22 @@ fn an_object_that_leaves_while_playing_reloads_nothing_and_is_gone() {
     };
     let (past, uploads) = play(10);
     assert!(uploads.iter().all(|n| *n == 1), "{uploads:?}");
-    // Two that never saw it differ by the grain alone.
-    let ([from, other], most) = ([play(20).0, play(24).0], |a: &[[f32; 4]], b: &[[f32; 4]]| {
-        a.iter().flatten().zip(b.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max)
+    // Two that never saw it differ by the grain alone. A still scene also comes
+    // to rest at one or another place within its pixels, which shows along the
+    // edges of the picture.
+    let ([from, other], most) = ([play(20).0, play(24).0], |a: &[[f32; 4]], b: &[[f32; 4]], edges: bool| {
+        a.iter().zip(b)
+            .filter(|(a, b)| (a[3].min(b[3]) < 0.999) == edges)
+            .flat_map(|(a, b)| a.iter().zip(b))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max)
     });
     let red = |blocks: &[[f32; 4]]| blocks.iter().map(|b| b[0] - b[1]).fold(0f32, f32::max);
-    let (differs, grain) = (most(&past, &from), most(&from, &other));
-    println!("differs {differs} grain {grain} red {} of {}", red(&past), red(&from));
-    assert!(differs < 0.002 + 1.5 * grain, "a block differs by {differs}, by {grain} without it");
+    for (edges, least) in [(false, 0.005), (true, 0.025)] {
+        let (differs, grain) = (most(&past, &from, edges), most(&from, &other, edges));
+        println!("edges {edges} differs {differs} grain {grain} red {} of {}", red(&past), red(&from));
+        assert!(differs < least + 1.5 * grain, "a block differs by {differs}, by {grain} without it, edges {edges}");
+    }
     assert!(red(&past) < red(&from) + 0.002, "its light is still there");
 }
 

@@ -3,6 +3,8 @@
 @group(0) @binding(2) var masks: texture_2d<f32>;
 @group(0) @binding(3) var<storage, read_write> packed: array<u32>;
 @group(0) @binding(4) var frame_image: texture_storage_2d<rgba8unorm, write>;
+// Lettering, premultiplied, and how much of the picture it covers (ink.wgsl).
+@group(0) @binding(5) var ink: texture_2d<f32>;
 
 fn neutral(c0: vec3f) -> vec3f {
   var c = c0;
@@ -98,15 +100,31 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   let pixel = vec2i(g.xy);
   let m = sample_mask_coverage(g.xy);
   var linear = max(textureLoad(color, pixel, 0).xyz, vec3f(0.0));
-  let cov = clamp(m.coverage, 0.0, 1.0);
+  var cov = clamp(m.coverage, 0.0, 1.0);
   if ((Q.mask.w & 4u) != 0u && cov >= 0.999 && all(m.emission <= vec3f(0.0))) {
     linear = clean_residual(pixel, linear);
   }
   if ((Q.mask.w & 8u) == 0u) {
     linear += m.emission;
   }
+  // Whether what the models leave of this pixel is this layer's.
+  var mine = true;
+  if (Q.mask.x == 0xffffffffu) {
+    mine = m.owner > 0.5 || Q.mask.y != 0u;
+  } else if (Q.mask.x > 0u && u32(m.owner + 0.5) != Q.mask.x) {
+    mine = m.owner <= 0.5 && Q.mask.y != 0u;
+  }
+  if (!mine) {
+    linear = vec3f(0.);
+    cov = 0.;
+  }
+  if ((Q.mask.w & 16u) != 0u) {
+    let over = textureLoad(ink, pixel, 0);
+    linear = linear * (1. - over.w) + over.xyz;
+    cov += over.w * (1. - cov);
+  }
   var c = vec4f(0.0);
-  if (Q.backdrop.w < 0.5) {
+  if (!mine || Q.backdrop.w < 0.5) {
     if (cov > 0.001) {
       let straight = linear / max(cov, 0.001);
       let scene_srgb = encode(clamp(neutral(straight), vec3f(0.0), vec3f(1.0)));
@@ -118,11 +136,6 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     let scene_srgb = encode(clamp(neutral(linear), vec3f(0.0), vec3f(1.0)));
     let bg_srgb = encode(clamp(linear, vec3f(0.0), vec3f(1.0)));
     c = vec4f(mix(bg_srgb, scene_srgb, cov), 1.0);
-  }
-  if (Q.mask.x == 0xffffffffu) {
-    if (m.owner <= 0.5 && Q.mask.y == 0u) { c = vec4f(0.0); }
-  } else if (Q.mask.x > 0u && u32(m.owner + 0.5) != Q.mask.x) {
-    if (m.owner > 0.5 || Q.mask.y == 0u) { c = vec4f(0.0); }
   }
   let output_pixel = vec2i(i32(g.x), select(i32(g.y), i32(Q.dims.y - 1u - g.y), Q.mask.z > 0u));
   textureStore(frame_image, output_pixel, clamp(c, vec4f(0.0), vec4f(1.0)));

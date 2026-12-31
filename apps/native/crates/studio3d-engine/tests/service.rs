@@ -1,4 +1,4 @@
-use pm_studio3d_engine::SceneExt;
+use pm_studio3d_engine::{MaterialExt, SceneExt};
 mod common;
 use pm_studio3d_engine::extract::{MeshInstance, SceneInput, SceneRequest, SceneSource, Transform};
 use pm_studio3d_engine::{
@@ -2222,6 +2222,21 @@ fn animated_lights_with_resident_sky_match_fresh_uploads() {
     }
 }
 
+/// A frame that remembers none before it: as the first of a shot, and as one
+/// that comes too soon after another to gather more paths.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+fn clean_starts(source: &dyn SceneSource, at: &SceneRequest, tier: Tier) -> [Vec<Vec<u8>>; 2] {
+    [false, true].map(|soon| {
+        let mut service = StudioService::for_image_comparison();
+        if soon {
+            let elsewhere = SceneRequest { composition: "elsewhere".into(), ..at.clone() };
+            service.render(source, elsewhere, tier).unwrap();
+        }
+        let frame = service.render(source, at.clone(), tier).unwrap();
+        assert!(!frame.timings.reused_history);
+        pixels(&service, &frame)
+    })
+}
 #[cfg(all(feature = "metalfx", target_os = "macos"))]
 #[test]
 fn preview_discards_stale_illumination_on_color_and_position_cuts() {
@@ -2303,13 +2318,11 @@ fn preview_discards_stale_illumination_on_color_and_position_cuts() {
             assert_eq!(frame.timings.reused_history, i != 0 && !cut, "frame {i}");
             if cut {
                 let actual = pixels(&live, &frame);
-                let mut clean = StudioService::for_image_comparison();
-                let reference = clean.render(&source, req, tier).unwrap();
-                let expected = pixels(&clean, &reference);
                 assert_eq!(actual.len(), 1);
-                assert_eq!(actual[0].len(), expected[0].len());
-                let errors = actual[0].iter().zip(&expected[0])
-                    .filter(|(a, b)| a.abs_diff(**b) > 16).count();
+                let errors = clean_starts(&source, &req, tier).iter().map(|expected| {
+                    assert_eq!(actual[0].len(), expected[0].len());
+                    actual[0].iter().zip(&expected[0]).filter(|(a, b)| a.abs_diff(**b) > 16).count()
+                }).min().unwrap();
                 assert!(errors < actual[0].len() / 1000, "stale shading in {errors} channels");
             }
         }
@@ -2388,14 +2401,12 @@ fn preview_forgets_shadows_when_visibility_changes_on_the_timeline() {
             assert!(frame.failures.is_empty());
             let cut = ((4..=22).contains(&i) || (26..=32).contains(&i)) && i % 2 == 0;
             if cut {
-                let mut fresh = StudioService::for_image_comparison();
-                let reference = fresh.render(&source, req, tier).unwrap();
-                let expected = pixels(&fresh, &reference);
                 let actual = pixels(&live, &frame);
                 assert_eq!(actual.len(), 1);
-                assert_eq!(actual[0].len(), expected[0].len());
-                let errors = actual[0].iter().zip(&expected[0])
-                    .filter(|(a, b)| a != b).count();
+                let errors = clean_starts(&source, &req, tier).iter().map(|expected| {
+                    assert_eq!(actual[0].len(), expected[0].len());
+                    actual[0].iter().zip(&expected[0]).filter(|(a, b)| a != b).count()
+                }).min().unwrap();
                 eprintln!("{tier:?} shadow transition {i}: history={} differing channels={errors}", frame.timings.reused_history);
                 if errors != 0 || frame.timings.reused_history { failures.push(i); }
             } else if i > 0 {
@@ -3450,4 +3461,163 @@ fn a_waving_sheet_in_play_leaves_the_rest_steady() {
         last = Some(drawn);
     }
     assert!(change < 1., "{change}");
+}
+
+/// Two balls of several materials, and a third one that comes and goes ahead of
+/// them. Its material comes first too, so that theirs are numbered anew.
+struct Entering {
+    rest: Source,
+    ball: Arc<mesh::Mesh>,
+    small: Arc<mesh::Mesh>,
+}
+impl Entering {
+    fn new() -> Self {
+        let mut ball = mesh::sphere(Vec3::ZERO, 0.7, 24, 48);
+        ball.triangle_materials = (0..ball.indices.len()).map(|i| i / 400 % 3).collect();
+        Self { rest: Source::new(), ball: Arc::new(ball), small: Arc::new(mesh::sphere(v3(0., -0.9, 0.5), 0.3, 12, 24)) }
+    }
+}
+impl SceneSource for Entering {
+    fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        let third = [3, 4, 7].contains(&(request.ticks / FRAME_30));
+        let mut input = self.rest.scene(request)?;
+        input.scene.materials = vec![
+            Material::metal(Vec3::splat(0.9), 0.02),
+            Material::glass(Vec3::splat(1.), 0.),
+            Material::dielectric(v3(0.2, 0.7, 0.3), 0.5),
+        ];
+        let first = usize::from(third);
+        for (i, instance) in input.instances.iter_mut().enumerate() {
+            instance.mesh = self.ball.clone();
+            if i == 1 {
+                // Not one structure twice.
+                instance.mesh = Arc::new((*self.ball).clone());
+            }
+            instance.material = first;
+            instance.material_palette = Some(Arc::new(vec![first, first + 1, first + 2]));
+        }
+        if third {
+            input.scene.materials.insert(0, Material::dielectric(v3(0.8, 0.1, 0.1), 0.4));
+            input.instances.insert(0, MeshInstance {
+                layer: "third".into(),
+                mesh: self.small.clone(),
+                material: 0,
+                material_palette: None,
+                attributes: None,
+                primary_visible: true,
+                world: Transform::default(),
+            });
+        }
+        Ok(input)
+    }
+}
+/// When something enters a shot in play, only that is written. What the GPU
+/// then holds is what a whole upload would have put there.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn what_enters_a_shot_in_play_joins_what_is_there() {
+    // Only on a device of the caller's own is geometry sent mesh by mesh.
+    let Ok(r) = pm_studio3d_engine::gpu::Renderer::new(64, 48) else { return };
+    if !r.has_hardware_rt() { return; }
+    let service = || StudioService::with_device(r.device().clone(), r.queue().clone(), 160, 120).unwrap();
+    let source = Entering::new();
+    let at = |frame: i64| SceneRequest { ticks: frame * FRAME_30, width: 160, height: 120, ..request() };
+    let still = Tier::Final { samples: 8, salt: 3, denoise: Denoise::None };
+    let mut playing = service();
+    for (frame, whole) in [(0, true), (3, false), (4, false), (5, false), (7, false), (8, false)] {
+        let holds = playing.whole_uploads();
+        let shown = playing.render(&source, at(frame), Tier::QualityPlayback).unwrap();
+        assert!(shown.hardware_rt);
+        assert_eq!(playing.whole_uploads() - holds, u64::from(whole), "frame {frame}");
+        let picture = playing.render(&source, at(frame), still).unwrap();
+        let drawn = pixels(&playing, &picture);
+        let mut fresh = service();
+        let expected = fresh.render(&source, at(frame), still).unwrap();
+        assert!(drawn == pixels(&fresh, &expected), "frame {frame}");
+    }
+}
+
+/// Two balls, and a flat white square with a colour of its own: before them, or
+/// behind the left one.
+struct Lettered {
+    rest: Source,
+    square: Arc<mesh::Mesh>,
+}
+impl Lettered {
+    fn new(z: f32) -> Self {
+        let square = mesh::Mesh {
+            positions: vec![v3(-0.53, -0.31, z), v3(0.27, -0.31, z), v3(0.27, 0.33, z), v3(-0.53, 0.33, z)],
+            normals: vec![v3(0., 0., 1.); 4],
+            uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            ..Default::default()
+        };
+        Self { rest: Source::new(), square: Arc::new(square) }
+    }
+}
+impl SceneSource for Lettered {
+    fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        let mut input = self.rest.scene(request)?;
+        let mut flat = Material::dielectric(Vec3::splat(1.), 1.);
+        flat.emission = v3(0.1, 0.7, 0.2);
+        input.scene.materials.push(flat);
+        let mut materials: Vec<_> = input.scene.materials.iter().map(Material::gpu).collect();
+        // Two-sided, unlit, and unseen by other surfaces: as a flat title is.
+        materials[1].policy[1] = (4 | 8 | 32) as f32;
+        input.materials = Some(materials);
+        input.instances.push(MeshInstance {
+            layer: "title".into(),
+            mesh: self.square.clone(),
+            material: 1,
+            material_palette: None,
+            attributes: None,
+            primary_visible: true,
+            world: Transform::default(),
+        });
+        Ok(input)
+    }
+}
+/// Flat lettering is drawn over a moving picture at its full size. It lies where
+/// a still has it, with edges as sharp, and a still taken after is untouched.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn flat_lettering_in_play_is_that_of_a_still() {
+    for z in [1.2, 0.1] {
+        let source = Lettered::new(z);
+        let at = |frame: i64| SceneRequest { ticks: frame * FRAME_30, width: 640, height: 480, ..request() };
+        let still = Tier::Final { samples: 64, salt: 3, denoise: Denoise::None };
+        let mut playing = StudioService::for_image_comparison();
+        let mut moving = vec![];
+        for frame in 0..4 {
+            let picture = playing.render(&source, at(frame), Tier::QualityPlayback).unwrap();
+            if !picture.hardware_rt { return; }
+            moving = pixels(&playing, &picture);
+        }
+        let picture = playing.render(&source, at(3), still).unwrap();
+        let after = pixels(&playing, &picture);
+        let mut fresh = StudioService::for_image_comparison();
+        let picture = fresh.render(&source, at(3), still).unwrap();
+        let alone = pixels(&fresh, &picture);
+        assert!(after == alone, "the still after it, at {z}");
+        assert_eq!(moving.len(), alone.len());
+        // Green is the square. A still takes in a little of what is next to each pixel.
+        let green = |p: &[u8]| p[1] > p[0].max(p[2]).saturating_add(20);
+        let at = |picture: &[u8], x: usize, y: usize| -> [u8; 4] { picture[(y * 640 + x) * 4..][..4].try_into().unwrap() };
+        let (mut inside, mut edge) = (0, 0);
+        for (moving, alone) in moving.iter().zip(&alone) {
+            for (x, y) in (2..478).flat_map(|y| (2..638).map(move |x| (x, y))) {
+                let (m, a) = (at(moving, x, y), at(alone, x, y));
+                let around = (0..25).filter(|i| green(&at(alone, x + i % 5 - 2, y + i / 5 - 2))).count();
+                match around {
+                    25 => {
+                        inside += 1;
+                        assert!(m.iter().zip(a).all(|(m, a)| m.abs_diff(a) <= 2), "{m:?} for {a:?} at {x} {y}, z {z}");
+                    }
+                    0 => assert!(!green(&m), "{m:?} for {a:?} at {x} {y}, z {z}"),
+                    _ => edge += 1,
+                }
+            }
+        }
+        assert!(inside > if z > 1. { 12_000 } else { 2_000 } && edge < inside, "{inside} inside, {edge} at the edge");
+    }
 }

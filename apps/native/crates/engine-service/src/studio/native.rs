@@ -199,6 +199,9 @@ pub struct DocumentSource {
     capture_plans: Mutex<HashMap<(String, String), Arc<material_capture::Plan>>>,
     material_references: Mutex<HashMap<String, Arc<Vec<(String, Value)>>>>,
     extruded: Mutex<Vec<(String, Arc<pm_scene3d::extrusion::Extrusion>)>>,
+    /// The vertex colours of each, and which of its surfaces are white in them:
+    /// a title that stands still needs them again for every frame.
+    extruded_colors: Mutex<Vec<((String, u8), Arc<pm_studio3d_engine::extract::VertexAttributes>)>>,
     snapshot: pm_kernel::Snapshot,
     media: pm_export::render::MediaPaths,
     meshes: Mutex<HashMap<String, Arc<Mesh>>>,
@@ -382,6 +385,7 @@ impl DocumentSource {
             material_references: Mutex::default(),
             text: Mutex::new(text),
             extruded: Mutex::default(),
+            extruded_colors: Mutex::default(),
             snapshot: pm_kernel::Snapshot {
                 doc_id: 0,
                 revision: document.revision(),

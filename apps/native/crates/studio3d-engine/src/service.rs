@@ -26,6 +26,8 @@ fn interactive_size(width: u32, height: u32, dense: bool, reconstruct: bool) -> 
 
 /// Playback trades resolution and path count for pace from this size up.
 const DENSE_TRIANGLES: usize = 250_000;
+/// Playing frames between two that may take longer to begin a history.
+const OPENING_APART: u32 = 12;
 /// Samples every pixel of a glance gets, and how long it may refine after them.
 const GLANCE_SAMPLES: u32 = 8;
 const GLANCE_MS: u64 = 1500;
@@ -506,6 +508,10 @@ pub struct StudioService {
     last_preview_camera: Option<ShotCamera>,
     /// Whether the last picture looked through the composition's camera.
     last_through_shot: Option<bool>,
+    /// Playing frames until one may again take the time to begin a history.
+    next_opening: u32,
+    /// The picture is of a shot not reached yet: nobody waits for it.
+    pub(crate) standing_by: bool,
     last_trace_size: Option<(u32, u32)>,
     held_frame: Option<HeldFrame>,
     /// Playing frames since the last still or gesture, for [`SPARE_FRAMES`].
@@ -964,9 +970,15 @@ impl StudioService {
             .filter(|old| !same_meshes && self.geometry_uploads != 0
                 && GeometryIdentity::same_layout(&old.extracted, &extracted))
             .and_then(|old| extracted.patch_of(&old.extracted));
+        // Something came or went. An export starts again from the scene alone.
+        let mut kept = self.geometry_identity.as_ref()
+            .filter(|_| !same_meshes && patch.is_none() && self.geometry_uploads != 0
+                && matches!(tier, Tier::QualityLive | Tier::QualityPlayback))
+            .and_then(|old| extracted.kept_from(&old.extracted));
         if self.geometry_identity.as_ref().is_some_and(|old| old.extracted.digest_ready)
             && !same_meshes
             && patch.is_none()
+            && kept.is_none()
             && let Some(owned) = std::sync::Arc::get_mut(&mut extracted)
         {
             owned.ensure_rt_digest();
@@ -977,7 +989,7 @@ impl StudioService {
             } else if let Some(dirty) = &patch {
                 !dirty.is_empty()
             } else {
-                !same_geometry(&old.extracted, &extracted)
+                kept.is_some() || !same_geometry(&old.extracted, &extracted)
             }
         });
         if !reused
@@ -1335,8 +1347,9 @@ impl StudioService {
                         stream.fill_range(tri_start, out_pos, out_tris, None)
                     });
                 }
-                let need_world = replaced
-                    || r.uploaded_world_generation() != Some(extracted.world_generation);
+                let need_world = r.uploaded_world_generation() != Some(extracted.world_generation)
+                    || (replaced && !r.holds_world(
+                        extracted.world_generation, extracted.prepared.lights.len(), instancing.placements.len()));
                 let world_upload = if need_world {
                     Some(
                         self.extractor
@@ -1376,7 +1389,12 @@ impl StudioService {
                     let lights = motion::changed_lights(&old.prepared.lights, &extracted.prepared.lights);
                     r.expect_light_motion(&extracted.photon_bounds, moving, lights);
                 }
-                let compute_digest = !extracted.digest_ready;
+                // Not all of it passes by here when some is kept.
+                let compute_digest = !extracted.digest_ready && kept.is_none();
+                if let Some(kept) = kept.take() {
+                    r.keep_meshes(kept);
+                }
+                let whole = r.whole_uploads;
                 let mut acc = [0u64; 4];
                 let mut streamed_any = false;
                 let mat_counts = stream.material_tri_counts(extracted.prepared.materials.len());
@@ -1409,6 +1427,7 @@ impl StudioService {
                         )
                     },
                 );
+                self.replaced += u64::from(r.whole_uploads != whole);
                 if compute_digest && streamed_any {
                     streamed_digest = Some(acc);
                 }
@@ -1425,9 +1444,9 @@ impl StudioService {
                     instancing.top_nodes,
                     geometry_changed,
                 );
+                self.replaced += u64::from(geometry_changed);
             }
             self.geometry_uploads += u64::from(geometry_changed);
-            self.replaced += u64::from(geometry_changed && patch.is_none());
         }
         self.scene_updates += u64::from(changed || geometry_changed);
         if !reused {
@@ -1485,6 +1504,15 @@ impl StudioService {
                 r.set_clip_planes(Some(near), Some(far));
             }
         }
+        // Only a moving picture is too coarse for lettering.
+        #[cfg(all(feature = "metalfx", target_os = "macos"))]
+        r.lift_ink(
+            (matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
+                && r.metalfx_enabled
+                && !live_guided)
+            .then_some((request.width, request.height)),
+            self.standing_by || self.synchronous_metalfx_init,
+        );
         let camera = ShotCamera {
             illumination: motion::Illumination::from_input(&input, extracted.environment_generation),
             non_camera_start: stable.start,
@@ -2073,8 +2101,15 @@ impl StudioService {
                 && tier == Tier::QualityPlayback
                 && matches!(self.previous_tier, Some(Tier::QualityLive | Tier::QualityPlayback))
                 && self.previous.as_ref().is_some_and(|(prev, _)| prev.composition == request.composition);
+            // A cut opens on a picture that gathers its own too, or playback
+            // would show grain where the last shot was clean. One that has no
+            // history again right after another keeps to its time.
+            let opens = tier == Tier::QualityPlayback && !consecutive && self.next_opening == 0;
+            self.next_opening = if opens { OPENING_APART } else { self.next_opening.saturating_sub(1) };
             let (instant_spp, warmup_passes) = if resized || switched {
                 (features.temporal_samples(), 4u32)
+            } else if opens {
+                (features.temporal_samples(), if self.standing_by { 8 } else if heavy { 2 } else { 4 })
             } else if consecutive || live {
                 (features.temporal_samples(), 1u32)
             } else if preview_final {
@@ -2628,6 +2663,10 @@ impl StudioService {
     }
     pub fn texture_uploads(&self) -> u64 {
         self.texture_uploads
+    }
+    /// How often a scene was sent to the GPU with nothing kept of the last one.
+    pub fn whole_uploads(&self) -> u64 {
+        self.replaced
     }
     pub fn blas_builds(&self) -> u64 {
         self.extractor.builds

@@ -45,6 +45,11 @@ pub(super) fn writes(label: &'static str) -> Option<wgpu::ComputePassTimestampWr
     })
 }
 
+/// Whether playing frames, which never start anew, left enough to print.
+pub(super) fn many() -> bool {
+    TIMES.get().is_some_and(|times| times.labels.lock().unwrap().len() > 60)
+}
+
 /// Print the passes since the last call, in order, and start again.
 pub(super) fn print() {
     let Some(times) = TIMES.get() else { return };
