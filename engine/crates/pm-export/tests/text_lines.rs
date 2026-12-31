@@ -233,7 +233,7 @@ mod mac {
                 if n % every != 0 {
                     continue;
                 }
-                let mut draw = |renderer: &mut Renderer| {
+                let draw = |renderer: &mut Renderer| {
                     let gate = &Unrestricted;
                     let cancel = &AtomicBool::new(false);
                     let (doc, request) = (&*plan.document, &plan.request);
