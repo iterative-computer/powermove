@@ -814,7 +814,7 @@ struct ClientsState {
 }
 fn changing_hands() -> Error {
     Error::invalid(
-        "Powermove's library is changing hands, so this call did not run. Try again in a moment.",
+        "Powermove's library is changing hands, so this call did not run. Try again once the other agents' calls are done.",
     )
 }
 struct Served {

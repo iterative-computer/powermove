@@ -30,7 +30,10 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -774,15 +777,19 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
 
     fn disconnect(&mut self) -> Result<()> {
         // Another agent's call, or an export, may keep the library a while.
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_asked = stopped.clone();
+        let exports = match &*self.mode.lock().unwrap_or_else(|e| e.into_inner()) {
+            HeadlessMode::Headless(runtime) => {
+                Some(runtime.tools.automation.lock().unwrap().export_jobs.clone())
+            }
+            _ => None,
+        };
         let _finishing = (!self.owned_servers.is_empty()).then(|| {
-            let exports = match &*self.mode.lock().unwrap_or_else(|e| e.into_inner()) {
-                HeadlessMode::Headless(runtime) => {
-                    Some(runtime.tools.automation.lock().unwrap().export_jobs.clone())
-                }
-                _ => None,
-            };
+            let exports = exports.clone();
             let clients: Vec<_> = self.owned_servers.iter().map(|server| server.clients()).collect();
             pm_mcp::transport::mark_handing_over(&self.profile, move || {
+                stop_asked.store(true, Ordering::SeqCst);
                 clients.iter().for_each(|clients| clients.stop());
                 if let Some(exports) = &exports {
                     exports.cancel_running();
@@ -791,6 +798,12 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
         });
         for mut server in self.owned_servers.drain(..) {
             server.shutdown();
+        }
+        // A stopped call may have started one more as it ended.
+        if stopped.load(Ordering::SeqCst)
+            && let Some(exports) = &exports
+        {
+            exports.cancel_running();
         }
         let current = {
             let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
