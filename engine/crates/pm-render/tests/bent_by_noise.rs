@@ -82,10 +82,18 @@ fn noise_is_followed_into_what_reads_it() {
 
     let mut over = layer("a", "adjustment", json!({}), 32.0, 18.0, 1.0);
     over["fx"] = json!([fx("acme.follow")]);
+    let below = |fx| solid("s", json!([fx]));
+    bent(&project_of(vec![over.clone(), below(fx("invert"))]), &[]);
+    bent(&project_of(vec![over, below(fx("grain"))]), &[follows]);
+}
+
+/// There is nothing under a shader's noise: it is the picture.
+#[test]
+fn a_layer_made_of_noise_is_named() {
     let plain = shader("s", "fragColor = vec4(p / 64., 0., 1.);");
-    let grain = shader("s", "fragColor = vec4(vec3(n(p)), 1.);");
-    bent(&project_of(vec![over.clone(), plain]), &[]);
-    bent(&project_of(vec![over, grain]), &[follows]);
+    bent(&project_of(vec![plain]), &[]);
+    let lights = shader("s", "fragColor = vec4(vec3(step(.9, n(floor(p / 8.)))), 1.);");
+    bent(&project_of(vec![lights]), &["Ptest-root/s: its shader"]);
 }
 
 #[test]

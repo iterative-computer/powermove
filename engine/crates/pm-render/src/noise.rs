@@ -1,7 +1,9 @@
 //! Which effects and shaders of a project draw another picture on another
 //! graphics card: those whose noise ([`pm_glsl::noise`]) decides where a
-//! picture is read. Noise is followed from what draws it to what reads it: a
-//! later pass, a later effect, another layer.
+//! picture is read or makes shapes. An effect may lay grain over its picture;
+//! in a layer or a transition there is no picture under it, so all noise
+//! there is the picture. Noise is followed from what draws it to what reads
+//! it: a later pass, a later effect, another layer.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -66,6 +68,14 @@ impl crate::Renderer {
     }
 }
 
+/// Noise in a program that has no picture of someone else's to lie over.
+fn all_of_it(noise: Noise) -> Noise {
+    Noise {
+        bends: noise.bends || noise.draws,
+        ..noise
+    }
+}
+
 impl Walk<'_, '_> {
     /// Whether the layer's picture has noise in it, given which others' have.
     fn layer(&mut self, comp: &str, layer: &Node, noisy: &Layers) -> bool {
@@ -79,12 +89,12 @@ impl Walk<'_, '_> {
             "shader" => {
                 let code = node::js_value_opt(content("code")).to_js_string();
                 let noise = self.shader(&code.to_string_lossy());
-                self.pass(comp, layer, None, noise, 1, false)
+                self.pass(comp, layer, None, all_of_it(noise), 1, false)
             }
             "extension" => match text(content("definition")) {
                 Some(d) => {
                     let noise = self.definition(DefinitionKind::Layer, &d);
-                    self.pass(comp, layer, Some(d), noise, 1, false)
+                    self.pass(comp, layer, Some(d), all_of_it(noise), 1, false)
                 }
                 None => false,
             },
@@ -117,7 +127,7 @@ impl Walk<'_, '_> {
         for key in ["transitionIn", "transitionOut"] {
             if let Some(ty) = text(node::member(member(key), "type")) {
                 let noise = self.definition(DefinitionKind::Transition, &ty);
-                picture = self.pass(comp, layer, Some(ty), noise, 1, picture);
+                picture = self.pass(comp, layer, Some(ty), all_of_it(noise), 1, picture);
             }
         }
         picture

@@ -6,8 +6,9 @@
 //! unrelated numbers. As grain that is no matter. Where it decides *which
 //! place* of a picture is read, one machine bends the picture another way than
 //! the next; a table in the program is a picture too (the letters of an ASCII
-//! effect). [`of`] follows the values through a translated program and tells
-//! the two apart, whatever the author called them.
+//! effect). And noise that is smoothed between its points is no grain but
+//! clouds, other ones on every card. [`of`] follows the values through a
+//! translated program and tells the two apart, whatever the author called them.
 
 use std::collections::HashMap;
 
@@ -19,9 +20,10 @@ use naga::{
 /// What a program does with such noise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Noise {
-    /// It decides a place a picture, or a table, is read at.
+    /// It decides a place a picture, or a table, is read at, or is smoothed
+    /// into shapes.
     pub bends: bool,
-    /// It is in what the program draws.
+    /// It is in what the program draws, where someone sees it.
     pub draws: bool,
     /// The program reads a picture at a place another picture gives: noise
     /// drawn by the pass before would bend this one.
@@ -41,25 +43,78 @@ impl Noise {
 /// only wrap around stay far below it, and every hash far above.
 const BIG: f32 = 64.;
 
+/// Noise weaker than this, of a picture from 0 to 1, is a dither.
+const FAINT: f32 = 1. / 32.;
+
 /// What is known of a value.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Value {
-    noise: bool,
+    /// How strong the noise in it is, about. 0: none.
+    noise: f32,
     /// It comes from a picture.
     read: bool,
+    /// It is another one at every pixel.
+    varies: bool,
     /// It has a sine in it, times this. 0: none.
     wave: f32,
+    /// That sine is another one at every pixel, and no angle of the whole.
+    waves: bool,
     /// The number it is, at most, when the program says.
     known: Option<f32>,
+    /// How large it is when it scales something, about.
+    size: f32,
+}
+
+impl Default for Value {
+    fn default() -> Value {
+        Value {
+            noise: 0.,
+            read: false,
+            varies: false,
+            wave: 0.,
+            waves: false,
+            known: None,
+            // What the strength of a dither is set to.
+            size: 4.,
+        }
+    }
 }
 
 impl Value {
+    fn number(known: Option<f32>) -> Value {
+        let any = Value::default();
+        Value {
+            known,
+            size: known.unwrap_or(any.size),
+            ..any
+        }
+    }
+
+    fn noisy(self) -> bool {
+        self.noise > 0.
+    }
+
+    /// The same value, but `why` decided that it is this one.
+    fn because(self, why: Value) -> Value {
+        Value {
+            noise: self.noise.max(why.loud().noise),
+            read: self.read || why.read,
+            varies: self.varies || why.varies,
+            wave: self.wave.max(why.wave),
+            waves: self.waves || why.waves,
+            ..self
+        }
+    }
+
     fn and(self, other: Value) -> Value {
         Value {
-            noise: self.noise || other.noise,
+            noise: self.noise.max(other.noise),
             read: self.read || other.read,
+            varies: self.varies || other.varies,
             wave: self.wave.max(other.wave),
+            waves: self.waves || other.waves,
             known: None,
+            size: self.size.max(other.size),
         }
     }
 
@@ -73,14 +128,16 @@ impl Value {
 
     fn times(self, other: Value) -> Value {
         // How large a factor is that the program doesn't say, nobody knows.
-        let by = |wave: f32, factor: Value| match factor.known {
-            _ if wave == 0. => 0.,
-            Some(n) => (wave * n).min(f32::MAX),
-            None => f32::MAX,
+        let by = |of: Value, factor: Value| match factor.known {
+            None if of.waves => f32::MAX,
+            known => (of.wave * known.unwrap_or(factor.size)).min(f32::MAX),
         };
+        let noise = (self.noise * other.size).max(other.noise * self.size);
         Value {
-            wave: by(self.wave, other).max(by(other.wave, self)),
+            noise: noise.min(f32::MAX),
+            wave: by(self, other).max(by(other, self)),
             known: self.known.zip(other.known).map(|(a, b)| a * b),
+            size: (self.size * other.size).min(f32::MAX),
             ..self.and(other)
         }
     }
@@ -88,9 +145,21 @@ impl Value {
     /// Cut to its fraction, or to whole numbers.
     fn cut(self) -> Value {
         Value {
-            noise: self.noise || self.wave >= BIG,
+            noise: if self.wave >= BIG { 1. } else { self.noise },
             wave: 0.,
+            waves: false,
             known: None,
+            size: 4.,
+            ..self
+        }
+        .loud()
+    }
+
+    /// Through something that makes much of a little: a threshold, a fraction.
+    /// A dither moves a threshold by a hair, and stays one.
+    fn loud(self) -> Value {
+        Value {
+            noise: if self.noise > FAINT { self.noise.max(1.) } else { self.noise },
             ..self
         }
     }
@@ -135,9 +204,13 @@ pub fn of(module: &Module) -> Noise {
         left: 5_000_000,
     };
     for entry in &module.entry_points {
-        let arguments = vec![Value::default(); entry.function.arguments.len()];
+        let place = Value {
+            varies: true,
+            ..Value::default()
+        };
+        let arguments = vec![place; entry.function.arguments.len()];
         let (result, _) = walk.call(&entry.function, arguments, Memory::new());
-        walk.found.draws |= result.noise;
+        walk.found.draws |= result.noise > FAINT;
     }
     walk.found
 }
@@ -249,15 +322,12 @@ impl<'m> Walk<'m> {
             }
             Statement::Return { value } => {
                 let value = value.map(|v| self.value(call, v)).unwrap_or_default();
-                call.result = call.result.and(value).and(call.why);
+                call.result = call.result.and(value.because(call.why));
             }
             Statement::Store { pointer, value } => {
                 let value = self.value(call, *value);
                 let index = self.index(call, *pointer);
-                let stored = Value {
-                    known: value.known,
-                    ..value.and(index).and(call.why)
-                };
+                let stored = value.because(index).because(call.why);
                 store(call, *pointer, stored);
             }
             Statement::Call {
@@ -273,10 +343,7 @@ impl<'m> Walk<'m> {
                 let globals = globals.map(|(place, value)| (*place, *value)).collect();
                 let (value, after) = self.call(target, given, globals);
                 for (place, value) in after {
-                    let value = Value {
-                        known: value.known,
-                        ..value.and(call.why)
-                    };
+                    let value = value.because(call.why);
                     match place {
                         Place::Argument(i) if whole(call.function, arguments[i as usize]).is_some() => {
                             store(call, arguments[i as usize], value);
@@ -318,10 +385,7 @@ impl<'m> Walk<'m> {
     }
 
     fn constant(&self, handle: Handle<Expression>) -> Value {
-        let known = |known| Value {
-            known,
-            ..Value::default()
-        };
+        let known = Value::number;
         match &self.module.global_expressions[handle] {
             Expression::Literal(literal) => known(number(literal)),
             Expression::Constant(constant) => self.constant(self.module.constants[*constant].init),
@@ -338,10 +402,7 @@ impl<'m> Walk<'m> {
         if let Some(value) = call.values.get(&handle) {
             return *value;
         }
-        let known = |known| Value {
-            known,
-            ..Value::default()
-        };
+        let known = Value::number;
         let value = match &call.function.expressions[handle] {
             Expression::Literal(literal) => known(number(literal)),
             Expression::Constant(c) => self.constant(self.module.constants[*c].init),
@@ -351,15 +412,17 @@ impl<'m> Walk<'m> {
             Expression::Compose { components, .. } => {
                 let parts: Vec<_> = components.iter().map(|c| self.value(call, *c)).collect();
                 let all = parts.iter().fold(Value::default(), |a, b| a.and(*b));
+                let known = largest(parts.into_iter());
                 Value {
-                    known: largest(parts.into_iter()),
+                    known,
+                    size: known.unwrap_or(all.size),
                     ..all
                 }
             }
             Expression::Access { base, index } => {
                 let index = self.value(call, *index);
                 self.place(index);
-                self.value(call, *base).and(index)
+                self.value(call, *base).because(index)
             }
             Expression::AccessIndex { base, .. } => self.value(call, *base),
             Expression::FunctionArgument(i) => self.held(call, Place::Argument(*i)),
@@ -367,11 +430,7 @@ impl<'m> Walk<'m> {
                 Some((place, _)) => {
                     let index = self.index(call, *pointer);
                     self.place(index);
-                    let held = self.held(call, place);
-                    Value {
-                        known: held.known,
-                        ..held.and(index)
-                    }
+                    self.held(call, place).because(index)
                 }
                 None => Value::default(),
             },
@@ -405,10 +464,12 @@ impl<'m> Walk<'m> {
                     BinaryOperator::Multiply => left.times(right),
                     BinaryOperator::Divide => left.times(Value {
                         known: right.known.map(|n| 1. / n),
+                        size: right.known.map_or(right.size, |n| 1. / n),
                         ..right
                     }),
                     BinaryOperator::Modulo => left.and(right).cut(),
-                    _ => left.and(right),
+                    BinaryOperator::Add | BinaryOperator::Subtract => left.and(right),
+                    _ => left.and(right).loud(),
                 }
             }
             Expression::Select {
@@ -418,10 +479,10 @@ impl<'m> Walk<'m> {
             } => {
                 let condition = self.value(call, *condition);
                 let (accept, reject) = (self.value(call, *accept), self.value(call, *reject));
-                accept.or(reject).and(condition)
+                accept.or(reject).because(condition)
             }
             Expression::Derivative { expr, .. } => self.value(call, *expr),
-            Expression::Relational { argument, .. } => self.value(call, *argument),
+            Expression::Relational { argument, .. } => self.value(call, *argument).loud(),
             Expression::As { expr, kind, .. } => {
                 let value = self.value(call, *expr);
                 if *kind == naga::ScalarKind::Float { value } else { value.cut() }
@@ -438,7 +499,10 @@ impl<'m> Walk<'m> {
                 let all = rest.iter().flatten().fold(first, |a, b| a.and(*b));
                 match fun {
                     MathFunction::Sin | MathFunction::Cos | MathFunction::Tan => Value {
-                        wave: 1.,
+                        // An angle turns a place, and what its last bits
+                        // move is seen only far from the middle.
+                        wave: if first.varies { 1. } else { 1. / 256. },
+                        waves: first.varies,
                         known: None,
                         ..first
                     },
@@ -452,7 +516,18 @@ impl<'m> Walk<'m> {
                         .times(rest[0].unwrap_or_default())
                         .and(rest[1].unwrap_or_default()),
                     MathFunction::Abs => first,
-                    _ => all,
+                    MathFunction::Mix => {
+                        let to = rest[0].unwrap_or_default();
+                        self.found.bends |= first.noise > FAINT && to.noise > FAINT;
+                        all
+                    }
+                    MathFunction::Min
+                    | MathFunction::Max
+                    | MathFunction::Clamp
+                    | MathFunction::Saturate
+                    | MathFunction::Pow
+                    | MathFunction::Sqrt => all,
+                    _ => all.loud(),
                 }
             }
             _ => Value::default(),
@@ -475,7 +550,7 @@ impl<'m> Walk<'m> {
 
     /// Something is read at a place this decides.
     fn place(&mut self, place: Value) {
-        self.found.bends |= place.noise;
+        self.found.bends |= place.noisy();
         self.found.follows |= place.read;
     }
 
@@ -484,10 +559,11 @@ impl<'m> Walk<'m> {
         let place = places.fold(Value::default(), Value::and);
         self.place(place);
         Value {
-            noise: place.noise,
             read: true,
+            varies: true,
             ..Value::default()
         }
+        .because(place)
     }
 }
 
