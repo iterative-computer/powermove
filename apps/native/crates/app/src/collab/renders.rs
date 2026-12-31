@@ -164,6 +164,20 @@ pub fn accept(
     });
 }
 
+/// Whether the person is [`at_work`], for as long as somebody holds it.
+pub(crate) fn while_at_work(cx: &mut App) -> Arc<AtomicBool> {
+    let busy = Arc::new(AtomicBool::new(at_work(cx)));
+    let seen = Arc::downgrade(&busy);
+    cx.spawn(async move |cx| {
+        while let Some(busy) = seen.upgrade() {
+            cx.update(|cx| busy.store(at_work(cx), Ordering::Relaxed));
+            drop(busy);
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+        }
+    })
+    .detach();
+    busy
+}
 /// Whether the person plays, scrubs, drags or exports now.
 fn at_work(cx: &App) -> bool {
     crate::library_sync::at_work(cx)
@@ -174,22 +188,13 @@ fn go(profile: PathBuf, project: Project, request: RenderRequest, cx: &mut App) 
     let Some(cloud) = super::cloud(cx).filter(|_| !cx.global::<Going>().all.contains_key(&id)) else {
         return;
     };
-    let busy = Arc::new(AtomicBool::new(at_work(cx)));
+    let busy = while_at_work(cx);
     let transfer = Transfer::new(busy.clone());
     let Some(row) = Row::start(&project.name, &request, transfer.clone()) else {
         return;
     };
     let run = Run { transfer: transfer.clone(), waits: false };
     cx.global_mut::<Going>().all.insert(id.clone(), run);
-    let seen = Arc::downgrade(&busy);
-    cx.spawn(async move |cx| {
-        while let Some(busy) = seen.upgrade() {
-            cx.update(|cx| busy.store(at_work(cx), Ordering::Relaxed));
-            drop(busy);
-            cx.background_executor().timer(Duration::from_millis(100)).await;
-        }
-    })
-    .detach();
     let work = move || {
         let renderer =
             Renderer { cloud: &cloud, profile: &profile, transfer: &transfer, project: &project };

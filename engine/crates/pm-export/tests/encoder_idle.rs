@@ -102,6 +102,7 @@ fn a_stalled_render_keeps_every_frame_in_place() {
             "h264",
             Codec::H264 {
                 bitrate_bps: 8_000_000,
+                web: false,
             },
             AlphaOutput::None,
         ),

@@ -254,6 +254,25 @@ fn sharing_starts_a_history_with_nothing_before_it() {
 }
 
 #[test]
+fn what_a_client_was_sent_stays_a_version() {
+    let s = setup();
+    s.save("one");
+    let saved = s.save("two");
+    let keep = |video: &str, text: &str| s.history.keep_sent(video, project(text), &me()).unwrap();
+    // As it was saved: that version. Edited since: one beside it.
+    assert_eq!(keep("a", "two"), saved);
+    let unsaved = keep("b", "three");
+    assert_eq!(s.history.head().unwrap(), Some(saved));
+    assert_eq!(s.history.version(unsaved).unwrap().parent, Some(saved));
+    assert_eq!(s.history.files(unsaved).unwrap(), project("three"));
+    // To two clients, or asked again after a quit.
+    assert_eq!((keep("c", "three"), keep("b", "four")), (unsaved, unsaved));
+    s.save("later");
+    s.history.start_shared(&me(), "Shared").unwrap();
+    assert_eq!(s.history.files(unsaved).unwrap(), project("three"));
+}
+
+#[test]
 fn a_copy_gets_its_own_id_and_the_original_keeps_its() {
     let s = setup();
     let profile = s.profile.path();

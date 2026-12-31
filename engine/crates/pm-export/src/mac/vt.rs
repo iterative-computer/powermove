@@ -135,7 +135,8 @@ fn optional_vt_key(name: &std::ffi::CStr) -> Option<&'static CFString> {
 
 /// Rate control and GOP of the long-GOP codecs: variable bit rate at today's
 /// quality tiers, B-frames, and a keyframe at least every two seconds so
-/// exports stay seekable.
+/// exports stay seekable. For a `web` page no B-frames, whose offset would
+/// move the first frame, and a keyframe every second.
 ///
 /// VBR, not `AverageBitRate`: with an average target the hardware encoder
 /// undershoots badly on easy and grainy content (measured on this Mac, 1080p
@@ -150,6 +151,7 @@ fn set_long_gop(
     session: &VTCompressionSession,
     bitrate_bps: u32,
     alpha: AlphaOutput,
+    web: bool,
 ) -> Result<(), Error> {
     unsafe {
         let rate = any_num_i64(bitrate_bps as i64);
@@ -177,13 +179,13 @@ fn set_long_gop(
         set(
             session,
             kVTCompressionPropertyKey_AllowFrameReordering,
-            &any_bool(true),
+            &any_bool(!web),
             true,
         )?;
         set(
             session,
             kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-            &any_num_f64(2.0),
+            &any_num_f64(if web { 1.0 } else { 2.0 }),
             true,
         )
     }
@@ -311,7 +313,7 @@ impl Encoder {
                 true,
             )?;
             match spec.codec {
-                Codec::H264 { bitrate_bps } => {
+                Codec::H264 { bitrate_bps, web } => {
                     set(
                         &session,
                         kVTCompressionPropertyKey_ProfileLevel,
@@ -324,7 +326,7 @@ impl Encoder {
                         &any_str(kVTH264EntropyMode_CABAC),
                         true,
                     )?;
-                    set_long_gop(&session, bitrate_bps, AlphaOutput::None)?;
+                    set_long_gop(&session, bitrate_bps, AlphaOutput::None, web)?;
                 }
                 Codec::Hevc {
                     bitrate_bps,
@@ -340,7 +342,7 @@ impl Encoder {
                         }),
                         false,
                     )?;
-                    set_long_gop(&session, bitrate_bps, spec.alpha)?;
+                    set_long_gop(&session, bitrate_bps, spec.alpha, false)?;
                     set_alpha_mode(&session, spec.alpha)?;
                 }
                 Codec::ProRes(_) => set_alpha_mode(&session, spec.alpha)?,

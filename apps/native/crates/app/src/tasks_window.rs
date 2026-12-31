@@ -49,6 +49,7 @@ pub fn detail(task: &Task) -> String {
             pm_promedia::tasks::TaskKind::Render => "Rendered".into(),
             pm_promedia::tasks::TaskKind::Import => "Imported".into(),
             pm_promedia::tasks::TaskKind::Captions => "Added".into(),
+            pm_promedia::tasks::TaskKind::Send => "Sent".into(),
             _ => "Created".into(),
         },
         TaskState::Failed => p.error_message.unwrap_or("").into(),
@@ -88,7 +89,7 @@ impl TasksWindow {
             let tasks = crate::export_coordinator::tasks();
             let mut tasks = tasks.lock().unwrap();
             match tasks.get(id).map(|t| t.kind.clone()) {
-                Some(pm_promedia::tasks::TaskKind::Render) => {
+                Some(pm_promedia::tasks::TaskKind::Render | pm_promedia::tasks::TaskKind::Send) => {
                     let _ = tasks.cancel(id);
                 }
                 Some(
@@ -187,6 +188,8 @@ impl TasksWindow {
                     pm_promedia::tasks::TaskKind::Export | pm_promedia::tasks::TaskKind::Render
                 ) {
                     "film"
+                } else if task.kind == pm_promedia::tasks::TaskKind::Send {
+                    task.kind.symbol()
                 } else {
                     "bolt.horizontal"
                 },
@@ -269,7 +272,7 @@ impl crate::session::Controller {
         }
         let t = tokens();
         let pro = self.pro_media.clone();
-        let exports = self.builtins.export_tasks.clone();
+        let exports = crate::export_coordinator::tasks();
         let mut entity = None;
         let _ = cx.open_window(
             WindowOptions::new()

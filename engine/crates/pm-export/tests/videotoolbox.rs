@@ -354,6 +354,7 @@ fn h264_mp4_with_aac_and_quicktime_tags() {
         "Web",
         Codec::H264 {
             bitrate_bps: 16_000_000,
+            web: false,
         },
         Container::Mp4,
     );
@@ -404,6 +405,42 @@ fn h264_mp4_with_aac_and_quicktime_tags() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What a page plays: the first frame at 0 with nothing to shift it there, and
+/// a keyframe every second.
+#[test]
+fn a_page_gets_every_frame_in_order_and_a_keyframe_a_second() {
+    let dir = scratch("web");
+    let _cleanup = ScratchCleanup(dir.clone());
+    let codec = Codec::H264 {
+        bitrate_bps: 8_000_000,
+        web: true,
+    };
+    let mut s = spec(&dir, "Page", codec, Container::Mp4);
+    s.rate = Rate::FPS_30;
+    s.frames = 75;
+    s.audio = Some(AudioSpec::default_for(s.container, 48_000, 2));
+    let done = run(s).unwrap();
+    let movie = pm_export::mp4box::Movie::read(&done.path).unwrap();
+    let video = movie.track(b"vide").unwrap();
+    assert_eq!(video.sample_count, 75);
+    assert!(
+        video.edits.iter().all(|edit| edit.media_time == 0),
+        "{:?}",
+        video.edits
+    );
+    let bytes = std::fs::read(&done.path).unwrap();
+    let find = |k: &[u8]| bytes.windows(4).position(|w| w == k);
+    assert!(find(b"moov").unwrap() < find(b"mdat").unwrap());
+    assert_eq!(find(b"ctts"), None, "a frame waits for a later one");
+    let at = find(b"stss").unwrap() + 8;
+    let word = |n: usize| {
+        let at = at + n * 4;
+        u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap())
+    };
+    let keys: Vec<u32> = (0..word(0) as usize).map(|n| word(n + 1)).collect();
+    assert_eq!(keys, [1, 31, 61]);
 }
 
 #[test]
@@ -483,6 +520,7 @@ fn nothing_appears_at_the_destination_unless_the_export_completes() {
         "Cancelled",
         Codec::H264 {
             bitrate_bps: 4_000_000,
+            web: false,
         },
         Container::Mp4,
     );
@@ -666,6 +704,7 @@ fn mp4_cannot_carry_timecode() {
         "Tc",
         Codec::H264 {
             bitrate_bps: 4_000_000,
+            web: false,
         },
         Container::Mp4,
     );
@@ -867,6 +906,7 @@ fn h264_in_mov_carries_timecode_and_pcm() {
         "H264Mov",
         Codec::H264 {
             bitrate_bps: 4_000_000,
+            web: false,
         },
         Container::Mov,
     );

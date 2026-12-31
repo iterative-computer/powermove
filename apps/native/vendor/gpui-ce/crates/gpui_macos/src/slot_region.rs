@@ -7,7 +7,7 @@
 //! slots (or of its nested regions' slots) is placed.
 use gpui::SlotRegionGeometry;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
-use objc2_app_kit::{NSResponder, NSView};
+use objc2_app_kit::{NSAutoresizingMaskOptions, NSResponder, NSView};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
 use std::{
     cell::RefCell,
@@ -309,6 +309,9 @@ fn place(host: &mut Host, gpui: &NSView, id: usize) -> Option<Retained<NSView>> 
     let mtm = MainThreadMarker::new().expect("slot regions are main-thread");
     let container = host.containers.entry(id).or_insert_with(|| {
         let clip = region_view!(RegionClip, mtm);
+        // As a slot outside a region: it keeps its distance from the top edge
+        // when the window's height changes.
+        clip.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
         if let Some(layer) = clip.layer() {
             layer.setMasksToBounds(true);
         }

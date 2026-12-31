@@ -6,7 +6,7 @@ use pm_recorder::ImageData;
 use std::path::Path;
 
 /// One opened video.
-pub(crate) struct Video {
+pub struct Video {
     #[cfg(target_os = "macos")]
     generator: objc2::rc::Retained<objc2_av_foundation::AVAssetImageGenerator>,
     pub duration: f64,
@@ -24,6 +24,13 @@ fn unreadable() -> Error {
 #[cfg(target_os = "macos")]
 impl Video {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::read(path, None)
+    }
+    /// Its frames come no larger than `side`.
+    pub fn open_within(path: &Path, side: u32) -> Result<Self> {
+        Self::read(path, Some(side))
+    }
+    fn read(path: &Path, side: Option<u32>) -> Result<Self> {
         use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
         use objc2_core_media::kCMTimeZero;
         use objc2_foundation::{NSString, NSURL};
@@ -35,6 +42,9 @@ impl Video {
             let duration = asset.duration().seconds();
             let generator = AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset);
             generator.setAppliesPreferredTrackTransform(true);
+            if let Some(side) = side.map(f64::from) {
+                generator.setMaximumSize(objc2_core_foundation::CGSize::new(side, side));
+            }
             // Exact frames: the frame at the time asked, never a nearby one.
             generator.setRequestedTimeToleranceBefore(kCMTimeZero);
             generator.setRequestedTimeToleranceAfter(kCMTimeZero);
@@ -79,6 +89,9 @@ impl Video {
 #[cfg(not(target_os = "macos"))]
 impl Video {
     pub fn open(_: &Path) -> Result<Self> {
+        Err(unreadable())
+    }
+    pub fn open_within(_: &Path, _: u32) -> Result<Self> {
         Err(unreadable())
     }
     pub fn frame(&self, _: f64) -> Result<ImageData> {

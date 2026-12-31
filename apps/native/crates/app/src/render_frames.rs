@@ -287,7 +287,7 @@ impl Controller {
         let overrides = self.extensions.overrides.as_ref().map(|o| o.jobs());
         // Exactly what the viewer observed for this ask, or nothing.
         let (revision, resources) = (p.snapshot.revision, self.extensions.resources.clone());
-        let tasks = self.builtins.export_tasks.clone();
+        let tasks = crate::export_coordinator::tasks();
         let title = p
             .snapshot
             .root()

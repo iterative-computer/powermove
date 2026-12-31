@@ -30,22 +30,22 @@ pub struct Destination {
 }
 #[derive(Clone)]
 pub struct Frozen {
-    publication: Arc<pm_kernel::Published>,
+    pub(crate) publication: Arc<pm_kernel::Published>,
     queue: Option<u64>,
     options: Options,
     media: pm_engine_service::MediaCatalog,
-    resources: Arc<pm_engine_service::resources::ResourceSnapshot>,
+    pub(crate) resources: Arc<pm_engine_service::resources::ResourceSnapshot>,
     extensions: Arc<pm_mcp::project_extensions::Bundle>,
     playhead: f64,
     /// The project's own fonts, for an export from the queue: the project may
     /// have closed or changed since.
-    fonts: Option<pm_engine_service::project_fonts::JobFontSet>,
+    pub(crate) fonts: Option<pm_engine_service::project_fonts::JobFontSet>,
     pub destination: PathBuf,
     /// The person said Replace: the files there are replaced once the export
     /// succeeded, the old ones archived. A retry keeps the answer.
     replace: bool,
     /// The person chose Export Without Them: offline clips are left out.
-    without_offline: bool,
+    pub(crate) without_offline: bool,
     /// Clips it draws from their small copies, as the person chose, by name.
     small: Vec<String>,
 }
@@ -102,7 +102,7 @@ pub(crate) fn toolbar_activity(job: Option<&Run>, tasks: &BackgroundTasks) -> Op
     let mut count = usize::from(matches!(local, Some((None, 1..))));
     let mut percent = None;
     for task in tasks.iter() {
-        if task.kind != TaskKind::Export || task.state.terminal() {
+        if !matches!(task.kind, TaskKind::Export | TaskKind::Send) || task.state.terminal() {
             continue;
         }
         count += 1;
@@ -145,7 +145,7 @@ pub(crate) fn exporting() -> bool {
             .lock()
             .unwrap()
             .iter()
-            .any(|t| t.kind == TaskKind::Export && !t.state.terminal())
+            .any(|t| !t.state.terminal() && (t.kind == TaskKind::Export || t.kind == TaskKind::Send && t.unit == Some(ProgressUnit::Frames)))
 }
 
 /// Background Tasks ▸ Cancel. False if no running export has that task.
@@ -397,7 +397,7 @@ impl Controller {
         self.follow_exports(cx);
         self.sync_export_toolbar();
         let activity = self.engine.export_activity();
-        let tasks = self.builtins.export_tasks.clone();
+        let tasks = tasks();
         let resources = saved.as_ref().map_or_else(
             || self.extensions.resources.clone(),
             |frozen| frozen.resources.clone(),
@@ -1188,25 +1188,11 @@ async fn execute_inner(
             notes: vec![],
         });
     }
-    let document = frozen.publication.snapshot.doc_id;
     #[cfg(test)]
     let request_began = std::time::Instant::now();
-    let mut request = pm_engine_service::jobs::ExportRequest::new(
-        pm_kernel::new_id("export").as_str().into(),
-        &frozen.publication.snapshot,
-        JobSpec::Export {
-            session: SessionId::new(document).map_err(|e| e.to_string())?,
-            composition: frozen.publication.snapshot.render_comp().as_str().into(),
-            settings: planned.settings.clone().ok_or("Missing render settings")?,
-        },
-        frozen.media.clone(),
-        frozen.destination.clone(),
-    )
-    .map_err(|e| e.to_string())?;
+    let mut session = frozen.session(planned)?;
     #[cfg(test)]
     let request_took = request_began.elapsed();
-    request.resources = (*frozen.resources).clone();
-    request.without_offline = frozen.without_offline;
     // Going without offline clips is said only while there are some (a
     // remembered answer outlives a relink).
     let without_offline = frozen.without_offline
@@ -1219,25 +1205,6 @@ async fn execute_inner(
             )
             .is_empty()
         });
-    if frozen.queue.is_some() {
-        request.use_fonts(frozen.fonts.clone());
-    }
-    request.replace = frozen.replace;
-    // The sheet's per-export 3D quality; the composition's saved one otherwise.
-    request.studio_quality = frozen
-        .options
-        .opaque
-        .get("studioQuality")
-        .filter(|q| q.as_str().is_some_and(|q| q != "composition"))
-        .cloned();
-    request.studio_render_scale = frozen
-        .options
-        .opaque
-        .get("studioReducedSize")
-        .and_then(serde_json::Value::as_bool)
-        .filter(|v| *v)
-        .map(|_| 0.75);
-    let mut session = pm_engine_service::jobs::JobSession::new(request);
     // Its raster overrides answer from this publication, whatever is edited
     // meanwhile; while their extensions are slow, the sheet says what for.
     let waiting = engine
@@ -1663,8 +1630,109 @@ fn plain_failure(message: &str) -> String {
     message.into()
 }
 
+/// Draws `planned` of `frozen` to its destination. Blocks. `drawn` hears how
+/// much is, 0 to 1, and says whether it goes on.
+pub(crate) fn draw(
+    frozen: &Frozen,
+    planned: &pm_builtins::delivery::Plan,
+    activity: pm_engine_service::jobs::Activity,
+    overrides: Option<crate::raster_overrides::JobOverrides>,
+    mut drawn: impl FnMut(f64) -> bool,
+) -> Result<(), String> {
+    let mut session = frozen.session(planned)?;
+    if let Some(overrides) = overrides {
+        overrides.pin(&mut session, &frozen.publication, false);
+    }
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    let handle = pm_engine_service::jobs::ExportHandle::start_scheduled(&executable, session, activity)
+        .map_err(|e| e.to_string())?;
+    let (mut goes_on, mut in_front) = (true, None);
+    loop {
+        let front = Some(objc2_app_kit::NSRunningApplication::currentApplication().isActive());
+        if in_front != front {
+            in_front = front;
+            handle.queue_foreground(front == Some(true));
+        }
+        let status = handle.status();
+        if matches!(status.state, JobState::Done | JobState::Failed | JobState::Cancelled) {
+            break;
+        }
+        if goes_on && !drawn(status.progress) {
+            goes_on = false;
+            handle.cancel();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let ended = handle.wait().map_err(|e| e.to_string())?;
+    match ended.state {
+        JobState::Done => Ok(()),
+        JobState::Cancelled => Err("cancelled".into()),
+        _ => Err(ended.error.map_or_else(
+            || "Powermove lost contact with the export engine.".into(),
+            |error| plain_failure(&error.message),
+        )),
+    }
+}
+
 impl Frozen {
-    fn record(&self) -> Result<Value, String> {
+    /// The edit as it is open in `v`, to draw later as `options` say.
+    pub(crate) fn of(v: &Controller, publication: Arc<pm_kernel::Published>, options: Options) -> Self {
+        Self {
+            publication,
+            queue: None,
+            options,
+            media: v.media.clone(),
+            resources: v.extensions.resources.clone(),
+            extensions: Arc::default(),
+            playhead: 0.,
+            fonts: None,
+            destination: PathBuf::new(),
+            replace: false,
+            without_offline: false,
+            small: vec![],
+        }
+    }
+    /// Draws `clips` from their small copies.
+    pub(crate) fn use_small(&mut self, clips: &[pm_export::render::OfflineClip]) {
+        for clip in clips {
+            if let Some(copy) = self.media.proxies.get(&clip.asset) {
+                self.media.originals.insert(clip.asset.clone(), copy.clone());
+                self.small.push(clip.name.clone());
+            }
+        }
+    }
+    pub(crate) fn plan(&self) -> Result<pm_builtins::delivery::Plan, String> {
+        pm_builtins::delivery::plan(&self.publication.snapshot, &self.options, self.playhead)
+    }
+    /// The job that makes `planned` of it.
+    fn session(&self, planned: &pm_builtins::delivery::Plan) -> Result<pm_engine_service::jobs::JobSession, String> {
+        let snapshot = &self.publication.snapshot;
+        let mut request = pm_engine_service::jobs::ExportRequest::new(
+            pm_kernel::new_id("export").as_str().into(),
+            snapshot,
+            JobSpec::Export {
+                session: SessionId::new(snapshot.doc_id).map_err(|e| e.to_string())?,
+                composition: snapshot.render_comp().as_str().into(),
+                settings: planned.settings.clone().ok_or("Missing render settings")?,
+            },
+            self.media.clone(),
+            self.destination.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        request.resources = (*self.resources).clone();
+        request.without_offline = self.without_offline;
+        if self.queue.is_some() {
+            request.use_fonts(self.fonts.clone());
+        }
+        request.replace = self.replace;
+        // The sheet's per-export 3D quality; the composition's saved one otherwise.
+        let studio = |key: &str| self.options.opaque.get(key);
+        request.studio_quality =
+            studio("studioQuality").filter(|q| q.as_str().is_some_and(|q| q != "composition")).cloned();
+        request.studio_render_scale = studio("studioReducedSize").filter(|v| **v == true).map(|_| 0.75);
+        Ok(pm_engine_service::jobs::JobSession::new(request))
+    }
+    pub(crate) fn record(&self) -> Result<Value, String> {
         let root = self.publication.snapshot.root().ok_or("Missing queued composition")?;
         let comp = pm_kernel::model::comp_node(root, self.publication.snapshot.open_comp().as_deref());
         let name = comp.and_then(|c| c.get("name")).or_else(|| root.get("name")).and_then(crate::node_string).unwrap_or("Untitled");
@@ -1675,12 +1743,21 @@ impl Frozen {
             "playhead":self.playhead, "destination":self.destination,
             "replace": self.replace, "withoutOffline":self.without_offline, "small":self.small, "fonts":self.fonts}))
     }
-    fn restore(record: &Value, template: &pm_kernel::Published, id: u64) -> Result<Self, String> {
-        let mut publication = template.clone();
+    /// `template`: an open project, whose extensions draw it. `None` where
+    /// none have to.
+    pub(crate) fn restore(record: &Value, template: Option<&pm_kernel::Published>, id: u64) -> Result<Self, String> {
         let document = pm_model::json::parse(record["document"].as_str().ok_or("Missing queued composition")?).map_err(|e|e.to_string())?;
-        publication.snapshot.document = Arc::new(pm_model::Document::from_root(Some(pm_model::Node::from_value(document, 0)), 0));
-        publication.snapshot.revision = 0;
-        publication.project = record["project"].as_str().unwrap_or_default().into();
+        let document = Arc::new(pm_model::Document::from_root(Some(pm_model::Node::from_value(document, 0)), 0));
+        let project = record["project"].as_str().unwrap_or_default().to_owned();
+        let publication = match template {
+            Some(template) => {
+                let mut publication = pm_kernel::Published { project, ..template.clone() };
+                publication.snapshot.document = document;
+                publication.snapshot.revision = 0;
+                publication
+            }
+            None => pm_kernel::Published::alone(project, document),
+        };
         Ok(Self { publication: Arc::new(publication), queue:Some(id),
             options:serde_json::from_value(record["options"].clone()).map_err(|e|e.to_string())?,
             media:pm_engine_service::MediaCatalog { originals:serde_json::from_value(record["originals"].clone()).map_err(|e|e.to_string())?,
@@ -1706,6 +1783,16 @@ impl Controller {
         }
     }
 
+    /// Goes on with the exports somebody had render while a client's video
+    /// was being drawn.
+    pub(crate) fn render_waiting(&mut self, cx: &mut Context<Self>) {
+        let asked = crate::render_queue::store(&self.profile).submit(|queue| Ok(queue.take_asked()));
+        cx.spawn(async move |this, cx| {
+            if asked.recv().await == Ok(Ok(true)) {
+                let _ = this.update(cx, |v, cx| v.render_pending(cx));
+            }
+        }).detach();
+    }
     pub fn render_pending(&mut self, cx: &mut Context<Self>) {
         if self.builtins.export_job.is_some() {
             return;
@@ -1723,7 +1810,7 @@ impl Controller {
                     let Some((id, record)) = queue.take_pending()? else {
                         return Ok(None);
                     };
-                    match Frozen::restore(&record, &template, id) {
+                    match Frozen::restore(&record, Some(&template), id) {
                         Ok(frozen) => Ok(Some((id, frozen))),
                         Err(error) => {
                             queue.finish(id, "Failed", error.clone())?;
@@ -1954,7 +2041,7 @@ mod frozen_queue_tests {
         let record = frozen.record().unwrap();
         let mut changed = (*publication).clone();
         changed.snapshot.document = Arc::new(pm_model::Document::new(Some(pm_model::json::parse(r#"{"name":"Other project","layers":[]}"#).unwrap()), 99));
-        let restored = Frozen::restore(&record, &changed, 42).unwrap();
+        let restored = Frozen::restore(&record, Some(&changed), 42).unwrap();
         assert_eq!(restored.publication.snapshot.document.to_value(), publication.snapshot.document.to_value());
         assert_eq!(restored.options.format, Format::Json);
         assert_eq!(restored.media.originals, frozen.media.originals);
@@ -1964,7 +2051,7 @@ mod frozen_queue_tests {
         assert_eq!(restored.extensions.entries, frozen.extensions.entries);
         let mut legacy = record;
         legacy.as_object_mut().unwrap().remove("extensionBundle");
-        assert!(Frozen::restore(&legacy, &changed, 43).unwrap().extensions.entries.is_empty());
+        assert!(Frozen::restore(&legacy, Some(&changed), 43).unwrap().extensions.entries.is_empty());
     }
 }
 
