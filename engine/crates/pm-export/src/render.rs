@@ -40,6 +40,7 @@ use pm_render::{OutputKind, RenderError, RenderRequest, Renderer};
 use pm_time::Rate;
 
 use crate::Error;
+use crate::chroma_policy::ChromaPolicy;
 use crate::convert::{Chroma, WorkingFrame};
 use crate::pipeline::{Pipeline, Sink};
 use crate::settings::{
@@ -1644,6 +1645,79 @@ where
     result.map(|output| S::with_mix(output, mix))
 }
 
+fn chroma_policy(
+    spec: &ExportSpec,
+    timeline: &Timeline,
+    request: &RenderRequest,
+    document: &Document,
+    job: &ExportJob,
+    postprocessed: bool,
+) -> ChromaPolicy {
+    ChromaPolicy::new(
+        crate::chroma_policy::Delivery {
+            format: spec.input_format(),
+            tags: spec.tags,
+            tone_mapped: request.output_tone.is_some(),
+            postprocessed,
+        },
+        pm_eval::Comp::resolve(document, &job.composition)
+            .ok()
+            .and_then(|comp| timeline.composition_frames(comp.duration())),
+    )
+}
+
+/// How frame `n` is decimated. Frames other than it are looked at by their
+/// plans alone (`ahead`), and one that needs text this machine was not sent
+/// stops the export: skipping it could decide another chroma than the Mac.
+fn planned_chroma(
+    renderer: &mut Renderer,
+    policy: &mut ChromaPolicy,
+    n: u64,
+    footage: pm_render::FrameFootage,
+    ahead: &dyn Fn(&mut Renderer, i64) -> Option<pm_render::FrameFootage>,
+) -> Result<Chroma, JobError> {
+    let chroma = policy.frame(n, footage, renderer, &mut |renderer, m| ahead(renderer, m));
+    let unanswered = renderer.unanswered_text();
+    if unanswered.is_empty() {
+        Ok(chroma)
+    } else {
+        Err(JobError::Unsupported(unanswered))
+    }
+}
+
+/// Lays out the text of the export `plan`, without drawing it, for a machine
+/// that has no fonts (`docs/engine/text-lines.md`): a renderer there, given
+/// `pm_render::text::lines::SentFonts` over these bytes, exports the same
+/// frames. `renderer` is left with `fonts`, still recording.
+pub fn lay_out_text(
+    renderer: &mut Renderer,
+    fonts: Box<dyn pm_render::text::TextFonts>,
+    job: &ExportJob,
+    plan: &ExportPlan,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, JobError> {
+    let (recording, tape) = pm_render::text::lines::RecordingFonts::new(fonts);
+    renderer.set_text_fonts(Some(Box::new(recording)));
+    let (document, request, timeline) = (&*plan.document, &plan.request, &plan.timeline);
+    let postprocessed = plan.frame_post.is_some();
+    let mut policy = chroma_policy(&plan.spec, timeline, request, document, job, postprocessed);
+    let look = |renderer: &mut Renderer, time| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(JobError::Cancelled);
+        }
+        Ok(renderer.planned(document, &job.composition, time, request, &*job.media)?)
+    };
+    for n in 0..plan.spec.frames {
+        let (footage, mut failures) = look(renderer, timeline.tick(n))?;
+        check_frame_failures(&mut failures, &plan.offline, document, timeline, n)?;
+        planned_chroma(renderer, &mut policy, n, footage, &|renderer, m| {
+            let (footage, _) = look(renderer, timeline.tick_at(m)).ok()?;
+            Some(footage)
+        })?;
+    }
+    Ok(tape.to_bytes())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn export_frames<S: Sink + Send>(
     renderer: &mut Renderer,
@@ -1676,17 +1750,24 @@ where
     let spec_dither = spec.dither_enabled();
     // One chroma decimation for each continuous piece of the composition's
     // picture, whatever range of it is exported.
-    let mut policy = crate::chroma_policy::ChromaPolicy::new(
-        crate::chroma_policy::Delivery {
-            format: spec_format,
-            tags: spec_tags,
-            tone_mapped: request.output_tone.is_some(),
-            postprocessed: frame_post.is_some(),
-        },
-        pm_eval::Comp::resolve(&document, &job.composition)
-            .ok()
-            .and_then(|comp| timeline.composition_frames(comp.duration())),
+    let mut policy = chroma_policy(
+        &spec,
+        &timeline,
+        &request,
+        &document,
+        job,
+        frame_post.is_some(),
     );
+    let chroma_of = |renderer: &mut Renderer, policy: &mut ChromaPolicy, n, footage| {
+        planned_chroma(renderer, policy, n, footage, &|renderer, m| {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let (composition, time) = (&job.composition, timeline.tick_at(m));
+            let footage = renderer.footage(&document, composition, time, &request, &*job.media);
+            footage.ok()
+        })
+    };
     let pass = pass_key(job.seed, request.output_size);
     let sound = spec.audio.map(|a| a.codec);
     let mut pipeline = Pipeline::new(spec, sink)?;
@@ -2127,19 +2208,7 @@ where
                             &timeline,
                             n,
                         )?;
-                        let chroma = policy.frame(n, read.footage, renderer, &mut |r, m| {
-                            if cancel.load(Ordering::Relaxed) {
-                                return None;
-                            }
-                            r.footage(
-                                &document,
-                                &job.composition,
-                                timeline.tick_at(m),
-                                &request,
-                                &*job.media,
-                            )
-                            .ok()
-                        });
+                        let chroma = chroma_of(renderer, &mut policy, n, read.footage)?;
                         return Ok(tx.send(Rendered::Frame(n, read.rgba, chroma)).is_ok());
                     }
 
@@ -2196,19 +2265,7 @@ where
                         drop(admission);
                         return Err(e);
                     }
-                    let chroma = policy.frame(n, rendered.footage, renderer, &mut |r, m| {
-                        if cancel.load(Ordering::Relaxed) {
-                            return None;
-                        }
-                        r.footage(
-                            &document,
-                            &job.composition,
-                            timeline.tick_at(m),
-                            &request,
-                            &*job.media,
-                        )
-                        .ok()
-                    });
+                    let chroma = chroma_of(renderer, &mut policy, n, rendered.footage)?;
                     let conv_job = crate::gpu_convert::GpuConvertJob {
                         format: spec_format,
                         width: w,
@@ -2331,20 +2388,7 @@ where
                 };
                 // Frames are delivered in order; a piece of untouched footage
                 // is looked along, by its plans alone, at its first frame.
-                let chroma = policy.frame(n, f.footage, renderer, &mut |renderer, m| {
-                    if cancel.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    renderer
-                        .footage(
-                            &document,
-                            &job.composition,
-                            timeline.tick_at(m),
-                            &request,
-                            &*job.media,
-                        )
-                        .ok()
-                });
+                let chroma = chroma_of(renderer, &mut policy, n, f.footage)?;
                 Ok(tx.send(Rendered::Frame(n, rgba, chroma)).is_ok())
             };
             for n in 0..frames {

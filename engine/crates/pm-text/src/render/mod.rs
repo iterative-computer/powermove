@@ -13,6 +13,10 @@ pub mod coretext;
 #[cfg(feature = "render")]
 pub mod cpu;
 pub mod ink;
+#[cfg(feature = "render")]
+pub mod lines;
+#[cfg(feature = "render")]
+mod mask_tables;
 pub mod outline;
 #[cfg(feature = "render")]
 pub mod paint;
@@ -22,5 +26,3 @@ pub mod smoothing;
 
 #[cfg(all(target_os = "macos", feature = "canvas2d"))]
 pub(crate) mod canvas2d;
-#[cfg(all(target_os = "macos", feature = "canvas2d"))]
-mod mask_tables;

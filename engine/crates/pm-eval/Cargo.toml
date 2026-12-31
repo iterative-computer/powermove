@@ -21,6 +21,7 @@ pm-vector = { path = "../pm-vector" }
 pm-geom3d = { path = "../pm-geom3d" }
 # Glyph outline boxes for text ink bounds (already in the tree through parley).
 skrifa = "0.44"
+serde.workspace = true
 serde_json.workspace = true
 libm.workspace = true
 

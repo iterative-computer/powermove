@@ -130,9 +130,29 @@ impl Renderer {
         request: &RenderRequest,
         assets: &dyn AssetResolver,
     ) -> Result<FrameFootage, RenderError> {
+        self.planned(document, composition, time, request, assets)
+            .map(|(footage, _)| footage)
+    }
+
+    /// Text the plans so far asked for that this machine was not sent, or
+    /// that a recording could not keep (`text::lines`).
+    pub fn unanswered_text(&mut self) -> Vec<String> {
+        self.text.take_unanswered()
+    }
+
+    /// [`Self::footage`] with the layers that failed: everything an export
+    /// asks about a frame but its pixels.
+    pub fn planned(
+        &mut self,
+        document: &Document,
+        composition: &str,
+        time: Ticks,
+        request: &RenderRequest,
+        assets: &dyn AssetResolver,
+    ) -> Result<(FrameFootage, Vec<LayerFailure>), RenderError> {
         request.validate()?;
-        let (plan, _) = self.plan(document, composition, time, request, assets)?;
+        let (plan, failures) = self.plan(document, composition, time, request, assets)?;
         let (w, h) = (request.output_size.width, request.output_size.height);
-        Ok(self.footage_of(&plan, w, h))
+        Ok((self.footage_of(&plan, w, h), failures))
     }
 }

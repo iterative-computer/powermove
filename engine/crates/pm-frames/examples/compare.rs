@@ -5,7 +5,8 @@
 //! ```
 //!
 //! `<root>/mac`, `/portable` and `/linux` hold `<project>/<time>.rgba32f`
-//! (`pm-frames --floats`; `portable` with `--portable`) and the PNG beside
+//! (`pm-frames --floats`; `portable` with `--portable`: naga's shaders and
+//! `text.lines` in place of fonts) and the PNG beside
 //! it. Prints a line per frame, the farthest from the Mac first, and draws
 //! the first `rows` as a sheet: Mac, portable, Linux, and where Linux
 //! differs from the Mac, 32 times as strong.

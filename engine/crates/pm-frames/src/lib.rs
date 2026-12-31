@@ -3,7 +3,9 @@
 //! - `project.json`: the document;
 //! - `definitions.json`: the definitions its extensions contribute (a
 //!   `DefinitionSetSnapshot`), when it has any;
-//! - `media.json`: `{"<asset id>": "<file in this folder>"}`.
+//! - `media.json`: `{"<asset id>": "<file in this folder>"}`;
+//! - `text.lines`: its text, laid out on a Mac ([`Frames::lay_out_text`]), for
+//!   a machine that has no fonts.
 //!
 //! A frame is the export's: the same plan, request and render path
 //! (`pm_export::render`). What cannot be drawn is an error that names it,
@@ -16,7 +18,7 @@ use std::sync::atomic::AtomicBool;
 use pm_export::Overwrite;
 use pm_export::render::{
     ExportJob, ExportPlan, JobError, MediaPaths, ReadFrame, Unrestricted, composition_size,
-    plan_export_for, render_frame_reusing,
+    lay_out_text, plan_export_for, render_frame_reusing,
 };
 use pm_model::Document;
 use pm_protocol::color::OutputColor;
@@ -24,6 +26,7 @@ use pm_protocol::common::{FrameRate, Size, TickRange, Ticks};
 use pm_protocol::definitions::DefinitionSetSnapshot;
 use pm_protocol::priority::{AlphaOutput, DeliveryOptions, ExportFormat, ExportSettings, QualityTier};
 use pm_render::Renderer;
+use pm_render::text::{TextFonts, lines::SentFonts};
 
 /// Why frames were not drawn.
 #[derive(Debug)]
@@ -62,8 +65,17 @@ impl From<JobError> for Stop {
 pub struct Frames {
     renderer: Renderer,
     plan: ExportPlan,
-    composition: String,
-    media: Arc<MediaPaths>,
+    job: ExportJob,
+}
+
+/// The text that came with the folder, in place of fonts.
+pub fn sent_text(folder: &Path) -> Result<Option<Box<dyn TextFonts>>, Stop> {
+    let Some(bytes) = read(folder, "text.lines")? else {
+        return Ok(None);
+    };
+    let fonts = SentFonts::open(&bytes)
+        .map_err(|e| Stop::Folder(format!("text.lines: {e}")))?;
+    Ok(Some(Box::new(fonts)))
 }
 
 fn read(folder: &Path, name: &str) -> Result<Option<Vec<u8>>, Stop> {
@@ -121,12 +133,11 @@ impl Frames {
         renderer
             .set_document_effects(&document, &contributed)
             .map_err(Stop::Failed)?;
-        let media = Arc::new(media(folder)?);
         let job = ExportJob {
             settings: settings(&document, &composition)?,
             document,
-            composition: composition.clone(),
-            media: media.clone(),
+            composition,
+            media: Arc::new(media(folder)?),
             destination: "frames".into(),
             overwrite: Overwrite::Fail,
             mode: None,
@@ -144,9 +155,14 @@ impl Frames {
         Ok(Frames {
             renderer,
             plan,
-            composition,
-            media,
+            job,
         })
+    }
+
+    /// The text of the whole export for `text.lines`, laid out with `fonts`.
+    pub fn lay_out_text(mut self, fonts: Box<dyn TextFonts>) -> Result<Vec<u8>, Stop> {
+        let go_on = AtomicBool::new(false);
+        Ok(lay_out_text(&mut self.renderer, fonts, &self.job, &self.plan, &go_on)?)
     }
 
     /// The frame at `seconds`: premultiplied working values, as an export
@@ -159,10 +175,10 @@ impl Frames {
         let frame = render_frame_reusing(
             &mut self.renderer,
             &self.plan.document,
-            &self.composition,
+            &self.job.composition,
             time,
             &self.plan.request,
-            &self.media,
+            &self.job.media,
             &Unrestricted,
             0,
             &AtomicBool::new(false),

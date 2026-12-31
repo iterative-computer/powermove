@@ -24,5 +24,6 @@ serde_json.workspace = true
 pm-text = { path = "../pm-text", features = ["system"] }
 
 [dev-dependencies]
+pm-vector = { path = "../pm-vector", features = ["render"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 sha2 = { workspace = true, features = ["std"] }

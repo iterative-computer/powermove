@@ -15,6 +15,7 @@
 pub mod gpu;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 pub mod host;
+pub mod lines;
 pub mod served;
 
 use std::hash::{Hash, Hasher};
@@ -30,6 +31,7 @@ use pm_text::compat::{GlyphRun, LineRuns, TextContent};
 use pm_text::font::{FaceId, FaceInfo, FontResolver};
 use pm_text::render::bitmap::Bitmaps;
 use pm_text::render::color::{self, Rgba};
+use pm_text::render::lines::Glyphs;
 use pm_text::render::outline::Outlines;
 use pm_text::render::scene::{
     CanvasRows, ImagePixels, Item, ItemContent, Painter, PathStyle, PlacedPath, TextOutlines,
@@ -56,6 +58,11 @@ pub trait TextFonts: Send {
     fn em_advance(&mut self, face: FaceId, size: f32) -> Option<f32> {
         let _ = (face, size);
         None
+    }
+    /// Where the painter reads the runs' glyphs: their fonts, unless this
+    /// records them or was sent them (`lines`).
+    fn glyphs(&self) -> Glyphs {
+        Glyphs::Fonts
     }
     /// Changes whenever the registry's fonts change (project fonts, sources);
     /// cached rasters of an older generation are dropped.
@@ -488,6 +495,16 @@ impl TextContext {
         }
         std::mem::take(&mut self.unsupported)
     }
+
+    /// Text that was asked for outside a text layer (a box, an effect that
+    /// measures one) and could not be recorded, or was not sent. With fonts
+    /// at hand there is none: they answer.
+    pub(crate) fn take_unanswered(&mut self) -> Vec<String> {
+        match self.fonts.as_deref_mut() {
+            Some(fonts) if !fonts.glyphs().are_fonts() => fonts.take_failures(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// One text raster in the plan: the scene of a canvas, and the part of it
@@ -906,6 +923,7 @@ impl TextContext {
                 unsupported: Vec::new(),
                 // Level 1 text and captions: today's Canvas2D weight.
                 smoothing: self.smoothing.level1(),
+                glyphs: fonts.glyphs(),
             },
             fonts,
             &mut self.unsupported,
@@ -1191,6 +1209,7 @@ impl TextContext {
         if let Some((run, slot)) = defer {
             let [a, b, c, d, _, _] = m.as_coeffs();
             if CanvasRows::available()
+                && self.fonts.as_ref().is_some_and(|f| f.glyphs().are_fonts())
                 && self.smoothing.level1() == pm_text::render::smoothing::Smoothing::Canvas2d
                 && b == 0.0
                 && c == 0.0
@@ -1527,6 +1546,7 @@ impl TextContext {
             unsupported: Vec::new(),
             // Level 2: the macOS look (CoreText with font smoothing).
             smoothing: self.smoothing.level2(),
+            glyphs: self.fonts.as_ref().map_or(Glyphs::Fonts, |f| f.glyphs()),
         };
         let outline = TextOutline::of(&frame.content, &mut painter.unsupported);
         let (mut outlines, mut fills) = (TextOutlines::default(), Vec::new());
@@ -1675,6 +1695,7 @@ impl TextContext {
                 bitmaps: &mut self.bitmaps,
                 unsupported: Vec::new(),
                 smoothing: self.smoothing.level2(),
+                glyphs: self.fonts.as_ref().map_or(Glyphs::Fonts, |f| f.glyphs()),
             };
             let outline = TextOutline::of(&frame.content, &mut painter.unsupported);
             for (draw, weights) in frame.draws.iter().zip(draw_weights) {

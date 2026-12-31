@@ -6,7 +6,9 @@
 //! ```
 //!
 //! Each project becomes `<out>/<name>/`, with the times to draw in
-//! `times.txt`. Its media is linked, not copied.
+//! `times.txt`, each the start of one of the export's frames. Its media is
+//! linked, not copied; text in an SVG becomes shapes. `pm-frames --lay-out`
+//! adds the text.
 
 use std::path::Path;
 
@@ -24,6 +26,23 @@ fn start(out: &Path) -> Result<()> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))
 }
 
+/// An SVG with its text as shapes; `None` for every other file.
+fn svg_shapes(path: &Path) -> Result<Option<Vec<u8>>> {
+    let named = |e: String| format!("{}: {e}", path.display());
+    let bytes = std::fs::read(path).map_err(|e| named(e.to_string()))?;
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+    if !head.trim_start_matches('\u{feff}').trim_start().starts_with('<') || !head.contains("<svg") {
+        return Ok(None);
+    }
+    pm_vector::render::svg::SvgDocument::text_as_shapes(&bytes).map_err(|e| named(e.to_string()))
+}
+
+/// The export's frame (30 a second) nearest to `seconds`: only those have
+/// their text laid out.
+fn on_a_frame(seconds: f64) -> String {
+    ((seconds * 30.0).round() / 30.0).to_string()
+}
+
 /// `media.json` for `media`, each file hard-linked or copied in.
 fn media<'a>(out: &Path, media: impl Iterator<Item = (&'a String, &'a Path)>) -> Result<()> {
     let mut names = serde_json::Map::new();
@@ -32,10 +51,14 @@ fn media<'a>(out: &Path, media: impl Iterator<Item = (&'a String, &'a Path)>) ->
         let name = format!("{n}.{ext}");
         let to = out.join(&name);
         let _ = std::fs::remove_file(&to);
+        names.insert(asset.clone(), name.into());
+        if let Some(shapes) = svg_shapes(path)? {
+            write(&to, &shapes)?;
+            continue;
+        }
         std::fs::hard_link(path, &to)
             .or_else(|_| std::fs::copy(path, &to).map(drop))
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        names.insert(asset.clone(), name.into());
     }
     write(
         &out.join("media.json"),
@@ -57,7 +80,7 @@ fn capture(capture: &Path, out: &Path) -> Result<()> {
         write(&out.join("project.json"), &loaded)?;
         let files = project.media.paths.iter();
         media(&out, files.map(|(a, p)| (a, p.as_path())))?;
-        let mut times: Vec<String> = project.samples.iter().map(|s| s.time.to_string()).collect();
+        let mut times: Vec<String> = project.samples.iter().map(|s| on_a_frame(s.time)).collect();
         times.dedup();
         write(&out.join("times.txt"), times.join(" ").as_bytes())?;
     }
@@ -106,7 +129,11 @@ fn project(file: &Path, out: &Path, times: &[String]) -> Result<()> {
     }
     media(&out, paths.iter().map(|(a, p)| (a, p.as_path())))?;
     std::fs::remove_dir_all(&unpacked).map_err(|e| e.to_string())?;
-    write(&out.join("times.txt"), times.join(" ").as_bytes())
+    let times: Result<Vec<String>> = times
+        .iter()
+        .map(|t| t.parse().map(on_a_frame).map_err(|_| format!("{t:?} is not a time")))
+        .collect();
+    write(&out.join("times.txt"), times?.join(" ").as_bytes())
 }
 
 fn main() -> Result<()> {

@@ -1,6 +1,9 @@
 //! `pm-frames <folder> <out> [--floats] [--portable] <seconds>...`: a PNG for
 //! each time, named by it. Exits 3, naming what it is, when something in the
 //! project cannot be drawn here.
+//!
+//! `pm-frames --lay-out <folder>`, on a Mac: writes the folder's `text.lines`,
+//! which a machine without fonts draws the text from.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -14,11 +17,17 @@ use pm_render::Renderer;
 #[allow(dead_code)]
 mod fonts;
 
-const USAGE: &str = "pm-frames <folder> <out> [--floats] [--portable] <seconds>...";
+const USAGE: &str = "pm-frames <folder> <out> [--floats] [--portable] <seconds>... | pm-frames --lay-out <folder>";
 
-/// `portable` draws as a machine without Metal and CoreGraphics does, for
-/// comparing the two on a Mac.
-fn renderer(portable: bool) -> Result<Renderer, Stop> {
+#[cfg(target_os = "macos")]
+fn mac_fonts() -> Result<Box<dyn pm_render::text::TextFonts>, Stop> {
+    fonts::registry_fonts(fonts::DEFAULT_UI_SCALE)
+        .ok_or_else(|| Stop::Failed("the font registry did not start".into()))
+}
+
+/// `portable` draws as a machine without Metal and fonts does, for comparing
+/// the two on a Mac.
+fn renderer(folder: &Path, portable: bool) -> Result<Renderer, Stop> {
     let gpu = if portable {
         pm_gpu::Gpu::without_msl("pm-frames")
     } else {
@@ -26,14 +35,13 @@ fn renderer(portable: bool) -> Result<Renderer, Stop> {
     }
     .map_err(|e| Stop::Failed(e.to_string()))?;
     eprintln!("{} ({:?})", gpu.info.name, gpu.info.backend);
-    #[allow(unused_mut)]
     let mut renderer = Renderer::new(gpu.device, gpu.queue);
     #[cfg(target_os = "macos")]
-    {
-        pm_text::render::scene::OUTLINES_ONLY
-            .store(portable, std::sync::atomic::Ordering::Relaxed);
-        fonts::install(&mut renderer, fonts::DEFAULT_UI_SCALE);
+    if !portable {
+        renderer.set_text_fonts(Some(mac_fonts()?));
+        return Ok(renderer);
     }
+    renderer.set_text_fonts(pm_frames::sent_text(folder)?);
     Ok(renderer)
 }
 
@@ -50,6 +58,16 @@ fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), St
 fn run(args: &[String]) -> Result<(), Stop> {
     let (flags, rest): (Vec<_>, Vec<_>) = args.iter().partition(|a| a.starts_with("--"));
     let has = |name: &str| flags.iter().any(|f| *f == name);
+    let io = |path: &Path, e: String| Stop::Failed(format!("{}: {e}", path.display()));
+    #[cfg(target_os = "macos")]
+    if let ([flag], [folder]) = (flags.as_slice(), rest.as_slice())
+        && *flag == "--lay-out"
+    {
+        let folder = Path::new(folder);
+        let text = Frames::open(folder, renderer(folder, false)?)?.lay_out_text(mac_fonts()?)?;
+        let path = folder.join("text.lines");
+        return std::fs::write(&path, text).map_err(|e| io(&path, e.to_string()));
+    }
     let [folder, out, times @ ..] = rest.as_slice() else {
         return Err(Stop::Folder(USAGE.into()));
     };
@@ -59,9 +77,8 @@ fn run(args: &[String]) -> Result<(), Stop> {
     {
         return Err(Stop::Folder(format!("{unknown}? {USAGE}")));
     }
-    let io = |path: &Path, e: String| Stop::Failed(format!("{}: {e}", path.display()));
-    let out = Path::new(out);
-    let mut frames = Frames::open(Path::new(folder), renderer(has("--portable"))?)?;
+    let (folder, out) = (Path::new(folder), Path::new(out));
+    let mut frames = Frames::open(folder, renderer(folder, has("--portable"))?)?;
     std::fs::create_dir_all(out).map_err(|e| io(out, e.to_string()))?;
     for time in times {
         let seconds = time
