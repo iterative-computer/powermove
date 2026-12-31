@@ -339,7 +339,7 @@ fn main() {
             "gpui_macos window",
             include_str!("../../../vendor/gpui-ce/crates/gpui_macos/src/window.rs"),
         ),
-        ("shell native", include_str!("../src/native.rs")),
+        ("shell native", include_str!("../src/native/mac.rs")),
         ("app builtins", include_str!("../../app/src/builtins.rs")),
         ("app session", include_str!("../../app/src/session.rs")),
         (
@@ -378,7 +378,7 @@ fn main() {
             "gpui_macos window",
             include_str!("../../../vendor/gpui-ce/crates/gpui_macos/src/window.rs"),
         ),
-        ("shell native", include_str!("../src/native.rs")),
+        ("shell native", include_str!("../src/native/mac.rs")),
     ];
     for (name, source) in sources {
         for banned in [
