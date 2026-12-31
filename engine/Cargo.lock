@@ -2244,6 +2244,7 @@ dependencies = [
  "flate2",
  "image",
  "libc",
+ "pm-audio",
  "pm-eval",
  "pm-export",
  "pm-glsl",

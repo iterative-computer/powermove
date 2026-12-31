@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use pm_audio::AudioStreamInfo;
 use pm_glsl::{Failure, FailureStage};
+use pm_media::MediaError;
+use pm_media::audio::AudioStreamInfo;
 use pm_media::clip::ClipTiming;
 use pm_media::decode::{Backend, DecodePurpose, DecoderInfo};
 use pm_media::elsewhere::{self, Frames, Movie, Samples, Sound};
@@ -15,7 +16,6 @@ use pm_media::frame::{DecodedFrame, PixelFormat, Pixels, PoolFrame, PoolPlane};
 use pm_media::image::{Animation, ImageColor, Rendition, StillImage};
 use pm_media::pool::{FramePool, ROW_ALIGN};
 use pm_media::probe::Probed;
-use pm_media::MediaError;
 use serde::de::DeserializeOwned;
 
 use super::{Ask, Film, No, Picture, Rows, all_of, hear, planes, say};
@@ -25,15 +25,15 @@ use crate::contract::{FILES, Hash};
 /// is at the other end of `links` does ([`super::serve`]). `folder` holds the
 /// files both of them know. Once only.
 pub fn open_elsewhere(folder: &Path, links: Vec<UnixStream>) -> Result<()> {
-    let drawer = Arc::new(Drawer {
+    // For as long as the process is there.
+    let drawer: &Drawer = Box::leak(Box::new(Drawer {
         files: folder.join(FILES).canonicalize()?,
         links: Mutex::new((links.len(), links)),
         free: Condvar::new(),
         number: AtomicU64::new(0),
-    });
-    let shaders = drawer.clone();
+    }));
     pm_glsl::compiler::set_elsewhere(Box::new(move |request, time| {
-        let answer = shaders.over(|link| {
+        let answer = drawer.over(|link| {
             say(link, &Ask::Shader(request, time))?;
             hear::<std::result::Result<_, Failure>>(link)
         });
@@ -117,7 +117,7 @@ impl Drawer {
     }
 }
 
-impl elsewhere::Opener for Arc<Drawer> {
+impl elsewhere::Opener for &'static Drawer {
     fn movie(&self, path: &Path) -> pm_media::Result<Movie> {
         let Film { mut probe, rest, index, extradata } = self.film(&Ask::Movie(self.file(path)?), path)?;
         rest.give(&mut probe);
@@ -144,7 +144,7 @@ impl elsewhere::Opener for Arc<Drawer> {
         let number = self.number();
         let ask = Ask::Frames { file: self.file(path)?, purpose, prefer, as_number: number };
         let info = self.ask(&ask)?;
-        let open = Open { drawer: self.clone(), number };
+        let open = Open { drawer: self, number };
         Ok(Box::new(OpenFrames { open, info, pool: pool.clone() }))
     }
 
@@ -180,14 +180,14 @@ impl elsewhere::Opener for Arc<Drawer> {
         let ask = Ask::Sound { file: self.file(path)?, stream, timing, as_number: number };
         let (mut info, lead): (AudioStreamInfo, i64) = self.ask(&ask)?;
         info.path = path.to_owned();
-        let samples = OpenSound { open: Open { drawer: self.clone(), number } };
+        let samples = OpenSound { open: Open { drawer: self, number } };
         Ok(Sound { info, lead, samples: Box::new(samples) })
     }
 }
 
 /// Something open on the other side, for as long as this is.
 struct Open {
-    drawer: Arc<Drawer>,
+    drawer: &'static Drawer,
     number: u64,
 }
 
@@ -281,7 +281,7 @@ mod tests {
     use std::io::Write;
 
     /// A drawer whose one connection answers `said`, whatever it is asked.
-    fn told(name: &str, said: Vec<u8>) -> (Arc<Drawer>, PathBuf) {
+    fn told(name: &str, said: Vec<u8>) -> (&'static Drawer, PathBuf) {
         let files = std::env::temp_dir().join(format!("pm-link-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&files).unwrap();
         let file = files.join(Hash::of(b"").as_str());
@@ -296,7 +296,7 @@ mod tests {
             free: Condvar::new(),
             number: AtomicU64::new(0),
         };
-        (Arc::new(drawer), file)
+        (Box::leak(Box::new(drawer)), file)
     }
 
     fn spoken(fact: &Value) -> Vec<u8> {
@@ -314,7 +314,7 @@ mod tests {
                 "planes": [{ "format": "Rgba8", "width": 2, "height": 2 }],
                 "width": 2, "height": 2, "label": "", "rgba_premultiplied": false
             },
-            "format": "png", "backend": "image", "bit_depth": 8, "float": false,
+            "format": "png", "backend": "imageCrate", "bit_depth": 8, "float": false,
             "color": ImageColor::plain(Transfer::DisplayE, AlphaMode::Straight), "icc": null, "orientation": 1, "oriented": true
         });
         change(&mut still);

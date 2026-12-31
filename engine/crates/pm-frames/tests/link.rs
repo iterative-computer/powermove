@@ -94,7 +94,12 @@ fn look(path: &Path) -> Vec<String> {
         return all;
     }
     all.push(match pm_media::probe::probe(path) {
-        Ok(probed) => format!("{:?} {:?}", probed.probe, probed.index),
+        Ok(mut probed) => {
+            // How long it took.
+            probed.index.iter_mut().for_each(|index| index.stats.build_ms = 0.0);
+            probed.probe.video.iter_mut().for_each(|video| video.index.build_ms = 0.0);
+            format!("{:?} {:?}", probed.probe, probed.index)
+        }
         Err(e) => format!("{e:?}"),
     });
     let sound = SourceCache::new(64 << 20, 1);
@@ -191,7 +196,9 @@ fn a_file_opened_elsewhere_reads_the_same() {
     for ((file, path), here) in files.iter().zip(&there).zip(&here) {
         let elsewhere = look(path);
         for (a, b) in here.iter().zip(&elsewhere) {
-            assert_eq!(a, b, "{}", file.display());
+            let same = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+            let from = |text: &str| text[same.saturating_sub(80)..].chars().take(200).collect::<String>();
+            assert!(a == b, "{}:\n{}\n{}", file.display(), from(a), from(b));
         }
         assert_eq!(here.len(), elsewhere.len(), "{}", file.display());
     }
