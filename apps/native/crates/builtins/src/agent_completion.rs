@@ -275,7 +275,7 @@ fn repair_request(
         .collect();
     // Composition editor sessions are ephemeral: nothing to continue.
     let resume = session
-        .filter(|_| original.access != pm_agents::Access::Editor)
+        .filter(|_| !original.access.confined())
         .map(|session| Resume {
             session: session.to_owned(),
             prompt: brief,

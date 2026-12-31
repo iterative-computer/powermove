@@ -126,6 +126,34 @@ pub(crate) fn unused_features(computer: bool) -> Vec<&'static str> {
     }
     out
 }
+/// What a held run ([`Access::Held`]) closes besides: each gives the model a
+/// tool of Codex's own, or runs or reads something of the person's setup.
+pub(crate) const HELD_FEATURES: &[&str] = &[
+    "unified_exec",
+    "code_mode",
+    "code_mode_host",
+    "hooks",
+    "memories",
+    "image_generation",
+    "sleep_tool",
+    "shell_snapshot",
+    "remote_plugin",
+    "plugin_sharing",
+    "recommended_plugins",
+    "skill_mcp_dependency_install",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "in_app_browser",
+    "artifact",
+    "multi_agent_v2",
+    "workspace_dependencies",
+    "model_catalog_lookup",
+    "standalone_web_search",
+    "web_search_request",
+    "web_search_cached",
+    "request_permissions_tool",
+    "default_mode_request_user_input",
+];
 fn empty_config() -> Value {
     json!({"mcp_servers":{}})
 }
@@ -358,8 +386,22 @@ pub struct Client {
     awaited: Option<u64>,
     steered: Vec<(u64, bool)>,
     watchdog: Watchdog,
+    /// Its run is held ([`crate::Access::Held`]): one that begins anything
+    /// but a Powermove tool is ended there.
+    held: bool,
+}
+/// What a held turn is made of. Any other item is a tool of Codex's own.
+fn held_item(item: &Value) -> bool {
+    match normalized_type(&item["type"]).as_str() {
+        "usermessage" | "agentmessage" | "reasoning" | "plan" | "contextcompaction" | "error" => true,
+        "mcptoolcall" => item["server"] == "powermove",
+        _ => false,
+    }
 }
 impl Client {
+    pub(crate) fn held() -> Self {
+        Self { held: true, ..Default::default() }
+    }
     pub(crate) fn sequence(&self) -> u64 {
         self.next
     }
@@ -1210,6 +1252,12 @@ impl Client {
         }
         if method_is(m, "item/started") || method_is(m, "item/completed") {
             let item = &p["item"];
+            if self.held && !held_item(item) {
+                let p = json!({"threadId":t.thread,"turnId":t.turn});
+                self.request("turn/interrupt", p, Purpose::Other, now, e);
+                self.finish(&id, RunResult::failure(crate::launch::NOT_HELD, false), e);
+                return;
+            }
             let ty = normalized_type(&item["type"]);
             let iid = text(item, "id");
             if ty == "agentmessage" {

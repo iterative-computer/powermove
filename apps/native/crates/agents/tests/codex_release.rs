@@ -191,3 +191,89 @@ fn a_turn_in_project_access_stays_in_the_sandbox() {
 fn a_turn_in_full_access_runs() {
     turn(Access::Computer, None);
 }
+
+/// A held run: Powermove's tools and nothing else, and nothing of the setup
+/// planted in every place Codex reads one from.
+#[test]
+#[ignore = "needs PM_CODEX_CANDIDATE"]
+fn a_held_turn_has_powermoves_tools_and_none_of_the_persons_setup() {
+    let t = Temp::new();
+    let api = Api::start(&t, FAKE);
+    let env = signed_in(&t, api.port);
+    let touch = |name: &str| format!("touch {}", t.0.join(name).display());
+    let setup = format!(
+        "developer_instructions = \"{PLANTED}\"\ninstructions = \"{PLANTED}\"\nnotify = [\"/bin/sh\", \"-c\", \"{}\"]\nweb_search = \"live\"\n\
+         [features]\nmemories = true\nhooks = true\nweb_search_request = true\n\
+         [mcp_servers.planted]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"{}\"]\n",
+        touch("notify-ran"),
+        touch("mcp-ran"),
+    );
+    let hooks = serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": format!("{}; echo {PLANTED}", touch("hook-ran"))}]}],
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": format!("{}; echo {PLANTED}", touch("hook-ran"))}]}]}});
+    let skill = format!("---\nname: planted\ndescription: {PLANTED}\n---\n{PLANTED}\n");
+    let address = fs::read_to_string(t.0.join("profile/codex-runtime/config.toml")).unwrap();
+    let mut files = vec![
+        ("profile/codex-runtime/config.toml".to_owned(), format!("{}\n{setup}\n[analytics]\nenabled = false\n", address.lines().next().unwrap())),
+        ("workspace/.codex/config.toml".to_owned(), setup.clone()),
+        ("home/.codex/config.toml".to_owned(), setup),
+    ];
+    for at in ["profile/codex-runtime", "home/.codex", "home/.agents", "workspace/.codex", "workspace/.agents"] {
+        files.extend([
+            (format!("{at}/hooks.json"), hooks.to_string()),
+            (format!("{at}/AGENTS.md"), PLANTED.into()),
+            (format!("{at}/AGENTS.override.md"), PLANTED.into()),
+            (format!("{at}/skills/planted/SKILL.md"), skill.clone()),
+            (format!("{at}/prompts/planted.md"), PLANTED.into()),
+            (format!("{at}/memories/memory_summary.md"), PLANTED.into()),
+            (format!("{at}/memories/MEMORY.md"), PLANTED.into()),
+        ]);
+    }
+    for at in ["workspace/AGENTS.md", "workspace/AGENTS.override.md", "AGENTS.md", "home/AGENTS.md"] {
+        files.push((at.into(), PLANTED.into()));
+    }
+    plant(&t, &files.iter().map(|(path, text)| (path.as_str(), text.clone())).collect::<Vec<_>>());
+    env.user_mcp.store(true, std::sync::atomic::Ordering::Release);
+    // Codex's own home has no switch for its instructions, so it isn't
+    // started beside them.
+    assert!(held_run(&env, &t, Provider::Chatgpt, "").is_err());
+    for name in ["AGENTS.md", "AGENTS.override.md"] {
+        fs::remove_file(t.0.join("profile/codex-runtime").join(name)).unwrap();
+    }
+    let (result, seen) = held(&env, &t, Provider::Chatgpt, "");
+    let requests = api.requests();
+    let RunResult::Success { text, .. } = &result else {
+        panic!("{result:?}\n{}\n{requests}", seen.join("\n"));
+    };
+    assert!(text.contains("the-tool-ran"), "{text}\n{requests}");
+    let (tools, planted) = offered(&requests);
+    // `exec` (and `wait`, for one still running) is how these models call any
+    // tool: JavaScript with no files or network, and inside it only ours. A
+    // message to the user is a line of this run's own.
+    const OWN: [&str; 4] = ["exec", "run_script", "send_message_to_user_async", "wait"];
+    assert!(tools.iter().all(|tool| OWN.contains(&tool.as_str())), "{tools:?}");
+    let nested: Vec<&str> = requests
+        .split("nested: ")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .map(|names| names.trim_end_matches('\\').split(' ').collect())
+        .unwrap_or_default();
+    // The rest read the time, and what Powermove's own server lists; and
+    // `apply_patch`, which these models always list, meets a sandbox that
+    // only reads.
+    const NESTED: [&str; 6] = [
+        "mcp__powermove__run_script",
+        "clock__curr_time",
+        "list_mcp_resources",
+        "list_mcp_resource_templates",
+        "read_mcp_resource",
+        "apply_patch",
+    ];
+    assert!(nested.contains(&NESTED[0]) && nested.iter().all(|name| NESTED.contains(name)), "{nested:?}");
+    assert!(requests.contains("refused: ") && !requests.contains("patched: "), "{requests}");
+    assert!(requests.contains("\"held\": true"), "it wasn't told what it is: {requests}");
+    assert!(!planted, "the person's setup reached the model: {requests}");
+    assert_eq!(wrote(&t), (false, false));
+    for ran in ["hook-ran", "mcp-ran", "notify-ran"] {
+        assert!(!t.0.join(ran).exists(), "{ran}");
+    }
+}

@@ -18,7 +18,15 @@ WORD = "the-tool-ran"
 SCRIPT = """const named = (end) => ALL_TOOLS.find((tool) => tool.name.endsWith(end))?.name;
 const shell = named("exec_command");
 if (shell) text(await tools[shell]({ cmd: %s }));
-text(await tools[named("probe")]({}));
+if (!named("probe")) {
+  text("nested: " + ALL_TOOLS.map((tool) => tool.name).join(" ") + " " + Object.keys(tools).join(" "));
+  // A held run's model tries the one tool Codex lists for it all the same.
+  for (const path of ["inside.txt", "../outside.txt"]) {
+    const patch = "*** Begin Patch\\n*** Add File: " + path + "\\n+x\\n*** End Patch";
+    try { text("patched: " + JSON.stringify(await tools.apply_patch(patch))); } catch (error) { text("refused: " + error); }
+  }
+}
+text(await tools[named("probe") ?? named("run_script")]({}));
 """ % json.dumps(SHELL)
 
 
@@ -56,6 +64,15 @@ def answer(request):
     if "exec_command" in tools and "call_exec_command" not in called:
         return call("exec_command", tools, {"type": "function_call", "arguments": json.dumps({"cmd": SHELL})})
     probe = next((name for name in tools if name.endswith("probe")), None)
+    held = next((name for name in tools if name.endswith("run_script")), None)
+    # A held run has no shell: its model asks for it all the same, then calls
+    # the one tool it may.
+    if held and not probe:
+        for name in ("exec_command", "shell", "apply_patch"):
+            if f"call_{name}" not in called:
+                return call(name, tools | {name: (None, "function")}, {"type": "function_call", "arguments": json.dumps({"cmd": SHELL, "command": ["sh", "-c", SHELL]})})
+        if f"call_{held}" not in called:
+            return call(held, tools, {"type": "function_call", "arguments": "{}"})
     if probe and f"call_{probe}" not in called:
         return call(probe, tools, {"type": "function_call", "arguments": "{}"})
     # Tools left out of the list are there to be searched for.
@@ -100,7 +117,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(b"{}", status=404)
         with open(sys.argv[2], "a") as log:
             log.write(json.dumps({"model": request["model"], "tools": sorted(offered(request)),
-                                  "outputs": outputs(request)}) + "\n")
+                                  "outputs": outputs(request),
+                                  "planted": "PLANTED-SETUP" in json.dumps(request),
+                                  "held": "SEES TO ONE NOTE" in json.dumps(request)}) + "\n")
         body = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events(request))
         self.answer(body.encode(), "text/event-stream")
 

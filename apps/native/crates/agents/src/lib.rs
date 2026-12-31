@@ -73,6 +73,19 @@ pub enum Access {
     Editor,
     Project,
     Computer,
+    /// A run that sees to a client's note, which is a stranger's text: it
+    /// looks at and changes its one project and does nothing else. Never
+    /// offered as a setting; `pm_mcp::held` answers for every tool.
+    Held,
+}
+impl Access {
+    /// Has no shell, files, web or session of its own to continue.
+    pub fn confined(self) -> bool {
+        match self {
+            Self::Editor | Self::Held => true,
+            Self::Project | Self::Computer => false,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
