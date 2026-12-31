@@ -376,6 +376,7 @@ mod tests {
             bitmaps: &mut bitmaps,
             unsupported: Vec::new(),
             smoothing: Default::default(),
+            glyphs: Default::default(),
         };
         let glyphs = [crate::compat::PlacedGlyph {
             id: glyph,

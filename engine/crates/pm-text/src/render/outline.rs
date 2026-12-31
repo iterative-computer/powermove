@@ -202,6 +202,39 @@ impl Outlines {
         glyph: u32,
         style: GlyphStyle,
     ) -> Option<Arc<Outline>> {
+        self.styled(face, coords, glyph, style, |outlines| {
+            outlines.raw(face, coords, glyph, style.size)
+        })
+    }
+
+    /// The glyph's own contours at `size`, before any style, or `None` for a
+    /// glyph without one: all of an outline that comes from the font.
+    pub fn raw(
+        &mut self,
+        face: FaceRef<'_>,
+        coords: Coords<'_>,
+        glyph: u32,
+        size: f32,
+    ) -> Option<BezPath> {
+        let location = self.location(face, coords);
+        let font = face.font()?;
+        let outlines = font.outline_glyphs();
+        let outline = outlines.get(GlyphId::new(glyph))?;
+        let mut pen = Pen(BezPath::new());
+        let settings = DrawSettings::unhinted(Size::new(size), LocationRef::new(&location));
+        outline.draw(settings, &mut pen).ok()?;
+        (!pen.0.elements().is_empty()).then_some(pen.0)
+    }
+
+    /// [`Self::get`] with the contours `raw` answers, asked once per style.
+    pub(crate) fn styled(
+        &mut self,
+        face: FaceRef<'_>,
+        coords: Coords<'_>,
+        glyph: u32,
+        style: GlyphStyle,
+        raw: impl FnOnce(&mut Self) -> Option<BezPath>,
+    ) -> Option<Arc<Outline>> {
         let key = Key {
             font: face.id,
             index: face.index,
@@ -219,8 +252,7 @@ impl Outlines {
         if let Some(hit) = self.map.get(&key) {
             return hit.clone();
         }
-        let location = self.location(face, coords);
-        let built = build(face, &location, glyph, style).map(Arc::new);
+        let built = raw(self).map(|path| Arc::new(build(path, style)));
         // Bounded: a long session with animated sizes would grow without
         // limit otherwise.
         if self.map.len() > 65_536 {
@@ -231,22 +263,7 @@ impl Outlines {
     }
 }
 
-fn build(
-    face: FaceRef<'_>,
-    location: &[skrifa::instance::NormalizedCoord],
-    glyph: u32,
-    style: GlyphStyle,
-) -> Option<Outline> {
-    let font = face.font()?;
-    let outlines = font.outline_glyphs();
-    let outline = outlines.get(GlyphId::new(glyph))?;
-    let mut pen = Pen(BezPath::new());
-    let settings = DrawSettings::unhinted(Size::new(style.size), LocationRef::new(location));
-    outline.draw(settings, &mut pen).ok()?;
-    let mut path = pen.0;
-    if path.elements().is_empty() {
-        return None;
-    }
+fn build(mut path: BezPath, style: GlyphStyle) -> Outline {
     if style.synthetic_bold.0 > 0.0 || style.synthetic_bold.1 > 0.0 {
         let (bx, by) = style.synthetic_bold;
         path = kurbo::expand_path(
@@ -271,10 +288,10 @@ fn build(
         path.apply_affine(Affine::new([1.0, 0.0, style.skew, 1.0, 0.0, 0.0]));
     }
     let bounds = path.bounding_box();
-    Some(Outline {
+    Outline {
         path: Arc::new(path),
         bounds,
-    })
+    }
 }
 
 #[cfg(test)]

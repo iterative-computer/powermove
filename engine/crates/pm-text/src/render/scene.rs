@@ -12,7 +12,8 @@ use kurbo::{Affine, BezPath, PathEl, Rect, Shape, Stroke, StrokeOpts};
 use super::bitmap::{Bitmaps, Rgba8, has_bitmaps};
 use super::color::Rgba;
 use super::colr::{Program, RgbaF32};
-use super::outline::{Coords, FaceRef, GlyphStyle, Outlines, synthetic_bold_width};
+use super::lines::{GlyphMask, Glyphs, MaskStrike, locked};
+use super::outline::{Coords, FaceRef, GlyphStyle, Outline, Outlines, synthetic_bold_width};
 use crate::compat::PlacedGlyph;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1123,6 +1124,8 @@ pub struct Painter<'a> {
     pub unsupported: Vec<String>,
     /// How heavy glyph fills draw (TEXT-SMOOTH-1).
     pub smoothing: super::smoothing::Smoothing,
+    /// Where glyphs are read.
+    pub glyphs: Glyphs,
 }
 
 fn skew(run: &Run<'_>) -> f64 {
@@ -1152,9 +1155,8 @@ fn image_bounds(transform: Affine, width: u32, height: u32) -> Rect {
 
 /// A CoreGraphics glyph mask as an image item: coverage through the paint
 /// luminance's mask `table`, premultiplied RGBA8, at the pen `(x, y)`.
-#[cfg(all(target_os = "macos", feature = "canvas2d"))]
 fn canvas_mask_item(
-    mask: &super::canvas2d::GlyphMask,
+    mask: &GlyphMask,
     table: &[u8; 256],
     x: f64,
     y: f64,
@@ -1198,7 +1200,7 @@ pub struct CanvasRows {
 
 /// One indexed mask result returned by the renderer's worker pool.
 pub struct CanvasMaskResult(
-    #[cfg(all(target_os = "macos", feature = "canvas2d"))] Option<super::canvas2d::GlyphMask>,
+    #[cfg(all(target_os = "macos", feature = "canvas2d"))] Option<super::mask_tables::GlyphMask>,
 );
 
 impl CanvasRows {
@@ -1319,7 +1321,7 @@ impl PreparedCanvasPaint {
         Self {
             masks: super::canvas2d::PendingMasks::default(),
             slots: Vec::new(),
-            table: super::canvas2d::mask_table([color[0], color[1], color[2]]),
+            table: super::mask_tables::mask_table([color[0], color[1], color[2]]),
         }
     }
 
@@ -1334,7 +1336,7 @@ impl PreparedCanvasPaint {
     fn apply(
         slots: Vec<(usize, usize, f64, f64)>,
         table: &'static [u8; 256],
-        masks: &[Option<Arc<super::canvas2d::GlyphMask>>],
+        masks: &[Option<Arc<super::mask_tables::GlyphMask>>],
         out: &mut [Item],
     ) {
         for (slot, job, x, y) in slots {
@@ -1354,7 +1356,147 @@ impl PreparedCanvasPaint {
     }
 }
 
+/// What the painter reads of a glyph. Each comes from the run's font, which
+/// a recording keeps, or from what a Mac recorded; `Err` names what was not
+/// recorded. Nothing else in the picture reads a font.
 impl Painter<'_> {
+    /// The glyph's color bitmap, or `None` when it has none.
+    fn strike(
+        &mut self,
+        face: FaceRef<'_>,
+        glyph: u32,
+        requested: f32,
+        size: f32,
+    ) -> Result<Option<Arc<super::bitmap::BitmapGlyph>>, String> {
+        if let Glyphs::Drawn(lines) = &self.glyphs {
+            return lines.strike(face, glyph, requested, size);
+        }
+        if !has_bitmaps(face) {
+            return Ok(None);
+        }
+        let found = self.bitmaps.get(face, glyph, requested, size);
+        if let Glyphs::Taped(tape) = &self.glyphs {
+            locked(tape).keep_strike(face, glyph, requested, size, found.as_deref())?;
+        }
+        Ok(found)
+    }
+
+    /// The glyph's color paint graph: `None` for a glyph without one,
+    /// `Some(None)` for one that paints nothing.
+    fn color(
+        &mut self,
+        request: super::colr::ColrRequest<'_>,
+    ) -> Result<Option<Option<Arc<Program>>>, String> {
+        if let Glyphs::Drawn(lines) = &self.glyphs {
+            if !lines.is_color(request.face, request.id)? {
+                return Ok(None);
+            }
+            return lines.color(&request).map(Some);
+        }
+        if !super::bitmap::is_colr_glyph(request.face, request.id) {
+            return Ok(None);
+        }
+        let found = self
+            .bitmaps
+            .colr
+            .get(request)
+            .map_err(|e| format!("COLR: {e}"))?;
+        if let Glyphs::Taped(tape) = &self.glyphs {
+            locked(tape).keep_color(&request, found.as_ref())?;
+        }
+        Ok(Some(found))
+    }
+
+    /// The glyph's contours in `style`, or `None` when it has none.
+    fn outline(
+        &mut self,
+        face: FaceRef<'_>,
+        coords: Coords<'_>,
+        glyph: u32,
+        style: GlyphStyle,
+    ) -> Result<Option<Arc<Outline>>, String> {
+        if let Glyphs::Drawn(lines) = &self.glyphs {
+            let Some(raw) = lines.contours(face, coords, glyph, style.size)? else {
+                return Ok(None);
+            };
+            return Ok(self
+                .outlines
+                .styled(face, coords, glyph, style, |_| Some(raw.clone())));
+        }
+        let outline = self.outlines.get(face, coords, glyph, style);
+        if outline.is_none() {
+            self.tape_contours(face, coords, glyph, style.size)?;
+        }
+        Ok(outline)
+    }
+
+    /// The CoreGraphics mask of a glyph that draws with one, or `None` where
+    /// the Mac falls back to the outline or there is none. It is asked before
+    /// the outline, which is not sent for a glyph with a mask. Only for glyphs
+    /// that are recorded or were: ordinary drawing collects its masks and
+    /// makes them together.
+    fn mask(
+        &mut self,
+        face: FaceRef<'_>,
+        coords: Coords<'_>,
+        glyph: u32,
+        strike: MaskStrike,
+        style: GlyphStyle,
+        scale: f64,
+    ) -> Result<Option<Arc<GlyphMask>>, String> {
+        if let Glyphs::Drawn(lines) = &self.glyphs {
+            return Ok(lines.mask(face, coords, glyph, strike)?.cloned());
+        }
+        #[cfg(all(target_os = "macos", feature = "canvas2d"))]
+        if let (Glyphs::Taped(tape), Coords::User(user)) = (&self.glyphs, coords) {
+            let outline = self.outlines.get(face, coords, glyph, style);
+            let mask = outline.and_then(|outline| {
+                self.bitmaps.canvas.get(
+                    face,
+                    user,
+                    glyph as u16,
+                    strike.size,
+                    strike.quarter,
+                    strike.skew,
+                    Affine::scale(scale).transform_rect_bbox(outline.bounds),
+                    strike.bold.map(|scale| (&*outline.path, scale)),
+                )
+            });
+            locked(tape).keep_mask(face, coords, glyph, strike, mask.as_ref())?;
+            return Ok(mask);
+        }
+        let _ = (style, scale);
+        Ok(None)
+    }
+
+    /// `answer`, or `None` with the glyph reported when it was not recorded.
+    fn sent<T>(&mut self, answer: Result<T, String>) -> Option<T> {
+        answer
+            .map_err(|what| {
+                if !self.unsupported.contains(&what) {
+                    self.unsupported.push(what);
+                }
+            })
+            .ok()
+    }
+
+    /// Keeps the contours of a glyph that draws with them (or has none). A
+    /// glyph the Mac draws from a mask needs none sent.
+    fn tape_contours(
+        &mut self,
+        face: FaceRef<'_>,
+        coords: Coords<'_>,
+        glyph: u32,
+        size: f32,
+    ) -> Result<(), String> {
+        let Glyphs::Taped(tape) = &self.glyphs else {
+            return Ok(());
+        };
+        locked(tape).keep_contours(face, coords, glyph, size, || {
+            self.outlines.raw(face, coords, glyph, size)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
@@ -1386,7 +1528,8 @@ impl Painter<'_> {
         for run in runs {
             let device_size = f64::from(run.size) * scale;
             let [a, b, c, d, _, _] = m.as_coeffs();
-            let canvas_mask = cfg!(all(target_os = "macos", feature = "canvas2d"))
+            let canvas_mask = (cfg!(all(target_os = "macos", feature = "canvas2d"))
+                || matches!(self.glyphs, Glyphs::Drawn(_)))
                 && self.smoothing == super::smoothing::Smoothing::Canvas2d
                 && stroke.is_none()
                 && device_size < 162.0
@@ -1441,11 +1584,11 @@ impl Painter<'_> {
             for glyph in run.glyphs {
                 let glyph_origin = m * kurbo::Point::new(origin.0 + glyph.x, origin.1 + glyph.y);
                 let bitmap_size = run.bitmap_size.unwrap_or(device_size as f32);
-                if has_bitmaps(run.face)
-                    && let Some(bitmap) =
-                        self.bitmaps
-                            .get(run.face, glyph.id, device_size as f32, bitmap_size)
-                {
+                let strike = self.strike(run.face, glyph.id, device_size as f32, bitmap_size);
+                let Some(strike) = self.sent(strike) else {
+                    continue;
+                };
+                if let Some(bitmap) = strike {
                     let transform = Affine::translate((glyph_origin.x, glyph_origin.y))
                         * residual
                         * bitmap.transform;
@@ -1461,44 +1604,63 @@ impl Painter<'_> {
                     });
                     continue;
                 }
-                if super::bitmap::is_colr_glyph(run.face, glyph.id) {
-                    let [a, b, c, d, _, _] = m.as_coeffs();
-                    let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
-                    match self.bitmaps.colr.get(super::colr::ColrRequest {
-                        face: run.face,
-                        coords: run.coords,
-                        id: glyph.id,
-                        size: run.size,
-                        skew: skew(run) as f32,
-                        linear,
-                        origin: (glyph_origin.x, glyph_origin.y),
-                        // Fill-style alpha is applied once to the completed
-                        // color glyph, including palette-only paints.
-                        foreground: [color[0], color[1], color[2], 1.0],
-                    }) {
-                        Ok(Some(program)) => {
-                            let transform =
-                                Affine::translate((glyph_origin.x.floor(), glyph_origin.y.floor()))
-                                    * program.transform;
-                            let image = ImagePixels::Colr(program);
-                            let (w, h) = image.dimensions();
-                            out.push(Item {
-                                bounds: image_bounds(transform, w, h),
-                                content: ItemContent::Image { image, transform },
-                                // Canvas fill-style alpha applies to the whole
-                                // color glyph, including palette-only paints.
-                                color,
-                                opacity,
-                                blur,
-                                curve: super::smoothing::IDENTITY,
-                            });
-                        }
-                        Ok(None) => {}
-                        Err(e) => self.unsupported.push(format!("COLR: {e}")),
+                let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
+                let program = self.color(super::colr::ColrRequest {
+                    face: run.face,
+                    coords: run.coords,
+                    id: glyph.id,
+                    size: run.size,
+                    skew: skew(run) as f32,
+                    linear,
+                    origin: (glyph_origin.x, glyph_origin.y),
+                    // Fill-style alpha is applied once to the completed
+                    // color glyph, including palette-only paints.
+                    foreground: [color[0], color[1], color[2], 1.0],
+                });
+                let Some(program) = self.sent(program) else {
+                    continue;
+                };
+                if let Some(program) = program {
+                    if let Some(program) = program {
+                        let transform =
+                            Affine::translate((glyph_origin.x.floor(), glyph_origin.y.floor()))
+                                * program.transform;
+                        let image = ImagePixels::Colr(program);
+                        let (w, h) = image.dimensions();
+                        out.push(Item {
+                            bounds: image_bounds(transform, w, h),
+                            content: ItemContent::Image { image, transform },
+                            // Canvas fill-style alpha applies to the whole
+                            // color glyph, including palette-only paints.
+                            color,
+                            opacity,
+                            blur,
+                            curve: super::smoothing::IDENTITY,
+                        });
                     }
                     continue;
                 }
-                let Some(outline) = self.outlines.get(run.face, run.coords, glyph.id, style) else {
+                if canvas_mask && !self.glyphs.are_fonts() && u16::try_from(glyph.id).is_ok() {
+                    let (x, y) = weight.place(glyph_origin.x, glyph_origin.y);
+                    let strike = MaskStrike {
+                        size: device_size as f32,
+                        quarter: ((x - x.floor()) * 4.0).round() as u8,
+                        skew: skew(run) as f32,
+                        bold: run.synthetic_bold.then_some(scale),
+                    };
+                    let mask = self.mask(run.face, run.coords, glyph.id, strike, style, scale);
+                    let Some(mask) = self.sent(mask) else {
+                        continue;
+                    };
+                    if let Some(mask) = mask {
+                        let table = super::mask_tables::mask_table([color[0], color[1], color[2]]);
+                        let item = canvas_mask_item(&mask, table, x, y, color, opacity, blur);
+                        out.push(item);
+                        continue;
+                    }
+                }
+                let outline = self.outline(run.face, run.coords, glyph.id, style);
+                let Some(Some(outline)) = self.sent(outline) else {
                     continue;
                 };
                 #[cfg(all(target_os = "macos", feature = "canvas2d"))]
@@ -1506,6 +1668,7 @@ impl Painter<'_> {
                 #[cfg(all(target_os = "macos", feature = "canvas2d"))]
                 {
                     if canvas_mask
+                        && self.glyphs.are_fonts()
                         && let super::outline::Coords::User(coords) = run.coords
                         && let Ok(id) = u16::try_from(glyph.id)
                     {
@@ -1539,6 +1702,10 @@ impl Painter<'_> {
                             super::canvas2d::MaskLookup::Pending(job) => defer = Some((job, x, y)),
                         }
                     }
+                }
+                let taped = self.tape_contours(run.face, run.coords, glyph.id, run.size);
+                if self.sent(taped).is_none() {
+                    continue;
                 }
                 let mut transform =
                     m * Affine::translate((origin.0 + glyph.x, origin.1 + glyph.y + lift));
@@ -1901,6 +2068,7 @@ mod tests {
                 bitmaps,
                 unsupported: Vec::new(),
                 smoothing: Smoothing::Canvas2d,
+                glyphs: Default::default(),
             };
             let mut out = Vec::new();
             painter.fill_text(
@@ -1967,6 +2135,7 @@ mod tests {
                 bitmaps,
                 unsupported: Vec::new(),
                 smoothing: super::super::smoothing::Smoothing::Canvas2d,
+                glyphs: Default::default(),
             };
             (0..3)
                 .map(|layer| {

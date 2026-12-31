@@ -39,8 +39,8 @@ pub struct Program {
     pub bounds: Rect,
     /// Unrounded union of the authored painted paths and clips.
     pub painted_bounds: Rect,
-    phase: (f64, f64),
-    foreground: [f32; 4],
+    pub(crate) phase: (f64, f64),
+    pub(crate) foreground: [f32; 4],
     ops: Vec<Op>,
 }
 
@@ -325,7 +325,6 @@ struct Recorder<'a> {
     colors: Vec<[f32; 4]>,
     foreground: [f32; 4],
     ops: Vec<Op>,
-    bounds: Option<Rect>,
 }
 
 fn affine(t: Transform) -> Affine {
@@ -353,8 +352,6 @@ impl Recorder<'_> {
     }
 
     fn clip(&mut self, path: BezPath) {
-        let rect = path.bounding_box();
-        self.bounds = Some(self.bounds.map_or(rect, |old| old.union(rect)));
         self.ops.push(Op::Clip(Some(path)));
     }
 
@@ -450,8 +447,6 @@ impl ColorPainter for Recorder<'_> {
         } = brush
         {
             if let Some(path) = self.glyph(id) {
-                let r = path.bounding_box();
-                self.bounds = Some(self.bounds.map_or(r, |old| old.union(r)));
                 self.ops
                     .push(Op::SolidGlyph(path, self.color(palette_index, alpha)));
             }
@@ -930,13 +925,27 @@ pub fn program(request: ColrRequest<'_>) -> Result<Option<Program>, String> {
             .unwrap_or_default(),
         foreground: foreground.map(|v| v as f32),
         ops: Vec::new(),
-        bounds: None,
     };
     glyph
         .paint(LocationRef::new(&coords), &mut painter)
         .map_err(|e| e.to_string())?;
+    assemble(phase, foreground.map(|v| v as f32), painter.ops)
+}
+
+/// The program that `ops` make: its stacks balance, and it covers what its
+/// paths cover. `None` when nothing is painted.
+pub(crate) fn assemble(
+    phase: (f64, f64),
+    foreground: [f32; 4],
+    ops: Vec<Op>,
+) -> Result<Option<Program>, String> {
     let (mut clip_depth, mut layer_depth) = (0usize, 0usize);
-    for op in &painter.ops {
+    let mut bounds: Option<Rect> = None;
+    for op in &ops {
+        if let Op::Clip(Some(path)) | Op::SolidGlyph(path, _) = op {
+            let rect = path.bounding_box();
+            bounds = Some(bounds.map_or(rect, |old| old.union(rect)));
+        }
         match op {
             Op::Clip(_) => clip_depth += 1,
             Op::Unclip if clip_depth > 0 => clip_depth -= 1,
@@ -953,7 +962,7 @@ pub fn program(request: ColrRequest<'_>) -> Result<Option<Program>, String> {
     if clip_depth != 0 || layer_depth != 0 {
         return Err("unbalanced COLR paint graph".into());
     }
-    let Some(b) = painter.bounds else {
+    let Some(b) = bounds else {
         return Ok(None);
     };
     let (left, top) = (b.x0.floor() as i32, b.y0.floor() as i32);
@@ -971,7 +980,7 @@ pub fn program(request: ColrRequest<'_>) -> Result<Option<Program>, String> {
         width,
         height,
         phase,
-        foreground: foreground.map(|v| v as f32),
+        foreground,
         transform: Affine::translate((left as f64, top as f64)),
         bounds: Rect::new(
             left as f64,
@@ -980,7 +989,7 @@ pub fn program(request: ColrRequest<'_>) -> Result<Option<Program>, String> {
             top as f64 + height as f64,
         ),
         painted_bounds: b,
-        ops: painter.ops,
+        ops,
     }))
 }
 

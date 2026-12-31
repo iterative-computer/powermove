@@ -3,6 +3,7 @@
 //! glyph strikes; native level 2 and Exact outlines keep float area coverage.
 use super::{
     coretext::{CoreTextReference, RefRun},
+    mask_tables::GlyphMask,
     outline::FaceRef,
 };
 use objc2_core_foundation::{CFRetained, CGPoint};
@@ -25,13 +26,6 @@ use std::{
 struct MaskStyle {
     quarter: u8,
     skew: f32,
-}
-pub(crate) struct GlyphMask {
-    pub width: u32,
-    pub height: u32,
-    pub left: i32,
-    pub top: i32,
-    pub coverage: Vec<u8>,
 }
 type Key = (u64, u32, u16, u32, Vec<(u32, u32)>, u8, u32, Option<u64>);
 /// Glyph masks kept between paints. Masks are small and evicted together;
@@ -166,7 +160,6 @@ impl CanvasMasks {
         )
     }
     /// The mask, drawing it now (one-glyph [`Self::lookup`] + [`Self::resolve`]).
-    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn get(
         &mut self,
@@ -573,33 +566,6 @@ fn draw(
         top,
         coverage,
     })
-}
-
-/// `SkMaskGamma::CanonicalColor` for one channel: its top 3 bits,
-/// replicated (`sk_t_scale255<3>`).
-fn canonical(v: u32) -> u32 {
-    let b = v >> 5;
-    (b << 5) | (b << 2) | (b >> 1)
-}
-
-/// The luminance bucket Skia's Mac scaler picks a glyph mask table by, for
-/// straight E-encoded paint `rgb` (0..1): the paint color canonicalized,
-/// halved (smoothed text without subpixel coverage,
-/// `SkCTFontSmoothBehavior::some`), canonicalized again, reduced to one
-/// luminance for A8 masks (`SkComputeLuminance`), and canonicalized; its
-/// top bits are the bucket. Halving leaves only buckets 0 to 3. Verified
-/// on ten colors of the fit capture (black, primaries, grays, yellow, cyan).
-pub fn luminance_bucket(rgb: [f64; 3]) -> usize {
-    let c = |v: f64| canonical((v.clamp(0.0, 1.0) * 255.0).round() as u32);
-    let halve = |v: u32| canonical(v / 2);
-    let (r, g, b) = (halve(c(rgb[0])), halve(c(rgb[1])), halve(c(rgb[2])));
-    let lum = (r * 54 + g * 183 + b * 19) >> 8;
-    (canonical(lum) >> 5) as usize
-}
-
-/// The mask table for paint `rgb` (`mask_tables::TABLES`).
-pub fn mask_table(rgb: [f64; 3]) -> &'static [u8; 256] {
-    &super::mask_tables::TABLES[luminance_bucket(rgb).min(3)]
 }
 
 #[cfg(test)]
