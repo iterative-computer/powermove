@@ -1083,6 +1083,43 @@ test("settings open first with grouped output in order and actions outside the s
   check(replay(f.commits));
   await f.root.dispose();
 });
+test("off the Mac the preset and the usual choices come first, and nothing waits below them", async () => {
+  const seed = { ...initial(), system: "linux" as const };
+  seed.queue = queueFixture().map((job) => job.status === "Rendering" ? { ...job, status: "Pending" as const } : job);
+  const f = await mounted(seed);
+  const ids = [...f.root.host.nodes.values()].map((n) => n.props.id);
+  const positions = [
+    "export.preset",
+    "export.format",
+    "export.quality",
+    "export.range",
+    "export.scale",
+    "export.fps",
+    "export.destination.choose",
+    "export.audio",
+    "export.captionsBurn",
+    "export.mblur",
+    "export.codec",
+    "export.colorTag",
+    "export.presetName",
+  ].map((id) => ids.indexOf(id));
+  expect(positions.every((v, i) => v >= 0 && (!i || v > positions[i - 1]!))).toBe(true);
+  // The queue is its own page, and the sheet takes the height it needs.
+  expect(has(f.root, "queue.job.1")).toBe(false);
+  expect(named(f.root, "export.options").props.style).not.toHaveProperty("maxHeight");
+  // Every setting the Mac's sheet has is in it.
+  const mac = await mounted({ ...seed, system: undefined });
+  const settings = (root: typeof f.root) =>
+    [...root.host.nodes.values()].map((n) => String(n.props.id ?? "")).filter((id) => id.startsWith("export.row.")).sort();
+  expect(settings(f.root).length).toBeGreaterThan(10);
+  expect(settings(f.root)).toEqual(settings(mac.root));
+  await event(f.root, named(f.root, "export.queue.open").id, "click");
+  await f.root.flush();
+  expect(has(f.root, "queue.job.1")).toBe(true);
+  check(replay(f.commits));
+  await f.root.dispose();
+  await mac.root.dispose();
+});
 test("Queue pushes inside the same popover; Back and Escape return to settings", async () => {
   const seed = initial();
   seed.queue = queueFixture().map((job) => job.status === "Rendering" ? { ...job, status: "Pending" as const } : job);

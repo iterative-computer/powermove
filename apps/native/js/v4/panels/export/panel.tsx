@@ -30,6 +30,7 @@ import {
   guidedDenoiseNote,
   estimateNotes,
   extensions,
+  offMac,
 } from "./spec";
 const { token } = UI;
 const text = {
@@ -218,6 +219,8 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
   if (!p || !model.open || s.run.phase === "cancelled") return null;
   const o = model.options;
   const busy = model.locked;
+  const drawn = s.system === "linux";
+  const said = (words: string) => (drawn ? offMac(words) : words);
   const projectExtensions = s.extensions ?? [];
   const included = projectExtensions.filter((entry) => entry.status === "included");
   const omitted = projectExtensions.filter((entry) => entry.status !== "included");
@@ -242,6 +245,8 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
     watch(model.refreshPlan());
   };
   const help = (key: keyof typeof rows) =>
+    said(helped(key));
+  const helped = (key: keyof typeof rows) =>
     key === "audio" && !p.hasAudio
       ? "No audio layers in this project."
       : key === "captionsSidecar" && p.captionLayers > 1
@@ -369,6 +374,71 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
       }}
     />
   ) : null;
+  // Off the Mac the sheet starts with the preset and the choices made at
+  // nearly every export, and has its whole height: the queue is a page of its
+  // own there (its button is in the footer), and rarer rows follow.
+  const presetChoice = (
+    <FormRow name="preset">
+      <UI.PopUpButton
+        id="export.preset"
+        label="Saved Preset"
+        title={rows.preset[1]}
+        binding={s.bindings.preset}
+        value={model.chosenPreset}
+        disabled={busy}
+        options={[
+          { v: "", label: "Choose Preset" },
+          ...s.presets.map((p) => ({ v: p.id, label: p.name })),
+        ]}
+        onChange={(e) => watch(model.choosePreset(String(e.value)))}
+      />
+    </FormRow>
+  );
+  const presetSave = (
+    <FormRow name="presetSave">
+      <UI.TextField
+        id="export.presetName"
+        label="Save as Preset"
+        title={rows.presetSave[1]}
+        binding={s.bindings.presetName}
+        value={model.presetName}
+        disabled={busy}
+        style={{ width: token("metrics.value_column") }}
+        metadata={{ export: { placeholder: "Preset name" } }}
+        onInput={(e) => model.namePreset(String(e.value ?? ""))}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.stopPropagation();
+            watch(model.savePreset());
+          }
+        }}
+        preventDefault={{ keydown: ["Enter"] }}
+      />
+      <Action
+        id="export.savePreset"
+        label="Save"
+        disabled={busy || !model.presetName.trim() || !!model.error}
+        onClick={() => watch(model.savePreset())}
+      />
+    </FormRow>
+  );
+  const blur = shows(o, "mblur") ? toggle("mblur") : null;
+  const sound = [
+    shows(o, "audio") ? toggle("audio") : null,
+    shows(o, "audioCoding") && p.hasAudio && o.audio
+      ? select("audioCoding", audioCodings)
+      : null,
+    shows(o, "alpha") ? toggle("alpha") : null,
+  ];
+  const captions =
+    p.captionLayers && model.kind !== "project"
+      ? [
+          toggle("captionsBurn"),
+          model.kind === "video" && !model.asking
+            ? select("captionsSidecar", sidecars)
+            : null,
+        ]
+      : [];
   return (
     <UI.SheetAnchor
       id="export.sheet"
@@ -578,7 +648,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
               gap: token("space.lg"),
               flexShrink: 1,
               minHeight: token("metrics.row"),
-              maxHeight: token("metrics.sheet_body_max"),
+              ...(drawn ? {} : { maxHeight: token("metrics.sheet_body_max") }),
               overflow: "hidden",
             }}
           >
@@ -604,14 +674,15 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
               </Group>
             ) : null}
             {model.linking ? <LinkOptions model={model} busy={busy} /> : (<>
-            <Group label="Output">
+            <Group label={drawn ? undefined : "Output"} name="Output">
+              {drawn && model.kind !== "project" ? presetChoice : null}
               {s.ask && model.kind === "video" ? (
                 <UI.FormRow
                   id="export.row.by"
                   label="Rendered By"
                   detail={
                     model.asking
-                      ? "They see your version and these settings, and say yes with Touch ID. The video comes back here."
+                      ? said("They see your version and these settings, and say yes with Touch ID. The video comes back here.")
                       : undefined
                   }
                   control={
@@ -621,7 +692,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                       value={model.by}
                       disabled={busy}
                       options={[
-                        { id: "here", label: "This Mac" },
+                        { id: "here", label: said("This Mac") },
                         { id: "someone", label: "Ask Someone" },
                       ]}
                       onChange={(by) =>
@@ -814,6 +885,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
             </Group>
             {model.kind !== "project" ? (
               <Group label="Rendering">
+                {drawn ? [...sound, ...captions, blur] : null}
                 {/* HDR MP4 is always HEVC 10-bit: H.264 carries no HDR. */}
                 {shows(o, "codec") &&
                 !(p.hdr && (o.dynamicRange ?? "sdr") !== "sdr")
@@ -882,69 +954,23 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                 {p.studio && o.format !== "json" && !model.asking
                   ? toggle("studioReducedSize")
                   : null}
-                {shows(o, "mblur") ? toggle("mblur") : null}
-                {shows(o, "audio") ? toggle("audio") : null}
-                {shows(o, "audioCoding") && p.hasAudio && o.audio
-                  ? select("audioCoding", audioCodings)
-                  : null}
-                {shows(o, "alpha") ? toggle("alpha") : null}
+                {drawn ? null : blur}
+                {drawn ? null : sound}
                 {shows(o, "useProxies") && !model.asking
                   ? toggle("useProxies")
                   : null}
               </Group>
             ) : null}
-            {p.captionLayers && model.kind !== "project" ? (
-              <Group label="Captions">
-                {toggle("captionsBurn")}
-                {model.kind === "video" && !model.asking
-                  ? select("captionsSidecar", sidecars)
-                  : null}
-              </Group>
+            {captions.length && !drawn ? (
+              <Group label="Captions">{captions}</Group>
             ) : null}
             {model.kind !== "project" ? (
-              <Group label="Presets">
-                <FormRow name="preset">
-                  <UI.PopUpButton
-                    id="export.preset"
-                    label="Saved Preset"
-                    title={rows.preset[1]}
-                    binding={s.bindings.preset}
-                    value={model.chosenPreset}
-                    disabled={busy}
-                    options={[
-                      { v: "", label: "Choose Preset" },
-                      ...s.presets.map((p) => ({ v: p.id, label: p.name })),
-                    ]}
-                    onChange={(e) => watch(model.choosePreset(String(e.value)))}
-                  />
-                </FormRow>
-
-                <FormRow name="presetSave">
-                  <UI.TextField
-                    id="export.presetName"
-                    label="Save as Preset"
-                    title={rows.presetSave[1]}
-                    binding={s.bindings.presetName}
-                    value={model.presetName}
-                    disabled={busy}
-                    style={{ width: token("metrics.value_column") }}
-                    metadata={{ export: { placeholder: "Preset name" } }}
-                    onInput={(e) => model.namePreset(String(e.value ?? ""))}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.stopPropagation();
-                        watch(model.savePreset());
-                      }
-                    }}
-                    preventDefault={{ keydown: ["Enter"] }}
-                  />
-                  <Action
-                    id="export.savePreset"
-                    label="Save"
-                    disabled={busy || !model.presetName.trim() || !!model.error}
-                    onClick={() => watch(model.savePreset())}
-                  />
-                </FormRow>
+              <Group
+                label={drawn ? undefined : "Presets"}
+                name="Presets"
+              >
+                {drawn ? null : presetChoice}
+                {presetSave}
               </Group>
             ) : null}
             {/* Notes stand under their card, on the text column. */}
@@ -968,7 +994,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                   : colorNote}
               </text>
             ) : null}
-            <RenderQueue model={model} watch={watch} />
+            {drawn ? null : <RenderQueue model={model} watch={watch} />}
             </>)}
           </scroll>
           {model.linking ? <LinkLine model={model} watch={watch} /> : <text
@@ -1000,7 +1026,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
               <div style={cluster}>
                 <Action
                   id="export.showInFinder"
-                  label="Show in Finder"
+                  label={said("Show in Finder")}
                   onClick={() => watch(model.showInFinder())}
                 />
                 <Action

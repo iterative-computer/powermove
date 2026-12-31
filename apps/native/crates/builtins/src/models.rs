@@ -2439,6 +2439,10 @@ impl Backend {
             }
             self.native.export = json!({"version":1,"sequence":1,"project":null,"options":options,"bindings":fields,"presets":[],"capabilities":{},"run":{"phase":"idle"}});
         }
+        #[cfg(target_os = "linux")]
+        {
+            self.native.export["system"] = json!("linux");
+        }
         self.native.export["extensions"] = self.native.export_extensions.clone();
         let options: pm_promedia::export_panel::Options =
             crate::delivery::options(&self.native.export["options"])?;
