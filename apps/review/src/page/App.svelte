@@ -13,6 +13,7 @@
   import { Link, type Said } from './link.svelte';
   import { Spring, still } from './motion';
   import { Player } from './player.svelte';
+  import { CRAMPED, ROOM } from './room';
 
   let { secret, net }: { secret: string; net: Net } = $props();
   // One page is one link for as long as it is open.
@@ -51,6 +52,8 @@
   player.onplay = () => (opened = null);
   player.onrest = (frame) => { if (video) link.keep.set('spots', { ...link.keep.get('spots'), [video.id]: frame }); glow?.look(); };
   $effect(() => { void player.frame; if (!player.playing && player.shows) glow?.look(); });
+  // Sideways the page itself scrolls, for that is when a phone's browser puts its bars away.
+  $effect(() => { document.documentElement.classList.toggle('lying', low); if (!low) scrollTo(0, 0); });
   $effect(() => { document.title = link.page ? link.page.title : 'Powermove'; });
 
   function open(note: Said) {
@@ -103,6 +106,9 @@
   };
   let settled = false;
 
+  // As at the gate: without room over the keyboard it goes again, and why is said beside the box.
+  $effect(() => { if (composing && high < CRAMPED) { (document.activeElement as HTMLElement).blur(); link.tell({ text: ROOM }); } });
+
   /* ---- keys ---- */
   let space = false;
   function keydown(e: KeyboardEvent) {
@@ -138,20 +144,26 @@
     try {
       if (link.state === 'password') return (await link.unlock(text)) ? null : 'That isn’t it. Try again.';
       await link.enter(text);
+      if (low) scrollTo(0, 0);
       return null;
     } catch (error) { return codeOf(error) === 'offline' ? 'You seem to be offline.' : codeOf(error) === 'rate_limited' ? 'Too many tries. Wait a minute.' : 'That didn’t work. Try again.'; }
   }
   /* On a phone the film gives way as one reads on, down to a third of the screen. The keyboard leaves only what is over it. */
-  let room = $state<HTMLElement>(), read = $state(0), wide = $state(innerWidth), high = $state(innerHeight), top = $state(0), hand = $state(0);
+  let read = $state(0), wide = $state(innerWidth), high = $state(innerHeight), top = $state(0), hand = $state(0);
   function scrolled(e: Event) { if (narrow) read = Math.max(0, (e.currentTarget as HTMLElement).scrollTop); }
   const most = $derived(Math.min(wide / ratio, high - 84 - (composing ? hand : Math.max(hand, 58) + 84))), now = $derived(Math.max(Math.min(most, high * 0.34), most - read));
   function fit() {
-    const v = visualViewport;
-    wide = innerWidth; high = v && v.scale < 1.05 ? v.height : innerHeight; top = v && v.scale < 1.05 ? v.offsetTop : 0;
+    // Only a cursor in a field brings a keyboard, and without one Safari can go on leaving out room for it.
+    const v = document.activeElement?.matches('input, textarea') && visualViewport && visualViewport.scale < 1.05 ? visualViewport : null;
+    wide = innerWidth; high = v?.height ?? innerHeight; top = v?.offsetTop ?? 0;
   }
   onMount(() => {
-    fit(); visualViewport?.addEventListener('resize', fit); visualViewport?.addEventListener('scroll', fit); addEventListener('resize', fit);
-    return () => { visualViewport?.removeEventListener('resize', fit); visualViewport?.removeEventListener('scroll', fit); removeEventListener('resize', fit); };
+    // Safari can still have the old sizes when it says that something changed, and doesn't say so again.
+    let later: number[] = [];
+    const turned = () => { fit(); later.forEach(clearTimeout); later = [120, 400, 1000].map((ms) => window.setTimeout(fit, ms)); };
+    const from: [EventTarget | null, string][] = [[visualViewport, 'resize'], [visualViewport, 'scroll'], [window, 'resize'], [window, 'focusin'], [window, 'focusout']];
+    turned(); for (const [on, name] of from) on?.addEventListener(name, turned);
+    return () => { later.forEach(clearTimeout); for (const [on, name] of from) on?.removeEventListener(name, turned); };
   });
   onMount(() => {
     void link.open().then(() => setTimeout(() => (settled = true), 400));
@@ -179,7 +191,7 @@
     {#if link.state === 'away'}<button class="pill main" onclick={() => { link.state = 'opening'; void link.open(); }}>Try Again</button>{/if}
   </main>
 {:else if link.page}
-  <main class="room" class:low class:narrow class:writes={composing && high < 480} class:alone-film={!talks} bind:this={room} style:--ratio={ratio} style:--film={narrow ? `${now}px` : null} style:--gone={narrow ? `${most - now}px` : null} style:height={narrow ? `${high}px` : null} style:top={narrow ? `${top}px` : null} inert={!inside}>
+  <main class="room" class:low class:narrow class:writes={composing && high < 480} class:alone-film={!talks} style:--ratio={ratio} style:--film={narrow ? `${now}px` : null} style:--gone={narrow ? `${most - now}px` : null} style:height={narrow ? `${high}px` : null} style:top={narrow ? `${top}px` : null} inert={!inside}>
     <section class="stage" aria-label="Video">
       {#if video?.src}
         <div class="fit">
@@ -193,7 +205,7 @@
             {/if}
           </Film>
         </div>
-        <div class="under"><Dock {player} notes={link.here} {over} talks={narrow ? null : low || talks} ontalks={() => { if (low) room?.scrollTo({ top: high * 0.86, behavior: still() ? 'auto' : 'smooth' }); else talks = !talks; }} onopen={open} /></div>
+        <div class="under"><Dock {player} notes={link.here} {near} {over} talks={narrow ? null : low || talks} ontalks={() => { if (low) scrollTo({ top: high * 0.86, behavior: still() ? 'auto' : 'smooth' }); else talks = !talks; }} onopen={open} /></div>
       {:else}
         <div class="empty" role="status">
           {#if link.taken !== null}<h2>V{link.taken} was taken back</h2>{#if link.newest}<button class="pill" onclick={() => link.newest && watch(link.newest.id)}>Watch V{link.newest.number}</button>{/if}
@@ -272,8 +284,8 @@
   .narrow .side { transition: opacity .16s; } .narrow.writes .side { opacity: 0; }
   /* On black, whatever the room. */
   .low .stage, .stage:fullscreen { color-scheme: dark; color: var(--ink); }
-  .low { display: block; overflow-y: auto; padding: 0; }
-  .low .stage { height: 100%; position: relative; background: #000; }
+  .low { display: block; position: relative; padding: 0; }
+  .low .stage { height: 100dvh; position: relative; background: #000; }
   .low .fit { width: min(100cqw, 100cqh * var(--ratio)); border-radius: 0; box-shadow: none; }
   .low .under { position: absolute; bottom: 12px; left: max(16px, env(safe-area-inset-left)); right: max(16px, env(safe-area-inset-right)); width: auto; }
   .low .side { width: auto; padding: 12px max(16px, env(safe-area-inset-right)) 16px max(16px, env(safe-area-inset-left)); }

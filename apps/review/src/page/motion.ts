@@ -5,6 +5,12 @@ export type Stiff = { stiffness: number; damping: number };
 /** Settles in about a third of a second, a hair past where it goes. */
 export const SHEET: Stiff = { stiffness: 420, damping: 34 };
 
+/** The same for what CSS draws: a spring's way from 0 to 1 over the time it takes to come to rest. */
+export function springs(stiffness: number, damping: number) {
+  const w = Math.sqrt(stiffness), z = damping / (2 * w), d = w * Math.sqrt(1 - z * z), rest = Math.log(250) / (z * w);
+  return { duration: rest * 1000, at: (t: number) => (t <= 0 ? 0 : t >= 1 ? 1 : 1 - Math.exp(-z * w * rest * t) * (Math.cos(d * rest * t) + ((z * w) / d) * Math.sin(d * rest * t))) };
+}
+
 export class Spring {
   value: number;
   private speed = 0;

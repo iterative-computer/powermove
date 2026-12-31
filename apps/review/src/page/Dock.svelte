@@ -3,26 +3,37 @@
   import Face from './Face.svelte';
   import Icon from './Icon.svelte';
   import type { Said } from './link.svelte';
-  import { still } from './motion';
+  import { still, springs } from './motion';
   import type { Player } from './player.svelte';
   import { clock } from './time';
 
-  let { player, notes, over, talks, ontalks, onopen }: {
-    player: Player; notes: Said[]; over: boolean; onopen: (note: Said) => void;
+  let { player, notes, near, over, talks, ontalks, onopen }: {
+    player: Player; notes: Said[]; over: boolean;
+    /** The comment that is open, or that the film is at. */
+    near: string | undefined; onopen: (note: Said) => void;
     /** The comments stand beside it. Null where they can't be put away. */
     talks: boolean | null; ontalks: () => void;
   } = $props();
 
   let track: HTMLDivElement, dock: HTMLDivElement;
   let hover = $state.raw<{ x: number; frame: number; note?: Said } | null>(null), finger = $state(false);
-  const dots = $derived(notes.filter((n): n is Said & { frame: number } => n.frame !== null));
   const away = $derived(over && !player.awake && !player.scrubbing && !hover && player.playing);
   const share = (frame: number) => (player.frames > 1 ? frame / (player.frames - 1) : 0);
+  let width = $state(0), long = $state(0);
+  const FACE = 20;
+  /** Whose comment it is, standing on its moment. Where two would touch they are dots, and where most would, all are. */
+  const pins = $derived.by(() => {
+    const all = notes.filter((n): n is Said & { frame: number } => n.frame !== null), at = all.map((n) => share(n.frame) * long);
+    const roomy = at.map((x, i) => x - (at[i - 1] ?? -99) >= FACE + 4 && (at[i + 1] ?? long + 99) - x >= FACE + 4), faces = long > 0 && roomy.filter(Boolean).length * 2 > all.length;
+    return all.map((note, i) => ({ note, face: faces && roomy[i]! }));
+  });
+  /** One is marked: what is pointed at, or else what is open. */
+  const lit = $derived(hover?.note?.id ?? near);
 
   function at(e: PointerEvent) {
     const r = track.getBoundingClientRect(), x = Math.min(Math.max(e.clientX - r.left, 0), r.width);
-    let note: (typeof dots)[number] | undefined, near = 9;
-    for (const n of dots) { const far = Math.abs(share(n.frame) * r.width - x); if (far < near) { near = far; note = n; } }
+    let note: (typeof pins)[number]['note'] | undefined, least = 12;
+    for (const { note: n, face } of pins) { const far = Math.abs(share(n.frame) * r.width - x); if (far < (face ? least : Math.min(least, 9))) { least = far; note = n; } }
     const frame = note ? note.frame : Math.round((x / r.width) * (player.frames - 1)), d = dock.getBoundingClientRect();
     hover = { x: r.left - d.left + (note ? share(frame) * r.width : x), frame, ...(note && { note }) };
     return frame;
@@ -57,12 +68,12 @@
     const n = Math.min(Math.round(hover.frame / strip.every), strip.count - 1), c = n % strip.columns, r = Math.floor(n / strip.columns);
     return { size: `${strip.columns * wide}px auto`, at: `${-c * wide}px ${-r * wide * (strip.height / strip.width)}px` };
   });
-  let width = $state(0), long = $state(0);
-  /** So many that they would run into each other: they are drawn small. */
-  const crowd = $derived(dots.length > 6 && dots.length * 14 > long);
+  /** The more of them, the smaller each is. */
+  const dot = $derived(Math.round(Math.min(Math.max((long / pins.length) * 0.34, 4), 10)));
   const half = $derived((hover?.note ? Math.max(wide, 224) : Math.max(wide, 60)) / 2 + 6);
   const rise = (_: Element) => ({ duration: still() ? 0 : 140, css: (t: number) => `opacity:${t};transform:translateY(${(1 - t) * 6}px)` });
-  const drip = (_: Element) => ({ duration: still() ? 0 : 340, css: (t: number) => { const s = 1 + 2.2 * (t - 1) ** 3 + 1.2 * (t - 1) ** 2; return `scale:${t === 0 ? 0 : s}`; } });
+  const { duration: long1, at: pop } = springs(600, 26);
+  const drip = (_: Element) => ({ duration: still() ? 0 : long1, css: (t: number) => `scale:${pop(t)}` });
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
@@ -83,10 +94,12 @@
     <span class:off={player.playing}><Icon name="play" size={18} /></span><span class:off={!player.playing}><Icon name="pause" size={18} /></span>
   </button>
   <span class="clock figures">{clock(player.second)}</span>
-  <div class="track" class:held={player.scrubbing} class:crowd bind:this={track} bind:clientWidth={long} role="slider" tabindex="0" aria-label="Time" aria-valuemin="0" aria-valuemax={Math.round(player.length)} aria-valuenow={player.second} aria-valuetext="{clock(player.second)} of {clock(player.length)}"
+  <div class="track" class:held={player.scrubbing} style:--dot={dot} bind:this={track} bind:clientWidth={long} role="slider" tabindex="0" aria-label="Time" aria-valuemin="0" aria-valuemax={Math.round(player.length)} aria-valuenow={player.second} aria-valuetext="{clock(player.second)} of {clock(player.length)}"
     onpointerdown={grab} onpointermove={drag} onpointerup={drop} onpointercancel={drop} onpointerleave={() => !player.scrubbing && (hover = null)} onkeydown={key}>
     <div class="line"><b class="done" style:transform="scaleX({player.part})"></b></div>
-    {#each dots as n (n.id)}<i class="dot" class:near={hover?.note?.id === n.id} class:past={n.frame <= player.frame} style:left="{share(n.frame) * 100}%" in:drip out:drip></i>{/each}
+    {#each pins as { note: n, face } (n.id)}
+      <i class="pin" class:lit={lit === n.id} class:peopled={face} style:left="{share(n.frame) * 100}%" transition:drip><b class="dot"></b>{#if face}<b class="stands" transition:drip><Face of={n.by} size={FACE} /></b>{/if}</i>
+    {/each}
     <div class="head" style:transform="translateX({player.part * 100}%)"><b></b></div>
   </div>
   <span class="clock end figures">{clock(player.length)}</span>
@@ -102,7 +115,7 @@
 </div>
 
 <style>
-  .dock { position: relative; display: flex; align-items: center; height: 52px; padding: 6px; border-radius: 26px; user-select: none; -webkit-user-select: none; }
+  .dock { --dock: light-dark(#fff, #2a2522); --quiet: light-dark(#a8a29e, #8a8580); position: relative; display: flex; align-items: center; height: 52px; padding: 6px; border-radius: 26px; user-select: none; -webkit-user-select: none; }
   .laid { transition: opacity .2s, translate .32s var(--ease); }
   .away { opacity: 0; translate: 0 8px; }
   .big { width: 40px; height: 40px; color: var(--ink); }
@@ -118,11 +131,15 @@
   .line { position: absolute; left: 0; right: 0; top: 18px; height: 4px; border-radius: 2px; background: var(--press); overflow: hidden; transition: scale .16s; }
   .track:hover .line, .held .line { scale: 1 1.5; }
   .done { position: absolute; inset: 0; background: var(--ink); transform-origin: 0 0; }
-  .dot { position: absolute; top: 15px; width: 10px; height: 10px; margin-left: -5px; border-radius: 50%; background: var(--mark); box-shadow: 0 0 0 2px light-dark(#fff, #2a2522); transition: scale .18s var(--ease); }
-  .crowd .dot { top: 17px; width: 6px; height: 6px; margin-left: -3px; box-shadow: 0 0 0 1px light-dark(#fff, #2a2522); }
-  .dot.near { scale: 1.4; } .crowd .dot.near { scale: 2; z-index: 1; }
+  .pin { position: absolute; top: 20px; width: 0; height: 0; }
+  .dot { --size: calc(var(--dot) * 1px); position: absolute; left: calc(var(--size) / -2); top: calc(var(--size) / -2); width: var(--size); height: var(--size); border-radius: 50%; background: var(--quiet); box-shadow: 0 0 0 calc(var(--size) / 5) var(--dock); transition: scale .2s var(--ease), background .16s; }
+  /* It stands on the line, and on its mark where that is. */
+  .stands { position: absolute; left: -10px; bottom: 2px; transform-origin: 50% 100%; transition: translate .24s var(--ease); }
+  .peopled .dot { scale: 0; }
+  .lit { z-index: 1; } .lit .dot { background: var(--mark); scale: calc(12 / var(--dot)); }
+  .peopled.lit .dot { scale: calc(7 / var(--dot)); } .peopled.lit .stands { translate: 0 -3px; }
   .head { position: absolute; inset: 0; pointer-events: none; }
-  .head b { position: absolute; left: -7px; top: 13px; width: 14px; height: 14px; border-radius: 50%; background: var(--ink); box-shadow: 0 0 0 2.5px light-dark(#fff, #2a2522); scale: 0; transition: scale .18s var(--ease); }
+  .head b { position: absolute; left: -7px; top: 13px; width: 14px; height: 14px; border-radius: 50%; background: var(--ink); box-shadow: 0 0 0 2.5px var(--dock); scale: 0; transition: scale .18s var(--ease); }
   .track:hover .head b, .held .head b, .track:focus-visible .head b { scale: 1; }
 
   .sound { display: flex; align-items: center; }

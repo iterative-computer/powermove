@@ -30,6 +30,7 @@
 *, *::before, *::after { box-sizing: border-box; }
 html, body { height: 100%; }
 body { margin: 0; background: var(--page); color: var(--ink); overflow: hidden; overscroll-behavior: none; }
+.lying, .lying body { height: auto; overflow: visible; }
 p, h1, h2, h3, ol, ul { margin: 0; padding: 0; list-style: none; font: inherit; }
 button, input, textarea { font: inherit; letter-spacing: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; border-radius: 0; outline: 0; }
 a { color: inherit; text-decoration: none; }
