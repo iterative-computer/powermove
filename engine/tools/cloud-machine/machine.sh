@@ -56,8 +56,10 @@ engine)
     install -D -t "$engine/bin" "$BUILT/$PROFILE/$name"
   done
   with_libraries "$engine/lib" "$engine"/bin/*
-  # Opened by name when a card is asked for.
-  cp -Ln "$(ldconfig -p | awk '$1 == "libvulkan.so.1" { print $NF; exit }')" "$engine/lib/"
+  # Opened by name when a card is asked for, and what its driver is linked with.
+  for name in libvulkan.so.1 libdl.so.2 libpthread.so.0 librt.so.1; do
+    cp -L "$(ldconfig -p | awk -v name="$name" '$1 == name { print $NF; exit }')" "$engine/lib/"
+  done
   ;;
 card)
   # Vulkan's own note of where the driver is, one card's.
