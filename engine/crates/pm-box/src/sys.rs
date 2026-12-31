@@ -53,6 +53,18 @@ pub fn limit(resource: c_int, most: u64) -> Result<()> {
     ok(unsafe { libc::setrlimit(resource as _, &most) }).map(drop)
 }
 
+/// No dump is made of this process and what it starts: it would write what is
+/// in memory where others read it.
+pub fn no_dumps() -> Result<()> {
+    // No limit says so of one that goes through a socket.
+    let dumps = std::fs::read_to_string("/proc/sys/kernel/core_pattern")?;
+    if dumps.starts_with('@') {
+        return Err(Error::other("dumps go through a socket"));
+    }
+    // 0 still hands one to a program, 1 doesn't, and is too small for a file.
+    limit(libc::RLIMIT_CORE as c_int, 1)
+}
+
 pub fn prctl(what: c_int, value: c_ulong) -> Result<()> {
     const NONE: c_ulong = 0;
     // SAFETY: only options that take numbers are asked for.

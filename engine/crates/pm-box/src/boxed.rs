@@ -26,7 +26,7 @@ pub enum Wall {
     Place = 2,
     /// The empty root and what is shown in it.
     Files = 3,
-    /// Handles, file sizes, dumps.
+    /// Handles, file sizes.
     Handles = 4,
     /// A user without rights.
     User = 5,
@@ -95,11 +95,6 @@ pub enum End {
 impl Boxed {
     /// Starts `program` in a box called `name`.
     pub fn start(all: &Group, name: &str, program: &Program) -> std::result::Result<Boxed, Wall> {
-        // Nothing takes a dump through a socket: no limit says so of that way.
-        let dumps = fs::read_to_string("/proc/sys/kernel/core_pattern").unwrap_or("@".into());
-        if dumps.starts_with('@') {
-            return Err(Wall::Handles);
-        }
         let group = all.inner(name, program.memory, program.processes).map_err(|_| Wall::Limits)?;
         let (ours, theirs) = sys::pair(libc::SOCK_STREAM).map_err(|_| Wall::Handles)?;
         // Its groups are its own only after it is in one.
@@ -218,9 +213,6 @@ fn inside(program: &Program, outside: &mut File) -> std::result::Result<Infallib
     sys::ok(unsafe { libc::sethostname(c"box".as_ptr(), 3) }).map_err(|_| Wall::Place)?;
     root(program).map_err(|_| Wall::Files)?;
     for (what, most) in [
-        // A dump would write what is in memory outside of the box. 0 still
-        // hands one to a program, 1 doesn't, and is too small for a file.
-        (libc::RLIMIT_CORE, 1),
         (libc::RLIMIT_FSIZE, program.file),
         (libc::RLIMIT_NOFILE, 4096),
         (libc::RLIMIT_MSGQUEUE, 0),

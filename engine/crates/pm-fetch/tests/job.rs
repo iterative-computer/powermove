@@ -137,6 +137,28 @@ fn a_stranger_sees_nothing_of_ours() {
     assert!(seen.contains("HOME=/tmp") && seen.contains("0 \"/dev/null\""), "{seen}");
 }
 
+/// Neither the fetcher, which has the pass, nor a box.
+#[test]
+#[ignore = "root in a container"]
+fn nobody_is_dumped() {
+    let server = Server::new("slow", &[b"one file"]);
+    let mut machine = start(&server);
+    server.reaches("alive drawing 0");
+    let mut limited = vec![];
+    for entry in fs::read_dir("/proc").unwrap().flatten() {
+        let read = |name: &str| fs::read_to_string(entry.path().join(name)).unwrap_or_default();
+        if let Some(user) = read("status").lines().find_map(|line| line.strip_prefix("Uid:\t6100")) {
+            let limits = read("limits");
+            let line = limits.lines().find(|line| line.starts_with("Max core file size")).unwrap();
+            assert!(line.split_whitespace().rev().skip(1).take(2).eq(["1", "1"]), "{line}");
+            limited.push(user.chars().next().unwrap());
+        }
+    }
+    limited.sort();
+    assert_eq!(limited, ['1', '2', '3']);
+    assert_eq!(ends(&mut machine), 0);
+}
+
 /// A socket tells about the network it was made in, wherever it is.
 #[test]
 #[ignore = "root in a container"]

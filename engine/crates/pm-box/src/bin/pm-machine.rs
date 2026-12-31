@@ -63,6 +63,7 @@ mod machine {
 
     pub fn main() -> Result<i32> {
         end_when_told();
+        sys::no_dumps()?;
         let folder = std::env::current_exe()?.parent().map(Path::to_owned).unwrap_or_default();
         // Nothing mounted from here on outlives this process and its boxes.
         sys::unshare(libc::CLONE_NEWNS)?;

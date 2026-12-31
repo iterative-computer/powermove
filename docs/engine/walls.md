@@ -109,7 +109,12 @@ movies take as long to read there as in one process
 A job's files are in memory when they are few. Otherwise they are on the
 machine's disk, encrypted with a random key that only the kernel has; the file
 they are in has no name any more. Both are gone when the last process is, however
-it ended. Nothing is swapped, nothing is dumped, and what is logged is a number.
+it ended. Nothing is swapped, and what is logged is a number.
+
+No process is dumped, the fetcher with its pass no more than a box:
+`pm-machine` says so of itself before it starts anything. On a machine whose
+dumps go through a socket, which no limit stops, it ends right there, and the
+server only hears that nobody comes.
 
 What a box writes on its standard error names files and layers. It goes nowhere.
 
