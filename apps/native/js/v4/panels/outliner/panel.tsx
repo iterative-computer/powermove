@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   EmptyState,
+  PushButton,
   TextField,
   ToolbarItem,
   TreeItem,
@@ -18,19 +19,34 @@ const glyph = {
   symbolSize: token("metrics.symbol_inline"),
   flexShrink: 0,
 } as const;
-/** The rows' leading columns, a disclosure and a mark, are this wide. */
-const column = {
-  ...line,
-  justifyContent: "center",
-  width: token("metrics.symbol_toolbar"),
+/** A level is a disclosure wide and its gap, so what a row holds starts under
+ * that row's mark. */
+const level = {
+  width: token("metrics.symbol_inline"),
+  marginRight: token("space.md"),
   flexShrink: 0,
 } as const;
-/** A row's own height leaves the pill its corners, so rows never touch. */
+/** A row with nothing under it leads with the Project panel's tile. */
+const tile = {
+  ...line,
+  justifyContent: "center",
+  overflow: "hidden",
+  width: token("metrics.media_row_thumb_width"),
+  height: token("metrics.media_row_thumb_height"),
+  marginLeft: token("metrics.gap"),
+  marginRight: token("space.md"),
+  borderRadius: token("radius.xs"),
+  background: token("colors.fill"),
+  flexShrink: 0,
+} as const;
+/** Rows kept ready past each end of the ones on show. */
 const BUFFER = 24;
 
 interface OutlinerProps {
   model: OutlinerModel;
   bindings: { search: string; rename: string };
+  /** A row's height in points, the Project panel's own. */
+  rowHeight: number;
   /** The layer or model part under the pointer, outlined in the viewer. */
   point: (line: Line | null) => void;
   /** Puts the tree's row at this index in view. */
@@ -43,6 +59,7 @@ const rowId = (key: string) => `outliner:${key}`;
 export function OutlinerPanel({
   model,
   bindings,
+  rowHeight,
   point,
   reveal,
 }: OutlinerProps) {
@@ -133,7 +150,6 @@ export function OutlinerPanel({
           height: token("metrics.header"),
           paddingLeft: token("metrics.inset"),
           paddingRight: token("metrics.inset"),
-          gap: token("metrics.gap"),
         }}
       >
         <TextField
@@ -151,20 +167,6 @@ export function OutlinerPanel({
             if (event.key === "Escape") setQuery("");
           }}
         />
-        {parts ? (
-          <ToolbarItem
-            id="outliner:original"
-            label={
-              original ? "Show organized parts" : "Show original hierarchy"
-            }
-            title={
-              original ? "Show Organized Parts" : "Show Original Hierarchy"
-            }
-            metadata={{ symbol: "list.bullet.indent" }}
-            active={original}
-            onClick={() => setOriginal(!original)}
-          />
-        ) : null}
       </div>
       <virtual-list
         id={ROWS}
@@ -172,7 +174,8 @@ export function OutlinerPanel({
         label="3D scene"
         count={count}
         range={[start, end]}
-        metadata={{ rowHeightToken: "metrics.row", fixedItems: true }}
+        itemSize={rowHeight}
+        metadata={{ fixedItems: true }}
         onRangeChange={({ range: next }) => {
           if (!next) return;
           const [first, after] = next;
@@ -193,9 +196,6 @@ export function OutlinerPanel({
           flexGrow: 1,
           flexShrink: 1,
           overflow: "scroll",
-          paddingLeft: token("metrics.gap"),
-          paddingRight: token("metrics.gap"),
-          paddingBottom: token("metrics.gap"),
         }}
       >
         {!shown.length ? (
@@ -203,8 +203,9 @@ export function OutlinerPanel({
             role="status"
             style={{
               color: token("colors.muted"),
-              fontSize: token("typography.label"),
-              paddingLeft: token("metrics.gap"),
+              fontSize: token("typography.body"),
+              paddingLeft: token("metrics.inset"),
+              paddingRight: token("metrics.inset"),
             }}
           >
             {`Nothing matches “${query}”`}
@@ -212,6 +213,14 @@ export function OutlinerPanel({
         ) : null}
         {shown.slice(start, end).map((row) => {
           const faint = !row.visible || row.dimmed;
+          const holds = row.open !== undefined;
+          const ink = token(
+            faint
+              ? "colors.muted"
+              : row.selected
+                ? "colors.text"
+                : "colors.secondary",
+          );
           return (
             <TreeItem
               key={row.key}
@@ -246,23 +255,18 @@ export function OutlinerPanel({
               style={{
                 ...line,
                 flexShrink: 0,
-                borderRadius: token("metrics.inner_radius"),
-                paddingLeft: token("metrics.border"),
+                height: token("metrics.inspector_row"),
+                paddingLeft: token("metrics.gap"),
                 paddingRight: token("metrics.gap"),
                 ...(row.selected
                   ? { background: token("colors.selected_fill") }
                   : {}),
               }}
             >
-              {Array.from({ length: row.depth }, (_, level) => (
-                <div
-                  key={level}
-                  style={{ width: token("metrics.tree_indent"), flexShrink: 0 }}
-                />
+              {Array.from({ length: row.depth }, (_, at) => (
+                <div key={at} style={level} />
               ))}
-              {row.open === undefined ? (
-                <div style={{ ...column, width: token("metrics.hit") }} />
-              ) : (
+              {holds ? (
                 <ToolbarItem
                   id={`outliner:open:${row.key}`}
                   label={`${row.open ? "Collapse" : "Expand"} ${row.label}`}
@@ -270,46 +274,53 @@ export function OutlinerPanel({
                   metadata={{
                     symbol: row.open ? "chevron.down" : "chevron.right",
                   }}
-                  style={{ ...column, ...glyph }}
+                  style={{
+                    ...glyph,
+                    color: token("colors.secondary"),
+                    marginRight: token("space.hair"),
+                  }}
                   onClick={(event) => {
                     event.stopPropagation();
                     disclose(row.key, !row.open);
                   }}
                 />
+              ) : null}
+              {holds ? (
+                <text
+                  attr={{
+                    symbol:
+                      row.kind === "folder"
+                        ? "folder.fill"
+                        : (marks[row.mark] ?? "cube"),
+                  }}
+                  style={{
+                    symbolSize: token("metrics.symbol_panel"),
+                    marginRight: token("space.md"),
+                    flexShrink: 0,
+                    color: ink,
+                  }}
+                />
+              ) : (
+                <div role="presentation" style={tile}>
+                  {row.swatch ? (
+                    <div
+                      metadata={{ materialSwatch: row.swatch }}
+                      style={{
+                        width: token("metrics.symbol_inline"),
+                        height: token("metrics.symbol_inline"),
+                        borderRadius: token("metrics.symbol_inline"),
+                        borderWidth: token("metrics.border"),
+                        borderColor: token("colors.separator"),
+                      }}
+                    />
+                  ) : (
+                    <text
+                      attr={{ symbol: marks[row.mark] ?? "cube" }}
+                      style={{ ...glyph, color: ink }}
+                    />
+                  )}
+                </div>
               )}
-              <div style={{ ...column, marginRight: token("space.xs") }}>
-                {row.kind === "part" && row.swatch ? (
-                  <div
-                    role="presentation"
-                    metadata={{ materialSwatch: row.swatch }}
-                    style={{
-                      width: token("metrics.symbol_inline"),
-                      height: token("metrics.symbol_inline"),
-                      borderRadius: token("metrics.symbol_inline"),
-                      borderWidth: token("metrics.border"),
-                      borderColor: token("colors.separator"),
-                    }}
-                  />
-                ) : (
-                  <text
-                    attr={{
-                      symbol:
-                        row.kind === "folder"
-                          ? "folder"
-                          : row.kind === "part"
-                            ? "circle"
-                            : (marks[row.mark] ?? "cube"),
-                    }}
-                    style={{
-                      ...glyph,
-                      color: token(
-                        row.selected ? "colors.text" : "colors.secondary",
-                      ),
-                      ...(faint ? { color: token("colors.muted") } : {}),
-                    }}
-                  />
-                )}
-              </div>
               {renaming === row.key ? (
                 <TextField
                   id={`outliner:rename:${row.layer}`}
@@ -345,10 +356,14 @@ export function OutlinerPanel({
                   style={{
                     flexGrow: 1,
                     flexShrink: 1,
+                    marginRight: token("space.md"),
                     overflow: "hidden",
                     textOverflow: "ellipsis",
                     whiteSpace: "nowrap",
-                    fontSize: token("typography.label"),
+                    fontSize: token("typography.body"),
+                    ...(holds
+                      ? { fontWeight: token("typography.medium_weight") }
+                      : {}),
                     color: token(faint ? "colors.muted" : "colors.text"),
                   }}
                 >
@@ -363,6 +378,7 @@ export function OutlinerPanel({
                     height: token("metrics.gap"),
                     borderRadius: token("metrics.inner_radius"),
                     background: token("colors.accent"),
+                    marginRight: token("metrics.gap"),
                     flexShrink: 0,
                   }}
                 />
@@ -371,8 +387,31 @@ export function OutlinerPanel({
                 <text
                   attr={{ symbol: "lock.fill" }}
                   title="Locked"
-                  style={glyph}
+                  style={{ ...glyph, marginRight: token("metrics.gap") }}
                 />
+              ) : null}
+              {row.detail && (row.visible || row.kind === "folder") ? (
+                // The eye takes its place under the pointer.
+                <text
+                  metadata={row.kind === "folder" ? {} : { hoverHide: true }}
+                  style={{
+                    flexShrink: 0,
+                    maxWidth: token("metrics.label_column"),
+                    marginRight: token("metrics.gap"),
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    fontSize: token("typography.minimum"),
+                    fontVariantNumeric: "tabular-nums",
+                    color: token(
+                      row.selected
+                        ? "colors.selected_secondary"
+                        : "colors.muted",
+                    ),
+                  }}
+                >
+                  {row.detail}
+                </text>
               ) : null}
               {row.kind === "folder" ? null : (
                 <ToolbarItem
@@ -401,6 +440,26 @@ export function OutlinerPanel({
           );
         })}
       </virtual-list>
+      {parts ? (
+        <div
+          id="outliner:footer"
+          style={{
+            ...line,
+            flexShrink: 0,
+            height: token("metrics.header"),
+            paddingLeft: token("metrics.inset"),
+            paddingRight: token("metrics.inset"),
+          }}
+        >
+          <PushButton
+            id="outliner:original"
+            label={
+              original ? "Show Organized Parts" : "Show Original Hierarchy"
+            }
+            onClick={() => setOriginal(!original)}
+          />
+        </div>
+      ) : null}
     </div>
   );
 }
