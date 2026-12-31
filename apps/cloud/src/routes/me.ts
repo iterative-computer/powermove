@@ -17,6 +17,7 @@ import { projectGoneEmail } from '../email';
 import { changed } from '../live';
 import { leaveNews, renameNews } from '../newsletter';
 import { mail, membersOf, named, tell } from '../people';
+import { endReviewsOf, linksChanged } from '../reviews/files';
 import { cardsOf, release } from '../billing/cardholder';
 import { endPlan, existingCustomer, forgetBilling, orUnavailable } from '../billing/checkout';
 import { outer } from '../db/list';
@@ -202,6 +203,8 @@ export const me = new Hono<Env>()
         }
       }
       await leaveNews(tx, s.userId);
+      await linksChanged(tx, sql`r.workspace_id in (select workspace_id from workspace_members where user_id = ${s.userId}) and exists (select 1 from workspaces w where w.id = r.workspace_id and w.deleted_at is not null)`);
+      await endReviewsOf(tx, s.userId);
       await tx.delete(user).where(eq(user.id, s.userId));
       // Their plans end with it, and its card comes off the others', whose plan stays. Last, when nothing else can refuse
       // the delete: what Stripe can't do now keeps the account (503 billing_unavailable).
