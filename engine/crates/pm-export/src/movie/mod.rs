@@ -100,6 +100,10 @@ impl MovieSink {
         report.hardware_encoder = Some(encoder::ON_A_CARD);
         report.content_light = light;
         report.bytes = std::fs::metadata(temp).map_or(0, |m| m.len());
+        // The check looks at `cancel` only while it decodes.
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
         Ok(Delivered {
             path: self.output.commit()?,
             report,
