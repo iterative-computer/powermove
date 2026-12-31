@@ -203,6 +203,13 @@ impl Manifest {
         serde_json::to_vec(self).expect("a manifest is JSON")
     }
 
+    /// The manifest of the folder at `root`.
+    pub fn open(root: &Path) -> Result<Manifest, Stop> {
+        let bytes = whole(&root.join(MANIFEST), limits::MANIFEST_BYTES)
+            .map_err(|e| Stop::Folder(format!("{MANIFEST}: {e}")))?;
+        Manifest::read(&bytes)
+    }
+
     /// Reads `bytes` and checks everything a manifest says by itself.
     pub fn read(bytes: &[u8]) -> Result<Manifest, Stop> {
         let stop = |why: String| Stop::Folder(format!("{MANIFEST}: {why}"));
@@ -305,12 +312,9 @@ impl Folder {
     /// Reads the manifest and hashes every file it lists. Files it doesn't
     /// list are not looked at.
     pub fn open(root: &Path, cancel: &AtomicBool) -> Result<Folder, Stop> {
-        let bytes = whole(&root.join(MANIFEST), limits::MANIFEST_BYTES)
-            .map_err(|e| Stop::Folder(format!("{MANIFEST}: {e}")))?;
-        let manifest = Manifest::read(&bytes)?;
         let folder = Folder {
             root: root.to_owned(),
-            manifest,
+            manifest: Manifest::open(root)?,
         };
         let files: Vec<_> = folder.manifest.files.iter().collect();
         let checked = pm_model::parallel::map(files.len(), |i| {

@@ -18,11 +18,11 @@ use crate::time::{NominalRate, declared_rate, nominal_rate};
 use color::{ColorInfo, SideData};
 use pm_protocol::color::AlphaMode;
 use pm_time::{Rate, TimecodeFormat};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use timing::Priming;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StreamKind {
     Video,
@@ -33,7 +33,7 @@ pub enum StreamKind {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FieldOrder {
     Progressive,
@@ -42,7 +42,7 @@ pub enum FieldOrder {
     Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FieldInfo {
     pub order: FieldOrder,
@@ -52,7 +52,7 @@ pub struct FieldInfo {
 }
 
 /// A clean aperture (`clap`): an exact rectangle in pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CleanAperture {
     pub width: f64,
@@ -64,7 +64,7 @@ pub struct CleanAperture {
     pub rect: (u32, u32, u32, u32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AlphaSource {
     /// The pixel format carries alpha (ProRes 4444, PNG, QuickTime Animation, ...).
@@ -77,7 +77,7 @@ pub enum AlphaSource {
 
 /// How expensive a stream is to decode and seek, from its codec and GOP
 /// structure (no decoding).
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecodeCost {
     pub backend: Backend,
@@ -93,7 +93,7 @@ pub struct DecodeCost {
     pub class: CostClass,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CostClass {
     /// Intra-only, or hardware long-GOP up to HD.
@@ -104,7 +104,7 @@ pub enum CostClass {
     Heavy,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexSummary {
     pub source: IndexSource,
@@ -119,7 +119,7 @@ pub struct IndexSummary {
     pub detail: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoProbe {
     pub codec: CodecInfo,
@@ -159,7 +159,7 @@ pub struct VideoProbe {
     pub filmstrip_seed: Vec<usize>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioProbe {
     pub codec: String,
@@ -173,7 +173,7 @@ pub struct AudioProbe {
     pub decodable: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamProbe {
     pub index: usize,
@@ -191,7 +191,7 @@ pub struct StreamProbe {
     pub audio: Option<AudioProbe>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimecodeInfo {
     pub text: String,
@@ -200,7 +200,7 @@ pub struct TimecodeInfo {
     pub frame: Option<i64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaProbe {
     pub path: PathBuf,
@@ -366,6 +366,9 @@ fn kind(t: ff::AVMediaType) -> StreamKind {
 
 /// Probes a file.
 pub fn probe(path: &Path) -> Result<Probed> {
+    if let Some(opener) = crate::elsewhere::opener() {
+        return opener.probe(path);
+    }
     probe_with_input(path).map(|(probed, _)| probed)
 }
 

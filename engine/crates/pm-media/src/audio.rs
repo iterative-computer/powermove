@@ -45,13 +45,13 @@ use crate::error::{MediaError, Result};
 use crate::ff::{Input, check, cstr};
 use crate::probe::timing;
 use crate::sys::ffmpeg as ff;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
 /// A loudspeaker position (FFmpeg's `AVChannel`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Speaker {
     FrontLeft,
@@ -136,7 +136,7 @@ impl Speaker {
 }
 
 /// What a stream decodes to.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioStreamInfo {
     pub path: PathBuf,
@@ -786,6 +786,7 @@ fn samples_to_ts(samples: i64, tb: (i64, i64), rate: u32) -> i64 {
 impl AudioDecoder {
     /// Opens `stream` (the best audio stream when `None`).
     pub fn open(path: &Path, stream: Option<usize>) -> Result<AudioDecoder> {
+        crate::elsewhere::here()?;
         let input = Input::open(path)?;
         let s = match stream {
             Some(s) if s < input.streams() => s,

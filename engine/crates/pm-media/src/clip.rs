@@ -15,7 +15,9 @@ use crate::probe::{MediaProbe, StreamKind};
 /// [`ClipTiming::Presentation`].
 pub const ASSET_TIMING: u64 = 2;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum ClipTiming {
     /// No `timing` member. Picture: source time t shows the frame whose
     /// container presentation time covers t, as the earlier app's decoder

@@ -1,0 +1,23 @@
+[package]
+name = "pm-fetch"
+description = "Speaks with the server for a machine that renders in the cloud (Linux)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Its own TLS and its hashes come from one library.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+base64 = "0.23"
+pm-box = { path = "../pm-box" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
+
+# `tests/job.rs` starts these too: build them with
+# `cargo build -p pm-box -p pm-fetch --bins --examples --features pm-box/trial`.

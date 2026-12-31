@@ -65,6 +65,21 @@ extern "C" fn cancel(_: libc::c_int) {
     CANCEL.store(true, Ordering::Relaxed);
 }
 
+/// Where another process opens the folder's files (`docs/engine/walls.md`),
+/// `POWERMOVE_OPENERS` says how many connections to it there are. A number
+/// that isn't one, or connections that aren't there, are no reason to open
+/// them here.
+fn opener(folder: &Path) -> Result<(), Stopped> {
+    let Some(links) = std::env::var_os("POWERMOVE_OPENERS") else { return Ok(()) };
+    let links = links.to_str().and_then(|n| n.parse().ok()).ok_or("not a number".to_owned());
+    links
+        .and_then(|n| {
+            let links = pm_frames::link::handed(n).map_err(|e| e.to_string())?;
+            pm_frames::link::open_elsewhere(folder, links).map_err(|e| e.to_string())
+        })
+        .map_err(|e| Stopped::new(Code::Folder, format!("the opener: {e}")))
+}
+
 /// A renderer that draws as one without Metal and fonts does, on a Mac too.
 fn renderer() -> Result<Renderer, Stopped> {
     let gpu = pm_gpu::Gpu::without_msl("pm-movie")
@@ -98,8 +113,8 @@ fn main() -> ExitCode {
     let mut lines = Lines(Out(stdout()));
     watch();
     let work = Work::new();
-    let made = Sent::open(folder, &work, &CANCEL)
-        .map_err(Stopped::from)
+    let made = opener(folder)
+        .and_then(|()| Sent::open(folder, &work, &CANCEL).map_err(Stopped::from))
         .and_then(|sent| make(&sent, out, renderer()?, &CANCEL, &mut lines));
     drop(work);
     // Empty now, unless another one is at work.

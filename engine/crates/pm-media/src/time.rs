@@ -7,10 +7,10 @@
 //! `i128` and widen to 256 bits when a product could overflow.
 
 use pm_time::{Rate, Rational, SUPPORTED_RATES, TICKS_PER_SECOND, Tick};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// How [`nominal_rate`] decided.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RateMethod {
     /// Exactly one supported rate is within ±1 timebase unit of the median
@@ -27,14 +27,14 @@ pub enum RateMethod {
 }
 
 /// The section 13 nominal rate of a stream.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NominalRate {
-    #[serde(serialize_with = "rate_serde::one")]
+    #[serde(serialize_with = "rate_serde::one", deserialize_with = "rate_serde::read_one")]
     pub rate: Rate,
     pub method: RateMethod,
     /// Supported rates within ±1 timebase unit of the median duration.
-    #[serde(serialize_with = "rate_serde::many")]
+    #[serde(serialize_with = "rate_serde::many", deserialize_with = "rate_serde::read_many")]
     pub candidates: Vec<Rate>,
     /// Median frame duration over the window, in timebase units.
     pub median_duration: i64,
@@ -45,8 +45,9 @@ pub struct NominalRate {
 /// Rates serialize as `[num, den]`.
 pub mod rate_serde {
     use pm_time::Rate;
-    use serde::Serializer;
+    use serde::de::Error;
     use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn one<S: Serializer>(r: &Rate, s: S) -> Result<S::Ok, S::Error> {
         let mut q = s.serialize_seq(Some(2))?;
@@ -61,6 +62,16 @@ pub mod rate_serde {
             q.serialize_element(&[r.num(), r.den()])?;
         }
         q.end()
+    }
+
+    pub fn read_one<'a, D: Deserializer<'a>>(d: D) -> Result<Rate, D::Error> {
+        let (num, den) = <(i64, i64)>::deserialize(d)?;
+        Rate::new(num, den).map_err(D::Error::custom)
+    }
+
+    pub fn read_many<'a, D: Deserializer<'a>>(d: D) -> Result<Vec<Rate>, D::Error> {
+        let all = Vec::<(i64, i64)>::deserialize(d)?;
+        all.into_iter().map(|(num, den)| Rate::new(num, den).map_err(D::Error::custom)).collect()
     }
 }
 

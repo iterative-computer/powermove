@@ -88,6 +88,7 @@ pub(crate) fn tiff_short(path: &Path, tag: u16) -> Result<Option<u16>> {
 }
 
 pub fn read(path: &Path, pool: &FramePool, format: ImageFormat) -> Result<StillImage> {
+    crate::elsewhere::here()?;
     let err = |e: image::ImageError| MediaError::Image(e.to_string());
     let reader = image::ImageReader::open(path)?.with_guessed_format()?;
     let mut decoder = reader.into_decoder().map_err(err)?;

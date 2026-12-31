@@ -22,6 +22,7 @@ pub mod session;
 pub mod skip;
 
 use crate::dav1d::Dav1dDecoder;
+use crate::elsewhere::Frames;
 use crate::error::{MediaError, Result};
 use crate::ff::alpha::AlphaPairDecoder;
 use crate::ff::decoder::FfDecoder;
@@ -31,18 +32,18 @@ use crate::index::FrameIndex;
 use crate::pool::FramePool;
 use crate::vt::{VtConfig, VtDecoder};
 use arbiter::{HardwareArbiter, HwCodec, HwPermit};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// What a decoded frame is for: ProRes 422 decodes to 16-bit `v216` when it
 /// can reach an export (amendment 6), to `x422` for display only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DecodePurpose {
     Display,
     Export,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Backend {
     VideoToolbox,
@@ -53,7 +54,7 @@ pub enum Backend {
 }
 
 /// What an open decoder is.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecoderInfo {
     pub backend: Backend,
@@ -77,6 +78,9 @@ pub enum Decoder {
     Ff(FfDecoder),
     Dav1d(Dav1dDecoder),
     Alpha(AlphaPairDecoder),
+    /// Another process decodes ([`crate::elsewhere`]): asked for frames, never
+    /// sent a sample.
+    Elsewhere(Box<dyn Frames>),
 }
 
 impl Decoder {
@@ -110,6 +114,7 @@ impl Decoder {
                 zero_copy: true,
                 output: None,
             },
+            Decoder::Elsewhere(frames) => frames.info(),
         }
     }
 
@@ -125,6 +130,7 @@ impl Decoder {
             Decoder::Ff(d) => d.send(Some(p), out),
             Decoder::Dav1d(d) => d.send(Some(p), out),
             Decoder::Alpha(d) => d.send(Some(p), out),
+            Decoder::Elsewhere(_) => crate::elsewhere::here(),
         }
     }
 
@@ -160,6 +166,7 @@ impl Decoder {
             Decoder::Ff(d) => d.send(None, out),
             Decoder::Dav1d(d) => d.send(None, out),
             Decoder::Alpha(d) => d.send(None, out),
+            Decoder::Elsewhere(_) => Ok(()),
         }
     }
 
@@ -180,6 +187,7 @@ impl Decoder {
                 d.flush();
                 Ok(())
             }
+            Decoder::Elsewhere(_) => Ok(()),
         }
     }
 

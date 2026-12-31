@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ImageBackend {
     LibjpegTurbo,
@@ -55,7 +55,7 @@ pub enum ImageBackend {
 }
 
 /// Formats recognized from the first bytes of a file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ImageFormat {
     Png,
@@ -256,7 +256,7 @@ pub struct StillImage {
 }
 
 /// Animation facts.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Animation {
     pub frames: usize,
@@ -284,11 +284,29 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
     read_with(path, pool, Rendition::Hdr)
 }
 
+/// [`read`] for a picture inside another file, a model's texture. The readers
+/// take files, so it is one for as long as that takes.
+pub fn read_bytes(bytes: &[u8], pool: &FramePool) -> Result<StillImage> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    if let Some(opener) = crate::elsewhere::opener() {
+        return opener.still_of(bytes, pool);
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("powermove-{}-{number}.img", std::process::id()));
+    let still = std::fs::write(&path, bytes).map_err(Into::into).and_then(|()| read(&path, pool));
+    let _ = std::fs::remove_file(&path);
+    still
+}
+
 /// [`read`], choosing the rendition of a still with a gain map. JPEG and
 /// AVIF stills are asked of ImageIO only when their headers carry the
 /// structure a gain map needs (a JPEG's MPF segment, an AVIF's `tmap`), so
 /// others keep their own decoders.
 pub fn read_with(path: &Path, pool: &FramePool, rendition: Rendition) -> Result<StillImage> {
+    if let Some(opener) = crate::elsewhere::opener() {
+        return opener.still(path, pool, rendition);
+    }
     let mut head = [0u8; 4096];
     let n = {
         use std::io::Read;
@@ -308,6 +326,9 @@ pub fn read_with(path: &Path, pool: &FramePool, rendition: Rendition) -> Result<
 /// Whether the still at `path` carries a gain map (Interpret Footage offers
 /// its SDR base then).
 pub fn has_gain_map(path: &Path) -> Result<bool> {
+    if let Some(opener) = crate::elsewhere::opener() {
+        return opener.has_gain_map(path);
+    }
     let mut head = [0u8; 512];
     let n = {
         use std::io::Read;
@@ -383,7 +404,10 @@ fn read_native(
 /// Animation frame count and delays (GIF, APNG, animated WebP and AVIF,
 /// HEIF sequences), through ImageIO. None for stills.
 pub fn animation(path: &Path) -> Result<Option<Animation>> {
-    imageio::animation(path)
+    match crate::elsewhere::opener() {
+        Some(opener) => opener.animation(path),
+        None => imageio::animation(path),
+    }
 }
 
 /// Packed RGBA samples ready to place in pool memory.

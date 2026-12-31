@@ -6,17 +6,23 @@ use pm_protocol::color::{Primaries, Transfer};
 // Apple Log and Apple Log 2 are read from the QuickTime `logs` atom with the
 // other tags (`color::log_space`), for every import.
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CameraLog {
     pub primaries: Primaries,
     pub transfer: Transfer,
     /// Where `primaries` comes from.
     pub gamut: Gamut,
+    #[serde(skip_deserializing, default = "unnamed")]
     pub source: &'static str,
 }
 
+/// The metadata was read by another process.
+fn unnamed() -> &'static str {
+    "camera metadata"
+}
+
 /// Whether the metadata names the gamut along with the curve.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Gamut {
     /// It does (Sony's and Panasonic's clip XML, ARRI's QuickTime gamma).
     Named,

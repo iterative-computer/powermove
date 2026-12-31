@@ -5,9 +5,10 @@
 
 use super::arbiter::{HardwareArbiter, LocalArbiter};
 use super::session::Session;
-use super::{Backend, DecoderInfo, Stream, open_lazily};
+use super::{Backend, Decoder, DecoderInfo, Stream, open_lazily};
 use crate::cache::{CacheStats, FrameCache, FrameKey};
 use crate::clip::{ClipTiming, LegacyMap, Span};
+use crate::elsewhere;
 use crate::error::{MediaError, Result};
 use crate::ff::{CodecInfo, Input, PacketReader};
 use crate::frame::DecodedFrame;
@@ -60,15 +61,22 @@ impl MediaSource {
 
     /// Probes and indexes a file's best video stream.
     pub fn open(path: &Path) -> Result<Arc<MediaSource>> {
-        let prepared = crate::probe::cache::lookup(path)?;
-        let (probe, index, extradata, startup_input) = match prepared {
-            Some(prepared) => (
+        let prepared = match elsewhere::opener() {
+            Some(_) => None,
+            None => crate::probe::cache::lookup(path)?,
+        };
+        let (probe, index, extradata, startup_input) = match (prepared, elsewhere::opener()) {
+            (_, Some(opener)) => {
+                let elsewhere::Movie { probe, index, extradata } = opener.movie(path)?;
+                (probe, Arc::new(index), extradata, Arc::default())
+            }
+            (Some(prepared), None) => (
                 prepared.probe,
                 prepared.index,
                 prepared.extradata,
                 prepared.input,
             ),
-            None => {
+            (None, None) => {
                 let (Probed { probe, index }, input) = crate::probe::probe_with_input(path)?;
                 let index = Arc::new(index.ok_or_else(|| MediaError::invalid("no video index"))?);
                 let stream = probe
@@ -883,6 +891,33 @@ impl DecodeService {
         purpose: DecodePurpose,
         prefer: Option<Backend>,
     ) -> Result<Session> {
+        let (reader, decoder) = match elsewhere::opener() {
+            Some(opener) => {
+                let frames = opener.frames(source.path(), purpose, prefer, &self.pool)?;
+                (None, Decoder::Elsewhere(frames))
+            }
+            None => {
+                let decoder = self.open_decoder(source, purpose, prefer)?;
+                (Some(PacketReader::new(source.path(), source.stream)?), decoder)
+            }
+        };
+        let mut s = Session::new(source.index.clone(), reader, decoder, Some(source.color));
+        s.set_window(self.config.session_window);
+        s.set_window_bytes(
+            super::diag::knob("PM_ABL_WINDOW_MIB").map_or(32 << 20, |m| (m << 20) as usize),
+        );
+        s.spill_to(self.cache.clone(), source.id, purpose);
+        self.open_sessions.fetch_add(1, Ordering::Relaxed);
+        super::diag::bump(&super::diag::SESSIONS_OPENED, 1);
+        Ok(s)
+    }
+
+    fn open_decoder(
+        &self,
+        source: &Arc<MediaSource>,
+        purpose: DecodePurpose,
+        prefer: Option<Backend>,
+    ) -> Result<Decoder> {
         // The probe's demuxer serves the first session. Later sessions open
         // one only for a backend that reads through it: VideoToolbox decodes
         // from the index and needs none (a cut into a clip opened again
@@ -898,7 +933,7 @@ impl DecodeService {
             index: &source.index,
             extradata: &source.extradata,
         };
-        let (decoder, _skipped) = open_lazily(
+        open_lazily(
             &spec,
             &|| {
                 if input.get().is_none() {
@@ -913,17 +948,8 @@ impl DecodeService {
             self.arbiter.as_ref(),
             self.config.threads,
             prefer,
-        )?;
-        let reader = PacketReader::new(source.path(), source.stream)?;
-        let mut s = Session::new(source.index.clone(), reader, decoder, Some(source.color));
-        s.set_window(self.config.session_window);
-        s.set_window_bytes(
-            super::diag::knob("PM_ABL_WINDOW_MIB").map_or(32 << 20, |m| (m << 20) as usize),
-        );
-        s.spill_to(self.cache.clone(), source.id, purpose);
-        self.open_sessions.fetch_add(1, Ordering::Relaxed);
-        super::diag::bump(&super::diag::SESSIONS_OPENED, 1);
-        Ok(s)
+        )
+        .map(|(decoder, _skipped)| decoder)
     }
 
     /// Closes every idle session of an instance (a viewer closed, an export

@@ -77,6 +77,7 @@ fn slot(name: &str, gray: bool) -> Option<&'static [usize]> {
 }
 
 pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
+    crate::elsewhere::here()?;
     let cpath = CString::new(
         path.to_str()
             .ok_or_else(|| MediaError::invalid("path is not UTF-8"))?,

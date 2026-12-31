@@ -107,6 +107,7 @@ unsafe impl Send for Dav1dDecoder {}
 
 impl Dav1dDecoder {
     pub fn new(pool: FramePool, threads: i32) -> Result<Self> {
+        crate::elsewhere::here()?;
         unsafe {
             let cookie = Box::new(Cookie { pool });
             let mut s: Dav1dSettings = std::mem::zeroed();
@@ -229,6 +230,7 @@ impl Av1Image {
 /// Decodes one AV1 temporal unit holding a single frame (an AVIF image
 /// item) into memory.
 pub fn decode_image(obus: &[u8], threads: i32) -> Result<Av1Image> {
+    crate::elsewhere::here()?;
     struct Ctx(*mut Dav1dContext);
     impl Drop for Ctx {
         fn drop(&mut self) {
