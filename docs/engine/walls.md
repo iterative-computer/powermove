@@ -32,7 +32,8 @@ folder from a build).
 - a user of its own, without any right, and no way to gain one;
 - limits on memory (no swap), processes, open files, the size of a file, the
   size of the disk and time;
-- a list of system calls it may make (`pm_box::calls`). Any other is refused.
+- a list of system calls it may make (`pm_box::calls`). Any other is answered as
+  by a kernel that has no such call.
 
 The walls are put up from inside, before the program starts, and then looked at
 from outside: the process waits while `pm-machine` compares its places, users,

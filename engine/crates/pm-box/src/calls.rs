@@ -1,6 +1,7 @@
 //! The system calls a program behind the walls may make: a list of what is
-//! allowed. Any other is answered "not permitted", so a library that only
-//! tries one goes on without it.
+//! allowed. Any other is answered as by a kernel that doesn't have it, which is
+//! when libraries go on without it, or another way. A listed one with an
+//! argument that isn't allowed is answered "not permitted".
 
 use std::io::Result;
 
@@ -126,13 +127,10 @@ fn program(calls: Calls) -> Vec<libc::sock_filter> {
         step(IS, PROCESSOR, 1, 0),
         answer(libc::SECCOMP_RET_KILL_PROCESS),
         load(0),
-        // Its arguments are behind a pointer, where nobody can look. Without
-        // it, libraries use `clone`.
-        step(IS, libc::SYS_clone3 as u32, 0, 1),
-        answer(UNKNOWN),
     ];
     // Splitting off a thread, or a process where that is allowed, is never a
-    // new place with rights of its own.
+    // new place with rights of its own. `clone3` isn't listed: its flags are
+    // behind a pointer, where nobody can look.
     // A process says how its end is told, so its flags are never 0.
     let must = if calls == Calls::Draw { libc::CLONE_THREAD as u32 } else { u32::MAX };
     all.extend([
@@ -183,7 +181,7 @@ fn program(calls: Calls) -> Vec<libc::sock_filter> {
     for call in listed().chain(older) {
         all.extend([step(IS, call as u32, 0, 1), answer(libc::SECCOMP_RET_ALLOW)]);
     }
-    all.push(answer(REFUSED));
+    all.push(answer(UNKNOWN));
     all
 }
 
@@ -272,7 +270,7 @@ mod tests {
                 libc::SYS_perf_event_open, libc::SYS_pidfd_getfd, libc::SYS_process_vm_readv, libc::SYS_sendmsg,
                 libc::SYS_recvmsg, libc::SYS_mknodat, libc::SYS_setresuid, libc::SYS_open_by_handle_at,
             ] {
-                assert_eq!(ask(call, 0), REFUSED, "{call}");
+                assert_eq!(ask(call, 0), UNKNOWN, "{call}");
             }
             assert_eq!(ask(libc::SYS_prctl, libc::PR_SET_NAME as u64), YES);
             assert_eq!(ask(libc::SYS_prctl, libc::PR_SET_SECCOMP as u64), REFUSED);
@@ -288,7 +286,7 @@ mod tests {
         assert_eq!(ask(&open, libc::SYS_ioctl, 0), REFUSED);
         assert_eq!(ask(&open, libc::SYS_socketpair, libc::AF_UNIX as u64), YES);
         assert_eq!(ask(&open, libc::SYS_socketpair, libc::AF_INET as u64), REFUSED);
-        assert_eq!(ask(&draw, libc::SYS_socketpair, libc::AF_UNIX as u64), REFUSED);
+        assert_eq!(ask(&draw, libc::SYS_socketpair, libc::AF_UNIX as u64), UNKNOWN);
         // Nor does either ask a socket about its network.
         let control = |p: &[_], what| run(p, libc::SYS_ioctl, PROCESSOR, [3, what]);
         for what in [libc::SIOCGIFCONF as u64, libc::SIOCGIFHWADDR as u64, 0x89f0, 0x8b01, 0xffff_ffff_8008_8912] {
