@@ -183,7 +183,7 @@ fn subsampled_still_then_exact_read_matches_an_independent_full_read() {
     let gpu = pm_gpu::Gpu::new("subsampled still isolation").unwrap();
     let pipelines = Pipelines::new(&gpu.device);
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/still-red.png");
-    let mut media = MediaCache::new(&gpu.device);
+    let mut media = MediaCache::new(&gpu.device, &gpu.queue);
     let read = |cache: &mut MediaCache, edge| {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let target = cache
@@ -206,7 +206,7 @@ fn subsampled_still_then_exact_read_matches_an_independent_full_read() {
     let (small, _) = read(&mut media, Some(16));
     assert!(small.width() <= 16 && small.height() <= 16);
     let (full, actual) = read(&mut media, None);
-    let mut independent = MediaCache::new(&gpu.device);
+    let mut independent = MediaCache::new(&gpu.device, &gpu.queue);
     let (reference, expected) = read(&mut independent, None);
     assert_eq!(
         (full.width(), full.height(), full.format()),
@@ -225,7 +225,7 @@ fn a_still_keeps_each_size_it_was_read_at() {
     let gpu = pm_gpu::Gpu::new("still sizes kept").unwrap();
     let pipelines = Pipelines::new(&gpu.device);
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/still-red.png");
-    let mut media = MediaCache::new(&gpu.device);
+    let mut media = MediaCache::new(&gpu.device, &gpu.queue);
     let mut read = |edge| {
         let before = pm_perf::snapshot();
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -267,7 +267,7 @@ fn a_still_larger_than_the_budget_stays_while_frames_draw_it() {
     let gpu = pm_gpu::Gpu::new("still over budget").unwrap();
     let pipelines = Pipelines::new(&gpu.device);
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/still-red.png");
-    let mut media = MediaCache::new(&gpu.device);
+    let mut media = MediaCache::new(&gpu.device, &gpu.queue);
     media.trim_images(1);
     let frame = |media: &mut MediaCache, draw: bool| {
         media.begin_frame(false);
@@ -316,7 +316,7 @@ fn preview_video_conversion_does_not_replace_the_exact_source() {
     let gpu = pm_gpu::Gpu::new("preview source isolation").unwrap();
     let pipelines = Pipelines::new(&gpu.device);
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/h264-aac.mp4");
-    let mut media = MediaCache::new(&gpu.device);
+    let mut media = MediaCache::new(&gpu.device, &gpu.queue);
     let convert = |media: &mut MediaCache, preview: bool| {
         media.preview_video = preview;
         media.draw_density = Some((128, 1));
@@ -369,7 +369,7 @@ fn preview_video_downscale_averages_detail_finer_than_its_pixels() {
     let pipelines = Pipelines::new(&gpu.device);
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/video/stripes-709-limited.mp4");
-    let mut media = MediaCache::new(&gpu.device);
+    let mut media = MediaCache::new(&gpu.device, &gpu.queue);
     let convert = |media: &mut MediaCache, preview: bool| {
         media.preview_video = preview;
         media.draw_density = Some((30, 1));
@@ -451,7 +451,7 @@ fn preview_video_reduction_averages_working_colour() {
         ),
     ];
     for (path, working, edge) in cases {
-        let mut media = MediaCache::new(&gpu.device);
+        let mut media = MediaCache::new(&gpu.device, &gpu.queue);
         let mut convert = |preview: bool| {
             media.preview_video = preview;
             media.draw_density = Some((edge, 1));
@@ -790,7 +790,7 @@ fn native_source_storage_preserves_negative_and_superwhite_values() {
 fn video_storage_follows_project_and_source_depth_with_one_reading() {
     let gpu = pm_gpu::Gpu::new("video source storage test").unwrap();
     let pipelines = Pipelines::new(&gpu.device);
-    let mut media = MediaCache::new(&gpu.device);
+    let mut media = MediaCache::new(&gpu.device, &gpu.queue);
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/video");
     let eight = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/h264-aac.mp4");
     let ten = fixtures.join("hevc10-709-limited.mp4");
@@ -1098,7 +1098,7 @@ fn packed_still_fusion_matches_separate_normalization_byte_for_byte() {
     use pm_protocol::color::{Range, SampleAlignment};
     let gpu = pm_gpu::Gpu::new("packed source fusion").unwrap();
     let pipelines = Pipelines::new(&gpu.device);
-    let importer = DecodeImporter::new(&gpu.device).unwrap();
+    let importer = DecodeImporter::new(&gpu.device, &gpu.queue).unwrap();
     let color = SourceColor {
         unorm8: false,
         transfer: Transfer::DisplayE,
@@ -1295,7 +1295,7 @@ fn over_budget_only_the_frame_being_drawn_keeps_its_stills() {
     let gpu = pm_gpu::Gpu::new("image floor").unwrap();
     let pipelines = Pipelines::new(&gpu.device);
     let (_dir, s) = distinct_stills(4);
-    let mut media = MediaCache::new(&gpu.device);
+    let mut media = MediaCache::new(&gpu.device, &gpu.queue);
     media.trim_images(1);
     assert!(image_frame(&gpu, &pipelines, &mut media, &[&s[0], &s[1]]) > 0);
     let one = media.image_bytes() / 2;
@@ -1330,7 +1330,7 @@ fn critical_pressure_lets_go_of_stills_after_the_frame() {
     let gpu = pm_gpu::Gpu::new("image pressure").unwrap();
     let pipelines = Pipelines::new(&gpu.device);
     let (_dir, s) = distinct_stills(2);
-    let mut media = MediaCache::new(&gpu.device);
+    let mut media = MediaCache::new(&gpu.device, &gpu.queue);
     media.trim_images(1);
     media.set_image_pressure(true);
     assert!(image_frame(&gpu, &pipelines, &mut media, &[&s[0], &s[1]]) > 0);
@@ -1350,7 +1350,7 @@ fn critical_pressure_lets_go_of_stills_after_the_frame() {
 fn the_still_prefetch_hold_goes_at_budget_zero_and_at_rest() {
     let gpu = pm_gpu::Gpu::new("prefetch hold").unwrap();
     let (_dir, s) = distinct_stills(2);
-    let mut media = MediaCache::new(&gpu.device);
+    let mut media = MediaCache::new(&gpu.device, &gpu.queue);
     let hold = |media: &mut MediaCache| {
         for path in &s {
             media.prepare_image(path, None, None);
@@ -1376,7 +1376,7 @@ fn a_new_still_never_pushes_out_stills_the_frame_reads_next() {
     let gpu = pm_gpu::Gpu::new("image floor order").unwrap();
     let pipelines = Pipelines::new(&gpu.device);
     let (_dir, s) = distinct_stills(4);
-    let mut media = MediaCache::new(&gpu.device);
+    let mut media = MediaCache::new(&gpu.device, &gpu.queue);
     media.trim_images(1);
     assert!(image_frame(&gpu, &pipelines, &mut media, &[&s[0], &s[1]]) > 0);
     let one = media.image_bytes() / 2;
@@ -1447,7 +1447,7 @@ fn legacy_video_uploads_clip_and_round_to_rgba8_before_float_effects() {
 fn full_and_larger_mipmapped_stills_cover_smaller_reads() {
     let gpu = pm_gpu::Gpu::new("canonical still cache").unwrap();
     let pipelines = Pipelines::new(&gpu.device);
-    let mut media = MediaCache::new(&gpu.device);
+    let mut media = MediaCache::new(&gpu.device, &gpu.queue);
     let path = Path::new(env!("CARGO_MANIFEST_DIR"));
     let tagged = path.join("tests/fixtures/stills2/png-chrm-srgb-gama-8.png");
     let plain = path.join("../../fixtures/still-red.png");
@@ -1495,7 +1495,7 @@ fn full_and_larger_mipmapped_stills_cover_smaller_reads() {
 fn idle_video_capacity_admits_still_prefetch_and_keeps_its_texture() {
     let gpu = pm_gpu::Gpu::new("video to still loan").unwrap();
     let pipelines = Pipelines::new(&gpu.device);
-    let mut media = MediaCache::new(&gpu.device);
+    let mut media = MediaCache::new(&gpu.device, &gpu.queue);
     let still = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/still-red.png");
     let decoded = pm_media::image::imageio::decoded_bytes_estimate(&still).unwrap();
     let lease = MediaLease {
@@ -1561,7 +1561,7 @@ fn fused_progressive_yuv_matches_two_pass_conversion() {
     use pm_protocol::color::{Range, SampleAlignment};
 
     let gpu = pm_gpu::Gpu::new("fused YUV parity").unwrap();
-    let importer = DecodeImporter::new(&gpu.device).unwrap();
+    let importer = DecodeImporter::new(&gpu.device, &gpu.queue).unwrap();
     let pipelines = Pipelines::new(&gpu.device);
     let color = SourceColor {
         unorm8: false,
@@ -1737,7 +1737,7 @@ fn three_video_instances_reuse_converted_targets_and_retire_after_a_cut() {
     let pipelines = Pipelines::new(&gpu.device);
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/video/h264-709-limited.mp4");
-    let mut media = MediaCache::new(&gpu.device);
+    let mut media = MediaCache::new(&gpu.device, &gpu.queue);
     media.trim_frames(1);
     let mut seen = Vec::new();
     for frame in 0u32..3 {

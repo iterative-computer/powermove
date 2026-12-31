@@ -32,7 +32,7 @@ impl AlphaPairDecoder {
         stream: usize,
         pool: FramePool,
         threads: i32,
-        purpose: crate::vt::DecodePurpose,
+        purpose: crate::decode::DecodePurpose,
     ) -> Result<Self> {
         let color =
             FfDecoder::new_for_purpose(input, stream, None, pool.clone(), threads, purpose)?;
@@ -103,6 +103,8 @@ impl AlphaPairDecoder {
     }
 
     /// Emits every frame whose color and alpha pictures have both arrived.
+    // Off the Mac the pool is the only place pixels live.
+    #[cfg_attr(not(target_os = "macos"), expect(irrefutable_let_patterns))]
     fn pair(&mut self, out: &mut Vec<DecodedFrame>) -> Result<()> {
         let ready: Vec<i64> = self
             .colors

@@ -2347,7 +2347,8 @@ where
                     crate::par::current_qos()
                 );
             }
-        } else {
+        }
+        if !gpu_eligible {
             let mut staging = crate::readback::ExportReadback::default();
             let mut available_pixels: Vec<Vec<f32>> = Vec::new();
             // The frame submitted whole whose pixels are still on their way

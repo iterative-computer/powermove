@@ -3,8 +3,13 @@
 //! never reads pixels on the CPU), a framemd5-compatible hash, and a CPU
 //! reference of the normalization.
 
+#[cfg(target_os = "macos")]
 use crate::apple::cf::*;
-use crate::error::{MediaError, Result};
+#[cfg(target_os = "macos")]
+use crate::bitstream::fourcc;
+#[cfg(target_os = "macos")]
+use crate::error::MediaError;
+use crate::error::Result;
 use crate::pool::SlotRef;
 use pm_protocol::color::{ColorDescription, Range, SampleAlignment, Subsampling, normalization};
 use pm_protocol::interop::{DecodedLayout, SurfaceFormat};
@@ -248,12 +253,14 @@ impl PoolPlane {
 /// pool serves carries a hold that counts its bytes in the pool's
 /// [`PoolStats`](crate::pool::PoolStats) while any clone lives. It
 /// dereferences to the buffer.
+#[cfg(target_os = "macos")]
 #[derive(Clone)]
 pub struct CvBuffer {
     buf: Cf,
     hold: Option<Arc<crate::pool::ExternalHold>>,
 }
 
+#[cfg(target_os = "macos")]
 impl CvBuffer {
     /// A buffer no pool accounts for.
     pub fn untracked(buf: Cf) -> CvBuffer {
@@ -270,6 +277,7 @@ impl CvBuffer {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl std::ops::Deref for CvBuffer {
     type Target = Cf;
     fn deref(&self) -> &Cf {
@@ -281,6 +289,7 @@ impl std::ops::Deref for CvBuffer {
 #[derive(Clone)]
 pub enum Pixels {
     /// An IOSurface-backed CVPixelBuffer from VideoToolbox (or ImageIO).
+    #[cfg(target_os = "macos")]
     CoreVideo(CvBuffer),
     /// Planes in pool memory (FFmpeg, dav1d, image readers).
     Pool(Arc<PoolFrame>),
@@ -327,6 +336,7 @@ impl DecodedFrame {
     /// size, or the pool slots it references.
     pub fn bytes(&self) -> usize {
         match &self.pixels {
+            #[cfg(target_os = "macos")]
             Pixels::CoreVideo(pb) => unsafe { CVPixelBufferGetDataSize(pb.as_mut_ptr()) },
             Pixels::Pool(p) => {
                 let mut seen: Vec<usize> = p.planes.iter().map(|pl| pl.slot.id()).collect();
@@ -352,6 +362,7 @@ impl DecodedFrame {
     pub fn with_planes<R>(&self, f: impl FnOnce(&[PlaneView<'_>]) -> R) -> Result<R> {
         let d = &self.format;
         match &self.pixels {
+            #[cfg(target_os = "macos")]
             Pixels::CoreVideo(pb) => unsafe {
                 let p = pb.as_mut_ptr();
                 let st = CVPixelBufferLockBaseAddress(p, kCVPixelBufferLock_ReadOnly);
@@ -519,7 +530,7 @@ pub fn half_to_f64(h: u16) -> f64 {
 
 /// VideoToolbox pixel formats the engine requests.
 pub mod fourcc {
-    use crate::apple::cf::fcc;
+    use crate::bitstream::fcc;
     pub const F_420V: u32 = fcc(b"420v");
     pub const F_420F: u32 = fcc(b"420f");
     pub const F_X420: u32 = fcc(b"x420");
@@ -532,6 +543,7 @@ pub mod fourcc {
 }
 
 /// The pixel format of a VideoToolbox (or other CoreVideo) buffer.
+#[cfg(target_os = "macos")]
 pub fn corevideo_format(pb: &Cf) -> Result<PixelFormat> {
     use fourcc::*;
     unsafe {

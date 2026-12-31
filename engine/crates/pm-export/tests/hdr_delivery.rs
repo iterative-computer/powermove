@@ -107,7 +107,7 @@ fn first_frame(path: &std::path::Path) -> Decoded {
     let source = MediaSource::open(path).unwrap();
     let service = DecodeService::new(ServiceConfig::default());
     let mut session = service
-        .session(&source, 1, pm_media::vt::DecodePurpose::Export)
+        .session(&source, 1, pm_media::decode::DecodePurpose::Export)
         .unwrap();
     let frame = session.frame(0).unwrap();
     let (luma, chroma) = frame.reference().unwrap();

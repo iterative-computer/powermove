@@ -13,6 +13,7 @@
 //! anchors are `pm-eval`'s.
 
 pub mod gpu;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 pub mod host;
 pub mod lines;
 pub mod served;

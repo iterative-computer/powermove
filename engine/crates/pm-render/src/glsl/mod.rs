@@ -23,6 +23,8 @@
 //! A device without passthrough MSL (not the Metal back end) keeps wgpu's
 //! own translation ([`stage_module`] returns the naga module).
 
+mod nearest_half;
+
 use std::borrow::Cow;
 
 use pm_gpu::glsl::naga;
@@ -125,6 +127,35 @@ pub struct Stage {
     /// The MSL the module was compiled from (`None`: wgpu's own
     /// translation of the naga module).
     pub msl: Option<String>,
+    /// The naga module itself, when wgpu translated it (fragment stages).
+    naga: Option<Box<naga::Module>>,
+}
+
+impl Stage {
+    /// This fragment stage for RGBA16F targets: its color outputs rounded to
+    /// the nearest half ([`half_store`]). `None` when it stays as it is.
+    pub fn for_half(&mut self, device: &wgpu::Device, label: &str) -> Option<Result<Stage, String>> {
+        if let Some(mut module) = self.naga.take() {
+            return nearest_half::round_outputs(&mut module)
+                .then(|| Ok(naga_stage(device, label, *module)));
+        }
+        let source = half_store(self.msl.as_deref()?, &self.entry_point)?;
+        self.msl = None;
+        Some(msl_stage(device, label, source, &self.entry_point).map(|s| Stage { msl: None, ..s }))
+    }
+}
+
+/// A stage wgpu translates.
+fn naga_stage(device: &wgpu::Device, label: &str, module: naga::Module) -> Stage {
+    Stage {
+        module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
+        }),
+        entry_point: "main".to_owned(),
+        msl: None,
+        naga: None,
+    }
 }
 
 /// One bind group layout entry as wgpu-hal sees it: group, binding, and
@@ -309,6 +340,7 @@ pub fn msl_stage(
         module: compiled.module,
         entry_point: compiled.entry_point,
         msl: Some(source),
+        naga: None,
     })
 }
 
@@ -321,13 +353,10 @@ pub fn stage_module_with_trust(
     trusted: bool,
 ) -> Result<Stage, pm_glsl::Failure> {
     if !pm_gpu::msl::supported(device) {
+        let kept = (stage == naga::ShaderStage::Fragment).then(|| Box::new(module.clone()));
         return Ok(Stage {
-            module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
-            }),
-            entry_point: "main".to_owned(),
-            msl: None,
+            naga: kept,
+            ..naga_stage(device, label, module)
         });
     }
     let (source, entry_point) = write_with_trust(&module, stage, entries, trusted)?;

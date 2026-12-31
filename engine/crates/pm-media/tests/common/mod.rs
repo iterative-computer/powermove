@@ -12,7 +12,7 @@ use pm_media::ff::{Input, PacketReader};
 use pm_media::frame::{DecodedFrame, Pixels};
 use pm_media::pool::FramePool;
 use pm_media::time::{frame_time, grid};
-use pm_media::vt::DecodePurpose;
+use pm_media::decode::DecodePurpose;
 
 fn expected_frame(grid: &[i64], n: i64) -> Option<usize> {
     grid.partition_point(|&m| m <= n).checked_sub(1)

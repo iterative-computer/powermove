@@ -9,7 +9,7 @@ use pm_gpu::decode_in::{DecodeImporter, Normalized};
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::decode::{Backend, backends};
 use pm_media::frame::DecodedFrame;
-use pm_media::vt::DecodePurpose;
+use pm_media::decode::DecodePurpose;
 use std::path::{Path, PathBuf};
 
 struct Gpu {
@@ -33,7 +33,7 @@ fn gpu() -> Gpu {
         ..Default::default()
     }))
     .expect("a device");
-    let importer = DecodeImporter::new(&device).expect("importer");
+    let importer = DecodeImporter::new(&device, &queue).expect("importer");
     Gpu {
         device,
         queue,

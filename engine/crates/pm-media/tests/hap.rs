@@ -8,7 +8,7 @@ mod common;
 use common::ffmpeg_bin;
 use pm_media::decode::service::{DecodeService, MediaSource};
 use pm_media::frame::Layout;
-use pm_media::vt::DecodePurpose;
+use pm_media::decode::DecodePurpose;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

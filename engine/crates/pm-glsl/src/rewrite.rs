@@ -1402,6 +1402,94 @@ pub fn signed_remainder(module: &mut Module) -> usize {
     n
 }
 
+/// `OpDot` as Apple's GPUs work it out: the first product rounded, each later
+/// one added in a single rounding (`fma(a.y, b.y, a.x * b.x)`, then z and w).
+/// SPIR-V leaves `OpDot`'s rounding open, and noise that multiplies a dot by a
+/// large number shows the last bit as another picture. For the back ends that
+/// write their own `dot` (Vulkan).
+pub fn fused_dots(module: &mut Module) -> usize {
+    const FMA: u32 = 50; // GLSL.std.450
+    let types = result_types(module);
+    let mut n = 0;
+    for fi in 0..module.functions.len() {
+        for bi in 0..module.functions[fi].blocks.len() {
+            let mut k = 0;
+            while k < module.functions[fi].blocks[bi].instructions.len() {
+                let inst = &module.functions[fi].blocks[bi].instructions[k];
+                k += 1;
+                if inst.class.opcode != Op::Dot {
+                    continue;
+                }
+                let (scalar, result) = (inst.result_type, inst.result_id);
+                let sides = [id_operand(inst, 0).unwrap(), id_operand(inst, 1).unwrap()];
+                let Some(&Operand::LiteralBit32(size)) =
+                    definition(module, types[&sides[0]]).and_then(|d| d.operands.get(1))
+                else {
+                    continue;
+                };
+                let set = glsl_functions(module);
+                let mut out = Vec::new();
+                let mut sum = None;
+                for component in 0..size {
+                    let [a, b] = sides.map(|side| {
+                        let id = fresh(module);
+                        out.push(Instruction::new(
+                            Op::CompositeExtract,
+                            scalar,
+                            Some(id),
+                            vec![Operand::IdRef(side), Operand::LiteralBit32(component)],
+                        ));
+                        Operand::IdRef(id)
+                    });
+                    let id = if component + 1 == size {
+                        result
+                    } else {
+                        Some(fresh(module))
+                    };
+                    out.push(match sum {
+                        None => Instruction::new(Op::FMul, scalar, id, vec![a, b]),
+                        Some(sum) => Instruction::new(
+                            Op::ExtInst,
+                            scalar,
+                            id,
+                            vec![
+                                Operand::IdRef(set),
+                                Operand::LiteralExtInstInteger(FMA),
+                                a,
+                                b,
+                                Operand::IdRef(sum),
+                            ],
+                        ),
+                    });
+                    sum = id;
+                }
+                let block = &mut module.functions[fi].blocks[bi];
+                k += out.len() - 1;
+                block.instructions.splice(k - out.len()..=k - out.len(), out);
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// The module's import of GLSL's functions.
+fn glsl_functions(module: &mut Module) -> Word {
+    let name = Operand::LiteralString("GLSL.std.450".into());
+    let found = module.ext_inst_imports.iter().find(|i| i.operands.first() == Some(&name));
+    if let Some(id) = found.and_then(|i| i.result_id) {
+        return id;
+    }
+    let id = fresh(module);
+    module.ext_inst_imports.push(Instruction::new(
+        Op::ExtInstImport,
+        None,
+        Some(id),
+        vec![name],
+    ));
+    id
+}
+
 /// SPIR-V that is valid but outside what naga's front end or validator take
 /// (naga path only; coverage sweep):
 ///
@@ -1639,6 +1727,21 @@ mod tests {
             [1, 2],
             "the unused sampler no longer shares binding 0 with the block"
         );
+    }
+
+    #[test]
+    fn dots_are_fused_in_order() {
+        let src = "#version 450\nlayout(location=0) in vec4 v;\nout vec4 o;\nvoid main(){ o = vec4(dot(v.xy, v.zw), dot(v.xyz, v.yzw), dot(v, v), 1.0); }\n";
+        let spv = compile(src, Stage::Fragment).unwrap();
+        let mut module = load(&spv.words).unwrap();
+        assert_eq!(fused_dots(&mut module), 3);
+        let count = |op: Op| {
+            let all = module.functions.iter().flat_map(|f| &f.blocks);
+            all.flat_map(|b| &b.instructions).filter(|i| i.class.opcode == op).count()
+        };
+        // One product each; then one, two and three fused steps.
+        assert_eq!([count(Op::Dot), count(Op::FMul), count(Op::ExtInst)], [0, 3, 6]);
+        crate::pipeline::naga_module(&assemble(&module)).expect("naga takes it");
     }
 
     #[test]

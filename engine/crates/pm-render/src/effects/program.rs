@@ -354,13 +354,16 @@ impl GpuProgram {
         trusted: bool,
         cache: Option<&pm_glsl::Cache>,
     ) -> Result<GpuProgram, Failure> {
-        if trusted {
-            let program = prepared.finish_trusted_in_process()?;
-            return Self::new_with_trust(device, program, label, true);
-        }
-        if !pm_gpu::msl::supported(device) {
-            let program = prepared.finish()?;
-            return Self::new_with_trust(device, program, label, false);
+        let metal = pm_gpu::msl::supported(device);
+        if trusted || !metal {
+            let fused = (!metal).then(|| prepared.clone().fused_dots()).transpose()?;
+            let prepared = fused.as_ref().unwrap_or(prepared);
+            let program = if trusted {
+                prepared.finish_trusted_in_process()?
+            } else {
+                prepared.finish()?
+            };
+            return Self::new_with_trust(device, program, label, trusted);
         }
         let Bindings {
             fragment_block,
@@ -606,23 +609,11 @@ impl GpuProgram {
         if !self.pipelines.contains_key(&format) {
             // RGBA16F stores the nearest half of the program's output.
             if format == wgpu::TextureFormat::Rgba16Float && self.fragment_half.is_none() {
-                let half = self
+                self.fragment_half = self
                     .fragment
-                    .msl
-                    .as_deref()
-                    .and_then(|msl| crate::glsl::half_store(msl, &self.fragment.entry_point));
-                if let Some(source) = half {
-                    let mut stage = crate::glsl::msl_stage(
-                        device,
-                        "pm legacy fragment (nearest half)",
-                        source,
-                        &self.fragment.entry_point,
-                    )
+                    .for_half(device, "pm legacy fragment (nearest half)")
+                    .transpose()
                     .map_err(|e| Failure::new(FailureStage::NagaValidate, e))?;
-                    stage.msl = None;
-                    self.fragment_half = Some(stage);
-                    self.fragment.msl = None;
-                }
             }
             let scopes = push_scopes(device);
             let fragment = match &self.fragment_half {
@@ -810,6 +801,90 @@ mod tests {
                 ),
             ],
         }
+    }
+
+    /// Metal's own `dot` and the one written out for other devices
+    /// ([`pm_glsl::Prepared::fused_dots`]) give the same noise, bit for bit.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dots_written_out_are_metals() {
+        const NOISE: &str = "#version 300 es
+precision highp float;
+in vec2 v_st;
+out vec4 o;
+void main() {
+  vec4 p = floor(gl_FragCoord.xyxy) * vec4(1.0, 1.0, 3.7, -2.3) - 100.0;
+  o = vec4(
+    fract(sin(dot(p.xy, vec2(127.1, 311.7))) * 43758.5453),
+    fract(sin(dot(p.xyz, vec3(12.9898, 78.233, 37.719))) * 43758.5453),
+    fract(sin(dot(p, vec4(269.5, 183.3, 246.1, 113.5))) * 43758.5453),
+    dot(p.zw, vec2(0.0113, 0.0719)));
+}";
+        let prepared = pm_glsl::pipeline::prepare_trusted_in_process(NOISE, 0).unwrap();
+        let [metal, written_out] = [pm_gpu::Gpu::new("dot"), pm_gpu::Gpu::without_msl("dot")]
+            .map(|gpu| draw(&gpu.unwrap(), &prepared));
+        let apart = metal.iter().zip(&written_out).filter(|(a, b)| a.to_bits() != b.to_bits());
+        assert_eq!(apart.count(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn draw(gpu: &pm_gpu::Gpu, prepared: &pm_glsl::Prepared) -> Vec<f32> {
+        use wgpu::util::DeviceExt;
+        const SIZE: u32 = 256;
+        let format = wgpu::TextureFormat::Rgba32Float;
+        let device = &gpu.device;
+        let mut program = GpuProgram::from_prepared(device, prepared, "dot", true).unwrap();
+        let size = SIZE as f32;
+        let calls = [
+            ("u_m".into(), Call::M3([size, 0., 0., 0., size, 0., 0., 0., 1.])),
+            ("u_res".into(), Call::F(vec![size, size])),
+        ];
+        let block = program.vertex_block.as_ref().unwrap();
+        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &GpuProgram::block_bytes(block, &calls),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let vertex = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &program.vertex_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: block.binding,
+                resource: uniforms.as_entire_binding(),
+            }],
+        });
+        let fragment = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &program.fragment_layout,
+            entries: &[],
+        });
+        let out = pm_gpu::target::Target::new(
+            device,
+            "dot",
+            SIZE,
+            SIZE,
+            format,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let pipeline = program.pipeline(device, format).unwrap();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Default::default(),
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &fragment, &[]);
+            pass.set_bind_group(1, &vertex, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        pm_gpu::readback::read_f32(device, &gpu.queue, &out.texture).unwrap()
     }
 
     /// Indexed writes into a reused (dirty) range give exactly the bytes of

@@ -77,7 +77,7 @@ fn drawn(path: &Path, mode: &str, interpret: Option<Value>) -> [[f32; 4]; 2] {
 /// The still's own codes (as pm-media reads it) at the two pixels, 0…1.
 fn codes(path: &Path) -> [[f64; 3]; 2] {
     let still = pm_media::image::read(path, &pm_media::pool::FramePool::new(0)).unwrap();
-    let rgba = pm_media::image::imageio::rgba_unit(&still.frame).unwrap();
+    let rgba = pm_media::image::rgba_unit(&still.frame).unwrap();
     [8usize, 56].map(|x| {
         let i = (18 * 64 + x) * 4;
         [rgba[i], rgba[i + 1], rgba[i + 2]].map(f64::from)

@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Builds the C libraries the engine's frame renderer links on Linux, inside
+# the image of this folder: FFmpeg from third_party/ffmpeg/sources.lock (the
+# Mac's version and rules: LGPL parts only, no ProRes encoder, no ProRes RAW)
+# and dav1d, OpenEXRCore and libjpeg-turbo from pm-media/native/sources.lock.
+#
+# What the footage reader opens comes from strangers, so FFmpeg is built with
+# the containers and decoders Powermove supports (required-components.tsv) and
+# the `file` protocol, and nothing else. No encoder for a graphics card yet.
+#
+#   libs.sh <out> <work>     out/ffmpeg and out/media, for PM_FFMPEG_DIR and
+#                            PM_MEDIA_NATIVE_DIR; <work> keeps the downloads
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENGINE="$HERE/../.."
+OUT="$1" WORK="$2"
+JOBS="${CARGO_BUILD_JOBS:-4}"
+ARCH="$(uname -m)"
+FFMPEG_LOCK="$ENGINE/third_party/ffmpeg/sources.lock"
+MEDIA_LOCK="$ENGINE/crates/pm-media/native/sources.lock"
+COMPONENTS="$ENGINE/third_party/ffmpeg/required-components.tsv"
+
+[[ "$(uname -s)" == Linux ]] || { echo "builds on Linux only" >&2; exit 1; }
+STAMP="$( { cat "$FFMPEG_LOCK" "$MEDIA_LOCK" "$COMPONENTS" "${BASH_SOURCE[0]}"; echo "$ARCH"; } | sha256sum | cut -d' ' -f1)"
+if [[ "$(cat "$OUT/stamp" 2>/dev/null)" == "$STAMP" ]]; then exit 0; fi
+
+rm -rf "$WORK/src" "$WORK/build" "$WORK/prefix" "$WORK/log" "$OUT"
+mkdir -p "$WORK/downloads" "$WORK/src" "$WORK/build" "$WORK/prefix" "$WORK/log" "$OUT"
+export LC_ALL=C TZ=UTC CC=clang CXX=clang++ PKG_CONFIG_LIBDIR="$WORK/prefix/lib/pkgconfig"
+P="$WORK/prefix"
+FLAGS="-O2 -fPIC -ffile-prefix-map=$WORK=/pm"
+
+# source_of <name>: fetches, checks and unpacks one line of a lock into src/<name>.
+source_of() {
+  local lock line sha url file
+  for lock in "$FFMPEG_LOCK" "$MEDIA_LOCK"; do
+    line="$(awk -v n="$1" '$1 == n { print $3, $NF; exit }' "$lock")"
+    [[ -n "$line" ]] && break
+  done
+  read -r sha url <<<"$line"
+  file="$WORK/downloads/$1-$sha"
+  if ! sha256sum --status -c <<<"$sha  $file" 2>/dev/null; then
+    curl -fsSL --retry 3 --proto '=https' --tlsv1.2 -o "$file.partial" "$url"
+    sha256sum --status -c <<<"$sha  $file.partial" || { echo "checksum mismatch for $1" >&2; exit 1; }
+    mv "$file.partial" "$file"
+  fi
+  mkdir "$WORK/src/$1"
+  tar -xf "$file" -C "$WORK/src/$1" --strip-components=1 --no-same-owner
+}
+
+build_zlib() {
+  cd "$WORK/src/zlib"
+  CFLAGS="$FLAGS" ./configure --static --prefix="$P"
+  make -j"$JOBS" libz.a
+  make install
+}
+build_libvpx() {
+  mkdir "$WORK/build/libvpx" && cd "$WORK/build/libvpx"
+  local target=arm64-linux-gcc
+  [[ "$ARCH" == x86_64 ]] && target=x86_64-linux-gcc
+  CFLAGS="$FLAGS" CXXFLAGS="$FLAGS" "$WORK/src/libvpx/configure" --target="$target" --prefix="$P" \
+    --enable-static --disable-shared --enable-pic --enable-vp8 --enable-vp9 --enable-vp9-highbitdepth \
+    --enable-runtime-cpu-detect --disable-examples --disable-tools --disable-docs --disable-unit-tests \
+    --disable-debug --disable-install-bins --disable-install-srcs
+  make -j"$JOBS"
+  make install
+}
+build_opus() {
+  cd "$WORK/src/opus"
+  CFLAGS="$FLAGS" ./configure --prefix="$P" --libdir="$P/lib" --enable-static --disable-shared --with-pic \
+    --disable-doc --disable-extra-programs
+  make -j"$JOBS"
+  make install
+}
+build_dav1d() {
+  local meson=(python3 -I "$WORK/src/meson/meson.py")
+  CFLAGS="$FLAGS" "${meson[@]}" setup "$WORK/build/dav1d" "$WORK/src/dav1d" --prefix="$P" --libdir=lib \
+    --buildtype=release --default-library=static --wrap-mode=nofallback -Db_ndebug=true -Db_staticpic=true \
+    -Denable_tools=false -Denable_tests=false -Denable_examples=false -Denable_docs=false -Denable_asm=true
+  "${meson[@]}" install -C "$WORK/build/dav1d"
+}
+build_openexr() {
+  CFLAGS="$FLAGS" CXXFLAGS="$FLAGS" cmake -S "$WORK/src/openexr" -B "$WORK/build/openexr" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
+    -DOPENEXR_BUILD_TOOLS=OFF -DOPENEXR_BUILD_EXAMPLES=OFF -DOPENEXR_BUILD_PYTHON=OFF -DOPENEXR_INSTALL=OFF \
+    -DOPENEXR_FORCE_INTERNAL_DEFLATE=ON -DOPENEXR_FORCE_INTERNAL_ZSTD=ON -DOPENEXR_FORCE_INTERNAL_OPENJPH=ON \
+    -DOPENEXR_FORCE_INTERNAL_IMATH=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+    -DFETCHCONTENT_SOURCE_DIR_IMATH="$WORK/src/imath" -DOPENEXR_ENABLE_THREADING=ON
+  cmake --build "$WORK/build/openexr" --target OpenEXRCore -j "$JOBS"
+}
+build_jpeg() {
+  CFLAGS="$FLAGS" cmake -S "$WORK/src/libjpeg-turbo" -B "$WORK/build/jpeg" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DENABLE_SHARED=OFF -DENABLE_STATIC=ON \
+    -DWITH_TURBOJPEG=ON -DWITH_JAVA=OFF -DWITH_TOOLS=OFF -DWITH_TESTS=OFF -DWITH_SIMD=ON
+  cmake --build "$WORK/build/jpeg" --target turbojpeg-static -j "$JOBS"
+}
+build_ffmpeg() {
+  cd "$WORK/src/ffmpeg"
+  local kinds=()
+  while IFS=$'\t' read -r kind name expect _; do
+    [[ "$expect" == present ]] || continue
+    case "$kind" in demuxer | decoder) kinds+=("--enable-$kind=${name//-/_}") ;; esac
+  done < <(sed 's/libvpx\t/libvpx_vp8\t/; s/msmpeg4\t/msmpeg4v3\t/' "$COMPONENTS")
+  ./configure --prefix="$OUT/ffmpeg" --cc=clang --cxx=clang++ --enable-shared --disable-static \
+    --disable-autodetect --enable-pthreads --disable-programs --disable-doc --disable-debug \
+    --disable-everything --disable-network --disable-avdevice --disable-avfilter \
+    --enable-protocol=file --enable-parsers --enable-bsfs --enable-decoder='pcm_*,hap' "${kinds[@]}" \
+    --enable-muxer=webm,mov,mp4 --enable-encoder=libvpx_vp8,libvpx_vp9,libopus,aac \
+    --enable-zlib --enable-libvpx --enable-libopus --enable-libdav1d \
+    --pkg-config-flags=--static --extra-ldsoflags='-Wl,-rpath,$$ORIGIN'
+  local forbidden
+  for forbidden in CONFIG_GPL CONFIG_NONFREE CONFIG_LIBX264 CONFIG_LIBX265 CONFIG_PRORES_KS_ENCODER CONFIG_PRORES_RAW_DECODER; do
+    grep -qE "^#define $forbidden 0$" config.h config_components.h || { echo "$forbidden is not 0" >&2; exit 1; }
+  done
+  make -j"$JOBS"
+  make install
+}
+
+for name in zlib libvpx opus dav1d meson openexr imath libjpeg-turbo ffmpeg; do source_of "$name" & pids+=($!); done
+for pid in "${pids[@]}"; do wait "$pid"; done
+
+# The small ones beside each other, then FFmpeg over them.
+pids=()
+for name in zlib libvpx opus dav1d openexr jpeg; do
+  ( "build_$name" ) >"$WORK/log/$name" 2>&1 || { tail -40 "$WORK/log/$name" >&2; echo "$name failed" >&2; exit 1; } &
+  pids+=($!)
+done
+for pid in "${pids[@]}"; do wait "$pid"; done
+( build_ffmpeg ) >"$WORK/log/ffmpeg" 2>&1 || { tail -60 "$WORK/log/ffmpeg" >&2; exit 1; }
+
+M="$OUT/media"
+mkdir -p "$M/lib" "$M/include/openexr/Imath" "$M/include/turbojpeg"
+cp "$P/lib/libdav1d.a" "$WORK/build/jpeg/libturbojpeg.a" "$M/lib/"
+find "$WORK/build/openexr" -name '*.a' -not -path '*Imath*' -exec cp {} "$M/lib/" \;
+cp -R "$P/include/dav1d" "$M/include/"
+cp "$WORK/src/libjpeg-turbo/src/turbojpeg.h" "$M/include/turbojpeg/"
+cp "$WORK/src/openexr"/src/lib/OpenEXRCore/openexr*.h "$M/include/openexr/"
+cp "$WORK/build/openexr/cmake/OpenEXRCore/openexr_version.h" \
+  "$WORK/build/openexr/cmake/"{OpenEXRConfig,IlmThreadConfig,IexConfig}.h "$M/include/openexr/"
+cp "$WORK/build/openexr/_deps/imath-build/config/ImathConfig.h" "$M/include/openexr/Imath/"
+
+rm -rf "$WORK/src" "$WORK/build" "$WORK/prefix"
+echo "$STAMP" >"$OUT/stamp"

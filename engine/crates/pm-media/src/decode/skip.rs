@@ -108,7 +108,7 @@ impl Disposable {
         let complete = match self.framing {
             Framing::Length(n) => for_each_length_prefixed(sample, n, &mut visit),
             Framing::AnnexB => {
-                for nal in crate::vt::annexb_nals(sample) {
+                for nal in crate::bitstream::annexb_nals(sample) {
                     visit(nal);
                 }
                 true

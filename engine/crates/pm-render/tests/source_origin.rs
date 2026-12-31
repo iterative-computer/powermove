@@ -709,7 +709,7 @@ fn source_views_show_the_frame_the_timeline_shows() {
                 let ticks = (t * pm_time::TICKS_PER_SECOND as f64).round() as i64;
                 let previewed = source.select_as(clip, ticks).map(|n| {
                     let decoded = service
-                        .session(&source, 0, pm_media::vt::DecodePurpose::Export)
+                        .session(&source, 0, pm_media::decode::DecodePurpose::Export)
                         .unwrap()
                         .frame(n)
                         .unwrap();

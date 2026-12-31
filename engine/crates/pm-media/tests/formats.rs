@@ -32,7 +32,7 @@ use pm_media::interpret::{Interpretation, Origin, resolve_video};
 use pm_media::pool::FramePool;
 use pm_media::probe::color::HdrFormat;
 use pm_media::probe::{AlphaSource, FieldOrder, MediaProbe, VideoProbe};
-use pm_media::vt::DecodePurpose;
+use pm_media::decode::DecodePurpose;
 use pm_protocol::color::{MatrixCoefficients, Primaries, Range, Subsampling, Transfer};
 use std::path::{Path, PathBuf};
 use std::process::Command;

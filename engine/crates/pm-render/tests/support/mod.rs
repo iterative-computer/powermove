@@ -442,7 +442,7 @@ pub fn todays_chroma_rendition(path: &Path, dir: &Path) -> PathBuf {
     let src = MediaSource::open(path).unwrap();
     let service = DecodeService::new(ServiceConfig::default());
     let mut session = service
-        .session(&src, 1, pm_media::vt::DecodePurpose::Export)
+        .session(&src, 1, pm_media::decode::DecodePurpose::Export)
         .unwrap();
     let out = dir.join(format!(
         "{}.y4m",

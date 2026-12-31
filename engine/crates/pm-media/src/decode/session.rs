@@ -16,7 +16,7 @@ use crate::error::{MediaError, Result};
 use crate::ff::PacketReader;
 use crate::frame::DecodedFrame;
 use crate::index::FrameIndex;
-use crate::vt::DecodePurpose;
+use crate::decode::DecodePurpose;
 use pm_protocol::color::ColorDescription;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;

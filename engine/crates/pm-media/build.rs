@@ -13,6 +13,8 @@
 //!   downloads are cached).
 //! * **Apple frameworks**: VideoToolbox, CoreMedia, CoreVideo, CoreFoundation,
 //!   ImageIO, CoreGraphics.
+//!
+//! On Linux both come ready from `engine/tools/linux/libs.sh`.
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -22,12 +24,21 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").expect("HOME"))
 }
 
+fn on_mac() -> bool {
+    std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+}
+
+/// The ending of a shared library's file name.
+fn shared() -> &'static str {
+    if on_mac() { "dylib" } else { "so" }
+}
+
 fn ffmpeg_dir() -> PathBuf {
     let dir = std::env::var_os("PM_FFMPEG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join("Library/Caches/powermove-engine/ffmpeg/out"));
     if !dir.join("include/libavcodec/avcodec.h").is_file()
-        || !dir.join("lib/libavcodec.dylib").exists()
+        || !dir.join(format!("lib/libavcodec.{}", shared())).exists()
     {
         panic!(
             "pm-media needs Powermove's FFmpeg build at {} (PM_FFMPEG_DIR). Build it with \
@@ -39,6 +50,10 @@ fn ffmpeg_dir() -> PathBuf {
 }
 
 fn native_dir(manifest: &Path) -> PathBuf {
+    if !on_mac() {
+        let dir = std::env::var_os("PM_MEDIA_NATIVE_DIR");
+        return dir.expect("PM_MEDIA_NATIVE_DIR (engine/tools/linux/libs.sh)").into();
+    }
     let native = manifest.join("native");
     let lock = native.join("sources.lock");
     let script = native.join("build.sh");
@@ -132,7 +147,7 @@ fn main() {
     for entry in std::fs::read_dir(ff.join("lib")).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
-        if name.to_string_lossy().ends_with(".dylib") {
+        if name.to_string_lossy().contains(&format!(".{}", shared())) {
             std::os::unix::fs::symlink(entry.path(), ff_lib.join(&name)).unwrap();
         }
     }
@@ -181,7 +196,21 @@ fn main() {
     println!("cargo:rustc-link-lib=static=dav1d");
     println!("cargo:rustc-link-lib=static=OpenEXRCore-3_5");
     println!("cargo:rustc-link-lib=static=turbojpeg");
-    println!("cargo:rustc-link-lib=dylib=c++");
+    println!("cargo:rustc-link-lib=dylib={}", if on_mac() { "c++" } else { "stdc++" });
+    if !on_mac() {
+        // What OpenEXRCore carries beside itself: a static library's own
+        // needs come after it on Linux.
+        for lib in ["deflate", "zstd", "openjph"] {
+            for entry in std::fs::read_dir(native.join("lib")).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                if let Some(stem) = name.strip_prefix("lib").and_then(|n| n.strip_suffix(".a"))
+                    && stem.contains(lib)
+                {
+                    println!("cargo:rustc-link-lib=static={stem}");
+                }
+            }
+        }
+    }
     if std::env::var("TARGET").is_ok_and(|target| target.starts_with("x86_64-apple-darwin")) {
         // OpenEXR's Intel target clones use clang's CPU dispatch helpers.
         // Rust's final link suppresses default C libraries; retain the runtime
@@ -228,6 +257,9 @@ fn main() {
         &out,
     );
 
+    if !on_mac() {
+        return;
+    }
     for fw in [
         "CoreFoundation",
         "CoreMedia",

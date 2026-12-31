@@ -9,7 +9,7 @@
 //! picture structure (reference and non-reference pictures per GOP).
 
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
-use pm_media::vt::DecodePurpose;
+use pm_media::decode::DecodePurpose;
 use std::time::Instant;
 
 fn dist(xs: &mut [f64]) -> String {

@@ -47,6 +47,14 @@ pub fn is_level2(layer: &Node) -> bool {
 /// The largest edge of a continuously rasterized precomp target.
 pub const MAX_TARGET: f64 = 16384.0;
 
+/// `x.hypot(y)` as macOS rounds it, on every machine: each platform's own is
+/// off in other last bits, and text sent by a Mac is looked up by the exact
+/// density it was laid out for.
+pub(crate) fn hypot(x: f64, y: f64) -> f64 {
+    let (large, small) = if x.abs() >= y.abs() { (x, y) } else { (y, x) };
+    small.mul_add(small, large * large).sqrt()
+}
+
 /// Output pixels per composition pixel of a level 2 precomp's quad where
 /// it is densest, per axis of the quad: the column lengths of its world
 /// matrix scaled to output pixels, or for a 2.5D plane the largest over the
@@ -71,8 +79,8 @@ pub fn precomp_density<'d>(
         None => {
             let m = scope.world_matrix(layer, time)?;
             (
-                (m[0] * scale.0).hypot(m[1] * scale.1),
-                (m[2] * scale.0).hypot(m[3] * scale.1),
+                hypot(m[0] * scale.0, m[1] * scale.1),
+                hypot(m[2] * scale.0, m[3] * scale.1),
             )
         }
     };
@@ -84,4 +92,27 @@ pub fn precomp_density<'d>(
         }
     };
     Ok((cap(density.0, w), cap(density.1, h)))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    #[test]
+    fn hypot_is_the_macs() {
+        let mut bits = 1u64;
+        let mut number = || {
+            bits ^= bits << 13;
+            bits ^= bits >> 7;
+            bits ^= bits << 17;
+            // Any sign and fraction, from 2^-40 to 2^40.
+            f64::from_bits((bits & !(0x7ff << 52)) | ((983 + (bits >> 53) % 81) << 52))
+        };
+        for _ in 0..1_000_000 {
+            let (x, y) = (number(), number());
+            assert_eq!(super::hypot(x, y).to_bits(), x.hypot(y).to_bits(), "{x} {y}");
+        }
+        for (x, y) in [(0., 0.), (1., 0.), (0., -2.), (f64::INFINITY, 1.)] {
+            assert_eq!(super::hypot(x, y), x.hypot(y));
+        }
+        assert!(super::hypot(3., f64::NAN).is_nan());
+    }
 }

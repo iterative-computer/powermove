@@ -30,8 +30,9 @@ these docs are relative to the repository root unless they are links.
 - Rendering: [pm-render](engine/pm-render.md), [compositing](engine/composite.md),
   [effects and GLSL](engine/effects.md), [shaders](engine/shaders.md),
   [motion](engine/motion.md), [vector](engine/vector.md),
-  [text](engine/text.md), [text rendering](engine/text-render.md) and
-  [laid-out text](engine/text-lines.md) for machines without fonts.
+  [text](engine/text.md), [text rendering](engine/text-render.md),
+  [laid-out text](engine/text-lines.md) for machines without fonts and
+  [frames on Linux](engine/linux-frames.md).
 - Colour: [project colour depth](engine/color-depth.md),
   [8-bit export](engine/color-depth-export.md), [HDR and camera log](engine/hdr.md),
   [video reading](engine/video-parity.md).

@@ -1,7 +1,7 @@
 //! The engine's wgpu device (plan section 8, "Device").
 //!
-//! One [`Gpu`] per engine process: a Metal device on the high-performance
-//! adapter with the features the render graph needs. `rgba32float`
+//! One [`Gpu`] per engine process: a device on the high-performance adapter
+//! (Metal, or Vulkan on Linux) with the features the render graph needs. `rgba32float`
 //! filtering and blending (32-bit precision) are requested when the adapter
 //! has them (S2: every reference machine reports both); without them
 //! 32-bit precision is unavailable and [`Gpu::supports_precision`] says so.
@@ -10,7 +10,7 @@ use pm_protocol::color::Precision;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceError {
-    #[error("no Metal adapter: {0}")]
+    #[error("no graphics card: {0}")]
     Adapter(String),
     #[error("device request failed: {0}")]
     Device(String),
@@ -44,27 +44,45 @@ pub fn optional_features() -> wgpu::Features {
 }
 
 impl Gpu {
-    /// A device on the high-performance Metal adapter.
+    /// A device on the high-performance adapter: Metal on the Mac, Vulkan on Linux.
     pub fn new(label: &str) -> Result<Gpu, DeviceError> {
+        Self::from_adapter(&Self::adapter()?, label)
+    }
+
+    /// [`Gpu::new`] without the engine's own Metal shaders: programs go
+    /// through naga, as they do on Vulkan. For comparing the two on a Mac.
+    pub fn without_msl(label: &str) -> Result<Gpu, DeviceError> {
+        let optional = optional_features() - wgpu::Features::PASSTHROUGH_SHADERS;
+        Self::with_features(&Self::adapter()?, label, optional)
+    }
+
+    fn adapter() -> Result<wgpu::Adapter, DeviceError> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::METAL;
+        desc.backends = wgpu::Backends::METAL | wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
         }))
-        .map_err(|e| DeviceError::Adapter(e.to_string()))?;
-        Self::from_adapter(&adapter, label)
+        .map_err(|e| DeviceError::Adapter(e.to_string()))
     }
 
     /// A device on a given adapter.
     pub fn from_adapter(adapter: &wgpu::Adapter, label: &str) -> Result<Gpu, DeviceError> {
+        Self::with_features(adapter, label, optional_features())
+    }
+
+    fn with_features(
+        adapter: &wgpu::Adapter,
+        label: &str,
+        optional: wgpu::Features,
+    ) -> Result<Gpu, DeviceError> {
         let available = adapter.features();
         if !available.contains(required_features()) {
             return Err(DeviceError::Missing("TEXTURE_FORMAT_16BIT_NORM"));
         }
         let ray_query = available.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && std::env::var_os("STUDIO_NO_RT").is_none();
-        let features = required_features() | (available & optional_features()) | if ray_query { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() };
+        let features = required_features() | (available & optional) | if ray_query { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() };
         let adapter_limits = adapter.limits();
         let mut limits = wgpu::Limits {
             max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d.min(16384),

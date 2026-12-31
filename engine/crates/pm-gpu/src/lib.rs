@@ -23,6 +23,7 @@
 #[cfg(feature = "decode-in")]
 pub mod decode_in;
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod blocks;
 pub mod device;
 #[cfg(feature = "glsl")]

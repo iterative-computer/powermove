@@ -10,14 +10,18 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
+#[cfg(target_os = "macos")]
 use objc2::{rc::Retained, runtime::ProtocolObject};
+#[cfg(target_os = "macos")]
 use objc2_metal::{
     MTLDevice, MTLHazardTrackingMode, MTLHeap, MTLHeapDescriptor, MTLHeapType, MTLPixelFormat,
     MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
+#[cfg(target_os = "macos")]
 use wgpu::wgc::api::Metal;
 
 /// Textures of fewer bytes are allocated as usual.
+#[cfg(target_os = "macos")]
 const SMALLEST: u64 = 4 << 20;
 /// Calls of [`Blocks::begin_frame`] an idle block outlives.
 const IDLE_FRAMES: u64 = 8;
@@ -104,10 +108,16 @@ fn block_bytes(bytes: u64) -> u64 {
     bytes.next_multiple_of(bytes.next_power_of_two() / 16)
 }
 
+#[cfg(target_os = "macos")]
 struct Heap(Retained<ProtocolObject<dyn MTLHeap>>);
+/// No heaps off the Mac: textures are allocated as usual there.
+#[cfg(not(target_os = "macos"))]
+struct Heap;
 // SAFETY: Metal heaps may be used from any thread; the reference is moved.
+#[cfg(target_os = "macos")]
 unsafe impl Send for Heap {}
 // SAFETY: as above.
+#[cfg(target_os = "macos")]
 unsafe impl Sync for Heap {}
 
 /// The memory a renderer keeps between frames; clones share it.
@@ -164,6 +174,7 @@ impl Blocks {
 
     /// `None` for a texture that is small or not a plain float image, when
     /// nothing is kept, and when Metal has no heap for it.
+    #[cfg(target_os = "macos")]
     fn placed(
         &self,
         device: &wgpu::Device,
@@ -265,6 +276,11 @@ impl Blocks {
             ))
         }
     }
+
+    #[cfg(not(target_os = "macos"))]
+    fn placed(&self, _: &wgpu::Device, _: &wgpu::TextureDescriptor<'_>) -> Option<wgpu::Texture> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -323,6 +339,7 @@ mod tests {
         assert_eq!((kept.bytes, kept.blocks.len()), (0, 0));
     }
 
+    #[cfg(target_os = "macos")]
     fn describe(width: u32) -> wgpu::TextureDescriptor<'static> {
         wgpu::TextureDescriptor {
             label: None,
@@ -340,6 +357,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn memory_is_reused_once_the_gpu_is_done_with_it() {
         let gpu = crate::Gpu::new("blocks").unwrap();

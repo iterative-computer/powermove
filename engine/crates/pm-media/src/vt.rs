@@ -15,6 +15,8 @@
 //! each seek first submits an end-of-sequence sample (S6 finding 1).
 
 use crate::apple::cf::*;
+use crate::bitstream::*;
+use crate::decode::DecodePurpose;
 use crate::error::{MediaError, Result};
 use crate::ff::{CodecInfo, Packet};
 use crate::frame::{CvBuffer, DecodedFrame, Pixels, corevideo_format, fourcc::*};
@@ -22,15 +24,6 @@ use crate::index::FrameIndex;
 use pm_time::Rational;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, Once};
-
-/// What a decoded frame is for: ProRes 422 decodes to 16-bit `v216` when it
-/// can reach an export (amendment 6), to `x422` for display only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DecodePurpose {
-    Display,
-    Export,
-}
 
 /// Sample description extension atoms: (type, payload).
 pub type Atoms = Vec<([u8; 4], Vec<u8>)>;
@@ -70,9 +63,9 @@ pub(crate) fn init() {
     ONCE.call_once(|| unsafe { VTRegisterProfessionalVideoWorkflowVideoDecoders() });
 }
 
-/// Whether the stream is ProRes (decoded only through VideoToolbox, decision 12).
-pub fn is_prores_fourcc(f: &[u8; 4]) -> bool {
-    matches!(f, b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x")
+/// Whether this Mac has a hardware decoder for `codec`.
+pub fn decodes_in_hardware(codec: &[u8; 4]) -> bool {
+    unsafe { VTIsHardwareDecodeSupported(fcc(codec)) != 0 }
 }
 
 impl VtConfig {
@@ -168,7 +161,7 @@ impl VtConfig {
                 info.codec
             )));
         };
-        let hardware_supported = unsafe { VTIsHardwareDecodeSupported(codec) } != 0;
+        let hardware_supported = decodes_in_hardware(&codec.to_be_bytes());
         let hvcc = atoms
             .iter()
             .find(|a| &a.0 == b"hvcC")
@@ -221,18 +214,6 @@ impl VtConfig {
             full_range: full,
             prores_header,
         })
-    }
-}
-
-/// FFmpeg's ProRes profile (`AV_PROFILE_PRORES_*`) as a four-character code.
-pub fn prores_fourcc(profile: i32) -> [u8; 4] {
-    match profile {
-        0 => *b"apco",
-        1 => *b"apcs",
-        3 => *b"apch",
-        4 => *b"ap4h",
-        5 => *b"ap4x",
-        _ => *b"apcn",
     }
 }
 
@@ -373,65 +354,6 @@ fn format_description(
             .ok_or_else(|| MediaError::invalid("null format description"))?,
         "sample entry atoms".into(),
     ))
-}
-
-/// vps_max_layers_minus1 + 1 from the first VPS in an hvcC record.
-pub fn hevc_max_layers(hvcc: &[u8]) -> u32 {
-    if hvcc.len() < 23 {
-        return 1;
-    }
-    let mut p = 23;
-    for _ in 0..hvcc[22] {
-        if p + 3 > hvcc.len() {
-            return 1;
-        }
-        let ty = hvcc[p] & 0x3F;
-        let n = u16::from_be_bytes([hvcc[p + 1], hvcc[p + 2]]) as usize;
-        p += 3;
-        for _ in 0..n {
-            if p + 2 > hvcc.len() {
-                return 1;
-            }
-            let len = u16::from_be_bytes([hvcc[p], hvcc[p + 1]]) as usize;
-            let nal = &hvcc[(p + 2).min(hvcc.len())..(p + 2 + len).min(hvcc.len())];
-            if ty == 32 && nal.len() >= 4 {
-                // 2-byte NAL header, then id(4) base_internal(1) base_available(1) max_layers_minus1(6).
-                let v = u16::from_be_bytes([nal[2], nal[3]]);
-                return ((v >> 4) & 0x3F) as u32 + 1;
-            }
-            p += 2 + len;
-        }
-    }
-    1
-}
-
-/// Splits an Annex B byte stream into NAL units.
-pub fn annexb_nals(b: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 3 <= b.len() {
-        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
-            starts.push(i + 3);
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    let mut out = Vec::new();
-    for (k, &s) in starts.iter().enumerate() {
-        let mut e = if k + 1 < starts.len() {
-            starts[k + 1] - 3
-        } else {
-            b.len()
-        };
-        while e > s && b[e - 1] == 0 {
-            e -= 1;
-        }
-        if e > s {
-            out.push(&b[s..e]);
-        }
-    }
-    out
 }
 
 fn annexb_to_avcc(extradata: &[u8]) -> Result<Vec<u8>> {

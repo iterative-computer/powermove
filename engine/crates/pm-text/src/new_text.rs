@@ -33,6 +33,7 @@ pub fn or_default(font: String) -> String {
 }
 
 /// Looks at the installed fonts, with no project's own in use.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn settle(resolver: &mut dyn FontResolver) {
     let unnamed = canvas_font(
         &TextContent {
