@@ -35,6 +35,10 @@ them on the desktop.
   every request and the scheduled run. Each account's lines are in a Durable Object (`live-object.ts`, binding `LIVE`) that
   must sleep between messages: awake, it is paid for by the second for every account. `test/live.test.ts` fails when
   something in it could keep it up, and when a new changing route doesn't tell of what it changes.
+- `src/reviews/` review links: what the app asks (`links.ts`), what a visitor may see and do (`page.ts`, asked by the page's
+  own Worker over the entrypoint `ReviewPages`), and the files they keep (`files.ts`), in a bucket and a table apart from
+  footage. A Durable Object per link (`link-object.ts`, binding `REVIEW_LINKS`) says what may be watched right now and
+  sleeps between messages, like `LIVE`. Whatever changes that calls `linksChanged`; a link that can't be told is an answer of `try_again`.
 - `src/lifecycle.ts` is the state table (visibility × moderation × tombstone
   × yank). Every read decides through it.
 - `src/objects/` presence, references (the one reachability predicate shared
@@ -198,7 +202,7 @@ active only in the unpackaged development app; it does not replace the stored
 Registry URL. `normalizeOrigin` accepts this HTTP localhost origin.
 
 `local:up` creates `.dev.vars` from `.dev.vars.example` only when missing.
-Local Postgres is at `localhost:54329`; the three R2 buckets, rate limits,
+Local Postgres is at `localhost:54329`; the R2 buckets, rate limits,
 and scheduled handler are simulated by Wrangler. R2 objects
 live under `apps/cloud/.wrangler/state/`. With the example's `DEV_LOG_OTP=1`,
 email sign-in codes appear in the `dev:local` terminal as `OTP for …: …`.
@@ -415,8 +419,8 @@ Remaining setup reference (skip resources already listed above):
 1. **Neon.** Project with branches `production` and `dev` (provisioned). Apply the
    migrations to each (`bun run db:migrate` with `DATABASE_URL` set to the direct
    connection). CI may create a branch per run.
-2. **R2.** Buckets `powermove-objects`, `powermove-tars`, `powermove-icons`, `powermove-media`
-   (names in `wrangler.jsonc`). No public access; the Worker serves them.
+2. **R2.** Buckets `powermove-objects`, `powermove-tars`, `powermove-icons`, `powermove-media`,
+   `powermove-reviews` (names in `wrangler.jsonc`). No public access; the Workers serve them.
 3. **OAuth app.** Google, redirect URI
    `https://cloud.trypowermove.com/v1/auth/oauth2/callback/google`.
 4. **Loops.** The sending domain `mail.trypowermove.com`, verified there, then

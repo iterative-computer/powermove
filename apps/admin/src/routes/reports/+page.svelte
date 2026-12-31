@@ -17,9 +17,9 @@
   const stay = (event: KeyboardEvent) => { if (event.key === 'Enter') event.preventDefault(); };
   /** What a report is about, from the narrowest. */
   const about = ({ review, project, workspace }: WorkspaceReport) => [
-    ...(review ? [{ kind: 'review', noun: 'Review link', id: review.id, name: review.title, suspended: review.suspended, effect: 'It opens for nobody, and its sender can’t change or end it.' }] : []),
-    ...(project ? [{ kind: 'project', noun: 'Project', id: project.id, name: project.name, suspended: project.suspended, effect: 'Nobody opens it or pushes to it.' }] : []),
-    { kind: 'workspace', noun: 'Workspace', id: workspace.id, name: workspace.name, suspended: workspace.suspended, effect: 'Nobody opens anything in it.' },
+    ...(review ? [{ kind: 'review', noun: 'Review link', id: review.id, name: review.title, suspended: review.suspended, effect: 'Suspended, it opens for nobody, and its sender can’t change or end it.' }] : []),
+    ...(project ? [{ kind: 'project', noun: 'Project', id: project.id, name: project.name, suspended: project.suspended, effect: 'Suspended, nobody opens it or pushes to it.' }] : []),
+    { kind: 'workspace', noun: 'Workspace', id: workspace.id, name: workspace.name, suspended: workspace.suspended, effect: 'Suspended, nobody opens anything in it.' },
   ];
 </script>
 

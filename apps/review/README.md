@@ -47,8 +47,8 @@ curl -si "http://localhost:8789$(curl -s $P | jq -r '.videos[0].src')" -H 'Range
 
 ## Checks
 
-`bun test` here is the Worker's, and `bun run typecheck` in `apps/cloud` covers its types. The cloud's part is tested in
-`apps/cloud/test/reviews*.test.ts`.
+`apps/cloud/test/reviews*.test.ts` run this Worker together with the cloud's side, and `bun run typecheck` in `apps/cloud`
+covers its types.
 
 ## Deploying
 

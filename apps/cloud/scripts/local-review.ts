@@ -22,7 +22,7 @@ const json = (body: unknown, headers: Record<string, string> = {}, method = 'POS
 
 /** Kit, on Aero: review links are a part of it. */
 async function kit(): Promise<{ token: string; workspaceId: string }> {
-  const { rows: [user] } = await pool.query<{ id: string }>(`insert into "user" (id, name, email, email_verified, username, display_username) values ($1, 'Kit', 'kit@localhost', true, 'kit', 'kit') on conflict (email) do update set email_verified = true returning id`, [randomUUID()]);
+  const { rows: [user] } = await pool.query<{ id: string }>(`insert into "user" (id, name, email, email_verified, username, display_username) values ($1, 'Kit', 'kit@example.com', true, 'kit', 'kit') on conflict (email) do update set email_verified = true returning id`, [randomUUID()]);
   const token = randomBytes(32).toString('hex');
   await pool.query(`insert into "session" (id, token, user_id, expires_at, created_at, updated_at) values ($1, $2, $3, now() + interval '90 days', now(), now())`, [randomUUID(), token, user!.id]);
   // Being asked makes the account's first workspace.
