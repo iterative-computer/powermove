@@ -457,17 +457,42 @@ fn a_client_whose_project_closed_is_told_before_it_works_in_another() {
     assert_eq!(started_in(&mut session), b);
 }
 /// The app serves MCP before its first window exists: a project created then
-/// is the one the client's session works in.
+/// is the one the client's session works in, and the first window shows it.
 #[test]
 fn a_project_created_before_the_first_window_can_be_worked_in() {
     let (_root, _actor, app, host) = no_windows();
     let host = Arc::new(Mutex::new(host));
     let mut session = client(&host);
     let id = created(&mut session, "Synthetic early");
-    let _one = app.attach_window(1);
+    let one = app.attach_window(1);
+    let two = app.attach_window(2);
+    assert!(one.try_recv().is_ok(), "the first window is told");
+    assert!(two.try_recv().is_err(), "and only that one");
+    assert_eq!(app.window_of(&id), Some(1));
+    // Busy opening its own project then, it is told again when it can take it.
+    app.remind_window(1);
+    assert!(one.try_recv().is_ok());
+    assert_eq!(app.claim_placed(1).unwrap().project, id);
+    app.remind_window(1);
+    assert!(one.try_recv().is_err(), "nothing waits any more");
     assert_eq!(started_in(&mut session), id);
     ok(add_layer(&mut session, "mine"));
     assert_eq!(layers(&host, &id), 1);
+}
+/// A project that closed before the first window opened is not shown there.
+#[test]
+fn a_project_closed_before_the_first_window_is_not_placed_there() {
+    let (_root, actor, app, mut host) = no_windows();
+    host.create_project(&json!({"name":"Synthetic early"})).unwrap();
+    actor
+        .handle()
+        .shell(pm_kernel::session::ShellCall::Close(app.current().unwrap()))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let one = app.attach_window(1);
+    assert!(one.try_recv().is_err());
+    assert_eq!(app.window_session(1), None);
 }
 /// Between one window handing a project over and another showing it, tools
 /// still find it: it saves, it opens again as itself, and it is MCP's.

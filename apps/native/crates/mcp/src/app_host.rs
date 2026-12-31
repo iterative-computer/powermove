@@ -679,19 +679,37 @@ impl Host {
             .unwrap_or_default()
     }
     /// An editor window opened. The receiver wakes when MCP changes its project.
+    /// A project MCP opened while there was no window waits for this one.
     pub fn attach_window(&self, window: u64) -> async_channel::Receiver<()> {
         assert_ne!(window, WINDOWLESS, "window ids start at 1");
         let (tx, rx) = async_channel::bounded(1);
         let mut windows = self.windows.lock().unwrap();
+        let early = windows.slots.get_mut(&WINDOWLESS).and_then(|s| s.shown.take());
+        let placed: std::collections::VecDeque<_> =
+            early.into_iter().filter(|s| self.is_open(s)).collect();
+        if !placed.is_empty() {
+            let _ = tx.try_send(());
+        }
         windows.slots.insert(
             window,
             Slot {
+                placed,
                 changed: Some(tx),
                 ..Slot::default()
             },
         );
         windows.active.get_or_insert(window);
         rx
+    }
+    /// The window could not take a project while it opened its own, and can
+    /// now: it is told again if one waits.
+    pub fn remind_window(&self, window: u64) {
+        let windows = self.windows.lock().unwrap();
+        if let Some(slot) = windows.slots.get(&window).filter(|s| !s.placed.is_empty())
+            && let Some(tx) = &slot.changed
+        {
+            let _ = tx.try_send(());
+        }
     }
     /// An editor window closed; its project is no longer anyone's.
     pub fn detach_window(&self, window: u64) {

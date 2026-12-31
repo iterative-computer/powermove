@@ -18,7 +18,8 @@ else the key window is told, keeps its own project and hands the new one over
 (`hand_over`) to a window or tab it opens. Tools find the project on that way
 too. Several can wait for one window, which takes them in order. MCP never
 closes a project a window still shows or has yet to take. A windowless host uses
-slot 0.
+slot 0; the first window to open takes over what is there, after the project it
+reopens itself.
 
 A connection's next session works in the project it last created or opened,
 whichever window is key by then. If that project has closed, `start_session`

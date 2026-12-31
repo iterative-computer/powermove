@@ -423,6 +423,9 @@ pub struct Controller {
     pub(crate) page_drawn: bool,
     /// A restored window is checking whether its project reopens.
     pub(crate) reopening: bool,
+    /// A restored window has yet to start reopening its project: one MCP
+    /// placed here waits for it (`follow_mcp`).
+    restore_due: bool,
     /// The open running is a window restored at launch: if it fails (the
     /// project's file is gone, it can't be read) the project is left out of
     /// the restore without a word, only in the Error Log (PM-392).
@@ -2028,6 +2031,7 @@ impl Controller {
             store: None,
             page_drawn: false,
             reopening: false,
+            restore_due: false,
             restoring: false,
             playback_wake: None,
             agent_glow: Default::default(),
@@ -2341,6 +2345,7 @@ impl Controller {
         // Home waits for the answer, showing the project's ghost, so a
         // project that reopens never flashes Home or an empty editor first.
         self.reopening = true;
+        self.restore_due = true;
         cx.spawn(async move |this, cx| {
             let found = found.await;
             let _ = this.update(cx, |v, cx| {
@@ -2363,6 +2368,8 @@ impl Controller {
                     v.viewer_poster = None;
                 }
                 if found.is_none() {
+                    v.restore_due = false;
+                    v.mcp.remind_window(v.window_key);
                     v.release_front();
                     // Nothing to reopen: the window is Home, and starts its
                     // panels now.
@@ -4059,6 +4066,7 @@ impl Controller {
             // quit retries after the task has finished and released it.
             let _ = this.update(cx, |v, cx| {
                 v.opening = false;
+                v.mcp.remind_window(window_key);
                 v.recovery_pending = false;
                 v.recovery_cancel = None;
                 if cancelled {
@@ -4145,7 +4153,10 @@ impl Controller {
                         v.telemetry_open = None;
                         v.message = String::new();
                         if std::mem::take(&mut v.restoring) {
-                            if pm_shell::live_window_ids().len() > 1 {
+                            // An agent opened it first and it waits here: this
+                            // window takes it (`follow_mcp`).
+                            let here = v.mcp.window_of(&project) == Some(window_key);
+                            if !here && pm_shell::live_window_ids().len() > 1 {
                                 let window = v.host.borrow().window.clone();
                                 cx.defer(move |_| pm_shell::request_close(&window));
                             }
@@ -4788,6 +4799,9 @@ impl Controller {
     /// Opens the restored project `id` in this window, unless it has one or
     /// is opening one already, or a quit has begun.
     fn open_restored(&mut self, id: &str, name: &str, front: bool, cx: &mut Context<Self>) {
+        self.restore_due = false;
+        // Heard after this update: an open that starts now is waited for too.
+        self.mcp.remind_window(self.window_key);
         if self.session.is_some() || self.opening || crate::lifecycle::quitting(cx) {
             return;
         }
@@ -4953,7 +4967,8 @@ impl Controller {
                 self.show_overwrite_toast(project, overwrites, cx);
             }
         }
-        if self.opening || self.close_pending {
+        // A window about to reopen its last project shows that one first.
+        if self.opening || self.close_pending || self.restore_due {
             return;
         }
         if self.session.is_some() {
