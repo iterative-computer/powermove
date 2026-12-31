@@ -11,7 +11,7 @@ import { closeInvitesFor, sentInvites } from '../invites';
 import { moveProject } from '../moving';
 import { guestsOf, limited, membersOf, named, ownersOf, personColumns, record, stillHeld, tell, toPerson, within } from '../people';
 import { projectDto, sharedWith, withDocument } from '../projects';
-import { linksChanged } from '../reviews/files';
+import { linksChanged, shareReviews } from '../reviews/files';
 import { V2Error } from '../v2-error';
 import { bodyOf } from './session';
 
@@ -41,18 +41,19 @@ export const projectRoutes = new Hono<Env>()
     const { id, made } = await c.var.data.tx(async (tx) => {
       await memberOf(tx, caller, workspaceId, { hold: true });
       const [there] = await tx.select({ id: projects.id }).from(projects).where(live).limit(1);
-      if (there) return { id: there.id, made: false };
+      const at = async (id: string, made: boolean) => { await shareReviews(tx, caller.userId, { id, workspaceId, documentId }); return { id, made }; };
+      if (there) return at(there.id, false);
       await requireHosting(tx, workspaceId);
       const [count] = await tx.select({ live: sql<number>`count(*)::int` }).from(projects).where(and(eq(projects.workspaceId, workspaceId), isNull(projects.deletedAt)));
       within('projects', count!.live);
       const [row] = await tx.insert(projects).values({ workspaceId, documentId, name, createdBy: caller.userId }).onConflictDoNothing().returning({ id: projects.id });
       if (row) {
         await record(tx, workspaceId, caller.userId, 'project_created', { project: { id: row.id, name } });
-        return { id: row.id, made: true };
+        return at(row.id, true);
       }
       // Another Mac's first push of the same document got there first.
       const [other] = await tx.select({ id: projects.id }).from(projects).where(live).limit(1);
-      return { id: other!.id, made: false };
+      return at(other!.id, false);
     });
     return c.json(await projectDto(c.var.data.db, caller, id), made ? 201 : 200);
   })

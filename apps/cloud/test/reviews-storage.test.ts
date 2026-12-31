@@ -5,7 +5,7 @@ import { eq, sql } from 'drizzle-orm';
 import { runGc } from '../src/gc';
 import { rowsOf } from '../src/db/list';
 import type { Data } from '../src/db/client';
-import { personKeys, projectMedia, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
+import { personKeys, projectMedia, reviews, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
 import { checkout, pay } from './billing-helpers';
 import { at, jpeg, mp4, type Reviewing } from './reviews-fixture';
 import { GB, on, type Studio } from './storage-fixture';
@@ -132,6 +132,27 @@ test('a deleted workspace’s links are closed, come back with it, and go for go
   await r.owner.ask('DELETE', `/v2/workspaces/${r.workspace}`);
   for (let i = 0; i < 33; i++) { setSystemTime(new Date(Date.now() + DAY)); await runGc(data, r.env); }
   expect(await keys(r)).toBe(0);
+}));
+
+for (const how of ['leaves', 'deletes their account'] as const) test(`a suspended link stays whole when its sender ${how}, and goes once that is lifted`, at(async (r, data) => {
+  const link = await r.link(), nova = await r.visitor(link, 'Nova');
+  await nova.write(await r.send(link));
+  const suspend = (at: Date | null) => data.db.update(reviews).set({ suspendedAt: at }).where(eq(reviews.id, link.id)), there = async () => [await keys(r), rowsOf(await data.db.execute(sql`select 1 from review_notes`)).length];
+  await suspend(new Date());
+  expect((await (how === 'leaves' ? r.member.ask('POST', `/v2/workspaces/${r.workspace}/leave`) : r.member.ask('DELETE', '/v1/me'))).status).toBe(204);
+  await days(r, data, 2);
+  expect(await there()).toEqual([2, 1]);
+  expect((await r.member.ask('GET', `/v2/reviews/${link.id}`)).status).not.toBe(200);
+  await suspend(null);
+  await days(r, data, 1);
+  expect(await there()).toEqual([0, 0]);
+}));
+
+test('one run deletes all that nobody has any more', at(async (r, data) => {
+  await data.db.execute(sql`insert into review_files (review_id, kind, key, size, created_at) select null, 'still', 'review/' || i, 5, now() - interval '2 hours' from generate_series(1, 2500) i`);
+  await r.files.put('review/2500', 'bytes');
+  await days(r, data, 1);
+  expect([await keys(r), rowsOf(await data.db.execute(sql`select 1 from review_files`)).length]).toEqual([0, 0]);
 }));
 
 for (const how of ['leaves', 'is removed', 'deletes their account'] as const) test(`someone ${how}: the links of what only they have end, a shared project’s go on`, at(async (r, data) => {
