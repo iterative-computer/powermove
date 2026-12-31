@@ -110,7 +110,8 @@ names must exist.
 
 ## Not covered
 
-- Extruded 3D text reads fonts in its own mesh builder and is not recorded.
-- An export split into pieces must be recorded as those pieces. A piece looks
-  ahead from its own start, which can reach further than the whole export does;
-  that stops, it does not draw something else.
+- Solid letters in 3D scenes written as code are shaped by the Mac app, not by
+  the renderer's text service. Elsewhere they are an error.
+- An export can be split into pieces of the range that was laid out. One case
+  stops: untouched footage longer than `chroma_policy::MAX_RUN` frames that runs
+  past that range, where a piece can look further ahead than the whole did.
