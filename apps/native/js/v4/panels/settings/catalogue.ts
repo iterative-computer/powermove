@@ -5,6 +5,7 @@ export const sections = [
   "account",
   "workspaces",
   "general",
+  "playback",
   "project",
   "media",
   "shortcuts",
@@ -28,6 +29,7 @@ export const sectionCopy: Record<
     description: "How Powermove looks and works on this Mac.",
     symbol: "gearshape",
   },
+  playback: { title: "Playback", description: "", symbol: "play" },
   shortcuts: {
     title: "Shortcuts",
     description: "Customize keyboard shortcuts and check for conflicts.",
