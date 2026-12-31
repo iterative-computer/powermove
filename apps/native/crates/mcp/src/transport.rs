@@ -780,8 +780,8 @@ pub enum HandoffOutcome {
     NoHeadlessHost,
     /// A headless MCP host released `library.lock` and removed its descriptor.
     HandedOff,
-    /// A headless MCP host's call or export is still running. It keeps the
-    /// library until that ends and must be left alone, unless the person says
+    /// A headless MCP host's call or export is still running, or the host
+    /// doesn't answer. It keeps the library until that ends and must be left alone, unless the person says
     /// otherwise ([`stop_headless_host`]).
     StillWorking,
 }
@@ -1487,9 +1487,9 @@ pub const HANDOFF_WAIT: Duration = Duration::from_secs(60);
 /// If a headless `--powermove-mcp` host currently owns this profile's MCP
 /// descriptor (`"role": "mcp-headless"`, or a legacy pre-role `--powermove-mcp`
 /// process), ask it to flush, release `store/library.lock`, and remove its
-/// descriptor so the GUI app can attach. A host that doesn't answer at all is
-/// given `timeout`. `waiting` is called once it agreed and only its call is
-/// still in the way, which is given `busy` to end.
+/// descriptor so the GUI app can attach. Each step is given `timeout`.
+/// `waiting` is called once it was asked and only its call can be in the way,
+/// or once it stays silent, as a frozen one does. Either is given `busy`.
 pub fn request_headless_handoff(
     profile: &Path,
     timeout: Duration,
@@ -1607,21 +1607,44 @@ pub fn request_headless_handoff(
         &json!({"id":0,"method":"connect","token":token}),
     )?;
     let mut reader = BufReader::new(stream.try_clone()?);
+    // A thread of its own answers this, whatever the host works on. One that
+    // stays silent is frozen, and still has the library: it is waited for like
+    // one at work, so the person can have it stopped.
+    let silent = |e: &std::io::Error| {
+        matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+    };
+    stream.set_read_timeout(Some(timeout.min(Duration::from_secs(1))))?;
+    let deadline = Instant::now() + busy;
+    let mut greeting = line(&mut reader);
+    if greeting.as_ref().is_err_and(silent) {
+        waiting();
+        stream.set_read_timeout(Some(busy.max(Duration::from_millis(100))))?;
+        greeting = line(&mut reader);
+        if greeting.as_ref().is_err_and(silent) {
+            return Ok(HandoffOutcome::StillWorking);
+        }
+        // It ended meanwhile.
+        if !matches!(greeting, Ok(Some(_))) && !has_running_host(profile)? {
+            return Ok(HandoffOutcome::HandedOff);
+        }
+    }
+    stream.set_read_timeout(Some(timeout))?;
     let connect_reply: Value = serde_json::from_slice(
-        &line(&mut reader)?.ok_or_else(|| Error::invalid("MCP host closed during handoff"))?,
+        &greeting?.ok_or_else(|| Error::invalid("MCP host closed during handoff"))?,
     )
     .map_err(|_| Error::invalid("Invalid MCP response"))?;
     if connect_reply["result"]["connected"] != true {
         return Err(Error::invalid("MCP host rejected handoff connection"));
     }
-    let deadline = Instant::now() + busy;
     let reply = loop {
         let left = deadline.saturating_duration_since(Instant::now());
         stream.set_read_timeout(Some(left.max(Duration::from_millis(100))))?;
         write_json(&mut stream, &json!({"id":1,"method":"handoff"}))?;
         waiting();
         let reply = match line(&mut reader) {
-            Err(_) if is_handing_over(&directory) => return Ok(HandoffOutcome::StillWorking),
+            Err(e) if silent(&e) || is_handing_over(&directory) => {
+                return Ok(HandoffOutcome::StillWorking);
+            }
             reply => reply?,
         };
         // An export runs beside its calls, which it goes on answering.

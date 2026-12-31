@@ -9,7 +9,11 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     process::Command,
-    sync::{Arc, Barrier},
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 struct Connection;
@@ -912,4 +916,51 @@ fn a_busy_headless_host_is_waited_for() {
         ask_for_library(&profile.0, Duration::from_millis(500)).unwrap(),
         HandoffOutcome::HandedOff
     );
+}
+
+/// Frozen before it was asked, a host still has the library: that is a wait,
+/// which the person can end, and not a library that won't open.
+#[test]
+fn a_host_that_never_answers_is_waited_for_until_it_ends() {
+    use pm_mcp::transport::{HandoffOutcome, request_headless_handoff};
+    use std::io::Read as _;
+    let profile = Profile::new();
+    // Accepts connections, as the system does for a frozen process.
+    let mut frozen = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import socket,time
+s=socket.create_server(('127.0.0.1',0),backlog=32); print('%05d'%s.getsockname()[1],flush=True); time.sleep(60)",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut port = [0; 5];
+    frozen.stdout.as_mut().unwrap().read_exact(&mut port).unwrap();
+    let mut record: Value = serde_json::from_slice(&descriptor(
+        frozen.id(),
+        std::str::from_utf8(&port).unwrap().parse().unwrap(),
+    ))
+    .unwrap();
+    record["role"] = json!("mcp-headless");
+    profile.write(record.to_string().as_bytes());
+    let waited = AtomicBool::new(false);
+    let ask = |busy| {
+        request_headless_handoff(&profile.0, Duration::from_secs(5), busy, || {
+            waited.store(true, Ordering::SeqCst)
+        })
+        .unwrap()
+    };
+    assert_eq!(ask(Duration::from_millis(300)), HandoffOutcome::StillWorking);
+    assert!(waited.load(Ordering::SeqCst), "nobody was told");
+    assert!(profile.descriptor().exists(), "it was given up on");
+    // The person has it stopped during the next wait.
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| ask(Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!asked.is_finished());
+        frozen.kill().unwrap();
+        frozen.wait().unwrap();
+        assert_eq!(asked.join().unwrap(), HandoffOutcome::HandedOff);
+    });
 }

@@ -31,7 +31,7 @@ The library, and the MCP server after it, attach only after this. `--powermove-m
 refuses while a copy is pending, because a library made first would block the copy.
 If the library can't open, the editor stays closed: the Welcome window says so, with
 Details, `Try Again` and `Quit`. If an agent's `--powermove-mcp` helper is working on a
-call or finishing an export, the window says that it waits, for up to 60 s, and then that
+call or finishing an export, or doesn't answer, the window says that it waits, for up to 60 s, and then that
 the agent is still working, with `Try Again` and `Quit`. Both offer `Stop Agent and Open…`,
 which asks first. Without that answer the helper is never stopped ([mcp.md](mcp.md)). If the
 60 s end while the agent's task is being stopped, one more wait follows by itself. An

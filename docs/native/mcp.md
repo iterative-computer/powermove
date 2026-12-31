@@ -862,6 +862,8 @@ completion or Mac/application conformance claim.
   goes on with its client. A second client that joined a helper isn't waited
   for: its connection closes when the helper agrees, which halts its script,
   while its exports finish. A
+  helper that doesn't answer at all, as a frozen one, is waited for the same
+  way, so it can be stopped too. A
   helper that hasn't let go 10 s later is ended, and its project then offers
   recovery, as after a crash. As with every handover, edits
   of a session the client hasn't finished are undone. A helper whose client
