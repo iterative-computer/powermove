@@ -210,6 +210,8 @@ export interface Shortcuts {
   changed: boolean;
 }
 export interface Publication {
+  /** The drawn window gives General’s Playback group its own page. */
+  drawn?: boolean;
   revision: number;
   accountName?: string | null;
   accountEmail?: string | null;
@@ -384,10 +386,17 @@ export class SettingsModel {
     const rows = base.map((row) => overrides.get(row.id) ?? row);
     for (const row of this.publication.rows ?? [])
       if (!base.some((r) => r.id === row.id)) rows.push(row);
+    const available = this.publication.drawn ? this.availableSections : undefined;
     return rows
-      .filter(
-        (r) =>
-          r.section !== "project" || !!this.publication.project,
+      .map((row): Row =>
+        this.publication.drawn && row.section === "general" && row.group === "Playback"
+          ? { ...row, section: "playback" }
+          : row,
+      )
+      .filter((row) =>
+        available
+          ? available.includes(row.section) && row.id !== "modelPartOrganizer"
+          : row.section !== "project" || !!this.publication.project,
       )
       .map((r) => ({
         ...r,
@@ -407,8 +416,14 @@ export class SettingsModel {
       }));
   }
   get availableSections() {
+    if (this.publication.drawn)
+      return sections.filter((s) =>
+        s === "general" || s === "playback" ||
+        (s === "shortcuts" && !!this.publication.shortcuts),
+      );
     return sections.filter(
       (s) =>
+        s !== "playback" &&
         (s !== "project" || !!this.publication.project) &&
         // Providers is published by the development switch's Powermove harness.
         (s !== "providers" ||
@@ -724,6 +739,13 @@ export class SettingsModel {
         matches.sections.add(row.section);
         matches.count++;
       }
+    if (this.publication.drawn) {
+      // Only index pages the window can show. A hidden result would
+      // otherwise suppress the empty state.
+      this.indexShortcuts(query, matches);
+      this.matches = matches;
+      return;
+    }
     for (const mod of this.publication.interfaceMods?.mods ?? []) {
       const text = `${mod.name} ${mod.subtitle} ${mod.id} ${mod.kind}`.toLocaleLowerCase();
       if (!query || text.includes(query)) {
@@ -793,6 +815,22 @@ export class SettingsModel {
     }
     this.indexEffects();
     this.extensionCounts = counts;
+    this.indexShortcuts(query, matches);
+    for (const model of this.publication.speech)
+      if (
+        !query ||
+        `${model.name} ${model.size}`.toLocaleLowerCase().includes(query)
+      ) {
+        matches.rows.add(`speech.${model.id}`);
+        matches.sections.add("transcription");
+        matches.count++;
+      }
+    if (!query)
+      for (const section of this.availableSections)
+        matches.sections.add(section);
+    this.matches = matches;
+  }
+  private indexShortcuts(query: string, matches: Matches) {
     // A shortcut is found by its command, its menu, or its key written as
     // glyphs (⌥⇧S) or words (option shift s, opt-shift-s, alt+shift+s).
     const shortcutRows = this.publication.shortcuts?.rows ?? [];
@@ -835,19 +873,6 @@ export class SettingsModel {
         }
       }
     }
-    for (const model of this.publication.speech)
-      if (
-        !query ||
-        `${model.name} ${model.size}`.toLocaleLowerCase().includes(query)
-      ) {
-        matches.rows.add(`speech.${model.id}`);
-        matches.sections.add("transcription");
-        matches.count++;
-      }
-    if (!query)
-      for (const section of this.availableSections)
-        matches.sections.add(section);
-    this.matches = matches;
   }
   /** Each native category list reports its own logical row indices. */
   viewport(category: string, first: number, count: number) {

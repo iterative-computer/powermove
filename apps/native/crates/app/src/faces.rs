@@ -1,22 +1,27 @@
 //! Faces in sampled frames, by the system's face detector (Vision's face
 //! rectangles): captions keep clear of them as they do of insets (w230: a
 //! band moved clear of an inset landed on the guest's mouth).
+#[cfg(target_os = "macos")]
 use objc2::{
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject, Bool},
 };
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
     CGImageByteOrderInfo,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSDictionary, NSRect};
 
+#[cfg(target_os = "macos")]
 #[link(name = "Vision", kind = "framework")]
 unsafe extern "C" {}
 
 /// What a Vision rectangle request (faces, text) finds in one RGBA8 frame:
 /// `[x0, y0, x1, y1]` as fractions of the frame from the top left. Empty
 /// when the detector isn't there or fails.
+#[cfg(target_os = "macos")]
 fn in_frame(pixels: &[u8], w: u32, h: u32, request: &std::ffi::CStr) -> Vec<[f64; 4]> {
     let (w, h) = (w as usize, h as usize);
     if w < 16 || h < 16 || pixels.len() < w * h * 4 {
@@ -83,6 +88,11 @@ fn in_frame(pixels: &[u8], w: u32, h: u32, request: &std::ffi::CStr) -> Vec<[f64
             .filter(|r| r[2] > r[0] && r[3] > r[1])
             .collect()
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn in_frame(_: &[u8], _: u32, _: u32, _: &std::ffi::CStr) -> Vec<[f64; 4]> {
+    vec![]
 }
 
 /// Faces across `frames` (RGBA8): one rectangle per face, the union of

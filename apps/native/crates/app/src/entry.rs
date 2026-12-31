@@ -16,7 +16,7 @@ use std::{collections::VecDeque, path::PathBuf};
 pub enum Pending {
     File(PathBuf),
     /// A received project keeps its underlying file through the window change.
-    ReceivedFile(PathBuf, gpui_macos::ReceivedDrop),
+    ReceivedFile(PathBuf, crate::gpui_system::ReceivedDrop),
     /// A project in the library, by id (a copy offered from its file's window).
     Library(String),
     /// A project an agent opened while its window showed another: already
@@ -465,7 +465,8 @@ impl EntryHook for Hook<'_> {
             .iter()
             .find(|(e, _)| e.read(cx).session.as_ref().is_some_and(|s| s.project == id))
         {
-            gpui_macos::child_window::raise_if_active(&editor.read(cx).host.borrow().window);
+            let window = editor.read(cx).host.borrow().window.clone();
+            crate::gpui_system::raise_if_active(&window, cx);
             return Ok(());
         }
         let active = cx.active_window();

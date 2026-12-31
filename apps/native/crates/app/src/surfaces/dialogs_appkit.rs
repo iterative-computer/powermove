@@ -82,8 +82,8 @@ pub fn precompose_sheet(
     owner: &pm_shell::OsWindowRef,
     draft: &PrecomposeDraft,
     tokens: &pm_design::Tokens,
-    mtm: MainThreadMarker,
 ) -> PrecomposeSheet {
+    let mtm = MainThreadMarker::new().expect("menu commands run on the main thread");
     let surface = draft.surface(DialogId("precompose".into()), WindowId("editor".into()));
     let field = |id: &str| surface.fields.iter().find(|f| f.id == id).expect("field");
     let tokens = &pm_shell::theme::window_tokens(tokens);

@@ -952,6 +952,7 @@ const HANDLES: [(f64, f64); 8] = [
 ];
 /// The turn cursor: a curved double arrow whose arc wraps a corner pointing
 /// `degrees` on screen (x right, y down), made once per 15° and kept.
+#[cfg(target_os = "macos")]
 pub(crate) fn rotate_cursor(degrees: f64) -> CursorStyle {
     use objc2::AnyThread;
     use objc2_app_kit::{NSCursor, NSImage};
@@ -967,6 +968,10 @@ pub(crate) fn rotate_cursor(degrees: f64) -> CursorStyle {
             NSPoint::new(12., 12.),
         ))
     })
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn rotate_cursor(_: f64) -> CursorStyle {
+    CursorStyle::Crosshair
 }
 /// The Anchor tool grabs only near the anchor (viewer.ts startAnchorTool).
 const ANCHOR_REACH: f64 = 12.;

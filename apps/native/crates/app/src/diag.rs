@@ -117,19 +117,19 @@ pub fn mark_start() {
 pub struct OpenTimer(Option<Instant>);
 impl OpenTimer {
     pub fn begin(&mut self) {
-        self.0 = (enabled() || gpui_macos::launch::enabled()).then(Instant::now);
+        self.0 = (enabled() || crate::gpui_system::launch::enabled()).then(Instant::now);
     }
     pub fn mark(&self, stage: &str, extra: serde_json::Value) {
         // P-LAUNCH-TRACE: the project on screen, and its first picture.
-        if gpui_macos::launch::enabled() {
+        if crate::gpui_system::launch::enabled() {
             let label = match stage {
                 "opened" => Some("opened"),
                 "first_frame" => Some("picture"),
                 _ => None,
             };
             if let Some(label) = label {
-                gpui_macos::launch::mark(label);
-                gpui_macos::launch::arm_present(label);
+                crate::gpui_system::launch::mark(label);
+                crate::gpui_system::launch::arm_present(label);
             }
         }
         if !enabled() {
@@ -165,7 +165,7 @@ impl Drop for Span {
             let ms = start.elapsed().as_secs_f64() * 1000.;
             if ms >= 1. {
                 // `end`: host seconds, the clock of input events and frames.
-                line(serde_json::json!({"span":self.label,"ms":ms,"end":gpui_macos::feel::now()}));
+                line(serde_json::json!({"span":self.label,"ms":ms,"end":crate::gpui_system::feel::now()}));
             }
         }
     }
@@ -337,3 +337,5 @@ pub fn trace_unhide() {
     // Kept for the life of the process.
     std::mem::forget(token);
 }
+#[cfg(not(target_os = "macos"))]
+pub fn trace_unhide() {}

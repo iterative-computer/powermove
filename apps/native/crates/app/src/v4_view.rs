@@ -1308,7 +1308,7 @@ impl SurfaceView {
         if crate::diag::enabled() {
             crate::diag::line(
                 serde_json::json!({"ui": "publication", "panel": publication.panel,
-                "revision": publication.surface.revision(), "host": gpui_macos::feel::now()}),
+                "revision": publication.surface.revision(), "host": crate::gpui_system::feel::now()}),
             );
         }
         self.received = Some(publication.clone());
@@ -1625,10 +1625,10 @@ impl SurfaceView {
         if crate::diag::enabled() {
             crate::diag::line(
                 serde_json::json!({"ui": "install", "panel": compiled.publication.panel,
-                "host": gpui_macos::feel::now()}),
+                "host": crate::gpui_system::feel::now()}),
             );
             // The frame that shows it reaches the glass: its own feel line.
-            gpui_macos::feel::note_now("panel.install");
+            crate::gpui_system::feel::note_now("panel.install");
         }
         self.parked = None;
         let generation_changed = self.publication.generation != compiled.publication.generation;
@@ -3576,7 +3576,7 @@ impl SurfaceView {
         id: Id,
         event: &str,
         mut detail: EventDetail,
-        received: Option<gpui_macos::ReceivedDrop>,
+        received: Option<crate::gpui_system::ReceivedDrop>,
         cx: &mut Context<Self>,
     ) {
         if detail.value.as_ref().is_some_and(Value::is_string)
@@ -3602,7 +3602,7 @@ impl SurfaceView {
         let sent = crate::diag::enabled().then(|| {
             crate::diag::line(
                 serde_json::json!({"ui": "send", "panel": p.panel, "event": event,
-                "semantic": semantic, "host": gpui_macos::feel::now()}),
+                "semantic": semantic, "host": crate::gpui_system::feel::now()}),
             );
             std::time::Instant::now()
         });
@@ -7286,7 +7286,7 @@ impl SurfaceView {
                     .on_drop(cx.listener(move |v, paths: &ExternalPaths, window, cx| {
                         cx.stop_propagation();
                         let detail = file_drop(paths.paths(), window.modifiers().alt);
-                        let received = gpui_macos::ReceivedDrop::for_paths(paths.paths());
+                        let received = crate::gpui_system::ReceivedDrop::for_paths(paths.paths());
                         v.send_with_drop(id, "drop", detail, received, cx);
                     }));
             }
