@@ -116,7 +116,11 @@ export function createReviewPage(deps: { data: (env: CloudflareBindings) => Data
       return c.json(note);
     })
     .delete('/notes/:noteId/replies/:replyId', async (c) => { const { noteId, replyId } = id(c, ReviewPage.DeleteReply.Req); return c.json(await unreply(c.var.data, c.env, await writer(c), noteId, replyId)); })
-    .put('/answer', async (c) => c.json(await answer(c.var.data, c.env, await writer(c), await bodyOf(c, ReviewPage.Answer.Req))))
+    .put('/answer', async (c) => {
+      const here = await writer(c);
+      await limit(c, 'review_answer_ip', `${here.link.id}|${from(c)}`);
+      return c.json(await answer(c.var.data, c.env, here, await bodyOf(c, ReviewPage.Answer.Req)));
+    })
     .post('/played', async (c) => { await played(c.var.data.db, (await at(c)).link, (await bodyOf(c, ReviewPage.Played.Req)).videoId); return c.body(null, 204); })
     .post('/report', async (c) => {
       const { link } = await at(c), { reason } = await bodyOf(c, ReviewPage.Report.Req);

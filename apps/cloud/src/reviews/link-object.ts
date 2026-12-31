@@ -58,7 +58,7 @@ export class ReviewLink {
     if (!now) return refuse(404, 'gone');
     if (now.pass !== null && !constantTimeEqual(now.pass, pass ?? '')) return refuse(401, 'password');
     if (request.headers.get('Upgrade')?.toLowerCase() === 'websocket') return this.open(link, now, request.headers.get('X-From') ?? '');
-    const file = now.files[request.headers.get('X-File') ?? ''];
+    const id = request.headers.get('X-File') ?? '', file = Object.hasOwn(now.files, id) ? now.files[id] : undefined;
     return file ? Response.json({ ...file, title: now.title, download: now.download }) : refuse(404, 'gone');
   }
 

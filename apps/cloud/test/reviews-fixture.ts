@@ -77,11 +77,11 @@ export async function reviewing(data: Data, queries?: string[]) {
   const logged = (request: Request) => { const headers: string[] = []; request.headers.forEach((value, name) => { if (!/auth|jwt|key|secret|token|^cookie$/.test(name)) headers.push(`${name}: ${value}`); }); return { url: request.url, headers: headers.join('\n') }; };
   const s = await studio(data), { env } = s, { ctx, done: told } = afterwards(), links = new FakeLinks(env, data), live = new FakeLive(), files = env.REVIEWS as unknown as FakeR2;
   Object.assign(env, { REVIEW_LINKS: links, LIVE: live });
-  const cloud = createReviewPage({ data: () => data }), gone = { left: Infinity };
+  const cloud = createReviewPage({ data: () => data }), gone = { left: Infinity }, looks = { left: Infinity };
   const bindings: Bindings = {
     ORIGIN: env.REVIEW_ORIGIN, REVIEWS: env.REVIEWS, CLOUD: { fetch: async (request: Request) => { asked.push(logged(request)); return cloud.fetch(request, env, ctx); } } as unknown as Fetcher,
     ASSETS: { fetch: async (request: Request) => new URL(request.url).pathname === '/index.html' ? new Response('<!doctype html><html><head><title>Review</title></head><body></body></html>', { headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: '"page"' } }) : new URL(request.url).pathname === '/page.js' ? new Response('0', { headers: { 'Content-Type': 'text/javascript' } }) : new Response(null, { status: 404 }) } as unknown as Fetcher,
-    RL_PAGE: { limit: async () => ({ success: true }) } as RateLimit, RL_GONE: { limit: async () => ({ success: gone.left-- > 0 }) } as RateLimit,
+    RL_PAGE: { limit: async () => ({ success: true }) } as RateLimit, RL_LOOK: { limit: async () => ({ success: looks.left-- > 0 }) } as RateLimit, RL_GONE: { limit: async () => ({ success: gone.left-- > 0 }) } as RateLimit,
   };
   const url = 'https://review.trypowermove.com', visit = (path: string, init: RequestInit = {}, from = '192.0.2.1') => review.fetch(new Request(url + path, { ...init, headers: { 'CF-Connecting-IP': from, ...init.headers as Record<string, string> } }), bindings);
   const said = async (response: Response) => { const body = await response.text(); return { status: response.status, body: (body ? JSON.parse(body) : null) as any }; };
@@ -141,7 +141,7 @@ export async function reviewing(data: Data, queries?: string[]) {
   /** So much later, with whatever was to ring in between. */
   const later = async (ms: number) => { setSystemTime(new Date(Date.now() + ms)); await links.ring(); };
   const done = async () => { await told(); await s.done(); };
-  return { ...s, asked, done, files, links, live, bindings, gone, visit, link, announce, picture, upload, ready, send, post, visitor, notes, later, secretOf, queries };
+  return { ...s, asked, done, files, links, live, bindings, gone, looks, visit, link, announce, picture, upload, ready, send, post, visitor, notes, later, secretOf, queries };
 }
 export type Reviewing = Awaited<ReturnType<typeof reviewing>>;
 export const at = (run: (r: Reviewing, data: Data) => Promise<void>) => () => withData(async (data) => { const r = await reviewing(data); try { await run(r, data); } finally { await r.done(); setSystemTime(); } });
