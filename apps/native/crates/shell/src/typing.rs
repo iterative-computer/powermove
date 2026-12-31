@@ -4,8 +4,10 @@
 //! does, the window's key monitor holds every printable key ([`hold`]) and
 //! hands them to the field, in order, once it has the keyboard. Keys held
 //! when the field never comes are dropped: they were typed for it.
+#[cfg(target_os = "macos")]
+use std::cell::RefCell;
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     time::{Duration, Instant},
 };
 
@@ -126,6 +128,13 @@ pub fn field_ready() {
     } else {
         EXPECTED.with(|e| e.set(None));
     }
+}
+
+/// The field the person opened has the keyboard. Nothing was held for it here:
+/// it takes its keys from GPUI as they come.
+#[cfg(not(target_os = "macos"))]
+pub fn field_ready() {
+    EXPECTED.with(|e| e.set(None));
 }
 
 /// The wait ran out with keys still held: they were typed for a field that

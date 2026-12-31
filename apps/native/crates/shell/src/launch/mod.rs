@@ -1,153 +1,33 @@
-//! macOS application host. Portable shell contracts live in lib.rs.
+//! The application host: what starts the app, opens its editor windows and
+//! brings them back after a relaunch. `mac` and `linux` hold the platform and
+//! the device each system draws with.
 use crate::{integration, native, session, theme, view};
 use gpui::{prelude::*, *};
 use pm_design::{Scheme, Tokens};
-use std::{path::PathBuf, rc::Rc};
-struct SharedMetalDevice(metal::Device);
-impl Global for SharedMetalDevice {}
-/// Initializes native chrome with activation prohibited and every window hidden.
-#[cfg(debug_assertions)]
-pub fn smoke() -> anyhow::Result<()> {
-    launch(
-        metal::Device::system_default().ok_or_else(|| anyhow::anyhow!("Metal unavailable"))?,
-        true,
-        None,
-        None,
-        None,
-        None,
-    )
-}
-/// Launch using the engine device and app-owned panel/command implementation.
-pub fn run_integrated(device: metal::Device, factory: integration::Factory) -> anyhow::Result<()> {
-    launch(device, false, Some(factory), None, None, None)
-}
+use std::rc::Rc;
+
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+pub use mac::*;
+#[cfg(target_os = "macos")]
+use mac::{button_down, install_host, system_scheme, window_options};
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
+#[cfg(target_os = "linux")]
+use linux::{button_down, install_host, system_scheme, window_options};
+
 /// Opens the editor windows. Whoever holds the gate calls it exactly once.
 pub type Finish = Rc<dyn Fn(&mut App)>;
 pub type Gate = Box<dyn FnOnce(Finish, &mut App)>;
 /// Files and `powermove://` links LaunchServices hands the app (Finder, the
 /// Dock icon, `open`), as absolute URL strings, in arrival order.
 pub type OpenUrls = Rc<dyn Fn(Vec<String>, &mut App)>;
-/// As `run_integrated`, with no editor window until `gate` calls its `Finish`.
-pub fn run_gated(
-    device: metal::Device,
-    factory: integration::Factory,
-    gate: Gate,
-    open_urls: OpenUrls,
-    drop_directory: PathBuf,
-) -> anyhow::Result<()> {
-    launch(
-        device,
-        false,
-        Some(factory),
-        Some(gate),
-        Some(open_urls),
-        Some(drop_directory),
-    )
-}
-fn launch(
-    device: metal::Device,
-    smoke: bool,
-    factory: Option<integration::Factory>,
-    gate: Option<Gate>,
-    open_urls: Option<OpenUrls>,
-    drop_directory: Option<PathBuf>,
-) -> anyhow::Result<()> {
-    native::install_identity();
-    let platform = gpui_macos::MacPlatform::new_with_metal_device(false, device.clone());
-    let platform = match drop_directory {
-        Some(path) => platform.with_drop_directory(path),
-        None => platform,
-    };
-    let app = Application::with_platform(Rc::new(platform));
-    let app = if smoke {
-        app.with_activation_policy(MacActivationPolicy::Prohibited)
-    } else {
-        app
-    };
-    // A cold start delivers its documents before `run`'s callback: listen
-    // first, hand them over once the app exists.
-    let (urls_tx, urls_rx) = async_channel::unbounded::<Vec<String>>();
-    app.on_open_urls(move |urls| {
-        let _ = urls_tx.try_send(urls);
-    });
-    let ready = Rc::new(std::cell::Cell::new(false));
-    if !smoke {
-        let ready = ready.clone();
-        app.on_reopen(move |cx| {
-            if ready.get() {
-                reopen_editor(cx);
-            }
-        });
-    }
-    app.with_accessibility_forced().run(move |cx| {
-        cx.set_global(SharedMetalDevice(device));
-        if let Some(open_urls) = open_urls {
-            cx.spawn(async move |cx| {
-                while let Ok(urls) = urls_rx.recv().await {
-                    cx.update(|cx| open_urls(urls, cx));
-                }
-            })
-            .detach();
-        }
-        if let Some(factory) = factory {
-            cx.set_global(integration::AppIntegration(factory));
-        }
-        native::install_menus();
-        native::install_accent();
-        // Dev/test appearance override: menus and sheets follow it too.
-        if std::env::var_os("PM_NATIVE_APPEARANCE").is_some() {
-            native::app_appearance(&tokens());
-        }
-        if smoke {
-            open_editor_window(cx, false, None, None);
-        } else if let Some(gate) = gate {
-            gate(
-                Rc::new(move |cx| {
-                    restore_session(cx);
-                    ready.set(true);
-                }),
-                cx,
-            );
-        } else {
-            restore_session(cx);
-            ready.set(true);
-        }
-        if smoke {
-            cx.quit();
-        } else if objc2_foundation::NSBundle::mainBundle()
-            .bundleIdentifier()
-            .is_none()
-        {
-            // A bare binary (`cargo run`) isn't activated by LaunchServices.
-            // A bundled app never asks: LaunchServices brings a normal launch
-            // forward itself, and a background one (`open -g`, a login item,
-            // an agent) must stay behind the person's app; an activation
-            // request at launch could take the launcher's grant and come
-            // to the front anyway.
-            cx.activate(false);
-        }
-    });
-    Ok(())
-}
-/// Development builds: an app that runs `run` and shows nothing (never
-/// activated, no Dock icon): captures of real windows placed off every
-/// display (`gpui_macos::allow_offscreen_windows`).
-#[cfg(debug_assertions)]
-pub fn capture_app(device: metal::Device, run: impl FnOnce(&mut App) + 'static) {
-    let platform = gpui_macos::MacPlatform::new_with_metal_device(false, device.clone());
-    Application::with_platform(Rc::new(platform))
-        .with_activation_policy(MacActivationPolicy::Prohibited)
-        .run(move |cx| {
-            cx.set_global(SharedMetalDevice(device));
-            run(cx);
-        });
-}
-/// Whether the left mouse button is down now, as the hardware (HID system)
-/// state has it: whatever events reached this app, or the session's view of
-/// the button after a release that went astray.
 /// Development builds: a review's `press:` holds the button until its
 /// `release:` (the real button is up while a background review drags).
-pub(crate) static REVIEW_HELD: std::sync::atomic::AtomicBool =
+static REVIEW_HELD: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 /// Held by input the app dispatches itself (`computer_use_panel`: an
 /// agent's or a tester's drag) from its press to its release, while the real
@@ -156,6 +36,8 @@ static SYNTHETIC_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 pub fn set_synthetic_button_held(held: bool) {
     SYNTHETIC_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
 }
+/// Whether the left mouse button is down now, by a hand or by input the app
+/// dispatches itself.
 pub fn left_button_held() -> bool {
     if cfg!(debug_assertions) && REVIEW_HELD.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
@@ -163,31 +45,13 @@ pub fn left_button_held() -> bool {
     if SYNTHETIC_HELD.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
-    }
-    // Held only while both the hardware (kCGEventSourceStateHIDSystemState)
-    // and the session (kCGEventSourceStateCombinedSessionState, which also
-    // sees posted events) say so: a release over an extension's own window
-    // (a native panel body) never reaches the editor view, and a drag must
-    // still end there with its drop (PM-289).
-    unsafe { CGEventSourceButtonState(1, 0) && CGEventSourceButtonState(0, 0) }
+    button_down()
 }
 pub fn tokens() -> Tokens {
-    let scheme = if std::env::var("PM_NATIVE_APPEARANCE").as_deref() == Ok("light") {
-        Scheme::Light
-    } else if std::env::var("PM_NATIVE_APPEARANCE").as_deref() == Ok("dark") {
-        Scheme::Dark
-    } else {
-        use objc2_app_kit::*;
-        let app = NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
-        let name = app.effectiveAppearance().name().to_string();
-        if name.contains("Dark") {
-            Scheme::Dark
-        } else {
-            Scheme::Light
-        }
+    let scheme = match std::env::var("PM_NATIVE_APPEARANCE").as_deref() {
+        Ok("light") => Scheme::Light,
+        Ok("dark") => Scheme::Dark,
+        _ => system_scheme(),
     };
     theme::tokens(scheme, native::settings())
 }
@@ -263,26 +127,6 @@ fn restore_session(cx: &mut App) {
 fn keeps_windows() -> bool {
     std::env::var("PM_NATIVE_RESTORE").as_deref() != Ok("one")
 }
-/// AppKit calls this when the Dock icon is clicked with no visible windows.
-fn reopen_editor(cx: &mut App) {
-    let existing = cx
-        .windows()
-        .into_iter()
-        .find_map(|handle| handle.downcast::<view::Editor>());
-    if let Some(existing) = existing {
-        let _ = existing.update(cx, |editor, window, _| {
-            // AppKit restores minimized windows as part of its default reopen.
-            if let Some(host) = &editor.host {
-                let host = host.borrow();
-                if !host.window.isMiniaturized() && !host.window.isVisible() {
-                    window.activate();
-                }
-            }
-        });
-    } else {
-        open_editor(cx);
-    }
-}
 /// A new editor window, cascaded from the key one (File ▸ New Window).
 pub fn open_editor(cx: &mut App) {
     open_editor_window(cx, true, None, None);
@@ -319,12 +163,9 @@ fn open_editor_window(
     let m = t.metrics;
     let focus = visible && restore.is_none();
     let result = cx.open_window(
-        WindowOptions::new()
+        window_options()
             .show(visible)
             .focus(focus)
-            .macos_window_background(MacosWindowBackground::Transparent)
-            // Content runs under the glass toolbar (full-size content view), so
-            // the window tint and blur continue behind it.
             .titlebar(Some(TitlebarOptions {
                 title: Some("Untitled".into()),
                 appears_transparent: true,
@@ -336,9 +177,8 @@ fn open_editor_window(
             )))),
         move |window, cx| {
             window.set_window_title("Untitled");
-            let device = cx.global::<SharedMetalDevice>().0.clone();
-            let (host, rx) = native::Host::install(window, &device, t.clone());
-            #[cfg(debug_assertions)]
+            let (host, rx) = install_host(window, t.clone(), cx);
+            #[cfg(all(target_os = "macos", debug_assertions))]
             if !visible {
                 host.borrow().smoke_validate();
                 host.borrow_mut().smoke_title_chrome();
@@ -602,7 +442,7 @@ fn review_open(editor: WeakEntity<view::Editor>, handle: AnyWindowHandle, cx: &m
 #[cfg(test)]
 #[::core::prelude::v1::test]
 fn startup_restore_does_not_reselect_a_window_after_a_timer() {
-    let restore = include_str!("macos.rs")
+    let restore = include_str!("mod.rs")
         .split_once("fn restore_session(")
         .unwrap()
         .1

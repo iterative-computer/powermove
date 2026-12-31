@@ -1,7 +1,10 @@
-//! Shell contracts run headlessly; AppKit/GPUI presentation is macOS-only.
+//! The editor's shell: its contracts run headlessly, its view is GPUI's, and
+//! the window's chrome is AppKit's on the Mac and drawn elsewhere.
 pub mod agent_launcher;
 pub mod strings;
+#[cfg(target_os = "macos")]
 pub mod synthetic_click;
+#[cfg(target_os = "macos")]
 pub mod synthetic_key;
 /// Settings › General › "Open projects in": Separate windows (the default,
 /// owner 2026-11-25) or Tabs. The app sets it from the setting at launch and
@@ -23,9 +26,7 @@ pub mod appkit;
 pub mod area;
 mod os_window;
 pub use os_window::{OsWindow, OsWindowRef, os_window};
-#[cfg(target_os = "macos")]
 pub mod avatar;
-#[cfg(target_os = "macos")]
 pub mod brand;
 pub mod control_plane;
 pub use control_plane::{
@@ -35,19 +36,14 @@ pub use control_plane::{
 pub mod interface_mod;
 pub mod interface_tweaks;
 pub use interface_mod::{ChromeOverrides, INTERFACE_MOD_VERSION, PersistedInterfaceMod};
-#[cfg(target_os = "macos")]
 pub mod ease;
-#[cfg(target_os = "macos")]
 pub mod grade;
-#[cfg(target_os = "macos")]
 pub mod integration;
 pub mod keyboard;
 pub mod keymap;
-#[cfg(target_os = "macos")]
 pub mod kit;
 pub mod layout;
-#[cfg(target_os = "macos")]
-mod macos;
+pub mod launch;
 /// The tokens that do not change with the appearance (sizes, text steps,
 /// ink steps, fixed art colours): readable on any thread, without AppKit.
 pub fn scale() -> &'static pm_design::Tokens {
@@ -56,82 +52,81 @@ pub fn scale() -> &'static pm_design::Tokens {
 }
 pub mod menu;
 pub mod menu_input;
-#[cfg(target_os = "macos")]
 pub mod motion;
 pub mod pill;
 #[cfg(target_os = "macos")]
 pub mod slot_stage;
-#[cfg(target_os = "macos")]
 mod native;
-#[cfg(target_os = "macos")]
 pub mod native_control;
-#[cfg(target_os = "macos")]
 pub mod glass_bar;
-#[cfg(target_os = "macos")]
 mod rolling;
-#[cfg(target_os = "macos")]
 pub mod scopes;
 pub mod session;
-#[cfg(target_os = "macos")]
-#[cfg(target_os = "macos")]
 mod panel_stage;
-#[cfg(target_os = "macos")]
 pub mod window_capture;
 pub mod settings_window;
-#[cfg(target_os = "macos")]
 pub mod icons;
+pub mod spinner;
 pub mod symbol;
 pub mod telemetry;
-#[cfg(target_os = "macos")]
 pub mod text;
 pub mod theme;
 pub mod transient;
 pub mod ui_ink;
 pub mod typing;
-#[cfg(target_os = "macos")]
 pub mod view;
 pub mod welcome;
 #[cfg(target_os = "macos")]
 pub mod welcome_view;
 pub mod workspace;
-#[cfg(target_os = "macos")]
-pub use macos::open_editor_tab;
+pub use launch::{
+    Finish, Gate, OpenUrls, left_button_held, open_editor, open_editor_tab, run_gated,
+    run_integrated, set_synthetic_button_held, tokens,
+};
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub use launch::{capture_app, smoke};
 pub use native::{
-    PanelSlot, click_through,
-    composer_passes, front_restoring, restore_arranging, set_front_restoring, window_shown,
+    ADD, AgentStatus, Command, ExportActivity, ExtensionAddMenuItem, ExtensionMenuItem,
+    ExtensionMenuSection, ExtensionToolbarItem, ExtensionToolbarMod, FlowchartRow, Host,
+    MenuEntry, PanelSlot, SHAPES, SyncStatus, TaskStatus, agent_menu_windows, apply_tabs_mode,
+    bring_forward, check_view3d, document_subtitle, editor_window_tabbing, even_side_panels,
+    flush_typing, front_restoring, front_window_id, history_titles, install_menus,
+    live_window_ids, motion_reduced, on_menus_installed, opens_in_place, popover_frame,
+    project_menu_entries, quit_blocker_window, reduce_interface_motion, request_close,
+    resize_from_top, restore_arranging, send_menu_command, set_even_side_panels,
+    set_extension_menus, set_front_restoring, set_quit_hook, set_reduce_interface_motion,
+    set_viewer_preference, settings_family_chrome, show_in_tab_group, system_accent, versions,
+    viewer_preference, window_backdrop, window_shown, zoom_limit,
 };
-#[cfg(target_os = "macos")]
-pub use native::agent_chooser::Spec as ChooserSpec;
-pub use native::{note_card, note_switch, click_versions_button, hold_versions_button, play_changes, step_through_changes, step_through_versions, versions};
+pub use native::chooser_rows::Spec as ChooserSpec;
+#[cfg(not(target_os = "macos"))]
+pub use native::{PopupAt, ViewerPlace, menu_overlay, popup, show_popup, show_popup_with_icons};
 #[cfg(target_os = "macos")]
 pub use native::{
-    ExtensionAddMenuItem, ExtensionMenuItem, ExtensionMenuSection, ExtensionToolbarItem,
-    ExtensionToolbarMod, bring_forward, install_menus, on_menus_installed,
-    quit_blocker_window, set_extension_menus, set_quit_hook, show_in_tab_group,
+    accent_color, click_through, click_versions_button, composer_passes, hold_versions_button,
+    note_card, note_switch, play_changes, step_through_changes, step_through_versions,
+    viewer_slot, viewer_window,
 };
 #[cfg(target_os = "macos")]
-pub use macos::{
-    Finish, Gate, OpenUrls, left_button_held, open_editor, run_gated, run_integrated,
-    set_synthetic_button_held, tokens,
-};
-#[cfg(debug_assertions)]
-pub use macos::{capture_app, smoke};
+pub use appkit::haptic;
+/// The alignment feedback a trackpad gives on the Mac.
+#[cfg(not(target_os = "macos"))]
+pub fn haptic() {}
 #[cfg(all(target_os = "macos", any(debug_assertions, feature = "test-support")))]
 #[doc(hidden)]
 pub use native::{
     ToolbarControlProbe, ToolsGeometry, capture_agent_picker, check_palette_typing,
     click_toolbar_item, glass_bar_centring, glass_bar_retitled, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
 };
-#[cfg(target_os = "macos")]
-pub use native::{
-    AgentStatus, viewer_preference, set_viewer_preference, motion_reduced, reduce_interface_motion, set_reduce_interface_motion, even_side_panels, set_even_side_panels, apply_tabs_mode, editor_window_tabbing, front_window_id,
-    live_window_ids, opens_in_place, project_menu_entries,
-    ADD, Command, ExportActivity, FlowchartRow, SyncStatus, TaskStatus, Host, MenuEntry, SHAPES, accent_color, agent_menu_windows,
-    check_view3d, document_subtitle, flush_typing, history_titles, popover_frame, request_close, resize_from_top,
-    send_menu_command, system_accent, viewer_slot, viewer_window, window_backdrop, settings_family_chrome,
-    zoom_limit,
-};
 
+/// Runs a measured frame and lets go of what AppKit kept for it.
+#[cfg(test)]
+fn released<T>(frame: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "macos")]
+    return objc2::rc::autoreleasepool(|_| frame());
+    #[cfg(not(target_os = "macos"))]
+    frame()
+}
 #[cfg(all(test, target_os = "macos"))]
 mod utility_capture_tests;
 
