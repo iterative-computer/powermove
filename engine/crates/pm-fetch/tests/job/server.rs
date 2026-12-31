@@ -82,6 +82,11 @@ impl Server {
         self.order.lock().unwrap()["room"] = json!(bytes);
     }
 
+    /// How long it may be drawn.
+    pub fn seconds(&self, n: u32) {
+        self.order.lock().unwrap()["seconds"] = json!(n);
+    }
+
     fn with<T>(&self, of: impl Fn(&mut State) -> T) -> T {
         of(&mut self.state.lock().unwrap())
     }

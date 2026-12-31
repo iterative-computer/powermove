@@ -272,6 +272,31 @@ fn a_project_killed_at_any_step_leaves_nothing() {
     }
 }
 
+/// Folders of `pm-frames`' example `hostile` (`PM_HOSTILE`): whatever is in
+/// them, there is a video or a code, in time, and nothing else.
+#[test]
+#[ignore = "root in a container, a build of the renderer and hostile projects"]
+fn what_a_hostile_project_does_ends_in_a_code() {
+    let from = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+    let folder = from("PM_MACHINE");
+    let only = std::env::var("PM_ONLY").unwrap_or_default();
+    let all = fs::read_dir(from("PM_HOSTILE")).unwrap().map(|entry| entry.unwrap().path());
+    let mut all: Vec<_> = all.filter(|path| path.to_string_lossy().contains(&only)).collect();
+    all.sort();
+    for path in all {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let server = Server::of(&path);
+        server.seconds(20);
+        let started = Instant::now();
+        let code = ends(&mut start_in(&folder, &server));
+        let how = server.stopped().unwrap_or_else(|| "a video".into());
+        println!("{name}: {how} in {:.1} s", started.elapsed().as_secs_f64());
+        assert_eq!(code == 0, server.done().is_some(), "{name}: {:?}", server.said());
+        assert!(!["walls", "lost"].contains(&how.as_str()), "{name}");
+        assert!(!name.starts_with("good") || code == 0, "{name}");
+    }
+}
+
 /// A wall that isn't there, or doesn't hold: no job.
 #[test]
 #[ignore = "root in a container"]

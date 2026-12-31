@@ -36,6 +36,7 @@ pm-vector = { path = "../pm-vector", features = ["render"] }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
+pm-text = { path = "../pm-text" }
 
 [[test]]
 # Runs on the main thread (the CoreText font registry).

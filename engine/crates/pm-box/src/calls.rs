@@ -106,7 +106,7 @@ const HAS: u32 = BPF_JMP | BPF_JSET | BPF_K;
 
 /// The list as the kernel's program: read from the top for every call.
 fn program(calls: Calls) -> Vec<libc::sock_filter> {
-    let first = 16; // the first argument's low half
+    let (first, second) = (16, 24); // the low halves of its arguments
     let mut all = vec![
         load(4),
         step(IS, PROCESSOR, 1, 0),
@@ -129,15 +129,17 @@ fn program(calls: Calls) -> Vec<libc::sock_filter> {
         answer(REFUSED),
         answer(libc::SECCOMP_RET_ALLOW),
     ]);
-    // Calls that are allowed with one first argument only.
-    let mut only = vec![(libc::SYS_prctl, libc::PR_SET_NAME as u32)];
+    // Calls that are allowed with one argument only.
+    let mut only = vec![(libc::SYS_prctl, first, libc::PR_SET_NAME as u32)];
     if calls == Calls::Open {
-        only.push((libc::SYS_socketpair, libc::AF_UNIX as u32));
+        // To speak with the shader compiler without waiting for it.
+        only.push((libc::SYS_socketpair, first, libc::AF_UNIX as u32));
+        only.push((libc::SYS_ioctl, second, libc::FIONBIO as u32));
     }
-    for (call, argument) in only {
+    for (call, which, argument) in only {
         all.extend([
             step(IS, call as u32, 0, 4),
-            load(first),
+            load(which),
             step(IS, argument, 0, 1),
             answer(libc::SECCOMP_RET_ALLOW),
             answer(REFUSED),
