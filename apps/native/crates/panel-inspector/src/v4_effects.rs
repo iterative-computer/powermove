@@ -85,6 +85,34 @@ pub struct EffectsPanel {
     cached_definition_generation: u64,
     flat: Vec<FlatRow>,
 }
+/// The parameter `id` names. Only an installed effect parameter in this
+/// target is addressable.
+fn effect_property(
+    model: &Inspector,
+    layer: &str,
+    effects: &[String],
+    id: &str,
+) -> Result<PropertyId, InspectorError> {
+    let address = pm_model::json::parse(id).map_err(|_| InspectorError::InvalidInput)?;
+    let property = PropertyId::from_value(&address)?;
+    let allowed = effects.iter().any(|fx| {
+        model
+            .effect_parameters(layer, fx)
+            .is_ok_and(|p| p.iter().any(|(p, _)| p == &property))
+    });
+    if property.layer != layer || !allowed {
+        return Err(InspectorError::InvalidInput);
+    }
+    Ok(property)
+}
+fn read_stops(value: &Value) -> Option<Vec<pm_fx_defs::handles::Stop>> {
+    let raw = serde_json::from_str(&pm_model::json::to_canonical_string(value)).ok()?;
+    pm_fx_defs::handles::validate_stops(&raw).ok()
+}
+fn write_stops(stops: &[pm_fx_defs::handles::Stop]) -> Result<Value, InspectorError> {
+    let raw = serde_json::to_string(stops).map_err(|_| InspectorError::InvalidInput)?;
+    pm_model::json::parse(&raw).map_err(|_| InspectorError::InvalidInput)
+}
 /// A document plan's selection must not be installed before kernel success.
 #[derive(Debug)]
 pub struct Plan {
@@ -293,7 +321,7 @@ impl EffectsPanel {
         effect: &Value,
         index: usize,
         layer: &str,
-        params: Vec<(PropertyId, crate::ParamDefinition)>,
+        mut params: Vec<(PropertyId, crate::ParamDefinition)>,
     ) -> Vec<FlatRow> {
         use crate::param_layout::{self, Widget};
         let (id, definition) = (text(effect, "id"), text(effect, "type"));
@@ -305,6 +333,18 @@ impl EffectsPanel {
                     .cloned()
             })
         };
+        let ui = model
+            .saved_parameter_ui(effect)
+            .or_else(|| self.presentation.ui.get(definition).cloned());
+        // What the effect does not read as it is set has no row. A keyed
+        // choice may turn to any of its values, so it hides nothing.
+        let unused = param_layout::unused(ui.as_ref(), |key| {
+            let stored = effect.get("p")?.get(key)?;
+            let still = stored.get("expr").is_none_or(|e| !matches!(e, Value::String(_)))
+                && array(stored.get("kf")).is_empty();
+            still.then(|| stored.get("v")?.as_f64()).flatten()
+        });
+        params.retain(|(_, p)| !unused.contains(&p.key));
         let info: Vec<param_layout::Param> = params
             .iter()
             .map(|(_, p)| {
@@ -322,9 +362,6 @@ impl EffectsPanel {
                 }
             })
             .collect();
-        let ui = model
-            .saved_parameter_ui(effect)
-            .or_else(|| self.presentation.ui.get(definition).cloned());
         let layout = param_layout::layout(&info, ui.as_ref());
         let member = |key: &str| -> Option<Member> {
             params
@@ -360,6 +397,20 @@ impl EffectsPanel {
                 rows.push(group("ramp", format!("ramp:{id}"), "Gradient", &keys));
                 rows.extend(mode.as_deref().and_then(member).map(row));
             }
+            Widget::Stops { stops, blend } => {
+                // Its heading, bar and stop, three rows tall.
+                let mut keys = vec![stops.as_str()];
+                keys.extend(blend.as_deref());
+                let label = display(stops).map(|d| d.label).unwrap_or_else(|| "Colors".into());
+                rows.push(group("stops", format!("stops:{id}:{stops}"), &label, &keys));
+                rows.extend((0..2).map(|n| FlatRow {
+                    id: format!("stops:{id}:{stops}:room{n}"),
+                    effect: index,
+                    spacer: true,
+                    ..FlatRow::default()
+                }));
+                rows.extend(blend.as_deref().and_then(member).map(row));
+            }
             Widget::Point { x, y, label, .. } => {
                 rows.push(group(
                     "point",
@@ -380,11 +431,19 @@ impl EffectsPanel {
             // Keep unrelated parameters where they were. Replace a point's
             // X with its control and omit the separate Y field.
             for (_, param) in &params {
-                let point = layout.widgets.iter().find(|w| {
-                    matches!(w, Widget::Point { x, y, .. } if *x == param.key || *y == param.key)
+                let point = layout.widgets.iter().find(|w| match w {
+                    Widget::Point { x, y, .. } => *x == param.key || *y == param.key,
+                    Widget::Stops { stops, blend } => {
+                        *stops == param.key || blend.as_deref() == Some(param.key.as_str())
+                    }
+                    Widget::Ramp { .. } => false,
                 });
                 match point {
-                    Some(w @ Widget::Point { x, .. }) if *x == param.key => widget(w, &mut rows),
+                    Some(w @ (Widget::Point { x: key, .. } | Widget::Stops { stops: key, .. }))
+                        if *key == param.key =>
+                    {
+                        widget(w, &mut rows)
+                    }
                     None => rows.extend(member(&param.key).map(row)),
                     _ => {}
                 }
@@ -413,7 +472,7 @@ impl EffectsPanel {
                 .map(String::as_str)
                 .chain(tucked.iter().flat_map(|w| match w {
                     Widget::Point { x, y, .. } => vec![x.as_str(), y.as_str()],
-                    Widget::Ramp { .. } => vec![],
+                    Widget::Ramp { .. } | Widget::Stops { .. } => vec![],
                 }));
             let changed = keys.into_iter().any(|key| {
                 let stored = effect.get("p").and_then(|p| p.get(key));
@@ -541,7 +600,7 @@ impl EffectsPanel {
         if param.as_ref().is_some_and(|p|p.kind=="gradientStops") {
             let value=state.as_ref().map(|s|&s.value).unwrap_or_else(||raw.get("v").unwrap_or(&raw));
             let count=value.as_array().map_or(0,|s|s.len());
-            fields.insert("display",format!("{count} stops · Edit in viewer").into());
+            fields.insert("display",format!("{count} colors").into());
         }
         // Without a definition the stored data is kept whole in `value`;
         // `display` is what the row shows: the value at rest, or
@@ -719,10 +778,26 @@ impl EffectsPanel {
                 // A gradient bar and a point are their own rows; a grade
                 // instrument sums up.
                 let kind = match group.as_str() {
-                    "ramp" | "point" => group.as_str(),
+                    "ramp" | "point" | "stops" => group.as_str(),
                     _ => "summary",
                 };
-                rows.push(object([
+                // Stored stops that are no ramp (a damaged file, an expression
+                // of something else) stay a plain row, which can be reset.
+                let broken = |p: &Value| p.get("value").and_then(read_stops).is_none();
+                if kind == "stops" && parameters.first().is_some_and(broken) {
+                    let mut parameter = parameters.swap_remove(0);
+                    let fields = parameter.as_object_mut().expect("a parameter");
+                    fields.insert("display", "Not a color ramp".into());
+                    rows.push(object([
+                        ("kind", "parameter".into()),
+                        ("id", entry.id.clone().into()),
+                        ("parameter", parameter),
+                        ("effectLabel", label.into()),
+                        ("enabled", enabled.into()),
+                    ]));
+                    continue;
+                }
+                let mut shown = object([
                     ("kind", kind.into()),
                     ("id", entry.id.clone().into()),
                     ("effect", id.into()),
@@ -731,7 +806,13 @@ impl EffectsPanel {
                     ("parameters", Value::Array(parameters)),
                     ("effectLabel", label.into()),
                     ("enabled", enabled.into()),
-                ]));
+                ]);
+                if kind == "stops" {
+                    let presets = pm_fx_defs::ramp::PRESETS.iter().map(|(name, _)| Value::from(*name));
+                    let fields = shown.as_object_mut().expect("a row");
+                    fields.insert("presets", Value::Array(presets.collect()));
+                }
+                rows.push(shown);
                 continue;
             }
             if let Some(member @ (property, _, _)) = &entry.parameter {
@@ -1115,19 +1196,49 @@ impl EffectsPanel {
                 }
                 plan.request = Some(request);
             }
+            "stops" => {
+                let property = effect_property(model, &layer, &ids, id)?;
+                let value = model.binding_state(&Binding::Property(property.clone()), time)?.value;
+                let mut stops = read_stops(&value).ok_or(InspectorError::InvalidInput)?;
+                label = match text(intent, "action") {
+                    "reverse" => {
+                        pm_fx_defs::ramp::reverse(&mut stops);
+                        "Reverse Colors".to_owned()
+                    }
+                    "distribute" => {
+                        pm_fx_defs::ramp::distribute(&mut stops);
+                        "Space Colors Evenly".to_owned()
+                    }
+                    "remove" => {
+                        let index = ordinal(intent.get("index").ok_or(InspectorError::InvalidInput)?)?;
+                        if !pm_fx_defs::handles::delete_stop(&mut stops, index) {
+                            return Err(InspectorError::InvalidInput);
+                        }
+                        "Remove Color".to_owned()
+                    }
+                    "preset" => {
+                        let name = text(intent, "preset");
+                        stops = pm_fx_defs::ramp::preset(name).ok_or(InspectorError::InvalidInput)?;
+                        format!("{name} Colors")
+                    }
+                    _ => return Err(InspectorError::InvalidInput),
+                };
+                let mut set = pm_kernel::commands::properties::SetProperty::new(
+                    property.layer,
+                    property.path,
+                    write_stops(&stops)?,
+                    time,
+                );
+                set.preserve_hand_edits = false;
+                plan.request = Some(model.commands(
+                    caller,
+                    vec![Command::Property(
+                        pm_kernel::commands::properties::PropertyCommand::Set(set),
+                    )],
+                )?);
+            }
             "parameter" => {
-                let address =
-                    pm_model::json::parse(id).map_err(|_| InspectorError::InvalidInput)?;
-                let property = PropertyId::from_value(&address)?;
-                // Only an installed effect parameter in this target is addressable.
-                let allowed = ids.iter().any(|fx| {
-                    model
-                        .effect_parameters(&layer, fx)
-                        .is_ok_and(|p| p.iter().any(|(p, _)| p == &property))
-                });
-                if property.layer != layer || !allowed {
-                    return Err(InspectorError::InvalidInput);
-                }
+                let property = effect_property(model, &layer, &ids, id)?;
                 let removing_animation = text(intent, "action") == "stopwatch";
                 if removing_animation
                     && !model

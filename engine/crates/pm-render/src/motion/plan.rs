@@ -89,7 +89,7 @@ pub(crate) fn blur_layer<'d>(
     b.video_center = Some(outer_center.unwrap_or(time));
     let mut draws = Vec::with_capacity(n as usize);
     let mut result = Ok(());
-    let studio_3d = crate::plan::uses_studio_3d(b, layer);
+    let studio_3d = b.has_studio() && scope.studio_surface(layer);
     let mut held = b.nested_held();
     for s in 0..n {
         b.studio_sample = outer_sample.wrapping_mul(n).wrapping_add(s);

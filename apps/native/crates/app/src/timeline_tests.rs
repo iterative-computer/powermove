@@ -452,7 +452,8 @@ impl Stage {
 fn op_center(s: &mut Stage, prefix: &str) -> Point<Pixels> {
     let origin = s.origin();
     let frame = s.surface.read_with(&s.vcx, |t, _| t.frame().unwrap());
-    let op = frame.ops.iter().find(|o| o.id.starts_with(prefix)).unwrap();
+    let op = frame.ops.iter().find(|o| o.id.starts_with(prefix))
+        .unwrap_or_else(|| panic!("missing timeline op {prefix}"));
     origin
         + point(
             px((op.bounds.x + op.bounds.width / 2.) as f32),
@@ -2694,7 +2695,7 @@ fn assert_navigation_painted(s: &mut Stage, origin: Point<Pixels>, time: f64) {
     assert!((clip.detail["sourceEdges"][0].as_f64().unwrap() - x).abs() < 1e-6);
 
     let ruler = frame.ops.iter().find(|op| op.id.starts_with("major:")
-        && (op.bounds.x - x).abs() < 1e-6).expect("a major ruler tick at the playhead time");
+        && (op.bounds.x + op.bounds.width / 2. - x).abs() < 1e-6).expect("a ruler mark at the playhead time");
     let grid = frame.ops.iter().find(|op| op.id.starts_with("grid:")
         && (op.bounds.x - x).abs() < 1e-6).expect("a grid line at the playhead time");
     let footer = bar.ops(None, &tokens());
@@ -2864,7 +2865,7 @@ fn timeline_navigation_starts_at_zero_with_a_negative_layer(cx: &mut TestAppCont
             let column = frame.viewport.layer_column;
             assert_eq!(frame.viewport.scroll_time, 0.);
             let zero = frame.ops.iter().find(|o| o.id == "major:0").unwrap();
-            assert_eq!(zero.bounds.x, column);
+            assert_eq!(zero.bounds.x + zero.bounds.width / 2., column);
             let clip = frame.ops.iter().find(|o| o.id == "clip:l0").unwrap();
             assert_eq!(clip.clip.unwrap().x, column);
             assert!(frame.ops.iter().any(|o| o.id == "clip-negative:l0"));
@@ -6072,7 +6073,7 @@ fn text_animator_and_transform_headings_toggle_in_the_mounted_timeline(cx: &mut 
     layer["d"] = serde_json::json!({
         "text": "Headline", "size": 72,
         "animators": [{"id":"a","name":"Typewriter","mode":"stagger",
-            "p":{"duration":{"v":0,"kf":[]},"stagger":{"v":0.03,"kf":[]}}}]
+            "timingVersion":2,"p":{"duration":{"v":1,"kf":[]},"stagger":{"v":0.1,"kf":[]}}}]
     });
     let mut s = stage_with(cx, project.to_string(), true);
     s.idle(cx);
@@ -6098,6 +6099,24 @@ fn text_animator_and_transform_headings_toggle_in_the_mounted_timeline(cx: &mut 
     let transform = r#"timeline:transform:["transform","l0"]"#;
     assert!(!visible(&s, "ta.a.duration"));
     assert!(!visible(&s, "opacity"));
+    // Selecting the timing strip exposes both grips without opening its rows.
+    let center = op_center(&mut s, "timing:");
+    s.vcx.simulate_click(center, Modifiers::none());
+    s.idle(cx);
+    assert!(!visible(&s, "ta.a.duration"));
+    let grip = op_center(&mut s, "timing-grip:");
+    let timing = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| {
+        let f = t.frame().unwrap();
+        let band = f.ops.iter().find(|o| o.id.starts_with("timing:")).unwrap();
+        (band.bounds.x, band.bounds.x + band.bounds.width, f.viewport.pps)
+    });
+    let (start, end, pps) = timing(&s);
+    s.drag(cx, grip, grip + point(px((pps * 0.5) as f32), px(0.)), Modifiers::none());
+    let (left, right, _) = timing(&s);
+    assert!((left - start - 0.5 * pps).abs() < 1., "{start} -> {left}");
+    assert!((right - end).abs() < 1., "{end} -> {right}");
+    s.undo(cx);
+    assert_eq!(timing(&s), (start, end, pps));
     click(&mut s, cx, animator);
     assert!(visible(&s, "ta.a.duration"), "Typewriter opens");
     let duration_row = r#"timeline:row:["property","l0","ta.a.duration"]"#;

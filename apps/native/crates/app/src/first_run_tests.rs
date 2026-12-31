@@ -67,6 +67,16 @@ fn start(flow: &mut Flow) -> Vec<Effect> {
     let first = flow.start();
     drive(flow, first)
 }
+/// A step as it shows with nothing asked for in the prompt box.
+fn shown(
+    step: Onboard,
+    choices: &Choices,
+    accounts: &std::collections::BTreeMap<String, String>,
+    powermove: Option<&str>,
+) -> Frame {
+    let standing = Standing { accounts, models: &Default::default(), powermove, aero: &choices.aero };
+    step_frame(step, choices, &Ask::default(), &standing, None)
+}
 /// The title as it reads (a title set on two lines is one sentence).
 fn titled(frame: &Frame, title: &str) {
     assert_eq!(frame.title.replace('\n', " "), title, "{frame:?}");
@@ -115,51 +125,45 @@ fn a_new_user_gets_onboarding_and_no_migration() {
     let mut flow = Flow::new(plan);
     assert!(start(&mut flow).is_empty());
     assert!(flow.visible());
-    let welcome = flow.frame();
-    assert!(welcome.animate);
-    titled(&welcome, "Welcome to Powermove");
-    // Begin is enabled from the first frame, and skips the animation.
-    assert_eq!(welcome.default_action(), Some("begin"));
-    flow.action("begin");
-    // The Powermove account, before the agents: an email first, Continue
-    // waiting for one that could be an address, and Not now.
+    let first = flow.frame();
+    assert!(first.animate);
+    titled(&first, "Make the interface you want");
+    assert_eq!(first.scene.as_ref().unwrap().page, Page::Ask);
+    // Nobody has to ask for anything.
+    assert_eq!(first.buttons[0].label, "Keep It As It Is");
+    flow.action("keep");
+    // The Powermove account: an email first, Continue waiting for one that
+    // could be an address, and Not Now.
     let account = flow.frame();
-    titled(&account, "Create your account");
+    titled(&account, "Create Your Account");
     assert_eq!(account.default_action(), None);
     assert!(account.buttons.iter().any(|b| b.id == "not_now"));
-    assert_eq!(
-        account.note.as_deref(),
-        Some("Already have an account? Use the same email.")
-    );
     assert_eq!(account.fine.as_deref(), Some(crate::sign_in::NEWS));
     // Signed in: the step says who, and carries on.
     flow.message(Message::Powermove(Some("ana@example.com".into())));
     let signed = flow.frame();
-    titled(&signed, "Your Powermove account");
+    titled(&signed, "Your Powermove Account");
     assert_eq!(signed.fine, None);
     assert!(signed.line.contains("ana@example.com"));
     assert_eq!(signed.default_action(), Some("continue"));
     assert!(signed.buttons.iter().any(|b| b.id == "use_other"));
     flow.message(Message::Powermove(None));
     flow.action("not_now");
-    titled(&flow.frame(), "Choose your agent");
+    titled(&flow.frame(), "Speech to Text");
     flow.action("back");
-    titled(&flow.frame(), "Create your account");
+    titled(&flow.frame(), "Create Your Account");
     flow.action("back");
-    titled(&flow.frame(), "Welcome to Powermove");
-    flow.action("begin");
+    titled(&flow.frame(), "Make the interface you want");
+    flow.action("keep");
     flow.action("not_now");
-    flow.action("choose:claude");
+    titled(&flow.frame(), "Speech to Text");
     flow.action("continue");
-    titled(&flow.frame(), "Speech to text");
-    flow.action("continue");
-    titled(&flow.frame(), "You’re all set");
+    titled(&flow.frame(), "Welcome to Powermove");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(choices))] = &effects[..] else {
         panic!("{effects:?}");
     };
     assert_eq!(choices["timelineMode"], "layers");
-    assert_eq!(choices["agent"]["provider"], "claude");
     assert_eq!(choices["workspaceImport"], serde_json::Value::Null);
     // Nothing is saved until the end: a closed window runs onboarding again.
     assert!(!onboarding_completed(&profile));
@@ -176,22 +180,14 @@ fn once_the_app_has_opened_no_first_run_window_shows_again() {
     let (_temp, home) = home();
     let mut flow = Flow::new(plan(&home));
     start(&mut flow);
-    for id in [
-        "begin",
-        "continue",
-        "not_now",
-        "choose:claude",
-        "continue",
-        "continue",
-        "continue",
-    ] {
+    for id in ["keep", "not_now", "continue", "continue"] {
         flow.action(id);
     }
     assert!(
         flow.visible(),
         "the last step shows while the library opens"
     );
-    titled(&flow.frame(), "Opening Powermove");
+    assert!(flow.frame().busy);
     flow.entered();
     assert!(!flow.visible());
     for message in [
@@ -212,15 +208,15 @@ fn bringing_a_workspace_records_the_opt_in_and_back_reaches_welcome() {
     let (_temp, home) = home();
     let mut flow = Flow::new(plan(&home));
     start(&mut flow);
-    flow.action("begin");
+    flow.action("keep");
     flow.action("back");
-    titled(&flow.frame(), "Welcome to Powermove");
-    for action in ["begin", "continue", "not_now", "continue"] {
+    titled(&flow.frame(), "Make the interface you want");
+    for action in ["keep", "not_now"] {
         flow.action(action);
     }
-    titled(&flow.frame(), "Speech to text");
+    titled(&flow.frame(), "Speech to Text");
     flow.action("continue");
-    titled(&flow.frame(), "You’re all set");
+    titled(&flow.frame(), "Welcome to Powermove");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(choices))] = &effects[..] else {
         panic!("{effects:?}");
@@ -262,17 +258,15 @@ fn an_existing_user_gets_the_copy_then_the_intro_and_every_step_then_home() {
     assert_eq!(copies.len(), 1);
     assert_eq!(copies[0].name, "Synthetic project");
     // …then the Welcome and the steps, then Home.
-    let welcome = flow.frame();
-    assert!(welcome.animate);
-    titled(&welcome, "Welcome to Powermove");
-    flow.action("begin");
-    titled(&flow.frame(), "Create your account");
+    let first = flow.frame();
+    assert!(first.animate);
+    titled(&first, "Make the interface you want");
+    flow.action("keep");
+    titled(&flow.frame(), "Create Your Account");
     flow.action("not_now");
-    titled(&flow.frame(), "Choose your agent");
+    titled(&flow.frame(), "Speech to Text");
     flow.action("continue");
-    titled(&flow.frame(), "Speech to text");
-    flow.action("continue");
-    titled(&flow.frame(), "You’re all set");
+    titled(&flow.frame(), "Welcome to Powermove");
     let effects = flow.action("continue");
     assert!(
         matches!(&effects[..], [Effect::Enter(Some(_))]),
@@ -291,9 +285,9 @@ fn a_quit_in_the_steps_after_the_copy_brings_them_back_until_they_finish() {
     );
     let mut flow = Flow::new(plan(&home));
     assert!(start(&mut flow).is_empty());
-    titled(&flow.frame(), "Welcome to Powermove");
-    flow.action("begin");
-    titled(&flow.frame(), "Create your account");
+    titled(&flow.frame(), "Make the interface you want");
+    flow.action("keep");
+    titled(&flow.frame(), "Create Your Account");
     // Quit here. The copy is done and the original app's marker came
     // across; the next launch still leads to the steps.
     drop(flow);
@@ -303,11 +297,9 @@ fn a_quit_in_the_steps_after_the_copy_brings_them_back_until_they_finish() {
     let profile = again.profile.clone();
     let mut flow = Flow::new(again);
     assert!(flow.start().is_empty());
-    titled(&flow.frame(), "Welcome to Powermove");
-    flow.action("begin");
-    flow.action("continue");
+    titled(&flow.frame(), "Make the interface you want");
+    flow.action("keep");
     flow.action("not_now");
-    flow.action("continue");
     flow.action("continue");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(choices))] = &effects[..] else {
@@ -324,7 +316,7 @@ fn a_migrated_user_who_never_finished_onboarding_sees_it_after_the_copy() {
     source(&home.join(APPLICATION_SUPPORT));
     let mut flow = Flow::new(plan(&home));
     assert!(start(&mut flow).is_empty());
-    titled(&flow.frame(), "Welcome to Powermove");
+    titled(&flow.frame(), "Make the interface you want");
 }
 #[test]
 fn outcomes_that_need_review_stop_on_the_summary() {
@@ -355,7 +347,7 @@ fn outcomes_that_need_review_stop_on_the_summary() {
     assert_eq!(flow.action("show_report"), vec![Effect::ShowReport]);
     // A first run here: the steps follow the summary.
     assert!(flow.action("open_native").is_empty());
-    titled(&flow.frame(), "Welcome to Powermove");
+    titled(&flow.frame(), "Make the interface you want");
 }
 #[test]
 fn keychain_consent_is_asked_once_and_not_now_finishes_without_touching_it() {
@@ -491,7 +483,7 @@ fn pausing_stops_at_a_durable_boundary_and_resume_picks_up() {
         Some("Picking up where it stopped…")
     );
     assert!(drive(&mut flow, effects).is_empty());
-    titled(&flow.frame(), "Welcome to Powermove");
+    titled(&flow.frame(), "Make the interface you want");
 }
 #[test]
 fn low_disk_and_refused_profiles_say_so_with_real_numbers() {
@@ -836,14 +828,8 @@ fn an_unread_report_stops_on_the_summary_and_says_so() {
 }
 #[test]
 fn a_failed_library_stays_on_a_gate_and_retries_with_the_same_choices() {
-    let (_temp, home) = home();
-    let mut flow = Flow::new(plan(&home));
-    flow.start();
-    flow.action("begin");
-    flow.action("continue");
+    let (_temp, mut flow) = on_account();
     flow.action("not_now");
-    flow.action("choose:claude");
-    flow.action("continue");
     flow.action("continue");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(chosen))] = &effects[..] else {
@@ -860,7 +846,7 @@ fn a_failed_library_stays_on_a_gate_and_retries_with_the_same_choices() {
         flow.action("try_again"),
         vec![Effect::Enter(Some(chosen.clone()))]
     );
-    assert!(flow.frame().spinner);
+    assert!(flow.frame().busy, "the button shows it is at work");
 }
 #[test]
 fn a_later_launch_that_fails_to_attach_gets_a_window() {
@@ -1460,13 +1446,13 @@ fn each_review_frame_shows_on_its_own_and_its_buttons_do_nothing() {
     assert_eq!(frame.default_action(), Some("open_native"));
 }
 
-/// A flow on the account step (the Welcome's Begin).
+/// A flow on the account step (Keep It As It Is).
 fn on_account() -> (tempfile::TempDir, Flow) {
     let (temp, home) = home();
     let mut flow = Flow::new(plan(&home));
     assert!(start(&mut flow).is_empty());
-    flow.action("begin");
-    titled(&flow.frame(), "Create your account");
+    flow.action("keep");
+    titled(&flow.frame(), "Create Your Account");
     (temp, flow)
 }
 fn sign_in(frame: &Frame) -> &pm_shell::welcome::SignIn {
@@ -1511,7 +1497,7 @@ fn the_account_step_sends_a_code_to_a_plausible_email() {
     assert_eq!(sign_in(&sending).stage, SignInStage::Email);
     flow.message(Message::CodeSent(Ok(())));
     let code = flow.frame();
-    titled(&code, "Check your email");
+    titled(&code, "Check Your Email");
     assert_eq!(code.line, "We sent a 6-digit code to ana@example.com.");
     assert!(!code.busy);
     let s = sign_in(&code);
@@ -1540,26 +1526,26 @@ fn the_sixth_digit_checks_the_code_and_the_check_moves_on() {
     let effects = flow.message(Message::Verified(Ok("ana@example.com".into())));
     assert_eq!(effects, vec![Effect::After(SIGNED_IN_PAUSE, "signed_in")]);
     let done = flow.frame();
-    titled(&done, "You’re in");
+    titled(&done, "You’re In");
     assert_eq!(done.line, "Signed in as ana@example.com.");
     assert_eq!(sign_in(&done).stage, SignInStage::Done);
     // Continue stays: it moves on before the pause ends, and the pause's
     // own move does nothing more.
     assert_eq!(done.default_action(), Some("continue"));
     flow.action("signed_in");
-    titled(&flow.frame(), "Choose your agent");
+    titled(&flow.frame(), "Speech to Text");
     flow.action("signed_in");
-    titled(&flow.frame(), "Choose your agent");
+    titled(&flow.frame(), "Speech to Text");
     // Back on the step: who is signed in, and another account on offer.
     flow.action("back");
     let signed = flow.frame();
-    titled(&signed, "Your Powermove account");
+    titled(&signed, "Your Powermove Account");
     assert_eq!(signed.line, "Signed in as ana@example.com.");
     flow.action("use_other");
-    titled(&flow.frame(), "Create your account");
+    titled(&flow.frame(), "Create Your Account");
     assert_eq!(sign_in(&flow.frame()).email, "");
     flow.action("escape");
-    titled(&flow.frame(), "Your Powermove account");
+    titled(&flow.frame(), "Your Powermove Account");
 }
 #[test]
 fn a_wrong_or_expired_code_shakes_clears_and_says_so() {
@@ -1607,7 +1593,7 @@ fn network_errors_stay_inline_with_try_again() {
     flow.action("continue");
     flow.message(Message::CodeSent(Err("network".into())));
     let offline = flow.frame();
-    titled(&offline, "Create your account");
+    titled(&offline, "Create Your Account");
     assert_eq!(
         offline.error.as_deref(),
         Some("Can’t reach Powermove. Try again in a moment.")
@@ -1660,7 +1646,7 @@ fn resend_waits_thirty_seconds() {
     flow.message(Message::CodeSent(Err("network".into())));
     assert!(sign_in(&flow.frame()).retry);
     assert_eq!(flow.action("continue"), vec![]);
-    titled(&flow.frame(), "Check your email");
+    titled(&flow.frame(), "Check Your Email");
     assert_eq!(
         flow.action("retry"),
         vec![Effect::SendCode("ana@example.com".into())]
@@ -1668,7 +1654,7 @@ fn resend_waits_thirty_seconds() {
     // Resending keeps the step on the code, and starts the wait again.
     flow.message(Message::CodeSent(Ok(())));
     let again = flow.frame();
-    titled(&again, "Check your email");
+    titled(&again, "Check Your Email");
     assert!(sign_in(&again).resend_in.unwrap() >= 29);
 }
 #[test]
@@ -1679,7 +1665,7 @@ fn change_and_escape_go_back_to_the_email_as_typed() {
     flow.action("field:code:12");
     flow.action("change");
     let email = flow.frame();
-    titled(&email, "Create your account");
+    titled(&email, "Create Your Account");
     let s = sign_in(&email);
     assert_eq!(
         (s.stage, s.email.as_str()),
@@ -1693,160 +1679,255 @@ fn change_and_escape_go_back_to_the_email_as_typed() {
     assert_eq!(sign_in(&flow.frame()).stage, SignInStage::Email);
     send(&mut flow, "ana@example.com");
     flow.action("back");
-    titled(&flow.frame(), "Create your account");
+    titled(&flow.frame(), "Create Your Account");
     // A code checked after Change is not wanted.
     send(&mut flow, "ana@example.com");
     flow.action("field:code:123456");
     flow.action("change");
     flow.message(Message::Verified(Ok("ana@example.com".into())));
-    titled(&flow.frame(), "Create your account");
+    titled(&flow.frame(), "Create Your Account");
     // From the email, Back leaves the step.
     flow.action("back");
-    titled(&flow.frame(), "Welcome to Powermove");
+    titled(&flow.frame(), "Make the interface you want");
 }
 #[test]
-fn chosen_speech_models_download_in_the_order_asked() {
+fn the_speech_model_picked_is_the_one_saved() {
+    let saved = |act: &[&str]| {
+        let (_temp, mut flow) = on_account();
+        flow.action("not_now");
+        titled(&flow.frame(), "Speech to Text");
+        let ids: Vec<String> = flow.frame().choices.iter().map(|c| c.id.clone()).collect();
+        for id in act {
+            match *id {
+                "third" => flow.action(&format!("choose:{}", ids[2])),
+                id => flow.action(id),
+            };
+        }
+        flow.action("continue");
+        let effects = flow.action("continue");
+        let [Effect::Enter(Some(choices))] = &effects[..] else {
+            panic!("{effects:?}");
+        };
+        (choices.clone(), ids)
+    };
+    // Untouched: the recommended model, and the source follows the plan.
+    let (choices, ids) = saved(&[]);
+    assert_eq!(choices["speechModels"], json!([ids[0]]));
+    assert!(choices.get("speechSource").is_none());
+    // Another one, and Cloud looked at on the way.
+    let (choices, ids) = saved(&["third", "segment:cloud", "segment:local"]);
+    assert_eq!(choices["speechModels"], json!([ids[2]]));
+    assert_eq!(choices["speechSource"], "local");
+}
+/// Speech to text is optional: Not Now downloads nothing and records no
+/// source, whatever was picked; Back and Continue takes the pick again.
+#[test]
+fn speech_to_text_can_wait() {
+    for picked in [&["not_now"][..], &["segment:cloud", "not_now"], &["segment:local", "not_now"]] {
+        let (_temp, mut flow) = on_account();
+        flow.action("not_now");
+        for id in picked {
+            assert!(flow.action(id).is_empty());
+        }
+        titled(&flow.frame(), "Welcome to Powermove");
+        let effects = flow.action("continue");
+        let [Effect::Enter(Some(choices))] = &effects[..] else {
+            panic!("{effects:?}");
+        };
+        assert!(choices.get("speechModels").is_none(), "{choices}");
+        assert!(choices.get("speechSource").is_none(), "{choices}");
+    }
     let (_temp, mut flow) = on_account();
-    flow.action("not_now");
-    flow.action("continue");
-    titled(&flow.frame(), "Speech to text");
-    // The models, after Powermove Cloud's row (Free: Local is chosen).
-    let ids: Vec<String> = flow.frame().choices.iter().skip(1).map(|c| c.id.clone()).collect();
-    flow.action(&format!("pill:{}", ids[6]));
-    flow.action(&format!("pill:{}", ids[0]));
-    flow.action(&format!("pill:{}", ids[2]));
-    // Asked twice, queued once.
-    flow.action(&format!("pill:{}", ids[0]));
-    // A press on a queued row takes it back.
-    flow.action(&format!("choose:{}", ids[2]));
-    // A press on a row not queued asks for nothing.
-    flow.action(&format!("choose:{}", ids[3]));
-    let frame = flow.frame();
-    let queued: Vec<_> = frame
-        .choices
-        .iter()
-        .filter(|c| c.status.is_some())
-        .map(|c| c.id.clone())
-        .collect();
-    assert_eq!(queued, [ids[0].clone(), ids[6].clone()]);
-    // Cloud, then Local again: the pick is kept and saved.
-    flow.action("segment:cloud");
-    assert_eq!(flow.frame().segments.unwrap().chosen, "cloud");
-    flow.action("segment:local");
+    for id in ["not_now", "not_now", "back"] {
+        flow.action(id);
+    }
+    titled(&flow.frame(), "Speech to Text");
     flow.action("continue");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(choices))] = &effects[..] else {
         panic!("{effects:?}");
     };
-    assert_eq!(choices["speechModels"], json!([ids[6], ids[0]]));
-    assert_eq!(choices["speechSource"], "local");
+    assert!(choices.get("speechModels").is_some());
 }
-/// Aero runs on the Powermove account: its Connect on the agent step goes
-/// back to the account step's sign-in, never to a ChatGPT sign-in.
+/// Cloud runs on Aerolite: without the plan its button subscribes, and
+/// nothing passes the step; signed out, the account comes first.
 #[test]
-fn aeros_connect_on_the_agent_step_is_the_powermove_account_sign_in() {
+fn cloud_speech_waits_for_aerolite() {
     let (_temp, mut flow) = on_account();
     flow.action("not_now");
-    titled(&flow.frame(), "Choose your agent");
-    assert!(
-        flow.action("pill:aero").is_empty(),
-        "no agent sign-in starts"
-    );
-    titled(&flow.frame(), "Create your account");
+    flow.action("segment:cloud");
+    let cloud = flow.frame();
+    assert_eq!(cloud.default_action(), Some("offer:get"));
+    assert_eq!(cloud.buttons[0].label, "Subscribe to Aerolite");
+    assert_eq!(flow.action("continue"), vec![]);
+    titled(&flow.frame(), "Speech to Text");
+    assert_eq!(flow.action("offer:get"), vec![]);
+    titled(&flow.frame(), "Create Your Account");
+    flow.message(Message::Powermove(Some("ana@example.com".into())));
+    flow.message(Message::AeroPlan(offer()));
+    flow.action("continue");
+    titled(&flow.frame(), "Speech to Text");
+    assert_eq!(flow.action("offer:get"), vec![Effect::Subscribe("aerolite".into())]);
+    let buying = flow.frame();
+    assert!(buying.busy);
+    assert_eq!(buying.status.as_deref(), Some("Finish in your browser"));
+    // Back from Checkout, on the plan.
+    flow.message(Message::AeroPlan(AeroPlan::On("Aerolite".into())));
+    let on = flow.frame();
+    assert!(!on.busy);
+    assert_eq!(on.default_action(), Some("continue"));
+    flow.action("continue");
+    titled(&flow.frame(), "Welcome to Powermove");
 }
-
-/// Onboarding's agent step on Free, signed in, Aero chosen: the plan's whole
-/// card (name, price, note, Get Aerolite, the features, Maybe Later) shows
-/// in the welcome window at its default size, above the pinned actions,
-/// with nothing scrolled out of sight (w127: it was cut off under the
-/// price). `PM_STAGE_SHOTS=<folder>` keeps the picture.
-#[test]
-fn the_agent_step_shows_the_whole_plan_card_in_the_welcome_window() {
-    use gpui::{AppContext, HeadlessAppContext, px, size};
-    use pm_design::{Accessibility, Scheme, Tokens};
-    use pm_services::surface_backing::onboarding::Step as Onboard;
-    let choices = Choices {
-        aero: AeroPlan::from_fact(&json!({"state":"ready","subscribed":false,
-            "plans":[{"id":"aerolite","name":"Aerolite","priceCents":999,"credits":1000}]})),
-        ..Choices::default()
+fn offer() -> AeroPlan {
+    AeroPlan::from_fact(&json!({"state":"ready","subscribed":false,
+        "plans":[{"id":"aerolite","name":"Aerolite","priceCents":999,"credits":1000}]}))
+}
+/// A flow on the prompt box with a request typed.
+fn asking() -> (tempfile::TempDir, Flow) {
+    let (temp, home) = home();
+    let mut flow = Flow::new(plan(&home));
+    start(&mut flow);
+    flow.action("field:request:Make it light");
+    (temp, flow)
+}
+fn build(flow: &Flow) -> Build {
+    flow.frame().scene.unwrap().build
+}
+fn sent(effects: &[Effect]) -> &pm_builtins::InterfaceRequest {
+    let [Effect::Interface(request)] = effects else {
+        panic!("{effects:?}");
     };
-    let frame = step_frame(
-        Onboard::Agent,
-        &choices,
-        &Default::default(),
-        Some("ana@example.com"),
-        None,
+    request
+}
+/// Keep It As It Is after Send: a sign-in that finishes later sends nothing
+/// and leaves setup where it stands.
+#[test]
+fn keeping_powermove_takes_back_a_request_that_waited() {
+    let (_temp, mut flow) = asking();
+    assert_eq!(flow.action("send"), vec![]);
+    flow.action("connect:claude");
+    flow.action("keep");
+    let here = flow.frame().title;
+    let connected = Message::Account(pm_agents::Provider::Claude, Some("Connected".into()));
+    assert_eq!(flow.message(connected), vec![]);
+    assert_eq!(flow.frame().title, here);
+    assert_eq!(build(&flow), Build::None);
+}
+/// Google left open from the prompt box doesn't take the account step's
+/// own answer from it.
+#[test]
+fn the_account_steps_google_answers_the_account_step() {
+    let (_temp, mut flow) = asking();
+    assert_eq!(flow.action("connect:aero"), vec![Effect::Google]);
+    flow.action("keep");
+    assert_eq!(flow.action("google"), vec![Effect::Google]);
+    flow.message(Message::Google(Ok("ana@example.com".into())));
+    titled(&flow.frame(), "You’re In");
+}
+/// Send with no subscription opens the box's own menu; the request goes by
+/// itself once one is connected, and setup goes on while it builds.
+#[test]
+fn a_request_waits_for_a_subscription_then_goes_by_itself() {
+    let (_temp, mut flow) = asking();
+    assert_eq!(flow.action("send"), vec![]);
+    let asked = flow.frame().scene.unwrap().composer.unwrap();
+    assert_eq!(asked.agents_title, "Connect a subscription to start building");
+    assert_eq!(asked.ask, 1);
+    assert_eq!(
+        flow.action("connect:claude"),
+        vec![Effect::Connect(pm_agents::Provider::Claude)]
     );
-    assert!(frame.offer.is_some(), "Aero on Free offers its plan");
-    objc2::rc::autoreleasepool(|_| {
-        let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
-        let m = tokens.metrics;
-        let mut cx = HeadlessAppContext::with_platform(
-            Arc::new(
-                gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)
-                    .with_automatic_optical_sizing(),
-            ),
-            Arc::new(()),
-            || {
-                Some(Box::new(
-                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                ))
-            },
-        );
-        let window = cx
-            .open_window(size(px(m.welcome_width), px(m.welcome_height)), |_, cx| {
-                cx.new(|cx| {
-                    let mut view = pm_shell::welcome_view::WelcomeView::new(
-                        tokens.clone(),
-                        frame,
-                        Rc::new(|_, _| {}),
-                        cx,
-                    );
-                    view.stage = true;
-                    view.clock = Some(1.);
-                    view
-                })
-            })
-            .unwrap();
-        let mut image = None;
-        for _ in 0..3 {
-            cx.update_window(window.into(), |_, window, _| window.refresh())
-                .unwrap();
-            cx.run_until_parked();
-            image = cx.capture_screenshot(window.into()).ok();
-        }
-        if let (Some(dir), Some(image)) = (std::env::var_os("PM_STAGE_SHOTS"), image) {
-            fs::create_dir_all(&dir).unwrap();
-            image
-                .save(std::path::Path::new(&dir).join("agent-offer-stage.png"))
-                .unwrap();
-        }
-        let mut bounds = |id: &str| {
-            cx.debug_bounds(window.into(), id)
-                .unwrap()
-                .unwrap_or_else(|| panic!("{id} is drawn"))
-        };
-        // The list whole in the column, above the actions; the card whole
-        // in the stage's other half, inside the window.
-        let content = bounds("welcome-content");
-        let actions = bounds("welcome-actions");
-        let list = bounds("welcome-choices");
-        assert!(
-            list.top() >= content.top() - px(0.5)
-                && list.bottom() <= content.bottom() + px(0.5)
-                && list.bottom() <= actions.top(),
-            "the list {list:?} shows whole in the content {content:?}, above the actions {actions:?}"
-        );
-        // The card and Maybe Later under it: one group.
-        let offer = bounds("welcome-offer");
-        assert!(
-            offer.left() >= px(m.welcome_width / 2.)
-                && offer.right() <= px(m.welcome_width)
-                && offer.top() >= px(0.)
-                && offer.bottom() <= actions.bottom(),
-            "the offer {offer:?} shows whole in the stage's other half"
-        );
-    });
+    let effects = flow.message(Message::Account(
+        pm_agents::Provider::Claude,
+        Some("Connected · ana@example.com".into()),
+    ));
+    let request = sent(&effects);
+    assert!(request.prompt.contains("Make it light"), "{}", request.prompt);
+    assert_eq!((request.provider.as_str(), request.follow), ("claude", false));
+    titled(&flow.frame(), "Building Your Editor");
+    assert_eq!(build(&flow), Build::Working);
+    flow.action("continue");
+    titled(&flow.frame(), "Create Your Account");
+    assert_eq!(build(&flow), Build::Working, "the window's top says so");
+    flow.action("not_now");
+    flow.action("continue");
+    let last = flow.frame();
+    titled(&last, "Welcome to Powermove");
+    assert!(last.line.contains("still being built"), "{}", last.line);
+    assert!(matches!(flow.action("continue")[..], [Effect::Enter(Some(_))]));
+}
+/// Nothing typed sends nothing; Edit Request stops the build and gives the
+/// words back.
+#[test]
+fn edit_request_stops_the_build_and_keeps_the_words() {
+    let (_temp, mut flow) = asking();
+    flow.message(Message::Account(pm_agents::Provider::Claude, Some("Connected".into())));
+    flow.action("field:request:  ");
+    assert_eq!(flow.action("send"), vec![]);
+    flow.action("field:request:Make it light");
+    sent(&flow.action("send"));
+    assert_eq!(flow.action("edit"), vec![Effect::StopInterface(1)]);
+    let back = flow.frame();
+    titled(&back, "Make the interface you want");
+    assert_eq!(back.scene.unwrap().composer.unwrap().text, "Make it light");
+    // The old build's news is nobody's.
+    flow.message(Message::Interface(pm_builtins::InterfaceFeed {
+        number: 1,
+        state: pm_builtins::InterfaceState::Done,
+    }));
+    assert_eq!(build(&flow), Build::None);
+}
+/// Ready during setup: View shows it, another request goes to the same
+/// thread, Continue goes back to where setup was, and Undo starts over.
+#[test]
+fn a_ready_editor_shows_over_setup_and_setup_goes_on() {
+    let done = |number| {
+        Message::Interface(pm_builtins::InterfaceFeed {
+            number,
+            state: pm_builtins::InterfaceState::Done,
+        })
+    };
+    let (_temp, mut flow) = asking();
+    flow.message(Message::Account(pm_agents::Provider::Claude, Some("Connected".into())));
+    sent(&flow.action("send"));
+    flow.action("continue");
+    flow.action("not_now");
+    titled(&flow.frame(), "Speech to Text");
+    assert_eq!(flow.action("view"), vec![], "nothing to see yet");
+    titled(&flow.frame(), "Speech to Text");
+    flow.message(done(1));
+    assert_eq!(build(&flow), Build::Ready);
+    titled(&flow.frame(), "Speech to Text");
+    flow.action("view");
+    titled(&flow.frame(), "It’s Yours Now");
+    flow.action("field:request:Now make it purple");
+    let effects = flow.action("send");
+    assert!(sent(&effects).follow);
+    titled(&flow.frame(), "Building Your Editor");
+    flow.action("continue");
+    titled(&flow.frame(), "Speech to Text");
+    flow.message(done(2));
+    flow.action("view");
+    flow.action("continue");
+    titled(&flow.frame(), "Speech to Text");
+    flow.action("view");
+    assert_eq!(flow.action("undo"), vec![Effect::UndoInterface]);
+    titled(&flow.frame(), "Make the interface you want");
+    assert_eq!(build(&flow), Build::None);
+}
+/// Powermove's own agent signs in with Google from the box's menu; the
+/// account step then has nothing to ask and is passed over.
+#[test]
+fn signed_in_from_the_box_the_account_step_is_skipped() {
+    let (_temp, mut flow) = asking();
+    assert_eq!(flow.action("connect:aero"), vec![Effect::Google]);
+    flow.message(Message::Google(Ok("ana@gmail.com".into())));
+    titled(&flow.frame(), "Make the interface you want");
+    flow.action("keep");
+    titled(&flow.frame(), "Speech to Text");
+    flow.action("back");
+    titled(&flow.frame(), "Make the interface you want");
 }
 
 /// The account step offers the sign-in sheet's Continue with Google under
@@ -1878,14 +1959,14 @@ fn the_account_step_offers_continue_with_google() {
 
 /// Continue with Google: the step waits on the browser in the sheet's
 /// words, and the return link signs in as a checked code does ("You’re
-/// in", then the agent step).
+/// in", then the speech step).
 #[test]
 fn google_waits_on_the_browser_then_signs_in() {
     let (_temp, mut flow) = on_account();
     flow.action("field:email:typed@example.com");
     assert_eq!(flow.action("google"), vec![Effect::Google]);
     let waiting = flow.frame();
-    titled(&waiting, "Continue in your browser");
+    titled(&waiting, "Continue in Your Browser");
     assert_eq!(waiting.line, "Finish with Google, then come back here.");
     assert_eq!(sign_in(&waiting).stage, SignInStage::Browser);
     assert!(waiting.error.is_none());
@@ -1894,17 +1975,17 @@ fn google_waits_on_the_browser_then_signs_in() {
     assert_eq!(waiting.default_action(), None);
     assert_eq!(flow.action("continue"), vec![]);
     assert_eq!(flow.action("google"), vec![]);
-    titled(&flow.frame(), "Continue in your browser");
+    titled(&flow.frame(), "Continue in Your Browser");
     let effects = flow.message(Message::Google(Ok("ana@gmail.com".into())));
     assert_eq!(effects, vec![Effect::After(SIGNED_IN_PAUSE, "signed_in")]);
     let done = flow.frame();
-    titled(&done, "You’re in");
+    titled(&done, "You’re In");
     assert_eq!(done.line, "Signed in as ana@gmail.com.");
     flow.action("signed_in");
-    titled(&flow.frame(), "Choose your agent");
+    titled(&flow.frame(), "Speech to Text");
     flow.action("back");
     let signed = flow.frame();
-    titled(&signed, "Your Powermove account");
+    titled(&signed, "Your Powermove Account");
     assert_eq!(signed.line, "Signed in as ana@gmail.com.");
     assert!(!signed.buttons.iter().any(|b| b.id == "google"));
 }
@@ -1918,7 +1999,7 @@ fn a_google_failure_says_so_on_the_email() {
     let message = "Couldn’t sign in with Google. Try again.";
     assert_eq!(flow.message(Message::Google(Err(message.into()))), vec![]);
     let email = flow.frame();
-    titled(&email, "Create your account");
+    titled(&email, "Create Your Account");
     assert_eq!(sign_in(&email).stage, SignInStage::Email);
     assert_eq!(email.error.as_deref(), Some(message));
     assert_eq!(flow.action("google"), vec![Effect::Google]);
@@ -1936,263 +2017,47 @@ fn back_from_the_browser_cancels_google() {
         flow.action("google");
         assert_eq!(flow.action(back), vec![Effect::CancelGoogle], "{back}");
         let email = flow.frame();
-        titled(&email, "Create your account");
+        titled(&email, "Create Your Account");
         assert_eq!(sign_in(&email).email, "ana@example.com");
         assert_eq!(
             flow.message(Message::Google(Ok("ana@gmail.com".into()))),
             vec![],
             "{back}"
         );
-        titled(&flow.frame(), "Create your account");
+        titled(&flow.frame(), "Create Your Account");
         // Back again leaves the step, as ever.
         flow.action("back");
-        titled(&flow.frame(), "Welcome to Powermove");
+        titled(&flow.frame(), "Make the interface you want");
     }
     let (_temp, mut flow) = on_account();
     flow.action("google");
     assert_eq!(flow.action("not_now"), vec![Effect::CancelGoogle]);
-    titled(&flow.frame(), "Choose your agent");
+    titled(&flow.frame(), "Speech to Text");
     assert_eq!(
         flow.message(Message::Google(Ok("ana@gmail.com".into()))),
         vec![]
     );
     flow.action("back");
-    titled(&flow.frame(), "Create your account");
-}
-/// Speech to text, then the last step, through the real flow.
-fn on_the_last_step() -> (tempfile::TempDir, Flow) {
-    let (temp, home) = home();
-    let mut flow = Flow::new(plan(&home));
-    start(&mut flow);
-    for id in ["begin", "continue", "not_now", "continue"] {
-        flow.action(id);
-    }
-    titled(&flow.frame(), "Speech to text");
-    assert!(flow.action("continue").is_empty(), "Continue moves on");
-    titled(&flow.frame(), "You’re all set");
-    (temp, flow)
+    titled(&flow.frame(), "Create Your Account");
 }
 #[test]
-fn the_last_step_offers_the_community_and_back_returns_to_speech() {
-    let (_temp, mut flow) = on_the_last_step();
+fn the_last_step_opens_powermove_and_back_returns_to_speech() {
+    let (_temp, mut flow) = on_account();
+    flow.action("not_now");
+    assert!(flow.action("continue").is_empty(), "Continue moves on");
     let last = flow.frame();
-    assert_eq!(last.line, "Powermove is free and open source.");
-    // Two tiles: a mark and a label each, nothing else.
-    assert!(last.tiles);
-    let tiles: Vec<_> = last
-        .choices
-        .iter()
-        .map(|c| (c.id.as_str(), c.mark.as_deref(), c.label.as_str()))
-        .collect();
-    assert_eq!(
-        tiles,
-        [
-            ("discord", Some("brand.discord"), "Join the Discord"),
-            ("github_star", Some("brand.github"), "Star on GitHub"),
-        ]
-    );
-    assert!(
-        last.choices
-            .iter()
-            .all(|c| c.detail.is_none() && c.pill.is_none())
-    );
-    // Open Powermove is the one action, Return's, and the skip.
+    titled(&last, "Welcome to Powermove");
+    assert_eq!(last.line, "");
     assert_eq!(last.default_action(), Some("continue"));
     assert_eq!(last.buttons.len(), 1);
     assert_eq!(last.buttons[0].label, "Open Powermove");
-    assert!(last.back.is_some());
     flow.action("back");
-    titled(&flow.frame(), "Speech to text");
+    titled(&flow.frame(), "Speech to Text");
     flow.action("continue");
     let effects = flow.action("continue");
     assert!(
         matches!(&effects[..], [Effect::Enter(Some(_))]),
         "{effects:?}"
-    );
-}
-#[test]
-fn the_last_steps_invitations_open_their_links_and_never_finish_onboarding() {
-    use pm_telemetry::events::StepAction;
-    let (temp, mut flow) = on_the_last_step();
-    // Each tile opens its link through the app's opener (a test build logs
-    // it) and leaves the person on the step.
-    let log = temp.path().join("urls.log");
-    // SAFETY: only this test reads or writes PM_FAKE_URL_LOG.
-    // A release-mode test run is not a debug build: marking it a lane launch
-    // keeps every link in the log and out of the person's browser.
-    unsafe {
-        std::env::set_var("PM_NATIVE_NO_ORIGINAL", "1");
-        std::env::set_var("PM_FAKE_URL_LOG", &log);
-    }
-    for (id, url, expected) in [
-        ("choose:discord", DISCORD_URL, StepAction::Discord),
-        ("choose:github_star", GITHUB_URL, StepAction::GithubStar),
-    ] {
-        let effects = flow.action(id);
-        let [
-            Effect::Invite {
-                url: opened,
-                action,
-                ms_on_step,
-            },
-        ] = effects[..]
-        else {
-            panic!("{id}: {effects:?}");
-        };
-        assert_eq!((opened, action), (url, expected), "{id}");
-        open_invite(opened, action, ms_on_step);
-        assert!(flow.visible(), "{id}");
-        titled(&flow.frame(), "You’re all set");
-    }
-    unsafe {
-        std::env::remove_var("PM_FAKE_URL_LOG");
-        std::env::remove_var("PM_NATIVE_NO_ORIGINAL");
-    }
-    assert_eq!(
-        fs::read_to_string(&log).unwrap(),
-        "https://discord.gg/5N7Pum4bEN\n\
-         https://github.com/iterative-computer/powermove\n"
-    );
-    // Open Powermove finishes, and the star is kept for the app's own ask.
-    let effects = flow.action("continue");
-    let [Effect::Enter(Some(choices))] = &effects[..] else {
-        panic!("{effects:?}");
-    };
-    assert_eq!(choices[COMMUNITY_STARRED], true);
-}
-#[test]
-fn without_a_star_click_no_star_is_recorded() {
-    let (_temp, mut flow) = on_the_last_step();
-    flow.action("choose:discord");
-    let effects = flow.action("continue");
-    let [Effect::Enter(Some(choices))] = &effects[..] else {
-        panic!("{effects:?}");
-    };
-    assert!(choices.get(COMMUNITY_STARRED).is_none());
-}
-/// The last step by keyboard: Tab walks the two tiles and back to the step,
-/// Shift-Tab the other way, Space presses the one that has the keys, and
-/// Return is Open Powermove's wherever the keys are.
-#[test]
-fn the_invitations_take_tab_and_space_and_return_stays_open_powermove() {
-    use gpui::{AppContext, HeadlessAppContext, KeyDownEvent, Keystroke, PlatformInput, px, size};
-    use pm_design::{Accessibility, Scheme, Tokens};
-    let frame = step_frame(
-        Onboard::Workspace,
-        &Choices::default(),
-        &Default::default(),
-        None,
-        None,
-    );
-    let acted = Rc::new(RefCell::new(Vec::<String>::new()));
-    objc2::rc::autoreleasepool(|_| {
-        let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
-        let m = tokens.metrics;
-        let mut cx = HeadlessAppContext::with_platform(
-            Arc::new(
-                gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)
-                    .with_automatic_optical_sizing(),
-            ),
-            Arc::new(()),
-            || {
-                Some(Box::new(
-                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                ))
-            },
-        );
-        let record = acted.clone();
-        let window = cx
-            .open_window(size(px(m.welcome_width), px(m.welcome_height)), |_, cx| {
-                cx.new(|cx| {
-                    let mut view = pm_shell::welcome_view::WelcomeView::new(
-                        tokens.clone(),
-                        frame,
-                        Rc::new(move |id, _| record.borrow_mut().push(id.to_owned())),
-                        cx,
-                    );
-                    view.stage = true;
-                    view.clock = Some(1.);
-                    // The stage paints this ground in the app: the capture shows it too.
-                    view.ground = true;
-                    view
-                })
-            })
-            .unwrap();
-        cx.update_window(window.into(), |view, window, cx| {
-            let view = view
-                .downcast::<pm_shell::welcome_view::WelcomeView>()
-                .unwrap();
-            view.update(cx, |v, cx| v.hold_focus(window, cx));
-            window.refresh();
-        })
-        .unwrap();
-        cx.run_until_parked();
-        let press = |cx: &mut HeadlessAppContext, key: &str| {
-            cx.update_window(window.into(), |_, window, cx| {
-                window.dispatch_event(
-                    PlatformInput::KeyDown(KeyDownEvent {
-                        keystroke: Keystroke::parse(key).unwrap(),
-                        is_held: false,
-                        prefer_character_input: false,
-                    }),
-                    cx,
-                );
-                window.refresh();
-            })
-            .unwrap();
-            cx.run_until_parked();
-        };
-        // `PM_STAGE_SHOTS=<folder>` keeps the tiles with the keys on the
-        // first and the pointer over the second.
-        if let Some(dir) = std::env::var_os("PM_STAGE_SHOTS") {
-            let dir = std::path::PathBuf::from(dir);
-            fs::create_dir_all(&dir).unwrap();
-            press(&mut cx, "tab");
-            cx.update_window(window.into(), |_, window, cx| {
-                window.dispatch_event(
-                    PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                        position: gpui::point(px(320.), px(300.)),
-                        pressed_button: None,
-                        modifiers: Default::default(),
-                    }),
-                    cx,
-                );
-                window.refresh();
-            })
-            .unwrap();
-            cx.run_until_parked();
-            cx.capture_screenshot(window.into())
-                .unwrap()
-                .save(dir.join("all-set-focus-and-hover.png"))
-                .unwrap();
-            press(&mut cx, "shift-tab");
-        }
-        for key in [
-            "tab",
-            "space", // Discord
-            "tab",
-            "space", // GitHub
-            "enter", // Open Powermove, though the keys were on GitHub
-            "shift-tab",
-            "space", // back round to GitHub
-            "tab",
-            "tab",
-            "space", // past the end to the step, round to Discord
-            "enter",
-        ] {
-            press(&mut cx, key);
-        }
-    });
-    assert_eq!(
-        *acted.borrow(),
-        [
-            "choose:discord",
-            "choose:github_star",
-            "continue",
-            "choose:github_star",
-            "choose:discord",
-            "continue"
-        ]
     );
 }
 /// Onboarding looks for models other apps keep under the plan's own home
@@ -2223,24 +2088,10 @@ fn onboarding_finds_a_model_hex_keeps_under_its_home() {
         flow.choices.found.get().unwrap(),
         &std::collections::BTreeMap::from([(catalog[0].id.clone(), "Hex")])
     );
-    let none = Default::default();
-    let frame = step_frame(Onboard::Transcription, &flow.choices, &none, None, None);
-    assert_eq!(frame.choices[1].pill.as_deref(), Some("Use Hex’s Copy"));
-}
-
-/// The agent leads straight to speech, and Back returns to it; signed out,
-/// Buy Aerolite beside Powermove Cloud goes to the account step.
-#[test]
-fn speech_follows_the_agent_and_back_returns_to_it() {
-    let (_temp, mut flow) = on_account();
-    flow.action("not_now");
-    flow.action("continue");
-    titled(&flow.frame(), "Speech to text");
-    flow.action("back");
-    titled(&flow.frame(), "Choose your agent");
-    flow.action("continue");
-    assert!(flow.action(&format!("pill:{SPEECH_CLOUD_ROW}")).is_empty());
-    titled(&flow.frame(), "Create your account");
+    let frame = shown(Onboard::Transcription, &flow.choices, &Default::default(), None);
+    let detail = frame.choices[0].detail.clone().unwrap();
+    let row = frame.choices.iter().find(|c| c.id == catalog[0].id).unwrap();
+    assert!(row.detail.as_ref().unwrap().ends_with(" · Already in Hex"), "{detail}");
 }
 
 /// Review pictures of onboarding steps on the stage, as the window draws
@@ -2309,22 +2160,16 @@ fn capture_onboarding_steps() {
 fn onboarding_review_frames(
     accounts: &std::collections::BTreeMap<String, String>,
 ) -> Vec<(String, Frame)> {
-    use pm_services::surface_backing::onboarding::Step as Onboard;
-    let choices = Choices {
-        agent: "claude".into(),
-        agent_picked: true,
-        ..Choices::default()
-    };
+    let choices = Choices::default();
     [
-        ("01-agent", Onboard::Agent),
-        ("02-speech", Onboard::Transcription),
-        ("03-all-set", Onboard::Workspace),
+        ("01-ask", Onboard::Welcome),
+        ("02-building", Onboard::Building),
+        ("03-account", Onboard::Account),
+        ("04-speech", Onboard::Transcription),
+        ("05-done", Onboard::Workspace),
     ]
     .into_iter()
-    .map(|(name, step)| {
-        let frame = step_frame(step, &choices, accounts, Some("ana@example.com"), None);
-        (name.to_owned(), frame)
-    })
+    .map(|(name, step)| (name.to_owned(), shown(step, &choices, accounts, None)))
     .collect()
 }
 
@@ -2368,6 +2213,7 @@ print('held',flush=True); time.sleep(60)",
         attached: Default::default(),
         handing_over: Default::default(),
         agent_wait: std::time::Duration::from_millis(500),
+        opening: Default::default(),
         plan,
     };
     // The window says that it waits while this is set.
@@ -2408,4 +2254,113 @@ print('held',flush=True); time.sleep(60)",
     assert!(open_said && attach_said, "it never said that it waits");
     assert!(!library.handing_over.load(Ordering::SeqCst), "the wait is over");
     actor.shutdown();
+}
+
+/// The app's window comes as a new picture a few times a second: each frees
+/// the one before, or the last page fills the memory while it stands.
+#[test]
+fn a_new_picture_of_the_editor_frees_the_one_before() {
+    use gpui::{AppContext, px, size};
+    use pm_design::{Accessibility, Scheme, Tokens};
+    let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
+    let (w, h) = (tokens.metrics.welcome_width, tokens.metrics.welcome_height);
+    let picture = |shade: u8| {
+        let pixels = image::RgbaImage::from_pixel(64, 40, image::Rgba([shade, shade, shade, 255]));
+        std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(pixels)]))
+    };
+    let frame = |live: Option<&std::sync::Arc<gpui::RenderImage>>| {
+        let mut frame = crate::stage_capture::pages()
+            .into_iter()
+            .find(|p| p.0 == "17-done")
+            .and_then(|p| p.2)
+            .unwrap();
+        let scene = frame.scene.as_mut().unwrap();
+        scene.live = live.map(|image| pm_shell::welcome::LiveImage(image.clone(), 1.));
+        frame
+    };
+    let pictures = [picture(40), picture(120), picture(200)];
+    let first = frame(Some(&pictures[0]));
+    // Without Metal's renderer: only the test atlas tells what it holds.
+    let mut cx = gpui::HeadlessAppContext::with_platform(
+        std::sync::Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)),
+        std::sync::Arc::new(()),
+        || None,
+    );
+    let window = cx
+        .open_window(size(px(w), px(h)), |_, cx| {
+            cx.new(|cx| pm_shell::welcome_view::WelcomeView::new(tokens, first, Rc::new(|_, _| {}), cx))
+        })
+        .unwrap();
+    let mut show = |live: Option<&std::sync::Arc<gpui::RenderImage>>, clock: f64| {
+        let frame = frame(live);
+        cx.update_window(window.into(), |view, window, cx| {
+            let view = view.downcast::<pm_shell::welcome_view::WelcomeView>().unwrap();
+            view.update(cx, |v, cx| {
+                v.clock = Some(clock);
+                v.set_frame(frame, cx);
+            });
+            window.refresh();
+            window.draw(cx).clear(cx);
+            pictures.each_ref().map(|p| window.has_image_atlas_entry(p))
+        })
+        .unwrap()
+    };
+    assert_eq!(show(Some(&pictures[0]), 1.), [true, false, false]);
+    assert_eq!(show(Some(&pictures[1]), 2.), [false, true, false]);
+    assert_eq!(show(Some(&pictures[2]), 3.), [false, false, true]);
+    assert_eq!(show(None, 4.), [false, false, false]);
+}
+
+/// Every page on its way to the next, there and back, described to
+/// accessibility: an id given twice (the page leaving and the one arriving
+/// have the same title and buttons) stops a development build.
+#[test]
+fn accessibility_reads_each_page_as_it_gives_way_to_the_next() {
+    use gpui::{AppContext, px, size};
+    use pm_design::{Accessibility, Scheme, Tokens};
+    let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
+    let (w, h) = (tokens.metrics.welcome_width, tokens.metrics.welcome_height);
+    let mut cx = crate::stage_capture::headless();
+    let window = cx
+        .open_window(size(px(w), px(h)), |window, cx| {
+            window.set_a11y_forced(true);
+            cx.new(|cx| {
+                let first = crate::first_run::welcome_frame();
+                let mut view =
+                    pm_shell::welcome_view::WelcomeView::new(tokens, first, Rc::new(|_, _| {}), cx);
+                view.clock = Some(0.);
+                view
+            })
+        })
+        .unwrap();
+    // The address field is AppKit's, which needs a real window; the pages
+    // around it are what pass each other here.
+    let pages: Vec<_> = crate::stage_capture::pages()
+        .into_iter()
+        .filter_map(|p| p.2)
+        .map(|mut f| {
+            f.sign_in = None;
+            f
+        })
+        .collect();
+    let mut clock = 0.;
+    for frame in pages.iter().chain(pages.iter().rev()) {
+        for (i, wait) in [0.02, 0.08, 0.3, 2.5].into_iter().enumerate() {
+            clock += wait;
+            cx.update_window(window.into(), |view, window, cx| {
+                let view = view.downcast::<pm_shell::welcome_view::WelcomeView>().unwrap();
+                view.update(cx, |v, cx| {
+                    v.clock = Some(clock);
+                    if i == 0 {
+                        v.set_frame(frame.clone(), cx);
+                    }
+                    cx.notify();
+                });
+                window.refresh();
+                window.draw(cx).clear(cx);
+                assert!(window.a11y_tree().is_some(), "read by accessibility");
+            })
+            .unwrap();
+        }
+    }
 }

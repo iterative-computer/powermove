@@ -26,6 +26,10 @@ impl<K> Default for Hovers<K> {
 impl<K: Copy + Eq + Hash> Hovers<K> {
     /// The pointer entered (`true`) or left `key`.
     pub fn hover(&mut self, key: K, hovered: bool, t: &Tokens) {
+        self.hover_on(key, hovered, [Preset::HoverIn, Preset::HoverOut], t);
+    }
+    /// [`Self::hover`] on springs of its own: arriving, then leaving.
+    pub fn hover_on(&mut self, key: K, hovered: bool, [arrive, leave]: [Preset; 2], t: &Tokens) {
         if hovered {
             if let Some(previous) = self.current.replace(key).filter(|p| *p != key)
                 && let Some(wash) = self.washes.get_mut(&previous)
@@ -35,7 +39,7 @@ impl<K: Copy + Eq + Hash> Hovers<K> {
             self.washes
                 .entry(key)
                 .or_insert_with(|| Animated::unit(0.))
-                .to(1., t.spring(Preset::HoverIn));
+                .to(1., t.spring(arrive));
         } else {
             if self.current == Some(key) {
                 self.current = None;
@@ -43,7 +47,7 @@ impl<K: Copy + Eq + Hash> Hovers<K> {
             if let Some(wash) = self.washes.get_mut(&key)
                 && wash.target[0] != 0.
             {
-                wash.to(0., t.spring(Preset::HoverOut));
+                wash.to(0., t.spring(leave));
             }
         }
     }

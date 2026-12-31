@@ -755,9 +755,6 @@ pub struct Tokens {
     /// choice, not a token: never serialized or themed.
     #[serde(skip)]
     pub even_side_panels: bool,
-    /// The compact editor ruler places the work area above its time ticks.
-    #[serde(skip)]
-    compact_ruler: bool,
     #[serde(skip)]
     aqua: bool,
     /// The theme's control recipes, resolved for these tokens' scope
@@ -927,9 +924,6 @@ impl Colors {
 }
 pub const TEXT_FONT: &str = ".SystemUIFont";
 pub const MONO_FONT: &str = "SF Mono";
-/// The editor's numbers: property values and the ruler. The app carries it
-/// (`pm_shell::fonts`).
-pub const VALUE_FONT: &str = "IBM Plex Mono";
 /// The installed monospaced face for rendered code and version labels.
 /// AppKit text editors use this as the fallback for SF Mono.
 pub const CODE_FONT: &str = "Menlo";
@@ -1006,10 +1000,6 @@ macro_rules! patchable {
     }};
 }
 impl Tokens {
-    pub fn compact_timeline_ruler(&self) -> bool {
-        self.compact_ruler && self.metrics.ruler >= 28.
-    }
-
     /// The ground around the composition in the viewer: the panel tint over
     /// the window ground, as the viewer's own header bar shows it, so the
     /// canvas sits inside its panel instead of in a darker hole.
@@ -1060,14 +1050,14 @@ impl Tokens {
     }
 
     /// The editing workspace: its own warm neutrals and materials, denser than
-    /// the app's sheets and windows ([`Tokens::new`]). Defaults come before
-    /// theme overrides and accessibility floors.
+    /// the app's sheets and windows ([`Tokens::new`]). A panel lies one small
+    /// step above the window, parted by its hairline and no shadow. Defaults
+    /// come before theme overrides and accessibility floors.
     pub fn editor(scheme: Scheme, accessibility: Accessibility) -> Self {
         let mut t = Self::new(scheme, accessibility);
         if scheme == Scheme::Dark {
             let c = &mut t.colors;
             c.window = 0x0e0d0c;
-            c.panel = 0x151211;
             c.panel_secondary = 0x14110f;
             c.viewer = c.panel;
             c.field = 0x211f1e;
@@ -1082,18 +1072,14 @@ impl Tokens {
             c.hover = 0x272524;
             c.timeline_selected = c.selected_fill;
             c.timeline_selected_hover = 0x393736;
-            t.translucency.panel = 1.;
             t.translucency.ground = c.window;
             t.translucency.hover = 0.09;
-            t.translucency.edge = 0.07;
         } else {
             let c = &mut t.colors;
-            c.window = 0xececef;
-            c.panel = 0xfcfcfd;
             c.panel_secondary = 0xf6f6f8;
             c.viewer = c.panel;
             c.field = 0xededf0;
-            c.floating = 0xfcfcfd;
+            c.floating = c.panel;
             c.text = 0x252525;
             c.secondary = 0x57565a;
             c.muted = 0x64605d;
@@ -1103,10 +1089,8 @@ impl Tokens {
             c.selected_fill = 0xd2dff0;
             c.timeline_selected = c.selected_fill;
             c.timeline_selected_hover = 0xc6d6eb;
-            t.translucency.ground = c.window;
         }
         t.aqua = true;
-        t.compact_ruler = true;
         t.typography.semibold_weight = 600.;
         t.typography.timecode = 12.;
         let m = &mut t.metrics;
@@ -1114,15 +1098,15 @@ impl Tokens {
         m.panel_radius = 12.;
         m.status = 23.;
         m.group_radius = 9.;
-        m.header = 36.;
         m.comp_tab_height = m.hit;
         m.comp_tab_leading = 9.;
         m.comp_tab_trailing = 9.;
         m.comp_tab_gap = t.space.sm;
-        m.layer_column = 468.;
+        m.layer_column = 380.;
         m.track_row = 28.;
         m.property_row = m.track_row;
-        m.ruler = 28.;
+        // The ruler's band is a header like every other panel's.
+        m.ruler = m.header;
         m.media_row_thumb_width = 40.;
         m.media_row_thumb_height = m.field;
         t.enforce_accessibility();
@@ -1133,9 +1117,9 @@ impl Tokens {
 
     /// A form group's card.
     pub fn form_card(&self) -> u32 {
-        match (self.aqua(), self.colors.panel) {
-            (true, 0x151211) => self.colors.field,
-            (true, 0xfcfcfd) => 0xffffff,
+        match (self.aqua(), self.scheme) {
+            (true, Scheme::Dark) => self.colors.field,
+            (true, Scheme::Light) => 0xffffff,
             _ => self.colors.fill,
         }
     }
@@ -1148,13 +1132,6 @@ impl Tokens {
     /// The editor's own materials. Increase Contrast draws the plain ones.
     pub fn aqua(&self) -> bool {
         self.aqua && !self.accessibility.increase_contrast
-    }
-
-    /// The pill behind the showing tab of a panel stack, as alpha of
-    /// [`tab::ink`]. The editor names its panels in plain text: the showing one
-    /// is told by its ink and weight.
-    pub fn panel_tab_fill(&self) -> f32 {
-        if self.aqua() { 0. } else { tab::FILL }
     }
 
     pub fn new(scheme: Scheme, accessibility: Accessibility) -> Self {
@@ -1480,7 +1457,6 @@ impl Tokens {
             },
             viewer_patched: false,
             even_side_panels: false,
-            compact_ruler: false,
             aqua: false,
         };
         tokens.enforce_accessibility();
@@ -1552,9 +1528,9 @@ impl Tokens {
     /// Resolves friendly clip-colour aliases to their canonical patchable token name.
     pub fn canonical_token_name(name: &str) -> &str {
         match name {
-            "colors.clip" | "colors.clip_video" | "colors.clipVideo" => "colors.labels.blue",
+            "colors.clip_video" | "colors.clipVideo" => "colors.labels.teal",
             "colors.clip_audio" | "colors.clipAudio" => "colors.labels.green",
-            "colors.clip_text" | "colors.clipText" | "colors.clip_title" => "colors.labels.violet",
+            "colors.clip" | "colors.clip_text" | "colors.clipText" | "colors.clip_title" => "colors.labels.blue",
             other => other,
         }
     }
@@ -1562,10 +1538,10 @@ impl Tokens {
     pub fn resolve_token_targets(name: &str) -> &'static [&'static str] {
         match name {
             "colors.clip" => &["colors.labels.blue", "colors.labels.gray"],
-            "colors.clip_video" | "colors.clipVideo" => &["colors.labels.blue"],
+            "colors.clip_video" | "colors.clipVideo" => &["colors.labels.teal"],
             "colors.clip_audio" | "colors.clipAudio" => &["colors.labels.green"],
             "colors.clip_text" | "colors.clipText" | "colors.clip_title" => {
-                &["colors.labels.violet"]
+                &["colors.labels.blue"]
             }
             _ => &[],
         }
@@ -1721,10 +1697,6 @@ pub mod tab {
     pub const PAD: f32 = 14.;
     /// Between neighbouring tabs.
     pub const GAP: f32 = 4.;
-    /// Docked panels share the same tab treatment, with tighter spacing
-    /// and a metrics.hit tall pill to fit short panel titles side by side.
-    pub const PANEL_PAD: f32 = 7.;
-    pub const PANEL_GAP: f32 = 2.;
     /// The pill's alpha of [`ink`]: the showing tab, and the one under the
     /// pointer at the end of its wash.
     pub const FILL: f32 = 0.08;

@@ -753,7 +753,10 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }
                         if geometry.is_none() && let Some(p)=&mut playhead { p.hide(); }
                         if let Some((r,y))=geometry {
-                            let foot=bar.max(metrics.inset);
+                            // It runs to the panel's foot, short of it only where
+                            // the panel's own corner curves in.
+                            let corner=offset>(r.w-metrics.inset)as f64;
+                            let foot=bar.max(if corner { metrics.inset } else { metrics.border });
                             let tall=(r.h-y-foot).max(0.) as f64;
                             if let Some(p)=&mut playhead {
                                 if head_shown {

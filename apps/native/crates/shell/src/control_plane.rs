@@ -813,10 +813,7 @@ pub struct TimelineChromeOverride {
     pub ruler_timecode: Option<bool>,
     /// Clip bar fill per layer kind (`text`, `shape`, `video`, `image`,
     /// `audio`, `solid`, `precomp`, …) as `#rrggbb`; kinds left out keep
-    /// Powermove's type palette. Scoped to the timeline. Kinds that share a
-    /// swatch change together: video+sequence, image+captions,
-    /// solid+adjustment+effect+shader+extension; precomp and unknown kinds
-    /// share gray.
+    /// their default hue. Scoped to the timeline.
     #[serde(default, alias = "clipColors", skip_serializing_if = "Option::is_none")]
     pub clip_colors: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default, alias = "clipColorMode", skip_serializing_if = "Option::is_none")]
@@ -1131,7 +1128,7 @@ impl TimelineChromeOverride {
             "showZoomSlider": self.show_zoom_slider.unwrap_or(true),
             "showFooter": self.show_footer.unwrap_or(false),
             "showGraphToggle": self.show_graph_toggle.unwrap_or(true),
-            "showModeSwitch": self.show_mode_switch.unwrap_or(false),
+            "showModeSwitch": self.show_mode_switch.unwrap_or(true),
             "showCompTabs": self.show_comp_tabs.unwrap_or(true),
             "showEmptyPrompt": self.show_empty_prompt.unwrap_or(true),
             "columns": self.effective_columns(),
@@ -1338,6 +1335,9 @@ pub struct WorkspaceSummary {
 /// Complete programmatic state of the Powermove editor shell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditorControlPlane {
+    /// A local preference, never taken from an imported or saved interface.
+    #[serde(skip)]
+    pub close_extension_panels: bool,
     pub layout: Layout,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maximized_panel: Option<String>,
@@ -1369,6 +1369,7 @@ impl Default for EditorControlPlane {
             .unwrap_or_else(|| Layout::preset(workspace::FALLBACK));
         Self {
             layout,
+            close_extension_panels: false,
             maximized_panel: None,
             active_tool: "toolSelect".into(),
             active_shape_variant: "rect".into(),
@@ -1449,6 +1450,62 @@ impl EditorControlPlane {
             );
         }
         spec
+    }
+
+    /// A destination's own placements win. Only carry open extension tabs,
+    /// never built-ins, workspace-local sections or in-progress build slots.
+    pub fn carry_panels(&mut self, previous: &Self) {
+        self.carry_panels_except(previous, &Default::default());
+    }
+
+    pub fn carry_panels_except(&mut self, previous: &Self, retiring: &std::collections::BTreeSet<String>) {
+        self.close_extension_panels = previous.close_extension_panels;
+        if self.close_extension_panels {
+            return;
+        }
+        let local = workspace::generated(&previous.get_workspace(&previous.active_workspace_id).unwrap_or_default());
+        let record = self.get_workspace(&self.active_workspace_id).unwrap_or_default();
+        let dismissed = workspace::dismissed_panels(&record);
+        let next = &mut self.layout;
+        let eligible = |id: &str| {
+            !retiring.contains(id) && !PANELS.contains(&id) && id != "settings" && !id.starts_with("panel-build-")
+                && !local.iter().any(|(key, _)| key == id) && !dismissed.contains(id)
+        };
+        // A replacement layout may explicitly dock a previously floating panel.
+        self.chrome.floating_panels.retain(|id, _| !eligible(id) || next.find(id).is_none());
+        for (id, rect) in &previous.chrome.floating_panels {
+            if rect.visible && eligible(id) && next.find(id).is_none() {
+                self.chrome.floating_panels.entry(id.clone()).or_insert_with(|| rect.clone());
+            }
+        }
+        for dock in &previous.layout.docks {
+            for group in &dock.groups {
+                for id in &group.tabs {
+                    if !eligible(id) || next.find(id).is_some() || self.chrome.floating_panels.contains_key(id) {
+                        continue;
+                    }
+                    // Prefer the old tab group, then the same dock, then a
+                    // familiar side panel. Leave the destination's selection intact.
+                    let target = group.tabs.iter().find_map(|tab| next.find(tab))
+                        .or_else(|| next.docks.iter().enumerate().find_map(|(d, dest)| {
+                            if dest.id != dock.id { return None; }
+                            dest.groups.iter().position(|g| crate::layout::stacks(g.active()))
+                                .map(|g| (d, g, 0))
+                        }))
+                        .or_else(|| next.find("inspector")).or_else(|| next.find("assets"));
+                    if let Some((d, g, _)) = target {
+                        let mut candidate = next.clone();
+                        candidate.docks[d].groups[g].tabs.push(id.clone());
+                        if candidate.validate().is_ok() {
+                            *next = candidate;
+                            continue;
+                        }
+                    }
+                    let panels = Panels::new(vec![(id.clone(), crate::layout::readable_title(id))]);
+                    let _ = next.restore_panel(id, &panels);
+                }
+            }
+        }
     }
 
     /// Applies a full or partial layout spec atomically, syncing the active workspace record.
@@ -1643,6 +1700,7 @@ impl EditorControlPlane {
         if !workspace::usable(&record) {
             return Err(format!("Workspace {id} has no usable docks"));
         }
+        let previous = self.clone();
         let resolved_id = workspace::record_id(&record).unwrap_or(id).to_owned();
         if let Some(mod_val) = record.get("interfaceMod").filter(|v| !v.is_null()) {
             let bundle: crate::interface_mod::PersistedInterfaceMod =
@@ -1681,6 +1739,10 @@ impl EditorControlPlane {
         self.upsert_record(record.clone());
         self.layout = workspace::layout(&record);
         self.active_workspace_id = resolved_id;
+        self.carry_panels(&previous);
+        record = workspace::write(&self.layout, &record);
+        workspace::write_floating_panels(&mut record, &self.chrome.floating_panels);
+        self.upsert_record(record.clone());
         self.maximized_panel = None;
         Ok(record)
     }
@@ -2011,6 +2073,7 @@ impl EditorControlPlane {
             self.maximized_panel = None;
             self.chrome.floating_panels.clear();
             self.active_workspace_id = self.layout.workspace.clone();
+            self.carry_panels(&snap.control_plane);
             if let Some(mut record) = workspace::named_preset_record(preset_id) {
                 self.write_workspace_timeline(&mut record);
                 self.upsert_record(record);
@@ -3872,6 +3935,38 @@ impl EditorControlPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interface_carries_open_extension_tabs_once_and_respects_destination_and_opt_out() {
+        let mut source = EditorControlPlane::default();
+        let (d, g, _) = source.layout.find("inspector").unwrap();
+        for id in ["mine.tools", "mine.closed", "panel-build-temp"] {
+            source.layout.docks[d].groups[g].tabs.push(id.into());
+        }
+        let mut dest = EditorControlPlane::default();
+        let mut record = dest.get_workspace(&dest.active_workspace_id).unwrap();
+        record["dismissedPanels"] = json!(["mine.closed"]);
+        dest.upsert_record(record);
+        let before = dest.clone();
+        dest.carry_panels(&source);
+        let once = dest.clone();
+        dest.carry_panels(&source);
+        assert_eq!(dest, once);
+        assert!(dest.layout.find("mine.tools").is_some());
+        assert!(dest.layout.find("mine.closed").is_none());
+        assert!(dest.layout.find("panel-build-temp").is_none());
+        assert!(dest.layout.validate().is_ok());
+        let mut retiring = before.clone();
+        retiring.carry_panels_except(&source, &["mine.tools".to_owned()].into());
+        assert!(retiring.layout.find("mine.tools").is_none());
+        let mut explicit = source.clone();
+        explicit.apply_layout_spec(&before.layout_spec()).unwrap();
+        assert!(explicit.layout.find("mine.tools").is_none());
+        source.close_extension_panels = true;
+        let mut off = before;
+        off.carry_panels(&source);
+        assert!(off.layout.find("mine.tools").is_none());
+    }
 
     #[test]
     fn extensions_move_a_panel_into_a_docks_group_and_agents_open_one_at_its_edge() {

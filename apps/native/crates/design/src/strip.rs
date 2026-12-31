@@ -8,7 +8,7 @@
 //! of light in its own hue inside the edge instead of an outline, brightest
 //! along the top and its corners, and semibold names (3:1, large-bold text) in a
 //! pale tint of the hue, or a deep shade where a tint cannot hold that and
-//! on yellow, orange, green, cyan and blue, whose slabs are as bright as the
+//! on yellow, orange, green and cyan, whose slabs are as bright as the
 //! reference's amber. As
 //! bright and saturated as the owner's reference: each hue as vivid as sRGB
 //! allows. Hover and selection brighten and whiten the rim.
@@ -25,10 +25,19 @@
 //! the ruler's grid reading through the body. Strips are drawn by the
 //! timeline renderer (hundreds on screen while scrolling), never a system
 //! view.
+use std::{cell::RefCell, collections::HashMap};
+
 use crate::{
     Scheme, Tokens,
     color::{mix, oklch, oklch_fit, to_oklch},
 };
+
+/// Every label in every state for a few looks; a project's own colours start over.
+const STRIPS_KEPT: usize = 512;
+type StripKey = (u32, StripState, [u32; 5]);
+thread_local! {
+    static STRIPS: RefCell<HashMap<StripKey, Strip>> = RefCell::new(HashMap::new());
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StripState {
@@ -204,90 +213,29 @@ impl Tokens {
     }
     /// The weight of a strip's name.
     pub fn strip_name_weight(&self) -> u32 {
-        if self.carbon() { 550 } else if self.aqua() { 500 } else { 600 }
+        if self.scheme == Scheme::Dark { 600 } else { 500 }
     }
-    /// The light editor's strips: grey, green for sound, blue while selected.
-    fn editor_strip_light(&self, audio: bool, state: StripState) -> Strip {
-        let selected = state == StripState::Selected;
-        let disabled = state == StripState::Disabled;
-        let (top, bottom) = match (selected, audio) {
-            (true, _) => (0xc5ddf8, 0xaecef1),
-            (_, true) => (0xade8d0, 0xa0dfc5),
-            _ => (0xe6e6e9, 0xdadadd),
-        };
-        let fade = |color| if disabled { mix(self.colors.panel, color, 0.5) } else { color };
-        let foreground = if selected { 0x1c3450 } else if audio { 0x225841 } else { 0x303037 };
-        let foreground = if disabled { mix(self.colors.panel, foreground, 0.72) } else { foreground };
-        Strip {
-            top: fade(top),
-            bottom: fade(bottom),
-            under_label: fade(bottom),
-            opacity: if state == StripState::Dragging { 0.92 } else { 1. },
-            ring: match state {
-                StripState::Selected => (0x234870, 0.36),
-                StripState::Hover | StripState::Dragging => (0x11111f, 0.24),
-                StripState::Disabled => (0x11111f, 0.05),
-                StripState::Rest => (0x11111f, 0.09),
-            },
-            ring_width: 1.,
-            light: (0xffffff, if disabled { 0.3 } else { 0.52 }),
-            glow: (0xffffff, 0.),
-            grid: (0, 0.),
-            shadow: if state == StripState::Dragging {
-                (0, 0.22, 4., 12.)
-            } else {
-                (0, 0., 0., 0.)
-            },
-            foreground,
-            primary: mix(bottom, foreground, 0.65),
-            wave: (0x337a5c, if disabled { 0.45 } else { 1. }),
-            level: (0x225841, 0.94),
-        }
-    }
-    // The dark editor reserves colour for audio and explicit layer labels.
-    // Selection changes the rim only, keeping the gradient stable during edits.
-    fn editor_strip(&self, audio: bool, state: StripState) -> Strip {
-        let selected = state == StripState::Selected;
-        let disabled = state == StripState::Disabled;
-        let (top, bottom) = if audio { (0x08a06b, 0x0ab77e) } else { (0x535251, 0x706f6e) };
-        let fade = |color| if disabled { mix(self.colors.panel, color, 0.48) } else { color };
-        let foreground = if audio && !disabled { 0x021f16 } else { 0xffffff };
-        Strip {
-            top: fade(top),
-            bottom: fade(bottom),
-            under_label: if audio && !disabled { top } else { fade(bottom) },
-            opacity: if state == StripState::Dragging { 0.92 } else { 1. },
-            ring: match state {
-                StripState::Selected => (0xf4f3f2, 1.),
-                StripState::Hover | StripState::Dragging => (0xffffff, 0.42),
-                StripState::Disabled => (0xffffff, 0.08),
-                StripState::Rest => (0xffffff, 0.15),
-            },
-            ring_width: if selected { 2. } else { 1. },
-            light: (0xffffff, if disabled { 0.08 } else if selected { 0. } else { 0.32 }),
-            glow: (0xffffff, 0.),
-            grid: (0xffffff, 0.),
-            shadow: if state == StripState::Dragging {
-                (0, 0.45, 6., 16.)
-            } else {
-                (0, 0., 0., 0.)
-            },
-            foreground,
-            primary: mix(bottom, foreground, 0.65),
-            wave: (0x6ae3b9, if disabled { 0.45 } else { 1. }),
-            level: (0xffffff, 0.94),
-        }
-    }
-
     /// The strip material for a layer colour (`colors.labels.*`) in `state`.
+    /// A timeline asks for the same few hundreds of times a frame, so each is
+    /// worked out once per look.
     pub fn strip(&self, fill: u32, state: StripState) -> Strip {
-        let labels = &self.colors.labels;
-        if self.carbon() && (fill == labels.gray || fill == labels.green) {
-            return self.editor_strip(fill == labels.green, state);
-        }
-        if self.aqua() && (fill == labels.gray || fill == labels.green) {
-            return self.editor_strip_light(fill == labels.green, state);
-        }
+        let veil = self.work_area_veil();
+        let look = [
+            u32::from(self.scheme == Scheme::Dark) | u32::from(self.accessibility.increase_contrast) << 1,
+            self.colors.panel,
+            self.colors.text,
+            veil.0,
+            veil.1.to_bits(),
+        ];
+        STRIPS.with_borrow_mut(|made| {
+            if made.len() >= STRIPS_KEPT {
+                made.clear();
+            }
+            *made.entry((fill, state, look)).or_insert_with(|| self.make_strip(fill, state))
+        })
+    }
+    /// Reads nothing of the tokens that `strip` does not name in its key.
+    fn make_strip(&self, fill: u32, state: StripState) -> Strip {
         let dark = self.scheme == Scheme::Dark;
         let (_, chroma, hue) = to_oklch(fill);
         // Neutral labels stay neutral; coloured ones are lifted to one chroma.
@@ -334,13 +282,13 @@ impl Tokens {
             return self.strip_light(hue, coloured, state);
         }
         let disabled = state == StripState::Disabled;
-        // Yellow, orange, green, cyan and blue are light hues: as bright as
+        // Yellow, orange, green and cyan are light hues: as bright as
         // the reference's amber slab, under a dark name and over a
         // waveform in a deeper shade of the hue (a pale one cannot read on
         // them), which needs the slab a little less see-through to hold its
-        // contrast. Violet, red and pink stay the deeper slab under a pale
+        // contrast. Blue, violet, red and pink stay the deeper slab under a pale
         // name, as the reference's violet does.
-        let light_hue = !self.carbon() && coloured && ((35. ..110.).contains(&hue) || (120. ..280.).contains(&hue));
+        let light_hue = coloured && ((35. ..110.).contains(&hue) || (120. ..250.).contains(&hue));
         // Glass: the timeline's grid and the row behind show through the
         // body (a dragged strip a little more, lifted off them).
         let glass = if light_hue { 0.9 } else { 0.86 };
@@ -355,7 +303,6 @@ impl Tokens {
         // As bright and saturated as the reference's slabs, each as vivid as
         // sRGB allows the hue.
         let vivid = match (coloured, disabled) {
-            (true, false) if self.carbon() => if selected { 0.115 } else { 0.058 },
             (false, _) => 0.,
             (true, true) => 0.06,
             (true, false) => 0.26,
@@ -367,22 +314,12 @@ impl Tokens {
         // their fullest colour: green reads vivid, never muted.
         let bright_hue = coloured && (60. ..230.).contains(&hue);
         let (top, foot) = match (bright_hue, light_hue) {
-            _ if self.carbon() && selected => (0.395, 0.505),
-            _ if self.carbon() => (0.315, 0.425),
             (true, _) => (0.67, 0.78),
             (_, true) => (0.64, 0.74),
             _ => (0.52, 0.64),
         };
-        let lit = if self.carbon() && selected && (235. ..290.).contains(&hue) {
-            0x305f98
-        } else {
-            oklch_fit(top + lift, vivid, hue)
-        };
-        let body = if self.carbon() && selected && (235. ..290.).contains(&hue) {
-            0x3975af
-        } else {
-            oklch_fit(foot + lift, vivid * 0.9, hue)
-        };
+        let lit = oklch_fit(top + lift, vivid, hue);
+        let body = oklch_fit(foot + lift, vivid * 0.9, hue);
         let under = |bottom: u32| mix(lit, bottom, LABEL_FOOT);
         let landed = |c: u32| mix(self.colors.panel, c, opacity);
         let under_label = under(body);
@@ -408,9 +345,7 @@ impl Tokens {
                 .map(|step| oklch_fit(0.3 - step as f32 * 0.015, vivid * 0.6, hue))
                 .find(|name| holds(*name))
         };
-        let foreground = if self.carbon() {
-            Some(self.colors.text)
-        } else if light_hue {
+        let foreground = if light_hue {
             shade().or_else(pale)
         } else {
             pale().or_else(shade)
@@ -461,8 +396,10 @@ impl Tokens {
             grid: (tint, if disabled { 0.12 } else { 0.6 }),
             shadow: if state == StripState::Dragging {
                 (0x000000, 0.45, 6., 16.)
-            } else {
+            } else if disabled {
                 (0, 0., 0., 0.)
+            } else {
+                (0x000000, 0.3, 1., 2.)
             },
             foreground,
             // The waveform is the slab's foot pushed toward white (the deep
@@ -564,8 +501,11 @@ impl Tokens {
             grid: (edge, if disabled { 0.1 } else { 0.3 }),
             shadow: if state == StripState::Dragging {
                 (0x000000, 0.22, 6., 16.)
-            } else {
+            } else if disabled {
                 (0, 0., 0., 0.)
+            } else {
+                // It rests on the canvas: a contact shadow, never a float.
+                (0x000000, 0.09, 1., 2.)
             },
             foreground,
             primary: oklch(l.mark, (chroma * 1.4).min(0.15), hue),
@@ -636,12 +576,7 @@ impl Tokens {
             halo: (self.colors.panel, 0.6),
             line: look.line.unwrap_or(self.metrics.border),
             head: look.head.unwrap_or(if self.aqua() { 13. } else { 11. }),
-            // In the editor's ruler the pin stands level with the labels.
-            head_foot: if self.aqua() && self.compact_timeline_ruler() {
-                self.metrics.ruler - 20.
-            } else {
-                1.
-            },
+            head_foot: 1.,
         }
     }
     pub fn trim_grip(&self) -> TrimGrip {

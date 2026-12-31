@@ -855,7 +855,7 @@ impl Backend {
         // page showed: it stands while the extension is listed. (Turning one
         // off moves the page on at once, as its host unloads it; the next
         // switch was refused as stale.)
-        if action["type"].as_str().is_some_and(|kind| kind.starts_with("mod.")) {
+        if action["type"].as_str().is_some_and(|kind| kind.starts_with("mod.") || kind.starts_with("tweak.")) {
             return Ok(true);
         }
         if action["type"] == "extension.enabled" {
@@ -1225,6 +1225,25 @@ impl Backend {
                 ))
             }
             Some("extensions.retry") => Ok(NativeCommand::Value(self.settings_snapshot()?)),
+            Some(kind @ ("tweak.toggle" | "tweak.rename" | "tweak.delete" | "tweak.keep")) => {
+                let id = action["id"].as_str().unwrap_or_default();
+                if kind != "tweak.keep"
+                    && !self.native.facts["interfaceMods"]["tweaks"].as_array()
+                        .is_some_and(|rows| rows.iter().any(|row| row["id"] == id))
+                {
+                    return Err("Unknown interface tweak".into());
+                }
+                let value = match kind {
+                    "tweak.rename" => json!(action["name"].as_str().ok_or("Tweak name")?),
+                    "tweak.toggle" | "tweak.keep" => json!(action["enabled"].as_bool().ok_or("Switch value")?),
+                    _ => Value::Null,
+                };
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name":"interfaceTweak","args":[kind, id, value]}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
             Some("mod.toggle") => {
                 let id = action["id"].as_str().ok_or("Interface mod id")?;
                 if !self.native.facts["interfaceMods"]["mods"]

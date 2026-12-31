@@ -200,6 +200,9 @@ fn a_zero_least_size_is_structural_and_other_literals_are_not() {
     assert_eq!(codes(json!({"minWidth": 0, "minHeight": 0})), 0);
     assert_eq!(codes(json!({"minWidth": 12})), 1);
     assert_eq!(codes(json!({"maxWidth": 0})), 1);
+    // Filling the parent is structure too; a part of it is a size.
+    assert_eq!(codes(json!({"width": "100%", "height": "100%"})), 0);
+    assert_eq!(codes(json!({"width": "50%", "height": "22px"})), 2);
 }
 #[test]
 fn missing_tokens_are_explicit_and_never_replaced_with_literals() {

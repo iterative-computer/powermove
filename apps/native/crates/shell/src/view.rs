@@ -282,6 +282,9 @@ pub struct Editor {
     split_focus: Option<Divider>,
     /// Session window id; 0 until the window is registered (tests, smoke).
     pub window_id: u64,
+    tweaks: crate::interface_tweaks::Preferences,
+    // The same decision as the selected card, cached for the rail render path.
+    stock_selected: std::cell::Cell<bool>,
     session_path: Option<PathBuf>,
     session_pending: bool,
     tool: String,
@@ -493,6 +496,8 @@ impl Editor {
             project,
             split_focus: None,
             window_id: 0,
+            stock_selected: std::cell::Cell::new(true),
+            tweaks: crate::interface_tweaks::Preferences::load(session_path.as_deref()),
             session_path,
             session_pending: false,
             tool: "toolSelect".into(),
@@ -532,6 +537,7 @@ impl Editor {
             deferred_panel_commands: Vec::new(),
         };
         this.hydrate_interface_mod();
+        this.interface_mods_fact();
         this
     }
 
@@ -719,7 +725,60 @@ impl Editor {
             }
             card["place"] = crate::interface_mod::place::of(self.interface_project.as_deref()).into();
         }
+        self.stock_selected.set(fact["hasMods"] == false);
+        fact["tweaks"] = self.tweaks.items();
+        fact["keepPanels"] = (!self.tweaks.close_panels).into();
         fact
+    }
+
+    pub fn edit_tweak(&self, op: &str, id: &str, value: &serde_json::Value) -> Result<crate::interface_tweaks::Preferences,String> {
+        if op == "tweak.mount" && self.interface_mods_fact()["hasMods"] != false {
+            return Err("Switch to Powermove before creating a stock interface tweak".into());
+        }
+        let mut prefs = self.tweaks.clone();
+        prefs.edit(op, id, value)?;
+        Ok(prefs)
+    }
+
+    pub fn tweak_preferences(&self) -> &crate::interface_tweaks::Preferences {
+        &self.tweaks
+    }
+
+    pub fn save_tweaks(&self, prefs: &crate::interface_tweaks::Preferences) -> Result<(), String> {
+        prefs.save(self.session_path.as_deref())
+    }
+
+    pub fn show_tweaks(&mut self, prefs: crate::interface_tweaks::Preferences, cx: &mut Context<Self>) {
+        self.tweaks = prefs;
+        self.interface_mod_revision.set(self.interface_mod_revision.get().wrapping_add(1));
+        self.chrome_rail_sizes.borrow_mut().clear();
+        self.sync_hidden_panel_headers_from_chrome();
+        cx.notify();
+    }
+
+    fn stock_interface(&self) -> bool {
+        self.stock_selected.get() && self.chrome.window.is_none()
+    }
+
+    pub fn displayed_timeline(&self) -> crate::control_plane::TimelineChromeOverride {
+        let mut timeline = self.chrome.timeline.clone();
+        if self.tweaks.enabled("timeline") && self.stock_interface() {
+            timeline.row_height = Some(22.);
+        }
+        timeline
+    }
+
+    fn tweak_headers(&self, hidden: &mut std::collections::HashSet<String>) {
+        if self.tweaks.enabled("headers") && self.stock_interface() {
+            for id in ["assets","inspector","fxbrowser","timeline"] {
+                hidden.insert(id.into());
+                if let Some(alias) = panel_header_alias(id) { hidden.insert(alias.into()); }
+            }
+        }
+    }
+
+    fn rail_mount(&self, target: &str) -> Option<&pm_design::UiComponentMount> {
+        self.controls.components.get(target).or_else(|| self.tweaks.rail(target).filter(|_| self.stock_interface()))
     }
 
     /// Toggles one interface mod card ON or OFF from Settings › Mods & Extensions.
@@ -1185,6 +1244,7 @@ impl Editor {
             .unwrap_or_else(|| (crate::theme::current_override(), crate::keymap::active_keymap()));
         crate::control_plane::EditorControlPlane {
             layout: self.kept_layout().clone(),
+            close_extension_panels: self.tweaks.close_panels,
             maximized_panel: self.maximized_panel.clone(),
             active_tool: self.tool.clone(),
             active_shape_variant: "rect".into(),
@@ -1228,7 +1288,9 @@ impl Editor {
                 .is_none_or(|until| std::time::Instant::now() >= until)
     }
     /// A project is coming in: what it brings shows at once, never re-inked.
-    fn quiet_ink_for_open(&mut self) {
+    /// Said again at each step that brings something, since a heavy project
+    /// takes longer to open than one quiet spell.
+    pub fn quiet_ink_for_open(&mut self) {
         const OPENING: std::time::Duration = std::time::Duration::from_secs(4);
         self.ink_quiet_until = Some(std::time::Instant::now() + OPENING);
     }
@@ -1848,6 +1910,7 @@ impl Editor {
         }
         if self.binding && self.workspaces.project_id == integration.project_id(cx) {
             self.binding = false;
+            self.quiet_ink_for_open();
         }
         let target = self.workspaces.active(self.preferred_here());
         // Freeze the inherited workspace even if no layout edit follows.
@@ -2186,6 +2249,7 @@ impl Editor {
                 }
             }
         }
+        self.tweak_headers(&mut hidden);
         self.hidden_panel_headers = hidden;
     }
     fn dock_visible(&self, id: &str) -> bool {
@@ -4299,9 +4363,9 @@ fn timeline_menu_marks_the_active_mode_and_only_switches_to_the_other() {
 }
 
 /// Space between neighbouring tab pills.
-const TAB_SPACING: f32 = pm_design::tab::PANEL_GAP;
+const TAB_SPACING: f32 = pm_design::tab::GAP;
 const TAB_EDGE_FADE: f32 = 16.;
-const TAB_PADDING: f32 = pm_design::tab::PANEL_PAD;
+const TAB_PADDING: f32 = pm_design::tab::PAD;
 
 /// The tabs any part of which shows at `offset`: the first index and how many.
 fn visible_tabs(widths: &[f32], offset: f32, viewport: f32) -> (usize, usize) {
@@ -4556,6 +4620,248 @@ impl Editor {
                 }
             })
     }
+    fn mounted_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let focused_target = self.mounted_input_focus.borrow().clone();
+        if let Some(target) = focused_target
+            && !e.keystroke.modifiers.platform
+            && !e.keystroke.modifiers.control
+            && !e.keystroke.modifiers.function
+        {
+            if pm_design::is_protected_ui_target(&target.key).is_some()
+                || pm_design::is_protected_command(&target.key).is_some()
+            {
+                *self.mounted_input_focus.borrow_mut() = None;
+                cx.notify();
+                return true;
+            }
+            match e.keystroke.key.as_str() {
+                "escape" => {
+                    *self.mounted_input_focus.borrow_mut() = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                "enter" => {
+                    let current_text = self.current_mounted_input_text(&target.key);
+                    if let Some(cmd) = target
+                        .command
+                        .as_deref()
+                        .filter(|c| pm_design::is_protected_command(c).is_none())
+                    {
+                        let args = crate::kit::merge_command_args_with_value(
+                            target.command_args.as_ref(),
+                            serde_json::json!(current_text),
+                        );
+                        if self.host.is_none() && self.component_cmd_tx.is_none() {
+                            self.command(
+                                Command {
+                                    name: cmd.to_owned(),
+                                    args: vec![args],
+                                    token: None,
+                                },
+                                window,
+                                cx,
+                            );
+                        } else {
+                            send_mounted_component_command(
+                                self.host.as_ref(),
+                                self.component_cmd_tx.as_ref(),
+                                cmd,
+                                Some(args),
+                            );
+                        }
+                    }
+                    *self.mounted_input_focus.borrow_mut() = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                "backspace" => {
+                    let mut text = self.current_mounted_input_text(&target.key);
+                    text.pop();
+                    self.mounted_values
+                        .borrow_mut()
+                        .insert(target.key, serde_json::Value::String(text));
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                _ => {
+                    let key_char = e
+                        .keystroke
+                        .key_char
+                        .as_deref()
+                        .or_else(|| (e.keystroke.key == "space").then_some(" "));
+                    if let Some(ch) = key_char
+                        && !ch.is_empty()
+                        && !ch.chars().any(char::is_control)
+                    {
+                        let mut text = self.current_mounted_input_text(&target.key);
+                        text.push_str(ch);
+                        self.mounted_values
+                            .borrow_mut()
+                            .insert(target.key, serde_json::Value::String(text));
+                        cx.stop_propagation();
+                        cx.notify();
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn component_context(&mut self, w: &mut Window, cx: &mut Context<Self>)
+        -> (crate::kit::ComponentInteraction, serde_json::Value)
+    {
+        if self.host.is_none()
+            && self.component_cmd_tx.is_none()
+            && !self.controls.components.is_empty()
+        {
+            let (tx, rx) = async_channel::unbounded::<Command>();
+            self.component_cmd_tx = Some(tx);
+            let handle = w.window_handle();
+            cx.spawn(async move |this, cx| {
+                while let Ok(cmd) = rx.recv().await {
+                    let r = handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |v, cx| v.command(cmd, window, cx));
+                    });
+                    if r.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        if self.component_notify_tx.is_none() && !self.controls.components.is_empty() {
+            let (tx, rx) = async_channel::unbounded::<bool>();
+            self.component_notify_tx = Some(tx);
+            let handle = w.window_handle();
+            cx.spawn(async move |this, cx| {
+                while let Ok(focus_editor) = rx.recv().await {
+                    let mut should_focus = focus_editor;
+                    while let Ok(more) = rx.try_recv() {
+                        should_focus |= more;
+                    }
+                    let r = handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |v, cx| {
+                            if should_focus {
+                                window.focus(&v.focus, cx);
+                            }
+                            cx.notify();
+                        });
+                    });
+                    if r.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        let component_interaction = if self.controls.components.is_empty() {
+            crate::kit::ComponentInteraction::command_only(Rc::new(|_, _| {}))
+        } else {
+            let host_for_cmd = self.host.clone();
+            let cmd_tx_for_comp = self.component_cmd_tx.clone();
+            let on_component_command: Rc<dyn Fn(String, Option<serde_json::Value>)> =
+                Rc::new(move |cmd, args| {
+                    send_mounted_component_command(
+                        host_for_cmd.as_ref(),
+                        cmd_tx_for_comp.as_ref(),
+                        &cmd,
+                        args,
+                    );
+                });
+            let mounted_values_for_change = self.mounted_values.clone();
+            let notify_tx_for_change = self.component_notify_tx.clone();
+            let on_value_change: Rc<dyn Fn(String, serde_json::Value)> =
+                Rc::new(move |key, value| {
+                    if pm_design::is_protected_ui_target(&key).is_some()
+                        || pm_design::is_protected_command(&key).is_some()
+                    {
+                        return;
+                    }
+                    mounted_values_for_change.borrow_mut().insert(key, value);
+                    if let Some(tx) = &notify_tx_for_change {
+                        let _ = tx.try_send(false);
+                    }
+                });
+            let mounted_focus_for_cb = self.mounted_input_focus.clone();
+            let notify_tx_for_focus = self.component_notify_tx.clone();
+            let on_focus_input: Rc<
+                dyn Fn(Option<(String, Option<String>, Option<serde_json::Value>)>),
+            > = Rc::new(move |next| {
+                let next_target = next.and_then(|(key, command, command_args)| {
+                    if pm_design::is_protected_ui_target(&key).is_some()
+                        || pm_design::is_protected_command(&key).is_some()
+                    {
+                        return None;
+                    }
+                    let safe_cmd =
+                        command.filter(|c| pm_design::is_protected_command(c).is_none());
+                    Some(MountedInputTarget {
+                        key,
+                        command: safe_cmd,
+                        command_args,
+                    })
+                });
+                let should_focus = next_target.is_some();
+                *mounted_focus_for_cb.borrow_mut() = next_target;
+                if let Some(tx) = &notify_tx_for_focus {
+                    let _ = tx.try_send(should_focus);
+                }
+            });
+            let focused_input = self
+                .mounted_input_focus
+                .borrow()
+                .as_ref()
+                .map(|t| t.key.clone());
+            crate::kit::ComponentInteraction {
+                on_command: on_component_command,
+                on_value_change: Some(on_value_change),
+                focused_input,
+                on_focus_input: Some(on_focus_input),
+            }
+        };
+        let component_state = if self.controls.components.is_empty() {
+            serde_json::Value::Null
+        } else {
+            // Each docked panel as `panels.<id>: true`, for switches that
+            // show and hide panels (Final Cut's Browser, Timeline, Inspector).
+            let docked: serde_json::Map<String, serde_json::Value> = self
+                .layout
+                .open_panels()
+                .into_iter()
+                .map(|id| (id.to_owned(), serde_json::Value::Bool(true)))
+                .collect();
+            let base = serde_json::json!({
+                "activeTool": self.tool,
+                "tool": self.tool,
+                "activeWorkspaceId": self.layout.workspace,
+                "workspace": workspace::record_name(&self.record),
+                "maximizedPanel": self.maximized_panel,
+                "status": self.status,
+                "panels": docked,
+            });
+            let mounted = self.mounted_values.borrow();
+            crate::kit::merge_component_state(&base, &mounted)
+        };
+        (component_interaction, component_state)
+    }
+
+    /// Screen mounts share editor controls, state, dispatch and interface preferences.
+    pub fn screen_mount(&mut self, target: &str, screen: &str, w: &mut Window, cx: &mut Context<Self>)
+        -> Option<(pm_design::UiMountMode, AnyElement)>
+    {
+        self.controls.components.get(target)?;
+        let (interaction, mut state) = self.component_context(w, cx);
+        state["screen"] = serde_json::json!(screen);
+        let mount = &self.controls.components[target];
+        let kit = crate::kit::Kit::new(&self.tokens, &self.motion, |v: &mut Editor| &mut v.motion, w, cx)
+            .with_controls(&self.controls);
+        Some((mount.mode, kit.render_component_interactive(&mount.component, &state, &interaction).into_any_element()))
+    }
+
     fn render_home(&mut self, home: AnyElement, top: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         if let Some(h) = &self.host {
             let h = h.borrow();
@@ -4580,6 +4886,12 @@ impl Editor {
         let host = self.host.clone();
         div()
             .id("editor")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|editor, e, window, cx| {
+                if editor.focus.is_focused(window) {
+                    editor.mounted_key_down(e, window, cx);
+                }
+            }))
             .role(Role::Group)
             .accessibility_id("shell.editor")
             .aria_label("Powermove editor")
@@ -5114,6 +5426,7 @@ impl Editor {
                 }
             }
         }
+        self.tweak_headers(&mut hidden_headers);
         self.hidden_panel_headers = hidden_headers;
         let status_bar_style =
             self.controls.resolve(&t, "banner", "statusBar", "chrome.statusBar");
@@ -5863,92 +6176,8 @@ impl Editor {
                 }
             })
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                let focused_target = this.mounted_input_focus.borrow().clone();
-                if let Some(target) = focused_target
-                    && !e.keystroke.modifiers.platform
-                    && !e.keystroke.modifiers.control
-                    && !e.keystroke.modifiers.function
-                {
-                    if pm_design::is_protected_ui_target(&target.key).is_some()
-                        || pm_design::is_protected_command(&target.key).is_some()
-                    {
-                        *this.mounted_input_focus.borrow_mut() = None;
-                        cx.notify();
-                        return;
-                    }
-                    match e.keystroke.key.as_str() {
-                        "escape" => {
-                            *this.mounted_input_focus.borrow_mut() = None;
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        "enter" => {
-                            let current_text = this.current_mounted_input_text(&target.key);
-                            if let Some(cmd) = target
-                                .command
-                                .as_deref()
-                                .filter(|c| pm_design::is_protected_command(c).is_none())
-                            {
-                                let args = crate::kit::merge_command_args_with_value(
-                                    target.command_args.as_ref(),
-                                    serde_json::json!(current_text),
-                                );
-                                if this.host.is_none() && this.component_cmd_tx.is_none() {
-                                    this.command(
-                                        Command {
-                                            name: cmd.to_owned(),
-                                            args: vec![args],
-                                            token: None,
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                } else {
-                                    send_mounted_component_command(
-                                        this.host.as_ref(),
-                                        this.component_cmd_tx.as_ref(),
-                                        cmd,
-                                        Some(args),
-                                    );
-                                }
-                            }
-                            *this.mounted_input_focus.borrow_mut() = None;
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        "backspace" => {
-                            let mut text = this.current_mounted_input_text(&target.key);
-                            text.pop();
-                            this.mounted_values
-                                .borrow_mut()
-                                .insert(target.key, serde_json::Value::String(text));
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        _ => {
-                            let key_char = e
-                                .keystroke
-                                .key_char
-                                .as_deref()
-                                .or_else(|| (e.keystroke.key == "space").then_some(" "));
-                            if let Some(ch) = key_char
-                                && !ch.is_empty()
-                                && !ch.chars().any(char::is_control)
-                            {
-                                let mut text = this.current_mounted_input_text(&target.key);
-                                text.push_str(ch);
-                                this.mounted_values
-                                    .borrow_mut()
-                                    .insert(target.key, serde_json::Value::String(text));
-                                cx.stop_propagation();
-                                cx.notify();
-                                return;
-                            }
-                        }
-                    }
+                if this.mounted_key_down(e, window, cx) {
+                    return;
                 }
                 if e.keystroke.key == "escape" {
                     this.cancel_gesture(cx);
@@ -6005,144 +6234,13 @@ impl Editor {
         }
         let mut native_panels = NativePanelGeometry::default();
         self.motion.frame(w);
+        let (component_interaction, component_state) = self.component_context(w, cx);
         let kit = crate::kit::Kit::new(&t, &self.motion, |v: &mut Editor| &mut v.motion, w, cx)
             .with_controls(&self.controls);
-        if self.host.is_none()
-            && self.component_cmd_tx.is_none()
-            && !self.controls.components.is_empty()
-        {
-            let (tx, rx) = async_channel::unbounded::<Command>();
-            self.component_cmd_tx = Some(tx);
-            let handle = w.window_handle();
-            cx.spawn(async move |this, cx| {
-                while let Ok(cmd) = rx.recv().await {
-                    let r = handle.update(cx, |_, window, cx| {
-                        let _ = this.update(cx, |v, cx| v.command(cmd, window, cx));
-                    });
-                    if r.is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
-        if self.component_notify_tx.is_none() && !self.controls.components.is_empty() {
-            let (tx, rx) = async_channel::unbounded::<bool>();
-            self.component_notify_tx = Some(tx);
-            let handle = w.window_handle();
-            cx.spawn(async move |this, cx| {
-                while let Ok(focus_editor) = rx.recv().await {
-                    let mut should_focus = focus_editor;
-                    while let Ok(more) = rx.try_recv() {
-                        should_focus |= more;
-                    }
-                    let r = handle.update(cx, |_, window, cx| {
-                        let _ = this.update(cx, |v, cx| {
-                            if should_focus {
-                                window.focus(&v.focus, cx);
-                            }
-                            cx.notify();
-                        });
-                    });
-                    if r.is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
-        let component_interaction = if self.controls.components.is_empty() {
-            crate::kit::ComponentInteraction::command_only(Rc::new(|_, _| {}))
-        } else {
-            let host_for_cmd = self.host.clone();
-            let cmd_tx_for_comp = self.component_cmd_tx.clone();
-            let on_component_command: Rc<dyn Fn(String, Option<serde_json::Value>)> =
-                Rc::new(move |cmd, args| {
-                    send_mounted_component_command(
-                        host_for_cmd.as_ref(),
-                        cmd_tx_for_comp.as_ref(),
-                        &cmd,
-                        args,
-                    );
-                });
-            let mounted_values_for_change = self.mounted_values.clone();
-            let notify_tx_for_change = self.component_notify_tx.clone();
-            let on_value_change: Rc<dyn Fn(String, serde_json::Value)> =
-                Rc::new(move |key, value| {
-                    if pm_design::is_protected_ui_target(&key).is_some()
-                        || pm_design::is_protected_command(&key).is_some()
-                    {
-                        return;
-                    }
-                    mounted_values_for_change.borrow_mut().insert(key, value);
-                    if let Some(tx) = &notify_tx_for_change {
-                        let _ = tx.try_send(false);
-                    }
-                });
-            let mounted_focus_for_cb = self.mounted_input_focus.clone();
-            let notify_tx_for_focus = self.component_notify_tx.clone();
-            let on_focus_input: Rc<
-                dyn Fn(Option<(String, Option<String>, Option<serde_json::Value>)>),
-            > = Rc::new(move |next| {
-                let next_target = next.and_then(|(key, command, command_args)| {
-                    if pm_design::is_protected_ui_target(&key).is_some()
-                        || pm_design::is_protected_command(&key).is_some()
-                    {
-                        return None;
-                    }
-                    let safe_cmd =
-                        command.filter(|c| pm_design::is_protected_command(c).is_none());
-                    Some(MountedInputTarget {
-                        key,
-                        command: safe_cmd,
-                        command_args,
-                    })
-                });
-                let should_focus = next_target.is_some();
-                *mounted_focus_for_cb.borrow_mut() = next_target;
-                if let Some(tx) = &notify_tx_for_focus {
-                    let _ = tx.try_send(should_focus);
-                }
-            });
-            let focused_input = self
-                .mounted_input_focus
-                .borrow()
-                .as_ref()
-                .map(|t| t.key.clone());
-            crate::kit::ComponentInteraction {
-                on_command: on_component_command,
-                on_value_change: Some(on_value_change),
-                focused_input,
-                on_focus_input: Some(on_focus_input),
-            }
-        };
         if let Some(host) = &self.host {
             let docked = self.layout.open_panels().into_iter().map(str::to_owned).collect();
             host.borrow_mut().set_open_panels(docked);
         }
-        let component_state = if self.controls.components.is_empty() {
-            serde_json::Value::Null
-        } else {
-            // Each docked panel as `panels.<id>: true`, for switches that
-            // show and hide panels (Final Cut's Browser, Timeline, Inspector).
-            let docked: serde_json::Map<String, serde_json::Value> = self
-                .layout
-                .open_panels()
-                .into_iter()
-                .map(|id| (id.to_owned(), serde_json::Value::Bool(true)))
-                .collect();
-            let base = serde_json::json!({
-                "activeTool": self.tool,
-                "tool": self.tool,
-                "activeWorkspaceId": self.layout.workspace,
-                "workspace": workspace::record_name(&self.record),
-                "maximizedPanel": self.maximized_panel,
-                "status": self.status,
-                "panels": docked,
-            });
-            let mounted = self.mounted_values.borrow();
-            crate::kit::merge_component_state(&base, &mounted)
-        };
         // An extension's part as the kit draws it, by where it goes.
         let mounted = |mount: Option<&pm_design::UiComponentMount>| {
             let mut parts = Mounted::default();
@@ -6310,15 +6408,12 @@ impl Editor {
             // The strip stands as far in from the panel's edge as its tabs
             // stand from the header's top: the first pill is concentric with
             // the panel's corner.
-            let tab_inset = ((m.header - m.hit) / 2.).max(0.);
+            let tab_inset = ((m.header - m.control) / 2.).max(0.);
             let tab_radius = t.radius.nested(m.panel_radius, tab_inset);
             let tab_style = tab_style.with_stock_radius(tab_radius);
-            // Preserve a lone panel's heading. Stacks use compact labels.
-            let label_size = tab_style.font_size.unwrap_or(if multi {
-                t.typography.body
-            } else {
-                t.typography.title
-            });
+            // A stack's tabs are the window's tabs (`pm_design::tab`): a
+            // regular title. A lone panel's title is its header's.
+            let label_size = tab_style.font_size.unwrap_or(t.typography.title);
             let label_weight = tab_style.font_weight.map_or(
                 if multi {
                     FontWeight::NORMAL
@@ -6329,19 +6424,12 @@ impl Editor {
                 },
                 FontWeight,
             );
-            // The editor's active tab is named as a lone panel's heading is.
-            let active_weight = if t.aqua() && tab_style.font_weight.is_none() {
-                FontWeight(t.typography.semibold_weight)
-            } else {
-                label_weight
-            };
             let faces: Vec<TabFace> = tabs
                 .iter()
                 .enumerate()
                 .map(|(ti, tab)| {
                     let title = tab_title(tab);
                     let (icon, badge) = tab_decoration(tab);
-                    let label_weight = if ti == active { active_weight } else { label_weight };
                     let icon_width = icon.map_or(0., |_| m.symbol_inline + t.space.xs);
                     let badge_width = badge.map_or(0., |text| {
                         measure_tab_text(text, t.typography.minimum, label_weight, w)
@@ -6437,16 +6525,7 @@ impl Editor {
                 // A panel is a borderless surface: its edge is the elevation's
                 // hairline, its corner continuous.
                 .corner(&t, m.panel_radius)
-                // The composition is a native layer behind this transparent
-                // GPUI surface. Outset shadows also fill their caster, so
-                // they would multiply both the image and its surround.
-                // The editor's hairline is drawn over the body instead (`rim`).
-                .when(!(is_viewer && native), |p| {
-                    p.shadow(crate::kit::shadows(&t, pm_design::Elevation::Panel)
-                        .into_iter()
-                        .filter(|shadow| !t.aqua() || !shadow.inset)
-                        .collect())
-                })
+                .elevated(&t, pm_design::Elevation::Panel)
                 // During push-off a header can extend into the dock gap.
                 // Its body clips separately; the dock still clips both.
                 .when(header_offset <= (shown.h - m.header).max(0.), |p| {
@@ -6670,9 +6749,11 @@ impl Editor {
                 let mut span_x = p.rect.x + if multi { tab_inset - offset } else { m.inset };
                 let mut spans = vec![];
                 for (ti, tab) in tabs.iter().enumerate() {
+                    let closable = layout::closable(tab) && multi;
                     let hover_key = crate::kit::key(&format!("tab-{tab}"));
-                    // 0 at rest, 1 under the pointer, on the wash springs.
+                    // 0 at rest, 1 under the pointer, on the tab springs.
                     let hovered = if dragging { 0. } else { kit.hovered(hover_key) };
+                    let reveal = if closable && !dragging { hovered } else { 0. };
                     let face = &faces[ti];
                     let drawn = if multi {
                         track.widths[ti]
@@ -6710,14 +6791,14 @@ impl Editor {
                     let keyboard_id = tab.clone();
                     let menu_id = tab.clone();
                     let selected = ti == active;
+                    let close_id = tab.clone();
                     let title = tab_title(tab);
                     // Under the pointer a fainter pill than the showing tab's,
                     // so only one tab ever reads as selected.
-                    // The editor's names have no pill: they light up instead.
-                    let fill = if !multi || t.aqua() {
+                    let fill = if !multi {
                         0.
                     } else if selected {
-                        t.panel_tab_fill()
+                        pm_design::tab::FILL
                     } else {
                         pm_design::tab::FILL_HOVER * hovered
                     };
@@ -6743,7 +6824,7 @@ impl Editor {
                         .flex_none()
                         .flex()
                         .items_center()
-                        .h(px(m.hit))
+                        .h(px(if multi { m.control } else { m.hit }))
                         .when(multi, |s| {
                             s.rounded(px(tab_style.radius)).when(fill > 0.004, |s| {
                                 s.bg(tint(pm_design::tab::ink(t.scheme), fill))
@@ -6769,17 +6850,13 @@ impl Editor {
                         if multi { cell.border(width) } else { cell }
                     });
                     if multi {
-                        cell = kit.track_hover(cell, hover_key);
+                        cell = kit.track_tab(cell, hover_key);
                     }
                     cell = cell
                         .w(px(drawn))
                         .when(truncated && !dragging, |s| s.tooltip(tooltip(&t, &title)))
                         .child(if multi {
-                            let mut face = face.clone();
-                            if t.aqua() && !selected && tab_style.text_color.is_none() {
-                                face.ink = tint(pm_design::color::mix(c.secondary, c.text, hovered), 1.);
-                            }
-                            face.inside(drawn, &t, w)
+                            face.inside(drawn, reveal, &t, w)
                         } else {
                             div()
                                 .size_full()
@@ -6791,8 +6868,51 @@ impl Editor {
                                 })
                                 .child(face.content(&t, w))
                         });
-                    // Closing lives in the panel menu. Keep the whole title
-                    // readable and draggable, including under the pointer.
+                    // Always there for the keyboard (Tab reaches it, and it
+                    // shows while focused); seen only with the hover.
+                    if closable && !dragging {
+                        cell = cell.child(
+                            div()
+                                .id(format!("close-{tab}"))
+                                .aria_label(format!("Close {title}"))
+                                .role(Role::Button)
+                                .tab_index(0)
+                                .absolute()
+                                .top(px((m.control - pm_design::tab::CLOSE) / 2.))
+                                .right(px(pm_design::tab::CLOSE_PAD))
+                                .size(px(pm_design::tab::CLOSE))
+                                .rounded(px(t
+                                    .radius
+                                    .nested(tab_radius, (m.control - pm_design::tab::CLOSE) / 2.)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(reveal)
+                                .focus_style(|s| s.opacity(1.))
+                                .hover_style(|s| {
+                                    s.bg(tint(pm_design::tab::ink(t.scheme), pm_design::tab::FILL))
+                                })
+                                .child(crate::symbol::symbol(
+                                    "xmark",
+                                    (m.symbol_inline - 5.).max(8.),
+                                    crate::symbol::Weight::Semibold,
+                                    c.secondary,
+                                    w,
+                                ))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    if reveal >= 0.5 {
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                    if reveal < 0.5 && !event.is_keyboard() {
+                                        return;
+                                    }
+                                    cx.stop_propagation();
+                                    this.shell_command(&format!("panel:close:{close_id}"), cx);
+                                })),
+                        );
+                    }
                     row = row.child(
                         cell.on_mouse_down(
                             MouseButton::Left,
@@ -6850,12 +6970,12 @@ impl Editor {
                         .min_w(px(0.))
                         .flex_shrink(1.)
                         .overflow_hidden()
-                        .h(px(m.hit))
+                        .h(px(m.control))
                         .child(
                             div()
                                 .relative()
                                 .w(px(strip_width))
-                                .h(px(m.hit))
+                                .h(px(m.control))
                                 .overflow_hidden()
                                 .overflow_fade(fade_sides(
                                     offset.clamp(0., TAB_EDGE_FADE),
@@ -7228,31 +7348,7 @@ impl Editor {
                 panel = panel.child(header);
                 None
             };
-            // Every panel has one hairline all round. Rows, a picture and a
-            // panel's own ground reach its sides, so it is drawn over them.
-            let rim = || {
-                (t.aqua() && panel_style.shadow != Some(false)).then(|| {
-                    let edge = crate::kit::shadows(&t, pm_design::Elevation::Panel)
-                        .into_iter()
-                        .filter(|shadow| shadow.inset)
-                        .collect();
-                    let side = || {
-                        let side = div().absolute().inset_0().corner(&t, m.panel_radius);
-                        if panel_style.explicit_radius { side.rounded(px(panel_style.radius)) } else { side }
-                    };
-                    // The native composition stops a border short of the panel's
-                    // sides: that strip is the viewer's own ground.
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .when(is_viewer && native, |d| {
-                            d.child(side().border(px(m.border)).border_color(rgb(c.viewer)))
-                        })
-                        .child(side().shadow(edge))
-                })
-            };
             if collapsed {
-                panel = panel.children(rim());
                 if let Some(bounds) = self.geometry.side_docks.get(&p.dock) {
                     let mut local = shown;
                     local.x -= bounds.x;
@@ -7455,7 +7551,6 @@ impl Editor {
             if let Some(header) = stuck_header {
                 panel = panel.child(header);
             }
-            panel = panel.children(rim());
             if let Some(bounds) = self.geometry.side_docks.get(&p.dock) {
                 let mut local = shown;
                 local.x -= bounds.x;
@@ -9963,7 +10058,10 @@ mod tests {
                     project_id: Some("new".into()),
                     ..home.clone()
                 });
+                // However long that took, what it brings shows at once.
+                v.ink_quiet_until = None;
                 v.sync_workspaces(cx);
+                assert!(v.ink_quiet_until.is_some());
                 let design = workspace::preset("design").unwrap();
                 assert_eq!(v.workspace_record(), &design);
                 v.sync_workspaces(cx);
@@ -13539,9 +13637,7 @@ impl Editor {
         window_drag: bool,
         t: &Tokens,
     ) -> Option<ChromeRailPlan> {
-        if !self.controls.components.contains_key(target) {
-            return None;
-        }
+        self.rail_mount(target)?;
         let style = self.controls.resolve(t, "card", "panelHeader", target);
         if style.hidden {
             return None;
@@ -13609,7 +13705,7 @@ impl Editor {
         component_state: &serde_json::Value,
         component_interaction: &crate::kit::ComponentInteraction,
     ) -> Stateful<Div> {
-        let mount = &self.controls.components[plan.target];
+        let mount = self.rail_mount(plan.target).expect("resolved rail");
         let c = &t.colors;
         let style = &plan.style;
         let outer_radius = if style.explicit_radius { style.radius.max(0.) } else { 0. };
@@ -13880,6 +13976,30 @@ mod chrome_rail_tests {
                 component: comp,
             },
         );
+    }
+
+    #[gpui::test]
+    fn quick_edits_returns_when_the_interface_change_is_reverted(cx: &mut TestAppContext) {
+        let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut editor = Editor::new(tokens.clone(), None, cx);
+            let prefs = editor.edit_tweak("tweak.toggle", "rightRail", &serde_json::json!(true)).unwrap();
+            editor.show_tweaks(prefs, cx);
+            editor.interface_baseline = Some(crate::interface_mod::InterfaceBaseline::new(
+                editor.control_plane(), serde_json::Value::Null, None,
+            ));
+            editor.chrome.toolbar.visible = Some(false);
+            assert_eq!(editor.interface_mods_fact()["hasMods"], true);
+            assert!(editor.rail_mount(CHROME_RIGHT_RAIL).is_none());
+            editor.chrome.toolbar.visible = None;
+            assert_eq!(editor.interface_mods_fact()["hasMods"], false);
+            editor
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |editor, _| {
+            assert!(editor.chrome_rail_rects.contains_key(CHROME_RIGHT_RAIL));
+            assert!(!editor.control_plane().controls.components.contains_key(CHROME_RIGHT_RAIL));
+        });
     }
 
     #[gpui::test]

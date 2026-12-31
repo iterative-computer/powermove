@@ -151,7 +151,7 @@ function Disclosure({
       symbol={row.expanded ? "chevron.down" : "chevron.right"}
       quiet
       style={cell}
-      tint={lit ? "colors.accent_text" : undefined}
+      tint={lit ? "colors.text" : undefined}
       tabIndex={-1}
       send={send}
       intent={{ type: "disclosure", id: row.id, open: !row.expanded }}
@@ -219,7 +219,7 @@ function ModeSwitch({ mode, send }: { mode: Mode; send: Send }) {
   );
 }
 /** The corner over the layer column, beside the ruler: play and the time lead,
- * the mode switch and the options stand at the column's edge. */
+ * the mode switch, snapping and the options stand at the column's edge. */
 function Head({ frame: f, send, banded }: { frame: TimelineFrame; send: Send; banded?: boolean }) {
   const graph = f.view !== "DopeSheet";
   return (
@@ -302,36 +302,19 @@ function Head({ frame: f, send, banded }: { frame: TimelineFrame; send: Send; ba
             intent={{ type: "graphOptions" }}
           />
         )}
+        <Icon
+          id="timeline:snap"
+          label="Snapping"
+          symbol="magnet"
+          active={f.snapping}
+          square
+          style={f.snapping ? { background: t("colors.fill") } : {}}
+          send={send}
+          intent={{ type: "snap" }}
+        />
         <TimelineOptions frame={f} send={send} />
       </div>
     </div>
-  );
-}
-/** Exact timeline §2 glyph table; unknown kinds remain neutral until schema
- * presentation supplies a symbol. */
-export function kindSymbol(kind: string): string | null {
-  return (
-    (
-      {
-        text: "textformat",
-        shape: "square.on.circle",
-        video: "film",
-        image: "photo",
-        audio: "speaker.wave.2",
-        adjustment: "slider.horizontal.3",
-        null: "xmark.square",
-        camera: "camera",
-        group: "square.stack",
-        precomp: "rectangle.stack",
-        captions: "captions.bubble",
-        solid: "square.fill",
-        shader: "wand.and.rays",
-        extension: "wand.and.rays",
-        model3d: "cube",
-        light3d: "lightbulb",
-        camera3d: "camera",
-      } as Record<string, string>
-    )[kind] ?? null
   );
 }
 function formatShortTime(seconds: number): string {
@@ -448,7 +431,7 @@ function Layer({
           id={`timeline:${semantic}:${row.id}`}
           label={label}
           symbol={symbol}
-          tint={lit ? "colors.accent_text" : on ? "colors.text" : quiet ? "colors.muted" : undefined}
+          tint={lit ? "colors.text" : on ? "colors.text" : quiet ? "colors.muted" : undefined}
           style={cell}
           parentPick={parentPick}
           disabled={disabled}
@@ -543,7 +526,7 @@ function Layer({
                       active={row.effectsEnabled === true}
                       style={{
                         ...cell,
-                        color: t(lit ? "colors.accent_text" : row.effectsEnabled ? "colors.text" : "colors.muted"),
+                        color: t(lit ? "colors.text" : row.effectsEnabled ? "colors.text" : "colors.muted"),
                         fontSize: t("typography.minimum"),
                         fontWeight: t("typography.medium_weight"),
                       }}
@@ -582,7 +565,7 @@ function Layer({
                     >
                       <text
                         style={{
-                          color: t(lit ? "colors.accent_text" : row.matte ? "colors.text" : "colors.secondary"),
+                          color: t(lit ? "colors.text" : row.matte ? "colors.text" : "colors.secondary"),
                           fontSize: t("typography.minimum"),
                           whiteSpace: "nowrap",
                           overflow: "hidden",
@@ -621,7 +604,7 @@ function Layer({
                         style={{
                           color: t(
                             lit
-                              ? "colors.accent_text"
+                              ? "colors.text"
                               : row.blendMode && row.blendMode !== "normal"
                                 ? "colors.text"
                                 : "colors.secondary",
@@ -652,7 +635,7 @@ function Layer({
                     >
                       <text
                         style={{
-                          color: t(lit ? "colors.accent_text" : "colors.secondary"),
+                          color: t(lit ? "colors.text" : "colors.secondary"),
                           fontSize: t("typography.minimum"),
                           fontVariantNumeric: "tabular-nums",
                           whiteSpace: "nowrap",
@@ -677,7 +660,7 @@ function Layer({
                     >
                       <text
                         style={{
-                          color: t(lit ? "colors.accent_text" : "colors.secondary"),
+                          color: t(lit ? "colors.text" : "colors.secondary"),
                           fontSize: t("typography.minimum"),
                           fontVariantNumeric: "tabular-nums",
                           whiteSpace: "nowrap",
@@ -712,7 +695,7 @@ function Layer({
         {row.index !== null && (
           <text
             style={{
-              color: t(lit ? "colors.accent_text" : "colors.muted"),
+              color: t(lit ? "colors.text" : "colors.muted"),
               fontSize: t("typography.minimum"),
               fontVariantNumeric: "tabular-nums",
               flexShrink: 0,
@@ -747,14 +730,14 @@ function Layer({
               symbol: row.smartGroup
                 ? "square.stack.3d.up"
                 : row.layerKind
-                  ? kindSymbol(row.layerKind)
+                  ? UI.kindSymbol(row.layerKind)
                   : null,
             }}
             metadata={{
               recipe: "kind-badge",
               kind: row.smartGroup ? "group" : row.layerKind ?? null,
               timelineLayer: row.layer,
-              storedLabelColor: row.labelColorMode ? row.storedLabelColor ?? null : null,
+              storedLabelColor: row.labelColorMode ? row.storedLabelColor ?? null : row.kindColor ?? null,
               designTodo: row.layerKind ? null : "native-schema-kind",
             }}
             style={{
@@ -995,8 +978,8 @@ function DetailedTrack({
   const number = row.label.slice(1);
   const name =
     kind === "V" ? `Video ${number}` : kind === "A" ? `Audio ${number}` : kind === "C" ? `Captions ${number}` : row.label;
-  const ink = lit ? "colors.accent_text" : row.empty ? "colors.muted" : "colors.text";
-  const tint = (on: boolean) => (lit ? "colors.accent_text" : on ? "colors.accent" : undefined);
+  const ink = lit ? "colors.text" : row.empty ? "colors.muted" : "colors.text";
+  const tint = (on: boolean) => (lit ? "colors.text" : on ? "colors.accent" : undefined);
   const lock = (
     <Icon
       id={`timeline:track-lock:${row.id}`}
@@ -1072,7 +1055,7 @@ function DetailedTrack({
               paddingLeft: t("space.xs"),
               paddingRight: t("space.xs"),
               borderWidth: t("metrics.border"),
-              borderColor: lit ? t("colors.accent_text") : t("colors.secondary"),
+              borderColor: lit ? t("colors.text") : t("colors.secondary"),
               borderRadius: t("radius.xs"),
             }}
           >
@@ -1094,7 +1077,7 @@ function DetailedTrack({
         <text
           title={row.summary}
           style={{
-            color: t(lit ? "colors.accent_text" : "colors.secondary"),
+            color: t(lit ? "colors.text" : "colors.secondary"),
             fontSize: t("typography.minimum"),
             whiteSpace: "nowrap",
             overflow: "hidden",

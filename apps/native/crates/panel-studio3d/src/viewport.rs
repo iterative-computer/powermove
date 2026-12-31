@@ -102,7 +102,7 @@ pub struct Hit {
     pub normal: Vec3,
     pub distance: f64,
 }
-fn basis(pose: Pose) -> (Vec3, Vec3, Vec3) {
+pub(crate) fn basis(pose: Pose) -> (Vec3, Vec3, Vec3) {
     let f = normalize(sub(pose.target, pose.position));
     let mut r = cross(f, [0., 1., 0.]);
     if length(r) < 1e-6 {

@@ -1263,3 +1263,13 @@ fn panel_header_fork_pixels_order_and_failure() {
     actor.shutdown();
     fs::remove_dir_all(profile).unwrap();
 }
+
+#[test]
+fn screen_forks_can_replace_the_whole_native_screen() {
+    for screen in pm_builtins::SCREENS {
+        publish_fork(screen, Some(("mount.tsx",
+            r#"<div id="screen.sidebar" role="group" label="Navigation" />
+      <div id="screen.content" role="group" label="Content" />"#,
+            "<text>My own screen</text>", "My own screen")));
+    }
+}

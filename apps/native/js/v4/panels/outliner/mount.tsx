@@ -47,6 +47,10 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
       <OutlinerPanel
         model={model}
         bindings={fields(["search", "rename"])}
+        rowHeight={
+          (native("project.layout", { view: "list" }) as { rowHeight: number })
+            .rowHeight
+        }
         point={point}
         reveal={(index) =>
           void platform("list.show", { list: ROWS, index }).catch(report)

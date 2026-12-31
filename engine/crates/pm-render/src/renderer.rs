@@ -875,6 +875,32 @@ impl Renderer {
     pub fn expect_studio_motion(&mut self, width: u32, height: u32, moving: bool) -> bool {
         self.scene3d.provider.as_mut().is_none_or(|p| p.expect_motion(width, height, moving))
     }
+    /// See [`crate::scene3d::provider::Backend::needs_shots`].
+    pub fn needs_studio_shots(&mut self, requests: &[crate::scene3d::provider::SceneRequest]) -> bool {
+        self.scene3d.provider.as_mut().is_some_and(|p| p.needs_shots(requests))
+    }
+    /// See [`crate::scene3d::provider::Backend::expect_shots`].
+    pub fn expect_studio_shots(
+        &mut self,
+        source: &dyn crate::scene3d::provider::Source,
+        requests: &[crate::scene3d::provider::SceneRequest],
+        tier: crate::scene3d::provider::Tier,
+    ) -> Result<(), String> {
+        let Some(pass) = self.scene3d.provider.as_mut() else {
+            return Ok(());
+        };
+        pass.expect_shots(&self.device, &self.queue, source, requests, tier)
+    }
+    /// See [`crate::scene3d::provider::Backend::release_shots`].
+    pub fn release_studio_shots(&mut self) {
+        if let Some(pass) = &mut self.scene3d.provider {
+            pass.release_shots();
+        }
+    }
+    /// See [`crate::scene3d::provider::Backend::holds_shots`].
+    pub fn holds_studio_shots(&self) -> bool {
+        self.scene3d.provider.as_ref().is_some_and(|p| p.holds_shots())
+    }
     pub fn studio_focus_grid(
         &mut self, request: &crate::scene3d::provider::SceneRequest,
     ) -> Option<crate::scene3d::provider::FocusGrid> {

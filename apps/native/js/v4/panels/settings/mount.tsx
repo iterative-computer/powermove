@@ -18,6 +18,17 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
     );
     return {
       ...publication,
+      interfaceMods: publication.interfaceMods && {
+        ...publication.interfaceMods,
+        keepBinding: fields(["keepPanels"]).keepPanels,
+        tweaks: publication.interfaceMods.tweaks?.map((item) => {
+          const key = "settings.tweaks." + item.id + ".";
+          const leases = fields(["toggle", "menu", "name"].map(field => key + field));
+          return { ...item, fields: {
+            toggle: leases[key + "toggle"]!, menu: leases[key + "menu"]!, name: leases[key + "name"]!,
+          }};
+        }),
+      },
       rows: [
         ...(publication.rows ?? []),
         ...general
@@ -95,6 +106,7 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
       bindings={fields([
         "search",
         "extensionSearch",
+        "effectScope",
         "extensionType",
         "project",
         "commandSearch",

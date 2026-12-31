@@ -10,6 +10,7 @@ pub(super) fn apply(
     source: &DocumentSource,
     r: &pm_scene3d::service::ResolvedScene,
     scene: &Scene,
+    departed: &[&Value],
     instances: &mut Vec<MeshInstance>,
     composition: &str,
     failures: &mut Vec<pm_render::LayerFailure>,
@@ -193,6 +194,7 @@ pub(super) fn apply(
     instances.retain(|i| {
         objects
             .iter()
+            .chain(departed.iter().copied())
             .find(|o| o["id"] == i.layer)
             .is_some_and(|o| val(&o["p"]["visible"]) != false)
     });

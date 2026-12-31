@@ -364,9 +364,24 @@ pub fn plan(
         .or(args["id"].as_str())
         .or_else(|| selection.first().map(String::as_str));
     let existing = if kind == "world" {
-        layers
-            .iter()
-            .find(|l| l["d"]["data"]["object"].get("world").is_some())
+        // Shots can each have their own: the one named, else the one lighting
+        // the time being edited.
+        let named = args["target"].as_str().or(args["id"].as_str());
+        let time = comp["_scene3dTime"].as_f64().unwrap_or(0.);
+        let worlds = || {
+            layers
+                .iter()
+                .filter(|l| l["d"]["data"]["object"].get("world").is_some())
+        };
+        worlds()
+            .find(|l| named.is_some_and(|id| l["id"] == id))
+            .or_else(|| {
+                worlds().find(|l| {
+                    let (from, end) = span(l);
+                    time >= from && time < end
+                })
+            })
+            .or_else(|| worlds().next())
     } else {
         selected.and_then(|id| layers.iter().find(|l| l["id"] == id || l["name"] == id))
     };
@@ -522,7 +537,39 @@ pub fn plan(
     })
 }
 
-pub fn validate_composition(comp: &Value) -> Result<()> {
+/// When a layer is on screen, in composition seconds.
+fn span(layer: &Value) -> (f64, f64) {
+    let from = layer["from"].as_f64().unwrap_or(0.);
+    (from, from + layer["dur"].as_f64().unwrap_or(f64::INFINITY))
+}
+
+/// Pairs of World layers on screen together. Worlds that follow each other,
+/// one per shot, are no conflict: a frame has one sky.
+fn overlapping_worlds(comp: &Value) -> usize {
+    const TOUCHING: f64 = 1e-6;
+    let worlds: Vec<_> = comp["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["d"]["data"]["object"].get("world").is_some())
+        .map(span)
+        .collect();
+    worlds
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            worlds[i + 1..]
+                .iter()
+                .filter(|b| a.0 + TOUCHING < b.1 && b.0 + TOUCHING < a.1)
+                .count()
+        })
+        .sum()
+}
+
+/// Checks a composition after an edit. `before` is what the edit started
+/// from: Worlds that already overlapped there (pasted, retimed) don't stop an
+/// edit to something else.
+pub fn validate_composition(comp: &Value, before: &Value) -> Result<()> {
     let layers = comp["layers"]
         .as_array()
         .ok_or_else(|| Error("No composition layers".into()))?;
@@ -530,13 +577,8 @@ pub fn validate_composition(comp: &Value) -> Result<()> {
         .iter()
         .filter_map(|l| l["d"]["data"].get("object").map(|o| (l, o)))
         .collect();
-    if objects
-        .iter()
-        .filter(|(_, o)| o.get("world").is_some())
-        .count()
-        > 1
-    {
-        return fail("A composition has one World layer");
+    if overlapping_worlds(comp) > overlapping_worlds(before) {
+        return fail("Only one World layer can be on screen at a time");
     }
     if objects
         .iter()

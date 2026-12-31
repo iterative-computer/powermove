@@ -1,5 +1,6 @@
 //! Window-owned v4 runtime lifecycle and shell integration. The main thread
 //! only publishes immutable trees and enqueues input; JavaScript runs on owners.
+pub(crate) mod screens;
 use crate::{session::Controller, v4_view::SurfaceView};
 use gpui::{prelude::*, *};
 use pm_builtins::{BUILTIN_PANELS, Builtins, PlatformRequest, Publication};
@@ -878,7 +879,7 @@ impl Controller {
         runtime.share_effect_clipboard(crate::extensions::effect_clipboard());
         let mut tickets = vec![];
         for panel in BUILTIN_PANELS.iter() {
-            if application && !panel.application {
+            if pm_builtins::SCREENS.contains(&panel.id.as_str()) || (application && !panel.application) {
                 continue;
             }
             if panel.parks && runtime.defer_mount(&panel.id) {
@@ -924,6 +925,9 @@ impl Controller {
         // runtime existed. Replay it, including surfaces mounted in Home's
         // retired runtime, even if discovery's revision has not changed.
         self.extensions.panel_runtime_changed();
+        if application {
+            self.watch_application_screens(&runtime, cx);
+        }
         self.drain_extensions(cx);
         self.poll_linked_sync(cx);
         self.wire_effect_desk();
@@ -1029,6 +1033,9 @@ impl Controller {
             }
             if shown && std::mem::take(&mut self.workspace_after_open) {
                 self.host.borrow().send_command("bringWorkspace", vec![]);
+            }
+            if shown && std::mem::take(&mut self.interface_after_open) {
+                self.host.borrow().send_command("firstRunInterface", vec![]);
             }
             // Compact one-time startup/open garbage across V8 isolates and
             // return fragmented open-phase malloc magazines once settled.
@@ -2057,6 +2064,9 @@ impl Controller {
             if crate::first_run::take_workspace_request() {
                 self.host.borrow().send_command("firstRunWorkspace", vec![]);
             }
+            if crate::first_run_request::request_waits() && !self.interface_after_open {
+                self.host.borrow().send_command("firstRunInterface", vec![]);
+            }
         }
         // Background restored tabs wait for the front tab's first frame.
         if self.restore_waiting() {
@@ -2407,6 +2417,9 @@ impl Controller {
             return;
         }
         self.builtins.forget_surface(&id);
+        if pm_builtins::SCREENS.contains(&id.as_str()) {
+            self.errors.borrow_mut().push("Extension", &format!("{id} screen stopped: {error}"));
+        }
         let state = MemoryRecovery::after_failure(self.builtins.memory_recovery.get(&id).copied());
         self.set_panel_recovery(&id, state, cx);
         if state == MemoryRecovery::Restarting {
@@ -2627,7 +2640,7 @@ impl Controller {
                 }
                 continue;
             }
-            if p.panel == "status-bar" {
+            if p.panel == "status-bar" || pm_builtins::SCREENS.contains(&p.panel.as_str()) {
                 // A new fork generation must replace the old view atomically;
                 // it may be hidden behind the native fallback while compiling.
                 if self.builtins.views.get(&p.panel)
@@ -2657,6 +2670,10 @@ impl Controller {
             gizmos.update(cx,|g,cx|g.refresh(cx));
         }
         for error in runtime.take_errors() {
+            if error.split_once(':').is_some_and(|(id, _)| pm_builtins::SCREENS.contains(&id)) {
+                self.errors.borrow_mut().push("Extension", &error);
+                mounted = true;
+            }
             if error.starts_with("panel-header:") {
                 mounted = true;
                 let source = self.extensions.forks.iter()
@@ -2784,6 +2801,9 @@ impl Controller {
                 &crate::settings_window::base_tokens(&self.host.borrow().tokens),
                 cx,
             );
+        }
+        if let Some(form) = &self.builtins.settings_form {
+            form.refresh_panel_previews(self, cx);
         }
     }
 
@@ -3742,6 +3762,61 @@ impl Controller {
         })
         .detach();
     }
+    /// Onboarding's prompt box: the Agent panel opens here and a thread in it
+    /// takes the request. While the steps are up this window works unseen
+    /// behind them, and they keep the front and the keys.
+    pub(crate) fn send_interface_request(
+        &mut self,
+        request: pm_builtins::InterfaceRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::first_run_request::note_editor(crate::first_run_request::Editor {
+            window: window.window_handle(),
+            controller: cx.entity().downgrade(),
+        });
+        if !crate::first_run_request::onboarding_up() {
+            window.activate();
+        }
+        self.open_agent_from_launcher(window, cx);
+        let Some(runtime) = self.builtins.runtime.clone() else {
+            return;
+        };
+        // The panel's backing opens with its window: wait for it off the
+        // main thread, then start the thread there too (it saves).
+        let started = cx.background_executor().spawn(async move {
+            Self::retry_agent_panel(|| runtime.send_interface_request(&request))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = started.await;
+            let _ = this.update(cx, |v, cx| {
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        v.message =
+                            "Connect your agent, then send the request in the Agent panel".into()
+                    }
+                    Err(error) => v.message = error,
+                }
+                v.drain_builtins(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// Onboarding's Edit Request: the agent stops where it is.
+    pub(crate) fn stop_interface_request(&mut self, number: u64, cx: &mut Context<Self>) {
+        let Some(runtime) = self.builtins.runtime.clone() else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = runtime.stop_interface_request(number) {
+                    eprintln!("The interface request could not be stopped: {error}");
+                }
+            })
+            .detach();
+    }
     /// A panel's button asks the Agent (`agent.ask`): the Agent panel shows
     /// and a new thread in it sends `prompt` (or holds it in the composer
     /// while the model can't run).
@@ -4453,6 +4528,9 @@ impl Controller {
                 continue;
             }
             let result = match request.operation.as_str() {
+                "screen.action" if pm_builtins::SCREENS.contains(&request.panel.as_str()) => {
+                    self.screen_action(&request.panel, &request.input, cx)
+                }
                 "chrome.statusBar.action" if request.panel == "status-bar" => {
                     match request.input["kind"].as_str() {
                         Some("workspace") => {
@@ -5999,7 +6077,7 @@ mod extension_edit_tests {
     use serde_json::{Value, json};
 
     #[test]
-    fn the_layers_and_tracks_switch_shows_only_where_an_interface_asks_for_it() {
+    fn the_layers_and_tracks_switch_shows_unless_an_interface_hides_it() {
         use pm_shell::control_plane::TimelineChromeOverride;
         let hidden = |show_mode_switch| {
             let look = TimelineChromeOverride { show_mode_switch, ..Default::default() };
@@ -6008,8 +6086,8 @@ mod extension_edit_tests {
                 .get("timeline:mode")
                 .is_some_and(|c| c.hidden == Some(true))
         };
-        assert!(hidden(None) && hidden(Some(false)) && !hidden(Some(true)));
-        assert_eq!(TimelineChromeOverride::default().to_camel_json()["showModeSwitch"], false);
+        assert!(!hidden(None) && hidden(Some(false)) && !hidden(Some(true)));
+        assert_eq!(TimelineChromeOverride::default().to_camel_json()["showModeSwitch"], true);
     }
 
     #[gpui::test]
@@ -6125,9 +6203,7 @@ impl Controller {
         if tl.show_graph_toggle == Some(false) {
             hide(&mut out, "timeline:graph-options");
         }
-        // Layers or Tracks is chosen in Timeline Options; an interface that
-        // wants the switch in the header too asks for it.
-        if tl.show_mode_switch != Some(true) {
+        if tl.show_mode_switch == Some(false) {
             hide(&mut out, "timeline:mode");
         }
         if tl.show_comp_tabs == Some(false) {
@@ -6273,13 +6349,13 @@ impl Controller {
         shell: &Entity<pm_shell::view::Editor>,
         cx: &mut Context<Self>,
     ) {
-        let (tokens, controls, timeline_chrome, interface_mods, hidden_panel_headers) =
+        let (tokens, controls, interface_mods, timeline_chrome, hidden_panel_headers) =
             shell.read_with(cx, |editor, _| {
                 (
                     editor.tokens.clone(),
                     editor.controls.clone(),
-                    editor.chrome.timeline.clone(),
                     editor.interface_mods_fact(),
+                    editor.displayed_timeline(),
                     editor.hidden_panel_headers(),
                 )
             });
@@ -7839,30 +7915,6 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
             *target = value as f32;
         }
     }
-    // Clip bars take their fill from the label swatch of their layer kind;
-    // `clipColors` recolours a kind's swatch in the timeline's own tokens.
-    if chrome["clipColorMode"] != "label" && let Some(map) = chrome["clipColors"].as_object() {
-        for (kind, colour) in map {
-            let Some(rgb) = colour
-                .as_str()
-                .and_then(pm_shell::control_plane::parse_hex_colour)
-            else {
-                continue;
-            };
-            let l = &mut t.colors.labels;
-            let swatch = match pm_panel_timeline::render::Label::for_kind(kind).name() {
-                "blue" => &mut l.blue,
-                "violet" => &mut l.violet,
-                "orange" => &mut l.orange,
-                "red" => &mut l.red,
-                "yellow" => &mut l.yellow,
-                "green" => &mut l.green,
-                "teal" => &mut l.teal,
-                _ => &mut l.gray,
-            };
-            *swatch = rgb;
-        }
-    }
     if let Some(size) = field("timecodeSize", 9., 48., false) {
         t.typography.timecode = size as f32;
         t.metrics.ruler = t.metrics.ruler.max((t.typography.timecode * t.typography.dense_leading).ceil());
@@ -7882,10 +7934,13 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
     }
     // Column headers share the ruler's band (the outline's 20-point strip):
     // the ruler grows by that so the rows stay level with their names. In the
-    // editor's look a height saved for the taller ruler before it holds the
-    // strip already.
+    // editor's look v1's written default (24) gives way to the native ruler,
+    // and a height saved for a taller one holds the strip already.
     let band = column_header_band(&chrome);
-    if t.compact_timeline_ruler() {
+    if t.aqua() && t.metrics.ruler == 24. {
+        t.metrics.ruler = own_ruler;
+    }
+    if t.aqua() && t.metrics.ruler > own_ruler {
         t.metrics.ruler = t.metrics.ruler.max(own_ruler + band);
     } else {
         t.metrics.ruler += band;

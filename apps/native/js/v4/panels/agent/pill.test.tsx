@@ -146,7 +146,7 @@ test("a stall becomes an in-flow notice whose buttons keep waiting or restart th
   root.dispose();
 });
 
-test("scrolled away, the one capsule is Latest, working or idle", async () => {
+test("scrolling away shows only the down chevron, working or idle", async () => {
   const { root, commits } = mount();
   const actions: Action[] = [];
   const p = running([live("tool", { status: "running" })], 6_000);
@@ -158,7 +158,11 @@ test("scrolled away, the one capsule is Latest, working or idle", async () => {
   expect(glass(root)).toEqual({ label: "", detail: "", tone: null, lead: null, stacked: false });
   expect(pill(root)?.props.label).toBe("Scroll to latest");
   const latest = byId(root, "agent-pill-latest");
-  expect((latest.props.metadata as any).glassItem).toEqual({ title: "Latest", symbol: "chevron.down" });
+  expect(latest.props.label).toBe("Scroll to latest");
+  expect(latest.props.title).toBe("Scroll to latest");
+  expect((latest.props.metadata as any).glassItem).toEqual({ symbol: "chevron.down" });
+  const children = root.inspect().nodes.filter((n) => latest.children.includes(n.id));
+  expect(children.map((n) => n.props.metadata?.symbol)).toEqual(["chevron.down"]);
   await root.drive(latest.id, "click");
   expect(actions).toEqual([{ type: "loadRows", direction: "latest" }]);
   p.snapshot.runId = null;

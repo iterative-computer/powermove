@@ -10,6 +10,38 @@ fn tokens() -> Tokens {
     Tokens::new(Scheme::Dark, Accessibility::default())
 }
 #[test]
+fn strips_use_the_outline_badge_hue_for_each_layer_kind() {
+    for scheme in [Scheme::Dark, Scheme::Light] {
+        let t = Tokens::editor(scheme, Accessibility::default());
+        for (kind, definition, label) in [
+            ("group", None, Label::Violet),
+            ("precomp", None, Label::Violet),
+            ("video", None, Label::Teal),
+            ("shape", None, Label::Orange),
+            ("extension", Some("powermove.3d.object"), Label::Orange),
+            ("extension", Some("powermove.3d.light"), Label::Gray),
+            ("extension", Some("powermove.3d.camera"), Label::Gray),
+            ("camera", None, Label::Gray),
+            ("null", None, Label::Gray),
+            ("adjustment", None, Label::Gray),
+            ("text", None, Label::Blue),
+            ("image", None, Label::Yellow),
+            ("audio", None, Label::Green),
+        ] {
+            let mut c = clip("layer");
+            c.label = Label::for_layer(kind, definition);
+            let frame = scene_with(&t, c).prepare(viewport(&t), &t).unwrap();
+            let strip = frame.ops.iter().find(|op| op.id == "clip:layer").unwrap();
+            let fill = label.color(&t);
+            assert_eq!(strip.color, fill, "{kind} {definition:?}");
+            let material = t.strip(fill, pm_design::StripState::Rest);
+            assert_eq!(strip.detail["top"], material.top);
+            assert_eq!(strip.detail["bottom"], material.bottom);
+        }
+    }
+}
+
+#[test]
 fn all_reviewed_paint_states_have_wire_snapshots_in_each_appearance() {
     let mut snapshots = vec![];
     for scheme in [Scheme::Light, Scheme::Dark] {
@@ -111,7 +143,7 @@ fn a_beat_grid_draws_beats_and_stronger_bar_lines_through_the_tracks() {
 }
 
 #[test]
-fn compact_ruler_keeps_work_area_edits_without_a_visible_rail() {
+fn the_ruler_keeps_work_area_edits_without_a_visible_rail() {
     let t = Tokens::editor(Scheme::Dark, Accessibility::default());
     let mut s = scene(&t);
     let mut v = viewport(&t);
@@ -127,12 +159,28 @@ fn compact_ruler_keeps_work_area_edits_without_a_visible_rail() {
         let label = f.ops.iter().find(|op| op.id == "time:0").unwrap();
         let tick = f.ops.iter().find(|op| op.id == "major:0").unwrap();
         assert!(label.bounds.y + label.bounds.height <= tick.bounds.y);
-        assert_eq!(tick.bounds.y + tick.bounds.height, f64::from(t.metrics.ruler));
+        assert!(tick.bounds.y + tick.bounds.height <= f64::from(t.metrics.ruler));
         if range != (0., s.duration) {
             let area = f.hit_op("work-area", v.layer_column + 4. * v.pps, 3., 0.).unwrap();
             assert_eq!(area.id, "work-area");
-            assert_eq!(area.opacity, 0.);
+            assert!(area.opacity < 0.1, "a wash, not a rail");
         }
+    }
+}
+
+#[test]
+fn every_ruler_height_an_interface_may_ask_for_shows_its_times_whole() {
+    for height in 16..=64 {
+        let mut t = Tokens::editor(Scheme::Dark, Accessibility::default());
+        t.metrics.ruler = height as f32;
+        let f = scene(&t).prepare(viewport(&t), &t).unwrap();
+        for label in f.ops.iter().filter(|op| op.id.starts_with("time:")) {
+            let dot = f.ops.iter().find(|op| op.id == label.id.replace("time", "major")).unwrap();
+            assert!(label.bounds.y >= 0., "{height}: {}", label.bounds.y);
+            assert!(label.bounds.y + label.bounds.height <= dot.bounds.y, "{height}");
+            assert!(dot.bounds.y + dot.bounds.height <= f64::from(height), "{height}");
+        }
+        assert!(f.ops.iter().any(|op| op.id.starts_with("time:")));
     }
 }
 
@@ -967,7 +1015,7 @@ fn text_stagger_bands_draw_the_first_and_last_unit_intervals() {
             }]
         }
     }
-    let document = pm_model::json::parse(r#"{"id":"p","compId":"c","w":640,"h":360,"fps":30,"dur":10,"layers":[{"id":"text","name":"Text","type":"text","from":1,"dur":4,"p":{},"d":{"text":"Hello"}}],"assets":{},"comps":{}}"#).unwrap();
+    let document = pm_model::json::parse(r#"{"id":"p","compId":"c","w":640,"h":360,"fps":30,"dur":10,"layers":[{"id":"text","name":"Text","type":"text","from":1,"dur":4,"collapsed":true,"p":{"position.x":{"v":0,"kf":[]},"position.y":{"v":0,"kf":[]},"opacity":{"v":100,"kf":[]}},"d":{"text":"Hello","animators":[{"id":"a","mode":"stagger","p":{"duration":{"v":1,"kf":[]}}}]}}],"assets":{},"comps":{}}"#).unwrap();
     let store = pm_kernel::DocumentStore::new_untitled(document);
     let mut model = TimelineModel::default();
     model.index = std::sync::Arc::new(TimelineIndex::from_snapshot(&store.snapshot()));
@@ -987,6 +1035,20 @@ fn text_stagger_bands_draw_the_first_and_last_unit_intervals() {
     assert!((points[3][0].as_f64().unwrap() - x(1.9)).abs() < 1e-9);
     assert_eq!(band.opacity, 0.8);
     assert!(band.clip.is_some());
+
+    model.toggle_disclosure("text").unwrap();
+    model.set_text_open("text", true).unwrap();
+    let mut scene = Scene::from_model(&model, &Presenter, &t, 0.).unwrap();
+    scene.selected_timing = Some(("text".into(), "a".into()));
+    let frame = scene.prepare(v, &t).unwrap();
+    let body = frame.ops.iter().find(|op| op.id.starts_with("timing:") && op.detail["band"].is_object()).unwrap();
+    let y = body.bounds.y + 9.;
+    let edge = |time| frame.hit_stagger(x(time), y).unwrap().1;
+    assert_eq!(edge(1.5), Some(Edge::In));
+    assert_eq!(edge(2.2), None);
+    assert_eq!(edge(2.9), Some(Edge::Out));
+    assert_eq!(frame.ops.iter().filter(|op| op.id.starts_with("timing-grip:")).count(), 2);
+    assert!(frame.ops.iter().any(|op| op.id.starts_with("timing-ring:")));
 }
 
 #[test]
@@ -1359,14 +1421,18 @@ fn editor_distinguishes_audio_and_respects_explicit_colors() {
     let v = viewport(&t);
     let frame = scene.prepare(v, &t).unwrap();
     let op = |id: &str| frame.ops.iter().find(|op| op.id == id).unwrap();
-    assert_eq!(op("clip:selected").detail["top"], 0x535251);
-    assert_eq!(op("clip:selected").detail["ringWidth"], 2.);
-    assert_eq!(op("clip:locked").detail["bottom"], 0x706f6e);
-    assert_eq!(op("clip:audio").detail["top"], 0x08a06b);
-    assert_eq!(op("clip-content:audio").detail["wave"], 0x6ae3b9);
-    assert_eq!(op("clip-content:selected").color, 0xffffff);
-    assert_eq!(op("clip-audio-name:audio").color, 0x021f16);
-    assert_ne!(op("time-band").color, op("gutter").color);
+    let selected = t.strip(t.colors.labels.teal, pm_design::StripState::Selected);
+    let rest = t.strip(t.colors.labels.teal, pm_design::StripState::Rest);
+    assert_eq!(op("clip:selected").detail["top"], selected.top);
+    assert_eq!(op("clip:selected").detail["ringWidth"], selected.ring_width);
+    assert_eq!(op("clip:locked").detail["bottom"], rest.bottom);
+    let audio = t.strip(t.colors.labels.green, pm_design::StripState::Rest);
+    assert_eq!(op("clip:audio").detail["top"], audio.top);
+    assert_eq!(op("clip-content:audio").detail["wave"], audio.wave.0);
+    assert_eq!(op("clip-content:selected").color, selected.foreground);
+    assert_eq!(op("clip-audio-name:audio").color, audio.foreground);
+    // The ruler stands on the panel: no band of its own behind the times.
+    assert!(!frame.ops.iter().any(|op| op.id == "time-band"));
 
     let styles = read_clip_styles(&json!({"locked":{"fill":"#123456","fillMode":"exact"}}));
     scene.set_clip_appearance(styles.into(), false);
@@ -1415,6 +1481,42 @@ fn clip_style_exact_fill_and_label_and_waveform_preserve_default_when_empty() {
     let wave = frame.ops.iter().find(|op| op.id == "clip-content:styled").unwrap();
     assert_eq!(wave.shape, "waveform");
     assert_eq!(wave.detail["wave"], s.material(0x123456, pm_design::StripState::Rest, &t).wave.0);
+}
+
+#[test]
+fn kind_colors_are_independent_even_when_the_default_hue_is_shared() {
+    use pm_panel_timeline::{Key, Layer, RowId, TimelineChrome, TimelineIndex, TimelineModel};
+    struct Presenter;
+    impl ModelPresenter for Presenter {
+        fn accessibility_label(&self, _: &RowId) -> String { "Layer".into() }
+        fn layer_label(&self, layer: &Layer) -> Label { Label::for_kind(&layer.kind) }
+        fn media(&self, _: &Layer) -> Media { Media::Ready }
+        fn interpolation(&self, _: &Key) -> Interpolation { Interpolation::Linear }
+    }
+    let document = pm_model::json::parse(r#"{"id":"p","compId":"c","w":640,"h":360,"fps":30,"dur":10,"layers":[
+        {"id":"s","type":"shape","from":1,"dur":4,"p":{},"d":{}},
+        {"id":"v","type":"video","from":1,"dur":4,"p":{},"d":{}},
+        {"id":"u","type":"solid","from":1,"dur":4,"p":{},"d":{}}
+    ],"assets":{},"comps":{}}"#).unwrap();
+    let store = pm_kernel::DocumentStore::new_untitled(document);
+    let mut model = TimelineModel::default();
+    model.index = std::sync::Arc::new(TimelineIndex::from_snapshot(&store.snapshot()));
+    let workspace = pm_model::json::parse(r##"{"chrome":{"timeline":{
+        "clipColors":{"shape":"#ff0000","video":"#0000ff"}
+    }}}"##).unwrap();
+    model.chrome = TimelineChrome::from_workspace(&workspace);
+    model.rebuild_rows();
+    let t = tokens();
+    for by_label in [false, true] {
+        model.chrome.label_color_mode = by_label;
+        let scene = Scene::from_model(&model, &Presenter, &t, 0.).unwrap();
+        let frame = scene.prepare(viewport(&t), &t).unwrap();
+        let fill = |id: &str| frame.ops.iter().find(|op| op.id == id).unwrap().color;
+        let labels = t.colors.labels;
+        assert_eq!(fill("clip:s"), if by_label { labels.orange } else { 0xff0000 });
+        assert_eq!(fill("clip:v"), if by_label { labels.teal } else { 0x0000ff });
+        assert_eq!(fill("clip:u"), labels.orange);
+    }
 }
 
 #[test]

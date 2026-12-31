@@ -82,6 +82,7 @@ import { mount as settings } from "../panels/settings/mount";
 import { mount as exportPanel } from "../panels/export/mount";
 import { mount as color } from "../panels/color/mount";
 import { mount as panelHeader } from "../panels/panel-header/mount";
+import { mount as screen } from "../panels/screen/mount";
 import { mount as statusBar } from "../panels/status-bar/mount";
 import { mount as toolbar } from "../panels/toolbar/mount";
 import { mount as easing } from "../panels/easing/mount";
@@ -134,6 +135,10 @@ const apiInfo: ApiInfo = {
 
 /** Each built-in panel (`panels.json`) to the module that mounts it. */
 const MOUNTS: Record<string, Mount> = {
+  home: screen,
+  recents: screen,
+  trash: screen,
+  store: screen,
   toolbar,
   "layer-effects": layerEffects,
   fxbrowser,

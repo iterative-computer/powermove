@@ -423,6 +423,93 @@ fn gradient_stop_add_move_delete_and_radial_change_real_pixels() {
     assert!((c[at + 1] - 0.7083333).abs() < 0.002);
     assert!(d[at + 2] > b[at + 2] + 0.4);
 }
+/// Revision 4 on the GPU: every blend is `ramp::sample`'s arithmetic, every
+/// shape lays the ramp out as named, and offset and repeat move it along.
+#[test]
+fn current_ramp_blends_shapes_and_repeats_as_its_arithmetic_says() {
+    use pm_fx_defs::{handles::validate_stops, ramp};
+    let raw = json!([{"position":0,"color":[0,0,1,1]},{"position":0.6,"color":[1,1,0,1]},{"position":1,"color":[1,0,0,0.5]}]);
+    let stops = validate_stops(&raw).unwrap();
+    let mut renderer = Renderer::headless().unwrap();
+    let mut render = |set: Value| {
+        let source = doc("gradient", Some(4));
+        let mut value: Value = serde_json::from_str(&pm_model::json::to_canonical_string(
+            &source.to_value().unwrap(),
+        ))
+        .unwrap();
+        let mut p = json!({"startX":ch(json!(0)),"startY":ch(json!(0)),"endX":ch(json!(16)),"endY":ch(json!(0)),"stops":ch(raw.clone())});
+        for (key, v) in set.as_object().unwrap() {
+            p[key] = ch(v.clone());
+        }
+        value["layers"][0]["fx"][0]["p"] = p;
+        let doc = pm_model::Document::new(
+            Some(pm_model::json::parse(&value.to_string()).unwrap()),
+            1,
+        );
+        renderer.set_main_effects_for_document(&doc).unwrap();
+        draw(&mut renderer, &doc)
+    };
+    let check = |pixels: &[f32], x: usize, y: usize, t: f64, blend: ramp::Blend, what: &str| {
+        let [r, g, b, a] = ramp::sample(&stops, t, blend);
+        // Over the composition's black.
+        let want = [r * a, g * a, b * a, 1.];
+        let got = &pixels[(y * 16 + x) * 4..][..4];
+        for (got, want) in got.iter().zip(want) {
+            assert!((f64::from(*got) - want).abs() < 0.004, "{what} at {x},{y}: {got} not {want}");
+        }
+    };
+    let at = |x: usize| (x as f64 + 0.5) / 16.;
+    for (v, blend) in [
+        (0, ramp::Blend::Perceptual),
+        (1, ramp::Blend::Rgb),
+        (2, ramp::Blend::Smooth),
+        (3, ramp::Blend::Steps),
+    ] {
+        let pixels = render(json!({"blend": v}));
+        for x in 0..16 {
+            // Steps softens the pixel its edge falls on.
+            if v == 3 && [0.3f64, 0.8].iter().any(|e| (at(x) - e).abs() < 1. / 16.) {
+                continue;
+            }
+            check(&pixels, x, 8, at(x), blend, &format!("blend {v}"));
+        }
+    }
+    let rgb = ramp::Blend::Rgb;
+    let middle = json!({"blend":1,"startX":8,"startY":8,"endX":16,"endY":8});
+    let shape = |n: u32| {
+        let mut set = middle.clone();
+        set["rampShape"] = json!(n);
+        set
+    };
+    let (x, y) = (12, 10);
+    let (dx, dy) = (4.5 / 8., 2.5 / 8.);
+    for (n, t) in [
+        (0, dx),
+        (1, f64::hypot(dx, dy)),
+        (2, dy.atan2(dx) / std::f64::consts::TAU),
+        (3, dx),
+        (4, dx + dy),
+    ] {
+        check(&render(shape(n)), x, y, t, rgb, &format!("shape {n}"));
+    }
+    // Reflected is the same on both sides, the angle runs on past half.
+    check(&render(shape(3)), 3, 8, 4.5 / 8., rgb, "reflected");
+    let t = 0.5 + (0.5f64 / 4.5).atan() / -std::f64::consts::TAU;
+    check(&render(shape(2)), 3, 8, t, rgb, "angle");
+    // The chip is #4080C0.
+    let luma = (0.2126 * 64. + 0.7152 * 128. + 0.0722 * 192.) / 255.;
+    check(&render(shape(5)), 3, 3, luma, rgb, "brightness");
+    for (offset, repeat, x, t) in [
+        (25, 0, 10, at(10) - 0.25),
+        (25, 0, 1, 0.),
+        (25, 1, 1, at(1) + 0.75),
+        (-25, 2, 14, 2. - (at(14) + 0.25)),
+        (100, 1, 5, at(5)),
+    ] {
+        let pixels = render(json!({"blend":1,"offset":offset,"repeat":repeat}));
+        check(&pixels, x, 8, t, rgb, &format!("offset {offset} repeat {repeat}"));
+    }
+}
 #[test]
 fn agent_declared_stop_shader_receives_its_default_collection_on_gpu() {
     use pm_protocol::definitions::*;

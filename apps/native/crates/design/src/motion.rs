@@ -65,6 +65,11 @@ pub enum Preset {
     /// The wash the pointer just left for a neighbour: gone in about 80 ms
     /// (k 2500, c 100), so two washes never read as one smear.
     HoverSwitch,
+    /// A tab's pill and close button arriving under the pointer: there in
+    /// about 50 ms (k 6400, c 160), as the button is there to be clicked.
+    TabIn,
+    /// They leave as the pointer does, in about 70 ms (k 3000, c 110).
+    TabOut,
     /// An icon or check confirming an action: one overshoot (k 600, c 15).
     Pop,
     /// A surface (popover, menu, palette, sheet content) entering:
@@ -83,6 +88,8 @@ impl Preset {
             Self::HoverIn => Spring::new(1100., 66.),
             Self::HoverOut => Spring::new(300., 35.),
             Self::HoverSwitch => Spring::new(2500., 100.),
+            Self::TabIn => Spring::new(6400., 160.),
+            Self::TabOut => Spring::new(3000., 110.),
             Self::Pop => Spring::new(600., 15.),
             Self::Enter => Spring::perceptual(motion.enter, motion.bounce),
             Self::Exit => Spring::settling(motion.exit),

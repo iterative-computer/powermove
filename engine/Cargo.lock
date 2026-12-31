@@ -2034,6 +2034,7 @@ dependencies = [
  "flate2",
  "libm",
  "pm-expr",
+ "pm-fx-defs",
  "pm-geom3d",
  "pm-model",
  "pm-perf",

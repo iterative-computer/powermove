@@ -459,11 +459,13 @@
   const control = (op, args = {}) => JSON.parse(raw("script.control", JSON.stringify({ op, args })));
   // Built-ins that ship their source as an extension (fork_builtin_extension).
   // Settings ships source too but is reserved for Powermove.
-  const UI_FORKS = ["timeline", "inspector", "layer-effects", "viewer", "assets", "fxbrowser", "color", "easing", "outliner", "agent", "export", "toolbar", "status-bar"];
+  const UI_SCREENS = ["home", "recents", "trash", "store"];
+  const UI_FORKS = [...UI_SCREENS, "panel-header", "timeline", "inspector", "layer-effects", "viewer", "assets", "fxbrowser", "color", "easing", "outliner", "agent", "export", "toolbar", "status-bar"];
   // Native panels with no shipped extension source (pm_shell::layout::PANELS less the forkable ones).
   const UI_NATIVE = ["gradient-controls", "takes", "shader", "perf", "notes", "scopes", "mixer", "captions", "transcript", "workspaces"];
   // The v4 extension API (api/v4/builtin.ts) that reaches each surface without forking it.
   const UI_EXTEND = {
+    ...Object.fromEntries(UI_SCREENS.map(id => [id, `pm.controls.mount on screen.${id}, screen.${id}.sidebar or screen.${id}.content. Fork ${id} to write a complete ScreenView with live state and actions. Recents and Trash override Home.`])),
     timeline: "timeline.chrome({ rowHeight, clipRadius, gutterWidth, rulerHeight, keyframeSize }), timeline.paint(clips => shapes) for clip colour and marks, slots timeline.toolbar|header|top|bottom|footer, menus timeline:context",
     viewer: "overlays.viewer, tools.register (viewer tools and gizmos), slots viewer.hud|top|bottom|controls.left|controls.right, menus viewer:context",
     inspector: "slots inspector.header|top|bottom, menus inspector:context",
@@ -494,6 +496,7 @@
           : c === "shortcuts" ? "keymap"
             : null;
   const UI_CHROME = [
+    ...UI_SCREENS.map(id => [id, "screen", id[0].toUpperCase() + id.slice(1), { read: true, act: false, place: false, fork: true, extend: true }, [UI_EXTEND[id]]]),
     ["workspace", "workspace", "Workspace (dock layout)", { read: true, act: false, place: true, fork: false, extend: true }, ["The layout is data, not code: write it whole with pm.ui.place(\"workspace\", layout)."]],
     ["keymap", "keymap", "Keyboard Shortcuts", { read: true, act: true, place: false, fork: false, extend: true }, ["Keys are data: pm.ui.bind(keys, command). Not a panel to place."]],
     ["commands", "commands", "Commands (menu bar, palette, keys)", { read: true, act: true, place: false, fork: false, extend: true }, ["Commands on the person's view and transport answer ran:false (pm.ui.present on an explicit ask). Add new ones with commands.register in an extension."]],
@@ -502,7 +505,7 @@
     ["statusBar", "statusBar", "Status bar", { read: true, act: false, place: false, fork: true, extend: true }, ["Fork status-bar to edit its source, or use statusBar.contribute / statusBar.modify in an extension."]],
     ["themes", "themes", "Themes and looks", { read: true, act: false, place: false, fork: false, extend: true }, ["A look is an extension: themes.register + themes.activate (reversible on disable); timeline.chrome for timeline geometry."]],
     ["settings", "settings", "Settings", { read: true, act: true, place: false, fork: false, extend: false }, ["Reserved for Powermove: read it as data; the keymap is its writable part (pm.ui.bind). Other settings are the person's to change."]],
-    ["extensions", "extensions", "Extensions", { read: true, act: true, place: false, fork: true, extend: true }, ["Not a panel itself: place the panels an extension adds by their ids; the Store panel places like any other."]],
+    ["extensions", "extensions", "Extensions", { read: true, act: true, place: false, fork: true, extend: true }, ["Place extension panels by their ids. Customize the Store screen through the store fork or screen.store mounts."]],
   ];
   const uiCommands = (call) => (call("list_commands", {}).commands ?? []);
   // Writes or edits staged files. Everything that can be done is; what cannot
@@ -754,7 +757,7 @@
         layer: t.layer ? { ...t.layer, name: t.layer.name ?? "" } : null,
         createdAt: when(t.createdAt), updatedAt: when(t.updatedAt), resolvedBy: t.resolvedBy ?? null,
         drawing: t.drawing === true,
-        files: (t.files ?? []).map((f) => ({ name: f.name ?? "", type: f.type ?? "", path: f.path ?? "", note: f.note ?? null })),
+        files: (t.files ?? []).map((f) => ({ name: f.name ?? "", type: f.type ?? "", path: f.path ?? "", note: f.note ?? null, ...(f.messageId ? { messageId: f.messageId } : {}) })),
         messages: (t.messages ?? []).map((m) => ({ id: m.id, author: m.author === "agent" ? "agent" : "user", name: m.name ?? "", text: m.text ?? "", at: when(m.at) })),
       }));
     };
@@ -10689,6 +10692,10 @@
         name: {
           set: async (name) => control("chrome.name.set", { name }),
         },
+        tweaks: {
+          list: async () => control("interfaceMod.tweaks.list", {}),
+          mount: async (name, target, spec) => control("interfaceMod.tweaks.mount", { name, target, spec }),
+        },
         interfaces: {
           list: async () => control("interfaceMod.list", {}),
           use: async (name, options) => control("interfaceMod.use", { ...options, name: name ?? null }),
@@ -10775,7 +10782,7 @@
           const chrome = UI_CHROME.map(([id, kind, title, can, notes]) => ({
             id, kind, title, state: "live", dock: null,
             commands: id === "commands" || id === "menus" ? [] : of(id),
-            can: { ...can }, fork: id === "toolbar" ? "toolbar" : id === "statusBar" ? "status-bar" : null, extend: UI_EXTEND[id], notes: [...notes],
+            can: { ...can }, fork: kind === "screen" || id === "toolbar" ? id : id === "statusBar" ? "status-bar" : null, extend: UI_EXTEND[id], notes: [...notes],
           }));
           return [...panels, ...chrome];
         };
@@ -10866,6 +10873,13 @@
               const look = await call("get_panel_state", { panelId: "themes" });
               return { surface: id, extend: UI_EXTEND[id], themeMode: settings.themeMode ?? null, ...look,
                 note: "Themes live in the extensions that register them: edit their source in the staging folder and publish_extensions; Undo Extension Change reverts." };
+            }
+            case "home":
+            case "recents":
+            case "trash":
+            case "store": {
+              const screen = control("ui.tree", {}).regions.screens.find(s => s.id === id);
+              return { ...screen, surface: id, extend: UI_EXTEND[id] };
             }
             case "toolbar":
             case "statusBar": {

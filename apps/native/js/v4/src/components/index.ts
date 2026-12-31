@@ -199,7 +199,8 @@ export function PropertyFields({
       },
       fields.map((field, i) =>
         h(Cell, {
-          key: i,
+          // A field with a key keeps its editor when one before it comes or goes.
+          key: (isValidElement(field) ? field.key : null) ?? i,
           plain: isValidElement(field) && field.type === Slider,
           style: { flexBasis: token("metrics.hit"), flexGrow: 1 },
         }, field),
@@ -218,6 +219,32 @@ export function Cell({ plain, ...props }: SurfaceProps & { plain?: boolean }) {
     ...(plain ? { metadata: { ...props.metadata, plain } } : {}),
     style: { flexGrow: 1, ...props.style },
   });
+}
+/** The glyph of a kind of layer, wherever a layer is named. */
+export function kindSymbol(kind: string): string | null {
+  return (
+    (
+      {
+        text: "textformat",
+        shape: "square.on.circle",
+        video: "film",
+        image: "photo",
+        audio: "speaker.wave.2",
+        adjustment: "slider.horizontal.3",
+        null: "xmark.square",
+        camera: "camera",
+        group: "square.stack",
+        precomp: "rectangle.stack",
+        captions: "captions.bubble",
+        solid: "square.fill",
+        shader: "wand.and.rays",
+        extension: "wand.and.rays",
+        model3d: "cube",
+        light3d: "lightbulb",
+        camera3d: "camera",
+      } as Record<string, string>
+    )[kind] ?? null
+  );
 }
 /** What stands in a value's leading square: an axis letter or a glyph. */
 export type Mark = { text: string } | { symbol: string };
@@ -798,6 +825,7 @@ export function DisclosureGroup(
     onChange: (open: boolean) => void;
     /** Keep the chevron visible while expanded. */
     alwaysShowChevron?: boolean;
+    onHeadingPointerDown?: (event: SurfaceEvent) => void;
     /** The heading's own ink. */
     headingStyle?: Style;
     /** Parted from what is above by a hairline across the panel, not a gap. */
@@ -819,6 +847,7 @@ export function DisclosureGroup(
     accessory,
     leading,
     alwaysShowChevron,
+    onHeadingPointerDown,
     headingStyle,
     ruled,
     inert,
@@ -831,7 +860,7 @@ export function DisclosureGroup(
   const title = {
     color: token("colors.text"),
     fontSize: token("typography.label"),
-    fontWeight: token("typography.semibold_weight"),
+    fontWeight: token(`typography.${ruled ? "medium" : "semibold"}_weight`),
   };
   const button = inert
     ? h(
@@ -854,6 +883,7 @@ export function DisclosureGroup(
           disabled: props.disabled,
           "aria-expanded": open,
           "aria-controls": id,
+          ...(onHeadingPointerDown ? { onPointerDown: onHeadingPointerDown } : {}),
           ...(alwaysShowChevron || ruled
             ? {
                 metadata: kitMetadata(
@@ -1375,6 +1405,39 @@ export function GradientBar(props: GradientBarProps) {
         ...(min !== undefined ? { min } : {}),
         ...(max !== undefined ? { max } : {}),
       }),
+    },
+    { flexGrow: 1, minWidth: token("metrics.hit") },
+  );
+}
+/** A colour stop: its place along the ramp (0 to 1), and red, green, blue
+ * and opacity (0 to 1 each). */
+export type RampStop = {
+  position: number;
+  color: [number, number, number, number];
+};
+export interface RampEditorProps extends SurfaceProps {
+  label: string;
+  /** The binding that holds every stop. Each stop's own colour is
+   * `<binding>#stop:<index>:color`. */
+  binding: string;
+  value: RampStop[];
+  /** 0 perceptual, 1 RGB, 2 smooth, 3 steps. */
+  blend?: number;
+  /** The picked stop. A press sends the stop it lands on as `input`. */
+  picked: number;
+}
+/** A colour ramp (drawn by the host): the ramp as it renders, its stops
+ * under it. A press places a stop, a drag moves one (Shift snaps, Option is
+ * fine), a drag away takes it off, a double-click opens its colour. */
+export function RampEditor(props: RampEditorProps) {
+  const { blend = 0, picked, ...rest } = props;
+  return kit(
+    "ramp-editor",
+    "div",
+    {
+      ...rest,
+      control: "ramp-editor",
+      metadata: kitMetadata(props, { blend, picked }),
     },
     { flexGrow: 1, minWidth: token("metrics.hit") },
   );

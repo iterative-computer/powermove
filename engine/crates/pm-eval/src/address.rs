@@ -21,6 +21,7 @@
 //! | `ta.<animatorId>.<param>` | text animators |
 //! | `ts.<rangeId>.<param>` | text style ranges |
 //! | `m.<param>` | 3D material (object layers) |
+//! | `code.<param>` | Published controls on a 3D object generated from code |
 //! | `shader.<param>`, `slots.<slotId>.<param>`, `slots.<slotId>.shader.<param>` | 3D shader and material slots |
 //! | `light.<param>`, `camera.<param>`, `environment.<param>`, `model.<param>` | 3D light, camera, environment, generated model |
 //! | `o.<objectId>.<param>`, `o.<objectId>.m.<param>`, `light.<lightId>.<param>` | legacy `scene3d` layers |
@@ -788,7 +789,7 @@ pub fn scene_properties(layer: &Node) -> JsResult<Vec<PropEntry<'_>>> {
     Ok(out)
 }
 
-/// `/^(?:m\.[^.]+$|(?:o|light|camera|environment|shader|slots|model)\.)/`.
+/// Keys resolved through `scene_properties`. A second dot in `m.` denotes a mask.
 pub fn is_scene_key(key: &[u8]) -> bool {
     if let Some(rest) = key.strip_prefix(b"m.")
         && !rest.is_empty()
@@ -809,6 +810,7 @@ pub fn is_scene_key(key: &[u8]) -> bool {
         b"terrain.",
         b"scatter.",
         b"materialOptions.",
+        b"code.",
         b"geo.",
         b"ms.",
         b"mi.",

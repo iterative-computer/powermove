@@ -605,3 +605,53 @@ fn position_scrubs_move_selected_layers_together_from_either_panel() {
         assert_eq!(positions(), [41., 127., 213., 347., 250., 300.]);
     }
 }
+
+#[test]
+fn expanding_a_group_with_3d_code_controls_publishes_its_whole_outline() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let project = pm_model::json::parse(r##"{
+        "id":"synthetic","name":"Controls","w":640,"h":360,"fps":30,"dur":5,"assets":{},"comps":{},
+        "layers":[
+            {"id":"g","type":"group","name":"Group","from":0,"dur":5,"on":true,"collapsed":true,
+             "p":{"opacity":{"v":100,"kf":[]}},"d":{},"fx":[],
+             "smartControls":[{"layer":"a","path":"code.tint","label":"Tint"},
+                              {"layer":"a","path":"code.width","label":"Width"}]},
+            {"id":"a","group":"g","type":"extension","name":"Outline","from":0,"dur":5,"on":true,
+             "p":{},"fx":[],"d":{"definition":"powermove.3d.object","data":{"object":{"source":{"code":"tint=#ff8800\nwidth=4\nbox(width,1,1,{color:tint})"},"code":{"p":{
+                 "tint":{"v":"#ff8800","kf":[]},"width":{"v":4,"kf":[]}
+             }}}}}},
+            {"id":"b","type":"shape","name":"Below","from":0,"dur":5,"on":true,"p":{},"d":{},"fx":[]}
+        ]
+    }"##).unwrap();
+    let kernel = actor.handle();
+    kernel.open("synthetic", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    select_layer(&kernel, "g");
+    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    finish(panels.mount("timeline").unwrap());
+    panels.take_publications();
+
+    let mut canvas = pm_panel_timeline::TimelineModel::default();
+    canvas.sync(&kernel.published("synthetic").unwrap());
+    for open in [true, false, true] {
+        canvas.toggle_disclosure("g").unwrap();
+        let ids = canvas.rows().iter()
+            .map(|r| pm_panel_timeline::v4::row_id(&r.id))
+            .collect::<Vec<_>>();
+        assert_eq!(ids.iter().any(|id| id.contains("code.tint")), open);
+        assert!(panels.update_timeline_outline(std::sync::Arc::new(canvas.clone()), true));
+        let panel = publication(&panels, |p| {
+            p.panel == "timeline" && has(p, "id", r#"timeline:row:["layer","a"]"#) == open
+        });
+        let nodes = panel.surface.nodes();
+        for id in &ids {
+            assert!(nodes.values().any(|node| node.props.get("metadata")
+                .and_then(|m| m.get("nativeRow")).and_then(Value::as_str) == Some(id)), "{id}");
+        }
+        if open {
+            assert!(has(&panel, "label", "Tint, #ff8800"));
+            assert!(has(&panel, "label", "Width, 4"));
+        }
+    }
+    panels.close();
+    actor.shutdown();
+}

@@ -3081,6 +3081,7 @@ mod effect_registry;
 mod expressions;
 mod text_animators;
 mod live_panels;
+mod property_settings;
 mod vector_panels;
 mod trim_paths;
 
@@ -10246,6 +10247,7 @@ const REFUSED_PLATFORM: &[&str] = &[
     "partMenu",
     "partPick",
     "media.settings",
+    "screen.action",
     "storage.settings",
     "project.notes",
     "timeline.effect",
@@ -10375,6 +10377,8 @@ const REFUSED_ENGINE: &[&str] = &[
     "presets.action",
     "presets.list",
     "project.layout",
+    "screen.actionError",
+    "screen.state",
     "settings.snapshot",
     "timeline.easing.library",
     "timeline.frame",

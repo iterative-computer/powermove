@@ -75,6 +75,17 @@ pub trait Backend: Send {
     /// `moving` ones of another size: get what they need ready, without
     /// waiting for it. Whether it is.
     fn expect_motion(&mut self, _width: u32, _height: u32, _moving: bool) -> bool { true }
+    /// Playback will soon reach `requests`, in this order: the first frames of
+    /// shots that bring models of their own. Load them on another thread,
+    /// reading from `source`, and get the first that takes long ready as a
+    /// whole, to go on with it when its frame comes.
+    fn expect_shots(&mut self, _source: &dyn std::any::Any, _requests: &[SceneRequest], _tier: Tier) {}
+    /// Whether [`Self::expect_shots`] has anything to do for these now.
+    fn needs_shots(&mut self, _requests: &[SceneRequest]) -> bool { false }
+    /// Let go of the shots that are ready but not on screen.
+    fn release_shots(&mut self) {}
+    /// Whether [`Self::release_shots`] has anything to let go of.
+    fn holds_shots(&self) -> bool { false }
     /// Nothing is drawn for now: let go of what only the next traced frame
     /// needs, and keep what would make it late.
     fn release_at_rest(&mut self) {}
@@ -177,6 +188,24 @@ impl Pass {
     }
     pub fn expect_motion(&mut self, width: u32, height: u32, moving: bool) -> bool {
         self.backend.as_mut().is_none_or(|b| b.expect_motion(width, height, moving))
+    }
+    pub fn needs_shots(&mut self, requests: &[SceneRequest]) -> bool {
+        // Without a backend nothing in 3D was drawn yet.
+        self.backend.as_mut().map_or(!requests.is_empty(), |b| b.needs_shots(requests))
+    }
+    pub fn expect_shots(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, source: &dyn Source, requests: &[SceneRequest], tier: Tier) -> Result<(), String> {
+        if let Some(first) = requests.first() {
+            self.backend(device, queue, first)?.expect_shots(source, requests, tier);
+        }
+        Ok(())
+    }
+    pub fn release_shots(&mut self) {
+        if let Some(backend) = &mut self.backend {
+            backend.release_shots();
+        }
+    }
+    pub fn holds_shots(&self) -> bool {
+        self.backend.as_ref().is_some_and(|b| b.holds_shots())
     }
     pub fn release_at_rest(&mut self) {
         if let Some(backend) = &mut self.backend {

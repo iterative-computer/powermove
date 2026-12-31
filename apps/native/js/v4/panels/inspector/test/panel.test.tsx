@@ -35,6 +35,7 @@ const ALIGN = [
   "Left",
   "Horizontal Centres",
   "Right",
+  "Vertical Centres",
   "Top",
   "Vertical Centres",
   "Bottom",
@@ -44,12 +45,15 @@ const align = (to: string, state = "") =>
     (edge) =>
       `Button "Align ${edge}"${state} (Align ${edge}\nAnchor points · To ${to})`,
   );
-const aligns = (to: string) => [
-  'Group "Align Across"',
-  ...align(to).slice(0, 3),
-  'Button "Reset Transform"',
+const alignDown = (to: string) => [
   'Group "Align Down"',
-  ...align(to).slice(3),
+  ...align(to).slice(4),
+];
+const aligns = (to: string) => [
+  'Group "Align"',
+  ...align(to).slice(0, 4),
+  'Button "Reset Transform"',
+  ...alignDown(to),
 ];
 const distribute = (state = "") =>
   ["Horizontally", "Vertically"].map(
@@ -61,10 +65,9 @@ const changed = (lines: string[]) => lines.map((line) => `~ ${line}`);
 test("one text layer: who it is, how to align it, then its values", () => {
   expect(usual.lines).toEqual([
     'Group "Properties"',
-    'Heading "Headline, text layer"',
-    "(Text)",
-    '"Headline"',
     'Button "Add Effect"',
+    'Heading "Headline, text layer"',
+    '"Headline"',
     'DisclosureTriangle "Position" open',
     ...aligns("composition"),
     'DisclosureTriangle "Appearance" open',
@@ -101,9 +104,46 @@ test("text properties put Character and Text Animators above secondary transform
       { id: "layer", title: "Layer", collapsed: false, rows: [numberRow("layer.blend", "Blend")] },
     );
   });
-  const order = ["Transform", "Opacity", "Character", "Add Text Animator", "Appearance", "Align Top"];
+  // Opacity twice: its slider, then its number, on one binding.
+  const order = ["Transform", "Opacity", "Opacity", "Character", "Add Text Animator", "Appearance", "Align Top"];
   expect(panel.tabStops.filter(name => order.includes(name))).toEqual(order);
+  expect(panel.props("slide:opacity")).toMatchObject({ min: 0, max: 100, value: 100 });
+  expect(panel.props("slide:opacity")!.binding).toBe(panel.props("value:opacity:0")!.binding);
   expect(panel.tabStops).not.toContain("Font");
+});
+
+test("an edit that settles a mixed opacity keeps the number being typed in", async () => {
+  const value = snapshot();
+  value.sections[0].rows.unshift(numberRow("scale", "Scale"));
+  const opacity = value.sections[0].rows[1];
+  if (opacity.control.kind !== "number") throw new Error("Opacity is a number");
+  const axis = opacity.control.axes[0];
+  const f = fixture(value),
+    p = new Probe();
+  const mixed = async (on: boolean) => {
+    axis.mixed = on;
+    f.publish();
+    await f.session.settled();
+    await p.flush();
+  };
+  const slides = () =>
+    Object.values(p.result.nodes).some((n) => n.props.id === "slide:opacity");
+  axis.mixed = true;
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    const id = p.node("value:opacity:0").id;
+    expect(slides()).toBe(false);
+    await mixed(false);
+    expect(slides()).toBe(true);
+    expect(p.node("value:opacity:0").id).toBe(id);
+    await mixed(true);
+    expect(slides()).toBe(false);
+    expect(p.node("value:opacity:0").id).toBe(id);
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
 });
 
 test("without a project it says what to do", async () => {
@@ -170,8 +210,8 @@ test("several layers say how many, align to each other and can be spread out", a
     const many = await show(several(count));
     expect(changes(usual, many)).toEqual([
       '- Heading "Headline, text layer"',
-      `+ Heading "${count} layers selected"`,
       '- "Headline"',
+      `+ Heading "${count} layers selected"`,
       `+ "${count} Layers" (Headline)`,
       ...changed(align("selection")),
       '+ Group "Distribute"',
@@ -187,11 +227,11 @@ test("a locked layer shows its values and changes nothing", async () => {
     if (value.target.kind === "layers") value.target.first.locked = true;
   });
   expect(changes(usual, locked)).toEqual([
-    "+ (Locked layers can’t be edited.)",
     '~ Button "Add Effect" disabled',
-    ...changed(align("composition", " disabled").slice(0, 3)),
+    "+ (Locked layers can’t be edited.)",
+    ...changed(align("composition", " disabled").slice(0, 4)),
     '~ Button "Reset Transform" disabled',
-    ...changed(align("composition", " disabled").slice(3)),
+    ...changed(align("composition", " disabled").slice(4)),
     '+ Group "Opacity" (Locked layers can’t be edited.)',
     '~ NumberInput "Opacity" = "100 percent" disabled',
     '~ Button "Keyframe, Opacity" = "not animated" disabled',
@@ -212,7 +252,6 @@ test("an audio layer has nothing to align and takes no effects", async () => {
   expect(audio.lines).toEqual([
     'Group "Properties"',
     'Heading "Headline, audio layer"',
-    "(Audio)",
     '"Headline"',
     'DisclosureTriangle "Appearance" open',
     'NumberInput "Opacity" = "100 percent"',
@@ -259,7 +298,7 @@ test.each<[string, (value: InspectorSnapshot, row: Row) => void, string[]]>([
     (value) => (value.sections[0].collapsed = true),
     [
       '~ DisclosureTriangle "Position" closed',
-      ...aligns("composition").slice(5).map((line) => `- ${line.split(" (")[0]}`),
+      ...alignDown("composition").map((line) => `- ${line.split(" (")[0]}`),
     ],
   ],
   ["playback leaves the fields as they are", (v) => (v.playing = true), []],
@@ -460,8 +499,8 @@ test("selection identity, axes, order, unit actions and checkbox AX semantics", 
       "value:position:X",
       "value:position:Y",
       "key:scale",
-      "value:scale:0",
       "link:scale",
+      "value:scale:0",
       "align:top",
       "flip:horizontal",
       "flip:vertical",
@@ -819,6 +858,17 @@ test("header/menu anchors, alignment roving focus and exact effect destination",
     ).toBeDefined();
     expect(p.node("align:hcenter").props.tabIndex).toBe(0);
     await p.drive("align:hcenter", "keydown", { key: "Enter" });
+    await p.drive("align:hcenter", "keydown", { key: "ArrowRight" });
+    await p.drive("align:right", "keydown", { key: "ArrowRight" });
+    expect(p.node("align:vcenter:header").props).toMatchObject({
+      tabIndex: 0,
+      metadata: { symbol: "align.vertical.center" },
+    });
+    expect(Object.values(p.result.nodes).some(
+      (node) => node.props.focusRequest === "align:vcenter:header",
+    )).toBe(true);
+    expect(p.node("align:vcenter").props.tabIndex).toBe(-1);
+    await p.drive("align:vcenter:header", "click");
     await p.drive("inspector:content", "drop", {
       drag: {
         types: ["application/x-powermove-effect"],
@@ -836,6 +886,7 @@ test("header/menu anchors, alignment roving focus and exact effect destination",
     ]);
     expect(f.model.intents).toEqual([
       { type: "align", alignment: "hcenter" },
+      { type: "align", alignment: "vcenter" },
       { type: "drop-effect", target: "a", effect: { type: "blur" } },
     ]);
   } finally {

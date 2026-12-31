@@ -138,28 +138,22 @@ pub enum Label {
     Gray,
 }
 impl Label {
-    /// A clip's material by layer kind, not by the layer's own swatch, so every
-    /// text clip is the same slate and every audio clip the same green (v1's
-    /// type-keyed clip palette). The outline's kind badge shares it.
+    /// A layer's hue says what it is made of; its badge and strip share it.
     pub fn for_kind(kind: &str) -> Self {
         match kind {
-            "text" => Self::Blue,
-            "shape" => Self::Red,
+            "text" | "captions" => Self::Blue,
             "video" | "sequence" => Self::Teal,
-            "image" | "captions" => Self::Yellow,
+            "image" => Self::Yellow,
             "audio" => Self::Green,
-            "solid" | "adjustment" | "effect" | "shader" | "extension" => Self::Violet,
+            // What holds other layers, and what is made here rather than filmed.
+            "precomp" | "group" => Self::Violet,
+            "shape" | "solid" | "effect" | "shader" | "extension" | "model3d" => Self::Orange,
+            // No picture of their own: nulls, cameras, lights, adjustments.
             _ => Self::Gray,
         }
     }
-    /// Studio 3D layers are `extension` layers told apart by their definition
-    /// (3d-studio.md §1): models on blue, lights and cameras on gray.
     pub fn for_layer(kind: &str, definition: Option<&str>) -> Self {
-        match display_kind(kind, definition) {
-            "model3d" => Self::Blue,
-            "light3d" | "camera3d" => Self::Gray,
-            other => Self::for_kind(other),
-        }
+        Self::for_kind(display_kind(kind, definition))
     }
     /// The `colors.labels.*` field name.
     pub fn name(self) -> &'static str {
@@ -297,6 +291,7 @@ pub struct Clip {
     pub from: f64,
     pub duration: f64,
     pub label: Label,
+    pub kind_color: Option<u32>,
     pub selected: bool,
     pub locked: bool,
     /// The layer is switched off: the clip draws at half strength.
@@ -618,6 +613,7 @@ pub struct Scene {
     selection: Option<std::sync::Arc<SceneSelection>>,
     transition_selection: Option<Option<(String, String)>>,
     pub selected_gap: Option<SelectedGap>,
+    pub selected_timing: Option<(String, String)>,
     /// The timeline holds the keyboard: selected rows take the accent tint
     /// then, the neutral selection fill otherwise (the Mac convention, PM-367).
     pub focused: bool,
@@ -717,15 +713,12 @@ impl Scene {
     }
     fn clip_fill(&self, clip: &Clip, t: &Tokens) -> u32 {
         self.clip_styles.get(&clip.id).and_then(|s| s.fill)
-            .or_else(|| self.label_mode.then(|| self.label_colors.get(&clip.id)).flatten()
-                .and_then(|s| label_color(s, t)))
-            .unwrap_or_else(|| {
-                if t.aqua() && clip.label != Label::Green {
-                    t.colors.labels.gray
-                } else {
-                    clip.label.color(t)
-                }
+            .or_else(|| if self.label_mode {
+                self.label_colors.get(&clip.id).and_then(|s| label_color(s, t))
+            } else {
+                clip.kind_color
             })
+            .unwrap_or_else(|| clip.label.color(t))
     }
     fn clip_material(&self, clip: &Clip, state: pm_design::StripState, t: &Tokens) -> pm_design::Strip {
         let fill = self.clip_fill(clip, t);
@@ -986,6 +979,7 @@ impl Scene {
                                     from,
                                     duration,
                                     label: p.layer_label(layer),
+                                    kind_color: model.chrome.clip_colors.get(&layer.kind).copied(),
                                     selected: selected.contains(id.as_str()),
                                     locked: layer.effectively_locked,
                                     hidden: !layer.visible,
@@ -1085,6 +1079,7 @@ impl Scene {
                     from,
                     duration,
                     label: p.layer_label(layer),
+                    kind_color: model.chrome.clip_colors.get(&layer.kind).copied(),
                     selected: selected.contains(item.id.as_str()),
                     locked: layer.effectively_locked,
                     hidden: !layer.visible,
@@ -1136,6 +1131,7 @@ impl Scene {
                             from,
                             duration,
                             label: Label::for_kind("audio"),
+                            kind_color: model.chrome.clip_colors.get("audio").copied(),
                             selected: selected.contains(id.as_str()),
                             locked: layer.effectively_locked,
                             hidden: false,
@@ -1512,6 +1508,7 @@ impl Scene {
             selection: None,
             transition_selection: None,
             selected_gap: None,
+            selected_timing: None,
             focused: true,
         })
     }
@@ -2407,19 +2404,33 @@ impl Scene {
                         VectorRow::Animator { layer, animator, from, active, locked } => {
                             if let Some(band) = self.stagger.get(layer).and_then(|bands|
                                 bands.iter().find(|b| b.animator == *animator)) {
-                                let tint = if *active { t.colors.accent } else { t.colors.secondary };
+                                let selected = !*locked && self.selected_timing.as_ref()
+                                    .is_some_and(|(l, a)| l == layer && a == animator);
+                                let tint = if *active || selected { t.colors.accent } else { t.colors.secondary };
                                 let start = v.x(*from + band.start);
                                 let width = (v.x(*from + band.end) - start).max(3.);
                                 let top = y + (h - 18.) / 2.;
                                 let mut body = Op::new(format!("timing:{}", row.id), "rounded-rect",
                                     Rect::new(start, top, width, 18.), tint);
-                                body.opacity = 0.16;
-                                body.radius = 4.;
+                                body.opacity = if selected { 0.28 } else { 0.16 };
+                                body.radius = 4_f64.min(width / 2.);
                                 // Dragged as the clip's own timing marks are.
                                 body.detail = json!({"band":band,"hitTop":top,"hitBottom":top + 18.,
                                     "locked":locked});
+                                if selected {
+                                    let mut ring = Op::new(format!("timing-ring:{}", row.id), "ring", body.bounds, tint);
+                                    ring.radius = body.radius;
+                                    ring.stroke = f64::from(t.metrics.border);
+                                    ops.push(ring);
+                                    if width >= 18. {
+                                        for (side, x) in [("in", start + 3.), ("out", start + width - 4.5)] {
+                                            ops.push(Op::new(format!("timing-grip:{}:{side}", row.id), "rect",
+                                                Rect::new(x, top + 4., 1.5, 10.), tint));
+                                        }
+                                    }
+                                }
                                 ops.push(body);
-                                let inset = 4_f64.min(width / 4.);
+                                let inset = if selected && width >= 18. { 7. } else { 4_f64.min(width / 4.) };
                                 let trail = (v.x(*from + band.cascade) - v.x(*from)).clamp(0., width - 2. * inset);
                                 for n in 0..5 {
                                     let x = start + inset + trail * n as f64 / 4.;
@@ -2500,7 +2511,7 @@ impl Scene {
         let step = if frames {
             (apart / (v.pps / self.fps)).ceil() / self.fps
         } else {
-            [1., 5., 10., 15., 30., 60., 120., 300., 600., 1800., 3600.]
+            [1., 2., 5., 10., 15., 30., 60., 120., 300., 600., 1800., 3600.]
                 .into_iter()
                 .find(|s| s * v.pps >= apart)
                 .unwrap_or(3600.)
@@ -2510,12 +2521,6 @@ impl Scene {
     fn ruler(&self, v: Viewport, t: &Tokens, ops: &mut Vec<Op>, seen: Seen) {
         let (m, c) = (t.metrics, &t.colors);
         let h = m.ruler as f64;
-        let compact = t.compact_timeline_ruler();
-        if compact {
-            let bg = Rect::new(v.layer_column, 0., (v.width - v.layer_column).max(0.), h);
-            let band = if t.carbon() { 0x292625 } else if t.aqua() { c.panel } else { c.panel_secondary };
-            ops.push(Op::new("time-band", "rect", bg, band));
-        }
         // The ruler and the band over the layer column are one piece: its
         // foot is one hairline across the panel.
         let (edge, edge_alpha) = t.line();
@@ -2534,7 +2539,7 @@ impl Scene {
             && let Some(r) = span(v.x(self.work_area.0), v.x(self.work_area.1), 0., h, v)
         {
             let mut o = Op::new("work-area", "rect", r, c.text);
-            o.opacity = if compact { 0. } else { WORK_AREA_WASH };
+            o.opacity = WORK_AREA_WASH;
             ops.push(o);
         }
         // Its two handles always stand at its edges, as v1's brackets: a
@@ -2555,8 +2560,8 @@ impl Scene {
             o.detail = json!({"outerEdge":edge});
             ops.push(o);
             // Inward: right of the in point, left of the out point.
-            let top = if compact { 1. } else { h / 2. };
-            let foot = if compact { 7. } else { h - m.border as f64 };
+            let top = h / 2.;
+            let foot = h - m.border as f64;
             let stem = Rect::new(
                 if edge == "in" { x } else { x - WORK_AREA_BAR },
                 top,
@@ -2580,11 +2585,14 @@ impl Scene {
         // tracks; no tick marks. Increase Contrast makes the dot solid.
         let major = if t.accessibility.increase_contrast {
             (c.secondary, 1.)
-        } else if t.aqua() {
-            (if t.carbon() { 0x94949d } else { 0x535353 }, 1.)
         } else {
             (c.text, t.translucency.tick_major as f64)
         };
+        // An interface may ask for a ruler as low as 16: the times stay whole
+        // under its top, and the dots move down to clear them.
+        let label_height = t.typography.minimum as f64;
+        let label_top = (h - 26.).max(1.);
+        let dots = (h - 9.).max(label_top + label_height).min(h - 4.);
         let (label_step, frames) = self.label_step(v);
         let right = v.scroll_time + (v.width - v.layer_column) / v.pps;
         // Between two labels, smaller and fainter dots count the scale off.
@@ -2595,21 +2603,13 @@ impl Scene {
             while i as f64 * minor <= right && ops.len() < 10_000 {
                 if !i.is_multiple_of(every) {
                     let x = v.x(i as f64 * minor);
-                    // Halfway between two labels a mark stands taller.
-                    let half = every.is_multiple_of(2) && i.is_multiple_of(every / 2);
-                    let tall = match (compact, half) {
-                        (true, true) => 8.,
-                        (true, false) => 4.,
-                        (false, true) => h * 0.3,
-                        (false, false) => h * 0.18,
-                    };
                     let mut o = Op::new(
                         format!("minor:{i}"),
-                        "rect",
-                        Rect::new(x, h - tall, 1., tall),
+                        "circle",
+                        Rect::new(x - 1., dots + 0.5, 2., 2.),
                         major.0,
                     );
-                    o.opacity = major.1 * if t.aqua() { 0.8 } else { MINOR_TICK };
+                    o.opacity = major.1 * MINOR_DOT;
                     ops.push(o);
                 }
                 i += 1;
@@ -2621,8 +2621,8 @@ impl Scene {
             let x = v.x(time);
             let mut o = Op::new(
                 format!("major:{i}"),
-                "rect",
-                if compact { Rect::new(x, h - 12., 1., 12.) } else { Rect::new(x, h / 2., 1., h / 2.) },
+                "circle",
+                Rect::new(x - 1.5, dots, 3., 3.),
                 major.0,
             );
             o.opacity = major.1;
@@ -2636,20 +2636,16 @@ impl Scene {
                     c.text,
                 );
                 o.opacity = t.translucency.grid as f64;
-                if t.aqua() {
-                    o.color = if t.carbon() { 0x302e2d } else { 0xd0cdcb };
-                    o.opacity = 1.;
-                }
                 ops.push(o);
             }
-            // The label stands beside its tick, clear of a playhead on it; one
-            // that would cross the layer column slides right.
+            // The label centres over its dot, so the numbers read as a
+            // scale; one that would cross the layer column slides right.
             let width = label_step * v.pps;
             let mut o = Op::new(
                 format!("time:{i}"),
                 "text",
-                Rect::new(x + 8., 2., (width - 12.).max(0.), t.typography.minimum as f64),
-                if compact { c.secondary } else { c.muted },
+                Rect::new(x - width / 2., label_top, width, label_height),
+                c.muted,
             );
             let seconds = time.floor() as u64;
             o.text = Some(if self.timecode {
@@ -2665,15 +2661,8 @@ impl Scene {
                 format!("{}:{:02}", seconds / 60, seconds % 60)
             });
             o.font_size = t.typography.minimum as f64;
-            o.detail = json!({"tabular":true,"minX":seen.left + m.gap as f64});
-            if compact && t.aqua() {
-                // Beside its mark, in the ruler's fixed-width figures.
-                o.bounds.x = x + 5.;
-                o.bounds.width = (width - 8.).max(0.);
-                // A taller ruler keeps the time by its mark, at the foot.
-                o.bounds.y = (h - 23.).max(2.);
-                o.detail = json!({"tabular":true,"mono":true});
-            }
+            o.detail =
+                json!({"tabular":true,"align":"center","minX":seen.left + m.gap as f64 + 4.});
             ops.push(o);
             let Some(next) = i.checked_add(1) else {
                 break;
@@ -2750,7 +2739,7 @@ const WORK_AREA_BAR: f64 = 2.;
 const WORK_HANDLE: f64 = 6.;
 const WORK_AREA_WING: f64 = 3.;
 /// A minor tick's ink against a label's tick, and the least room between two.
-const MINOR_TICK: f64 = 0.55;
+const MINOR_DOT: f64 = 0.55;
 const MINOR_ROOM: f64 = 7.;
 /// Seconds between the ruler's minor ticks: the finest whole division of the
 /// label step that leaves `MINOR_ROOM` between ticks; none when even halves
@@ -2762,6 +2751,7 @@ fn minor_step(label_step: f64, pps: f64, fps: f64, frames: bool) -> Option<f64> 
     }
     let divisions: &[f64] = match label_step as u64 {
         1 => &[10., 5., 2.],
+        2 => &[4., 2.],
         5 => &[5.],
         10 => &[10., 5., 2.],
         15 => &[3.],
@@ -3879,6 +3869,33 @@ impl Frame {
             let reach = (b.width * (1. - (y - b.y) / b.height)).max(TRANSITION_GRAB);
             let tip = o.detail["selected"] == true && (inward - b.width).abs() <= TRANSITION_GRAB;
             tip || inward > TRIM_INSIDE && inward <= reach
+        })
+    }
+
+    /// The same hit zones drive both the cursor and the gesture. Leave a
+    /// draggable middle even when the timing strip is only a few pixels wide.
+    pub fn hit_stagger(&self, x: f64, y: f64) -> Option<(&Op, Option<Edge>)> {
+        if y < self.rows_top || y >= self.viewport.height
+            || x < self.viewport.layer_column || x > self.viewport.width
+        {
+            return None;
+        }
+        self.ops.iter().rev().find_map(|op| {
+            if !(op.shape == "stagger" || op.id.starts_with("timing:"))
+                || y < op.detail["hitTop"].as_f64()?
+                || y > op.detail["hitBottom"].as_f64()?
+                || op.clip.is_some_and(|clip| !clip.contains(x, y))
+            {
+                return None;
+            }
+            let left = x - op.bounds.x;
+            let right = op.bounds.width - left;
+            if left.min(right) < -TRIM_REACH {
+                return None;
+            }
+            let edge = (left.min(right) <= TRIM_INSIDE.min(op.bounds.width / 3.))
+                .then_some(if left < right { Edge::In } else { Edge::Out });
+            Some((op, edge))
         })
     }
 

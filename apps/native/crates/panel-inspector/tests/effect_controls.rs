@@ -459,3 +459,35 @@ fn a_drop_moves_only_the_primary_stack_with_one_undo_and_preserves_effect_data()
     f.sync();
     assert_eq!(f.model.layer("a").unwrap().get("fx").unwrap(), &before);
 }
+#[test]
+fn stops_that_are_no_ramp_stay_a_plain_row_that_resets() {
+    let ramp = r#"[{"position":0,"color":[0,0,0,1]},{"position":1,"color":[1,1,1,1]}]"#;
+    let one = r#"[{"position":0,"color":[0,0,0,1]}]"#;
+    for (stored, kind) in [(ramp, "stops"), (one, "parameter"), (r#""red""#, "parameter")] {
+        let source = format!(
+            r#"{{"id":"P","compId":"C","w":640,"h":360,"fps":30,"dur":10,"layers":[{{"id":"a","type":"shape","name":"A","p":{{}},"d":{{}},"fx":[{{"id":"f1","type":"glow","on":true,"open":true,"p":{{"stops":{{"v":{stored},"kf":[],"expr":null}}}}}}]}}]}}"#
+        );
+        let mut f = Fixture::new(parse(&source).unwrap(), 0..100);
+        let mut stops = param("stops".into());
+        stops.kind = "gradientStops".into();
+        stops.default = parse(ramp).unwrap();
+        f.model.register_effect(definition(vec![stops]));
+        f.panel.fold_grades = true;
+        f.select("a");
+        let projected = f.project();
+        let row = &rows(&projected)[1];
+        assert_eq!(row.get("kind").and_then(Value::as_str), Some(kind), "{stored}");
+        if kind == "stops" {
+            continue;
+        }
+        let parameter = row.get("parameter").unwrap();
+        assert_eq!(
+            parameter.get("display").and_then(Value::as_str),
+            Some("Not a color ramp")
+        );
+        let id = pm_model::json::to_canonical_string(parameter.get("id").unwrap());
+        f.step(&format!(r#"{{"type":"parameter","id":{id},"action":"reset"}}"#));
+        let kind = rows(&f.project())[1].get("kind").cloned();
+        assert_eq!(kind.as_ref().and_then(Value::as_str), Some("stops"));
+    }
+}

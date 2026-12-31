@@ -13,6 +13,7 @@ import {
   InspectorRow as KitRow,
   PropertyFields,
   keyframeSymbol,
+  kindSymbol,
   NumberField,
   Slider,
   PopoverAnchor,
@@ -44,6 +45,7 @@ import type {
   RowAction,
   Section,
   SectionAction,
+  Target,
   ToolState,
   VectorAction,
   VectorAnimator,
@@ -204,7 +206,7 @@ export const distributeButtons: {
   },
 ];
 export { rowMenu } from "./property-menu";
-import { rowMenu } from "./property-menu";
+import { rowMenu, settingsMenu } from "./property-menu";
 
 function activate(event: SurfaceEvent, run: () => void) {
   if (event.key === "Enter" || event.key === " ") {
@@ -267,17 +269,14 @@ function Action(props: {
 const alignments = {
   x: alignmentButtons.slice(0, 3),
   y: alignmentButtons.slice(3),
+  header: alignmentButtons.filter(({ id }) => id !== "top" && id !== "bottom"),
 };
-/** The ways to line a layer up across or down, one well of three. The arrow
- * keys go through them. */
+/** Arrow keys move within the heading or the current alignment well. */
 function AlignActions({
   way,
   session,
-  bare,
 }: {
-  way: "x" | "y";
-  /** In a heading: the icons alone, with no well around them. */
-  bare?: boolean;
+  way: keyof typeof alignments;
   session: InspectorSession;
 }) {
   const [focused, setFocused] = useState(0);
@@ -285,10 +284,14 @@ function AlignActions({
   const target = session.inspect().target;
   if (target.kind !== "layers") return null;
   const buttons = alignments[way];
+  const inHeader = way === "header";
+  // Vertical centering also appears in the full vertical alignment well.
+  const controlId = (id: Alignment) =>
+    inHeader && id === "vcenter" ? "align:vcenter:header" : `align:${id}`;
   return (
     <ActionWell
-      bare={bare}
-      label={way === "x" ? "Align Across" : "Align Down"}
+      bare={inHeader}
+      label={inHeader ? "Align" : way === "x" ? "Align Across" : "Align Down"}
       focusRequest={focusRequest}
       preventDefault={{ keydown: ["ArrowLeft", "ArrowRight"] }}
       onKeyDown={(event) => {
@@ -298,17 +301,17 @@ function AlignActions({
           (focused + (event.key === "ArrowLeft" ? -1 : 1) + buttons.length) %
           buttons.length;
         setFocused(next);
-        setFocusRequest(`align:${buttons[next].id}`);
+        setFocusRequest(controlId(buttons[next].id));
       }}
     >
       {buttons.map((button, index) => (
         <Action
           key={button.id}
-          id={`align:${button.id}`}
+          id={controlId(button.id)}
           label={button.label}
           tooltip={`${button.label}\nAnchor points · ${target.count === 1 ? "To composition" : "To selection"}`}
           symbol={button.symbol}
-          style={bare ? { ...glyph, symbolSize: token("metrics.symbol_panel"), color: token("colors.secondary") } : share}
+          style={inHeader ? { ...glyph, symbolSize: token("metrics.symbol_panel"), color: token("colors.secondary") } : share}
           disabled={target.first.locked && target.count === 1}
           tabIndex={focused === index ? 0 : -1}
           onActivate={() =>
@@ -452,10 +455,13 @@ function Field({
   session,
   axis: only,
   slim,
+  named,
 }: {
   row: Row;
   session: InspectorSession;
   slim?: boolean;
+  /** Its name stands before it: a lone value needs no mark of what it is. */
+  named?: boolean;
   /** The one axis this well holds. A value without its name beside it says
    * what it is by the mark in its well. */
   axis?: number;
@@ -487,9 +493,8 @@ function Field({
               unit={axis.unit}
               // Beside its mark, pixels go undrawn.
               quietUnit={only !== undefined && axis.unit === "px"}
-              // The one field beside Rotation needs no angle mark.
               prefix={
-                only === undefined || row.id === "rotation"
+                only === undefined || (named && fields.length === 1)
                   ? undefined
                   : prefixOf(row, index)
               }
@@ -497,15 +502,8 @@ function Field({
               precision={axis.precision}
               min={axis.min}
               max={axis.max}
-              // How much of the layer shows reads as a bar in its well.
-              // `slim`: three share the row, in the small size.
-              metadata={
-                row.id === "opacity" && !axis.mixed
-                  ? { level: true }
-                  : slim
-                    ? { slim: true }
-                    : undefined
-              }
+              // Three share the row, in the small size.
+              metadata={slim ? { slim: true } : undefined}
               style={
                 slim
                   ? { ...style, fontSize: token("typography.minimum") }
@@ -863,9 +861,10 @@ function ActionWell({ bare, ...props }: SurfaceProps & { label: string; bare?: b
     <div
       role="group"
       {...props}
+      {...(bare ? {} : { metadata: { well: true } })}
       style={{
         ...horizontal,
-        ...(bare ? { flexShrink: 0 } : { ...well, flexGrow: 1 }),
+        ...(bare ? { flexShrink: 0 } : { flexGrow: 1 }),
         height: token("metrics.field"),
       }}
     />
@@ -1140,6 +1139,10 @@ function Name({
     </Columns>
   );
 }
+/** Whether a slot alone on its line takes all of it: a menu does, a number
+ * keeps its column. */
+const fills = (slot: Slot) =>
+  slot.span === 2 || ("row" in slot && slot.row.control.kind === "choice");
 /** One line of the panel's grid. */
 function GridLine({
   line: { name, slots, action },
@@ -1167,7 +1170,7 @@ function GridLine({
             session={session}
           />
         ))}
-        {slots.length === 1 && slots[0].span !== 2 ? <Column /> : null}
+        {slots.length === 1 && !fills(slots[0]) ? <Column /> : null}
       </Columns>
       {[...rows].map((row) => (
         <RowDetail key={row.id} row={row} session={session} />
@@ -1215,12 +1218,6 @@ const stacked = new Set([
   "perspective",
   "opacity",
 ]);
-/** Whether Transform has X, Y and Z, for a layer in 3D. */
-const deep = (session: InspectorSession) =>
-  !!session
-    .inspect()
-    .sections.find(({ id }) => id === "transform")
-    ?.rows.some((row) => !row.hidden && axesOf(row).length > 2);
 function Property({
   row,
   session,
@@ -1241,7 +1238,6 @@ function Property({
   // One persistent mark keys the vector. Keep the axis fields and their
   // bindings independent, with the link action beside Scale.
   if ((partTransform || stacked.has(row.id)) && axes.length > 0) {
-    const flush = partTransform || deep(session);
     const action =
       row.id === "scale" && row.linked !== undefined ? (
         <ToolAction tool={{ link: row }} session={session} />
@@ -1270,17 +1266,39 @@ function Property({
               compact
             />
           }
-          flush={flush}
-          aside={flush ? action : undefined}
-          trailing={flush ? undefined : action}
-          fields={axes.map((_, index) => (
-            <Field
-              row={row}
-              axis={index}
-              session={session}
-              slim={axes.length > 2}
-            />
-          ))}
+          flush
+          aside={action}
+          fields={[
+            // How much of the layer shows: a slider, then its value.
+            ...(row.id === "opacity" && !axes[0].mixed
+              ? [
+                  <Slider
+                    key="slide"
+                    id={`slide:${row.id}`}
+                    label={row.label}
+                    binding={axes[0].binding.handle}
+                    value={axes[0].value}
+                    min={0}
+                    max={100}
+                    step={1}
+                    style={{ width: null, flexGrow: 1 }}
+                    disabled={
+                      disabled || !session.ready(axes[0].binding.handle)
+                    }
+                  />,
+                ]
+              : []),
+            ...axes.map((_, index) => (
+              <Field
+                key={`axis:${index}`}
+                row={row}
+                axis={index}
+                session={session}
+                slim={axes.length > 2}
+                named
+              />
+            )),
+          ]}
         />
         <RowDetail row={row} session={session} />
       </div>
@@ -3101,6 +3119,76 @@ function StackHead({
     </>
   );
 }
+/** What the properties under it are of: the layer's badge from the timeline
+ * and its name. It scrolls with them, so nothing moves on a selection. */
+function Subject({ target }: { target: Extract<Target, { kind: "layers" }> }) {
+  const { count, first } = target;
+  const several = count > 1;
+  const kind = first.audio ? "audio" : first.type;
+  return (
+    <div
+      id="inspector:layer"
+      role="heading"
+      label={
+        several
+          ? `${count} layers selected`
+          : first.typeLabel === "Camera" && first.name === "Camera"
+            ? `${first.name} layer`
+            : `${first.name}, ${first.typeLabel.toLowerCase().replace(/\b3d\b/g, "3D")} layer`
+      }
+      style={{
+        ...horizontal,
+        gap: token("space.md"),
+        height: token("metrics.header"),
+        flexShrink: 0,
+        paddingLeft: token("metrics.inset"),
+        paddingRight: token("metrics.inset"),
+      }}
+    >
+      <div
+        role="presentation"
+        title={several ? undefined : first.typeLabel}
+        attr={{ symbol: several ? "square.stack" : kindSymbol(kind) }}
+        metadata={{ recipe: "kind-badge", kind: several ? "group" : kind }}
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+          width: token("metrics.kind_badge"),
+          height: token("metrics.kind_badge"),
+          borderRadius: token("metrics.inner_radius"),
+          symbolSize: token("metrics.symbol_inline"),
+        }}
+      />
+      <text
+        title={first.name}
+        style={{
+          color: token("colors.text"),
+          fontSize: token("typography.body"),
+          fontWeight: token("typography.medium_weight"),
+          flexGrow: 1,
+          minWidth: 0,
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {several ? `${count} Layers` : first.name}
+      </text>
+      {first.locked ? (
+        <text
+          attr={{ symbol: "lock" }}
+          title="Locked layers can’t be edited."
+          style={{
+            color: token("colors.muted"),
+            symbolSize: token("metrics.symbol_inline"),
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
 /** Nothing in it yet: a quiet title beside what adds something. */
 const empty = ({ lines, section }: Part) =>
   !lines.length &&
@@ -3218,11 +3306,6 @@ export function InspectorPanel({
     target.kind === "layers" && !!last && !trailingSlots.length &&
     !allSectionSlots.some(({ slot }) => slot === `inspector.section:${last.section?.id}`) &&
     (empty(last) || !!(last.section ? last.section.collapsed : folded[last.id]));
-  const cameraNamedForType =
-    target.kind === "layers" &&
-    target.count === 1 &&
-    target.first.typeLabel === "Camera" &&
-    target.first.name === "Camera";
   // A section's own action: a quiet text action at the trailing edge of its
   // heading (design language, Properties).
   const sectionAction = (
@@ -3303,6 +3386,7 @@ export function InspectorPanel({
       />
     ) : (
       <>
+        {target.kind === "layers" ? <Subject target={target} /> : null}
         {renderSlots("inspector.section:top")}
         {target.kind === "composition" && toolState ? (
           <ToolDefaultsSection toolState={toolState} session={session} />
@@ -3373,6 +3457,15 @@ export function InspectorPanel({
             <Fragment key={part.id}>
               <DisclosureGroup
                 id={`section:${part.id}`}
+                onHeadingPointerDown={section.copyable || section.pasteable ? (event) => {
+                  if (event.button !== 2) return;
+                  session.nativeRequest({
+                    type: "section-menu",
+                    section: section.id,
+                    anchor: event.currentTarget,
+                    items: settingsMenu(section, "Settings"),
+                  });
+                } : undefined}
                 label={part.title}
                 open={quiet || (!section.collapsed && !(animators && unopened))}
                 inert={quiet}
@@ -3384,7 +3477,6 @@ export function InspectorPanel({
                       ? { background: token("colors.selected_fill") }
                       : undefined
                 }
-                alwaysShowChevron
                 headingStyle={headingStyle(quiet)}
                 onChange={(open) =>
                   animators && unopened
@@ -3406,7 +3498,7 @@ export function InspectorPanel({
                 accessory={
                   part.alignAcross ? (
                     <div style={{ ...horizontal, gap: token("space.hair") }}>
-                      <AlignActions way="x" session={session} bare />
+                      <AlignActions way="header" session={session} />
                       {section.id === "transform" ? (
                         <>
                           <div role="presentation" style={{ width: token("metrics.border"), height: token("space.xl"), marginLeft: token("space.hair"), background: token("colors.separator") }} />
@@ -3795,72 +3887,6 @@ export function InspectorPanel({
         >
           Properties
         </text>
-        {target.kind === "layers" ? (
-          <div
-            role="heading"
-            label={
-              target.count > 1
-                ? `${target.count} layers selected`
-                : cameraNamedForType
-                  ? `${target.first.name} layer`
-                  : `${target.first.name}, ${target.first.typeLabel.toLowerCase().replace(/\b3d\b/g, "3D")} layer`
-            }
-            style={{
-              ...horizontal,
-              gap: token("metrics.gap"),
-              flexGrow: 1,
-              flexShrink: 1,
-              minWidth: 0,
-              overflow: "hidden",
-            }}
-          >
-            <div
-              style={{
-                width: token("metrics.border"),
-                height: token("space.xl"),
-                background: token("colors.separator"),
-              }}
-            />
-            <text
-              id="inspector:layer-icon"
-              attr={{ symbol: target.count > 1 ? "square.stack" :
-                target.first.type === "text" ? "textformat" :
-                target.first.audio ? "waveform" :
-                target.first.type === "image" ? "photo" :
-                target.first.type === "video" ? "film" : "square.on.square" }}
-              title={target.first.typeLabel}
-              style={{
-                color: token("colors.channel_blue"),
-                symbolSize: token("metrics.symbol_panel"),
-                flexShrink: 0,
-              }}
-            />
-            <text
-              title={target.first.name}
-              style={{
-                color: token("colors.text"),
-                fontSize: token("typography.body"),
-                flexShrink: 1,
-                minWidth: 0,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {target.count > 1 ? `${target.count} Layers` : target.first.name}
-            </text>
-            {target.first.locked ? (
-              <text
-                attr={{ symbol: "lock" }}
-                title="Locked layers can’t be edited."
-                style={{
-                  color: token("colors.muted"),
-                  symbolSize: token("metrics.symbol_inline"),
-                }}
-              />
-            ) : null}
-          </div>
-        ) : null}
         {!effects && target.kind === "layers" && target.first.acceptsEffects ? (
           <Action
             id="inspector:add-effect"

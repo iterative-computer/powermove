@@ -108,14 +108,17 @@ fn the_editor_has_its_own_panels_and_no_other_window_does() {
         let app = Tokens::new(scheme, Accessibility::default());
         assert_eq!((t.settings, t.welcome), (app.settings, app.welcome));
         assert_eq!((m.sheet_width, m.form_row), (app.metrics.sheet_width, app.metrics.form_row));
-        assert!(!app.aqua() && !app.compact_timeline_ruler());
+        assert!(!app.aqua());
         assert_eq!(t.radius.nested(m.panel_radius, 10.), 6.);
         let panel = t.elevation(Elevation::Panel);
-        // One even edge inside and soft drops outside: no light along the top.
-        assert!(panel.iter().all(|s| s.spread == 0. || (s.inset && s.spread <= 1.)));
-        assert!(panel.iter().filter(|s| s.inset).all(|s| s.y == 0.));
-        assert_eq!(t.panel_tab_fill(), 0.);
-        assert_eq!(app.panel_tab_fill(), pm_design::tab::FILL);
+        // A panel lies on the window as everywhere in the app: the same small
+        // step and hairline, with nothing cast on the ground around it.
+        // (Its ink is the editor's own.)
+        let shape = |s: &Shadow| (s.alpha, s.y, s.blur, s.spread, s.inset);
+        assert!(panel.iter().map(shape).eq(app.elevation(Elevation::Panel).iter().map(shape)));
+        assert!(panel.iter().all(|s| s.inset), "{panel:?}");
+        assert_eq!(t.colors.panel, app.colors.panel);
+        assert!(contrast(t.colors.panel, t.colors.window) < 1.15);
         assert_ne!(t.form_card(), t.colors.panel);
     }
 }
@@ -124,36 +127,44 @@ fn the_editor_has_its_own_panels_and_no_other_window_does() {
 fn editor_geometry_and_gradient_strips() {
     let t = Tokens::editor(Scheme::Dark, Accessibility::default());
     let m = t.metrics;
-    assert_eq!((m.dock_gap, m.panel_radius, m.header), (8., 12., 36.));
-    assert_eq!((m.layer_column, m.ruler, m.property_row), (468., 28., 28.));
+    assert_eq!((m.dock_gap, m.panel_radius), (8., 12.));
+    assert_eq!((m.layer_column, m.property_row), (380., 28.));
+    // The ruler's band is a header like every other panel's.
+    assert_eq!(m.ruler, m.header);
     assert_eq!(t.colors.window, 0x0e0d0c);
-    assert_eq!(t.viewer_surround(), 0x151211);
     assert_eq!(t.viewer_surround(), t.colors.panel);
     assert_eq!(t.form_card(), 0x211f1e);
     assert_eq!(t.colors.timeline_selected, 0x2f2d2c);
     assert!(contrast(t.colors.accent_text, t.colors.timeline_selected_hover) >= 4.5);
-    assert!(t.compact_timeline_ruler());
     let mut stock = Tokens::new(Scheme::Dark, Accessibility::default());
     // Disabled strips preblend against the editor's canvas.
     stock.colors.panel = t.colors.panel;
     for fill in t.colors.labels.all() {
         for state in STATES {
             let strip = t.strip(fill, state);
-            if fill == t.colors.labels.gray {
-                assert_eq!(strip.foreground, 0xffffff);
-            }
             assert_ne!(strip.top, strip.bottom);
-            assert!(contrast(strip.foreground, strip.under_label) >= 4.5);
+            // The body is translucent: judged as it lands on the canvas.
+            let landed = mix(t.colors.panel, strip.under_label, strip.opacity);
+            assert!(contrast(strip.foreground, landed) >= floor(state), "{fill:06x} {state:?}");
         }
     }
-    let silver = t.strip(t.colors.labels.gray, StripState::Rest);
-    let selected = t.strip(t.colors.labels.gray, StripState::Selected);
-    assert_eq!((silver.top, silver.bottom), (0x535251, 0x706f6e));
-    assert_eq!((selected.top, selected.bottom), (silver.top, silver.bottom));
-    assert_eq!(selected.ring_width, 2.);
-    assert_eq!(selected.ring, (0xf4f3f2, 1.));
-    let audio = t.strip(t.colors.labels.green, StripState::Rest);
-    assert_eq!((audio.top, audio.bottom, audio.wave.0), (0x08a06b, 0x0ab77e, 0x6ae3b9));
+    let mut themed = t.clone();
+    themed.apply_patch([("colors.clip", 0x3a6ec4 as f64)]).unwrap();
+    let custom = themed.strip(themed.colors.labels.blue, StripState::Rest);
+    assert_eq!(custom, t.strip(0x3a6ec4, StripState::Rest));
+
+    // The editor's strips are the app's own material in every hue: selection
+    // is the rim, and no kind has colours of its own.
+    for fill in stock.colors.labels.all() {
+        // (Its lighter veil lets a name keep a shade of the hue.)
+        let body = |t: &Tokens| {
+            let m = t.strip(fill, StripState::Rest);
+            (m.top, m.bottom, m.opacity, m.ring, m.light, m.shadow)
+        };
+        assert_eq!(body(&t), body(&stock));
+        let (rest, selected) = (t.strip(fill, StripState::Rest), t.strip(fill, StripState::Selected));
+        assert!(selected.ring.1 > rest.ring.1);
+    }
     assert_eq!(t.strip_radius(24.), stock.strip_radius(24.));
 }
 
@@ -166,14 +177,9 @@ fn floor(_state: StripState) -> f64 {
 fn strip_labels_read_on_every_layer_colour_and_state() {
     for scheme in [Scheme::Light, Scheme::Dark] {
         for increase_contrast in [false, true] {
-            let t = Tokens::new(
-                scheme,
-                Accessibility {
-                    increase_contrast,
-                    ..Default::default()
-                },
-            );
-            for fill in t.colors.labels.all() {
+            let accessibility = Accessibility { increase_contrast, ..Default::default() };
+            let windows = [Tokens::new, Tokens::editor].map(|tokens| tokens(scheme, accessibility));
+            for (t, fill) in windows.iter().flat_map(|t| t.colors.labels.all().map(|fill| (t, fill))) {
                 for state in STATES {
                     let m = t.strip(fill, state);
                     // A translucent body is judged as it lands on the canvas,
@@ -264,7 +270,7 @@ fn a_strip_keeps_its_layer_hue_and_its_states_differ_by_the_rim() {
         "a neutral strip is light grey glass"
     );
     assert!(light.trim_grip().color != dark.trim_grip().color);
-    assert_eq!(m.shadow.1, 0., "a resting strip has no shadow");
+    assert!(m.shadow.1 > 0. && m.shadow.3 <= 2., "a resting strip only touches the canvas");
     let gray = dark.strip(dark.colors.labels.gray, StripState::Rest);
     assert!(
         pm_design::color::to_oklch(gray.bottom).1 < 0.01,
