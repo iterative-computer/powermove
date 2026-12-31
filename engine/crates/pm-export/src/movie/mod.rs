@@ -11,6 +11,8 @@
 mod encoder;
 mod mux;
 mod reader;
+#[cfg(test)]
+mod tests;
 
 use std::path::Path;
 use std::sync::Arc;

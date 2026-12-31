@@ -1,0 +1,432 @@
+//! What surrounds the card's encoder, over streams VideoToolbox made of the
+//! same frames (`tests/support/card.rs`), handed on the way NVENC does: in
+//! Annex B, in decoding order.
+
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+use pm_media::sys::ffmpeg as ff;
+use pm_time::{Rate, TimecodeFormat};
+
+use super::encoder::{Encoder, Parameters, Siting};
+use super::{MovieSink, examine, mux::Muxer};
+use crate::ff::{Demuxer, check, cstr, file_url};
+use crate::pipeline::Pipeline;
+use crate::pipeline::test_sinks::MemorySink;
+use crate::verify::Evidence;
+use crate::*;
+
+#[path = "../../tests/support/card.rs"]
+mod card;
+
+/// A folder that goes away with the test.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let name = format!("pm-export-movie-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn names(&self) -> Vec<String> {
+        let entries = std::fs::read_dir(&self.0).unwrap();
+        entries.map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What the encoder is given for `spec`: its frames, converted.
+fn frames(spec: &ExportSpec) -> Vec<EncoderInput> {
+    let mut video = spec.clone();
+    (video.audio, video.timecode) = (None, None);
+    let mut pipeline = Pipeline::new(video, MemorySink::default()).unwrap();
+    for n in 0..spec.frames {
+        let (width, height, rgba) = (spec.width, spec.height, &card::picture(n));
+        pipeline
+            .push_frame(&WorkingFrame {
+                width,
+                height,
+                rgba,
+            })
+            .unwrap();
+    }
+    pipeline.finish().unwrap().frames
+}
+
+/// The packets of a fixture as an encoder hands them out.
+struct Stream {
+    fmt: Demuxer,
+    annex_b: *mut ff::AVBSFContext,
+    siting: Option<Siting>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        unsafe { ff::av_bsf_free(&mut self.annex_b) };
+    }
+}
+
+impl Stream {
+    fn open(spec: &ExportSpec) -> Self {
+        pm_media::ff::init();
+        let url = file_url(&spec.destination);
+        let filter = match spec.codec {
+            Codec::H264 { .. } => "h264_mp4toannexb",
+            _ => "hevc_mp4toannexb",
+        };
+        unsafe {
+            let mut fmt = ptr::null_mut();
+            let opened =
+                ff::avformat_open_input(&mut fmt, url.as_ptr(), ptr::null(), ptr::null_mut());
+            check("open", opened).unwrap();
+            let video = *(*fmt).streams;
+            let filter = ff::av_bsf_get_by_name(cstr(filter).as_ptr());
+            let mut annex_b = ptr::null_mut();
+            check("filter", ff::av_bsf_alloc(filter, &mut annex_b)).unwrap();
+            ff::avcodec_parameters_copy((*annex_b).par_in, (*video).codecpar);
+            (*annex_b).time_base_in = (*video).time_base;
+            check("filter", ff::av_bsf_init(annex_b)).unwrap();
+            let siting = (spec.tags.chroma_location() == ChromaLocation::TopLeft)
+                .then(|| Siting::new((*annex_b).par_out, (*video).time_base).unwrap());
+            Self {
+                fmt: Demuxer(fmt),
+                annex_b,
+                siting,
+            }
+        }
+    }
+
+    fn parameters(&self) -> Parameters {
+        unsafe {
+            let par = ff::avcodec_parameters_alloc();
+            let from = match &self.siting {
+                Some(siting) => siting.parameters(),
+                None => (*self.annex_b).par_out,
+            };
+            ff::avcodec_parameters_copy(par, from);
+            Parameters(par)
+        }
+    }
+
+    /// Hands on every packet but the ones `skip` names, by their place in
+    /// the stream.
+    fn play(&self, muxer: &mut Muxer, skip: &[usize]) {
+        let mut out = |packet, unit| muxer.video(packet, unit);
+        unsafe {
+            let mut packet = ff::av_packet_alloc();
+            let mut n = 0;
+            while ff::av_read_frame(self.fmt.0, packet) >= 0 {
+                if (*packet).stream_index == 0 {
+                    check("filter", ff::av_bsf_send_packet(self.annex_b, packet)).unwrap();
+                    check("filter", ff::av_bsf_receive_packet(self.annex_b, packet)).unwrap();
+                    let unit = (*self.annex_b).time_base_out;
+                    if skip.contains(&n) {
+                        ff::av_packet_unref(packet);
+                    } else {
+                        match &self.siting {
+                            Some(siting) => siting.pass(packet, unit, &mut out).unwrap(),
+                            None => out(packet, unit).unwrap(),
+                        }
+                    }
+                    n += 1;
+                }
+                ff::av_packet_unref(packet);
+            }
+            ff::av_packet_free(&mut packet);
+        }
+    }
+}
+
+fn sound(codec: AudioCodec) -> Option<AudioSpec> {
+    Some(AudioSpec {
+        sample_rate: 48_000,
+        channels: 2,
+        codec,
+    })
+}
+
+/// A second and a half of two tones for every export; its length is no whole
+/// number of AAC packets.
+fn mix(spec: &ExportSpec) -> Vec<f32> {
+    let seconds = spec.frames as f64 / spec.rate.to_f64();
+    let samples = (seconds * 48_000.0).round() as usize;
+    let tone = |n: usize, hz: f64| (0.4 * (n as f64 * hz / 48_000.0 * 6.2831853).sin()) as f32;
+    (0..samples).flat_map(|n| [tone(n, 440.0), tone(n, 660.0)]).collect()
+}
+
+struct Written {
+    path: PathBuf,
+    spec: ExportSpec,
+    evidence: Evidence,
+    samples: u64,
+}
+
+/// `spec`'s file at `path`, its video from the fixture without the packets in
+/// `skip`, and `sound` in blocks as an export hands them over.
+fn write(mut spec: ExportSpec, path: PathBuf, sound: &[f32], skip: &[usize]) -> Written {
+    let stream = Stream::open(&spec);
+    let mut muxer = Muxer::new(&path, &spec, stream.parameters()).unwrap();
+    let (mut evidence, mut light) = (Evidence::default(), convert::FrameLight::default());
+    for (n, input) in frames(&spec).iter().enumerate() {
+        evidence.add(n as u64, spec.frames, input);
+        let frame = input.light.unwrap_or_default();
+        light.peak = light.peak.max(frame.peak);
+        light.average = light.average.max(frame.average);
+    }
+    spec.tags = spec.tags.with_content_light(light);
+    stream.play(&mut muxer, skip);
+    for block in sound.chunks(2 * 1601) {
+        muxer.sound(block).unwrap();
+    }
+    let samples = muxer.finish(spec.tags.hdr_metadata()).unwrap();
+    assert_eq!(samples as usize, sound.len() / 2);
+    Written {
+        path,
+        spec,
+        evidence,
+        samples,
+    }
+}
+
+impl Written {
+    fn examine(&self) -> Result<(VerifyReport, Vec<String>), Error> {
+        let (cancel, checked) = (AtomicBool::new(false), AtomicU64::new(0));
+        let evidence = self.evidence.clone();
+        examine(&self.path, &self.spec, evidence, self.samples, &cancel, &checked)
+    }
+}
+
+fn h264() -> ExportSpec {
+    ExportSpec {
+        audio: sound(AudioCodec::Aac),
+        ..card::h264()
+    }
+}
+
+fn hevc() -> ExportSpec {
+    let format = TimecodeFormat::for_rate(Rate::FPS_29_97);
+    ExportSpec {
+        audio: sound(AudioCodec::Pcm24),
+        timecode: Some(TimecodeSpec {
+            start_frame: format.parse("00:59:59;28").unwrap(),
+            format,
+            reel: Some("A001 Häuser".into()),
+        }),
+        ..card::hevc()
+    }
+}
+
+/// Left in the folder `PM_KEEP_MOVIES` names, to look at with other players.
+fn keep(written: &Written) {
+    if let Some(dir) = std::env::var_os("PM_KEEP_MOVIES") {
+        let name = written.path.file_name().unwrap();
+        std::fs::copy(&written.path, Path::new(&dir).join(name)).unwrap();
+    }
+}
+
+#[test]
+fn an_h264_mp4_passes_the_check() {
+    let dir = Scratch::new("h264");
+    let spec = h264();
+    let sound = mix(&spec);
+    let written = write(spec, dir.0.join("h264.mp4"), &sound, &[]);
+    keep(&written);
+    let (report, problems) = written.examine().unwrap();
+    assert_eq!(problems, Vec::<String>::new());
+    assert_eq!((report.codec.as_str(), report.frames), ("avc1", 75));
+    assert_eq!(report.cicp, (1, 13, 1));
+    assert_eq!(report.audio.unwrap().samples, written.samples);
+    assert!(mp4box::Movie::read(&written.path).unwrap().index_first);
+}
+
+#[test]
+fn an_hdr_hevc_mov_passes_the_check() {
+    let dir = Scratch::new("hevc");
+    let spec = hevc();
+    let sound = mix(&spec);
+    let written = write(spec, dir.0.join("hevc.mov"), &sound, &[]);
+    keep(&written);
+    let (report, problems) = written.examine().unwrap();
+    assert_eq!(problems, Vec::<String>::new());
+    assert_eq!((report.codec.as_str(), report.frames), ("hvc1", 75));
+    assert_eq!((report.cicp, report.depth), ((9, 16, 9), 10));
+    let timecode = report.timecode.unwrap();
+    assert_eq!(timecode.reel.as_deref(), Some("A001 Häuser"));
+}
+
+#[test]
+fn a_file_that_is_not_the_export_fails_its_check() {
+    let dir = Scratch::new("wrong");
+    let fails = |written: &Written, why: &str| {
+        let problems = match written.examine() {
+            Ok((_, problems)) => problems,
+            Err(e) => vec![e.to_string()],
+        };
+        assert!(!problems.is_empty(), "{why}");
+        println!("{why}: {}", problems.join("; "));
+    };
+    let spec = h264();
+    let sound = mix(&spec);
+    // The last packet in decoding order is a frame nothing needs.
+    let short = write(spec.clone(), dir.0.join("short.mp4"), &sound, &[74]);
+    fails(&short, "a frame is missing");
+
+    let mut whole = write(spec, dir.0.join("whole.mp4"), &sound, &[]);
+    assert_eq!(whole.examine().unwrap().1, Vec::<String>::new());
+    whole.samples += 2048;
+    fails(&whole, "sound is missing");
+    whole.samples -= 2048;
+    whole.spec.tags = ColorTags::Rec709Broadcast;
+    fails(&whole, "other colour tags");
+    whole.spec.tags = ColorTags::Rec709QuickTime;
+
+    // A picture that is another one.
+    let mut other = Evidence::default();
+    let mut inputs = frames(&whole.spec);
+    inputs.reverse();
+    for (n, input) in inputs.iter().enumerate() {
+        other.add(n as u64, whole.spec.frames, input);
+    }
+    let evidence = std::mem::replace(&mut whole.evidence, other);
+    fails(&whole, "other pictures");
+    whole.evidence = evidence;
+
+    // Bytes of the picture that are gone, and a file that ends early.
+    let bytes = std::fs::read(&whole.path).unwrap();
+    let mut broken = bytes.clone();
+    let middle = bytes.len() / 2;
+    broken[middle..middle + 4000].fill(0);
+    std::fs::write(&whole.path, broken).unwrap();
+    fails(&whole, "a hole in the file");
+    std::fs::write(&whole.path, &bytes[..bytes.len() * 2 / 3]).unwrap();
+    fails(&whole, "half a file");
+}
+
+#[cfg(not(feature = "lossless"))]
+#[test]
+fn chroma_that_sits_elsewhere_fails_the_check() {
+    let dir = Scratch::new("siting");
+    let spec = hevc();
+    let sound = mix(&spec);
+    let written = write(spec, dir.0.join("hevc.mov"), &sound, &[]);
+    assert_eq!(written.examine().unwrap().1, Vec::<String>::new());
+    // The same frames in a stream that says the left.
+    let mut stream = Stream::open(&card::hevc());
+    let elsewhere = Siting::at(
+        unsafe { (*stream.annex_b).par_out },
+        unsafe { (*stream.annex_b).time_base_out },
+        ChromaLocation::Left,
+    );
+    stream.siting = Some(elsewhere.unwrap());
+    let mut muxer = Muxer::new(&written.path, &written.spec, stream.parameters()).unwrap();
+    stream.play(&mut muxer, &[]);
+    for block in sound.chunks(2 * 1601) {
+        muxer.sound(block).unwrap();
+    }
+    muxer.finish(written.spec.tags.hdr_metadata()).unwrap();
+    let said = written.examine().err().expect("the chroma is elsewhere").to_string();
+    assert!(said.contains("chroma"), "{said}");
+}
+
+#[test]
+fn a_full_disk_is_said() {
+    // A device that is always full.
+    let spec = h264();
+    let stream = Stream::open(&spec);
+    let made = Muxer::new(Path::new("/dev/full"), &spec, stream.parameters())
+        .and_then(|mut muxer| {
+            for block in mix(&spec).chunks(2 * 1601) {
+                muxer.sound(block)?;
+            }
+            muxer.finish(None)
+        });
+    assert!(matches!(made, Err(Error::DiskFull)), "{made:?}");
+}
+
+#[test]
+fn what_only_a_mac_makes_is_refused_by_name() {
+    let dir = Scratch::new("refused");
+    let to = |spec: ExportSpec| ExportSpec {
+        destination: dir.0.join("out.mov"),
+        ..spec
+    };
+    let prores = ExportSpec {
+        codec: Codec::ProRes(ProResProfile::Hq),
+        container: Container::Mov,
+        tags: ColorTags::Rec709QuickTime,
+        ..to(card::h264())
+    };
+    let dolby = ExportSpec {
+        tags: ColorTags::Rec2100Hlg {
+            white_nits: 203,
+            peak_nits: 1000,
+            metadata: None,
+            dolby_vision: true,
+        },
+        ..to(card::hevc())
+    };
+    let alpha = ExportSpec {
+        codec: Codec::Hevc {
+            bitrate_bps: 1_000_000,
+            ten_bit: false,
+        },
+        tags: ColorTags::Rec709QuickTime,
+        alpha: AlphaOutput::Premultiplied,
+        ..to(card::hevc())
+    };
+    for spec in [prores, dolby, alpha] {
+        let refused = MovieSink::new(&spec).err().expect("refused");
+        assert!(matches!(refused, Error::MacOnly(_)), "{refused}");
+    }
+    assert_eq!(dir.names(), Vec::<String>::new());
+}
+
+#[cfg(not(feature = "lossless"))]
+#[test]
+fn a_machine_without_a_card_says_so() {
+    let dir = Scratch::new("card");
+    for (spec, name) in [(card::h264(), "a.mp4"), (card::hevc(), "a.mov")] {
+        let spec = ExportSpec {
+            destination: dir.0.join(name),
+            ..spec
+        };
+        let opened = Encoder::new(&spec).err().expect("no card here");
+        if !matches!(opened, Error::Card(CardLacks::Encoder)) {
+            panic!("{opened}");
+        }
+        assert!(MovieSink::new(&spec).is_err());
+    }
+    assert_eq!(dir.names(), Vec::<String>::new());
+}
+
+#[cfg(feature = "lossless")]
+#[test]
+fn a_lossless_movie_holds_the_very_frames() {
+    let dir = Scratch::new("lossless");
+    for (spec, name) in [(h264(), "a.mp4"), (hevc(), "a.mov")] {
+        let spec = ExportSpec {
+            destination: dir.0.join(name),
+            ..spec
+        };
+        let _ = Encoder::new(&spec).unwrap();
+        let mut export = export(spec.clone()).unwrap();
+        let given = frames(&spec);
+        for input in &given {
+            export.push_encoder_input(input).unwrap();
+        }
+        export.push_audio(&mix(&spec)).unwrap();
+        let made = export.finish().unwrap();
+        let worst = made.report.pixels.iter().map(|p| p.error_cv).fold(0.0, f64::max);
+        assert_eq!((made.report.frames, worst), (75, 0.0));
+    }
+    assert_eq!(dir.names().len(), 2);
+}

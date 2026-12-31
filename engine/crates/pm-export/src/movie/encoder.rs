@@ -91,7 +91,8 @@ impl Encoder {
                 ff::avcodec_open2(this.ctx, codec, &mut options.0),
             )?;
             if ON_A_CARD && spec.tags.chroma_location() == ChromaLocation::TopLeft {
-                this.siting = Some(Siting::new(this.ctx)?);
+                let par = this.parameters();
+                this.siting = Some(Siting::new(par.0, c.time_base)?);
             }
             this.packet = ff::av_packet_alloc();
             this.frame = ff::av_frame_alloc();
@@ -110,7 +111,7 @@ impl Encoder {
         unsafe {
             let par = ff::avcodec_parameters_alloc();
             match &self.siting {
-                Some(s) => ff::avcodec_parameters_copy(par, (*s.0).par_out),
+                Some(siting) => ff::avcodec_parameters_copy(par, siting.parameters()),
                 None => ff::avcodec_parameters_from_context(par, self.ctx),
             };
             Parameters(par)
@@ -273,7 +274,7 @@ unsafe fn write_apart(f: &mut ff::AVFrame, input: &EncoderInput) -> Result<(), E
 
 /// NVENC cannot be told where the chroma sits, and a stream that does not say
 /// means the left: this writes BT.2100's top-left into the HEVC parameter sets.
-struct Siting(*mut ff::AVBSFContext);
+pub struct Siting(*mut ff::AVBSFContext);
 
 impl Drop for Siting {
     fn drop(&mut self) {
@@ -282,7 +283,16 @@ impl Drop for Siting {
 }
 
 impl Siting {
-    fn new(encoder: *mut ff::AVCodecContext) -> Result<Self, Error> {
+    /// For the stream `par` describes, with its times in `unit`.
+    pub fn new(par: *const ff::AVCodecParameters, unit: ff::AVRational) -> Result<Self, Error> {
+        Self::at(par, unit, ChromaLocation::TopLeft)
+    }
+
+    pub fn at(
+        par: *const ff::AVCodecParameters,
+        unit: ff::AVRational,
+        place: ChromaLocation,
+    ) -> Result<Self, Error> {
         unsafe {
             let mut this = Siting(ptr::null_mut());
             let filter = ff::av_bsf_get_by_name(c"hevc_metadata".as_ptr());
@@ -293,16 +303,15 @@ impl Siting {
             let c = &mut *this.0;
             check(
                 "chroma siting",
-                ff::avcodec_parameters_from_context(c.par_in, encoder),
+                ff::avcodec_parameters_copy(c.par_in, par),
             )?;
-            c.time_base_in = (*encoder).time_base;
-            let place = ChromaLocation::TopLeft.sample_loc_type();
+            c.time_base_in = unit;
             check(
                 "chroma siting",
                 ff::av_opt_set_int(
                     c.priv_data,
                     c"chroma_sample_loc_type".as_ptr(),
-                    place.into(),
+                    place.sample_loc_type().into(),
                     0,
                 ),
             )?;
@@ -311,7 +320,11 @@ impl Siting {
         }
     }
 
-    fn pass(
+    pub fn parameters(&self) -> *const ff::AVCodecParameters {
+        unsafe { (*self.0).par_out }
+    }
+
+    pub fn pass(
         &self,
         packet: *mut ff::AVPacket,
         unit: ff::AVRational,

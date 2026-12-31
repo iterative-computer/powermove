@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use pm_media::sys::ffmpeg as ff;
 
+use super::encoder::ON_A_CARD;
 use crate::Error;
 use crate::convert::{EncoderInput, Plane, PlaneData};
 use crate::ff::{Decoder, Demuxer, EAGAIN, file_url, rational};
-use crate::settings::{ExportSpec, InputFormat};
+use crate::settings::{ChromaLocation, ExportSpec, InputFormat};
 use crate::verify::Decoded;
 
 fn check(what: &str, e: i32) -> Result<i32, Error> {
@@ -121,6 +122,15 @@ pub fn decode(
             }
             if ff::av_compare_ts(f.pts, video.unit, frames as i64, rate) != 0 {
                 return Err(Error::Verify(format!("frame {frames} is not at its time")));
+            }
+            // A stream that does not say means the left.
+            let place = match f.chroma_location {
+                ff::AVCHROMA_LOC_LEFT | ff::AVCHROMA_LOC_UNSPECIFIED => ChromaLocation::Left,
+                ff::AVCHROMA_LOC_TOPLEFT => ChromaLocation::TopLeft,
+                _ => return Err(Error::Verify("the chroma sits nowhere known".into())),
+            };
+            if ON_A_CARD && place != spec.tags.chroma_location() {
+                return Err(Error::Verify("the chroma sits elsewhere".into()));
             }
             decoded.add(frames, spec.frames, planes(f, format, (spec.width, spec.height))?);
             frames += 1;
