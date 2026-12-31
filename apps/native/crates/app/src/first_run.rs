@@ -439,6 +439,8 @@ pub struct Flow {
     agent_busy: bool,
     /// Whether to stop the agent's task is being asked, or was chosen.
     stop: Option<StopAgent>,
+    /// Another wait began after the stop was chosen: there is no third.
+    stop_waited: bool,
     /// The onboarding step on screen and since when (telemetry's time on it).
     step_since: Option<(Onboard, std::time::Instant)>,
 }
@@ -491,6 +493,7 @@ impl Flow {
             entered: false,
             agent_busy: false,
             stop: None,
+            stop_waited: false,
             step_since: None,
             plan,
         }
@@ -623,6 +626,7 @@ impl Flow {
         self.entry = Entry::Entering;
         self.agent_busy = false;
         self.stop = None;
+        self.stop_waited = false;
         vec![Effect::Enter(self.chosen.clone())]
     }
     /// The library opened and the app's first window is up: the first run is
@@ -649,11 +653,26 @@ impl Flow {
         vec![]
     }
     /// The wait ended before the agent's call did. The agent goes on, and the
-    /// person can try again. A question on screen stays there.
+    /// person can try again. A question on screen stays there. A stop chosen
+    /// late in the wait takes longer than what was left of it: one more follows.
     pub fn agent_still_working(&mut self) -> Vec<Effect> {
+        if self.stop == Some(StopAgent::Chosen) {
+            if !self.stop_waited {
+                return self.wait_for_stop();
+            }
+            self.stop = None;
+        }
         self.entry = Entry::AgentWorking;
         self.agent_busy = false;
         vec![]
+    }
+    /// Asks for the library again while the agent's task is being stopped.
+    fn wait_for_stop(&mut self) -> Vec<Effect> {
+        let effects = self.enter();
+        self.agent_busy = true;
+        self.stop = Some(StopAgent::Chosen);
+        self.stop_waited = true;
+        effects
     }
     /// The worker's live bytes and any unanswered folder prompt, polled. True if
     /// the frame changed.
@@ -1330,9 +1349,7 @@ impl Flow {
                 return vec![Effect::StopAgent];
             }
             (Entry::AgentWorking, "stop_and_open") if self.stop == Some(StopAgent::Asked) => {
-                let mut effects = self.enter();
-                self.agent_busy = true;
-                self.stop = Some(StopAgent::Chosen);
+                let mut effects = self.wait_for_stop();
                 effects.push(Effect::StopAgent);
                 return effects;
             }

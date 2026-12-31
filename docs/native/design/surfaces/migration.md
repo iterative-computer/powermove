@@ -69,7 +69,8 @@ unfinished task are undone, and an unfinished export is discarded.`, `Stop and O
 `Keep Waiting` (default). The question stays when the 60 s run out; `Keep Waiting` then
 starts another wait. If the agent finishes meanwhile, the editor opens. After `Stop and
 Open`: `Opening Powermove`, line `Powermove opens when the agent’s task has stopped.`,
-spinner with `Stopping the agent’s task…`, `Quit Powermove`. Stopping is never the
+spinner with `Stopping the agent’s task…`, `Quit Powermove`. It stays for one more
+wait if the 60 s run out meanwhile. Stopping is never the
 primary button, and Return never presses it.
 
 **Normal path.** With nothing to review, `Your library is ready` is skipped and the editor

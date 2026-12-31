@@ -33,7 +33,9 @@ If the library can't open, the editor stays closed: the Welcome window says so, 
 Details, `Try Again` and `Quit`. If an agent's `--powermove-mcp` helper is working on a
 call or finishing an export, the window says that it waits, for up to 60 s, and then that
 the agent is still working, with `Try Again` and `Quit`. Both offer `Stop Agent and Open…`,
-which asks first. Without that answer the helper is never stopped ([mcp.md](mcp.md)). A failed later merge doesn't stop the launch. It goes to
+which asks first. Without that answer the helper is never stopped ([mcp.md](mcp.md)). If the
+60 s end while the agent's task is being stopped, one more wait follows by itself. An
+interface asked for during setup waits only 5 s for an agent; the end of setup asks again. A failed later merge doesn't stop the launch. It goes to
 Window ▸ Error Log and the status bar, and resumes next launch.
 
 ## Bootstrap

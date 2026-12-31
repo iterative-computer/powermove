@@ -928,7 +928,7 @@ fn an_agents_task_is_stopped_only_after_the_person_confirms_it() {
     assert!(flow.visible());
     nothing(&mut flow, "stop_agent");
     nothing(&mut flow, "stop_and_open");
-    // It couldn't be stopped: nothing stays chosen.
+    // It couldn't be stopped in a whole wait: nothing stays chosen.
     flow.agent_still_working();
     titled(&flow.frame(), "An agent is still working");
     flow.action("stop_agent");
@@ -938,6 +938,22 @@ fn an_agents_task_is_stopped_only_after_the_person_confirms_it() {
     flow.waiting_for_agent();
     flow.action("stop_agent");
     assert_eq!(flow.action("stop_and_open"), vec![Effect::StopAgent]);
+    // Chosen late: that wait ends before the agent's task has stopped. One
+    // more follows by itself, without stopping it again, and only one.
+    assert_eq!(flow.agent_still_working(), vec![Effect::Enter(None)]);
+    assert_eq!(
+        flow.frame().status.as_deref(),
+        Some("Stopping the agent’s task…")
+    );
+    nothing(&mut flow, "stop_and_open");
+    assert!(flow.agent_still_working().is_empty());
+    titled(&flow.frame(), "An agent is still working");
+    // The next stop has its own.
+    assert_eq!(flow.action("try_again"), vec![Effect::Enter(None)]);
+    flow.waiting_for_agent();
+    flow.action("stop_agent");
+    assert_eq!(flow.action("stop_and_open"), vec![Effect::StopAgent]);
+    assert_eq!(flow.agent_still_working(), vec![Effect::Enter(None)]);
     flow.agent_let_go();
     assert_eq!(flow.frame().status.as_deref(), Some("Opening Powermove…"));
 
