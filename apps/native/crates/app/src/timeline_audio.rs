@@ -873,7 +873,7 @@ impl TimelineSurface {
         // Existing key glyphs keep ordinary key selection/dragging. Cmd-click
         // on the gain line still inserts (or updates) a gain key as requested.
         if hit.id.starts_with("audio-level:")
-            && !event.modifiers.platform
+            && !event.modifiers.secondary()
             && frame
                 .hit_key_across(x, y, KEY_REACH, self.tokens.metrics.row as f64)
                 .is_some()
@@ -910,7 +910,7 @@ impl TimelineSurface {
                 - layer.from)
                 .clamp(0., layer.duration);
         let gain = hit.detail["gain"].as_f64().unwrap_or(1.);
-        if event.modifiers.platform && matches!(path, "c.gain" | "c.audioGain") {
+        if event.modifiers.secondary() && matches!(path, "c.gain" | "c.audioGain") {
             let at = layer.from + frame_time(&self.model, at - layer.from);
             let gain = self
                 .kernel

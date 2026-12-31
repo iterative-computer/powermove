@@ -2087,7 +2087,7 @@ impl GizmoSurface {
             let click = (handle == Handle::Plane && !on_marker).then(|| super::Press {
                 at,
                 shift: event.modifiers.shift,
-                deep: event.modifiers.platform || event.modifiers.control,
+                deep: event.modifiers.secondary() || event.modifiers.control,
                 time: self.host.time(cx),
                 inside: true,
             });
@@ -2723,7 +2723,7 @@ impl GizmoSurface {
             f32::from(event.position.y - frame.origin.y) as f64 / frame.scale,
         ];
         let fine = if event.modifiers.shift { 0.1 } else { 1. };
-        let snap = event.modifiers.control || event.modifiers.platform;
+        let snap = event.modifiers.control || event.modifiers.secondary();
         let d = [
             (at[0] - drag.origin[0]) * fine,
             (at[1] - drag.origin[1]) * fine,
@@ -3196,7 +3196,7 @@ impl GizmoSurface {
             ScrollDelta::Pixels(_) => {
                 let d = event.delta.pixel_delta(line);
                 let (dx, dy) = (f32::from(d.x) as f64, f32::from(d.y) as f64);
-                if m.control || m.platform || m.alt || self.studio.tool == Tool::Zoom {
+                if m.control || m.secondary() || m.alt || self.studio.tool == Tool::Zoom {
                     dolly(start, -dy, self.studio.nav_lens(&scene))
                 } else if m.shift {
                     pan(

@@ -1681,7 +1681,7 @@ impl Editor {
             cx.stop_propagation();
             return;
         }
-        if event.modifiers.control || event.modifiers.platform || event.modifiers.shift {
+        if event.modifiers.control || event.modifiers.secondary() || event.modifiers.shift {
             return;
         }
         let by = -f32::from(
@@ -4670,7 +4670,7 @@ impl Editor {
     fn mounted_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let focused_target = self.mounted_input_focus.borrow().clone();
         if let Some(target) = focused_target
-            && !e.keystroke.modifiers.platform
+            && !e.keystroke.modifiers.secondary()
             && !e.keystroke.modifiers.control
             && !e.keystroke.modifiers.function
         {
@@ -7039,7 +7039,7 @@ impl Editor {
                                 if !scrolling
                                     || this.gesture.is_some()
                                     || event.modifiers.control
-                                    || event.modifiers.platform
+                                    || event.modifiers.secondary()
                                 {
                                     return;
                                 }
