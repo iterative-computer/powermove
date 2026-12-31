@@ -880,7 +880,7 @@ impl Controller {
         if self.extensions.unresponsive.is_some() {
             return;
         }
-        let front = crate::alert::can_attach_background_sheet(&self.host.borrow().window);
+        let front = crate::alert::can_attach_background_sheet(&self.host.borrow().window, cx);
         if !watchdog_can_present(front, long_operation, since_wait) {
             if watchdog_can_present(true, long_operation, since_wait)
                 && !self.extensions.busy_attention
