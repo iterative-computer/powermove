@@ -1298,16 +1298,17 @@ impl pm_shell::integration::Integration for Bridge {
         if c.published.is_none() {
             return String::new();
         }
-        let presented = c.viewer.as_ref().map_or(0, |v| v.status().presented);
-        let playback =
-            c.frame_facts
-                .playback_state(c.playing(), presented, std::time::Instant::now());
-        let small = c.media_mode != pm_engine_service::MediaMode::Originals
+        // Of what is looked at: a client's video too.
+        let film = crate::review::flip::state(c);
+        let presented = crate::review::flip::viewer(c).map_or(0, |v| v.status().presented);
+        let playing = film.as_ref().map_or_else(|| c.playing(), |film| film.plays);
+        let playback = c.frame_facts.playback_state(playing, presented, std::time::Instant::now());
+        let small = film.is_none() && c.media_mode != pm_engine_service::MediaMode::Originals
             && c.frame_facts.shows_small(c.published.as_ref(), &c.builtins.small, c.time());
         format!(
             "{playback}{} · {}",
             if small { " · Small Copy" } else { "" },
-            panels::format_facts(c.dimensions, c.rate.to_f64())
+            panels::format_facts(c.dimensions, crate::review::flip::measures(c).1.to_f64())
         )
     }
     fn status_alert(&self, cx: &App) -> String {
