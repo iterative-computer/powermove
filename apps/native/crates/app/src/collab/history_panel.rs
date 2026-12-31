@@ -193,6 +193,8 @@ pub struct History {
     stuck: bool,
     versions: Versions,
     finds: Finds<Finding>,
+    /// Who was sent which, as the list says it.
+    sent: Sent,
     /// Reads which there are.
     listing: Option<gpui::Task<()>>,
 }
@@ -209,6 +211,7 @@ impl History {
             stuck: false,
             versions,
             finds: Finds::default(),
+            sent: Sent::new(),
             listing: None,
         }
     }
@@ -404,6 +407,14 @@ impl Controller {
     fn history_open(&mut self) -> Option<&mut History> {
         self.sync.history.as_mut().filter(|open| open.open && open.holds)
     }
+    /// The project's links changed, and with them maybe who was sent what.
+    pub(crate) fn links_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(published) = self.published.clone() else { return };
+        let sent = sent(own_id(&published), cx);
+        if self.history_open().is_some_and(|list| list.sent != sent) {
+            self.list_versions(cx);
+        }
+    }
     /// Reads which versions there are, and goes on with what isn't known of
     /// them.
     pub(super) fn list_versions(&mut self, cx: &mut Context<Self>) {
@@ -414,6 +425,7 @@ impl Controller {
         list.versions = versions;
         let limit = list.limit;
         let sent = sent(own_id(&published), cx);
+        list.sent = sent.clone();
         let work = cx.background_spawn(async move {
             let stuck = crate::mcp_services::keeper().and_then(|keeper| keeper.trouble(history.id()));
             let read = read(&history, limit, published.dirty || stuck.is_some(), ratio, &sent)?;

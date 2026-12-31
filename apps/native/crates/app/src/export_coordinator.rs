@@ -101,11 +101,14 @@ pub(crate) fn toolbar_activity(job: Option<&Run>, tasks: &BackgroundTasks) -> Op
     // Before admission there is no Background Tasks row for this run.
     let mut count = usize::from(matches!(local, Some((None, 1..))));
     let mut percent = None;
+    let mut sends = count == 0;
     for task in tasks.iter() {
         if !matches!(task.kind, TaskKind::Export | TaskKind::Send) || task.state.terminal() {
             continue;
         }
         count += 1;
+        // One for a client is an export until it is drawn.
+        sends &= task.kind == TaskKind::Send && task.unit == Some(ProgressUnit::Bytes);
         let task_percent = match local {
             Some((Some(id), progress)) if id == task.id => progress.checked_sub(2),
             _ if task.state != TaskState::Queued && task.completed > 0 && task.total > 0 => {
@@ -118,7 +121,7 @@ pub(crate) fn toolbar_activity(job: Option<&Run>, tasks: &BackgroundTasks) -> Op
         // Show the first export with known progress in queue order.
         percent = percent.or(task_percent);
     }
-    (count > 0).then_some(ExportActivity { percent, count })
+    (count > 0).then_some(ExportActivity { percent, count, sends })
 }
 
 /// How to stop a running export: an agent's flag, or a window's job.
@@ -2076,7 +2079,7 @@ mod toolbar_activity_tests {
         assert_eq!(toolbar_activity(Some(&job), &tasks), None);
 
         job.progress.store(1, Ordering::Release);
-        let preparing = Some(ExportActivity { percent: None, count: 1 });
+        let preparing = Some(ExportActivity { percent: None, count: 1, sends: false });
         assert_eq!(toolbar_activity(Some(&job), &tasks), preparing);
 
         let id = enqueue(&mut tasks, TaskKind::Export);
@@ -2090,9 +2093,30 @@ mod toolbar_activity_tests {
         assert_eq!(toolbar_activity(Some(&job), &tasks), Some(ExportActivity {
             percent: Some(42),
             count: 1,
+            sends: false,
         }));
         tasks.finish(ticket, Ok(())).unwrap();
         assert_eq!(toolbar_activity(Some(&job), &tasks), None);
+    }
+
+    #[test]
+    fn a_clients_video_is_said_to_be_sent_once_it_is_drawn() {
+        let mut tasks = BackgroundTasks::default();
+        let sends = |tasks: &BackgroundTasks| toolbar_activity(None, tasks).unwrap().sends;
+        enqueue(&mut tasks, TaskKind::Send);
+        assert!(!sends(&tasks));
+        let ticket = tasks.start_next().unwrap();
+        tasks.finish(ticket, Ok(())).unwrap();
+        tasks.enqueue("window".into(), "project".into(), TaskSpec {
+            title: "V2".into(),
+            kind: TaskKind::Send,
+            unit: ProgressUnit::Bytes,
+            priority: 0,
+            total: 100,
+        }).unwrap();
+        assert!(sends(&tasks));
+        enqueue(&mut tasks, TaskKind::Export);
+        assert!(!sends(&tasks), "an export is under way too");
     }
 
     #[test]
@@ -2102,10 +2126,10 @@ mod toolbar_activity_tests {
         let ticket = tasks.start_next().unwrap();
         let pending = enqueue(&mut tasks, TaskKind::Export);
         enqueue(&mut tasks, TaskKind::Captions);
-        assert_eq!(toolbar_activity(None, &tasks), Some(ExportActivity { percent: None, count: 2 }));
+        assert_eq!(toolbar_activity(None, &tasks), Some(ExportActivity { percent: None, count: 2, sends: false }));
 
         tasks.progress(ticket, 42, 100).unwrap();
-        assert_eq!(toolbar_activity(None, &tasks), Some(ExportActivity { percent: Some(42), count: 2 }));
+        assert_eq!(toolbar_activity(None, &tasks), Some(ExportActivity { percent: Some(42), count: 2, sends: false }));
         tasks.cancel(pending).unwrap();
         tasks.cancel(running).unwrap();
         assert_eq!(toolbar_activity(None, &tasks).unwrap().count, 1);

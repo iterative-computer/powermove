@@ -584,6 +584,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
             id="export.options"
             role="group"
             label="Export options"
+            metadata={{ scrollEdge: "colors.panel" }}
             style={{
               ...stack,
               gap: token("space.lg"),
