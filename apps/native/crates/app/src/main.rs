@@ -739,10 +739,10 @@ fn main() -> Result<()> {
             automation.agent_workspace = Some(Arc::new(pm_agents::launch::grants::workspace));
             automation.agent_grants = Some(Arc::new(|token: &str| {
                 pm_agents::launch::grants::resolve(token).map(|(run, access)| {
-                    let access = if access == pm_agents::Access::Editor {
-                        "editor"
-                    } else {
-                        "project"
+                    let access = match access {
+                        pm_agents::Access::Editor => "editor",
+                        pm_agents::Access::Project | pm_agents::Access::Computer => "project",
+                        pm_agents::Access::Held => pm_mcp::held::ACCESS,
                     };
                     (run, access.to_owned())
                 })
