@@ -4,7 +4,7 @@ import type { LibraryError, SyncError } from '@powermove/registry/wire';
    backend's own error text never reaches a v2 response body (app.ts maps v1 ApiErrors and unknown failures under /v2
    to codes too). */
 export class V2Error extends Error {
-  constructor(readonly status: 400 | 401 | 402 | 403 | 404 | 409 | 413 | 422 | 429 | 500 | 502 | 503, readonly code: string, readonly retryAfter?: number, readonly reason?: string, readonly more?: Record<string, unknown>) { super(code); }
+  constructor(readonly status: 400 | 401 | 402 | 403 | 404 | 409 | 410 | 413 | 422 | 429 | 500 | 502 | 503, readonly code: string, readonly retryAfter?: number, readonly reason?: string, readonly more?: Record<string, unknown>) { super(code); }
 }
 
 /** A refusal of push and pull that says more than a code (wire/sync.ts, wire/library.ts). */

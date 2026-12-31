@@ -92,7 +92,7 @@ export const CloudRenders = {
    * (and then needs no signature). `maximum` must be the price of now: `price_changed` 409 has the new one. `offCloud`:
    * `off_cloud` 403 names those that a workspace that takes only proxies doesn't let go up even with a yes. Otherwise as Price,
    * and `limit_reached` 409 (`cloudRenders`), `storage_full` 413, `payment_needed` 402 (a render never buys storage),
-   * `credits_exhausted`, `extra_usage_paused`, `payment_failed` 402.
+   * `credits_exhausted`, `extra_usage_paused`, `payment_failed` 402, `extension_blocked` 409 (`extensions`, by id).
    */
   Start: { Req: Req(Empty, Empty, z.strictObject({ id: Uuid, ...Figures, ...Locked, maximum: Credits, offCloud: z.array(Sha256).max(CLOUD_LIMITS.offCloud) })), Res: CloudRender },
   /** GET /: the caller's own in one workspace, newest first, 100. */

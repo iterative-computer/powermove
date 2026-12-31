@@ -15,7 +15,7 @@ import type { Data, Db } from '../db/client';
 import { rowsOf } from '../db/list';
 import { changed } from '../live';
 import { creditLedger, storageAccounts, storagePayments, stripeCustomers } from '../db/schema';
-import { usage } from '../storage';
+import { cloudStored, usage } from '../storage';
 import { syncError, V2Error } from '../v2-error';
 import { asCardholder, endPayment, type Payer } from './cardholder';
 import { currentSubscription } from './ledger';
@@ -300,7 +300,8 @@ export async function renewStorage(data: Data, env: CloudflareBindings): Promise
     try {
       const { past, open } = await data.tx(async (tx) => {
         await lockStorage(tx, workspaceId);
-        const { used } = await usage(tx, workspaceId), settled = await settleStorage(tx, workspaceId, used), past = settled.past(used), { balance } = settled;
+        // What is there for renders in the cloud goes by itself, and never makes anyone buy more.
+        const { used } = await usage(tx, workspaceId), settled = await settleStorage(tx, workspaceId, used), past = settled.past(used - await cloudStored(tx, workspaceId)), { balance } = settled;
         return { past: balance < monthNano(past) ? past : 0, open: await paymentUnderWay(tx, workspaceId) };
       });
       // One that failed is tried again once a day, while it is still needed.

@@ -6,6 +6,7 @@ CREATE TABLE "cloud_attempts" (
 	"number" integer NOT NULL,
 	"ordered_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"ends_at" timestamp with time zone NOT NULL,
+	"rate" bigint NOT NULL,
 	"machine_id" text,
 	"ticket_hash" text NOT NULL,
 	"started_at" timestamp with time zone,
@@ -32,6 +33,7 @@ CREATE TABLE "cloud_files" (
 	"sha256" text NOT NULL,
 	"size" bigint NOT NULL,
 	"key" text NOT NULL,
+	"ready" boolean DEFAULT true NOT NULL,
 	"at" timestamp with time zone DEFAULT now() NOT NULL,
 	"leased_until" timestamp with time zone NOT NULL,
 	CONSTRAINT "cloud_files_key_unique" UNIQUE("key")
@@ -65,6 +67,7 @@ CREATE TABLE "cloud_renders" (
 	"expires_at" timestamp with time zone NOT NULL,
 	"not_before" timestamp with time zone,
 	"maximum_nano" bigint NOT NULL,
+	"rate" bigint NOT NULL,
 	"seconds" integer NOT NULL,
 	"expected" integer NOT NULL,
 	"frames" bigint NOT NULL,
@@ -76,7 +79,8 @@ CREATE TABLE "cloud_renders" (
 	"cost_nano" bigint,
 	"failure" jsonb,
 	"video_id" uuid,
-	"broken" text
+	"broken" text,
+	"broken_at" timestamp with time zone
 );
 --> statement-breakpoint
 DROP INDEX "uploads_one_each";--> statement-breakpoint
@@ -100,4 +104,4 @@ CREATE INDEX "cloud_renders_workspace_idx" ON "cloud_renders" USING btree ("work
 CREATE INDEX "cloud_renders_by_idx" ON "cloud_renders" USING btree ("by","asked_at");--> statement-breakpoint
 CREATE INDEX "cloud_renders_open_idx" ON "cloud_renders" USING btree ("state") WHERE "cloud_renders"."ended_at" is null;--> statement-breakpoint
 ALTER TABLE "uploads" ADD CONSTRAINT "uploads_render_id_cloud_renders_id_fk" FOREIGN KEY ("render_id") REFERENCES "public"."cloud_renders"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-CREATE UNIQUE INDEX "uploads_one_each" ON "uploads" USING btree (coalesce("render_id", "project_id", "workspace_id"),"user_id","kind","sha");
+CREATE UNIQUE INDEX "uploads_one_each" ON "uploads" USING btree (coalesce("render_id", "project_id", "workspace_id"),coalesce("attempt", 0),"user_id","kind","sha");

@@ -1,5 +1,5 @@
 {
-  "id": "e7fbd52e-dbd7-4f85-8b15-bb671df0ec83",
+  "id": "810fe725-51f2-4807-929f-29d3ef643249",
   "prevId": "4d7f7137-7cf5-4d2a-b6a3-ebbd0a349c28",
   "version": "7",
   "dialect": "postgresql",
@@ -430,6 +430,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "rate": {
+          "name": "rate",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
         "machine_id": {
           "name": "machine_id",
           "type": "text",
@@ -633,6 +639,13 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "ready": {
+          "name": "ready",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
         },
         "at": {
           "name": "at",
@@ -930,6 +943,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "rate": {
+          "name": "rate",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
         "seconds": {
           "name": "seconds",
           "type": "integer",
@@ -1001,6 +1020,12 @@
         "broken": {
           "name": "broken",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "broken_at": {
+          "name": "broken_at",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         }
@@ -6462,6 +6487,12 @@
           "columns": [
             {
               "expression": "coalesce(\"render_id\", \"project_id\", \"workspace_id\")",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "coalesce(\"attempt\", 0)",
               "asc": true,
               "isExpression": true,
               "nulls": "last"
