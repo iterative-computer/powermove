@@ -1,5 +1,6 @@
 //! What lies over the client's video in the viewer, where the edit has its
-//! handles, guides and comments: it moves the picture and takes nothing else.
+//! handles and guides: it moves the picture and takes nothing else. What the
+//! client wrote stays over it ([`crate::review::notes`]).
 use super::{Controller, commands::told};
 use crate::{gizmo::{Navigate, ZoomInput}, v4_view::PanelDrag};
 use gpui::{
@@ -8,7 +9,7 @@ use gpui::{
 };
 
 /// The edit's own surfaces over the viewer.
-const OWN: [&str; 3] = ["viewer.gizmos", "viewer.overlays", "viewer.comments"];
+const OWN: [&str; 2] = ["viewer.gizmos", "viewer.overlays"];
 
 struct Look {
     controller: WeakEntity<Controller>,
@@ -80,7 +81,6 @@ pub(super) fn take_away(v: &Controller, cx: &mut Context<Controller>) {
     let own = [
         v.builtins.gizmos.clone().map(AnyView::from),
         v.builtins.overlays.clone().map(AnyView::from),
-        v.builtins.comments.clone().map(AnyView::from),
     ];
     {
         let mut views = v.builtins.natives.views.borrow_mut();

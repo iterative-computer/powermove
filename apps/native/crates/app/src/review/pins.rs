@@ -58,7 +58,7 @@ pub(super) fn spread(n: usize, middle: f32, [from, to]: [f32; 2]) -> Vec<f32> {
 }
 
 pub struct Pins {
-    notes: Entity<ClientNotes>,
+    pub(super) notes: Entity<ClientNotes>,
     timeline: Entity<TimelineSurface>,
     motion: Motion<u64>,
     /// The stack that is open, by its first comment, and how far each is.
@@ -186,7 +186,6 @@ impl Render for Pins {
             return root;
         };
         let still = t.accessibility.reduce_motion;
-        self.motion.frame(window);
         self.pass(&now, still);
         let dt = self.clock.tick(std::time::Instant::now()).min(1. / 30.);
         let timeline = self.timeline.read(cx);
@@ -309,6 +308,8 @@ impl Render for Pins {
             timeline_of(&self.timeline, |timeline, cx| timeline.no_note(cx), cx);
         }
         let look = look.map(|(note, x)| self.look(&now, &note, x, shows, &t, view, cx));
+        // Last, with all that was set going here.
+        self.motion.frame(window);
         if moving || now.flip.as_ref().is_some_and(|flip| flip.plays) {
             window.request_animation_frame();
         } else {

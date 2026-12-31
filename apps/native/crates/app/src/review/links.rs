@@ -374,6 +374,9 @@ pub fn review_story(story: &str, cx: &mut App) {
         rate: [rate, 1],
         frames: (number("dur") * f64::from(rate)).round().max(1.) as u32,
         reads: as_ == "reader",
+        // What the client watched, a video of what is open.
+        film: std::env::var_os("PM_NATIVE_REVIEW_FILM").and_then(|film| super::files::own(&editor.read(cx).profile, Path::new(&film))),
+        commit: editor.update(cx, |v, _| crate::collab::history::of(&v.profile, v.published.as_ref()?)?.head().ok()?.map(|commit| commit.to_string())),
         // `1.jpg`, `2.jpg` and so on, in the folder this names.
         stills: std::env::var_os("PM_NATIVE_REVIEW_STILLS").map_or(vec![], |folder| {
             (1..).map_while(|n| fs::read(Path::new(&folder).join(format!("{n}.jpg"))).ok()).collect()

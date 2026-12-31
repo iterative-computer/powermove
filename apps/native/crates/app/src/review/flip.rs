@@ -595,6 +595,7 @@ fn wake(v: &Controller) {
 }
 fn changed(v: &mut Controller, cx: &mut Context<Controller>) {
     wake(v);
+    v.follow_client(cx);
     // Without a timeline the viewer's own bar has the time.
     if v.timeline_shown == Some(false) {
         v.update_view_builtins(cx);
@@ -673,6 +674,10 @@ pub(crate) fn tick(v: &mut Controller, sample: &PlaybackTick, clock: Option<Cloc
     if was.1 != is.1 || was.2 != is.2 || was.3 != is.3 {
         cx.notify();
     }
+    if was != is {
+        v.follow_client(cx);
+    }
+    let on = v.flip.on.as_ref()?;
     if was != is && !on.plays && on.picture == Picture::There {
         let (review, video) = (on.review.clone(), on.video.clone());
         stills::due(v, &review, &video, cx);

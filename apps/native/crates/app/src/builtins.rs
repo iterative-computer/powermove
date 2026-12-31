@@ -490,7 +490,6 @@ pub struct Host {
     /// viewer's header, and their pins on the timeline.
     pub(crate) client_notes: Option<Entity<crate::review::notes::ClientNotes>>,
     client_switch: Option<Entity<crate::review::notes::Switch>>,
-    client_pins: Option<Entity<crate::review::pins::Pins>>,
     /// Comments on the interface, in a window over this one while in use.
     pub interface_comments: Option<Entity<crate::comments::CommentsSurface>>,
     pub(crate) comment_layer: Option<WindowHandle<crate::comment_layer::Layer>>,
@@ -818,7 +817,6 @@ impl Controller {
             self.builtins.natives.views.borrow_mut().insert(crate::review::notes::SWITCH.into(), switch.clone().into());
             self.builtins.client_switch = Some(switch);
             self.builtins.client_notes = Some(clients);
-            self.builtins.client_pins = None;
             comments.update(cx, |c, cx| c.refresh(cx));
             self.builtins.comments = Some(comments);
             let host: Rc<dyn crate::gizmo::Host> =
@@ -1341,7 +1339,7 @@ impl Controller {
         let facts = json!({"time":self.time(),"playing":playing,"looping":self.playback.looping,
             "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,
             "studioRender": status.as_ref().and_then(|s| s.studio_render),
-            "studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"review":self.builtins.client_notes.as_ref().is_some_and(|notes| notes.read(cx).linked(self, cx)),"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
+            "studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"review":crate::review::notes::linked(self, cx),"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
             "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"reduceInterfaceMotion":pm_shell::reduce_interface_motion(),"evenSidePanels":pm_shell::even_side_panels(),"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"workspaces":self.workspaces_fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"userMcp":crate::user_mcp::fact(cx),"interfaceMods":interface_mods,
             "tool": json!({ "tool": crate::session::canonical_tool_name(&self.tool), "toolShape": self.shape_variant }),
             "extensionHistory":self.builtins.extension_history.as_ref().map(|(id, versions, waiting)| json!({"id":id,"versions":versions,
@@ -1390,7 +1388,6 @@ impl Controller {
             }
         }
         self.sync_viewer_stage();
-        self.follow_client(cx);
         let due = self.builtins.clock.due(time, playing);
         // Scrubbing the ruler, Properties (and Timeline when it has expanded
         // property rows) follow the time as they do in playback (each new
@@ -1527,9 +1524,9 @@ impl Controller {
         })
         .detach();
     }
-    /// What a client wrote follows the video while the link is looked at.
-    fn follow_client(&self, cx: &mut Context<Self>) {
-        if crate::review::looks_at_link(self, cx) && let Some(notes) = &self.builtins.client_notes {
+    /// What a client wrote follows the video it is about.
+    pub(crate) fn follow_client(&self, cx: &mut Context<Self>) {
+        if let Some(notes) = &self.builtins.client_notes {
             App::notify(cx, notes.entity_id());
         }
     }
@@ -1561,7 +1558,7 @@ impl Controller {
     pub(crate) fn close_client_note(&self, cx: &mut Context<Self>) -> bool {
         let Some(notes) = self.builtins.client_notes.clone().filter(|notes| notes.read(cx).shows()) else { return false };
         let selected = self.published.as_ref().is_some_and(|p| !p.selection.layers().is_empty());
-        if selected && !crate::review::looks_at_link(self, cx) {
+        if selected && !flip::is_on(self) {
             return false;
         }
         cx.defer(move |cx| notes.update(cx, |notes, cx| notes.close(cx)));
@@ -3333,8 +3330,7 @@ impl Controller {
                             .min_h(px(0.))
                             .w_full()
                             .overflow_hidden()
-                            .child(fixed_body_view(id, &view, !fixed))
-                            .children(self.client_pins(id, cx)),
+                            .child(fixed_body_view(id, &view, !fixed)),
                     )
                     .children(bottom_slot)
                     .child(keep)
@@ -3738,11 +3734,6 @@ impl Controller {
                     .into_any_element()
             })
             .collect()
-    }
-    /// The clients' comments over the timeline's own body.
-    fn client_pins(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Entity<crate::review::pins::Pins>> {
-        let (notes, timeline) = (self.builtins.client_notes.clone()?, self.builtins.timeline.clone().filter(|_| id == "timeline")?);
-        Some(self.builtins.client_pins.get_or_insert_with(|| cx.new(|cx| crate::review::pins::Pins::new(notes, timeline, cx))).clone())
     }
     pub fn builtin_header(
         &mut self,

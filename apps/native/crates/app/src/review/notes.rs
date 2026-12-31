@@ -4,10 +4,11 @@
 //! timeline ([`super::pins`]). The one that is open is a sheet of glass over
 //! the picture ([`NoteCard`]), which comes along to the editor's own edit and
 //! says nothing there about where in it the comment would be.
-use super::{fix::{self, Agent, Fix}, flip::{self, Flip}, links, sending, stand_in, veil::veil};
+use super::{fix::{self, Agent, Fix}, flip::{self, Flip, Picture}, links, sending, stand_in, veil::veil};
 use crate::{collab, comments::CommentsSurface, session::Controller, takes_panel::document_id};
 use gpui::{prelude::*, *};
 use pm_cloud_client::wire::{Uuid, reviews::{May, NoteState, Review, ReviewNote, ReviewVideo, Visitor}};
+use pm_protocol::clock::TransportCommand;
 use pm_design::{Tokens, motion::{Animated, Clock, POINT_PRECISION, Spring}};
 use pm_shell::avatar::{Avatar, Person};
 use pm_shell::note_card::{Act, Button, Card, Foot, Lead, Mark, NoteCard, PEN, Seen};
@@ -102,6 +103,8 @@ pub struct ClientNotes {
     stood: Option<f64>,
     /// The one whose fix is being kept.
     keeps: Option<Uuid>,
+    /// The video that was fetched before it is looked at.
+    ahead: Option<Uuid>,
 }
 pub(super) fn person(of: &Visitor) -> Person {
     let Visitor { name, face, colour, .. } = of;
@@ -114,6 +117,30 @@ pub fn moment(seconds: f64) -> String {
     if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes}:{seconds:02}") }
 }
 
+/// Stands still at `seconds` of the editor's own edit.
+fn stand_at(v: &mut Controller, seconds: f64, cx: &mut Context<Controller>) {
+    if let Some(viewer) = &v.viewer && v.playing() {
+        let _ = viewer.command(TransportCommand::Pause);
+    }
+    v.seek(seconds);
+    cx.notify();
+}
+
+/// The links with a video of the composition that is looked at: the open one,
+/// or the one the client's video was made of.
+fn sent(editor: &Controller, flip: Option<&Flip>, cx: &App) -> Vec<Review> {
+    let Some(published) = editor.published.as_deref() else { return vec![] };
+    let looked_at = flip.and_then(|flip| links::review(&flip.review, cx)).map(|review| review.comp);
+    let Some(comp) = looked_at.or_else(|| published.snapshot.open_comp().map(|comp| comp.to_string())) else { return vec![] };
+    let mut links = document_id(published).map(|document| links::of(&document, cx)).unwrap_or_default();
+    links.retain(|review| review.comp == comp && !links::seen(review).is_empty());
+    links
+}
+/// Whether the open composition was sent to a client.
+pub fn linked(editor: &Controller, cx: &App) -> bool {
+    !sent(editor, flip::state(editor).as_ref(), cx).is_empty()
+}
+
 /// The video that was sent last.
 fn newest(links: &[Review]) -> Option<Uuid> {
     links.iter().flat_map(links::seen).max_by_key(|video| video.at.0).map(|video| video.id.clone())
@@ -123,16 +150,15 @@ impl ClientNotes {
     pub fn new(editor: WeakEntity<Controller>, host: Rc<dyn crate::gizmo::Host>, own: Entity<CommentsSurface>, tokens: Tokens, cx: &mut Context<Self>) -> Self {
         cx.observe_global::<links::Links>(|s, cx| {
             s.hear(cx);
+            s.look_ahead(cx);
             cx.notify();
         }).detach();
         cx.observe_global::<collab::Collab>(|s, cx| s.hear(cx)).detach();
         cx.observe_global::<fix::Fixes>(|_, cx| cx.notify()).detach();
-        #[cfg(debug_assertions)]
-        cx.observe_global::<stand_in::Stand>(|_, cx| cx.notify()).detach();
         Self {
             editor, host, own, tokens, review: None, video: None, newest: None, open: None, ending: false, card: None, does: vec![], others: vec![],
             bounds: Default::default(), place: Animated::new([0.; 2], Spring::SNAP, POINT_PRECISION), corner: 0, placed: None, held: false,
-            clock: Clock::default(), draws: None, shown: None, stood: None, keeps: None,
+            clock: Clock::default(), draws: None, shown: None, stood: None, keeps: None, ahead: None,
         }
     }
     pub fn tokens(&self) -> &Tokens {
@@ -145,17 +171,9 @@ impl ClientNotes {
     pub fn now(&self, cx: &App) -> Option<Now> {
         self.of(self.editor.upgrade()?.read(cx), cx)
     }
-    /// Whether the open composition was sent to a client.
-    pub fn linked(&self, editor: &Controller, cx: &App) -> bool {
-        self.of(editor, cx).is_some()
-    }
     fn of(&self, editor: &Controller, cx: &App) -> Option<Now> {
-        let published = editor.published.as_deref()?;
-        let flip = stand_in::flip(editor, cx);
-        let looked_at = flip.as_ref().map(|flip| links::review(&flip.review, cx)).unwrap_or(None);
-        let comp = looked_at.map(|review| review.comp).or_else(|| published.snapshot.open_comp().map(|comp| comp.to_string()))?;
-        let mut links = links::of(&document_id(published)?, cx);
-        links.retain(|review| review.comp == comp && !links::seen(review).is_empty());
+        let flip = flip::state(editor);
+        let links = sent(editor, flip.as_ref(), cx);
         let last = || self.review.as_ref().zip(self.video.as_ref()).filter(|_| self.newest == newest(&links));
         let looked_at = flip.as_ref().map(|flip| (&flip.review, &flip.video)).or_else(last);
         let all = || links.iter().flat_map(|review| links::seen(review).into_iter().map(move |video| (review, video)));
@@ -171,6 +189,22 @@ impl ClientNotes {
             note.state = NoteState::Open;
         }
         Some(Now { review, video, notes, flip, links })
+    }
+    /// Whether the frame of `note` is what the viewer shows, or is about to:
+    /// the client's video, or the note's own picture where there is none.
+    fn pictured(now: &Now, note: &ReviewNote, cx: &mut App) -> bool {
+        let Some(flip) = &now.flip else { return false };
+        flip.picture == Picture::There || note.frame == Some(flip.frame) && links::still(&now.review.id, note, cx).is_some()
+    }
+    /// Has the video somebody waits on be there before it is asked for.
+    fn look_ahead(&mut self, cx: &mut Context<Self>) {
+        let Some(now) = self.now(cx) else { return };
+        if self.ahead.as_ref() == Some(&now.video.id) || now.notes.iter().all(|note| note.state != NoteState::Open) {
+            return;
+        }
+        self.ahead = Some(now.video.id.clone());
+        let editor = self.editor.clone();
+        cx.defer(move |cx| drop(editor.update(cx, |v, cx| flip::fetch_ahead(v, &now.review, &now.video, cx))));
     }
     /// Says once that a client wrote, and has stopped for now.
     fn hear(&mut self, cx: &mut Context<Self>) {
@@ -225,7 +259,7 @@ impl ClientNotes {
         self.draws = None;
         let _ = self.editor.update(cx, |v, cx| {
             v.action_toast = None;
-            stand_in::enter(v, &now.review, &now.video, frame, cx);
+            flip::enter(v, &now.review, &now.video, frame, cx);
         });
         cx.notify();
     }
@@ -249,7 +283,7 @@ impl ClientNotes {
         self.ending = false;
         self.stood = None;
         self.settle_down();
-        let _ = self.editor.update(cx, |v, cx| stand_in::leave(v, cx));
+        let _ = self.editor.update(cx, |v, cx| flip::leave(v, cx));
         cx.notify();
     }
     pub fn turn(&mut self, cx: &mut Context<Self>) {
@@ -275,7 +309,7 @@ impl ClientNotes {
         // In the editor's own edit it is there, or near where it was.
         if let Some(frame) = note.frame {
             let at = flip::moment(&now.video, frame);
-            let _ = self.editor.update(cx, |v, cx| if now.flip.is_some() { stand_in::go(v, frame, cx) } else { stand_in::show(v, at, cx) });
+            let _ = self.editor.update(cx, |v, cx| if now.flip.is_some() { flip::go(v, frame, cx) } else { stand_at(v, at, cx) });
             self.stood = Some(at);
         }
         cx.notify();
@@ -333,7 +367,7 @@ impl ClientNotes {
         self.shown = Some(note.clone());
         let _ = self.editor.update(cx, |v, cx| {
             if let Some(at) = at {
-                stand_in::show(v, at, cx);
+                stand_at(v, at, cx);
             }
             fix::show(v, note, true, cx);
         });
@@ -399,7 +433,7 @@ impl ClientNotes {
         }
         let fix = fix::state(&note.id, cx).filter(|_| now.sends());
         let place = now.seconds(note).map_or("Whole Video".to_owned(), moment);
-        let sees = now.flip.as_ref().is_some_and(|flip| matches!(flip.picture, flip::Picture::There | flip::Picture::Loading));
+        let sees = now.flip.as_ref().is_some_and(|flip| flip.picture == Picture::Loading) || Self::pictured(now, note, cx);
         // Once there is a result, that is what is looked at.
         let result = matches!(fix, Some(Fix::Ready { .. }));
         let seen = if sees || result || note.frame.is_none() { None } else { links::still(&now.review.id, note, cx) };
@@ -699,12 +733,13 @@ impl Render for ClientNotes {
         let mut layers = vec![];
         // What they drew stays in sight, and in one's own edit what is there.
         let mut covered = now.notes.iter().find(|note| !theirs && Some(&note.id) == self.open.as_ref()).and_then(|note| bounds_of(&on(note)));
-        if let Some(flip) = now.flip.as_ref().filter(|flip| matches!(flip.picture, flip::Picture::There)) {
+        if let Some(flip) = &now.flip {
             let rate = now.video.film.frame_rate;
             let line = (LINE * picture[2].min(picture[3]) / 480.).clamp(2., 6.);
             for note in now.notes.iter().filter(|note| !note.ink.is_empty()) {
                 let open = Some(&note.id) == self.open.as_ref();
-                if note.frame.is_none_or(|at| (rate.seconds(at) - rate.seconds(flip.frame)).abs() > NEAR) {
+                let near = note.frame.is_some_and(|at| (rate.seconds(at) - rate.seconds(flip.frame)).abs() <= NEAR);
+                if !near || !Self::pictured(&now, note, cx) {
                     if open {
                         self.draws = None;
                     }

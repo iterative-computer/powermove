@@ -4,7 +4,7 @@
 //! project. It is drawn as the timeline draws, under a shade, and only its
 //! time is anybody's to move.
 use super::{Controller, Frames, On, commands::told, film::seconds, go, is_on, play, wake};
-use crate::{timeline_surface::{Choose, Delegate, TimelineSurface}, v4_view::Outline, versions::{State, Versions}};
+use crate::{review::pins::Pins, timeline_surface::{Choose, Delegate, TimelineSurface}, v4_view::Outline, versions::{State, Versions}};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _, IntoElement as _, MouseButton, ParentElement as _, Pixels, Point, Role, StatefulInteractiveElement as _,
     Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px, rgb,
@@ -31,6 +31,8 @@ pub(super) struct Edit {
     whole: bool,
     pub length: f64,
     kernel: KernelActor,
+    /// What the client wrote, over it.
+    pins: Option<Entity<Pins>>,
 }
 impl Edit {
     pub fn is_of(&self, video: &ReviewVideo) -> bool {
@@ -149,7 +151,7 @@ fn put(v: &mut Controller, video: Uuid, read: Read, cx: &mut Context<Controller>
         timeline.set_audio_sources(read.sources, cx);
         timeline
     });
-    Edit { timeline, video, whole: read.whole, length: read.length, kernel: read.kernel }
+    Edit { timeline, video, whole: read.whole, length: read.length, kernel: read.kernel, pins: None }
 }
 
 /// The glyph of a kind of layer, as the outline has it (`kindSymbol` in the
@@ -181,10 +183,15 @@ pub(crate) fn panel(v: &mut Controller, bounds: pm_shell::layout::Rect, window: 
     let tokens = v.timeline_panel_tokens();
     let body = (bounds.h - tokens.metrics.header).max(0.);
     let own = v.own_builtin_panel("timeline", bounds, window, cx);
-    let Some(edit) = &v.flip.edit else {
+    let notes = v.builtins.client_notes.clone();
+    let Some(edit) = &mut v.flip.edit else {
         return Some(div().relative().w_full().h(px(body)).children(own).child(shade(&tokens, cx).inset_0().occlude()).into_any_element());
     };
     let timeline = edit.timeline.clone();
+    if edit.pins.as_ref().map(|pins| pins.read(cx).notes.entity_id()) != notes.as_ref().map(Entity::entity_id) {
+        edit.pins = notes.map(|notes| cx.new(|cx| Pins::new(notes, timeline.clone(), cx)));
+    }
+    let pins = edit.pins.clone();
     let controls = v.builtins.controls.clone();
     let foot = timeline.update(cx, |timeline, cx| {
         timeline.set_tokens(tokens.clone(), cx);
@@ -202,6 +209,7 @@ pub(crate) fn panel(v: &mut Controller, bounds: pm_shell::layout::Rect, window: 
             // The ruler and the bar below stay clear: they move the time and
             // the view.
             .child(shade(&tokens, cx).left_0().right_0().top(px(tokens.metrics.ruler)).bottom(px(foot)).block_mouse_except_scroll())
+            .children(pins)
             .child(button(v, &tokens, window, cx))
             .into_any_element(),
     )

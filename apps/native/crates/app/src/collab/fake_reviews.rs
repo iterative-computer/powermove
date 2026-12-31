@@ -17,12 +17,14 @@ pub struct Scene {
     pub commit: Option<String>,
     /// The story's links are somebody else's, and only read.
     pub reads: bool,
+    /// The video itself: its hash and size.
+    pub film: Option<(String, u64)>,
     /// Pictures of the frames that were written on, one after the other.
     pub stills: Vec<Vec<u8>>,
 }
 impl Default for Scene {
     fn default() -> Self {
-        Self { document: "P1".into(), comp: "main".into(), size: [1920, 1080], rate: [25, 1], frames: 375, commit: None, reads: false, stills: vec![] }
+        Self { document: "P1".into(), comp: "main".into(), size: [1920, 1080], rate: [25, 1], frames: 375, commit: None, reads: false, film: None, stills: vec![] }
     }
 }
 /// The links' numbers, and the first of their videos' and notes'.
@@ -89,11 +91,12 @@ impl Story<'_> {
         let (mut all, mut notes) = (vec![], vec![]);
         for (i, (day, wrote)) in (0..).zip(videos) {
             let video = id(n + 1 + i);
+            let film = scene.film.clone().unwrap_or_else(|| (format!("{:064x}", n + 1 + i), 48_200_000));
             all.push(json!({"id": video, "number": i + 1, "state": "ready", "width": scene.size[0], "height": scene.size[1],
                 "frameRate": {"num": scene.rate[0], "den": scene.rate[1]}, "frames": scene.frames, "audio": true,
                 "commit": scene.commit, "comp": scene.comp, "range": {"start": 0, "end": ticks(scene)},
                 "by": {"id": ME, "name": name(ME), "avatar": avatar(ME)}, "at": at(day, 0), "readyAt": at(day, 4),
-                "video": {"sha256": format!("{:064x}", n + 1 + i), "size": 48_200_000}, "strip": null,
+                "video": {"sha256": film.0, "size": film.1}, "strip": null,
                 "played": true, "answers": [], "done": []}));
             for wrote in wrote {
                 let of = notes.len() as u32;

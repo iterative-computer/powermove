@@ -63,6 +63,17 @@ pub fn hold(profile: &Path, sha256: &Sha256) -> Option<Held> {
     Some(held)
 }
 
+/// A video of this Mac's own for the debug screens, as if it had been sent.
+#[cfg(debug_assertions)]
+pub(super) fn own(profile: &Path, film: &Path) -> Option<(String, u64)> {
+    let sha = hash(film).ok()?;
+    let to = folder(profile).join(format!("{sha}.mp4"));
+    fs::create_dir_all(folder(profile)).ok()?;
+    if !to.is_file() {
+        fs::copy(film, &to).ok()?;
+    }
+    Some((sha, fs::metadata(&to).ok()?.len()))
+}
 #[cfg(test)]
 pub(super) fn held(file: PathBuf) -> Held {
     Held(file)
