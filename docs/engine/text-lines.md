@@ -29,7 +29,9 @@ or grows past the mask limit sends its contours once.
 On the Mac:
 
 ```rust
-let text = pm_export::render::lay_out_text(&mut renderer, fonts, &job, &plan, &cancel)?;
+renderer.set_text_fonts(Some(fonts()));
+let plan = plan_export_for(&job, &renderer)?;
+let text = lay_out_text(&mut renderer, fonts(), &job, &plan, &cancel)?;
 ```
 
 This plans every frame the export plans and draws none: motion-blur samples,
@@ -41,7 +43,7 @@ On the other machine:
 renderer.set_text_fonts(Some(Box::new(SentFonts::open(&text)?)));
 ```
 
-Then export as usual, with the same document, job and settings. Another range,
+Then `plan_export_for` and `run_export` as usual, with the same document, job and settings. Another range,
 size, scale or motion-blur setting asks other questions.
 
 To record something other than an export, give the renderer
