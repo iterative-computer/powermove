@@ -1520,14 +1520,14 @@ impl Controller {
         })
         .detach();
     }
-    /// The document, the playhead or the tool moved: the viewer's comments
-    /// follow.
     /// What a client wrote follows the video while the link is looked at.
     fn follow_client(&self, cx: &mut Context<Self>) {
         if crate::review::looks_at_link(self, cx) && let Some(notes) = &self.builtins.client_notes {
             App::notify(cx, notes.entity_id());
         }
     }
+    /// The document, the playhead or the tool moved: the viewer's comments
+    /// follow.
     pub(crate) fn refresh_comments(&self, cx: &mut Context<Self>) {
         for comments in [&self.builtins.comments, &self.builtins.interface_comments].into_iter().flatten() {
             comments.update(cx, |c, cx| c.refresh(cx));

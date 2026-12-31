@@ -223,6 +223,27 @@ fn a_fix_stands_apart_until_it_is_kept_in_one_step() {
 }
 
 #[test]
+fn what_the_editor_calls_done_is_done_without_the_fix() {
+    let mut rig = Rig::new();
+    let note = rig.notes()[0].clone();
+    rig.start(&[note.clone()], Some(larger));
+    rig.ended(&note);
+    rig.keep(&note);
+    let stands = |rig: &mut Rig| rig.cx.update(|cx| still_there(&note, cx));
+    rig.history(HistoryCall::Undo);
+    assert!(!stands(&mut rig));
+    rig.cx.update(|cx| by_hand(&note, cx));
+    assert!(stands(&mut rig));
+    // Not after a quit either is it the fix that counts.
+    let (kernel, profile) = (rig.at.kernel.clone(), rig.dir.path().join("profile"));
+    rig.cx.update(|cx| {
+        init(kernel, &profile, cx);
+        opened("p", "p", cx);
+    });
+    assert!(stands(&mut rig));
+}
+
+#[test]
 fn the_editors_own_value_stays() {
     let mut rig = Rig::new();
     let note = rig.notes()[0].clone();

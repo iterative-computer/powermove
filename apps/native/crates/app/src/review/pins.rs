@@ -320,10 +320,10 @@ impl Render for Pins {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{APART, gather, spread, wide};
     #[test]
     fn those_that_would_touch_stand_together_and_the_rest_apart() {
-        assert_eq!(gather(&[]), vec![]);
+        assert!(gather(&[]).is_empty());
         assert_eq!(gather(&[0., 40., 80.]), vec![0..1, 1..2, 2..3]);
         assert_eq!(gather(&[0., 10., 22., 60.]), vec![0..3, 3..4]);
         // Forty in a stretch as wide as a hand stay stacks that don't touch.

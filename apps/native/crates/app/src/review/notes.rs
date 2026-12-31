@@ -23,6 +23,8 @@ const LOOKS: Duration = Duration::from_millis(160);
 const LINE: f32 = 4.;
 /// As high as the card gets: more than fits scrolls in it.
 const MOST: f32 = 340.;
+/// Lower than this it says too little.
+const LEAST: f32 = 190.;
 
 /// What a button of the card does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,11 +62,6 @@ impl Now {
     }
     fn next_number(&self) -> u32 {
         self.review.videos.iter().map(|video| video.number).max().unwrap_or(0) + 1
-    }
-    /// The next one nobody saw to, from the one at `from` on.
-    fn next_open(&self, from: usize) -> Option<&ReviewNote> {
-        let all = self.notes.len();
-        (0..all).map(|i| &self.notes[(from + i) % all]).find(|note| note.state == NoteState::Open)
     }
     pub fn seconds(&self, note: &ReviewNote) -> Option<f64> {
         Some(self.video.film.frame_rate.seconds(note.frame?))
@@ -169,6 +166,10 @@ impl ClientNotes {
         let mut notes = links::notes(&review.id, cx);
         notes.retain(|note| note.video_id == video.id);
         notes.sort_by_key(|note| (note.frame, note.at.0));
+        // With the fix that did it undone, one is there to be done again.
+        for note in notes.iter_mut().filter(|note| note.state == NoteState::Done && !fix::still_there(&note.id, cx)) {
+            note.state = NoteState::Open;
+        }
         Some(Now { review, video, notes, flip, links })
     }
     /// Says once that a client wrote, and has stopped for now.
@@ -214,7 +215,7 @@ impl ClientNotes {
         let Some(now) = self.at(of, cx) else { return };
         self.ending = false;
         let kept = now.notes.iter().position(|note| Some(&note.id) == self.open.as_ref());
-        let note = kept.map(|at| &now.notes[at]).or_else(|| now.next_open(0));
+        let note = kept.map(|at| &now.notes[at]).or_else(|| now.notes.iter().find(|note| note.state == NoteState::Open));
         self.open = note.map(|note| note.id.clone());
         self.ending = note.is_none() && !now.notes.is_empty() && now.newest() && now.sends();
         (self.review, self.video) = (Some(now.review.id.clone()), Some(now.video.id.clone()));
@@ -384,7 +385,7 @@ impl ClientNotes {
                 title: "All done".into(),
                 detail: format!("{} sees these with V{}", now.review.client, now.next_number()),
                 closes: true,
-                ticks: now.notes.iter().map(|note| (note.text.clone(), shown_as_done(note, cx))).collect(),
+                ticks: now.notes.iter().map(|note| (note.text.clone(), note.state == NoteState::Done)).collect(),
                 foot,
                 ..Card::default()
             }, does(&all)));
@@ -470,7 +471,7 @@ impl ClientNotes {
             Act::Tick(n) => {
                 let Some(now) = self.now(cx) else { return };
                 if let Some(note) = now.notes.get(n) {
-                    self.say(&now, &note.id, if shown_as_done(note, cx) { NoteState::Dismissed } else { NoteState::Done }, cx);
+                    self.say(&now, &note.id, if note.state == NoteState::Done { NoteState::Dismissed } else { NoteState::Done }, cx);
                 }
             }
             Act::Moved(x, y) => {
@@ -554,35 +555,44 @@ impl ClientNotes {
         }
         self.card.as_ref().map(|(card, _)| card.clone())
     }
-    /// The corner of the picture where a card `size` large covers least of
-    /// `ink`. Where the viewer is empty beside a tall picture, or under a wide
-    /// one, it goes out there as far as there is room.
-    fn stands(&self, picture: [f32; 4], view: [f32; 2], size: [f32; 2], ink: Option<[f32; 4]>) -> (usize, [f32; 2]) {
-        let gap = self.tokens.space.md;
-        let [x, y, w, h] = picture;
-        let least = |at: f32, room: f32, own: f32| at.min(room - own - gap).max(gap);
-        // Out by less than this it would only stand across the picture's edge.
-        let out = |empty: f32, own: f32| empty >= own * 0.4;
-        let after = |from: f32, long: f32, room: f32, own: f32| {
-            if out(room - from - long, own) { (from + long + gap).min(room - gap - own) } else { from + long - gap - own }
-        };
-        let right = after(x, w, view[0], size[0]);
-        let left = if out(x, size[0]) { (x - gap - size[0]).max(gap) } else { x + gap };
-        let under = after(y, h, view[1], size[1]);
-        let corners = [[right, y + gap], [left, y + gap], [right, under], [left, under]]
-            .map(|[x, y]| [least(x, view[0], size[0]), least(y, view[1], size[1])]);
-        let covers = |at: [f32; 2]| ink.map_or(0., |[l, t, r, b]| {
-            let side = |from: f32, own: f32, l: f32, r: f32| ((from + own).min(r) - from.max(l)).max(0.);
-            side(at[0], size[0], l, r) * side(at[1], size[1], t, b)
-        });
-        let cost = |n: usize| covers(corners[n]) + if n == self.corner { 0. } else { 1. + n as f32 * 0.1 };
-        let best = (0..4).min_by(|a, b| cost(*a).total_cmp(&cost(*b))).unwrap_or(0);
-        (best, corners[best])
+}
+/// How high the card may be: in the picture, with a good part of that to be
+/// seen, and with no room beside what they drew no higher than over or under it.
+fn most(picture: [f32; 4], view: [f32; 2], wide: f32, ink: Option<[f32; 4]>, gap: f32) -> f32 {
+    let [_, y, _, h] = picture;
+    let high = if h >= 240. { h.min(view[1]) - 2. * gap } else { view[1] - 2. * gap }.min(MOST);
+    match ink {
+        Some([l, t, r, b]) if l.max(view[0] - r) < wide + 2. * gap => high.min(((t - y.max(0.)).max((y + h).min(view[1]) - b) - gap).max(LEAST)),
+        _ => high,
     }
 }
-/// The client will see it as done: not where the fix that did it is gone.
-fn shown_as_done(note: &ReviewNote, cx: &App) -> bool {
-    note.state == NoteState::Done && fix::still_there(&note.id, cx)
+/// The corner of the picture where a card `size` large covers least of `ink`,
+/// and best nothing of the picture. Where the viewer is empty beside a tall
+/// picture, or under a wide one, it goes out there as far as there is room. It
+/// stays in the one it is in (`corner`) where another is no better.
+fn stands(picture: [f32; 4], view: [f32; 2], size: [f32; 2], ink: Option<[f32; 4]>, corner: usize, gap: f32) -> (usize, [f32; 2]) {
+    let [x, y, w, h] = picture;
+    let least = |at: f32, room: f32, own: f32| at.min(room - own - gap).max(gap);
+    // Out by less than this it would only stand across the picture's edge.
+    let out = |empty: f32, own: f32| empty >= own * 0.4;
+    let after = |from: f32, long: f32, room: f32, own: f32| {
+        if out(room - from - long, own) { (from + long + gap).min(room - gap - own) } else { from + long - gap - own }
+    };
+    let right = after(x, w, view[0], size[0]);
+    let left = if out(x, size[0]) { (x - gap - size[0]).max(gap) } else { x + gap };
+    let under = after(y, h, view[1], size[1]);
+    let corners = [[right, y + gap], [left, y + gap], [right, under], [left, under]]
+        .map(|[x, y]| [least(x, view[0], size[0]), least(y, view[1], size[1])]);
+    let covers = |at: [f32; 2], [l, t, r, b]: [f32; 4]| {
+        let side = |from: f32, own: f32, l: f32, r: f32| ((from + own).min(r) - from.max(l)).max(0.);
+        side(at[0], size[0], l, r) * side(at[1], size[1], t, b)
+    };
+    let cost = |n: usize| {
+        let clear = covers(corners[n], [x, y, x + w, y + h]) == 0.;
+        ink.map_or(0., |ink| covers(corners[n], ink)) + if clear { 0. } else { 10. } + if n == corner { 0. } else { 1. + n as f32 * 0.1 }
+    };
+    let best = (0..4).min_by(|a, b| cost(*a).total_cmp(&cost(*b))).unwrap_or(0);
+    (best, corners[best])
 }
 fn name_of(agent: &Agent) -> String {
     format!("Fix with {}", agent.name)
@@ -664,9 +674,9 @@ impl Render for ClientNotes {
             return root;
         };
         // The result of a fix is looked at where it is.
-        let stands = || self.editor.upgrade().zip(self.stood).is_some_and(|(editor, stood)| (editor.read(cx).sought() - stood).abs() < 0.02);
+        let looks = || self.editor.upgrade().zip(self.stood).is_some_and(|(editor, stood)| (editor.read(cx).sought() - stood).abs() < 0.02);
         if !theirs && let Some(open) = self.open.clone() && self.shown.as_ref() != Some(&open)
-            && matches!(fix::state(&open, cx), Some(Fix::Ready { .. } | Fix::Nothing { .. })) && stands()
+            && matches!(fix::state(&open, cx), Some(Fix::Ready { .. } | Fix::Nothing { .. })) && looks()
         {
             self.shown = Some(open.clone());
             cx.defer(move |cx| drop(this.update(cx, |s, cx| s.show_result(&open, cx))));
@@ -724,8 +734,7 @@ impl Render for ClientNotes {
         let view = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
         let gap = t.space.md;
         let wide = (view[0] - 2. * gap).min(NoteCard::WIDE);
-        // It stays in the picture, and lets a good part of it be seen.
-        let high = if picture[3] >= 240. { picture[3].min(view[1]) - 2. * gap } else { view[1] - 2. * gap }.min(MOST);
+        let high = most(picture, view, wide, covered, gap);
         // Too small for one: the comments are on the timeline.
         let card = if wide >= NoteCard::LEAST && view[1] >= 180. { self.the_card(&now, (wide, high), window, cx) } else { self.card = None; None };
         let dt = self.clock.tick(Instant::now()).min(1. / 30.);
@@ -740,7 +749,7 @@ impl Render for ClientNotes {
                     at
                 }
                 None => {
-                    let (corner, to) = self.stands(picture, view, [wide, high], covered);
+                    let (corner, to) = stands(picture, view, [wide, high], covered, self.corner, gap);
                     self.corner = corner;
                     to
                 }
@@ -777,12 +786,14 @@ pub struct Switch {
     control: Option<Entity<NoteSwitch>>,
     /// The videos the rows of its menu are.
     of: Vec<Option<(Uuid, Uuid)>>,
+    /// As wide as the header last knew it.
+    laid: f32,
 }
 impl Switch {
     pub fn new(notes: Entity<ClientNotes>, cx: &mut Context<Self>) -> Self {
         cx.observe(&notes, |s, _, cx| s.hear(cx)).detach();
         cx.observe_global::<links::Links>(|s, cx| s.hear(cx)).detach();
-        Self { notes, linked: false, control: None, of: vec![] }
+        Self { notes, linked: false, control: None, of: vec![], laid: 0. }
     }
     fn hear(&mut self, cx: &mut Context<Self>) {
         cx.notify();
@@ -798,8 +809,8 @@ impl Switch {
     }
     /// The least it takes in the header: what stands left of it, to have the
     /// switch itself in the middle, gives way.
-    pub fn least(&self, cx: &App) -> f32 {
-        self.control.as_ref().map_or(0., |control| control.read(cx).wide())
+    pub fn least(&self) -> f32 {
+        self.laid
     }
     fn turned(&mut self, to: Turned, cx: &mut Context<Self>) {
         let of = match to {
@@ -818,7 +829,7 @@ impl Switch {
 impl Render for Switch {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let notes = self.notes.read(cx);
-        let t = notes.tokens.clone();
+        let (t, editor) = (notes.tokens.clone(), notes.editor.clone());
         let Some(now) = notes.now(cx) else {
             self.control = None;
             return div();
@@ -852,7 +863,74 @@ impl Render for Switch {
             control.show(now.flip.is_some(), &name, rows, short, room * 0.3, &t);
             cx.notify();
         });
-        let beside = control.read(cx).name_wide();
-        div().flex().items_center().justify_end().child(div().w(px(beside)).flex_shrink(1.)).child(div().flex_none().child(control))
+        let (beside, wide) = { let control = control.read(cx); (control.name_wide(), control.wide()) };
+        // The header lays out what is beside it anew, along with the name.
+        if std::mem::replace(&mut self.laid, wide) != wide {
+            cx.defer(move |cx| {
+                let viewer = editor.upgrade().and_then(|editor| editor.read(cx).builtins.views.get("viewer").cloned());
+                viewer.inspect(|viewer| viewer.update(cx, |_, cx| cx.notify()));
+            });
+        }
+        div().w_full().flex().items_center().justify_end().child(div().w(px(beside)).min_w(px(0.)).flex_shrink(1.)).child(div().flex_none().child(control))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MOST, Review, moment, most, newest, stands};
+    use crate::collab::{fake::Fake, fake_reviews::Scene};
+
+    const WIDE: [f32; 4] = [100., 60., 800., 450.];
+    const VIEW: [f32; 2] = [1000., 570.];
+    const CARD: [f32; 2] = [360., 130.];
+
+    #[test]
+    fn the_card_stands_clear_of_what_they_drew() {
+        let covers = |[x, y]: [f32; 2], [l, t, r, b]: [f32; 4], [w, h]: [f32; 2]| x < r && x + w > l && y < b && y + h > t;
+        let at = |ink, corner| stands(WIDE, VIEW, CARD, ink, corner, 12.);
+        assert_eq!(at(None, 0), (0, [528., 72.]));
+        for ink in [[600., 80., 880., 200.], [120., 80., 300., 200.], [600., 380., 880., 490.], [100., 70., 900., 300.]] {
+            for corner in 0..4 {
+                let (n, to) = at(Some(ink), corner);
+                assert!(!covers(to, ink, CARD), "{ink:?} from {corner}");
+                // Once there it stays.
+                assert_eq!(at(Some(ink), n), (n, to));
+            }
+        }
+        // As high as it likes beside a drawing, else as high as fits over it.
+        assert_eq!(most(WIDE, VIEW, CARD[0], Some([600., 300., 700., 400.]), 12.), MOST);
+        let middle = [300., 340., 700., 400.];
+        let high = most(WIDE, VIEW, CARD[0], Some(middle), 12.);
+        assert_eq!(high, 268.);
+        assert!(!covers(stands(WIDE, VIEW, [CARD[0], high], Some(middle), 0, 12.).1, middle, [CARD[0], high]));
+    }
+    #[test]
+    fn beside_a_tall_picture_it_leaves_the_picture_alone_and_never_the_viewer() {
+        let tall = [380., 10., 310., 550.];
+        let (_, [x, _]) = stands(tall, [1070., 570.], CARD, None, 0, 12.);
+        assert!(x >= tall[0] + tall[2]);
+        // Zoomed far out there is more room under it than beside it.
+        let small = [250., 200., 140., 80.];
+        let (_, [_, y]) = stands(small, [650., 480.], CARD, None, 0, 12.);
+        assert!(y >= small[1] + small[3]);
+        for view in [[300., 200.], [420., 900.], [1600., 260.]] {
+            let size = [view[0] - 24., 150.];
+            let (_, [x, y]) = stands([0., 0., view[0], view[1]], view, size, None, 0, 12.);
+            assert!(x >= 12. && y >= 12. && x + size[0] <= view[0] - 12. && y + size[1] <= view[1] - 12., "{view:?}");
+        }
+    }
+    #[test]
+    fn a_link_opens_at_the_video_sent_last() {
+        let fake = Fake::studio();
+        fake.reviews("two", &Scene::default());
+        let all = fake.answer("GET", "/v2/reviews?documentId=P1", &serde_json::Value::Null).unwrap();
+        let links: Vec<Review> = serde_json::from_value(all["items"].clone()).unwrap();
+        let last = links.iter().flat_map(|link| &link.videos).max_by_key(|video| video.at.0).unwrap();
+        assert_eq!(newest(&links), Some(last.id.clone()));
+        assert_eq!(newest(&[]), None);
+    }
+    #[test]
+    fn a_moment_is_said_as_a_clock_says_it() {
+        assert_eq!([0., 9.99, 61., 3661.].map(moment), ["0:00", "0:09", "1:01", "1:01:01"]);
     }
 }

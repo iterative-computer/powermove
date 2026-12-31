@@ -511,6 +511,24 @@ test("with a timeline in the workspace the viewer shows no transport or timecode
   expect(shown).toContain("viewer.transport.play");
   await alone.dispose();
 });
+test("the switch to a review link stands between the path and the pop-ups, only where there is a link", async () => {
+  const ids = async (review: boolean) => {
+    const { root } = recorder();
+    const s = fixture();
+    s.host.transport = null;
+    s.host.review = review;
+    await root.render(<ViewerPanel state={s} actions={actions} />);
+    const all = root.inspect().nodes.map((n) => String(n.props.id));
+    await root.dispose();
+    return all;
+  };
+  const all = await ids(true);
+  const at = (id: string) => all.indexOf(id);
+  expect(at("viewer.review")).toBeGreaterThan(at("viewer.crumb.root"));
+  expect(at("viewer.review")).toBeLessThan(at("viewer.zoom"));
+  expect(await ids(false)).not.toContain("viewer.review");
+});
+
 test("a 3D composition adds no toolbar; away from the shot one top-left control returns", async () => {
   const seen: [string, unknown][] = [];
   const drive = (id: string, v?: unknown) => void seen.push([id, v]);

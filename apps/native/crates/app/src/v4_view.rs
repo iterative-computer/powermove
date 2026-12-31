@@ -6800,7 +6800,7 @@ impl SurfaceView {
         {
             // As wide as its words, where the others are as large as their place.
             if let Ok(switch) = view.clone().downcast::<crate::review::notes::Switch>() {
-                least = Some(switch.read(cx).least(cx));
+                least = Some(switch.read(cx).least());
                 children.push(switch.into_any_element());
             } else {
                 children.push(

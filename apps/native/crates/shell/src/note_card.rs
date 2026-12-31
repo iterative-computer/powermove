@@ -877,6 +877,8 @@ impl NoteCard {
             }
             menu.addItem(&item);
         }
+        // For a secondary click, and for whoever doesn't see the arrow.
+        unsafe { button.setMenu(Some(&menu)) };
         let own = button.frame().size;
         const END: f64 = 34.;
         let press = NSButton::initWithFrame(NSButton::alloc(mtm), at(own.width - END, 0., END, own.height));

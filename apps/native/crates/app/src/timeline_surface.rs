@@ -6966,7 +6966,7 @@ impl TimelineSurface {
     pub fn scroll_time(&self) -> f64 {
         self.view.scroll_time
     }
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     pub fn scroll_y(&self) -> f64 {
         self.view.scroll_y
     }
