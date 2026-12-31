@@ -71,7 +71,7 @@ function first(files: File[], bytes: number): File[] {
 const told = (lapse: Lapse, people: number) => !people || lapse.told >= 2 && lapse.firstToldAt! <= ago(7) && lapse.toldAt! <= ago(1);
 const due = (lapse: Lapse | undefined, at = Date.now()) => lapse !== undefined && lapse.dueAt.getTime() <= at;
 
-interface Look { lapses: Lapse[]; /** Whether anything of it is out, and could come back. */ out: boolean; members: string[]; guests: string[]; /** Not paid for, whether due yet or not. */ over: number; /** Videos were sent to clients, and its plan has no links. */ sent: boolean; /** What to take now, and what goes back. */ take: File[]; back: File[]; /** Written down now. */ planned: File[] }
+interface Look { lapses: Lapse[]; /** Whether anything of it is out, and could come back. */ out: boolean; members: string[]; guests: string[]; /** Not paid for, whether due yet or not. */ over: { bytes: number; files: File[] }; /** Videos were sent to clients, and its plan has no links. */ sent: boolean; /** What to take now, and what goes back. */ take: File[]; back: File[]; /** Written down now. */ planned: File[] }
 /** Looks at one workspace, under its storage lock: begins, moves or ends its lapses, and works out what they come to. `paid`:
     a payment asks, not the scheduled run, so that a lapse may only end, and nothing more is written down to go. */
 async function look(tx: Db, env: CloudflareBindings, workspaceId: string, paid = false): Promise<Look> {
@@ -91,7 +91,7 @@ async function look(tx: Db, env: CloudflareBindings, workspaceId: string, paid =
   const inPlan = used - past, goesOn = past === 0 || await renews(tx, env, workspaceId);
   const [known] = await tx.select({ sha: storageRemovals.sha256 }).from(storageRemovals).where(eq(storageRemovals.workspaceId, workspaceId)).limit(1);
   // Nearly every workspace, nearly always.
-  if (limit >= inPlan && !sent && goesOn && !before.size && !known) return { lapses: [], out: false, members: [], guests: [], over: 0, sent, take: [], back: [], planned: [] };
+  if (limit >= inPlan && !sent && goesOn && !before.size && !known) return { lapses: [], out: false, members: [], guests: [], over: { bytes: 0, files: [] }, sent, take: [], back: [], planned: [] };
   const files = await filesOf(tx, workspaceId, linked), footage = files.length > 0, disputed = await planDisputed(tx, workspaceId), now = new Date(), lapses: Lapse[] = [];
 
   /** Keeps one part's row as it should be: `ends` is when it may go, by today's figures. */
@@ -128,7 +128,7 @@ async function look(tx: Db, env: CloudflareBindings, workspaceId: string, paid =
   if (planned.length) await tx.insert(storageRemovals).values(planned.map(({ sha256, size }) => ({ workspaceId, sha256, size }))).onConflictDoNothing();
   const spared = files.filter(({ sha256, planned, done }) => planned && !done && !soon.has(sha256));
   if (spared.length) await tx.delete(storageRemovals).where(and(eq(storageRemovals.workspaceId, workspaceId), inArray(storageRemovals.sha256, spared.map(({ sha256 }) => sha256)), isNull(storageRemovals.doneAt)));
-  return { lapses, out: files.some(({ done }) => done), members, guests, over: unpaid(null).bytes, sent, planned, take: going.filter(({ planned, done }) => !done && planned && planned <= ago(1)), back: files.filter(({ sha256, done }) => done && !goes.has(sha256)) };
+  return { lapses, out: files.some(({ done }) => done), members, guests, over: unpaid(null), sent, planned, take: going.filter(({ planned, done }) => !done && planned && planned <= ago(1)), back: files.filter(({ sha256, done }) => done && !goes.has(sha256)) };
 }
 
 /** Whether the plan stopped because its payment is disputed. */
@@ -167,11 +167,12 @@ async function nameOf(db: Db, workspaceId: string) {
 }
 
 /** Tells everyone, and the log. How much a workspace holds isn't a guest's to know. */
-async function announce(tx: Db, workspaceId: string, { members, guests }: Pick<Look, 'members' | 'guests'>, what: 'footage_ending' | 'footage_removed' | 'footage_back', bytes: number, on: Date, reason?: Lapse['part']): Promise<void> {
-  const workspace = await nameOf(tx, workspaceId), at = on.toISOString(), detail = { workspace, ...(reason && { reason }), footage: { at } };
-  await tell(tx, members, what, { ...detail, footage: { at, bytes } });
+async function announce(tx: Db, workspaceId: string, { members, guests }: Pick<Look, 'members' | 'guests'>, what: 'footage_ending' | 'footage_removed' | 'footage_back', { bytes, files }: Look['over'], on: Date, reason?: Lapse['part']): Promise<void> {
+  const workspace = await nameOf(tx, workspaceId), at = on.toISOString(), links = files.filter(({ review }) => review).length;
+  const footage = { at, ...(links > 0 && { sent: links === files.length ? 'only' as const : 'too' as const }) }, detail = { workspace, ...(reason && { reason }), footage };
+  await tell(tx, members, what, { ...detail, footage: { ...footage, bytes } });
   await tell(tx, guests, what, detail);
-  if (what !== 'footage_ending') await record(tx, workspaceId, null, what, { ...detail, footage: { at, bytes } });
+  if (what !== 'footage_ending') await record(tx, workspaceId, null, what, { ...detail, footage: { ...footage, bytes } });
 }
 
 /** Ends a lapse that is paid for again, and puts back what it took, as far as that goes. Whoever hears of a payment may call it. */
@@ -184,7 +185,7 @@ export async function putBack(data: Data, env: CloudflareBindings, workspaceId: 
     const { back, ...who } = await look(tx, env, workspaceId, true), files = everything ? (await filesOf(tx, workspaceId, true)).filter(({ done }) => done) : back;
     if (!files.length) return;
     await mark(tx, workspaceId, files, false);
-    await announce(tx, workspaceId, who, 'footage_back', bytesOf(files), new Date());
+    await announce(tx, workspaceId, who, 'footage_back', { bytes: bytesOf(files), files }, new Date());
   });
 }
 
@@ -231,7 +232,7 @@ async function take(data: Data, env: CloudflareBindings, workspaceId: string): P
     const { take, ...who } = await look(tx, env, workspaceId);
     if (!take.length) return false;
     await mark(tx, workspaceId, take, true);
-    await announce(tx, workspaceId, who, 'footage_removed', bytesOf(take), new Date(Date.now() + BACK_DAYS * DAY));
+    await announce(tx, workspaceId, who, 'footage_removed', { bytes: bytesOf(take), files: take }, new Date(Date.now() + BACK_DAYS * DAY));
     console.warn('storage: removed', { workspace: workspaceId, files: take.length, bytes: bytesOf(take) });
     return true;
   });
@@ -247,7 +248,7 @@ async function remind(data: Data, env: CloudflareBindings, lapse: Lapse, { membe
   const { db } = data, { name } = await nameOf(db, workspaceId), on = new Date(Math.max(dueAt.getTime(), (lapse.firstToldAt?.getTime() ?? now) + 7 * DAY, now + DAY));
   const owners = new Set((await db.select({ id: workspaceMembers.userId }).from(workspaceMembers).where(and(eq(workspaceMembers.workspaceId, workspaceId), eq(workspaceMembers.role, 'owner')))).map(({ id }) => id));
   const people = await db.select({ id: user.id, email: user.email }).from(user).where(inArray(user.id, [...members, ...guests]));
-  const write = async (id: string, email: string) => await blocked(env, email) === false && mailFrom(db, env, email, footageEndingEmail(name, { why: part, sent, on, bytes: guests.includes(id) ? null : over, owner: owners.has(id) }));
+  const write = async (id: string, email: string) => await blocked(env, email) === false && mailFrom(db, env, email, footageEndingEmail(name, { why: part, sent, on, bytes: guests.includes(id) ? null : over.bytes, owner: owners.has(id) }));
   let reached = owners.size === 0;
   for (const { id, email } of people) if (owners.has(id)) reached = await write(id, email) || reached;
   if (!reached) return;
