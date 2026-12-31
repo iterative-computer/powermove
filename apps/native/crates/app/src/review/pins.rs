@@ -3,7 +3,7 @@
 //! opens under the pointer. What is seen to steps back, and one the playhead
 //! passes looks up.
 use super::notes::{ClientNotes, Now, moment, paint, person};
-use super::{flip, links};
+use super::{flip, links, veil::veil};
 use crate::timeline_surface::TimelineSurface;
 use gpui::{prelude::*, *};
 use pm_cloud_client::wire::{Uuid, reviews::{NoteState, ReviewNote}};
@@ -17,6 +17,8 @@ const FACE: f32 = 18.;
 /// One that is seen to, and the open one.
 const DONE: f32 = 13.;
 const OPEN: f32 = 22.;
+/// A face's corners, of its side.
+const ROUND: f32 = 0.24;
 /// From one face to the next in a closed stack, and in an open one.
 const STACK: f32 = 6.;
 const APART: f32 = 23.;
@@ -76,8 +78,8 @@ pub struct Pins {
 fn face(avatar: &Avatar, side: f32, there: f32, ground: u32) -> Div {
     let edge = 1.5;
     let own = side - 2. * edge;
-    div().size(px(side)).rounded_full().bg(rgb(ground)).flex().items_center().justify_center()
-        .children(painted(avatar, 64).map(|drawn| img(drawn).size(px(own)).rounded(px(own / 2.)).opacity(there)))
+    div().size(px(side)).rounded(px(own * ROUND + edge)).bg(rgb(ground)).flex().items_center().justify_center()
+        .children(painted(avatar, 64).map(|drawn| img(drawn).size(px(own)).rounded(px(own * ROUND)).opacity(there)))
 }
 
 /// Tells the timeline, once this is drawn.
@@ -156,6 +158,7 @@ impl Pins {
         div().absolute().left(px(left)).top(px(t.metrics.ruler + 6. - (1. - there) * 3.)).w(px(LOOK)).p(px(inset))
             .rounded(px(outer)).bg(rgb(t.colors.floating)).elevated(t, Elevation::Menu).opacity(there)
             .flex().when(ratio >= 1.2, |d| d.flex_col()).gap(px(inset))
+            .child(veil())
             .children(picture)
             .child(self.timeline.read(cx).note_drawn())
             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.)).px(px(t.space.xs)).pb(px(t.space.hair)).child(head).child(words))
@@ -185,7 +188,7 @@ impl Render for Pins {
         let still = t.accessibility.reduce_motion;
         self.motion.frame(window);
         self.pass(&now, still);
-        let dt = self.clock.tick(std::time::Instant::now()).min(1. / 58.);
+        let dt = self.clock.tick(std::time::Instant::now()).min(1. / 30.);
         let timeline = self.timeline.read(cx);
         let (pps, _, column) = timeline.time_mapping();
         let (ruler, column) = (t.metrics.ruler, column as f32);
@@ -280,9 +283,9 @@ impl Render for Pins {
             let count = (all.len() > MOST && open < 1.).then(|| {
                 let x = first + (MOST - 1) as f32 * STACK;
                 let says = if waits > 0 { waits } else { all.len() };
-                div().absolute().left(px(x - FACE / 2.)).top(px((ruler - FACE) / 2.)).h(px(FACE)).min_w(px(FACE)).px(px(4.)).rounded_full()
+                div().absolute().left(px(x - FACE / 2.)).top(px((ruler - FACE) / 2.)).h(px(FACE)).min_w(px(FACE)).rounded(px((FACE - 3.) * ROUND + 1.5))
                     .bg(rgb(ground)).p(px(1.5)).opacity((1. - open).clamp(0., 1.))
-                    .child(div().size_full().px(px(3.)).rounded_full().flex().items_center().justify_center()
+                    .child(div().size_full().px(px(3.)).rounded(px((FACE - 3.) * ROUND)).flex().items_center().justify_center()
                         .bg(rgb(if waits > 0 { t.colors.accent } else { t.colors.fill_strong }))
                         .text_role(&t, Text::Caption).text_size(px(10.)).line_height(px(12.)).font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(if waits > 0 { t.colors.selected_text } else { t.colors.secondary })).child(says.to_string()))
@@ -292,13 +295,15 @@ impl Render for Pins {
             let side = |n: usize| shut[n] + (wide_open[n] - shut[n]) * open;
             let tray = div().id(("client-stack", n)).absolute().left(px(side(0))).w(px(side(1) - side(0))).top_0().h(px(ruler)).flex().items_center()
                 .occlude()
-                .when(open > 0.01, |d| d.child(div().w_full().h(px(OPEN + 6.)).rounded_full().bg(ink(t.colors.floating, open.clamp(0., 1.)))
+                .when(open > 0.01, |d| d.child(div().w_full().h(px(OPEN + 6.)).rounded(px(OPEN * ROUND + 3.)).bg(ink(t.colors.floating, open.clamp(0., 1.)))
                     .when(open > 0.6, |d| d.elevated(&t, Elevation::Raised))))
                 .on_hover(cx.listener(move |s, over: &bool, _, cx| s.enter(&id, *over, cx)));
             let layer = if open > 0. { &mut over } else { &mut under };
             layer.push(div().absolute().inset_0().opacity(stays).child(tray).children(pins).children(count));
         }
-        let shows = self.motion.presence(key("client-look"), self.over.is_some(), &t);
+        // Not while they are still on their way to where they stand.
+        let settled = self.open.values().all(|open| (open.get() - open.target[0]).abs() < 0.05);
+        let shows = self.motion.presence(key("client-look"), self.over.is_some() && settled, &t);
         let look = looks.filter(|_| shows > 0.).map(|(note, x)| (note.clone(), x));
         if look.is_none() {
             timeline_of(&self.timeline, |timeline, cx| timeline.no_note(cx), cx);

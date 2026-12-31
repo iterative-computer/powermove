@@ -7,6 +7,8 @@
 //! follow [`Fixes`].
 mod apart;
 mod kept;
+#[cfg(debug_assertions)]
+pub mod made_up;
 mod run;
 mod words;
 
@@ -250,7 +252,9 @@ pub fn opened(document: &str, project: &str, cx: &mut App) {
 pub fn agents(cx: &App) -> Vec<Agent> {
     let runtime = crate::entry::editors(cx).into_iter().find_map(|editor| editor.read(cx).builtins.runtime.clone());
     let held = runtime.map(|runtime| runtime.held_agents()).unwrap_or_default();
-    let mut agents: Vec<_> = held.into_iter().map(|(id, name)| Agent { id: id.name().into(), name: name.into() }).collect();
+    used_first(held.into_iter().map(|(id, name)| Agent { id: id.name().into(), name: name.into() }).collect(), cx)
+}
+pub(super) fn used_first(mut agents: Vec<Agent>, cx: &App) -> Vec<Agent> {
     let used = cx.try_global::<Fixes>().and_then(|fixes| fixes.used.as_ref());
     agents.sort_by_key(|agent| used != Some(&agent.id));
     agents
@@ -268,6 +272,15 @@ pub fn state(note: &Uuid, cx: &App) -> Option<Fix> {
 /// project isn't open.
 pub fn still_there(note: &Uuid, cx: &App) -> bool {
     cx.try_global::<Fixes>().is_none_or(|fixes| fixes.stands(note))
+}
+/// The editor calls it done, whatever became of the fix.
+pub fn by_hand(note: &Uuid, cx: &mut App) {
+    if !still_there(note, cx) {
+        let fixes = cx.global::<Fixes>();
+        // Gone, or there was none.
+        let _ = fs::remove_file(fixes.file(note));
+        fixes.kept.borrow_mut().insert(note.clone(), None);
+    }
 }
 /// Each note is a run of its own, one after the other.
 pub fn start(controller: &mut Controller, review: &Uuid, notes: Vec<Uuid>, agent: &Agent, cx: &mut Context<Controller>) {

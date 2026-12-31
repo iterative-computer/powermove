@@ -219,7 +219,7 @@ impl NoteSwitch {
 }
 impl Render for NoteSwitch {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let dt = self.clock.tick(std::time::Instant::now()).min(1. / 58.);
+        let dt = self.clock.tick(std::time::Instant::now()).min(1. / 30.);
         if [self.wide.step(dt), self.there.step(dt)].contains(&true) {
             window.request_animation_frame();
         } else {

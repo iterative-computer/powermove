@@ -4,7 +4,7 @@
 //! timeline ([`super::pins`]). The one that is open is a sheet of glass over
 //! the picture ([`NoteCard`]), which comes along to the editor's own edit and
 //! says nothing there about where in it the comment would be.
-use super::{fix::{Agent, Fix}, flip::{self, Flip}, links, sending, stand_in};
+use super::{fix::{self, Agent, Fix}, flip::{self, Flip}, links, sending, stand_in, veil::veil};
 use crate::{collab, comments::CommentsSurface, session::Controller, takes_panel::document_id};
 use gpui::{prelude::*, *};
 use pm_cloud_client::wire::{Uuid, reviews::{May, NoteState, Review, ReviewNote, ReviewVideo, Visitor}};
@@ -18,6 +18,8 @@ use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
 const NEAR: f64 = 0.5;
 /// How long their hand takes to draw it again.
 const DRAWS: Duration = Duration::from_millis(450);
+/// So long the picture is looked at first.
+const LOOKS: Duration = Duration::from_millis(160);
 const LINE: f32 = 4.;
 /// As high as the card gets: more than fits scrolls in it.
 const MOST: f32 = 340.;
@@ -98,6 +100,11 @@ pub struct ClientNotes {
     draws: Option<(Uuid, Instant)>,
     /// Whose result was gone to.
     shown: Option<Uuid>,
+    /// Where the editor's own edit was left standing for the open one. Once
+    /// they went on from there, a result doesn't fetch them back.
+    stood: Option<f64>,
+    /// The one whose fix is being kept.
+    keeps: Option<Uuid>,
 }
 pub(super) fn person(of: &Visitor) -> Person {
     let Visitor { name, face, colour, .. } = of;
@@ -122,12 +129,13 @@ impl ClientNotes {
             cx.notify();
         }).detach();
         cx.observe_global::<collab::Collab>(|s, cx| s.hear(cx)).detach();
+        cx.observe_global::<fix::Fixes>(|_, cx| cx.notify()).detach();
         #[cfg(debug_assertions)]
         cx.observe_global::<stand_in::Stand>(|_, cx| cx.notify()).detach();
         Self {
             editor, host, own, tokens, review: None, video: None, newest: None, open: None, ending: false, card: None, does: vec![], others: vec![],
             bounds: Default::default(), place: Animated::new([0.; 2], Spring::SNAP, POINT_PRECISION), corner: 0, placed: None, held: false,
-            clock: Clock::default(), draws: None, shown: None,
+            clock: Clock::default(), draws: None, shown: None, stood: None, keeps: None,
         }
     }
     pub fn tokens(&self) -> &Tokens {
@@ -194,6 +202,8 @@ impl ClientNotes {
     /// Turns to what the client saw, at the comment that is open or the first
     /// one nobody saw to: to `of`, a link and its video, or the last looked at.
     pub fn look(&mut self, of: Option<(&Uuid, &Uuid)>, cx: &mut Context<Self>) {
+        self.put_away(cx);
+        self.shown = None;
         if let Some((review, video)) = of
             && self.video.replace(video.clone()).as_ref() != Some(video)
         {
@@ -236,6 +246,7 @@ impl ClientNotes {
             return;
         }
         self.ending = false;
+        self.stood = None;
         self.settle_down();
         let _ = self.editor.update(cx, |v, cx| stand_in::leave(v, cx));
         cx.notify();
@@ -254,14 +265,17 @@ impl ClientNotes {
     pub fn open_note(&mut self, id: &Uuid, cx: &mut Context<Self>) {
         let Some(now) = self.now(cx) else { return };
         let Some(note) = now.notes.iter().find(|note| note.id == *id) else { return };
-        if self.open.replace(id.clone()).as_ref() != Some(id) {
-            self.draws = None;
+        if self.open.as_ref() != Some(id) {
+            self.put_away(cx);
+            (self.draws, self.shown) = (None, None);
+            self.open = Some(id.clone());
         }
         self.ending = false;
         // In the editor's own edit it is there, or near where it was.
         if let Some(frame) = note.frame {
             let at = flip::moment(&now.video, frame);
             let _ = self.editor.update(cx, |v, cx| if now.flip.is_some() { stand_in::go(v, frame, cx) } else { stand_in::show(v, at, cx) });
+            self.stood = Some(at);
         }
         cx.notify();
     }
@@ -278,10 +292,15 @@ impl ClientNotes {
         self.open.is_some() || self.ending
     }
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.put_away(cx);
+        self.shown = None;
         (self.open, self.ending) = (None, false);
         cx.notify();
     }
     fn say(&self, now: &Now, note: &Uuid, state: NoteState, cx: &mut Context<Self>) {
+        if state == NoteState::Done {
+            fix::by_hand(note, cx);
+        }
         let editor = self.editor.clone();
         links::see_to(&now.review.id, note, state, None, cx, move |why, cx| {
             let _ = editor.update(cx, |v, cx| v.note(why, cx));
@@ -292,21 +311,44 @@ impl ClientNotes {
         let Some(now) = self.now(cx).filter(Now::sends) else { return };
         let Some(at) = now.notes.iter().position(|note| Some(&note.id) == self.open.as_ref()) else { return };
         self.say(&now, &now.notes[at].id, state, cx);
+        self.go_on(&now, at, cx);
+    }
+    /// To the next one that waits, or to the end.
+    fn go_on(&mut self, now: &Now, at: usize, cx: &mut Context<Self>) {
         let next = now.notes.iter().enumerate().cycle().skip(at + 1).take(now.notes.len() - 1).find(|(_, note)| note.state == NoteState::Open);
         match next {
             Some((_, next)) => self.open_note(&next.id.clone(), cx),
             None => {
+                self.put_away(cx);
                 self.open = None;
                 self.ending = now.newest();
             }
         }
         cx.notify();
     }
+    /// To where the agent's work is to be seen, with it in the edit.
+    fn show_result(&mut self, note: &Uuid, cx: &mut Context<Self>) {
+        let Some(Fix::Ready { at, .. } | Fix::Nothing { at, .. }) = fix::state(note, cx) else { return };
+        self.shown = Some(note.clone());
+        let _ = self.editor.update(cx, |v, cx| {
+            if let Some(at) = at {
+                stand_in::show(v, at, cx);
+            }
+            fix::show(v, note, true, cx);
+        });
+    }
+    /// The edit is shown without the open one's fix again.
+    fn put_away(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.open.clone() && matches!(fix::state(&open, cx), Some(Fix::Ready { after: true, .. })) {
+            let _ = self.editor.update(cx, |v, cx| fix::show(v, &open, false, cx));
+        }
+    }
     /// The agent works on the editor's own edit, so that is where it goes.
     fn fix(&mut self, agent: usize, cx: &mut Context<Self>) {
         let (Some(now), Some(open)) = (self.now(cx), self.open.clone()) else { return };
         let Some(agent) = stand_in::agents(cx).into_iter().nth(agent) else { return };
         self.back(cx);
+        self.open_note(&open, cx);
         self.shown = None;
         let _ = self.editor.update(cx, |v, cx| stand_in::start(v, &now.review.id, &open, &agent, cx));
         cx.notify();
@@ -330,6 +372,7 @@ impl ClientNotes {
         let buttons = |all: &[(Do, bool)]| all.iter().map(|(what, leads)| Button {
             title: name(*what),
             leads: *leads,
+            or: match what { Do::Fix => "Done", Do::Done => "Fix", _ => "" },
             others: if *what == Do::Agent { agents.iter().skip(1).map(|agent| name_of(agent)).collect() } else { vec![] },
         }).collect::<Vec<_>>();
         let does = |all: &[(Do, bool)]| all.iter().map(|(what, _)| *what).collect::<Vec<_>>();
@@ -341,7 +384,7 @@ impl ClientNotes {
                 title: "All done".into(),
                 detail: format!("{} sees these with V{}", now.review.client, now.next_number()),
                 closes: true,
-                ticks: now.notes.iter().map(|note| (note.text.clone(), note.state == NoteState::Done)).collect(),
+                ticks: now.notes.iter().map(|note| (note.text.clone(), shown_as_done(note, cx))).collect(),
                 foot,
                 ..Card::default()
             }, does(&all)));
@@ -349,10 +392,16 @@ impl ClientNotes {
         let at = now.notes.iter().position(|note| Some(&note.id) == self.open.as_ref())?;
         let note = &now.notes[at];
         let theirs = now.flip.is_some();
-        let fix = stand_in::fix(&note.id, cx).filter(|_| now.sends());
+        // The next ones' pictures are here before they are.
+        for near in [at + 1, at + now.notes.len() - 1] {
+            links::still(&now.review.id, &now.notes[near % now.notes.len()], cx);
+        }
+        let fix = fix::state(&note.id, cx).filter(|_| now.sends());
         let place = now.seconds(note).map_or("Whole Video".to_owned(), moment);
         let sees = now.flip.as_ref().is_some_and(|flip| matches!(flip.picture, flip::Picture::There | flip::Picture::Loading));
-        let seen = if sees || note.frame.is_none() { None } else { links::still(&now.review.id, note, cx) };
+        // Once there is a result, that is what is looked at.
+        let result = matches!(fix, Some(Fix::Ready { .. }));
+        let seen = if sees || result || note.frame.is_none() { None } else { links::still(&now.review.id, note, cx) };
         let film = &now.video.film;
         let mut foot = Foot::default();
         let all: Vec<(Do, bool)> = match &fix {
@@ -366,7 +415,7 @@ impl ClientNotes {
                 if theirs {
                     vec![(Do::See, true)]
                 } else {
-                    foot.after = Some(*after);
+                    foot.after = Some(*after || self.keeps.as_ref() == Some(&note.id));
                     vec![(Do::Refuse, false), (Do::Keep, true)]
                 }
             }
@@ -411,14 +460,17 @@ impl ClientNotes {
             Act::Close => self.close(cx),
             Act::Picture => self.look(None, cx),
             Act::Side(after) => {
-                if let Some(open) = self.open.clone() {
-                    let _ = self.editor.update(cx, |v, cx| stand_in::compare(v, &open, after, cx));
+                let Some(open) = self.open.clone() else { return };
+                if after && self.shown.as_ref() != Some(&open) {
+                    self.show_result(&open, cx);
+                } else {
+                    let _ = self.editor.update(cx, |v, cx| fix::show(v, &open, after, cx));
                 }
             }
             Act::Tick(n) => {
                 let Some(now) = self.now(cx) else { return };
                 if let Some(note) = now.notes.get(n) {
-                    self.say(&now, &note.id, if note.state == NoteState::Done { NoteState::Dismissed } else { NoteState::Done }, cx);
+                    self.say(&now, &note.id, if shown_as_done(note, cx) { NoteState::Dismissed } else { NoteState::Done }, cx);
                 }
             }
             Act::Moved(x, y) => {
@@ -457,15 +509,15 @@ impl ClientNotes {
                 self.open_note(&open, cx);
             }
             Do::Agent => self.fix(0, cx),
-            Do::Stop => stand_in::stop(&open, cx),
-            Do::Refuse => drop(self.editor.update(cx, |v, cx| stand_in::refuse(v, &open, cx))),
+            Do::Stop => fix::stop(&open, cx),
+            Do::Refuse => drop(self.editor.update(cx, |v, cx| fix::refuse(v, &open, cx))),
             Do::Keep => {
-                let _ = self.editor.update(cx, |v, cx| stand_in::keep(v, &open, cx));
-                self.settle(NoteState::Done, cx);
+                self.keeps = Some(open.clone());
+                let _ = self.editor.update(cx, |v, cx| fix::keep(v, &open, cx));
             }
             Do::See => {
                 self.back(cx);
-                self.shown = None;
+                self.show_result(&open, cx);
             }
             Do::Send => {}
         }
@@ -528,6 +580,10 @@ impl ClientNotes {
         (best, corners[best])
     }
 }
+/// The client will see it as done: not where the fix that did it is gone.
+fn shown_as_done(note: &ReviewNote, cx: &App) -> bool {
+    note.state == NoteState::Done && fix::still_there(&note.id, cx)
+}
 fn name_of(agent: &Agent) -> String {
     format!("Fix with {}", agent.name)
 }
@@ -538,49 +594,52 @@ fn bounds_of(ink: &[Vec<Point<Pixels>>]) -> Option<[f32; 4]> {
     let [l, t, r, b] = all.fold([first[0], first[1], first[0], first[1]], |[l, t, r, b], [x, y]| [l.min(x), t.min(y), r.max(x), b.max(y)]);
     Some([l - 12., t - 12., r + 12., b + 12.])
 }
-/// What a hand drew, as far as it got: `there` of all its way.
+/// What a hand drew, as far as it got: `there` of all its way. A soft edge
+/// keeps it apart from a picture of its own colour.
 pub(super) fn paint(strokes: Vec<Vec<Point<Pixels>>>, there: f32, line: f32, alpha: f32) -> AnyElement {
     canvas(|_, _, _| (), move |bounds, _, window, _| {
-        let far = |a: &Point<Pixels>, b: &Point<Pixels>| f32::from(b.x - a.x).hypot(f32::from(b.y - a.y));
-        // A tap takes as long as a short line.
-        let long = |stroke: &Vec<Point<Pixels>>| stroke.windows(2).map(|two| far(&two[0], &two[1])).sum::<f32>().max(24.);
-        let mut left = strokes.iter().map(long).sum::<f32>() * there;
-        let ink = pm_shell::kit::ink(PEN, alpha);
-        for stroke in &strokes {
-            if left <= 0. {
+        stroke(&strokes, there, bounds.origin, line * 1.6, pm_shell::kit::ink(0, 0.22 * alpha), window);
+        stroke(&strokes, there, bounds.origin, line, pm_shell::kit::ink(PEN, alpha), window);
+    }).absolute().inset_0().into_any_element()
+}
+fn stroke(strokes: &[Vec<Point<Pixels>>], there: f32, from: Point<Pixels>, line: f32, ink: Rgba, window: &mut Window) {
+    let far = |a: &Point<Pixels>, b: &Point<Pixels>| f32::from(b.x - a.x).hypot(f32::from(b.y - a.y));
+    // A tap takes as long as a short line.
+    let long = |stroke: &Vec<Point<Pixels>>| stroke.windows(2).map(|two| far(&two[0], &two[1])).sum::<f32>().max(24.);
+    let mut left = strokes.iter().map(long).sum::<f32>() * there;
+    for stroke in strokes {
+        if left <= 0. {
+            break;
+        }
+        let own = long(stroke);
+        if let [tap] = stroke.as_slice() {
+            let r = line * 1.6 * (left / own).min(1.);
+            window.paint_quad(quad(Bounds::centered_at(from + *tap, size(px(2. * r), px(2. * r))), px(r), ink, px(0.), ink, Default::default()));
+            left -= own;
+            continue;
+        }
+        let mut path = PathBuilder::stroke(px(line));
+        let mut room = left;
+        path.move_to(from + stroke[0]);
+        for (n, two) in stroke.windows(2).enumerate() {
+            let step = far(&two[0], &two[1]);
+            if step >= room {
+                let part = if step > 0. { room / step } else { 0. };
+                path.line_to(from + two[0] + (two[1] - two[0]) * part);
                 break;
             }
-            let own = long(stroke);
-            if let [tap] = stroke.as_slice() {
-                let r = line * 1.6 * (left / own).min(1.);
-                let at = bounds.origin + *tap;
-                window.paint_quad(quad(Bounds::centered_at(at, size(px(2. * r), px(2. * r))), px(r), ink, px(0.), ink, Default::default()));
-                left -= own;
-                continue;
+            room -= step;
+            // Round where the hand's points are apart: through their middles.
+            match stroke.get(n + 2) {
+                Some(next) => path.curve_to(from + (two[1] + *next) * 0.5, from + two[1]),
+                None => path.line_to(from + two[1]),
             }
-            let mut path = PathBuilder::stroke(px(line));
-            let mut room = left;
-            path.move_to(bounds.origin + stroke[0]);
-            for (n, two) in stroke.windows(2).enumerate() {
-                let step = far(&two[0], &two[1]);
-                if step >= room {
-                    let part = if step > 0. { room / step } else { 0. };
-                    path.line_to(bounds.origin + two[0] + (two[1] - two[0]) * part);
-                    break;
-                }
-                room -= step;
-                // Round where the hand's points are apart: through their middles.
-                match stroke.get(n + 2) {
-                    Some(next) => path.curve_to(bounds.origin + (two[1] + *next) * 0.5, bounds.origin + two[1]),
-                    None => path.line_to(bounds.origin + two[1]),
-                }
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, ink);
-            }
-            left -= own;
         }
-    }).absolute().inset_0().into_any_element()
+        if let Ok(path) = path.build() {
+            window.paint_path(path, ink);
+        }
+        left -= own;
+    }
 }
 impl Render for ClientNotes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -589,9 +648,10 @@ impl Render for ClientNotes {
         }
         let t = self.tokens.clone();
         let (cell, this) = (self.bounds.clone(), cx.entity().downgrade());
+        let measures = this.clone();
         let place = canvas(move |bounds, _, cx| {
             if cell.replace(bounds) != bounds {
-                cx.defer(move |cx| drop(this.update(cx, |_, cx| cx.notify())));
+                cx.defer(move |cx| drop(measures.update(cx, |_, cx| cx.notify())));
             }
         }, |_, _, _, _| {}).absolute().inset_0();
         let now = self.now(cx);
@@ -604,13 +664,21 @@ impl Render for ClientNotes {
             return root;
         };
         // The result of a fix is looked at where it is.
+        let stands = || self.editor.upgrade().zip(self.stood).is_some_and(|(editor, stood)| (editor.read(cx).sought() - stood).abs() < 0.02);
         if !theirs && let Some(open) = self.open.clone() && self.shown.as_ref() != Some(&open)
-            && let Some(Fix::Ready { at, .. } | Fix::Nothing { at, .. }) = stand_in::fix(&open, cx)
+            && matches!(fix::state(&open, cx), Some(Fix::Ready { .. } | Fix::Nothing { .. })) && stands()
         {
-            self.shown = Some(open);
-            if let Some(at) = at {
-                let editor = self.editor.clone();
-                cx.defer(move |cx| drop(editor.update(cx, |v, cx| stand_in::show(v, at, cx))));
+            self.shown = Some(open.clone());
+            cx.defer(move |cx| drop(this.update(cx, |s, cx| s.show_result(&open, cx))));
+        }
+        // Kept, it is done, and the next one's turn.
+        if let Some(at) = self.keeps.as_ref().and_then(|keeps| now.notes.iter().position(|note| note.id == *keeps)) {
+            let kept = now.notes[at].state == NoteState::Done;
+            if kept || matches!(fix::state(&now.notes[at].id, cx), Some(Fix::Failed { .. })) {
+                self.keeps = None;
+            }
+            if kept && self.open.as_ref() == Some(&now.notes[at].id) {
+                self.go_on(&now, at, cx);
             }
         }
         let from = frame.origin - bounds.origin;
@@ -619,7 +687,8 @@ impl Render for ClientNotes {
             note.ink.iter().map(|stroke| stroke.iter().map(|[x, y]| point(px(picture[0] + *x as f32 * picture[2]), px(picture[1] + *y as f32 * picture[3]))).collect()).collect()
         };
         let mut layers = vec![];
-        let mut covered = None;
+        // What they drew stays in sight, and in one's own edit what is there.
+        let mut covered = now.notes.iter().find(|note| !theirs && Some(&note.id) == self.open.as_ref()).and_then(|note| bounds_of(&on(note)));
         if let Some(flip) = now.flip.as_ref().filter(|flip| matches!(flip.picture, flip::Picture::There)) {
             let rate = now.video.film.frame_rate;
             let line = (LINE * picture[2].min(picture[3]) / 480.).clamp(2., 6.);
@@ -632,16 +701,18 @@ impl Render for ClientNotes {
                     continue;
                 }
                 let strokes = on(note);
+                let about = bounds_of(&strokes);
+                layers.extend(about.map(|[l, t, r, b]| div().absolute().left(px(l)).top(px(t)).w(px(r - l)).h(px(b - t)).child(veil()).into_any_element()));
                 if !open {
                     layers.push(paint(strokes, 1., line, if flip.plays { 1. } else { 0.35 }));
                     continue;
                 }
-                covered = bounds_of(&strokes);
+                covered = about;
                 let since = match &self.draws {
                     Some((id, since)) if *id == note.id => *since,
                     _ => self.draws.insert((note.id.clone(), Instant::now())).1,
                 };
-                let way = (since.elapsed().as_secs_f32() / DRAWS.as_secs_f32()).min(1.);
+                let way = (since.elapsed().saturating_sub(LOOKS).as_secs_f32() / DRAWS.as_secs_f32()).min(1.);
                 let still = t.accessibility.reduce_motion || way >= 1.;
                 if !still {
                     window.request_animation_frame();
@@ -657,7 +728,7 @@ impl Render for ClientNotes {
         let high = if picture[3] >= 240. { picture[3].min(view[1]) - 2. * gap } else { view[1] - 2. * gap }.min(MOST);
         // Too small for one: the comments are on the timeline.
         let card = if wide >= NoteCard::LEAST && view[1] >= 180. { self.the_card(&now, (wide, high), window, cx) } else { self.card = None; None };
-        let dt = self.clock.tick(Instant::now()).min(1. / 58.);
+        let dt = self.clock.tick(Instant::now()).min(1. / 30.);
         root.children(layers).children(card.map(|card| {
             let (high, there) = { let card = card.read(cx); (card.high(), card.there()) };
             let to = match self.placed {
@@ -687,7 +758,7 @@ impl Render for ClientNotes {
             let [x, y] = self.place.value;
             let margin = NoteCard::MARGIN;
             div().absolute().left(px(x - margin)).top(px(y - margin))
-                .child(div().id("client-card").absolute().left(px(margin)).top(px(margin)).w(px(wide)).h(px(high)).occlude())
+                .child(div().id("client-card").absolute().left(px(margin)).top(px(margin)).w(px(wide)).h(px(high)).occlude().child(veil()))
                 .child(card)
         }))
     }

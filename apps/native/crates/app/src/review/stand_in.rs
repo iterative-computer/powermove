@@ -1,8 +1,7 @@
 //! What the surface asks of [`flip`] and [`fix`]. In a debug build with the
-//! made-up cloud it is answered here where nobody else does yet: the open
-//! composition stands for the client's video, and an agent that changes
-//! nothing takes a moment and says so.
-use super::{fix::{self, Agent, Fix}, flip::{self, Flip}};
+//! made-up cloud it is answered here: the open composition stands for the
+//! client's video, and the agents are made up too.
+use super::{fix::{self, Agent}, flip::{self, Flip}};
 use crate::session::Controller;
 use gpui::{App, Context};
 use pm_cloud_client::wire::{Uuid, reviews::{Review, ReviewVideo}};
@@ -11,22 +10,19 @@ use pm_cloud_client::wire::{Uuid, reviews::{Review, ReviewVideo}};
 mod made_up {
     use super::*;
     use gpui::Global;
-    use std::{collections::BTreeMap, time::{Duration, Instant}};
     #[derive(Default)]
     pub struct Stand {
         pub flip: Option<(Flip, ReviewVideo)>,
         /// Where the editor was in their own edit: time, zoom, scroll.
         pub left: Option<(f64, [f64; 3])>,
-        pub fixes: BTreeMap<Uuid, (Instant, bool)>,
     }
     impl Global for Stand {}
-    pub const WORKS: Duration = Duration::from_millis(2600);
     pub fn stands(cx: &App) -> bool {
         cx.has_global::<Stand>()
     }
 }
 #[cfg(debug_assertions)]
-use made_up::{WORKS, stands};
+use made_up::stands;
 #[cfg(debug_assertions)]
 pub use made_up::Stand;
 /// From here on the made-up answers count.
@@ -101,62 +97,15 @@ pub fn show(controller: &mut Controller, seconds: f64, cx: &mut Context<Controll
 pub fn agents(cx: &App) -> Vec<Agent> {
     #[cfg(debug_assertions)]
     if stands(cx) {
-        return [("aero", "Aero"), ("claude", "Claude Code"), ("codex", "Codex")].map(|(id, name)| Agent { id: id.into(), name: name.into() }).into();
+        let all = [("aero", "Aero"), ("claude", "Claude Code"), ("codex", "Codex")];
+        return fix::used_first(all.map(|(id, name)| Agent { id: id.into(), name: name.into() }).into(), cx);
     }
     fix::agents(cx)
-}
-pub fn fix(note: &Uuid, cx: &App) -> Option<Fix> {
-    #[cfg(debug_assertions)]
-    if stands(cx) {
-        let (since, after) = cx.global::<Stand>().fixes.get(note)?;
-        return Some(if since.elapsed() < WORKS { Fix::Works } else {
-            Fix::Ready { says: "The line is bigger now: 84, it was 50.".into(), changes: vec![], at: None, after: *after }
-        });
-    }
-    fix::state(note, cx)
 }
 pub fn start(controller: &mut Controller, review: &Uuid, note: &Uuid, agent: &Agent, cx: &mut Context<Controller>) {
     #[cfg(debug_assertions)]
     if stands(cx) {
-        let now = std::time::Instant::now();
-        cx.global_mut::<Stand>().fixes.insert(note.clone(), (now, true));
-        cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(WORKS + std::time::Duration::from_millis(20)).await;
-            let _ = cx.update(|cx| { cx.global_mut::<Stand>(); });
-        }).detach();
-        return;
+        return fix::made_up::start(controller, review, note, agent, cx);
     }
     fix::start(controller, review, vec![note.clone()], agent, cx);
-}
-pub fn stop(note: &Uuid, cx: &mut App) {
-    #[cfg(debug_assertions)]
-    if stands(cx) {
-        cx.global_mut::<Stand>().fixes.remove(note);
-        return;
-    }
-    fix::stop(note, cx);
-}
-pub fn compare(controller: &mut Controller, note: &Uuid, after: bool, cx: &mut Context<Controller>) {
-    #[cfg(debug_assertions)]
-    if stands(cx) {
-        if let Some((_, shows)) = cx.global_mut::<Stand>().fixes.get_mut(note) {
-            *shows = after;
-        }
-        return;
-    }
-    fix::show(controller, note, after, cx);
-}
-pub fn keep(controller: &mut Controller, note: &Uuid, cx: &mut Context<Controller>) {
-    #[cfg(debug_assertions)]
-    if stands(cx) {
-        return stop(note, cx);
-    }
-    fix::keep(controller, note, cx);
-}
-pub fn refuse(controller: &mut Controller, note: &Uuid, cx: &mut Context<Controller>) {
-    #[cfg(debug_assertions)]
-    if stands(cx) {
-        return stop(note, cx);
-    }
-    fix::refuse(controller, note, cx);
 }

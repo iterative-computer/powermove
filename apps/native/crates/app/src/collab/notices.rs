@@ -29,13 +29,13 @@ fn role(role: Option<WorkspaceRole>) -> &'static str {
         _ => "a member",
     }
 }
-/// What a client did, in a line: “Alder left 3 notes”.
+/// What a client did, in a line: “Alder left 3 comments”.
 pub fn round(round: &Round) -> String {
     let client = if round.client.is_empty() { "A client" } else { &round.client };
     let notes = match round.notes {
         0 => None,
-        1 => Some("a note".to_owned()),
-        n => Some(format!("{n} notes")),
+        1 => Some("a comment".to_owned()),
+        n => Some(format!("{n} comments")),
     };
     match (round.answer, notes) {
         (Some(Answer::Approved), None) => format!("{client} approved V{}", round.number),
@@ -286,11 +286,11 @@ mod tests {
             let of = json!({"id": id, "documentId": "P1", "client": "Alder", "title": "Film", "videoId": id, "number": 2, "notes": notes, "answer": answer});
             text("review_round", &detail(json!({ "review": of }))).unwrap()
         };
-        assert_eq!(said(1, None), "Alder left a note on V2.");
-        assert_eq!(said(3, Some("changes")), "Alder left 3 notes on V2.");
+        assert_eq!(said(1, None), "Alder left a comment on V2.");
+        assert_eq!(said(3, Some("changes")), "Alder left 3 comments on V2.");
         assert_eq!(said(0, Some("changes")), "Alder asks for changes to V2.");
         assert_eq!(said(0, Some("approved")), "Alder approved V2.");
-        assert_eq!(said(2, Some("approved")), "Alder approved V2 and left 2 notes.");
+        assert_eq!(said(2, Some("approved")), "Alder approved V2 and left 2 comments.");
     }
     #[test]
     fn a_request_to_render_is_a_question_only_while_it_is_open() {

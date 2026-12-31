@@ -6,7 +6,7 @@
 //! along with its edge. It is moved by its glass. AppKit draws it; GPUI only
 //! says where it is ([`NativeControlSlot`]).
 use super::{
-    super::{morph::between, versions::come_up},
+    super::morph::{between, ease},
     *,
 };
 use crate::{appkit::gpui_view, rolling::{Lead as Before, Rolling, glide}};
@@ -37,7 +37,7 @@ const SEEN: NSSize = NSSize::new(144., 96.);
 const SMALL: f64 = 20.;
 const BADGE: f64 = 14.;
 /// The client's pen.
-pub const PEN: u32 = 0xff3b30;
+pub const PEN: u32 = 0xfa6310;
 
 /// Something was pressed, or the card was moved.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -89,6 +89,9 @@ pub struct Seen {
 pub struct Button {
     pub title: String,
     pub leads: bool,
+    /// What stands in its place at other times: it has room for either, so
+    /// that nothing beside it moves.
+    pub or: &'static str,
     /// What else it can be, in a menu of its own.
     pub others: Vec<String>,
 }
@@ -253,6 +256,8 @@ struct Head {
 /// What is said, or its foot, and how high that is.
 struct Page {
     all: Retained<Plain>,
+    /// The client's words, which stay while what is round them changes.
+    text: Option<Retained<NSTextField>>,
     high: f64,
 }
 pub struct NoteCard {
@@ -268,6 +273,7 @@ pub struct NoteCard {
     said: Option<Page>,
     foot: Option<Page>,
     toggle: Option<Retained<SegmentedControl>>,
+    turns: Vec<Turn>,
     /// The foot is new: it doesn't come up over what is said while there is no
     /// room for it yet.
     fresh: bool,
@@ -286,17 +292,34 @@ pub struct NoteCard {
 }
 impl EventEmitter<Act> for NoteCard {}
 
-/// Has `old` go and `new` come, one over the other.
-fn cross(old: &NSView, new: &NSView, t: &Tokens) {
-    come_up(new, t);
-    NSAnimationContext::beginGrouping();
-    NSAnimationContext::currentContext().setDuration(t.motion.exit);
-    let going: Retained<NSView> = unsafe { msg_send![old, animator] };
-    going.setAlphaValue(0.);
-    NSAnimationContext::endGrouping();
-    let old = old.retain();
-    let out = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| old.removeFromSuperview());
-    unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.3, false, &out) };
+/// `old` goes and another comes, one over the other, by the card's own clock.
+/// Of words the first are mostly gone before there is much of the second; what
+/// is as large and in the same place never lets through what is under it.
+struct Turn {
+    words: bool,
+    old: Retained<Plain>,
+    goes: Vec<Retained<NSView>>,
+    comes: Vec<Retained<NSView>>,
+    way: Animated,
+}
+impl Turn {
+    fn stand(&self) {
+        let way = f64::from(self.way.get());
+        let (goes, comes) = if self.words { ([0., 0.6], [0.25, 1.]) } else { ([0.35, 1.], [0., 0.65]) };
+        self.goes.iter().for_each(|view| view.setAlphaValue(1. - ease(way, goes[0], goes[1])));
+        self.comes.iter().for_each(|view| view.setAlphaValue(ease(way, comes[0], comes[1])));
+    }
+}
+/// How wide a button is with either of its words.
+fn room_of(button: &NSButton, says: &Button) -> f64 {
+    let own = button.fittingSize().width;
+    if says.or.is_empty() {
+        return own.ceil();
+    }
+    button.setTitle(&NSString::from_str(says.or));
+    let or = button.fittingSize().width;
+    button.setTitle(&NSString::from_str(&says.title));
+    own.max(or).ceil()
 }
 /// A disc with a sign on it: white, on `ground`.
 fn disc(name: &str, side: f64, ground: &NSColor, mtm: MainThreadMarker) -> Retained<Plain> {
@@ -386,7 +409,7 @@ impl NoteCard {
         })
         .detach();
         Self {
-            sheet, glass, clip, cut, fill, all, head: None, said: None, foot: None, toggle: None, fresh: false, slot,
+            sheet, glass, clip, cut, fill, all, head: None, said: None, foot: None, toggle: None, turns: vec![], fresh: false, slot,
             card: Card::default(), tokens: None, wide: WIDE, most: f64::MAX,
             tall: Animated::new([0.], Spring::SNAP, POINT_PRECISION),
             grown: Animated::new([0.], Spring::SNAP, 0.0003), there: Animated::unit(0.), shown: false, clock: Clock::default(),
@@ -432,17 +455,22 @@ impl NoteCard {
             self.fill.setFillColor(&native_color_alpha(t.colors.floating, BODY));
             self.all.subviews().iter().for_each(|view| view.removeFromSuperview());
             (self.head, self.said, self.foot) = (None, None, None);
+            self.turns.clear();
         }
         self.heads(&was, rolls, t);
         let says = self.said.is_none() || !was.said_as(&card);
         if says {
             let page = self.say(t);
-            self.lay_over(&page.all, self.said.as_ref().map(|old| old.all.clone()), seen, t);
+            let old = self.said.take();
+            self.lay_over(&page, old, seen, true, t);
+            self.fresh = false;
             self.said = Some(page);
         }
         if self.foot.is_none() || !was.stands_as(&card) {
             let page = self.stand_on(t);
-            self.lay_over(&page.all, self.foot.as_ref().map(|old| old.all.clone()), seen, t);
+            let old = self.foot.take();
+            let buttons = |foot: &Foot| if foot.says.is_empty() { foot.buttons.len() } else { 0 };
+            self.lay_over(&page, old, seen, buttons(&was.foot) == 0 || buttons(&was.foot) != buttons(&card.foot), t);
             self.fresh = seen;
             self.foot = Some(page);
         }
@@ -462,13 +490,29 @@ impl NoteCard {
             list.reflectScrolledClipView(&list.contentView());
         }
     }
-    fn lay_over(&self, new: &Plain, old: Option<Retained<Plain>>, seen: bool, t: &Tokens) {
-        self.all.addSubview(new);
-        match old {
-            Some(old) if seen => cross(&old, new, t),
-            Some(old) => old.removeFromSuperview(),
-            None => {}
+    fn lay_over(&mut self, new: &Page, old: Option<Page>, seen: bool, words: bool, t: &Tokens) {
+        self.all.addSubview(&new.all);
+        let Some(old) = old else { return };
+        let same = |old: &NSTextField, new: &NSTextField| old.stringValue() == new.stringValue();
+        match (&old.text, &new.text) {
+            (Some(was), Some(is)) if seen && same(was, is) => {
+                was.setHidden(true);
+                let round = |text: &NSTextField| {
+                    let all = unsafe { text.superview() }.map(|all| all.subviews().to_vec()).unwrap_or_default();
+                    all.into_iter().filter(|view| !std::ptr::eq::<NSView>(&**view, text as &NSView)).collect()
+                };
+                self.turn(true, old.all, round(was), round(is), t);
+            }
+            _ if seen => self.turn(words, old.all.clone(), vec![Retained::into_super(old.all)], vec![Retained::into_super(new.all.clone())], t),
+            _ => old.all.removeFromSuperview(),
         }
+    }
+    fn turn(&mut self, words: bool, old: Retained<Plain>, goes: Vec<Retained<NSView>>, comes: Vec<Retained<NSView>>, t: &Tokens) {
+        let mut way = Animated::unit(0.);
+        way.to(1., Spring::perceptual(2. * t.motion.exit, 0.));
+        let turn = Turn { words, old, goes, comes, way };
+        turn.stand();
+        self.turns.push(turn);
     }
     fn foot_high(&self) -> f64 {
         self.foot.as_ref().map_or(0., |foot| foot.high)
@@ -550,7 +594,8 @@ impl NoteCard {
             if let Some(head) = &mut self.head {
                 let old = std::mem::replace(&mut head.lead, lead);
                 head.all.addSubview(&head.lead);
-                if rolls { cross(&old, &head.lead, t) } else { old.removeFromSuperview() }
+                let new = head.lead.clone();
+                if rolls { self.turn(false, old.clone(), vec![Retained::into_super(old)], vec![Retained::into_super(new)], t) } else { old.removeFromSuperview() }
             }
         }
         let (card, wide) = (&self.card, self.wide);
@@ -645,10 +690,11 @@ impl NoteCard {
         let left = INSET + PAD + if card.lead == Lead::None || !card.ticks.is_empty() { 0. } else { FACE + 10. };
         let label = NSColor::labelColor();
         let all = Plain::new(at(0., 0., self.wide, 1.), mtm);
-        let mut y = 2.;
+        let (mut y, mut first) = (2., None);
         if !card.text.is_empty() {
             let (text, high) = self.passage(&card.text, &label, left, y, right - left, t);
             all.addSubview(&text);
+            first = Some(text);
             y += high + UNDER;
         }
         if let Some(picture) = card.seen.as_ref().and_then(|seen| self.seen(seen, left, y - 2., t)) {
@@ -700,7 +746,7 @@ impl NoteCard {
         holder.setClipsToBounds(true);
         holder.addSubview(&list);
         self.sheet.ivars().scroll.replace(Some(list));
-        Page { all: holder, high }
+        Page { all: holder, text: first, high }
     }
     /// What came of it, and what can be done.
     fn stand_on(&mut self, t: &Tokens) -> Page {
@@ -753,7 +799,7 @@ impl NoteCard {
         // In a small viewer they are smaller, before their words are cut.
         for size in [NSControlSize::ExtraLarge, NSControlSize::Large, NSControlSize::Regular] {
             buttons.iter().for_each(|button| button.setControlSize(size));
-            if buttons.iter().map(|button| button.fittingSize().width.ceil()).sum::<f64>() <= room {
+            if buttons.iter().zip(&foot.buttons).map(|(button, says)| room_of(button, says)).sum::<f64>() <= room {
                 break;
             }
         }
@@ -781,7 +827,7 @@ impl NoteCard {
         } else if !buttons.is_empty() {
             // As wide as their words need, and what is left over shared.
             let count = buttons.len() as f64;
-            let own: Vec<f64> = buttons.iter().map(|button| button.fittingSize().width.ceil()).collect();
+            let own: Vec<f64> = buttons.iter().zip(&foot.buttons).map(|(button, says)| room_of(button, says)).collect();
             let spare = (room - own.iter().sum::<f64>()) / count;
             let even = own.iter().all(|one| *one <= room / count) && buttons.len() < 3;
             let mut x = INSET;
@@ -795,7 +841,7 @@ impl NoteCard {
         }
         y += if buttons.is_empty() { INSET - 4. } else { tall + INSET };
         all.setFrameSize(NSSize::new(self.wide, y));
-        Page { all, high: y }
+        Page { all, text: None, high: y }
     }
     /// The panel's large button.
     fn button(&self, n: usize, says: &Button, t: &Tokens) -> Retained<NSButton> {
@@ -922,8 +968,16 @@ impl NoteCard {
 }
 impl Render for NoteCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dt = self.clock.tick(std::time::Instant::now()).min(1. / 58.);
-        if [self.tall.step(dt), self.grown.step(dt), self.there.step(dt)].contains(&true) {
+        let dt = self.clock.tick(std::time::Instant::now()).min(1. / 30.);
+        self.turns.retain_mut(|turn| {
+            let goes_on = turn.way.step(dt);
+            turn.stand();
+            if !goes_on {
+                turn.old.removeFromSuperview();
+            }
+            goes_on
+        });
+        if [self.tall.step(dt), self.grown.step(dt), self.there.step(dt), !self.turns.is_empty()].contains(&true) {
             window.request_animation_frame();
         } else {
             self.clock.rest();
