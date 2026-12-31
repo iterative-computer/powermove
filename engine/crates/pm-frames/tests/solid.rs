@@ -172,7 +172,7 @@ mod mac {
         };
         // Before anything is drawn from the folder: from then on the letters
         // of this process are the sent ones.
-        let mac = draw(&mut here);
+        let pixels = draw(&mut here);
 
         let there = || -> Result<Frames, Stop> {
             let gpu = pm_gpu::Gpu::without_msl("there").unwrap();
@@ -182,13 +182,34 @@ mod mac {
             Frames::new(sent.job.clone(), renderer)
         };
         let sent = draw(&mut there().unwrap_or_else(|stop| panic!("{stop}")));
-        for (frame, (a, b)) in mac.iter().zip(&sent).enumerate() {
+        for (frame, (a, b)) in pixels.iter().zip(&sent).enumerate() {
             let far = a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             println!("frame {frame}: {far} off at most");
             assert!(far < 0.004, "frame {frame} is {far} off");
         }
-        let first = &mac[0][..4];
-        assert!(mac[0].chunks(4).filter(|p| *p != first).count() > 2_000, "an empty picture");
+        let first = &pixels[0][..4];
+        assert!(pixels[0].chunks(4).filter(|p| *p != first).count() > 2_000, "an empty picture");
+
+        let refusals = |document: &Value, size: Size| {
+            let mut locked = Locked::new(Export {
+                document: &load(document),
+                composition: "Ptest-root".into(),
+                settings: ExportSettings { size, ..settings() },
+                solid: Solid::default(),
+                definitions: vec![],
+                media: &BTreeMap::new(),
+                without_offline: false,
+            })
+            .unwrap_or_else(|stop| panic!("{stop}"));
+            locked.refusals(&dir.join("refusals"), &mac)
+        };
+        // An old scene keeps to a size of its own; the tracer can't draw one so large.
+        let large = Size::new(7680, 4320);
+        let shape = solid("o", "object", json!({ "object": { "source": { "primitive": "box" } } }), [0.; 3]);
+        let mut old = project(W, H, 1.0, solid_fill("#203040"), vec![shape]);
+        assert!(matches!(refusals(&old, large), Err(Stop::NoRoom(_))));
+        old["render3d"] = json!("electron");
+        assert_eq!(refusals(&old, large).unwrap_or_else(|stop| panic!("{stop}")), []);
 
         // SAFETY: the renderers above are done with their threads' work.
         unsafe { std::env::remove_var("PM_FRAMES_3D") };
@@ -196,6 +217,14 @@ mod mac {
             Some(Stop::CannotDraw(what)) => assert!(what[0].text.contains("3D layers"), "{what:?}"),
             other => panic!("3D is drawn unasked: {other:?}"),
         }
+        // So are letters with depth where nothing else is 3D, and only those.
+        let mut letters = scene();
+        letters["layers"].as_array_mut().unwrap().retain(|l| l["id"] == "title");
+        let refused = refusals(&letters, Size::new(W, H)).unwrap_or_else(|stop| panic!("{stop}"));
+        assert!(format!("{refused:?}").contains("3D layers"), "{refused:?}");
+        let title = &mut letters["layers"][0];
+        title["d"]["extrusion"]["enabled"] = json!(false);
+        assert_eq!(refusals(&letters, Size::new(W, H)).unwrap_or_else(|stop| panic!("{stop}")), []);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

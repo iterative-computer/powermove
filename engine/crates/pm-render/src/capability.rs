@@ -348,8 +348,13 @@ fn check_composition(
     };
     let mut has_3d = false;
     let groups = GroupIndex::new(layers);
+    // The old scenes draw what is extruded flat, on a Mac too.
+    let flat = node::is_str(node::member(Some(root), "render3d"), "electron");
     for layer in layers {
         let ty = js::layer_type(layer);
+        if !solid && !flat && ty.as_str() != "extension" && pm_eval::space3d::has_depth(layer) {
+            add(layer, Feature::LayerType("3D".into()));
+        }
         if !DRAWN.contains(&ty.as_str()) && !NOT_VISUAL.contains(&ty.as_str()) {
             match ty.as_str() {
                 "extension" => {

@@ -289,7 +289,7 @@ fn give_3d(
     if draws_3d() && renderer.has_3d(&job.document, &job.composition) {
         let side = |pixels: u32| ((pixels as f32 * solid.scale).ceil() as u32).max(1);
         let size = job.settings.size;
-        pm_studio_scene::fits(renderer, side(size.width), side(size.height))
+        pm_studio_scene::fits(renderer, &job.document, side(size.width), side(size.height))
             .map_err(Stop::NoRoom)?;
     }
     pm_studio_scene::attach_with_export_options(

@@ -213,12 +213,15 @@ pub use native::{DocumentSource, StudioResourceCache};
 /// and same-executable export child. No document mutation or platform UI work.
 #[cfg(feature = "kernel")]
 fn keep_electron_renderer(renderer: &mut pm_render::Renderer, doc: &pm_model::Document) -> bool {
-    // Legacy scenes retain their authored Three.js lighting and ACES tone curve.
-    let legacy = pm_eval::node::is_str(pm_eval::node::member(doc.root(), "render3d"), "electron");
+    let legacy = is_electron(doc);
     if legacy {
         renderer.set_studio_source(None, Default::default());
     }
     legacy
+}
+/// Legacy scenes retain their authored Three.js lighting and ACES tone curve.
+fn is_electron(doc: &pm_model::Document) -> bool {
+    pm_eval::node::is_str(pm_eval::node::member(doc.root(), "render3d"), "electron")
 }
 
 #[cfg(feature = "kernel")]
@@ -362,7 +365,7 @@ impl ViewerSource {
         viewer_frame: Option<ViewerFrameProbe>,
         cache: StudioResourceCache,
     ) -> Result<Option<std::sync::Arc<Self>>, String> {
-        if pm_eval::node::is_str(pm_eval::node::member(doc.root(), "render3d"), "electron") {
+        if is_electron(&doc) {
             return Ok(None);
         }
         camera.validate()?;
@@ -560,8 +563,17 @@ pub fn attach_with_quality(
 ) -> Result<(), String> {
     attach_with_export_options(renderer, doc, media, composition, Some(quality), 1., None, false)
 }
-/// Whether 3D can be drawn at this size, and `renderer`'s card has room for it.
-pub fn fits(renderer: &pm_render::Renderer, width: u32, height: u32) -> Result<(), String> {
+/// Whether the 3D of `doc` can be drawn at this size, and `renderer`'s card has
+/// room for it. A legacy scene keeps to a size of its own and takes little.
+pub fn fits(
+    renderer: &pm_render::Renderer,
+    doc: &pm_model::Document,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    if is_electron(doc) {
+        return Ok(());
+    }
     pm_studio3d_engine::memory::fits(renderer.device(), width, height)
 }
 /// Whether an export draws one frame after another, each from the last.
