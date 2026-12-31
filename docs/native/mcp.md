@@ -859,11 +859,12 @@ completion or Mac/application conformance claim.
   itself. When the person confirms Stop Agent and Open, it names the helper's
   PID in `mcp/handoff.stop`: the running script halts and rolls back, exports
   are cancelled, calls the client sent behind them are refused, and the helper
-  goes on with its client. A second client that joined a helper isn't waited
-  for: its connection closes when the helper agrees, which halts its script,
-  while its exports finish. A
-  helper that doesn't answer at all, as a frozen one, is waited for the same
-  way, so it can be stopped too. A
+  goes on with its client. Clients that joined a helper are treated alike: once
+  it agrees, or its own client leaves, the call each is in is finished and
+  answered, no other begins, and the stop halts theirs too. (A helper that is
+  signalled halts those calls instead, and the app never waits for calls when it
+  quits.) A helper that doesn't answer at all, as a frozen one, is waited for
+  the same way, so it can be stopped too. A
   helper that hasn't let go 10 s later is ended, and its project then offers
   recovery, as after a crash. As with every handover, edits
   of a session the client hasn't finished are undone. A helper whose client

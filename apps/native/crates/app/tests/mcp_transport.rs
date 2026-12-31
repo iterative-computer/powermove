@@ -1754,3 +1754,93 @@ fn a_stopped_task_lets_go_of_the_library_and_the_agent_stays() {
     assert_eq!(files, 0, "a cancelled export left a file");
     client.finish();
 }
+
+/// Two agents share a helper: opening the app, or the first one leaving,
+/// waits for the second one's script. The person's Stop reaches it, and so
+/// does a signal to the helper, whose sender won't wait.
+#[test]
+fn a_second_agents_script_is_finished_or_stopped_like_the_firsts() {
+    use pm_mcp::transport::{HandoffOutcome, request_headless_handoff, stop_headless_host};
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Then {
+        AppOpens,
+        Stopped,
+        FirstLeaves,
+        FirstIsEnded,
+    }
+    let case = |then: Then| {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let mut first = Client::new(&profile, None);
+        first.rpc("initialize", json!({}));
+        let project = first.tool("create_project", json!({"name":"Shared"}))["projectId"].clone();
+        let mut second = Client::new(&profile, None);
+        second.rpc("initialize", json!({}));
+        second.tool("open_project", json!({"projectId":project}));
+        second.tool("start_session", json!({"prompt":"Work"}));
+        let halts = matches!(then, Then::Stopped | Then::FirstIsEnded);
+        let seconds = if halts { 100 } else { 8 };
+        let script = format!(
+            "await pm.layers.add('solid', {{ name: 'Second' }}); const end = Date.now() + {seconds}000; while (Date.now() < end) await pm.project.state(); return 'whole';"
+        );
+        std::thread::scope(|scope| {
+            let second = &mut second;
+            let ran = scope.spawn(move || {
+                second.rpc(
+                    "tools/call",
+                    json!({"name":"run_script","arguments":{"timeoutSeconds":120,"script":script}}),
+                )
+            });
+            std::thread::sleep(Duration::from_secs(1));
+            let ask = || {
+                request_headless_handoff(&profile, Duration::from_secs(5), Duration::from_secs(60), || {})
+                    .unwrap()
+            };
+            match then {
+                Then::AppOpens => {
+                    let asked = scope.spawn(ask);
+                    std::thread::sleep(Duration::from_secs(1));
+                    // The first agent begins nothing that would be waited for.
+                    let refused = first
+                        .rpc("tools/call", json!({"name":"list_projects","arguments":{}}))
+                        .to_string();
+                    assert!(refused.contains("changing hands"), "{refused}");
+                    assert_eq!(asked.join().unwrap(), HandoffOutcome::HandedOff);
+                }
+                Then::Stopped => {
+                    let asked = scope.spawn(ask);
+                    std::thread::sleep(Duration::from_secs(1));
+                    assert!(!asked.is_finished(), "nothing was in the way");
+                    stop_headless_host(&profile, Duration::from_secs(10));
+                    assert_eq!(asked.join().unwrap(), HandoffOutcome::HandedOff);
+                    assert!(first.child.try_wait().unwrap().is_none(), "the helper was ended");
+                }
+                Then::FirstLeaves => {
+                    first.input.take();
+                    assert!(first.child.wait().unwrap().success());
+                }
+                Then::FirstIsEnded => {
+                    let began = std::time::Instant::now();
+                    unsafe { libc::kill(first.child.id() as i32, libc::SIGTERM) };
+                    assert!(first.child.wait().unwrap().success(), "it ended mid-call");
+                    assert!(began.elapsed() < Duration::from_secs(10));
+                }
+            }
+            let ran = ran.join().unwrap().to_string();
+            if halts {
+                assert!(ran.contains("rolled back"), "{ran}");
+            } else {
+                assert!(ran.contains("whole"), "{then:?}: {ran}");
+            }
+        });
+        // It goes on, here as the host itself.
+        second.tool("open_project", json!({"projectId":project}));
+        second.tool("start_session", json!({"prompt":"Go on"}));
+        second.finish();
+    };
+    std::thread::scope(|scope| {
+        for then in [Then::AppOpens, Then::Stopped, Then::FirstLeaves, Then::FirstIsEnded] {
+            scope.spawn(move || case(then));
+        }
+    });
+}

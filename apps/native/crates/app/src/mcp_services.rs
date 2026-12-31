@@ -584,6 +584,7 @@ impl AdaptiveSession {
         })();
         match init {
             Ok((tools, server)) => {
+                crate::headless_input::serves(server.clients());
                 let mut connection = tools.connect();
                 if let Some((name, version)) = &self.client {
                     pm_mcp::transport::ToolConnection::bind_client(&mut connection, name, version);
@@ -656,6 +657,9 @@ impl AdaptiveSession {
         self.hosted = matches!(*mode, HeadlessMode::Headless(_));
         // The app works on; only this client of it ends with a signal.
         let _proxied = (!self.hosted).then(crate::headless_input::proxied_call);
+        if self.hosted && let Some(server) = self.owned_servers.last() {
+            server.clients().finishing()?;
+        }
         // Its own work stops when the client goes, as the app's would.
         let _hosted = match &*mode {
             HeadlessMode::Headless(runtime) => Some(crate::headless_input::hosted_call(
@@ -765,7 +769,7 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
     }
 
     fn disconnect(&mut self) -> Result<()> {
-        // An export may keep the library a while after the server is gone.
+        // Another agent's call, or an export, may keep the library a while.
         let _finishing = (!self.owned_servers.is_empty()).then(|| {
             let exports = match &*self.mode.lock().unwrap_or_else(|e| e.into_inner()) {
                 HeadlessMode::Headless(runtime) => {
@@ -773,7 +777,9 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
                 }
                 _ => None,
             };
+            let clients: Vec<_> = self.owned_servers.iter().map(|server| server.clients()).collect();
             pm_mcp::transport::mark_handing_over(&self.profile, move || {
+                clients.iter().for_each(|clients| clients.stop());
                 if let Some(exports) = &exports {
                     exports.cancel_running();
                 }

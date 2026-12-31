@@ -768,7 +768,7 @@ pub trait HandoffHandler: Send + Sync + 'static {
     /// [`Self::release`] waits for: stop it. Runs beside either.
     fn stop(&self) {}
     /// Called after the listener has stopped accepting and all other client
-    /// connections have disconnected, to flush state and release `library.lock`.
+    /// connections have finished their call and disconnected, to flush state and release `library.lock`.
     fn release(&self) -> Result<()>;
 }
 
@@ -797,8 +797,146 @@ fn remove_own_descriptor(file: &Path, instance: &str) {
     }
 }
 
+/// The connections of a host. A helper that lets go of the library, or whose
+/// own client left, first lets the others finish the call they are in.
+pub struct Clients {
+    state: Mutex<ClientsState>,
+    /// Not in the app: what runs in it must never keep it from quitting.
+    finishes: bool,
+}
+#[derive(Default)]
+struct ClientsState {
+    served: std::collections::HashMap<u64, Served>,
+    /// No further call begins.
+    closing: bool,
+    /// When the person had this host's work stopped ([`Clients::stop`]).
+    stopped: Option<Instant>,
+}
+fn changing_hands() -> Error {
+    Error::invalid(
+        "Powermove's library is changing hands, so this call did not run. Try again in a moment.",
+    )
+}
+struct Served {
+    stream: Stream,
+    call: Option<Call>,
+}
+enum Call {
+    /// With what halts it.
+    Running(Option<Arc<AtomicBool>>),
+    /// Its answer is on the way, to a client that may never read it.
+    Answering,
+}
+impl Clients {
+    fn state(&self) -> std::sync::MutexGuard<'_, ClientsState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Refused once the library goes, and shortly after a stop.
+    fn begin(&self, id: u64, lost: Option<Arc<AtomicBool>>) -> Result<()> {
+        if !self.finishes {
+            return Ok(());
+        }
+        let mut state = self.state();
+        if state.closing {
+            return Err(changing_hands());
+        }
+        if state.stopped.is_some_and(|at| at.elapsed() < STOP_WAIT) {
+            return Err(Error::invalid(
+                "The person stopped this agent's task in Powermove, so this call did not run.",
+            ));
+        }
+        if let Some(lost) = &lost {
+            // It outlives the call that was stopped.
+            lost.store(false, Ordering::Release);
+        }
+        if let Some(served) = state.served.get_mut(&id) {
+            served.call = Some(Call::Running(lost));
+        }
+        Ok(())
+    }
+    fn answering(&self, id: u64) {
+        if let Some(served) = self.state().served.get_mut(&id)
+            && served.call.is_some()
+        {
+            served.call = Some(Call::Answering);
+        }
+    }
+    /// The answer is sent. Whether the connection ends with it.
+    fn end(&self, id: u64) -> bool {
+        let mut state = self.state();
+        if let Some(served) = state.served.get_mut(&id) {
+            served.call = None;
+        }
+        self.finishes && state.closing
+    }
+    /// Ends every connection but `keep`: now, or with the call it is in.
+    fn close(&self, keep: u64) {
+        let mut state = self.state();
+        state.closing = true;
+        for (id, served) in &state.served {
+            if *id != keep && !(self.finishes && served.call.is_some()) {
+                let _ = served.stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+    /// After [`Self::close`]: waits for the calls, however long they take, but
+    /// not for a client that doesn't take its answer.
+    fn finish(&self, keep: u64) {
+        let mut ended = Instant::now();
+        while self.finishes {
+            if self.working() {
+                ended = Instant::now();
+            }
+            if self.state().served.keys().all(|id| *id == keep) {
+                return;
+            }
+            // A stopped call that goes on may be telling its progress to a
+            // client that doesn't read.
+            let stuck = self.state().stopped.is_some_and(|at| at.elapsed() > STOP_WAIT / 2);
+            if stuck || ended.elapsed() > Duration::from_secs(3) {
+                for (id, served) in &self.state().served {
+                    if *id != keep {
+                        let _ = served.stream.shutdown(std::net::Shutdown::Both);
+                    }
+                }
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fn working(&self) -> bool {
+        self.state().served.values().any(|served| matches!(served.call, Some(Call::Running(_))))
+    }
+    /// The library goes once another client's call is done. The host's own
+    /// client begins no call meanwhile either.
+    pub fn finishing(&self) -> Result<()> {
+        let closing = self.state().closing;
+        if closing && self.working() {
+            return Err(changing_hands());
+        }
+        Ok(())
+    }
+    /// This process was told to end: as [`Self::stop`], for good.
+    pub fn leave(&self) {
+        self.state().closing = true;
+        self.stop();
+    }
+    /// The person chose not to wait: running scripts halt and roll back, and
+    /// what was sent behind them is refused.
+    pub fn stop(&self) {
+        let mut state = self.state();
+        state.stopped = Some(Instant::now());
+        for served in state.served.values() {
+            if let Some(Call::Running(Some(lost))) = &served.call {
+                lost.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
 struct ServerHandoff {
     handler: Arc<dyn HandoffHandler>,
+    clients: Arc<Clients>,
     gate: Mutex<bool>,
     stop: Arc<AtomicBool>,
     #[cfg(unix)]
@@ -816,6 +954,7 @@ impl ServerHandoff {
     fn check(&self) -> Result<()> {
         if self.file.parent().is_some_and(take_stop_request) {
             self.handler.stop();
+            self.clients.stop();
         }
         self.handler.check()
     }
@@ -831,8 +970,11 @@ impl ServerHandoff {
             .parent()
             .and_then(Path::parent)
             .and_then(|profile| {
-                let handler = self.handler.clone();
-                mark_handing_over(profile, move || handler.stop())
+                let (handler, clients) = (self.handler.clone(), self.clients.clone());
+                mark_handing_over(profile, move || {
+                    handler.stop();
+                    clients.stop();
+                })
             });
         self.handoff_client.store(client_id, Ordering::Release);
         self.stop.store(true, Ordering::Release);
@@ -859,14 +1001,17 @@ impl ServerHandoff {
         {
             let (lock, condvar) = &*self.active_clients;
             let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let deadline = Instant::now() + Duration::from_secs(5);
+            // However long a call takes; one that is over has a moment to
+            // close its session.
+            let mut deadline = Instant::now() + Duration::from_secs(5);
             while *active > 1 {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
+                if self.clients.working() {
+                    deadline = Instant::now() + Duration::from_secs(5);
+                } else if Instant::now() >= deadline {
                     break;
                 }
                 let (next, _) = condvar
-                    .wait_timeout(active, left)
+                    .wait_timeout(active, Duration::from_millis(100))
                     .unwrap_or_else(|e| e.into_inner());
                 active = next;
             }
@@ -883,15 +1028,12 @@ impl ServerHandoff {
 
 struct ActiveClientGuard {
     client_id: u64,
-    sockets: Arc<Mutex<std::collections::HashMap<u64, Stream>>>,
+    clients: Arc<Clients>,
     active_clients: Arc<(Mutex<usize>, Condvar)>,
 }
 impl Drop for ActiveClientGuard {
     fn drop(&mut self) {
-        self.sockets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.client_id);
+        self.clients.state().served.remove(&self.client_id);
         let (lock, condvar) = &*self.active_clients;
         let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
         *active = active.saturating_sub(1);
@@ -905,7 +1047,8 @@ fn connection<T: ToolConnection + Send + 'static>(
     token: String,
     session: T,
 ) -> Result<()> {
-    connection_with_handoff(stream, token, Some(session), 0, None, || unreachable!())
+    let clients = Clients { state: Mutex::default(), finishes: false };
+    connection_with_handoff(stream, token, Some(session), 0, &clients, None, || unreachable!())
 }
 
 fn connection_with_handoff<T: ToolConnection + Send + 'static>(
@@ -913,6 +1056,7 @@ fn connection_with_handoff<T: ToolConnection + Send + 'static>(
     token: String,
     mut session: Option<T>,
     client_id: u64,
+    clients: &Clients,
     handoff: Option<Arc<ServerHandoff>>,
     factory: impl Fn() -> T,
 ) -> Result<()> {
@@ -1046,6 +1190,10 @@ fn connection_with_handoff<T: ToolConnection + Send + 'static>(
                             .ok_or_else(|| Error::invalid("MCP session closed"))?
                     };
                     if let (Some(name), true) = (m["name"].as_str(), m["arguments"].is_object()) {
+                        if let Err(refused) = clients.begin(client_id, active.lost_flag()) {
+                            write_json(&mut stream, &json!({"id":id,"error":refused.message}))?;
+                            continue;
+                        }
                         let _watch = active
                             .lost_flag()
                             .map(|lost| ClientWatch::start(&stream, lost));
@@ -1067,7 +1215,11 @@ fn connection_with_handoff<T: ToolConnection + Send + 'static>(
                 }
                 _ => json!({"id":id,"error":"Unknown MCP bridge method."}),
             };
+            clients.answering(client_id);
             write_json(&mut stream, &reply)?;
+            if clients.end(client_id) {
+                break;
+            }
         }
         Ok(())
     })();
@@ -1089,7 +1241,7 @@ pub struct LoopbackServer {
     stop: Arc<AtomicBool>,
     #[cfg(unix)]
     wake_pipe: Arc<WakePipe>,
-    clients: Arc<Mutex<std::collections::HashMap<u64, Stream>>>,
+    clients: Arc<Clients>,
     socket: Option<PathBuf>,
     worker: Option<thread::JoinHandle<()>>,
     file: PathBuf,
@@ -1198,8 +1350,11 @@ impl LoopbackServer {
         let wake_pipe = Arc::new(WakePipe::new()?);
         #[cfg(unix)]
         let worker_wake_pipe = wake_pipe.clone();
-        let clients = Arc::new(Mutex::new(std::collections::HashMap::<u64, Stream>::new()));
-        let sockets = clients.clone();
+        let clients = Arc::new(Clients {
+            state: Mutex::default(),
+            finishes: handoff_handler.is_some(),
+        });
+        let worker_clients = clients.clone();
         let handoff_client = Arc::new(AtomicU64::new(0));
         let accept_thread = Arc::new(OnceLock::new());
         let accept_done = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1207,6 +1362,7 @@ impl LoopbackServer {
         let server_handoff = handoff_handler.map(|handler| {
             Arc::new(ServerHandoff {
                 handler,
+                clients: clients.clone(),
                 gate: Mutex::new(false),
                 stop: stop.clone(),
                 #[cfg(unix)]
@@ -1236,20 +1392,22 @@ impl LoopbackServer {
                         };
                         next += 1;
                         let client_id = next;
-                        sockets.lock().unwrap().insert(client_id, copy);
+                        let served = Served { stream: copy, call: None };
+                        worker_clients.state().served.insert(client_id, served);
                         {
                             let mut active = worker_active_clients.0.lock().unwrap();
                             *active += 1;
                         }
                         let guard = ActiveClientGuard {
                             client_id,
-                            sockets: sockets.clone(),
+                            clients: worker_clients.clone(),
                             active_clients: worker_active_clients.clone(),
                         };
                         children.retain(|child| !child.is_finished());
                         let token = token.clone();
                         let factory = factory.clone();
                         let handoff = server_handoff.clone();
+                        let clients = worker_clients.clone();
                         children.push(thread::spawn(move || {
                             let _guard = guard;
                             if let Err(e) = connection_with_handoff(
@@ -1257,6 +1415,7 @@ impl LoopbackServer {
                                 token,
                                 Some(factory()),
                                 client_id,
+                                &clients,
                                 handoff,
                                 || factory(),
                             ) {
@@ -1276,18 +1435,14 @@ impl LoopbackServer {
                     }
                 }
             }
-            let handoff_id = worker_handoff_client.load(Ordering::Acquire);
-            for (&id, stream) in sockets.lock().unwrap().iter() {
-                if id != handoff_id {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                }
-            }
+            worker_clients.close(worker_handoff_client.load(Ordering::Acquire));
             drop(listener);
             {
                 let (lock, condvar) = &*worker_accept_done;
                 *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
                 condvar.notify_all();
             }
+            worker_clients.finish(worker_handoff_client.load(Ordering::Acquire));
             for child in children {
                 let _ = child.join();
             }
@@ -1303,6 +1458,10 @@ impl LoopbackServer {
             instance,
         })
     }
+    /// Its connections, which outlive the borrow [`Self::shutdown`] takes.
+    pub fn clients(&self) -> Arc<Clients> {
+        self.clients.clone()
+    }
     pub fn descriptor_path(&self) -> &Path {
         &self.file
     }
@@ -1314,7 +1473,7 @@ impl LoopbackServer {
             worker.thread().unpark();
             let _ = worker.join();
         }
-        self.clients.lock().unwrap().clear();
+        self.clients.state().served.clear();
         if let Some(path) = self.socket.take() {
             let _ = std::fs::remove_file(path);
         }

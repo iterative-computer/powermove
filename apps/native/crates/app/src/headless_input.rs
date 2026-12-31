@@ -60,6 +60,7 @@ pub fn route_signals() {
                 // whose client is gone, and closing the input would wait.
                 // Set before looking for a call, which looks for it in turn.
                 let heard = HEARD.swap(true, Ordering::SeqCst);
+                stop_others();
                 let proxying = PROXIED.load(Ordering::SeqCst);
                 let Some(stop) = STOP.get().filter(|_| !heard && !proxying) else {
                     eprintln!(
@@ -80,6 +81,21 @@ pub fn route_signals() {
                 });
             }
         });
+}
+static OTHERS: std::sync::Mutex<Option<std::sync::Arc<pm_mcp::transport::Clients>>> =
+    std::sync::Mutex::new(None);
+/// The other clients of this host. A signal's sender doesn't wait for their
+/// calls, which then halt and roll back rather than end with the process.
+pub fn serves(others: std::sync::Arc<pm_mcp::transport::Clients>) {
+    *OTHERS.lock().unwrap_or_else(|e| e.into_inner()) = Some(others);
+    if HEARD.load(Ordering::SeqCst) {
+        stop_others();
+    }
+}
+fn stop_others() {
+    if let Some(others) = &*OTHERS.lock().unwrap_or_else(|e| e.into_inner()) {
+        others.leave();
+    }
 }
 /// The client is gone: it closed this process's input and no longer reads its
 /// output. Input that merely ended may be a batch whose answers are awaited.
