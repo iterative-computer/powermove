@@ -1,6 +1,5 @@
-//! `pm-movie <folder> <settings.json> <out>`: the finished video of a folder,
-//! checked, or nothing (`docs/engine/whole-video.md`). `settings.json` is an
-//! `ExportSettings`.
+//! `pm-movie <folder> <out>`: the finished video of a folder a Mac packed,
+//! checked, or nothing (`docs/engine/whole-video.md`).
 //!
 //! It tells its progress and why it stopped in numbers on the standard output;
 //! words for a person go to the standard error. SIGTERM and SIGINT cancel it.
@@ -12,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pm_export::atomic::{clean_ledger, set_ledger};
 use pm_frames::movie::{Code, Lines, Stopped, make};
+use pm_frames::{Sent, Work};
 use pm_render::Renderer;
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
@@ -21,19 +21,17 @@ extern "C" fn cancel(_: libc::c_int) {
 }
 
 /// A renderer that draws as one without Metal and fonts does, on a Mac too.
-fn renderer(folder: &Path) -> Result<Renderer, Stopped> {
+fn renderer() -> Result<Renderer, Stopped> {
     let gpu = pm_gpu::Gpu::without_msl("pm-movie")
         .map_err(|e| Stopped::new(Code::NoCard, e.to_string()))?;
     eprintln!("{} ({:?})", gpu.info.name, gpu.info.backend);
-    let mut renderer = Renderer::new(gpu.device, gpu.queue);
-    renderer.set_text_fonts(pm_frames::sent_text(folder)?);
-    Ok(renderer)
+    Ok(Renderer::new(gpu.device, gpu.queue))
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [folder, settings, out] = args.as_slice() else {
-        eprintln!("pm-movie <folder> <settings.json> <out>");
+    let [folder, out] = args.as_slice() else {
+        eprintln!("pm-movie <folder> <out>");
         return ExitCode::from(2);
     };
     for signal in [libc::SIGTERM, libc::SIGINT] {
@@ -49,13 +47,11 @@ fn main() -> ExitCode {
     clean_ledger(&ledger);
     set_ledger(Some(ledger.clone()));
     let mut lines = Lines(std::io::stdout());
-    let made = std::fs::read(settings)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
-        .map_err(|e| Stopped::new(Code::Settings, format!("{settings}: {e}")))
-        .and_then(|settings| {
-            make(folder, settings, out, renderer(folder)?, &CANCEL, &mut lines)
-        });
+    let work = Work::new();
+    let made = Sent::open(folder, &work, &CANCEL)
+        .map_err(Stopped::from)
+        .and_then(|sent| make(&sent, out, renderer()?, &CANCEL, &mut lines));
+    drop(work);
     // Empty now, unless another one is at work.
     let _ = std::fs::remove_dir(&ledger);
     match made {

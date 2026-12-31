@@ -21,18 +21,18 @@ software Vulkan and no fonts.
 ## Draw
 
 ```sh
-cargo run --example pack -- <capture | project.pmv> <folders> <seconds>...   # the folders pm-frames reads
-pm-frames --lay-out <folder>                      # on a Mac: its text (text-lines.md)
-pm-frames <folder> <out> <seconds>...             # anywhere
+cargo run --example pack -- <capture | project.pmv> <root> <seconds>...   # on a Mac
+pm-frames <root>/sent/<name> <root>/linux/<name> --floats <seconds>...    # anywhere
 cargo run --example compare -- <root> <sheet.png> <rows>
 ```
 
-Media has to be readable where it is drawn; `pack` links it into the folder and
-turns the text of an SVG into shapes. A time has to be the start of one of the
-export's frames, because only those have their text laid out.
+`pack` writes the folder of an export ([the folder](sent-folder.md)), the only
+thing `pm-frames` reads, and draws the project itself on the Mac beside it,
+into `<root>/mac/<name>`. A time has to be the start of one of the export's
+frames, because only those have their text laid out; `<name>.times` holds
+those `pack` drew.
 
-What cannot be drawn stops with its name and exit code 3: 3D layers, HEIC
-pictures, and text that was not laid out.
+What cannot be drawn stops with its name and exit code 3.
 
 ## Close to the Mac
 

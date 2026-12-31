@@ -3,7 +3,8 @@
 //! PNG (1 to 16-bit), TIFF, BMP, ICO, GIF, and WebP; dav1d for AVIF;
 //! ImageIO for HEIF/HEIC, CMYK with a profile, the TIFF models the `image`
 //! crate does not read, animation frames, and anything else macOS reads;
-//! OpenEXR's C library for EXR; FFmpeg for DPX; resvg for SVG.
+//! OpenEXR's C library for EXR; FFmpeg for DPX; resvg for SVG; and pictures
+//! the Mac opened for a machine that can't ([`opened`]).
 //!
 //! Pixels are returned as they are stored, at the file's depth: an RGBA
 //! plane in pool memory (8 or 16-bit integer, half or float), or AVIF's
@@ -21,6 +22,7 @@ pub mod imageio;
 #[path = "no_imageio.rs"]
 pub mod imageio;
 pub mod jpeg;
+pub mod opened;
 pub mod png_color;
 pub mod raster;
 pub mod sequence;
@@ -48,6 +50,8 @@ pub enum ImageBackend {
     Ffmpeg,
     Resvg,
     Dav1d,
+    /// The Mac's own samples ([`opened`]).
+    Opened,
 }
 
 /// Formats recognized from the first bytes of a file.
@@ -70,6 +74,8 @@ pub enum ImageFormat {
     Heif,
     Avif,
     Svg,
+    /// A picture the Mac opened ([`opened`]).
+    Opened,
     Other,
 }
 
@@ -81,6 +87,8 @@ pub fn sniff(head: &[u8]) -> ImageFormat {
         ImageFormat::Jpeg
     } else if at(0, b"II*\0") || at(0, b"MM\0*") || at(0, b"II+\0") || at(0, b"MM\0+") {
         ImageFormat::Tiff
+    } else if at(0, opened::MAGIC) {
+        ImageFormat::Opened
     } else if at(0, b"BM") {
         ImageFormat::Bmp
     } else if at(0, &[0, 0, 1, 0]) {
@@ -192,6 +200,11 @@ pub struct ImageColor {
     /// The file carries a gain map (ISO 21496-1 or Apple's), whichever
     /// rendition was read ([`Rendition`]).
     pub gain_map: bool,
+    /// The samples went through the profile already
+    /// ([`imageio::convert_to_linear_srgb`]): linear Rec.709, their colour
+    /// times `alpha`. Interpret Footage's say went into them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub converted: bool,
 }
 
 impl ImageColor {
@@ -209,6 +222,7 @@ impl ImageColor {
             mastering_peak: None,
             chroma_location: None,
             gain_map: false,
+            converted: false,
         }
     }
 
@@ -253,7 +267,7 @@ pub struct Animation {
 
 /// Which picture of a still with a gain map is read (Interpret Footage's
 /// `gainMap`: `"hdr"`, `"sdrBase"`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Rendition {
     /// The HDR picture: the base with its gain map applied at the headroom
@@ -353,6 +367,7 @@ fn read_native(
         ImageFormat::Svg => svg::read(path, pool),
         ImageFormat::Dpx => ffmpeg_still(path, pool),
         ImageFormat::Avif => avif::read(path, pool),
+        ImageFormat::Opened => opened::read(path, pool),
         ImageFormat::Heif | ImageFormat::Tga | ImageFormat::Psd | ImageFormat::Other => {
             imageio::read_still(path, pool, format, hdr)
         }

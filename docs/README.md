@@ -32,6 +32,7 @@ these docs are relative to the repository root unless they are links.
   [motion](engine/motion.md), [vector](engine/vector.md),
   [text](engine/text.md), [text rendering](engine/text-render.md),
   [laid-out text](engine/text-lines.md) for machines without fonts,
+  [the folder of an export](engine/sent-folder.md), which another machine renders,
   [frames on Linux](engine/linux-frames.md),
   [the whole video there](engine/whole-video.md) and
   [the walls around it](engine/walls.md).

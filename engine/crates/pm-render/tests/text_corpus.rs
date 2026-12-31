@@ -431,6 +431,7 @@ fn main() {
                 Some(&p.resolver),
                 Some(renderer.effects()),
                 true,
+                true,
             );
             // Text routing is forbidden. Preserve integration's other
             // forbidden classes too; isolation cannot hide those routes.

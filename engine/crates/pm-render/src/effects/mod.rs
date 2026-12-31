@@ -1371,6 +1371,24 @@ impl Effects {
             .map(|e| &e.status)
     }
 
+    /// What the program of a definition does with noise ([`pm_glsl::noise`]).
+    /// One that can't be looked at counts as the worst.
+    pub(crate) fn noise(&self, kind: DefinitionKind, id: &str) -> pm_glsl::noise::Noise {
+        let entry = self.entries.get(&(kind, DefinitionId::from(id)));
+        let Some(entry) = entry.filter(|e| matches!(e.status, Status::Ready)) else {
+            return Default::default();
+        };
+        let Ok(prepared) = entry.prepared(&self.cache, &self.context) else {
+            return pm_glsl::noise::Noise::UNKNOWN;
+        };
+        let program = if entry.trusted_builtin {
+            prepared.finish_trusted_in_process()
+        } else {
+            prepared.finish()
+        };
+        program.map_or(pm_glsl::noise::Noise::UNKNOWN, |p| pm_glsl::noise::of(&p.fragment.module))
+    }
+
     /// The time a chain of `steps` is drawn with at `time`: zero when no step
     /// reads the clock, so equal chains compare equal at every time (the
     /// samples of a blurred frame, successive frames).
@@ -2147,19 +2165,7 @@ pub(crate) fn layer_features(effects: &Effects, layer: &pm_model::Node) -> Vec<c
             continue;
         }
         // Switched off for good (not animated): it never draws.
-        let on = node::member(Some(fx), "on");
-        let off = match on.map(pm_model::Node::kind) {
-            Some(pm_model::NodeKind::Bool(false)) => true,
-            _ if node::is_property(on) => {
-                !node::has_kf_array(on)
-                    && matches!(
-                        node::member(on, "v").map(pm_model::Node::kind),
-                        Some(pm_model::NodeKind::Bool(false))
-                    )
-            }
-            _ => false,
-        };
-        if off {
+        if versions::switched_off(node::member(Some(fx), "on")) {
             continue;
         }
         let ty = node::to_js_string(node::member(Some(fx), "type")).to_string_lossy();
