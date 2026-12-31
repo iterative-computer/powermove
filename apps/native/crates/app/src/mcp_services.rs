@@ -449,7 +449,15 @@ impl pm_mcp::transport::HandoffHandler for HeadlessHandoff {
     }
 
     fn release(&self) -> Result<()> {
-        let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        // The call that was finished may have started an export after `check`.
+        // It ends first, and meanwhile the client can ask about it.
+        let mut mode = loop {
+            let drained = self.export_jobs.drain(self.export_jobs.limit);
+            let mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+            if drained.is_err() || !self.export_jobs.has_running() {
+                break mode;
+            }
+        };
         match std::mem::replace(&mut *mode, HeadlessMode::HandedOff) {
             HeadlessMode::Headless(runtime) => runtime.shutdown(false),
             other => {

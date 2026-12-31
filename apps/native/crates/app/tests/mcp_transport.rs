@@ -1597,6 +1597,53 @@ fn a_last_export_keeps_the_library_until_it_is_done() {
     assert_eq!(&std::fs::read(file).unwrap()[4..8], b"ftyp", "not an MP4 container");
 }
 
+/// An export that a script starts once the app has asked for the library is
+/// waited for like one that was already running.
+#[test]
+fn an_export_started_during_the_handoff_is_finished_first() {
+    use pm_mcp::transport::{HandoffOutcome, request_headless_handoff};
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let compiler = glsl_compiler();
+    let mut client = Client::with_env(&profile, None, &[("POWERMOVE_GLSL_COMPILER", &compiler)]);
+    client.rpc("initialize", json!({}));
+    client.tool(
+        "create_project",
+        json!({"name":"Late export","width":1920,"height":1080,"fps":30,"duration":15}),
+    );
+    client.tool("start_session", json!({"prompt":"Work"}));
+    client.tool(
+        "apply_commands",
+        json!({"commands":[{"type":"add_layer","id":"solid","layerType":"solid","name":"Solid"}]}),
+    );
+    std::thread::scope(|scope| {
+        let ran = scope.spawn(|| {
+            client.tool(
+                "run_script",
+                json!({"timeoutSeconds":60,"script":
+                    "const end = Date.now() + 3000; while (Date.now() < end) await pm.project.state(); return await pm.exports.video({ audio: false, wait: false });"}),
+            )
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        let outcome = request_headless_handoff(
+            &profile,
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            || {},
+        );
+        assert_eq!(outcome.unwrap(), HandoffOutcome::HandedOff);
+        // The library is free: the file is there, whole.
+        let files: Vec<_> = std::fs::read_dir(profile.join("exports"))
+            .map(|files| files.map(|file| file.unwrap().path()).collect())
+            .unwrap_or_default();
+        let [file] = &files[..] else { panic!("{files:?}") };
+        assert_eq!(file.extension().unwrap(), "mp4", "{file:?}");
+        assert_eq!(&std::fs::read(file).unwrap()[4..8], b"ftyp", "not an MP4 container");
+        ran.join().unwrap();
+    });
+    client.finish();
+}
+
 /// The person has the app stop an agent's task: its script rolls back, its
 /// exports leave no file, and the agent goes on with the app.
 #[test]
