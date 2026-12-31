@@ -12,6 +12,9 @@ pub use crate::surfaces::sheet_layout;
 #[cfg(target_os = "macos")]
 #[path = "dialogs_appkit.rs"]
 pub mod appkit;
+#[cfg(not(target_os = "macos"))]
+#[path = "dialogs_drawn.rs"]
+pub mod appkit;
 #[path = "dialogs_kernel.rs"]
 pub mod kernel;
 #[cfg(test)]

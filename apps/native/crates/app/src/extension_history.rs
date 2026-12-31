@@ -267,6 +267,7 @@ fn restored_title(history: &History, key: &str, chosen: &pm_ext_history::Version
     }
 }
 /// A moment as the system writes a date and time ("Dec 21, 2026 at 5:50 AM").
+#[cfg(target_os = "macos")]
 fn date_text(seconds: i64) -> String {
     use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};
     let formatter = NSDateFormatter::new();
@@ -275,6 +276,11 @@ fn date_text(seconds: i64) -> String {
     formatter
         .stringFromDate(&NSDate::dateWithTimeIntervalSince1970(seconds as f64))
         .to_string()
+}
+#[cfg(target_os = "linux")]
+fn date_text(seconds: i64) -> String {
+    use crate::platform::{Date, date};
+    date(Date::DateTime, seconds)
 }
 
 pub(crate) fn folder(profile: &Path, id: &str) -> Option<PathBuf> {

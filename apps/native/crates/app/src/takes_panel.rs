@@ -344,6 +344,7 @@ fn unique() -> String {
 }
 /// Same-day takes read as a clock time, older ones as a short date (v1), in
 /// the system's own formats; the tooltip gives both.
+#[cfg(target_os = "macos")]
 fn when(at: f64) -> (String, String) {
     use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSString};
     let date = NSDate::dateWithTimeIntervalSince1970(at / 1000.);
@@ -361,6 +362,12 @@ fn when(at: f64) -> (String, String) {
     formatter.setDateStyle(NSDateFormatterStyle::MediumStyle);
     formatter.setTimeStyle(NSDateFormatterStyle::ShortStyle);
     (short, formatter.stringFromDate(&date).to_string())
+}
+#[cfg(target_os = "linux")]
+fn when(at: f64) -> (String, String) {
+    use crate::platform::{Date, date};
+    let seconds = (at / 1000.).floor() as i64;
+    (date(Date::Take, seconds), date(Date::DateTime, seconds))
 }
 
 fn render(

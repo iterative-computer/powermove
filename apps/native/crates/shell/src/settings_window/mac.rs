@@ -1305,7 +1305,7 @@ pub fn remember_section(id: &str) {
 mod tile_tests {
     use super::*;
 
-    const IDS: [&str; 15] = [
+    const IDS: [&str; 16] = [
         "general",
         "workspaces",
         "project",
