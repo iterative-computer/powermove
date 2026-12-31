@@ -390,20 +390,24 @@ pub fn app_name() -> &'static str {
     APP.get().map_or("Powermove", |(name, _)| name)
 }
 /// Commands of what this system doesn't have yet: accounts and sharing, the
-/// Store and extensions of one's own, the agent, the intro, updates, notices
+/// Store and extensions of one's own, speech to captions, the agent, the intro, updates, notices
 /// and a viewer in a window of its own. They have no row here or in the
 /// palette, and the app does nothing for their keys (`Controller::command`).
 #[cfg(target_os = "macos")]
 const ABSENT: [&str; 0] = [];
 #[cfg(not(target_os = "macos"))]
-const ABSENT: [&str; 26] = [
+const ABSENT: [&str; 30] = [
     "accountSettings",
     "agent",
     "approvedMacs",
     "bringWorkspace",
     "checkForUpdates",
     "cloudSignIn",
+    "generateCaptions",
+    "look.reset",
+    "mergeAllWindows",
     "migrationReport",
+    "moveTabToNewWindow",
     "newBranch",
     "newExtension",
     "newFile",
