@@ -24,7 +24,7 @@ export async function pgliteData(queries?: string[]): Promise<Data> {
   return data;
 }
 /** What a real database is asked over: `now()` there is ours before it is Postgres's own. */
-const clocked = (url: string) => { const own = new URL(url); own.searchParams.set('options', '-c search_path=public,clock,pg_catalog'); return own.toString(); };
+export const clocked = (url: string) => { const own = new URL(url); own.searchParams.set('options', '-c search_path=public,clock,pg_catalog'); return own.toString(); };
 let ours: Promise<unknown> | undefined;
 /** Sets the time, or lets it go on as it is: the process's, which the in-memory database goes by, and a real database's too.
     Its columns' defaults were bound to Postgres's own `now()` when they were made. */

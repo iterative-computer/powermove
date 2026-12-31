@@ -57,7 +57,24 @@ test('a render’s settings are the app’s for one video, and hold no path and 
 test('changing a workspace asks for something to change', () => {
   const { body } = W.Workspaces.Change.Req.shape;
   expect(body.parse({ proxiesOnly: true })).toEqual({ proxiesOnly: true });
+  expect(body.parse({ cloudOriginals: false })).toEqual({ cloudOriginals: false });
   expect(body.safeParse({}).success).toBe(false);
+});
+
+test('a render in the cloud is asked for only as a machine can make it', () => {
+  const { body } = W.CloudRenders.Start.Req.shape, id = '11111111-2222-4333-8444-555555555555', settings = {
+    format: { kind: 'hevc', tenBit: true, container: 'mp4' }, alpha: 'none', quality: 'high', size: { width: 7680, height: 4320 }, frameRate: { num: 24, den: 1 }, range: { start: 0, end: 705_600_000 },
+    audio: true, motionBlur: true, color: { kind: 'rec709Broadcast' }, precision: 'float16', dither: true, draftFromProxies: false, delivery: { hideCaptions: false, withoutDolbyVision: true },
+  };
+  const asked = { id, workspaceId: id, projectId: null, engine: '2.1.0+abc', settings, weight: { frameMicros: 40_000 }, documentId: 'film', commit: null, comp: 'main', extensions: [], maximum: 12, offCloud: [] };
+  expect(body.safeParse(asked).success).toBe(true);
+  const refused = [{ format: { kind: 'prores4444', container: 'mov' } }, { alpha: 'premultiplied' }, { format: { kind: 'h264', container: 'mp4' } }, { size: { width: 16384, height: 4320 } }, { draftFromProxies: true }];
+  for (const one of refused) expect(body.safeParse({ ...asked, settings: { ...settings, ...one } }).success).toBe(false);
+  for (const one of [{ maximum: -1 }, { maximum: 1.5 }, { engine: '../newest' }, { offCloud: ['x'] }, { price: 0 }]) expect(body.safeParse({ ...asked, ...one }).success).toBe(false);
+  // What a machine says is numbers and hashes. It has no words of its own.
+  const { body: stop } = W.Machine.Stop.Req.shape;
+  expect(stop.safeParse({ reason: 'missing', file: 'a'.repeat(64) }).success).toBe(true);
+  for (const one of [{ reason: 'Sign in again' }, { reason: 'ours' }, { reason: 'crashed', text: 'Sign in again' }]) expect(stop.safeParse(one).success).toBe(false);
 });
 
 test('a name shows all it says, in every script and with every emoji', () => {

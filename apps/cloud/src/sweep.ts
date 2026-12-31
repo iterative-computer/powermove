@@ -3,6 +3,7 @@
 import { sql } from 'drizzle-orm';
 import type { Data, Db } from './db/client';
 import { list, rows, rowsOf } from './db/list';
+import { letGo } from './cloud/files';
 import { closureOf, everything } from './objects/closure';
 import { dropUpload } from './media/uploads';
 import { heldObject, HOLD_DAYS } from './storage';
@@ -21,6 +22,8 @@ export async function sweepStorage(data: Data, bucket: R2Bucket): Promise<void> 
     and not exists (select 1 from workspace_members m where m.workspace_id = u.workspace_id and m.user_id = u.user_id) and not exists (select 1 from project_guests g where g.project_id = u.project_id and g.user_id = u.user_id)`);
   const over = rowsOf<{ id: string; key: string; multipart_id: string }>(await db.execute(sql`select id, key, multipart_id from uploads where expires_at < now() order by expires_at limit 200`));
   for (const { id, key, multipart_id } of over) await dropUpload(data, bucket, { id, key, multipartId: multipart_id }, sql`expires_at < now()`);
+  // The bytes go with the next look at the renders in the cloud.
+  await letGo(db);
 
   await batches(() => db.execute(sql`delete from project_objects where leased_until < now() and ctid = any(array(select ctid from project_objects where leased_until < now() limit ${BATCH})) returning 1`));
   // A guest reads nothing their project's workspace doesn't keep.

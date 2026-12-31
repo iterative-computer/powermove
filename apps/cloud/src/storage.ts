@@ -22,16 +22,23 @@ export const leaseEnd = sql`now() + ${sql.raw(`interval '${LEASE_HOURS} hours'`)
 export const heldObject = (row: string) => sql.raw(`(${row}.dropped_at is not null and ${row}.leased_until is null)`);
 export const heldMedia = (row: string) => sql.raw(`(${row}.removed_at is not null and ${row}.leased_until is null)`);
 
+/** What cloud renders take of a workspace's storage: their files, whole or on their way, and what an open one keeps free for its video. */
+const cloudBytes = (workspaceId: string): SQL => sql`(select coalesce(sum(size), 0) from cloud_files c where workspace_id = ${workspaceId}::uuid and (attempt is null or exists (select 1 from cloud_renders r where r.video_id = c.id)))
+  + (select coalesce(sum(size), 0) from uploads where workspace_id = ${workspaceId}::uuid and render_id is not null and attempt is null)
+  + (select coalesce(sum(room), 0) from cloud_renders where workspace_id = ${workspaceId}::uuid and ended_at is null)`;
+export const cloudStored = async (db: Db, workspaceId: string) => Number(rowsOf<{ bytes: string }>(await db.execute(sql`select ${cloudBytes(workspaceId)} as bytes`))[0]!.bytes);
+
+/** `uploading` goes by itself, within days: uploads that aren't finished, and what is there for renders in the cloud. */
 export interface Usage { used: number; held: number; uploading: number }
 export async function usage(db: Db, workspaceId: string, guest?: string): Promise<Usage> {
   const theirs = (table: string): SQL => guest === undefined ? sql`` : table === 'uploads' ? sql`and user_id = ${guest} and by_guest` : sql`and added_by = ${guest} and by_guest`;
-  const [row] = rowsOf<{ objects: string; media: string; held: string; uploading: string }>(await db.execute(sql`select
+  const [row] = rowsOf<{ objects: string; media: string; held: string; uploading: string; cloud: string }>(await db.execute(sql`select
     (select coalesce(sum(size), 0) from workspace_objects where workspace_id = ${workspaceId}::uuid ${theirs('objects')}) as objects,
     (select coalesce(sum(size), 0) from workspace_media where workspace_id = ${workspaceId}::uuid ${theirs('media')}) as media,
     (select coalesce(sum(size), 0) from workspace_objects o where workspace_id = ${workspaceId}::uuid and ${heldObject('o')} ${theirs('objects')})
       + (select coalesce(sum(size), 0) from workspace_media m where workspace_id = ${workspaceId}::uuid and ${heldMedia('m')} ${theirs('media')}) as held,
-    (select coalesce(sum(size), 0) from uploads where workspace_id = ${workspaceId}::uuid ${theirs('uploads')}) as uploading`));
-  const uploading = Number(row!.uploading);
+    (select coalesce(sum(size), 0) from uploads where workspace_id = ${workspaceId}::uuid and render_id is null ${theirs('uploads')}) as uploading, ${guest === undefined ? cloudBytes(workspaceId) : sql`0`} as cloud`));
+  const uploading = Number(row!.uploading) + Number(row!.cloud);
   return { used: Number(row!.objects) + Number(row!.media) + uploading, held: Number(row!.held), uploading };
 }
 
@@ -54,7 +61,7 @@ export async function admit(tx: Db, access: Place, userId: string, { bytes, back
   // A guest's is never paid for past the plan.
   if (used + bytes > limit && access.as === 'guest') throw syncError({ code: 'storage_full', ...told });
   if (await storageDisputed(tx, access.workspaceId)) throw syncError({ code: 'payment_needed', ...told });
-  if (used + bytes > limit) await admitPastPlan(tx, access.workspaceId, { before: used, used: used + bytes, live: used + bytes + back - held }, told);
+  if (used + bytes > limit) await admitPastPlan(tx, access.workspaceId, { before: used, used: used + bytes, live: used + bytes + back - held, render: access.render !== undefined }, told);
   if (access.as !== 'guest') return;
   const theirs = await usage(tx, access.workspaceId, userId), share = Math.floor(limit * GUEST_SHARE);
   if (theirs.used + bytes > share) throw syncError({ code: 'guest_storage_full', used: theirs.used, limit: share, needed: bytes });

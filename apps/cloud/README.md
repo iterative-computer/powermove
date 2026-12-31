@@ -31,6 +31,12 @@ them on the desktop.
   a Durable Object of its own (`call.ts`, binding `AERO_CALLS`) that reserves, calls the
   provider once and settles the request's credits (`meter.ts`); an uncertain settle takes the whole
   hold, and a period never spends past its grant.
+- `src/cloud/` renders in Powermove Cloud (`/v2/cloud-renders` for people, `/v2/machine` for the machines): the render from the
+  press to its end (`renders.ts`), its money on the credit ledger (`money.ts`), its files and who may have them drawn
+  (`files.ts`), a machine's ticket, pass and video (`machine.ts`), and what goes on when nobody asks (`drive.ts`), kept going by a
+  Durable Object (`driver.ts`, binding `CLOUD_RENDERS`) and the cron. `door.ts` says what a provider of machines must
+  do. None is connected yet, so nothing is drawn; tests have one made up (`test/machines.ts`). Prices, limits and the builds it draws are
+  in the `CLOUD_RENDER` secret (`settings.ts`); without it Cloud is off.
 - `src/live.ts` is `GET /v1/live`, the WebSocket the app hears changes on, and the one place that sends on it, around
   every request and the scheduled run. Each account's lines are in a Durable Object (`live-object.ts`, binding `LIVE`) that
   must sleep between messages: awake, it is paid for by the second for every account. `test/live.test.ts` fails when
@@ -69,7 +75,7 @@ the clock (`setClock`) move that database's too. Files run
 serially because PGlite has one connection, so the "two racing first
 publishes" invariant is exercised through a test hook rather than real
 concurrency. `test/races.test.ts` (owners, invites and signatures used at the
-same moment) runs only with `TEST_DATABASE_URL`, migrated first with
+same moment) and `test/cloud-races.test.ts` run only with `TEST_DATABASE_URL`, migrated first with
 `DATABASE_URL=… bun run db:migrate`.
 
 `worker-configuration.d.ts` is generated and git-ignored. The bundle aliases
@@ -535,6 +541,12 @@ token-minting route later); do not commit it anywhere.
 - **GC** runs on the cron (`0 */6 * * *`): claim unreferenced, unleased
   objects idle for 24 h → recheck → mark `deleting` → delete the R2 key →
   delete the row. It also expires leases and `desktop_auth` rows.
+- **Renders in the cloud** (`src/cloud`). `"on": false` in `CLOUD_RENDER` starts nothing new; what machines draw already is
+  finished. An engine set to `null` does the same for that build of the app, and ends the renders that wait for it.
+  `GET /v1/admin/cloud-renders` lists the workspaces Cloud paused for because their renders kept coming to nothing, and
+  the claims past what is paid back on a person's word; `POST …/workspaces/:id/cloud-looked` and
+  `POST …/cloud-renders/:id/claim` answer them. Logged: `cloud: paused`, `cloud: the day is spent`,
+  `cloud: ended machines of no render`, `cloud: a second machine had a ticket`, and `cloud: a machine had no walls`.
 - **Moderation**: `POST /v1/admin/repos/:repoId/moderation` as an admin
   (the admin panel's Extensions page); actions `hide`, `unhide`, `remove`.
   Each writes `moderation_log` with the admin's user id as the actor.

@@ -36,19 +36,21 @@ export const changed = (change: Change) => add(current.getStore(), change);
 const QUIET = [
   // Nobody's project or workspace. What an admin suspends is recorded.
   /^\/v1\/(admin|human|installs|median|objects|repos|store|support|sweep)\b/, /^\/v2\/(aero|transcribe|reports)\b/,
+  // A machine isn't anyone; what it changes is noted where that is written.
+  /^\/v2\/machine\b/,
   // These note it where they write.
   /^\/v1\/auth\/(desktop|email|sign-in|web)\b/, /^\/v2\/(billing|stripe)\b/, /^\/v2\/(projects|workspaces)$/,
   // What is on its way up is nothing yet: the push that uses it is. The others only read.
   /\/(missing|media|downloads|objects(\/list|\/fetch)?|uploads(\/.+)?)$/,
   // Everyone does this for each push they get, and would be told of everyone's.
-  /\/versions\/:commit\/has$/, /\/renders\/:renderId\/progress$/, /^\/v2\/notices\/read$/,
+  /\/versions\/:commit\/has$/, /\/renders\/:renderId\/progress$/, /^\/v2\/cloud-renders\/(price|:renderId\/files)$/, /^\/v2\/notices\/read$/,
   /^\/v2\/person\/(challenges|keys\/:keyId\/code)$/,
 ];
 /** What a changing route changed, going by its path: null for a QUIET one, undefined for one nobody thought of. */
 export function changeAt(route: string, path: string, userId: string): Change | null | undefined {
   if (QUIET.some((quiet) => quiet.test(route))) return null;
   // Whoever left hears of it as themselves: they are no longer in it.
-  if (/^\/v1\/(me|auth\/sign-out)\b|^\/v2\/(person|invites)\b|\/leave$/.test(route)) return { you: userId };
+  if (/^\/v1\/(me|auth\/sign-out)\b|^\/v2\/(person|invites|cloud-renders)\b|\/leave$/.test(route)) return { you: userId };
   const [, kind, id] = /^\/v2\/(project|workspace)s\/([^/]+)/.exec(path) ?? [];
   return kind === 'project' ? { project: id! } : kind === 'workspace' ? { workspace: id! } : undefined;
 }

@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
 import { rowsOf } from '../src/db/list';
-import { creditLedger, storageAccounts, workspaces } from '../src/db/schema';
+import { cloudFiles, creditLedger, storageAccounts, workspaces } from '../src/db/schema';
 import { EXTRA_STORAGE } from '../src/billing/plans';
 import { monthlyCents, monthNano, storageBalance } from '../src/billing/storage';
 import prices from '../../../packages/registry/test/fixtures/storage-prices.json';
@@ -81,6 +81,20 @@ test('the balance always covers 30 days: days are charged once however the runs 
   // Webhooks again change nothing.
   for (const event of s.stripe.state.events) await s.stripe.redeliver(event.id);
   expect(await balance()).toBe(1900);
+}));
+
+test('what is there for renders in the cloud takes room, and is never paid for as storage', on(async ({ s, id, upload, limit, days, run, payments, storage }, data) => {
+  await limit(1000); await upload(250); await upload(10);
+  const film = async (gb: number) => { await data.db.insert(cloudFiles).values({ workspaceId: id, by: s.user.id, sha256: 'c'.repeat(64), size: gb * GB, key: 'cloud/film', leasedUntil: new Date(Date.now() + 90 * 86_400_000) }); };
+  await film(600);
+  // Ten gigabytes past the plan cost a quarter a month, with the render's files as without.
+  await days(30); await run(); await days(30); await run();
+  expect((await payments()).map(({ cents }) => cents)).toEqual([500]);
+  expect(await storage()).toMatchObject({ used: 860 * GB, extra: { stored: 10 * GB, storedCents: 25, balanceCents: 450 } });
+  // Footage beside them is paid for by what it is, and there is only room for so much.
+  expect((await upload(90)).status).toBe(200);
+  expect((await payments()).map(({ cents }) => cents)).toEqual([500]);
+  expect(await answer(await upload(400))).toEqual([413, 'storage_full']);
 }));
 
 test('many uploads at once are paid for once each byte, by few charges, and never past the limit', on(async ({ upload, limit, payments, storage, days, run }, data) => {
