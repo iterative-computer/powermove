@@ -169,7 +169,7 @@ impl Shared<'_> {
             let going = self.first(&uses, head)?;
             self.ask_from_here(&named(&going.versions[0].0.files)?, push)?;
             self.ask_first(&going, push, &refs, &uses)?;
-            self.start_sharing(workspace)?;
+            self.start_sharing(workspace, push.answers.reviews)?;
             return Ok(Round::Again);
         };
         if self.joins(&link, &refs, &uses, push)? {

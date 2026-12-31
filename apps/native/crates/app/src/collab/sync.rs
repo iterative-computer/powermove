@@ -2,7 +2,7 @@
 //! follows a push or a pull. The work and its state are [`crate::sharing`]'s;
 //! this shows them, and asks the person what they stop at.
 use super::{changes_panel::Whose, 
-    ask_sheet::{self, Pick, Row, Said, Words},
+    ask_sheet::{self, Also, Pick, Row, Said, Words},
     asking::{self, Say},
     conflict_sheet::{self, Between, Settled, counted},
     extensions::called,
@@ -286,6 +286,8 @@ enum Goes {
 enum First {
     /// In this workspace.
     Share(Uuid),
+    /// The same, with the review links the person made of it.
+    WithLinks(Uuid),
     /// The plans of this one, first.
     Plans(String),
 }
@@ -338,6 +340,20 @@ fn first_words(project: &str, of: &Workspace, moves: bool, all: &[Workspace]) ->
         }
     }
     words
+}
+/// Whether the review links the person made of a project go along with it to
+/// `of`, where they are.
+fn links_too(of: &Workspace, links: usize) -> Option<Also<First>> {
+    let title = match links {
+        0 => return None,
+        1 => "Include Its Review Link".to_owned(),
+        n => format!("Include Its {n} Review Links"),
+    };
+    let note = match of.members {
+        0 | 1 => "Whoever joins can read their comments and send to them.".to_owned(),
+        _ => format!("Everyone in {} can read their comments and send to them.", of.name),
+    };
+    Some(Also { title, note, to: First::Share(of.id.clone()), answer: First::WithLinks(of.id.clone()) })
 }
 /// Asks to move `project` to `workspace`, whose people have it from then on;
 /// `go` once they say yes. False where it can't be: nothing is asked of one
@@ -673,11 +689,18 @@ impl Controller {
         };
         let moves = own.as_deref() != Some(to.id.as_str());
         // One that was named already is no longer a question.
-        let words = first_words(&name, to, moves, if into.is_some() { &[] } else { &workspaces });
+        let mut words = first_words(&name, to, moves, if into.is_some() { &[] } else { &workspaces });
+        let mut links = crate::takes_panel::document_id(published).map(|id| crate::review::links::of(&id, cx)).unwrap_or_default();
+        links.retain(|link| link.project_id.is_none() && link.workspace_id == to.id);
+        words.also = links_too(to, links.len());
         cx.defer(move |cx| {
             ask_sheet::open(words, &at, cx, move |said, cx| match said {
-                Said::Answer(First::Share(workspace)) => {
-                    let push = |v: &mut Self, cx: &mut Context<Self>| v.push_project(Some(workspace), cx);
+                Said::Answer(First::Share(ref workspace) | First::WithLinks(ref workspace)) => {
+                    let (workspace, reviews) = (workspace.clone(), matches!(said, Said::Answer(First::WithLinks(_))));
+                    let push = move |v: &mut Self, cx: &mut Context<Self>| {
+                        v.sync.answers.reviews = reviews;
+                        v.push_project(Some(workspace), cx)
+                    };
                     let _ = this.update(cx, |v, cx| v.telling(told, cx, push));
                 }
                 Said::Answer(First::Plans(workspace)) => {
@@ -1370,6 +1393,17 @@ mod tests {
         let member = one(3, "Harbour", "member", None);
         let words = first_words("X", &member, false, std::slice::from_ref(&member));
         assert!(words.text.ends_with("Ask an owner to choose one.") && words.yes.is_none());
+    }
+    #[test]
+    fn review_links_go_along_only_when_asked_to() {
+        let all = pm_cloud_client::Cloud::new(std::sync::Arc::new(crate::collab::fake::Fake::studio())).workspaces().unwrap();
+        let (own, studio) = (&all[0], &all[1]);
+        assert!(links_too(studio, 0).is_none());
+        let one = links_too(studio, 1).unwrap();
+        assert_eq!((&*one.title, &*one.note), ("Include Its Review Link", "Everyone in Studio can read their comments and send to them."));
+        assert_eq!((one.to, one.answer), (First::Share(studio.id.clone()), First::WithLinks(studio.id.clone())));
+        let own = links_too(own, 3).unwrap();
+        assert_eq!((&*own.title, &*own.note), ("Include Its 3 Review Links", "Whoever joins can read their comments and send to them."));
     }
     fn state(ahead: usize, changes: usize, by: &[&str]) -> State {
         let who = |s: &&str| serde_json::from_value(json!({"id": s, "name": s})).unwrap();
