@@ -8851,7 +8851,7 @@ mod keyboard_tests {
                         && ((extent - u) / extent).powf(power) + ((extent - v) / extent).powf(power)
                             > 1.)
             };
-            objc2::rc::autoreleasepool(|_| {
+            crate::released(|| {
                 let mut cx = HeadlessAppContext::with_platform(
                     Arc::new(gpui_parley::ParleyTextSystem::new(
                         gpui_parley::SystemFonts::Load,
@@ -8960,7 +8960,7 @@ mod keyboard_tests {
         } else {
             pm_design::Scheme::Dark
         };
-        objc2::rc::autoreleasepool(|_| {
+        crate::released(|| {
             let mut cx = HeadlessAppContext::with_platform(
                 Arc::new(gpui_parley::ParleyTextSystem::new(
                     gpui_parley::SystemFonts::Load,
@@ -11953,7 +11953,7 @@ mod tests {
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
         for (name, scheme) in [("dark", pm_design::Scheme::Dark), ("light", pm_design::Scheme::Light)] {
-            objc2::rc::autoreleasepool(|_| {
+            crate::released(|| {
                 let mut cx = gpui::HeadlessAppContext::with_platform(
                     std::sync::Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)),
                     std::sync::Arc::new(()),
@@ -13322,7 +13322,7 @@ mod dock_tab_capture_tests {
         let Ok(dir) = std::env::var("PM_DOCK_CAPTURE") else {
             return;
         };
-        objc2::rc::autoreleasepool(|_| {
+        crate::released(|| {
             let mut cx = HeadlessAppContext::with_platform(
                 Arc::new(gpui_parley::ParleyTextSystem::new(
                     gpui_parley::SystemFonts::Load,
@@ -13399,7 +13399,7 @@ mod library_capture_tests {
             ("dark", pm_design::Scheme::Dark),
         ] {
             for reduced in [false, true] {
-                objc2::rc::autoreleasepool(|_| {
+                crate::released(|| {
                     let mut cx = HeadlessAppContext::with_platform(
                         Arc::new(gpui_parley::ParleyTextSystem::new(
                             gpui_parley::SystemFonts::Load,

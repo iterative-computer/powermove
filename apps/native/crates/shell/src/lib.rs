@@ -119,6 +119,14 @@ pub use native::{
     click_toolbar_item, glass_bar_centring, glass_bar_retitled, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
 };
 
+/// Runs a measured frame and lets go of what AppKit kept for it.
+#[cfg(test)]
+fn released<T>(frame: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "macos")]
+    return objc2::rc::autoreleasepool(|_| frame());
+    #[cfg(not(target_os = "macos"))]
+    frame()
+}
 #[cfg(all(test, target_os = "macos"))]
 mod utility_capture_tests;
 
