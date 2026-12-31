@@ -1308,7 +1308,7 @@ impl SurfaceView {
         if crate::diag::enabled() {
             crate::diag::line(
                 serde_json::json!({"ui": "publication", "panel": publication.panel,
-                "revision": publication.surface.revision(), "host": gpui_macos::feel::now()}),
+                "revision": publication.surface.revision(), "host": crate::gpui_system::feel::now()}),
             );
         }
         self.received = Some(publication.clone());
@@ -1625,10 +1625,10 @@ impl SurfaceView {
         if crate::diag::enabled() {
             crate::diag::line(
                 serde_json::json!({"ui": "install", "panel": compiled.publication.panel,
-                "host": gpui_macos::feel::now()}),
+                "host": crate::gpui_system::feel::now()}),
             );
             // The frame that shows it reaches the glass: its own feel line.
-            gpui_macos::feel::note_now("panel.install");
+            crate::gpui_system::feel::note_now("panel.install");
         }
         self.parked = None;
         let generation_changed = self.publication.generation != compiled.publication.generation;
@@ -3576,7 +3576,7 @@ impl SurfaceView {
         id: Id,
         event: &str,
         mut detail: EventDetail,
-        received: Option<gpui_macos::ReceivedDrop>,
+        received: Option<crate::gpui_system::ReceivedDrop>,
         cx: &mut Context<Self>,
     ) {
         if detail.value.as_ref().is_some_and(Value::is_string)
@@ -3602,7 +3602,7 @@ impl SurfaceView {
         let sent = crate::diag::enabled().then(|| {
             crate::diag::line(
                 serde_json::json!({"ui": "send", "panel": p.panel, "event": event,
-                "semantic": semantic, "host": gpui_macos::feel::now()}),
+                "semantic": semantic, "host": crate::gpui_system::feel::now()}),
             );
             std::time::Instant::now()
         });
@@ -5834,7 +5834,7 @@ impl SurfaceView {
                     .rounded(radius)
                     .on_key_down(move |event: &KeyDownEvent, _, cx| {
                         let m = &event.keystroke.modifiers;
-                        if m.platform || m.control || m.alt {
+                        if m.secondary() || m.control || m.alt {
                             return;
                         }
                         if control.read(cx).key(event.keystroke.key.as_str()) {
@@ -7286,7 +7286,7 @@ impl SurfaceView {
                     .on_drop(cx.listener(move |v, paths: &ExternalPaths, window, cx| {
                         cx.stop_propagation();
                         let detail = file_drop(paths.paths(), window.modifiers().alt);
-                        let received = gpui_macos::ReceivedDrop::for_paths(paths.paths());
+                        let received = crate::gpui_system::ReceivedDrop::for_paths(paths.paths());
                         v.send_with_drop(id, "drop", detail, received, cx);
                     }));
             }
@@ -7831,8 +7831,8 @@ impl SurfaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let copy_quote = event.keystroke.modifiers.platform && event.keystroke.key == "c";
-        let cite_quote = event.keystroke.modifiers.platform
+        let copy_quote = event.keystroke.modifiers.secondary() && event.keystroke.key == "c";
+        let cite_quote = event.keystroke.modifiers.secondary()
             && event.keystroke.modifiers.shift
             && matches!(event.keystroke.key.as_str(), "." | ">");
         if cite_quote && self.cite_selection(window, cx) {
@@ -8002,7 +8002,7 @@ impl SurfaceView {
             Kit::Progress(None) => {
                 let tokens = t.clone();
                 element = element.child(if t.accessibility.reduce_motion {
-                    pm_shell::welcome_view::spinner(0., &tokens).into_any_element()
+                    pm_shell::spinner::spinner(0., &tokens).into_any_element()
                 } else {
                     div()
                         .flex_none()
@@ -8010,7 +8010,7 @@ impl SurfaceView {
                             "progress",
                             Animation::new(std::time::Duration::from_secs(1)).repeat(),
                             move |this, turn| {
-                                this.child(pm_shell::welcome_view::spinner(turn as f64, &tokens))
+                                this.child(pm_shell::spinner::spinner(turn as f64, &tokens))
                             },
                         )
                         .animate_when_visible()
@@ -9232,7 +9232,7 @@ fn modified(modifiers: Modifiers) -> EventDetail {
     EventDetail {
         shift_key: Some(modifiers.shift),
         alt_key: Some(modifiers.alt),
-        meta_key: Some(modifiers.platform),
+        meta_key: Some(modifiers.secondary()),
         ctrl_key: Some(modifiers.control),
         ..Default::default()
     }

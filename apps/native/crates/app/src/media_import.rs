@@ -12,7 +12,7 @@ use std::{
 };
 
 #[derive(Debug)]
-struct ReceivedMedia(gpui_macos::ReceivedDrop);
+struct ReceivedMedia(crate::gpui_system::ReceivedDrop);
 
 impl pm_builtins::media_import::ReceivedMedia for ReceivedMedia {
     fn owns(&self, path: &std::path::Path) -> bool {
@@ -28,7 +28,7 @@ pub(crate) fn lookup_received_drop(
     paths: &[PathBuf],
 ) -> Option<Arc<dyn pm_builtins::media_import::ReceivedMedia>> {
     Some(Arc::new(ReceivedMedia(
-        gpui_macos::ReceivedDrop::for_paths(paths)?,
+        crate::gpui_system::ReceivedDrop::for_paths(paths)?,
     )))
 }
 

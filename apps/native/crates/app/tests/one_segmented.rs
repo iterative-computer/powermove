@@ -60,7 +60,7 @@ fn every_native_segmented_control_is_the_glass_one() {
     let mut sources = vec![];
     files(&root().join("crates/app/src"), &[".rs"], &mut sources);
     files(&root().join("crates/shell/src"), &[".rs"], &mut sources);
-    let kit_path = root().join("crates/shell/src/native_control.rs");
+    let kit_path = root().join("crates/shell/src/native_control/mac.rs");
     for file in &sources {
         let text = std::fs::read_to_string(file).unwrap();
         for banned in ["pub fn segmented(", "segment_face("] {

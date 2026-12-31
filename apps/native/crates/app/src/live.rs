@@ -54,10 +54,15 @@ pub fn init(cx: &mut App) {
     })
     .detach();
 }
+#[cfg(target_os = "macos")]
 fn nobody_here() -> bool {
     use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
     let any = CGEventType(u32::MAX); // kCGAnyInputEventType
     CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::CombinedSessionState, any) > AWAY.as_secs_f64()
+}
+#[cfg(not(target_os = "macos"))]
+fn nobody_here() -> bool {
+    false
 }
 /// One line for who is signed in, and none for nobody.
 fn follow(cx: &mut App) {

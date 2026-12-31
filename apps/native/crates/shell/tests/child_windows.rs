@@ -273,7 +273,7 @@ fn main() {
         );
     }
     // An owner-dismissed form forgets its waiting entry.
-    let sheets = include_str!("../../app/src/sheets.rs");
+    let sheets = include_str!("../../app/src/sheets/mac.rs");
     let close = sheets
         .find("pub fn close(&self)")
         .expect("OpenSheet::close");
@@ -302,7 +302,7 @@ fn main() {
             let source = std::fs::read_to_string(&path).unwrap();
             // An alert asks at once in a normal launch; in a lane launch in
             // the background it answers itself first (`would_hold`).
-            if path.ends_with("app/src/alert.rs") {
+            if path.ends_with("app/src/alert/mac.rs") {
                 assert!(source.contains("child_window::would_hold()"));
                 sites += source.matches("beginSheetModalForWindow").count();
                 continue;

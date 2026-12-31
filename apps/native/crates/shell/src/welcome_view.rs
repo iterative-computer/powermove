@@ -3127,39 +3127,6 @@ pub fn progress_ring(fraction: f32, tokens: &Tokens, size: f32) -> impl IntoElem
 fn status_working(status: &str) -> bool {
     status.ends_with('…') || status.ends_with('%')
 }
-pub fn spinner(time: f64, tokens: &Tokens) -> impl IntoElement + use<> {
-    spinner_sized(time, tokens, tokens.typography.reading)
-}
-/// The spinner at `size` points (a row's status pill keeps it small).
-pub fn spinner_sized(time: f64, tokens: &Tokens, size: f32) -> impl IntoElement + use<> {
-    let colour = tokens.colors.secondary;
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let radius = f64::from(size) / 2. - 1.;
-            let centre = bounds.center();
-            let at = |turn: f64| {
-                let angle = turn * std::f64::consts::TAU;
-                centre
-                    + point(
-                        px((angle.cos() * radius) as f32),
-                        px((angle.sin() * radius) as f32),
-                    )
-            };
-            let mut builder = PathBuilder::stroke(px(1.5));
-            const SEGMENTS: usize = 24;
-            builder.move_to(at(time));
-            for segment in 1..=SEGMENTS {
-                builder.line_to(at(time + 0.75 * segment as f64 / SEGMENTS as f64));
-            }
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, rgb(colour));
-            }
-        },
-    )
-    .flex_none()
-    .size(px(size))
-}
 /// The first-run mark, drawn on the window's own ground. Its bloom is stacked
 /// translucent strokes; the mark itself stays hollow, as in the original scene.
 /// The stage's Welcome window's ground (`stage` paints it, so a step's
@@ -3427,7 +3394,7 @@ pub fn open_welcome_window(
             view.update(cx, |view, cx| {
                 view.hold_focus(window, cx);
                 cx.observe_window_appearance(window, move |v, _, cx| {
-                    v.tokens = dark(crate::macos::tokens().accessibility);
+                    v.tokens = dark(crate::launch::tokens().accessibility);
                     cx.notify();
                 })
                 .detach();
