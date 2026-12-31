@@ -708,7 +708,7 @@ define_class!(
 );
 
 struct TargetState {
-    sheet: Retained<NSWindow>,
+    sheet: pm_shell::OsWindow,
     releases_url: String,
 }
 
@@ -740,7 +740,7 @@ define_class!(
 );
 
 struct ActiveSheet {
-    _window: Retained<NSWindow>,
+    _window: pm_shell::OsWindow,
     _target: Retained<Target>,
 }
 
@@ -749,7 +749,7 @@ thread_local! {
 }
 
 /// Presents the native What's New sheet attached to `owner`.
-pub fn present(owner: &NSWindow, content: WhatsNewContent, tokens: &Tokens) {
+pub fn present(owner: &pm_shell::OsWindowRef, content: WhatsNewContent, tokens: &Tokens) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -909,7 +909,7 @@ pub fn present(owner: &NSWindow, content: WhatsNewContent, tokens: &Tokens) {
         });
     });
 
-    let on: Retained<NSWindow> = objc2::Message::retain(owner);
+    let on: pm_shell::OsWindow = objc2::Message::retain(owner);
     let shown = window.clone();
     ACTIVE.with(|slot| {
         *slot.borrow_mut() = Some(ActiveSheet {

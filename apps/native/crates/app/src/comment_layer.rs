@@ -8,7 +8,7 @@ use crate::comments::{CommentsSurface, kept_place};
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_kernel::CommentPlace;
-use pm_shell::appkit::ns_window;
+use pm_shell::os_window;
 use std::time::Duration;
 
 /// How often the layer looks where its window is and whether it is wanted.
@@ -34,7 +34,7 @@ impl Layer {
     /// card is open.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(comments) = self.comments.upgrade() else { return };
-        let Some(own) = ns_window(window) else { return };
+        let Some(own) = os_window(window) else { return };
         let taking = !comments.read(cx).lets_through();
         own.setIgnoresMouseEvents(!taking);
         let Some(parent) = own.parentWindow() else { return };
@@ -123,7 +123,7 @@ fn open(
     options.focus = false;
     let (controller, comments) = (controller.downgrade(), comments.clone());
     cx.open_window(options, move |window, cx| {
-        if let Some(own) = ns_window(window) {
+        if let Some(own) = os_window(window) {
             own.setOpaque(false);
             own.setBackgroundColor(Some(&objc2_app_kit::NSColor::clearColor()));
             own.setHasShadow(false);

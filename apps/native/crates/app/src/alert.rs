@@ -5,7 +5,7 @@ use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearanceCustomization,
     NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSButtonCell, NSColor, NSEventModifierFlags,
-    NSModalResponse, NSTintProminence, NSWindow,
+    NSModalResponse, NSTintProminence,
 };
 use objc2_foundation::{NSArray, NSString};
 
@@ -92,13 +92,13 @@ impl<A> Alert<A> {
 }
 impl<A: Clone + 'static> Alert<A> {
     /// Shows the alert as a sheet on `window`. Main thread only.
-    pub fn sheet(&self, window: &NSWindow) -> async_channel::Receiver<Option<A>> {
+    pub fn sheet(&self, window: &pm_shell::OsWindowRef) -> async_channel::Receiver<Option<A>> {
         self.sheet_with(window, |_| {})
     }
     /// A background event can ask only after its editor is in front.
     pub fn background_sheet(
         self,
-        window: &NSWindow,
+        window: &pm_shell::OsWindowRef,
         cx: &gpui::App,
     ) -> async_channel::Receiver<Option<A>> {
         if can_attach_background_sheet(window) || gpui_macos::child_window::would_hold() {
@@ -125,7 +125,7 @@ impl<A: Clone + 'static> Alert<A> {
     /// As `sheet`, after `configure` adds to the alert (an accessory view).
     pub fn sheet_with(
         &self,
-        window: &NSWindow,
+        window: &pm_shell::OsWindowRef,
         configure: impl FnOnce(&NSAlert),
     ) -> async_channel::Receiver<Option<A>> {
         // A development lane launch in the background: a question nobody can
@@ -203,7 +203,7 @@ impl<A: Clone + 'static> Alert<A> {
 
 /// AppKit orders the sheet's parent forward. The editor must already be
 /// key, visible and the selected project tab before a background sheet starts.
-pub fn can_attach_background_sheet(window: &NSWindow) -> bool {
+pub fn can_attach_background_sheet(window: &pm_shell::OsWindowRef) -> bool {
     let app_active = MainThreadMarker::new().is_some_and(|mtm| {
         objc2_app_kit::NSApplication::sharedApplication(mtm).isActive()
     });
@@ -231,13 +231,13 @@ fn window_jumps_only_the_front_window_and_selected_tab_can_show_a_sheet() {
 
 thread_local! {
     /// Sheet windows of alerts that ask nothing (`Alert::notice`).
-    static NOTICES: std::cell::RefCell<Vec<Retained<objc2_app_kit::NSWindow>>> =
+    static NOTICES: std::cell::RefCell<Vec<pm_shell::OsWindow>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Ends `window`'s sheet when it is an alert that asks nothing, as if
 /// dismissed; returns whether the window is now free of sheets.
-pub fn dismiss_notice(window: &NSWindow) -> bool {
+pub fn dismiss_notice(window: &pm_shell::OsWindowRef) -> bool {
     let Some(sheet) = window.attachedSheet() else {
         return true;
     };
@@ -293,7 +293,7 @@ mod tests {
     use objc2_app_kit::{
         NSAlertSecondButtonReturn, NSAlertThirdButtonReturn, NSModalResponseAbort,
         NSModalResponseCancel,
-    };
+};
     /// E3: every alert answers Return and Escape.
     #[test]
     fn every_alert_answers_return_and_escape() {

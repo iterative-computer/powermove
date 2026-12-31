@@ -687,7 +687,7 @@ impl Controller {
         let settings = self.builtins.windows.get("settings").copied();
         let window = settings
             .and_then(|h| {
-                h.update(cx, |_, w, _| pm_shell::appkit::ns_window(w))
+                h.update(cx, |_, w, _| pm_shell::os_window(w))
                     .ok()
                     .flatten()
             })

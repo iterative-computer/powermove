@@ -255,10 +255,10 @@ impl Controller {
         })
     }
     /// The Settings window, or the editor's where there is none.
-    fn settings_owner(&self, cx: &mut Context<Self>) -> objc2::rc::Retained<objc2_app_kit::NSWindow> {
+    fn settings_owner(&self, cx: &mut Context<Self>) -> pm_shell::OsWindow {
         let settings = self.builtins.windows.get("settings").copied();
         settings
-            .and_then(|h| h.update(cx, |_, w, _| pm_shell::appkit::ns_window(w)).ok().flatten())
+            .and_then(|h| h.update(cx, |_, w, _| pm_shell::os_window(w)).ok().flatten())
             .unwrap_or_else(|| self.host.borrow().window.clone())
     }
 

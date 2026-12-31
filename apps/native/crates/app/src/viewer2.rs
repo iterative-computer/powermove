@@ -781,7 +781,7 @@ impl PopoutView {
 /// the audio device) and its own display link and output binding, so it
 /// reconfigures independently when dragged to another display.
 pub struct Popout {
-    pub window: Retained<NSWindow>,
+    pub window: pm_shell::OsWindow,
     view: Retained<PopoutView>,
     pub layer: metal::MetalLayer,
     pub viewer: Rc<RefCell<Option<pm_engine_service::Viewer>>>,
@@ -875,7 +875,7 @@ impl Popout {
     }
     /// A pane in `window`'s content, above the editor's GPUI view: one of the
     /// Studio 3D views, with its own layer, display link and viewer.
-    pub fn embed(device: &metal::DeviceRef, window: &NSWindow) -> anyhow::Result<Self> {
+    pub fn embed(device: &metal::DeviceRef, window: &pm_shell::OsWindowRef) -> anyhow::Result<Self> {
         let mtm = MainThreadMarker::new().unwrap();
         let layer = metal::MetalLayer::new();
         pm_engine_service::layers::configure_layer(mtm, &layer, device)?;
@@ -1052,7 +1052,7 @@ impl Popout {
 }
 
 /// What a viewer that draws into `layer` in `window` starts with.
-pub(crate) fn output_of(layer: &metal::MetalLayerRef, window: &NSWindow) -> pm_engine_service::Output {
+pub(crate) fn output_of(layer: &metal::MetalLayerRef, window: &pm_shell::OsWindowRef) -> pm_engine_service::Output {
     let size = layer.drawable_size();
     let base = pm_engine_service::Output {
         width: size.width.round().max(1.) as u32,
@@ -1069,7 +1069,7 @@ pub(crate) fn output_of(layer: &metal::MetalLayerRef, window: &NSWindow) -> pm_e
 }
 
 /// Moves an AppKit window onto screen `index` (automation: display moves).
-pub fn move_to_screen(window: &NSWindow, index: usize) -> anyhow::Result<()> {
+pub fn move_to_screen(window: &pm_shell::OsWindowRef, index: usize) -> anyhow::Result<()> {
     let mtm = MainThreadMarker::new().unwrap();
     let screens = objc2_app_kit::NSScreen::screens(mtm);
     anyhow::ensure!(

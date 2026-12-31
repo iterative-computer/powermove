@@ -2197,7 +2197,7 @@ impl Driver {
         let gate = self.window.borrow().clone();
         let window = match gate {
             Some(GateWindow::Welcome(h)) => h
-                .update(cx, |_, window, _| pm_shell::appkit::ns_window(window))
+                .update(cx, |_, window, _| pm_shell::os_window(window))
                 .ok()
                 .flatten(),
             Some(GateWindow::Stage(stage)) => stage.ns_window(cx),

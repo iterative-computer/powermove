@@ -133,7 +133,7 @@ pub mod native {
     /// Control keys are stable field/action IDs, never translated labels.
     /// Rows are gathered as the caller names them and laid out by `footer`.
     pub struct Sheet {
-        pub window: Retained<NSWindow>,
+        pub window: pm_shell::OsWindow,
         pub content: Retained<NSView>,
         pub fields: BTreeMap<String, Retained<NSTextField>>,
         /// Multi-line editors, by id.
@@ -1081,7 +1081,7 @@ pub mod native {
         /// the app is inactive: `child_window::sheet`).
         pub fn present(
             &self,
-            owner: &NSWindow,
+            owner: &pm_shell::OsWindowRef,
             first: Option<&str>,
             cancel: impl FnOnce() + 'static,
         ) {

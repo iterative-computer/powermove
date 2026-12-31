@@ -21,6 +21,8 @@ pub mod agent_menu;
 #[cfg(target_os = "macos")]
 pub mod appkit;
 pub mod area;
+mod os_window;
+pub use os_window::{OsWindow, OsWindowRef, os_window};
 #[cfg(target_os = "macos")]
 pub mod avatar;
 #[cfg(target_os = "macos")]

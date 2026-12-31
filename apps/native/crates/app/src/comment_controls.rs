@@ -48,11 +48,11 @@ pub(crate) fn open(
             #[cfg(debug_assertions)]
             if crate::comment_recording::silent() {
                 let over = move |cx: &mut App| {
-                    let window = parent.update(cx, |_, w, _| pm_shell::appkit::ns_window(w)).ok()??;
+                    let window = parent.update(cx, |_, w, _| pm_shell::os_window(w)).ok()??;
                     Some(window.windowNumber())
                 };
                 window.defer(cx, move |window, cx| {
-                    let own = pm_shell::appkit::ns_window(window);
+                    let own = pm_shell::os_window(window);
                     if let (Some(own), Some(over)) = (own, over(cx)) {
                         own.setHidesOnDeactivate(false);
                         own.orderWindow_relativeTo(objc2_app_kit::NSWindowOrderingMode::Above, over);

@@ -550,7 +550,7 @@ async fn drawn(
     cx: &mut AsyncApp,
 ) -> Result<Option<gpui_macos::DrawUnseen>> {
     let unseen = target.with(cx, |_, _, window, _| {
-        Ok(pm_shell::appkit::ns_window(window).and_then(|w| gpui_macos::draw_unseen(&w)))
+        Ok(pm_shell::os_window(window).and_then(|w| gpui_macos::draw_unseen(&w)))
     })?;
     if unseen.is_some() {
         // Panels behind their placeholders until now show themselves first.
@@ -1023,7 +1023,7 @@ async fn handle(
             let _drawing = drawn(call, &target, cx).await?;
             let shot = target.with(cx, |c, _, window, cx| {
                 capturable(call, c, cx)?;
-                let ns = pm_shell::appkit::ns_window(window)
+                let ns = pm_shell::os_window(window)
                     .ok_or_else(|| Error::unavailable("This window has no native window to capture."))?;
                 let frame = ns.frame().size;
                 let toolbar = frame.height - ns.contentLayoutRect().size.height;
@@ -2172,7 +2172,7 @@ fn grab_window(
     let viewport_w = f32::from(viewport.width);
     let viewport_h = f32::from(viewport.height);
     let scale = window.scale_factor().max(1.0);
-    if let Some(number) = pm_shell::appkit::ns_window(window)
+    if let Some(number) = pm_shell::os_window(window)
         .and_then(|ns| u32::try_from(ns.windowNumber()).ok())
         .filter(|&n| n > 0)
         && let Some(mut image) = capture_native_window(number)
