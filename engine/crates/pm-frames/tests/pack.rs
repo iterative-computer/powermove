@@ -431,7 +431,7 @@ mod mac {
         let said: Vec<_> = refused.iter().map(ToString::to_string).collect();
         assert_eq!(said.len(), 4, "{said:#?}");
         assert_eq!(said[0], "HEVC with transparency is made on a Mac");
-        assert_eq!(said[1], "acme.wobble on photo moves the picture by noise");
+        assert_eq!(said[1], "acme.wobble on photo draws by noise that no two graphics cards share");
         assert!(said[2].starts_with("logo.svg: "), "{}", said[2]);
         assert_eq!(said[3], "3D layers (Ball)");
         let cancel = AtomicBool::new(false);

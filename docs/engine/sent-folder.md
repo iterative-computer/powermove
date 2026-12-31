@@ -98,6 +98,9 @@ sent. When it can't tell, it says no.
   extension's effect counts like a built-in one, whatever its settings are. So
   does one that is moved by a picture with noise in it, from an earlier pass,
   effect or layer (`Renderer::bent_by_noise`).
+- Clouds and patterns of such noise: noise smoothed between its points, and any
+  in a shader layer, an extension's layer or a transition, where no picture
+  lies under it. Grain that an effect lays over a picture is taken.
 - Text in an SVG that can't become shapes.
 - ProRes, HEVC with alpha, HLG with Dolby Vision, H.264 wider or taller than
   4096, and proxies.

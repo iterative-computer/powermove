@@ -13,8 +13,8 @@ use crate::contract::limits;
 pub enum Refusal {
     /// How it is delivered.
     Delivery(&'static str),
-    /// An effect, a transition or, `None`, the layer's own shader bends its
-    /// picture by noise that every graphics card draws differently.
+    /// An effect, a transition or, `None`, the layer's own shader draws
+    /// another picture on every graphics card (`Renderer::bent_by_noise`).
     Noise { layer: String, by: Option<String> },
     /// Text in an SVG that can't become shapes.
     SvgText { asset: String, why: String },
@@ -32,10 +32,10 @@ impl std::fmt::Display for Refusal {
         match self {
             Refusal::Delivery(what) => f.write_str(what),
             Refusal::Noise { layer, by: Some(by) } => {
-                write!(f, "{by} on {layer} moves the picture by noise")
+                write!(f, "{by} on {layer} draws by noise that no two graphics cards share")
             }
             Refusal::Noise { layer, by: None } => {
-                write!(f, "the shader of {layer} moves the picture by noise")
+                write!(f, "{layer} draws by noise that no two graphics cards share")
             }
             Refusal::SvgText { asset, why } => write!(f, "{asset}: {why}"),
             Refusal::Media { asset, why } => write!(f, "{asset}: {why}"),
