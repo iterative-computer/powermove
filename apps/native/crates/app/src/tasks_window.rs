@@ -272,7 +272,7 @@ impl crate::session::Controller {
         }
         let t = tokens();
         let pro = self.pro_media.clone();
-        let exports = self.builtins.export_tasks.clone();
+        let exports = crate::export_coordinator::tasks();
         let mut entity = None;
         let _ = cx.open_window(
             WindowOptions::new()

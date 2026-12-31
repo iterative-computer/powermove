@@ -397,7 +397,7 @@ impl Controller {
         self.follow_exports(cx);
         self.sync_export_toolbar();
         let activity = self.engine.export_activity();
-        let tasks = self.builtins.export_tasks.clone();
+        let tasks = tasks();
         let resources = saved.as_ref().map_or_else(
             || self.extensions.resources.clone(),
             |frozen| frozen.resources.clone(),

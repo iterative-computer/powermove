@@ -575,7 +575,6 @@ pub struct Host {
     pub(crate) asking: crate::collab::ask_render::Asking,
     /// What the Export sheet offers of review links.
     pub(crate) sending: crate::review::sending::sheet::Sheet,
-    pub export_tasks: Arc<std::sync::Mutex<pm_promedia::tasks::BackgroundTasks>>,
     pub media_runtime: pm_panel_media::readiness::ObservedRuntime,
     media_probes: Arc<pm_builtins::delivery::MediaProbes>,
     /// The last settled observations and the single worker reading media.
