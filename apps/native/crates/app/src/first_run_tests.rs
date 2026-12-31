@@ -2100,13 +2100,18 @@ fn a_new_picture_of_the_editor_frees_the_one_before() {
             .find(|p| p.0 == "17-done")
             .and_then(|p| p.2)
             .unwrap();
-        frame.scene.as_mut().unwrap().live =
-            live.map(|image| pm_shell::welcome::LiveImage(image.clone(), 1.));
+        let scene = frame.scene.as_mut().unwrap();
+        scene.live = live.map(|image| pm_shell::welcome::LiveImage(image.clone(), 1.));
         frame
     };
     let pictures = [picture(40), picture(120), picture(200)];
     let first = frame(Some(&pictures[0]));
-    let mut cx = crate::stage_capture::headless();
+    // Without Metal's renderer: only the test atlas tells what it holds.
+    let mut cx = gpui::HeadlessAppContext::with_platform(
+        std::sync::Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)),
+        std::sync::Arc::new(()),
+        || None,
+    );
     let window = cx
         .open_window(size(px(w), px(h)), |_, cx| {
             cx.new(|cx| pm_shell::welcome_view::WelcomeView::new(tokens, first, Rc::new(|_, _| {}), cx))
@@ -2131,6 +2136,7 @@ fn a_new_picture_of_the_editor_frees_the_one_before() {
     assert_eq!(show(Some(&pictures[2]), 3.), [false, false, true]);
     assert_eq!(show(None, 4.), [false, false, false]);
 }
+
 /// Every page on its way to the next, there and back, described to
 /// accessibility: an id given twice (the page leaving and the one arriving
 /// have the same title and buttons) stops a development build.
