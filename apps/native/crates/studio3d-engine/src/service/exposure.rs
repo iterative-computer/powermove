@@ -212,7 +212,7 @@ impl StudioService {
         self.resource_start = scene.resource_start;
         let native = scene.instant_cycles
             && scene.prefer_native_video
-            && scene.combined_all
+            && (scene.combined_all || self.apart.is_some() && scene.outputs.len() == 1)
             && !scene.strict_sampling
             && scene.quality.is_some()
             && scene.failures.is_empty()

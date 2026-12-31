@@ -81,6 +81,30 @@ struct Params {
     ambient:[f32;4],
     // World-space half-extents around bounds.xyz. Zero w disables culling.
     extent: [f32; 4],
+    /// See [`Apart::words`].
+    apart: [u32; 4],
+}
+
+/// The layers of a scene that are drawn as a picture of their own, to be laid
+/// over the others: what the camera does not see of the rest. They go on
+/// lighting, shading and mirroring as ever.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Apart {
+    /// Bit by bit, the layers drawn over this picture. The camera sees through
+    /// them to what they will hide.
+    pub above: u64,
+    /// Those drawn under it: where one stands in front, it cuts this picture.
+    pub below: u64,
+    /// The sky belongs to one of the others.
+    pub without_sky: bool,
+}
+impl Apart {
+    /// How many layers there may be.
+    pub const LAYERS: usize = 63;
+    fn words(self) -> [u32; 4] {
+        [self.above as u32, (self.above >> 32) as u32, self.below as u32,
+            (self.below >> 32) as u32 | u32::from(self.without_sky) << 31]
+    }
 }
 
 /// Hashed photon grid slots (8 words each); must match trace.wgsl.
@@ -636,7 +660,7 @@ const GUIDE_GRID_BYTES: u64 = 16384 * 16 * 4;
 /// The largest rig trace.wgsl weighs in full at a visible surface.
 const RIG_LIGHTS: u32 = 32;
 const PARAMS_RING_SLOTS: usize = 32;
-const PARAMS_STRIDE: u64 = 256;
+const PARAMS_STRIDE: u64 = 512;
 const _: () = assert!(std::mem::size_of::<Params>() as u64 <= PARAMS_STRIDE);
 
 /// `tiles`: what refine.wgsl wrote, its count before the indirect arguments.
@@ -4911,6 +4935,12 @@ impl Renderer {
         self.samples = 0;
     }
 
+    /// Draw only some of the layers. A new camera ends it.
+    pub fn set_apart(&mut self, apart: Apart) {
+        self.base.apart = apart.words();
+        self.samples = 0;
+    }
+
     pub fn set_ambient(&mut self,ambient:[f32;3]){self.base.ambient=[ambient[0],ambient[1],ambient[2],0.];self.samples=0;}
     pub fn set_iris(&mut self,iris:[f32;4]){self.base.iris=iris;self.samples=0;}
 
@@ -4939,6 +4969,7 @@ impl Renderer {
             iris: [0.,0.,0.,1.],
             ambient:[0.;4],
             extent: self.base.extent,
+            apart: [0; 4],
         };
         self.exposure = scene.exposure;
         // Product scenes show their backdrop; the app's layers leave the void transparent.
@@ -5277,7 +5308,10 @@ impl Renderer {
     }
 
     fn effective_scene_caps(&self) -> u32 {
-        let base = self.scene_caps & DISPATCH_CAPS;
+        let mut base = self.scene_caps & DISPATCH_CAPS;
+        if self.base.apart != [0; 4] {
+            base |= CAP_HIDDEN_PRIMARY;
+        }
         if base & CAP_TEXTURE_COLOR_ALPHA == 0 {
             return base;
         }

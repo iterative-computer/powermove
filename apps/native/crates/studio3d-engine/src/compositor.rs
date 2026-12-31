@@ -2,7 +2,7 @@
 //! masking, effects, opacity and blending remain ordinary compositor passes.
 use crate::{
     extract::{SceneInput, SceneRequest, SceneSource},
-    service::{RenderedScene, StudioService, Tier},
+    service::{LayersApart, RenderedScene, StudioService, Tier},
 };
 use pm_render::scene3d::provider::{Backend, Source as RenderSource};
 pub use pm_render::scene3d::provider::{Counters, Settings};
@@ -63,6 +63,8 @@ struct KeptScene {
     interactive: bool,
     /// The layers joined in its one picture, or none when each has its own.
     group: Vec<String>,
+    /// Others of the frame's layers have a picture of their own.
+    apart: bool,
     scene: RenderedScene,
 }
 impl KeptScene {
@@ -96,6 +98,15 @@ struct Shot {
     guide: Option<pm_studio::gpu::FilmGuide>,
     /// The frame that last showed this composition, see `Pass::frames`.
     seen: u64,
+}
+
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+impl Shot {
+    /// Whether it is a frame of the same film: a composition may have one for
+    /// each of its layers.
+    fn of(&self, composition: &str, group: &[&str]) -> bool {
+        self.requests[0].composition == composition && self.group.iter().map(String::as_str).eq(group.iter().copied())
+    }
 }
 
 /// A cut that playback will reach, made ready on another thread by a service
@@ -287,7 +298,8 @@ impl Coming {
 
 struct Pass {
     /// Up to [`reach`] frames before this one, it, and as many after, of every
-    /// composition in view: a cut or a nested one may show two at once.
+    /// picture in view: a cut or a nested composition may show two at once, and
+    /// layers may be drawn apart.
     #[cfg(all(feature = "oidn", target_os = "macos"))]
     film: std::collections::VecDeque<Shot>,
     /// The last frame that showed any of them, and the one begun last, counted.
@@ -714,6 +726,24 @@ impl Pass {
             self.shows.without(&spare.shows, request.ticks);
         }
     }
+    /// `group`'s picture, where the best export takes one for it alone: other 3D
+    /// layers of the frame are not in it.
+    fn apart(&self, request: &SceneRequest, tier: Tier, group: &[&str]) -> Option<LayersApart> {
+        if !matches!(tier, Tier::Final { .. })
+            || !self.source.final_quality(request).ok().flatten().is_some_and(|q| q.high)
+        {
+            return None;
+        }
+        let order = self.source.layers_on(request);
+        let first = order.iter().position(|id| group.contains(&id.as_str()))?;
+        if order.iter().all(|id| group.contains(&id.as_str())) {
+            return None;
+        }
+        Some(LayersApart {
+            shown: group.iter().map(|id| (*id).to_owned()).collect(),
+            above: order[..first].to_vec(),
+        })
+    }
     /// Trace the scene once for every layer, or with `group` joined in one picture.
     fn trace(&mut self, request: &SceneRequest, tier: Tier, group: &[&str]) -> Result<usize, String> {
         // Another request's scene from an earlier frame was not checked.
@@ -734,6 +764,7 @@ impl Pass {
             tier,
             interactive: self.source.is_interactive_preview(),
             group: group.iter().filter(|_| joined).map(|id| (*id).to_owned()).collect(),
+            apart: rendered.layers.len() == 1 && self.apart(request, tier, group).is_some(),
             scene: rendered,
         });
         self.traces += 1;
@@ -743,6 +774,8 @@ impl Pass {
     /// over several.
     fn render_shot(&mut self, requests: &[SceneRequest], tier: Tier, group: &[&str]) -> Result<Option<RenderedScene>, String> {
         let source = self.source.clone();
+        let apart = requests.last().and_then(|request| self.apart(request, tier, group));
+        self.service.as_mut().ok_or("Studio service is not attached")?.apart = apart;
         let rendered = match requests {
             [request] => {
                 let service = self.service.as_mut().ok_or("Studio service is not attached")?;
@@ -797,8 +830,8 @@ impl Pass {
         }
         let composition = &requests[0].composition;
         if self.filmed(requests, tier, group).is_none() {
-            // Another composition in the same frame still needs its own.
-            self.film.retain(|shot| shot.requests[0].composition != *composition);
+            // Another picture in the same frame still needs its own.
+            self.film.retain(|shot| !shot.of(composition, group));
             if !self.shoot(requests, tier, group)? {
                 return Ok(None);
             }
@@ -842,13 +875,13 @@ impl Pass {
                 }
             }
         }
-        for shot in self.film.iter_mut().filter(|shot| shot.requests[0].composition == *composition) {
+        for shot in self.film.iter_mut().filter(|shot| shot.of(composition, group)) {
             shot.seen = self.frames[1];
         }
         // The next frame still needs this one, and some before it.
-        let mut before = self.film.iter().take(now + 1).filter(|shot| shot.requests[0].composition == *composition).count();
+        let mut before = self.film.iter().take(now + 1).filter(|shot| shot.of(composition, group)).count();
         self.film.retain(|shot| {
-            let own = before > reach && shot.requests[0].composition == *composition;
+            let own = before > reach && shot.of(composition, group);
             before -= usize::from(own);
             !own
         });
@@ -923,7 +956,7 @@ impl Pass {
         };
         self.film.iter().position(|shot| {
             shot.tier == tier
-                && shot.group.iter().map(String::as_str).eq(group.iter().copied())
+                && shot.of(&requests[0].composition, group)
                 && shot.requests.len() == requests.len()
                 && shot.requests.iter().zip(requests).all(|(a, b)| near(a, b))
         })
@@ -1004,8 +1037,9 @@ impl Pass {
             return Ok(color);
         }
         // A picture of a whole group has no layers of its own to hand out.
-        let at = match self.kept(request, tier, |kept| kept.group.is_empty() || kept.shows(layer)) {
+        let at = match self.kept(request, tier, |kept| (kept.group.is_empty() && !kept.apart) || kept.shows(layer)) {
             Some(at) => at,
+            None if self.apart(request, tier, &[layer]).is_some() => self.trace(request, tier, &[layer])?,
             None => self.trace(request, tier, &[])?,
         };
         self.carried = false;
@@ -1091,7 +1125,7 @@ impl Pass {
         let joined = |kept: &KeptScene| kept.group.iter().map(String::as_str).eq(layers.iter().copied());
         let at = match self
             .kept(request, tier, joined)
-            .or_else(|| self.kept(request, tier, |_| true))
+            .or_else(|| self.kept(request, tier, |kept| !kept.apart))
         {
             Some(at) => at,
             None => self.trace(request, tier, layers)?,

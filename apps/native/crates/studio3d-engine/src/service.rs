@@ -535,6 +535,51 @@ pub struct StudioService {
     /// It has a frame on one side only, at a cut or where the video begins or
     /// ends, so it cannot be averaged. It traces the rays of three instead.
     pub alone: bool,
+    /// The next frame is a picture of some of the layers, see [`LayersApart`].
+    pub(crate) apart: Option<LayersApart>,
+}
+
+/// Something 2D lies between the 3D layers of a frame, or one has an effect of
+/// its own: they cannot be one picture. The best export then takes a whole one of
+/// each instead of dividing one between them, in which the light behind an outline
+/// is that of the layer in front.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LayersApart {
+    /// Those in this picture.
+    pub shown: Vec<String>,
+    /// Those drawn over it later.
+    pub above: Vec<String>,
+}
+impl LayersApart {
+    /// What the renderer is to leave out, or `None` where this is no picture of
+    /// its own.
+    fn of(
+        &self,
+        outputs: &[(String, u32, bool)],
+        objects: usize,
+        scene: &crate::scene::Scene,
+    ) -> Option<pm_studio::gpu::Apart> {
+        let shown = |id: &String| self.shown.contains(id);
+        // The floor's shadows and what glows in the air are nobody's.
+        let shared = scene.shadow_catcher || !scene.world.volumes.is_empty() || scene.world.atmosphere.density > 0.;
+        if shared
+            || objects > pm_studio::gpu::Apart::LAYERS
+            || outputs.iter().all(|(id, ..)| shown(id))
+            || !outputs.iter().any(|(id, ..)| shown(id))
+        {
+            return None;
+        }
+        let mut apart = pm_studio::gpu::Apart {
+            without_sky: !outputs.iter().any(|(id, _, sky)| *sky && shown(id)),
+            ..Default::default()
+        };
+        for (id, layer, _) in outputs.iter().filter(|(id, layer, _)| !shown(id) && (*layer as usize) < objects) {
+            let side = if self.above.contains(id) { &mut apart.above } else { &mut apart.below };
+            *side |= 1 << layer;
+        }
+        // Its sky would hide what lies under it.
+        (apart.without_sky || apart.below == 0).then_some(apart)
+    }
 }
 
 impl StudioService {
@@ -859,7 +904,7 @@ impl StudioService {
             return Err("Studio sample count must be positive".into());
         }
         let prepare_start = std::time::Instant::now();
-        let input = if matches!(tier, Tier::QualityLive | Tier::QualityPlayback) {
+        let mut input = if matches!(tier, Tier::QualityLive | Tier::QualityPlayback) {
             source.moving_scene(&request, self.geometry_identity.as_ref().map_or(&[], |held| &held.instances))?
         } else {
             source.scene(&request)?
@@ -1019,7 +1064,6 @@ impl StudioService {
             (false, false)
         };
         let texture_epoch = self.texture_uploads + u64::from(textures_changed);
-        let (key, resource_start, stable) = content(&input, &extracted, epoch, texture_epoch, &auxiliary);
         let mut outputs: Vec<_> = extracted
             .layers
             .iter()
@@ -1027,16 +1071,29 @@ impl StudioService {
             .map(|(index, id)| (id.clone(), index as u32, false))
             .collect();
         let mut auxiliary_ids = std::collections::HashSet::new();
-        for layer in auxiliary {
+        for layer in &auxiliary {
             if layer.id.is_empty() || !auxiliary_ids.insert(layer.id.clone()) {
                 return Err("Duplicate or empty Studio output layer".into());
             }
             // An empty procedural layer still owes the compositor a transparent
             // answer. When it has geometry, its ordinary mask already owns it.
             if let Some(output)=outputs.iter_mut().find(|(id,_,_)|*id==layer.id){output.2|=layer.include_void;continue;}
-            outputs.push((layer.id, extracted.layers.len() as u32, layer.include_void));
+            outputs.push((layer.id.clone(), extracted.layers.len() as u32, layer.include_void));
         }
         if outputs.iter().filter(|(_,_,void)|*void).count()>1{return Err("Studio backdrop has multiple output owners".into());}
+        let apart = self.apart.as_ref()
+            .filter(|_| instant_cycles && !strict_sampling && failures.is_empty() && quality.is_some_and(|q| q.high))
+            // The models and what is behind them come out of one picture.
+            .filter(|_| outputs.len() != 2 || outputs[1].1 as usize != extracted.layers.len())
+            .and_then(|apart| {
+                let parts = apart.of(&outputs, extracted.layers.len(), &input.scene)?;
+                outputs.retain(|(id, ..)| apart.shown.contains(id));
+                Some(parts)
+            });
+        if apart.is_some_and(|apart| apart.without_sky) {
+            input.view.backdrop_opaque = Some(false);
+        }
+        let (key, resource_start, stable) = content(&input, &extracted, epoch, texture_epoch, &auxiliary, apart);
         let combined_all = combined_layers.is_some_and(|l| covers_all_outputs(l, &outputs));
         // Adjustment layers may sit between a contiguous stack of models and
         // the world. Only combine the models when the remaining output has
@@ -1497,6 +1554,7 @@ impl StudioService {
                 r.set_ambient(input.view.ambient.to_array());
             }
             r.set_iris(input.view.iris);
+            r.set_apart(apart.unwrap_or_default());
             if input.view.orthographic_span.is_some() {
                 r.set_projection(true);
             }
@@ -2753,6 +2811,7 @@ fn content(
     geometry_epoch: u64,
     texture_epoch: u64,
     auxiliary: &[crate::extract::AuxiliaryLayer],
+    apart: Option<pm_studio::gpu::Apart>,
 ) -> (Vec<u8>, usize, std::ops::Range<usize>) {
     let p = &e.prepared;
     let c = input.scene.camera;
@@ -2783,7 +2842,7 @@ fn content(
     };
     key.extend_from_slice(
         format!(
-            "{:?}{:?}{:?}{view:?}{auxiliary:?}",
+            "{:?}{:?}{:?}{view:?}{auxiliary:?}{apart:?}",
             e.layers, input.scene.backdrop, input.scene.shadow_catcher
         )
         .as_bytes(),
@@ -3201,7 +3260,7 @@ mod tests {
         let mut input = SceneInput { scene, instances, materials: None, maps: None, view: View::default() };
         let mut cache = Extractor::default();
         let mut old = cache.extract_for_rt(&input).unwrap();
-        let (key, _, range) = content(&input, &old, 1, 1, &[]);
+        let (key, _, range) = content(&input, &old, 1, 1, &[], None);
         let mut stable = key[range].to_vec();
         cache.release_world_pack();
         for step in 0..3 {
@@ -3215,7 +3274,7 @@ mod tests {
             let next = cache.extract_for_rt(&input).unwrap();
             assert_ne!(old.world_generation, next.world_generation);
             assert_eq!(old.environment_generation, next.environment_generation);
-            let (key, _, range) = content(&input, &next, 1, 1, &[]);
+            let (key, _, range) = content(&input, &next, 1, 1, &[], None);
             assert_ne!(stable, key[range.clone()]);
             stable = key[range].to_vec();
             let fresh = Extractor::default().extract_for_rt(&input).unwrap();

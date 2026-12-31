@@ -372,6 +372,106 @@ fn video_frames_are_averaged_with_their_neighbours_within_a_shot() {
     assert!(apart < 0.01, "{apart}");
 }
 
+/// Two balls, one before the other, in the best export.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+struct Overlap {
+    video: Video,
+    /// Whether the layer on top is also the nearer ball.
+    top_is_near: bool,
+}
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+impl SceneSource for Overlap {
+    fn is_video_sequence(&self) -> bool { true }
+    fn layers_on(&self, _: &SceneRequest) -> Vec<String> { vec!["left".into(), "right".into()] }
+    fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        let mut input = self.video.meshes.scene(request)?;
+        // Nothing glares: an outline is mixed before its light is toned down in
+        // one picture, and after in two.
+        input.scene.materials = vec![Material::dielectric(v3(0.2, 0.3, 0.2), 0.8), Material::dielectric(v3(0.6, 0.1, 0.05), 0.8)];
+        let near = usize::from(!self.top_is_near);
+        for (i, ball) in input.instances.iter_mut().enumerate() {
+            ball.material = i;
+            ball.world.0[12] = if i == 0 { -0.35 } else { 0.35 };
+            ball.world.0[14] = if i == near { 1.2 } else { -0.4 };
+        }
+        Ok(input)
+    }
+    fn final_quality(&self, request: &SceneRequest) -> Result<Option<pm_studio3d_engine::extract::FinalQuality>, String> {
+        let quality = self.video.final_quality(request)?.unwrap();
+        Ok(Some(pm_studio3d_engine::extract::FinalQuality { min_samples: 32, max_samples: 256, noise_threshold: 0.02, high: true, ..quality }))
+    }
+}
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+impl pm_studio3d_engine::compositor::Source for Overlap {
+    fn frames_beside(&self, ticks: i64) -> [Option<i64>; 2] { self.video.frames_beside(ticks) }
+    fn needs_materials(&self, _: &SceneRequest) -> Result<bool, String> { Ok(true) }
+    fn prepare_materials(&self, renderer: &mut Renderer, request: &SceneRequest, tier: pm_studio3d_engine::service::Tier) -> Result<bool, String> {
+        self.video.prepare_materials(renderer, request, tier)
+    }
+    fn final_samples(&self, _: &SceneRequest) -> Result<u32, String> { Ok(16) }
+}
+
+/// With a 2D layer between them, the 3D layers of the best export are each a
+/// whole picture. Laid over each other they are what one picture of both is.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn layers_drawn_apart_look_as_they_do_together() {
+    const W: u32 = 320;
+    const H: u32 = 180;
+    let picture = |top_is_near: bool, between: bool, frames: i64| {
+        let prepared = Arc::<std::sync::Mutex<Vec<i64>>>::default();
+        let meshes = Source(Arc::new(mesh::sphere(Vec3::ZERO, 0.7, 48, 96)), Arc::default());
+        let video = Video { meshes, frames, cut: 100, prepared: prepared.clone() };
+        let ball = |id| object3d(id, "sphere", json!({}), "#FFFFFF", W, H, 1.);
+        let mut layers = vec![camera("camera", [0., 0., 5.], false, 1.), ball("left"), ball("right")];
+        if between {
+            // Far from both.
+            layers.insert(2, layer("between", "solid", json!({"w": 4, "h": 4, "color": "#00FF00"}), 2., 2., 1.));
+        }
+        let document = load(&project(W, H, 1., solid_fill("#204080"), layers));
+        let mut renderer = Renderer::headless().unwrap();
+        renderer.set_studio_source(
+            Some(Arc::new(pm_studio3d_engine::compositor::Adapter(Arc::new(Overlap { video, top_is_near })))),
+            pm_render::scene3d::provider::Settings { revision: document.revision(), denoise: Denoise::Oidn, ..Default::default() },
+        );
+        let mut request = RenderRequest::sized(Size::new(W, H), Precision::Float16);
+        request.output_kind = OutputKind::Final;
+        let mut first = None;
+        for i in 0..frames {
+            let ticks = Ticks::new(i * Video::FRAME).unwrap();
+            let frame = renderer.render(&document, "Ptest-root", ticks, &request, &pm_render::MapResolver::default()).unwrap();
+            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+            first.get_or_insert_with(|| renderer.read_rgba(&frame).unwrap());
+        }
+        let prepared = prepared.lock().unwrap().clone();
+        (first.unwrap(), renderer.studio_counters().traces, prepared)
+    };
+    for top_is_near in [true, false] {
+        let (together, traces, _) = picture(top_is_near, false, 1);
+        assert_eq!(traces, 1);
+        let (apart, traces, _) = picture(top_is_near, true, 1);
+        assert_eq!(traces, 2, "each layer has a picture");
+        let mut worst = (0f32, 0, 0);
+        let mut sum = 0.;
+        for (i, (a, b)) in together.chunks_exact(4).zip(apart.chunks_exact(4)).enumerate() {
+            let (x, y) = (i as u32 % W, i as u32 / W);
+            if x < 8 && y < 8 { continue; }
+            let off = (0..3).map(|c| (a[c] - b[c]).abs()).fold(0f32, f32::max);
+            sum += off;
+            if off > worst.0 { worst = (off, x, y); }
+        }
+        let mean = sum / (W * H) as f32;
+        eprintln!("top_is_near={top_is_near} mean={mean} worst={worst:?}");
+        // A layer in front of the one drawn over it shares its outline with that:
+        // a little of the background comes through there.
+        let most = if top_is_near { 0.1 } else { 0.25 };
+        assert!(mean < 0.002 && worst.0 < most, "top_is_near={top_is_near} mean={mean} worst={worst:?}");
+    }
+    let (_, traces, prepared) = picture(true, true, 3);
+    assert_eq!(traces, 6);
+    assert_eq!(prepared, [0, 1, 2, 0, 1, 2], "each frame of each layer is traced once");
+}
+
 /// Two compositions in one frame each keep the frames beside it. One used to
 /// push out the other's, and every frame was traced up to five times.
 #[cfg(all(feature = "oidn", target_os = "macos"))]

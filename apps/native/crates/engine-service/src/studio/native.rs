@@ -1280,6 +1280,11 @@ impl SceneSource for DocumentSource {
         let on = |o: &&serde_json::Value| val(&o["p"]["visible"]) != false;
         let mut layers: Vec<_> = list("objects").filter(on).filter_map(|o| o["id"].as_str().map(str::to_owned)).collect();
         layers.extend(self.shown_surfaces(request).unwrap_or_default());
+        let Ok(comp) = pm_eval::Comp::resolve(&self.snapshot.document, &request.composition) else { return layers };
+        let order: Vec<_> = comp.layers().iter()
+            .filter_map(|layer| pm_eval::node::string(pm_eval::node::member(Some(layer), "id"))?.as_str())
+            .collect();
+        layers.sort_by_key(|id| order.iter().position(|&other| other == id));
         layers
     }
     fn layer_failures(

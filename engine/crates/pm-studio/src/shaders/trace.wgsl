@@ -29,6 +29,7 @@ struct Params {
   iris: vec4f,        // blades (0: circle), rotation radians, roundness, aspect
   ambient: vec4f,     // xyz: ambient light, w: offline policy or prior neural jitter weight
   extent: vec4f,      // world half-extents about bounds.xyz, w: valid
+  apart: vec4u,       // the layers left out of this picture, see left_out()
 }
 
 // Per-triangle shading data in BVH order (positions live in `pos`).
@@ -718,6 +719,26 @@ fn cap_on(bit: u32) -> bool {
 // Separate layer effects/opacity/masks are composited by the host. Other
 // such layers remain visible to shadow and reflection rays, while a layer's
 // own primary image includes the geometry that will show behind those masks.
+// A picture of some layers alone (Apart in gpu.rs) leaves out what is drawn over
+// it (1), and ends where something drawn under it stands in front (2).
+fn left_out(h:Hit) -> u32 {
+  if(sdata[inst_base(h.inst)+5u].w>=0.5){return 1u;}
+  if(all(P.apart==vec4u(0u))){return 0u;}
+  let layer=hit_object(h);
+  let word=(layer>>5u)&1u;let bit=1u<<(layer&31u);
+  if((P.apart[word]&bit)!=0u){return 1u;}
+  return select(0u,2u,(P.apart[2u+word]&bit&select(0xffffffffu,0x7fffffffu,word==1u))!=0u);
+}
+// Whether it covers what is behind it here, as often as it is opaque.
+fn cuts_off(h:Hit,rd:vec3f) -> bool {
+  let mi=u32(tris[u32(h.tri)].uv2m.z);let m=materials[mi].base;
+  if((u32(m.policy.y)&4u)==0u && dot(flat_normal(h),rd)>0.){return false;}
+  let alpha=hit_coverage(h,mi,m);
+  return alpha>=.999 || (alpha>.001 && rnd()<alpha);
+}
+fn sky_on_film() -> bool {
+  return map_count()>0u && world_row(1u).z>0.5 && (P.apart.w>>31u)==0u;
+}
 fn primary_intersect_from(ro:vec3f,rd:vec3f,tmin:f32,tmax:f32) -> Hit {
   if (!cap_on(2u)) { return intersect_from(ro, rd, tmin, tmax, false); }
   var origin=ro;var offset=0.0;var left=tmax;
@@ -726,7 +747,9 @@ fn primary_intersect_from(ro:vec3f,rd:vec3f,tmin:f32,tmax:f32) -> Hit {
     var hit=intersect_from(origin,rd,minimum,left,false);
     minimum = ray_epsilon();
     if(hit.tri<0){return Hit(tmax,-1,vec2f(0.0),0u);}
-    if(sdata[P.counts.x*4u+hit.inst*9u+5u].w<0.5){hit.t+=offset;return hit;}
+    let out=left_out(hit);
+    if(out==0u){hit.t+=offset;return hit;}
+    if(out==2u && cuts_off(hit,rd)){return Hit(tmax,-1,vec2f(0.0),0u);}
     let step=hit.t+ray_epsilon();origin+=rd*step;offset+=step;left-=step;
     if(left<=0.0){return Hit(tmax,-1,vec2f(0.0),0u);}
   }
@@ -5974,7 +5997,7 @@ fn motion_lens_budget(px: vec2f) -> u32 {
     if (h.tri < 0 || h.t >= remaining) {
       // A thin defocused object can fall entirely outside the pinhole.
       // Resolve all four pupil strata on an exposed, broad silhouette.
-      if (P.backdrop.w <= 0. && (map_count() == 0u || world_row(1u).z <= 0.5)) {
+      if (P.backdrop.w <= 0. && !sky_on_film()) {
         let z = dot(P.bounds.xyz - P.cam_pos.xyz, P.cam_fwd.xyz);
         let coc = max(blur_radius_pixels(z), blur_radius_pixels(z + P.bounds.w));
         if (coc * max(1., P.iris.w) > 1.) { return 4u; }
@@ -6227,7 +6250,7 @@ fn path_core(px: vec2f)->Sample {
       // Before the empty backdrop, flames and smoke are the only thing seen:
       // their brightness is part of what covers it, and the share they cover
       // is measured, not left to where each path happens to scatter.
-      if (primary && b == 0u && !split_leg && spec2_on(4u) && h.tri < 0 && !(map_count() > 0u && world_row(1u).z > 0.5)
+      if (primary && b == 0u && !split_leg && spec2_on(4u) && h.tri < 0 && !sky_on_film()
           && !bounce_receiver() && has_heterogeneous_volumes()) {
         let glow = max(s.radiance.x, max(s.radiance.y, s.radiance.z)) * P.env_zenith.w;
         open_sky = 1. - pow(clamp(glow, 0., 1.), 1. / 2.2);
@@ -6352,7 +6375,7 @@ fn path_core(px: vec2f)->Sample {
           sample_albedo = decode_srgb(P.backdrop.xyz);
           sample_normal = -rd;
         }
-        if(map_count()>0u && world_row(1u).z>0.5){s.radiance+=tp*(environment_seen(rd)+sun_seen(rd));}
+        if(sky_on_film()){s.radiance+=tp*(environment_seen(rd)+sun_seen(rd));}
         else{let transmission=select(clamp(max(tp.x,max(tp.y,tp.z)),0.,1.),open_sky,open_sky>=0.);s.bg = P.backdrop.xyz*transmission;s.void_hit = transmission;}
       } else {
         if (direct_done) { break; }
