@@ -683,9 +683,12 @@ test("drawn Settings reuses Playback rows, bindings and profile values across mo
       label: "Hover to Scrub", control: "switch", value: false, binding: "lease",
     }],
   } satisfies Partial<Publication>;
-  const { host, model, actions, window } = fixture(patch);
+  const { host, model, actions, window, effects } = fixture(patch);
   expect(model.availableSections).toEqual(["general", "playback", "shortcuts"]);
-  model.show("playback");
+  expect(model.showRow("settings.row.timeline.skimming")).toBe(true);
+  expect(effects.at(-1)).toEqual(["scroll", {
+    section: "settings.row.timeline.skimming", reduceMotion: true,
+  }]);
   expect(model.active).toBe("playback");
   expect(model.rows.filter(r => r.section === "playback").map(r => r.id))
     .toEqual(["preview-memory", "timeline.skimming"]);

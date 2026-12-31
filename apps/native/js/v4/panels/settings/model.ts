@@ -286,7 +286,7 @@ export interface SettingsWindow {
   present(section: Section): void;
   closeAndRestoreFocus(): void;
   title(section: Section): void;
-  scrollTo(section: Section, options: { reduceMotion: boolean }): void;
+  scrollTo(section: Section | `settings.row.${string}` | `settings.shortcut.${string}`, options: { reduceMotion: boolean }): void;
   focusSearch(): void;
   announce(message: string): void;
 }
@@ -597,6 +597,24 @@ export class SettingsModel {
         }),
     );
     this.changed();
+  }
+  /** Resolve a row through the catalogue, including Playback rows moved
+   * out of General. A long command list may publish the target later. */
+  showRow(target: string): boolean {
+    if (!this.publication.drawn) return false;
+    const row = this.rows.find((r) => `settings.row.${r.id}` === target);
+    if (row) {
+      this.show(row.section);
+      this.window.scrollTo(`settings.row.${row.id}`, { reduceMotion: true });
+      return true;
+    }
+    const command = this.publication.shortcuts?.rows.find(
+      (r) => `settings.shortcut.${r.id}` === target,
+    );
+    if (!command) return false;
+    this.show("shortcuts");
+    this.window.scrollTo(`settings.shortcut.${command.id}`, { reduceMotion: true });
+    return true;
   }
   show(target?: Section) {
     if (!this.alive) return;
