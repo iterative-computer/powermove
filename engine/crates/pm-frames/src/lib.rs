@@ -11,6 +11,8 @@
 //! (`pm_export::render`). What cannot be drawn is an error that names it,
 //! never a picture with something missing.
 
+pub mod movie;
+
 use std::path::{Component, Path};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -54,8 +56,10 @@ impl std::error::Error for Stop {}
 impl From<JobError> for Stop {
     fn from(e: JobError) -> Self {
         match e {
-            JobError::Unsupported(what) => Stop::CannotDraw(what),
-            JobError::Unread(what) => Stop::CannotDraw(vec![what]),
+            JobError::Unsupported(what) => {
+                Stop::CannotDraw(what.into_iter().map(|p| p.text).collect())
+            }
+            JobError::Unread { problem, .. } => Stop::CannotDraw(vec![problem.text]),
             other => Stop::Failed(other.to_string()),
         }
     }
@@ -107,42 +111,48 @@ fn media(folder: &Path) -> Result<MediaPaths, Stop> {
     Ok(out)
 }
 
+/// The project in `folder` as an export of its frames, with `renderer` made
+/// ready to draw it.
+pub fn job(folder: &Path, renderer: &mut Renderer) -> Result<ExportJob, Stop> {
+    let project =
+        read(folder, "project.json")?.ok_or_else(|| Stop::Folder("no project.json".into()))?;
+    let project = std::str::from_utf8(&project)
+        .map_err(|e| e.to_string())
+        .and_then(|text| pm_model::json::parse(text).map_err(|e| e.to_string()))
+        .map_err(|e| Stop::Folder(format!("project.json: {e}")))?;
+    let composition = pm_model::canonical::open_comp_id(&project)
+        .ok_or_else(|| Stop::Folder("project.json: no open composition".into()))?
+        .to_owned();
+    let document = Arc::new(Document::new(Some(project), 1));
+    let contributed = match read(folder, "definitions.json")? {
+        Some(bytes) => {
+            let set: DefinitionSetSnapshot = serde_json::from_slice(&bytes)
+                .map_err(|e| Stop::Folder(format!("definitions.json: {e}")))?;
+            set.definitions
+        }
+        None => vec![],
+    };
+    // A refused definition stops the project only when a layer uses it;
+    // the plan's check names that layer.
+    renderer
+        .set_document_effects(&document, &contributed)
+        .map_err(Stop::Failed)?;
+    Ok(ExportJob {
+        settings: settings(&document, &composition)?,
+        document,
+        composition,
+        media: Arc::new(media(folder)?),
+        destination: "frames".into(),
+        overwrite: Overwrite::Fail,
+        mode: None,
+        seed: 1,
+    })
+}
+
 impl Frames {
     /// The project in `folder`, checked against what `renderer` can draw.
     pub fn open(folder: &Path, mut renderer: Renderer) -> Result<Frames, Stop> {
-        let project =
-            read(folder, "project.json")?.ok_or_else(|| Stop::Folder("no project.json".into()))?;
-        let project = std::str::from_utf8(&project)
-            .map_err(|e| e.to_string())
-            .and_then(|text| pm_model::json::parse(text).map_err(|e| e.to_string()))
-            .map_err(|e| Stop::Folder(format!("project.json: {e}")))?;
-        let composition = pm_model::canonical::open_comp_id(&project)
-            .ok_or_else(|| Stop::Folder("project.json: no open composition".into()))?
-            .to_owned();
-        let document = Arc::new(Document::new(Some(project), 1));
-        let contributed = match read(folder, "definitions.json")? {
-            Some(bytes) => {
-                let set: DefinitionSetSnapshot = serde_json::from_slice(&bytes)
-                    .map_err(|e| Stop::Folder(format!("definitions.json: {e}")))?;
-                set.definitions
-            }
-            None => vec![],
-        };
-        // A refused definition stops the project only when a layer uses it;
-        // the plan's check names that layer.
-        renderer
-            .set_document_effects(&document, &contributed)
-            .map_err(Stop::Failed)?;
-        let job = ExportJob {
-            settings: settings(&document, &composition)?,
-            document,
-            composition,
-            media: Arc::new(media(folder)?),
-            destination: "frames".into(),
-            overwrite: Overwrite::Fail,
-            mode: None,
-            seed: 1,
-        };
+        let job = job(folder, &mut renderer)?;
         let plan = plan_export_for(&job, &renderer)?;
         if !plan.offline.is_empty() {
             let clips = plan.offline.iter();

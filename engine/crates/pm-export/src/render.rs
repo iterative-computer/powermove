@@ -56,8 +56,8 @@ pub const BAND_ROWS: u32 = 16;
 pub enum JobError {
     /// The engine cannot render this faithfully yet; the host routes the job
     /// to the legacy engine (section 26, Phase 2 capability routing).
-    #[error("the new engine cannot render this yet: {}", .0.join("; "))]
-    Unsupported(Vec<String>),
+    #[error("the new engine cannot render this yet: {}", texts(.0))]
+    Unsupported(Vec<Problem>),
     #[error("cancelled")]
     Cancelled,
     #[error("invalid job: {0}")]
@@ -66,12 +66,59 @@ pub enum JobError {
     Render(String),
     #[error("audio failed: {0}")]
     Audio(String),
-    /// A source frame could not be read: the person's sentence, naming the
-    /// export frame, the clip, the file, where in it and why.
-    #[error("{0}")]
-    Unread(String),
+    /// Frame `frame` needs a source frame that could not be read: the
+    /// person's sentence, naming the export frame, the clip, the file, where
+    /// in it and why.
+    #[error("{problem}")]
+    Unread {
+        problem: Problem,
+        frame: u64,
+        cause: pm_render::ReadCause,
+    },
     #[error(transparent)]
     Export(Error),
+}
+
+/// Something a job stops at: in words, and where in the project, by id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Problem {
+    pub text: String,
+    pub composition: Option<String>,
+    pub layer: Option<String>,
+    pub asset: Option<String>,
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl From<&pm_render::Unsupported> for Problem {
+    fn from(what: &pm_render::Unsupported) -> Self {
+        Self {
+            text: what.to_string(),
+            composition: what.composition.clone(),
+            layer: what.layer.clone(),
+            asset: None,
+        }
+    }
+}
+
+impl Problem {
+    fn on_layer(failure: &pm_render::LayerFailure, text: String) -> Self {
+        Self {
+            text,
+            composition: Some(failure.composition.clone()),
+            layer: Some(failure.layer.clone()),
+            asset: None,
+        }
+    }
+}
+
+fn texts(problems: &[Problem]) -> String {
+    let texts: Vec<_> = problems.iter().map(|p| p.text.as_str()).collect();
+    texts.join("; ")
 }
 
 impl From<Error> for JobError {
@@ -87,7 +134,7 @@ impl From<RenderError> for JobError {
     fn from(e: RenderError) -> Self {
         match e {
             RenderError::Unsupported(list) => {
-                JobError::Unsupported(list.iter().map(ToString::to_string).collect())
+                JobError::Unsupported(list.iter().map(Problem::from).collect())
             }
             other => JobError::Render(other.to_string()),
         }
@@ -1345,9 +1392,9 @@ fn plan_export_checked(
         })
         .flatten();
     set_hdr_metadata(&mut tags, hdr_metadata(&project));
-    let mut problems: Vec<String> = check(doc, &job.composition, &job.media)
+    let mut problems: Vec<Problem> = check(doc, &job.composition, &job.media)
         .iter()
-        .map(ToString::to_string)
+        .map(Problem::from)
         .collect();
     let rate = rate_of(s)?;
     let mut timeline = Timeline::new(s.range.start, s.range.end, rate)?;
@@ -1373,7 +1420,11 @@ fn plan_export_checked(
                 .iter()
                 .any(|clip| clip.asset.as_str() == asset.as_str())
             {
-                problems.push(format!("audio of {name} ({asset}): {why}"));
+                problems.push(Problem {
+                    text: format!("audio of {name} ({asset}): {why}"),
+                    asset: Some(asset.clone()),
+                    ..Problem::default()
+                });
             }
         }
         if graph.voices.is_empty() {
@@ -1585,19 +1636,22 @@ fn check_frame_failures(
         .iter()
         .find_map(|l| pm_render::UnreadFrame::parse(&l.message).map(|d| (l, d)))
     {
-        return Err(JobError::Unread(unread_sentence(
-            document,
-            failure,
-            &unread,
-            timeline.rate,
-            timeline.tick(n).get(),
-        )));
+        let tick = timeline.tick(n).get();
+        let sentence = unread_sentence(document, failure, &unread, timeline.rate, tick);
+        return Err(JobError::Unread {
+            problem: Problem::on_layer(failure, sentence),
+            frame: n,
+            cause: unread.cause,
+        });
     }
     if !failures.is_empty() {
         return Err(JobError::Unsupported(
             failures
                 .iter()
-                .map(|l| format!("layer {} in {}: {}", l.layer, l.composition, l.message))
+                .map(|l| {
+                    let text = format!("layer {} in {}: {}", l.layer, l.composition, l.message);
+                    Problem::on_layer(l, text)
+                })
                 .collect(),
         ));
     }
@@ -1681,7 +1735,13 @@ fn planned_chroma(
     if unanswered.is_empty() {
         Ok(chroma)
     } else {
-        Err(JobError::Unsupported(unanswered))
+        let problem = |text| Problem {
+            text,
+            ..Problem::default()
+        };
+        Err(JobError::Unsupported(
+            unanswered.into_iter().map(problem).collect(),
+        ))
     }
 }
 
