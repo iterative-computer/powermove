@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     io::Read,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -367,7 +367,9 @@ pub(crate) fn bring(from: &Path, to: &Path) -> std::io::Result<bool> {
 }
 /// Clones `from` to `to` so both share their bytes. False where the disk
 /// can't.
+#[cfg(target_os = "macos")]
 fn clone(from: &Path, to: &Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
     let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
     let (from, to) = (c(from)?, c(to)?);
     // SAFETY: two NUL-terminated paths that outlive the call.
@@ -377,6 +379,25 @@ fn clone(from: &Path, to: &Path) -> std::io::Result<bool> {
     let error = std::io::Error::last_os_error();
     match error.raw_os_error() {
         Some(libc::EXDEV | libc::ENOTSUP) => Ok(false),
+        _ => Err(error),
+    }
+}
+/// Clones `from` to `to` so both share their bytes. False where the disk
+/// can't (ext4), with nothing left at `to`.
+#[cfg(not(target_os = "macos"))]
+fn clone(from: &Path, to: &Path) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let source = fs::File::open(from)?;
+    let copy = fs::File::create_new(to)?;
+    // SAFETY: two open files that outlive the call.
+    if unsafe { libc::ioctl(copy.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0 {
+        fs::set_permissions(to, source.metadata()?.permissions())?;
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    fs::remove_file(to)?;
+    match error.raw_os_error() {
+        Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL) => Ok(false),
         _ => Err(error),
     }
 }

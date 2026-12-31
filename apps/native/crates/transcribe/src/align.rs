@@ -37,6 +37,7 @@ const MAX_LETTER_GAP: f64 = 0.3;
 /// A word this long after the one before starts at the sound's rise.
 const SNAP_PAUSE: f64 = 0.12;
 
+#[cfg(target_os = "macos")]
 #[allow(non_snake_case)]
 mod blas {
     #[link(name = "Accelerate", kind = "framework")]
@@ -57,6 +58,36 @@ mod blas {
             c: *mut f32,
             ldc: i32,
         );
+    }
+}
+/// Accelerate's call for the ways it is asked here: rows first, `a` as it is,
+/// `b` as it is (111) or turned (112).
+#[cfg(not(target_os = "macos"))]
+mod blas {
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn cblas_sgemm(
+        _order: i32,
+        _ta: i32,
+        tb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    ) {
+        let (down, across) = if tb == 112 { (1, ldb) } else { (ldb, 1) };
+        unsafe {
+            matrixmultiply::sgemm(
+                m as usize, k as usize, n as usize, alpha, a, lda as isize, 1, b, down as isize,
+                across as isize, beta, c, ldc as isize, 1,
+            );
+        }
     }
 }
 /// `c[m×n] = a[m×k] · bᵀ` with `b` stored `[n×k]` (a PyTorch weight), row-major.
@@ -1033,6 +1064,30 @@ fn fit(probs: &[f32], db: &[f32], first: usize, words: &mut [Word]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn both_ways_of_multiplying_give_the_plain_sum() {
+        let (m, n, k) = (3, 4, 5);
+        let a: Vec<f32> = (0..m * k).map(|i| i as f32 - 6.).collect();
+        let b: Vec<f32> = (0..k * n).map(|i| (i * i % 7) as f32 - 2.).collect();
+        let turned: Vec<f32> = (0..n * k).map(|i| b[i % k * n + i / k]).collect();
+        let sum = |i: usize| (0..k).map(|p| a[i / n * k + p] * b[p * n + i % n]).sum();
+        let plain: Vec<f32> = (0..m * n).map(sum).collect();
+        let mut c = vec![9.; m * n];
+        matmul(&a, &b, m, n, k, &mut c);
+        assert_eq!(c, plain);
+        c.fill(9.);
+        matmul_t(&a, &turned, m, n, k, &mut c);
+        assert_eq!(c, plain);
+        // Added to what is there, rows of a wider table, a square weight.
+        let (a, b) = (&a[..14], &b[..16]);
+        let sum = |i: usize| 1. + (0..4).map(|p| a[i / 4 * 5 + p] * b[i % 4 * 4 + p]).sum::<f32>();
+        let mut c = vec![1.; 14];
+        add_matmul_t(a, b, 3, 4, 5, &mut c);
+        for i in 0..12 {
+            assert_eq!(c[i / 4 * 5 + i % 4], sum(i));
+        }
+        assert_eq!((c[4], c[9]), (1., 1.));
+    }
     fn word(text: &str, start: f64, end: f64) -> Word {
         Word { text: text.into(), start, end, confidence: None }
     }
