@@ -17,10 +17,12 @@ impl ReportWindow {
     fn motion(&mut self) -> &mut Motion<u64> {
         &mut self.motion
     }
-    fn action(&self, id: &str) {
+    fn action(&self, id: &str, cx: &mut Context<Self>) {
         match id {
             "show_library" => crate::platform::reveal(&self.profile),
-            "copy_report" => copy_text(&report_text(&self.report)),
+            "copy_report" => {
+                cx.write_to_clipboard(ClipboardItem::new_string(report_text(&self.report)))
+            },
             "about_native_files" => {
                 let view = about_native_files();
                 crate::alert::note(&view.title, &view.line);
@@ -42,13 +44,6 @@ pub fn report_text(report: &Report) -> String {
         }
     }
     text
-}
-fn copy_text(text: &str) {
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-    use objc2_foundation::NSString;
-    let board = NSPasteboard::generalPasteboard();
-    board.clearContents();
-    board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
 }
 impl Render for ReportWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -108,7 +103,7 @@ impl Render for ReportWindow {
                 let id = button.id;
                 kit.button(id, button.label, Button::Neutral, None, None)
                     .debug_selector(move || format!("report-{id}"))
-                    .on_click(cx.listener(move |v, _, _, _| v.action(id)))
+                    .on_click(cx.listener(move |v, _, _, cx| v.action(id, cx)))
                     .into_any_element()
             })
             .collect();

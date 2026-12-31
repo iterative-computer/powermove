@@ -1,18 +1,24 @@
 //! System menus for native surface controls. Tracking runs on a deferred main
 //! turn; its result is enqueued back to the worker, never a synchronous JS call.
 use gpui::{App, Window};
+#[cfg(target_os = "macos")]
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
     runtime::AnyObject, sel,
 };
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{NSMenu, NSMenuItem};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use serde_json::Value;
+#[cfg(target_os = "macos")]
 use std::cell::Cell;
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 struct MenuState {
     selected: Cell<Option<usize>>,
 }
+#[cfg(target_os = "macos")]
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind=MainThreadOnly]
@@ -64,6 +70,7 @@ pub fn menu(
 ) {
     menu_at(window, options, Place::Pointer, cx, choose);
 }
+#[cfg(target_os = "macos")]
 /// A system menu (NSMenu, Liquid Glass on macOS 26) at `place`; `choose`
 /// gets the chosen item's preorder index, or None when it closed.
 pub fn menu_at(
@@ -158,6 +165,22 @@ pub fn menu_at(
     .detach();
 }
 
+/// A menu at `place`; `choose` gets the chosen item's preorder index, or None
+/// when it closed.
+#[cfg(not(target_os = "macos"))]
+pub fn menu_at(
+    window: &mut Window,
+    options: &[Value],
+    place: Place,
+    cx: &mut App,
+    choose: impl FnOnce(Option<usize>, &mut App) + 'static,
+) {
+    #[cfg(test)]
+    SHOWN.with(|shown| *shown.borrow_mut() = options.to_vec());
+    let _ = (window, options, place);
+    cx.defer(move |cx| choose(None, cx));
+}
+
 /// A pull-down's left edge: under its control's left edge, or, when that
 /// would run past the window's right edge, its right edge under the
 /// control's right edge (as the system's pull-downs at a window's edge),
@@ -195,6 +218,7 @@ fn children(option: &Value) -> &[Value] {
         .map(Vec::as_slice)
         .unwrap_or_default()
 }
+#[cfg(target_os = "macos")]
 fn append_menu(
     menu: &NSMenu,
     options: &[Value],
@@ -320,6 +344,7 @@ pub fn effect_options(state: &pm_kernel::state::StateSnapshot) -> Vec<Value> {
     result
 }
 
+#[cfg(target_os = "macos")]
 pub fn announce(window: &pm_shell::OsWindowRef, message: &str) {
     use objc2_app_kit::{
         NSAccessibilityAnnouncementKey, NSAccessibilityAnnouncementRequestedNotification,
@@ -342,6 +367,9 @@ pub fn announce(window: &pm_shell::OsWindowRef, message: &str) {
         );
     }
 }
+
+#[cfg(not(target_os = "macos"))]
+pub fn announce(_: &pm_shell::OsWindowRef, _: &str) {}
 
 #[cfg(test)]
 mod menu_tests {

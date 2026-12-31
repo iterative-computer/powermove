@@ -18,7 +18,7 @@ use std::{
 /// handed over in the drop until the import has them.
 pub(crate) struct Media {
     pub paths: Vec<PathBuf>,
-    pub received: Option<gpui_macos::ReceivedDrop>,
+    pub received: Option<crate::gpui_system::ReceivedDrop>,
 }
 
 thread_local! {
@@ -220,7 +220,7 @@ impl Controller {
         self.message = reading.clone();
         library.update(cx, |v, cx| v.say(Some(reading), cx));
         cx.notify();
-        let received = gpui_macos::ReceivedDrop::for_paths(&paths);
+        let received = crate::gpui_system::ReceivedDrop::for_paths(&paths);
         let end_to_end = self.lays_imports_end_to_end(cx);
         let worker = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {

@@ -6203,6 +6203,22 @@ impl Window {
         self.paint_surface(bounds, crate::SurfaceSource::NativeTexture(texture));
     }
 
+    /// Paint an engine texture: an `Arc<wgpu::Texture>` on this window's own
+    /// device ([`Self::gpu_context`]), premultiplied, top-down and
+    /// display-encoded sRGB. It is sampled where it is, after everything
+    /// submitted to the device's queue before this frame. The scene holds the
+    /// `Arc` as long as it can draw the texture, replays included: draw into
+    /// it again only once nobody else does (P-TEXTURE).
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn paint_texture(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        texture: Arc<dyn std::any::Any + Send + Sync>,
+        size: Size<DevicePixels>,
+    ) {
+        self.paint_surface(bounds, crate::SurfaceSource::Texture { texture, size });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         for frame_index in 0..data.frame_count() {

@@ -5124,9 +5124,10 @@ fn font_facts(
 ) -> pm_panel_inspector::content::FontFacts {
     let installed = (!family.is_empty())
         .then(|| {
-            carried
-                .and_then(|(fonts, document)| fonts.0.axes(document, family))
-                .or_else(|| pm_text::registry::installed_family_axes(family))
+            let axes = carried.and_then(|(fonts, document)| fonts.0.axes(document, family));
+            #[cfg(target_os = "macos")]
+            let axes = axes.or_else(|| pm_text::registry::installed_family_axes(family));
+            axes
         })
         .flatten();
     pm_panel_inspector::content::FontFacts {

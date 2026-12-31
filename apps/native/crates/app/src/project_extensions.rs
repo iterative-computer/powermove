@@ -302,7 +302,7 @@ pub fn sheet(
     parent: gpui::AnyWindowHandle,
     cx: &mut AsyncApp,
 ) -> Option<async_channel::Receiver<Choice>> {
-    if gpui_macos::child_window::would_hold() {
+    if crate::gpui_system::child_window::would_hold() {
         return None;
     }
     let (tx, rx) = async_channel::bounded(1);
