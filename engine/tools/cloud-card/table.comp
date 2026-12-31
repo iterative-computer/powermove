@@ -1,0 +1,21 @@
+#version 460
+// What this card answers for sin, for a dot product and for the noise formula.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Which { uint which; };
+layout(std430, binding = 0) readonly buffer In { float x[]; };
+layout(std430, binding = 1) writeonly buffer Out { float y[]; };
+
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    vec2 p = vec2(float(int(i % 1024u) - 512), float(int(i / 1024u) - 512));
+    if (which == 0u) y[i] = sin(x[i]);
+    else if (which == 1u) y[i] = dot(p, vec2(127.1, 311.7));
+    else if (which == 2u) y[i] = hash(p);
+    // Apple's cards round dot's second product and its sum together. Asked for that way here, does the noise come out as theirs?
+    else {
+        precise float d = fma(p.y, 311.7, p.x * 127.1);  // without precise, a card may round it twice after all
+        y[i] = fract(sin(d) * 43758.5453);
+    }
+}
