@@ -83,8 +83,9 @@ def set_up():
         code, _, why = run(*install, "install", "-y", "--no-install-recommends", "--no-upgrade", *missing, *(["libc6-dev"] if "gcc" in missing else []), limit=180)
         if code:
             said["notes"].append(f"packages: {why[-200:]}")
-    while not os.path.exists(f"{KIT}/machine.here"):
-        if left() < 60 or os.path.exists(f"{KIT}/projects/last"):
+    here = lambda what: os.path.exists(f"{KIT}/{what}")
+    while not here("machine.here"):
+        if left() < 60 or here("projects/last"):
             raise RuntimeError("our programs never came")
         time.sleep(0.5)
     shutil.rmtree(HERE, ignore_errors=True)
@@ -92,13 +93,15 @@ def set_up():
     if options.scratch:
         # pm-machine keeps a large job in /var/tmp, which may be on a small disk.
         os.makedirs(options.scratch, exist_ok=True)
-        here, there = shutil.disk_usage("/var/tmp").total, shutil.disk_usage(options.scratch).total
-        if there > here and run("mount", "--bind", options.scratch, "/var/tmp")[0] == 0:
-            said["notes"].append(f"/var/tmp has {here / 2**30:.0f} GiB; the scratch disk was put on one of {there / 2**30:.0f} GiB")
+        small, large = shutil.disk_usage("/var/tmp").total, shutil.disk_usage(options.scratch).total
+        if large > small and run("mount", "--bind", options.scratch, "/var/tmp")[0] == 0:
+            said["notes"].append(f"/var/tmp has {small / 2**30:.0f} GiB; the scratch disk was put on one of {large / 2**30:.0f} GiB")
     # Some of the card's device files are only there after something used it, and no box can make them.
     cards = lambda: sorted(d for d in glob.glob("/dev/nvidia*") if not os.path.isdir(d))
-    before = cards()
-    warm = without_walls(f"{KIT}/projects/tiny", f"{WORK}/open/warm.mp4", limit=90) if os.path.exists(f"{KIT}/projects/tiny.here") else {}
+    before, wait = cards(), min(time.time() + 120, END - 120)
+    while not here("projects/tiny.here") and not here("projects/last") and time.time() < wait:
+        time.sleep(0.5)
+    warm = without_walls(f"{KIT}/projects/tiny", f"{WORK}/open/warm.mp4", limit=90) if here("projects/tiny.here") else {}
     code, _, why = run("bash", f"{KIT}/machine.sh", "card", HERE, limit=120)
     if options.encoder and os.path.isdir(options.encoder) and not glob.glob(f"{HERE}/card/lib/libnvidia-encode.so*"):
         os.makedirs(f"{HERE}/card/lib", exist_ok=True)
@@ -109,6 +112,8 @@ def set_up():
     if dumps.startswith("@"):
         code_, _, why_ = run("sh", "-c", "echo core >/proc/sys/kernel/core_pattern")
         said["notes"].append("this machine hands dumps to a program through a socket: pm-machine doesn't start there" + (f", and it could not be changed: {why_[-100:]}" if code_ else ". It was changed for this rehearsal; a machine of ours needs it changed too"))
+    if not warm.get("finished"):
+        said["notes"].append("nothing was drawn before the card's device files were listed: some may be missing from the list")
     said["card"] = {"code": code, "why": why[-300:], "before": before, "after": cards(), "warm": {k: warm.get(k) for k in ("finished", "said")}, "devices": text(f"{HERE}/card/devices").split(),
                     "libraries": len(os.listdir(f"{HERE}/card/lib")) if os.path.isdir(f"{HERE}/card/lib") else 0}
     said["machine"] = {"cores": os.cpu_count(), "memory": int(re.search(r"MemTotal:\s+(\d+)", text("/proc/meminfo"))[1]) * 1024, "kernel": os.uname().release,
@@ -367,17 +372,18 @@ def without_walls(folder, video, prefix=(), box=None, limit=300, only_pictures=N
     traced = [*prefix, *(x for k, v in {**env, "POWERMOVE_OPENERS": str(OPENERS)}.items() for x in ("-E", f"{k}={v}"))] if prefix else []
     outside = dict(os.environ) if traced else env
     opener = subprocess.Popen([*[t.replace("/draw", "/open") for t in traced], f"{engine}/bin/pm-open", folder, str(OPENERS)], preexec_fn=handles(1), close_fds=False, env=outside, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, process_group=0)
     began = time.time()
     drawer = subprocess.Popen(box or [*traced, *draw], preexec_fn=handles(0), close_fds=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              env={**(dict(os.environ) if box else outside), "POWERMOVE_OPENERS": str(OPENERS)}, text=True)
+                              env={**(dict(os.environ) if box else outside), "POWERMOVE_OPENERS": str(OPENERS)}, text=True, process_group=0)
     for pair in links:
         pair[0].close()
         pair[1].close()
     lines, words = [], []
     hear = threading.Thread(target=lambda: words.extend(drawer.stderr.read(4000).splitlines()), daemon=True)
     hear.start()
-    alarm = threading.Timer(max(min(limit, left() - 10), 1), drawer.kill)
+    # All of its group: strace and box.py have the drawer below them.
+    alarm = threading.Timer(max(min(limit, left() - 10), 1), lambda: os.killpg(drawer.pid, signal.SIGKILL))
     alarm.start()
     for line in drawer.stdout:
         lines.append((time.time() - began, *line.split()))
@@ -386,7 +392,7 @@ def without_walls(folder, video, prefix=(), box=None, limit=300, only_pictures=N
     try:
         opener.wait(5)  # it ends when nobody asks any more
     except subprocess.TimeoutExpired:
-        opener.kill()
+        os.killpg(opener.pid, signal.SIGKILL)
         opener.wait()
     at = lambda word, last=False: next((l[0] for l in (reversed(lines) if last else lines) if l[1] == word), None)
     # Only numbers and codes of what it says, and the box's own complaint.
