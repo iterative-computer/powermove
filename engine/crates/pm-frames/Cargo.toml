@@ -11,6 +11,8 @@ publish.workspace = true
 pm-eval = { path = "../pm-eval" }
 pm-export = { path = "../pm-export" }
 pm-gpu = { path = "../pm-gpu" }
+# For the build script: where FFmpeg is.
+pm-media = { path = "../pm-media" }
 pm-model = { path = "../pm-model" }
 pm-protocol = { path = "../pm-protocol" }
 pm-render = { path = "../pm-render" }
