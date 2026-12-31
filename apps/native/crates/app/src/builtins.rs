@@ -2796,6 +2796,9 @@ impl Controller {
                 cx,
             );
         }
+        if let Some(form) = &self.builtins.settings_form {
+            form.refresh_panel_previews(self, cx);
+        }
     }
 
     fn native_timeline_body(
@@ -6285,13 +6288,13 @@ impl Controller {
         shell: &Entity<pm_shell::view::Editor>,
         cx: &mut Context<Self>,
     ) {
-        let (tokens, controls, timeline_chrome, interface_mods, hidden_panel_headers) =
+        let (tokens, controls, interface_mods, timeline_chrome, hidden_panel_headers) =
             shell.read_with(cx, |editor, _| {
                 (
                     editor.tokens.clone(),
                     editor.controls.clone(),
-                    editor.chrome.timeline.clone(),
                     editor.interface_mods_fact(),
+                    editor.displayed_timeline(),
                     editor.hidden_panel_headers(),
                 )
             });

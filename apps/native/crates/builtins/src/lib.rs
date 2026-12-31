@@ -4142,6 +4142,9 @@ impl EngineProxy for Broker {
                     if !tokens.insert(token.clone()) {
                         return Err(Error::Invalid("duplicate definition registration"));
                     }
+                    // Like the compatibility host, identify the registering extension
+                    // for Settings. Never take the owner from the submitted definition.
+                    definition["owner"] = json!(panel);
                     definition["nativeSnapshot"] = item["snapshot"].clone();
                     let definition = data::model(&definition).map_err(Error::Host)?;
                     if let Some(old) = previous.iter().find(|old| old.token == token) {

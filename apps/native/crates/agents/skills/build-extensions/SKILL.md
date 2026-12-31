@@ -30,6 +30,7 @@ Colours are premultiplied, so keep the alpha. light is the colour to lay over (0
 ## Panels
 - Unless the person asked for another style, it looks as if it shipped with the app: design tokens, light and dark, no second card or title bar, own palette, gradients, big headings or raised buttons.
 - About five main controls, the rest under More. Controls edit the real layers, with keyframes and Undo.
+- Make new panels adaptive by default with native controls and live theme tokens for colors, spacing and type. Keep user colors and artwork intact.
 - For one new panel, `pm.panels.begin` first, `pm.panels.build` as parts are ready, then its ready step with the panel's id, or cancel with the error.
 - Add rather than replace where that does it: slots, toolbar, panelHeader, menuBar, tools, menus, commands, themes.
 
@@ -38,6 +39,7 @@ Colours are premultiplied, so keep the alpha. light is the colour to lay over (0
 - Asked for a copy ("1:1"), that editor's look wins over Powermove's: its colours, type, icons, tabs, columns, menus and name in every panel, drawn by you, since a `<Panel>` looks like Powermove. Compare the capture with the real one part by part.
 - `pm.chrome.window.set({ panel: id })` makes it the window; the person's layout waits, and Settings > Mods & Extensions turns yours off (add no rollback of your own).
 - `<Viewer fit="contain" inset={24} />` is the live composition with its handles, one per window. Put panels beside or over it; never rebuild the picture.
+- Check `await pm.ui.read("workspace")` and `await pm.panels.listRegistered()` before taking over the window. Give open user panels a tab or dock with `<Panel id={panelId} />` using the existing registered id. Mount each at most once and preserve the original extension.
 - `<Panel id="timeline" />` is Powermove's own panel (timeline, inspector, assets, mixer, agent …) in a box of yours. Draw your own where the look asks for it; place the real one where it only has to work.
 - Give what finishes the job: play, scrub, undo, export, all through the same commands.
 - The top 52 points are for getting around: the app draws Home and the project's name at the left, Agent and Settings at the right. Between them go your pages and one main action, each running a real command. `navigation: false` only when you draw Home and the project menu yourself.

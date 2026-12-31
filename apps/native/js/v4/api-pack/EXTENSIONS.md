@@ -1,5 +1,8 @@
 # Extending Powermove
 
+Make new panels adaptive by default. Use native controls and live theme tokens for colors, spacing and typography. Preserve artwork and user-selected colors. When changing the interface, inspect the workspace and installed extensions first. Keep open user panels accessible and reuse their existing IDs. If a whole-window interface replaces the docks, provide access to those panels within the new interface.
+
+
 You can add a panel or replace a built-in panel by writing and publishing an
 extension. Powermove loads the extension while it runs.
 

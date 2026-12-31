@@ -18,6 +18,54 @@ const TITLE: &str = "Panel Library";
 /// deletes run without re-prompting with another confirmation dialog.
 const CONTINUOUS_DELETE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
+pub(crate) type WebCover = pm_compat_host::CaptureTicket<Vec<u8>>;
+
+pub(crate) fn web_cover(e: &Controller, id: &str) -> Option<WebCover> {
+    let page = e.extensions.page_of(id)?;
+    let host = e.host.borrow();
+    let bodies = host.native_panels.borrow();
+    let (_, body) = bodies.iter().find(|(key, _)| key == id)?;
+    let ticket = page
+        .borrow()
+        .capture_panel_png(
+            id,
+            pm_compat_host::Rect::new(
+                body.x as f64,
+                body.y as f64,
+                body.w as f64,
+                body.h as f64,
+            ),
+        )
+        .ok()?;
+    Some(ticket)
+}
+
+pub(crate) fn collect_web_covers(
+    web: Vec<(String, WebCover)>,
+    images: &mut std::collections::HashMap<String, Vec<u8>>,
+    cancel: &std::sync::atomic::AtomicBool,
+) {
+    for (id, ticket) in web {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !cancel.load(std::sync::atomic::Ordering::Relaxed)
+            && std::time::Instant::now() < deadline
+        {
+            if let Some(result) = ticket.try_take() {
+                if let Ok(png) = result {
+                    if let Some(png) =
+                        crate::panel_library_preview::fit_web(&id, png)
+                    {
+                        images.insert(id, png);
+                    }
+                }
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
 fn panel_action(open: bool, elapsed: Option<std::time::Duration>) -> &'static str {
     if open && elapsed.is_some_and(|t| t < std::time::Duration::from_millis(1500)) {
         "Added ✓"
@@ -285,25 +333,7 @@ impl PanelLibrary {
             .collect();
         let web: Vec<_> = panels
             .iter()
-            .filter_map(|card| {
-                let page = e.extensions.page_of(&card.id)?;
-                let host = e.host.borrow();
-                let bodies = host.native_panels.borrow();
-                let (_, body) = bodies.iter().find(|(id, _)| id == &card.id)?;
-                let ticket = page
-                    .borrow()
-                    .capture_panel_png(
-                        &card.id,
-                        pm_compat_host::Rect::new(
-                            body.x as f64,
-                            body.y as f64,
-                            body.w as f64,
-                            body.h as f64,
-                        ),
-                    )
-                    .ok()?;
-                Some((card.id.clone(), ticket))
-            })
+            .filter_map(|card| Some((card.id.clone(), web_cover(e, &card.id)?)))
             .collect();
         let visible_bodies: Vec<_> = self
             .shell
@@ -371,25 +401,7 @@ impl PanelLibrary {
                             }
                         }
                     }
-                    for (id, ticket) in web {
-                        let deadline =
-                            std::time::Instant::now() + std::time::Duration::from_secs(2);
-                        while !cancel.load(std::sync::atomic::Ordering::Relaxed)
-                            && std::time::Instant::now() < deadline
-                        {
-                            if let Some(result) = ticket.try_take() {
-                                if let Ok(png) = result {
-                                    if let Some(png) =
-                                        crate::panel_library_preview::fit_web(&id, png)
-                                    {
-                                        images.insert(id, png);
-                                    }
-                                }
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                    }
+                    collect_web_covers(web, &mut images, &cancel);
                     if let Some(png) = poster.and_then(|path| std::fs::read(path).ok()) {
                         images.insert("viewer".into(), png);
                     }

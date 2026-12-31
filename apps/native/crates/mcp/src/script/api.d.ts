@@ -1071,6 +1071,12 @@ declare namespace pm {
     namespace name {
       function set(name: string): Promise<{ name: string }>;
     }
+    /** Named changes to stock Powermove, managed separately from whole interfaces in Settings. */
+    namespace tweaks {
+      function list(): Promise<{ id: string; name: string; subtitle: string; enabled: boolean }[]>;
+      /** Create or update by component id. Activating it turns off other tweaks on that rail. */
+      function mount(name: string, target: "chrome.leftRail" | "chrome.rightRail" | "chrome.topBar" | "chrome.bottomBar", spec: UiComponentSpec): ReturnType<typeof list>;
+    }
     /** The interfaces this person has, as Settings > Mods & Extensions lists them. To put a saved one back on, this is the one call: `pm.chrome.interfaces.use("After Effects")`. Never rebuild it from files. */
     namespace interfaces {
       function list(): Promise<SavedInterface[]>;
