@@ -27,7 +27,8 @@ folder from a build).
 - a network, processes, mounts, names and groups of its own, all empty;
 - a root with only the folders it is shown, in memory and read-only, and a
   `/tmp` that counts as its memory;
-- the handles it is given and no others;
+- the handles it is given and no others; the links between the two boxes are
+  made in an empty network, since a socket answers for the one it was made in;
 - a user of its own, without any right, and no way to gain one;
 - limits on memory (no swap), processes, open files, the size of a file, the
   size of the disk and time;

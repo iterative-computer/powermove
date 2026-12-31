@@ -69,6 +69,30 @@ pub fn pair(kind: c_int) -> Result<(OwnedFd, OwnedFd)> {
     }
 }
 
+/// `count` pairs that belong to no network of this machine. A socket keeps the
+/// network it was made in and answers for it, whoever holds it. The thread
+/// that makes them is gone when this returns.
+pub fn pairs_apart(count: usize) -> Result<Vec<(OwnedFd, OwnedFd)>> {
+    let made = std::thread::spawn(move || {
+        unshare(libc::CLONE_NEWNET)?;
+        (0..count).map(|_| pair(libc::SOCK_STREAM)).collect()
+    });
+    made.join().unwrap_or_else(|_| Err(Error::other("no pairs")))
+}
+
+/// How many addresses the network that `socket` belongs to has.
+pub fn addresses(socket: RawFd) -> Result<usize> {
+    // SAFETY: valid when zero, and room for as many as it says there is.
+    unsafe {
+        let mut all: [libc::ifreq; 8] = std::mem::zeroed();
+        let mut ask: libc::ifconf = std::mem::zeroed();
+        ask.ifc_len = size_of_val(&all) as c_int;
+        ask.ifc_ifcu.ifcu_req = all.as_mut_ptr();
+        ok(libc::ioctl(socket, libc::SIOCGIFCONF as _, &mut ask))?;
+        Ok(ask.ifc_len as usize / size_of::<libc::ifreq>())
+    }
+}
+
 pub fn pipe() -> Result<(OwnedFd, OwnedFd)> {
     let mut ends = [0; 2];
     // SAFETY: as in `pair`.

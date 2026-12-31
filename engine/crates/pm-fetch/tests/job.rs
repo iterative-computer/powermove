@@ -16,11 +16,13 @@
 mod server;
 
 use std::fs;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use pm_box::sys::{addresses, pair, pairs_apart};
 use server::{Server, TICKET};
 
 /// A machine's folder, with the stranger in the renderer's places.
@@ -133,6 +135,16 @@ fn a_stranger_sees_nothing_of_ours() {
     }
     // Its environment, its handles, and one process.
     assert!(seen.contains("HOME=/tmp") && seen.contains("0 \"/dev/null\""), "{seen}");
+}
+
+/// A socket tells about the network it was made in, wherever it is.
+#[test]
+#[ignore = "root in a container"]
+fn a_link_knows_no_network() {
+    let known = |(a, b): &(_, _)| [a, b].map(|end: &OwnedFd| addresses(end.as_raw_fd()).unwrap());
+    assert!(known(&pair(libc::SOCK_STREAM).unwrap()).iter().all(|&n| n > 0));
+    let apart = pairs_apart(8).unwrap();
+    assert!(apart.len() == 8 && apart.iter().all(|pair| known(pair) == [0, 0]));
 }
 
 #[test]

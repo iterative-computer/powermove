@@ -4,7 +4,7 @@
 
 use std::io::Result;
 
-use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W};
+use libc::{BPF_ABS, BPF_ALU, BPF_AND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W};
 
 use crate::sys::{ok, prctl};
 
@@ -145,6 +145,20 @@ fn program(calls: Calls) -> Vec<libc::sock_filter> {
             answer(REFUSED),
         ]);
     }
+    if calls == Calls::Draw {
+        // A card's questions, but none of a socket's: those are about the
+        // network, whichever kind it is, and have a letter of their own.
+        all.extend([
+            step(IS, libc::SYS_ioctl as u32, 0, 5),
+            load(second),
+            step(BPF_ALU | BPF_AND | BPF_K, 0xff00, 0, 0),
+            step(IS, 0x8900, 1, 0),
+            step(IS, 0x8b00, 0, 1),
+            answer(REFUSED),
+            // Taken below, by its number.
+            load(0),
+        ]);
+    }
     let lists: &[&[i64]] = match calls {
         Calls::Open => &[ALL, OLD, OPEN],
         Calls::Draw => &[ALL, OLD, DRAW],
@@ -171,11 +185,12 @@ mod tests {
     use super::*;
 
     /// What the kernel would do.
-    fn run(program: &[libc::sock_filter], call: i64, processor: u32, first: u64) -> u32 {
+    fn run(program: &[libc::sock_filter], call: i64, processor: u32, [first, second]: [u64; 2]) -> u32 {
         let mut seen = [0u8; 64];
         seen[..4].copy_from_slice(&(call as u32).to_le_bytes());
         seen[4..8].copy_from_slice(&processor.to_le_bytes());
         seen[16..24].copy_from_slice(&first.to_le_bytes());
+        seen[24..32].copy_from_slice(&second.to_le_bytes());
         let (mut at, mut a) = (0, 0u32);
         loop {
             let s = program[at];
@@ -186,6 +201,7 @@ mod tests {
                     let k = s.k as usize;
                     a = u32::from_le_bytes(seen[k..k + 4].try_into().unwrap());
                 }
+                c if c == BPF_ALU | BPF_AND | BPF_K => a &= s.k,
                 IS => at += jump(a == s.k),
                 HAS => at += jump(a & s.k != 0),
                 c if c == BPF_RET | BPF_K => return s.k,
@@ -200,7 +216,7 @@ mod tests {
         let threads = (libc::CLONE_THREAD | libc::CLONE_VM) as u64;
         for calls in [Calls::Open, Calls::Draw] {
             let p = program(calls);
-            let ask = |call, first| run(&p, call, PROCESSOR, first);
+            let ask = |call, first| run(&p, call, PROCESSOR, [first, 0]);
             assert_eq!(ask(libc::SYS_read, 0), YES);
             assert_eq!(ask(libc::SYS_execve, 0), YES);
             assert_eq!(ask(libc::SYS_clone, threads), YES);
@@ -218,10 +234,10 @@ mod tests {
             }
             assert_eq!(ask(libc::SYS_prctl, libc::PR_SET_NAME as u64), YES);
             assert_eq!(ask(libc::SYS_prctl, libc::PR_SET_SECCOMP as u64), REFUSED);
-            assert_eq!(run(&p, libc::SYS_read, 0x4000_0003, 0), libc::SECCOMP_RET_KILL_PROCESS);
+            assert_eq!(run(&p, libc::SYS_read, 0x4000_0003, [0, 0]), libc::SECCOMP_RET_KILL_PROCESS);
         }
         let (open, draw) = (program(Calls::Open), program(Calls::Draw));
-        let ask = |p: &[_], call, first| run(p, call, PROCESSOR, first);
+        let ask = |p: &[_], call, first| run(p, call, PROCESSOR, [first, 0]);
         // The one that draws never starts a process, the one that opens never
         // speaks to a device.
         let split = libc::SIGCHLD as u64;
@@ -231,5 +247,14 @@ mod tests {
         assert_eq!(ask(&open, libc::SYS_socketpair, libc::AF_UNIX as u64), YES);
         assert_eq!(ask(&open, libc::SYS_socketpair, libc::AF_INET as u64), REFUSED);
         assert_eq!(ask(&draw, libc::SYS_socketpair, libc::AF_UNIX as u64), REFUSED);
+        // Nor does either ask a socket about its network.
+        let control = |p: &[_], what| run(p, libc::SYS_ioctl, PROCESSOR, [3, what]);
+        for what in [libc::SIOCGIFCONF as u64, libc::SIOCGIFHWADDR as u64, 0x89f0, 0x8b01, 0xffff_ffff_8008_8912] {
+            assert_eq!((control(&draw, what), control(&open, what)), (REFUSED, REFUSED), "{what:x}");
+        }
+        for card in [0xc020_462a, 0x3000_0001, 0x4b, 0xc010_6d00, 0xc010_6400] {
+            assert_eq!((control(&draw, card), control(&open, card)), (YES, REFUSED), "{card:x}");
+        }
+        assert_eq!(control(&open, libc::FIONBIO as u64), YES);
     }
 }
