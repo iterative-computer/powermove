@@ -19,6 +19,8 @@ const NEAR: f64 = 0.5;
 /// How long their hand takes to draw it again.
 const DRAWS: Duration = Duration::from_millis(450);
 const LINE: f32 = 4.;
+/// As high as the card gets: more than fits scrolls in it.
+const MOST: f32 = 340.;
 
 /// What a button of the card does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,9 +75,11 @@ pub struct ClientNotes {
     /// The editor's own comments, which belong to their own edit.
     own: Entity<CommentsSurface>,
     tokens: Tokens,
-    /// What was looked at last.
+    /// What was looked at last, and the newest video there was then: a newer
+    /// one is what is looked at next.
     review: Option<Uuid>,
     video: Option<Uuid>,
+    newest: Option<Uuid>,
     open: Option<Uuid>,
     /// All is seen to: what the client will be told.
     ending: bool,
@@ -99,11 +103,16 @@ pub(super) fn person(of: &Visitor) -> Person {
     let Visitor { name, face, colour, .. } = of;
     Person { name: name.clone(), avatar: Avatar::Face { face: face.clone(), colour: colour.clone() } }
 }
-/// `0:02.4`: where in the video a comment is.
+/// Where in the video a comment is, as the client's page has it: `0:02`.
 pub fn moment(seconds: f64) -> String {
-    let tenths = (seconds.max(0.) * 10.).round() as u64;
-    let (minutes, rest) = (tenths / 600, format!("{:02}.{}", tenths / 10 % 60, tenths % 10));
-    if minutes >= 60 { format!("{}:{:02}:{rest}", minutes / 60, minutes % 60) } else { format!("{minutes}:{rest}") }
+    let s = (seconds + 0.001).max(0.) as u64;
+    let (hours, minutes, seconds) = (s / 3600, s / 60 % 60, s % 60);
+    if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes}:{seconds:02}") }
+}
+
+/// The video that was sent last.
+fn newest(links: &[Review]) -> Option<Uuid> {
+    links.iter().flat_map(links::seen).max_by_key(|video| video.at.0).map(|video| video.id.clone())
 }
 
 impl ClientNotes {
@@ -116,7 +125,7 @@ impl ClientNotes {
         #[cfg(debug_assertions)]
         cx.observe_global::<stand_in::Stand>(|_, cx| cx.notify()).detach();
         Self {
-            editor, host, own, tokens, review: None, video: None, open: None, ending: false, card: None, does: vec![], others: vec![],
+            editor, host, own, tokens, review: None, video: None, newest: None, open: None, ending: false, card: None, does: vec![], others: vec![],
             bounds: Default::default(), place: Animated::new([0.; 2], Spring::SNAP, POINT_PRECISION), corner: 0, placed: None, held: false,
             clock: Clock::default(), draws: None, shown: None,
         }
@@ -129,18 +138,26 @@ impl ClientNotes {
     }
     /// `None` where the composition has no link with a video.
     pub fn now(&self, cx: &App) -> Option<Now> {
-        let editor = self.editor.upgrade()?;
-        let editor = editor.read(cx);
+        self.of(self.editor.upgrade()?.read(cx), cx)
+    }
+    /// Whether the open composition was sent to a client.
+    pub fn linked(&self, editor: &Controller, cx: &App) -> bool {
+        self.of(editor, cx).is_some()
+    }
+    fn of(&self, editor: &Controller, cx: &App) -> Option<Now> {
         let published = editor.published.as_deref()?;
         let flip = stand_in::flip(editor, cx);
         let looked_at = flip.as_ref().map(|flip| links::review(&flip.review, cx)).unwrap_or(None);
         let comp = looked_at.map(|review| review.comp).or_else(|| published.snapshot.open_comp().map(|comp| comp.to_string()))?;
         let mut links = links::of(&document_id(published)?, cx);
         links.retain(|review| review.comp == comp && !links::seen(review).is_empty());
-        let (review, video) = flip.as_ref().map(|flip| (&flip.review, &flip.video)).map_or((self.review.as_ref(), self.video.as_ref()), |(a, b)| (Some(a), Some(b)));
-        let review = links.iter().find(|one| Some(&one.id) == review).or(links.first())?.clone();
-        let videos = links::seen(&review);
-        let video = (*videos.iter().find(|one| Some(&one.id) == video).or(videos.first())?).clone();
+        let last = || self.review.as_ref().zip(self.video.as_ref()).filter(|_| self.newest == newest(&links));
+        let looked_at = flip.as_ref().map(|flip| (&flip.review, &flip.video)).or_else(last);
+        let all = || links.iter().flat_map(|review| links::seen(review).into_iter().map(move |video| (review, video)));
+        // One where a comment waits, before one where none does.
+        let waits = |(review, video): &(&Review, &ReviewVideo)| links::notes(&review.id, cx).iter().any(|note| note.video_id == video.id && note.state == NoteState::Open);
+        let (review, video) = all().find(|(review, video)| looked_at == Some((&review.id, &video.id))).or_else(|| all().find(waits)).or_else(|| all().next())?;
+        let (review, video) = (review.clone(), video.clone());
         let mut notes = links::notes(&review.id, cx);
         notes.retain(|note| note.video_id == video.id);
         notes.sort_by_key(|note| (note.frame, note.at.0));
@@ -191,6 +208,7 @@ impl ClientNotes {
         self.open = note.map(|note| note.id.clone());
         self.ending = note.is_none() && !now.notes.is_empty() && now.newest() && now.sends();
         (self.review, self.video) = (Some(now.review.id.clone()), Some(now.video.id.clone()));
+        self.newest = newest(&now.links);
         let frame = note.and_then(|note| note.frame);
         self.settle_down();
         self.draws = None;
@@ -240,8 +258,10 @@ impl ClientNotes {
             self.draws = None;
         }
         self.ending = false;
-        if now.flip.is_some() && let Some(frame) = note.frame {
-            let _ = self.editor.update(cx, |v, cx| stand_in::go(v, frame, cx));
+        // In the editor's own edit it is there, or near where it was.
+        if let Some(frame) = note.frame {
+            let at = flip::moment(&now.video, frame);
+            let _ = self.editor.update(cx, |v, cx| if now.flip.is_some() { stand_in::go(v, frame, cx) } else { stand_in::show(v, at, cx) });
         }
         cx.notify();
     }
@@ -253,10 +273,13 @@ impl ClientNotes {
         let next = at.map_or(if by < 0 { all - 1 } else { 0 }, |at| (at as isize + by).rem_euclid(all));
         self.open_note(&now.notes[next as usize].id.clone(), cx);
     }
-    /// Whether there was one to put away.
-    pub fn close(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Whether there is a card.
+    pub fn shows(&self) -> bool {
+        self.open.is_some() || self.ending
+    }
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        (self.open, self.ending) = (None, false);
         cx.notify();
-        self.open.take().is_some() | std::mem::take(&mut self.ending)
     }
     fn say(&self, now: &Now, note: &Uuid, state: NoteState, cx: &mut Context<Self>) {
         let editor = self.editor.clone();
@@ -327,7 +350,7 @@ impl ClientNotes {
         let note = &now.notes[at];
         let theirs = now.flip.is_some();
         let fix = stand_in::fix(&note.id, cx).filter(|_| now.sends());
-        let place = now.seconds(note).map_or("Whole video".to_owned(), moment);
+        let place = now.seconds(note).map_or("Whole Video".to_owned(), moment);
         let sees = now.flip.as_ref().is_some_and(|flip| matches!(flip.picture, flip::Picture::There | flip::Picture::Loading));
         let seen = if sees || note.frame.is_none() { None } else { links::still(&now.review.id, note, cx) };
         let film = &now.video.film;
@@ -385,7 +408,7 @@ impl ClientNotes {
         match act {
             Act::Back => self.step(-1, cx),
             Act::Next => self.step(1, cx),
-            Act::Close => drop(self.close(cx)),
+            Act::Close => self.close(cx),
             Act::Picture => self.look(None, cx),
             Act::Side(after) => {
                 if let Some(open) = self.open.clone() {
@@ -429,7 +452,10 @@ impl ClientNotes {
             Do::Dismiss => self.settle(NoteState::Dismissed, cx),
             Do::Done => self.settle(NoteState::Done, cx),
             Do::Reopen => self.say(&now, &open, NoteState::Open, cx),
-            Do::Fix => self.back(cx),
+            Do::Fix => {
+                self.back(cx);
+                self.open_note(&open, cx);
+            }
             Do::Agent => self.fix(0, cx),
             Do::Stop => stand_in::stop(&open, cx),
             Do::Refuse => drop(self.editor.update(cx, |v, cx| stand_in::refuse(v, &open, cx))),
@@ -477,14 +503,21 @@ impl ClientNotes {
         self.card.as_ref().map(|(card, _)| card.clone())
     }
     /// The corner of the picture where a card `size` large covers least of
-    /// `ink`; beside the picture, where there is room for it.
+    /// `ink`. Where the viewer is empty beside a tall picture, or under a wide
+    /// one, it goes out there as far as there is room.
     fn stands(&self, picture: [f32; 4], view: [f32; 2], size: [f32; 2], ink: Option<[f32; 4]>) -> (usize, [f32; 2]) {
         let gap = self.tokens.space.md;
         let [x, y, w, h] = picture;
         let least = |at: f32, room: f32, own: f32| at.min(room - own - gap).max(gap);
-        let right = if x + w + gap + size[0] + gap <= view[0] { x + w + gap } else { x + w - gap - size[0] };
-        let left = if x - gap - size[0] >= gap { x - gap - size[0] } else { x + gap };
-        let corners = [[right, y + gap], [left, y + gap], [right, y + h - gap - size[1]], [left, y + h - gap - size[1]]]
+        // Out by less than this it would only stand across the picture's edge.
+        let out = |empty: f32, own: f32| empty >= own * 0.4;
+        let after = |from: f32, long: f32, room: f32, own: f32| {
+            if out(room - from - long, own) { (from + long + gap).min(room - gap - own) } else { from + long - gap - own }
+        };
+        let right = after(x, w, view[0], size[0]);
+        let left = if out(x, size[0]) { (x - gap - size[0]).max(gap) } else { x + gap };
+        let under = after(y, h, view[1], size[1]);
+        let corners = [[right, y + gap], [left, y + gap], [right, under], [left, under]]
             .map(|[x, y]| [least(x, view[0], size[0]), least(y, view[1], size[1])]);
         let covers = |at: [f32; 2]| ink.map_or(0., |[l, t, r, b]| {
             let side = |from: f32, own: f32, l: f32, r: f32| ((from + own).min(r) - from.max(l)).max(0.);
@@ -620,8 +653,10 @@ impl Render for ClientNotes {
         let view = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
         let gap = t.space.md;
         let wide = (view[0] - 2. * gap).min(NoteCard::WIDE);
+        // It stays in the picture, and lets a good part of it be seen.
+        let high = if picture[3] >= 240. { picture[3].min(view[1]) - 2. * gap } else { view[1] - 2. * gap }.min(MOST);
         // Too small for one: the comments are on the timeline.
-        let card = if wide >= NoteCard::LEAST && view[1] >= 180. { self.the_card(&now, (wide, view[1] - 2. * gap), window, cx) } else { self.card = None; None };
+        let card = if wide >= NoteCard::LEAST && view[1] >= 180. { self.the_card(&now, (wide, high), window, cx) } else { self.card = None; None };
         let dt = self.clock.tick(Instant::now()).min(1. / 58.);
         root.children(layers).children(card.map(|card| {
             let (high, there) = { let card = card.read(cx); (card.high(), card.there()) };
@@ -658,18 +693,42 @@ impl Render for ClientNotes {
     }
 }
 
+/// The place in the viewer's header the switch is drawn at.
+pub const SWITCH: &str = "viewer.review";
+/// In a narrower viewer than this its words are the short ones.
+const NARROW: f32 = 500.;
+
 /// Mine | Review Link in the viewer's header, where there is a link.
 pub struct Switch {
     notes: Entity<ClientNotes>,
+    /// The header has a place for it.
+    linked: bool,
     control: Option<Entity<NoteSwitch>>,
     /// The videos the rows of its menu are.
     of: Vec<Option<(Uuid, Uuid)>>,
 }
 impl Switch {
     pub fn new(notes: Entity<ClientNotes>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&notes, |_, _, cx| cx.notify()).detach();
-        cx.observe_global::<links::Links>(|_, cx| cx.notify()).detach();
-        Self { notes, control: None, of: vec![] }
+        cx.observe(&notes, |s, _, cx| s.hear(cx)).detach();
+        cx.observe_global::<links::Links>(|s, cx| s.hear(cx)).detach();
+        Self { notes, linked: false, control: None, of: vec![] }
+    }
+    fn hear(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        let (this, editor) = (cx.entity().downgrade(), self.notes.read(cx).editor.clone());
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |s, cx| {
+                let linked = s.notes.read(cx).now(cx).is_some();
+                if std::mem::replace(&mut s.linked, linked) != linked {
+                    cx.defer(move |cx| drop(editor.update(cx, |v, cx| v.update_view_builtins(cx))));
+                }
+            });
+        });
+    }
+    /// The least it takes in the header: what stands left of it, to have the
+    /// switch itself in the middle, gives way.
+    pub fn least(&self, cx: &App) -> f32 {
+        self.control.as_ref().map_or(0., |control| control.read(cx).wide())
     }
     fn turned(&mut self, to: Turned, cx: &mut Context<Self>) {
         let of = match to {
@@ -695,7 +754,9 @@ impl Render for Switch {
         };
         // Whose it is, where there is more than one client.
         let several = now.links.len() > 1;
-        let name = if several { format!("{} V{}", now.review.client, now.video.number) } else { format!("V{}", now.video.number) };
+        let room = f32::from(notes.bounds.get().size.width);
+        let short = room < NARROW;
+        let name = if several && !short { format!("{} V{}", now.review.client, now.video.number) } else { format!("V{}", now.video.number) };
         let (mut rows, mut of) = (vec![], vec![]);
         for link in &now.links {
             if several {
@@ -717,10 +778,10 @@ impl Render for Switch {
         }
         let Some(control) = self.control.clone() else { return div() };
         control.update(cx, |control, cx| {
-            control.show(now.flip.is_some(), &name, rows, &t);
+            control.show(now.flip.is_some(), &name, rows, short, room * 0.3, &t);
             cx.notify();
         });
-        // The switch is what stands in the middle: the name is beside it.
-        div().w(px(control.read(cx).switch_wide())).child(control)
+        let beside = control.read(cx).name_wide();
+        div().flex().items_center().justify_end().child(div().w(px(beside)).flex_shrink(1.)).child(div().flex_none().child(control))
     }
 }

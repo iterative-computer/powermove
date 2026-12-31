@@ -5887,6 +5887,9 @@ impl Controller {
             self.sync_comment_layer(cx);
             return true;
         }
+        if let Some(what) = cmd.name.strip_prefix("review.") {
+            return self.client_command(what, cx);
+        }
         if cmd.name.starts_with("comment.") {
             self.builtins.comment_parent = Some(window.window_handle());
             let id = cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned);
@@ -6014,7 +6017,7 @@ impl Controller {
                 _ => {}
             }
         }
-        if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.cancel_gesture(cx) {
+        if matches!(cmd.name.as_str(), "deselect" | "cancel") && (self.cancel_gesture(cx) || self.close_client_note(cx)) {
             return true;
         }
         // Escape with no comment open puts the Comment tool down.

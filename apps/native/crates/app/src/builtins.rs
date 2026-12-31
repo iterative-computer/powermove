@@ -811,7 +811,9 @@ impl Controller {
                 .views
                 .borrow_mut()
                 .insert("viewer.comments".into(), clients.clone().into());
-            self.builtins.client_switch = Some(cx.new(|cx| crate::review::notes::Switch::new(clients.clone(), cx)));
+            let switch = cx.new(|cx| crate::review::notes::Switch::new(clients.clone(), cx));
+            self.builtins.natives.views.borrow_mut().insert(crate::review::notes::SWITCH.into(), switch.clone().into());
+            self.builtins.client_switch = Some(switch);
             self.builtins.client_notes = Some(clients);
             self.builtins.client_pins = None;
             comments.update(cx, |c, cx| c.refresh(cx));
@@ -1333,7 +1335,7 @@ impl Controller {
         let facts = json!({"time":self.time(),"playing":playing,"looping":self.playback.looping,
             "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,
             "studioRender": status.as_ref().and_then(|s| s.studio_render),
-            "studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
+            "studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"review":self.builtins.client_notes.as_ref().is_some_and(|notes| notes.read(cx).linked(self, cx)),"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
             "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"reduceInterfaceMotion":pm_shell::reduce_interface_motion(),"evenSidePanels":pm_shell::even_side_panels(),"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"workspaces":self.workspaces_fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"userMcp":crate::user_mcp::fact(cx),"interfaceMods":interface_mods,
             "tool": json!({ "tool": crate::session::canonical_tool_name(&self.tool), "toolShape": self.shape_variant }),
             "extensionHistory":self.builtins.extension_history.as_ref().map(|(id, versions, waiting)| json!({"id":id,"versions":versions,
@@ -1530,6 +1532,33 @@ impl Controller {
         for comments in [&self.builtins.comments, &self.builtins.interface_comments].into_iter().flatten() {
             comments.update(cx, |c, cx| c.refresh(cx));
         }
+    }
+    /// `review.turn`, `.next`, `.previous`, `.done` and `.dismiss`: a client's
+    /// comments from the keyboard. False when not one of them.
+    pub(crate) fn client_command(&mut self, what: &str, cx: &mut Context<Self>) -> bool {
+        use pm_cloud_client::wire::reviews::NoteState;
+        let Some(notes) = self.builtins.client_notes.clone() else { return false };
+        let does: fn(&mut crate::review::notes::ClientNotes, &mut Context<crate::review::notes::ClientNotes>) = match what {
+            "turn" => |notes, cx| notes.turn(cx),
+            "next" => |notes, cx| notes.step(1, cx),
+            "previous" => |notes, cx| notes.step(-1, cx),
+            "done" => |notes, cx| notes.settle(NoteState::Done, cx),
+            "dismiss" => |notes, cx| notes.settle(NoteState::Dismissed, cx),
+            _ => return false,
+        };
+        cx.defer(move |cx| notes.update(cx, does));
+        true
+    }
+    /// Escape puts the card away. In the editor's own edit it stands beside
+    /// the work, so there what is selected goes first.
+    pub(crate) fn close_client_note(&self, cx: &mut Context<Self>) -> bool {
+        let Some(notes) = self.builtins.client_notes.clone().filter(|notes| notes.read(cx).shows()) else { return false };
+        let selected = self.published.as_ref().is_some_and(|p| !p.selection.layers().is_empty());
+        if selected && !crate::review::looks_at_link(self, cx) {
+            return false;
+        }
+        cx.defer(move |cx| notes.update(cx, |notes, cx| notes.close(cx)));
+        true
     }
     /// `comment.open`, `.close`, `.resolve`, `.reopen` and `.delete`, each on
     /// a thread's id: the comments list's rows. False when not one of them.
@@ -3714,6 +3743,7 @@ impl Controller {
         if !view.read(cx).has_header() || tabbed && view.read(cx).header_is_title() {
             return None;
         }
+        let placed = view.read(cx).has_semantic(crate::review::notes::SWITCH);
         let header = self
             .builtins
             .headers
@@ -3726,7 +3756,8 @@ impl Controller {
         // is laid out only by the style it is given, so one there, asked for
         // the full width of a box sized by it, came out with none and the
         // panel's + and menu did not show. Drawn in place instead.
-        let switch = self.builtins.client_switch.clone().filter(|_| id == "viewer");
+        // A viewer made over by an extension may have no place for the switch.
+        let switch = self.builtins.client_switch.clone().filter(|_| id == "viewer" && !placed);
         let high = self.host.borrow().tokens.metrics.header;
         if tabbed {
             return Some(div().flex().flex_none().h_full().items_center().children(switch).child(header).into_any_element());

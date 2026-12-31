@@ -847,6 +847,8 @@ pub struct TimelineSurface {
     review_asked: bool,
     /// Where the bar was last drawn, in window points.
     change_bar_at: Drawn,
+    /// Where the card of the client's comment under the pointer is drawn.
+    note_at: Drawn,
     review_motion: pm_shell::motion::Motion<u64>,
     /// The change bar: the toolbar's glass pill, while a review waits.
     glass_bar: Option<(Entity<pm_shell::glass_bar::GlassBar>, Subscription, f32)>,
@@ -1065,6 +1067,7 @@ impl TimelineSurface {
             review_built: None,
             review_asked: false,
             change_bar_at: Default::default(),
+            note_at: Default::default(),
             review_motion: Default::default(),
             glass_bar: None,
             ghost_glass: None,
@@ -10073,8 +10076,12 @@ impl TimelineSurface {
                 .into_any_element(),
         )
     }
-    /// What the playhead leaves clear, with its corners' radius: the change bar.
+    /// What the playhead leaves clear, with its corners' radius: a client's
+    /// comment, or the change bar.
     pub(crate) fn covers(&self) -> Option<(Bounds<Pixels>, f32)> {
+        if let Some(at) = self.note_at.get() {
+            return Some((at, self.tokens.radius.lg));
+        }
         self.change_bar_at.get().map(|at| match &self.glass_bar {
             Some((_, _, height)) => {
                 (at.inset((at.size.height - px(*height)) / 2.), height / 2.)
@@ -10093,6 +10100,14 @@ impl TimelineSurface {
         canvas(move |bounds, _, cx| tell_drawn(&at, Some(bounds), &delegate, cx), |_, _, _, _| {})
             .absolute()
             .inset_0()
+    }
+    /// Laid into a client's comment that shows over the tracks; and that none
+    /// does any more.
+    pub(crate) fn note_drawn(&self) -> impl IntoElement + use<> {
+        self.drawn_at(&self.note_at)
+    }
+    pub(crate) fn no_note(&self, cx: &mut App) {
+        tell_drawn(&self.note_at, None, &self.delegate, cx);
     }
     /// Brings the marks and the bar in as a review comes, and out as it goes.
     fn arrive(&mut self, window: &mut Window, cx: &mut Context<Self>) {

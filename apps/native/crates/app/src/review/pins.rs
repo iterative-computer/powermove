@@ -80,6 +80,12 @@ fn face(avatar: &Avatar, side: f32, there: f32, ground: u32) -> Div {
         .children(painted(avatar, 64).map(|drawn| img(drawn).size(px(own)).rounded(px(own / 2.)).opacity(there)))
 }
 
+/// Tells the timeline, once this is drawn.
+fn timeline_of(timeline: &Entity<TimelineSurface>, tells: impl FnOnce(&mut TimelineSurface, &mut Context<TimelineSurface>) + 'static, cx: &mut App) {
+    let timeline = timeline.clone();
+    cx.defer(move |cx| timeline.update(cx, tells));
+}
+
 impl Pins {
     pub fn new(notes: Entity<ClientNotes>, timeline: Entity<TimelineSurface>, cx: &mut Context<Self>) -> Self {
         cx.observe(&notes, |_, _, cx| cx.notify()).detach();
@@ -143,7 +149,7 @@ impl Pins {
         let head = div().flex().items_center().gap(px(t.space.xs + 2.))
             .child(div().flex_1().min_w(px(0.)).text_role(t, Text::Body).font_weight(FontWeight::MEDIUM).text_color(rgb(t.colors.text)).truncate().child(note.by.name.clone()))
             .child(div().flex_none().text_role(t, Text::Caption).font_features(pm_shell::kit::tabular()).text_color(rgb(t.colors.muted))
-                .child(now.seconds(note).map_or("Whole video".into(), moment)));
+                .child(now.seconds(note).map_or("Whole Video".into(), moment)));
         let words = div().text_role(t, Text::Body).text_color(rgb(t.colors.text)).line_clamp(3).child(note.text.clone());
         let picture = picture.map(|file| div().relative().flex_none().w(px(pw)).h(px(ph)).rounded(px((outer - inset).max(t.radius.xs))).overflow_hidden()
             .child(img(file).size_full().rounded(px((outer - inset).max(t.radius.xs)))).child(paint(ink, 1., 2., 1.)));
@@ -151,6 +157,7 @@ impl Pins {
             .rounded(px(outer)).bg(rgb(t.colors.floating)).elevated(t, Elevation::Menu).opacity(there)
             .flex().when(ratio >= 1.2, |d| d.flex_col()).gap(px(inset))
             .children(picture)
+            .child(self.timeline.read(cx).note_drawn())
             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.)).px(px(t.space.xs)).pb(px(t.space.hair)).child(head).child(words))
             .into_any_element()
     }
@@ -169,8 +176,10 @@ impl Render for Pins {
         let Some(now) = notes.now(cx).filter(|now| now.flip.is_some()) else {
             (self.opened, self.over, self.frame) = (None, None, None);
             self.open.clear();
-            let ruler_of = self.timeline.clone();
-            cx.defer(move |cx| ruler_of.update(cx, |timeline, cx| timeline.stand_on(vec![], cx)));
+            timeline_of(&self.timeline, |timeline, cx| {
+                timeline.stand_on(vec![], cx);
+                timeline.no_note(cx);
+            }, cx);
             return root;
         };
         let still = t.accessibility.reduce_motion;
@@ -194,8 +203,7 @@ impl Render for Pins {
             let at = moments.iter().find(|(note, _)| note.id == all[0].id)?.1;
             Some((at, [f64::from(-FACE / 2. - CLEAR), f64::from(wide(all.len()) - FACE / 2. + CLEAR)]))
         }).collect();
-        let ruler_of = self.timeline.clone();
-        cx.defer(move |cx| ruler_of.update(cx, |timeline, cx| timeline.stand_on(on, cx)));
+        timeline_of(&self.timeline, |timeline, cx| timeline.stand_on(on, cx), cx);
         let mut moving = false;
         self.open.retain(|id, _| stacks.iter().any(|(all, _)| all[0].id == *id));
         for up in self.wakes.values_mut() {
@@ -282,15 +290,19 @@ impl Render for Pins {
             let shut = [first - FACE / 2. - 3., first - FACE / 2. + wide(all.len()) + 3.];
             let wide_open = [fan[0] - APART / 2. - 2., fan[all.len() - 1] + APART / 2. + 2.];
             let side = |n: usize| shut[n] + (wide_open[n] - shut[n]) * open;
-            let tray = div().id(("client-stack", n)).absolute().left(px(side(0))).w(px(side(1) - side(0))).top_0().h(px(ruler)).rounded_full()
+            let tray = div().id(("client-stack", n)).absolute().left(px(side(0))).w(px(side(1) - side(0))).top_0().h(px(ruler)).flex().items_center()
                 .occlude()
-                .when(open > 0.01, |d| d.bg(ink(t.colors.floating, open.clamp(0., 1.))).when(open > 0.6, |d| d.elevated(&t, Elevation::Raised)))
+                .when(open > 0.01, |d| d.child(div().w_full().h(px(OPEN + 6.)).rounded_full().bg(ink(t.colors.floating, open.clamp(0., 1.)))
+                    .when(open > 0.6, |d| d.elevated(&t, Elevation::Raised))))
                 .on_hover(cx.listener(move |s, over: &bool, _, cx| s.enter(&id, *over, cx)));
             let layer = if open > 0. { &mut over } else { &mut under };
             layer.push(div().absolute().inset_0().opacity(stays).child(tray).children(pins).children(count));
         }
         let shows = self.motion.presence(key("client-look"), self.over.is_some(), &t);
         let look = looks.filter(|_| shows > 0.).map(|(note, x)| (note.clone(), x));
+        if look.is_none() {
+            timeline_of(&self.timeline, |timeline, cx| timeline.no_note(cx), cx);
+        }
         let look = look.map(|(note, x)| self.look(&now, &note, x, shows, &t, view, cx));
         if moving || now.flip.as_ref().is_some_and(|flip| flip.plays) {
             window.request_animation_frame();

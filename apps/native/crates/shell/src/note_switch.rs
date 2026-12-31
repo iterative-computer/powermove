@@ -97,6 +97,8 @@ pub struct NoteSwitch {
     arrow: Retained<NSImageView>,
     slot: Rc<NativeControlSlot>,
     name: String,
+    most: f32,
+    short: bool,
     look: Option<(f64, u32)>,
     still: bool,
     /// How wide the name is, and how much of it is there.
@@ -148,24 +150,30 @@ impl NoteSwitch {
         })
         .detach();
         Self {
-            holder, control, which, words, arrow, slot, name: String::new(), look: None, still: false,
+            holder, control, which, words, arrow, slot, name: String::new(), most: 0., short: false, look: None, still: false,
             wide: Animated::new([0.], Spring::SNAP, POINT_PRECISION), there: Animated::unit(0.), clock: Clock::default(),
         }
     }
-    /// How wide the switch itself is, which is what is centred.
-    pub fn switch_wide(&self) -> f32 {
-        self.control.frame().size.width as f32
-    }
-    /// How far it reaches past that with the name beside it.
+    /// How far the name reaches past the switch. It has its place before it
+    /// is there, so that turning moves nothing.
     pub fn name_wide(&self) -> f32 {
-        if self.there.target[0] > 0. { self.wide.target[0] + GAP as f32 } else { 0. }
+        self.wide.get() + GAP as f32
     }
-    pub fn show(&mut self, theirs: bool, name: &str, rows: Vec<Row>, t: &Tokens) {
+    pub fn wide(&self) -> f32 {
+        self.control.frame().size.width as f32 + self.name_wide()
+    }
+    /// `short` where there is little room; the name takes `most` of it.
+    pub fn show(&mut self, theirs: bool, name: &str, rows: Vec<Row>, short: bool, most: f32, t: &Tokens) {
         self.still = t.accessibility.reduce_motion;
         let body = f64::from(t.typography.body);
         if self.look.replace((body, t.colors.text)) != Some((body, t.colors.text)) {
             self.words.look(body, unsafe { NSFontWeightMedium }, &native_color(t.colors.text));
             self.name.clear();
+        }
+        if self.short != short {
+            self.short = short;
+            self.control.setLabel_forSegment(if short { ns_string!("Link") } else { ns_string!("Review Link") }, 1);
+            self.control.sizeToFit();
         }
         if self.control.selectedSegment() != isize::from(theirs) {
             self.control.setSelectedSegment(theirs.into());
@@ -180,11 +188,12 @@ impl NoteSwitch {
         if *self.holder.ivars().rows.borrow() != rows {
             self.holder.ivars().rows.replace(rows);
         }
-        if self.name != name {
+        if self.name != name || self.most != most {
             let rolls = !self.name.is_empty() && self.there.get() > 0.5 && !self.still;
             self.name = name.to_owned();
+            self.most = most;
             let long = self.words.say(name, &Before::None, rolls);
-            let wide = (2. * EDGE + long + if several { ARROW + 4. } else { 0. }) as f32;
+            let wide = (2. * EDGE + long + if several { ARROW + 4. } else { 0. }).min(f64::from(most).max(48.)) as f32;
             if rolls {
                 self.wide.to(wide, Spring::perceptual(crate::rolling::TAKES, 0.12));
             } else {
@@ -202,9 +211,10 @@ impl NoteSwitch {
         let x = own.width + GAP * there - between(12., 0., there);
         self.which.setFrame(at(x, 0., wide, own.height));
         self.words.setFrame(at(EDGE, 0., (wide + 200.).max(0.), own.height));
-        self.words.end_in(wide - if self.arrow.isHidden() { 0. } else { ARROW });
+        // They fade out only past where they end at rest.
+        self.words.end_in(wide - if self.arrow.isHidden() { -8. } else { ARROW - 2. });
         self.arrow.setFrame(at(wide - EDGE - ARROW + 2., (own.height - ARROW) / 2., ARROW, ARROW));
-        own.width + GAP + wide.max(f64::from(self.wide.target[0])) + 8.
+        own.width + GAP + wide
     }
 }
 impl Render for NoteSwitch {

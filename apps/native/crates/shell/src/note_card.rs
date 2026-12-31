@@ -434,7 +434,8 @@ impl NoteCard {
             (self.head, self.said, self.foot) = (None, None, None);
         }
         self.heads(&was, rolls, t);
-        if self.said.is_none() || !was.said_as(&card) {
+        let says = self.said.is_none() || !was.said_as(&card);
+        if says {
             let page = self.say(t);
             self.lay_over(&page.all, self.said.as_ref().map(|old| old.all.clone()), seen, t);
             self.said = Some(page);
@@ -455,6 +456,11 @@ impl NoteCard {
             if rolls { self.tall.to(high, grows()) } else { self.tall.snap([high]) }
         }
         self.stand();
+        // Made as high as all of it, it would be left at its end.
+        if says && let Some(list) = &*self.sheet.ivars().scroll.borrow() {
+            list.contentView().scrollToPoint(NSPoint::ZERO);
+            list.reflectScrolledClipView(&list.contentView());
+        }
     }
     fn lay_over(&self, new: &Plain, old: Option<Retained<Plain>>, seen: bool, t: &Tokens) {
         self.all.addSubview(new);
@@ -589,7 +595,10 @@ impl NoteCard {
             let stand_in = words(text, size, weight, &label, mtm);
             line_of(&stand_in, x, y, high, room);
             line.stand_for(&stand_in);
-            line.say(text, &Before::None, rolls);
+            // Longer words than there is room for would stand in its middle.
+            let own = line.say(text, &Before::None, rolls);
+            let stands = line.frame().size;
+            line.setFrameSize(NSSize::new(stands.width.max(own + 8.), stands.height));
             // What it fades over ends where the words' room does.
             line.end_in(room + 14.);
             line.setToolTip(stand_in.toolTip().as_deref());
@@ -882,7 +891,11 @@ impl NoteCard {
                 if scroll.frame().size.height != shown {
                     scroll.setFrameSize(NSSize::new(wide, shown));
                     scroll.setHasVerticalScroller(page.high > said);
-                    if page.high > said { soft_ends(scroll, 20.) } else { crate::glass_bar::fade_end(scroll, false) }
+                    crate::glass_bar::fade_end(scroll, false);
+                }
+                // Which end is which it can only tell once it is on screen.
+                if page.high > said {
+                    soft_ends(scroll, 20.);
                 }
             }
         }

@@ -374,6 +374,10 @@ pub fn review_story(story: &str, cx: &mut App) {
         rate: [rate, 1],
         frames: (number("dur") * f64::from(rate)).round().max(1.) as u32,
         reads: as_ == "reader",
+        // `1.jpg`, `2.jpg` and so on, in the folder this names.
+        stills: std::env::var_os("PM_NATIVE_REVIEW_STILLS").map_or(vec![], |folder| {
+            (1..).map_while(|n| fs::read(Path::new(&folder).join(format!("{n}.jpg"))).ok()).collect()
+        }),
         ..Scene::default()
     };
     fake::tell_reviews(story, &scene);

@@ -862,7 +862,7 @@ impl Backend {
             .unwrap_or("viewer.showRGB")
             .to_owned();
         Ok(
-            json!({"model":model,"host":{"presentation":"Docked","frame":{"resource":null,"loading":self.native.facts["frameLoading"].as_bool().unwrap_or(false),"failed":self.native.facts["frameFailed"].as_bool().unwrap_or(false)},"source":null,"interaction":"idle","transport":transport,"channels":channels}}),
+            json!({"model":model,"host":{"presentation":"Docked","frame":{"resource":null,"loading":self.native.facts["frameLoading"].as_bool().unwrap_or(false),"failed":self.native.facts["frameFailed"].as_bool().unwrap_or(false)},"source":null,"interaction":"idle","transport":transport,"channels":channels,"review":self.native.facts["review"] == true}}),
         )
     }
     pub(crate) fn project_view(&mut self, request: Option<Value>) -> Result<Value, String> {

@@ -414,6 +414,7 @@ impl Inputs {
                 "playing",
                 "looping",
                 "channels",
+                "review",
                 "frameLoading",
                 "frameFailed",
             ],

@@ -3786,6 +3786,9 @@ impl SurfaceView {
         }
     }
 
+    pub fn has_semantic(&self, semantic: &str) -> bool {
+        self.prepared.semantics.contains_key(semantic)
+    }
     /// Where an anchor node was last drawn (window points).
     pub fn anchor_bounds(&self, id: Id) -> Option<Bounds<Pixels>> {
         self.anchors.borrow().get(&id).copied()
@@ -6788,22 +6791,32 @@ impl SurfaceView {
                 self.table.tokens.radius.smoothing,
             ));
         }
+        let mut least = None;
         if let Some(surface) = &node.native
             && (!self.prepared.holds_picture
                 || !surface.starts_with("viewer.")
                 || self.natives.picture.get() == Some(cx.entity_id()))
             && let Some(view) = self.natives.views.borrow().get(surface.as_ref())
         {
-            children.push(
-                view.clone()
-                    .cached(StyleRefinement::default().size_full())
-                    .into_any_element(),
-            );
+            // As wide as its words, where the others are as large as their place.
+            if let Ok(switch) = view.clone().downcast::<crate::review::notes::Switch>() {
+                least = Some(switch.read(cx).least(cx));
+                children.push(switch.into_any_element());
+            } else {
+                children.push(
+                    view.clone()
+                        .cached(StyleRefinement::default().size_full())
+                        .into_any_element(),
+                );
+            }
         }
         if let Some(slot) = self.slots.get(&id) {
             children.push(slot.clone().into_any_element());
         }
         let mut element = (*element).children(children).children(self.probe(node.id));
+        if let Some(least) = least {
+            element = element.min_w(px(least)).flex_shrink(100.);
+        }
         // Over the content, last: where it runs past the scroller's edges.
         if let Some(ground) = node.scroll_edge
             && let Some(scroll) = self.scrolls.get(&id)

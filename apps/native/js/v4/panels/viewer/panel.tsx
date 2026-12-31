@@ -50,6 +50,9 @@ const row = {
   flexDirection: "row",
   alignItems: "center",
 } as const;
+/** As wide as zoom and resolution are: with as much before it, the switch to
+ * a review link stands in the middle. */
+const POPUPS = 120;
 const pathRow = {
   ...row,
   minWidth: 0,
@@ -586,10 +589,12 @@ export function ViewerPanel({
           <div
             style={{
               ...row,
-              flexGrow: hasPath && dimension && !transport ? 2 : 1,
+              flexGrow: hasPath && dimension && !transport && !state.host.review ? 2 : 1,
               flexBasis: token("metrics.value_column"),
               minWidth: token("metrics.hit"),
               ...(hasPath ? { overflow: "hidden" } : {}),
+              // Beside the switch and the pop-ups it is this that gives way.
+              ...(state.host.review ? { flexShrink: 1, flexBasis: POPUPS, minWidth: 0, overflow: "hidden" } : {}),
               gap: token("metrics.gap"),
             }}
           >
@@ -738,6 +743,10 @@ export function ViewerPanel({
               )
             )}
           </div>
+          {/* Mine | Review Link, drawn by the app: as wide as it needs. */}
+          {state.host.review && (
+            <canvas id="viewer.review" surface="viewer.review" />
+          )}
           {transport && !source && (
             <Transport
               playing={transport.playing}
@@ -749,8 +758,7 @@ export function ViewerPanel({
             style={{
               ...row,
               flexGrow: 1,
-              flexBasis: token("metrics.value_column"),
-              minWidth: token("metrics.hit"),
+              ...(state.host.review ? { flexShrink: 0 } : { flexBasis: token("metrics.value_column"), minWidth: token("metrics.hit") }),
               justifyContent: "end",
               gap: token("metrics.gap"),
             }}
