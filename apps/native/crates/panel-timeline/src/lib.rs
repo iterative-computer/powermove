@@ -12,6 +12,7 @@ mod interaction;
 mod marquee;
 pub mod render;
 mod reveal;
+mod row_selection;
 mod session;
 pub mod snap;
 pub mod level;
@@ -34,6 +35,7 @@ pub const SNAPPING_SETTING: &str = "timelineSnapping";
 pub use interaction::*;
 pub use marquee::*;
 pub use reveal::{Disclosure, PropertyFacts, RevealState, RevealTarget};
+pub use row_selection::RowSelection;
 pub use snapshot::{Channel, Key, Layer, Row, RowId, TimelineIndex, Transition, Window};
 
 use std::collections::{HashMap, HashSet};
@@ -263,6 +265,8 @@ pub struct TimelineModel {
     /// The transition selected on a clip's edge (its layer is selected
     /// too): Delete removes it. A view choice, not saved.
     pub transition: Option<(String, crate::render::Edge)>,
+    /// The masks, effects, animators and properties selected by their rows.
+    row_selection: RowSelection,
     pub property_labels: HashMap<(String, String), String>,
     pub(crate) anchor: Option<String>,
     rows: Arc<Vec<Row>>,
@@ -398,6 +402,9 @@ impl TimelineModel {
         self.history_entries = published.history.entries;
         if self.selection != published.selection {
             self.selection = published.selection.clone();
+        }
+        if selection_changed || keys_changed {
+            self.follow_row_selection();
         }
         let previous = (changed && same_composition).then(|| self.index.clone());
         let agent_edit = changed
@@ -730,6 +737,7 @@ impl TimelineModel {
         old.three_d != new.three_d
             || old.separate_dimensions != new.separate_dimensions
             || old.effects != new.effects
+            || old.masks != new.masks
             || old.channels().len() != new.channels().len()
             || old.channels().iter().zip(new.channels()).any(|(a, b)| {
                 a.path != b.path
@@ -1122,6 +1130,7 @@ impl TimelineModel {
         self.layer_positions = Arc::new(layer_positions);
         self.rows = Arc::new(rows);
         self.rebuilds += 1;
+        self.keep_shown_rows();
     }
 
     /// Ordinal virtualisation: O(window), no pixel/row-height choices. Empty/out-of-range safe.
@@ -1431,6 +1440,7 @@ impl TimelineModel {
             .map(|layer| layer.id.clone())
             .collect();
         self.key_selection_active = false;
+        self.clear_row_selection();
         SelectionCall::Layers { ids, add: false }.user().into()
     }
 
@@ -1493,6 +1503,7 @@ impl TimelineModel {
             }
         };
         self.key_selection_active = false;
+        self.clear_row_selection();
         Ok(vec![
             SelectionCall::Layers {
                 ids: next,
@@ -1523,6 +1534,7 @@ impl TimelineModel {
         {
             return Err(ModelError::UnknownId("key".into()));
         }
+        self.clear_row_selection();
         // Keys by (layer, key): key ids may repeat across layers.
         let hit: Vec<(String, String)> = self
             .expand_scale_keys_on(layer, hit)

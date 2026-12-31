@@ -403,6 +403,10 @@ impl Backend {
                     .as_mut()
                     .ok_or("timeline action in flight")?;
                 client.model.sync(&p);
+                // Rows are selected on the canvas's own model.
+                if let Some(canvas) = outline.as_deref().filter(|m| m.index.doc_id == client.model.index.doc_id) {
+                    client.model.adopt_row_selection(canvas);
+                }
                 if client.model.editing_property != editing {
                     client.model.editing_property = editing;
                     client.model.rebuild_rows();
@@ -1752,6 +1756,11 @@ impl Backend {
         let p = self.published().ok_or("closed")?;
         self.native.ensure_timeline()?;
         let mut client = self.native.timeline.take().ok_or("Timeline closed")?;
+        if let Some(canvas) = self.native.timeline_outline.shared().as_deref()
+            .filter(|m| m.index.doc_id == client.model.index.doc_id)
+        {
+            client.model.adopt_row_selection(canvas);
+        }
         let time = self.time();
         self.native.timeline_job = Some(Box::pin(async move {
             if intent["type"] == "easingLibrary" {
