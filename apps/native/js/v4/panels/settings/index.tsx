@@ -11,6 +11,7 @@ import {
 } from "./catalogue";
 import {
   extensionFilterLabels,
+  shareShortcuts,
   SettingsModel,
   type Extension,
   ALL_PLACES,
@@ -1393,11 +1394,11 @@ function keysCard(
   rows: Row[],
   model: SettingsModel,
 ): (Row | { share: true })[] {
-  const shared = rows.filter((r) => SHARE.includes(r.id));
+  const shared = rows.filter((r) => shareShortcuts.includes(r.id));
   const changed =
     model.publication.shortcuts?.rows.filter((r) => r.changed).length ?? 0;
   const out: (Row | { share: true })[] = rows
-    .filter((r) => !SHARE.includes(r.id))
+    .filter((r) => !shareShortcuts.includes(r.id))
     .map((r) =>
       r.id === "shortcuts.resetAll" && changed > 0
         ? {
@@ -1410,7 +1411,6 @@ function keysCard(
   if (shared.length) out.push({ share: true });
   return out;
 }
-const SHARE = ["shortcuts.import", "shortcuts.export"];
 /** Import… and Export… in one row (the design's Share Shortcuts). */
 function ShareRow({ model }: { model: SettingsModel; key?: string }) {
   const run = (action: string) => {

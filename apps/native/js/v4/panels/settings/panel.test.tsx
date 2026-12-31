@@ -954,6 +954,12 @@ test("a command opened by ID is visible even after filtering Shortcuts", async (
   await root.flush();
   expect(present()).toBe(true);
   expect(effects.at(-1)).toEqual(["scroll", { section: target, reduceMotion: true }]);
+  const section = "settings.row.shortcuts.share";
+  expect(root.inspect().nodes.some(n => n.props.id === section)).toBe(true);
+  for (const id of [section, "settings.row.shortcuts.import", "settings.row.shortcuts.export"]) {
+    expect(model.showRow(id)).toBe(true);
+    expect(effects.at(-1)).toEqual(["scroll", { section, reduceMotion: true }]);
+  }
   root.dispose();
   model.dispose();
 });

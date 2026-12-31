@@ -696,11 +696,15 @@ test("drawn Settings reuses Playback rows, bindings and profile values across mo
   expect(actions).toContainEqual({ type: "write", id: "timeline.skimming", value: true });
   expect(await model.write("preview-memory", 512)).toBe(true);
   expect(await model.write("appearance", "dark")).toBe(true);
+  expect(await model.write("open-projects-in", "tabs")).toBe(true);
+  expect(await model.write("restore-windows", false)).toBe(true);
   model.dispose();
   const reopened = new SettingsModel(host, publication(patch), window, undefined, profileFor(host));
   await reopened.hydrate();
   expect(reopened.rows.find(r => r.id === "preview-memory")?.value).toBe(512);
   expect(reopened.rows.find(r => r.id === "appearance")?.value).toBe("dark");
+  expect(reopened.rows.find(r => r.id === "open-projects-in")?.value).toBe("tabs");
+  expect(reopened.rows.find(r => r.id === "restore-windows")?.value).toBe(false);
   await reopened.search("scrub");
   expect(reopened.visibleSections).toEqual(["playback"]);
   await reopened.search("Fixture effect");

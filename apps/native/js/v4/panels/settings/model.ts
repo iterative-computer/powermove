@@ -290,6 +290,8 @@ export interface SettingsWindow {
   focusSearch(): void;
   announce(message: string): void;
 }
+/** Import and Export share one visible row. */
+export const shareShortcuts = ["shortcuts.import", "shortcuts.export"];
 export interface Matches {
   rows: Set<string>;
   extensions: Set<string>;
@@ -604,10 +606,14 @@ export class SettingsModel {
    * out of General. A long command list may publish the target later. */
   showRow(target: string): boolean {
     if (!this.publication.drawn) return false;
-    const row = this.rows.find((r) => `settings.row.${r.id}` === target);
+    const row = this.rows.find((r) =>
+      `settings.row.${r.id}` === target ||
+      (target === "settings.row.shortcuts.share" && shareShortcuts.includes(r.id)),
+    );
     if (row) {
       this.show(row.section);
-      this.window.scrollTo(`settings.row.${row.id}`, { reduceMotion: true });
+      const id = shareShortcuts.includes(row.id) ? "shortcuts.share" : row.id;
+      this.window.scrollTo(`settings.row.${id}`, { reduceMotion: true });
       return true;
     }
     const command = this.publication.shortcuts?.rows.find(
