@@ -2,7 +2,7 @@
 use crate::appkit::gpui_view;
 use gpui::{prelude::*, *};
 use gpui_macos::native_text::NativeTextSlot;
-pub use gpui_macos::native_text::{TextEvent, TextKind};
+use super::{COMPOSER_TEXT_ORIGIN, FieldPrefix, TextEvent, TextKind, figures, unit_gap};
 use std::rc::Rc;
 
 pub struct TextField {
@@ -51,64 +51,6 @@ pub struct TextField {
     awaiting_keyboard: bool,
 }
 impl EventEmitter<TextEvent> for TextField {}
-/// Whether `window` can host a native field (an AppKit window, not a
-/// headless test window).
-/// Figures of one width: a value keeps its place as it is dragged or typed in.
-pub fn figures() -> gpui::FontFeatures {
-    gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
-}
-/// The room between a value and its unit: a hairline (`34 px`), none for a
-/// sign that belongs to the number (`3:1`, `100%`, `45°`).
-pub fn unit_gap(unit: &str, hair: f32) -> f32 {
-    if unit.starts_with([':', '%', '°', '×']) { 0. } else { hair }
-}
-/// A value and its unit as one line of text (`34 px`, `3:1`).
-pub fn with_unit(text: &str, unit: &str) -> String {
-    if unit_gap(unit, 1.) == 0. { format!("{text}{unit}") } else { format!("{text} {unit}") }
-}
-/// What a value is, said inside its well: an axis letter or a glyph,
-/// centred in the well's leading square. Dragging it scrubs the value.
-#[derive(Clone, Debug, PartialEq)]
-pub enum FieldPrefix {
-    Text(SharedString),
-    Symbol(SharedString),
-}
-impl FieldPrefix {
-    /// How wide the leading square is: a third narrower in a `slim` well.
-    pub fn lead(t: &pm_design::Tokens, slim: bool) -> f32 {
-        if slim { (t.metrics.field * 2. / 3.).round() } else { t.metrics.field }
-    }
-    pub fn element(&self, t: &pm_design::Tokens, slim: bool, window: &Window) -> gpui::Div {
-        let square = div()
-            .absolute()
-            .left_0()
-            .top_0()
-            .w(px(Self::lead(t, slim)))
-            .h(px(t.metrics.field))
-            .flex()
-            .items_center()
-            .justify_center();
-        match self {
-            Self::Text(text) if t.aqua() => square
-                .font_family(pm_design::TEXT_FONT)
-                .font_weight(gpui::FontWeight::NORMAL)
-                .text_size(px(t.typography.minimum))
-                .text_color(rgb(t.colors.faint))
-                .child(text.clone()),
-            Self::Text(text) => square
-                .text_size(px(t.typography.label))
-                .text_color(rgb(t.colors.muted))
-                .child(text.clone()),
-            Self::Symbol(name) => square.child(crate::symbol::symbol(
-                name,
-                t.metrics.symbol_inline,
-                crate::symbol::Weight::Regular,
-                if t.aqua() { t.colors.faint } else { t.colors.muted },
-                window,
-            )),
-        }
-    }
-}
 pub fn available(window: &Window) -> bool {
     gpui_view(window).is_some()
 }
@@ -684,10 +626,6 @@ impl TextField {
 /// Where a multi-line native editor draws its first glyph, from its own
 /// corner: the text container inset plus the line fragment padding.
 const MULTILINE_TEXT_ORIGIN: (f32, f32) = (9., 3.);
-/// Where a composer's first line box starts: its draft is written straight
-/// on the composer, level with the controls under it
-/// (`gpui_macos::native_text::COMPOSER_INSET` and the line fragment padding).
-pub(crate) const COMPOSER_TEXT_ORIGIN: (f32, f32) = (7., 7.);
 /// How far under a dense well's top its one-line editor starts, so the
 /// text being edited stands on the baseline of the value drawn at rest.
 const DENSE_EDIT_DROP: f32 = 4.5;
@@ -945,16 +883,5 @@ impl Render for TextField {
                 .left(px(shift)),
             )
             .into_any_element()
-    }
-}
-#[cfg(test)]
-mod unit_tests {
-    #[test]
-    fn a_ratio_unit_sits_on_its_number() {
-        assert_eq!(super::with_unit("3", ":1"), "3:1");
-        assert_eq!(super::with_unit("34", "px"), "34 px");
-        assert_eq!(super::with_unit("45", "°"), "45°");
-        assert_eq!(super::unit_gap(":1", 1.), 0.);
-        assert_eq!(super::unit_gap("dB", 1.), 1.);
     }
 }
