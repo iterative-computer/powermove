@@ -5679,6 +5679,9 @@ impl Controller {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !pm_shell::menu::is_here(&cmd.name) {
+            return true;
+        }
         crate::telemetry::note_editor(
             if self.pages.shown.as_deref() == Some("store") {
                 pm_telemetry::Surface::Store

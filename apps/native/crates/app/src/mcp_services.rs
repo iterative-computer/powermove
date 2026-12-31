@@ -1011,11 +1011,18 @@ impl EngineJobs {
                     .and_then(std::sync::Weak::upgrade)
                     .map(|host| host.extension_exclusions(published.snapshot.doc_id))
                     .unwrap_or_default();
+                let (roots, scope) = crate::extensions::loadable(
+                    &self.profile,
+                    pm_compat_runner::host::ProjectScope {
+                        excluded,
+                        ..Default::default()
+                    },
+                );
                 let host = Arc::new(pm_compat_runner::host::ExtensionHost::start_scoped(
                     pm_compat_runner::host::HostConfig {
                         kernel: self.kernel.clone(),
                         project: published.project.clone(),
-                        roots: crate::extensions::roots(&self.profile),
+                        roots,
                         cache: self.profile.join("extensions-build"),
                         owner: None,
                         text: Some(crate::extension_fonts::canvas_text(
@@ -1029,10 +1036,7 @@ impl EngineJobs {
                         vars: Some(crate::extensions::vars_source(&self.profile)),
                         wake: Arc::new(|| {}),
                     },
-                    pm_compat_runner::host::ProjectScope {
-                        excluded,
-                        ..Default::default()
-                    },
+                    scope,
                 ));
                 overrides.connect(host.raster_inbox());
                 crate::mcp_extensions::watch(&host, published.snapshot.doc_id);

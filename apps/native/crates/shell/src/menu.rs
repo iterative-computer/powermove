@@ -194,6 +194,7 @@ pub fn tools() -> Vec<Item> {
         ("Comment", "toolComment"),
     ]
     .iter()
+    .filter(|(_, command)| is_here(command))
     .map(|(l, c)| Item::registered(&keymap, l, c, json!([])))
     .collect()
 }
@@ -387,7 +388,67 @@ pub fn set_app(name: &'static str, updates: bool) {
 pub fn app_name() -> &'static str {
     APP.get().map_or("Powermove", |(name, _)| name)
 }
+/// Commands of what this system doesn't have yet: accounts and sharing, the
+/// Store and extensions of one's own, the agent, the intro, updates, notices
+/// and a viewer in a window of its own. They have no row here or in the
+/// palette, and the app does nothing for their keys (`Controller::command`).
+#[cfg(target_os = "macos")]
+const ABSENT: [&str; 0] = [];
+#[cfg(not(target_os = "macos"))]
+const ABSENT: [&str; 26] = [
+    "accountSettings",
+    "agent",
+    "approvedMacs",
+    "bringWorkspace",
+    "checkForUpdates",
+    "cloudSignIn",
+    "migrationReport",
+    "newBranch",
+    "newExtension",
+    "newFile",
+    "panelLibrary",
+    "review.dismiss",
+    "review.done",
+    "review.next",
+    "review.previous",
+    "review.turn",
+    "reviewLink",
+    "share",
+    "store",
+    "sync",
+    "toolComment",
+    "viewer.comments",
+    "viewer.popout",
+    "welcomeIntro",
+    "whatsNew",
+    "workspaceSettings",
+];
+/// Whether this system has the part of the app `command` belongs to.
+pub fn is_here(command: &str) -> bool {
+    !ABSENT.contains(&command)
+}
+/// A menu's rows without those of `ABSENT`, and without the rules they leave
+/// at the ends or side by side.
+fn here(rows: Vec<Item>) -> Vec<Item> {
+    if ABSENT.is_empty() {
+        return rows;
+    }
+    let rule = |i: &Item| i.label.is_empty();
+    let mut kept: Vec<Item> = Vec::with_capacity(rows.len());
+    for row in rows.into_iter().filter(|i| is_here(&i.command)) {
+        if !rule(&row) || kept.last().is_some_and(|last| !rule(last)) {
+            kept.push(row);
+        }
+    }
+    while kept.last().is_some_and(rule) {
+        kept.pop();
+    }
+    kept
+}
 pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
+    all_menus().into_iter().map(|(title, rows)| (title, here(rows))).collect()
+}
+fn all_menus() -> Vec<(&'static str, Vec<Item>)> {
     let (app, updates) = APP.get().copied().unwrap_or(("Powermove", true));
     // The menu bar matches these keys itself: the person's key, once they
     // record one (or none, once they remove it), else the item's own.
@@ -770,6 +831,9 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
 /// is built beside them; align and distribute are buttons in Properties):
 /// the palette lists them under the menu named, with their keys.
 pub fn extras() -> Vec<(&'static str, Item)> {
+    all_extras().into_iter().filter(|(_, i)| is_here(&i.command)).collect()
+}
+fn all_extras() -> Vec<(&'static str, Item)> {
     let keymap = crate::keymap::current();
     let view =
         |label: &str, command: &str| ("View", Item::registered(&keymap, label, command, json!([])));

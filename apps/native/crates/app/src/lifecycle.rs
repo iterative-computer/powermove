@@ -1580,16 +1580,19 @@ impl Controller {
         self.closing_note = None;
         self.home = false;
         self.start_builtins(cx);
-        let layer = metal::MetalLayer::new();
-        if pm_engine_service::layers::configure_layer(
-            objc2::MainThreadMarker::new().unwrap(),
-            &layer,
-            &self.engine.metal_device(),
-        )
-        .is_ok()
+        #[cfg(target_os = "macos")]
         {
-            self.host.borrow_mut().replace_viewer_layer(layer);
-            self.main_output.set(None);
+            let layer = metal::MetalLayer::new();
+            if pm_engine_service::layers::configure_layer(
+                objc2::MainThreadMarker::new().unwrap(),
+                &layer,
+                &self.engine.metal_device(),
+            )
+            .is_ok()
+            {
+                self.host.borrow_mut().replace_viewer_layer(layer);
+                self.main_output.set(None);
+            }
         }
         self.message = "No project".into();
         if let Some(shell) = self.shell.as_ref().and_then(gpui::WeakEntity::upgrade) {

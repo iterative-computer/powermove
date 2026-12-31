@@ -980,14 +980,21 @@ pub fn init(profile: PathBuf, cx: &mut App) {
                     worker_profile,
                 );
             }
-            Http::new(
-                origin,
-                Box::new(Keychain::for_app(&worker_profile)),
-                worker_profile,
-            )
+            Http::new(origin, session_vault(&worker_profile), worker_profile)
         },
         cx,
     );
+}
+/// Where the account's session is kept: nowhere but in memory off the Mac,
+/// which has no store for it yet, so nobody is signed in there.
+fn session_vault(profile: &Path) -> Box<dyn Vault> {
+    #[cfg(target_os = "macos")]
+    return Box::new(Keychain::for_app(profile));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = profile;
+        Box::new(Memory(None))
+    }
 }
 /// The account's client for publishing to the Store: a local development
 /// stack's session (`PM_CLOUD_SESSION`) in memory, as the account service
@@ -998,7 +1005,7 @@ pub(crate) fn account_http(profile: &Path) -> Http {
         Some(vault) => Box::new(vault),
         // A test never reads the login Keychain: signed out.
         None if cfg!(test) => Box::new(Memory(None)),
-        None => Box::new(Keychain::for_app(profile)),
+        None => session_vault(profile),
     };
     Http::new(origin, vault, profile.to_owned())
 }
