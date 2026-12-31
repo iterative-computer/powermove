@@ -448,6 +448,17 @@ pub(crate) fn naga_module(words: &[u32]) -> Result<naga::Module, Failure> {
 }
 
 impl Prepared {
+    /// The program with its dot products rounded as Apple's GPUs round them
+    /// ([`rewrite::fused_dots`]), for a device that isn't Metal.
+    pub fn fused_dots(mut self) -> Result<Prepared, Failure> {
+        let mut module = rewrite::load(&self.fragment.words)
+            .map_err(|e| Failure::new(FailureStage::Rewrite, e.0))?;
+        if rewrite::fused_dots(&mut module) > 0 {
+            self.fragment.words = rewrite::assemble(&module);
+        }
+        Ok(self)
+    }
+
     /// Step 5: naga modules for wgpu.
     pub fn finish(&self) -> Result<Program, Failure> {
         crate::compiler::finish(self, crate::cache::DEFAULT_DEADLINE)
