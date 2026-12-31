@@ -1169,6 +1169,17 @@ fn a_stopped_agent_that_joined_a_host_can_work_again() {
     shared.finish.store(true, Ordering::SeqCst);
     busy.call(3);
     assert_eq!(busy.answer().unwrap(), json!({"id":3,"result":"done"}));
+    // That stop says nothing about a call the library is asked for during.
+    shared.finish.store(false, Ordering::SeqCst);
+    busy.call(4);
+    std::thread::sleep(Duration::from_millis(200));
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| shared.ask());
+        std::thread::sleep(Duration::from_secs(1));
+        shared.finish.store(true, Ordering::SeqCst);
+        assert_eq!(busy.answer(), Some(json!({"id":4,"result":"done"})));
+        assert_eq!(asked.join().unwrap(), pm_mcp::transport::HandoffOutcome::HandedOff);
+    });
 }
 /// The app never waits for what an agent runs in it, or it couldn't quit.
 #[test]

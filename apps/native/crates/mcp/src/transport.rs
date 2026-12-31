@@ -845,6 +845,8 @@ impl Clients {
                 "The person stopped this agent's task in Powermove, so this call did not run.",
             ));
         }
+        // It says nothing about this call ([`Self::finish`]).
+        state.stopped = None;
         if let Some(lost) = &lost {
             // It outlives the call that was stopped.
             lost.store(false, Ordering::Release);
