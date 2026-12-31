@@ -2,6 +2,7 @@
 //! kept, with an agent whose every step is written here.
 use super::{run::{Given, Heard, Running}, *};
 use crate::{
+    agent_changes::own_edit,
     collab::{fake::{Fake, ME, id}, fake_reviews::{ALDER, Scene}},
     versions::tests::{opened as open_file, titles},
 };
@@ -180,10 +181,17 @@ fn a_fix_stands_apart_until_it_is_kept_in_one_step() {
     rig.until(|_| kernel.published("p").unwrap().entry.is_some());
     assert_eq!(rig.size(), 84.);
     assert!(matches!(rig.state(&note), Some(Fix::Ready { after: true, .. })));
+    // What is sent meanwhile, and the version kept of it, are the editor's own.
+    let sent = own_edit(kernel.published("p").unwrap());
+    let mut root = serde_json::from_str(&pm_model::json::to_canonical_string(&sent.snapshot.root().unwrap().to_value())).unwrap();
+    assert_eq!((title(&mut root)["d"]["size"].clone(), title(&mut root)["name"].clone()), (json!(60), json!("Mine")));
+    let files = rig.at.versions.as_ref().unwrap().files_of(&sent).unwrap();
     rig.at.preview.end(&kernel).expect("it was shown").join().unwrap();
     assert!(matches!(rig.state(&note), Some(Fix::Ready { after: false, .. })));
     let now = kernel.published("p").unwrap();
     assert_eq!((rig.size(), now.history.undo_label.as_deref()), (60., Some("Edit")));
+    assert_eq!(files, rig.at.versions.as_ref().unwrap().files_of(&now).unwrap());
+    assert!(Arc::ptr_eq(&own_edit(now.clone()), &now));
 
     rig.keep(&note);
     assert_eq!((rig.size(), rig.state(&note)), (84., None));

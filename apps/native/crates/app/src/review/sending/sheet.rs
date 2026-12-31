@@ -3,6 +3,7 @@
 //! [`Controller::link_facts`] says and sends what is pressed back here.
 use super::{Going, Order, account, film::{self, Comp, Size}, go, here, off, own_id, queue, tell, took};
 use crate::{
+    agent_changes::own_edit,
     collab,
     export_coordinator::Frozen,
     render_queue::{Left, ToClient},
@@ -350,7 +351,8 @@ impl Controller {
     fn freeze_link(&mut self, input: &Value, cx: &mut Context<Self>) -> Result<(), String> {
         let nothing = || "There’s nothing to send.".to_owned();
         let pressed: Pressed = serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
-        let open = self.published.clone().ok_or_else(nothing)?;
+        // A fix that is only looked at isn't in what the client gets.
+        let open = own_edit(self.published.clone().ok_or_else(nothing)?);
         let comp = Comp::of(&open).ok_or_else(nothing)?;
         let workspace = match self.link_workspace(cx) {
             Ok(Some(workspace)) => workspace,
