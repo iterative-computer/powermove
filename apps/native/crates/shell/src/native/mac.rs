@@ -39,7 +39,7 @@ use crate::{
     keyboard::{Class, Effect, Key, POINTER, Resolver},
     menu::{self, TOOLS},
     menu_input::{self, Press, Response},
-    native_control::{SEGMENT_MENU_INDICATOR, SegmentedControl},
+    native_control::SegmentedControl,
     transient::{
         Choice, ComposerPicker, Picker, PickerRow, composer_picker_frame, composer_picker_interior,
         model_picker_frame, submenu_frame, threads_picker_frame,

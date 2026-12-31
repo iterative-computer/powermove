@@ -12,6 +12,7 @@ use super::{
     BuildSnapshot, ControlSpec, HEADER_SEARCH_HEIGHT, Kind, Range, RowSource, SliderDrag,
     SliderStep, readable, reveal_paint, row_value,
 };
+use crate::native::SEGMENT_MENU_INDICATOR;
 use crate::appkit::{
     clear_flat_layer, flat_layer, font_weight, gpui_view, native_color, retrack_pointer,
 };
@@ -1238,10 +1239,6 @@ impl SegmentedControl {
         self.setImage_forSegment(Some(image), index);
     }
 }
-
-/// Leave room for the indicator beside a full-size toolbar glyph. The
-/// segment has this same width reserved for its indicator hit target.
-pub(crate) const SEGMENT_MENU_INDICATOR: f64 = 12.;
 
 fn opens_variant_menu(
     x: f64,
