@@ -39,6 +39,8 @@ mod machine {
         memory: u64,
         boxes: Group,
         scratch: Option<Scratch>,
+        /// The walls were tried, and held.
+        tried: bool,
         /// How large the video may get.
         room: u64,
         /// The box that draws tells its progress here.
@@ -81,6 +83,7 @@ mod machine {
             folder,
             boxes,
             scratch: None,
+            tried: false,
             room: 0,
             lines: Some(write),
             job: None,
@@ -222,7 +225,7 @@ mod machine {
         /// Whether a program can get out of the places the renderer will be
         /// in: to the internet, the addresses machines are asked about on,
         /// our server, anything that listens here, the fetcher and us.
-        fn try_out(&self, server: &[&str]) -> std::result::Result<(), String> {
+        fn try_out(&mut self, server: &[&str]) -> std::result::Result<(), String> {
             let no = |_| String::from("wall 8");
             // Something that answers, so that a try that never reaches
             // anything isn't taken for a wall.
@@ -281,10 +284,14 @@ mod machine {
                     _ => return Err(format!("out {} 0", n + 1)),
                 }
             }
+            self.tried = true;
             Ok(())
         }
 
         fn draw(&mut self, engine: &str, seconds: &str) -> std::result::Result<(), String> {
+            if !self.tried {
+                return Err("wall 7".into());
+            }
             let no = |_| String::from("wall 8");
             let name = |b: u8| b.is_ascii_alphanumeric() || b"._+-".contains(&b);
             let seconds = seconds.parse().ok().filter(|_| {

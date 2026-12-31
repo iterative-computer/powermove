@@ -1,7 +1,8 @@
 //! Stands in the renderer's two places in `tests/job.rs`, and does what the
 //! job's manifest says: draw nothing much, or whatever a stranger who has
 //! taken the renderer over would try. What it finds goes into the video, the
-//! only thing that leaves.
+//! only thing that leaves. Called `pm-fetch`, it stands in the fetcher's place
+//! and asks for the walls to be left untried.
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -37,9 +38,26 @@ fn main() {
         }
         all
     };
+    let called = |by: &str| std::env::args().next().is_some_and(|name| name.ends_with(by));
+    if called("pm-fetch") {
+        use pm_box::control::{SOCKET, receive, send};
+        let asks = [
+            ("room 1 1", "ready"),
+            ("draw trial 1", "wall 7"),
+            // What the try-out doesn't understand counts as reached.
+            ("try nothing", "out 1 2"),
+            ("draw trial 1", "wall 7"),
+            ("try", "ready"),
+            ("draw trial 1", "ready"),
+        ];
+        let answered = asks.iter().all(|(ask, answer)| {
+            send(&SOCKET, ask, None).is_ok() && receive(&SOCKET).is_ok_and(|(line, _)| line == *answer)
+        });
+        exit(if answered { 0 } else { 1 });
+    }
     let mode = fs::read_to_string("/in/manifest.json").unwrap_or_default();
     let mode = mode.lines().next().unwrap_or_default().to_owned();
-    if std::env::args().next().is_some_and(|name| name.ends_with("pm-open")) {
+    if called("pm-open") {
         match mode.as_str() {
             "opener dies" => exit(3),
             "opener eats" => loop {

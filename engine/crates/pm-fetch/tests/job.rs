@@ -137,6 +137,16 @@ fn a_stranger_sees_nothing_of_ours() {
     assert!(seen.contains("HOME=/tmp") && seen.contains("0 \"/dev/null\""), "{seen}");
 }
 
+/// Even a fetcher that was taken over can't have a job drawn before the walls
+/// were tried, or after they didn't hold.
+#[test]
+#[ignore = "root in a container"]
+fn nothing_is_drawn_before_the_walls_were_tried() {
+    let folder = folder();
+    fs::copy(folder.join("engines/trial/bin/pm-movie"), folder.join("pm-fetch")).unwrap();
+    assert_eq!(ends(&mut start_in(&folder, &Server::new("good", &[]))), 0);
+}
+
 /// Neither the fetcher, which has the pass, nor a box.
 #[test]
 #[ignore = "root in a container"]
