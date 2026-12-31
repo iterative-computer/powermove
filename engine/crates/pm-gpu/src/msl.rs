@@ -47,11 +47,12 @@ impl MathMode {
 }
 
 /// Whether `device` accepts passthrough MSL (the Metal backend with
-/// `Features::PASSTHROUGH_SHADERS`).
+/// `Features::PASSTHROUGH_SHADERS`). Vulkan has the feature too, for SPIR-V.
 pub fn supported(device: &wgpu::Device) -> bool {
-    device
-        .features()
-        .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+    device.adapter_info().backend == wgpu::Backend::Metal
+        && device
+            .features()
+            .contains(wgpu::Features::PASSTHROUGH_SHADERS)
 }
 
 /// A compiled stage: its module and the entry point name to use in the

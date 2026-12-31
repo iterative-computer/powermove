@@ -7,7 +7,7 @@ use pm_gpu::decode_in::deinterlace::{CodeSpace, Deinterlacer, FieldPass};
 use pm_gpu::decode_in::{DecodeImporter, Normalized};
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::probe::FieldOrder;
-use pm_media::vt::DecodePurpose;
+use pm_media::decode::DecodePurpose;
 #[path = "../../../test_support/media.rs"]
 mod media;
 mod support;
@@ -87,7 +87,7 @@ fn read(device: &wgpu::Device, queue: &wgpu::Queue, t: &wgpu::Texture) -> Vec<[f
 fn compare(name: &str, pix_fmt: &str, frames: &[usize]) -> (i32, f64) {
     let path = corpus().join(name);
     let (device, queue) = device();
-    let importer = DecodeImporter::new(&device).unwrap();
+    let importer = DecodeImporter::new(&device, &queue).unwrap();
     let deint = Deinterlacer::new(&device);
     let src = MediaSource::open(&path).unwrap();
     let fields = &src.probe.video.as_ref().unwrap().fields;

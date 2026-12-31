@@ -18,12 +18,6 @@ thiserror.workspace = true
 # `std`: error scopes are per thread (without it every thread shares one
 # stack, and a program built on another thread breaks the frame's scopes).
 wgpu = { version = "30", default-features = false, features = ["metal", "wgsl", "std"] }
-wgpu-hal = { version = "30", features = ["metal"] }
-objc2 = "0.6"
-objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
-# The viewer's surfaces (bridge_out) and its device helper.
-objc2-io-surface = "0.3.2"
-objc2-core-foundation = "0.3.2"
 pollster = "0.4"
 # The GLSL ES pipeline (feature `glsl`): glslang to SPIR-V, rewrites, naga IR.
 glslang = { version = "0.8.1", optional = true }
@@ -31,7 +25,19 @@ glslang-sys = { version = "0.8.1", optional = true }
 rspirv = { version = "0.13.0", optional = true }
 naga = { version = "30.0.1", optional = true, features = ["spv-in", "msl-out"] }
 
-[dev-dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu-hal = { version = "30", features = ["metal"] }
+objc2 = "0.6"
+objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
+# The viewer's surfaces (bridge_out) and its device helper.
+objc2-io-surface = "0.3.2"
+objc2-core-foundation = "0.3.2"
+
+# The cloud's renderer draws on Vulkan. Every crate shares this feature.
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 # The refresh-rate probe's display link (examples/refresh_probe.rs).
 objc2-foundation = "0.3.2"
 objc2-quartz-core = "0.3.2"

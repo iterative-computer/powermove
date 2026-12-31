@@ -223,6 +223,11 @@ fn physical_memory() -> u64 {
             0,
         );
     }
+    #[cfg(not(target_os = "macos"))]
+    unsafe {
+        let (pages, size) = (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE));
+        ram = pages.max(0) as u64 * size.max(0) as u64;
+    }
     ram
 }
 fn default_budget(ram: u64) -> u64 {

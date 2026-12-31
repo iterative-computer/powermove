@@ -11,24 +11,24 @@
 //!   (`newBufferWithBytesNoCopy`, cached on the slot), and each plane is a
 //!   linear texture at the exact address the decoder wrote it.
 //!
+//! Off the Mac each plane is copied into a texture (`upload.rs`).
+//!
 //! Textures are wrapped through `wgpu_hal::metal::Device::texture_from_raw`
 //! and `create_texture_from_hal`; each texture's drop callback keeps the
 //! decoded frame (and its CoreVideo texture) alive until wgpu is done.
 
 pub mod deinterlace;
+#[cfg(target_os = "macos")]
+#[path = "metal.rs"]
+mod planes;
+#[cfg(not(target_os = "macos"))]
+#[path = "upload.rs"]
+mod planes;
 
-use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2_metal::{
-    MTLBuffer, MTLDevice, MTLPixelFormat, MTLResourceOptions, MTLStorageMode, MTLTexture,
-    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
-};
-use pm_media::apple::cf::*;
-use pm_media::frame::{DecodedFrame, Layout, PixelFormat, Pixels, PlaneFormat};
+use pm_media::frame::{DecodedFrame, Layout, PixelFormat, PlaneFormat};
 use pm_protocol::color::ColorDescription;
 use pm_protocol::common::{PixelRect, Size};
 use pm_protocol::interop::DecodedFrameDesc;
-use std::ptr::NonNull;
 use std::sync::Arc;
 
 const SHADER: &str = include_str!("normalize.wgsl");
@@ -58,25 +58,16 @@ pub enum ImportError {
 
 pub type Result<T, E = ImportError> = std::result::Result<T, E>;
 
-fn plane_formats(f: PlaneFormat) -> (MTLPixelFormat, wgpu::TextureFormat) {
+fn texture_format(f: PlaneFormat) -> wgpu::TextureFormat {
     match f {
-        PlaneFormat::R8 => (MTLPixelFormat::R8Unorm, wgpu::TextureFormat::R8Unorm),
-        PlaneFormat::Rg8 => (MTLPixelFormat::RG8Unorm, wgpu::TextureFormat::Rg8Unorm),
-        PlaneFormat::R16 => (MTLPixelFormat::R16Unorm, wgpu::TextureFormat::R16Unorm),
-        PlaneFormat::Rg16 => (MTLPixelFormat::RG16Unorm, wgpu::TextureFormat::Rg16Unorm),
-        PlaneFormat::Rgba8 => (MTLPixelFormat::RGBA8Unorm, wgpu::TextureFormat::Rgba8Unorm),
-        PlaneFormat::Rgba16 => (
-            MTLPixelFormat::RGBA16Unorm,
-            wgpu::TextureFormat::Rgba16Unorm,
-        ),
-        PlaneFormat::Rgba16Float => (
-            MTLPixelFormat::RGBA16Float,
-            wgpu::TextureFormat::Rgba16Float,
-        ),
-        PlaneFormat::Rgba32Float => (
-            MTLPixelFormat::RGBA32Float,
-            wgpu::TextureFormat::Rgba32Float,
-        ),
+        PlaneFormat::R8 => wgpu::TextureFormat::R8Unorm,
+        PlaneFormat::Rg8 => wgpu::TextureFormat::Rg8Unorm,
+        PlaneFormat::R16 => wgpu::TextureFormat::R16Unorm,
+        PlaneFormat::Rg16 => wgpu::TextureFormat::Rg16Unorm,
+        PlaneFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+        PlaneFormat::Rgba16 => wgpu::TextureFormat::Rgba16Unorm,
+        PlaneFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+        PlaneFormat::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
     }
 }
 
@@ -151,10 +142,7 @@ struct Params {
 /// One per wgpu device.
 pub struct DecodeImporter {
     device: wgpu::Device,
-    mtl: Retained<ProtocolObject<dyn MTLDevice>>,
-    /// Identifies the device for slot wrapper caching.
-    device_id: u64,
-    cache: Cf,
+    planes: planes::Planes,
     /// Compiled lazily on first video frame normalization (avoids eager
     /// WGSL→Metal compilation during app startup).
     pipeline: std::sync::OnceLock<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
@@ -175,45 +163,15 @@ pub struct DecodeImporter {
 const FREE_TEXTURES: usize = 4;
 const FREE_TEXTURE_BYTES: u64 = 128 << 20;
 
-/// An `MTLBuffer` over one pool slot, cached on the slot.
-struct SlotBuffer(Retained<ProtocolObject<dyn MTLBuffer>>);
-
-// Metal buffers are thread-safe objects.
-unsafe impl Send for SlotBuffer {}
-unsafe impl Sync for SlotBuffer {}
-
 impl DecodeImporter {
-    pub fn new(device: &wgpu::Device) -> Result<DecodeImporter> {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<DecodeImporter> {
         if !device
             .features()
             .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
         {
             return Err(ImportError::No16BitNorm);
         }
-        let mtl = unsafe {
-            let hal = device
-                .as_hal::<wgpu_hal::api::Metal>()
-                .ok_or(ImportError::NotMetal)?;
-            hal.raw_device().clone()
-        };
-        let device_id = mtl.registryID();
-        let mut cache: CVMetalTextureCacheRef = std::ptr::null_mut();
-        let st = unsafe {
-            CVMetalTextureCacheCreate(
-                kCFAllocatorDefault,
-                std::ptr::null(),
-                Retained::as_ptr(&mtl) as *mut std::ffi::c_void,
-                std::ptr::null(),
-                &mut cache,
-            )
-        };
-        if st != 0 {
-            return Err(ImportError::CoreVideo {
-                what: "CVMetalTextureCacheCreate".into(),
-                status: st,
-            });
-        }
-        let cache = unsafe { Cf::from_create(cache as CFTypeRef) }.unwrap();
+        let planes = planes::Planes::new(device, queue)?;
         let small = |format, usage| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -234,9 +192,7 @@ impl DecodeImporter {
         };
         Ok(DecodeImporter {
             device: device.clone(),
-            mtl,
-            device_id,
-            cache,
+            planes,
             pipeline: std::sync::OnceLock::new(),
             luma_pipeline: std::sync::OnceLock::new(),
             dummy: small(
@@ -317,158 +273,11 @@ impl DecodeImporter {
         (pipeline, layout)
     }
 
-    fn wrap(
-        &self,
-        raw: Retained<ProtocolObject<dyn MTLTexture>>,
-        format: wgpu::TextureFormat,
-        w: u32,
-        h: u32,
-        keep: Box<dyn FnOnce() + Send + Sync>,
-    ) -> wgpu::Texture {
-        unsafe {
-            let hal = wgpu_hal::metal::Device::texture_from_raw(
-                raw,
-                format,
-                MTLTextureType::Type2D,
-                1,
-                1,
-                wgpu_hal::CopyExtent {
-                    width: w,
-                    height: h,
-                    depth: 1,
-                },
-                Some(keep),
-            );
-            self.device.create_texture_from_hal::<wgpu_hal::api::Metal>(
-                hal,
-                &wgpu::TextureDescriptor {
-                    label: Some("decoded plane"),
-                    size: wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::TextureUses::RESOURCE,
-            )
-        }
-    }
-
     /// Imports every plane of a decoded frame (contract 3 invariant 1: one
     /// texture per plane, in order, no pixel copies).
     pub fn import(&self, frame: &DecodedFrame) -> Result<ImportedFrame> {
         let f = frame.format.clone();
-        let mut textures = Vec::with_capacity(f.planes.len());
-        let mut aliased = !frame.copied();
-        match &frame.pixels {
-            Pixels::CoreVideo(pb) => {
-                let planar = unsafe { CVPixelBufferIsPlanar(pb.as_mut_ptr()) } != 0;
-                let surface = unsafe { CVPixelBufferGetIOSurface(pb.as_mut_ptr()) }
-                    as *const std::ffi::c_void;
-                for (i, p) in f.planes.iter().enumerate() {
-                    let (mf, wf) = plane_formats(p.format);
-                    let mut t: CVMetalTextureRef = std::ptr::null_mut();
-                    let st = unsafe {
-                        CVMetalTextureCacheCreateTextureFromImage(
-                            kCFAllocatorDefault,
-                            self.cache.as_mut_ptr(),
-                            pb.as_mut_ptr(),
-                            std::ptr::null(),
-                            mf.0,
-                            p.width,
-                            p.height,
-                            if planar { i } else { 0 },
-                            &mut t,
-                        )
-                    };
-                    if st != 0 || t.is_null() {
-                        return Err(ImportError::CoreVideo {
-                            what: format!("texture from image, plane {i}"),
-                            status: st,
-                        });
-                    }
-                    let cvt = unsafe { Cf::from_create(t as CFTypeRef) }.unwrap();
-                    let raw = unsafe {
-                        let mt = CVMetalTextureGetTexture(cvt.as_mut_ptr());
-                        Retained::retain(mt as *mut ProtocolObject<dyn MTLTexture>).ok_or_else(
-                            || ImportError::Metal("CVMetalTextureGetTexture returned null".into()),
-                        )?
-                    };
-                    let tex_surface = raw
-                        .iosurface()
-                        .map(|s| Retained::as_ptr(&s) as *const std::ffi::c_void);
-                    let plane_ok = !planar || raw.iosurfacePlane() == i;
-                    aliased &= !surface.is_null() && tex_surface == Some(surface) && plane_ok;
-                    let keep_frame = frame.clone();
-                    let keep = Box::new(move || {
-                        drop(cvt);
-                        drop(keep_frame);
-                    });
-                    textures.push(self.wrap(raw, wf, p.width as u32, p.height as u32, keep));
-                }
-            }
-            Pixels::Pool(pf) => {
-                for (i, (p, pl)) in f.planes.iter().zip(&pf.planes).enumerate() {
-                    let (mf, wf) = plane_formats(p.format);
-                    let handle = pl.slot.gpu_handle(self.device_id, || {
-                        let ptr = NonNull::new(pl.slot.ptr() as *mut std::ffi::c_void).unwrap();
-                        let buf = unsafe {
-                            self.mtl
-                                .newBufferWithBytesNoCopy_length_options_deallocator(
-                                    ptr,
-                                    pl.slot.len(),
-                                    MTLResourceOptions::StorageModeShared,
-                                    None,
-                                )
-                        }
-                        .ok_or_else(|| {
-                            pm_media::MediaError::invalid("newBufferWithBytesNoCopy failed")
-                        })?;
-                        Ok(Arc::new(SlotBuffer(buf)))
-                    })?;
-                    let buf = handle
-                        .downcast_ref::<SlotBuffer>()
-                        .ok_or_else(|| ImportError::Metal("slot handle type".into()))?;
-                    let align = self.mtl.minimumLinearTextureAlignmentForPixelFormat(mf);
-                    if pl.offset % align != 0 || pl.stride % align != 0 {
-                        return Err(ImportError::Alignment {
-                            plane: i,
-                            offset: pl.offset,
-                            stride: pl.stride,
-                            align,
-                        });
-                    }
-                    let raw = unsafe {
-                        let td = MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(mf, p.width, p.height, false);
-                        td.setStorageMode(MTLStorageMode::Shared);
-                        td.setUsage(MTLTextureUsage::ShaderRead);
-                        buf.0
-                            .newTextureWithDescriptor_offset_bytesPerRow(&td, pl.offset, pl.stride)
-                            .ok_or_else(|| {
-                                ImportError::Metal(format!("linear texture for plane {i}"))
-                            })?
-                    };
-                    let tex_ptr = raw
-                        .buffer()
-                        .map(|b| b.contents().as_ptr() as usize + raw.bufferOffset())
-                        .unwrap_or(0);
-                    aliased &= tex_ptr == pl.decoder_ptr;
-                    let keep_frame = frame.clone();
-                    let keep_handle = handle.clone();
-                    let keep = Box::new(move || {
-                        drop(keep_handle);
-                        drop(keep_frame);
-                    });
-                    textures.push(self.wrap(raw, wf, p.width as u32, p.height as u32, keep));
-                }
-            }
-        }
+        let (textures, aliased) = self.planes.import(&self.device, frame)?;
         let desc = match (f.decoded_layout(), frame.color) {
             (Some(layout), Some(color)) => Some(descriptor(&f, layout, color)),
             _ => None,
@@ -724,7 +533,7 @@ impl DecodeImporter {
 
     /// Releases CoreVideo's texture cache entries no longer in use.
     pub fn flush_cache(&self) {
-        unsafe { CVMetalTextureCacheFlush(self.cache.as_mut_ptr(), 0) }
+        self.planes.flush()
     }
 
     /// Drops the normalization textures kept for reuse (nothing is being
