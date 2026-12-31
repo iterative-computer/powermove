@@ -653,7 +653,8 @@ fn publish_controls(cx: &mut Cx<'_>, id: &str, controls: &Value) -> Result<(), C
     cx.put_layer(&loc, group)
 }
 
-fn control_default(child: &Value, path: &str) -> Option<Value> {
+/// The static scalar behind a published control, independent of playback time.
+pub fn control_default(child: &Value, path: &str) -> Option<Value> {
     let channel = channels::find(child, path)
         .and_then(|p| channels::get(child, &p))
         .and_then(|p| p.get("v"));

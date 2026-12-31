@@ -196,6 +196,7 @@ impl V4Adapter {
     ) -> Result<Request, InspectorError> {
         if entry.published_control
             && let pm_kernel::Call::Transact {
+                label,
                 body: pm_kernel::WriteBody::Commands(commands),
                 ..
             } = &mut request.call
@@ -203,6 +204,10 @@ impl V4Adapter {
             let id = entry.bindings[0]
                 .property_id()
                 .ok_or(InspectorError::InvalidInput)?;
+            // The kernel derives the undo label from the first command.
+            if label.is_none() {
+                *label = commands.first().map(|command| command.label());
+            }
             commands.insert(
                 0,
                 pm_kernel::GroupCommand::RememberControlDefault {
@@ -394,11 +399,20 @@ impl V4Adapter {
             }
             V4Action::Ease(preset) => PropertyAction::Ease(preset),
             V4Action::Expression(value) => PropertyAction::Expression(value),
-            V4Action::Reset(value) if entry.published_control => {
-                let default = Self::control(model, entry)?
-                    .get("default")
-                    .map(|n| n.to_value());
-                PropertyAction::Reset(default.or(value))
+            V4Action::Reset(_) if entry.published_control => {
+                let default = match Self::control(model, entry)?.get("default") {
+                    Some(saved) => saved.to_value(),
+                    None => {
+                        // Reset can itself be the first edit in an older group.
+                        let id = &ids[0];
+                        pm_kernel::commands::groups::control_default(
+                            &model.layer(&id.layer)?,
+                            &id.path,
+                        )
+                        .ok_or(InspectorError::InvalidInput)?
+                    }
+                };
+                PropertyAction::Reset(Some(default))
             }
             V4Action::Reset(value) => PropertyAction::Reset(value),
             V4Action::ShowGraph | V4Action::LinkScale | V4Action::SeparateDimensions => {
@@ -418,6 +432,7 @@ impl V4Adapter {
         } else {
             model.property_action(caller, &ids, property_action, time)
         }?;
+        let request = Self::control_edit(model, entry, request)?;
         Ok(V4Plan::Request(Box::new(request)))
     }
 }
