@@ -1169,13 +1169,6 @@ async fn execute_inner(
             .is_empty()
         });
     request.replace = frozen.replace;
-    // The sheet's per-export 3D quality; the composition's saved one otherwise.
-    request.studio_quality = frozen
-        .options
-        .opaque
-        .get("studioQuality")
-        .filter(|q| q.as_str().is_some_and(|q| q != "composition"))
-        .cloned();
     request.studio_render_scale = frozen
         .options
         .opaque
@@ -1183,6 +1176,8 @@ async fn execute_inner(
         .and_then(serde_json::Value::as_bool)
         .filter(|v| *v)
         .map(|_| 0.75);
+    let high = frozen.options.opaque.get("studioRender").and_then(serde_json::Value::as_str) == Some("high");
+    request.studio_quality = high.then(|| "high".into());
     let mut session = pm_engine_service::jobs::JobSession::new(request);
     // Its raster overrides answer from this publication, whatever is edited
     // meanwhile; while their extensions are slow, the sheet says what for.

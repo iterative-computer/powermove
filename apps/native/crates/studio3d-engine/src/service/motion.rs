@@ -290,9 +290,9 @@ impl Motion {
 impl Export {
     /// Motion vectors describe surfaces, not a shadow sliding across them.
     /// Use the existing six-path temporal sample block for moving softboxes.
-    /// Keep draft and small authored sample ceilings intact.
+    /// Keep small authored sample ceilings intact.
     pub fn lighting_samples(&self, base: u32) -> u32 {
-        if self.animated_lighting && !self.quality.fast_denoise {
+        if self.animated_lighting {
             base.max(6.min(self.quality.max_samples).min(self.samples))
         } else {
             base
@@ -361,9 +361,8 @@ mod tests {
                 max_bounces: 6,
                 caustics: true,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             },
             samples: 32,
             flip: false,
@@ -693,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn moving_light_budget_respects_draft_and_authored_limits() {
+    fn moving_light_budget_respects_authored_limits() {
         let mut shot = frame();
         assert_eq!(shot.lighting_samples(2), 2);
         shot.animated_lighting = true;
@@ -702,8 +701,6 @@ mod tests {
         assert_eq!(shot.lighting_samples(2), 4);
         shot.samples = 3;
         assert_eq!(shot.lighting_samples(2), 3);
-        shot.quality.fast_denoise = true;
-        assert_eq!(shot.lighting_samples(1), 1);
     }
 
     #[test]

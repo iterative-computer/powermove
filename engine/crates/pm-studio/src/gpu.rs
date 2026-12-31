@@ -12,14 +12,28 @@ mod emitters;
 mod glow;
 mod glow_aim;
 mod photon_replay;
+mod share;
 mod solids;
 #[cfg(all(feature="oidn",target_os="macos"))]
 mod floor_light;
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+mod frame_doubt;
 mod focus;
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+mod ink;
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+mod outline;
+mod kept;
+pub use kept::KeptMeshes;
 mod mirrors;
 #[cfg(any(feature = "metalfx", feature = "oidn"))]
 #[cfg(target_os = "macos")]
 mod motion;
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+mod window;
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+pub use window::FilmGuide;
+mod pass_times;
 #[cfg_attr(not(all(feature = "metalfx", target_os = "macos")), allow(dead_code))]
 mod caustic_watch;
 pub use caustic_watch::Cadence;
@@ -42,6 +56,8 @@ pub use query::SurfacePick;
 mod metalfx;
 #[cfg(all(feature="oidn",target_os="macos"))]
 mod oidn_zero_copy;
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+mod surface_grain;
 #[cfg(all(feature="oidn",target_os="macos"))]
 pub use oidn_zero_copy::AdaptiveConfig;
 
@@ -67,6 +83,30 @@ struct Params {
     ambient:[f32;4],
     // World-space half-extents around bounds.xyz. Zero w disables culling.
     extent: [f32; 4],
+    /// See [`Apart::words`].
+    apart: [u32; 4],
+}
+
+/// The layers of a scene that are drawn as a picture of their own, to be laid
+/// over the others: what the camera does not see of the rest. They go on
+/// lighting, shading and mirroring as ever.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Apart {
+    /// Bit by bit, the layers drawn over this picture. The camera sees through
+    /// them to what they will hide.
+    pub above: u64,
+    /// Those drawn under it: where one stands in front, it cuts this picture.
+    pub below: u64,
+    /// The sky belongs to one of the others.
+    pub without_sky: bool,
+}
+impl Apart {
+    /// How many layers there may be.
+    pub const LAYERS: usize = 63;
+    fn words(self) -> [u32; 4] {
+        [self.above as u32, (self.above >> 32) as u32, self.below as u32,
+            (self.below >> 32) as u32 | u32::from(self.without_sky) << 31]
+    }
 }
 
 /// Hashed photon grid slots (8 words each); must match trace.wgsl.
@@ -127,6 +167,7 @@ const SCENE = 3u;
 const CLEAR = 2u;
 const SOLID_SHADOW = 4u;
 const SHADOW = 12u;
+const INK = 16u;
 const BLOCKS = 0xffffffu;
 
 fn intersect_from(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool) -> Hit {
@@ -150,8 +191,7 @@ fn intersect_masked(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool, ma
   var h = Hit(tmax, -1, vec2f(0.0), 0u);
   if (arrayLength(&pos) < 3u || P.opts.z == 0u) { return h; }
   var rq: ray_query;
-  var flags = RAY_FLAG_FORCE_OPAQUE;
-  if (any) { flags |= RAY_FLAG_TERMINATE_ON_FIRST_HIT; }
+  let flags = RAY_FLAG_FORCE_OPAQUE | select(0u, RAY_FLAG_TERMINATE_ON_FIRST_HIT, any);
   rayQueryInitialize(&rq, tlas, RayDesc(flags, mask, minimum, tmax, ro, rd));
   rayQueryProceed(&rq);
   let x = rayQueryGetCommittedIntersection(&rq);
@@ -160,7 +200,34 @@ fn intersect_masked(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool, ma
 }
 "#;
 
+/// A kernel of Studio's own. Every read stays inside its buffer, as in any shader
+/// wgpu makes. Two guards are left out: the one that counts a loop's turns, and
+/// the one that asks whether each ray query was begun and stepped. Without the
+/// second, Metal traces a ray with one intersector call
+/// (`third_party/naga/POWERMOVE.md`).
+fn own_kernel(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
+    unguarded_kernel(device, desc, false)
+}
+
+/// The same, but its rays stay queries with their guard. With intersector calls,
+/// Metal's build of the preview's guides found nothing in the first few blocks of
+/// every picture, where no ray is even traced.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+fn own_query_kernel(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
+    unguarded_kernel(device, desc, true)
+}
+
+fn unguarded_kernel(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor, queries: bool) -> wgpu::ShaderModule {
+    let mut checks = wgpu::ShaderRuntimeChecks::checked();
+    checks.force_loop_bounding = false;
+    checks.ray_query_initialization_tracking = queries;
+    // SAFETY: only Studio's fixed sources come here. Their loops all end, and
+    // every ray query is begun and stepped before it is read.
+    unsafe { device.create_shader_module_trusted(desc, checks) }
+}
+
 const TRACE_WGSL: &str = concat!(
+    include_str!("shaders/share-order.wgsl"),
     include_str!("shaders/trace.wgsl"),
     "\n",
     include_str!("shaders/droplets.wgsl"),
@@ -288,7 +355,8 @@ struct Rt {
     /// Without and with lamps in mirrors (`SPEC2_MIRRORS`).
     opaque_native: [Option<wgpu::ComputePipeline>; 2],
     #[cfg(all(feature = "oidn", target_os = "macos"))]
-    guides_native: Option<wgpu::ComputePipeline>,
+    /// By what they draw: see [`Guides`].
+    guides_native: [Option<wgpu::ComputePipeline>; 3],
     aovs_src: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
     aovs: std::collections::HashMap<Option<u32>, wgpu::ComputePipeline>,
     resampled_src: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
@@ -342,6 +410,16 @@ struct PostPipelines {
     atrous: wgpu::ComputePipeline,
     pack: wgpu::ComputePipeline,
     temporal: wgpu::ComputePipeline,
+}
+
+/// What guides-native.wgsl draws.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Guides {
+    All,
+    /// Only the light seen directly.
+    Light,
+    /// Only how much of each pixel is covered.
+    Cover,
 }
 
 /// Lazily compiled software-BVH pipelines (skipped on hardware-RT Macs until requested).
@@ -574,11 +652,17 @@ const LEAN_PATHS: u32 = 1 << 15;
 const PATH_GUIDING: u32 = 1 << 16;
 #[cfg_attr(not(all(feature = "oidn", target_os = "macos")), allow(dead_code))]
 pub(super) const FAST_ADAPTIVE: u32 = 1 << 17;
+/// Each frame looks at places of its own within a pixel. See frame_shift().
+const OWN_PLACES: u32 = 1 << 18;
+/// A finished still: light goes as deep into glass as in a video's frames.
+const DEEP_GLASS: u32 = 1 << 19;
+/// See has_its_share() in compact.wgsl.
+const WHOLE_PATHS: u32 = 1 << 21;
 const GUIDE_GRID_BYTES: u64 = 16384 * 16 * 4;
 /// The largest rig trace.wgsl weighs in full at a visible surface.
 const RIG_LIGHTS: u32 = 32;
 const PARAMS_RING_SLOTS: usize = 32;
-const PARAMS_STRIDE: u64 = 256;
+const PARAMS_STRIDE: u64 = 512;
 const _: () = assert!(std::mem::size_of::<Params>() as u64 <= PARAMS_STRIDE);
 
 /// `tiles`: what refine.wgsl wrote, its count before the indirect arguments.
@@ -1211,6 +1295,61 @@ mod native_shadow_tests {
     }
 
     #[test]
+    fn triangles_without_area_leave_no_holes_beside_them() {
+        // Metal loses some triangles that lie next to one without area in the
+        // list, as at the poles of a sphere or where a bevel ends in a point.
+        use crate::{math::{Vec3, v3}, scatter::Instance, scene::{Camera, Material, Object}};
+        let Ok(mut r) = Renderer::new(256, 256) else { return };
+        if !r.hardware_rt { return; }
+        const CELLS: u32 = 24;
+        let mut random = 1u32;
+        let mut pick = |n: u32| {
+            random = random.wrapping_mul(747796405).wrapping_add(2891336453);
+            (random >> 16) % n
+        };
+        // Squares of four triangles around a point, and empty ones among them.
+        let mut mesh = crate::mesh::Mesh::default();
+        for cell in 0..CELLS * CELLS {
+            let at = |x: f32, y: f32| v3((cell % CELLS) as f32 + x, (cell / CELLS) as f32 + y, 0.) * (4. / CELLS as f32) - v3(2., 2., 0.);
+            let base = mesh.positions.len() as u32;
+            for (x, y) in [(0.5, 0.5), (0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+                mesh.positions.push(at(x, y));
+                mesh.normals.push(v3(0., 0., 1.));
+                mesh.uvs.push([0.5; 2]);
+            }
+            for side in 0..4 {
+                let turned = |[a, b, c]: [u32; 3], by| [[a, b, c], [b, c, a], [c, a, b]][by as usize].map(|i| base + i);
+                let (near, far) = (1 + side, 1 + (side + 1) % 4);
+                for _ in 0..pick(3) {
+                    let empty = [[0, far, 0], [near, near, 0], [0, 0, far], [near, far, far]][pick(4) as usize];
+                    mesh.indices.push(turned(empty, pick(3)));
+                }
+                mesh.indices.push(turned([0, near, far], pick(3)));
+            }
+        }
+        let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        scene.camera = Camera::lens(v3(0., 0., 3.), Vec3::ZERO, 50., 0.);
+        scene.shadow_catcher = false;
+        scene.lights.clear();
+        scene.world = Default::default();
+        scene.environment = (Vec3::splat(1.), Vec3::splat(1.));
+        scene.materials = vec![Material::dielectric(Vec3::splat(0.7), 1.)];
+        scene.objects = vec![Object { mesh, material: 0 }];
+        for placed in [false, true] {
+            if placed { scene.instances = vec![Instance::default()]; }
+            let prepared = scene.prepare();
+            match &prepared.instancing {
+                Some(i) => r.set_instanced_scene(&scene, &prepared, &i.geometries, &i.placements, i.top_nodes, true),
+                None => r.set_scene(&scene, &prepared),
+            }
+            assert!(r.uses_hardware_rt());
+            r.trace(1, 1, true, 64);
+            let dark = r.linear_beauty().chunks_exact(4).filter(|c| c[0] < 0.2).count();
+            assert!(dark == 0, "{dark} of 65536 pixels show a hole (placed: {placed})");
+        }
+    }
+
+    #[test]
     fn lighting_edits_reuse_only_identical_acceleration_inputs() {
         let Ok(mut r) = Renderer::new(64, 48) else { return };
         if !r.hardware_rt { return; }
@@ -1519,9 +1658,9 @@ mod native_shadow_tests {
             module: &rt.module,
             entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions {
-                // The scenes here have no mirrors. Unused code for them may
-                // still round an edge ray the other way.
-                constants: &[("opaque_native", 1.0), ("cap_mask2", f64::from(!SPEC2_MIRRORS))],
+                // The scenes here have no mirrors and nothing guides their paths.
+                // Unused code for those may still round a ray the other way.
+                constants: &[("opaque_native", 1.0), ("cap_mask2", f64::from(!(SPEC2_MIRRORS | SPEC2_PATH_GUIDING)))],
                 ..Default::default()
             },
             cache: None,
@@ -1544,7 +1683,11 @@ mod native_shadow_tests {
             let shared = r.rt.as_mut().unwrap().opaque_native[0].replace(dynamic.clone()).unwrap();
             let (reference, reference_counts) = render(&mut r);
             r.rt.as_mut().unwrap().opaque_native[0] = Some(shared);
-            assert_eq!(counts, reference_counts);
+            // The weights are sums too: the last bit may round the other way.
+            assert_eq!(counts.len(), reference_counts.len());
+            for (a, b) in counts.iter().zip(&reference_counts) {
+                assert!((a - b).abs() <= 1e-6, "edit {edit}: weight {a} vs {b}");
+            }
             assert!(reference.chunks_exact(4).any(|p| p[0] > 0.1));
             for (a, b) in actual.iter().zip(reference) {
                 assert!((a - b).abs() <= 1e-4 * b.abs().max(1.), "edit {edit}: {a} vs {b}");
@@ -1564,7 +1707,7 @@ fn directions(@builtin(local_invocation_index) i: u32) {
   accum[i] = vec4f(f32(value >> 16u), f32(value & 65535u), 0., 0.);
 }
 "#;
-        let module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = own_kernel(&r.device, wgpu::ShaderModuleDescriptor {
             label: Some("Sobol directions"),
             source: wgpu::ShaderSource::Wgsl(format!("{TRACE_WGSL}\n{source}").into()),
         });
@@ -1715,7 +1858,7 @@ fn verify_floor(@builtin(global_invocation_id) g: vec3u) {
   }
 }
 "#;
-        let module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = own_kernel(&r.device, wgpu::ShaderModuleDescriptor {
             label: Some("photon grid round trip"),
             source: wgpu::ShaderSource::Wgsl(format!("{TRACE_WGSL}\n{source}").into()),
         });
@@ -2407,7 +2550,7 @@ impl WorldUpload<'_> {
         if self.pixels.is_empty() {
             return rows;
         }
-        // At most 5.5 KiB for 32 lights. Fall back to the compact layout
+        // At most 270 KB for 32 lights. Fall back to the compact layout
         // near the binding limit or beyond exact f32 world offsets.
         let capacity = 32.max(count);
         let gap = (capacity - count) * 4;
@@ -2457,6 +2600,7 @@ pub struct Renderer {
     /// Trace one path per pixel while history does the averaging, in playback
     /// and export. Glossy and glass surfaces otherwise ask for up to six.
     pub lean_paths: bool,
+    share: Option<share::Share>,
     /// Average noisy highlights closer to linear light in the temporal
     /// denoiser. Rare bright reflections keep more of their energy. They
     /// also fade more slowly, so moving lights in playback leave it off.
@@ -2477,6 +2621,10 @@ pub struct Renderer {
     history_valid: bool,
     previous_camera: [[f32;4];4],
     current_instance_worlds: Vec<[f32; 12]>,
+    kept_meshes: Option<KeptMeshes>,
+    /// Streamed uploads that kept nothing of the last one.
+    pub whole_uploads: u64,
+    renumber: Option<wgpu::ComputePipeline>,
     previous_instance_worlds: Vec<[f32; 12]>,
     /// Instant Neural mode (opts.x == 2): full Cycles BSDF + bounces + ReSTIR DI
     /// + Halton jitter fed into MetalFX Temporal Denoised Scaler.
@@ -2493,26 +2641,39 @@ pub struct Renderer {
     /// The moment being traced and how many the frame's exposure has. See
     /// `exposure()` in trace.wgsl.
     moment: Option<(u32, u32)>,
+    /// [`Self::split_background`] is to follow an adaptive frame.
+    pub keep_first_hits: bool,
+    first_hits: Option<wgpu::Buffer>,
+    /// How many times High has gone through the moments of this frame's exposure,
+    /// and the pixels that still want rays.
+    whole_round: u32,
+    whole_active: u32,
     /// Photons in the map its last traced moment left.
     #[cfg(all(feature="oidn",target_os="macos"))]
     exposure_photons: f32,
     /// Bounces, clamp and caustic map of the native trace that did, for
     /// refine_native() to continue.
-    refine_noted: Option<(u32, u32, bool)>,
+    refine_noted: Option<(u32, u32, u32, bool)>,
+    /// The film still has the doubt of its pixels beside their coverage.
+    doubt_in_film: bool,
     readback: wgpu::Buffer,
     f32_readback: std::cell::RefCell<Option<(u64, wgpu::Buffer)>>,
     scene_caps: u32,
+    /// Some material came with an imported model.
+    imported_models: bool,
     scene_caps2: u32,
     timeline_cap_hints: u32,
     aniso_tri_fraction: f32,
     has_vertex_alpha: bool,
+    /// Some material lets part of what is behind it through, whatever its pictures do.
+    see_through: bool,
     material_tri_counts: Vec<u32>,
     solids: solids::Solids,
     mirrors: mirrors::Mirrors,
     focus: focus::Focus,
     #[cfg(all(feature="oidn",target_os="macos"))]
     floor_light: floor_light::FloorLight,
-    /// Let quick exports solve the studio floor's light once per frame. See
+    /// Let exports solve the studio floor's light once per frame. See
     /// floor_light.rs. Off, every ray works it out by itself.
     pub store_floor_light: bool,
     total_tris: usize,
@@ -2545,6 +2706,12 @@ pub struct Renderer {
     pub samples: u32,
     /// Completed Native dispatches since the last reset (for running-mean accumulation across reset=false continuations).
     native_steps: u32,
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    frame_doubt: Option<frame_doubt::Pass>,
+    /// Rays the moments of this frame each take besides the ones asked for.
+    more_rays: u32,
+    /// Whether a frame of this shot asked for more. See `reset_export_temporal`.
+    noisy_shot: bool,
     // Trace helpers restore caller settings before deferred MetalFX resolves.
     // Keep the mode that actually produced the current accumulation.
     last_trace_mode: u32,
@@ -2556,6 +2723,22 @@ pub struct Renderer {
     /// Stabilise consecutive native (OIDN) video export frames with
     /// reprojected history. See shaders/oidn-temporal.wgsl.
     pub export_temporal: bool,
+    /// This video frame is averaged with the ones on either side of it later,
+    /// so it keeps a [`FilmGuide`] and takes nothing from those before it.
+    pub centred: bool,
+    /// Show what a frame's rays found, and of the denoised picture only that it
+    /// has no grain. For High, whose rays are many. See traced.wgsl.
+    pub whole_paths: bool,
+    /// Then a pixel gets as many rays as one of them moves it, in levels of the
+    /// finished picture, times this.
+    pub rays_per_level: f32,
+    /// How many pictures of this same instant are averaged. They share the extra
+    /// rays that one would get by itself.
+    pub takes: u32,
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    film_guide: Option<FilmGuide>,
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    window: Option<window::Window>,
     /// Trace photons for caustics (glass or polished metal in the scene; not Live).
     pub caustics: bool,
     sharp_caustics: bool,
@@ -2577,9 +2760,13 @@ pub struct Renderer {
     adaptive_enabled: bool,
     adaptive_floor: u32,
     scene_adaptive: crate::environment::AdaptiveSampling,
+    /// Haze lies before everything, and no cloud or fire of its own shape.
+    even_haze: bool,
     last_adaptive: Option<(crate::environment::AdaptiveSampling, bool)>,
     pub budget_batch_samples: u32,
     shutter_guides: bool,
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    grain: Option<surface_grain::SurfaceGrain>,
     /// Use hardware ray tracing when the GPU has it (Apple M3 and later
     /// accelerate it; M1/M2 run Metal's ray queries in software).
     pub hardware_rt: bool,
@@ -2623,6 +2810,10 @@ pub struct Renderer {
     short_lived: bool,
     #[cfg(all(feature = "metalfx", target_os = "macos"))]
     stand_in: metalfx::StandIn,
+    #[cfg(all(feature = "metalfx", target_os = "macos"))]
+    ink: ink::Ink,
+    #[cfg(all(feature = "metalfx", target_os = "macos"))]
+    outline: outline::Outline,
     pub last_surface:Option<u64>,
     /// See [`Renderer::release_at_rest`].
     film_released: bool,
@@ -2662,7 +2853,7 @@ fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
 }
 /// Names a compute pass in Instruments and Xcode's GPU captures.
 fn named_pass(label: &'static str) -> wgpu::ComputePassDescriptor<'static> {
-    wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None }
+    wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: pass_times::writes(label) }
 }
 fn uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -2710,7 +2901,8 @@ impl Renderer {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("pm-studio"),
             required_limits: limits,
-            required_features: if rt_ok { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() },
+            required_features: (adapter.features() & wgpu::Features::TIMESTAMP_QUERY)
+                | if rt_ok { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() },
             // SAFETY: ray queries are wgpu's experimental feature; Studio only
             // traces opaque triangles through one instance, the tested path.
             experimental_features: if rt_ok { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
@@ -2739,6 +2931,7 @@ impl Renderer {
     /// tracing unless the device was created with ray queries (`rt`).
     pub fn with_device(device: wgpu::Device, queue: wgpu::Queue, adapter: String, rt_ok: bool, width: u32, height: u32) -> Result<Renderer, String> {
         crate::validation::target_bytes(width,height,u64::from(device.limits().max_storage_buffer_binding_size))?;
+        pass_times::begin(&device, &queue);
         let rt_ok = rt_ok && device.limits().max_storage_buffers_per_shader_stage >= 14;
         if device.limits().max_storage_buffers_per_shader_stage < 10 {
             return Err("Studio needs 10 storage buffers per shader stage".into());
@@ -2789,7 +2982,7 @@ impl Renderer {
                     count: None,
                 }, storage(1, true), storage(2, false)],
             });
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let module = own_kernel(&device, wgpu::ShaderModuleDescriptor {
                 label: Some("trace rt"),
                 source: wgpu::ShaderSource::Wgsl(
                     format!("{}\n{}", rt_source(), compact::RT_ENTRY_SOURCE).into(),
@@ -2800,7 +2993,7 @@ impl Renderer {
                 floor_cache: None,
                 layout, module, pl, trace: None, trace_specialized: std::collections::HashMap::new(), aniso_split: None, opaque_native: [None, None],
                 #[cfg(all(feature = "oidn", target_os = "macos"))]
-                guides_native: None,
+                guides_native: [None, None, None],
                 aovs_src: None, aovs: std::collections::HashMap::new(), resampled_src: None, resampled: Default::default(),
                 photons: Default::default(), group: None, tlas: None, blas: Vec::new(), parts: Vec::new(), instance_geometry: Vec::new(),
             }
@@ -2882,6 +3075,7 @@ impl Renderer {
             reuse_photon_paths: true,
             light_motion: None,
             lean_paths: false,
+            share: None,
             preserve_highlights: false,
             export_filter: false,
             photon_budget: PhotonBudget::Complete,
@@ -2893,6 +3087,9 @@ impl Renderer {
             history: [buf("history a", 64, rw), buf("history b", 64, rw)],
             history_index: 0, history_valid: false, previous_camera: [[0.;4];4],
             current_instance_worlds: Vec::new(),
+            kept_meshes: None,
+            whole_uploads: 0,
+            renumber: None,
             previous_instance_worlds: Vec::new(),
             instant_neural: false,
             instant_cycles: false,
@@ -2900,16 +3097,23 @@ impl Renderer {
             detail_samples: 128,
             note_doubt: false,
             moment: None,
+            keep_first_hits: false,
+            first_hits: None,
+            whole_round: 0,
+            whole_active: 0,
             #[cfg(all(feature="oidn",target_os="macos"))]
             exposure_photons: 0.,
             refine_noted: None,
+            doubt_in_film: false,
             readback: buf("readback", 64, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             f32_readback: std::cell::RefCell::new(None),
             scene_caps: 0,
+            imported_models: false,
             scene_caps2: 0,
             timeline_cap_hints: 0,
             aniso_tri_fraction: 1.0,
             has_vertex_alpha: false,
+            see_through: false,
             material_tri_counts: Vec::new(),
             solids: Default::default(),
             mirrors: Default::default(),
@@ -2948,11 +3152,23 @@ impl Renderer {
             bounds: [0.0, 0.0, 0.0, 1.0],
             samples: 0,
             native_steps: 0,
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            frame_doubt: None,
+            more_rays: 0,
+            noisy_shot: false,
             last_trace_mode: 0,
             frame: 0,
             live: false,
             quality_temporal: false,
             export_temporal: false,
+            centred: false,
+            whole_paths: false,
+            rays_per_level: 25.,
+            takes: 1,
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            film_guide: None,
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            window: None,
             caustics: false,
             sharp_caustics: false,
             caustics_enabled: true,
@@ -2965,9 +3181,12 @@ impl Renderer {
             adaptive_enabled: false,
             adaptive_floor: 0,
             scene_adaptive: Default::default(),
+            even_haze: false,
             last_adaptive: None,
             budget_batch_samples: 4,
             shutter_guides: false,
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            grain: None,
             hardware_rt: true,
             rt,
             #[cfg(all(feature="metalfx",target_os="macos"))] metalfx:None,
@@ -2992,6 +3211,10 @@ impl Renderer {
             short_lived: false,
             #[cfg(all(feature = "metalfx", target_os = "macos"))]
             stand_in: Default::default(),
+            #[cfg(all(feature = "metalfx", target_os = "macos"))]
+            ink: Default::default(),
+            #[cfg(all(feature = "metalfx", target_os = "macos"))]
+            outline: Default::default(),
             resampled_gi: std::env::var_os("STUDIO_NO_RESTIR_GI").is_none(),
             has_gi_surfaces: false,
             photons_emitted: 0.0,
@@ -3032,6 +3255,10 @@ impl Renderer {
             self.floor_light.rest();
             if let Some(zc) = self.oidn_zc.as_mut() {
                 zc.rest();
+            }
+            self.film_guide = None;
+            if let Some(window) = &mut self.window {
+                window.rest();
             }
         }
         #[cfg(all(feature="metalfx",target_os="macos"))]
@@ -3290,6 +3517,15 @@ impl Renderer {
 
     pub fn uploaded_world_generation(&self) -> Option<u64> {
         self.uploaded_world_generation
+    }
+
+    /// Whether an upload of other meshes finds this world on the GPU, behind as
+    /// many rows of `lights` and `instances`: it can then come without one.
+    pub fn holds_world(&self, generation: u64, lights: usize, instances: usize) -> bool {
+        self.uploaded_world_generation == Some(generation)
+            && self.scene_buffers.len() == 5
+            && self.light_count as usize == lights
+            && self.instance_count as usize == instances
     }
 
     /// Only sky orientation, power or background visibility changed. The
@@ -3654,7 +3890,10 @@ impl Renderer {
         let dynamic_prefix = &prepared.sdata[..dynamic_len.min(prepared.sdata.len())];
         let mut world_upload = world_upload;
         let mut reserved_rows = 0;
-        if need_upload || self.uploaded_world_generation != Some(world_generation) {
+        let world_there = (need_upload && world_upload.is_none()
+            && self.holds_world(world_generation, prepared.lights.len(), placements.len()))
+            .then(|| self.scene_buffers[3].clone());
+        if (need_upload && world_there.is_none()) || self.uploaded_world_generation != Some(world_generation) {
             self.streamed_map_row = None;
             if let Some(wu) = &mut world_upload {
                 let limit = self.device.limits().max_storage_buffer_binding_size as usize / 16;
@@ -3670,6 +3909,12 @@ impl Renderer {
             // apps' work included, so do without those that only save memory.
             let brief = self.moving && self.short_lived && triangle_count <= BRIEF_TRIANGLES;
             self.short_lived = self.moving;
+            let mut kept = if material_tri_counts.as_ref().is_some_and(|c| c.len() == prepared.materials.len()) {
+                self.take_kept(geometries, placements, triangle_count)
+            } else {
+                self.kept_meshes = None;
+                None
+            };
             self.photons_emitted = 0.;
             self.invalidate_resampling();
             self.trace_group = None;
@@ -3680,8 +3925,11 @@ impl Renderer {
                 rt.parts.clear();
             }
             self.scene_buffers.clear();
-            self.history_valid = false;
-            self.previous_instance_worlds.clear();
+            if kept.is_none() {
+                self.whole_uploads += 1;
+                self.history_valid = false;
+                self.previous_instance_worlds.clear();
+            }
             self.current_instance_worlds = placements.iter().map(|p| p.transform).collect();
             self.instance_count = placements.len() as u32;
 
@@ -3694,13 +3942,13 @@ impl Renderer {
             let tris_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("tris"),
                 size: tri_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
             let pos_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("positions"),
                 size: pos_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | pos_extra,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC | pos_extra,
                 mapped_at_creation: false,
             });
 
@@ -3711,10 +3959,16 @@ impl Renderer {
                 .filter(|c| c.len() == prepared.materials.len())
                 .unwrap_or_else(|| vec![0u32; prepared.materials.len()]);
             let mut has_vertex_alpha = false;
-            self.solids.begin_triangles();
-            self.mirrors.begin_triangles(geometries);
-            self.focus.begin_triangles(&prepared.materials, geometries);
-            if triangle_count > 0 {
+            if let Some(kept) = &kept {
+                // What is kept may have them still.
+                has_vertex_alpha = self.has_vertex_alpha
+                    | self.copy_kept(kept, &prepared.materials, geometries, &tris_buf, &pos_buf, &mut fill_chunk);
+            } else {
+                self.solids.begin_triangles();
+                self.mirrors.begin_triangles(geometries);
+                self.focus.begin_triangles(&prepared.materials, geometries);
+            }
+            if triangle_count > 0 && kept.is_none() {
                 const CHUNK_TRIS: usize = 16_384;
                 let chunk_cap = triangle_count.min(CHUNK_TRIS);
                 let slot_count = if triangle_count > CHUNK_TRIS { 2 } else { 1 };
@@ -3814,7 +4068,7 @@ impl Renderer {
             self.light_count = prepared.lights.len() as u32;
             if let Some(wu) = world_upload {
                 self.update_env_texture_from_world_upload(wu);
-            } else {
+            } else if world_there.is_none() {
                 self.update_env_texture(prepared);
             }
             let t_after_env = Instant::now();
@@ -3939,7 +4193,10 @@ impl Renderer {
                 let fx_handle: Option<std::thread::ScopedJoinHandle<'_, Result<(), String>>> = None;
 
                 let t_sdata = Instant::now();
-                let sdata_buf = if let Some(wu) = world_upload {
+                let sdata_buf = if let Some(there) = world_there {
+                    queue.write_buffer(&there, 0, bytemuck::cast_slice(dynamic_prefix));
+                    there
+                } else if let Some(wu) = world_upload {
                     Self::create_sdata_buffer_streamed(device, queue, dynamic_prefix, wu, reserved_rows)
                 } else {
                     Self::create_scene_buffer(
@@ -3955,8 +4212,13 @@ impl Renderer {
                     && !geometries.is_empty()
                     && !placements.is_empty()
                 {
-                    let blases = Self::build_compacted_blases(device, queue, &pos_buf, geometries, brief);
-                    let parts = Self::build_parts(device, queue, &pos_buf, solids.splits());
+                    let (blases, parts) = match &mut kept {
+                        Some(kept) => kept.structures(device, queue, &pos_buf, geometries, solids.splits()),
+                        None => (
+                            Self::build_compacted_blases(device, queue, &pos_buf, geometries, brief, brief),
+                            Self::build_parts(device, queue, &pos_buf, solids.splits(), brief),
+                        ),
+                    };
                     let (tlas, group) = Self::build_tlas_and_group(
                         device, queue, &rt.layout, &blases, &parts, placements, solids, &self.glow);
                     Some((blases, parts, tlas, group))
@@ -4105,17 +4367,23 @@ impl Renderer {
             return;
         }
         let ranges: Vec<_> = dirty.iter().map(|&i| geometries[i].clone()).collect();
-        let built = Self::build_compacted_blases(&self.device, &self.queue, &self.scene_buffers[4], &ranges, true);
+        let built = Self::build_compacted_blases(&self.device, &self.queue, &self.scene_buffers[4], &ranges, true, self.moving);
         for (&index, blas) in dirty.iter().zip(built) {
             rt.blas[index] = blas;
         }
+        if self.moving {
+            for g in &ranges {
+                self.solids.loosen(g.first_vertex / 3);
+            }
+            rt.parts.retain(|(split, _)| self.solids.splits().contains(split));
+        }
         // The parts that shadow rays meet are cut from the same triangles.
         let touched = |split: &solids::Split| {
-            let first = split.solid.iter().chain(&split.clear).map(|r| r.start).min().unwrap_or(u32::MAX);
+            let first = split.first();
             ranges.iter().any(|g| (g.first_vertex / 3..(g.first_vertex + g.vertex_count) / 3).contains(&first))
         };
         for part in rt.parts.iter_mut().filter(|p| touched(&p.0)) {
-            let mut made = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], std::slice::from_ref(&part.0));
+            let mut made = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], std::slice::from_ref(&part.0), self.moving);
             *part = made.pop().expect("one for one");
         }
     }
@@ -4233,6 +4501,7 @@ impl Renderer {
     fn classify_scene(&mut self, scene: &Scene, prepared: &Prepared) {
         let counts = (self.material_tri_counts.len() == prepared.materials.len())
             .then_some(self.material_tri_counts.as_slice());
+        self.imported_models = prepared.materials.iter().any(|m| m.imported[5][3] > 0.5);
         self.scene_caps = compute_scene_caps_cached(
             prepared,
             self.light_count,
@@ -4242,7 +4511,10 @@ impl Renderer {
             &mut self.coverage_layers,
         );
         self.scene_caps2 = compute_scene_caps2(scene, prepared);
+        self.see_through = (self.has_vertex_alpha && self.scene_caps & SPEC_VERTEX_COLOR != 0)
+            || prepared.materials.iter().any(|m| m.extra[2] < 1. || m.policy[2] > 1.);
         self.scene_adaptive = scene.world.adaptive;
+        self.even_haze = scene.world.atmosphere.density > 0. && scene.world.volumes.is_empty();
         self.aniso_tri_fraction = compute_aniso_tri_fraction(&prepared.materials, counts, self.total_tris);
         // Caustics only where something can focus light: glass or polished metal.
         self.caustics = prepared.materials.iter().any(crate::scene::GpuMaterial::can_cast_caustics);
@@ -4294,6 +4566,7 @@ impl Renderer {
         pos_buf: &wgpu::Buffer,
         geometries: &[RtGeometry],
         brief: bool,
+        passing: bool,
     ) -> Vec<wgpu::Blas> {
         let sizes: Vec<_> = geometries
             .iter()
@@ -4307,7 +4580,7 @@ impl Renderer {
             .collect();
         let compact_flags = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
             | wgpu::AccelerationStructureFlags::ALLOW_COMPACTION;
-        let fast_flags = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE;
+        let fast_flags = Self::mesh_flags(passing);
         let t_blas = Instant::now();
         // Compact meshes large enough for compaction to save meaningful VRAM,
         // keeping the single-BLAS-per-encoder path (avoiding Metal multi-BLAS
@@ -4452,11 +4725,22 @@ impl Renderer {
         compacted_blases
     }
 
+    /// Of a mesh in its shape of this picture only, the rays do not win back what
+    /// the better tree costs to build.
+    fn mesh_flags(passing: bool) -> wgpu::AccelerationStructureFlags {
+        if passing {
+            wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD
+        } else {
+            wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+        }
+    }
+
     fn build_parts(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pos_buf: &wgpu::Buffer,
         splits: &[solids::Split],
+        passing: bool,
     ) -> Vec<(solids::Split, [wgpu::Blas; 2])> {
         let build = |triangles: &[std::ops::Range<u32>]| {
             let corners: Vec<u32> = triangles.iter().flat_map(|r| 3 * r.start..3 * r.end).collect();
@@ -4477,7 +4761,7 @@ impl Renderer {
             let blas = device.create_blas(
                 &wgpu::CreateBlasDescriptor {
                     label: Some("shadow part"),
-                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                    flags: Self::mesh_flags(passing),
                     update_mode: wgpu::AccelerationStructureUpdateMode::Build,
                 },
                 wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
@@ -4584,10 +4868,10 @@ impl Renderer {
             rt.group = None;
             rt.tlas = None;
             rt.blas.clear();
-            rt.blas = Self::build_compacted_blases(&self.device, &self.queue, &self.scene_buffers[4], geometries, false);
+            rt.blas = Self::build_compacted_blases(&self.device, &self.queue, &self.scene_buffers[4], geometries, false, false);
         }
         if rebuild || !kept {
-            rt.parts = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], solids.splits());
+            rt.parts = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], solids.splits(), false);
         }
         rt.instance_geometry.clear();
         rt.instance_geometry.extend(placements.iter().map(|p| p.geometry as u32));
@@ -4604,9 +4888,15 @@ impl Renderer {
 
     /// A texture edit can open a hole in an instance that was solid before.
     fn refresh_shadow_masks(&mut self) {
+        if self.rt.as_ref().is_some_and(|rt| rt.tlas.is_some()) && self.solids.refresh(&self.opaque_layers) {
+            self.rebuild_instances();
+        }
+    }
+
+    /// The same meshes in the same places, with new masks.
+    fn rebuild_instances(&mut self) {
         let Some(rt) = self.rt.as_mut() else { return };
         let Some(tlas) = rt.tlas.as_mut() else { return };
-        if !self.solids.refresh(&self.opaque_layers) { return; }
         let masks = self.solids.masks();
         if rt.instance_geometry.is_empty() {
             // The whole scene as one mesh (see build_rt).
@@ -4622,19 +4912,38 @@ impl Renderer {
             let i = slot.as_ref()?;
             Some(RtPlacement { geometry: geometry as usize, transform: i.transform, triangle_offset: i.custom_data })
         }).collect();
-        rt.parts = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], self.solids.splits());
+        rt.parts = Self::build_parts(&self.device, &self.queue, &self.scene_buffers[4], self.solids.splits(), false);
         let (tlas, group) = Self::build_tlas_and_group(
             &self.device, &self.queue, &rt.layout, &rt.blas, &rt.parts, &placements, &self.solids, &self.glow);
         rt.group = Some(group);
         rt.tlas = Some(tlas);
     }
 
+    /// A hair below what stands on it. Where the bottom of a glass lies in the very
+    /// plane of the floor, the light that goes through one of them misses the other,
+    /// and the glass looks smoked. Many times what rounding moves a ray by. In
+    /// whole powers of two: things that move change the bounds a little in every
+    /// frame, and light stored for a floor is lost with every change of its height.
+    /// A camera that lies in the floor sees it edge on, and so it stays.
+    fn floor_beneath(floor: f32, bounds: [f32; 4], camera: f32) -> f32 {
+        let most = bounds.iter().fold(1f32, |most, v| most.max(v.abs()));
+        let below = floor - 1.5e-5 * most.log2().ceil().exp2();
+        if camera <= floor && camera > below { floor } else { below }
+    }
+
     /// Update the already serialized camera basis, keeping the editor's camera roll.
     pub fn set_view(&mut self, camera: [[f32; 4]; 4], ground: [f32;4], shadows: bool, bounds: [f32;4]) {
         self.base.cam_pos = camera[0]; self.base.cam_fwd = camera[1];
         self.base.cam_right = camera[2]; self.base.cam_up = camera[3];
-        self.base.ground = ground; self.base.opts[1] = u32::from(!shadows) | self.effective_scene_caps();
+        self.base.ground = [ground[0], ground[1], ground[2], Self::floor_beneath(ground[3], bounds, camera[0][1])];
+        self.base.opts[1] = u32::from(!shadows) | self.effective_scene_caps();
         self.set_scene_bounds(bounds);
+        self.samples = 0;
+    }
+
+    /// Draw only some of the layers. A new camera ends it.
+    pub fn set_apart(&mut self, apart: Apart) {
+        self.base.apart = apart.words();
         self.samples = 0;
     }
 
@@ -4660,12 +4969,13 @@ impl Renderer {
             dims: [self.width, self.height, 0, 1],
             counts: [self.light_count, 6, 1, 0],
             opts: [0, self.effective_scene_caps(), 0, 0],
-            ground: (scene.environment.1 * 0.5).to4(0.0),
+            ground: (scene.environment.1 * 0.5).to4(Self::floor_beneath(0., self.bounds, scene.camera.position.y)),
             caustic: [0.0; 4],
             bounds: self.bounds,
             iris: [0.,0.,0.,1.],
             ambient:[0.;4],
             extent: self.base.extent,
+            apart: [0; 4],
         };
         self.exposure = scene.exposure;
         // Product scenes show their backdrop; the app's layers leave the void transparent.
@@ -4952,7 +5262,7 @@ impl Renderer {
     }
 
     fn compile_sw(device: &wgpu::Device, trace_layout: &wgpu::BindGroupLayout) -> SwPipelines {
-        let trace_src = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let trace_src = own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("trace.wgsl"),
             source: wgpu::ShaderSource::Wgsl(trace_source().into()),
         });
@@ -5004,7 +5314,10 @@ impl Renderer {
     }
 
     fn effective_scene_caps(&self) -> u32 {
-        let base = self.scene_caps & DISPATCH_CAPS;
+        let mut base = self.scene_caps & DISPATCH_CAPS;
+        if self.base.apart != [0; 4] {
+            base |= CAP_HIDDEN_PRIMARY;
+        }
         if base & CAP_TEXTURE_COLOR_ALPHA == 0 {
             return base;
         }
@@ -5047,6 +5360,10 @@ impl Renderer {
     }
 
     fn uses_photons(&self, live: bool) -> bool {
+        self.has_caustics(live) && !self.whole_paths
+    }
+
+    fn has_caustics(&self, live: bool) -> bool {
         self.caustics && self.caustics_enabled && !live && self.light_count > 0
     }
 
@@ -5170,7 +5487,7 @@ impl Renderer {
                 cache: None,
             })
         };
-        let post_src = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let post_src = own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("post.wgsl"),
             source: wgpu::ShaderSource::Wgsl(format!("{DISPLAY_TONE_WGSL}\n{}", include_str!("shaders/post.wgsl")).into()),
         });
@@ -5213,6 +5530,26 @@ impl Renderer {
         }
         caps == CAP_VALID && !self.has_shadow_catcher() && (self.base.opts[3] & 1) == 0
             && self.light_count >= 3
+    }
+
+    /// A lit screen or key is as sharp as the rays that drew it, for nothing
+    /// cleans light seen directly. An export traces few to a pixel. Ones that
+    /// only look cost next to nothing, so it draws that light with many.
+    fn draws_light_apart(&self) -> bool {
+        cfg!(all(feature = "oidn", target_os = "macos")) && self.can_trace_opaque_native()
+            && !self.use_native_guides() && self.base.cam_pos[3] <= 0. && self.moment.is_none()
+    }
+
+    /// How much of a pixel something out of focus covers is as grainy as the few
+    /// rays that drew it. Ones that only look can tell it far better, where all
+    /// that a ray meets is solid.
+    fn counts_cover_apart(&self) -> bool {
+        const NOT_SOLID: u32 = CAP_HIDDEN_PRIMARY | CAP_VOLUMES | CAP_TEXTURE_COLOR_ALPHA;
+        cfg!(all(feature = "oidn", target_os = "macos")) && self.uses_hardware_rt() && !self.use_native_guides()
+            && self.moment.is_none() && self.base.cam_pos[3] > 0. && self.base.backdrop[3] < 0.5
+            && !self.see_through && self.effective_scene_caps() & NOT_SOLID == 0
+            && self.scene_caps & (SPEC_TRANSMISSION | SPEC_THIN_LEAF) == 0
+            && self.scene_caps2 & (SPEC2_LOOKS | SPEC2_HAIR) == 0
     }
 
     fn ensure_rt_trace(&mut self) {
@@ -5301,7 +5638,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&self.trace_layout), Some(&rt.layout), Some(&layout)],
             immediate_size: 0,
         });
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
             label: Some("trace rt aniso split"),
             source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", rt_source(), ANISO_SPLIT_WGSL).into()),
         });
@@ -5314,7 +5651,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&prepare_layout)],
             immediate_size: 0,
         });
-        let prepare_mod = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let prepare_mod = own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
             label: Some("aniso split prepare"),
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
@@ -5566,12 +5903,13 @@ impl Renderer {
     #[cfg(all(feature = "oidn", target_os = "macos"))]
     /// `has_glow`: the traced film already holds the light of blurred lamps, as
     /// adaptive tracing leaves it, so only the sharp part is taken from here.
-    pub(super) fn encode_guides_native(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32, has_glow: bool) {
+    /// `light_only`: draw nothing but the light seen directly.
+    pub(super) fn encode_guides_native(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32, has_glow: bool, only: Guides) {
         if self.rt.is_none() { return; }
         {
             let rt = self.rt.as_mut().unwrap();
-            if rt.guides_native.is_none() {
-                let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            if rt.guides_native[only as usize].is_none() {
+                let module = own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
                     label: Some("guides-native.wgsl"),
                     source: wgpu::ShaderSource::Wgsl(concat!(
                         include_str!("shaders/guides-native.wgsl"),
@@ -5579,12 +5917,18 @@ impl Renderer {
                         include_str!("shaders/droplets.wgsl"),
                     ).into()),
                 });
-                rt.guides_native = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                rt.guides_native[only as usize] = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("guides_native"),
                     layout: Some(&rt.pl),
                     module: &module,
                     entry_point: Some("guides_native"),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[
+                            ("light_only", f64::from(u8::from(only == Guides::Light))),
+                            ("cover_only", f64::from(u8::from(only == Guides::Cover))),
+                        ],
+                        ..Default::default()
+                    },
                     cache: None,
                 }));
             }
@@ -5598,7 +5942,7 @@ impl Renderer {
         let group = self.trace_group().clone();
         let rt = self.rt.as_ref().unwrap();
         let mut pass = enc.begin_compute_pass(&named_pass("studio guides"));
-        pass.set_pipeline(rt.guides_native.as_ref().unwrap());
+        pass.set_pipeline(rt.guides_native[only as usize].as_ref().unwrap());
         pass.set_bind_group(0, &group, &[]);
         pass.set_bind_group(1, rt.group.as_ref(), &[]);
         pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
@@ -5639,7 +5983,7 @@ impl Renderer {
         };
         if rt.resampled_src.is_none() {
             let ris_src = resampling::source(&rt_source());
-            let ris_module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let ris_module = own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
                 label: Some("trace reservoirs"),
                 source: wgpu::ShaderSource::Wgsl(ris_src.into()),
             });
@@ -5693,7 +6037,7 @@ impl Renderer {
             let cap_mask = self.specialized_cap_mask(false);
             let Some(rt) = self.rt.as_mut() else { return };
             let (module, layout) = rt.aovs_src.get_or_insert_with(|| {
-                let guide_source = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                let guide_source = own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
                     label: Some("aovs rt"),
                     source: wgpu::ShaderSource::Wgsl(
                         format!("{}\n{}", rt_source(), AOV_WGSL.replacen("@group(1)", "@group(2)", 1)).into(),
@@ -5731,7 +6075,7 @@ impl Renderer {
             self.ensure_sw();
             let sw = self.sw.as_mut().unwrap();
             if sw.aovs.is_none() {
-                let aov_src = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                let aov_src = own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
                     label: Some("aov"),
                     source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", TRACE_WGSL, AOV_WGSL).into()),
                 });
@@ -5765,6 +6109,13 @@ impl Renderer {
     pub fn set_adaptive_sampling_with_floor(&mut self, settings: crate::environment::AdaptiveSampling, explicit_floor: bool) {
         self.last_adaptive = Some((settings, explicit_floor));
         self.adaptive_enabled = settings.enabled;
+        // Past eight lamps each ray lights a surface from one of them. A pixel
+        // whose few rays have yet to draw a faint one looks finished without it,
+        // and the light of that lamp goes missing from whole areas.
+        let mut settings = settings;
+        if self.light_count > 8 {
+            settings.min_samples = settings.min_samples.max((4 * self.light_count).min(128));
+        }
         self.adaptive_floor = if settings.enabled { settings.min_samples } else { 0 };
         let row = 4 * self.light_count as u64 + 9 * self.instance_count as u64 + 5;
         if self.scene_buffers[3].size() >= (row + 1) * 16 {
@@ -5864,6 +6215,7 @@ impl Renderer {
         if mode_opt == 0 {
             return None;
         }
+        if pass_times::many() { pass_times::print(); }
         self.film_reset = false;
         self.timings = Default::default();
         self.refresh_shadow_masks();
@@ -5876,6 +6228,11 @@ impl Renderer {
         if project_emitters {
             p.opts[1] |= EMITTER_BOUNDS;
         }
+        let shares = spp == 1 && self.can_share_light(&kernel, mapped);
+        if shares {
+            p.opts[1] |= share::SHARED_LIGHT;
+            self.ensure_share();
+        }
         self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
         let group = self.trace_group().clone();
         if project_emitters {
@@ -5887,7 +6244,11 @@ impl Renderer {
                 resampling::IndirectTransport { bounces, clamp, photons: mapped },
             )
         });
-        self.encode_trace(enc, &kernel, &group, reservoirs.as_ref(), None);
+        if shares {
+            self.encode_shared_trace(enc, &kernel, &group);
+        } else {
+            self.encode_trace(enc, &kernel, &group, reservoirs.as_ref(), None);
+        }
         if let Some(pipeline) = &kernel.glow_add {
             self.encode_glow_add(enc, pipeline, &group);
         }
@@ -6027,6 +6388,9 @@ impl Renderer {
         }
         if self.lean_paths {
             p.opts[1] |= LEAN_PATHS;
+        }
+        if self.centred {
+            p.opts[1] |= OWN_PLACES;
         }
         if mapped {
             p.caustic = [self.bounds[3] / 160., self.photons_emitted, if self.precompute_caustics { 2. } else { 1. }, self.caustic_watch.probe_flag()];
@@ -6181,6 +6545,7 @@ impl Renderer {
         let mapped = photons && !self.caustic_watch.muted();
         let use_rt = self.uses_hardware_rt();
         if !use_rt { self.ensure_sw(); }
+        if reset || pass_times::many() { pass_times::print(); }
         let mode_opt = self.trace_mode();
         let path_guiding = mode_opt == 0 && !mapped && spp >= 32 && bounces >= 2
             && std::env::var_os("STUDIO_NO_PATH_GUIDING").is_none();
@@ -6226,13 +6591,17 @@ impl Renderer {
         // dispatch. Never touch progressive accumulation or a separate guide pass.
         let project_emitters = reset && (1..=4).contains(&spp) && budget_ms == 0
             && (self.prepare_motion_emitters(mode_opt, use_reservoirs)
-                || (kernel.opaque_native && !kernel.native_guides && !use_reservoirs
+                // Before a floor the guide pass counts what covers a pixel, too.
+                || (kernel.opaque_native && !kernel.native_guides && !(self.draws_light_apart() && self.base.backdrop[3] >= 0.5) && !use_reservoirs
                     && self.base.cam_pos[3] == 0. && self.base.opts[3] == 0
                     && self.prepare_emitters()));
+        let asked = spp;
+        let mut spp = spp;
         let mut left = spp;
         let mut first = true;
         if reset {
             self.native_steps = 0;
+            self.more_rays = 0;
         }
         let mut staged = [0u8; PARAMS_RING_SLOTS * PARAMS_STRIDE as usize];
 
@@ -6320,18 +6689,20 @@ impl Renderer {
                     3 => {
                         let s = self.native_steps as f32;
                         self.native_steps += 1;
-                        // See refine.wgsl. Longer traces were asked for as they are,
-                        // and haze costs far more to look at again than it gains.
-                        let doubt = note_doubt && spp <= 4 && use_rt && clear_air
+                        // See refine.wgsl. Longer traces were asked for as they are.
+                        let doubt = note_doubt && asked <= 16 && use_rt
                             && (reset || self.moment.is_some());
                         if doubt {
-                            self.refine_noted = Some((bounces, clamp, mapped));
+                            self.refine_noted = Some((spp, bounces, clamp, mapped));
+                            self.doubt_in_film = true;
                         }
                         match self.moment {
                             Some((moment, moments)) => {
                                 -((4 + moment + 32 * moments + 2048 * u32::from(doubt) + 4096 * (self.native_steps - 1)) as f32)
                             }
-                            None if doubt => -1.,
+                            None if doubt && self.native_steps == 1 => -1.,
+                            // As the one moment of an exposure, which counts its steps.
+                            None if doubt => -((4 + 32 + 2048 + 4096 * (self.native_steps - 1)) as f32),
                             None => s,
                         }
                     }
@@ -6361,12 +6732,18 @@ impl Renderer {
             }
 
             let group = self.trace_group().clone();
+            let before = self.timings.gi_history_available;
             let reservoirs = use_reservoirs.then(|| {
                 self.reservoir_group(
                     mode_opt, kernel.di, kernel.gi,
                     resampling::IndirectTransport { bounces, clamp, photons: mapped },
                 )
             });
+            // Later steps of a frame go on from its own first one. Only that
+            // one tells whether the frame before left anything.
+            if mode_opt == 3 && !first {
+                self.timings.gi_history_available = before;
+            }
             let mut enc = self.device.create_command_encoder(&Default::default());
             for (slot, &(use_compact, rebuild)) in steps.iter().enumerate() {
                 if steps.len() > 1 {
@@ -6401,6 +6778,16 @@ impl Renderer {
             if mode_opt == 0 && adaptive && reset && first {
                 self.classify_edges();
             }
+            // The first rays of a video frame tell how many it needs.
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            if first && mode_opt == 3 && self.refine_noted.is_some() {
+                if reset {
+                    self.more_rays = self.missing_rays(asked, self.moment.map_or(1, |(_, moments)| moments));
+                    self.noisy_shot |= self.more_rays > 0;
+                }
+                left += self.more_rays;
+                spp += self.more_rays;
+            }
             first = false;
             if !instant_detail && mode_opt == 0 && adaptive && self.samples >= min_samples && self.samples % 32 == 0 && left > 0 {
                 let probe=Instant::now();let maximum=self.max_sample_count();
@@ -6411,9 +6798,17 @@ impl Renderer {
         if wait && !(step_timings || progress.is_some() || budget_ms > 0) {
             self.wait();
         }
+        // Haze costs far more to look at again than it gains.
+        if self.refine_noted.is_some() && !clear_air {
+            self.refine_noted = None;
+        }
         if let Some(progress)=progress { let _=progress(spp-left,spp); }
         let elapsed=start.elapsed().as_secs_f64()*1000.;
         self.timings.trace_ms=elapsed;
+        if wait && std::env::var_os("STUDIO_IC_TIMINGS").is_some() {
+            eprintln!("  [IC_TIMINGS] photons={:.1}ms caps={:x?}/{:x} lights={} instances={}",
+                self.timings.photon_setup_ms, kernel.mask, kernel.caps2, self.light_count, self.instance_count);
+        }
         if !self.live && self.samples>0 && std::env::var_os("STUDIO_SAMPLE_COUNTS").is_some() {
             let start=Instant::now();let counts=self.sample_counts();
             let mut hist=vec![0usize;4097];let mut sum=0.;
@@ -6485,7 +6880,7 @@ impl Renderer {
         // Satin/brushed metals (roughness >= 0.12) cannot focus sharp caustics
         // and are sampled directly by BSDF paths; skip the 27-cell photon gather
         // on those scenes to save ~1.2 s/frame while preserving glass & mirror caustics.
-        let photons = self.sharp_caustics && self.caustics_enabled && self.light_count > 0;
+        let photons = self.sharp_caustics && self.caustics_enabled && self.light_count > 0 && !self.whole_paths;
         let mapped = photons && !self.caustic_watch.muted();
         let use_rt = self.uses_hardware_rt();
         if !use_rt {
@@ -6588,7 +6983,7 @@ impl Renderer {
             p.counts = [this.light_count, bounces, reset_flag, clamp];
             p.opts = [
                 0,
-                (this.base.opts[1] & 1) | this.effective_scene_caps() | fast_flag,
+                (this.base.opts[1] & 1) | this.effective_scene_caps() | fast_flag | if this.whole_paths { 0 } else { DEEP_GLASS },
                 this.instance_count,
                 this.base.opts[3],
             ];
@@ -6599,9 +6994,43 @@ impl Renderer {
                     if this.precompute_caustics { 2.0 } else { 1.0 },
                     this.caustic_watch.probe_flag(),
                 ];
+            } else if this.whole_paths && this.has_caustics(false) {
+                // Rays that meet a lamp through glass by themselves: photons have
+                // to be blurred to be seen, which shows right where things touch.
+                p.caustic = [0., 0., 0.25, 0.];
             }
             p
         };
+
+        if let Some((moment, moments)) = self.moment {
+            let round = self.whole_round;
+            // A frame number of its own, in the same block of 4099: the points
+            // of a pixel go on from moment to moment.
+            self.frame = self.frame.wrapping_add(1 + round * 32 + moment);
+            let shares = compact::exposure_shares(moments, min_samples, max_samples);
+            let n = shares[round as usize];
+            let done = moments * shares[..round as usize].iter().sum::<u32>();
+            let first = round == 0 && moment == 0;
+            if round > 0 && moment == 0 {
+                self.whole_active = self.list_whole_paths(make_params(self, self.frame, 4, 0), done, moments * shares[0])
+                    .inspect_err(|_| restore(self))?;
+            } else if first {
+                self.whole_active = total_pixels as u32;
+            }
+            if self.whole_active > 0 {
+                let p = make_params(self, self.frame, n, u32::from(first));
+                self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+                let group = self.trace_group().clone();
+                self.trace_list(&group, (specialize_mask, caps2, opaque_native), first, self.whole_active, n, glow_add.as_ref(), parts.as_mut(), &cancelled);
+                self.wait();
+            }
+            restore(self);
+            self.last_trace_mode = 0;
+            self.samples = done + moments * n;
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            self.timings.trace_ms = elapsed;
+            return Ok((elapsed, self.samples, f64::from(self.samples), self.whole_active));
+        }
 
         // 2. Base pass: `min_samples` (default 8) across all pixels in 4-spp steps,
         //    classifying geometric/normal/contrast edges right after the first 4 spp.
@@ -6616,7 +7045,7 @@ impl Renderer {
                 restore(self);
                 return Err(crate::SUPERSEDED.into());
             }
-            let n = (min_samples - samples_done).min(4);
+            let n = (min_samples - samples_done).min(if self.whole_paths && samples_done > 0 { 16 } else { 4 });
             let is_first = samples_done == 0;
             self.frame = self.frame.wrapping_add(1);
             let p = make_params(self, self.frame, n, u32::from(is_first));
@@ -6629,7 +7058,7 @@ impl Renderer {
                 restore(self);
                 return Err(crate::SUPERSEDED.into());
             }
-            if is_first {
+            if is_first && !self.whole_paths {
                 self.classify_edges();
             }
             samples_done += n;
@@ -6658,7 +7087,21 @@ impl Renderer {
             // The product policy cannot drop any pixel before 16 samples.
             // Keep the same batch sizes and check cancellation each time.
             let can_stop = !instant_detail || samples_done >= 16;
-            let active = if adaptive_stop_enabled && can_stop {
+            // Few looks at who has enough, for each costs a round trip.
+            let whole = self.whole_paths;
+            let looks = !whole || samples_done == min_samples || samples_done.is_power_of_two() || (samples_done / 3).is_power_of_two();
+            let active = if whole && !looks {
+                last_active
+            } else if whole {
+                let p = make_params(self, self.frame, 4, 0);
+                match self.list_whole_paths(p, samples_done, min_samples) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        restore(self);
+                        return Err(e);
+                    }
+                }
+            } else if adaptive_stop_enabled && can_stop {
                 let p_compact = make_params(self, self.frame, 4, 0);
                 self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p_compact));
                 let mut enc = self.device.create_command_encoder(&Default::default());
@@ -6684,7 +7127,12 @@ impl Renderer {
             // promptly cancellable even on slower Apple Silicon GPUs or at 4K.
             let active_frac = active as f64 / total_pixels as f64;
             let est_ms_per_spp = (base_ms_per_full_spp * active_frac).max(0.05);
-            let mut batch = if samples_done < 16 {
+            let mut batch = if whole {
+                // A short list is traced for longer at a time, up to the next look.
+                let longer = (total_pixels / (2 * u64::from(active))).clamp(1, 8).ilog2();
+                let next = (1u32..).map(|k| if k % 2 == 0 { 3 << (k / 2) } else { 4 << (k / 2) }).find(|n| *n > samples_done);
+                (16 << longer).min(next.map_or(16, |n| n - samples_done))
+            } else if samples_done < 16 {
                 4
             } else if samples_done < 32 {
                 8
@@ -6731,6 +7179,21 @@ impl Renderer {
         self.timings.sample_mean = Some(mean_spp);
         self.timings.trace_deferred = false;
         Ok((elapsed, samples_done, mean_spp, last_active))
+    }
+
+    /// List the pixels that have not had the rays their noise asks for, and count
+    /// them. All still listed have had `done`, and none less than `least`.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    fn list_whole_paths(&mut self, mut p: Params, done: u32, least: u32) -> Result<u32, String> {
+        p.opts[1] |= WHOLE_PATHS;
+        // The takes of a still are too few to count on each other as much.
+        let helped = self.centred && self.takes <= 1;
+        p.iris = [self.rays_per_level, done as f32, least as f32, f32::from(helped)];
+        self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.encode_compact_prepare(&mut enc, true);
+        self.queue.submit([enc.finish()]);
+        self.read_compact_active_count()
     }
 
     /// Trace the active pixel list once and add the glow. With `parts` the list
@@ -6895,7 +7358,7 @@ impl Renderer {
         if present.pipelines.contains_key(&format) {
             return;
         }
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("present.wgsl"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/present.wgsl").into()) });
+        let module = own_kernel(device, wgpu::ShaderModuleDescriptor { label: Some("present.wgsl"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/present.wgsl").into()) });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("present"), bind_group_layouts: &[Some(&present.layout)], immediate_size: 0 });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("present"),
@@ -7051,7 +7514,10 @@ impl Renderer {
         self.ensure_aovs(self.uses_hardware_rt());
         self.ensure_aov_buffer();
         let mut enc=self.device.create_command_encoder(&Default::default());
-        self.encode_guides(&mut enc,Some(index),false);self.queue.submit([enc.finish()]);self.wait();self.shutter_guides=true;
+        self.encode_guides(&mut enc,Some(index),false);self.queue.submit([enc.finish()]);
+        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        self.light_relief(index, 4);
+        self.wait();self.shutter_guides=true;
     }
 
     #[allow(clippy::type_complexity)]
@@ -7079,6 +7545,8 @@ impl Renderer {
         if (denoise.is_some() || gpu_filter.is_some()) && !self.shutter_guides {
             self.ensure_aovs(self.uses_hardware_rt());
             self.ensure_aov_buffer();
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            self.light_relief(0, 1);
         }
         let mut timings=PipelineTimings {gi_history_available:self.timings.gi_history_available,sample_mean:self.timings.sample_mean,sample_p95:self.timings.sample_p95,sample_statistics_ms:self.timings.sample_statistics_ms,trace_ms:self.timings.trace_ms,photon_setup_ms:self.timings.photon_setup_ms,trace_deferred:self.timings.trace_deferred,convergence_check_ms:self.timings.convergence_check_ms,..Default::default()};
         let (w, h) = (self.width, self.height);
@@ -7177,6 +7645,11 @@ impl Renderer {
                 self.queue.write_buffer(&self.display[0], 0, bytemuck::cast_slice(&color));
             }
             timings.denoise_ms=denoise_start.elapsed().as_secs_f64()*1000.;
+        }
+        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        if denoise.is_some() || gpu_filter.is_some() {
+            self.queue.submit([std::mem::replace(&mut enc, self.device.create_command_encoder(&Default::default())).finish()]);
+            self.restore_relief(&self.display[0], 1.);
         }
         let mut cur = 0;
         if self.live || self.quality_temporal {
@@ -7584,7 +8057,7 @@ fn probe_main() {{
  if(b.tri>=0){{let sf=surface(r[0],r[1],b);probe_out[3]=vec4f(sf.m.base.xyz,sf.m.spec.w);}}
 }}
 "#,portable=if rt {"intersect_bvh_from"}else{"intersect_from"});
-        let module=self.device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("probe"),source:wgpu::ShaderSource::Wgsl(format!("{base}\n{kernel}").into())});
+        let module=own_kernel(&self.device, wgpu::ShaderModuleDescriptor{label:Some("probe"),source:wgpu::ShaderSource::Wgsl(format!("{base}\n{kernel}").into())});
         let empty=self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:None,entries:&[]});
         let ray_layout=if rt {&self.rt.as_ref().unwrap().layout}else{&empty};
         let pipeline=self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("probe"),layout:Some(&self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:None,bind_group_layouts:&[Some(&self.trace_layout),Some(ray_layout),Some(&layout)],immediate_size:0})),module:&module,entry_point:Some("probe_main"),compilation_options:Default::default(),cache:None});

@@ -2281,7 +2281,7 @@ impl Backend {
                 "depth",
                 "dynamicRange",
                 "useProxies",
-                "studioQuality",
+                "studioRender",
                 "studioReducedSize",
                 "colorTag",
                 "timecode",
@@ -2419,11 +2419,9 @@ impl Backend {
             }
             Value::Object(stub)
         });
-        if let Some((_, label)) = comp_stub
-            .as_ref()
-            .and_then(|c| pm_panel_studio3d::properties::export_quality(c, None))
-        {
-            self.native.export["project"]["studio"] = json!({ "saved": label });
+        let policy = comp_stub.as_ref().and_then(pm_panel_studio3d::properties::export_quality);
+        if policy.is_some() {
+            self.native.export["project"]["studio"] = json!({});
             // Which filter cleans the frames: a build without Open Image
             // Denoise uses the engine's own, and the sheet says so.
             if let Some(d) = self.native.facts["studioDenoiser"].as_str() {
@@ -2433,13 +2431,7 @@ impl Backend {
         // The viewer measures this export's 3D cost on its idle worker; the
         // sheet asks when the size, length or scene changes and shows the
         // measured range once it's ready (Sol's export-estimate state).
-        let choice = options.opaque.get("studioQuality").and_then(Value::as_str);
-        if let (Some(settings), Some((policy, label))) = (
-            plan.settings.as_ref(),
-            comp_stub
-                .as_ref()
-                .and_then(|c| pm_panel_studio3d::properties::export_quality(c, choice)),
-        ) {
+        if let (Some(settings), Some(policy)) = (plan.settings.as_ref(), policy) {
             let (w, h, frames) = (
                 settings.size.width,
                 settings.size.height,
@@ -2455,7 +2447,8 @@ impl Backend {
             } else {
                 1.
             };
-            let key = format!("{w}x{h}x{frames}@{}:{render_scale}", p.revision());
+            let high = crate::delivery::high(&options);
+            let key = format!("{w}x{h}x{frames}@{}:{render_scale}:{high}", p.revision());
             let status = self.native.facts["studioExportEstimate"]["status"]
                 .as_str()
                 .unwrap_or("idle")
@@ -2476,37 +2469,27 @@ impl Backend {
                 self.native.export_estimate_key = Some(key);
                 self.native.platform.push((
                     "export.estimate".into(),
-                    json!({"width":w,"height":h,"frames":frames,"renderScale":render_scale}),
+                    json!({"width":w,"height":h,"frames":frames,"renderScale":render_scale,"high":high}),
                 ));
             }
-            let preset = policy["preset"].as_str().unwrap_or("final");
+            // It measures the usual quality and High; numbers a project set itself
+            // keep the static guess.
+            let state = if !high && policy["preset"] == "custom" {
+                Value::Null
+            } else {
+                self.native.facts["studioExportEstimate"].clone()
+            };
             // Asked just now: say so until the viewer's state catches up,
             // rather than flash the static guess before the measured range.
-            let asked =
-                ((changed || superseded) && !exporting).then(|| format!("3D {label}, measuring…"));
-            let from_viewer = asked.is_some()
-                || crate::delivery::measured_estimate_scaled(
-                    &self.native.facts["studioExportEstimate"],
-                    preset,
-                    &label,
-                    w,
-                    h,
-                    frames,
-                    render_scale,
-                )
-                .is_some();
-            if let Some(note) = asked.or_else(|| {
-                crate::delivery::measured_estimate_scaled(
-                    &self.native.facts["studioExportEstimate"],
-                    preset,
-                    &label,
-                    w,
-                    h,
-                    frames,
-                    render_scale,
-                )
-            }) {
-                let base = plan.summary.split(" · 3D ").next().unwrap_or("").to_owned();
+            let asked = ((changed || superseded) && !exporting && !state.is_null())
+                .then(|| format!("{}measuring…", crate::delivery::ESTIMATE));
+            let note = asked.or_else(|| {
+                crate::delivery::measured_estimate_scaled(&state, w, h, frames, render_scale, high)
+            });
+            let from_viewer = note.is_some();
+            let intro = format!(" · {}", crate::delivery::ESTIMATE);
+            if let Some(note) = note {
+                let base = plan.summary.split(&intro).next().unwrap_or("").to_owned();
                 self.native.export["project"]["summary"] = json!(format!("{base} · {note}"));
             }
             // The estimate on its own, for the sheet's Render Time row: the
@@ -2514,11 +2497,7 @@ impl Backend {
             let summary = self.native.export["project"]["summary"]
                 .as_str()
                 .unwrap_or("");
-            if let Some((_, time)) = summary
-                .split(" · 3D ")
-                .nth(1)
-                .and_then(|tail| tail.split_once(", "))
-            {
+            if let Some((_, time)) = summary.split_once(&intro) {
                 let measuring = time.ends_with("measuring…");
                 let measured = !measuring && from_viewer;
                 self.native.export["project"]["studio"]["estimate"] = json!(time);
@@ -2529,7 +2508,6 @@ impl Backend {
                 } else {
                     "guess"
                 });
-                self.native.export["project"]["studio"]["preset"] = json!(preset);
             }
         }
         self.native.export["presets"] = self.export_presets();

@@ -139,7 +139,7 @@ fn cube_between_2d_layers(cube_first: bool) {
     }
     // Few samples: this is about what shows, not how finely it's traced.
     let quality = pm_scene3d::quality::resolve(
-        &pm_scene3d::quality::preset("production").unwrap(),
+        &pm_scene3d::quality::standard(),
         &json!({"minSamples":4,"maxSamples":4,"noiseThreshold":0,"caustics":false}),
     )
     .unwrap();
@@ -280,7 +280,7 @@ fn the_menu_cube_shadow_side_reads_against_its_lit_side() {
         * cube["p"]["scale.x"]["v"].as_f64().unwrap_or(100.)
         / 100.;
     let quality = pm_scene3d::quality::resolve(
-        &pm_scene3d::quality::preset("production").unwrap(),
+        &pm_scene3d::quality::standard(),
         &json!({"minSamples":16,"maxSamples":16,"noiseThreshold":0,"caustics":false}),
     )
     .unwrap();

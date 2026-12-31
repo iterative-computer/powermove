@@ -1,4 +1,4 @@
-use pm_studio3d_engine::SceneExt;
+use pm_studio3d_engine::{MaterialExt, SceneExt};
 mod common;
 use pm_studio3d_engine::extract::{MeshInstance, SceneInput, SceneRequest, SceneSource, Transform};
 use pm_studio3d_engine::{
@@ -303,9 +303,8 @@ fn preview_reports_scaler_resets_during_continuous_camera_motion() {
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
 
@@ -995,9 +994,8 @@ fn instant_metalfx_export_is_deterministic_and_fast_across_animated_1080p_frames
                 max_bounces: 8,
                 caustics: true,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1135,9 +1133,8 @@ fn production_transitions_and_same_revision_edits_reset_motion() {
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1171,7 +1168,7 @@ fn production_transitions_and_same_revision_edits_reset_motion() {
             Ok(input)
         }
     }
-    // Four lamps trace fresh bounces. Nine permit diffuse reuse on motion.
+    // Few lamps or many: the rays of an export gather light on their own.
     // At a stopped playhead an instance drag must discard the previous pose,
     // including its reflection. The moved frame must match a cold render.
     {
@@ -1207,7 +1204,8 @@ fn production_transitions_and_same_revision_edits_reset_motion() {
             (4, 2, Path::Native, false),
             (5, 2, Path::Native, false),
             (8, 2, Path::Native, false),
-            (9, 3, Path::Adaptive, false),
+            // Haze: a still is taken as a video's frames are.
+            (9, 3, Path::Native, false),
             // Same geometry, diffuse surface and a camera pan.
             (10, 4, Path::Native, false),
             (11, 4, Path::Native, false),
@@ -1232,10 +1230,8 @@ fn production_transitions_and_same_revision_edits_reset_motion() {
             let result = service.render(&source, req, tier).unwrap();
             assert_eq!(result.timings.export_path, Some(path), "frame {frame}");
             assert_eq!(result.timings.reused_history, reuse, "frame {frame}");
-            let expect_gi = source.2 == 9 && matches!(frame, 12 | 15) && result.hardware_rt
-                && std::env::var_os("STUDIO_NO_RESTIR_GI").is_none();
-            assert_eq!(result.timings.pipeline.gi_history_available, expect_gi,
-                "unexpected indirect lighting history at frame {frame}");
+            assert!(!result.timings.pipeline.gi_history_available,
+                "frame {frame} of an export shares light with the ones beside it");
             assert!(
                 pixels(&service, &result)[0]
                     .chunks_exact(4)
@@ -1243,7 +1239,7 @@ fn production_transitions_and_same_revision_edits_reset_motion() {
             );
         }
         // Start a new shot, move, hold, then change the material on the same
-        // revision. Test both temporal reconstruction and native diffuse GI.
+        // revision.
         for (start, edit, changed) in [(30, 0, 1), (40, 4, 5)] {
             let mut stopped = None;
             for i in 0..6 {
@@ -1289,9 +1285,8 @@ fn quality_playback_restarts_after_camera_cuts_and_lens_jumps() {
                 max_bounces: 6,
                 caustics: true,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
 
@@ -1361,9 +1356,8 @@ fn quality_playback_reuses_static_intervals_and_invalidates_on_motion_or_edits()
                 max_bounces: 6,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
 
@@ -1457,9 +1451,8 @@ fn playback_holds_a_finished_still_of_a_glass_scene() {
                 max_bounces: 6,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1521,9 +1514,8 @@ fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() 
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, _: &SceneRequest) -> Result<SceneInput, String> {
@@ -1679,9 +1671,8 @@ fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() 
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1831,9 +1822,8 @@ fn interactive_focus_cuts_reset_history_but_smooth_pulls_keep_it() {
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1849,7 +1839,7 @@ fn interactive_focus_cuts_reset_history_but_smooth_pulls_keep_it() {
         source: Source::new(),
         distance: 5.,
     };
-    let mut live = StudioService::default();
+    let mut live = StudioService::for_image_comparison();
     // Only change the focal plane at this tick. Test both entering and leaving strong defocus.
     let distances = [5., 5.005, 5.01, 5.015, 1., 1.001, 4.95, 4.951];
     for (idx, distance) in distances.into_iter().enumerate() {
@@ -1870,7 +1860,7 @@ fn interactive_focus_cuts_reset_history_but_smooth_pulls_keep_it() {
         assert_eq!(frame.timings.reused_history, idx != 0 && !cut, "frame {idx}");
         if cut {
             let actual = pixels(&live, &frame);
-            let mut fresh = StudioService::default();
+            let mut fresh = StudioService::for_image_comparison();
             let reference = fresh.render(&source, req, Tier::QualityLive).unwrap();
             let expected = pixels(&fresh, &reference);
             assert_eq!(actual.len(), 1);
@@ -1900,9 +1890,8 @@ fn quality_live_keeps_history_across_camera_revisions_and_resets_on_edits() {
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -2026,9 +2015,8 @@ fn export_reprojects_smooth_softbox_motion_but_relights_every_frame() {
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
 
@@ -2084,8 +2072,8 @@ fn rotating_environment_reuses_only_unchanged_analytic_caustics() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 4, noise_threshold: 0.01, max_bounces: 6,
-                caustics: true, denoise: true, fast_denoise: false, half_resolution_guides: false,
-                custom: false,
+                caustics: true, denoise: true, half_resolution_guides: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
@@ -2234,6 +2222,21 @@ fn animated_lights_with_resident_sky_match_fresh_uploads() {
     }
 }
 
+/// A frame that remembers none before it: as the first of a shot, and as one
+/// that comes too soon after another to gather more paths.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+fn clean_starts(source: &dyn SceneSource, at: &SceneRequest, tier: Tier) -> [Vec<Vec<u8>>; 2] {
+    [false, true].map(|soon| {
+        let mut service = StudioService::for_image_comparison();
+        if soon {
+            let elsewhere = SceneRequest { composition: "elsewhere".into(), ..at.clone() };
+            service.render(source, elsewhere, tier).unwrap();
+        }
+        let frame = service.render(source, at.clone(), tier).unwrap();
+        assert!(!frame.timings.reused_history);
+        pixels(&service, &frame)
+    })
+}
 #[cfg(all(feature = "metalfx", target_os = "macos"))]
 #[test]
 fn preview_discards_stale_illumination_on_color_and_position_cuts() {
@@ -2249,9 +2252,8 @@ fn preview_discards_stale_illumination_on_color_and_position_cuts() {
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -2316,13 +2318,11 @@ fn preview_discards_stale_illumination_on_color_and_position_cuts() {
             assert_eq!(frame.timings.reused_history, i != 0 && !cut, "frame {i}");
             if cut {
                 let actual = pixels(&live, &frame);
-                let mut clean = StudioService::for_image_comparison();
-                let reference = clean.render(&source, req, tier).unwrap();
-                let expected = pixels(&clean, &reference);
                 assert_eq!(actual.len(), 1);
-                assert_eq!(actual[0].len(), expected[0].len());
-                let errors = actual[0].iter().zip(&expected[0])
-                    .filter(|(a, b)| a.abs_diff(**b) > 16).count();
+                let errors = clean_starts(&source, &req, tier).iter().map(|expected| {
+                    assert_eq!(actual[0].len(), expected[0].len());
+                    actual[0].iter().zip(&expected[0]).filter(|(a, b)| a.abs_diff(**b) > 16).count()
+                }).min().unwrap();
                 assert!(errors < actual[0].len() / 1000, "stale shading in {errors} channels");
             }
         }
@@ -2339,8 +2339,8 @@ fn preview_forgets_shadows_when_visibility_changes_on_the_timeline() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
-                custom: false,
+                caustics: false, denoise: true, half_resolution_guides: true,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -2401,14 +2401,12 @@ fn preview_forgets_shadows_when_visibility_changes_on_the_timeline() {
             assert!(frame.failures.is_empty());
             let cut = ((4..=22).contains(&i) || (26..=32).contains(&i)) && i % 2 == 0;
             if cut {
-                let mut fresh = StudioService::for_image_comparison();
-                let reference = fresh.render(&source, req, tier).unwrap();
-                let expected = pixels(&fresh, &reference);
                 let actual = pixels(&live, &frame);
                 assert_eq!(actual.len(), 1);
-                assert_eq!(actual[0].len(), expected[0].len());
-                let errors = actual[0].iter().zip(&expected[0])
-                    .filter(|(a, b)| a != b).count();
+                let errors = clean_starts(&source, &req, tier).iter().map(|expected| {
+                    assert_eq!(actual[0].len(), expected[0].len());
+                    actual[0].iter().zip(&expected[0]).filter(|(a, b)| a != b).count()
+                }).min().unwrap();
                 eprintln!("{tier:?} shadow transition {i}: history={} differing channels={errors}", frame.timings.reused_history);
                 if errors != 0 || frame.timings.reused_history { failures.push(i); }
             } else if i > 0 {
@@ -2439,8 +2437,8 @@ fn grouped_models_preserve_separate_world_and_individual_mask_requests() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
-                custom: false,
+                caustics: false, denoise: true, half_resolution_guides: true,
+                custom: false, high: false,
             }))
         }
     }
@@ -2474,12 +2472,17 @@ fn grouped_models_preserve_separate_world_and_individual_mask_requests() {
 fn native_video_hands_over_its_background_without_changing_the_frame() {
     use pm_studio3d_engine::extract::{AuxiliaryLayer, FinalQuality};
     use pm_studio::strategy::Path;
-    struct Film { inner: BackdropSource, owner: &'static str, shadow_lens: bool, single: bool, strict: bool }
+    struct Film { inner: BackdropSource, owner: &'static str, shadow_lens: bool, single: bool, strict: bool, lamps: usize }
     impl SceneSource for Film {
         fn is_video_sequence(&self) -> bool { true }
         fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
             let mut input = self.inner.scene(req)?;
             if self.single { input.instances.truncate(1); }
+            for k in 0..self.lamps {
+                input.scene.lights.push(pm_studio::scene::Softbox::aimed(
+                    Vec3::ZERO, k as f32 * 30., 40., 6., 0.6, 0.6, Vec3::splat(0.4),
+                ));
+            }
             if self.shadow_lens {
                 input.scene.shadow_catcher = true;
                 input.scene.camera = Camera::lens(v3(0., 0.4, 5.), Vec3::ZERO, 32., 1.4);
@@ -2498,19 +2501,21 @@ fn native_video_hands_over_its_background_without_changing_the_frame() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: if self.strict { 0. } else { 0.1 }, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
-                custom: self.strict,
+                caustics: false, denoise: true, half_resolution_guides: true,
+                custom: self.strict, high: false,
             }))
         }
     }
     let tier = Tier::Final { samples: 16, salt: 1, denoise: Denoise::Oidn };
     let req = SceneRequest { width: 320, height: 180, ..request() };
-    for (owner, shadow_lens, single) in [
-        ("sky", false, false), ("sky", true, false), ("sky", false, true), ("left", false, false), ("", false, false),
+    // A dozen lamps, as around a product, take the same path as one.
+    for (owner, shadow_lens, single, lamps) in [
+        ("sky", false, false, 0), ("sky", true, false, 0), ("sky", false, true, 0), ("left", false, false, 0),
+        ("", false, false, 0), ("sky", false, false, 12), ("", false, true, 12),
     ] {
         let source = Film {
             inner: BackdropSource { source: Source::new(), owners: vec!["sky".into()] },
-            owner, shadow_lens, single, strict: false,
+            owner, shadow_lens, single, strict: false, lamps,
         };
         let models: &[&str] = if single { &["left"] } else { &["left", "right"] };
         let mut whole = StudioService::for_image_comparison();
@@ -2553,7 +2558,7 @@ fn native_video_hands_over_its_background_without_changing_the_frame() {
     // background must still arrive on its own, not inside the models' layer.
     let source = Film {
         inner: BackdropSource { source: Source::new(), owners: vec!["sky".into()] },
-        owner: "sky", shadow_lens: false, single: false, strict: true,
+        owner: "sky", shadow_lens: false, single: false, strict: true, lamps: 0,
     };
     let mut service = StudioService::for_image_comparison();
     let parts = service.render_bottom_up_combined(&source, req, tier, &["left", "right"]).unwrap();
@@ -2563,6 +2568,46 @@ fn native_video_hands_over_its_background_without_changing_the_frame() {
     assert!(images[..images.len() - 1].iter().all(|image| image[3] == 0), "a model layer holds the background");
     let background = behind.chunks_exact(4).filter(|p| p[3] > 0).count();
     assert!(background > 20_000, "{background}");
+}
+
+/// A still is several takes averaged, as a video's frames are. Whatever is left
+/// of the noise in it shows between two stills with other rays.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn a_still_is_as_steady_as_a_video_frame() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct Product { inner: Source }
+    impl SceneSource for Product {
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.inner.scene(req)?;
+            input.scene.shadow_catcher = true;
+            input.scene.backdrop = Vec3::splat(0.95);
+            input.scene.lights = vec![pm_studio::scene::Softbox::aimed(Vec3::ZERO, 40., 50., 6., 1.5, 1.5, Vec3::splat(12.))];
+            input.scene.camera = Camera::lens(v3(1.5, 1.8, 5.), Vec3::ZERO, 35., 0.);
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 8, max_samples: 128, noise_threshold: 0.12, max_bounces: 8,
+                caustics: true, denoise: true, half_resolution_guides: true,
+                custom: false, high: false,
+            }))
+        }
+    }
+    let source = Product { inner: Source::new() };
+    let [one, other] = [1, 4001].map(|salt| {
+        let mut service = StudioService::for_image_comparison();
+        let at = SceneRequest { width: 320, height: 180, ..request() };
+        let still = service.render_bottom_up_combined(&source, at, Tier::Final { samples: 128, salt, denoise: Denoise::Oidn }, &["left", "right"]).unwrap();
+        still.hardware_rt.then(|| pixels(&service, &still).remove(0))
+    });
+    let (Some(one), Some(other)) = (one, other) else { return };
+    let apart: f32 = one.iter().zip(&other).map(|(a, b)| (f32::from(*a) - f32::from(*b)).powi(2)).sum::<f32>();
+    let apart = (apart / one.len() as f32).sqrt();
+    println!("two stills are {apart:.3} levels apart");
+    // 0.51, and 0.94 when all the rays were taken at once.
+    assert!(apart < 0.7, "two stills are {apart:.3} levels apart");
 }
 
 #[cfg(all(feature = "metalfx", target_os = "macos"))]
@@ -2582,8 +2627,8 @@ fn long_playback_gives_back_the_paused_pictures_scaler() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
-                custom: false,
+                caustics: false, denoise: true, half_resolution_guides: true,
+                custom: false, high: false,
             }))
         }
     }
@@ -2635,9 +2680,8 @@ fn live_orbit_never_cancels_even_when_preview_cancelled_is_true() {
                 max_bounces: 4,
                 caustics: false,
                 denoise: true,
-                fast_denoise: false,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
     }
@@ -2690,9 +2734,8 @@ fn a_viewer_at_rest_in_auto_gets_the_picture_of_full_within_a_time_limit() {
         max_bounces: 4,
         caustics: false,
         denoise: true,
-        fast_denoise: false,
         half_resolution_guides: true,
-        custom: false,
+        custom: false, high: false,
     };
     let mut service = StudioService::for_image_comparison();
     let mut revision = 0;
@@ -2761,9 +2804,8 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             max_bounces: 4,
             caustics: false,
             denoise: true,
-            fast_denoise: false,
             half_resolution_guides: true,
-            custom: true,
+            custom: true, high: false,
         },
     };
     let low = service
@@ -2794,9 +2836,8 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             max_bounces: 4,
             caustics: false,
             denoise: true,
-            fast_denoise: false,
             half_resolution_guides: true,
-            custom: true,
+            custom: true, high: false,
         },
     };
     let exact = service
@@ -2855,9 +2896,8 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             max_bounces: 4,
             caustics: false,
             denoise: true,
-            fast_denoise: false,
             half_resolution_guides: true,
-            custom: true,
+            custom: true, high: false,
         },
     };
     let multi = service
@@ -2875,10 +2915,10 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
         multi.samples
     );
 
-    // 4) When zero-copy adaptive OIDN rejects a configuration (e.g. DoF +
-    //    shadow catcher + opaque backdrop), fallback must route through classic
-    //    adaptive OIDN (Path::Adaptive) and honor [18, 20] instead of MetalFX.
-    let fallback_src = CustomStill {
+    // 4) A lens over a floor that catches shadows, in front of an opaque
+    //    backdrop, was once refused by the zero-copy path. It takes it now, and
+    //    must honor [18, 20] there as well.
+    let floor_src = CustomStill {
         inner: Source::new(),
         preview: false,
         dof_catcher: true,
@@ -2890,24 +2930,23 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             max_bounces: 4,
             caustics: false,
             denoise: true,
-            fast_denoise: false,
             half_resolution_guides: true,
-            custom: true,
+            custom: true, high: false,
         },
     };
-    let fallback = service
+    let floor = service
         .render_bottom_up_combined(
-            &fallback_src,
+            &floor_src,
             SceneRequest { revision: 4, ..req },
             Tier::Final { samples: 20, salt: 1, denoise: Denoise::Oidn },
             &["left", "right"],
         )
-        .expect("adaptive fallback custom 18..20 still");
-    assert_eq!(fallback.timings.export_path, Some(Path::Adaptive));
+        .expect("blurred floor custom 18..20 still");
+    assert_eq!(floor.timings.export_path, Some(Path::Native));
     assert!(
-        (18..=20).contains(&fallback.samples),
-        "adaptive fallback custom [18, 20] still violated authored bounds: got {}",
-        fallback.samples
+        (18..=20).contains(&floor.samples),
+        "blurred floor custom [18, 20] still violated authored bounds: got {}",
+        floor.samples
     );
 }
 
@@ -2917,11 +2956,11 @@ fn deferred_shutter_samples_keep_their_own_pixels() {
     use pm_studio::strategy::Path;
     use pm_studio3d_engine::extract::FinalQuality;
 
-    struct Motion { inner: Source, fast: bool }
+    struct Motion(Source);
     impl SceneSource for Motion {
         fn is_video_sequence(&self) -> bool { true }
         fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
-            let mut input = self.inner.scene(req)?;
+            let mut input = self.0.scene(req)?;
             input.instances[0].world.0[13] = req.ticks as f32 / FRAME_30 as f32;
             Ok(input)
         }
@@ -2929,39 +2968,34 @@ fn deferred_shutter_samples_keep_their_own_pixels() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: self.fast, half_resolution_guides: true,
-                custom: false,
+                caustics: false, denoise: true, half_resolution_guides: true,
+                custom: false, high: false,
             }))
         }
     }
 
-    let check = |fast, path| {
-        let source = Motion { inner: Source::new(), fast };
-        let mut service = StudioService::for_image_comparison();
-        let mut samples = Vec::new();
-        // Five samples wrap both the three- and four-slot output rings.
-        for i in 0..5 {
-            let req = SceneRequest {
-                ticks: i * FRAME_30 / 5,
-                width: 160,
-                height: 90,
-                ..request()
-            };
-            let tier = Tier::Final { samples: 16, salt: i as u32 + 1, denoise: Denoise::Oidn };
-            let frame = service
-                .render_bottom_up_combined(&source, req, tier, &["left", "right"])
-                .unwrap();
-            assert_eq!(frame.timings.export_path, Some(path));
-            samples.push((pixels(&service, &frame), frame));
-        }
-        assert!(samples.windows(2).all(|pair| pair[0].0 != pair[1].0));
-        for (i, (expected, frame)) in samples.iter().enumerate() {
-            assert!(pixels(&service, frame) == *expected, "{path:?} shutter sample {i} was overwritten");
-        }
-    };
-    check(false, Path::Native);
-    #[cfg(feature = "metalfx")]
-    check(true, Path::Temporal);
+    let source = Motion(Source::new());
+    let mut service = StudioService::for_image_comparison();
+    let mut samples = Vec::new();
+    // Five samples wrap both the three- and four-slot output rings.
+    for i in 0..5 {
+        let req = SceneRequest {
+            ticks: i * FRAME_30 / 5,
+            width: 160,
+            height: 90,
+            ..request()
+        };
+        let tier = Tier::Final { samples: 16, salt: i as u32 + 1, denoise: Denoise::Oidn };
+        let frame = service
+            .render_bottom_up_combined(&source, req, tier, &["left", "right"])
+            .unwrap();
+        assert_eq!(frame.timings.export_path, Some(Path::Native));
+        samples.push((pixels(&service, &frame), frame));
+    }
+    assert!(samples.windows(2).all(|pair| pair[0].0 != pair[1].0));
+    for (i, (expected, frame)) in samples.iter().enumerate() {
+        assert!(pixels(&service, frame) == *expected, "shutter sample {i} was overwritten");
+    }
 }
 
 /// The blur of a frame in which something stops belongs to that frame alone,
@@ -2983,8 +3017,8 @@ fn a_stop_within_the_shutter_does_not_hold_its_blur() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
-                custom: false,
+                caustics: false, denoise: true, half_resolution_guides: true,
+                custom: false, high: false,
             }))
         }
     }
@@ -3040,8 +3074,8 @@ fn an_export_carries_nothing_across_a_cut() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
-                custom: false,
+                caustics: false, denoise: true, half_resolution_guides: true,
+                custom: false, high: false,
             }))
         }
     }
@@ -3090,8 +3124,8 @@ fn a_scaler_made_ahead_draws_the_same_frames() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
-                custom: false,
+                caustics: false, denoise: true, half_resolution_guides: true,
+                custom: false, high: false,
             }))
         }
     }
@@ -3138,8 +3172,8 @@ fn a_scene_released_at_rest_draws_the_same_frames() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
-                custom: false,
+                caustics: false, denoise: true, half_resolution_guides: true,
+                custom: false, high: false,
             }))
         }
     }
@@ -3195,8 +3229,8 @@ fn a_view_switched_in_play_shows_no_grain() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
-                custom: false,
+                caustics: false, denoise: true, half_resolution_guides: true,
+                custom: false, high: false,
             }))
         }
     }
@@ -3246,8 +3280,8 @@ fn a_new_size_in_play_shows_no_grain() {
             Ok(Some(FinalQuality {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
-                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
-                custom: false,
+                caustics: false, denoise: true, half_resolution_guides: true,
+                custom: false, high: false,
             }))
         }
     }
@@ -3427,4 +3461,209 @@ fn a_waving_sheet_in_play_leaves_the_rest_steady() {
         last = Some(drawn);
     }
     assert!(change < 1., "{change}");
+}
+
+/// Two balls of several materials, and a third one that comes and goes ahead of
+/// them. Its material comes first too, so that theirs are numbered anew.
+struct Entering {
+    rest: Source,
+    ball: Arc<mesh::Mesh>,
+    small: Arc<mesh::Mesh>,
+}
+impl Entering {
+    fn new() -> Self {
+        let mut ball = mesh::sphere(Vec3::ZERO, 0.7, 24, 48);
+        ball.triangle_materials = (0..ball.indices.len()).map(|i| i / 400 % 3).collect();
+        Self { rest: Source::new(), ball: Arc::new(ball), small: Arc::new(mesh::sphere(v3(0., -0.9, 0.5), 0.3, 12, 24)) }
+    }
+}
+impl SceneSource for Entering {
+    fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        let third = [3, 4, 7].contains(&(request.ticks / FRAME_30));
+        let mut input = self.rest.scene(request)?;
+        input.scene.materials = vec![
+            Material::metal(Vec3::splat(0.9), 0.02),
+            Material::glass(Vec3::splat(1.), 0.),
+            Material::dielectric(v3(0.2, 0.7, 0.3), 0.5),
+        ];
+        let first = usize::from(third);
+        for (i, instance) in input.instances.iter_mut().enumerate() {
+            instance.mesh = self.ball.clone();
+            if i == 1 {
+                // Not one structure twice.
+                instance.mesh = Arc::new((*self.ball).clone());
+            }
+            instance.material = first;
+            instance.material_palette = Some(Arc::new(vec![first, first + 1, first + 2]));
+        }
+        if third {
+            input.scene.materials.insert(0, Material::dielectric(v3(0.8, 0.1, 0.1), 0.4));
+            input.instances.insert(0, MeshInstance {
+                layer: "third".into(),
+                mesh: self.small.clone(),
+                material: 0,
+                material_palette: None,
+                attributes: None,
+                primary_visible: true,
+                world: Transform::default(),
+            });
+        }
+        Ok(input)
+    }
+}
+/// When something enters a shot in play, only that is written. What the GPU
+/// then holds is what a whole upload would have put there.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn what_enters_a_shot_in_play_joins_what_is_there() {
+    // Only on a device of the caller's own is geometry sent mesh by mesh.
+    let Ok(r) = pm_studio3d_engine::gpu::Renderer::new(64, 48) else { return };
+    if !r.has_hardware_rt() { return; }
+    let service = || StudioService::with_device(r.device().clone(), r.queue().clone(), 160, 120).unwrap();
+    let source = Entering::new();
+    let at = |frame: i64| SceneRequest { ticks: frame * FRAME_30, width: 160, height: 120, ..request() };
+    let still = Tier::Final { samples: 8, salt: 3, denoise: Denoise::None };
+    let mut playing = service();
+    for (frame, whole) in [(0, true), (3, false), (4, false), (5, false), (7, false), (8, false)] {
+        let holds = playing.whole_uploads();
+        let shown = playing.render(&source, at(frame), Tier::QualityPlayback).unwrap();
+        assert!(shown.hardware_rt);
+        assert_eq!(playing.whole_uploads() - holds, u64::from(whole), "frame {frame}");
+        let picture = playing.render(&source, at(frame), still).unwrap();
+        let drawn = pixels(&playing, &picture);
+        let mut fresh = service();
+        let expected = fresh.render(&source, at(frame), still).unwrap();
+        assert!(drawn == pixels(&fresh, &expected), "frame {frame}");
+    }
+}
+
+/// Two balls, and a flat white square with a colour of its own: before them, or
+/// behind the left one.
+struct Lettered {
+    rest: Source,
+    square: Arc<mesh::Mesh>,
+}
+impl Lettered {
+    fn new(z: f32) -> Self {
+        let square = mesh::Mesh {
+            positions: vec![v3(-0.53, -0.31, z), v3(0.27, -0.31, z), v3(0.27, 0.33, z), v3(-0.53, 0.33, z)],
+            normals: vec![v3(0., 0., 1.); 4],
+            uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            ..Default::default()
+        };
+        Self { rest: Source::new(), square: Arc::new(square) }
+    }
+}
+impl SceneSource for Lettered {
+    fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        let mut input = self.rest.scene(request)?;
+        let mut flat = Material::dielectric(Vec3::splat(1.), 1.);
+        flat.emission = v3(0.1, 0.7, 0.2);
+        input.scene.materials.push(flat);
+        let mut materials: Vec<_> = input.scene.materials.iter().map(Material::gpu).collect();
+        // Two-sided, unlit, and unseen by other surfaces: as a flat title is.
+        materials[1].policy[1] = (4 | 8 | 32) as f32;
+        input.materials = Some(materials);
+        input.instances.push(MeshInstance {
+            layer: "title".into(),
+            mesh: self.square.clone(),
+            material: 1,
+            material_palette: None,
+            attributes: None,
+            primary_visible: true,
+            world: Transform::default(),
+        });
+        Ok(input)
+    }
+}
+/// Flat lettering is drawn over a moving picture at its full size. It lies where
+/// a still has it, with edges as sharp, and a still taken after is untouched.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn flat_lettering_in_play_is_that_of_a_still() {
+    for z in [1.2, 0.1] {
+        let source = Lettered::new(z);
+        let at = |frame: i64| SceneRequest { ticks: frame * FRAME_30, width: 640, height: 480, ..request() };
+        let still = Tier::Final { samples: 64, salt: 3, denoise: Denoise::None };
+        let mut playing = StudioService::for_image_comparison();
+        let mut moving = vec![];
+        for frame in 0..4 {
+            let picture = playing.render(&source, at(frame), Tier::QualityPlayback).unwrap();
+            if !picture.hardware_rt { return; }
+            moving = pixels(&playing, &picture);
+        }
+        let picture = playing.render(&source, at(3), still).unwrap();
+        let after = pixels(&playing, &picture);
+        let mut fresh = StudioService::for_image_comparison();
+        let picture = fresh.render(&source, at(3), still).unwrap();
+        let alone = pixels(&fresh, &picture);
+        assert!(after == alone, "the still after it, at {z}");
+        assert_eq!(moving.len(), alone.len());
+        // Green is the square. A still takes in a little of what is next to each pixel.
+        let green = |p: &[u8]| p[1] > p[0].max(p[2]).saturating_add(20);
+        let at = |picture: &[u8], x: usize, y: usize| -> [u8; 4] { picture[(y * 640 + x) * 4..][..4].try_into().unwrap() };
+        let (mut inside, mut edge) = (0, 0);
+        for (moving, alone) in moving.iter().zip(&alone) {
+            for (x, y) in (2..478).flat_map(|y| (2..638).map(move |x| (x, y))) {
+                let (m, a) = (at(moving, x, y), at(alone, x, y));
+                let around = (0..25).filter(|i| green(&at(alone, x + i % 5 - 2, y + i / 5 - 2))).count();
+                match around {
+                    25 => {
+                        inside += 1;
+                        assert!(m.iter().zip(a).all(|(m, a)| m.abs_diff(a) <= 2), "{m:?} for {a:?} at {x} {y}, z {z}");
+                    }
+                    0 => assert!(!green(&m), "{m:?} for {a:?} at {x} {y}, z {z}"),
+                    _ => edge += 1,
+                }
+            }
+        }
+        assert!(inside > if z > 1. { 12_000 } else { 2_000 } && edge < inside, "{inside} inside, {edge} at the edge");
+    }
+}
+
+/// The two balls, seen from a camera that slides by.
+struct Passing(Source);
+impl SceneSource for Passing {
+    fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        let mut input = self.0.scene(request)?;
+        let x = request.ticks as f32 / FRAME_30 as f32 * 0.013;
+        input.scene.camera = Camera::lens(v3(x, 0., 5.), v3(x, 0., 0.), 32., 0.);
+        Ok(input)
+    }
+}
+/// How much a moving object covers of each pixel at its outline is what a still
+/// has there, for each layer on its own, and what it covers has its own colour.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn outlines_in_play_are_those_of_a_still() {
+    let source = Passing(Source::new());
+    let at = |frame: i64| SceneRequest { ticks: frame * FRAME_30, width: 640, height: 480, ..request() };
+    let mut playing = StudioService::for_image_comparison();
+    for frame in 0..8 {
+        let picture = playing.render(&source, at(frame), Tier::QualityPlayback).unwrap();
+        if !picture.hardware_rt { return; }
+        if frame < 4 { continue; }
+        let moving = pixels(&playing, &picture);
+        let mut fresh = StudioService::for_image_comparison();
+        let picture = fresh.render(&source, at(frame), Tier::Final { samples: 256, salt: 3, denoise: Denoise::None }).unwrap();
+        let still = pixels(&fresh, &picture);
+        assert_eq!(moving.len(), still.len());
+        let (mut edge, mut off, mut dark) = (0, 0., 0);
+        for (moving, still) in moving.iter().zip(&still) {
+            for (m, s) in moving.chunks_exact(4).zip(still.chunks_exact(4)) {
+                if s[3] == 0 || s[3] == 255 {
+                    // A still's own filter reaches a little further than a pixel.
+                    assert!(m[3].abs_diff(s[3]) < 90, "{m:?} for {s:?}");
+                    continue;
+                }
+                edge += 1;
+                off += f32::from(m[3].abs_diff(s[3]));
+                dark += usize::from(m[3] > 128 && m[0] < m[3] / 8);
+            }
+        }
+        let off = off / edge as f32;
+        println!("frame {frame}: {edge} at the edge, {off} off, {dark} dark");
+        assert!(edge > 1000 && off < 24. && dark == 0, "frame {frame}: {edge} at the edge, {off} off, {dark} dark");
+    }
 }

@@ -323,10 +323,14 @@ pub fn plan(
             return fail("Expected Studio quality patch");
         }
         if let Some(preset) = args.get("preset") {
+            // Kept in the project it would slow every later export.
+            if preset == "high" {
+                return fail("High is chosen for one export: studioRender in export_video");
+            }
             update["preset"] = preset.clone();
         }
         if update.as_object().unwrap().is_empty() {
-            return fail("Choose a quality preset or patch");
+            return fail("Expected Studio quality settings to change");
         }
         let quality = crate::quality::resolve(&current, &update)?;
         return Ok(Plan {

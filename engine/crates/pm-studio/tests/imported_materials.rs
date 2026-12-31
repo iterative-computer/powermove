@@ -642,6 +642,11 @@ fn check_moving_post(masked: bool) {
             // Divide out the display's quantized white level before integrating.
             let white = linear(80 * scale, 0);
             assert!((white - 0.5).abs() < 0.01);
+            // Nothing lies before this corner of the card. Blocks of it once
+            // went through the scaler instead, with a dark rim around each.
+            let corner = (0..20 * scale).flat_map(|y| (0..88 * scale).map(move |x| (y * w * scale + x) as usize));
+            let marked = corner.filter(|i| (0..3).any(|c| rgba[4 * i + c].abs_diff([188, 0, 0][c]) > 2)).count();
+            assert_eq!(marked, 0, "{frame} at {scale}x, marks on a plain card");
             if masked {
                 let through = linear(156 * scale, 0) / white;
                 assert!(

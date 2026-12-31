@@ -5,7 +5,7 @@ pub mod clock;
 pub mod color;
 pub mod compat;
 pub mod export_estimate;
-pub use export_estimate::{ExportEstimate, ExportEstimateState, PresetEstimate};
+pub use export_estimate::{ExportEstimate, ExportEstimateState, RenderEstimate};
 mod font_warm;
 pub mod frame_codec;
 mod frame_inputs;
@@ -2590,6 +2590,8 @@ struct AheadFlight {
     id: u64,
     time: Ticks,
     scale: f64,
+    /// See [`Flight::studio_epoch`].
+    studio_epoch: Option<u64>,
     submission: render::Submission,
 }
 /// Unfinished frames the GPU may have when another is drawn ahead: the one it
@@ -2633,6 +2635,8 @@ struct Coming {
     pipeline: trace::Pipeline,
     read: render::Readback,
     count_work: bool,
+    /// Of the frame drawn.
+    studio_epoch: Option<u64>,
 }
 /// Frames submitted for one display at most, the one it shows included.
 const MOST_FLIGHTS: usize = 3;
@@ -2719,6 +2723,7 @@ fn draw_ahead(
         r.ready.unready = Some(spec.time);
         return None;
     }
+    let studio_epoch = coming.studio_epoch;
     let spec_at = |turn: &Turn| FrameSpec {
         time: turn.time,
         scale: turn.scale,
@@ -2788,7 +2793,7 @@ fn draw_ahead(
             picture_only: true,
         });
     }
-    drawn
+    drawn.map(|drawn| AheadFlight { studio_epoch, ..drawn })
 }
 #[allow(clippy::too_many_arguments)]
 fn draw_one_ahead(
@@ -2854,6 +2859,7 @@ fn draw_one_ahead(
         id,
         time: spec.time,
         scale: spec.scale,
+        studio_epoch: None,
         submission,
     })
 }
@@ -3787,7 +3793,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             if !t.gpu_ok {
                 engine.clear_cache();
             } else if let Some(r) = runtime.get_mut(&f.id) {
-                r.judge_play(&t, f.scale);
+                match f.studio_epoch {
+                    Some(epoch) => {
+                        r.studio_auto.completed(epoch, t.render_submitted.max(t.worker_start), t.completed);
+                    }
+                    None => r.judge_play(&t, f.scale),
+                }
             }
             if let Some(recorder) = &recorder {
                 recorder.record(serde_json::json!({
@@ -4925,9 +4936,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 },
                 content: v.transient_content.unwrap_or(v.content),
             };
-            // A 3D scene's frame builds on the one shown before it and is
-            // timed as a whole: it is drawn at its turn.
-            if !turn && engine.draws_studio(&scene, time) {
+            // A moving view's 3D is of where the camera is at its turn.
+            if !turn && v.camera_rest_at.is_some() && engine.draws_studio(&scene, time) {
                 r.ready.unready = Some(time);
                 continue;
             }
@@ -4959,7 +4969,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 r.studio_auto.rest();
             }
             let before = r.studio_scale.take();
-            if motion && let Some((scale, epoch)) = &mut grid {
+            if turn && playing && r.ready.scale(v.stamp, time).is_some() {
+                // This one is there. Which size comes next is seen as it is made.
+                r.studio_scale = before;
+            } else if motion && let Some((scale, epoch)) = &mut grid {
                 // A moving picture keeps its size until the scaler for the next
                 // one is made. Those frames say nothing about the next size.
                 if let Some(before) = before.filter(|before| before != scale) {
@@ -5309,13 +5322,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // shot: that is made ready beside it.
             #[cfg(feature = "kernel")]
             let next_shots = studio_job.and_then(|_| {
-                let scale = state.views.get(&id)?.playing_scale(runtime.get(&id)?);
-                Some(FrameSpec { scale, ..FrameSpec::exact(spec.time, spec.output) })
+                let r = runtime.get(&id)?;
+                let scale = state.views.get(&id)?.playing_scale(r);
+                Some((FrameSpec { scale, ..FrameSpec::exact(spec.time, spec.output) }, r.transport.turns()))
             });
             drop(state);
             #[cfg(feature = "kernel")]
-            if let Some(spec) = next_shots {
-                engine.expect_studio_shots(&scene, &spec, 1.);
+            if let Some((spec, turns)) = next_shots {
+                engine.expect_studio_shots(&scene, &spec, 1., turns);
             }
             let trace = Arc::new(Mutex::new(trace::Trace {
                 worker_start: now,
@@ -5340,7 +5354,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // And the output tone of this frame's media as they are now,
             // before the cache's identity takes it.
             engine.sync_tone(&scene);
-            if !ahead && engine.draws_studio(&scene, spec.time) {
+            if !ahead && spec.moment != Moment::Playing && engine.draws_studio(&scene, spec.time) {
                 // Drawn at its turn: it needs no room for frames ahead.
                 engine.playing_frame = None;
             }
@@ -5359,6 +5373,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         render::Readback::None
                     },
                     count_work: recorder.is_some(),
+                    studio_epoch,
                 };
                 if let Some(r) = runtime.get_mut(&id) {
                     drawing.extend(draw_ahead(
@@ -5976,7 +5991,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             let rate = r.transport.rate();
                             f64::from(rate.num) / f64::from(rate.den)
                         });
-                        engine.expect_studio_shots(&scene, &spec, speed);
+                        let turns = runtime.get(&id).and_then(|r| r.transport.turns());
+                        engine.expect_studio_shots(&scene, &spec, speed, turns);
                         engine.prepare_studio_ahead(&scene, spec.time, at);
                     }
                     if (large_scene || engine.has_visual_media(&scene))
@@ -6098,13 +6114,13 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         media: v.paths.clone(),
                         content: v.content,
                     };
-                    (scene, FrameSpec { scale, ..FrameSpec::exact(time, v.config.output) })
+                    (scene, FrameSpec { scale, ..FrameSpec::exact(time, v.config.output) }, r.transport.turns())
                 })
             });
             drop(state);
             #[cfg(feature = "kernel")]
-            if let Some((scene, spec)) = resting {
-                engine.expect_studio_shots(&scene, &spec, 1.);
+            if let Some((scene, spec, turns)) = resting {
+                engine.expect_studio_shots(&scene, &spec, 1., turns);
             }
             let tap = shared.scopes.lock().unwrap().clone();
             let timeout = engine

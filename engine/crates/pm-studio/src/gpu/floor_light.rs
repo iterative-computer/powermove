@@ -2,7 +2,7 @@
 //!
 //! Every ray that lands on the floor asks how much light arrives there, and
 //! answers with a noisy guess of its own. Neighbours ask nearly the same thing.
-//! So store the answers in a map instead: a couple of rays per point, cleaned
+//! So store the answers in a map instead: a few rays per point, cleaned
 //! as a picture of the floor, where nothing but light and shadow has an edge.
 //! Then a look at the floor, straight on or in a reflection, is one lookup.
 use super::oidn_zero_copy::{self as oidn, SharedMetalBuffer};
@@ -10,16 +10,17 @@ use super::*;
 use crate::denoise;
 use crate::math::{Vec3, v3};
 
-/// Rays through each point of the map.
-const RAYS: u32 = 2;
+/// Rays through each point of the map. With fewer, cleaning takes the small
+/// dark patch where something stands on the floor for noise.
+const RAYS: u32 = 16;
 /// How far the maps reach from the middle of the scene, in radii of it. The
 /// near ones hold the shadows and lamp images, the far ones what fades out.
 const NEAR: f32 = 1.8;
 const FAR: f32 = 4.;
 /// Points of the shade nearby stand about this many pixels apart at the
 /// scene's middle, unless a side would hold more than `MOST` of them.
-const SPACING: f32 = 4.5;
-const MOST: f32 = 1200.;
+const SPACING: f32 = 3.;
+const MOST: f32 = 1440.;
 /// Small pictures get this many all the same: cleaning needs some to go by.
 const LEAST: f32 = 450.;
 /// The closest floor in view gets them no further apart than this. See
@@ -33,13 +34,13 @@ const FADE: f32 = 0.1;
 /// The light that only reflections see, and what is far out, is as fine as the
 /// scene needs it: about this many points of the light across the near floor.
 /// It stays so while things move, until there are far more or fewer of them.
-const LIGHT: f32 = 400.;
-const LIGHT_KEPT: [f32; 2] = [280., 640.];
+const LIGHT: f32 = 800.;
+const LIGHT_KEPT: [f32; 2] = [560., 1280.];
 /// Points of the far maps stand this many times further apart.
-const COARSER: f32 = 11.;
+const COARSER: f32 = 22.;
 /// Aimed at what focuses light, this share of the photons draws it finer than
 /// all of them do when launched at the whole scene.
-pub(super) const PHOTON_SHARE: u32 = 8;
+pub(super) const PHOTON_SHARE: u32 = 4;
 /// Points along a side that room to grow does not go past.
 const LARGEST: u32 = 2048;
 /// Tiles of 8 x 8 points in one row of the dispatch. Must match solve_floor.
@@ -75,10 +76,6 @@ impl Map {
         let block = Self::BLOCK * spacing;
         let corner = middle.map(|v| ((v / block - side as f32 / Self::BLOCK / 2.).round()) * block);
         Self { corner, spacing, side }
-    }
-
-    fn points(&self) -> u64 {
-        u64::from(self.side) * u64::from(self.side)
     }
 }
 
@@ -330,7 +327,7 @@ impl Renderer {
     pub(super) fn plan_floor_light(&mut self) {
         self.floor_light.plan = None;
         let suits = self.store_floor_light
-            && self.instant_cycles && !self.live && !self.instant_neural
+            && self.instant_cycles && !self.whole_paths && !self.live && !self.instant_neural
             && self.uses_hardware_rt()
             && self.oidn_zc.is_some()
             && !self.floor_light.failed
@@ -420,8 +417,9 @@ impl Renderer {
         }
         p.opts[0] = 0;
         p.opts[1] = (self.base.opts[1] & 1) | self.effective_scene_caps();
-        // Not the frame: see solve_floor.
-        p.dims[2] = 1;
+        // Not the frame, so that no grain moves: see solve_floor. A frame that is
+        // averaged with those around it has grain of its own, or it would stay.
+        p.dims[2] = if self.centred { 1 + (self.frame & 0xffff) } else { 1 };
         p.dims[3] = RAYS;
         p.caustic[3] = 0.;
         let maps = self.ebuf.size() - plan.bytes();

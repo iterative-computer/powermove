@@ -37,6 +37,19 @@ unsafe extern "C" {
     fn studio_metalfx_destroy(context: *mut c_void);
     fn studio_metal_allocated_bytes(device:*mut c_void)->u64;
 }
+pub(super) fn picture(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Guides {
@@ -199,6 +212,11 @@ pub(super) struct MetalFX {
     pack_layout: wgpu::BindGroupLayout,
     pack_params: wgpu::Buffer,
     pack_groups: [Option<wgpu::BindGroup>; FRAME_RING_SLOTS],
+    /// What `Renderer::draw_ink` draws into, and a single empty pixel.
+    ink: Option<wgpu::TextureView>,
+    no_ink: wgpu::TextureView,
+    /// What `Renderer::draw_outlines` draws into.
+    outlines: Option<wgpu::TextureView>,
     packed: wgpu::Buffer,
     readback: wgpu::Buffer,
     pub(super) ray_queries: bool,
@@ -402,7 +420,7 @@ impl MetalFX {
         } else {
             super::TRACE_WGSL.into()
         };
-        let guide_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let guide_module = super::own_query_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("MetalFX guides"),
             source: wgpu::ShaderSource::Wgsl(
                 format!(
@@ -438,16 +456,7 @@ impl MetalFX {
             ],
             immediate_size: 0,
         });
-        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
+        let tex_entry = picture;
         // Unpack specular hit distance (normal.w), reactive mask (diffuse.w),
         // and denoise-strength mask (specular.w) in one tiny pass to stay
         // within Metal's 8 storage-texture-per-stage limit in fx_guides.
@@ -478,7 +487,7 @@ impl MetalFX {
                 uniform(11),
             ],
         });
-        let distance_source = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let distance_source = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("MetalFX aux unpack"),
             source: wgpu::ShaderSource::Wgsl(r#"
 struct AuxFX {
@@ -655,7 +664,7 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
                 uniform(5),
             ],
         });
-        let stabilize_source = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let stabilize_source = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("MetalFX temporal stabilize"),
             source: wgpu::ShaderSource::Wgsl(concat!(include_str!("../shaders/metalfx-strokes.wgsl"), r#"
 @group(0) @binding(0) var cur_color: texture_2d<f32>;
@@ -804,9 +813,11 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
                     },
                     count: None,
                 },
+                tex_entry(5),
+                tex_entry(6),
             ],
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("MetalFX pack"),
             source: wgpu::ShaderSource::Wgsl(concat!(
                 include_str!("../shaders/metalfx-strokes.wgsl"),
@@ -876,6 +887,9 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             pack_layout,
             pack_params,
             pack_groups: std::array::from_fn(|_| None),
+            ink: None,
+            outlines: None,
+            no_ink: surface(device, "no ink", wgpu::TextureFormat::Rgba16Float, (1, 1), wgpu::TextureUsages::empty()).create_view(&Default::default()),
             packed,
             readback: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("MetalFX readback"),
@@ -1206,6 +1220,8 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view(&self.inputs[7])) },
                 wgpu::BindGroupEntry { binding: 3, resource: self.packed.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view(self.frame_images[slot].as_ref().unwrap())) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(self.ink.as_ref().unwrap_or(&self.no_ink)) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(self.outlines.as_ref().unwrap_or(&self.no_ink)) },
             ],
         })
     }
@@ -1312,7 +1328,7 @@ impl LensPass {
             bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1])],
             immediate_size: 0,
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("MetalFX lens"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/metalfx-lens.wgsl").into()),
         });
@@ -1775,18 +1791,30 @@ mod resize_tests {
         let p = scene.prepare();
         let inst = p.instancing.as_ref().unwrap();
         r.set_instanced_scene(&scene, &p, &inst.geometries, &inst.placements, inst.top_nodes, true);
-        let mut green = |samples: u32| {
-            r.trace_instant_neural(samples, 3, 64, true);
+        let mut green = |samples: u32, lean: bool| {
+            r.lean_paths = lean;
+            if lean {
+                r.instant_neural = true;
+                let mut enc = r.device.create_command_encoder(&Default::default());
+                r.encode_single_trace_pass(&mut enc, samples, 3, 64).unwrap();
+                r.queue.submit([enc.finish()]);
+            } else {
+                r.trace_instant_neural(samples, 3, 64, true);
+            }
+            assert_eq!(r.share.is_some(), lean, "whether pixels share their light");
             let pixels = r.read_f32(&r.accum, 64 * 36 * 16);
             let values: Vec<f32> = pixels.chunks_exact(4).map(|p| p[1] / samples as f32).collect();
             let mean = values.iter().sum::<f32>() / values.len() as f32;
             let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / values.len() as f32;
             (mean, variance.sqrt() / mean)
         };
-        let (reference, _) = green(64);
-        let (mean, noise) = green(1);
-        assert!((mean / reference - 1.).abs() < 0.02, "{mean} against {reference}");
-        assert!(noise < 0.25, "relative noise {noise}");
+        let (reference, _) = green(64, false);
+        // Playback lights one pixel in four, and the rest from those.
+        for lean in [false, true] {
+            let (mean, noise) = green(1, lean);
+            assert!((mean / reference - 1.).abs() < 0.02, "{mean} against {reference}, lean {lean}");
+            assert!(noise < 0.25, "relative noise {noise}, lean {lean}");
+        }
     }
 
     #[test]
@@ -1938,7 +1966,7 @@ mod resize_tests {
         if !renderer.metalfx_enabled { return; }
         let mut fx = MetalFX::new(&renderer, 128, 72).unwrap();
         let device = &renderer.device;
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = crate::gpu::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("specular distance resize fixture"),
             source: wgpu::ShaderSource::Wgsl(r#"
 @group(0) @binding(0) var normal:texture_storage_2d<rgba16float,write>;
@@ -2252,7 +2280,9 @@ impl Renderer {
                 u32::from(neural)
                     | (u32::from(texture_only) << 1)
                     | (u32::from(neural && self.samples > 2 && self.output_all_objects) << 2)
-                    | (u32::from(stable) << 3),
+                    | (u32::from(stable) << 3)
+                    | (u32::from(self.has_ink()) << 4)
+                    | (u32::from(self.has_outlines()) << 5),
             ],
             backdrop: self.backdrop,
         }
@@ -2655,6 +2685,27 @@ impl Renderer {
             });
             fx_mut.invalidate_pack_groups();
         }
+        let mut enc = stable_enc.unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
+        if self.has_ink() {
+            self.draw_ink(&mut enc, (ow, oh));
+            let view = self.ink.view();
+            let fx = self.metalfx.as_mut().unwrap();
+            if fx.ink.as_ref() != view {
+                fx.ink = view.cloned();
+                fx.invalidate_pack_groups();
+            }
+        }
+        if self.has_outlines() {
+            let offset = self.pack_params((ow, oh), j, 1., false, false, false, false).mask_offset;
+            let masks = self.metalfx.as_ref().unwrap().inputs[7].create_view(&Default::default());
+            self.draw_outlines(&mut enc, &masks, [offset[0], offset[1]], (ow, oh));
+            let view = self.outline.view();
+            let fx = self.metalfx.as_mut().unwrap();
+            if fx.outlines.as_ref() != view {
+                fx.outlines = view.cloned();
+                fx.invalidate_pack_groups();
+            }
+        }
         let use_stable_pack = neural && self.export_filter && self.metalfx.as_ref().unwrap().stable_valid;
         let slot = {
             let fx_mut = self.metalfx.as_mut().unwrap();
@@ -2675,7 +2726,6 @@ impl Renderer {
             self.queue
                 .write_buffer(&fx.pack_params, 0, bytemuck::bytes_of(&params));
         }
-        let mut enc = stable_enc.unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
         {
             let mut pass = enc.begin_compute_pass(&super::named_pass("studio metalfx pack"));
             pass.set_pipeline(&fx.pack);

@@ -2020,15 +2020,16 @@ fn projected_scene_isolated_when_document_address_is_reused() {
         revision: 1,
         document: std::sync::Arc::new(pm_model::Document::default()),
     };
-    for preset in ["draft", "final"] {
+    for samples in [64, 256] {
+        let own = serde_json::json!({"maxSamples": samples});
         let root = serde_json::json!({
             "id": "root", "layers": [],
-            "studioQuality": pm_scene3d::quality::preset(preset).unwrap(),
+            "studioQuality": pm_scene3d::quality::resolve(&pm_scene3d::quality::standard(), &own).unwrap(),
         });
         // Replace in place to reproduce allocator reuse deterministically.
         *std::sync::Arc::get_mut(&mut snapshot.document).unwrap() =
             pm_model::Document::new(Some(pm_model::json::parse(&root.to_string()).unwrap()), 1);
         let resolved = resolve_scene(&snapshot, None, 0.).unwrap();
-        assert_eq!(resolved.scene["studioQuality"]["preset"], preset);
+        assert_eq!(resolved.scene["studioQuality"]["maxSamples"], samples);
     }
 }
