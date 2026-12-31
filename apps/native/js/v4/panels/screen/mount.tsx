@@ -18,7 +18,7 @@ type Action = (kind: string, value?: string) => void;
 // For example, render state.items with onClick={() => act("open", item.id)}.
 export function ScreenView({ state, act }: { state: Screen; act: Action }) {
   return (
-    <div role="group" label={state.page} style={{ display: "flex", flexDirection: "row", width: "100%", height: "100%" }}>
+    <div role="group" label={state.page} style={{ display: "flex", flexDirection: "row", position: "absolute", inset: "fill" }}>
       <div id="screen.sidebar" role="group" label="Navigation" />
       <div id="screen.content" role="group" label="Content" />
     </div>
