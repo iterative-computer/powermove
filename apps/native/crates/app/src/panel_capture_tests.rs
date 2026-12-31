@@ -341,14 +341,14 @@ fn capture_builtin_panels() {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     first = r.runtime.take_publications().pop().unwrap();
-                    assert!(first.surface.nodes().values().any(|n| n.props.get("id").and_then(serde_json::Value::as_str) == Some("export.project.editable")));
+                    assert!(first.surface.nodes().values().any(|n| n.text.starts_with("Every layer stays editable")));
                 }
                 if panel == "export"
                     && matches!(export_view.as_deref(), Some("settings" | "settings-bottom" | "project" | "link"))
                 {
                     // Drive the same host wake that republishes completed encoder checks.
                     let summary = if export_view.as_deref() == Some("project") {
-                        "Synthetic Film.pmv"
+                        "Every layer stays editable"
                     } else {
                         "300 frames · 10 s · 640×360"
                     };

@@ -46,7 +46,7 @@ export function jobFormat(job: QueueJob) {
       {
         mp4: "MP4",
         webm: "WebM",
-        png: "PNG sequence",
+        png: "PNG Sequence",
         still: "PNG",
         json: "Project",
       } as Record<string, string>

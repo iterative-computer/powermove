@@ -10,9 +10,9 @@ export const formats: { v: Format; label: string }[] = [
   { v: "mp4", label: "MP4 · H.264" },
   { v: "prores", label: "QuickTime · ProRes" },
   { v: "webm", label: "WebM · VP9" },
-  { v: "png", label: "PNG sequence" },
-  { v: "still", label: "Still frame (PNG)" },
-  { v: "json", label: "Project file (.pmv)" },
+  { v: "png", label: "PNG Sequence" },
+  { v: "still", label: "Still Frame (PNG)" },
+  { v: "json", label: "Project File (.pmv)" },
 ];
 export const kindOf = (format: Format): Kind =>
   format === "json"

@@ -558,6 +558,8 @@ pub struct Host {
     pub settings_chrome: Option<std::rc::Rc<pm_shell::settings_window::SettingsChrome>>,
     pub(crate) settings_history: crate::settings_window::History,
     pub(crate) settings_form: Option<crate::settings_window::form::Form>,
+    /// The Export sheet's settings, in the same form.
+    pub(crate) export_form: Option<crate::export_form::ExportForm>,
     /// This editor's entity while it hosts Settings (its picker lists the
     /// other editors' projects without reading this one, being updated).
     pub(crate) settings_me: Option<gpui::EntityId>,
@@ -1087,6 +1089,21 @@ impl Controller {
     }
 }
 impl Host {
+    /// The AppKit form showing `page`.
+    pub(crate) fn form(&self, page: crate::settings_window::form::Page) -> Option<&crate::settings_window::form::Form> {
+        use crate::settings_window::form::Page;
+        match page {
+            Page::Settings => self.settings_form.as_ref(),
+            Page::Export => self.export_form.as_ref().map(|on| &on.form),
+        }
+    }
+    pub(crate) fn form_mut(&mut self, page: crate::settings_window::form::Page) -> Option<&mut crate::settings_window::form::Form> {
+        use crate::settings_window::form::Page;
+        match page {
+            Page::Settings => self.settings_form.as_mut(),
+            Page::Export => self.export_form.as_mut().map(|on| &mut on.form),
+        }
+    }
     pub(crate) fn live_panel_header_plans(&self) -> pm_builtins::HeaderPlans {
         self.runtime.as_ref().zip(self.generations.get("panel-header"))
             .map(|(runtime, generation)| runtime.panel_header_plans(*generation)).unwrap_or_default()
@@ -2558,6 +2575,9 @@ impl Controller {
         if id == "settings" && self.builtins.settings_form.is_some() {
             self.mount_settings_form(cx);
         }
+        if id == "export" {
+            self.leave_export_form(cx);
+        }
     }
 
     pub(crate) fn reload_builtin(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -2582,6 +2602,12 @@ impl Controller {
         let host = self.host.borrow();
         let windowed = id != "agent"
             && (self.builtins.windows.contains_key(id) || self.builtins.opening_windows.contains(id));
+        if id == "export" {
+            // One ground with the form its settings are in, as Settings has.
+            let mut t = crate::settings_window::base_tokens(&host.tokens);
+            t.colors.panel = pm_shell::settings_window::page_colour(t.scheme);
+            return t;
+        }
         if windowed { pm_shell::theme::window_tokens(&host.tokens) } else { host.tokens.clone() }
     }
 
@@ -2737,7 +2763,12 @@ impl Controller {
                 && !self.builtins.recovery_in_progress_or_failed("settings")
             {
                 self.publish_settings_form(p, cx);
-            } else if let Some(view) = self.builtins.views.get(&p.panel) {
+                continue;
+            }
+            if p.panel == "export" {
+                self.publish_export_form(&p, cx);
+            }
+            if let Some(view) = self.builtins.views.get(&p.panel) {
                 view.update(cx, |v, cx| v.publish(p, cx));
             } else {
                 self.builtins.pending.insert(p.panel.clone(), p);

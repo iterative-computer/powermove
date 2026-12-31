@@ -6784,7 +6784,7 @@ impl SurfaceView {
                 self.table.tokens.radius.smoothing,
             ));
         }
-        let mut least = None;
+        let (mut least, mut tall) = (None, None);
         if let Some(surface) = &node.native
             && (!self.prepared.holds_picture
                 || !surface.starts_with("viewer.")
@@ -6795,6 +6795,13 @@ impl SurfaceView {
             if let Ok(switch) = view.clone().downcast::<crate::review::notes::Switch>() {
                 least = Some(switch.read(cx).least());
                 children.push(switch.into_any_element());
+            } else if let Ok(form) = view.clone().downcast::<crate::export_form::Place>() {
+                // As tall as its rows, up to what its panel gives it and
+                // what the screen has beside the sheet's other parts.
+                let m = &self.table.tokens.metrics;
+                let screen = window.display(cx).map_or(f32::MAX, |on| f32::from(on.bounds().size.height));
+                tall = Some(form.read(cx).tall.min((screen - m.sheet_body_max / 2. - m.toolbar).max(m.form_row)));
+                children.push(form.into_any_element());
             } else {
                 children.push(
                     view.clone()
@@ -6809,6 +6816,9 @@ impl SurfaceView {
         let mut element = (*element).children(children).children(self.probe(node.id));
         if let Some(least) = least {
             element = element.min_w(px(least)).flex_shrink(100.);
+        }
+        if let Some(tall) = tall {
+            element = element.h(px(tall));
         }
         // Over the content, last: where it runs past the scroller's sides.
         if let Some(ground) = node.scroll_edge

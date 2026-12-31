@@ -31,6 +31,10 @@ const detail = {
   fontSize: token("typography.minimum"),
 };
 
+/** A project's file name is in Save As already: what goes with it is said. */
+const PROJECT_KEEPS =
+  "Every layer stays editable. The project goes with its media, effects, keyframes and composition settings.";
+
 /** Native NSButton role metadata is owned by the approved kit. */
 function Action(props: {
   label: string;
@@ -143,7 +147,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
       : undefined;
   const summary = model.planningError
     ? `Can’t export with these settings: ${model.planningError}`
-    : (blocked ?? p.summary);
+    : (blocked ?? (model.kind === "project" ? PROJECT_KEEPS : p.summary));
   const active = [
     "choosingDestination",
     "preparing",
@@ -187,16 +191,15 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
       open
       style={{
         ...stack,
-        padding: token("space.xl"),
+        padding: token("metrics.sheet_inset"),
         width: token("metrics.sheet_width_wide"),
-        maxHeight: token("metrics.settings_height"),
         gap: token("space.lg"),
         overflow: "hidden",
       }}
       metadata={{
         export: {
           width: "metrics.sheet_width_wide",
-          inset: "space.xl",
+          inset: "metrics.sheet_inset",
           dismissOutside: false,
           dismissEscape: true,
           initialFocus: model.queueOpen
@@ -231,7 +234,13 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
           ) : null}
           <text
             role="heading"
-            style={{ ...text, fontWeight: token("typography.display_weight") }}
+            style={{
+              ...text,
+              fontSize: token("typography.heading"),
+              fontWeight: token("typography.display_weight"),
+              // With the words in the cards, as our other sheets have it.
+              ...(model.queueOpen ? {} : { paddingLeft: token("space.lg") }),
+            }}
           >
             {currentProgress
               ? `Exporting “${currentName}”`
@@ -240,16 +249,21 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                 : "Export"}
           </text>
         </div>
-        <UI.ToolbarItem
-          id="export.dismiss"
-          label="Close export"
-          title="Close"
-          attr={{ symbol: "xmark" }}
-          disabled={
-            !!s.destinationChoosing || s.run.phase === "choosingDestination"
-          }
-          onClick={() => watch(model.dismiss())}
-        />
+        {currentProgress || model.queueOpen ? null : (
+          <UI.SegmentedControl
+            id="export.kind"
+            label="Export type"
+            value={model.kind}
+            options={kinds}
+            disabled={busy}
+            style={{ flexShrink: 0 }}
+            data-pm-variant="glass"
+            onChange={(kind) => {
+              model.chooseKind(kind as "video" | "images" | "project");
+              setTimeout(() => watch(model.refreshPlan()), 0);
+            }}
+          />
+        )}
       </div>
       {currentProgress ? (
         <>
@@ -359,35 +373,21 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
         </scroll>
       ) : (
         <>
-          <UI.SegmentedControl
-            id="export.kind"
-            label="Export type"
-            value={model.kind}
-            options={kinds}
-            disabled={busy}
-            style={{ flexShrink: 0 }}
-            data-pm-variant="glass"
-            onChange={(kind) => {
-              model.chooseKind(kind as "video" | "images" | "project");
-              setTimeout(() => watch(model.refreshPlan()), 0);
-            }}
-          />
-          <scroll
+          {/* AppKit's own form shows these, scrolls them and fades their
+              ends, as it does Settings' page. */}
+          <div
             id="export.options"
             role="group"
             label="Export options"
-            metadata={{ scrollEdge: "colors.panel" }}
+            metadata={{ settingsLayout: "page" }}
             style={{
-              ...stack,
-              gap: token("space.lg"),
               flexShrink: 1,
               minHeight: token("metrics.row"),
               maxHeight: token("metrics.sheet_body_max"),
-              overflow: "hidden",
             }}
           >
             <Settings model={model} watch={watch} />
-          </scroll>
+          </div>
           {model.linking ? (
             <LinkLine
               model={model}
@@ -410,6 +410,8 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                     : "colors.secondary",
                 ),
                 flexShrink: 0,
+                // With the words in the cards.
+                paddingLeft: token("space.lg"),
               }}
             >
               {summary}
@@ -484,49 +486,32 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
           ...line,
           gap: token("space.md"),
           flexShrink: 0,
-          paddingTop: token("space.lg"),
-          borderTopWidth: token("metrics.border"),
-          borderColor: token("colors.separator"),
         }}
       >
-        <UI.ToolbarItem
-          id="export.queue.open"
-          label={`Queue${jobs.length ? `, ${jobs.length} exports` : ""}`}
-          title={
-            model.queueOpen
-              ? "Return to export settings"
-              : "Show queue and history"
-          }
-          active={model.queueOpen}
-          disabled={currentProgress}
-          onClick={() =>
-            model.queueOpen ? model.backToSettings() : model.showQueue()
-          }
-        >
-          <div style={cluster}>
-            {queueIndicator}
-            <text style={text}>Queue</text>
-            {jobs.length ? (
-              <text
-                id="export.queue.badge"
-                label={`${jobs.length} exports`}
-                style={{
-                  ...detail,
-                  paddingLeft: token("space.xs"),
-                  paddingRight: token("space.xs"),
-                  borderRadius: token("radius.xs"),
-                  background: token("colors.fill"),
-                  fontVariantNumeric: "tabular-nums",
-                }}
-              >
-                {jobs.length}
-              </text>
-            ) : null}
-          </div>
-        </UI.ToolbarItem>
-        {!currentProgress ? (
-          <div style={actions}>
-            {model.linking && !model.queueOpen ? (
+        <div style={actions}>
+          {model.queueOpen ? null : (
+            <UI.PushButton
+              id="export.queue.open"
+              label={jobs.length ? `Queue (${jobs.length})` : "Queue"}
+              title="Show queue and history"
+              disabled={currentProgress}
+              onClick={() => model.showQueue()}
+            />
+          )}
+          {queueIndicator}
+        </div>
+        <div style={actions}>
+          <Action
+            id="export.dismiss"
+            label={currentProgress || model.queueOpen ? "Close" : "Cancel"}
+            disabled={
+              !!s.destinationChoosing || s.run.phase === "choosingDestination"
+            }
+            onClick={() => watch(model.dismiss())}
+          />
+          {currentProgress || model.queueOpen ? null : (
+            <>
+            {model.linking ? (
               <Action
                 id="export.send"
                 label={s.send!.waits ? "Sending…" : model.link.to ? `Send V${model.link.to.next}` : "Create Link"}
@@ -534,7 +519,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                 disabled={!model.canSend}
                 onClick={() => watch(model.send())}
               />
-            ) : model.asking && !model.queueOpen ? (
+            ) : model.asking ? (
               <Action
                 id="export.ask"
                 label="Ask"
@@ -562,8 +547,9 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                 />
               </>
             )}
-          </div>
-        ) : null}
+            </>
+          )}
+        </div>
       </div>
     </UI.SheetAnchor>
   );

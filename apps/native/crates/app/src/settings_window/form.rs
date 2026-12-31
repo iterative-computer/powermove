@@ -1,5 +1,6 @@
-//! AppKit presentation of the Settings panel's semantic tree. The panel
-//! still owns its values, search results, actions and change listeners.
+//! AppKit presentation of a panel's semantic tree: Settings' page, and the
+//! Export sheet's settings (`export_form`). The panel still owns its values,
+//! search results, actions and change listeners.
 mod agent_app_icons;
 mod credits;
 mod interfaces;
@@ -131,6 +132,10 @@ fn wrap_title(copy: &Node) -> Option<usize> {
         .filter(|lines| *lines > 0)
         .map(|lines| lines.min(6) as usize)
 }
+/// Fades the ends of a scroll view that has more past them.
+pub(crate) fn soften(scroll: &NSScrollView) {
+    pm_shell::soft_ends(scroll, pm_design::DOCK_SCROLL_FADE as f64);
+}
 /// A `Space` step in points.
 fn space() -> pm_design::Space {
     pm_shell::scale().space
@@ -140,7 +145,42 @@ fn regular() -> f32 {
 }
 const LIST_ROWS: usize = 40;
 
+/// Whose page a form shows.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Page {
+    Settings,
+    /// The Export sheet's settings, between its title and its buttons.
+    Export,
+}
+impl Page {
+    fn panel(self) -> &'static str {
+        match self {
+            Self::Settings => "settings",
+            Self::Export => "export",
+        }
+    }
+    /// The node whose children the form shows.
+    fn root(self) -> &'static str {
+        match self {
+            Self::Settings => "settings.detail",
+            Self::Export => crate::export_form::PAGE,
+        }
+    }
+    /// Room above the first card and under the last.
+    fn ends(self) -> (f64, f64) {
+        match self {
+            Self::Settings => (page_top(), page_bottom()),
+            // The sheet's own parts stand off it.
+            Self::Export => (0., 0.),
+        }
+    }
+    fn top(self) -> f64 {
+        self.ends().0
+    }
+}
+
 pub(crate) struct Form {
+    of: Page,
     scroll: Retained<NSScrollView>,
     document: Pile,
     widgets: HashMap<Id, Widget>,
@@ -170,7 +210,7 @@ impl Drop for Form {
 }
 
 impl Form {
-    pub(super) fn new(scroll: &NSScrollView) -> Self {
+    pub(crate) fn new(of: Page, scroll: &NSScrollView) -> Self {
         let mtm = scroll.mtm();
         let wrapper: Retained<SettingsPage> = unsafe {
             msg_send![super(SettingsPage::alloc(mtm).set_ivars(PageState::default())), init]
@@ -179,9 +219,9 @@ impl Form {
         set_document(scroll, &wrapper);
         let document = Pile::new(mtm, false, section_spacing(), 0., 0.);
         document.stack.setEdgeInsets(NSEdgeInsets {
-            top: page_top(),
+            top: of.top(),
             left: 0.,
-            bottom: page_bottom(),
+            bottom: of.ends().1,
             right: 0.,
         });
         wrapper.addSubview(&document.stack);
@@ -218,10 +258,15 @@ impl Form {
         let (control_tx, control_rx) = async_channel::unbounded();
         let (scroll_tx, scroll_rx) = async_channel::bounded(1);
         let relayout_tx = scroll_tx.clone();
+        let fades = (of == Page::Export).then(|| scroll.retain());
         let clip = scroll.contentView();
         clip.setPostsBoundsChangedNotifications(true);
         clip.setPostsFrameChangedNotifications(true);
         let notify = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
+            // Here, in the scroll's own turn: the ends fade as it moves.
+            if let Some(scroll) = &fades {
+                soften(scroll);
+            }
             let _ = scroll_tx.try_send(());
         });
         let center = unsafe { NSNotificationCenter::defaultCenter() };
@@ -242,6 +287,7 @@ impl Form {
             ]
         };
         Self {
+            of,
             scroll: scroll.retain(),
             document,
             widgets: HashMap::new(),
@@ -328,6 +374,12 @@ impl Form {
         publication
     }
 
+    /// How tall all of it is, at the scroll view's width.
+    pub(crate) fn height(&self) -> f64 {
+        self.scroll.layoutSubtreeIfNeeded();
+        self.document.stack.fittingSize().height.ceil()
+    }
+
     /// Whether anything has been shown in it.
     pub(crate) fn has_page(&self) -> bool {
         self.publication.is_some()
@@ -347,12 +399,13 @@ impl Form {
             self.reset();
         }
         self.memory_reload = None;
+        let of = self.of;
         if let Some(rx) = self.control_rx.take() {
             cx.spawn(async move |owner, cx| {
                 while let Ok((generation, id, kind, value)) = rx.recv().await {
                     if owner
                         .update(cx, |owner, cx| {
-                            owner.settings_control(generation, id, kind, value, cx);
+                            owner.form_control(of, generation, id, kind, value, cx);
                         })
                         .is_err()
                     {
@@ -369,7 +422,7 @@ impl Form {
                         .update(cx, |owner, cx| {
                             let tokens =
                                 crate::settings_window::base_tokens(&owner.host.borrow().tokens);
-                            if let Some(form) = owner.builtins.settings_form.as_mut() {
+                            if let Some(form) = owner.builtins.form_mut(of) {
                                 form.sync_visible_rows(&tokens, Some(cx));
                             }
                         })
@@ -410,7 +463,7 @@ impl Form {
         let detail = surface
             .nodes()
             .values()
-            .find(|node| semantic(node) == Some("settings.detail"));
+            .find(|node| semantic(node) == Some(self.of.root()));
         let prev_revision = self
             .publication
             .as_ref()
@@ -425,6 +478,7 @@ impl Form {
         let vis_top = (clip_bounds.origin.y - 500.).max(0.);
         let vis_bottom = clip_bounds.origin.y + viewport_h + 500.;
         let mut render = Render {
+            of: self.of,
             surface,
             widgets: &mut self.widgets,
             layouts: &mut self.layouts,
@@ -439,7 +493,7 @@ impl Form {
             cx,
             app_icon: self.app_icon,
             lazy_groups: Vec::new(),
-            estimated_y: page_top(),
+            estimated_y: self.of.top(),
             vis_top,
             vis_bottom,
         };
@@ -526,6 +580,7 @@ impl Form {
                     }
                 }
                 let mut render = Render {
+                    of: self.of,
                     surface,
                     widgets: &mut self.widgets,
                     layouts: &mut self.layouts,
@@ -591,7 +646,7 @@ impl Form {
         self.scroll.layoutSubtreeIfNeeded();
         let clip = self.scroll.contentView();
         let rect = view.convertRect_toView(view.bounds(), Some(&clip));
-        clip.scrollToPoint(NSPoint::new(0., (rect.origin.y - page_top()).max(0.)));
+        clip.scrollToPoint(NSPoint::new(0., (rect.origin.y - self.of.top()).max(0.)));
         self.scroll.reflectScrolledClipView(&clip);
         self.reveal = None;
     }
@@ -643,7 +698,7 @@ pub(crate) fn capture(inputs: &std::path::Path, output: &std::path::Path) -> any
                 scroll.setAppearance(Some(&appearance));
                 scroll.setDrawsBackground(true);
                 scroll.setBackgroundColor(&pm_shell::settings_window::form_background(false));
-                let mut form = Form::new(&scroll);
+                let mut form = Form::new(Page::Settings, &scroll);
                 if name.ends_with("-apps-installed") {
                     form.app_icon = agent_app_icons::capture_app_icon;
                 } else if name.ends_with("-apps-not-installed") {
@@ -1086,7 +1141,8 @@ define_class!(
 struct LineState {
     spacing: std::cell::Cell<f64>,
     children: std::cell::RefCell<Vec<(Retained<NSView>, f64)>>,
-    /// The child that takes what the line has left (a filter field).
+    /// The child that takes what the line has left, or gives it up where the
+    /// line is short (a filter field, a file's name beside its button).
     fill: std::cell::Cell<Option<usize>>,
 }
 
@@ -1097,7 +1153,8 @@ const FILTER_LEAST: f64 = 110.;
 /// Where a line puts its children, from the leading edge at their own widths.
 /// A `fill` child takes the width left over, so the last child ends on the
 /// trailing edge (a filter field runs the card's width, a pop-up beside it
-/// flush with the card). A line too narrow for them all cuts its last child.
+/// flush with the card). A line too narrow for them all cuts that child, else
+/// its last.
 fn line_frames(sizes: &[NSSize], fill: Option<usize>, bounds: NSSize, spacing: f64) -> Vec<NSRect> {
     let gaps = spacing * sizes.len().saturating_sub(1) as f64;
     let total: f64 = sizes.iter().map(|s| s.width).sum::<f64>() + gaps;
@@ -1108,7 +1165,7 @@ fn line_frames(sizes: &[NSSize], fill: Option<usize>, bounds: NSSize, spacing: f
     {
         *w += slack;
     } else if slack < 0.
-        && let Some(w) = widths.last_mut()
+        && let Some(w) = widths.get_mut(fill.unwrap_or(sizes.len().saturating_sub(1)))
     {
         *w = (*w + slack).max(0.);
     }
@@ -2658,6 +2715,7 @@ struct DisclosureRow {
     count: Retained<NSTextField>,
     chevron: Retained<NSImageView>,
     chevron_width: Retained<NSLayoutConstraint>,
+    height: Retained<NSLayoutConstraint>,
     control: FormControl,
     symbol: String,
     expanded: Option<bool>,
@@ -2683,10 +2741,10 @@ impl DisclosureRow {
     fn new(mtm: objc2::MainThreadMarker, control: FormControl) -> Self {
         let container = NSView::new(mtm);
         container.setTranslatesAutoresizingMaskIntoConstraints(false);
-        container
+        let height = container
             .heightAnchor()
-            .constraintGreaterThanOrEqualToConstant(40.)
-            .setActive(true);
+            .constraintGreaterThanOrEqualToConstant(40.);
+        height.setActive(true);
 
         let line = Pile::new(mtm, true, space().md as f64, row_inset(), row_padding());
 
@@ -2785,6 +2843,7 @@ impl DisclosureRow {
             count,
             chevron,
             chevron_width,
+            height,
             control,
             symbol: String::new(),
             expanded: None,
@@ -2822,8 +2881,17 @@ impl DisclosureRow {
             self.attention.setHidden(true);
         }
 
+        // One of a page's own rows has no tile, and is as quiet as they are.
+        let plain = meta["plain"].as_bool().unwrap_or(false);
+        self.icon.setHidden(plain);
+        if plain {
+            self.height.setConstant(row_height());
+            self.title.setFont(Some(&font(text_size().base, regular())));
+            self.count.setFont(Some(&font(text_size().base, regular())));
+            self.count.setStringValue(&NSString::from_str(meta["value"].as_str().unwrap_or("")));
+        }
         let symbol = meta["symbol"].as_str().unwrap_or("puzzlepiece.extension");
-        if self.symbol != symbol {
+        if !plain && self.symbol != symbol {
             self.symbol = symbol.to_owned();
             self.icon
                 .setImage(agent_app_icons::tile(kind_tile(symbol)).as_deref());
@@ -2860,6 +2928,7 @@ impl DisclosureRow {
         self.control.update(&Value::Null, &[], disabled(node));
         let hit = self.control.view();
         hit.setAccessibilityLabel(Some(&NSString::from_str(label(node))));
+        hit.setAccessibilityExpanded(expanded);
         if let Some(button) = hit.downcast_ref::<NSButton>() {
             button.setTitle(&NSString::from_str(""));
         }
@@ -2979,6 +3048,7 @@ fn is_lazy_shortcut_group(surface: &Surface, group_node: &Node) -> bool {
 }
 
 struct Render<'a, 'cx> {
+    of: Page,
     surface: &'a Surface,
     widgets: &'a mut HashMap<Id, Widget>,
     layouts: &'a mut HashMap<Id, String>,
@@ -3105,7 +3175,7 @@ impl Render<'_, '_> {
                             }),
                         _ => 0.,
                     };
-                    if kind == "filterField" {
+                    if matches!(kind, "filterField" | "value") {
                         fill = Some(items.len());
                     }
                     items.push((view, min_w));
@@ -3278,6 +3348,10 @@ impl Render<'_, '_> {
             }
         }
         let view = widget.view().retain();
+        if self.of == Page::Export {
+            let tip = node.props.get("title").and_then(Value::as_str).filter(|tip| !tip.is_empty());
+            view.setToolTip(tip.map(NSString::from_str).as_deref());
+        }
         if let Some(id) = semantic(node) {
             let desired = NSString::from_str(id);
             if created
@@ -3301,7 +3375,7 @@ impl Render<'_, '_> {
         let mtm = self.scroll.mtm();
         if node.r#type == "virtual-list" {
             let (tx, rx) = async_channel::unbounded();
-            let (id, generation) = (node.id, self.generation);
+            let (of, id, generation) = (self.of, node.id, self.generation);
             if let Some(cx) = self.cx.as_deref_mut() {
                 cx.spawn(async move |owner, cx| {
                     while let Ok(mut range) = rx.recv().await {
@@ -3310,8 +3384,9 @@ impl Render<'_, '_> {
                         }
                         if owner
                             .update(cx, |owner, cx| {
-                                if owner.settings_node(generation, id).is_some() {
-                                    owner.settings_event(
+                                if owner.form_node(of, generation, id).is_some() {
+                                    owner.form_event(
+                                        of,
                                         id,
                                         "rangechange",
                                         EventDetail {
@@ -3357,13 +3432,13 @@ impl Render<'_, '_> {
                 self.tokens,
                 tx,
             );
-            let (id, generation) = (node.id, self.generation);
+            let (of, id, generation) = (self.of, node.id, self.generation);
             if let Some(cx) = self.cx.as_deref_mut() {
                 cx.spawn(async move |owner, cx| {
                     while let Ok(value) = rx.recv().await {
                         if owner
                             .update(cx, |owner, cx| {
-                                owner.settings_control(generation, id, Kind::Push, value, cx);
+                                owner.form_control(of, generation, id, Kind::Push, value, cx);
                             })
                             .is_err()
                         {
@@ -3544,7 +3619,7 @@ impl Render<'_, '_> {
         let identifier = semantic(node).unwrap_or(name);
         let meta = metadata(node);
         let button_role = meta["pmKit"]["buttonRole"].as_str();
-        let (id, generation) = (node.id, self.generation);
+        let (of, id, generation) = (self.of, node.id, self.generation);
         let tx = self.control_tx.clone();
         let control = FormControl::new_callback(
             &ControlSpec {
@@ -3637,6 +3712,10 @@ impl Render<'_, '_> {
         if let Some(placeholder) = metadata(node)["placeholder"].as_str() {
             slot.set_placeholder(placeholder);
         }
+        // Its panel hears Return in it (a preset's name): the sheet's own
+        // button must not.
+        let keys = node.listeners.contains_key("keydown");
+        slot.set_host_navigation(keys);
         let field = slot.form_view();
         field.setTranslatesAutoresizingMaskIntoConstraints(false);
         field
@@ -3648,7 +3727,7 @@ impl Render<'_, '_> {
             let _ = tx.try_send(());
         }));
         let weak = Rc::downgrade(&slot);
-        let (id, generation) = (node.id, self.generation);
+        let (of, id, generation) = (self.of, node.id, self.generation);
         if let Some(cx) = self.cx.as_deref_mut() {
             cx.spawn(async move |owner, cx| {
                 while rx.recv().await.is_ok() {
@@ -3656,7 +3735,7 @@ impl Render<'_, '_> {
                     for event in slot.take_events() {
                         if owner
                             .update(cx, |owner, cx| {
-                                owner.settings_text(generation, id, &slot, event, cx);
+                                owner.form_text(of, generation, id, &slot, event, cx);
                             })
                             .is_err()
                         {
@@ -3791,7 +3870,7 @@ fn text_label(
             NSLayoutConstraintOrientation::Horizontal,
         );
         field
-    } else if nowrap || row_title || heading {
+    } else if nowrap || row_title || heading || style == "value" {
         let field = NSTextField::labelWithString(&title, mtm);
         field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         // An error keeps its words; a row's title holds against its
@@ -3819,7 +3898,13 @@ fn text_label(
         };
         field.setFont(Some(&font(size, regular())));
     }
-    if style == "error" {
+    if style == "value" {
+        // A row's own value, beside its button: a long file name keeps both
+        // its ends.
+        field.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        field.setAlignment(NSTextAlignment::Right);
+        field.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+    } else if style == "error" {
         field.setTextColor(Some(&NSColor::systemRedColor()));
     } else if heading || matches!(style, "footer" | "secondary" | "mutedHeading") {
         // A group's name over its card stays quiet: the rows carry the page.
@@ -3943,35 +4028,35 @@ fn field_value(node: &Node) -> String {
 }
 
 impl Controller {
-    fn settings_node(&self, generation: u64, id: Id) -> Option<&Node> {
-        let publication = self.builtins.settings_form.as_ref()?.publication.as_ref()?;
+    fn form_node(&self, of: Page, generation: u64, id: Id) -> Option<&Node> {
+        let publication = self.builtins.form(of)?.publication.as_ref()?;
         (publication.generation == generation).then_some(())?;
         publication.surface.node(id)
     }
 
-    fn settings_control(
+    fn form_control(
         &mut self,
+        of: Page,
         generation: u64,
         id: Id,
         kind: Kind,
         value: Value,
         cx: &mut Context<Self>,
     ) {
-        let Some(node) = self.settings_node(generation, id) else {
+        let Some(node) = self.form_node(of, generation, id) else {
             return;
         };
         match kind {
-            Kind::Push => self.settings_event(id, "click", EventDetail::default(), cx),
+            Kind::Push => self.form_event(of, id, "click", EventDetail::default(), cx),
             Kind::Segmented => {
                 if let Some(&child) = value
                     .as_u64()
                     .and_then(|index| node.children.get(index as usize))
                 {
-                    self.settings_event(child, "click", EventDetail::default(), cx);
+                    self.form_event(of, child, "click", EventDetail::default(), cx);
                 }
             }
-            Kind::Search => self.settings_event(
-                id,
+            Kind::Search => self.form_event(of, id,
                 "input",
                 EventDetail {
                     value: Some(value),
@@ -3979,8 +4064,7 @@ impl Controller {
                 },
                 cx,
             ),
-            _ => self.settings_event(
-                id,
+            _ => self.form_event(of, id,
                 "change",
                 EventDetail {
                     value: Some(value),
@@ -3991,15 +4075,16 @@ impl Controller {
         }
     }
 
-    fn settings_text(
+    fn form_text(
         &mut self,
+        of: Page,
         generation: u64,
         id: Id,
         slot: &NativeTextSlot,
         event: TextEvent,
         cx: &mut Context<Self>,
     ) {
-        let Some(node) = self.settings_node(generation, id) else {
+        let Some(node) = self.form_node(of, generation, id) else {
             return;
         };
         let number = Component::of(node) == Some(Component::NumberField);
@@ -4012,6 +4097,20 @@ impl Controller {
                 ("change", json!(value))
             }
             TextEvent::Committed(value) => ("change", json!(value)),
+            TextEvent::Submitted(_) => {
+                let key = EventDetail { key: Some("Enter".into()), ..Default::default() };
+                return self.form_event(of, id, "keydown", key, cx);
+            }
+            TextEvent::Key(key @ ("tab" | "backtab")) => {
+                if let Some(window) = slot.native_view().window() {
+                    if key == "tab" {
+                        window.selectNextKeyView(None);
+                    } else {
+                        window.selectPreviousKeyView(None);
+                    }
+                }
+                return;
+            }
             TextEvent::Key(key @ ("up" | "down" | "shiftUp" | "shiftDown")) if number => {
                 let facts = number_facts(node);
                 let value = crate::v4_view::arrow_step(&slot.value(), facts, key);
@@ -4020,8 +4119,7 @@ impl Controller {
             }
             _ => return,
         };
-        self.settings_event(
-            id,
+        self.form_event(of, id,
             event,
             EventDetail {
                 value: Some(value),
@@ -4031,8 +4129,9 @@ impl Controller {
         );
     }
 
-    pub(super) fn settings_event(
+    pub(super) fn form_event(
         &mut self,
+        of: Page,
         id: Id,
         event: &str,
         detail: EventDetail,
@@ -4043,8 +4142,7 @@ impl Controller {
         };
         let Some(p) = self
             .builtins
-            .settings_form
-            .as_ref()
+            .form(of)
             .and_then(|form| form.publication.as_ref())
         else {
             return;
@@ -4061,19 +4159,19 @@ impl Controller {
             .map(str::to_owned);
         let ticket = if listen {
             runtime.queue_activation(
-                "settings", generation, revision, id, semantic, event, detail, false,
+                of.panel(), generation, revision, id, semantic, event, detail, false,
             )
         } else if event == "change"
             && let (Some(binding), Some(value)) = (binding, detail.value)
         {
-            runtime.write("settings", &binding, value)
+            runtime.write(of.panel(), &binding, value)
         } else {
             return;
         };
         cx.spawn(async move |this, cx| {
             if let Ok(ticket) = ticket {
                 if let Err(error) = ticket.await {
-                    eprintln!("Settings: {error}");
+                    eprintln!("{}: {error}", of.panel());
                 }
                 let _ = this.update(cx, |owner, cx| owner.drain_builtins(cx));
             }
@@ -4345,13 +4443,13 @@ impl Render<'_, '_> {
     fn picker(&mut self, node: &Node, kind: &str) -> Widget {
         let mtm = self.scroll.mtm();
         let (tx, rx) = async_channel::unbounded();
-        let (id, generation) = (node.id, self.generation);
+        let (of, id, generation) = (self.of, node.id, self.generation);
         let forward = |rx: async_channel::Receiver<Value>, cx: &mut Context<Controller>| {
             cx.spawn(async move |owner, cx| {
                 while let Ok(value) = rx.recv().await {
                     if owner
                         .update(cx, |owner, cx| {
-                            owner.settings_control(generation, id, Kind::Segmented, value, cx);
+                            owner.form_control(of, generation, id, Kind::Segmented, value, cx);
                         })
                         .is_err()
                     {

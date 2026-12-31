@@ -1,9 +1,9 @@
 import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
 import * as UI from "../../src/components";
-import { Group } from "./group";
+import { Group, More, Row } from "./group";
 import { sizeOf } from "./link";
-import { LinkMore, linkRows } from "./link-page";
+import { LinkRows } from "./link-page";
 import type { ExportModel, Options } from "./model";
 import {
   audioCodings,
@@ -31,52 +31,58 @@ import {
   studioPromises,
   studioQualities,
 } from "./spec";
-const { token } = UI;
-const text = {
-  color: token("colors.text"),
-  fontSize: token("typography.body"),
-};
-const detail = {
-  color: token("colors.muted"),
-  fontSize: token("typography.minimum"),
-};
-const cluster = {
-  display: "flex",
-  flexDirection: "row",
-  alignItems: "center",
-  gap: token("metrics.gap"),
-} as const;
-const stack = { display: "flex", flexDirection: "column" } as const;
 type Watch = (job: Promise<unknown>) => void;
-type Row = keyof typeof rows;
+type Name = keyof typeof rows;
+/** What its name does not say by itself: on ⓘ beside it, as in Settings. */
+const explained: readonly Name[] = [
+  "dynamicRange",
+  "dolbyVision",
+  "colorTag",
+  "timecode",
+  "captionsSidecar",
+  "studioReducedSize",
+  "useProxies",
+  "presetSave",
+];
 
-/** One setting. What it does is the control's tooltip: a line under each made
- * the sheet twice as long. `note` says what changes with the choice. */
-function Field(props: { key?: string; name: Row; note?: string; children: ComponentChildren }) {
+/** One setting. `note` says what changes with the choice. */
+function Field(props: {
+  key?: string;
+  name: Name;
+  note?: string;
+  error?: string | null;
+  children: ComponentChildren;
+}) {
+  const [label, help] = rows[props.name];
   return (
-    <UI.FormRow
-      label={rows[props.name][0]}
-      detail={props.note}
+    <Row
       id={`export.row.${props.name}`}
-      control={props.children}
-    />
+      label={label}
+      detail={props.note}
+      help={explained.includes(props.name) ? help : undefined}
+      error={props.error}
+    >
+      {props.children}
+    </Row>
   );
 }
-/** "Work area" names what it exports: the whole composition when the work
- * area was never narrowed (it starts as the whole length), else its span. */
-export function workAreaLabel(p: {
-  hasWorkArea: boolean;
-  workArea?: [number, number] | null;
-  duration?: number;
-}) {
-  if (!p.hasWorkArea) return "Work area · not set";
+/** What Range offers: the work area by its span, and the whole composition.
+ * A work area that was never narrowed is the whole composition, and is not
+ * offered beside it. */
+export function rangeChoices(
+  p: { hasWorkArea: boolean; workArea?: [number, number] | null; duration?: number },
+  range: string,
+): UI.Option[] {
+  const whole = "Whole Composition";
   const [a, b] = p.workArea ?? [];
-  if (a === undefined || b === undefined || p.duration === undefined)
-    return "Work area";
-  if (a <= 1e-6 && b >= p.duration - 1e-6)
-    return "Work area · whole composition";
+  const known = a !== undefined && b !== undefined && p.duration !== undefined;
+  if (!p.hasWorkArea || (known && a! <= 1e-6 && b! >= p.duration! - 1e-6))
+    return [{ v: range, label: whole }];
   const s = (t: number) => `${Number(t.toFixed(2))}`;
-  return `Work area · ${s(a)}–${s(b)} s`;
+  return [
+    { v: "work", label: known ? `Work Area · ${s(a!)}–${s(b!)} s` : "Work Area" },
+    { v: "all", label: whole },
+  ];
 }
 /** Who is asked, with what is known of their Mac. */
 function Person({ model, busy }: { model: ExportModel; busy: boolean }) {
@@ -85,35 +91,34 @@ function Person({ model, busy }: { model: ExportModel; busy: boolean }) {
   // Nobody can: what the first of them lacks says why.
   const person = model.person ?? people[0];
   return (
-    <UI.FormRow
+    <Row
       id="export.row.person"
       label="Person"
       detail={ask.problem ?? person?.note ?? "Looking for who can…"}
-      control={
-        people.length ? (
-          <UI.PopUpButton
-            id="export.person"
-            binding={model.state.bindings.person}
-            label="Person"
-            title={person?.note}
-            value={model.person?.id ?? ""}
-            options={[
-              ...(model.person
-                ? []
-                : [{ v: "", label: "Nobody Can Now", disabled: true }]),
-              ...people.map((p) => ({
-                v: p.id,
-                label: p.name,
-                disabled: !p.can,
-                ...(p.can ? {} : { detail: p.note }),
-              })),
-            ]}
-            disabled={busy || !model.person}
-            onChange={(e) => model.choosePerson(String(e.value))}
-          />
-        ) : null
-      }
-    />
+    >
+      {people.length ? (
+        <UI.PopUpButton
+          id="export.person"
+          binding={model.state.bindings.person}
+          label="Person"
+          title={person?.note}
+          value={model.person?.id ?? ""}
+          options={[
+            ...(model.person
+              ? []
+              : [{ v: "", label: "Nobody Can Now", disabled: true }]),
+            ...people.map((p) => ({
+              v: p.id,
+              label: p.name,
+              disabled: !p.can,
+              ...(p.can ? {} : { detail: p.note }),
+            })),
+          ]}
+          disabled={busy || !model.person}
+          onChange={(e) => model.choosePerson(String(e.value))}
+        />
+      ) : null}
+    </Row>
   );
 }
 /** What the settings start from. The last choice gives them a name. */
@@ -172,13 +177,10 @@ function presetRows(model: ExportModel, busy: boolean, watch: Watch) {
       <Field
         key="presetSave"
         name="presetSave"
-        note={
-          model.presetError
-            ? "Couldn’t save the preset. Try again."
-            : undefined
+        error={
+          model.presetError ? "Couldn’t save the preset. Try again." : null
         }
       >
-        <div style={cluster}>
           <UI.TextField
             id="export.presetName"
             label={rows.presetSave[0]}
@@ -186,7 +188,6 @@ function presetRows(model: ExportModel, busy: boolean, watch: Watch) {
             binding={s.bindings.presetName}
             value={model.presetName}
             disabled={busy}
-            style={{ width: token("metrics.value_column") }}
             metadata={{ placeholder: "Name" }}
             onInput={(e) => model.namePreset(String(e.value ?? ""))}
             onKeyDown={(e) => {
@@ -203,7 +204,6 @@ function presetRows(model: ExportModel, busy: boolean, watch: Watch) {
             disabled={busy || !model.presetName.trim() || !!model.error}
             onClick={() => watch(model.savePreset())}
           />
-        </div>
       </Field>
     ) : null,
   ];
@@ -230,7 +230,7 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
     o.studioQuality && o.studioQuality !== "composition"
       ? currentStudioQuality(o.studioQuality)
       : (p.studio?.preset ?? p.studio?.saved.toLowerCase() ?? "final");
-  const help = (key: Row) =>
+  const help = (key: Name) =>
     key === "audio" && !p.hasAudio
       ? "No audio layers in this project."
       : key === "format" && kind !== "video"
@@ -239,7 +239,7 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
         ? "Also write one subtitle file per captions layer beside the video."
         : rows[key][1];
   const select = (
-    key: keyof Options & Row,
+    key: keyof Options & Name,
     options: UI.Option[],
     more: { note?: string; value?: string } = {},
   ) => (
@@ -329,9 +329,7 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
           binding={s.bindings.timecode}
           value={o.timecode ?? ""}
           disabled={busy}
-          // A field has no width of its own while it is empty.
-          style={{ width: token("metrics.value_column") }}
-          metadata={{ export: { placeholder: "00:00:00:00" } }}
+          metadata={{ placeholder: "00:00:00:00" }}
           onInput={(e) => edit("timecode", String(e.value ?? "").trim())}
         />
       </Field>
@@ -353,94 +351,94 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
     shows(o, "useProxies") && !asking && o.useProxies ? "Uses Proxies" : null,
     p.studio && !asking && o.studioReducedSize ? "3D at 75%" : null,
   ].filter(Boolean);
+  const where = (
+    <>
+      {s.send && kind === "video" ? (
+        <Row id="export.row.goes" label="Send To">
+          <UI.SegmentedControl
+            id="export.goes"
+            label="Send To"
+            value={model.goes}
+            disabled={busy}
+            options={[
+              { id: "file", label: "File" },
+              { id: "link", label: "Review Link" },
+            ]}
+            onChange={(goes) => {
+              model.goTo(goes as "file" | "link");
+              watch(model.refreshPlan());
+            }}
+          />
+        </Row>
+      ) : null}
+      {linking ? <LinkRows model={model} busy={busy} /> : null}
+      {s.ask && kind === "video" && !linking ? (
+        <Row
+          id="export.row.by"
+          label="Rendered By"
+          detail={
+            asking
+              ? "They see your version and these settings, and say yes with Touch ID. The video comes back here."
+              : undefined
+          }
+        >
+          <UI.SegmentedControl
+            id="export.by"
+            label="Rendered By"
+            value={model.by}
+            disabled={busy}
+            options={[
+              { id: "here", label: "This Mac" },
+              { id: "someone", label: "Ask Someone" },
+            ]}
+            onChange={(by) => model.renderBy(by as "here" | "someone")}
+          />
+        </Row>
+      ) : null}
+      {asking ? <Person model={model} busy={busy} /> : null}
+      {asking || linking ? null : (
+        <Row id="export.row.destination" label="Save As">
+          <text
+            id="export.destination"
+            title={model.destination?.path}
+            metadata={{ settingsLayout: "value" }}
+          >
+            {model.destination?.path.split(/[\\/]/).at(-1) ??
+              `${p.name}.${extensions[o.format]}`}
+          </text>
+          <UI.PushButton
+            id="export.destination.choose"
+            label={s.destinationChoosing ? "Choosing…" : "Choose…"}
+            disabled={busy}
+            onClick={() => watch(model.chooseDestination())}
+          />
+        </Row>
+      )}
+    </>
+  );
+  if (kind === "project")
+    return (
+      <>
+        <Group label="Where To">{where}</Group>
+        <ProjectExtensions model={model} busy={busy} edit={edit} />
+      </>
+    );
   return (
     <>
-      <Group name="Preset and Where To">
-        {kind === "project" ? null : presetRows(model, busy, watch)}
-        {s.send && kind === "video" ? (
-          <UI.FormRow
-            id="export.row.goes"
-            label="Send To"
-            control={
-              <UI.SegmentedControl
-                id="export.goes"
-                label="Send To"
-                value={model.goes}
-                disabled={busy}
-                options={[
-                  { id: "file", label: "File" },
-                  { id: "link", label: "Review Link" },
-                ]}
-                onChange={(goes) => {
-                  model.goTo(goes as "file" | "link");
-                  watch(model.refreshPlan());
-                }}
-              />
-            }
-          />
-        ) : null}
-        {linking ? linkRows(model, busy) : null}
-        {s.ask && kind === "video" && !linking ? (
-          <UI.FormRow
-            id="export.row.by"
-            label="Rendered By"
-            detail={
-              asking
-                ? "They see your version and these settings, and say yes with Touch ID. The video comes back here."
-                : undefined
-            }
-            control={
-              <UI.SegmentedControl
-                id="export.by"
-                label="Rendered By"
-                value={model.by}
-                disabled={busy}
-                options={[
-                  { id: "here", label: "This Mac" },
-                  { id: "someone", label: "Ask Someone" },
-                ]}
-                onChange={(by) => model.renderBy(by as "here" | "someone")}
-              />
-            }
-          />
-        ) : null}
-        {asking ? <Person model={model} busy={busy} /> : null}
-        {asking || linking ? null : (
-          <UI.FormRow
-            id="export.row.destination"
-            label="Save As"
-            control={
-              <div style={{ ...cluster, flexGrow: 1, overflow: "hidden" }}>
-                <text
-                  id="export.destination"
-                  title={model.destination?.path}
-                  style={{
-                    ...detail,
-                    flexGrow: 1,
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  {model.destination?.path.split(/[\\/]/).at(-1) ??
-                    `${p.name}.${extensions[o.format]}`}
-                </text>
-                <UI.PushButton
-                  id="export.destination.choose"
-                  label={s.destinationChoosing ? "Choosing…" : "Choose…"}
-                  disabled={busy}
-                  onClick={() => watch(model.chooseDestination())}
-                />
-              </div>
-            }
-          />
-        )}
+      <Group label="Preset and Where To">
+        {presetRows(model, busy, watch)}
+        {where}
       </Group>
-      {linking ? <LinkMore model={model} busy={busy} /> : null}
-      {kind === "project" ? (
-        <ProjectExtensions model={model} busy={busy} edit={edit} />
-      ) : (
-        <Group name={kind === "images" ? "Image" : "Video"}>
+      <Group
+        label={kind === "images" ? "Image" : "Video"}
+        note={
+          model.more && more.length && shows(o, "colorTag") && !hdr
+            ? o.colorTag === "rec709"
+              ? colorNoteRec709
+              : colorNote
+            : undefined
+        }
+      >
           {select("format", formatRows, {
             value:
               o.format === "mp4" && (hdr || o.codec === "hevc")
@@ -471,42 +469,30 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
                     "Larger than a page plays.",
                   );
                 }),
-                { v: "custom", label: "Custom size…" },
+                { v: "custom", label: "Custom Size…" },
               ])
             : null}
           {shows(o, "scale") && o.scale === "custom" ? (
-            <Field key="size" name="size">
-              <div style={cluster}>
-                {(["width", "height"] as const).map((axis) => (
-                  <div key={axis}>
-                    <UI.NumberField
-                      id={`export.${axis}`}
-                      label={axis === "width" ? "Width" : "Height"}
-                      prefix={UI.MARKS[axis]}
-                      quietUnit
-                      title={rows.size[1]}
-                      value={model.size[axis]}
-                      binding={s.bindings[axis]}
-                      min={16}
-                      max={8192}
-                      step={1}
-                      unit="px"
-                      disabled={busy}
-                      metadata={{ export: { axis } }}
-                      onChange={(e) => {
-                        model.customSize(axis, Number(e.value));
-                        if (!model.error) watch(model.refreshPlan());
-                      }}
-                    />
-                  </div>
-                ))}
-                <text metadata={{ export: { symbol: "link" } }} />
-                {model.error ? (
-                  <text style={{ ...detail, color: token("colors.danger") }}>
-                    {model.error}
-                  </text>
-                ) : null}
-              </div>
+            <Field key="size" name="size" error={model.error}>
+              {(["width", "height"] as const).map((axis) => (
+                <UI.NumberField
+                  key={axis}
+                  id={`export.${axis}`}
+                  label={axis === "width" ? "Width" : "Height"}
+                  title={rows.size[1]}
+                  value={model.size[axis]}
+                  binding={s.bindings[axis]}
+                  min={16}
+                  max={8192}
+                  step={1}
+                  unit="px"
+                  disabled={busy}
+                  onChange={(e) => {
+                    model.customSize(axis, Number(e.value));
+                    if (!model.error) watch(model.refreshPlan());
+                  }}
+                />
+              ))}
             </Field>
           ) : null}
           {shows(o, "fps")
@@ -518,10 +504,7 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
               )
             : null}
           {shows(o, "range")
-            ? select("range", [
-                { v: "work", label: workAreaLabel(p) },
-                { v: "all", label: "Full composition" },
-              ])
+            ? select("range", rangeChoices(p, o.range))
             : null}
           {/* Someone else renders with the composition’s own 3D quality. */}
           {p.studio && !asking
@@ -543,16 +526,7 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
                 id="export.studioTime"
                 role="status"
                 label={`Render time ${p.studio.estimate}`}
-                style={{
-                  ...text,
-                  fontWeight: token("typography.display_weight"),
-                  fontVariantNumeric: "tabular-nums",
-                  color: token(
-                    p.studio.state === "measuring"
-                      ? "colors.secondary"
-                      : "colors.text",
-                  ),
-                }}
+                metadata={{ settingsLayout: "value" }}
               >
                 {p.studio.estimate}
               </text>
@@ -561,26 +535,17 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
           {shows(o, "audio") ? toggle("audio") : null}
           {shows(o, "alpha") ? toggle("alpha") : null}
           {p.captionLayers ? toggle("captionsBurn") : null}
-        </Group>
-      )}
-      {kind !== "project" && more.length ? (
-        <UI.DisclosureGroup
-          id="export.more"
-          label={["More Settings", ...(model.more ? [] : unusual)].join(" · ")}
-          open={model.more}
-          onChange={(open) => model.showMore(open)}
-          alwaysShowChevron
-        >
-          <div style={{ ...stack, gap: token("space.sm") }}>
-            <Group name="More Settings">{more}</Group>
-            <text style={detail}>
-              {shows(o, "colorTag") && o.colorTag === "rec709" && !hdr
-                ? colorNoteRec709
-                : colorNote}
-            </text>
-          </div>
-        </UI.DisclosureGroup>
-      ) : null}
+          {more.length ? (
+            <More
+              id="export.more"
+              label="More Settings"
+              value={model.more ? undefined : unusual.join(" · ")}
+              open={model.more}
+              onChange={(open) => model.showMore(open)}
+            />
+          ) : null}
+          {model.more ? more : null}
+      </Group>
     </>
   );
 }
@@ -589,16 +554,7 @@ const sizeLabel = (bytes: number) =>
   bytes >= 1024 * 1024
     ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
     : `${Math.max(1, Math.ceil(bytes / 1024))} KB`;
-const column = {
-  paddingLeft: token("metrics.inset"),
-  paddingRight: token("metrics.inset"),
-} as const;
-// The rows' own inset completes the alignment with the disclosure label.
-const extensionDetails = {
-  marginLeft: token("metrics.hit"),
-  paddingLeft: token("metrics.gap"),
-} as const;
-/** What a project file holds, and which of its extensions go with it. */
+/** Which of the project's extensions go with it. */
 function ProjectExtensions(props: {
   model: ExportModel;
   busy: boolean;
@@ -610,93 +566,60 @@ function ProjectExtensions(props: {
   const all = s.extensions ?? [];
   const included = all.filter((entry) => entry.status === "included");
   const omitted = all.filter((entry) => entry.status !== "included");
-  const checked = model.options.includeExtensions !== false;
-  const summary = `${checked ? "Includes" : "Can include"} ${included.length} ${included.length === 1 ? "extension" : "extensions"} needed to render`;
+  if (!all.length) return null;
   return (
-    <Group name="Project">
-      <div
-        id="export.project.editable"
-        style={{ ...stack, padding: token("metrics.inset") }}
-      >
-        <text style={text}>Keep every layer editable</text>
-        <text style={detail}>
-          Save a portable Powermove project with its media, effects, keyframes
-          and composition settings.
-        </text>
-      </div>
-      {all.length > 0 ? (
-        <div id="export.projectOptions" style={stack}>
-          {included.length > 0 && (
-            <UI.DisclosureGroup
-              id="export.projectExtensions"
-              label={summary}
-              open={open}
-              onChange={setOpen}
-              alwaysShowChevron
-              leading={
-                <UI.Checkbox
-                  id="export.includeExtensions"
-                  label="Include render-required extensions"
-                  binding={s.bindings.includeExtensions}
-                  value={checked}
-                  disabled={busy}
-                  style={{
-                    display: "flex",
-                    flexDirection: "row",
-                    alignItems: "center",
-                    width: token("metrics.hit"),
-                    height: token("metrics.row"),
-                    justifyContent: "end",
-                  }}
-                  onChange={(event) =>
-                    edit("includeExtensions", event.value as boolean)
-                  }
-                />
+    <Group label="Extensions">
+      {included.length ? (
+        <>
+          <Row
+            id="export.row.includeExtensions"
+            label="Include Extensions"
+            help="They go with the project, so it looks the same for whoever opens it."
+          >
+            <UI.Switch
+              id="export.includeExtensions"
+              label="Include Extensions"
+              binding={s.bindings.includeExtensions}
+              value={model.options.includeExtensions !== false}
+              disabled={busy}
+              onChange={(event) =>
+                edit("includeExtensions", event.value as boolean)
               }
-            >
-              <div style={extensionDetails}>
-                {included.map((entry) => (
-                  <div key={entry.id}>
-                    <UI.FormRow
-                      label={`${entry.name} ${entry.version}`}
-                      control={
-                        <text style={detail}>{sizeLabel(entry.bytes)}</text>
-                      }
-                    />
-                  </div>
-                ))}
-              </div>
-            </UI.DisclosureGroup>
-          )}
-          {!open && included.length > 0 && (
-            <div style={extensionDetails}>
-              <text
-                style={{
-                  ...detail,
-                  ...column,
-                  paddingBottom: token("metrics.gap"),
-                }}
-              >
-                {included
-                  .map((entry) => `${entry.name} ${entry.version}`)
-                  .join(", ")}
-              </text>
-            </div>
-          )}
-          {omitted.map((entry) => (
-            <div
-              key={entry.id}
-              style={{ ...stack, ...column, paddingTop: token("metrics.gap") }}
-            >
-              <text style={detail}>
-                {entry.status === "storeOnly"
-                  ? `${entry.name} is needed to render, not included — recipients install it from the Store (${entry.storeId ?? entry.id}).`
-                  : `This project uses ${entry.name}, which isn't installed. Its effects won't render for the recipient.`}
-              </text>
-            </div>
-          ))}
-        </div>
+            />
+          </Row>
+          <More
+            id="export.projectExtensions"
+            label={`${included.length} ${included.length === 1 ? "Extension" : "Extensions"}`}
+            value={
+              open
+                ? undefined
+                : sizeLabel(included.reduce((sum, entry) => sum + entry.bytes, 0))
+            }
+            open={open}
+            onChange={setOpen}
+          />
+          {open
+            ? included.map((entry) => (
+                <Row key={entry.id} label={`${entry.name} ${entry.version}`}>
+                  <text metadata={{ settingsLayout: "value" }}>
+                    {sizeLabel(entry.bytes)}
+                  </text>
+                </Row>
+              ))
+            : null}
+        </>
       ) : null}
+      {omitted.map((entry) => (
+        <Row
+          key={entry.id}
+          label={entry.name}
+          detail={
+            entry.status === "storeOnly"
+              ? "Not included. Whoever opens the project gets it from the Store."
+              : "Not installed here. What it draws is missing for whoever opens the project."
+          }
+        />
+      ))}
     </Group>
   );
 }
