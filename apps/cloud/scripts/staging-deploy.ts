@@ -1,4 +1,4 @@
-/* Deploys staging's cloud and its admin panel. Run by scripts/staging at the top of the repository, which also builds the app.
+/* Deploys staging's cloud, the page of its review links and its admin panel. Run by scripts/staging at the top of the repository, which also builds the app.
 
    PM_ENVIRONMENT=staging bun scripts/staging-deploy.ts [--check]     --check stops before anything is changed
 
@@ -16,7 +16,7 @@ import { differences } from './lib/compare-configs';
 import { migrate } from './lib/migrate';
 
 onlyStaging();
-const admin = resolve(cloud, '../admin');
+const admin = resolve(cloud, '../admin'), review = resolve(cloud, '../review');
 const git = (...args: string[]) => Bun.spawnSync(['git', ...args], { cwd: cloud }).stdout.toString().trim();
 const commit = git('rev-parse', 'HEAD'), build = git('rev-list', '--count', 'HEAD');
 
@@ -28,18 +28,19 @@ const SECRETS = {
   GOOGLE_CLIENT_ID: 'google-client-id', GOOGLE_CLIENT_SECRET: 'google-client.secret',
 };
 const secrets = Object.fromEntries(Object.entries(SECRETS).flatMap(([name, file]) => { const value = ['DATABASE_URL', 'BETTER_AUTH_SECRET', 'STAGING_PEOPLE', 'UPDATE_KEY', 'TURNSTILE_SECRET_KEY'].includes(name) ? key(file) : kept(file); return value ? [[name, value]] : []; }));
-const { app, admin: panel } = origins();
+const { app, admin: panel, review: page } = origins();
 const filled: Record<string, string> = {
-  APP_ORIGIN: app, ADMIN_ORIGIN: panel, TURNSTILE_SITE_KEY: key('turnstile-site.key'), COMMIT: commit, BUILD: build, DEPLOYED_AT: new Date().toISOString(),
+  APP_ORIGIN: app, ADMIN_ORIGIN: panel, REVIEW_ORIGIN: page, TURNSTILE_SITE_KEY: key('turnstile-site.key'), COMMIT: commit, BUILD: build, DEPLOYED_AT: new Date().toISOString(),
   ...JSON.parse(kept('stripe.json') ?? '{}') as Record<string, string>, ...JSON.parse(kept('loops.json') ?? '{}') as Record<string, string>,
 };
 const config = configOf(STAGING_CONFIG);
 for (const name of Object.keys(filled)) if (config.vars[name] !== '') throw new Error(`${name} isn't a var ${STAGING_CONFIG} leaves to be filled in.`);
-const resolved = { ...config, vars: { ...config.vars, ...filled } }, panelConfig = configOf('../admin/wrangler.staging.jsonc');
+const resolved = { ...config, vars: { ...config.vars, ...filled } }, panelConfig = configOf('../admin/wrangler.staging.jsonc'), pageConfig = configOf('../review/wrangler.staging.jsonc');
 
 const problems = [
   ...differences(configOf('wrangler.jsonc'), resolved),
   ...differences(configOf('../admin/wrangler.jsonc'), { ...panelConfig, vars: { API_ORIGIN: app } }).map((one) => `admin: ${one}`),
+  ...differences(configOf('../review/wrangler.jsonc'), { ...pageConfig, vars: { ORIGIN: page } }).map((one) => `review: ${one}`),
   ...productionProblems({ ...resolved.vars, ...secrets } as unknown as CloudflareBindings),
   ...(secrets.AERO_PRICING && !parsePricing(secrets.AERO_PRICING) ? ['aero-pricing.json can\'t be read'] : []),
 ];
@@ -74,6 +75,9 @@ async function until(what: string, ask: () => Promise<boolean>): Promise<void> {
 await until('it runs this commit', async () => (await (await fetch(`${app}/v1/version`)).json() as { commit: string }).commit === commit);
 await until('it serves from its database and buckets', async () => (await fetch(`${app}/v1/store/extensions`)).status === 200);
 await until('it is closed to everyone else', async () => (await fetch(`${app}/v1/me`)).status === 401);
+await run(review, 'bun', 'run', 'build');
+await run(review, join(cloud, 'node_modules/.bin/wrangler'), 'deploy', '--config', 'wrangler.staging.jsonc', '--var', `ORIGIN:${page}`);
+await until('the page of review links asks it', async () => (await fetch(`${page}/api/${'a'.repeat(22)}`)).status === 404);
 await run(admin, 'bun', 'run', 'build');
 await run(admin, 'node_modules/.bin/wrangler', 'deploy', '--config', 'wrangler.staging.jsonc', '--var', `API_ORIGIN:${app}`);
-console.log(`\nStaging's cloud is ${commit.slice(0, 7)} (${build}): ${app}\nIts admin panel: ${panel}`);
+console.log(`\nStaging's cloud is ${commit.slice(0, 7)} (${build}): ${app}\nIts review links: ${page}\nIts admin panel: ${panel}`);

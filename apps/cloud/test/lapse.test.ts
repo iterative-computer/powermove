@@ -230,7 +230,7 @@ test('a file that went and is sent again is the workspace\'s own; the sweep alon
   await leave(t); await t.pass(31);
   expect(await t.fate(file)).toBe('removed');
   await t.pass(5, { cron: false });
-  await sweepStorage(data, t.s.env.MEDIA);
+  await sweepStorage(data, t.s.env);
   expect(await t.fate(file)).toBe('removed');
   await pay(t.s, await checkout(t.s, t.as(t.s.user)));
   await data.db.update(storageRemovals).set({ doneAt: new Date() }).where(eq(storageRemovals.sha256, file));

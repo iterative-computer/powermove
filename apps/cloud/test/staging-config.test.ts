@@ -11,11 +11,13 @@ import { PRODUCTION } from '../src/production';
 
 const production = configOf('wrangler.jsonc'), staging = configOf('wrangler.staging.jsonc');
 const panel = configOf('../admin/wrangler.jsonc'), stagingPanel = configOf('../admin/wrangler.staging.jsonc');
+const page = configOf('../review/wrangler.jsonc'), stagingPage = configOf('../review/wrangler.staging.jsonc');
 const but = (config: Config, change: (config: any) => void) => { const copy = structuredClone(config); change(copy); return copy; };
 
 test('staging has every binding and var production has, and shares nothing with it', () => {
   expect(differences(production, staging)).toEqual([]);
   expect(differences(panel, stagingPanel)).toEqual([]);
+  expect(differences(page, stagingPage)).toEqual([]);
 });
 
 test('whatever is added to one config alone, or is the same in both, is found', () => {
@@ -34,6 +36,18 @@ test('whatever is added to one config alone, or is the same in both, is found', 
   expect(differences(but(production, (c) => { c.vars.LOOPS_CODE_TEMPLATE = 'tpl'; }), but(staging, (c) => { c.vars.LOOPS_CODE_TEMPLATE = 'tpl'; })).join()).toContain('"tpl" is production');
   expect(found((c) => { c.routes = [{ pattern: 'staging.example.com', custom_domain: true }]; })).toContain('staging has a route');
   expect(differences(panel, but(stagingPanel, (c) => { c.services[0].service = 'powermove-cloud'; })).join()).toContain('"powermove-cloud" is production');
+  expect(differences(page, but(stagingPage, (c) => { c.r2_buckets[0].bucket_name = 'powermove-reviews'; })).join()).toContain('"powermove-reviews" is production');
+});
+
+test('the page of review links has nothing of the cloud’s but what it asks and its one bucket', () => {
+  for (const [at, cloud] of [[page, production], [stagingPage, staging]] as const) {
+    expect(at.services).toEqual([{ binding: 'CLOUD', service: cloud.name, entrypoint: 'ReviewPages' }]);
+    expect(at.r2_buckets).toEqual(cloud.r2_buckets!.filter(({ binding }) => binding === 'REVIEWS'));
+    expect(at.durable_objects).toBeUndefined();
+    expect(Object.keys(at.vars)).toEqual(['ORIGIN']);
+  }
+  expect(page.vars.ORIGIN).toBe(production.vars.REVIEW_ORIGIN!);
+  expect(page.routes).toEqual([{ pattern: new URL(page.vars.ORIGIN!).host, custom_domain: true }]);
 });
 
 test('what is meant to be in one of them alone still is', () => {
@@ -43,7 +57,7 @@ test('what is meant to be in one of them alone still is', () => {
 });
 
 test('numbers and names that are the account’s are used once', () => {
-  const ids = [production, staging].flatMap((config) => (config.unsafe as { bindings: { namespace_id: string }[] }).bindings.map((one) => one.namespace_id));
+  const ids = [production, staging, page, stagingPage].flatMap((config) => (config.unsafe as { bindings: { namespace_id: string }[] }).bindings.map((one) => one.namespace_id));
   expect(new Set(ids).size).toBe(ids.length);
   const buckets = [production, staging].flatMap((config) => config.r2_buckets!.map((one) => one.bucket_name));
   expect(new Set(buckets).size).toBe(buckets.length);
@@ -57,7 +71,7 @@ test('the Worker knows production’s values and all of the buckets', () => {
 });
 
 test('every config that deploys runs the guard, for itself', () => {
-  for (const [config, target] of [[production, 'deploy'], [panel, 'deploy'], [staging, 'staging'], [stagingPanel, 'staging']] as const) {
+  for (const [config, target] of [[production, 'deploy'], [panel, 'deploy'], [staging, 'staging'], [stagingPanel, 'staging'], [page, 'deploy'], [stagingPage, 'staging']] as const) {
     expect((config.build as { command: string }).command).toMatch(new RegExp(`scripts/${target}-guard\\.ts$`));
   }
   for (const file of ['../package.json', '../../admin/package.json']) {

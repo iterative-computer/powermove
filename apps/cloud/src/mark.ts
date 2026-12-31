@@ -12,7 +12,7 @@ import { productionProblems, isStaging } from './production';
 export const MARK_KEY = '.powermove-environment';
 export const MARK = 'staging';
 /** Every bucket a Worker has; `UPDATES` is staging's alone. */
-export const BUCKETS = ['OBJECTS', 'TARS', 'ICONS', 'MEDIA', 'UPDATES'] as const;
+export const BUCKETS = ['OBJECTS', 'TARS', 'ICONS', 'MEDIA', 'REVIEWS', 'UPDATES'] as const;
 
 /** Null when unmarked. Never an error for a database without the table. */
 export async function databaseMark(query: (statement: string) => Promise<Record<string, unknown>[]>): Promise<string | null> {
