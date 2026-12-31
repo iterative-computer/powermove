@@ -1,14 +1,4 @@
-//! A floating glass pill of quiet actions over a panel, in the toolbar's own
-//! material and grammar: the system's Liquid Glass capsule at the toolbar
-//! pill's height, a label in the label ink and the toolbar's buttons (its
-//! bezel only under the pointer, its symbols at its size, titles in its
-//! type). A surface raises one while something waits
-//! on the person (the timeline's change bar, and the card under an opened
-//! cut, which adds a quieter second line). Text longer than its room fades
-//! out at its end. A status capsule (the agent's turn) leads its label with a
-//! spinner or a symbol, may take a tone, and grows into a card with its
-//! buttons under its two lines when something needs the person. The system
-//! draws, tracks and focuses it; GPUI only places it (`NativeControlSlot`).
+use super::{Item, Lead, MARGIN};
 use crate::appkit::{gpui_view, native_color, native_color_alpha};
 use crate::rolling::{Lead as Before, Rolling, TAKES, glide};
 use gpui::{prelude::*, *};
@@ -39,9 +29,6 @@ fn in_ink(symbol: Retained<NSImage>, name: &str) -> Retained<NSImage> {
     image
 }
 
-/// Room round the capsule inside the slot, so the system's glass edge and
-/// shadow are never clipped by the slot's wrapper.
-pub const MARGIN: f64 = 10.;
 /// The toolbar's glass pill (the tools group, the + pill), measured on
 /// macOS 26: the capsule's height.
 const PILL: f64 = 36.;
@@ -75,26 +62,7 @@ const CARD_INSET: f64 = 8.;
 /// The room between a stacked card's lines and its buttons.
 const CARD_GAP: f64 = 8.;
 
-/// One button: an SF Symbol (or vendored glyph) with its name, or a title.
-pub enum Item<'a> {
-    Symbol(&'a str, &'a str),
-    Text(&'a str),
-    /// A title led by its symbol.
-    Titled(&'a str, &'a str),
-}
 
-/// What leads a status capsule's label.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum Lead {
-    #[default]
-    None,
-    /// The system's small spinner: work is under way.
-    Spinner,
-    /// An SF Symbol, in the label's tone.
-    Symbol(String),
-    /// The pictures of the people it is about, one over the other.
-    Faces(Vec<crate::avatar::Avatar>),
-}
 
 struct TargetState {
     sender: async_channel::Sender<usize>,
