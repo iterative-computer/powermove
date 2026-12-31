@@ -1,5 +1,6 @@
 //! `packages/registry/src/wire/reviews.ts`: a video sent to a client by a
-//! link, and what they wrote on it. Only the app's side: the page has its own.
+//! link, and what they wrote on it. Only the app's side: the page has its own. What is
+//! written again is what the app keeps to read offline.
 use super::{Sha1, Sha256, Time, Uuid, avatar::{Avatar, Who}, shown};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -66,13 +67,13 @@ pub enum Answer {
     /// They asked for changes.
     Changes,
 }
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Answered {
     pub by: Visitor,
     pub answer: Answer,
     pub at: Time,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoState {
     /// A Mac draws or sends it.
@@ -83,12 +84,12 @@ pub enum VideoState {
     /// Its bytes are gone; its notes and their pictures are not.
     Removed,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoFile {
     pub sha256: Sha256,
     pub size: u64,
 }
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewVideo {
     pub id: Uuid,
@@ -114,7 +115,7 @@ pub struct ReviewVideo {
     /// one.
     pub done: Vec<Uuid>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReviewState {
     On,
@@ -127,20 +128,20 @@ pub enum ReviewState {
     Lapsed,
 }
 /// What this account may do with a link.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum May {
     /// Send new videos, see to notes and change the link.
     Send,
     Read,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteCount {
     pub open: u32,
     pub all: u32,
 }
 /// A link made for one client and one composition.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Review {
     pub id: Uuid,
@@ -182,7 +183,7 @@ fn words<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     }).collect::<String>().trim().to_owned();
     Ok(lines.iter().map(line).collect::<Vec<_>>().join("\n").trim().to_owned())
 }
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReviewReply {
     pub id: Uuid,
     pub by: Visitor,
@@ -198,13 +199,13 @@ pub enum NoteState {
     Dismissed,
 }
 /// Who saw to a note, and in which version of the edit.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SeenTo {
     pub by: Option<Who>,
     pub at: Time,
     pub commit: Option<Sha1>,
 }
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewNote {
     pub id: Uuid,
@@ -330,6 +331,12 @@ mod tests {
         assert_eq!(said("  Bigger,\nplease\u{202e}.\u{0}  "), "Bigger,\nplease.");
         let long = "word ".repeat(300);
         assert_eq!(said(&long), long.trim());
+    }
+    #[test]
+    fn a_time_is_written_as_it_was_read() {
+        for time in ["1970-01-01T00:00:00.000Z", "2024-02-29T23:59:59.999Z", "2026-12-31T09:05:07.040Z", "2100-03-01T00:00:00.000Z"] {
+            assert_eq!(json!(from_value::<Time>(json!(time)).unwrap()), json!(time));
+        }
     }
     #[test]
     fn a_change_says_only_what_changes() {

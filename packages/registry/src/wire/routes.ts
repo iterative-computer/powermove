@@ -98,12 +98,14 @@ const AdminAccount = AdminUser.extend({
   activeSessions: z.number().int().nonnegative(), lastSessionAt: IsoDate.nullable(),
 });
 const AdminGrant = z.object({ user: AdminUser, grantedAt: IsoDate, grantedBy: AdminUser.nullable() });
-const LogTarget = z.object({ kind: z.enum(['repo', 'publisher', 'user', 'workspace', 'project']), id: z.string(), label: z.string().nullable() });
+const LogTarget = z.object({ kind: z.enum(['repo', 'publisher', 'user', 'workspace', 'project', 'review']), id: z.string(), label: z.string().nullable() });
 const LogEntry = z.object({ id: Uuid, action: z.string(), reason: z.string(), createdAt: IsoDate, actor: z.object({ id: z.string(), label: z.string().nullable() }), target: LogTarget.nullable() });
 const WorkspaceReport = z.object({
   id: Uuid, reason: z.string(), createdAt: IsoDate, reporter: AdminUser.nullable(),
   workspace: z.object({ id: Uuid, name: z.string(), suspended: z.boolean(), owners: z.array(AdminUser) }),
   project: z.object({ id: Uuid, name: z.string(), suspended: z.boolean() }).nullable(),
+  /** A review link, by a visitor of it, who has no account: `reporter` is null. `id` is null once the link is gone. */
+  review: z.object({ id: Uuid.nullable(), title: z.string(), suspended: z.boolean() }).nullable(),
 });
 export type WorkspaceReport = z.infer<typeof WorkspaceReport>;
 const Suspension = z.object({ suspended: z.boolean(), reason: z.string().max(1000) });
@@ -148,6 +150,8 @@ export const Admin = {
   /** Suspended: nobody opens it, pushes to it or joins it, and nothing is deleted, until it is lifted. */
   SuspendWorkspace: { Req: Req(z.object({ workspaceId: Uuid }), Empty, Suspension), Res: NoContent },
   SuspendProject: { Req: Req(z.object({ projectId: Uuid }), Empty, Suspension), Res: NoContent },
+  /** A review link: it opens for nobody and can't be changed or ended, until it is lifted. */
+  SuspendReview: { Req: Req(z.object({ reviewId: Uuid }), Empty, Suspension), Res: NoContent },
   Admins: { Req: Req(), Res: z.object({ items: z.array(AdminGrant) }) },
   /** Grants admin to an existing account by email. Idempotent. */
   Grant: { Req: Req(Empty, Empty, z.object({ email: z.email() })), Res: AdminGrant },

@@ -16,7 +16,7 @@ pub(super) fn known<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Avatar>
     Ok(Avatar::deserialize(serde_json::Value::deserialize(from)?).ok())
 }
 /// Somebody, by their account's id.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Who {
     pub id: String,
     #[serde(deserialize_with = "super::name")]

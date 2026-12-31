@@ -38,6 +38,8 @@ export async function requireFits(tx: Db, workspaceId: string, plan: PlanId | nu
 }
 /** Keep its Library in step on people's Macs. */
 export const canSyncLibrary = (plan: PlanId | null) => plan !== null && planById(plan).includes.librarySync;
+/** Send videos to clients by review links. */
+export const canLink = (plan: PlanId | null) => plan !== null && planById(plan).includes.reviewLinks;
 /** The bytes a workspace may hold. Past it nothing more is stored; what is there stays. */
 export async function storageLimit(db: Db, workspaceId: string): Promise<number> {
   const plan = await workspacePlan(db, workspaceId);

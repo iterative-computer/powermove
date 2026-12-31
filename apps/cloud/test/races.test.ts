@@ -188,7 +188,7 @@ race('what someone gets back, or an admin looks into, as its 30 days end is ther
       await tx.execute(sql`select 1 from workspaces where id = ${at.team}::uuid for update`);
       if (at.film) await tx.update(projects).set(change).where(eq(projects.id, at.film));
       else await tx.update(workspaces).set(change).where(eq(workspaces.id, at.team));
-      sweep = sweepStorage(data, env.MEDIA);
+      sweep = sweepStorage(data, env);
       await new Promise((resolve) => setTimeout(resolve, 300));
     });
     await sweep;
@@ -218,7 +218,7 @@ race('an upload someone goes on with as its time runs out is still theirs', () =
     let sweep: Promise<void> | undefined;
     await other.tx(async (tx) => {
       await tx.update(uploads).set({ expiresAt: new Date(Date.now() + 86400000) }).where(eq(uploads.id, id));
-      sweep = sweepStorage(data, s.env.MEDIA);
+      sweep = sweepStorage(data, s.env);
       await new Promise((resolve) => setTimeout(resolve, 300));
     });
     await sweep;

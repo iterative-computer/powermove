@@ -11,6 +11,7 @@ import { closeInvitesFor, sentInvites } from '../invites';
 import { moveProject } from '../moving';
 import { guestsOf, limited, membersOf, named, ownersOf, personColumns, record, stillHeld, tell, toPerson, within } from '../people';
 import { projectDto, sharedWith, withDocument } from '../projects';
+import { linksChanged } from '../reviews/files';
 import { V2Error } from '../v2-error';
 import { bodyOf } from './session';
 
@@ -96,6 +97,7 @@ export const projectRoutes = new Hono<Env>()
     await c.var.data.tx(async (tx) => {
       const { workspaceId } = await ownerOfProject(tx, caller, id), project = await about(tx, id);
       await tx.update(projects).set({ deletedAt: new Date() }).where(eq(projects.id, id));
+      await linksChanged(tx, sql`r.project_id = ${id}::uuid`);
       await tell(tx, [...await membersOf(tx, workspaceId), ...await guestsOf(tx, id)], 'project_deleted', { project, person: await named(tx, caller.userId) }, caller.userId);
       await record(tx, workspaceId, caller.userId, 'project_deleted', { project });
     });
@@ -114,6 +116,7 @@ export const projectRoutes = new Hono<Env>()
       if (there && there.id !== id) throw new V2Error(409, 'project_exists');
       const [back] = await tx.update(projects).set({ deletedAt: null }).where(and(eq(projects.id, id), stillHeld(projects.deletedAt))).returning({ id: projects.id });
       if (!back) throw notFound();
+      await linksChanged(tx, sql`r.project_id = ${id}::uuid`);
       const project = await about(tx, id);
       await tell(tx, [...await membersOf(tx, row.workspaceId), ...await guestsOf(tx, id)], 'project_restored', { project, person: await named(tx, caller.userId) }, caller.userId);
       await record(tx, row.workspaceId, caller.userId, 'project_restored', { project });

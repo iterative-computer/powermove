@@ -1,0 +1,27 @@
+{
+  "$schema": "../cloud/node_modules/wrangler/config-schema.json",
+  // The page of review links, on a host of its own. It has no secret, no database and no cookie: what it may know it asks of
+  // Powermove Cloud's `ReviewPages`, and the only bucket it reads has nothing but review links in it.
+  "name": "powermove-review",
+  "main": "src/index.ts",
+  // Runs before every deploy, and stops one nobody asked for. The page is built first: `bun run build` here.
+  "build": { "command": "bun ../cloud/scripts/deploy-guard.ts", "watch_dir": ["src", "dist"] },
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "review.trypowermove.com", "custom_domain": true }],
+  "compatibility_date": "2026-09-01",
+  "account_id": "98dbb6e46f4901896327e5ff4035d637",
+  // Every request comes to the Worker, which says on each what a browser may do with it.
+  "assets": { "binding": "ASSETS", "directory": "dist", "run_worker_first": true, "html_handling": "none", "not_found_handling": "none" },
+  "services": [{ "binding": "CLOUD", "service": "powermove-cloud", "entrypoint": "ReviewPages" }],
+  "r2_buckets": [{ "binding": "REVIEWS", "bucket_name": "powermove-reviews" }],
+  // Numbers of the account's, together with apps/cloud's.
+  "unsafe": { "bindings": [
+    { "name": "RL_PAGE", "type": "ratelimit", "namespace_id": "7", "simple": { "limit": 3000, "period": 60 } },
+    { "name": "RL_GONE", "type": "ratelimit", "namespace_id": "8", "simple": { "limit": 30, "period": 60 } }
+  ] },
+  // As REVIEW_ORIGIN in apps/cloud. Staging is wrangler.staging.jsonc; apps/cloud/test/staging-config.test.ts holds the two together.
+  "vars": { "ORIGIN": "https://review.trypowermove.com" },
+  // The address of every request has a link's secret in it. What goes wrong is logged; requests aren't.
+  "observability": { "enabled": true, "redact_query_string": true, "logs": { "enabled": true, "invocation_logs": false } }
+}
