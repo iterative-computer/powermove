@@ -33,6 +33,10 @@ const UNDER: f64 = 12.;
 const GAP: f64 = 8.;
 /// No picture of what they saw is larger.
 const SEEN: NSSize = NSSize::new(144., 96.);
+/// Smaller than this it shows nothing.
+const LOW: f64 = 44.;
+/// How high one row of buttons is, until there is one.
+const FOOT: f64 = 46.;
 /// Somebody who answered, beside what they say.
 const SMALL: f64 = 20.;
 const BADGE: f64 = 14.;
@@ -448,6 +452,8 @@ impl NoteCard {
         let seen = !anew && self.there.get() > 0.;
         let rolls = seen && !t.accessibility.reduce_motion;
         let was = std::mem::replace(&mut self.card, card.clone());
+        // With more or less room the picture is another size.
+        let resized = self.most != most && card.seen.is_some();
         (self.wide, self.most) = (wide, most);
         self.tokens = Some(t.clone());
         self.sheet.setAccessibilityLabel(Some(&NSString::from_str(&[&card.title, &card.detail, &card.text].map(String::as_str).join(", "))));
@@ -458,7 +464,7 @@ impl NoteCard {
             self.turns.clear();
         }
         self.heads(&was, rolls, t);
-        let says = self.said.is_none() || !was.said_as(&card);
+        let says = self.said.is_none() || resized || !was.said_as(&card);
         if says {
             let page = self.say(t);
             let old = self.said.take();
@@ -660,11 +666,14 @@ impl NoteCard {
         label.setFrame(at(x - 2., y, w + 4., high));
         (label, high)
     }
-    /// What they saw, with what they drew.
+    /// What they saw, with what they drew: smaller where it would be cut off,
+    /// unless what is said scrolls anyway.
     fn seen(&self, seen: &Seen, x: f64, y: f64, t: &Tokens) -> Option<Retained<Plain>> {
         let mtm = self.sheet.mtm();
         let image = NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(&seen.picture.to_string_lossy()))?;
-        let wide = (SEEN.height * seen.ratio).min(SEEN.width);
+        let room = self.most - TOP - self.foot.as_ref().map_or(FOOT, |foot| foot.high) - y - UNDER;
+        let high = if room < LOW { SEEN.height } else { room.min(SEEN.height) };
+        let wide = (high * seen.ratio).min(SEEN.width);
         let size = NSSize::new(wide.round(), (wide / seen.ratio).round());
         let holder = Plain::new(NSRect::new(NSPoint::new(x, y), size), mtm);
         round(&holder, ROUND - PAD);

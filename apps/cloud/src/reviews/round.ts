@@ -29,7 +29,9 @@ export async function endRound(tx: Db, where: SQL, answer?: { videoId: string; a
   // All of it was taken back again.
   if (!video) return null;
   const readers = rowsOf<{ user_id: string }>(await tx.execute(sql`select who.user_id from reviews r cross join lateral ${reviewReaders} who where r.id = ${round.id}::uuid`)).map((row) => row.user_id);
-  await tell(tx, readers, 'review_round', { review: { ...about, ...video, notes: wrote.length, answer: answer?.answer ?? null } });
+  // Of an earlier video as well, they are counted where they are.
+  const notes = wrote.filter(({ videoId }) => videoId === video.videoId).length;
+  await tell(tx, readers, 'review_round', { review: { ...about, ...video, notes, answer: answer?.answer ?? null } });
   return null;
 }
 

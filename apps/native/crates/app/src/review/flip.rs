@@ -128,7 +128,8 @@ pub fn state(v: &Controller) -> Option<Flip> {
         plays: on.plays,
     })
 }
-/// Turns to the client's side, at `frame`. From another video it goes there.
+/// Turns to the client's side, at `frame`; without one, at the moment that
+/// was looked at. From another video it goes there.
 pub fn enter(v: &mut Controller, review: &Review, video: &ReviewVideo, frame: Option<u32>, cx: &mut Context<Controller>) {
     if v.session.is_none() || v.published.is_none() {
         return;
@@ -139,6 +140,10 @@ pub fn enter(v: &mut Controller, review: &Review, video: &ReviewVideo, frame: Op
         }
         return;
     }
+    let was = match &v.flip.on {
+        Some(on) => moment(&on.video, on.frame),
+        None => v.sought(),
+    };
     let left = match v.flip.on.take() {
         // From one video to another: what was left stays that.
         Some(mut on) => {
@@ -165,7 +170,7 @@ pub fn enter(v: &mut Controller, review: &Review, video: &ReviewVideo, frame: Op
         video: video.clone(),
         frames,
         picture: Picture::Loading,
-        frame: frame.unwrap_or(0).min(last),
+        frame: frame.or(frames.map(|frames| frames.at_seconds(was))).unwrap_or(0).min(last),
         plays: false,
         seen: false,
         begun: Instant::now(),

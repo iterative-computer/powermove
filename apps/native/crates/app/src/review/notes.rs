@@ -25,7 +25,7 @@ const LINE: f32 = 4.;
 /// As high as the card gets: more than fits scrolls in it.
 const MOST: f32 = 340.;
 /// Lower than this it says too little.
-const LEAST: f32 = 190.;
+const LEAST: f32 = 200.;
 
 /// What a button of the card does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

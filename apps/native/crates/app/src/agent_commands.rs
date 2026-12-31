@@ -386,9 +386,6 @@ mod tests {
         }
     }
 
-    /// Every command a person can reach (menus, the palette, keys) has an
-    /// agent route: run_command, or a named tool that does the same job;
-    /// only commands that are not edits (windows, the app) have none.
     #[test]
     fn a_clients_comments_are_the_persons_to_settle() {
         let rows = pm_shell::menu::palette_rows();
@@ -396,6 +393,9 @@ mod tests {
         assert_eq!(theirs.len(), 5);
         assert!(theirs.iter().all(|(_, command, _)| check(command, &Default::default()).is_err()));
     }
+    /// Every command a person can reach (menus, the palette, keys) has an
+    /// agent route: run_command, or a named tool that does the same job;
+    /// only commands that are not edits (windows, the app) have none.
     #[test]
     fn every_person_reachable_command_has_an_agent_route() {
         let table = pm_shell::keymap::current();

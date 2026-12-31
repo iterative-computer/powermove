@@ -191,6 +191,15 @@ test('a round is over after five quiet minutes, and says so once', at(async (r) 
   expect(await rounds(r)).toHaveLength(2);
 }));
 
+test('a round over two videos counts what is on the one it tells of', at(async (r) => {
+  const link = await r.link(), one = await r.send(link), nova = await r.visitor(link, 'Nova');
+  await nova.write(one, 'Lower');
+  const two = await r.send(link);
+  await nova.write(two, 'Longer'); await nova.write(two, 'Louder');
+  await nova.ask('PUT', '/answer', { videoId: two, answer: 'changes' });
+  expect(await rounds(r)).toMatchObject([{ number: 2, notes: 2, answer: 'changes' }]);
+}));
+
 test('an answer ends a round at once, for everyone who reads the link', at(async (r) => {
   const link = await r.link(r.member, { projectId: r.film, documentId: 'film' }), video = await r.send(link), nova = await r.visitor(link, 'Nova');
   await nova.write(video);
