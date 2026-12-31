@@ -92,7 +92,7 @@ pub(super) fn notice(n: u32, kind: &str, detail: Value, day: u32, read: bool) ->
     json!({"id": id(n), "kind": kind, "detail": detail, "createdAt": at(day),
         "readAt": read.then(|| at(day))})
 }
-pub(super) type Answer = Result<Value, (u16, &'static str)>;
+pub(crate) type Answer = Result<Value, (u16, &'static str)>;
 
 impl Fake {
     /// The workspace made with the account with one shared project, another
@@ -265,6 +265,9 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
         all.into_iter().filter(belongs).collect()
     };
     match (method, parts.as_slice()) {
+        ("POST", ["workspaces", _, "reviews"]) | (_, ["reviews", ..]) if parts.len() > 1 => {
+            crate::review::sending::fake::answer(state, method, &parts, body)
+        }
         ("GET", ["workspaces"]) => Ok(json!({"items": state["workspaces"]})),
         ("POST", ["workspaces"]) => {
             let made = fresh(state);

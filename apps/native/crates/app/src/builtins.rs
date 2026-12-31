@@ -573,6 +573,8 @@ pub struct Host {
     pub(crate) export_small: bool,
     /// Asking other people of a shared project to render it.
     pub(crate) asking: crate::collab::ask_render::Asking,
+    /// What the Export sheet offers of review links.
+    pub(crate) sending: crate::review::sending::sheet::Sheet,
     pub export_tasks: Arc<std::sync::Mutex<pm_promedia::tasks::BackgroundTasks>>,
     pub media_runtime: pm_panel_media::readiness::ObservedRuntime,
     media_probes: Arc<pm_builtins::delivery::MediaProbes>,
@@ -3986,6 +3988,7 @@ impl Controller {
         self.start_builtins(cx);
         if id == "export" {
             self.look_for_renders(cx);
+            self.look_for_links(cx);
         }
         if id == "settings" {
             // Settings › Media shows the protected folders as they are now,
@@ -4888,6 +4891,14 @@ impl Controller {
                     self.asking_pressed(request.input["action"].as_str().unwrap_or(""), cx);
                     Ok(Value::Null)
                 }
+                "export.send" => {
+                    self.send_link(&request.input, cx);
+                    Ok(Value::Null)
+                }
+                "export.send.press" => {
+                    self.link_pressed(request.input["action"].as_str().unwrap_or(""), cx);
+                    Ok(Value::Null)
+                }
                 "export.destination.choose" => {
                     self.choose_builtin_export_destination(request.input.clone(), cx);
                     Ok(Value::Null)
@@ -4916,6 +4927,8 @@ impl Controller {
                         if retry && result.is_ok() {
                             let _ = this.update(cx, |v, cx| v.render_pending(cx));
                         }
+                        // It may have been a client's video.
+                        cx.update(crate::review::sending::resume);
                         runtime.platform_reply(request.id, result.map(|_| Value::Null));
                     }).detach();
                     continue;

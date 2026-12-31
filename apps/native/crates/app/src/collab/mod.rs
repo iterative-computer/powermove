@@ -540,6 +540,10 @@ pub fn review(sheet: &str, cx: &mut App) {
             crate::sharing::look_afresh(v, cx)
         });
     }
+    if let Some(state) = sheet.strip_prefix("links/") {
+        crate::review::sending::fake::show(state);
+        return editor.update(cx, |v, cx| v.look_for_links(cx));
+    }
     if let Some(state) = sheet.strip_prefix("render/") {
         fake::show_render(state);
         if state.starts_with("to-me")

@@ -217,7 +217,6 @@ impl Versions {
     pub(crate) fn waited_for(&self, waits: bool) {
         self.0.jobs.give_way(if waits { std::time::Duration::ZERO } else { QUIET });
     }
-    #[cfg(test)]
     pub(crate) fn history(&self) -> &ProjectHistory {
         &self.0.history
     }

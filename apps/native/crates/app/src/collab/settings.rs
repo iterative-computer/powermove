@@ -1300,7 +1300,7 @@ pub(crate) fn look_for_plan(cx: &mut App) -> bool {
     waiting
 }
 /// Settings › Workspaces at workspace `id`.
-pub(super) fn show(id: String, cx: &mut App) {
+pub(crate) fn show(id: String, cx: &mut App) {
     choose(Some(id), cx);
     page(cx).asked = true;
     crate::settings_window::show_page("workspaces", cx);

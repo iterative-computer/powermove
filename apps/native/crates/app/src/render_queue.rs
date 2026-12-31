@@ -1,4 +1,5 @@
 //! The render queue's worker owns the profile index and frozen export inputs.
+use pm_cloud_client::wire::Uuid;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -84,12 +85,51 @@ enum Status {
     Done,
     Failed,
     Cancelled,
+    /// Drawn, and on its way to a client.
+    Sending,
+    /// Was going to a client; the cloud hasn't heard yet that it isn't.
+    Withdrawing,
 }
 
 impl Status {
     fn has_snapshot(self) -> bool {
-        matches!(self, Self::Pending | Self::Rendering | Self::Interrupted)
+        !matches!(self, Self::Done | Self::Failed | Self::Cancelled)
     }
+}
+
+/// A row whose video goes to a client's review link. It goes on by itself
+/// after a quit, for whoever sent it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToClient {
+    pub account: String,
+    /// The project's own id.
+    pub document: String,
+    pub review: Uuid,
+    pub video: Uuid,
+    /// 0 until the cloud gave it its number.
+    pub number: u32,
+    pub client: String,
+    /// Why it stopped, until it is tried again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+}
+impl ToClient {
+    /// “Nike · V3”.
+    pub fn called(&self) -> String {
+        match self.number {
+            0 => self.client.clone(),
+            number => format!("{} · V{number}", self.client),
+        }
+    }
+}
+/// What is left to do for a [`ToClient`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Left {
+    Draw,
+    Bring,
+    Withdraw,
+    /// Nothing until somebody tries it again.
+    Stopped,
 }
 
 #[derive(Clone, Default)]
@@ -123,6 +163,8 @@ struct Row {
     status: Status,
     #[serde(default, skip_serializing_if = "is_zero")]
     finished_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    send: Option<ToClient>,
     #[serde(skip)]
     details: Details,
 }
@@ -139,6 +181,7 @@ impl Row {
             name: name[..name.floor_char_boundary(MAX_NAME_BYTES)].to_owned(),
             status,
             finished_at: 0,
+            send: None,
             details: Details::from_input(input),
         }
     }
@@ -188,6 +231,8 @@ pub struct Queue {
     path: PathBuf,
     index: Index,
     load_error: Option<String>,
+    /// Waiting exports were to render while a client's video was drawn.
+    asked: bool,
 }
 
 impl Queue {
@@ -196,6 +241,7 @@ impl Queue {
             path,
             index: Index::default(),
             load_error: None,
+            asked: false,
         };
         if let Err(error) = queue.read_index() {
             queue.load_error = Some(format!("Could not read render queue: {error}"));
@@ -228,9 +274,12 @@ impl Queue {
         } else {
             self.index = serde_json::from_slice(&bytes)?;
             for row in &mut self.index.rows {
-                if row.status.has_snapshot() {
-                    row.status = Status::Interrupted;
-                }
+                row.status = match (row.status, &row.send) {
+                    (Status::Rendering, Some(_)) => Status::Pending,
+                    (kept, Some(_)) => kept,
+                    (status, None) if status.has_snapshot() => Status::Interrupted,
+                    (over, None) => over,
+                };
             }
         }
         Ok(())
@@ -272,14 +321,13 @@ impl Queue {
             .map(|row| row.id)
             .collect();
         for entry in entries.flatten() {
-            if let Some(id) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.strip_suffix(".pmv-snapshot"))
-                .and_then(|id| id.parse::<u64>().ok())
-                && !live.contains(&id)
-            {
+            let name = entry.file_name();
+            let name = name.to_str().unwrap_or_default();
+            let of = |end: &str| name.strip_suffix(end)?.parse::<u64>().ok().filter(|id| !live.contains(id));
+            if let Some(id) = of(".pmv-snapshot") {
                 self.remove_snapshot(id);
+            } else if of(".mp4").is_some() {
+                let _ = fs::remove_file(entry.path());
             }
         }
     }
@@ -313,14 +361,18 @@ impl Queue {
     }
 
     pub fn add(&mut self, input: Value) -> Result<u64, String> {
-        self.insert(input, Status::Pending)
+        self.insert(input, Status::Pending, None)
     }
 
     pub fn add_rendering(&mut self, input: Value) -> Result<u64, String> {
-        self.insert(input, Status::Rendering)
+        self.insert(input, Status::Rendering, None)
     }
 
-    fn insert(&mut self, input: Value, status: Status) -> Result<u64, String> {
+    pub fn add_send(&mut self, input: Value, send: ToClient) -> Result<u64, String> {
+        self.insert(input, Status::Pending, Some(send))
+    }
+
+    fn insert(&mut self, input: Value, status: Status, send: Option<ToClient>) -> Result<u64, String> {
         if let Some(error) = &self.load_error {
             return Err(error.clone());
         }
@@ -329,7 +381,7 @@ impl Queue {
             .last_id
             .checked_add(1)
             .ok_or("Render queue ran out of IDs")?;
-        let row = Row::new(id, status, &input);
+        let row = Row { send, ..Row::new(id, status, &input) };
         self.write_snapshot(id, &input)?;
         let result = self.change(|index| {
             index.last_id = id;
@@ -342,33 +394,110 @@ impl Queue {
         result
     }
 
+    /// What was frozen for the row `id`.
+    pub fn input(&self, id: u64) -> Result<Value, String> {
+        let file = File::open(self.snapshot_path(id)).map_err(|error| error.to_string());
+        file.and_then(|file| serde_json::from_reader(BufReader::new(file)).map_err(|error| error.to_string()))
+            .map_err(|error| format!("Could not read export snapshot: {error}"))
+    }
+
+    /// The videos for clients that aren't there yet, oldest first.
+    pub fn sends(&self) -> Vec<(u64, ToClient, Left)> {
+        let left = |status| Some(match status {
+            Status::Pending | Status::Rendering => Left::Draw,
+            Status::Sending => Left::Bring,
+            Status::Withdrawing => Left::Withdraw,
+            Status::Interrupted => Left::Stopped,
+            _ => return None,
+        });
+        let rows = self.index.rows.iter();
+        rows.filter_map(|row| Some((row.id, row.send.clone()?, left(row.status)?))).collect()
+    }
+
+    /// The cloud took it, as V`number`.
+    pub fn send_numbered(&mut self, id: u64, number: u32) -> Result<(), String> {
+        self.change(|index| {
+            find_row(&mut index.rows, id)?.send.as_mut().ok_or("Not a client’s video")?.number = number;
+            Ok(())
+        })
+    }
+
+    /// Whether `id` draws from now on: one video is drawn at a time.
+    pub fn draw_send(&mut self, id: u64) -> Result<bool, String> {
+        if self.drawing() {
+            return Ok(false);
+        }
+        self.put_send(id, Status::Rendering, None).map(|()| true)
+    }
+
+    /// `id` is drawn: others can be, while it goes up.
+    pub fn send_drawn(&mut self, id: u64) -> Result<(), String> {
+        self.put_send(id, Status::Sending, None)
+    }
+
+    /// `id` starts over when it is taken up again.
+    pub fn send_waits(&mut self, id: u64) -> Result<(), String> {
+        self.put_send(id, Status::Pending, None)
+    }
+
+    pub fn send_stopped(&mut self, id: u64, why: String) -> Result<(), String> {
+        self.put_send(id, Status::Interrupted, Some(why))
+    }
+
+    pub fn withdraw_send(&mut self, id: u64) -> Result<(), String> {
+        self.put_send(id, Status::Withdrawing, None)
+    }
+
+    /// Never sent: nothing of it is left.
+    pub fn forget_send(&mut self, id: u64) -> Result<(), String> {
+        self.change(|index| {
+            index.rows.retain(|row| row.id != id);
+            Ok(())
+        })?;
+        self.remove_orphaned_snapshots();
+        Ok(())
+    }
+
+    fn put_send(&mut self, id: u64, status: Status, why: Option<String>) -> Result<(), String> {
+        self.change(|index| {
+            let row = find_row(&mut index.rows, id)?;
+            row.status = status;
+            row.details.cancel = false;
+            row.send.as_mut().ok_or("Not a client’s video")?.stopped = why;
+            Ok(())
+        })
+    }
+
+    /// Where the video of the send `id` is drawn to.
+    pub fn send_file(&self, id: u64) -> PathBuf {
+        self.snapshot_dir().join(format!("{id}.mp4"))
+    }
+
+    pub fn take_asked(&mut self) -> bool {
+        std::mem::take(&mut self.asked)
+    }
+
+    fn drawing(&self) -> bool {
+        self.index.rows.iter().any(|row| row.status == Status::Rendering)
+    }
+
     pub fn take_pending(&mut self) -> Result<Option<(u64, Value)>, String> {
-        if self
-            .index
-            .rows
-            .iter()
-            .any(|row| row.status == Status::Rendering)
-        {
+        if self.drawing() {
+            self.asked = self.index.rows.iter().any(|row| row.status == Status::Rendering && row.send.is_some());
             return Ok(None);
         }
         let Some(id) = self
             .index
             .rows
             .iter()
-            .find(|row| row.status == Status::Pending)
+            .find(|row| row.status == Status::Pending && row.send.is_none())
             .map(|row| row.id)
         else {
             return Ok(None);
         };
-        let input = File::open(self.snapshot_path(id))
-            .map_err(|error| error.to_string())
-            .and_then(|file| {
-                serde_json::from_reader(BufReader::new(file)).map_err(|error| error.to_string())
-            });
-        let input = match input {
+        let input = match self.input(id) {
             Ok(input) => input,
             Err(error) => {
-                let error = format!("Could not read export snapshot: {error}");
                 self.finish(id, "Failed", error.clone())?;
                 return Err(error);
             }
@@ -418,7 +547,8 @@ impl Queue {
     pub fn action(&mut self, id: u64, action: &str) -> Result<(), String> {
         if action == "cancel"
             && let Ok(row) = find_row(&mut self.index.rows, id)
-            && row.status == Status::Rendering
+            && (row.status == Status::Rendering
+                || row.send.is_some() && matches!(row.status, Status::Pending | Status::Sending))
         {
             row.details.cancel = true;
             return Ok(());
@@ -430,6 +560,14 @@ impl Queue {
                 "moveUp" | "moveDown" => Self::move_pending(rows, id, action == "moveUp")?,
                 _ => {
                     let row = find_row(rows, id)?;
+                    if row.send.is_some() && row.status == Status::Interrupted {
+                        row.status = match action {
+                            "retry" => Status::Pending,
+                            "remove" => Status::Withdrawing,
+                            _ => return Err("This queue action is unavailable".into()),
+                        };
+                        return Ok(());
+                    }
                     match action {
                         "retry" if row.status == Status::Interrupted => {
                             row.status = Status::Pending
@@ -474,7 +612,15 @@ impl Queue {
     }
 
     pub fn projection(&self) -> Value {
-        let rows: Vec<_> = self.index.rows.iter().map(|row| {
+        let shown = self.index.rows.iter().filter(|row| row.status != Status::Withdrawing);
+        let rows: Vec<_> = shown.map(|row| {
+            if let Some(send) = &row.send {
+                return json!({
+                    "id": row.id, "name": row.name, "status": row.status, "finishedAt": row.finished_at,
+                    "format": "link", "client": send.called(), "path": "", "error": send.stopped,
+                    "progress": if row.status == Status::Done { 1. } else { row.details.progress },
+                });
+            }
             json!({
                 "id": row.id, "name": row.name, "status": row.status, "finishedAt": row.finished_at,
                 "format": row.details.format, "profile": row.details.profile,
@@ -570,6 +716,54 @@ mod tests {
         queue.action(3, "remove").unwrap();
         assert!(!queue.snapshot_path(3).exists());
         assert_eq!(queue.add(json!({"name":"New export"})).unwrap(), 4);
+    }
+
+    #[test]
+    fn a_clients_video_goes_on_after_a_quit_and_holds_no_export_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let id = |n: u8| Uuid::new(&format!("7a37bb09-0bbb-404a-ae16-8883a046ebb{n}")).unwrap();
+        let nike = |video| ToClient {
+            account: "me".into(), document: "film".into(), review: id(0), video: id(video),
+            number: 0, client: "Nike".into(), stopped: None,
+        };
+        let mut queue = Queue::load(path.clone());
+        let first = queue.add_send(json!({"name":"Film"}), nike(1)).unwrap();
+        let export = queue.add(json!({"name":"Mine"})).unwrap();
+        queue.send_numbered(first, 3).unwrap();
+        assert!(queue.draw_send(first).unwrap());
+        assert!(queue.take_pending().unwrap().is_none(), "one video is drawn at a time");
+        assert!(queue.take_asked() && !queue.take_asked(), "the export goes on once it is drawn");
+        // A quit in the middle of drawing: it is drawn again, by itself.
+        let mut queue = Queue::load(path.clone());
+        let left = |queue: &Queue| queue.sends().into_iter().map(|(id, _, left)| (id, left)).collect::<Vec<_>>();
+        assert_eq!(left(&queue), [(first, Left::Draw)]);
+        assert_eq!(queue.projection()[0]["client"], "Nike · V3");
+        assert_eq!(queue.projection()[1]["status"], "Interrupted", "an export waits for the person");
+        queue.action(export, "retry").unwrap();
+        assert!(queue.draw_send(first).unwrap());
+        fs::write(queue.send_file(first), "video").unwrap();
+        queue.send_drawn(first).unwrap();
+        // While it goes up, an export draws, and a second one for a client waits.
+        let second = queue.add_send(json!({"name":"Film"}), nike(2)).unwrap();
+        assert_eq!(queue.take_pending().unwrap().unwrap().0, export);
+        assert!(!queue.draw_send(second).unwrap());
+        queue.finish(export, "Done", String::new()).unwrap();
+        assert!(queue.send_file(first).exists());
+        // Cancelled, it is gone from the list, and the cloud is still to hear it.
+        queue.action(second, "cancel").unwrap();
+        assert!(queue.cancelled(second));
+        queue.withdraw_send(second).unwrap();
+        let mut queue = Queue::load(path);
+        assert_eq!(left(&queue), [(first, Left::Bring), (second, Left::Withdraw)]);
+        assert_eq!(queue.projection().as_array().unwrap().len(), 2);
+        queue.forget_send(second).unwrap();
+        queue.send_stopped(first, "Bad".into()).unwrap();
+        assert_eq!(left(&queue), [(first, Left::Stopped)]);
+        assert_eq!(queue.projection()[0]["error"], "Bad");
+        queue.action(first, "retry").unwrap();
+        queue.finish(first, "Done", String::new()).unwrap();
+        assert!(queue.sends().is_empty() && !queue.send_file(first).exists());
     }
 
     #[test]
