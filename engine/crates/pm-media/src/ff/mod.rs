@@ -12,7 +12,7 @@ use pm_time::Rational;
 use std::ffi::{CStr, CString, c_int};
 use std::path::Path;
 use std::ptr;
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 
 pub fn err_str(e: c_int) -> String {
     let mut buf = [0 as std::ffi::c_char; 256];
@@ -61,6 +61,29 @@ pub(crate) unsafe fn cstr(p: *const std::ffi::c_char) -> Option<String> {
     } else {
         Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
     }
+}
+
+type Formats = Box<dyn Fn(&Path) -> Option<String> + Send + Sync>;
+static FORMATS: OnceLock<Formats> = OnceLock::new();
+
+/// From here on each file is opened as the format (FFmpeg's name) `of` it
+/// says, whatever the file looks like, and not at all where it says none. For
+/// a process that opens strangers' files. Once only.
+pub fn open_only_as(of: Formats) {
+    assert!(FORMATS.set(of).is_ok(), "the formats were set before");
+}
+
+/// The format `path` has to be opened as, null for whichever it looks like.
+fn format_of(path: &Path) -> Result<*const ff::AVInputFormat> {
+    let Some(of) = FORMATS.get() else { return Ok(ptr::null()) };
+    // One format has many names, for one demuxer.
+    let name = of(path).and_then(|names| CString::new(names.split(',').next()?).ok());
+    // SAFETY: a string that ends with a NUL.
+    let found = name.map_or(ptr::null(), |name| unsafe { ff::av_find_input_format(name.as_ptr()) });
+    if found.is_null() {
+        return Err(MediaError::unsupported("a file of no format this may open"));
+    }
+    Ok(found)
 }
 
 /// An open input.
@@ -133,6 +156,7 @@ impl Input {
     pub fn open_raw(path: &Path) -> Result<Input> {
         crate::elsewhere::here()?;
         init();
+        let format = format_of(path)?;
         let path = path
             .to_str()
             .ok_or_else(|| MediaError::invalid("path is not UTF-8"))?;
@@ -141,7 +165,7 @@ impl Input {
         let mut fmt: *mut ff::AVFormatContext = ptr::null_mut();
         unsafe {
             check(
-                ff::avformat_open_input(&mut fmt, c.as_ptr(), ptr::null(), ptr::null_mut()),
+                ff::avformat_open_input(&mut fmt, c.as_ptr(), format, ptr::null_mut()),
                 "open",
             )?;
         }

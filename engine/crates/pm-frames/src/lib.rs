@@ -9,6 +9,7 @@
 
 pub mod contract;
 pub mod layers;
+pub mod link;
 pub mod movie;
 #[cfg(target_os = "macos")]
 pub mod pack;
