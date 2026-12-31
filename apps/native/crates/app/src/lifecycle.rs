@@ -142,7 +142,7 @@ impl QuitRun {
     }
 }
 struct QuitCoordinator {
-    _delegate: objc2::rc::Retained<crate::platform::QuitDelegate>,
+    _delegate: crate::platform::QuitGuard,
     /// The viewers' last pictures still being written: a quit waits for
     /// them once, at its end, not window by window (each answers by its
     /// own deadline, `LAST_FRAME_WAIT`).
