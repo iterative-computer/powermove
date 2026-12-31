@@ -267,8 +267,12 @@ fn answer(stream: &TcpStream, state: &Mutex<State>, order: &Mutex<Value>) -> Opt
         }
         ("POST", ["stop"]) => {
             let body = json();
-            let frame = body["frame"].as_u64().map_or(String::new(), |n| format!(" {n}"));
-            s.stopped = Some(format!("{}{frame}", body["reason"].as_str().unwrap()));
+            let mut stopped = body["reason"].as_str().unwrap().to_owned();
+            stopped += &body["frame"].as_u64().map_or(String::new(), |n| format!(" {n}"));
+            for name in ["composition", "layer", "asset"] {
+                stopped += &body[name].as_str().map_or(String::new(), |id| format!(" {name}:{id}"));
+            }
+            s.stopped = Some(stopped);
             reply(204, "", b"")
         }
         other => panic!("{other:?}"),

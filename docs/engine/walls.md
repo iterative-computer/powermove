@@ -137,7 +137,7 @@ is never opened as a video there.
 | It ends with | The server hears |
 | --- | --- |
 | the folder or its settings don't read (10, 11) | `folder` |
-| a layer, a file or a format isn't for here (12, 20, 22, 23) | `cannot_draw`, and the frame |
+| a layer, a file or a format isn't for here (12, 20, 22, 23) | `cannot_draw` |
 | a layer's file isn't there (21) | `missing` |
 | no room (51, or before it began) | `disk` |
 | the video failed its check (60) | `broken` |
@@ -145,6 +145,11 @@ is never opened as a video there.
 | too much time, a signal, or anything else | `crashed` |
 | a file isn't what the list says, or the server's name leads nowhere | `lost` |
 | a wall isn't there, or doesn't hold | `walls` |
+
+With it go the frame, and the short ids of the composition, the layer and the
+file it stopped at, where the renderer named them ([the whole
+video](whole-video.md)). Whoever has the project finds the layer by that; the
+server can't.
 
 ## The machine's folder
 
@@ -180,3 +185,17 @@ A container can't show what depends on the card: which device files, libraries,
 places in `/proc` and `/sys` and system calls its driver needs (what isn't
 listed is refused, so it would draw nothing, not more), whether the machine
 gives root its own control groups and mounts, and the encoder.
+
+`engine/tools/cloud-machine/rehearse.py` finds that out on a machine with a card.
+It starts `pm-machine` as it is, with a ticket, against a stand-in for the
+server on the same machine, and writes down how long every part took and what the
+card, the processor and the two boxes used. Then it draws a tiny project without
+walls under `strace`, and in a box of the same rules (`cloud-card/box.py`) with
+what the driver used and the lists lack, less of it each time, until only what it
+can't do without is left: that belongs on the lists. Two things to know before a
+machine is chosen: `/dev/nvidia-uvm` is only there after something used the card,
+so `machine.sh card` goes after a first encode; and nothing starts where
+`/proc/sys/kernel/core_pattern` begins with `@`.
+
+`apps/cloud/test/cloud-real-machine.test.ts` has the real server give a job to a
+real `pm-machine` in a container. It runs by hand and says at its top what it needs.

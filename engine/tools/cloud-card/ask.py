@@ -90,6 +90,8 @@ def machine():
     system = re.search(r'PRETTY_NAME="(.*)"', text("/etc/os-release"))
     say("machine", "What is the machine?", "yes", f"{os.cpu_count()} cores, {int(memory[1]) / 2**20:.0f} GiB memory, "
         f"{disk.free / 2**30:.0f} of {disk.total / 2**30:.0f} GiB disk free, {system and system[1]}, Linux {os.uname().release} {os.uname().machine}")
+    there = ", ".join(sorted(glob.glob("/dev/nvidia*"))) or "none"
+    say("device-files", "Which device files has the card before anything used it?", "yes" if HERE_IS_A_CARD else "not here", there)
     smi = run("nvidia-smi", "--query-gpu=name,driver_version,memory.total,vbios_version", "--format=csv,noheader")
     say("driver", "Which card and driver?", "yes" if smi.ok else "not here", smi.out if smi.ok else "no nvidia-smi answer")
 
@@ -170,9 +172,10 @@ def borrow_encoder():
         got = run("sh", f"{WORK}/driver.run", "--extract-only", "--target", f"{WORK}/driver", limit=120)
     library = f"{WORK}/driver/libnvidia-encode.so.{version}"
     if os.path.exists(library):
-        os.makedirs(f"{WORK}/borrowed")
-        shutil.copy(library, f"{WORK}/borrowed/libnvidia-encode.so.1")
-        EXTRA["LD_LIBRARY_PATH"] = f"{WORK}/borrowed"
+        # It stays when the tests are over, for a rehearsal on the same machine (cloud-machine/rehearse.py).
+        os.makedirs(f"{OUT}-encoder", exist_ok=True)
+        shutil.copy(library, f"{OUT}-encoder/libnvidia-encode.so.1")
+        EXTRA["LD_LIBRARY_PATH"] = f"{OUT}-encoder"
     say("encoder-library", "Does the machine have the driver's encoder library?", "no", "borrowed from NVIDIA's package of the same driver" if "LD_LIBRARY_PATH" in EXTRA else f"and it could not be fetched: {got.why}")
 
 

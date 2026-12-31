@@ -69,8 +69,11 @@ engine)
   done
   ;;
 card)
-  # Vulkan's own note of where the driver is, one card's.
-  note="$(ls ${VK_DRIVER_FILES:-/etc/vulkan/icd.d/*.json /usr/share/vulkan/icd.d/*.json} 2>/dev/null | head -1)"
+  # Vulkan's own note of where the driver is, one card's: NVIDIA's before
+  # anything that came with the system. One of the two folders may be missing.
+  notes="$(ls ${VK_DRIVER_FILES:-/etc/vulkan/icd.d/*.json /usr/share/vulkan/icd.d/*.json} 2>/dev/null || true)"
+  note="$({ grep -i nvidia <<<"$notes" || echo "$notes"; } | head -1)"
+  [[ -n "$note" ]] || { echo "Vulkan knows no driver here" >&2; exit 1; }
   driver="$(python3 -Ic 'import json, sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$note")"
   [[ "$driver" == /* ]] || driver="$(ldconfig -p | awk -v name="$driver" '$1 == name { print $NF; exit }')"
   rm -rf "$OUT/card"

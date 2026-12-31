@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use ureq::http::Method;
 
 use crate::files;
-use crate::lines::{Told, listen};
+use crate::lines::{Stopped, Told, listen};
 use crate::server::{No, Server};
 
 /// How often the server hears that this machine is alive.
@@ -25,8 +25,10 @@ const CHECKING: u8 = 2;
 
 /// Why there is no video: what the server is told, and what this ends with.
 enum Stop {
-    /// Its word for it, and the frame.
-    Because(&'static str, Option<u32>),
+    /// Its word for it.
+    Because(&'static str),
+    /// The same, of a renderer that said where it was.
+    At(&'static str, Stopped),
     /// The server ended it, or can't be reached. There is nobody to tell.
     Gone,
 }
@@ -35,8 +37,8 @@ impl From<No> for Stop {
     fn from(no: No) -> Stop {
         match no {
             No::Over | No::Silence => Stop::Gone,
-            No::Refused(507) => Stop::Because("disk", None),
-            No::Refused(_) => Stop::Because("lost", None),
+            No::Refused(507) => Stop::Because("disk"),
+            No::Refused(_) => Stop::Because("lost"),
         }
     }
 }
@@ -90,9 +92,9 @@ fn job(server: &Arc<Server>, machine: &OwnedFd, lines: OwnedFd) -> Result<(), St
         // Whoever wrote them is gone.
         let _ = listener.join();
         let video = File::from(video.ok_or_else(|| why(&ended, &told.lock().expect("nobody has it now")))?);
-        let size = video.metadata().map_err(|_| Stop::Because("lost", None))?.len();
+        let size = video.metadata().map_err(|_| Stop::Because("lost"))?.len();
         if size == 0 || size > order.room {
-            return Err(Stop::Because("broken", None));
+            return Err(Stop::Because("broken"));
         }
         // The server takes a video only from one that said this.
         stage.store(CHECKING, Ordering::Relaxed);
@@ -101,13 +103,21 @@ fn job(server: &Arc<Server>, machine: &OwnedFd, lines: OwnedFd) -> Result<(), St
         server.tell(Method::POST, "/finish", Some(json!({ "uploadId": id })))?;
         Ok(())
     })();
-    if let Err(Stop::Because(reason, frame)) = &made {
-        let mut body = json!({ "reason": reason });
-        if let Some(frame) = frame {
-            body["frame"] = Value::from(*frame);
-        }
-        server.tell(Method::POST, "/stop", Some(body))?;
+    let (reason, at) = match &made {
+        Err(Stop::Because(reason)) => (reason, Stopped::default()),
+        Err(Stop::At(reason, at)) => (reason, *at),
+        _ => return made,
+    };
+    let mut body = json!({ "reason": reason });
+    if let Some(frame) = at.frame {
+        body["frame"] = Value::from(frame);
     }
+    for (name, id) in ["composition", "layer", "asset"].into_iter().zip(at.places) {
+        if let Some(id) = id {
+            body[name] = Value::from(format!("{id:016x}"));
+        }
+    }
+    server.tell(Method::POST, "/stop", Some(body))?;
     made
 }
 
@@ -122,23 +132,23 @@ fn ask(machine: &impl AsRawFd, line: &str) -> Result<(), Stop> {
     let (answer, _) = control::receive(machine).map_err(|_| Stop::Gone)?;
     match answer.as_str() {
         "ready" => Ok(()),
-        "full" => Err(Stop::Because("disk", None)),
+        "full" => Err(Stop::Because("disk")),
         // A wall that isn't there, or doesn't hold. Its number stays here.
         other => {
             eprintln!("pm-fetch {other}");
-            Err(Stop::Because("walls", None))
+            Err(Stop::Because("walls"))
         }
     }
 }
 
 /// The server's word for how it ended.
 fn why(ended: &str, told: &Told) -> Stop {
-    let (code, frame) = told.stopped.unwrap_or_default();
+    let at = told.stopped.unwrap_or_default();
     let words: Vec<&str> = ended.split(' ').collect();
-    let reason = match (words.as_slice(), code) {
-        ([_, _, "memory", _], _) => "memory",
+    let reason = match words.as_slice() {
+        [_, _, "memory", _] => "memory",
         // `pm_frames::movie::Code`.
-        (["ended", "draw", "exit", _], code) => match code {
+        ["ended", "draw", "exit", _] => match at.code {
             10 | 11 => "folder",
             12 | 20 | 22 | 23 => "cannot_draw",
             21 => "missing",
@@ -149,5 +159,5 @@ fn why(ended: &str, told: &Told) -> Stop {
         },
         _ => "crashed",
     };
-    Stop::Because(reason, frame)
+    Stop::At(reason, at)
 }

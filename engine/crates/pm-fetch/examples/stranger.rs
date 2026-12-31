@@ -93,7 +93,7 @@ fn main() {
             exit(1);
         }
         "no room" => {
-            say("frames 100\nstopped 45 - 0123456789abcdef 0123456789abcdef -");
+            say("frames 100\nstopped 45 - - - -");
             exit(1);
         }
         "talks" => {

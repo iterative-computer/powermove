@@ -57,8 +57,10 @@ export type CloudStop = z.infer<typeof CloudStop>;
     `ours` it was our fault. */
 export const CloudReason = z.enum([...CloudStop.options, 'too_slow', 'files_gone', 'extension_blocked', 'no_access', 'version_off', 'expired', 'ours']);
 export type CloudReason = z.infer<typeof CloudReason>;
-/** Numbers and hashes of the render's own files only: nothing a machine says is ever shown as words. */
-export const CloudFailure = z.object({ reason: CloudReason, files: z.array(Sha256).max(100), item: z.number().int().min(0).max(1_000_000).nullable(), frame: z.number().int().min(0).max(1_000_000_000).nullable() });
+/** Where in the project it stopped: the first 16 digits of the SHA-256 of an id. Whoever has the project finds it by that. */
+const ShortId = z.string().regex(/^[0-9a-f]{16}$/);
+/** Numbers and hashes only: nothing a machine says is ever shown as words. `files`: the render's own that were taken away. */
+export const CloudFailure = z.object({ reason: CloudReason, files: z.array(Sha256).max(100), composition: ShortId.nullable(), layer: ShortId.nullable(), asset: ShortId.nullable(), frame: z.number().int().min(0).max(1_000_000_000).nullable() });
 export type CloudFailure = z.infer<typeof CloudFailure>;
 
 const Locked = {
@@ -155,5 +157,5 @@ export const Machine = {
   /** POST /finish. `uploadId`: its own, finished. */
   Finish: { Req: Req(Empty, Empty, z.strictObject({ uploadId: Uuid })), Res: NoContent },
   /** POST /stop. `walls`: the renderer's place isn't shut off on this machine. `lost`: the machine's own trouble. */
-  Stop: { Req: Req(Empty, Empty, z.strictObject({ reason: z.enum([...CloudStop.options, 'walls', 'lost']), file: Sha256.optional(), item: z.number().int().min(0).max(1_000_000).optional(), frame: z.number().int().min(0).max(1_000_000_000).optional() })), Res: NoContent },
+  Stop: { Req: Req(Empty, Empty, z.strictObject({ reason: z.enum([...CloudStop.options, 'walls', 'lost']), composition: ShortId.optional(), layer: ShortId.optional(), asset: ShortId.optional(), frame: z.number().int().min(0).max(1_000_000_000).optional() })), Res: NoContent },
 } as const;
