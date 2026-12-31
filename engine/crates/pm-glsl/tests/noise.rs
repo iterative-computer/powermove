@@ -54,6 +54,15 @@ fn noise_that_moves_the_picture_bends_it() {
         "void main(){ vec2 p = mat2(cos(u_time), sin(u_time), -sin(u_time), cos(u_time)) * v_uv; o = vec4(cloud(p * 8.)); }",
         // How far it blurs.
         "void main(){ o = textureLod(u_tex, v_st, speckle(v_uv) * 4.); }",
+        // Which of two places, chosen by a branch, around a helper too.
+        "void main(){ if(speckle(floor(v_uv * 9.)) > .7) o = texture(u_tex, v_st + .1); else o = texture(u_tex, v_st); }",
+        "void main(){ o = speckle(floor(v_uv * 9.)) > .7 ? texture(u_tex, v_st + .1) : texture(u_tex, v_st); }",
+        "vec4 at(vec2 p){ return texture(u_tex, p); }
+         vec4 far(){ return at(v_st + .1); }
+         void main(){ o = at(v_st); if(speckle(floor(v_uv * 9.)) > .7) o = far(); }",
+        // By leaving early, a function or a loop.
+        "void main(){ vec4 c = texture(u_tex, v_st); if(speckle(floor(v_uv * 9.)) > .7){ o = c; return; } o = texture(u_tex, v_st + .1); }",
+        "void main(){ for(int i = 0; i < 4; i++){ if(speckle(floor(v_uv * 9.)) > float(i) * .2) break; o = texture(u_tex, v_st + float(i) * .1); } }",
         // The size nobody says.
         "void main(){ float n = fract(sin(v_uv.x) * u_amount); o = texture(u_tex, v_st + n); }",
     ] {
@@ -76,6 +85,12 @@ fn grain_and_waves_do_not() {
         "void main(){ float t = v_uv.x + speckle(v_px) * .004; vec4 a = t > .5 ? vec4(1.) : vec4(0.); vec4 b = t > .5 ? vec4(.5) : vec4(.2); o = mix(a, b, t); }",
         // Clouds too faint to see.
         "void main(){ o = mix(vec4(0.), vec4(1.), v_uv.y) + (cloud(v_uv * 600.) - .5) * .012; }",
+        // Grain in one branch, a picture after it.
+        "void main(){ if(u_amount > 0.) o = vec4(speckle(v_px)); o += texture(u_tex, v_st); }",
+        // At an angle, left early where nothing is, with a dither.
+        "void main(){ vec4 c = texture(u_tex, v_st); if(c.a < .001){ o = c; return; }
+          float a = radians(u_amount); float t = dot(v_uv - .5, vec2(cos(a), -sin(a))) / u_time; t = abs(mod(t, 2.) - 1.);
+          o = texture(u_map, vec2(t)) + (speckle(v_px) - .5) * .004; }",
         // Which letter it draws.
         "const int font[4] = int[](1, 7, 9, 12);
          void main(){ int n = int(speckle(floor(v_px / 8.)) * 4.); o = texture(u_tex, v_st) + vec4(float((font[n] >> int(v_px.x)) & 1)); }",
@@ -97,6 +112,8 @@ fn it_says_what_is_drawn_and_what_follows_a_picture() {
     assert_eq!((grain.draws, grain.follows), (true, false));
     let moved = noise("void main(){ o = texture(u_tex, v_st + texture(u_map, v_st).xy); }");
     assert_eq!((moved.bends, moved.draws, moved.follows), (false, false, true));
+    let chosen = noise("void main(){ if(texture(u_map, v_st).x > .5) o = texture(u_tex, v_st + .1); }");
+    assert_eq!((chosen.bends, chosen.draws, chosen.follows), (false, false, true));
 }
 
 /// A dither against bands is nothing anyone sees, in a shader's own picture
@@ -112,6 +129,8 @@ fn faint_noise_is_not_drawn() {
     assert!(draws("void main(){ o = vec4(step(.9, speckle(v_uv))); }"));
     assert!(draws("void main(){ if(speckle(v_uv) > .5) o = vec4(1.); }"));
     assert!(draws("void main(){ o = v_uv.xyxy + speckle(v_px) * u_amount / 100.; }"));
+    assert!(draws("void main(){ if(speckle(v_uv) > .5) return; o = vec4(1.); }"));
+    assert!(draws("void main(){ o = vec4(1.); if(speckle(v_uv) > .5) discard; }"));
 }
 
 /// Functions that each call the next one twice would take longer than anyone

@@ -93,10 +93,6 @@ impl Value {
         }
     }
 
-    fn noisy(self) -> bool {
-        self.noise > 0.
-    }
-
     /// The same value, but `why` decided that it is this one.
     fn because(self, why: Value) -> Value {
         let why = why.loud();
@@ -198,8 +194,12 @@ struct Call<'m> {
     function: &'m Function,
     values: HashMap<Handle<Expression>, Value>,
     memory: Memory,
+    /// What decided that the function was called.
+    called: Value,
     /// What decided that this statement runs.
     why: Value,
+    /// What decided that the function was left before its end.
+    left: Value,
     /// What decided that a loop went on.
     escape: Value,
     result: Value,
@@ -218,7 +218,7 @@ pub fn of(module: &Module) -> Noise {
             ..Value::default()
         };
         let arguments = vec![place; entry.function.arguments.len()];
-        let (result, _) = walk.call(&entry.function, arguments, Memory::new());
+        let (result, _) = walk.call(&entry.function, arguments, Memory::new(), Value::default());
         walk.found.draws |= result.noise > FAINT;
         walk.found.bends |= result.cloud > FAINT;
     }
@@ -233,6 +233,7 @@ impl<'m> Walk<'m> {
         function: &'m Function,
         arguments: Vec<Value>,
         globals: Memory,
+        called: Value,
     ) -> (Value, Memory) {
         let mut memory = globals;
         for (i, value) in arguments.iter().enumerate() {
@@ -242,7 +243,9 @@ impl<'m> Walk<'m> {
             function,
             values: HashMap::new(),
             memory,
+            called,
             why: Value::default(),
+            left: Value::default(),
             escape: Value::default(),
             result: Value::default(),
         };
@@ -312,7 +315,7 @@ impl<'m> Walk<'m> {
                 let outside = std::mem::take(&mut call.escape);
                 // Each round can only learn more, and there is little to learn.
                 for _ in 0..64 {
-                    let before = call.memory.clone();
+                    let before = (call.memory.clone(), call.escape, call.left);
                     let after = self.branch(call, body, call.escape);
                     join(&mut call.memory, after);
                     let after = self.branch(call, continuing, call.escape);
@@ -321,7 +324,7 @@ impl<'m> Walk<'m> {
                         let end = self.value(call, *end);
                         call.escape = call.escape.and(end);
                     }
-                    if call.memory == before {
+                    if (&call.memory, call.escape, call.left) == (&before.0, before.1, before.2) {
                         break;
                     }
                 }
@@ -333,7 +336,10 @@ impl<'m> Walk<'m> {
             Statement::Return { value } => {
                 let value = value.map(|v| self.value(call, v)).unwrap_or_default();
                 call.result = call.result.and(value.because(call.why));
+                call.left = call.left.and(call.why);
+                self.hole(call);
             }
+            Statement::Kill => self.hole(call),
             Statement::Store { pointer, value } => {
                 let value = self.value(call, *value);
                 let index = self.index(call, *pointer);
@@ -351,7 +357,8 @@ impl<'m> Walk<'m> {
                 let globals = call.memory.iter();
                 let globals = globals.filter(|(place, _)| matches!(place, Place::Global(_)));
                 let globals = globals.map(|(place, value)| (*place, *value)).collect();
-                let (value, after) = self.call(target, given, globals);
+                let called = call.called.and(call.why).and(call.left);
+                let (value, after) = self.call(target, given, globals, called);
                 for (place, value) in after {
                     let value = value.because(call.why);
                     match place {
@@ -371,6 +378,13 @@ impl<'m> Walk<'m> {
             // A fragment program has no others that hold a value.
             _ => {}
         }
+    }
+
+    /// What comes later isn't drawn, for the reason this statement runs.
+    fn hole(&mut self, call: &Call<'m>) {
+        let why = call.called.and(call.why);
+        self.found.draws |= why.noise > FAINT;
+        self.found.bends |= why.cloud > FAINT;
     }
 
     /// What is passed for `argument`: a pointer passes what it leads to.
@@ -558,16 +572,13 @@ impl<'m> Walk<'m> {
         }
     }
 
-    /// Something is read at a place this decides.
-    fn place(&mut self, place: Value) {
-        self.found.bends |= place.noisy();
-        self.found.follows |= place.read;
-    }
-
     fn sample(&mut self, call: &mut Call<'m>, places: &[Handle<Expression>]) -> Value {
         let places = places.iter().map(|p| self.value(call, *p));
         let place = places.fold(Value::default(), Value::and);
-        self.place(place);
+        // Whether it is read at all decides a place, too.
+        let decides = place.and(call.called).and(call.why).and(call.left);
+        self.found.bends |= decides.noise > 0.;
+        self.found.follows |= decides.read;
         Value {
             read: true,
             varies: true,
