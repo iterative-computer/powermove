@@ -120,7 +120,7 @@ class Watch(threading.Thread):
 
     def __init__(self):
         super().__init__(daemon=True)
-        self.rows, self.peaks, self.disk, self.off = [], {}, False, threading.Event()
+        self.rows, self.peaks, self.machine, self.disk, self.off = [], {}, None, False, threading.Event()
         self.start()
 
     def run(self):
@@ -134,7 +134,8 @@ class Watch(threading.Thread):
             now = self.processor()
             self.rows.append((time.time(), "cores", (now - before) / 0.5))
             before = now
-            self.disk |= os.path.exists("/dev/mapper/powermove")
+            # Only the job's own mounts say where its files are; the disk's name is taken away at once.
+            self.disk |= " /run/powermove ext4 " in text(f"/proc/{self.machine}/mounts")
             for box in ("open", "draw", "fetch"):
                 peak = text(f"/sys/fs/cgroup/powermove/{box}/memory.peak").strip()
                 if peak.isdigit():
@@ -314,6 +315,7 @@ def behind_walls(name, folder, watch):
     began = time.time()
     machine = subprocess.Popen([f"{HERE}/pm-machine"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                env={"PATH": os.environ["PATH"], "POWERMOVE_TICKET": server.ticket, "POWERMOVE_ORIGIN": server.origin})
+    watch.machine = machine.pid
     try:
         _, words = machine.communicate(timeout=max(left() - 15, 1))
         late = False
@@ -338,7 +340,7 @@ def behind_walls(name, folder, watch):
     if not server.done and os.path.exists(video):
         os.remove(video)
     watch.peaks.clear()
-    watch.disk = False
+    watch.machine, watch.disk = None, False
     return r
 
 
