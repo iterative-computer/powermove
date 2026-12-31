@@ -5,6 +5,8 @@ import { admins, projectGuests, reviewVisitors } from '../src/db/schema';
 import { Admin } from '@powermove/registry/wire';
 import { rowsOf } from '../src/db/list';
 import { onPanel } from './helpers';
+import { endReviewsOf } from '../src/reviews/files';
+import { WRITTEN_BYTES } from '../src/reviews/page';
 import { at, FILM, jpeg, mp4 } from './reviews-fixture';
 
 test('a link works at once, counts its videos up, and shows each when it is there', at(async (r) => {
@@ -322,6 +324,24 @@ test('who reads a link, and who sends to it: its maker, or everyone in a shared 
   expect(await may(r.guest, shared.id)).toBe(404);
 }));
 
+test('a link made before its project was shared goes along with it, and no longer ends with its maker', at(async (r, data) => {
+  const link = await r.link(), other = await r.link(r.member, { documentId: 'another-film' }), theirs = await r.link(r.owner);
+  const nova = await r.visitor(link, 'Nova'), video = await r.send(link);
+  await nova.write(video);
+  expect((await r.owner.ask('GET', `/v2/reviews/${link.id}`)).status).toBe(404);
+  const shared = await r.member.ask('POST', '/v2/projects', { workspaceId: r.workspace, documentId: 'own-film', name: 'Own film' });
+  expect(shared.status).toBe(201);
+  expect((await r.owner.ask('GET', `/v2/reviews/${link.id}`)).body).toMatchObject({ projectId: shared.body.id, may: 'send', notes: { all: 1 } });
+  // Only their own, and only of that project.
+  expect((await r.owner.ask('GET', `/v2/reviews/${other.id}`)).status).toBe(404);
+  expect((await r.member.ask('GET', `/v2/reviews/${theirs.id}`)).status).toBe(404);
+  // Whoever has the same project and shares it later brings theirs.
+  expect((await r.owner.ask('POST', '/v2/projects', { workspaceId: r.workspace, documentId: 'own-film', name: 'Own film' })).status).toBe(200);
+  expect((await r.member.ask('GET', `/v2/reviews/${theirs.id}`)).body.projectId).toBe(shared.body.id);
+  await data.tx((tx) => endReviewsOf(tx, r.member.id, r.workspace));
+  expect((await nova.page()).notes).toHaveLength(1);
+}));
+
 test('the app’s own viewer plays a video by a link that is good for a while, and for its reader alone', at(async (r) => {
   const link = await r.link(), video = await r.send(link), { body: { url } } = await r.member.ask('GET', `/v2/reviews/${link.id}/videos/${video}/file`), bytes = mp4();
   const range = await r.app.request(url, { headers: { Range: 'bytes=4-7' } }, r.env);
@@ -364,4 +384,55 @@ test('a report reaches the admins; suspended, a link is shut for everyone and st
   expect(items.map(({ action, target }) => [action, target?.kind, target?.label])).toEqual([['unsuspend', 'review', 'Spring'], ['suspend', 'review', 'Spring']]);
   await r.member.ask('DELETE', `/v2/reviews/${link.id}`);
   expect((await reports())[0]!.review).toEqual({ id: null, title: 'Spring', suspended: false });
+}));
+
+test('a note that went meanwhile is only that: the link isn’t gone for whoever answers it', at(async (r) => {
+  const link = await r.link(), video = await r.send(link), nova = await r.visitor(link, 'Nova'), theo = await r.visitor(link, 'Theo'), note = await nova.write(video);
+  await nova.ask('DELETE', `/notes/${note.id}`);
+  for (const [method, path, body] of [['POST', `/notes/${note.id}/replies`, { id: crypto.randomUUID(), text: 'Agreed' }], ['PATCH', `/notes/${note.id}`, { text: 'x' }]] as const)
+    for (const who of [theo, nova]) expect(await who.ask(method, path, body)).toEqual({ status: 404, body: { error: { code: 'not_found' } } });
+  expect((await theo.page()).videos).toHaveLength(1);
+}));
+
+test('what is drawn is kept as fine as it is seen, however it was written', at(async (r, data) => {
+  const link = await r.link(), video = await r.send(link), nova = await r.visitor(link, 'Nova');
+  // Postgres writes each of these out with all of its three hundred zeros.
+  await nova.write(video, 'x', { ink: Array.from({ length: 10 }, () => Array.from({ length: 400 }, () => [5e-324, 1e-300])) });
+  await nova.write(video, 'y', { ink: [[[0.123456789, 1], [0.5, 0]]] });
+  const kept = rowsOf<{ text: string; bytes: number }>(await data.db.execute(sql`select text, octet_length(ink::text) as bytes from review_notes order by text`));
+  expect(kept[0]!.bytes).toBeLessThan(40_000);
+  expect((await nova.page()).notes.find(({ text }) => text === 'y')!.ink).toEqual([[[0.1235, 1], [0.5, 0]]]);
+}));
+
+test('a link holds only so much writing, which one request can still read', at(async (r, data) => {
+  const link = await r.link(), video = await r.send(link), nova = await r.visitor(link, 'Nova'), note = await nova.write(video, 'Short');
+  const fill = (bytes: number) => data.db.execute(sql`insert into review_replies (review_id, id, note_id, visitor_id, text) select ${link.id}::uuid, gen_random_uuid(), ${note.id}::uuid, (select id from review_visitors limit 1), repeat('x', ${bytes}::int)`);
+  await fill(WRITTEN_BYTES - 1000);
+  const full = { status: 409, body: { error: { code: 'full' } } }, long = '界'.repeat(400);
+  expect(await nova.ask('POST', '/notes', { id: crypto.randomUUID(), videoId: video, frame: 0, text: long })).toEqual(full);
+  expect(await nova.ask('POST', `/notes/${note.id}/replies`, { id: crypto.randomUUID(), text: long })).toEqual(full);
+  expect(await nova.ask('PATCH', `/notes/${note.id}`, { text: long })).toEqual(full);
+  // There is room for less, and shorter always goes.
+  await nova.write(video, 'Fits');
+  await fill(1000);
+  expect((await nova.ask('PATCH', `/notes/${note.id}`, { text: 'Less' })).status).toBe(200);
+}));
+
+test('one address can’t have everyone told of its answers without end', at(async (r) => {
+  const link = await r.link(), video = await r.send(link), nova = await r.visitor(link, 'Nova'), statuses = new Set<number>();
+  for (let i = 0; i < 40; i++) statuses.add((await nova.ask('PUT', '/answer', { videoId: video, answer: i % 2 ? 'approved' : 'changes' })).status);
+  expect([...statuses]).toEqual([200, 429]);
+  expect((await r.member.ask('GET', '/v2/notices')).body.items.filter(({ kind }: { kind: string }) => kind === 'review_round').length).toBeLessThanOrEqual(30);
+  expect((await (await r.visitor(link, 'Theo', '192.0.2.9')).ask('PUT', '/answer', { videoId: video, answer: 'approved' })).status).toBe(200);
+}));
+
+test('visitors’ reports don’t push out those of people with an account', at(async (r, data) => {
+  await data.db.insert(admins).values({ userId: r.stranger.id });
+  await onPanel(data, r.stranger.id);
+  expect((await r.guest.ask('POST', '/v2/reports', { about: 'project', id: r.film, reason: 'The real one' })).status).toBe(204);
+  const links = [await r.link(), await r.link()];
+  for (const link of links) await data.db.execute(sql`insert into review_reports (workspace_id, review_id, title, reason, created_at) select ${r.workspace}::uuid, ${link.id}::uuid, 'Spring', 'Noise ' || i, now() + i * interval '1 second' from generate_series(1, 150) i`);
+  const { items } = Admin.WorkspaceReports.Res.parse((await r.stranger.ask('GET', '/v1/admin/workspace-reports')).body);
+  expect(items.map(({ reason }) => reason)).toContain('The real one');
+  for (const { id } of links) expect(items.filter(({ review }) => review?.id === id).map(({ reason }) => reason)).toEqual([150, 149, 148, 147, 146].map((i) => `Noise ${i}`));
 }));

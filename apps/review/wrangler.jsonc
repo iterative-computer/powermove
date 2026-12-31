@@ -18,7 +18,8 @@
   // Numbers of the account's, together with apps/cloud's.
   "unsafe": { "bindings": [
     { "name": "RL_PAGE", "type": "ratelimit", "namespace_id": "7", "simple": { "limit": 3000, "period": 60 } },
-    { "name": "RL_GONE", "type": "ratelimit", "namespace_id": "8", "simple": { "limit": 30, "period": 60 } }
+    { "name": "RL_GONE", "type": "ratelimit", "namespace_id": "8", "simple": { "limit": 30, "period": 60 } },
+    { "name": "RL_LOOK", "type": "ratelimit", "namespace_id": "9", "simple": { "limit": 200, "period": 60 } }
   ] },
   // As REVIEW_ORIGIN in apps/cloud. Staging is wrangler.staging.jsonc; apps/cloud/test/staging-config.test.ts holds the two together.
   "vars": { "ORIGIN": "https://review.trypowermove.com" },
