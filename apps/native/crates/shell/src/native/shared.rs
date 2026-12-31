@@ -1251,6 +1251,9 @@ pub(super) const TAB_DOT_GAP: f64 = 6.;
 pub(super) const TAB_CLOSE: f64 = pm_design::tab::CLOSE as f64;
 pub(super) const TAB_CLOSE_PAD: f64 = pm_design::tab::CLOSE_PAD as f64;
 pub(super) const TAB_FADE: f64 = pm_design::tab::FADE as f64;
+/// Leave room for the indicator beside a full-size toolbar glyph. The
+/// segment has this same width reserved for its indicator hit target.
+pub(crate) const SEGMENT_MENU_INDICATOR: f64 = 12.;
 /// Where the strip starts before the toolbar has laid it out (after the
 /// window buttons), the tools' width before they exist, and the clear space
 /// kept between the strip and the tools.

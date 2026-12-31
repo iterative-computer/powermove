@@ -10,33 +10,10 @@
 //! (cpal's own `playback` estimate adds the I/O buffer as well, which would
 //! put the clock a buffer late, about 10 ms at 512 frames.)
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-#[cfg(target_os = "macos")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-use crate::error::{AudioError, Result};
+use super::*;
 
-/// What the default output device reports.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeviceInfo {
-    pub name: String,
-    pub sample_rate: u32,
-    pub channels: usize,
-    /// Device latency plus output stream latency, in frames.
-    pub latency_frames: u32,
-    pub safety_offset_frames: u32,
-    pub buffer_frames: u32,
-}
-
-impl DeviceInfo {
-    pub fn latency_us(&self) -> u32 {
-        (self.latency_frames as u64 * 1_000_000 / self.sample_rate.max(1) as u64) as u32
-    }
-}
-
-#[cfg(target_os = "macos")]
 pub mod coreaudio {
     //! The few CoreAudio HAL properties the clock needs.
     use std::ffi::c_void;
@@ -156,26 +133,17 @@ pub mod coreaudio {
 /// nominal rate; `rate` (the open stream's) stands in when the device does
 /// not report one.
 pub fn default_output_state(rate: u32) -> Option<(u32, u32)> {
-    #[cfg(target_os = "macos")]
-    {
-        let id = coreaudio::default_output()?;
-        let (latency, _, _, nominal) = coreaudio::latency(id)?;
-        let rate = if nominal.is_finite() && nominal >= 1.0 {
-            nominal
-        } else {
-            rate.max(1) as f64
-        };
-        Some((id, (latency as f64 * 1e6 / rate).round() as u32))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = rate;
-        None
-    }
+    let id = coreaudio::default_output()?;
+    let (latency, _, _, nominal) = coreaudio::latency(id)?;
+    let rate = if nominal.is_finite() && nominal >= 1.0 {
+        nominal
+    } else {
+        rate.max(1) as f64
+    };
+    Some((id, (latency as f64 * 1e6 / rate).round() as u32))
 }
 
 /// The default output device's format and latency.
-#[cfg(target_os = "macos")]
 pub fn default_output_info() -> Result<DeviceInfo> {
     let host = cpal::default_host();
     let device = host
@@ -202,55 +170,6 @@ pub fn default_output_info() -> Result<DeviceInfo> {
     })
 }
 
-/// Only the Mac plays; elsewhere there is audio to mix but no device.
-#[cfg(not(target_os = "macos"))]
-pub fn default_output_info() -> Result<DeviceInfo> {
-    Err(AudioError::Device("no output device".into()))
-}
-
-#[cfg(target_os = "macos")]
-type Stream = cpal::Stream;
-#[cfg(not(target_os = "macos"))]
-type Stream = std::convert::Infallible;
-
-/// A running output stream. The callback receives the interleaved buffer,
-/// its channel count, and the host time (µs) of its first frame at the
-/// device output.
-pub struct OutputStream {
-    stream: Stream,
-    pub info: DeviceInfo,
-    callbacks: Arc<AtomicU64>,
-    overloads: Arc<AtomicU64>,
-}
-
-#[cfg(not(target_os = "macos"))]
-impl OutputStream {
-    pub fn open(_: impl FnMut(&mut [f32], usize, u64) + Send + 'static) -> Result<OutputStream> {
-        Err(AudioError::Device("no output device".into()))
-    }
-
-    pub fn pause(&self) -> Result<()> {
-        match self.stream {}
-    }
-
-    pub fn play(&self) -> Result<()> {
-        match self.stream {}
-    }
-}
-
-impl OutputStream {
-    /// Callbacks so far.
-    pub fn callbacks(&self) -> u64 {
-        self.callbacks.load(Ordering::Relaxed)
-    }
-
-    /// Device I/O cycles that overran their deadline (HAL overloads).
-    pub fn overloads(&self) -> u64 {
-        self.overloads.load(Ordering::Relaxed)
-    }
-}
-
-#[cfg(target_os = "macos")]
 impl OutputStream {
     pub fn open(
         mut callback: impl FnMut(&mut [f32], usize, u64) + Send + 'static,
@@ -330,7 +249,6 @@ impl OutputStream {
 /// WebAudio graph, it can request 64 frames through 48 kHz without putting
 /// mixing on that tighter deadline. Higher rates keep 256/512 frames.
 /// Clamp to the device's advertised range; unknown ranges use its default.
-#[cfg(target_os = "macos")]
 fn interactive_buffer(supported: &cpal::SupportedBufferSize, sample_rate: u32) -> cpal::BufferSize {
     let frames = if sample_rate > 96_000 {
         512
@@ -347,7 +265,7 @@ fn interactive_buffer(supported: &cpal::SupportedBufferSize, sample_rate: u32) -
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
