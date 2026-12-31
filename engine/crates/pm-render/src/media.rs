@@ -298,26 +298,30 @@ fn still_reading(
         // Untagged chroma is sited left (type 0), as video's.
         _ => ChromaSiting::Left,
     };
+    let converted = |alpha, colorsync| InterpretedStill {
+        color: SourceColor {
+            unorm8: false,
+            transfer: Transfer::Linear,
+            primaries: Primaries::Bt709,
+            matrix,
+            siting,
+            alpha: match alpha {
+                AlphaMode::Opaque => AlphaMode::Opaque,
+                _ => AlphaMode::Premultiplied,
+            },
+            tone_map: None,
+            chromaticities: None,
+            power: None,
+        },
+        colorsync,
+    };
+    if color.converted {
+        return Ok(converted(color.alpha, None));
+    }
     let si = pm_media::interpret::interpret_still(color, facts.float, interp);
     let r = &si.reading;
     if si.colorsync {
-        return Ok(InterpretedStill {
-            color: SourceColor {
-                unorm8: false,
-                transfer: Transfer::Linear,
-                primaries: Primaries::Bt709,
-                matrix,
-                siting,
-                alpha: match r.alpha.value {
-                    AlphaMode::Opaque => AlphaMode::Opaque,
-                    _ => AlphaMode::Premultiplied,
-                },
-                tone_map: None,
-                chromaticities: None,
-                power: None,
-            },
-            colorsync: Some(r.alpha.value),
-        });
+        return Ok(converted(r.alpha.value, Some(r.alpha.value)));
     }
     if let Some(c) = color.cicp.filter(|_| color.icc_class.is_none())
         && pm_media::interpret::still_cicp(c).is_none()
@@ -859,6 +863,51 @@ fn packed(
         },
         ..still.clone()
     })
+}
+
+/// `still` in linear Rec.709, through its own profile.
+fn through_colorsync(
+    mut still: pm_media::image::StillImage,
+    color: &SourceColor,
+    alpha: AlphaMode,
+    pool: &FramePool,
+) -> Result<pm_media::image::StillImage, String> {
+    if still.frame.format.layout != pm_media::frame::Layout::Rgba {
+        still = packed(&still, color, pool)?;
+    }
+    pm_media::image::imageio::convert_to_linear_srgb(&still, pool, alpha).map_err(|e| e.to_string())
+}
+
+/// The still at `path` as a file any machine opens to the same samples
+/// ([`pm_media::image::opened`]), read as an asset with `interp` is; `None`
+/// when every machine reads the file itself.
+#[cfg(target_os = "macos")]
+pub fn opened_still(path: &Path, interp: &Interpretation) -> Result<Option<Vec<u8>>, ProbeIssue> {
+    use pm_media::image::{ImageColor, opened};
+    let broken = |e: String| ProbeIssue::Unreadable(format!("{}: {e}", path.display()));
+    probe_interpreted_image(path, interp)?;
+    let pool = FramePool::new(0);
+    let rendition = interp.gain_map.unwrap_or_default();
+    let mut still = pm_media::image::read_with(path, &pool, rendition)
+        .map_err(|e| broken(e.to_string()))?;
+    let read = interpreted_image_color(&still, interp)?;
+    if let Some(alpha) = read.colorsync {
+        // Its depth stays the file's: it decides how the picture is stored.
+        let (bit_depth, float) = (still.bit_depth, still.float);
+        let linear = through_colorsync(still, &read.color, alpha, &pool).map_err(broken)?;
+        still = pm_media::image::StillImage {
+            bit_depth,
+            float,
+            color: ImageColor {
+                converted: true,
+                ..linear.color.clone()
+            },
+            ..linear
+        };
+    } else if !opened::needs_mac(path, &still).map_err(|e| broken(e.to_string()))? {
+        return Ok(None);
+    }
+    opened::write(&still).map(Some).map_err(|e| broken(e.to_string()))
 }
 
 /// The shipped `sequencePlaybackTime`: select an available CFR slot
@@ -1822,11 +1871,8 @@ impl MediaCache {
         }
         let deep = still.float || still.bit_depth > 8 || extended_light(read.color.transfer);
         if let Some(alpha) = read.colorsync {
-            if still.frame.format.layout != pm_media::frame::Layout::Rgba {
-                still = packed(&still, &read.color, &self.pool).map_err(MediaFailure::Failed)?;
-            }
-            still = pm_media::image::imageio::convert_to_linear_srgb(&still, &self.pool, alpha)
-                .map_err(failed)?;
+            still = through_colorsync(still, &read.color, alpha, &self.pool)
+                .map_err(MediaFailure::Failed)?;
         }
         let importer = self.importer.as_ref().ok_or_else(|| {
             MediaFailure::Failed("the device cannot import decoded frames".into())

@@ -3,9 +3,9 @@
 //! convert in float. Equivalence is decided from the profile's colorants and
 //! tone curves, not its name.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum IccClass {
     /// sRGB primaries (D50-adapted colorants) and the sRGB curve.
