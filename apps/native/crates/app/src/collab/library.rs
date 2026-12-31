@@ -448,6 +448,7 @@ fn kept(workspace: &Uuid, id: &ExtensionId, why: &Kept) -> Value {
     }
 }
 /// `today at 10:42 AM` and `yesterday at …`, or `Dec 3`, inside a sentence.
+#[cfg(target_os = "macos")]
 fn when(at: i64) -> String {
     use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSFormattingContext};
     let write = |time, relative| {
@@ -463,6 +464,11 @@ fn when(at: i64) -> String {
         return super::day(Time(at));
     }
     write(NSDateFormatterStyle::ShortStyle, true)
+}
+#[cfg(target_os = "linux")]
+fn when(at: i64) -> String {
+    use crate::platform::{Date, date};
+    date(Date::InSentence, at.div_euclid(1000))
 }
 
 // ── What is asked ───────────────────────────────────────────────────────────

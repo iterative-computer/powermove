@@ -1161,6 +1161,7 @@ mod fit_title_tests {
     }
 }
 /// A moment as the system writes a short day and time ("Nov 14, 11:12 PM").
+#[cfg(target_os = "macos")]
 fn exact_time(at_ms: i64) -> String {
     use objc2_foundation::{NSDate, NSDateFormatter, NSString};
     let formatter = NSDateFormatter::new();
@@ -1168,6 +1169,11 @@ fn exact_time(at_ms: i64) -> String {
     formatter
         .stringFromDate(&NSDate::dateWithTimeIntervalSince1970(at_ms as f64 / 1000.))
         .to_string()
+}
+#[cfg(target_os = "linux")]
+fn exact_time(at_ms: i64) -> String {
+    use crate::platform::{Date, date};
+    date(Date::ShortTime, at_ms.div_euclid(1000))
 }
 /// The grid/list switch's segments: a symbol each, the name as its tip.
 fn view_options() -> Vec<Value> {
