@@ -242,6 +242,10 @@ impl Host {
         let size = self.bounds.get().size;
         [size.width.into(), size.height.into()]
     }
+    /// How many pixels a point has on the window's screen.
+    pub fn scale(&self) -> f32 {
+        self.scale.get()
+    }
     /// The picture and its box, under the panels, and what plays over them.
     /// Both stand in `content`'s coordinates.
     pub fn set_overlay(&mut self, under: AnyView, over: AnyView) {

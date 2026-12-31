@@ -13,6 +13,10 @@ impl Host {
     /// The next key pressed is sent as `shortcuts.recorded` with its chord
     /// instead of running anything.
     pub fn record_next_key(&mut self, _on: bool) {}
+    /// Hands a key to whoever records the next one. False when nobody does.
+    pub fn record_key(&mut self, _event: &gpui::KeyDownEvent) -> bool {
+        false
+    }
     pub fn set_contributed_bindings(&mut self, _owner: &str, _bindings: impl IntoIterator<Item = Binding>) {}
     pub fn resolve(&mut self, _token: u64, _handled: bool) {}
     pub fn replayed(&mut self, _token: u64) {}
