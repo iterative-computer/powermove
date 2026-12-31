@@ -100,6 +100,8 @@ fn act(video: &Uuid, what: &'static str, cx: &mut App) {
 }
 /// The export sheet, set to a review link: to `review`, or to choose.
 pub fn open(controller: &mut Controller, review: Option<Uuid>, window: &mut Window, cx: &mut Context<Controller>) {
+    // It sends the person's own edit, so that is what is looked at.
+    super::flip::leave(controller, cx);
     controller.want_link(review);
     controller.show_builtin("export", window, cx);
 }
@@ -122,7 +124,7 @@ fn tell(cloud: &Cloud, order: &Order) -> Result<Review, Error> {
 
 /// Those on their way for whoever is signed in, by their place in the queue.
 #[derive(Default)]
-struct Going {
+pub(super) struct Going {
     account: Option<String>,
     followed: bool,
     all: BTreeMap<u64, Run>,

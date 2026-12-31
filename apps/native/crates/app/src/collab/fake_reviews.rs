@@ -17,10 +17,14 @@ pub struct Scene {
     pub commit: Option<String>,
     /// The story's links are somebody else's, and only read.
     pub reads: bool,
+    /// The video itself: its hash and size.
+    pub film: Option<(String, u64)>,
+    /// Pictures of the frames that were written on, one after the other.
+    pub stills: Vec<Vec<u8>>,
 }
 impl Default for Scene {
     fn default() -> Self {
-        Self { document: "P1".into(), comp: "main".into(), size: [1920, 1080], rate: [25, 1], frames: 375, commit: None, reads: false }
+        Self { document: "P1".into(), comp: "main".into(), size: [1920, 1080], rate: [25, 1], frames: 375, commit: None, reads: false, film: None, stills: vec![] }
     }
 }
 /// The links' numbers, and the first of their videos' and notes'.
@@ -87,22 +91,24 @@ impl Story<'_> {
         let (mut all, mut notes) = (vec![], vec![]);
         for (i, (day, wrote)) in (0..).zip(videos) {
             let video = id(n + 1 + i);
+            let film = scene.film.clone().unwrap_or_else(|| (format!("{:064x}", n + 1 + i), 48_200_000));
             all.push(json!({"id": video, "number": i + 1, "state": "ready", "width": scene.size[0], "height": scene.size[1],
                 "frameRate": {"num": scene.rate[0], "den": scene.rate[1]}, "frames": scene.frames, "audio": true,
                 "commit": scene.commit, "comp": scene.comp, "range": {"start": 0, "end": ticks(scene)},
                 "by": {"id": ME, "name": name(ME), "avatar": avatar(ME)}, "at": at(day, 0), "readyAt": at(day, 4),
-                "video": {"sha256": format!("{:064x}", n + 1 + i), "size": 48_200_000}, "strip": null,
+                "video": {"sha256": film.0, "size": film.1}, "strip": null,
                 "played": true, "answers": [], "done": []}));
             for wrote in wrote {
                 let of = notes.len() as u32;
                 let replies = wrote.replies.iter().zip(0..).map(|((who, text), i)| {
                     json!({"id": id(n + 800 + of * 5 + i), "by": visitor(who), "text": text, "at": at(day, 40 + of)})
                 });
+                let picture = wrote.at.and(scene.stills.get(of as usize % scene.stills.len().max(1)));
                 let seen = (wrote.state != "open").then(|| json!({"by": {"id": ME, "name": name(ME), "avatar": avatar(ME)}, "at": at(day, 90), "commit": null}));
                 notes.push(json!({"id": id(n + 10 + of), "videoId": video, "by": visitor(wrote.who),
                     "frame": wrote.at.map(|at| (at * f64::from(scene.frames)) as u32), "text": wrote.text, "ink": wrote.ink,
                     "at": at(day, 30 + of), "editedAt": null, "replies": replies.collect::<Vec<_>>(),
-                    "state": wrote.state, "seenTo": seen, "still": false}));
+                    "state": wrote.state, "seenTo": seen, "still": picture.is_some(), "picture": picture.map(|jpeg| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, jpeg))}));
             }
         }
         self.links.push(json!({"id": id(n), "workspaceId": id(OWN), "documentId": scene.document, "projectId": null, "comp": scene.comp,

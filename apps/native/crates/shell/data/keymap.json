@@ -3297,5 +3297,55 @@
     "in_fields": false,
     "repeat": false,
     "loose": false
+  },
+  {
+    "id": "native.review.turn",
+    "chord": "cmd+alt+u",
+    "command": "review.turn",
+    "args": [],
+    "priority": 100,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "native.review.next",
+    "chord": "cmd+alt+]",
+    "command": "review.next",
+    "args": [],
+    "priority": 100,
+    "in_fields": false,
+    "repeat": true,
+    "loose": false
+  },
+  {
+    "id": "native.review.previous",
+    "chord": "cmd+alt+[",
+    "command": "review.previous",
+    "args": [],
+    "priority": 100,
+    "in_fields": false,
+    "repeat": true,
+    "loose": false
+  },
+  {
+    "id": "native.review.done",
+    "chord": "cmd+alt+enter",
+    "command": "review.done",
+    "args": [],
+    "priority": 100,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "native.review.dismiss",
+    "chord": "cmd+alt+backspace",
+    "command": "review.dismiss",
+    "args": [],
+    "priority": 100,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
   }
 ]

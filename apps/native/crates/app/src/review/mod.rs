@@ -10,5 +10,8 @@ pub mod files;
 pub mod fix;
 pub mod flip;
 pub mod links;
+pub mod notes;
+pub mod pins;
 pub mod sending;
+mod stand_in;
 pub mod veil;

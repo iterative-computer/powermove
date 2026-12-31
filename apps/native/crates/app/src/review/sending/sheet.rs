@@ -6,7 +6,7 @@ use crate::{
     collab,
     export_coordinator::Frozen,
     render_queue::{Left, ToClient},
-    review::links,
+    review::{fix, links},
     session::Controller,
 };
 use gpui::{App, ClipboardItem, Context, WeakEntity};
@@ -15,7 +15,7 @@ use pm_cloud_client::{
     wire::{
         Sha1, Uuid,
         people::{Workspace, WorkspaceRole},
-        reviews::{May, NewReview, NewVideo, NoteState, Review, ReviewNote, ReviewState, VideoState},
+        reviews::{May, NewReview, NewVideo, NoteState, Review, ReviewNote, ReviewState},
     },
 };
 use pm_export::render::{OfflineClip, offline_media_with_audio};
@@ -23,7 +23,7 @@ use pm_kernel::Published;
 use pm_project_history::Author;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 /// How often the open sheet looks at the edit and the links again.
 const EVERY: Duration = Duration::from_millis(500);
@@ -120,8 +120,7 @@ fn soft(clips: &[OfflineClip]) -> Option<Value> {
 }
 /// A link as the sheet offers it, with what the client is told is done.
 fn offered(review: &Review, notes: &[ReviewNote]) -> Value {
-    let there = |state| !matches!(state, VideoState::Withdrawn);
-    let told: BTreeSet<_> = review.videos.iter().filter(|v| there(v.state)).flat_map(|v| &v.done).collect();
+    let told = links::told(review);
     let fresh = notes.iter().filter(|note| note.state == NoteState::Done && !told.contains(&note.id));
     let done: Vec<_> = fresh.map(|note| json!({
         "id": note.id,
@@ -140,7 +139,7 @@ fn ends_at(days: u32) -> String {
 fn links_of(document: &str, comp: &str, cx: &App) -> Vec<(Review, Vec<ReviewNote>)> {
     let mut all = links::of(document, cx);
     all.retain(|review| review.comp == comp && review.state == ReviewState::On && review.may == May::Send);
-    all.into_iter().map(|review| { let notes = links::notes(&review.id, cx); (review, notes) }).collect()
+    all.into_iter().map(|review| { let notes = fix::notes(&review.id, cx); (review, notes) }).collect()
 }
 
 impl Controller {
@@ -516,6 +515,7 @@ fn new_link(pressed: &Pressed, document: &str, comp: &str, project: Option<Uuid>
 mod tests {
     use super::*;
     use crate::collab::{fake::Fake, fake_reviews::Scene};
+    use pm_cloud_client::wire::reviews::VideoState;
 
     #[test]
     fn a_client_is_told_once_what_is_done() {

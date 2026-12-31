@@ -50,6 +50,11 @@ const row = {
   flexDirection: "row",
   alignItems: "center",
 } as const;
+/** As wide as zoom and resolution are, and channels: beside the switch to a
+ * review link they keep it, and with as much before it that stands in the
+ * middle. */
+const POPUPS = 128;
+const CHANNELS = 64;
 const pathRow = {
   ...row,
   minWidth: 0,
@@ -374,9 +379,11 @@ export function ViewerPanel({
   // full screen, in the ViewerOverlay capsule (viewer-chrome.md §2 Overlay),
   // so keyboard focus follows them across presentations (design review D5).
   const channels = state.host.channels ?? "viewer.showRGB";
+  const showChannels = !showTabs || channels !== "viewer.showRGB";
+  const beside = showChannels ? POPUPS + CHANNELS : POPUPS;
   const popups = (
     <>
-      {(!showTabs || channels !== "viewer.showRGB") && <PopUpButton
+      {showChannels && <PopUpButton
         id="viewer.channels"
         data-pm-variant="inline"
         binding="viewer.channels"
@@ -586,10 +593,12 @@ export function ViewerPanel({
           <div
             style={{
               ...row,
-              flexGrow: hasPath && dimension && !transport ? 2 : 1,
+              flexGrow: hasPath && dimension && !transport && !state.host.review ? 2 : 1,
               flexBasis: token("metrics.value_column"),
               minWidth: token("metrics.hit"),
               ...(hasPath ? { overflow: "hidden" } : {}),
+              // Beside the switch and the pop-ups it is this that gives way.
+              ...(state.host.review ? { flexShrink: 1, flexBasis: beside, minWidth: 0, overflow: "hidden" } : {}),
               gap: token("metrics.gap"),
             }}
           >
@@ -738,6 +747,10 @@ export function ViewerPanel({
               )
             )}
           </div>
+          {/* Mine | Review Link, drawn by the app: as wide as it needs. */}
+          {state.host.review && (
+            <canvas id="viewer.review" surface="viewer.review" />
+          )}
           {transport && !source && (
             <Transport
               playing={transport.playing}
@@ -749,8 +762,7 @@ export function ViewerPanel({
             style={{
               ...row,
               flexGrow: 1,
-              flexBasis: token("metrics.value_column"),
-              minWidth: token("metrics.hit"),
+              ...(state.host.review ? { flexBasis: beside, flexShrink: 0 } : { flexBasis: token("metrics.value_column"), minWidth: token("metrics.hit") }),
               justifyContent: "end",
               gap: token("metrics.gap"),
             }}

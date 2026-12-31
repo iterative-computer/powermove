@@ -19,7 +19,7 @@ pub(super) enum Kind {
     Passes,
     /// Would change the edit, what is selected in it, or how it is seen.
     Edits,
-    /// Leaves whatever somebody is in the middle of, which is nothing here.
+    /// Leaves whatever somebody is in the middle of: here the open comment.
     Leaves,
 }
 /// Goes somewhere in the old timeline, or shows more or less of it.
@@ -79,7 +79,10 @@ pub(crate) fn gate(v: &mut Controller, cmd: &Command, window: &mut Window, cx: &
     }
     match kind(name) {
         Kind::Passes => None,
-        Kind::Leaves => Some(true),
+        Kind::Leaves => {
+            v.close_client_note(cx);
+            Some(true)
+        }
         Kind::Film => Some(film(v, cmd, window, cx)),
         // The key may do more than one thing, and another of them is for here.
         Kind::Edits if cmd.token.is_some_and(|key| v.host.borrow().offers_later(key, |name| matches!(kind(name), Kind::Film | Kind::Passes))) => {

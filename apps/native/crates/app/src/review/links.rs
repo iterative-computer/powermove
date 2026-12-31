@@ -36,6 +36,9 @@ struct Known {
     /// Newest first.
     reviews: Vec<Review>,
     notes: BTreeMap<Uuid, Vec<ReviewNote>>,
+    /// The notices of a client's round that this Mac has told.
+    #[serde(default)]
+    told: BTreeSet<Uuid>,
 }
 #[derive(Default)]
 struct Project {
@@ -143,6 +146,10 @@ pub fn seen(review: &Review) -> Vec<&ReviewVideo> {
     seen.sort_by_key(|video| std::cmp::Reverse(video.number));
     seen
 }
+/// The notes the client was shown as done, with a video that came after them.
+pub fn told(review: &Review) -> BTreeSet<&Uuid> {
+    review.videos.iter().filter(|video| video.state != VideoState::Withdrawn).flat_map(|video| &video.done).collect()
+}
 /// Every note of a link, by when it was written.
 pub fn notes(review: &Uuid, cx: &App) -> Vec<ReviewNote> {
     let Some(links) = cx.try_global::<Links>() else { return vec![] };
@@ -169,6 +176,20 @@ pub fn put(review: Review, cx: &mut App) {
         None => project.known.reviews.insert(0, review),
     }
     links.keep(&document);
+}
+
+/// Whether the client's round that `notice` is about wasn't told here yet. From
+/// now on it was.
+pub fn is_news(document: &str, notice: &Uuid, cx: &mut App) -> bool {
+    let known = |links: &Links| links.projects.get(document).map(|project| project.known.told.contains(notice));
+    // Not through `global_mut`, unless it is: views follow that.
+    if cx.try_global::<Links>().and_then(known) != Some(false) {
+        return false;
+    }
+    let links = cx.global_mut::<Links>();
+    links.project(document).known.told.insert(notice.clone());
+    links.keep(document);
+    true
 }
 
 /// The projects open in a window.
@@ -213,7 +234,7 @@ fn read(cloud: &Cloud, document: &str) -> Result<Known, Error> {
             Err(error) => return Err(error),
         }
     }
-    Ok(Known { reviews, notes })
+    Ok(Known { reviews, notes, told: BTreeSet::new() })
 }
 /// Asks the cloud again.
 pub fn look(document: &str, cx: &mut App) {
@@ -238,7 +259,8 @@ pub fn look(document: &str, cx: &mut App) {
             return look(&document, cx);
         }
         if let Ok(known) = answer {
-            project.known = known;
+            let told = std::mem::take(&mut project.known.told);
+            project.known = Known { told, ..known };
             links.keep(&document);
         }
     });
@@ -356,9 +378,19 @@ pub fn review_story(story: &str, cx: &mut App) {
         rate: [rate, 1],
         frames: (number("dur") * f64::from(rate)).round().max(1.) as u32,
         reads: as_ == "reader",
+        // What the client watched, a video of what is open.
+        film: std::env::var_os("PM_NATIVE_REVIEW_FILM").and_then(|film| super::files::own(&editor.read(cx).profile, Path::new(&film))),
+        commit: editor.update(cx, |v, _| crate::collab::history::of(&v.profile, v.published.as_ref()?)?.head().ok()?.map(|commit| commit.to_string())),
+        // `1.jpg`, `2.jpg` and so on, in the folder this names.
+        stills: std::env::var_os("PM_NATIVE_REVIEW_STILLS").map_or(vec![], |folder| {
+            (1..).map_while(|n| fs::read(Path::new(&folder).join(format!("{n}.jpg"))).ok()).collect()
+        }),
         ..Scene::default()
     };
     fake::tell_reviews(story, &scene);
+    super::stand_in::stand_in(cx);
+    // Its rounds count from the start again in each launch.
+    cx.global_mut::<Links>().project(&document).known = Known::default();
     look(&document, cx);
     collab::refresh(cx);
 }

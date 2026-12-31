@@ -834,6 +834,9 @@ pub struct TimelineSurface {
     going: Arc<pm_panel_timeline::changes::Review>,
     review_starts: std::collections::HashMap<String, f64>,
     looking: pm_panel_timeline::changes::Looking,
+    /// Where clients' comments stand on the ruler (`review::pins`): the
+    /// moment of each stack and how far it reaches past it.
+    stood_on: Rc<[(f64, [f64; 2])]>,
     review_step: Option<usize>,
     /// The step the bar speaks of: the one gone to, once its picture is there.
     review_said: Option<usize>,
@@ -846,6 +849,8 @@ pub struct TimelineSurface {
     review_asked: bool,
     /// Where the bar was last drawn, in window points.
     change_bar_at: Drawn,
+    /// Where the card of the client's comment under the pointer is drawn.
+    note_at: Drawn,
     review_motion: pm_shell::motion::Motion<u64>,
     /// The change bar: the toolbar's glass pill, while a review waits.
     glass_bar: Option<(Entity<pm_shell::glass_bar::GlassBar>, Subscription, f32)>,
@@ -1057,6 +1062,7 @@ impl TimelineSurface {
             going: Default::default(),
             review_starts: Default::default(),
             looking: Default::default(),
+            stood_on: Default::default(),
             review_step: None,
             review_said: None,
             review_went: None,
@@ -1064,6 +1070,7 @@ impl TimelineSurface {
             review_built: None,
             review_asked: false,
             change_bar_at: Default::default(),
+            note_at: Default::default(),
             review_motion: Default::default(),
             glass_bar: None,
             ghost_glass: None,
@@ -7074,7 +7081,7 @@ impl TimelineSurface {
     pub fn scroll_time(&self) -> f64 {
         self.view.scroll_time
     }
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn scroll_y(&self) -> f64 {
         self.view.scroll_y
     }
@@ -8445,6 +8452,7 @@ impl Render for TimelineSurface {
         let ruler_tokens = self.tokens.clone();
         let ruler_controls = self.controls.clone();
         let (ruler_review, ruler_looking) = (self.review.clone(), self.looking.clone());
+        let stood_on = self.stood_on.clone();
         let time_thumb_tokens = self.tokens.clone();
         let time_thumb_controls = self.controls.clone();
         let rows_thumb_tokens = self.tokens.clone();
@@ -8953,16 +8961,23 @@ impl Render for TimelineSurface {
                                     (left, left + f32::from(text.width) as f64 + gutter)
                                 }).or_else(|| split_ruler_chip.map(|(left, right)| (left + reach, right + reach)));
                                 let cull = Cull::tracks(column, v.width, ruler as f64, 0.);
-                                // The cut markers stand over the ruler: a time
-                                // label one would cover is left out.
+                                // The cut markers and clients' comments stand
+                                // over the ruler: a time label one would cover
+                                // is left out.
                                 let pins = if ruler_review.ghosts.is_empty() {
                                     vec![]
                                 } else {
                                     pm_panel_timeline::changes::marker_ops(&frame, &ruler_review, &ruler_looking, &ruler_tokens)
                                 };
+                                let stands = pins.iter().filter(|p| p.shape == "cut-pin").map(|p| [p.bounds.x, p.bounds.x + p.bounds.width])
+                                    .chain(stood_on.iter().map(|(at, [from, to])| {
+                                        let x = (v.layer_column + (at - v.scroll_time) * v.pps).max(column - from);
+                                        [x + from, x + to]
+                                    }))
+                                    .collect::<Vec<_>>();
                                 let covered = |o: &Op| {
                                     o.id.starts_with("time:")
-                                        && pins.iter().filter(|p| p.shape == "cut-pin").any(|p| {
+                                        && stands.iter().any(|[from, to]| {
                                             let width = pm_panel_timeline::changes::text_width(
                                                 o.text.as_deref().unwrap_or_default(),
                                                 o.font_size,
@@ -8971,7 +8986,7 @@ impl Render for TimelineSurface {
                                             // dot, kept clear of its `minX`.
                                             let left = (o.bounds.x + (o.bounds.width - width) / 2.)
                                                 .max(o.detail["minX"].as_f64().unwrap_or(f64::MIN));
-                                            left < p.bounds.x + p.bounds.width + 2. && left + width > p.bounds.x - 2.
+                                            left < to + 2. && left + width > from - 2.
                                         })
                                 };
                                 paint_ops_where_with_controls(
@@ -9663,6 +9678,13 @@ impl TimelineSurface {
             card.read(cx).keep();
         }
     }
+    /// The ruler leaves out the times these stand on.
+    pub(crate) fn stand_on(&mut self, stood_on: Vec<(f64, [f64; 2])>, cx: &mut Context<Self>) {
+        if *self.stood_on != *stood_on {
+            self.stood_on = stood_on.into();
+            cx.notify();
+        }
+    }
     /// The newest review: ghosts, marks and seams are drawn from it.
     pub fn set_review(
         &mut self,
@@ -10183,8 +10205,12 @@ impl TimelineSurface {
                 .into_any_element(),
         )
     }
-    /// What the playhead leaves clear, with its corners' radius: the change bar.
+    /// What the playhead leaves clear, with its corners' radius: a client's
+    /// comment, or the change bar.
     pub(crate) fn covers(&self) -> Option<(Bounds<Pixels>, f32)> {
+        if let Some(at) = self.note_at.get() {
+            return Some((at, self.tokens.radius.lg));
+        }
         self.change_bar_at.get().map(|at| match &self.glass_bar {
             Some((_, _, height)) => {
                 (at.inset((at.size.height - px(*height)) / 2.), height / 2.)
@@ -10203,6 +10229,14 @@ impl TimelineSurface {
         canvas(move |bounds, _, cx| tell_drawn(&at, Some(bounds), &delegate, cx), |_, _, _, _| {})
             .absolute()
             .inset_0()
+    }
+    /// Laid into a client's comment that shows over the tracks; and that none
+    /// does any more.
+    pub(crate) fn note_drawn(&self) -> impl IntoElement + use<> {
+        self.drawn_at(&self.note_at)
+    }
+    pub(crate) fn no_note(&self, cx: &mut App) {
+        tell_drawn(&self.note_at, None, &self.delegate, cx);
     }
     /// Brings the marks and the bar in as a review comes, and out as it goes.
     fn arrive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
