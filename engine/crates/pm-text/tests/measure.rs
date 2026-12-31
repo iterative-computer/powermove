@@ -90,3 +90,36 @@ fn invalid_numbers_are_reported_before_shaping() {
         Err(MeasureError::InvalidValue("fontAxis"))
     );
 }
+
+/// Every host runs the same corpus over a closed set of font bytes. The
+/// ordinary Canvas2D comparison uses the Mac's installed fonts instead.
+#[test]
+fn fixed_font_corpus() {
+    use flate2::read::GzDecoder;
+    use pm_text::{answers::Recorder, corpus::{self, Fixture}};
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut json = String::new();
+    GzDecoder::new(&include_bytes!("fixtures/canvas2d-corpus.json.gz")[..])
+        .read_to_string(&mut json).unwrap();
+    let cases = Fixture::from_json(&json).unwrap().corpus().cases;
+    let mut live = Compat::new(Recorder::new(ReadyFont::new()));
+    let mut digest = Sha256::new();
+    let mut record = |case: &corpus::Case| {
+        let output = corpus::run_case(&mut live, case);
+        digest.update(serde_json::to_vec(&output).unwrap());
+        digest.update(serde_json::to_vec(&live.line_runs(&case.d)).unwrap());
+        output
+    };
+    let outputs: Vec<_> = cases.iter().map(&mut record).collect();
+    let answers = live.into_resolver().answers();
+    let (replayed, missed, pending) = corpus::run_replay(&answers, |_, _| (font(), 0), &cases);
+    assert_eq!((missed, pending), (0, 0));
+    for (a, b) in outputs.iter().zip(&replayed) {
+        assert_eq!(a, b, "{}", a.id);
+    }
+    let hash = format!("{:x}", digest.finalize());
+    println!("{} fixed-font layouts and glyph runs: {hash}", cases.len());
+    assert_eq!(hash, "e45012ea9db615bfa4acc2baa3ce2712bf35552109db5197665f9704cbcd8849");
+}

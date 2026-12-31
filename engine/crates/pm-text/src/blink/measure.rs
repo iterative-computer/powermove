@@ -22,10 +22,15 @@ pub enum Family {
     },
 }
 
-/// Chrome's default generic families on macOS (`locale_settings_mac.grd`).
+/// Chrome's macOS defaults, with bundled sans and mono families on Linux.
 pub fn generic_family(name: &str) -> &'static str {
     match name {
         "serif" => "Times",
+        #[cfg(target_os = "linux")]
+        "sans-serif" => crate::new_text::DEFAULT,
+        #[cfg(target_os = "linux")]
+        "monospace" => "JetBrains Mono",
+        #[cfg(not(target_os = "linux"))]
         "monospace" => "Courier",
         "cursive" => "Apple Chancery",
         "fantasy" => "Papyrus",
