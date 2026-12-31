@@ -996,7 +996,7 @@ pub(crate) fn probe_media_hdr(path: &Path, kind: &str) -> Result<Option<String>,
             });
             let source = MediaSource::open(path).map_err(|e| e.to_string())?;
             let mut decoder = service
-                .session(&source, 0, pm_media::vt::DecodePurpose::Display)
+                .session(&source, 0, pm_media::decode::DecodePurpose::Display)
                 .map_err(|e| e.to_string())?;
             // Indexing alone cannot prove that an original decodes.
             decoder.frame(0).map_err(|e| e.to_string())?;

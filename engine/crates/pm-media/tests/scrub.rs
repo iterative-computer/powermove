@@ -9,7 +9,7 @@ mod common;
 use common::*;
 use pm_media::decode::scrub::{ViewerDecode, Want};
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
-use pm_media::vt::DecodePurpose;
+use pm_media::decode::DecodePurpose;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

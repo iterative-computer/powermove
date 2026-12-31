@@ -544,7 +544,7 @@ fn video_probe(
     let idx = index::build(path, input, v)?;
     let side = SideData::read(input, v);
     let atom = |n: &[u8; 4]| idx.config.atom(n);
-    let hvcc_layers = atom(b"hvcC").map(crate::vt::hevc_max_layers).unwrap_or(1);
+    let hvcc_layers = atom(b"hvcC").map(crate::bitstream::hevc_max_layers).unwrap_or(1);
     let alpha = if hvcc_layers > 1 {
         Some(AlphaSource::HevcAlphaLayer)
     } else if info.alpha_mode {
@@ -713,14 +713,29 @@ fn video_probe(
     ))
 }
 
+/// HEVC with alpha: the alpha channel information SEI the hvcC record holds.
+#[cfg(not(target_os = "macos"))]
+fn hevc_alpha_mode(info: &CodecInfo, idx: &FrameIndex) -> Option<AlphaMode> {
+    if info.codec != "hevc" {
+        return None;
+    }
+    let premultiplied = crate::bitstream::hevc_alpha_premultiplied(idx.config.atom(b"hvcC")?)?;
+    Some(if premultiplied {
+        AlphaMode::Premultiplied
+    } else {
+        AlphaMode::Straight
+    })
+}
+
 /// HEVC with alpha: VideoToolbox's `AlphaChannelMode` format extension
 /// (derived from the bitstream's alpha channel information SEI).
+#[cfg(target_os = "macos")]
 fn hevc_alpha_mode(info: &CodecInfo, idx: &FrameIndex) -> Option<AlphaMode> {
     use crate::apple::cf::*;
     if info.codec != "hevc" {
         return None;
     }
-    let cfg = crate::vt::VtConfig::new(info, idx, &[], crate::vt::DecodePurpose::Display).ok()?;
+    let cfg = crate::vt::VtConfig::new(info, idx, &[], crate::decode::DecodePurpose::Display).ok()?;
     let fd = cfg.format.as_ref()?;
     let v = unsafe {
         cf_string_value(CMFormatDescriptionGetExtension(
@@ -829,19 +844,14 @@ fn first_frame_fields(input: &Input, v: usize, idx: &FrameIndex, path: &Path) ->
 fn decode_cost(info: &CodecInfo, idx: &FrameIndex, intra_only: bool) -> DecodeCost {
     let order = backends(info, idx);
     let backend = order[0];
-    let hardware = backend == Backend::VideoToolbox && {
-        let f = idx
-            .config
-            .fourcc
-            .map(u32::from_be_bytes)
-            .unwrap_or(match info.codec.as_str() {
-                "h264" => crate::apple::cf::fcc(b"avc1"),
-                "hevc" => crate::apple::cf::fcc(b"hvc1"),
-                "av1" => crate::apple::cf::fcc(b"av01"),
-                _ => 0,
-            });
-        f != 0 && unsafe { crate::apple::cf::VTIsHardwareDecodeSupported(f) } != 0
-    };
+    let hardware = backend == Backend::VideoToolbox
+        && match (idx.config.fourcc, info.codec.as_str()) {
+            (Some(f), _) => crate::vt::decodes_in_hardware(&f),
+            (None, "h264") => crate::vt::decodes_in_hardware(b"avc1"),
+            (None, "hevc") => crate::vt::decodes_in_hardware(b"hvc1"),
+            (None, "av1") => crate::vt::decodes_in_hardware(b"av01"),
+            _ => false,
+        };
     let syncs: Vec<usize> = (0..idx.samples.len())
         .filter(|&k| idx.samples[k].key)
         .collect();

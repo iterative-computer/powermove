@@ -2,7 +2,7 @@
 //! the existing sequential/random-access oracle, for every available backend.
 mod common;
 use common::*;
-use pm_media::vt::DecodePurpose;
+use pm_media::decode::DecodePurpose;
 
 #[test]
 fn b_frames_and_trimmed_mp4_keep_exact_sequential_frames_and_timestamps() {

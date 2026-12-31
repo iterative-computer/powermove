@@ -8,7 +8,7 @@ use common::*;
 use pm_media::decode::Backend;
 use pm_media::decode::arbiter::{HardwareArbiter, HwCodec, LocalArbiter};
 use pm_media::decode::service::{DecodeService, MediaLease, MediaSource, ServiceConfig};
-use pm_media::vt::DecodePurpose;
+use pm_media::decode::DecodePurpose;
 use std::sync::Arc;
 
 /// PM-604: the decoder keeps four software threads until a release build

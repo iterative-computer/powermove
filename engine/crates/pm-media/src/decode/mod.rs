@@ -29,9 +29,18 @@ use crate::ff::{CodecInfo, Input, Packet};
 use crate::frame::DecodedFrame;
 use crate::index::FrameIndex;
 use crate::pool::FramePool;
-use crate::vt::{DecodePurpose, VtConfig, VtDecoder};
+use crate::vt::{VtConfig, VtDecoder};
 use arbiter::{HardwareArbiter, HwCodec, HwPermit};
 use serde::Serialize;
+
+/// What a decoded frame is for: ProRes 422 decodes to 16-bit `v216` when it
+/// can reach an export (amendment 6), to `x422` for display only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DecodePurpose {
+    Display,
+    Export,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -205,7 +214,9 @@ impl Decoder {
 }
 
 /// Counts VideoToolbox's output buffers in the frame pool's report.
+#[cfg_attr(not(target_os = "macos"), expect(unused_variables))]
 fn track(pool: &FramePool, frames: &mut [DecodedFrame]) {
+    #[cfg(target_os = "macos")]
     for f in frames {
         if let crate::frame::Pixels::CoreVideo(b) = &mut f.pixels {
             b.track(pool);
@@ -218,8 +229,16 @@ pub fn backends(info: &CodecInfo, idx: &FrameIndex) -> Vec<Backend> {
     let prores = idx
         .config
         .fourcc
-        .is_some_and(|f| crate::vt::is_prores_fourcc(&f))
+        .is_some_and(|f| crate::bitstream::is_prores_fourcc(&f))
         || info.codec == "prores";
+    // Without VideoToolbox, FFmpeg reads what it reads on the Mac, ProRes too.
+    if !cfg!(target_os = "macos") {
+        return match info.codec.as_str() {
+            "av1" => vec![Backend::Dav1d],
+            "vp8" | "vp9" if info.alpha_mode => vec![Backend::FfmpegAlphaPair],
+            _ => vec![Backend::Ffmpeg],
+        };
+    }
     match info.codec.as_str() {
         _ if prores => vec![Backend::VideoToolbox],
         "h264" if (info.log2_chroma_w, info.log2_chroma_h) != (1, 1) => {
@@ -227,10 +246,7 @@ pub fn backends(info: &CodecInfo, idx: &FrameIndex) -> Vec<Backend> {
         }
         "h264" | "hevc" => vec![Backend::VideoToolbox, Backend::Ffmpeg],
         "av1" => {
-            if unsafe {
-                crate::apple::cf::VTIsHardwareDecodeSupported(crate::apple::cf::fcc(b"av01"))
-            } != 0
-            {
+            if crate::vt::decodes_in_hardware(b"av01") {
                 vec![Backend::VideoToolbox, Backend::Dav1d]
             } else {
                 vec![Backend::Dav1d]

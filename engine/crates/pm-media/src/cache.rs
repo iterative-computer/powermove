@@ -9,7 +9,7 @@
 //! holds.
 
 use crate::frame::DecodedFrame;
-use crate::vt::DecodePurpose;
+use crate::decode::DecodePurpose;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 

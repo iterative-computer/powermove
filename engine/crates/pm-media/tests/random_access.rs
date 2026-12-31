@@ -19,7 +19,7 @@
 mod common;
 
 use common::*;
-use pm_media::vt::DecodePurpose;
+use pm_media::decode::DecodePurpose;
 
 #[test]
 fn e2e_fixtures() {

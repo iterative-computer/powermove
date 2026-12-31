@@ -5,7 +5,7 @@
 //! limits inside one process (tests, the CLI host); the engine host plugs in
 //! one backed by main.
 
-use crate::apple::cf::fcc;
+use crate::bitstream::fcc;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -27,7 +27,7 @@ impl HwCodec {
             x if x == fcc(b"avc1") => HwCodec::H264,
             x if x == fcc(b"hvc1") => HwCodec::Hevc,
             x if x == fcc(b"av01") => HwCodec::Av1,
-            x if crate::vt::is_prores_fourcc(&x.to_be_bytes()) => HwCodec::ProRes,
+            x if crate::bitstream::is_prores_fourcc(&x.to_be_bytes()) => HwCodec::ProRes,
             _ => HwCodec::Other,
         }
     }

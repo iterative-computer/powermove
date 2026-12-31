@@ -89,19 +89,19 @@ fn sequence_reading(
 /// alpha uses the software decoder instead. Keep that distinction even when
 /// FFmpeg reports identical partial colour tags.
 /// This is opt-in per imported asset; the native video table is unchanged.
+/// The Mac's reading holds on Linux too: a project looks the same there.
 ///
 /// Electron's `proxyColorArgs` preserves non-HDR BT.2020 camera R′G′B′ code
 /// values and relabels them Rec.709 before grading. Keep the input YUV matrix
 /// (decode those values first); suppress only the gamut/transfer conversion.
 pub fn electron_frame_reading(color: &ColorInfo, codec: &str, sequence: bool) -> ColorDescription {
     let mut desc = frame_reading(color, sequence);
-    let opaque_vp9 = cfg!(target_os = "macos")
-        && codec == "vp9"
+    let opaque_vp9 = codec == "vp9"
         && !sequence
         && color.interpreted.alpha == AlphaMode::Opaque
         && color.interpreted.subsampling == Subsampling::S420
         && matches!(color.interpreted.bit_depth, 8 | 10);
-    let core_video = cfg!(target_os = "macos") && matches!(codec, "h264" | "hevc");
+    let core_video = matches!(codec, "h264" | "hevc");
     if opaque_vp9 && color.tagged.matrix.is_none() {
         // vt_config_util's synthesized vpcC uses 709 even for SD VP9.
         desc.matrix = MatrixCoefficients::Bt709;
@@ -882,11 +882,7 @@ mod electron_tests {
                 let native = frame_reading(&opaque, false);
                 assert_eq!(
                     electron_frame_reading(&opaque, "vp9", false).matrix,
-                    if cfg!(target_os = "macos") {
-                        MatrixCoefficients::Bt709
-                    } else {
-                        MatrixCoefficients::Bt601
-                    }
+                    MatrixCoefficients::Bt709
                 );
                 let mut alpha = opaque.clone();
                 alpha.interpreted.alpha = AlphaMode::Straight;
@@ -904,11 +900,7 @@ mod electron_tests {
                     ten_bit.interpreted.bit_depth = depth;
                     assert_eq!(
                         electron_frame_reading(&ten_bit, "vp9", false).matrix,
-                        if cfg!(target_os = "macos") {
-                            MatrixCoefficients::Bt709
-                        } else {
-                            MatrixCoefficients::Bt601
-                        }
+                        MatrixCoefficients::Bt709
                     );
                 }
                 let mut unsupported = opaque.clone();
@@ -939,11 +931,7 @@ mod electron_tests {
             for codec in ["h264", "hevc"] {
                 assert_eq!(
                     electron_frame_reading(&c, codec, false).matrix,
-                    if cfg!(target_os = "macos") {
-                        MatrixCoefficients::Bt709
-                    } else {
-                        MatrixCoefficients::Bt601
-                    },
+                    MatrixCoefficients::Bt709,
                     "{codec} {tags:?}"
                 );
             }

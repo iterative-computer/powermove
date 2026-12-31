@@ -128,7 +128,17 @@ fn color_interpretation_follows_section_9() {
     assert_eq!(p.video.unwrap().alpha, Some(AlphaSource::PixelFormat));
     // HEVC with an alpha layer.
     let p = probe(&f.join("hevc-alpha.mov")).unwrap().probe;
-    assert_eq!(p.video.unwrap().alpha, Some(AlphaSource::HevcAlphaLayer));
+    let v = p.video.unwrap();
+    assert_eq!(v.alpha, Some(AlphaSource::HevcAlphaLayer));
+    // What the stream's own message says is what VideoToolbox makes of it.
+    let bytes = std::fs::read(f.join("hevc-alpha.mov")).unwrap();
+    let at = bytes.windows(4).position(|w| w == b"hvcC").unwrap();
+    let size = u32::from_be_bytes(bytes[at - 4..at].try_into().unwrap()) as usize;
+    let hvcc = &bytes[at + 4..at - 4 + size];
+    assert_eq!(
+        pm_media::bitstream::hevc_alpha_premultiplied(hvcc),
+        Some(v.color.alpha == AlphaMode::Premultiplied)
+    );
 }
 
 /// Movies AVFoundation writes in Apple Log and Apple Log 2 (an iPhone's log

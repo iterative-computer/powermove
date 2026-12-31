@@ -15,7 +15,7 @@ use crate::index::FrameIndex;
 use crate::pool::{FramePool, PoolStats};
 use crate::probe::{MediaProbe, Probed};
 use crate::time::{NominalRate, select_frame};
-use crate::vt::DecodePurpose;
+use crate::decode::DecodePurpose;
 use pm_protocol::color::ColorDescription;
 use pm_time::{Rate, Tick};
 use std::collections::{HashMap, HashSet, VecDeque};

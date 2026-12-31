@@ -310,7 +310,7 @@ impl FfDecoder {
             name,
             pool,
             threads,
-            crate::vt::DecodePurpose::Export,
+            crate::decode::DecodePurpose::Export,
         )
     }
 
@@ -323,7 +323,7 @@ impl FfDecoder {
         name: Option<&str>,
         pool: FramePool,
         threads: i32,
-        purpose: crate::vt::DecodePurpose,
+        purpose: crate::decode::DecodePurpose,
     ) -> Result<Self> {
         unsafe {
             let par = input.par(stream);
@@ -354,7 +354,7 @@ impl FfDecoder {
             }
             (*ctx).pkt_timebase = (*input.st(stream)).time_base;
             (*ctx).thread_count = threads;
-            if purpose == crate::vt::DecodePurpose::Display
+            if purpose == crate::decode::DecodePurpose::Display
                 && (*par).codec_id == ff::AV_CODEC_ID_VP9
                 && crate::decode::diag::knob("PM_ABL_VP9_FRAME_THREADS") != Some(1)
             {

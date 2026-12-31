@@ -417,9 +417,27 @@ impl SvgDocument {
         let tree = on_stack(STACK + levels * STACK_PER_LEVEL, || {
             let mut options = options(levels);
             options.style_sheet = stylesheet;
-            usvg::Tree::from_str(text, &options)
-        })?
-        .map_err(error)?;
+            // Off the Mac there are no system fonts: a text that asks for one
+            // refuses the document instead of being left out.
+            #[cfg(not(target_os = "macos"))]
+            let wanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            #[cfg(not(target_os = "macos"))]
+            {
+                let wanted = wanted.clone();
+                options.font_resolver.select_font = Box::new(move |_, _| {
+                    wanted.store(true, Ordering::Relaxed);
+                    None
+                });
+            }
+            let tree = usvg::Tree::from_str(text, &options).map_err(error)?;
+            #[cfg(not(target_os = "macos"))]
+            if wanted.load(Ordering::Relaxed) {
+                return Err(MediaError::Image(
+                    "SVG: its text needs the Mac's fonts".into(),
+                ));
+            }
+            Ok::<_, MediaError>(tree)
+        })??;
         Ok(SvgDocument {
             tree: ManuallyDrop::new(tree),
         })

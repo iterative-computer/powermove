@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use pm_media::decode::Backend;
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
-use pm_media::vt::DecodePurpose;
+use pm_media::decode::DecodePurpose;
 
 #[test]
 fn an_invalidated_hardware_session_is_replaced() {

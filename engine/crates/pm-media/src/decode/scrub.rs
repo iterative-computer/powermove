@@ -37,7 +37,7 @@ use super::session::{DEFAULT_WINDOW, Progress};
 use crate::cache::FrameKey;
 use crate::error::{MediaError, Result};
 use crate::frame::DecodedFrame;
-use crate::vt::DecodePurpose;
+use crate::decode::DecodePurpose;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -723,6 +723,7 @@ impl Shared {
     }
 
     fn run(self: Arc<Self>) {
+        #[cfg(target_os = "macos")]
         unsafe {
             libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
         }

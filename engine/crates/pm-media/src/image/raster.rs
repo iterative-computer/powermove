@@ -187,6 +187,7 @@ pub(crate) fn tiff_icc(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 /// Original 16-bit RGB palette entries, without ImageIO's 8-bit rounding.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn tiff_palette(path: &Path) -> Result<Option<Vec<[u16; 3]>>> {
     let Some((bytes, le)) = tiff_field(path, 320, &[3], 2)? else {
         return Ok(None);

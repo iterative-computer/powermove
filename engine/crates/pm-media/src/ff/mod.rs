@@ -607,7 +607,7 @@ pub fn demux_scan(path: &Path, i: usize) -> Result<(Vec<DemuxPacket>, Rational, 
                     size: (*pkt).size as usize,
                     nal_type: nal.and_then(|c| {
                         (data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]))
-                            .then(|| c.first_vcl(crate::vt::annexb_nals(data)))
+                            .then(|| c.first_vcl(crate::bitstream::annexb_nals(data)))
                             .flatten()
                     }),
                 });

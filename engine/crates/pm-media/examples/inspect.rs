@@ -6,7 +6,7 @@
 
 use pm_media::decode::Backend;
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
-use pm_media::vt::DecodePurpose;
+use pm_media::decode::DecodePurpose;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
