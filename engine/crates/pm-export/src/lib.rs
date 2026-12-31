@@ -9,10 +9,11 @@
 //! * `mac` (macOS): VideoToolbox ProRes, H.264, and HEVC with session-property color
 //!   tags, AVAssetWriter MOV/MP4 with section 17 timescales and a `tmcd` track, then
 //!   [`verify`] and an [`atomic`] move into place.
+//! * `movie` (engine integration off macOS): H.264 and HEVC through NVENC, AAC and PCM,
+//!   muxed by FFmpeg, verified by decoding the whole file.
 //! * `webm` (macOS engine integration): VP9 and VP8 (with alpha) through libvpx and Opus through libopus,
 //!   muxed by FFmpeg, verified by demuxing and decoding.
 //! * [`png`]: PNG sequences and stills, 8 or 16-bit, verified losslessly.
-//! * [`software`]: headless FFmpeg software codecs through the same [`Sink`] trait.
 //! * [`export`]: platform delivery for every format ([`OutputSink`]).
 //! * [`mp4box`]: the container reader verification uses.
 //! * `render` (engine integration): the job engine's export and agent-still pipeline: capability
@@ -24,11 +25,15 @@ pub mod atomic;
 pub mod chroma_policy;
 pub mod convert;
 pub mod evidence;
+#[cfg(feature = "engine")]
+pub(crate) mod ff;
 #[cfg(all(feature = "engine", target_os = "macos"))]
 pub mod gpu_convert;
 #[cfg(feature = "engine")]
 pub mod gpu_time;
 pub mod hdr;
+#[cfg(all(feature = "engine", not(target_os = "macos")))]
+pub mod movie;
 pub mod mp4box;
 pub(crate) mod par;
 pub mod pipeline;
@@ -72,6 +77,8 @@ pub enum OutputSink {
     /// the conversion.
     #[cfg(all(feature = "engine", target_os = "macos"))]
     Webm(Box<pipeline::Overlapped<webm::WebmSink>>),
+    #[cfg(all(feature = "engine", not(target_os = "macos")))]
+    Movie(Box<movie::MovieSink>),
     Png(Box<png::PngSink>),
 }
 
@@ -88,10 +95,14 @@ impl OutputSink {
                         mac::VideoToolboxSink::new(spec)?,
                     )))
                 }
-                #[cfg(not(all(feature = "engine", target_os = "macos")))]
+                #[cfg(all(feature = "engine", not(target_os = "macos")))]
+                {
+                    Ok(OutputSink::Movie(Box::new(movie::MovieSink::new(spec)?)))
+                }
+                #[cfg(not(feature = "engine"))]
                 {
                     Err(Error::Encode(
-                        "video export requires macOS with the engine feature".into(),
+                        "video export requires the engine feature".into(),
                     ))
                 }
             }
@@ -104,9 +115,7 @@ impl OutputSink {
                 }
                 #[cfg(not(all(feature = "engine", target_os = "macos")))]
                 {
-                    Err(Error::Encode(
-                        "WebM export requires macOS with the engine feature".into(),
-                    ))
+                    Err(Error::MacOnly("WebM"))
                 }
             }
             Container::PngSequence | Container::PngStill => {
@@ -125,6 +134,8 @@ impl Sink for OutputSink {
             OutputSink::VideoToolbox(s) => s.video(index, input),
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.video(index, input),
+            #[cfg(all(feature = "engine", not(target_os = "macos")))]
+            OutputSink::Movie(s) => s.video(index, input),
             OutputSink::Png(s) => s.video(index, input),
         }
     }
@@ -135,6 +146,8 @@ impl Sink for OutputSink {
             OutputSink::VideoToolbox(s) => s.video(index, &input),
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.video_owned(index, input),
+            #[cfg(all(feature = "engine", not(target_os = "macos")))]
+            OutputSink::Movie(s) => s.video(index, &input),
             OutputSink::Png(s) => s.video(index, &input),
         }
     }
@@ -168,6 +181,8 @@ impl Sink for OutputSink {
             OutputSink::VideoToolbox(s) => s.audio(interleaved),
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.audio(interleaved),
+            #[cfg(all(feature = "engine", not(target_os = "macos")))]
+            OutputSink::Movie(s) => s.audio(interleaved),
             OutputSink::Png(s) => s.audio(interleaved),
         }
     }
@@ -186,14 +201,19 @@ impl Sink for OutputSink {
             OutputSink::VideoToolbox(s) => s.finish(),
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.finish(),
+            #[cfg(all(feature = "engine", not(target_os = "macos")))]
+            OutputSink::Movie(s) => s.finish(),
             OutputSink::Png(s) => s.finish(),
         }
     }
 
-    #[cfg(all(feature = "engine", target_os = "macos"))]
     fn count_checked(&mut self, checked: std::sync::Arc<std::sync::atomic::AtomicU64>) {
-        if let OutputSink::VideoToolbox(s) = self {
-            s.count_checked(checked);
+        match self {
+            #[cfg(all(feature = "engine", target_os = "macos"))]
+            OutputSink::VideoToolbox(s) => s.count_checked(checked),
+            #[cfg(all(feature = "engine", not(target_os = "macos")))]
+            OutputSink::Movie(s) => s.count_checked(checked),
+            _ => drop(checked),
         }
     }
 
@@ -208,6 +228,8 @@ impl Sink for OutputSink {
             OutputSink::VideoToolbox(s) => s.finish_with_cancel(cancel),
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.finish_with_cancel(cancel),
+            #[cfg(all(feature = "engine", not(target_os = "macos")))]
+            OutputSink::Movie(s) => s.finish_with_cancel(cancel),
             OutputSink::Png(s) => s.finish_with_cancel(cancel),
         }
     }
@@ -230,6 +252,9 @@ pub enum Error {
     Cancelled,
     #[error("invalid export settings: {0}")]
     InvalidSpec(String),
+    /// Off the Mac: a format only a Mac makes.
+    #[error("{0} is made on a Mac only")]
+    MacOnly(&'static str),
     #[error("invalid frame: {0}")]
     InvalidFrame(String),
     #[error("{} already exists", .0.display())]
@@ -242,6 +267,11 @@ pub enum Error {
     EncoderBackpressure(String),
     #[error("muxer: {0}")]
     Mux(String),
+    /// Off the Mac: the graphics card cannot make this file.
+    #[error("graphics card: {0}")]
+    Card(CardLacks),
+    #[error("the disk is full")]
+    DiskFull,
     /// The written file failed its check (section 17): what was found,
     /// every problem joined by "; ". It is shown as one sentence naming
     /// the first; the file is removed and nothing is retried.
@@ -252,6 +282,20 @@ pub enum Error {
     /// written again with CPU conversion (`render::with_encoder_retry`).
     #[error("encoder input: {0}")]
     GpuCanary(String),
+}
+
+/// What a graphics card lacks for an export (`movie`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CardLacks {
+    /// There is no card with an encoder, or its driver is too old.
+    #[error("no video encoder answers")]
+    Encoder,
+    #[error("it does not encode HEVC")]
+    Hevc,
+    #[error("it does not encode 10-bit HEVC")]
+    TenBit,
+    #[error("it does not encode frames of this size")]
+    Size,
 }
 
 /// What the person is told when the written file fails its check: one

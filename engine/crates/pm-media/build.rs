@@ -165,7 +165,7 @@ fn main() {
     let ff_inc = ff.join("include");
     bindings(
         "ffmpeg",
-        "#include <libavformat/avformat.h>\n#include <libavcodec/avcodec.h>\n#include <libavutil/avutil.h>\n\
+        "#include <libavformat/avformat.h>\n#include <libavcodec/avcodec.h>\n#include <libavcodec/bsf.h>\n#include <libavutil/avutil.h>\n\
          #include <libavutil/pixdesc.h>\n#include <libavutil/imgutils.h>\n#include <libavutil/buffer.h>\n\
          #include <libavutil/frame.h>\n#include <libavutil/dict.h>\n#include <libavutil/opt.h>\n\
          #include <libavutil/mastering_display_metadata.h>\n#include <libavutil/display.h>\n\

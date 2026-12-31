@@ -608,7 +608,7 @@ fn unsupported_projects_route_and_offline_media_plans_before_writing() {
     );
     match plan_export(&j) {
         Err(JobError::Unsupported(list)) => {
-            assert!(list.iter().any(|u| u.contains("text")), "{list:?}")
+            assert!(list.iter().any(|u| u.text.contains("text")), "{list:?}")
         }
         other => panic!("expected routing, got {:?}", other.err()),
     }

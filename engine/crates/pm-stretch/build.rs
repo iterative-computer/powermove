@@ -1,8 +1,10 @@
 //! Compiles the C shim over the vendored Signalsmith Stretch headers.
 //!
 //! The library's portable FFT is used on every platform (no Accelerate,
-//! IPP, or PFFFT backend), so the same input stretches to the same bytes on
-//! every machine. Fast math stays off: the stretch must be deterministic.
+//! IPP, or PFFFT backend). Fast math stays off: the stretch must be
+//! deterministic. Another system's `sinf` and `cosf` round some of the FFT's
+//! factors the other way, which leaves a stretch there some 50 dB under this
+//! one's sound away from it.
 
 fn main() {
     println!("cargo:rerun-if-changed=src/shim.cpp");

@@ -234,6 +234,8 @@ pub struct Movie {
     pub movie_timescale: u32,
     pub movie_duration: u64,
     pub tracks: Vec<Track>,
+    /// The index comes before the media: a player can start at once.
+    pub index_first: bool,
 }
 
 impl Movie {
@@ -251,6 +253,7 @@ impl Movie {
         let len = file.metadata().map_err(io)?.len();
         let mut buf = vec![];
         let mut at = 0u64;
+        let mut order = vec![];
         while at + 8 <= len {
             file.seek(SeekFrom::Start(at)).map_err(io)?;
             let mut head = [0u8; 16];
@@ -277,6 +280,7 @@ impl Movie {
                 file.read_exact(&mut b).map_err(io)?;
                 buf.extend(b);
             }
+            order.push([head[4], head[5], head[6], head[7]]);
             at += size;
         }
         let read_at = |offset: u64| -> Option<u32> {
@@ -286,7 +290,9 @@ impl Movie {
             f.read_exact(&mut b).ok()?;
             Some(u32::from_be_bytes(b))
         };
-        Movie::parse_with(&buf, &read_at)
+        let mut movie = Movie::parse_with(&buf, &read_at)?;
+        movie.index_first = index_first(order.iter());
+        Ok(movie)
     }
 
     /// Parses a whole file held in memory.
@@ -314,8 +320,13 @@ impl Movie {
             movie_timescale,
             movie_duration,
             tracks,
+            index_first: index_first(top.iter().map(|b| &b.kind)),
         })
     }
+}
+
+fn index_first<'a>(mut boxes: impl Iterator<Item = &'a [u8; 4]>) -> bool {
+    boxes.find(|b| [b"moov", b"mdat"].contains(b)) == Some(b"moov")
 }
 
 /// Gives a QuickTime movie's sound track a channel layout (`chan`, Mono or
@@ -655,14 +666,14 @@ fn parse_audio(d: &[u8], e: BoxRef) -> Option<Audio> {
         Some(Audio {
             channels: be16(d, s + 16)? as u32,
             sample_rate: be32(d, s + 24)? as f64 / 65536.0,
-            // FFmpeg's QuickTime `in24` entry retains the generic 16-bit
-            // SoundDescriptionV0 field; the tag identifies 24-bit samples.
-            bits_per_channel: if e.kind == *b"in24" {
-                24
-            } else {
-                be16(d, s + 18)? as u32
+            // FFmpeg's QuickTime `in24` and `fl32` entries retain the generic
+            // 16-bit field; the tag identifies the samples.
+            bits_per_channel: match &e.kind {
+                b"in24" => 24,
+                b"fl32" => 32,
+                _ => be16(d, s + 18)? as u32,
             },
-            float: false,
+            float: e.kind == *b"fl32",
         })
     }
 }

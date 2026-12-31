@@ -13,7 +13,7 @@ next to the sources and their notices must ship with the app.
 Only the headers the stretch includes are vendored:
 `signalsmith-stretch/signalsmith-stretch.h` (its upstream root header) and
 `signalsmith-linear/{fft.h,stft.h}`. No platform FFT backend is enabled, so output
-is bit-identical across machines.
+is bit-identical across Macs (`build.rs` says how close other systems come).
 
 Local changes add optional cooperative setup checkpoints and a setup flag used
 by the guarded audio binding. The flag skips the initial ACG window/reset
