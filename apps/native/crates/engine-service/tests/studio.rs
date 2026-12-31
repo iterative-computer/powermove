@@ -2717,6 +2717,90 @@ fn extrusion_test_fonts() -> Box<dyn pm_render::text::TextFonts> {
     };
     Box::new(pm_eval::text_measure::CompatMeasure::new(Face(face)))
 }
+
+#[test]
+fn flat_3d_text_shares_model_depth_in_preview_and_final() {
+    use studio::SceneSource;
+    // The sphere spans z = -1..1 in scene space. +/- 20 composition pixels
+    // put the title completely behind or in front of it, irrespective of stack order.
+    // Move the camera past the title, then look back from the other side.
+    for (z, camera_z, visible) in [
+        (20., 5., false),
+        (-20., 5., true),
+        (-20., 1.5, false),
+        (20., -5., true),
+    ] {
+        let mut project =
+            pm_scene3d::from_model(&document(false, 100.).to_value().unwrap()).unwrap();
+        let layers = project["comps"]["test"]["layers"].as_array_mut().unwrap();
+        layers.iter_mut().find(|l| l["id"] == "camera").unwrap()["p"]["position.z"]["v"] =
+            json!(camera_z);
+        let title = json!({"id":"title","type":"text","on":true,"threeD":true,"from":0,"dur":1,
+            "p":{"position.x":{"v":28,"kf":[]},"position.y":{"v":30,"kf":[]},
+                 "position.z":{"v":z,"kf":[]},"opacity":{"v":100,"kf":[]}},
+            "d":{"text":"H","font":"Geist","size":12,"color":"#FF0000"}});
+        layers.insert(if visible { layers.len() } else { 0 }, title);
+        let doc = pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&project))
+            .snapshot()
+            .document;
+        let source = studio::DocumentSource::new(doc.clone(), Default::default())
+            .with_text_fonts(extrusion_test_fonts());
+        let req = studio::SceneRequest {
+            composition: "test".into(),
+            revision: doc.revision(),
+            ticks: 0,
+            width: 64,
+            height: 64,
+            still: None,
+        };
+        let scene = source.scene(&req).unwrap();
+        let ink = scene.instances.iter().find(|i| i.layer == "title").unwrap();
+        assert!(ink.mesh.positions.iter().all(|p| p.z == 0.));
+        let mut renderer = Renderer::headless().unwrap();
+        renderer.set_text_fonts(Some(extrusion_test_fonts()));
+        use pm_render::scene3d::provider::{Settings, Tier};
+        let source = Arc::new(pm_studio3d_engine::compositor::Adapter(Arc::new(source)));
+        for (tier, export) in [
+            (Tier::Fast, false),
+            (Tier::QualityLive, false),
+            (Tier::QualityLive, true),
+        ] {
+            renderer.set_studio_source(
+                Some(source.clone()),
+                Settings {
+                    revision: doc.revision(),
+                    preview: tier,
+                    ..Default::default()
+                },
+            );
+            let mut r = request();
+            if !export {
+                r.export = false;
+                r.output_kind = OutputKind::Preview;
+            }
+            let frame = renderer
+                .render(
+                    &doc,
+                    "test",
+                    Ticks::ZERO,
+                    &r,
+                    &pm_render::MapResolver::default(),
+                )
+                .unwrap();
+            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+            let pixels = renderer.read_rgba(&frame).unwrap();
+            let red = pixels
+                .chunks_exact(4)
+                .filter(|p| p[0] > 0.2 && p[0] > p[1] * 2. && p[0] > p[2] * 2.)
+                .count();
+            assert!(
+                if visible { red > 8 } else { red == 0 },
+                "z={z}, camera={camera_z}, red={red}, tier={tier:?}, export={export}"
+            );
+        }
+    }
+}
+
 #[test]
 fn text_extrusion_reaches_native_geometry_four_surfaces_and_the_compositor() {
     use studio::SceneSource;

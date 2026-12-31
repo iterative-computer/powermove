@@ -1234,7 +1234,7 @@ impl Backend {
                     .collect();
                 json!({"id":e.id,"name":name.unwrap_or_else(|| e.id.clone()),"type":kind,"source":source,
                     // A D11 Stop turns it off for this run, not in the saved choice.
-                    "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":friendly,
+                    "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":friendly,"contributes":includes,
                     "isFork":is_fork,"replaces":replaces,
                     // From the Store: its row shows the Store's picture of it.
                     "store":slot_manifest.is_some(),
@@ -1266,7 +1266,11 @@ impl Backend {
             e["history"] = history["versions"].clone();
             e["waiting"] = history["waiting"].clone();
         }
+        let mut effects = installed_effects(&state, &self.identity.project);
         for e in &mut extensions {
+            if let Some(items) = effects.remove(e["id"].as_str().unwrap_or_default()) {
+                e["effects"] = Value::Array(items);
+            }
             let name = format!("extension.{}", e["id"].as_str().unwrap_or(""));
             let lease = self.fields(&json!([name]))?;
             e["binding"] = lease[&name].clone();
@@ -3851,6 +3855,44 @@ fn prose_rows(message: &Value) -> Vec<&Value> {
         Some(steps) if message["role"] == "trace" => steps.iter().collect(),
         _ => vec![message],
     }
+}
+
+/// Publish only display metadata, never effect parameters or shader source.
+/// Each pack keeps one Settings switch even if it contributes several effects.
+fn installed_effects(state: &state::StateSnapshot, project: &str) -> BTreeMap<String, Vec<Value>> {
+    let recent: Vec<_> = state.settings.get(&crate::data::panel_storage("fxbrowser"))
+        .and_then(|v| v.get("pm.fx.recent"))
+        .and_then(pm_model::Value::as_array)
+        .into_iter().flatten().filter_map(pm_model::Value::as_str).take(8).collect();
+    let mut groups = BTreeMap::new();
+    let mut by_owner: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for registry in ["effects", "transitions"] {
+        for entry in state.registries.get(registry).into_iter().flatten()
+            .filter(|entry| entry.visible_to(project))
+        {
+            let group = if registry == "transitions" {
+                "Transitions"
+            } else {
+                entry.definition.get("group").and_then(pm_model::Value::as_str).unwrap_or("").trim()
+            };
+            let index = groups.len();
+            let order = *groups.entry(group).or_insert(index);
+            let text = |key: &str| entry.definition.get(key).and_then(pm_model::Value::as_str);
+            let Some(owner) = text("owner") else { continue };
+            if !state.extensions.contains_key(owner) { continue; }
+            let id = if registry == "transitions" {
+                format!("transition:{}", entry.id)
+            } else {
+                entry.id.clone()
+            };
+            let rank = recent.iter().position(|&item| item == id);
+            by_owner.entry(owner.to_owned()).or_default().push(json!({
+                "id": id, "label": text("label").unwrap_or(&entry.id),
+                "group": group, "order": order, "recent": rank,
+            }));
+        }
+    }
+    by_owner
 }
 
 /// The Mods records (S105) of the extensions the kernel knows: built-ins and

@@ -882,6 +882,7 @@ pub(crate) fn local_quad<'d>(
         || b.forced_on.is_some()
         || b.video_center.is_some()
         || !simple_layer(layer)
+        || (b.has_studio() && scope.studio_surface(layer))
         || node::truthy(node::member(
             layer.get("d").and_then(|d| d.get("extrusion")),
             "enabled",
@@ -1061,15 +1062,7 @@ pub(crate) fn draw<'d>(
         return plan(scope, b);
     };
     let group = ty == "group";
-    if b.has_studio()
-        && (group
-            || node::truthy(
-                layer
-                    .get("d")
-                    .and_then(|d| d.get("extrusion"))
-                    .and_then(|e| e.get("enabled")),
-            ))
-    {
+    if b.has_studio() && (group || scope.studio_surface(layer)) {
         return plan(scope, b);
     }
     if !matches!(

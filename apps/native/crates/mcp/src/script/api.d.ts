@@ -950,6 +950,7 @@ declare namespace pm {
     function surfaces(): Promise<Surface[]>;
     /** One surface's live state: a panel's text and controls (ids from surfaces()), "workspace" (the dock layout, as place("workspace") takes it, with `fit`: shown panels' sizes and the `problems` to fix, here and on `otherPages`), "keymap" (preset, the person's own keys, every command's keys), "commands" (menus, palette and keys), "settings" (the app's settings as data), "toolbar" | "statusBar" | "menus" (where extensions reach and how), "themes" (the selected window's active theme, registered themes, each scope's effective control values with the recipe that set them, and diagnostics), "extensions" (installed and forkable built-ins). */
     function read(id: "commands" | "menus"): Promise<{ commands: AppCommand[]; extend: string }>;
+    function read(id: ScreenId): Promise<InterfaceScreen & { surface: ScreenId; extend: string }>;
     function read(id: SurfaceId): Promise<JsonObject>;
     /** Give a command keys, kept with the person's other keys: pm.ui.act("keymap", "bind", { keys: "shift+b", command: "timeline.tool:split" }). */
     function act(id: "keymap", command: "bind", args: KeyBind): Promise<KeyBinding>;
@@ -1069,6 +1070,12 @@ declare namespace pm {
     /** What Settings > Mods & Extensions calls the interface you made, where the person switches it on and off: `pm.chrome.name.set("After Effects")`. Name every interface you make. */
     namespace name {
       function set(name: string): Promise<{ name: string }>;
+    }
+    /** Named changes to stock Powermove, managed separately from whole interfaces in Settings. */
+    namespace tweaks {
+      function list(): Promise<{ id: string; name: string; subtitle: string; enabled: boolean }[]>;
+      /** Create or update by component id. Activating it turns off other tweaks on that rail. */
+      function mount(name: string, target: "chrome.leftRail" | "chrome.rightRail" | "chrome.topBar" | "chrome.bottomBar", spec: UiComponentSpec): ReturnType<typeof list>;
     }
     /** The interfaces this person has, as Settings > Mods & Extensions lists them. To put a saved one back on, this is the one call: `pm.chrome.interfaces.use("After Effects")`. Never rebuild it from files. */
     namespace interfaces {
@@ -2188,6 +2195,11 @@ interface CommandResult { ok: boolean; data: { [key: string]: Json } }
 type JsonObject = { [key: string]: Json };
 /** A node of the read-only window map. `change` names the actual supported API routes. */
 type InterfaceNode = JsonObject & { id: string; kind: string; change: JsonObject };
+type ScreenId = "home" | "recents" | "trash" | "store";
+type InterfaceScreen = InterfaceNode & {
+  id: ScreenId; kind: "screen"; source: string; active: boolean | null;
+  change: { fork: ScreenId; mount: string; mounts: string[]; modes: UiMountMode[]; setting: "pm.controls.mount" };
+};
 type InterfacePanel = InterfaceNode & {
   title: string; source: string; forkable: boolean; bounds: JsonObject | null;
 };
@@ -2209,6 +2221,7 @@ type InterfaceTree = InterfaceNode & {
   truncated: boolean;
   listLimit: number;
   regions: {
+    screens: InterfaceScreen[];
     toolbar: InterfaceNode & { source: string; items: InterfaceToolbarItem[] };
     statusBar: InterfaceNode & { source: string; visible: boolean; items: JsonObject[] };
     docks: InterfaceDock[];
@@ -2220,7 +2233,7 @@ type InterfaceTree = InterfaceNode & {
 };
 /** A surface id from pm.ui.surfaces(): a panel id ("timeline", "viewer", "color", an extension's panel…) or "workspace", "keymap", "commands", "menus", "toolbar", "statusBar", "themes", "settings", "extensions". */
 type SurfaceId = string;
-type SurfaceKind = "panel" | "workspace" | "keymap" | "commands" | "menus" | "toolbar" | "statusBar" | "themes" | "settings" | "extensions";
+type SurfaceKind = "screen" | "panel" | "workspace" | "keymap" | "commands" | "menus" | "toolbar" | "statusBar" | "themes" | "settings" | "extensions";
 interface Surface {
   id: SurfaceId;
   kind: SurfaceKind;

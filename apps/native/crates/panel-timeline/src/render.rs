@@ -613,6 +613,7 @@ pub struct Scene {
     selection: Option<std::sync::Arc<SceneSelection>>,
     transition_selection: Option<Option<(String, String)>>,
     pub selected_gap: Option<SelectedGap>,
+    pub selected_timing: Option<(String, String)>,
     /// The timeline holds the keyboard: selected rows take the accent tint
     /// then, the neutral selection fill otherwise (the Mac convention, PM-367).
     pub focused: bool,
@@ -1507,6 +1508,7 @@ impl Scene {
             selection: None,
             transition_selection: None,
             selected_gap: None,
+            selected_timing: None,
             focused: true,
         })
     }
@@ -2402,19 +2404,33 @@ impl Scene {
                         VectorRow::Animator { layer, animator, from, active, locked } => {
                             if let Some(band) = self.stagger.get(layer).and_then(|bands|
                                 bands.iter().find(|b| b.animator == *animator)) {
-                                let tint = if *active { t.colors.accent } else { t.colors.secondary };
+                                let selected = !*locked && self.selected_timing.as_ref()
+                                    .is_some_and(|(l, a)| l == layer && a == animator);
+                                let tint = if *active || selected { t.colors.accent } else { t.colors.secondary };
                                 let start = v.x(*from + band.start);
                                 let width = (v.x(*from + band.end) - start).max(3.);
                                 let top = y + (h - 18.) / 2.;
                                 let mut body = Op::new(format!("timing:{}", row.id), "rounded-rect",
                                     Rect::new(start, top, width, 18.), tint);
-                                body.opacity = 0.16;
-                                body.radius = 4.;
+                                body.opacity = if selected { 0.28 } else { 0.16 };
+                                body.radius = 4_f64.min(width / 2.);
                                 // Dragged as the clip's own timing marks are.
                                 body.detail = json!({"band":band,"hitTop":top,"hitBottom":top + 18.,
                                     "locked":locked});
+                                if selected {
+                                    let mut ring = Op::new(format!("timing-ring:{}", row.id), "ring", body.bounds, tint);
+                                    ring.radius = body.radius;
+                                    ring.stroke = f64::from(t.metrics.border);
+                                    ops.push(ring);
+                                    if width >= 18. {
+                                        for (side, x) in [("in", start + 3.), ("out", start + width - 4.5)] {
+                                            ops.push(Op::new(format!("timing-grip:{}:{side}", row.id), "rect",
+                                                Rect::new(x, top + 4., 1.5, 10.), tint));
+                                        }
+                                    }
+                                }
                                 ops.push(body);
-                                let inset = 4_f64.min(width / 4.);
+                                let inset = if selected && width >= 18. { 7. } else { 4_f64.min(width / 4.) };
                                 let trail = (v.x(*from + band.cascade) - v.x(*from)).clamp(0., width - 2. * inset);
                                 for n in 0..5 {
                                     let x = start + inset + trail * n as f64 / 4.;
@@ -3853,6 +3869,33 @@ impl Frame {
             let reach = (b.width * (1. - (y - b.y) / b.height)).max(TRANSITION_GRAB);
             let tip = o.detail["selected"] == true && (inward - b.width).abs() <= TRANSITION_GRAB;
             tip || inward > TRIM_INSIDE && inward <= reach
+        })
+    }
+
+    /// The same hit zones drive both the cursor and the gesture. Leave a
+    /// draggable middle even when the timing strip is only a few pixels wide.
+    pub fn hit_stagger(&self, x: f64, y: f64) -> Option<(&Op, Option<Edge>)> {
+        if y < self.rows_top || y >= self.viewport.height
+            || x < self.viewport.layer_column || x > self.viewport.width
+        {
+            return None;
+        }
+        self.ops.iter().rev().find_map(|op| {
+            if !(op.shape == "stagger" || op.id.starts_with("timing:"))
+                || y < op.detail["hitTop"].as_f64()?
+                || y > op.detail["hitBottom"].as_f64()?
+                || op.clip.is_some_and(|clip| !clip.contains(x, y))
+            {
+                return None;
+            }
+            let left = x - op.bounds.x;
+            let right = op.bounds.width - left;
+            if left.min(right) < -TRIM_REACH {
+                return None;
+            }
+            let edge = (left.min(right) <= TRIM_INSIDE.min(op.bounds.width / 3.))
+                .then_some(if left < right { Edge::In } else { Edge::Out });
+            Some((op, edge))
         })
     }
 

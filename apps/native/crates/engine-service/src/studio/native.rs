@@ -1275,11 +1275,7 @@ impl SceneSource for DocumentSource {
         let list = |key: &str| resolved.scene[key].as_array().into_iter().flatten();
         let on = |o: &&serde_json::Value| val(&o["p"]["visible"]) != false;
         let mut layers: Vec<_> = list("objects").filter(on).filter_map(|o| o["id"].as_str().map(str::to_owned)).collect();
-        let extruded: Vec<_> = list("extrusions")
-            .filter(|l| l["threeD"] == true && l["extrusion"]["enabled"] == true)
-            .filter_map(|l| l["id"].as_str())
-            .collect();
-        layers.extend(self.shown_extrusions(request, &extruded).unwrap_or_default().into_iter().map(str::to_owned));
+        layers.extend(self.shown_surfaces(request).unwrap_or_default());
         layers
     }
     fn layer_failures(
@@ -1331,20 +1327,13 @@ impl SceneSource for DocumentSource {
                     },
             })
             .collect();
-        let extruded: Vec<_> = resolved.scene["extrusions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|layer| {
-                layer["threeD"] == true
-                    && layer["extrusion"]["enabled"] == true
-                    && !failures.iter().any(|f| layer["id"] == f.layer)
-            })
-            .map(|layer| layer["id"].as_str().ok_or("Extrusion has no ID"))
-            .collect::<Result<_, _>>()?;
-        layers.extend(self.shown_extrusions(request, &extruded)?.into_iter().map(|id| {
-            pm_studio3d_engine::extract::AuxiliaryLayer { id: id.into(), include_void: false }
-        }));
+        // A layer with no letters at this tick still gets its transparent output.
+        layers.extend(
+            self.shown_surfaces(request)?
+                .into_iter()
+                .filter(|id| !failures.iter().any(|f| f.layer == *id))
+                .map(|id| pm_studio3d_engine::extract::AuxiliaryLayer { id, include_void: false }),
+        );
         if !layers.iter().any(|l| l.include_void) {
             let owner = self
                 .backdrop_owner

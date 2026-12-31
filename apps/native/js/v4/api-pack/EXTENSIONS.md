@@ -1,5 +1,8 @@
 # Extending Powermove
 
+Make new panels adaptive by default. Use native controls and live theme tokens for colors, spacing and typography. Preserve artwork and user-selected colors. When changing the interface, inspect the workspace and installed extensions first. Keep open user panels accessible and reuse their existing IDs. If a whole-window interface replaces the docks, provide access to those panels within the new interface.
+
+
 You can add a panel or replace a built-in panel by writing and publishing an
 extension. Powermove loads the extension while it runs.
 
@@ -602,3 +605,9 @@ when those eight numeric parameters are percentage corner offsets. The composito
 checks their evaluated values each frame. Concave, crossing, singular or mirrored
 manual quadrilaterals report an effect definition error. Viewer frames bypass
 that instance; deliveries refuse invalid pins.
+
+## Application screens
+
+Read `(await pm.ui.tree()).regions.screens` for the active source and edit routes. Use `pm.controls.mount` with `screen.home`, `screen.recents`, `screen.trash` or `screen.store` to replace, prepend or append a component. Append `.sidebar` or `.content` to target one region. These mounts are saved with the interface.
+
+For a complete redesign fork `home`, `recents`, `trash` or `store` and edit `ScreenView` in `mount.tsx`. The fork README describes live state and actions. Keep the optional native regions for navigation, lists or forms that should stay as they are. A section-specific fork takes priority over Home. Published forks follow the extension lifecycle. Settings and sign-in stay native.

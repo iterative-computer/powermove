@@ -497,6 +497,7 @@ pub(crate) const SLOW_LOAD: std::time::Duration = std::time::Duration::from_secs
 
 pub struct StoreWindow {
     waiting: Option<Waiting>,
+    native_content: std::rc::Rc<std::cell::Cell<bool>>,
     pub(crate) slot_owner: Option<WeakEntity<crate::session::Controller>>,
     motion: Motion<u64>,
     transitions: StoreMotion,
@@ -671,6 +672,7 @@ impl StoreWindow {
             owner_forks: None,
             fork_changes: None,
             owner: None,
+            native_content: std::rc::Rc::new(std::cell::Cell::new(true)),
             slot_owner: None,
             message_history: None,
             setup_after: None,
@@ -1951,6 +1953,9 @@ impl StoreWindow {
             .collect()
     }
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.native_content.get() && event.keystroke.key != "escape" {
+            return;
+        }
         if matches!(event.keystroke.key.as_str(), "f" | "k") && event.keystroke.modifiers.platform {
             if let Some(field) = &self.search {
                 field.read(cx).focus();
@@ -5575,6 +5580,128 @@ impl StoreWindow {
     }
 }
 
+impl StoreWindow {
+    pub(crate) fn screen_page(&self) -> &'static str {
+        if self.publishing.is_some() {
+            return "publish";
+        }
+        if self.detail.is_some() {
+            return "detail";
+        }
+        match self.page {
+            Page::Extensions => "extensions",
+            Page::Installed => "installed",
+            Page::Updates => "updates",
+            Page::MadeByYou => "madeByYou",
+        }
+    }
+
+    pub(crate) fn screen_state(&self) -> Value {
+        let mut items = Vec::new();
+        let mut total = 0;
+        let mut add = |id: &str, name: &str, detail: &str, openable: bool| {
+            total += 1;
+            if items.len() < 200 {
+                items.push(json!({"id":id,"name":name,"detail":detail,"openable":openable}));
+            }
+        };
+        match self.page {
+            Page::Extensions => {
+                for listing in self.display_listings() {
+                    add(&listing.repo_id, &listing.name, &listing.tagline, true);
+                }
+            }
+            Page::MadeByYou => {
+                for item in &self.yours {
+                    add(&item.id, &item.name, &item.version, item.coordinate.is_some());
+                }
+            }
+            Page::Installed | Page::Updates => {
+                let known: std::collections::HashSet<_> = self.known_listings()
+                    .into_iter().map(|l| l.repo_id).collect();
+                for item in self.screen_installed() {
+                    add(&item.id, &item.name, &item.version,
+                        item.repo.as_ref().is_some_and(|repo| known.contains(repo)));
+                }
+            }
+        }
+        fn status<T>(load: &Load<T>) -> (bool, Option<&str>) {
+            match load {
+                Load::Loading => (true, None),
+                Load::Failed(error) => (false, Some(error)),
+                Load::Ready(_) => (false, None),
+            }
+        }
+        let (loading, error) = if let Some((_, state)) = &self.detail {
+            status(state)
+        } else if self.page == Page::Extensions {
+            match self.catalog.state {
+                CatalogState::Idle | CatalogState::Loading => (true, None),
+                CatalogState::Failed(_) => (false, Some(GENERIC)),
+                CatalogState::Ready => (false, None),
+            }
+        } else {
+            status(&self.library)
+        };
+        json!({"page":self.screen_page(), "query":self.query, "items":items, "total":total,
+            "busy":self.busy.is_some() || loading || (self.page == Page::Updates && self.checking_updates),
+            "error":error, "detail":self.detail.as_ref().map(|(l,_)| &l.repo_id)})
+    }
+
+    fn screen_installed(&self) -> impl Iterator<Item = &Installed> {
+        let installed = match &self.library {
+            Load::Ready(rows) => rows.as_slice(),
+            _ => &[],
+        };
+        installed.iter().filter(|item| self.page != Page::Updates
+            || item.attention_key().is_some_and(|key| !self.dismissed_updates.contains(&key)))
+    }
+
+    pub(crate) fn screen_action(
+        &mut self,
+        kind: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.publishing.is_some() {
+            if kind == "back" {
+                self.close_publish(cx);
+            }
+            return Ok(());
+        }
+        match kind {
+            "extensions" => self.set_page(Page::Extensions, cx),
+            "installed" => self.set_page(Page::Installed, cx),
+            "updates" => self.set_page(Page::Updates, cx),
+            "madeByYou" => self.set_page(Page::MadeByYou, cx),
+            "search" => self.set_query(value, cx),
+            "more" => self.more(cx),
+            "back" => self.back(cx),
+            "open" if self.page == Page::MadeByYou => {
+                if let Some(coordinate) = self.yours.iter().find(|row| row.id == value)
+                    .and_then(|row| row.coordinate.clone())
+                {
+                    self.open_owner(&coordinate, cx);
+                }
+            }
+            "open" => {
+                let listing = if self.page == Page::Extensions {
+                    self.display_listings().into_iter().find(|l| l.repo_id == value)
+                } else {
+                    let repo = self.screen_installed().find(|row| row.id == value)
+                        .and_then(|row| row.repo.as_ref());
+                    self.known_listings().into_iter().find(|l| Some(&l.repo_id) == repo)
+                };
+                if let Some(listing) = listing {
+                    self.open_detail(listing, cx);
+                }
+            }
+            _ => return Err("Unknown Store action".into()),
+        }
+        Ok(())
+    }
+}
+
 impl Render for StoreWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.motion.frame(window);
@@ -5767,8 +5894,11 @@ impl Render for StoreWindow {
             .text_color(rgb(t.colors.text))
             .text_role(&t, Text::Body)
             .font_family(pm_design::TEXT_FONT)
-            .child(self.sidebar(cx))
-            .child(sheet)
+            .children(crate::builtins::screens::render(
+                self.slot_owner.as_ref(), "store", || self.screen_state(),
+                Some(self.sidebar(cx).into_any_element()), sheet.into_any_element(),
+                self.native_content.clone(), window, cx,
+            ))
             .children(agent)
             .child(self.kit().settle())
             .track_focus(&self.focus)

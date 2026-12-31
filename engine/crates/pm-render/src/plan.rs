@@ -1539,10 +1539,11 @@ fn draw_layer<'d>(
         ))]));
     }
     let mblur = scope.evaluated(layer, node::member(Some(layer), "mblur"), time, "l.mblur")?;
+    let studio_surface = b.has_studio() && scope.studio_surface(layer);
     let blur = if mblur.truthy() {
         b.blur.map(|blur| {
-            if b.options3d.studio.is_some() {
-                studio_layer_motion_blur(scope.comp.node(), layer, blur)
+            if studio_surface {
+                studio_layer_motion_blur(scope.comp.node(), blur)
             } else {
                 blur
             }
@@ -1551,8 +1552,8 @@ fn draw_layer<'d>(
         None
     };
     let matted = js::flag(layer, "matteSource");
-    let dof = if b.options3d.studio.is_some() && is_studio_3d_layer(layer) {
-        // Native Studio 3D objects and extruded geometry trace physical
+    let dof = if studio_surface {
+        // Studio surfaces trace physical
         // thin-lens depth of field directly in Studio; applying the flat 2.5D
         // card plane DoF pass on top double-blurs them with a bogus plane and
         // forces N offscreen blur passes + breaks multi-layer coalescing.
@@ -1846,6 +1847,7 @@ fn draw_layer<'d>(
     // control (`fx.<fxId>.<paramKey>`), partition glyphs into weight buckets so
     // each unit renders with its modulated effect parameters.
     if ty == "text"
+        && !studio_surface
         && !source_owner
         && let Some(ref layer_effects) = effects
         && pm_eval::text_anim::has_effect_channels(layer)
@@ -2433,34 +2435,13 @@ pub(crate) fn push_sample_3d<'d>(
     Ok(true)
 }
 
-pub(crate) fn is_studio_3d_layer(layer: &pm_model::Node) -> bool {
-    let is_object =
-        pm_eval::parenting::Role3d::of(layer) == Some(pm_eval::parenting::Role3d::Object);
-    let ty = js::layer_type(layer);
-    let is_extruded = matches!(ty.as_str(), "text" | "shape")
-        && node::truthy(node::member(Some(layer), "threeD"))
-        && node::truthy(node::member(
-            node::member(node::member(Some(layer), "d"), "extrusion"),
-            "enabled",
-        ));
-    is_object || is_extruded
-}
-
-pub(crate) fn uses_studio_3d(b: &Build<'_>, layer: &pm_model::Node) -> bool {
-    b.options3d.studio.is_some() && is_studio_3d_layer(layer)
-}
-
 /// Cap motion-blur shutter samples for Studio 3D layers to the composition's
 /// `studioQuality.motionBlurSamples` (default 2, matching the production preset)
 /// so 3D exports do not multiply full path-traced frames by 16–20x.
 fn studio_layer_motion_blur(
     comp: &pm_model::Node,
-    layer: &pm_model::Node,
     blur: crate::motion::Blur,
 ) -> crate::motion::Blur {
-    if !is_studio_3d_layer(layer) {
-        return blur;
-    }
     let quality = node::member(Some(comp), "studioQuality");
     let cap = node::member(quality, "motionBlurSamples")
         .map(|v| node::to_number(Some(v)))
@@ -2786,11 +2767,7 @@ fn native_content_quad<'d>(
     let camera_preview = b.camera_preview() && scope.view_camera.is_some();
     let comp_id = scope.comp.id().to_string_lossy();
     if let Some(settings) = b.options3d.studio {
-        let extrusion = node::member(node::member(Some(layer), "d"), "extrusion");
-        if matches!(ty.as_str(), "text" | "shape")
-            && node::truthy(node::member(Some(layer), "threeD"))
-            && node::truthy(node::member(extrusion, "enabled"))
-        {
+        if matches!(ty.as_str(), "text" | "shape") && scope.studio_surface(layer) {
             return Ok(Some(Quad::Screen {
                 source: Source::Object3d(Box::new(Object3dPlan {
                     layer: js::layer_id(layer),
