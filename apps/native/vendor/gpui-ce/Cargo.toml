@@ -1,4 +1,4 @@
-# Powermove modified: macOS S2 integration; see vendor/gpui-ce/POWERMOVE.md.
+# Powermove modified: macOS S2 and Linux integration; see vendor/gpui-ce/POWERMOVE.md.
 [workspace]
 members = [
   "./crates/gpui/",
@@ -6,6 +6,8 @@ members = [
   "./crates/gpui_ce_parley/",
   "./crates/gpui_macos/",
   "./crates/gpui_apple/",
+  "./crates/gpui_linux/",
+  "./crates/gpui_wgpu/",
   "./crates/gpui_macros/",
   "./crates/gpui_shared_string/",
   "./crates/gpui_collections/",
@@ -168,7 +170,7 @@ ashpd = { version = "0.13", default-features = false, features = [
 ] }
 libc = "0.2"
 smol = "2.0"
-wgpu = "29.0.3"
+wgpu = "30"
 wgsl-rs = { git = "https://github.com/schell/wgsl-rs", rev = "b2de16a1b81e67d76bc265c296184f882864badb", default-features = false, features = [
   "validation",
 ] }
@@ -233,6 +235,8 @@ gpui = { path = "./crates/gpui/", version = "0.2.2", package = "gpui-ce", defaul
 gpui_render = { path = "./crates/gpui_render/", version = "0.1.0", package = "gpui_ce_render" }
 gpui_macos = { path = "./crates/gpui_macos/", version = "0.1.0", package = "gpui_ce_macos" }
 gpui_apple = { path = "./crates/gpui_apple/", version = "0.1.0", package = "gpui_ce_apple" }
+gpui_linux = { path = "./crates/gpui_linux/", version = "0.1.0", package = "gpui_ce_linux", default-features = false }
+gpui_wgpu = { path = "./crates/gpui_wgpu/", version = "0.1.0", package = "gpui_ce_wgpu" }
 gpui_parley = { path = "./crates/gpui_ce_parley/", version = "0.1.0", package = "gpui_ce_parley", default-features = false }
 
 
@@ -322,3 +326,13 @@ single_range_in_vec_init = "allow"
 too_many_arguments = "allow"
 large_enum_variant = "allow"
 nonminimal_bool = "allow"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+# The app's own copies, so that this workspace's tests run what the app runs.
+[patch.crates-io]
+wgpu = { path = "../../../../engine/third_party/wgpu" }
+naga = { path = "../../../../engine/third_party/naga" }
+taffy = { path = "../taffy" }
