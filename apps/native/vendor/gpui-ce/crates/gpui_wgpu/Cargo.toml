@@ -1,0 +1,50 @@
+# Powermove modified: Linux only, on the app's wgpu; see vendor/gpui-ce/POWERMOVE.md.
+[package]
+name = "gpui_ce_wgpu"
+version = "0.1.0"
+description.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/gpui_wgpu.rs"
+
+[features]
+default = []
+# WgpuRenderer::render_to_image outside tests.
+frame-capture = ["gpui/frame-capture"]
+headless-support = ["gpui/headless-support"]
+test-support = ["headless-support", "gpui/test-support"]
+
+[dependencies]
+gpui = { path = "../gpui", version = "0.2.2", package = "gpui-ce", default-features = false }
+gpui_render.workspace = true
+anyhow.workspace = true
+collections.workspace = true
+etagere.workspace = true
+image.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+profiling.workspace = true
+raw-window-handle.workspace = true
+smallvec.workspace = true
+gpui_util.workspace = true
+wgpu.workspace = true
+wgsl-rs.workspace = true
+
+[dev-dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+naga = { version = "30", features = ["wgsl-in"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-backend = { version = "0.3.15", features = [
+  "client_system",
+  "dlopen",
+  "rwh_06",
+] }
+wayland-client = "0.31.11"
+wayland-protocols = { version = "0.32.9", features = ["client"] }

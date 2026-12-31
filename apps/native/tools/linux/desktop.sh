@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# A desktop without a screen, for looking at a window: a Wayland compositor
+# (sway) on the NVIDIA card. Runs inside the image, so through run.sh:
+#
+#   run.sh desktop.sh <script>
+#
+# The script runs in the desktop, with these at hand:
+#   shot <file.png>          a picture of the whole screen
+#   move <x> <y>             the pointer, in the screen's pixels
+#   click [left|right|middle]
+#   wheel <notches>          down, or up when negative
+#   type <text>, key <name>  wtype: `key Return`, `key -M ctrl z -m ctrl`
+#   resize <w> <h>           the focused window, which floats
+#   wait_window [seconds]    until a window is there
+#
+# PM_SCREEN is the screen's size (1600x1000), PM_SCALE its scale (1).
+set -euo pipefail
+
+if [[ -z "${SWAYSOCK:-}" ]]; then
+  XDG_RUNTIME_DIR="$(mktemp -d)"
+  export XDG_RUNTIME_DIR
+  chmod 700 "$XDG_RUNTIME_DIR"
+  cat > "$XDG_RUNTIME_DIR/sway" <<CONF
+xwayland disable
+output HEADLESS-1 resolution ${PM_SCREEN:-1600x1000} scale ${PM_SCALE:-1} bg #c2683a solid_color
+default_border none
+for_window [app_id=".*"] floating enable, move position 40 40
+exec "$0" "$1"; swaymsg exit
+CONF
+  export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER="${WLR_RENDERER:-gles2}"
+  WLR_RENDER_DRM_DEVICE="$(printf '%s\n' /dev/dri/renderD* | head -1)"
+  export WLR_RENDER_DRM_DEVICE
+  exec dbus-run-session -- sway --unsupported-gpu -c "$XDG_RUNTIME_DIR/sway"
+fi
+
+shot() { grim "$1"; }
+move() { swaymsg -q "seat - cursor set $1 $2"; }
+click() {
+  local button=button1
+  [[ "${1:-left}" != right ]] || button=button3
+  [[ "${1:-left}" != middle ]] || button=button2
+  swaymsg -q "seat - cursor press $button"
+  swaymsg -q "seat - cursor release $button"
+}
+wheel() {
+  local button=button5 count="$1"
+  ((count > 0)) || { button=button4; count=$((-count)); }
+  while ((count-- > 0)); do
+    swaymsg -q "seat - cursor press $button"
+    swaymsg -q "seat - cursor release $button"
+  done
+}
+type() { wtype -- "$1"; }
+key() { if (($# == 1)); then wtype -k "$1"; else wtype "$@"; fi; }
+resize() { swaymsg -q "resize set width $1 px height $2 px"; }
+wait_window() {
+  local until=$((SECONDS + ${1:-20}))
+  until swaymsg -t get_tree | grep -q '"app_id": "'; do
+    ((SECONDS < until)) || { echo "no window came" >&2; return 1; }
+    sleep 0.2
+  done
+}
+# shellcheck disable=SC1090
+source "$1"
