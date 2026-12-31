@@ -26,7 +26,8 @@ const ALL: &[i64] = &[
     libc::SYS_read, libc::SYS_write, libc::SYS_readv, libc::SYS_writev, libc::SYS_pread64, libc::SYS_pwrite64,
     libc::SYS_openat, libc::SYS_close, libc::SYS_lseek, libc::SYS_fstat, libc::SYS_newfstatat, libc::SYS_statx,
     libc::SYS_faccessat, libc::SYS_faccessat2, libc::SYS_readlinkat, libc::SYS_getdents64, libc::SYS_getcwd,
-    libc::SYS_fcntl, libc::SYS_dup, libc::SYS_dup3, libc::SYS_pipe2, libc::SYS_ppoll, libc::SYS_fadvise64,
+    libc::SYS_fcntl, libc::SYS_dup, libc::SYS_dup3, libc::SYS_pipe2, libc::SYS_ppoll, libc::SYS_pselect6,
+    libc::SYS_fadvise64,
     libc::SYS_mmap, libc::SYS_munmap, libc::SYS_mprotect, libc::SYS_mremap, libc::SYS_madvise, libc::SYS_brk,
     libc::SYS_futex, libc::SYS_set_tid_address, libc::SYS_set_robust_list, libc::SYS_rseq, libc::SYS_membarrier,
     libc::SYS_rt_sigaction, libc::SYS_rt_sigprocmask, libc::SYS_rt_sigreturn, libc::SYS_sigaltstack,
@@ -39,20 +40,33 @@ const ALL: &[i64] = &[
     libc::SYS_recvfrom, libc::SYS_sendto,
     // Its own folders, and nothing else, can be written to.
     libc::SYS_ftruncate, libc::SYS_fallocate, libc::SYS_unlinkat, libc::SYS_mkdirat, libc::SYS_symlinkat,
-    libc::SYS_fsync, libc::SYS_fdatasync, libc::SYS_flock, libc::SYS_fchmod,
+    libc::SYS_fsync, libc::SYS_fdatasync, libc::SYS_flock, libc::SYS_fchmod, libc::SYS_fchmodat,
     // The program itself. There is no other to start.
     libc::SYS_execve,
 ];
 
-/// What older code calls the same things on this kind of processor.
+/// What older code calls the same things on this kind of processor: allowed
+/// wherever the newer name, the first of each two, is.
 #[cfg(target_arch = "x86_64")]
-const OLD: &[i64] = &[
-    libc::SYS_open, libc::SYS_stat, libc::SYS_lstat, libc::SYS_access, libc::SYS_readlink, libc::SYS_poll,
-    libc::SYS_select, libc::SYS_pipe, libc::SYS_dup2, libc::SYS_unlink, libc::SYS_mkdir, libc::SYS_rmdir,
-    libc::SYS_rename, libc::SYS_arch_prctl, libc::SYS_time,
+const OLD: &[(i64, i64)] = &[
+    (libc::SYS_openat, libc::SYS_open), (libc::SYS_openat, libc::SYS_creat),
+    (libc::SYS_newfstatat, libc::SYS_stat), (libc::SYS_newfstatat, libc::SYS_lstat),
+    (libc::SYS_faccessat, libc::SYS_access), (libc::SYS_readlinkat, libc::SYS_readlink),
+    (libc::SYS_getdents64, libc::SYS_getdents), (libc::SYS_dup3, libc::SYS_dup2), (libc::SYS_pipe2, libc::SYS_pipe),
+    (libc::SYS_ppoll, libc::SYS_poll), (libc::SYS_pselect6, libc::SYS_select),
+    (libc::SYS_unlinkat, libc::SYS_unlink), (libc::SYS_unlinkat, libc::SYS_rmdir),
+    (libc::SYS_mkdirat, libc::SYS_mkdir), (libc::SYS_symlinkat, libc::SYS_symlink),
+    (libc::SYS_fchmodat, libc::SYS_chmod), (libc::SYS_renameat, libc::SYS_rename), (libc::SYS_linkat, libc::SYS_link),
+    (libc::SYS_prlimit64, libc::SYS_getrlimit), (libc::SYS_clock_gettime, libc::SYS_time),
+    (libc::SYS_epoll_create1, libc::SYS_epoll_create), (libc::SYS_epoll_pwait, libc::SYS_epoll_wait),
+    (libc::SYS_eventfd2, libc::SYS_eventfd),
+    // Whoever may wait for a process may split one off, without any flags.
+    (libc::SYS_wait4, libc::SYS_fork), (libc::SYS_wait4, libc::SYS_vfork),
+    // Where a thread keeps what is its own, which has a register elsewhere.
+    (libc::SYS_set_tid_address, libc::SYS_arch_prctl),
 ];
 #[cfg(not(target_arch = "x86_64"))]
-const OLD: &[i64] = &[];
+const OLD: &[(i64, i64)] = &[];
 
 const OPEN: &[i64] = &[
     // The shader compiler: waited for, and ended when it takes too long.
@@ -160,11 +174,13 @@ fn program(calls: Calls) -> Vec<libc::sock_filter> {
         ]);
     }
     let lists: &[&[i64]] = match calls {
-        Calls::Open => &[ALL, OLD, OPEN],
-        Calls::Draw => &[ALL, OLD, DRAW],
-        Calls::Reach => &[ALL, OLD, DRAW, REACH],
+        Calls::Open => &[ALL, OPEN],
+        Calls::Draw => &[ALL, DRAW],
+        Calls::Reach => &[ALL, DRAW, REACH],
     };
-    for &call in lists.iter().copied().flatten() {
+    let listed = || lists.iter().copied().flatten().copied();
+    let older = OLD.iter().filter(|(new, _)| listed().any(|call| call == *new)).map(|&(_, old)| old);
+    for call in listed().chain(older) {
         all.extend([step(IS, call as u32, 0, 1), answer(libc::SECCOMP_RET_ALLOW)]);
     }
     all.push(answer(REFUSED));
@@ -207,6 +223,32 @@ mod tests {
                 c if c == BPF_RET | BPF_K => return s.k,
                 c => panic!("{c}"),
             }
+        }
+    }
+
+    /// The C library and the driver still use many of them.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_call_passes_by_its_older_name_too() {
+        let passes = |calls, call| run(&program(calls), call, PROCESSOR, [0, 0]) == libc::SECCOMP_RET_ALLOW;
+        for call in [
+            libc::SYS_open, libc::SYS_creat, libc::SYS_stat, libc::SYS_lstat, libc::SYS_access, libc::SYS_readlink,
+            libc::SYS_getdents, libc::SYS_dup2, libc::SYS_pipe, libc::SYS_poll, libc::SYS_select, libc::SYS_unlink,
+            libc::SYS_rmdir, libc::SYS_mkdir, libc::SYS_symlink, libc::SYS_chmod, libc::SYS_getrlimit,
+            libc::SYS_time, libc::SYS_arch_prctl,
+        ] {
+            assert!(passes(Calls::Open, call) && passes(Calls::Draw, call), "{call}");
+        }
+        for call in [
+            libc::SYS_rename, libc::SYS_link, libc::SYS_epoll_create, libc::SYS_epoll_wait, libc::SYS_eventfd,
+        ] {
+            assert!(passes(Calls::Draw, call) && !passes(Calls::Open, call), "{call}");
+        }
+        for call in [libc::SYS_fork, libc::SYS_vfork] {
+            assert!(passes(Calls::Open, call) && !passes(Calls::Draw, call), "{call}");
+        }
+        for call in [libc::SYS_mknod, libc::SYS_chown, libc::SYS_uselib, libc::SYS_iopl] {
+            assert!(!passes(Calls::Open, call) && !passes(Calls::Draw, call), "{call}");
         }
     }
 
