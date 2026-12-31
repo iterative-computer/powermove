@@ -1,31 +1,439 @@
-use crate::session::Controller;
-use gpui::Context;
+//! Draw the published Settings tree. Keep controls by node so typing,
+//! recording and focus survive a new value or a conflict below the row.
+use super::*;
+use gpui::{prelude::*, *};
 use pm_builtins::Publication;
 use pm_design::Tokens;
+use pm_shell::{
+    native_control::{ControlSpec, NativeControl},
+    text::{TextEvent, TextField, TextKind},
+};
+use std::collections::HashMap;
 
+#[derive(Default)]
 pub(crate) struct Form {
     pub(super) publication: Option<Publication>,
+    changed: bool,
+    controls: HashMap<Id, Entity<NativeControl>>,
+    fields: HashMap<Id, Entity<TextField>>,
+    scroll: ScrollHandle,
+    stops: HashMap<Id, FocusHandle>,
+    focused: Option<Id>,
+    reveal: Option<String>,
+    recorder: Option<Id>,
+    status: Option<(String, bool)>,
+    scheme: Option<pm_design::Scheme>,
 }
 
 impl Form {
-    pub(crate) fn reset(&mut self) {}
-
-    pub(crate) fn publish(&mut self, _: Publication, _: &Tokens, _: &mut Context<Controller>) {}
-
-    pub(crate) fn take_publication(&mut self) -> Option<Publication> {
-        None
+    pub(crate) fn reset(&mut self) {
+        let reveal = self.reveal.take();
+        *self = Self {
+            reveal,
+            ..Default::default()
+        };
     }
 
-    pub(crate) fn reveal(&mut self, _: &str) {}
+    pub(crate) fn publish(
+        &mut self,
+        publication: Publication,
+        _: &Tokens,
+        cx: &mut Context<Controller>,
+    ) {
+        if self
+            .publication
+            .as_ref()
+            .is_some_and(|p| p.generation != publication.generation)
+        {
+            self.reset();
+        }
+        self.controls
+            .retain(|id, _| publication.surface.node(*id).is_some());
+        self.fields
+            .retain(|id, _| publication.surface.node(*id).is_some());
+        self.stops
+            .retain(|id, _| publication.surface.node(*id).is_some());
+        self.changed = true;
+        self.status = None;
+        self.publication = Some(publication);
+        cx.notify();
+    }
+
+    pub(crate) fn take_publication(&mut self) -> Option<Publication> {
+        let publication = self.publication.take();
+        self.reset();
+        publication
+    }
+
+    pub(crate) fn reveal(&mut self, section: &str) {
+        self.reveal = Some(if section.starts_with("settings.") {
+            section.to_owned()
+        } else {
+            format!("settings.section.{section}")
+        });
+    }
 
     pub(crate) fn show_memory_status(
         &mut self,
-        _: &str,
-        _: bool,
+        message: &str,
+        retry: bool,
         _: &Tokens,
-        _: &mut Context<Controller>,
+        cx: &mut Context<Controller>,
     ) {
+        self.reset();
+        self.status = Some((message.into(), retry));
+        cx.notify();
     }
 
     pub(crate) fn refresh_panel_previews(&self, _: &Controller, _: &mut Context<Controller>) {}
+
+    pub(in crate::settings_window) fn render(
+        &mut self,
+        t: &Tokens,
+        window: &mut Window,
+        cx: &mut Context<Controller>,
+    ) -> AnyElement {
+        if self.scheme != Some(t.scheme) {
+            self.controls.clear();
+            self.changed = true;
+            self.scheme = Some(t.scheme);
+        }
+        let s = t.settings;
+        let mut page = div()
+            .id("settings-detail")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(s.section_gap))
+            .px(px(s.page_inset))
+            .pt(px(s.page_top))
+            .pb(px(s.page_bottom))
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll();
+        if let Some((message, retry)) = &self.status {
+            page = page.child(message.clone());
+            if *retry {
+                let reload = self.controls.entry(0).or_insert_with(|| {
+                    let control = cx.new(|cx| {
+                        NativeControl::new(
+                            ControlSpec {
+                                kind: Kind::Push,
+                                label: "Reload",
+                                identifier: "reload-settings",
+                                value: &Value::Null,
+                                options: vec![],
+                                disabled: false,
+                                default: false,
+                                destructive: false,
+                                inline: false,
+                                quiet: false,
+                                pull: false,
+                                tint: None,
+                                symbol: None,
+                                glass: false,
+                                well: false,
+                            },
+                            t,
+                            window,
+                            cx,
+                        )
+                    });
+                    cx.subscribe(&control, |owner, _, _, cx| {
+                        owner.reload_builtin("settings", cx)
+                    })
+                    .detach();
+                    control
+                });
+                page = page.child(reload.clone());
+            }
+        } else if let Some(p) = self.publication.clone()
+            && let Some(detail) = p
+                .surface
+                .nodes()
+                .values()
+                .find(|n| semantic(n) == Some("settings.detail"))
+        {
+            let previous = self.recorder.take();
+            let narrow = f32::from(window.viewport_size().width) < s.window_width - s.page_inset;
+            let mut draw = Draw {
+                form: self,
+                surface: &p.surface,
+                generation: p.generation,
+                t,
+                window,
+                cx,
+                narrow,
+            };
+            for &id in &detail.children {
+                page = page.child(draw.node(id));
+            }
+            self.changed = false;
+            if !self.stops.values().any(|h| h.contains_focused(window, cx)) {
+                self.focused = None;
+            }
+            if previous != self.recorder
+                && let Some(control) = self.recorder.and_then(|id| self.controls.get(&id))
+            {
+                control.read(cx).focus_on_paint();
+            }
+        }
+        page.into_any_element()
+    }
+}
+
+struct Draw<'a, 'cx> {
+    form: &'a mut Form,
+    surface: &'a pm_surface::Surface,
+    generation: u64,
+    t: &'a Tokens,
+    window: &'a mut Window,
+    cx: &'a mut Context<'cx, Controller>,
+    narrow: bool,
+}
+
+impl Draw<'_, '_> {
+    fn node(&mut self, id: Id) -> AnyElement {
+        let Some(node) = self.surface.node(id) else {
+            return div().into_any_element();
+        };
+        let component = Component::of(node);
+        let (kind, value, options) = control_value(self.surface, node, component);
+        let t = self.t;
+        let s = t.settings;
+        let c = &t.colors;
+        let style = layout(node);
+        if let Some(kind) = kind {
+            let control = if matches!(kind, Kind::Search) {
+                self.field(node, value.as_str().unwrap_or_default())
+            } else {
+                self.control(node, kind, &value, options)
+            };
+            return self.stop(id, control).into_any_element();
+        }
+        let mut view = div()
+            .id(("settings-node", id))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .min_w_0();
+        if self.form.reveal.is_some() && self.form.reveal.as_deref() == semantic(node) {
+            let anchor = ScrollAnchor::for_handle(self.form.scroll.clone());
+            anchor.scroll_to(self.window, self.cx);
+            self.window.on_next_frame(|window, _| window.refresh());
+            view = view.anchor_scroll(Some(anchor));
+            self.form.reveal = None;
+        }
+
+        if component == Some(Component::FormGroup) {
+            view = view
+                .rounded(px(s.group_radius))
+                .bg(rgb(c.panel))
+                .border_1()
+                .border_color(rgb(c.hairline));
+            for (i, &child) in node.children.iter().enumerate() {
+                if i != 0 {
+                    view = view.child(
+                        div()
+                            .mx(px(s.row_inset))
+                            .h(px(t.space.hair))
+                            .bg(rgb(c.hairline)),
+                    );
+                }
+                view = view.child(self.node(child));
+            }
+        } else if style == "row" {
+            // The first two children are the copy and its controls. A
+            // recording conflict and other status lines span both columns.
+            let mut line = div()
+                .flex()
+                .min_w_0()
+                .gap(px(t.space.md))
+                .when(self.narrow, |d| d.flex_col())
+                .when(!self.narrow, |d| d.items_center());
+            for (i, &child) in node.children.iter().take(2).enumerate() {
+                line = line.child(
+                    div()
+                        .min_w_0()
+                        .when(i == 0 && !self.narrow, |d| d.flex_1())
+                        .child(self.node(child)),
+                );
+            }
+            view = view
+                .min_h(px(s.row))
+                .justify_center()
+                .gap(px(t.space.xs))
+                .px(px(s.row_inset))
+                .py(px(s.row_padding))
+                .child(line);
+            for &child in node.children.iter().skip(2) {
+                view = view.child(self.node(child));
+            }
+        } else if node.r#type == "text" || !node.text.is_empty() || style == "error" {
+            let heading = node.props.get("role").and_then(Value::as_str) == Some("heading");
+            view = view
+                .when(heading, |d| d.font_weight(FontWeight(s.heading_weight)))
+                .when(
+                    matches!(style, "help" | "secondary" | "footer" | "error"),
+                    |d| {
+                        d.text_size(px(t.text_size.sm))
+                            .text_color(rgb(if style == "error" { c.danger } else { c.muted }))
+                    },
+                )
+                .child(text(self.surface, node));
+        } else {
+            view = match style {
+                "section" => view
+                    .gap(px(s.section_gap))
+                    .w_full()
+                    .max_w(px(s.column))
+                    .self_center(),
+                "group" => view.gap(px(t.space.sm)),
+                "line" | "headingLine" => view
+                    .flex_row()
+                    .items_center()
+                    .gap(px(t.space.sm))
+                    .flex_wrap(),
+                _ => view.gap(px(t.space.xs)),
+            };
+            for &child in &node.children {
+                view = view.child(self.node(child));
+            }
+        }
+        view.into_any_element()
+    }
+
+    // Tab can land on a control beyond the viewport. Move only when focus
+    // changes so scrolling away from a focused control is still possible.
+    fn stop(&mut self, id: Id, control: Div) -> Stateful<Div> {
+        let handle = self
+            .form
+            .stops
+            .entry(id)
+            .or_insert_with(|| self.cx.focus_handle());
+        let view = control.id(("settings-stop", id)).track_focus(handle);
+        if self.form.focused == Some(id) || !handle.contains_focused(self.window, self.cx) {
+            return view;
+        }
+        self.form.focused = Some(id);
+        let scroll = self.form.scroll.clone();
+        let margin = px(self.t.settings.row_padding);
+        view.on_prepaint(move |info, window, _| {
+            let viewport = scroll.bounds();
+            let above = viewport.top() + margin - info.bounds.top();
+            let below = info.bounds.bottom() + margin - viewport.bottom();
+            if above > px(0.) || below > px(0.) {
+                let mut offset = scroll.offset();
+                offset.y += if above > px(0.) { above } else { -below };
+                scroll.set_offset(offset);
+                window.on_next_frame(|window, _| window.refresh());
+            }
+        })
+    }
+
+    fn field(&mut self, node: &Node, value: &str) -> Div {
+        let (id, generation, t) = (node.id, self.generation, self.t);
+        let field = self.form.fields.entry(id).or_insert_with(|| {
+            let field = self.cx.new(|cx| {
+                let mut field = TextField::new(
+                    TextKind::Form,
+                    label(node),
+                    value,
+                    t.clone(),
+                    self.window,
+                    cx,
+                );
+                field.set_placeholder(
+                    metadata(node)["placeholder"]
+                        .as_str()
+                        .unwrap_or(label(node)),
+                );
+                field
+            });
+            self.cx
+                .subscribe(&field, move |owner, _, event, cx| {
+                    if let TextEvent::Changed(value) = event {
+                        owner.settings_control(generation, id, Kind::Search, json!(value), cx);
+                    }
+                })
+                .detach();
+            field
+        });
+        field.update(self.cx, |field, cx| {
+            field.set_tokens(t.clone());
+            field.set_disabled(disabled(node));
+            if !field.is_editing() && field.value() != value {
+                field.set_value(value, cx);
+            }
+        });
+        div().w_full().h(px(t.metrics.field)).child(field.clone())
+    }
+
+    fn control(&mut self, node: &Node, kind: Kind, value: &Value, options: Vec<Value>) -> Div {
+        let (id, generation, t) = (node.id, self.generation, self.t);
+        let title = if matches!(kind, Kind::Push) {
+            button_title(self.surface, node)
+        } else {
+            label(node).to_owned()
+        };
+        let style = layout(node);
+        if style == "shortcutRecorder" {
+            self.form.recorder = Some(id);
+        }
+        let control = self.form.controls.entry(id).or_insert_with(|| {
+            let role = metadata(node)["pmKit"]["buttonRole"].as_str();
+            let control = self.cx.new(|cx| {
+                let mut control = NativeControl::new(
+                    ControlSpec {
+                        kind,
+                        label: &title,
+                        identifier: semantic(node).unwrap_or(label(node)),
+                        value,
+                        options: options.clone(),
+                        disabled: disabled(node),
+                        default: role == Some("default"),
+                        destructive: role == Some("destructive"),
+                        inline: style == "nameButton",
+                        quiet: style == "nameButton",
+                        pull: false,
+                        tint: None,
+                        symbol: metadata(node)["symbol"].as_str(),
+                        glass: false,
+                        well: false,
+                    },
+                    t,
+                    self.window,
+                    cx,
+                );
+                if style == "nameButton" {
+                    control.set_tab_index(-1);
+                    control.stretch();
+                }
+                control
+            });
+            self.cx
+                .subscribe(&control, move |owner, _, value, cx| {
+                    owner.settings_control(generation, id, kind, value.clone(), cx);
+                })
+                .detach();
+            control
+        });
+        if self.form.changed {
+            control.update(self.cx, |control, cx| {
+                if matches!(kind, Kind::Push) {
+                    control.retitle(&title, cx);
+                    control.describe(label(node));
+                }
+                control.update(value, &options, disabled(node), cx);
+            });
+        }
+        let width = control.read(self.cx).width();
+        let height = control.read(self.cx).height();
+        div()
+            .h(px(height))
+            .max_w_full()
+            .when(style == "nameButton", |d| d.w_full())
+            .when(style != "nameButton", |d| d.w(px(width)))
+            .child(control.clone())
+    }
 }
