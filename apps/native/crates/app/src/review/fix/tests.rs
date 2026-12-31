@@ -2,6 +2,7 @@
 //! kept, with an agent whose every step is written here.
 use super::{run::{Given, Heard, Running}, *};
 use crate::{
+    agent_changes::own_edit,
     collab::{fake::{Fake, ME, id}, fake_reviews::{ALDER, Scene}},
     versions::tests::{opened as open_file, titles},
 };
@@ -180,10 +181,17 @@ fn a_fix_stands_apart_until_it_is_kept_in_one_step() {
     rig.until(|_| kernel.published("p").unwrap().entry.is_some());
     assert_eq!(rig.size(), 84.);
     assert!(matches!(rig.state(&note), Some(Fix::Ready { after: true, .. })));
+    // What is sent meanwhile, and the version kept of it, are the editor's own.
+    let sent = own_edit(kernel.published("p").unwrap());
+    let mut root = serde_json::from_str(&pm_model::json::to_canonical_string(&sent.snapshot.root().unwrap().to_value())).unwrap();
+    assert_eq!((title(&mut root)["d"]["size"].clone(), title(&mut root)["name"].clone()), (json!(60), json!("Mine")));
+    let files = rig.at.versions.as_ref().unwrap().files_of(&sent).unwrap();
     rig.at.preview.end(&kernel).expect("it was shown").join().unwrap();
     assert!(matches!(rig.state(&note), Some(Fix::Ready { after: false, .. })));
     let now = kernel.published("p").unwrap();
     assert_eq!((rig.size(), now.history.undo_label.as_deref()), (60., Some("Edit")));
+    assert_eq!(files, rig.at.versions.as_ref().unwrap().files_of(&now).unwrap());
+    assert!(Arc::ptr_eq(&own_edit(now.clone()), &now));
 
     rig.keep(&note);
     assert_eq!((rig.size(), rig.state(&note)), (84., None));
@@ -332,4 +340,36 @@ fn what_a_picture_doesnt_show_is_said() {
         layers.as_array_mut().unwrap().push(two);
     });
     assert!(late.iter().any(|line| line.contains("Late") && line.contains("at 1:00")), "{late:?}");
+}
+
+/// Whatever else the picture shows of the same layer.
+#[test]
+fn what_a_picture_shows_only_part_of_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut project = titles("Anna");
+    let clip = title(&mut project);
+    (clip["type"], clip["name"], clip["d"]) = (json!("video"), json!("Clip"), json!({"asset": "a", "trim": 0}));
+    project["assets"] = json!({"a": {"id": "a", "kind": "video", "name": "Clip.mp4", "duration": 5}});
+    let (actor, _versions) = open_file(dir.path(), &project);
+    let kernel = actor.handle();
+    let said = |change: fn(&mut Value)| {
+        let draft = apart::Draft::open(&kernel, "p").unwrap();
+        edit(&kernel, &draft.id, |project| change(title(project)));
+        let made = draft.made().unwrap().expect("a change");
+        made.unseen(&made.changes().unwrap(), "main", [0., 5.])
+    };
+    let line = |change: fn(&mut Value)| said(change).join("\n");
+    // Seen, all of it.
+    assert_eq!(line(|clip| clip["p"]["rotation"] = json!({"v": 20, "kf": []})), "");
+    // Seen and heard.
+    assert_eq!(line(|clip| {
+        clip["p"]["rotation"] = json!({"v": 20, "kf": []});
+        clip["d"]["audioMuted"] = json!(true);
+    }), "Clip: muted and rotation changed");
+    // Only heard.
+    assert_eq!(line(|clip| clip["d"]["audioMuted"] = json!(true)), "Clip muted");
+    // Neither.
+    assert_eq!(line(|clip| clip["shy"] = json!(true)), "Clip: shy on");
+    assert!(line(|clip| clip["lock"] = json!(true)).starts_with("Clip"));
+    assert!(line(|clip| clip["color"] = json!("#ff0000")).starts_with("Clip"));
 }

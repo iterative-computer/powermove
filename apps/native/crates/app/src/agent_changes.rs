@@ -19,6 +19,7 @@ use pm_panel_agentpanel::changes::{Card, Change, Kind, Review, Span, State as Sh
 use pm_protocol::clock::TransportCommand;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 /// Ranges this close play as one.
 const JOIN: f64 = 0.5;
@@ -466,6 +467,16 @@ pub(crate) fn hold(kernel: &KernelHandle, project: &str, body: WriteBody, failed
             call(Call::Gesture(GestureCall::Cancel { gesture }));
             Err(failed.into())
         }
+    }
+}
+
+/// `open` as the person made it: without what is only looked at ([`hold`]),
+/// also while that is just being cancelled.
+pub(crate) fn own_edit(open: Arc<Published>) -> Arc<Published> {
+    let looked_at = open.entry.as_ref().is_some_and(|entry| entry.label == BEFORE);
+    match open.entry_before.clone().filter(|_| looked_at) {
+        Some(snapshot) => Arc::new(Published { snapshot, entry: None, entry_before: None, ..(*open).clone() }),
+        None => open,
     }
 }
 
