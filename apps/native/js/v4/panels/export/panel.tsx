@@ -2,6 +2,8 @@ import type { ComponentChildren } from "preact";
 import { useLayoutEffect, useReducer, useState } from "preact/hooks";
 import type { SurfaceEvent } from "../../src";
 import * as UI from "../../src/components";
+import { Group } from "./group";
+import { LinkLine, LinkOptions } from "./link-page";
 import { RenderQueue } from "./queue";
 import { ExportModel, progress, type Options } from "./model";
 import {
@@ -78,31 +80,6 @@ function FormRow(props: {
       detail={props.help ?? help}
       id={`export.row.${props.name}`}
       control={props.children}
-    />
-  );
-}
-/** A card of rows with Settings' hairline between each two (inset both sides). */
-function Group(props: { label: string; children: ComponentChildren }) {
-  const rows = (
-    Array.isArray(props.children) ? props.children.flat() : [props.children]
-  ).filter((row) => row !== null && row !== undefined && row !== false);
-  return (
-    <UI.FormGroup title={props.label}>
-      {rows.flatMap((row, i) =>
-        i === 0 ? [row] : [<Hairline key={`hairline.${i}`} />, row],
-      )}
-    </UI.FormGroup>
-  );
-}
-function Hairline(_: { key?: string }) {
-  return (
-    <div
-      style={{
-        height: token("metrics.border"),
-        marginLeft: token("metrics.inset"),
-        marginRight: token("metrics.inset"),
-        background: token("colors.separator"),
-      }}
     />
   );
 }
@@ -378,12 +355,14 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
     "cancelling",
   ].includes(s.run.phase);
   const jobs = model.activeQueueJobs;
-  const rendering = jobs.find((job) => job.status === "Rendering");
-  const running = active || !!rendering;
+  const rendering = jobs.find((job) => job.status === "Rendering" && !job.client);
+  // A client's video goes on by itself and leaves the sheet free.
+  const sending = jobs.find((job) => job.client && (job.status === "Rendering" || job.status === "Sending"));
+  const running = active || !!rendering || !!sending;
   const fraction =
     s.run.phase === "rendering" || s.run.phase === "checking"
       ? s.run.frame / s.run.total
-      : rendering?.progress;
+      : (rendering ?? sending)?.progress;
   const currentName = rendering?.name ?? p.name;
   const currentProgress =
     (active && s.run.phase !== "choosingDestination") || !!rendering;
@@ -599,7 +578,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
               flexShrink: 0,
             }}
           >
-            {descriptions[model.kind]}
+            {model.linking ? "A video your client plays and comments on in any browser." : descriptions[model.kind]}
           </text>
           <scroll
             id="export.options"
@@ -614,6 +593,28 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
               overflow: "hidden",
             }}
           >
+            {s.send && model.kind === "video" ? (
+              <Group name="Send To">
+                <UI.FormRow
+                  id="export.row.goes"
+                  label="Send To"
+                  control={
+                    <UI.SegmentedControl
+                      id="export.goes"
+                      label="Send To"
+                      value={model.goes}
+                      disabled={busy}
+                      options={[
+                        { id: "file", label: "File" },
+                        { id: "link", label: "Review Link" },
+                      ]}
+                      onChange={(goes) => model.goTo(goes as "file" | "link")}
+                    />
+                  }
+                />
+              </Group>
+            ) : null}
+            {model.linking ? <LinkOptions model={model} busy={busy} /> : (<>
             <Group label="Output">
               {s.ask && model.kind === "video" ? (
                 <UI.FormRow
@@ -979,8 +980,9 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
               </text>
             ) : null}
             <RenderQueue model={model} watch={watch} />
+            </>)}
           </scroll>
-          <text
+          {model.linking ? <LinkLine model={model} watch={watch} /> : <text
             id="export.summary"
             role="status"
             label={summary}
@@ -997,7 +999,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
             }}
           >
             {summary}
-          </text>
+          </text>}
           <AskedLine model={model} watch={watch} />
           {s.run.phase === "done" && !rendering ? (
             <div
@@ -1109,7 +1111,15 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
         </UI.ToolbarItem>
         {!currentProgress ? (
           <div style={actions}>
-            {model.asking && !model.queueOpen ? (
+            {model.linking && !model.queueOpen ? (
+              <Action
+                id="export.send"
+                label={s.send!.waits ? "Sending…" : model.link.to ? `Send V${model.link.number}` : "Send"}
+                primary
+                disabled={!model.canSend}
+                onClick={() => watch(model.send())}
+              />
+            ) : model.asking && !model.queueOpen ? (
               <Action
                 id="export.ask"
                 label="Ask"

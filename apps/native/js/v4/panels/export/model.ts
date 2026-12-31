@@ -1,4 +1,5 @@
 import { HostClient, json, type Json } from "../../src";
+import { LinkDraft, validSending, type Sending } from "./link";
 import {
   actions,
   audioCodings,
@@ -106,7 +107,9 @@ export type QueueJob = {
   profile?: string;
   finishedAt?: number;
   path: string;
-  status: "Pending" | "Rendering" | "Interrupted" | "Done" | "Failed" | "Cancelled";
+  status: "Pending" | "Rendering" | "Sending" | "Interrupted" | "Done" | "Failed" | "Cancelled";
+  /** A video on its way to a client: whose, and which ("Nike · V3"). */
+  client?: string;
   progress: number;
   error: string;
 };
@@ -141,6 +144,8 @@ export interface Asking {
 export interface ExportSnapshot {
   queue?: QueueJob[];
   ask?: Asking;
+  /** Where a review link could go; absent with nothing to send. */
+  send?: Sending;
   destination?: { path: string; format: Format };
   destinationChoosing?: boolean;
   version: 1;
@@ -313,6 +318,8 @@ export function snapshot(value: unknown): ExportSnapshot {
     throw new TypeError("Invalid destination picker state");
   if (value.ask !== undefined && !validAsking(value.ask))
     throw new TypeError("Invalid export asking state");
+  if (value.send !== undefined && !validSending(value.send))
+    throw new TypeError("Invalid review link state");
   const p = value.project;
   if (
     p !== null &&
@@ -441,6 +448,9 @@ export class ExportModel {
   /** Rendered here, or by someone else in the project. */
   by: "here" | "someone" = "here";
   private chosenPerson = "";
+  /** The video becomes a file, or goes to a client. */
+  goes: "file" | "link" = "file";
+  link = new LinkDraft(() => this.current.send);
   error?: string;
   planningError?: string;
   presetError = false;
@@ -465,7 +475,10 @@ export class ExportModel {
   /** Someone else is to render this. */
   get asking() {
     return (
-      this.by === "someone" && !!this.current.ask && this.kind === "video"
+      this.by === "someone" &&
+      !!this.current.ask &&
+      this.kind === "video" &&
+      !this.linking
     );
   }
   /** Who is asked: the one chosen, or the first who can. */
@@ -484,6 +497,43 @@ export class ExportModel {
     if (this.locked || this.disposed) return;
     this.by = by;
     this.changed();
+  }
+  /** The video goes to a client. */
+  get linking() {
+    return (
+      this.goes === "link" && !!this.current.send && this.kind === "video"
+    );
+  }
+  goTo(goes: "file" | "link") {
+    if (this.locked || this.disposed) return;
+    this.goes = goes;
+    this.changed();
+  }
+  /** Changes what the next link's video is sent with. */
+  draft(change: () => void) {
+    if (this.disposed) return;
+    change();
+    this.changed();
+    // What was refused was about what it was.
+    if (this.current.send?.refused)
+      void this.pressLink("changed").catch(() => {});
+  }
+  get canSend() {
+    return this.linking && !this.locked && !this.fault && this.link.ready;
+  }
+  async send() {
+    if (!this.canSend) return;
+    this.busy = true;
+    this.changed();
+    try {
+      await this.command("export.send", this.link.input);
+    } finally {
+      this.busy = false;
+      this.changed();
+    }
+  }
+  async pressLink(action: string) {
+    await this.command("export.send.press", { action });
   }
   get canAsk() {
     return this.canExport && !!this.person && !this.current.ask?.waits;
@@ -546,7 +596,7 @@ export class ExportModel {
   }
   get activeQueueJobs() {
     return (this.current.queue ?? []).filter(
-      (job) => job.status === "Pending" || job.status === "Rendering" || job.status === "Interrupted",
+      (job) => job.status === "Pending" || job.status === "Rendering" || job.status === "Sending" || job.status === "Interrupted",
     );
   }
   get locked() {
@@ -610,6 +660,8 @@ export class ExportModel {
       this.open = false;
       this.queueOpen = false;
       this.by = "here";
+      this.goes = "file";
+      this.link = new LinkDraft(() => this.current.send);
       this.draftVersion++;
       replaceDraft = true;
     }
@@ -617,7 +669,9 @@ export class ExportModel {
       this.by = "someone";
       this.queueOpen = false;
     }
+    const wanted = next.send && next.send.wanted > (this.current.send?.wanted ?? 0);
     this.current = next;
+    if (wanted) this.turnToLink();
     if (replaceDraft) {
       this.options = withDefaults(structuredClone(next.options));
       this.sizeDraft = undefined;
@@ -626,6 +680,14 @@ export class ExportModel {
     }
     if (next.run.phase === "cancelled") this.open = false;
     this.changed();
+  }
+  /** The host asks for a link: to the one it names, or to choose. */
+  private turnToLink() {
+    this.goes = "link";
+    this.queueOpen = false;
+    if (this.kind !== "video") this.chooseKind("video");
+    this.link = new LinkDraft(() => this.current.send);
+    this.link.choose(this.current.send!.to ?? undefined);
   }
   async connect(subscriptionId: string) {
     this.stop = await this.host.subscribe(
@@ -970,7 +1032,7 @@ export class ExportModel {
       return true;
     }
     if (key === "Enter" && !isProgress(this.current.run)) {
-      await (this.asking ? this.ask() : this.start());
+      await (this.linking ? this.send() : this.asking ? this.ask() : this.start());
       return true;
     }
     if (key === "Enter" && this.current.run.phase === "failed") {
