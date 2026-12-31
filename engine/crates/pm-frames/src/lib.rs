@@ -1,34 +1,36 @@
-//! Frames of a project, drawn from a folder that holds all they need:
-//!
-//! - `project.json`: the document;
-//! - `definitions.json`: the definitions its extensions contribute (a
-//!   `DefinitionSetSnapshot`), when it has any;
-//! - `media.json`: `{"<asset id>": "<file in this folder>"}`;
-//! - `text.lines`: its text, laid out on a Mac ([`Frames::lay_out_text`]), for
-//!   a machine that has no fonts.
+//! One export of a project as a folder that holds everything it is drawn from
+//! (`docs/engine/sent-folder.md`): [`pack`] writes it on the Mac the project is
+//! on, [`Sent`] opens it on any machine, and [`Frames`] draws from it.
 //!
 //! A frame is the export's: the same plan, request and render path
 //! (`pm_export::render`). What cannot be drawn is an error that names it,
 //! never a picture with something missing.
 
-use std::path::{Component, Path};
+pub mod contract;
+pub mod layers;
+pub mod reading;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use pm_export::Overwrite;
 use pm_export::render::{
-    ExportJob, ExportPlan, JobError, MediaPaths, ReadFrame, Unrestricted, composition_size,
-    lay_out_text, plan_export_for, render_frame_reusing,
+    ExportJob, ExportPlan, JobError, MediaPaths, ReadFrame, Unrestricted, offline_audible_media,
+    offline_media_with_audio, plan_export_for, render_frame_reusing,
 };
+use pm_media::image::sequence;
 use pm_model::Document;
-use pm_protocol::color::OutputColor;
-use pm_protocol::common::{FrameRate, Size, TickRange, Ticks};
-use pm_protocol::definitions::DefinitionSetSnapshot;
-use pm_protocol::priority::{AlphaOutput, DeliveryOptions, ExportFormat, ExportSettings, QualityTier};
+use pm_protocol::common::{TICKS_PER_SECOND, Ticks};
+use pm_protocol::definitions::DefinitionSnapshot;
 use pm_render::Renderer;
-use pm_render::text::{TextFonts, lines::SentFonts};
+use pm_render::text::lines::SentFonts;
 
-/// Why frames were not drawn.
+use contract::{Asset, Folder, Sequence};
+use reading::Reading;
+
+/// Why a folder was not read or drawn.
 #[derive(Debug)]
 pub enum Stop {
     /// The folder is not one this can read.
@@ -61,97 +63,185 @@ impl From<JobError> for Stop {
     }
 }
 
-/// A project ready to draw.
+/// `Ok` when there is nothing to name.
+fn all_drawn(what: Vec<String>) -> Result<(), Stop> {
+    if what.is_empty() { Ok(()) } else { Err(Stop::CannotDraw(what)) }
+}
+
+/// A folder opened as the export it holds.
+pub struct Sent {
+    /// The export. Its destination is whoever runs it's to say.
+    pub job: ExportJob,
+    folder: Folder,
+    definitions: Vec<DefinitionSnapshot>,
+}
+
+impl Sent {
+    /// Opens `folder`, checking all of it. `work` is an empty folder of the
+    /// reader's own that stays as long as this does: image sequences get their
+    /// numbered names in it.
+    pub fn open(folder: &Path, work: &Path) -> Result<Sent, Stop> {
+        let folder = Folder::open(folder)?;
+        let manifest = &folder.manifest;
+        let project = String::from_utf8(folder.read(&manifest.project)?)
+            .map_err(|e| e.to_string())
+            .and_then(|text| pm_model::json::parse(&text).map_err(|e| e.to_string()))
+            .map_err(|e| Stop::Folder(format!("the project: {e}")))?;
+        let mut document = Document::new(Some(project), 1);
+        document.set_saving_app_version(manifest.saving_app_version.clone());
+        let definitions = match &manifest.definitions {
+            Some(hash) => serde_json::from_slice(&folder.read(hash)?)
+                .map_err(|e| Stop::Folder(format!("the definitions: {e}")))?,
+            None => vec![],
+        };
+        let job = ExportJob {
+            document: Arc::new(document),
+            composition: manifest.composition.clone(),
+            settings: manifest.settings.clone(),
+            media: Arc::new(media(&folder, work)?),
+            destination: Default::default(),
+            overwrite: Overwrite::Fail,
+            mode: None,
+            seed: 1,
+        };
+        all_drawn(without_a_file(&job, &manifest.left_out))?;
+        Ok(Sent {
+            job,
+            folder,
+            definitions,
+        })
+    }
+
+    /// Gives `renderer` what the export draws with: its effects, its laid-out
+    /// text in place of fonts, and the layers extensions drew.
+    pub fn equip(&self, renderer: &mut Renderer) -> Result<(), Stop> {
+        let manifest = &self.folder.manifest;
+        let fonts = manifest.text.as_ref().map(|hash| {
+            let fonts = SentFonts::open(&self.folder.read(hash)?);
+            fonts.map_err(|e| Stop::Folder(format!("the text: {e}")))
+        });
+        renderer.set_text_fonts(match fonts.transpose()? {
+            Some(fonts) => Some(Box::new(fonts)),
+            None => None,
+        });
+        let layers = manifest.layers.as_ref();
+        let layers = layers.map(|list| layers::Sent::open(&self.folder, list)).transpose()?;
+        renderer.set_compat_rasters(match layers {
+            Some(layers) => Some(Arc::new(layers)),
+            None => None,
+        });
+        all_drawn(give_effects(renderer, &self.job, &self.definitions)?)
+    }
+}
+
+/// Where each asset's media is. What a file is read as has to be what the Mac
+/// read it as.
+fn media(folder: &Folder, work: &Path) -> Result<MediaPaths, Stop> {
+    let assets: Vec<_> = folder.manifest.assets.iter().collect();
+    // A file, and the facts that aren't the Mac's.
+    type Found = Result<(PathBuf, Vec<String>), Stop>;
+    let found = pm_model::parallel::map(assets.len(), |i| -> Found {
+        match assets[i].1 {
+            Asset::File { file, reads } => {
+                let path = folder.path(file)?;
+                let here = Reading::of(&path).map_err(|e| Stop::Folder(format!("{file}: {e}")))?;
+                Ok((path, here.differs(reads)))
+            }
+            Asset::Sequence(numbers) => {
+                Ok((numbered(folder, numbers, &work.join(i.to_string()))?, vec![]))
+            }
+        }
+    });
+    let (mut out, mut differ) = (MediaPaths::default(), vec![]);
+    for ((id, _), found) in assets.into_iter().zip(found) {
+        let (path, facts) = found?;
+        if !facts.is_empty() {
+            differ.push(format!("asset {id} reads differently here: {}", facts.join(", ")));
+        }
+        out.insert(id, path);
+    }
+    all_drawn(differ)?;
+    Ok(out)
+}
+
+/// The sequence as the engine reads one: numbered names in a folder, and a
+/// small file that says so.
+fn numbered(folder: &Folder, numbers: &Sequence, work: &Path) -> Result<PathBuf, Stop> {
+    let dir = work.join("frames");
+    let failed = |e: std::io::Error| Stop::Failed(format!("{}: {e}", dir.display()));
+    std::fs::create_dir_all(&dir).map_err(failed)?;
+    for (number, file) in &numbers.frames {
+        let file = std::path::absolute(folder.path(file)?).map_err(failed)?;
+        std::os::unix::fs::symlink(file, dir.join(number.to_string())).map_err(failed)?;
+    }
+    let names = sequence::Manifest {
+        powermove_image_sequence: 1,
+        dir: std::path::absolute(&dir).map_err(failed)?,
+        prefix: String::new(),
+        suffix: String::new(),
+        padding: 0,
+        first: numbers.first,
+        last: numbers.last,
+        rate: numbers.rate,
+    };
+    let path = work.join("sequence");
+    std::fs::write(&path, names.to_bytes()).map_err(failed)?;
+    Ok(path)
+}
+
+/// The clips the export needs that have no file, but those it goes without.
+/// Sound is never gone without.
+fn without_a_file(job: &ExportJob, left_out: &BTreeSet<String>) -> Vec<String> {
+    let s = &job.settings;
+    let (document, media) = (&*job.document, &*job.media);
+    let sound = s.audio && !s.format.is_image();
+    let mut missing = BTreeMap::new();
+    for clip in offline_media_with_audio(document, &job.composition, media, sound) {
+        if !left_out.contains(&clip.asset) {
+            missing.insert(clip.asset, clip.name);
+        }
+    }
+    if sound {
+        let seconds = |t: Ticks| t.get() as f64 / TICKS_PER_SECOND as f64;
+        let range = (seconds(s.range.start), seconds(s.range.end));
+        for clip in offline_audible_media(document, &job.composition, media, range) {
+            missing.insert(clip.asset, clip.name);
+        }
+    }
+    missing.into_values().map(|name| format!("{name} has no file")).collect()
+}
+
+/// Gives `renderer` the project's effects, as an export's renderer has them,
+/// and names what it cannot draw of them.
+fn give_effects(
+    renderer: &mut Renderer,
+    job: &ExportJob,
+    definitions: &[DefinitionSnapshot],
+) -> Result<Vec<String>, Stop> {
+    let policy = pm_render::effects::watchdog::Policy::Job;
+    renderer.effects_mut().watchdog.set_policy(policy);
+    let refused = renderer
+        .set_document_effects(&job.document, definitions)
+        .map_err(Stop::Failed)?;
+    let missing = renderer.missing_effects_in(&job.document, &job.composition);
+    let missing = missing.into_iter().map(|m| match m.revision {
+        Some(revision) => format!("effect {}: version {revision} is a newer app's", m.effect),
+        None => format!("effect {} isn't installed", m.effect),
+    });
+    Ok(refused.into_iter().map(|e| e.message).chain(missing).collect())
+}
+
+/// An export ready to draw frames of.
 pub struct Frames {
     renderer: Renderer,
     plan: ExportPlan,
     job: ExportJob,
 }
 
-/// The text that came with the folder, in place of fonts.
-pub fn sent_text(folder: &Path) -> Result<Option<Box<dyn TextFonts>>, Stop> {
-    let Some(bytes) = read(folder, "text.lines")? else {
-        return Ok(None);
-    };
-    let fonts = SentFonts::open(&bytes)
-        .map_err(|e| Stop::Folder(format!("text.lines: {e}")))?;
-    Ok(Some(Box::new(fonts)))
-}
-
-fn read(folder: &Path, name: &str) -> Result<Option<Vec<u8>>, Stop> {
-    match std::fs::read(folder.join(name)) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Stop::Folder(format!("{name}: {e}"))),
-    }
-}
-
-fn media(folder: &Path) -> Result<MediaPaths, Stop> {
-    let mut out = MediaPaths::default();
-    let Some(bytes) = read(folder, "media.json")? else {
-        return Ok(out);
-    };
-    let list: std::collections::BTreeMap<String, String> =
-        serde_json::from_slice(&bytes).map_err(|e| Stop::Folder(format!("media.json: {e}")))?;
-    for (asset, name) in list {
-        // Only files of the folder: no absolute path, no way up.
-        let inside = Path::new(&name)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)));
-        let path = folder.join(&name);
-        if !inside || !path.is_file() {
-            return Err(Stop::Folder(format!("media.json: {asset}: no file {name}")));
-        }
-        out.insert(asset, path);
-    }
-    Ok(out)
-}
-
 impl Frames {
-    /// The project in `folder`, checked against what `renderer` can draw.
-    pub fn open(folder: &Path, mut renderer: Renderer) -> Result<Frames, Stop> {
-        let project =
-            read(folder, "project.json")?.ok_or_else(|| Stop::Folder("no project.json".into()))?;
-        let project = std::str::from_utf8(&project)
-            .map_err(|e| e.to_string())
-            .and_then(|text| pm_model::json::parse(text).map_err(|e| e.to_string()))
-            .map_err(|e| Stop::Folder(format!("project.json: {e}")))?;
-        let composition = pm_model::canonical::open_comp_id(&project)
-            .ok_or_else(|| Stop::Folder("project.json: no open composition".into()))?
-            .to_owned();
-        let document = Arc::new(Document::new(Some(project), 1));
-        let contributed = match read(folder, "definitions.json")? {
-            Some(bytes) => {
-                let set: DefinitionSetSnapshot = serde_json::from_slice(&bytes)
-                    .map_err(|e| Stop::Folder(format!("definitions.json: {e}")))?;
-                set.definitions
-            }
-            None => vec![],
-        };
-        // A refused definition stops the project only when a layer uses it;
-        // the plan's check names that layer.
-        renderer
-            .set_document_effects(&document, &contributed)
-            .map_err(Stop::Failed)?;
-        let job = ExportJob {
-            settings: settings(&document, &composition)?,
-            document,
-            composition,
-            media: Arc::new(media(folder)?),
-            destination: "frames".into(),
-            overwrite: Overwrite::Fail,
-            mode: None,
-            seed: 1,
-        };
+    /// `renderer` is one that draws `job` already ([`Sent::equip`]).
+    pub fn new(job: ExportJob, renderer: Renderer) -> Result<Frames, Stop> {
         let plan = plan_export_for(&job, &renderer)?;
-        if !plan.offline.is_empty() {
-            let clips = plan.offline.iter();
-            return Err(Stop::CannotDraw(
-                clips
-                    .map(|c| format!("{} has no file", c.name))
-                    .collect(),
-            ));
-        }
         Ok(Frames {
             renderer,
             plan,
@@ -159,14 +249,9 @@ impl Frames {
         })
     }
 
-    /// The text of the whole export for `text.lines`, laid out with `fonts`.
-    pub fn lay_out_text(mut self, fonts: Box<dyn TextFonts>) -> Result<Vec<u8>, Stop> {
-        let go_on = AtomicBool::new(false);
-        Ok(lay_out_text(&mut self.renderer, fonts, &self.job, &self.plan, &go_on)?)
-    }
-
     /// The frame at `seconds`: premultiplied working values, as an export
-    /// hands them to its encoder.
+    /// hands them to its encoder. Text is there for the export's own frames
+    /// only.
     pub fn draw(&mut self, seconds: f64) -> Result<ReadFrame, Stop> {
         let time = pm_time::ticks_from_seconds(seconds)
             .ok()
@@ -183,51 +268,35 @@ impl Frames {
             0,
             &AtomicBool::new(false),
         )?;
-        if !frame.failures.is_empty() {
-            let failures = frame.failures.iter();
-            return Err(Stop::CannotDraw(
-                failures
-                    .map(|l| format!("layer {} in {}: {}", l.layer, l.composition, l.message))
-                    .collect(),
-            ));
-        }
+        let failures = frame.failures.iter();
+        all_drawn(
+            failures
+                .map(|l| format!("layer {} in {}: {}", l.layer, l.composition, l.message))
+                .collect(),
+        )?;
         Ok(frame)
     }
 }
 
-/// An opaque export of the whole composition at its own size and depth.
-fn settings(document: &Document, composition: &str) -> Result<ExportSettings, Stop> {
-    let (width, height) = composition_size(document, composition)?;
-    let comp = pm_eval::Comp::resolve(document, composition)
-        .map_err(|_| Stop::Folder(format!("no composition {composition}")))?;
-    let end = pm_time::ticks_from_seconds(comp.duration())
-        .ok()
-        .and_then(|t| Ticks::new(t).ok())
-        .ok_or_else(|| Stop::Folder("the composition has no length".into()))?;
-    let precision = document
-        .root()
-        .map(pm_render::composite::project_color)
-        .transpose()
-        .map_err(|e| Stop::CannotDraw(vec![e]))?
-        .map(|c| c.precision)
-        .ok_or_else(|| Stop::Folder("project.json is empty".into()))?;
-    Ok(ExportSettings {
-        format: ExportFormat::PngSequence { sixteen_bit: false },
-        alpha: AlphaOutput::None,
-        quality: QualityTier::High,
-        size: Size::new(width, height),
-        frame_rate: FrameRate::new(30, 1),
-        range: TickRange {
-            start: Ticks::ZERO,
-            end,
-        },
-        audio: false,
-        audio_index_playhead: None,
-        motion_blur: true,
-        color: OutputColor::SrgbImage,
-        precision,
-        dither: false,
-        draft_from_proxies: false,
-        delivery: DeliveryOptions::default(),
-    })
+/// `frame` as `<out>/<name>.png`, and its values as they are beside it when
+/// `floats`.
+pub fn save(frame: &ReadFrame, out: &Path, name: &str, floats: bool) -> Result<(), Stop> {
+    let failed = |e: String| Stop::Failed(format!("{}/{name}: {e}", out.display()));
+    let pixels = pm_protocol::snapshot::SnapshotPixels::Opaque;
+    let rgba = pm_export::raster::encode_rgba8_f32(&frame.rgba, pixels);
+    std::fs::create_dir_all(out).map_err(|e| failed(e.to_string()))?;
+    let file = std::fs::File::create(out.join(format!("{name}.png")));
+    let file = std::io::BufWriter::new(file.map_err(|e| failed(e.to_string()))?);
+    let mut png = png::Encoder::new(file, frame.width, frame.height);
+    png.set_color(png::ColorType::Rgba);
+    png.set_depth(png::BitDepth::Eight);
+    png.write_header()
+        .and_then(|mut w| w.write_image_data(&rgba))
+        .map_err(|e| failed(e.to_string()))?;
+    if floats {
+        let bytes: Vec<u8> = frame.rgba.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(out.join(format!("{name}.rgba32f")), bytes)
+            .map_err(|e| failed(e.to_string()))?;
+    }
+    Ok(())
 }

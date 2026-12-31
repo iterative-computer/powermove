@@ -32,7 +32,8 @@ these docs are relative to the repository root unless they are links.
   [motion](engine/motion.md), [vector](engine/vector.md),
   [text](engine/text.md), [text rendering](engine/text-render.md),
   [laid-out text](engine/text-lines.md) for machines without fonts and
-  [frames on Linux](engine/linux-frames.md).
+  [the folder of an export](engine/sent-folder.md), which another machine renders,
+  and [frames on Linux](engine/linux-frames.md).
 - Colour: [project colour depth](engine/color-depth.md),
   [8-bit export](engine/color-depth-export.md), [HDR and camera log](engine/hdr.md),
   [video reading](engine/video-parity.md).

@@ -2151,9 +2151,11 @@ dependencies = [
 name = "pm-frames"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "image",
  "pm-eval",
  "pm-export",
+ "pm-glsl",
  "pm-gpu",
  "pm-media",
  "pm-model",
@@ -2163,6 +2165,7 @@ dependencies = [
  "pm-time",
  "pm-vector",
  "png",
+ "serde",
  "serde_json",
  "sha2",
 ]
@@ -2246,6 +2249,7 @@ dependencies = [
  "bindgen",
  "blake3",
  "encoding_rs",
+ "flate2",
  "half",
  "image",
  "libc",

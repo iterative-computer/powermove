@@ -1,6 +1,6 @@
 [package]
 name = "pm-frames"
-description = "Draws frames of a project from a folder, on the Mac and on Linux"
+description = "One export as a folder: packed on a Mac, opened and drawn from on any machine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,22 +8,25 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+flate2 = "1.1"
 pm-eval = { path = "../pm-eval" }
 pm-export = { path = "../pm-export" }
 pm-gpu = { path = "../pm-gpu" }
-# For the build script: where FFmpeg is.
 pm-media = { path = "../pm-media" }
 pm-model = { path = "../pm-model" }
 pm-protocol = { path = "../pm-protocol" }
 pm-render = { path = "../pm-render" }
 pm-time = { path = "../pm-time" }
 png = "0.18"
-serde_json.workspace = true
+serde.workspace = true
+# A number comes back as it was written.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2 = { workspace = true, features = ["std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+pm-glsl = { path = "../pm-glsl" }
 pm-text = { path = "../pm-text", features = ["system"] }
+pm-vector = { path = "../pm-vector", features = ["render"] }
 
 [dev-dependencies]
-pm-vector = { path = "../pm-vector", features = ["render"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-sha2 = { workspace = true, features = ["std"] }
