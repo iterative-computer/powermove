@@ -203,6 +203,8 @@ pub enum Build {
     #[default]
     None,
     Working,
+    /// The library couldn't open during setup: the request goes once it does.
+    Later,
     Ready,
     /// The agent could not start, or stopped with an error.
     Failed,
