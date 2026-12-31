@@ -36,8 +36,8 @@ pub fn show_link(link: &objc2_app_kit::NSButton, form: &super::form::NewProjectF
 pub fn new_project_sheet(
     form: &super::form::NewProjectForm,
     tokens: &pm_design::Tokens,
-    mtm: MainThreadMarker,
 ) -> super::sheet_layout::native::Sheet {
+    let mtm = MainThreadMarker::new().unwrap();
     use super::{form::*, sheet_layout::native::Sheet};
     use objc2_app_kit::*;
     let errors = form.validation();

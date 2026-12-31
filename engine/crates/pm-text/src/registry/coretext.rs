@@ -1,3 +1,4 @@
+use super::FontMemoryUsage;
 use super::{
     FaceSource, FallbackManifest, MANIFEST_SAMPLES, ManifestFace, ProjectDescriptors,
     ScriptFallback, content_key, select_face, source_key, web_synthesis,
@@ -260,31 +261,6 @@ pub struct CoreTextRegistry {
     /// The installed-font epoch its lookups were made under
     /// ([`crate::system_fonts::epoch`]).
     system_epoch: u64,
-}
-
-/// Byte lengths of font payloads retained by this registry. The category
-/// totals can overlap because a `FontBytes` value is shared across maps;
-/// `unique_full_bytes` counts each backing value once by its stable identity.
-/// Mapped file lengths describe mappings, not resident physical pages.
-#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FontMemoryUsage {
-    pub files: usize,
-    pub file_bytes: u64,
-    pub table_fonts: usize,
-    pub table_font_bytes: u64,
-    pub blobs: usize,
-    pub blob_bytes: u64,
-    pub sources: usize,
-    pub source_bytes: u64,
-    pub project_faces: usize,
-    pub project_face_bytes: u64,
-    pub faces: usize,
-    pub face_bytes: u64,
-    pub subsets: usize,
-    pub subset_bytes: u64,
-    pub unique_full_bytes: u64,
-    pub total_unique_payload_bytes: u64,
 }
 
 fn unique_font_bytes<'a>(fonts: impl IntoIterator<Item = &'a FontBytes>) -> u64 {

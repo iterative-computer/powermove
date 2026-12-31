@@ -1956,7 +1956,7 @@ impl StoreWindow {
         if !self.native_content.get() && event.keystroke.key != "escape" {
             return;
         }
-        if matches!(event.keystroke.key.as_str(), "f" | "k") && event.keystroke.modifiers.platform {
+        if matches!(event.keystroke.key.as_str(), "f" | "k") && event.keystroke.modifiers.secondary() {
             if let Some(field) = &self.search {
                 field.read(cx).focus();
             }

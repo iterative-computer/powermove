@@ -205,7 +205,7 @@ pub fn install(window: &mut gpui::Window, cx: &mut gpui::App) {
         return;
     }
     pm_telemetry::main_thread::install();
-    gpui_macos::feel::observe(pm_telemetry::frame, pm_telemetry::note_input);
+    crate::gpui_system::feel::observe(pm_telemetry::frame, pm_telemetry::note_input);
     // Four beats a second: the watchdog calls a main thread hung after 2 s.
     let timer = cx.background_executor().clone();
     cx.spawn(async move |_| {

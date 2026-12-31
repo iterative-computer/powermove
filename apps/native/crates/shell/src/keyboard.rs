@@ -134,12 +134,14 @@ impl Resolver {
         let typed_behind = key.field
             && key.chord == "escape"
             && (!self.queue.is_empty() || self.pending.is_some() || self.waiting_replay.is_some());
-        if matches!(key.chord.as_str(), "escape" | "cmd+." | "cmd+q")
+        let quit = key.chord == "cmd+q" || (cfg!(not(target_os = "macos")) && key.chord == "ctrl+q");
+        let cancel = key.chord == "cmd+." || (cfg!(not(target_os = "macos")) && key.chord == "ctrl+.");
+        if (key.chord == "escape" || quit || cancel)
             && !key.up
             && !self.bypass_lane
             && !typed_behind
         {
-            if key.chord == "cmd+q" {
+            if quit {
                 return vec![Effect::Dispatch {
                     token: key.token,
                     command: "quit".into(),
@@ -152,10 +154,10 @@ impl Resolver {
                 bypass_lane: true,
                 ..Default::default()
             };
-            if key.chord == "cmd+." {
+            if cancel {
                 lane.bindings.push(Binding {
                     id: "shell.cancel".into(),
-                    chord: "cmd+.".into(),
+                    chord: key.chord.clone(),
                     command: "cancel".into(),
                     args: vec![],
                     priority: i32::MAX,

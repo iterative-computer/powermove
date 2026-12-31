@@ -309,3 +309,8 @@ mod signal_tests {
 
 #[cfg(target_os = "macos")]
 pub(crate) type QuitGuard = objc2::rc::Retained<QuitDelegate>;
+
+#[cfg(target_os = "linux")]
+mod date;
+#[cfg(target_os = "linux")]
+pub(crate) use date::{Date, date};

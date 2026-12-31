@@ -1105,7 +1105,7 @@ fn free(folder: &Path) -> Option<u64> {
     unsafe {
         let mut stat: libc::statfs = std::mem::zeroed();
         (libc::statfs(path.as_ptr(), &mut stat) == 0)
-            .then(|| stat.f_bavail * u64::from(stat.f_bsize))
+            .then(|| stat.f_bavail * stat.f_bsize as u64)
     }
 }
 

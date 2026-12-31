@@ -1895,7 +1895,7 @@ impl Controller {
         .detach();
         // The profile's Appearance, Download Updates Automatically and Use My
         // MCP Servers, from launch on.
-        crate::appearance::follow(&kernel.state());
+        crate::appearance::follow(&kernel.state(), cx);
         crate::updates::follow(&kernel.state(), cx);
         crate::user_mcp::follow(&kernel.state(), cx);
         let events = kernel.subscribe();
@@ -1960,7 +1960,7 @@ impl Controller {
                                 KernelEvent::StateChanged { change, .. } => {
                                     if !matches!(change, pm_kernel::state::StateChange::Ui { .. }) {
                                         force_panels = true;
-                                        crate::appearance::follow(&v.kernel.state());
+                                        crate::appearance::follow(&v.kernel.state(), cx);
                                         crate::updates::follow(&v.kernel.state(), cx);
                                         crate::user_mcp::follow(&v.kernel.state(), cx);
                                     }
@@ -3717,7 +3717,7 @@ impl Controller {
         crate::telemetry::note_source(&mut self.telemetry_open, &source);
         let received = match &source {
             SessionSource::File(path) => {
-                gpui_macos::ReceivedDrop::for_paths(std::slice::from_ref(path))
+                crate::gpui_system::ReceivedDrop::for_paths(std::slice::from_ref(path))
             }
             _ => None,
         };
@@ -3960,7 +3960,7 @@ impl Controller {
         saved: bool,
         created: bool,
         pending: impl std::future::Future<Output = Option<Result<ShellReply, KernelFailure>>> + 'static,
-        received: Option<gpui_macos::ReceivedDrop>,
+        received: Option<crate::gpui_system::ReceivedDrop>,
         cx: &mut Context<Self>,
     ) {
         // Only a window without a project opens one (`open_named`,
@@ -4560,7 +4560,8 @@ impl Controller {
             return;
         };
         if key == self.window_key {
-            gpui_macos::child_window::raise_if_active(&self.host.borrow().window);
+            let window = self.host.borrow().window.clone();
+            crate::gpui_system::raise_if_active(&window, cx);
             return;
         }
         // Only while the app is active, as for this window: activating the
@@ -4568,7 +4569,8 @@ impl Controller {
         // launch restoring its windows that is also handed one of their
         // files, an agent's open) in front of the one the person is using.
         if let Some(editor) = crate::entry::editor(key, cx) {
-            gpui_macos::child_window::raise_if_active(&editor.read(cx).host.borrow().window);
+            let window = editor.read(cx).host.borrow().window.clone();
+            crate::gpui_system::raise_if_active(&window, cx);
         }
     }
     /// An internal error stopped this window's project: the kernel takes no
@@ -5190,8 +5192,8 @@ impl Controller {
                 // P-LAUNCH-TRACE: Home's list is its content.
                 static FIRST: std::sync::Once = std::sync::Once::new();
                 FIRST.call_once(|| {
-                    gpui_macos::launch::mark("recent");
-                    gpui_macos::launch::arm_present("recent");
+                    crate::gpui_system::launch::mark("recent");
+                    crate::gpui_system::launch::arm_present("recent");
                 });
             }
         })
@@ -6396,7 +6398,7 @@ impl Controller {
             // Home, keep the editor open.
             "closeProject" => {
                 if self.session.is_some() {
-                    gpui_macos::feel::note_now("tab.close");
+                    crate::gpui_system::feel::note_now("tab.close");
                     self.request_close(crate::lifecycle::Intent::Project, cx);
                 }
             }
@@ -6412,16 +6414,16 @@ impl Controller {
                     }
                 }
                 CloseTab::Project => {
-                    gpui_macos::feel::note_now("tab.close");
+                    crate::gpui_system::feel::note_now("tab.close");
                     self.request_close(crate::lifecycle::Intent::Project, cx)
                 }
                 CloseTab::Window => {
-                    gpui_macos::feel::note_now("tab.close");
+                    crate::gpui_system::feel::note_now("tab.close");
                     self.request_close(crate::lifecycle::Intent::Window, cx)
                 }
             },
             "closeWindow" => {
-                gpui_macos::feel::note_now("tab.close");
+                crate::gpui_system::feel::note_now("tab.close");
                 self.request_close(crate::lifecycle::Intent::Window, cx)
             }
             // The project name's menu.
@@ -6632,7 +6634,6 @@ impl Controller {
                     &self.host.borrow().window,
                     &draft,
                     &pm_shell::tokens(),
-                    objc2::MainThreadMarker::new().expect("menu commands run on the main thread"),
                 );
                 cx.spawn(async move |this, cx| {
                     let answer = sheet.result.recv().await;

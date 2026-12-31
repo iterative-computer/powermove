@@ -367,6 +367,14 @@ pub(crate) fn bring(from: &Path, to: &Path) -> std::io::Result<bool> {
 }
 /// Clones `from` to `to` so both share their bytes. False where the disk
 /// can't.
+#[cfg(not(target_os = "macos"))]
+fn clone(_: &Path, _: &Path) -> std::io::Result<bool> {
+    // `fs::copy` shares them itself where the disk can.
+    Ok(false)
+}
+/// Clones `from` to `to` so both share their bytes. False where the disk
+/// can't.
+#[cfg(target_os = "macos")]
 fn clone(from: &Path, to: &Path) -> std::io::Result<bool> {
     let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
     let (from, to) = (c(from)?, c(to)?);

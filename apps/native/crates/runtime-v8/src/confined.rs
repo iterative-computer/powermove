@@ -26,6 +26,7 @@ impl RuntimePool {
         executable: &Path,
         confinement: Confinement,
     ) -> Result<Realm> {
+        crate::require_walls()?;
         let name = format!("{}:{:?}", self.scope, RealmKind::V4Extension(panel.into()));
         let mut limits = self.config.limits.clone();
         limits.heap_bytes = crate::host::builtin_heap_bytes(panel);
@@ -203,7 +204,7 @@ fn relay_worker(
                         if !confirmed {
                             let confined = helper.status().confinement.get("seatbelt")
                                 == Some(&Value::Bool(true));
-                            if !confined && cfg!(target_os = "macos") {
+                            if !confined {
                                 return Err(Error::Invalid(
                                     "Store confinement was not established",
                                 ));

@@ -78,6 +78,7 @@ mod comment_recording;
 mod comment_layer;
 mod comments;
 mod gizmo;
+mod gpui_system;
 mod gizmo_layer;
 #[cfg(all(test, target_os = "macos"))]
 mod gpui_memory_tests;
@@ -513,7 +514,7 @@ fn main() -> Result<()> {
         );
     }
     diag::mark_start();
-    gpui_macos::launch::mark("main");
+    gpui_system::launch::mark("main");
     // Development builds: the first-run stage drawn offscreen (stills, a
     // recording and frame costs) into a folder; no window opens.
     #[cfg(debug_assertions)]
@@ -632,7 +633,7 @@ fn main() -> Result<()> {
     // wait while the app is inactive, and with `--open` stand for captures.
     #[cfg(debug_assertions)]
     if let Some(stage) = sheet_hold(&lane_flags) {
-        gpui_macos::child_window::hold_sheets_while_inactive(stage);
+        gpui_system::child_window::hold_sheets_while_inactive(stage);
     }
     #[cfg(not(debug_assertions))]
     let _ = lane_flags;
@@ -753,7 +754,7 @@ fn main() -> Result<()> {
             viewer.load(std::sync::atomic::Ordering::Acquire) || export_coordinator::exporting()
         }),
     );
-    gpui_macos::launch::mark("engine");
+    gpui_system::launch::mark("engine");
     // Filled once the library is attached; the MCP server waits for that too.
     let server = Arc::new(std::sync::Mutex::new(None));
     let handle = actor.handle();
