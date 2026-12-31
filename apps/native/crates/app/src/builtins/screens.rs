@@ -261,6 +261,7 @@ fn application_screens(
     saved: &BTreeMap<String, String>,
 ) -> Vec<Value> {
     use pm_compat_runner::{compile, discovery};
+    use pm_ext_history::origin::{Origin, Runs};
     let compiler = compile::LazySvelte::new(runtime.compiler_pool());
     let cache = profile.join("extensions-build");
     discovery::scan(&crate::extensions::roots(profile))
@@ -292,7 +293,9 @@ fn application_screens(
                 return None;
             }
             let entry = manifest["entry"].as_str().unwrap_or("index.ts");
-            match compile::compile(&found.directory, entry, 4, &compiler, Some(&cache)) {
+            // What it may run as is asked of the files compiled, as the host does.
+            match compile::compile(&Origin::of(&found.directory), entry, 4, &compiler, Some(&cache)) {
+                Ok(graph) if graph.runs() != Runs::Freely => None,
                 Ok(graph) => {
                     if declared.is_none() && !graph.has_panel {
                         return None;
@@ -600,7 +603,7 @@ mod tests {
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
         let runtime = Builtins::application(actor.handle(), || {}, None).unwrap();
         let compiler = pm_compat_runner::compile::LazySvelte::new(runtime.compiler_pool());
-        let graph = pm_compat_runner::compile::compile(dir.path(), "mount.tsx", 4, &compiler, None)
+        let graph = pm_compat_runner::compile::compile(&pm_ext_history::origin::Origin::of(dir.path()), "mount.tsx", 4, &compiler, None)
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let generation = crate::ticket::answer(
