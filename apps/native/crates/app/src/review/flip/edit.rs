@@ -6,11 +6,11 @@
 use super::{Controller, Frames, On, commands::told, film::seconds, go, is_on, play, wake};
 use crate::{timeline_surface::{Choose, Delegate, TimelineSurface}, v4_view::Outline, versions::{State, Versions}};
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _, IntoElement as _, MouseButton, ParentElement as _, Pixels, Point, StatefulInteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _, IntoElement as _, MouseButton, ParentElement as _, Pixels, Point, Role, StatefulInteractiveElement as _,
     Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use pm_cloud_client::wire::{Uuid, reviews::ReviewVideo};
-use pm_kernel::{KernelActor, KernelConfig, Looks, OpenSource, state::{StateOp, StateTransaction, UiState}};
+use pm_kernel::{KernelActor, KernelConfig, KernelFailure, KernelHandle, Looks, OpenSource, Pending, state::{StateAck, StateOp, StateTransaction, UiState}};
 use pm_model::Value;
 use pm_panel_timeline::HostEffect;
 use pm_protocol::common::PlaybackRate;
@@ -30,7 +30,7 @@ pub(super) struct Edit {
     /// This Mac has the version; without it there is the video's length only.
     whole: bool,
     pub length: f64,
-    _kernel: KernelActor,
+    kernel: KernelActor,
 }
 impl Edit {
     pub fn is_of(&self, video: &ReviewVideo) -> bool {
@@ -51,13 +51,17 @@ struct Read {
 
 /// Has the edit of `video` be there, soon if it isn't yet.
 pub(super) fn ready(v: &mut Controller, video: &ReviewVideo, cx: &mut Context<Controller>) {
-    if v.flip.edit.as_ref().is_some_and(|edit| edit.is_of(video)) || v.flip.reads.as_ref() == Some(&video.id) {
+    let view = v.published.as_ref().map(|p| p.ui_state.timeline.clone());
+    if let Some(edit) = v.flip.edit.as_ref().filter(|edit| edit.is_of(video)) {
+        drop(look_like(&edit.kernel.handle(), view.as_deref()));
+        return;
+    }
+    if v.flip.reads.as_ref() == Some(&video.id) {
         return;
     }
     let Some(frames) = Frames::of(video) else { return };
     v.flip.reads = Some(video.id.clone());
     let versions = v.versions();
-    let view = v.published.as_ref().map(|p| p.ui_state.timeline.clone());
     let (video, project) = (video.clone(), v.session.as_ref().map(|s| s.project.clone()));
     cx.spawn(async move |this, cx| {
         let read = cx.background_executor().spawn({
@@ -90,18 +94,8 @@ fn read(versions: Option<&Versions>, video: &ReviewVideo, frames: &Frames, view:
     let kernel = KernelActor::spawn(KernelConfig::default());
     let handle = kernel.handle();
     handle.open(OLD, OpenSource::Untitled(project)).wait()?.ok()?;
-    // Layers or tracks, and as wide a column as in theirs; how far it is
-    // zoomed in and where it stands are this one's own.
-    if let Some(Value::Object(view)) = view {
-        let mut next = pm_model::Map::new();
-        for (key, value) in view.iter() {
-            if !matches!(key.as_str(), Some("nativePps" | "nativeScrollTime" | "nativeScrollY")) {
-                next.insert(key.clone(), value.clone());
-            }
-        }
-        let ui = |timeline| UiState { timeline: std::sync::Arc::new(Value::Object(timeline)), ..UiState::default() };
-        let ops = vec![StateOp::UiMerge { project: OLD.into(), base: ui(Default::default()), next: ui(next) }];
-        let _ = handle.state_transaction(StateTransaction { ops, ..Default::default() }).wait();
+    if let Some(sent) = look_like(&handle, view) {
+        let _ = sent.wait();
     }
     handle.looks(OLD, Some(Looks::Around));
     let published = handle.published(OLD)?;
@@ -115,6 +109,20 @@ fn read(versions: Option<&Versions>, video: &ReviewVideo, frames: &Frames, view:
     }
     let length = crate::session::composition_duration(&published).max(end);
     Some(Read { kernel, sources, offline, whole, length })
+}
+/// Layers or tracks, and as wide a column as in theirs; how far it is zoomed
+/// in and where it stands are this one's own.
+fn look_like(kernel: &KernelHandle, view: Option<&Value>) -> Option<Pending<Result<StateAck, KernelFailure>>> {
+    let Some(Value::Object(view)) = view else { return None };
+    let mut next = pm_model::Map::new();
+    for (key, value) in view.iter() {
+        if !matches!(key.as_str(), Some("nativePps" | "nativeScrollTime" | "nativeScrollY")) {
+            next.insert(key.clone(), value.clone());
+        }
+    }
+    let ui = |timeline| UiState { timeline: std::sync::Arc::new(Value::Object(timeline)), ..UiState::default() };
+    let ops = vec![StateOp::UiMerge { project: OLD.into(), base: ui(Default::default()), next: ui(next) }];
+    Some(kernel.state_transaction(StateTransaction { ops, ..Default::default() }))
 }
 /// A composition as long as the video, with nothing in it.
 fn empty(video: &ReviewVideo, end: f64) -> Option<Value> {
@@ -141,7 +149,7 @@ fn put(v: &mut Controller, video: Uuid, read: Read, cx: &mut Context<Controller>
         timeline.set_audio_sources(read.sources, cx);
         timeline
     });
-    Edit { timeline, video, whole: read.whole, length: read.length, _kernel: read.kernel }
+    Edit { timeline, video, whole: read.whole, length: read.length, kernel: read.kernel }
 }
 
 /// The glyph of a kind of layer, as the outline has it (`kindSymbol` in the
@@ -205,6 +213,8 @@ fn button(v: &Controller, tokens: &pm_design::Tokens, window: &Window, cx: &mut 
     let name = if plays { "pause.fill" } else { "play.fill" };
     div()
         .id("review-play")
+        .role(Role::Button)
+        .aria_label(if plays { "Pause" } else { "Play" })
         .absolute()
         .left(px(m.hit / 4.))
         .top(px((m.ruler - m.hit) / 2.))
@@ -214,7 +224,7 @@ fn button(v: &Controller, tokens: &pm_design::Tokens, window: &Window, cx: &mut 
         .items_center()
         .justify_center()
         .hover(|d| d.bg(rgb(tokens.colors.hover)))
-        .child(pm_shell::symbol::symbol(name, m.symbol_panel, pm_shell::symbol::Weight::Regular, tokens.colors.text, window))
+        .child(pm_shell::symbol::symbol(name, m.symbol_panel, pm_shell::symbol::Weight::Regular, tokens.colors.secondary, window))
         .on_click(cx.listener(|v, _, _, cx| {
             let plays = v.flip.on.as_ref().is_some_and(|on| on.plays);
             play(v, if plays { PlaybackRate::STOPPED } else { PlaybackRate::NORMAL }, cx);
@@ -301,7 +311,75 @@ impl Delegate for Looking {
     fn covered(&self, at: Point<Pixels>, cx: &App) -> bool {
         self.0.upgrade().is_none_or(|v| {
             let v = v.read(cx);
-            !is_on(v) || v.builtins.natives.cover().is_some_and(|cover| cover.contains(&at))
+            // Nothing under the shade answers to the pointer.
+            let ruler = v.builtins.timeline_place.map_or(0., |(bounds, header)| bounds.y + header + v.host.borrow().tokens.metrics.ruler);
+            !is_on(v) || f32::from(at.y) >= ruler || v.builtins.natives.cover().is_some_and(|cover| cover.contains(&at))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::versions::tests::{edited, opened, titles};
+    use pm_cloud_client::wire::reviews::{Film, Rate};
+
+    fn film(comp: &str, commit: Option<String>) -> ReviewVideo {
+        let mut video = super::super::film::tests::video(&Film { width: 320, height: 180, frame_rate: Rate { num: 30, den: 1 }, frames: 150, audio: false }, None);
+        video.comp = comp.into();
+        video.commit = commit.map(|commit| serde_json::from_value(json!(commit)).unwrap());
+        video
+    }
+    fn layers(read: &Read) -> Vec<String> {
+        let published = read.kernel.handle().published(OLD).unwrap();
+        let root = published.snapshot.root().unwrap();
+        let comp = pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref()).unwrap();
+        pm_kernel::model::layers_of(comp).map(|layer| crate::node_string(layer.get("name").unwrap()).unwrap().to_owned()).collect()
+    }
+    #[test]
+    fn the_edit_is_the_one_then_whatever_became_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // With a font and a generator that this Mac doesn't have.
+        let mut then = titles("Hello");
+        then["layers"][0]["d"]["font"] = "Nobody Has This".into();
+        let mut gone = then["layers"][0].clone();
+        (gone["id"], gone["name"], gone["type"]) = ("x".into(), "Gone".into(), "extension".into());
+        gone["d"] = json!({ "extension": "someone.gone", "params": {} });
+        then["layers"].as_array_mut().unwrap().push(gone);
+        let (actor, versions) = opened(dir.path(), &then);
+        let commit = versions.edit_head();
+        // Another composition, of another size, rate and length, and no other.
+        let mut now = titles("Else");
+        (now["compId"], now["w"], now["h"], now["fps"], now["dur"]) = ("tall".into(), 180.into(), 320.into(), 24.into(), 1.into());
+        now["comps"] = json!({});
+        edited(&actor, &versions, &now);
+        let before = versions.open_revision();
+        let of = |comp: &str, commit| {
+            let video = film(comp, commit);
+            read(Some(&versions), &video, &Frames::of(&video).unwrap(), None).unwrap()
+        };
+        let main = of("main", Some(commit.clone()));
+        assert!(main.whole);
+        assert_eq!((layers(&main), main.length), (vec!["Title".to_owned(), "Gone".into()], 5.));
+        let end = of("end", Some(commit));
+        assert!(end.whole && layers(&end).is_empty());
+        // A version, or a composition, that isn't on this Mac: its length.
+        for (comp, commit) in [("main", None), ("main", Some("0123456789abcdef0123456789abcdef01234567".to_owned()))] {
+            let bare = of(comp, commit);
+            assert!(!bare.whole && layers(&bare).is_empty() && bare.length == 5.);
+        }
+        assert_eq!(versions.open_revision(), before);
+        // It takes no edit, from anybody.
+        let call = pm_kernel::Call::Restore {
+            project: pm_model::json::parse(&titles("Written").to_string()).unwrap(),
+            label: "Edit".into(),
+            fonts: None,
+            expected_revision: main.kernel.handle().published(OLD).unwrap().revision(),
+            expected_document: main.kernel.handle().published(OLD).unwrap().snapshot.doc_id,
+        };
+        let request = pm_kernel::Request::new(pm_kernel::Caller::native(), call);
+        assert!(main.kernel.handle().call_blocking(OLD, request).is_err());
+        assert_eq!(layers(&main).len(), 2);
+        actor.shutdown();
     }
 }

@@ -66,8 +66,7 @@ pub(crate) struct Side {
     back: Option<Instant>,
     /// The video whose edit is being read.
     reads: Option<Uuid>,
-    /// The video whose notes had their pictures made.
-    stills: Option<Uuid>,
+    stills: stills::Made,
     /// Agents' commands that run right now: they are for the editor's own edit.
     agents: Rc<Cell<usize>>,
     /// The command that runs is one of theirs.
@@ -148,7 +147,6 @@ pub fn enter(v: &mut Controller, review: &Review, video: &ReviewVideo, frame: Op
     let frames = Frames::of(video);
     let last = frames.map_or(0, |frames| frames.count - 1);
     v.flip.turn += 1;
-    v.flip.stills = None;
     v.flip.on = Some(On {
         review: review.clone(),
         video: video.clone(),
@@ -188,6 +186,7 @@ pub fn enter(v: &mut Controller, review: &Review, video: &ReviewVideo, frame: Op
     edit::ready(v, video, cx);
     look::put(v, cx);
     v.follow_shown(cx);
+    v.update_view_builtins(cx);
     wait_for(v, PATIENCE, cx);
     changed(v, cx);
 }
@@ -247,12 +246,22 @@ pub fn fetch_ahead(v: &mut Controller, review: &Review, video: &ReviewVideo, cx:
     if v.flip.on.is_none() {
         edit::ready(v, video, cx);
     }
-    if let Some(file) = video.video.clone().filter(|file| !files::has(&v.profile, &file.sha256)) {
-        let (profile, review, video) = (v.profile.clone(), review.id.clone(), video.id.clone());
-        crate::collab::run(cx, move |cloud| {
-            files::fetch(cloud, &profile, (&review, &video), &file, &mut |_| true)
-        }, |_, _| {});
+    let Some(file) = video.video.clone() else { return };
+    if files::has(&v.profile, &file.sha256) {
+        return stills::due(v, review, video, cx);
     }
+    let (profile, ids) = (v.profile.clone(), (review.id.clone(), video.id.clone()));
+    let (this, stop, of) = (cx.entity().downgrade(), v.flip.stills.stop.clone(), (review.clone(), video.clone()));
+    let watch = stop.clone();
+    crate::collab::run(cx, move |cloud| {
+        files::fetch(cloud, &profile, (&ids.0, &ids.1), &file, &mut |_| !watch.load(Ordering::Relaxed))
+    }, move |fetched, cx| {
+        let _ = this.update(cx, |v, cx| {
+            if fetched.is_ok() && !stop.load(Ordering::Relaxed) {
+                stills::due(v, &of.0, &of.1, cx);
+            }
+        });
+    });
 }
 
 // ── What the window asks ────────────────────────────────────────────────────
@@ -292,6 +301,15 @@ pub(crate) fn time(v: &Controller) -> f64 {
         Some((on, frames)) => seconds(frames.begins(on.frame)),
         None => v.time(),
     }
+}
+/// What the viewer's header and its bar say of it.
+pub(crate) fn fact(v: &Controller) -> serde_json::Value {
+    let Some(on) = &v.flip.on else { return serde_json::Value::Null };
+    let (duration, rate) = measures(v);
+    serde_json::json!({
+        "w": v.dimensions[0], "h": v.dimensions[1], "zoom": v.view.zoom,
+        "time": time(v), "playing": on.plays, "duration": duration, "fps": rate.to_f64(),
+    })
 }
 /// Zoom and pan of the editor's own picture, whichever is looked at.
 pub(crate) fn own_view(v: &Controller) -> &ViewPlacement {
@@ -525,8 +543,12 @@ fn wake(v: &Controller) {
         let _ = wake.try_send(());
     }
 }
-fn changed(v: &Controller, cx: &mut Context<Controller>) {
+fn changed(v: &mut Controller, cx: &mut Context<Controller>) {
     wake(v);
+    // Without a timeline the viewer's own bar has the time.
+    if v.timeline_shown == Some(false) {
+        v.update_view_builtins(cx);
+    }
     cx.notify();
 }
 
@@ -598,8 +620,9 @@ pub(crate) fn tick(v: &mut Controller, sample: &PlaybackTick, clock: Option<Cloc
     if was.1 != is.1 || was.2 != is.2 || was.3 != is.3 {
         cx.notify();
     }
-    if was != is && !on.plays {
-        stills::due(v, cx);
+    if was != is && !on.plays && on.picture == Picture::There {
+        let (review, video) = (on.review.clone(), on.video.clone());
+        stills::due(v, &review, &video, cx);
     }
     let on = v.flip.on.as_ref()?;
     // Paused, the playhead stands where it was sent, before its picture came.

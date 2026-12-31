@@ -2646,7 +2646,7 @@ impl TimelineSurface {
         // Four switches stand side by side, then the kind.
         let (first, each) = (m.hit * 2. / 3., m.hit * 5. / 6.);
         let badge = first + each * 3.7;
-        let name_at = badge + m.kind_badge + m.gap;
+        let name_at = badge + m.kind_badge + t.space.xs;
         let sign = |name: &str, color, middle: f32, window: &Window| {
             div()
                 .absolute()
@@ -2658,6 +2658,7 @@ impl TimelineSurface {
                 .justify_center()
                 .child(symbol(name, m.symbol_panel, Weight::Regular, color, window))
         };
+        let linked = (0..).map_while(|ordinal| scene.span(ordinal)).filter(|(row, ..)| pm_panel_timeline::tracks::parse_linked_row(&row.id).is_some()).count();
         let rows = scene.visible_range(scroll, height).filter_map(|ordinal| {
             let (row, top, bottom) = scene.span(ordinal)?;
             let base = div().absolute().left_0().w_full().top(px((top - scroll) as f32)).h(px((bottom - top) as f32)).overflow_hidden();
@@ -2676,6 +2677,28 @@ impl TimelineSurface {
                     .child(name)
                     .when(long, |d| d.child(div().absolute().right_0().h_full().w(px(m.hit)).bg(fades)))
             };
+            if let pm_panel_timeline::render::RowContent::Track { clips } = &row.content {
+                let holds = match clips.as_slice() {
+                    [] => String::new(),
+                    [one] => one.name.clone(),
+                    many => format!("{} clips", many.len()),
+                };
+                let label = div()
+                    .absolute()
+                    .left(px(m.gap * 2. + m.hit))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .font_weight(gpui::FontWeight(t.typography.medium_weight))
+                    .when(clips.is_empty(), |d| d.text_color(rgb(t.colors.muted)))
+                    .child(track_name(&row.id, linked)?);
+                return Some(
+                    base.child(label)
+                        .child(name(m.gap * 3. + m.hit * 2., holds).text_color(rgb(t.colors.secondary)))
+                        .border_b(px(m.border))
+                        .border_color(rgb(t.colors.separator)),
+                );
+            }
             let base = match pm_panel_timeline::v4::parse_row(&row.id).ok()? {
                 RowId::Layer(id) => {
                     let layer = self.model.index.layer(&id)?;
@@ -2700,7 +2723,7 @@ impl TimelineSurface {
                         .child(name(name_at + depth, layer.name.to_string()))
                 }
                 RowId::Property { channel, .. } => base.child(name(name_at + m.timeline_indent, pm_panel_timeline::property_label(&channel))),
-                _ => base.child(name(m.hit / 2., row.accessibility_label.clone())),
+                _ => base.child(name(name_at, row.accessibility_label.clone())),
             };
             Some(base.border_b(px(m.border)).border_color(rgb(t.colors.separator)))
         });
@@ -9322,6 +9345,20 @@ impl Render for TimelineSurface {
             .children(change_bar)
             .children(self.easing_overlay(cx))
     }
+}
+/// A track's short name, `V1`. `linked` tracks of clips' own sound come before
+/// the other audio.
+fn track_name(row: &str, linked: usize) -> Option<String> {
+    use pm_panel_timeline::{tracks::{Area, parse_linked_row}, v4::parse_track_row};
+    if let Some(n) = parse_linked_row(row) {
+        return Some(format!("A{}", n + 1));
+    }
+    let (area, lane) = parse_track_row(row)?;
+    Some(match area {
+        Area::Video => format!("V{}", lane + 1),
+        Area::Audio => format!("A{}", linked + lane + 1),
+        Area::Captions => format!("C{}", lane + 1),
+    })
 }
 /// Where something was last drawn, in window points.
 type Drawn = Rc<std::cell::Cell<Option<Bounds<Pixels>>>>;

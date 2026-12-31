@@ -81,6 +81,10 @@ pub(crate) fn gate(v: &mut Controller, cmd: &Command, window: &mut Window, cx: &
         Kind::Passes => None,
         Kind::Leaves => Some(true),
         Kind::Film => Some(film(v, cmd, window, cx)),
+        // The key may do more than one thing, and another of them is for here.
+        Kind::Edits if cmd.token.is_some_and(|key| v.host.borrow().offers_later(key, |name| matches!(kind(name), Kind::Film | Kind::Passes))) => {
+            Some(false)
+        }
         Kind::Edits => {
             // What is typed or read somewhere isn't the edit.
             let field = name.starts_with("context") && v.host.borrow().system(name);
@@ -195,20 +199,8 @@ pub(crate) fn told(v: &mut Controller, cx: &mut Context<Controller>) {
     let client = &on.review.client;
     let message = format!("This is what {} saw", if client.chars().count() > 40 { "your client" } else { client });
     crate::v4_native::announce(&v.host.borrow().window, &message);
-    let (back, close) = (cx.entity().downgrade(), cx.entity().downgrade());
-    v.action_toast = Some(cx.new(|cx| {
-        ToastView::closable(
-            message,
-            ("Go to Mine", move |cx: &mut gpui::App| drop(back.update(cx, |v, cx| leave(v, cx)))),
-            move |cx: &mut gpui::App| {
-                let _ = close.update(cx, |v, cx| {
-                    v.action_toast = None;
-                    cx.notify();
-                });
-            },
-            cx,
-        )
-    }));
+    let back = cx.entity().downgrade();
+    v.action_toast = Some(cx.new(|cx| ToastView::with_action(message, "Go to Mine", move |cx| drop(back.update(cx, |v, cx| leave(v, cx))), cx)));
     cx.notify();
 }
 
@@ -244,9 +236,6 @@ mod tests {
         assert_eq!(kind("a command of tomorrow"), Kind::Edits);
         for name in ["play", "nextFrame", "shuttleForward", "gotoStart"] {
             assert!(all.contains(name) && kind(name) == Kind::Film, "{name}");
-        }
-        for name in &all {
-            println!("{:?}\t{name}", kind(name));
         }
     }
 }

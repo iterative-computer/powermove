@@ -835,6 +835,14 @@ pub(crate) mod tests {
         let jobs = EngineJobs::new(kernel.clone(), app, Default::default(), profile.clone(), Default::default());
         (actor, Versions::new(kernel, "p".into(), history, jobs, &profile))
     }
+    impl Versions {
+        pub(crate) fn edit_head(&self) -> String {
+            self.0.history.head().unwrap().unwrap().to_string()
+        }
+        pub(crate) fn open_revision(&self) -> u64 {
+            self.open().unwrap().revision()
+        }
+    }
     pub(crate) fn titles(text: &str) -> serde_json::Value {
         serde_json::json!({"id": "p", "name": "Titles", "compId": "main", "compName": "Main",
             "w": 320, "h": 180, "fps": 30, "dur": 5, "bg": "#000000", "assets": {},

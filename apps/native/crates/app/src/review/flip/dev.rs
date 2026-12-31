@@ -5,7 +5,7 @@
 //! `enter/<video>/<frame>`, `go/<frame>`, `leave`, `turns/<how many>` and
 //! `state/<word>` do as they say.
 use super::{enter, go, leave, state};
-use crate::session::Controller;
+use crate::{review::links, session::Controller};
 use gpui::{App, Context, Entity, WeakEntity};
 use pm_cloud_client::wire::reviews::Review;
 use serde_json::{Value, json};
@@ -53,9 +53,12 @@ fn tell(v: &mut Controller, word: &str, cx: &App) {
     });
     write(v, &value);
 }
-fn video(number: &str) -> Option<(Review, usize)> {
+/// From the file, or from the cloud where none was read.
+fn video(v: &Controller, number: &str, cx: &App) -> Option<(Review, usize)> {
     let number: u32 = number.parse().ok()?;
-    LINKS.with_borrow(|links| links.iter().find_map(|link| Some((link.clone(), link.videos.iter().position(|video| video.number == number)?))))
+    let clouds = || links::of(&crate::takes_panel::document_id(v.published.as_deref()?)?, cx).into();
+    let links = LINKS.with_borrow(|links| (!links.is_empty()).then(|| links.clone())).or_else(clouds)?;
+    links.iter().find_map(|link| Some((link.clone(), link.videos.iter().position(|video| video.number == number)?)))
 }
 pub(crate) fn link(editor: &Entity<Controller>, rest: &str, cx: &mut App) {
     let parts: Vec<&str> = rest.split('/').collect();
@@ -69,7 +72,7 @@ pub(crate) fn link(editor: &Entity<Controller>, rest: &str, cx: &mut App) {
             }
         }
         ["enter", number, frame] => {
-            if let Some((review, at)) = video(number) {
+            if let Some((review, at)) = video(v, number, cx) {
                 enter(v, &review, &review.videos[at], frame.parse().ok(), cx);
             }
         }

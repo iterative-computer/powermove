@@ -2,10 +2,12 @@
 //! frames that were sent with it, to stand in until the video is on this Mac,
 //! and the pictures of the notes' frames, which this Mac makes from it.
 use super::{Controller, Frames, film, files};
+use crate::review::links;
 use gpui::Context;
-use pm_cloud_client::{Cloud, Error, wire::{Uuid, reviews::{May, NoteState, ReviewVideo}}};
+use pm_cloud_client::{Cloud, Error, wire::{Uuid, reviews::{May, NoteState, Review, ReviewNote, ReviewVideo}}};
+use pm_engine_service::Viewer;
 use pm_protocol::common::Ticks;
-use std::{fs, path::{Path, PathBuf}, sync::atomic::Ordering, time::{Duration, Instant}};
+use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
 /// How wide a note's picture is at most.
 const WIDTH: u32 = 1280;
@@ -64,47 +66,63 @@ pub(super) fn small(cloud: &Cloud, profile: &Path, review: &Uuid, video: &Review
     }
 }
 
-/// Makes the pictures of this video's notes that have none, once for a turn,
-/// while it rests.
-pub(super) fn due(v: &mut Controller, cx: &mut Context<Controller>) {
-    let (Some(on), Some(screen)) = (&v.flip.on, &v.flip.screen) else { return };
-    let (Some(frames), Some(file)) = (on.frames, &on.video.video) else { return };
-    if on.review.may != May::Send || v.flip.stills.as_ref() == Some(&on.video.id) {
+/// Which notes had their picture made, or were tried, for as long as the
+/// project is open.
+#[derive(Default)]
+pub(super) struct Made {
+    tried: BTreeSet<Uuid>,
+    /// The project is closed.
+    pub stop: Arc<AtomicBool>,
+}
+impl Drop for Made {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+/// Makes the pictures of this video's notes that have none, once it is on
+/// this Mac, and never while something plays.
+pub(super) fn due(v: &mut Controller, review: &Review, video: &ReviewVideo, cx: &mut Context<Controller>) {
+    let (Some(frames), Some(file)) = (Frames::of(video), &video.video) else { return };
+    if review.may != May::Send {
+        return;
+    }
+    let tried = &mut v.flip.stills.tried;
+    let without = |note: &ReviewNote| note.video_id == video.id && !note.still && note.frame.is_some() && note.state != NoteState::Dismissed;
+    let mut notes = links::notes(&review.id, cx);
+    notes.retain(|note| without(note) && !tried.contains(&note.id));
+    if notes.is_empty() {
         return;
     }
     let Some(held) = files::hold(&v.profile, &file.sha256) else { return };
-    let (engine, playing, stop) = (v.engine.clone(), screen.viewer.clone(), on.stop.clone());
-    let (review, video) = (on.review.id.clone(), on.video.clone());
-    v.flip.stills = Some(on.video.id.clone());
-    crate::collab::run(cx, move |cloud| {
-        let without = |note: &pm_cloud_client::wire::reviews::ReviewNote| {
-            (note.video_id == video.id && !note.still && note.state != NoteState::Dismissed).then_some((note.id.clone(), note.frame?))
-        };
-        let notes: Vec<_> = cloud.review_notes(&review)?.iter().filter_map(without).collect();
-        if notes.is_empty() {
-            return Ok(());
-        }
-        let here = |why: anyhow::Error| Error::Here(why.to_string());
-        let viewer = film::unseen(&engine, &video, &frames, &held).map_err(here)?;
-        for (note, frame) in notes {
-            while playing.desired_playing() && !stop.load(Ordering::Relaxed) {
+    tried.extend(notes.iter().map(|note| note.id.clone()));
+    let play: Vec<_> = v.viewer.iter().chain(v.flip.screen.as_ref().map(|screen| &screen.viewer)).cloned().collect();
+    let (engine, stop, video, review) = (v.engine.clone(), v.flip.stills.stop.clone(), video.clone(), review.id.clone());
+    let (tx, rx) = async_channel::unbounded();
+    let make = move || -> anyhow::Result<()> {
+        let viewer = film::unseen(&engine, &video, &frames, &held)?;
+        for note in notes {
+            while play.iter().any(Viewer::desired_playing) && !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
             }
             if stop.load(Ordering::Relaxed) {
-                return Err(Error::Stopped);
+                break;
             }
-            let picture = still(&viewer, &frames, frame).map_err(here)?;
-            match cloud.set_note_still(&review, &note, picture) {
-                Err(why) if why.passes() => return Err(why),
-                _ => {}
-            }
+            let picture = still(&viewer, &frames, note.frame.unwrap_or(0))?;
+            tx.send_blocking((note, picture))?;
         }
         Ok(())
-    }, |made, _| {
-        if let Err(why) = made && !matches!(why, Error::Stopped | Error::SignedOut) {
-            eprintln!("[review] a note's picture wasn't made: {why:?}");
+    };
+    let _ = std::thread::Builder::new().name("pm-review-stills".into()).spawn(move || {
+        if let Err(why) = make() {
+            eprintln!("[review] a note's picture wasn't made: {why}");
         }
     });
+    cx.spawn(async move |_, cx| {
+        while let Ok((note, picture)) = rx.recv().await {
+            cx.update(|cx| links::keep_still(&review, &note, picture, cx));
+        }
+    })
+    .detach();
 }
 /// One frame as a JPEG.
 fn still(viewer: &film::Unseen, frames: &Frames, frame: u32) -> anyhow::Result<Vec<u8>> {

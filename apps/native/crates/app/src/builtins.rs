@@ -1350,6 +1350,7 @@ impl Controller {
         // with agentStarters).
         // Read from the interface fact synced from the shell, never the shell
         // itself: facts are built while the shell may be mid-update.
+        facts["look"] = flip::fact(self);
         facts["agentStarters"] = self.builtins.interface_mods["agentStarters"].clone();
         facts["agentChanges"] = self.agent_changes.fact();
         facts["vectorEdit"] = vector_edit;
@@ -6556,7 +6557,11 @@ impl Controller {
                 v.host.borrow_mut().defer_viewer_raster(false);
                 cx.notify();
                 // How a client's video is looked at is nobody's to keep.
-                if flip::is_on(v) { None } else { v.write_ui() }
+                if flip::is_on(v) {
+                    v.update_view_builtins(cx);
+                    return None;
+                }
+                v.write_ui()
             }) else {
                 return;
             };
