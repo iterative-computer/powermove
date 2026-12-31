@@ -154,6 +154,7 @@ pub fn entries(
     project: Option<&str>,
 ) -> Vec<(String, Value, bool)> {
     let mut out: Vec<(String, Value, bool)> = vec![];
+    let project = project.map(|id| state.owner(id));
     for entry in state
         .registries
         .get(registry)

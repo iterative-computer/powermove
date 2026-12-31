@@ -110,9 +110,18 @@ pub(crate) const AGENT_UI_COMMANDS: &[&str] = &[
 fn state_key(project: &str, run: Option<&str>) -> String {
     format!("{project}\u{0}{}", run.unwrap_or_default())
 }
-/// The run (and its MCP access, "editor" or "project") a grant token names.
+/// The run (and its MCP access: "editor", "project" or [`crate::held::ACCESS`])
+/// a grant token names.
 fn agent(token: Option<&str>, host: &Automation) -> Option<(String, String)> {
     (host.agent_grants.as_ref()?)(token?)
+}
+/// What a session that runs with "editor" access is told of itself.
+fn situation(held: bool) -> &'static str {
+    if held {
+        "This run sees to a client's note: read and change the open project with run_script and look with render_frames. Nothing else is open to it."
+    } else {
+        "Planning only: read with run_script and look with render_frames; edits are refused in this session."
+    }
 }
 /// Main's orchestrator tools, answered by the window that runs the caller.
 const ORCHESTRATION_TOOLS: &[&str] = &[
@@ -141,6 +150,8 @@ pub(crate) struct Active {
     context: String,
     /// Only a live host-issued Agent-panel grant enables internal editing.
     internal: bool,
+    /// A held run's session: an "editor" one that [`crate::held`] answers for.
+    held: bool,
     baseline: u64,
     pub(crate) transaction: Option<Transaction>,
     workspace: Option<PathBuf>,
@@ -188,7 +199,9 @@ impl Active {
         self.asked = Some(asked);
     }
     fn editor_permits(&self, name: &str) -> bool {
-        if self.internal {
+        if self.held {
+            crate::held::open(name)
+        } else if self.internal {
             catalog::composition_names().iter().any(|tool| tool == name)
         } else {
             catalog::permits("inspection", name)
@@ -507,7 +520,24 @@ impl McpSession {
     }
     /// What an agent sees, typed against this session's live registry.
     pub fn tools(&self) -> Value {
-        crate::script::listing_for(&self.script_registry())
+        let mut tools = crate::script::listing_for(&self.script_registry());
+        if !matches!(self.held(), Ok(false)) {
+            tools.as_array_mut().unwrap().retain(|tool| tool["name"].as_str().is_some_and(crate::held::open));
+        }
+        tools
+    }
+    /// Whether this is a held run's connection, by its token: read again at
+    /// every call, never from what the session or its client says.
+    fn held(&self) -> Result<bool> {
+        if self.agent_token.is_none() {
+            return Ok(false);
+        }
+        let host = self.host.lock().map_err(|_| Error::unavailable("headless host stopped"))?;
+        Ok(agent(self.agent_token.as_deref(), &host).is_some_and(|(_, access)| access == crate::held::ACCESS))
+    }
+    /// Refuses what is closed to a held run, before anything else looks at it.
+    pub(crate) fn check_held(&self, name: &str, args: &Value) -> Result<()> {
+        if self.held()? { crate::held::check(name, args) } else { Ok(()) }
     }
     pub(crate) fn note_eval_playhead(&mut self, time: f64) {
         if let Some(active) = &mut self.active {
@@ -766,6 +796,7 @@ impl McpSession {
 
     pub fn dispatch(&mut self, name: &str, args: &Value) -> Result<Value> {
         self.check_agent_grant()?;
+        self.check_held(name, args)?;
         if !self.take_hold(name == "finish_session")? {
             return Ok(
                 json!({"status":"held","reason":"Your previous write is still waiting; do not retry it."}),
@@ -2916,9 +2947,7 @@ impl McpSession {
             result["project"] = json_value(&input);
         }
         if session.access == "editor" {
-            result["situation"] = json!(
-                "Planning only: read with run_script and look with render_frames; edits are refused in this session."
-            );
+            result["situation"] = json!(situation(session.held));
         }
         if let Some(root) = &session.workspace {
             let staging = session
@@ -2978,11 +3007,12 @@ impl McpSession {
         }
         let access = match granted.as_deref() {
             Some("project") => "project",
-            Some("editor") => "editor",
+            Some("editor" | crate::held::ACCESS) => "editor",
             Some(other) => requested.unwrap_or(other),
             None => requested.unwrap_or("project"),
         };
-        let context = args["context"].as_str().unwrap_or("project");
+        let held = granted.as_deref() == Some(crate::held::ACCESS);
+        let context = args["context"].as_str().filter(|_| !held).unwrap_or("project");
         // A run works in its thread's project, not whichever window is in front.
         let pinned = self.aero_project.clone().or_else(|| {
             self.agent_token
@@ -3002,6 +3032,10 @@ impl McpSession {
                     ));
                 }
                 Some(id)
+            }
+            // A held run is launched on its project, never on the one in front.
+            ("project", None) if held => {
+                return Err(Error::invalid(pm_agents::launch::CLOSED));
             }
             ("project", None) => Some(host.active_project().ok_or_else(|| {
                 Error::invalid("Create or open a project before starting a project session.")
@@ -3025,7 +3059,7 @@ impl McpSession {
         let include_extension_staging = args["includeExtensionStaging"] == true;
         let has_workspace =
             access != "editor" || context == "app" || granted.is_some() || include_extension_staging;
-        let has_workspace = has_workspace && self.aero_project.is_none();
+        let has_workspace = has_workspace && !held && self.aero_project.is_none();
         let input = if (has_workspace || full) && let Some(id) = &project {
             crate::memory::agent_snapshot_model(&host.read_document_model(id)?)
         } else {
@@ -3042,9 +3076,7 @@ impl McpSession {
             result["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
         }
         if access == "editor" {
-            result["situation"] = json!(
-                "Planning only: read with run_script and look with render_frames; edits are refused in this session."
-            );
+            result["situation"] = json!(situation(held));
         }
         let workspace = if !has_workspace {
             None
@@ -3143,6 +3175,7 @@ impl McpSession {
             access: access.into(),
             context: context.into(),
             internal: granted.is_some() || self.aero_project.is_some(),
+            held,
             baseline,
             transaction: None,
             workspace,

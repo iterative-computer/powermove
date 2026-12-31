@@ -34,14 +34,14 @@ async function takeOut(tx: Db, projectId: string, userId: string): Promise<boole
 
 export const projectRoutes = new Hono<Env>()
   .post('/', async (c) => {
-    const caller = callerOf(c), { workspaceId, documentId, name } = await bodyOf(c, Projects.Create.Req.shape.body);
+    const caller = callerOf(c), { workspaceId, documentId, name, reviews } = await bodyOf(c, Projects.Create.Req.shape.body);
     await memberOf(c.var.data.db, caller, workspaceId);
     await limited(c, 'project_create_user', caller.userId);
     const live = and(eq(projects.workspaceId, workspaceId), eq(projects.documentId, documentId), isNull(projects.deletedAt));
     const { id, made } = await c.var.data.tx(async (tx) => {
       await memberOf(tx, caller, workspaceId, { hold: true });
       const [there] = await tx.select({ id: projects.id }).from(projects).where(live).limit(1);
-      const at = async (id: string, made: boolean) => { await shareReviews(tx, caller.userId, { id, workspaceId, documentId }); return { id, made }; };
+      const at = async (id: string, made: boolean) => { if (reviews) await shareReviews(tx, caller.userId, { id, workspaceId, documentId }); return { id, made }; };
       if (there) return at(there.id, false);
       await requireHosting(tx, workspaceId);
       const [count] = await tx.select({ live: sql<number>`count(*)::int` }).from(projects).where(and(eq(projects.workspaceId, workspaceId), isNull(projects.deletedAt)));

@@ -83,6 +83,25 @@ pub mod agent_scripts {
     }
 }
 
+/// Has the tools ask who calls: only tokens this process issued to its
+/// provider runs resolve, each to what its run may do.
+pub(crate) fn resolve_runs(automation: &mut Automation) {
+    use pm_agents::{Access, launch::grants};
+    automation.agent_workspace = Some(Arc::new(grants::workspace));
+    automation.agent_grants = Some(Arc::new(|token: &str| {
+        grants::resolve(token).map(|(run, access)| {
+            let access = match access {
+                Access::Editor => "editor",
+                Access::Project | Access::Computer => "project",
+                Access::Held => pm_mcp::held::ACCESS,
+            };
+            (run, access.to_owned())
+        })
+    }));
+    automation.agent_projects = Some(Arc::new(grants::project));
+    automation.agent_asked = Some(Arc::new(grants::asked));
+}
+
 /// The tool host shared by every connection to this app.
 #[derive(Clone)]
 pub struct Tools {

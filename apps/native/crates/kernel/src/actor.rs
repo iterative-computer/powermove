@@ -2061,6 +2061,7 @@ fn step(kernel: &mut Kernel, shared: &Arc<Shared>, turns: &mut Turns, msg: Msg) 
         } => {
             let result = kernel.open(&project, *source);
             if result.is_ok() {
+                *shared.state.lock().expect("state") = Arc::new(kernel.state().clone());
                 publish(kernel, shared, &project);
             }
             reply(result.clone());

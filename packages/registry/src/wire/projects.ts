@@ -23,7 +23,12 @@ export const PICTURE_BYTES = 200 * 1024;
 
 export const Projects = {
   /** POST /v2/projects, members of the workspace. The same document again answers with the project that is there. */
-  Create: { Req: Req(Empty, Empty, z.object({ workspaceId: Uuid, documentId: DocumentId, name: Name })), Res: ProjectDto },
+  Create: { Req: Req(Empty, Empty, z.object({
+    workspaceId: Uuid, documentId: DocumentId, name: Name,
+    /** The review links the caller made of it before, with what clients wrote there, go along. Only if they said so: until then
+        nobody else reads those. */
+    reviews: z.boolean().default(false),
+  })), Res: ProjectDto },
   /** GET /v2/projects/shared: every project the caller is a guest of. */
   Shared: { Req: Req(), Res: z.object({ items: z.array(FoundProject) }) },
   /** GET /v2/projects/find?documentId=…: those the caller can open that hold this document. */

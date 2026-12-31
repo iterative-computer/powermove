@@ -24,6 +24,7 @@ pub mod effect_lab;
 pub use pm_exports::jobs as export_jobs;
 pub mod extension_lock;
 pub mod extensions;
+pub mod held;
 pub mod inspection;
 pub mod integrity;
 pub mod join_card;
