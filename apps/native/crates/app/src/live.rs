@@ -112,7 +112,11 @@ fn look(heard: &BTreeSet<Heard>, cx: &mut App) {
     if all || workspace || own || project {
         crate::collab::refresh(cx);
     }
-    if settings && (all || workspace || own) {
+    let reviews: BTreeSet<_> = heard.iter().filter_map(|one| match one {
+        Heard::Review(id) => Some(id.clone()),
+        _ => None,
+    }).collect();
+    if settings && (all || workspace || own || !reviews.is_empty()) {
         crate::collab::settings::refresh(cx);
     }
     if all || workspace {
@@ -121,10 +125,6 @@ fn look(heard: &BTreeSet<Heard>, cx: &mut App) {
     if all {
         crate::review::links::look_at_open(cx);
     }
-    let reviews: BTreeSet<_> = heard.iter().filter_map(|one| match one {
-        Heard::Review(id) => Some(id.clone()),
-        _ => None,
-    }).collect();
     if !all && !reviews.is_empty() {
         crate::review::links::heard(&reviews, cx);
     }

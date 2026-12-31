@@ -37,6 +37,15 @@ pub struct Pick<A> {
     pub title: String,
     pub note: String,
 }
+/// Something to add to one of the answers, off until it is asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Also<A> {
+    pub title: String,
+    pub note: String,
+    /// The answer it goes with, and what that is with it.
+    pub to: A,
+    pub answer: A,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Words<A> {
     pub title: String,
@@ -55,6 +64,7 @@ pub struct Words<A> {
     pub other: Option<(&'static str, A)>,
     /// Hands it to the agent instead.
     pub agent: bool,
+    pub also: Option<Also<A>>,
 }
 impl<A> Words<A> {
     pub fn new(title: impl Into<String>, text: impl Into<String>) -> Self {
@@ -68,6 +78,7 @@ impl<A> Words<A> {
             yes: None,
             other: None,
             agent: false,
+            also: None,
         }
     }
     /// `heading` parts the list from the options and from other lists.
@@ -93,7 +104,7 @@ fn radio(title: &str, on: bool, mtm: MainThreadMarker) -> objc2::rc::Retained<NS
     button.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
     button
 }
-fn sheet<A>(words: &Words<A>, tokens: &pm_design::Tokens) -> Sheet {
+fn sheet<A: Clone + PartialEq>(words: &Words<A>, tokens: &pm_design::Tokens) -> Sheet {
     let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (body, c) = (tokens.typography.body.into(), &tokens.colors);
     let mut sheet = Sheet::new(&words.title, tokens, false, mtm);
@@ -104,6 +115,11 @@ fn sheet<A>(words: &Words<A>, tokens: &pm_design::Tokens) -> Sheet {
         let control = radio(&option.title, index == words.chosen, mtm);
         sheet.option(&format!("option:{index}"), control.into_super());
         sheet.note(&option.note, &option.note, c.muted);
+    }
+    if let Some(also) = &words.also {
+        sheet.toggle("also", &also.title, false, true);
+        sheet.note(&also.note, &also.note, c.muted);
+        sheet.show_row("also", answer(words, |index| index == words.chosen).as_ref() == Some(&also.to));
     }
     if !words.code.is_empty() {
         let text = changes(&words.code, tokens);
@@ -167,8 +183,13 @@ fn changes(files: &[diff::Changed], tokens: &pm_design::Tokens) -> Vec<(String, 
     }
     out
 }
+/// What the main button answers, with the options `on` says are.
+fn answer<A: Clone>(words: &Words<A>, on: impl Fn(usize) -> bool) -> Option<A> {
+    let option = (0..words.options.len()).find(|index| on(*index)).map(|index| words.options[index].answer.clone());
+    option.or_else(|| words.yes.as_ref()?.1.clone())
+}
 /// Asks it on `at`. `said` gets one answer.
-pub fn open<A: Clone + 'static>(
+pub fn open<A: Clone + PartialEq + 'static>(
     words: Words<A>,
     at: &At,
     cx: &mut App,
@@ -177,23 +198,25 @@ pub fn open<A: Clone + 'static>(
     let mut said = Some(said);
     let parts = (sheet(&words, &at.tokens), Default::default());
     Form::present(parts, &at.window, None, &at.tokens, cx, move |form: &Rc<Form>, action, cx| {
+        let chosen = || answer(&words, |index| form.open.on(&format!("option:{index}")));
         let answer = match action {
-            "apply" => {
-                let on = |index: &usize| form.open.on(&format!("option:{index}"));
-                let option = (0..words.options.len()).find(on).map(|i| words.options[i].answer.clone());
-                let plain = words.yes.as_ref().and_then(|(_, answer)| answer.clone());
-                match option.or(plain) {
-                    Some(answer) => Said::Answer(answer),
-                    None => Said::No,
-                }
-            }
+            "apply" => match (chosen(), &words.also) {
+                (Some(answer), Some(also)) if answer == also.to && form.open.on("also") => Said::Answer(also.answer.clone()),
+                (Some(answer), _) => Said::Answer(answer),
+                (None, _) => Said::No,
+            },
             "other" => match &words.other {
                 Some((_, answer)) => Said::Answer(answer.clone()),
                 None => Said::No,
             },
             "agent" => Said::AskTheAgent,
             "cancel" => Said::No,
-            _ => return,
+            _ => {
+                if let Some(also) = &words.also {
+                    form.open.sheet.show_row("also", chosen().as_ref() == Some(&also.to));
+                }
+                return;
+            }
         };
         form.close();
         if let Some(said) = said.take() {

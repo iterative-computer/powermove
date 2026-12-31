@@ -4,8 +4,9 @@ import { expect, setSystemTime, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
 import { runGc } from '../src/gc';
 import { rowsOf } from '../src/db/list';
+import type { Detail } from '@powermove/registry/wire';
 import type { Data } from '../src/db/client';
-import { personKeys, projectMedia, reviews, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
+import { notices, personKeys, projectMedia, reviews, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
 import { checkout, pay } from './billing-helpers';
 import { at, jpeg, mp4, type Reviewing } from './reviews-fixture';
 import { GB, on, type Studio } from './storage-fixture';
@@ -218,6 +219,12 @@ async function sent(t: Studio, data: Data, gb: number) {
   const state = async () => { const { videos, notes, state } = await (await t.s.request(`/v2/reviews/${review}`, {}, t.s.user.headers)).json() as any; return [state, videos[0].state, notes.all]; };
   return { state, there: async () => Promise.all([video, poster, still].map(async (id) => await files.head(`review/${id}`) !== null)) };
 }
+/** What the notices of each kind say of videos at review links. */
+const said = async (data: Data) => {
+  const all: Record<string, unknown[]> = {};
+  for (const { kind, detail } of await data.db.select().from(notices)) { const { footage } = detail as Detail, of = all[kind] ??= []; if (!of.includes(footage?.sent)) of.push(footage?.sent); }
+  return all;
+};
 const removing = (t: Studio) => { (t.s.env as { STORAGE_REMOVAL?: string }).STORAGE_REMOVAL = '1'; };
 
 test('a plan that ends: links work for the same 30 days, then their videos go, and notes and their pictures stay', on(async (t, data) => {
@@ -239,9 +246,31 @@ test('a plan that ends and nobody pays: the bytes of the videos go, and nothing 
   removing(t);
   const link = await sent(t, data, 20);
   await t.s.stripe.end(t.subscription);
-  await t.pass(40);
+  await t.pass(1);
+  expect((await t.storage()).ending).toMatchObject({ onlyReviews: true });
+  await t.pass(39);
   expect(await link.state()).toEqual(['lapsed', 'removed', 1]);
   expect(await link.there()).toEqual([false, true, true]);
+  // The notice and the log call them what they are.
+  expect(await said(data)).toEqual({ footage_ending: ['only'], footage_removed: ['only'] });
+}));
+
+test('a plan that ends with footage beside the videos of links: the notice says that both go', on(async (t, data) => {
+  removing(t);
+  await t.footage(1); await sent(t, data, 1);
+  await t.s.stripe.end(t.subscription);
+  await t.pass(1);
+  expect(await said(data)).toEqual({ footage_ending: ['too'] });
+  expect((await t.storage()).ending).toMatchObject({ why: 'plan', onlyReviews: false });
+}));
+
+test('down to Aerolite with footage that only just doesn’t fit beside the pictures of links: footage goes too, and the page says so', on(async (t, data) => {
+  removing(t);
+  await t.footage(10); await sent(t, data, 1);
+  await t.s.stripe.switchPlan(t.subscription, 'powermove_aerolite_monthly');
+  await t.pass(1);
+  expect(await said(data)).toEqual({ footage_ending: ['too'] });
+  expect((await t.storage()).ending).toMatchObject({ onlyReviews: false });
 }));
 
 test('down to Aerolite: the videos of links go in 30 days whatever room there is, footage that fits stays', on(async (t, data) => {
@@ -251,6 +280,7 @@ test('down to Aerolite: the videos of links go in 30 days whatever room there is
   const each = async () => { if (t.s.stripe.state.subscriptions.get(t.subscription)!.items.data[0].current_period_end * 1000 <= Date.now()) await t.s.stripe.renew(t.subscription); };
   await t.pass(29, { each });
   expect(await link.state()).toEqual(['lapsed', 'ready', 1]);
+  expect((await t.storage()).ending).toMatchObject({ why: 'plan', onlyReviews: true });
   await t.pass(12, { each });
   expect(await link.state()).toEqual(['lapsed', 'removed', 1]);
   expect(await link.there()).toEqual([false, true, true]);

@@ -180,8 +180,10 @@ impl Cloud {
     // ── Projects ────────────────────────────────────────────────────────────
 
     /// The same document again answers with the project that is there.
-    pub fn create_project(&self, workspace: &Uuid, document: &str, name: &str) -> Result<Project> {
-        let body = json!({ "workspaceId": workspace, "documentId": document, "name": name });
+    /// `reviews`: the links this account made of it go along, for everyone in
+    /// the project to read.
+    pub fn create_project(&self, workspace: &Uuid, document: &str, name: &str, reviews: bool) -> Result<Project> {
+        let body = json!({ "workspaceId": workspace, "documentId": document, "name": name, "reviews": reviews });
         self.post("/v2/projects", body)
     }
     /// Every project the account is a guest of.

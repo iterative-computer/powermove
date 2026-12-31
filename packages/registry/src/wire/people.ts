@@ -28,8 +28,8 @@ export const Detail = z.object({
   to: z.string().optional(), role: Role.optional(), from: z.string().optional(),
   extension: z.object({ id: z.string(), tree: z.string() }).optional(), /** Whose change to it was accepted. */ guests: z.array(Someone).optional(), reason: z.string().optional(),
   render: z.object({ id: Uuid, /** Where the request is now, in a notice; without it, nobody knows any more. */ state: RenderState.optional() }).optional(), branch: Named.optional(),
-  /** Footage that goes, or went: how much, and from when. */
-  footage: z.object({ bytes: z.number().int().nonnegative().optional(), at: IsoDate }).optional(),
+  /** Footage that goes, or went: how much, and from when. `sent`: whether videos at review links are all of it, or go too. */
+  footage: z.object({ bytes: z.number().int().nonnegative().optional(), at: IsoDate, sent: z.enum(['only', 'too']).optional() }).optional(),
   /** A client's round of notes, in a notice of kind `review_round`. */ review: ReviewRound.optional(),
 });
 export type Detail = z.infer<typeof Detail>;

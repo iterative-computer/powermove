@@ -336,6 +336,12 @@ export async function setStorageLimit(data: Data, env: CloudflareBindings, payer
   });
 }
 
+/** What of so many bytes is past the plan and paid for, as it stands: `settleStorage` without charging. */
+export async function pastOfNow(db: Db, workspaceId: string, used: number): Promise<number> {
+  const [account] = await db.select({ was: storageAccounts.pastBytes }).from(storageAccounts).where(eq(storageAccounts.workspaceId, workspaceId)).limit(1);
+  return pastOf(await storageLimit(db, workspaceId), account?.was ?? 0)(used);
+}
+
 /** Extra storage as the workspace's owners see it. `payment`: one that isn't through, with where its cardholder can make it. */
 export async function extraStorage(db: Db, env: CloudflareBindings, workspaceId: string, userId: string, used: number) {
   const [account] = await db.select().from(storageAccounts).where(eq(storageAccounts.workspaceId, workspaceId)).limit(1);

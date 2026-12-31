@@ -38,6 +38,8 @@ pub mod extensions;
 #[cfg(debug_assertions)]
 pub mod fake;
 #[cfg(debug_assertions)]
+mod fake_links;
+#[cfg(debug_assertions)]
 pub mod fake_project;
 #[cfg(debug_assertions)]
 mod fake_renders;
@@ -61,6 +63,7 @@ mod playing;
 pub mod render_sheet;
 pub mod renders;
 pub mod report_sheet;
+mod review_links;
 pub mod settings;
 pub mod share_sheet;
 mod small_sheet;
@@ -243,6 +246,35 @@ pub fn goes_with_account(cx: &App) -> Option<String> {
     holds.then(|| format!("“{}” goes with it, along with its projects and extensions in the cloud.", first.name))
 }
 
+/// Asks how many review links end with the person's account, and does `then`:
+/// theirs of projects nobody shared, and all in the workspaces that go too.
+pub fn links_that_go(cx: &mut App, then: impl FnOnce(usize, &mut App) + 'static) {
+    let me = person::account(cx).unwrap_or_default();
+    let mut all = lists(cx).map(|l| l.workspaces.clone()).unwrap_or_default();
+    all.retain(|w| w.deleted_at.is_none());
+    if all.is_empty() {
+        return then(0, cx);
+    }
+    let count = move |cloud: &Cloud| {
+        let of = |w: &Workspace| {
+            let links = review_links::read(cloud, &w.id).unwrap_or_default();
+            match w.role == WorkspaceRole::Owner && w.members == 1 {
+                true => links.len(),
+                false => review_links::only_theirs(&links, &me),
+            }
+        };
+        Ok(std::thread::scope(|s| {
+            let asked: Vec<_> = all.iter().map(|w| s.spawn(move || of(w))).collect();
+            asked.into_iter().map(|one| one.join().unwrap_or_default()).sum()
+        }))
+    };
+    run(cx, count, move |links: Result<usize, Error>, cx| then(links.unwrap_or_default(), cx));
+}
+/// What closing the account says of them; empty for none.
+pub fn links_that_end(links: usize) -> String {
+    review_links::that_end(links, "")
+}
+
 /// `call` on a thread of its own; `done` with its answer on the main one.
 /// Signed out, nothing is called.
 pub fn run<T: Send + 'static>(
@@ -315,7 +347,7 @@ pub fn refresh(cx: &mut App) {
                 let news: Vec<_> = (lists.notices.iter())
                     .filter(|notice| seen.as_ref().is_some_and(|seen| !seen.contains(notice.id.as_str())))
                     .filter_map(|notice| {
-                        let title = notices::aloud(&notice.kind)?;
+                        let title = notices::aloud(&notice.kind, &notice.detail)?;
                         Some((notice.id.to_string(), title, notices::text(&notice.kind, &notice.detail)?))
                     })
                     .collect();

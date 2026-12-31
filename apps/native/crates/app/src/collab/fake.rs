@@ -28,6 +28,12 @@ pub fn tell_reviews(story: &str, scene: &super::fake_reviews::Scene) {
         super::fake_reviews::tell(&mut fake.0.lock().unwrap(), story, scene);
     }
 }
+/// Has the review launch's cloud know the links of a story of Settings.
+pub fn tell_links(story: &str) {
+    if let Some(fake) = &*REVIEW {
+        super::fake_links::tell(&mut fake.0.lock().unwrap(), story);
+    }
+}
 /// This Mac's keys in a review launch: they sign without Touch ID.
 pub fn keys() -> Keys {
     static KEYS: LazyLock<[Arc<Pretend>; 2]> = LazyLock::new(Default::default);
@@ -170,6 +176,10 @@ impl Fake {
     /// The review links of a story (`fake_reviews`), of the project it names.
     pub fn reviews(&self, story: &str, scene: &super::fake_reviews::Scene) {
         super::fake_reviews::tell(&mut self.0.lock().unwrap(), story, scene);
+    }
+    /// The review links of a story (`fake_links`).
+    pub fn links(&self, story: &str) {
+        super::fake_links::tell(&mut self.0.lock().unwrap(), story);
     }
     /// Nothing is paid for.
     pub fn no_plan(&self) {

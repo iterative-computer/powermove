@@ -253,12 +253,14 @@ pub fn answer(state: &mut Value, method: &str, parts: &[&str], query: &str, body
             let links = state["links"].as_array().into_iter().flatten().filter(|link| Some(link["documentId"].as_str().unwrap_or_default()) == document.as_deref());
             Ok(json!({"items": links.map(|link| counted(state, link)).collect::<Vec<_>>()}))
         }
-        ("GET", ["workspaces", _, "reviews"]) => {
-            let links = state["links"].as_array().into_iter().flatten().map(|link| {
+        ("GET", ["workspaces", workspace, "reviews"]) => {
+            let links = state["links"].as_array().into_iter().flatten().filter(|link| link["workspaceId"] == *workspace).map(|link| {
                 let videos = link["videos"].as_array().map_or(0, Vec::len);
-                json!({"id": link["id"], "client": link["client"], "title": link["title"], "projectName": "Launch Film", "by": link["by"],
+                let mut row = json!({"id": link["id"], "client": link["client"], "title": link["title"], "projectName": "Launch Film", "by": link["by"],
                     "createdAt": link["createdAt"], "sentAt": link["videos"][videos.max(1) - 1]["readyAt"], "state": link["state"],
-                    "videos": videos, "bytes": videos * 48_200_000, "mine": true})
+                    "videos": videos, "bytes": videos * 48_200_000, "mine": true});
+                row.as_object_mut().unwrap().extend(link["row"].as_object().cloned().unwrap_or_default());
+                row
             });
             Ok(json!({"items": links.collect::<Vec<_>>()}))
         }

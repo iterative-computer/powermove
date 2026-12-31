@@ -83,6 +83,20 @@ pub struct Detail {
 pub struct NamedFootage {
     pub bytes: Option<u64>,
     pub at: Time,
+    /// Whether videos at review links are of it.
+    #[serde(default, deserialize_with = "sent")]
+    pub sent: Option<SentToo>,
+}
+/// Videos at review links among footage that goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SentToo {
+    /// They are all of it.
+    Only,
+    Too,
+}
+fn sent<'de, D: Deserializer<'de>>(from: D) -> Result<Option<SentToo>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(from)?).ok())
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct NamedRender {
