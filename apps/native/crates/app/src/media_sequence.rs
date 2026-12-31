@@ -347,7 +347,7 @@ impl Controller {
 fn sheet(
     choice: &Choice,
     fps: &str,
-    window: &objc2_app_kit::NSWindow,
+    window: &pm_shell::OsWindowRef,
     tokens: &pm_design::Tokens,
 ) -> (OpenSheet, objc2::rc::Retained<objc2_app_kit::NSTextField>) {
     use crate::dialogs::sheet_layout::native::{Sheet, colour};

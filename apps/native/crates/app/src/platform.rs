@@ -81,7 +81,7 @@ pub fn terminations() -> async_channel::Receiver<()> {
 /// dropped panel drops `done` and its sender: cancelled).
 fn begin_panel(
     panel: &objc2_app_kit::NSSavePanel,
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     done: block2::RcBlock<dyn Fn(NSModalResponse)>,
 ) {
     use objc2::Message;
@@ -95,12 +95,12 @@ fn begin_panel(
 }
 
 /// An open sheet that takes `.cube` files.
-pub fn lut_file(window: &NSWindow) -> async_channel::Receiver<Option<PathBuf>> {
+pub fn lut_file(window: &pm_shell::OsWindowRef) -> async_channel::Receiver<Option<PathBuf>> {
     typed_file(window, "Choose a .cube or .3dl LUT", &["cube", "3dl"])
 }
 
 /// Import CDL…'s open panel: an ASC CDL file.
-pub fn cdl_file(window: &NSWindow) -> async_channel::Receiver<Option<PathBuf>> {
+pub fn cdl_file(window: &pm_shell::OsWindowRef) -> async_channel::Receiver<Option<PathBuf>> {
     typed_file(
         window,
         "Choose an ASC CDL (.cc, .cdl or .ccc)",
@@ -110,7 +110,7 @@ pub fn cdl_file(window: &NSWindow) -> async_channel::Receiver<Option<PathBuf>> {
 
 /// An open panel for one file of `types`, with `message`.
 pub fn typed_file(
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     message: &str,
     types: &[&str],
 ) -> async_channel::Receiver<Option<PathBuf>> {
@@ -158,18 +158,18 @@ pub fn end_all_sheets() {
 /// `window` (the Export sheet asking where to save), else `window` itself.
 /// A second sheet begun on a window that already has one is queued by AppKit
 /// until the first closes, so it would never appear.
-fn sheet_host(window: &NSWindow) -> Retained<NSWindow> {
+fn sheet_host(window: &pm_shell::OsWindowRef) -> pm_shell::OsWindow {
     let mut host = objc2::Message::retain(window);
     while let Some(sheet) = host.attachedSheet() {
         host = sheet;
     }
     host
 }
-pub fn paths(window: &NSWindow, save: bool) -> async_channel::Receiver<Option<PathBuf>> {
+pub fn paths(window: &pm_shell::OsWindowRef, save: bool) -> async_channel::Receiver<Option<PathBuf>> {
     paths_named(window, save, "Project.pmv")
 }
 pub fn paths_named(
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     save: bool,
     name: &str,
 ) -> async_channel::Receiver<Option<PathBuf>> {
@@ -177,7 +177,7 @@ pub fn paths_named(
 }
 /// [`paths_named`], the panel starting in `start` when given.
 pub fn paths_named_in(
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     save: bool,
     name: &str,
     start: Option<&std::path::Path>,
@@ -287,7 +287,7 @@ pub(crate) fn opens_urls(debug: bool, lane: bool) -> bool {
 
 /// Import Media: several items at once, filtered to `extensions` when it has any.
 pub fn import_paths(
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     folders: bool,
     multiple: bool,
     extensions: &[&str],
@@ -297,7 +297,7 @@ pub fn import_paths(
 /// Import Media's panel: media files and folders, several at once (a folder
 /// of numbered frames is offered as an image sequence).
 pub fn import_media_paths(
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     extensions: &[&str],
 ) -> async_channel::Receiver<Vec<PathBuf>> {
     open_panel(window, true, true, true, extensions, "Import")
@@ -580,7 +580,7 @@ pub fn pasteboard_figma() -> Option<(String, Option<Vec<u8>>)> {
 }
 
 /// Files for the Agent panel's Add Attachments.
-pub fn attach_paths(window: &NSWindow) -> async_channel::Receiver<Vec<PathBuf>> {
+pub fn attach_paths(window: &pm_shell::OsWindowRef) -> async_channel::Receiver<Vec<PathBuf>> {
     choose_paths(window, false, true, &[], "Attach")
 }
 
@@ -599,7 +599,7 @@ pub fn answer_next_open_panel(paths: Vec<PathBuf>) {
 
 /// An open panel sheet whose default button reads `prompt`.
 pub fn choose_paths(
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     folders: bool,
     multiple: bool,
     extensions: &[&str],
@@ -660,7 +660,7 @@ mod open_panel_tests {
 }
 
 fn open_panel(
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     files: bool,
     folders: bool,
     multiple: bool,
@@ -733,7 +733,7 @@ pub fn bundle_id() -> Option<String> {
 /// hidden files, multiple selection, and file extension filters.
 #[allow(clippy::too_many_arguments)]
 pub fn ext_open_dialog(
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     files: bool,
     folders: bool,
     multiple: bool,
@@ -800,7 +800,7 @@ pub fn ext_open_dialog(
 
 /// Layer 5: native macOS save panel for v4 extensions (`dialogs.saveFile`).
 pub fn ext_save_dialog(
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     title: Option<&str>,
     message: Option<&str>,
     default_path: Option<&std::path::Path>,
@@ -1383,7 +1383,7 @@ fn start_in(panel: &NSSavePanel, folder: Option<&std::path::Path>) {
     }
 }
 pub fn export_destination_in(
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     folder: bool,
     name: &str,
     directory: Option<&std::path::Path>,

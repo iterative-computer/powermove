@@ -5,7 +5,7 @@ use crate::{
 };
 use gpui::App;
 use objc2::{AnyThread, runtime::AnyObject};
-use objc2_app_kit::{NSBezelStyle, NSButton, NSColor, NSForegroundColorAttributeName, NSWindow};
+use objc2_app_kit::{NSBezelStyle, NSButton, NSColor, NSForegroundColorAttributeName};
 use objc2_foundation::{NSAttributedString, NSDictionary};
 use pm_compat_runner::{ext_write, manifest};
 use pm_design::Tokens;
@@ -155,7 +155,7 @@ fn name_text(sheet: &OpenSheet) -> String {
 
 pub(crate) fn open(
     profile: PathBuf,
-    owner: &NSWindow,
+    owner: &pm_shell::OsWindowRef,
     tokens: &Tokens,
     cx: &mut App,
     created: impl FnOnce(&mut App) + 'static,

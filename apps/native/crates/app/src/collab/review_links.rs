@@ -9,7 +9,7 @@ use super::{
 use crate::{dialogs::sheet_layout::native::Sheet, review::links};
 use gpui::{App, ClipboardItem};
 use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSPopUpButton, NSWindow};
+use objc2_app_kit::NSPopUpButton;
 use objc2_foundation::{NSRect, NSString};
 use pm_cloud_client::{
     Cloud, Error,
@@ -236,7 +236,7 @@ fn show(who: For, link: Review, at: At, cx: &mut App) {
     });
 }
 /// End Link…, which there is no way back from.
-pub(super) fn end(who: For, link: Uuid, client: &str, window: &NSWindow, cx: &mut App) {
+pub(super) fn end(who: For, link: Uuid, client: &str, window: &pm_shell::OsWindowRef, cx: &mut App) {
     confirm(
         window,
         format!("End the review link for {client}?"),

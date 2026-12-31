@@ -8,14 +8,14 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSButton, NSControl, NSControlStateValueOff, NSControlStateValueOn,
-    NSUserInterfaceItemIdentification, NSWindow,
+    NSUserInterfaceItemIdentification,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use std::cell::RefCell;
 pub struct PrecomposeState {
     draft: PrecomposeDraft,
     sheet: RefCell<Option<Sheet>>,
-    owner: Retained<NSWindow>,
+    owner: pm_shell::OsWindow,
     done: async_channel::Sender<Option<PrecomposeDraft>>,
 }
 define_class!(
@@ -79,7 +79,7 @@ pub struct PrecomposeSheet {
 }
 /// Pre-compose as an owner-window sheet, from the reviewed surface's copy.
 pub fn precompose_sheet(
-    owner: &NSWindow,
+    owner: &pm_shell::OsWindowRef,
     draft: &PrecomposeDraft,
     tokens: &pm_design::Tokens,
     mtm: MainThreadMarker,

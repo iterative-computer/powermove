@@ -35,7 +35,6 @@ use objc2::{
     rc::Retained,
     runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol},
 };
-use objc2_app_kit::NSWindow;
 use objc2_foundation::{NSBundle, NSString};
 use pm_kernel::state::StateSnapshot;
 use pm_services::{
@@ -629,13 +628,13 @@ pub(crate) fn relaunch_now(cx: &mut App) {
     install.call(());
 }
 
-fn say(window: &NSWindow, message: &str, informative: &str) {
+fn say(window: &pm_shell::OsWindowRef, message: &str, informative: &str) {
     let alert = Alert::new(message, informative, vec![Button::new("OK", ()).default()]);
     let _ = alert.sheet(window);
 }
 
 /// Powermove ▸ Check for Updates…: Sparkle's own check, window and notes.
-pub fn check_now(_profile: PathBuf, window: Retained<NSWindow>, cx: &mut App) {
+pub fn check_now(_profile: PathBuf, window: pm_shell::OsWindow, cx: &mut App) {
     start_sparkle(cx);
     match cx
         .try_global::<Sparkle>()
@@ -687,7 +686,7 @@ fn installed_notes(kept: Option<&serde_json::Value>, current: &str) -> Option<Ve
 /// The first editor window after a launch that changed the version shows
 /// What's New once, when no other sheet is up; the seen marker is written
 /// when it is shown. Offline or no notes: nothing shows and it retries next launch.
-pub fn after_launch(profile: PathBuf, window: Retained<NSWindow>, cx: &mut App) {
+pub fn after_launch(profile: PathBuf, window: pm_shell::OsWindow, cx: &mut App) {
     if cx.has_global::<Profile>() {
         return;
     }
@@ -759,7 +758,7 @@ pub fn after_launch(profile: PathBuf, window: Retained<NSWindow>, cx: &mut App) 
 fn present_when_free(
     claim: ReleaseClaim,
     previous: String,
-    window: Retained<NSWindow>,
+    window: pm_shell::OsWindow,
     cx: &mut App,
 ) {
     cx.spawn(async move |cx| {
@@ -774,7 +773,7 @@ fn present_when_free(
 }
 /// Powermove ▸ What’s New…: opens the native What's New sheet on demand,
 /// using the local release fixture if present or Powermove 2.0's built-in notes.
-pub fn show_whats_new(profile: PathBuf, window: Retained<NSWindow>, cx: &mut App) {
+pub fn show_whats_new(profile: PathBuf, window: pm_shell::OsWindow, cx: &mut App) {
     let source = fixture(&profile);
     let current = current_version();
     let work = cx.background_executor().spawn(async move {
@@ -803,7 +802,7 @@ pub fn show_whats_new(profile: PathBuf, window: Retained<NSWindow>, cx: &mut App
     .detach();
 }
 
-fn whats_new(claim: ReleaseClaim, _previous: &str, window: &NSWindow, cx: &mut App) {
+fn whats_new(claim: ReleaseClaim, _previous: &str, window: &pm_shell::OsWindowRef, cx: &mut App) {
     let t = pm_shell::tokens();
     let content = crate::whats_new_sheet::WhatsNewContent::from_releases(
         &claim.releases,

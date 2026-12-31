@@ -454,7 +454,7 @@ pub(crate) fn editor_window(cx: &mut App) -> Option<(u32, f32)> {
     editor
         .window
         .update(cx, |_, window, _| {
-            pm_shell::appkit::ns_window(window)
+            pm_shell::os_window(window)
                 .map(|ns| (ns.windowNumber() as u32, window.scale_factor()))
         })
         .ok()

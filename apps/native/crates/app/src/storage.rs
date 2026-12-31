@@ -652,13 +652,13 @@ impl crate::session::Controller {
     pub(crate) fn settings_window(
         &self,
         cx: &mut gpui::Context<Self>,
-    ) -> objc2::rc::Retained<objc2_app_kit::NSWindow> {
+    ) -> pm_shell::OsWindow {
         self.builtins
             .windows
             .get("settings")
             .copied()
             .and_then(|h| {
-                h.update(cx, |_, w, _| pm_shell::appkit::ns_window(w))
+                h.update(cx, |_, w, _| pm_shell::os_window(w))
                     .ok()
                     .flatten()
             })

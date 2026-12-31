@@ -6,7 +6,6 @@ use crate::{
     sheets::from_surface,
 };
 use gpui::App;
-use objc2_app_kit::NSWindow;
 use pm_cloud_client::wire::{Uuid, people::About};
 use pm_design::Tokens;
 use std::{cell::Cell, rc::Rc};
@@ -32,7 +31,7 @@ fn surface(what: &str) -> Surface {
 /// `who` is who isn't told; `sent` follows once the report is in.
 pub fn open(
     (about, id, who): (About, Uuid, String),
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     tokens: &Tokens,
     cx: &mut App,
     sent: impl FnOnce(&mut App) + 'static,
