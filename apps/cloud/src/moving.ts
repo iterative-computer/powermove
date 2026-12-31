@@ -6,6 +6,7 @@ import type { Db } from './db/client';
 import { projectGuests, projects } from './db/schema';
 import { rowsOf } from './db/list';
 import { membersOf, named, record, tell, within } from './people';
+import { linksChanged } from './reviews/files';
 import { admit, heldMedia, heldObject } from './storage';
 import { dropUnreached } from './sweep';
 import { pushLock } from './sync/lines';
@@ -49,16 +50,22 @@ export async function moveProject(tx: Db, caller: Caller, projectId: string, to:
       from (select w.* from ${its(hold)}) s left join ${hold.table} t on t.workspace_id = ${to}::uuid and t.${hold.key} = s.${hold.key}`));
     bytes += Number(sum!.bytes); back += Number(sum!.back);
   }
+  // Its review links go with it, and what they keep counts there from now on.
+  const [links] = rowsOf<{ bytes: string }>(await tx.execute(sql`select coalesce(sum(f.size), 0) as bytes from review_files f join reviews r on r.id = f.review_id where r.project_id = ${projectId}::uuid`));
+  bytes += Number(links!.bytes);
   await admit(tx, { projectId, workspaceId: to, as: role }, caller.userId, { bytes, back });
   for (const { table, key, gone, ...hold } of HOLDS) await tx.execute(sql`insert into ${table} as t (workspace_id, ${key}, size, added_by, by_guest, leased_until, ${gone})
     select ${to}::uuid, w.${key}, w.size, w.added_by, w.by_guest, w.leased_until, w.${gone} from ${its({ table, key, gone, ...hold })} order by w.${key}
     on conflict (workspace_id, ${key}) do update set leased_until = null, ${gone} = null where excluded.leased_until is null and excluded.${gone} is null`);
   await tx.execute(sql`update uploads set workspace_id = ${to}::uuid where project_id = ${projectId}::uuid`);
+  await tx.execute(sql`update review_files f set taken_at = null from reviews r where r.id = f.review_id and r.project_id = ${projectId}::uuid`);
+  await tx.execute(sql`update reviews set workspace_id = ${to}::uuid where project_id = ${projectId}::uuid`);
   await tx.update(projects).set({ workspaceId: to }).where(eq(projects.id, projectId));
   const there = await membersOf(tx, to), about = { project: { id: projectId, name: project!.name } };
   // Who is in the workspace has it as a member; a guest's place left behind would outlive a removal.
   await tx.delete(projectGuests).where(and(eq(projectGuests.projectId, projectId), sql`${projectGuests.userId} in (select user_id from workspace_members where workspace_id = ${to}::uuid)`));
   await dropUnreached(tx, from);
+  await linksChanged(tx, sql`r.project_id = ${projectId}::uuid`);
   const left = (await membersOf(tx, from)).filter((id) => !there.includes(id));
   await tell(tx, left, 'project_moved', { ...about, person: await named(tx, caller.userId) }, caller.userId);
   await record(tx, from, caller.userId, 'project_moved', about);

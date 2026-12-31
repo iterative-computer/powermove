@@ -32,7 +32,7 @@ const OPEN: readonly (readonly [method: string, path: RegExp])[] = [
   ['GET', /^\/v1\/store\//], ['POST', /^\/v1\/store\/versions$/],
   ['POST', /^\/v2\/stripe\/webhook$/],
   ['GET', /^\/v2\/(billing\/return|invites\/open)$/],
-  ['GET', /^\/v2\/media\/[^/]+$/],
+  ['GET', /^\/v2\/(media|reviews\/file)\/[^/]+$/],
 ];
 /** Refuses whoever has no session, everywhere but `OPEN`. Asked twice: first whoever brings none at all, so that nobody passing
     by wakes staging's database, and again once the session is known. */

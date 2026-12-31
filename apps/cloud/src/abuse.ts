@@ -9,7 +9,8 @@ export type Scope = 'email_send_addr' | 'email_send_addr_day' | 'email_send_ip' 
   | 'auth_start_ip' | 'exchange_ip' | 'handle_claim_user' | 'publish_user_hour' | 'publish_user_day'
   | 'human_verify_ip' | 'human_result_ip' | 'upload_req_user' | 'missing_req_user' | 'report_ip' | 'report_repo_ip' | 'install_user' | 'admin_write_user'
   | 'billing_user' | 'aero_user' | 'transcribe_user' | 'support_ticket_user' | 'support_site_ip' | 'median_connect_ip' | 'objects_ip' | 'listing_patch_user'
-  | 'workspace_create_user' | 'project_create_user' | 'invite_user' | 'invite_addr_day' | 'report_user' | 'person_key_user' | 'person_code_user' | 'person_try_user' | 'person_challenge_user' | 'render_user' | 'avatar_user' | 'picture_user' | 'name_user';
+  | 'workspace_create_user' | 'project_create_user' | 'invite_user' | 'invite_addr_day' | 'report_user' | 'person_key_user' | 'person_code_user' | 'person_try_user' | 'person_challenge_user' | 'render_user' | 'avatar_user' | 'picture_user' | 'name_user'
+  | 'review_make_user' | 'review_send_user' | 'review_open_ip' | 'review_open_link' | 'review_enter_ip' | 'review_enter_link' | 'review_write_visitor' | 'review_write_ip' | 'review_report_ip';
 export interface Rule { scope: Scope; limit: number; windowSeconds: number }
 export const RULES: Record<Scope, Omit<Rule, 'scope'>> = {
   human_verify_ip: { limit: 30, windowSeconds: 3600 },
@@ -69,11 +70,21 @@ export const RULES: Record<Scope, Omit<Rule, 'scope'>> = {
   avatar_user: { limit: 200, windowSeconds: 3600 },
   picture_user: { limit: 600, windowSeconds: 3600 },
   name_user: { limit: 30, windowSeconds: 3600 },
+  review_make_user: { limit: 100, windowSeconds: 86400 },
+  review_send_user: { limit: 300, windowSeconds: 86400 },
+  // At one link, by one address or one visitor. A password has as few guesses from everywhere together: it may be short.
+  review_open_ip: { limit: 10, windowSeconds: 900 },
+  review_open_link: { limit: 60, windowSeconds: 3600 },
+  review_enter_ip: { limit: 30, windowSeconds: 3600 },
+  review_enter_link: { limit: 500, windowSeconds: 86400 },
+  review_write_visitor: { limit: 120, windowSeconds: 600 },
+  review_write_ip: { limit: 600, windowSeconds: 3600 },
+  review_report_ip: { limit: 5, windowSeconds: 86400 },
 };
 
 /** The caller's address as limits key on it. One IPv6 host commonly holds a whole /64, so an IPv6 caller is its /64. */
-export function clientIp(c: Context<Env>): string {
-  const ip = c.req.header('cf-connecting-ip') ?? 'unknown';
+export const clientIp = (c: Context<Env>): string => addressOf(c.req.header('cf-connecting-ip'));
+export function addressOf(ip = 'unknown'): string {
   if (!ip.includes(':') || ip.includes('.')) return ip;
   const [head = '', tail] = ip.split('::');
   const left = head ? head.split(':') : [], right = tail ? tail.split(':') : [];

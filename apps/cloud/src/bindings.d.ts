@@ -61,6 +61,8 @@ interface CloudflareBindings {
   AERO_CALLS?: DurableObjectNamespace;
   /** One Durable Object per account (src/live-object.ts): the lines its apps hear changes on. */
   LIVE?: DurableObjectNamespace;
+  /** One Durable Object per review link (src/reviews/link-object.ts): what may be watched there, and who does. */
+  REVIEW_LINKS?: DurableObjectNamespace;
   /** Per-IP edge limit for Aero and billing (Workers Rate Limiting). */
   RL_AERO?: RateLimit;
   /** The most Aero may spend across all accounts in a UTC day, in USD (default 50). */

@@ -1,9 +1,9 @@
 import { Hono, type Context } from 'hono';
-import { and, desc, eq, ilike, isNotNull, or, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, ilike, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { Admin, ApiError, type AdminAccount, type AdminExtension, type AdminGrant, type AdminLogEntry, type AdminPublisher, type Detail, type WorkspaceReport } from '@powermove/registry/wire';
 import type { Env } from '../env';
-import { admins, aeroBlocks, extensions, installs, moderationLog, projects, publishers, releases, repos, workspaceReports, workspaces } from '../db/schema';
+import { admins, aeroBlocks, extensions, installs, moderationLog, projects, publishers, releases, repos, reviewReports, reviews, workspaceReports, workspaces } from '../db/schema';
 import { lockProject, lockWorkspace } from '../access';
 import type { Db } from '../db/client';
 import { ownersOf, record, tell } from '../people';
@@ -11,6 +11,7 @@ import { aeroOverview } from '../billing/analytics';
 import { user, session, account as authAccount } from '../db/auth-schema';
 import { listing } from './repo-management';
 import { outer } from '../db/list';
+import { linksChanged } from '../reviews/files';
 import { requireAdmin, requireSession } from './session';
 import { enforce, rateLimited } from '../abuse';
 
@@ -222,14 +223,21 @@ export const adminRoutes = new Hono<Env>()
   })
   .get('/workspace-reports', async (c) => {
     const { db } = c.var.data;
-    const rows = await db.select({ report: workspaceReports, reporter: account, workspace: workspaces, project: projects }).from(workspaceReports)
-      .innerJoin(workspaces, eq(workspaces.id, workspaceReports.workspaceId)).leftJoin(projects, eq(projects.id, workspaceReports.projectId))
-      .leftJoin(user, eq(user.id, workspaceReports.reporterId)).orderBy(desc(workspaceReports.createdAt), desc(workspaceReports.id)).limit(100);
+    const [reports, ofLinks] = await Promise.all([
+      db.select({ report: workspaceReports, reporter: account, workspace: workspaces, project: projects }).from(workspaceReports)
+        .innerJoin(workspaces, eq(workspaces.id, workspaceReports.workspaceId)).leftJoin(projects, eq(projects.id, workspaceReports.projectId))
+        .leftJoin(user, eq(user.id, workspaceReports.reporterId)).orderBy(desc(workspaceReports.createdAt), desc(workspaceReports.id)).limit(100),
+      // A link may have moved to another workspace with its project since.
+      db.select({ report: reviewReports, workspace: workspaces, project: projects, link: reviews }).from(reviewReports).leftJoin(reviews, eq(reviews.id, reviewReports.reviewId))
+        .innerJoin(workspaces, eq(workspaces.id, sql`coalesce(${reviews.workspaceId}, ${reviewReports.workspaceId})`)).leftJoin(projects, eq(projects.id, reviews.projectId)).orderBy(desc(reviewReports.createdAt), desc(reviewReports.id)).limit(100),
+    ]);
+    const rows = [...reports.map((row) => ({ ...row, review: null })), ...ofLinks.map(({ link, ...row }) => ({ ...row, reporter: null, review: { id: link && !link.endedAt ? link.id : null, title: row.report.title, suspended: !!link?.suspendedAt } }))]
+      .sort((a, b) => b.report.createdAt.getTime() - a.report.createdAt.getTime()).slice(0, 100);
     const owners = await ownersOf(db, [...new Set(rows.map((row) => row.workspace.id))], true);
-    return c.json({ items: rows.map(({ report, reporter, workspace, project }): WorkspaceReport => ({
+    return c.json({ items: rows.map(({ report, reporter, workspace, project, review }): WorkspaceReport => ({
       id: report.id, reason: report.reason, createdAt: report.createdAt.toISOString(), reporter,
       workspace: { id: workspace.id, name: workspace.name, suspended: workspace.suspendedAt !== null, owners: owners.get(workspace.id)!.flatMap(({ id, name, email }) => email ? [{ id, name, email }] : []) },
-      project: project && { id: project.id, name: project.name, suspended: project.suspendedAt !== null },
+      project: project && { id: project.id, name: project.name, suspended: project.suspendedAt !== null }, review,
     })) });
   })
   .post('/workspaces/:workspaceId/suspension', async (c) => {
@@ -241,6 +249,7 @@ export const adminRoutes = new Hono<Env>()
       if (!row) throw new ApiError({ error: 'not_found' });
       if ((row.suspendedAt !== null) === suspended) return;
       await tx.update(workspaces).set({ suspendedAt: suspended ? new Date() : null }).where(eq(workspaces.id, workspaceId));
+      await linksChanged(tx, sql`r.workspace_id = ${workspaceId}::uuid`);
       await suspension(tx, s.userId, suspended, reason, { workspace: { id: row.id, name: row.name } }, workspaceId);
     });
     return c.body(null, 204);
@@ -254,7 +263,22 @@ export const adminRoutes = new Hono<Env>()
       if (!row) throw new ApiError({ error: 'not_found' });
       if ((row.suspendedAt !== null) === suspended) return;
       await tx.update(projects).set({ suspendedAt: suspended ? new Date() : null }).where(eq(projects.id, projectId));
+      await linksChanged(tx, sql`r.project_id = ${projectId}::uuid`);
       await suspension(tx, s.userId, suspended, reason, { project: { id: row.id, name: row.name } }, row.workspaceId);
+    });
+    return c.body(null, 204);
+  })
+  // Its sender sees that it is: the link's own state says so.
+  .post('/reviews/:reviewId/suspension', async (c) => {
+    const s = requireSession(c), { reviewId } = Admin.SuspendReview.Req.shape.params.parse(c.req.param());
+    const { suspended, reason } = Admin.SuspendReview.Req.shape.body.parse(await c.req.json().catch(() => null));
+    await c.var.data.tx(async (tx) => {
+      const [row] = await tx.select().from(reviews).where(and(eq(reviews.id, reviewId), isNull(reviews.endedAt))).limit(1).for('update');
+      if (!row) throw new ApiError({ error: 'not_found' });
+      if ((row.suspendedAt !== null) === suspended) return;
+      await tx.update(reviews).set({ suspendedAt: suspended ? new Date() : null }).where(eq(reviews.id, reviewId));
+      await linksChanged(tx, sql`r.id = ${reviewId}::uuid`);
+      await tx.insert(moderationLog).values({ reviewId, action: suspended ? 'suspend' : 'unsuspend', reason, actor: s.userId });
     });
     return c.body(null, 204);
   })
@@ -293,7 +317,7 @@ export const adminRoutes = new Hono<Env>()
     const targetUser = alias(user, 'target_user');
     const rows = await c.var.data.db.select({
       entry: moderationLog, actorEmail: actorUser.email, actorHandle: actorPublisher.handle,
-      repoHandle: extensions.handle, repoSlug: extensions.slug, publisherHandle: targetPublisher.handle, userEmail: targetUser.email, workspaceName: workspaces.name, projectName: projects.name,
+      repoHandle: extensions.handle, repoSlug: extensions.slug, publisherHandle: targetPublisher.handle, userEmail: targetUser.email, workspaceName: workspaces.name, projectName: projects.name, reviewTitle: reviews.title,
     }).from(moderationLog)
       .leftJoin(actorUser, eq(actorUser.id, moderationLog.actor))
       .leftJoin(actorPublisher, eq(sql`${actorPublisher.id}::text`, moderationLog.actor))
@@ -301,6 +325,7 @@ export const adminRoutes = new Hono<Env>()
       .leftJoin(targetPublisher, eq(targetPublisher.id, moderationLog.publisherId))
       .leftJoin(workspaces, eq(workspaces.id, moderationLog.workspaceId))
       .leftJoin(projects, eq(projects.id, moderationLog.projectId))
+      .leftJoin(reviews, eq(reviews.id, moderationLog.reviewId))
       .leftJoin(targetUser, eq(targetUser.id, moderationLog.userId))
       .orderBy(desc(moderationLog.createdAt), desc(moderationLog.id)).limit(limit ?? 100);
     return c.json({
@@ -311,6 +336,7 @@ export const adminRoutes = new Hono<Env>()
           : entry.publisherId ? { kind: 'publisher', id: entry.publisherId, label: row.publisherHandle ? `@${row.publisherHandle}` : null }
           : entry.workspaceId ? { kind: 'workspace', id: entry.workspaceId, label: row.workspaceName }
           : entry.projectId ? { kind: 'project', id: entry.projectId, label: row.projectName }
+          : entry.reviewId ? { kind: 'review', id: entry.reviewId, label: row.reviewTitle }
           : entry.userId ? { kind: 'user', id: entry.userId, label: row.userEmail }
           : null,
       })),
