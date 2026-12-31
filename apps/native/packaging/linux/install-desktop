@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Register the unpacked folder with this user's desktop."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+root = Path(__file__).resolve().parent
+data = Path(os.getenv("XDG_DATA_HOME", ""))
+if not data.is_absolute():
+    data = Path.home() / ".local/share"
+app = "com.zellzoi.powermove"
+for relative in [f"mime/packages/{app}.xml", f"icons/hicolor/scalable/apps/{app}.svg"]:
+    (data / relative).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(root / "share" / relative, data / relative)
+applications = data / "applications"
+applications.mkdir(parents=True, exist_ok=True)
+name = app + ".desktop"
+entry = (root / "share/applications" / name).read_text()
+binary = str(root / "bin/powermove-native")
+if "\n" in binary or "\r" in binary:
+    raise SystemExit("Move Powermove to a folder without line breaks.")
+# Quoting is parsed twice, first by the desktop file and then by Exec.
+quoted = "".join(("\\" if c in '\\"$\x60' else "") + c for c in binary)
+quoted = quoted.replace("\\", "\\\\").replace("%", "%%")
+(applications / name).write_text(entry.replace("Exec=powermove-native ", f'Exec="{quoted}" '))
+subprocess.run(["update-mime-database", data / "mime"], check=True)
+if shutil.which("update-desktop-database"):
+    subprocess.run(["update-desktop-database", applications], check=True)
