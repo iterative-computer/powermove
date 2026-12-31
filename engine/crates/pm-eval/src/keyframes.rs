@@ -41,6 +41,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use pm_fx_defs::handles::{Stop, validate_stops};
 use pm_model::{
     Node, NodeKind,
     schema::{Codec, PathGeometry, PathMorph},
@@ -641,7 +642,7 @@ impl PreparedTrack {
             PreparedTrack::Throws(e) => Err(e.clone()),
             PreparedTrack::Temporal(track) => Ok(track.value(t)),
             PreparedTrack::Discrete => {
-                if let Some(path) = path_keyframe(keys, t) {
+                if let Some(path) = path_keyframe(keys, t).or_else(|| stops_keyframe(keys, t)) {
                     Ok(path)
                 } else {
                     discrete(keys, t, interpolate_color, springs)
@@ -671,20 +672,7 @@ fn path_keyframe(keys: &[Node], time: f64) -> Option<JsValue> {
     } else {
         let a = &keys[hi - 1];
         let b = &keys[hi];
-        let scalar = |key: &Node, v: f64| {
-            let mut source = key.to_value();
-            if let Some(fields) = source.as_object_mut() {
-                fields.insert("v", pm_model::Value::Number(v));
-            }
-            Node::from_value(source, 0)
-        };
-        let normalized = [scalar(a, 0.0), scalar(b, 1.0)];
-        let curve = Curve::new(
-            &adopt_key(&normalized, 0),
-            &adopt_key(&normalized, 1),
-            crate::easing::shared_spring_table,
-        );
-        let amount = curve.value_number(time, 0.0);
+        let amount = segment_amount(a, b, time);
         let from = value(a)?;
         if amount == 0.0 {
             from
@@ -695,6 +683,51 @@ fn path_keyframe(keys: &[Node], time: f64) -> Option<JsValue> {
         }
     };
     Some(JsValue::Object(Box::new(result.encode())))
+}
+
+/// How far between keys `a` and `b` their easing is at `time`: 0 to 1, for a
+/// value that is not a number.
+fn segment_amount(a: &Node, b: &Node, time: f64) -> f64 {
+    let scalar = |key: &Node, v: f64| {
+        let mut source = key.to_value();
+        if let Some(fields) = source.as_object_mut() {
+            fields.insert("v", pm_model::Value::Number(v));
+        }
+        Node::from_value(source, 0)
+    };
+    let normalized = [scalar(a, 0.0), scalar(b, 1.0)];
+    let curve = Curve::new(
+        &adopt_key(&normalized, 0),
+        &adopt_key(&normalized, 1),
+        crate::easing::shared_spring_table,
+    );
+    curve.value_number(time, 0.0)
+}
+
+/// Gradient stops between two keys: positions and colours move together.
+/// `None` for any other value, on a key and outside the keys, where the
+/// stored value is the answer (`discrete`).
+fn stops_keyframe(keys: &[Node], time: f64) -> Option<JsValue> {
+    let value = |key: &Node| -> Option<Vec<Stop>> {
+        let stored = node::member(Some(key), "v")?;
+        node::member(node::array(Some(stored))?.first(), "position")?;
+        let raw = pm_model::json::to_canonical_string(&stored.to_value());
+        validate_stops(&serde_json::from_str(&raw).ok()?).ok()
+    };
+    let time_of = |key: &Node| node::number(node::member(Some(key), "t")).unwrap_or(0.0);
+    let hi = keys.partition_point(|key| time_of(key) <= time);
+    if hi == 0 || hi == keys.len() || time == time_of(&keys[hi - 1]) {
+        return None;
+    }
+    let (a, b) = (&keys[hi - 1], &keys[hi]);
+    let (from, to) = (value(a)?, value(b)?);
+    let amount = segment_amount(a, b, time);
+    if amount == 0.0 {
+        return None;
+    }
+    let stops = pm_fx_defs::ramp::interpolate(&from, &to, amount)?;
+    let raw = serde_json::to_string(&stops).ok()?;
+    Some(JsValue::from(&pm_model::json::parse(&raw).ok()?))
 }
 
 /// `evalKfs(kf, t, interpolateColor)` without caching.
@@ -878,6 +911,33 @@ mod tests {
         let track = r#"[{"t":0,"v":0},{"t":1,"v":"5"},{"t":2,"v":10}]"#;
         assert_eq!(ev(track, 0.5, false).unwrap(), JsValue::Number(2.5));
         assert_eq!(ev(track, 1.5, false).unwrap(), JsValue::from("52.5"));
+    }
+
+    /// Keyed gradient stops move and change colour between keys, hold on a
+    /// hold key, and are the stored stops on a key and outside them.
+    #[test]
+    fn gradient_stops_blend_between_keys() {
+        let stops = |at: f64, red: f64| {
+            format!(r#"[{{"position":0,"color":[{red},0,0,1]}},{{"position":{at},"color":[1,1,1,1]}}]"#)
+        };
+        let track = |extra: &str| {
+            format!(
+                r#"[{{"t":0,"v":{},"eo":[0,0],"ei":[1,1]{extra}}},{{"t":2,"v":{},"eo":[0,0],"ei":[1,1]}}]"#,
+                stops(0.5, 0.),
+                stops(1., 1.),
+            )
+        };
+        let read = |track: &str, t: f64| {
+            let v = ev(track, t, false).unwrap().to_json().unwrap();
+            let raw = pm_model::json::to_canonical_string(&v);
+            validate_stops(&serde_json::from_str(&raw).unwrap()).unwrap()
+        };
+        let mid = read(&track(""), 1.);
+        assert_eq!((mid[0].color[0], mid[1].position), (0.5, 0.75));
+        for (t, at) in [(-1., 0.5), (0., 0.5), (2., 1.), (3., 1.)] {
+            assert_eq!(read(&track(""), t)[1].position, at, "at {t}");
+        }
+        assert_eq!(read(&track(r#","hold":true"#), 1.)[1].position, 0.5);
     }
 
     #[test]

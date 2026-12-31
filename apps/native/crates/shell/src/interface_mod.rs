@@ -608,9 +608,14 @@ pub fn build_interface_mods_fact(
     let has_shortcuts = plane.keymap != Keymap::default();
     let studio_active = if let Some(baseline) = baseline {
         !baseline.shell_changes(plane).is_empty() || !app_changes.is_empty()
+    } else if let Some(saved) = suspended.get("mod.studio") {
+        // A full snapshot means the user switched this interface off. Late
+        // extension and workspace updates can still describe the old layout.
+        // Only legacy shell-only bundles need those signals to detect a mod.
+        saved.get("state").is_none() && !app_changes.is_empty()
     } else {
-        !app_changes.is_empty() || (!suspended.contains_key("mod.studio")
-            && (flat_chrome_active || has_timeline || has_status_bar || has_headers || has_window || has_shortcuts))
+        !app_changes.is_empty() || flat_chrome_active || has_timeline || has_status_bar
+            || has_headers || has_window || has_shortcuts
     };
 
     let _ = (studio_name, workspace_name);
@@ -1021,6 +1026,37 @@ mod tests {
         assert!(PersistedInterfaceMod::load(&forbidden_system).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_to_powermove_stays_selected_as_extensions_settle() {
+        let stock = EditorControlPlane::default();
+        let tokens = pm_design::Tokens::new(Scheme::Dark, Default::default());
+        let mut custom = stock.clone();
+        custom.chrome.window = Some(crate::control_plane::WindowInterface {
+            panel: "studio-desk".into(),
+            navigation: false,
+        });
+        let saved = InterfaceBaseline::new(custom.clone(), json!({}), None);
+        let suspended = BTreeMap::from([(
+            "mod.studio".into(),
+            json!({"name": "Studio", "state": saved, "extensions": ["studio-desk"]}),
+        )]);
+        let facts = |changes: &[String]| {
+            build_interface_mods_fact(&stock, &tokens, "Design", None, &suspended, 1, None, changes)
+        };
+        assert_eq!(facts(&[])["hasMods"], false);
+        let late = facts(&["extensions / forks".into(), "layout".into()]);
+        assert_eq!(late["hasMods"], false);
+        assert_eq!(late["mods"][0]["enabled"], false);
+        assert_eq!(late["mods"][0]["name"], "Studio");
+
+        // Choosing the saved interface again starts a new baseline.
+        let before = InterfaceBaseline::new(stock, json!({}), None);
+        let restored = build_interface_mods_fact(
+            &custom, &tokens, "Design", None, &BTreeMap::new(), 2, Some(&before), &[],
+        );
+        assert_eq!(restored["mods"][0]["enabled"], true);
     }
 
     #[test]
