@@ -105,19 +105,7 @@ pub fn sniff(head: &[u8]) -> ImageFormat {
         ImageFormat::Psd
     } else if at(4, b"ftyp") {
         // Only image brands: MOV and MP4 movies carry `ftyp` too.
-        let size = head
-            .get(..4)
-            .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
-        let brand = head.get(8..12).unwrap_or(&[]);
-        let compat: Vec<&[u8]> = head
-            .get(16..size.clamp(16, head.len()))
-            .unwrap_or(&[])
-            .chunks_exact(4)
-            .collect();
-        let any = |set: &[&[u8; 4]]| {
-            set.iter()
-                .any(|b| brand == &b[..] || compat.iter().any(|c| *c == &b[..]))
-        };
+        let any = |set: &[&[u8; 4]]| has_brand(head, set);
         if any(&[b"avif", b"avis"]) {
             ImageFormat::Avif
         } else if any(&[
@@ -134,6 +122,25 @@ pub fn sniff(head: &[u8]) -> ImageFormat {
     } else {
         ImageFormat::Other
     }
+}
+
+/// Whether the file's `ftyp` box names one of `set`.
+fn has_brand(head: &[u8], set: &[&[u8; 4]]) -> bool {
+    let size = head
+        .get(..4)
+        .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let brand = head.get(8..12).unwrap_or(&[]);
+    let mut compat = head
+        .get(16..size.clamp(16, head.len().max(16)))
+        .unwrap_or(&[])
+        .chunks_exact(4);
+    set.iter().any(|b| brand == &b[..]) || compat.any(|c| set.iter().any(|b| c == &b[..]))
+}
+
+/// An AVIF with a sequence of pictures in it (`avis`), whatever its main one.
+#[cfg(any(test, not(target_os = "macos")))]
+fn avif_moves(head: &[u8]) -> bool {
+    has_brand(head, &[b"avis"])
 }
 
 /// A Truevision TGA header. The format has no signature (the TGA 2.0
@@ -604,6 +611,9 @@ mod tests {
             ImageFormat::Heif
         );
         assert_eq!(sniff(b"\0\0\0\x1cftypavif\0\0\0\0"), ImageFormat::Avif);
+        assert!(!avif_moves(b"\0\0\0\x1cftypavif\0\0\0\0mif1avifmiaf"));
+        assert!(avif_moves(b"\0\0\0\x1cftypavis\0\0\0\0avifavismsf1"));
+        assert!(avif_moves(b"\0\0\0\x1cftypavif\0\0\0\0mif1avismsf1"));
         // Movies are not images.
         assert_eq!(
             sniff(b"\0\0\0\x14ftypqt  \0\0\x02\0qt  \0\0\0\x08wide"),

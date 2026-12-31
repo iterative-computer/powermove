@@ -56,6 +56,7 @@ pub fn animation(path: &Path) -> Result<Option<Animation>> {
         ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(open()?)
             .map_err(broken)?
             .has_animation(),
+        ImageFormat::Avif => super::avif_moves(&head[..n]),
         _ => false,
     };
     Ok(moves.then(|| Animation { frames: 2, delays: vec![0.1; 2], loop_count: None }))
