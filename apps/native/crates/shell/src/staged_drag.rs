@@ -4,7 +4,7 @@ use super::{Editor, Gesture, PanelDrag};
 use crate::{
     drag,
     layout::{self, DropPreview, DropTarget, Layout, Near, Rect},
-    panel_stage::{Card, FADE, Home, LANDED, Landing, Look, Scene, Stage},
+    panel_stage::{self, Card, FADE, Home, LANDED, Landing, Look, Scene, Stage},
     window_capture::{self, Picture},
 };
 use gpui::{AsyncApp, Context, WeakEntity};
@@ -323,7 +323,7 @@ impl Editor {
         }
         if matches!(d.shot, Shot::Unasked) {
             d.shot = Shot::Asked;
-            let number = host.borrow().window.windowNumber();
+            let number = panel_stage::number(&host.borrow().window);
             let wait = (d.activated || d.original_maximized.is_some()).then_some(DRAWN);
             cx.spawn(async move |this, cx| {
                 if let Some(wait) = wait {
@@ -345,7 +345,7 @@ impl Editor {
         }
         if d.moved && d.live {
             // The stage's window coming and going would show the arrow.
-            objc2_app_kit::NSCursor::closedHandCursor().set();
+            panel_stage::closed_hand();
         }
         let showing = d.showing();
         let home = d.original.find(&d.id).map(|(dock, group, _)| (dock, group));
@@ -419,7 +419,7 @@ impl Editor {
         self.restage(cx);
         self.stage_hold();
         if self.stage.is_some() && (showing.target.is_some() || showing.joins.is_some()) {
-            crate::appkit::haptic();
+            crate::haptic();
         }
     }
     /// The stage as the drag stands now: panels may have asked for other
@@ -555,7 +555,7 @@ impl Editor {
             return;
         }
         let Ok(Some((cards, held, number))) = this.update(cx, |v, cx| {
-            let number = v.host.as_ref()?.borrow().window.windowNumber();
+            let number = panel_stage::number(&v.host.as_ref()?.borrow().window);
             let stage = v.staged(serial)?;
             if stage.landing.is_none() {
                 stage.ready = true;

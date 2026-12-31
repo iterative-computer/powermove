@@ -1,6 +1,7 @@
 //! Words that become others letter by letter, and the toolbar's pill that
 //! says them: the system draws both (`rolling.swift`, and the toolbar's own
 //! glass), and here the pill's width follows its words.
+use super::TAKES;
 use objc2::{
     DefinedClass, Message, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
@@ -23,8 +24,6 @@ unsafe extern "C" {
 }
 const _: () = assert!(size_of::<*const c_void>() == size_of::<*const NSView>());
 
-/// How long the letters take.
-pub(crate) const TAKES: f64 = 0.4;
 /// What an AppKit label keeps clear before its first letter.
 const EDGE: f64 = 2.;
 /// What leads the words.

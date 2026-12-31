@@ -2,18 +2,10 @@
 //! content with the native toolbar and hosted AppKit controls, exactly as
 //! shown. A process may always read its own windows, so no Screen Recording
 //! permission is asked. Safe off the main thread.
+use super::Area;
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 use std::{ffi::c_void, ptr::NonNull};
-
-/// An area of the screen in global top-left points (CoreGraphics' space).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Area {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-}
 
 #[repr(C)]
 struct CGRectRaw {

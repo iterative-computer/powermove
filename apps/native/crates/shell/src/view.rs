@@ -409,18 +409,22 @@ fn dock_label(id: &str) -> String {
         None => "Dock".into(),
     }
 }
-/// The window session file. `PM_NATIVE_SHELL_STATE` names an isolated state
-/// file; its directory then holds the session.
+/// The shell's state file; what else it keeps stands beside it.
+/// `PM_NATIVE_SHELL_STATE` names an isolated one.
+pub(crate) fn shell_state() -> Option<PathBuf> {
+    std::env::var_os("PM_NATIVE_SHELL_STATE").map(PathBuf::from).or_else(|| {
+        #[cfg(target_os = "macos")]
+        return std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library/Application Support/Powermove Native/Shell/layouts.json")
+        });
+        #[cfg(not(target_os = "macos"))]
+        Some(pm_environment::folders().data.join("Powermove Native/Shell/layouts.json"))
+    })
+}
+/// The window session file.
 pub fn session_path() -> Option<PathBuf> {
-    let state = std::env::var_os("PM_NATIVE_SHELL_STATE")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| {
-                PathBuf::from(h)
-                    .join("Library/Application Support/Powermove Native/Shell/layouts.json")
-            })
-        })?;
-    Some(state.with_file_name("session.json"))
+    Some(shell_state()?.with_file_name("session.json"))
 }
 impl Editor {
     pub fn new(tokens: Tokens, host: Option<Rc<RefCell<Host>>>, cx: &mut Context<Self>) -> Self {
@@ -2544,6 +2548,7 @@ impl Editor {
             }
             ("panel", "close") => {
                 // The frame that shows it closed: its feel line (`PM_FEEL_TRACE`).
+                #[cfg(target_os = "macos")]
                 gpui_macos::feel::note_now("panel.close");
                 self.layout.close_panel(rest).map(|_| {
                     self.parked.remove(rest);
@@ -2878,7 +2883,7 @@ impl Editor {
                 );
                 let action = action.to_string();
                 window.defer(cx, move |window, cx| {
-                    crate::macos::review_splitter(&action, x, y, offset, window, cx);
+                    crate::launch::review_splitter(&action, x, y, offset, window, cx);
                 });
             }
             return;
@@ -2907,7 +2912,7 @@ impl Editor {
         ) {
             let name = cmd.name.clone();
             window.defer(cx, move |window, cx| {
-                crate::macos::review_pointer(&name, window, cx);
+                crate::launch::review_pointer(&name, window, cx);
             });
             return;
         }
@@ -3870,7 +3875,7 @@ impl Editor {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(50))
                     .await;
-                let held = crate::macos::left_button_held();
+                let held = crate::launch::left_button_held();
                 let Ok(going) = this.update(cx, |v, cx| {
                     if v.gesture.is_none() {
                         return false;
@@ -4008,8 +4013,8 @@ impl Editor {
     pub fn region(&self, id: &str) -> Option<Rect> {
         let (w, h, top) = {
             let host = self.host.as_ref()?.try_borrow().ok()?;
-            let size = host.gpui.bounds().size;
-            (size.width as f32, size.height as f32, host.toolbar_inset())
+            let [w, h] = host.size();
+            (w, h, host.toolbar_inset())
         };
         let docks = self.dock_bounds.y + self.dock_bounds.h;
         match id {
@@ -7571,7 +7576,7 @@ impl Editor {
                         .get_or_init(std::time::Instant::now)
                         .elapsed()
                         .as_secs_f64();
-                    empty = empty.child(crate::welcome_view::spinner(
+                    empty = empty.child(crate::spinner::spinner(
                         if t.accessibility.reduce_motion {
                             0.
                         } else {
