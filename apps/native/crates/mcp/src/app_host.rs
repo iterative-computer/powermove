@@ -179,6 +179,11 @@ struct Windows {
     slots: std::collections::BTreeMap<u64, Slot>,
     /// The key editor window: where MCP opens and which project it means by default.
     active: Option<u64>,
+    /// Projects one window handed over to another that is still opening
+    /// (see `Host::hand_over`): in no slot until that window shows them.
+    moving: Vec<SessionHandle>,
+    /// The moving project MCP means by default, until a window becomes key.
+    leading: Option<SessionHandle>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RecoveringWindow {
@@ -703,14 +708,25 @@ impl Host {
         let mut windows = self.windows.lock().unwrap();
         if windows.slots.contains_key(&window) {
             windows.active = Some(window);
+            windows.leading = None;
         }
     }
     /// What a window shows, as it reports it. Never notifies anyone: a window's
     /// project is its own, and other windows don't follow it.
     pub fn bind_window(&self, window: u64, session: Option<SessionHandle>) {
-        if let Some(slot) = self.windows.lock().unwrap().slots.get_mut(&window) {
-            slot.shown = session;
+        let mut windows = self.windows.lock().unwrap();
+        if !windows.slots.contains_key(&window) {
+            return;
         }
+        // The window a moving project was waiting for shows it now.
+        if let Some(session) = &session {
+            windows.moving.retain(|s| s != session);
+            if windows.leading.as_ref() == Some(session) {
+                windows.leading = None;
+                windows.active = Some(window);
+            }
+        }
+        windows.slots.get_mut(&window).expect("window slot").shown = session;
     }
     /// What `window` shows, or MCP placed there for it to show.
     pub fn window_session(&self, window: u64) -> Option<SessionHandle> {
@@ -730,6 +746,46 @@ impl Host {
         slot.shown = Some(placed.clone());
         Some(placed)
     }
+    /// `window` shows a project of its own: the one MCP placed there opens in
+    /// another window, and this one keeps what it shows. Tools find the project
+    /// on its way too, in one step: a create_project saves it meanwhile. None
+    /// when there is nothing to open (nothing placed, or it closed since).
+    pub fn hand_over(&self, window: u64) -> Option<SessionHandle> {
+        let mut windows = self.windows.lock().unwrap();
+        let slot = windows.slots.get_mut(&window)?;
+        let placed = slot.placed.take()?;
+        if slot.shown.as_ref() == Some(&placed) || !self.is_open(&placed) {
+            return None;
+        }
+        windows.moving.retain(|s| self.is_open(s));
+        windows.moving.push(placed.clone());
+        if windows.target() == window {
+            windows.leading = Some(placed.clone());
+        }
+        Some(placed)
+    }
+    /// Whether the kernel still has this very session open.
+    fn is_open(&self, session: &SessionHandle) -> bool {
+        self.kernel
+            .published(&session.project)
+            .is_some_and(|p| p.session.as_ref().map(|m| &m.handle) == Some(session))
+    }
+    /// A project that is open already becomes MCP's, in the window that shows
+    /// it or on its way to one. False when it has to be opened.
+    fn bring_forward(&self, project: &str) -> bool {
+        let mut windows = self.windows.lock().unwrap();
+        if let Some((window, _)) = windows.showing(project).filter(|(w, _)| *w != WINDOWLESS) {
+            windows.active = Some(window);
+            windows.leading = None;
+            return true;
+        }
+        let moving = windows.moving.iter().find(|s| s.project == project && self.is_open(s));
+        let Some(moving) = moving.cloned() else {
+            return false;
+        };
+        windows.leading = Some(moving);
+        true
+    }
     /// The window showing `project`, if one does.
     pub fn window_of(&self, project: &str) -> Option<u64> {
         let windows = self.windows.lock().unwrap();
@@ -738,13 +794,13 @@ impl Host {
             .map(|(w, _)| w)
             .filter(|w| *w != WINDOWLESS)
     }
-    /// The session of `project` in whichever window shows it.
+    /// The session of `project` in whichever window shows it, or is opening to.
     pub fn session_of(&self, project: &str) -> Option<SessionHandle> {
-        self.windows
-            .lock()
-            .unwrap()
-            .showing(project)
-            .map(|(_, s)| s)
+        let windows = self.windows.lock().unwrap();
+        windows.showing(project).map(|(_, s)| s).or_else(|| {
+            let mut moving = windows.moving.iter();
+            moving.find(|s| s.project == project && self.is_open(s)).cloned()
+        })
     }
     pub fn try_operation(&self) -> Option<Operation> {
         self.operations
@@ -887,6 +943,9 @@ impl Host {
     /// The project MCP means by default: the key window's.
     pub fn current(&self) -> Option<SessionHandle> {
         let windows = self.windows.lock().unwrap();
+        if let Some(leading) = windows.leading.as_ref().filter(|s| self.is_open(s)) {
+            return Some(leading.clone());
+        }
         windows
             .slots
             .get(&windows.target())
@@ -901,6 +960,7 @@ impl Host {
         let target = windows.open_target();
         if target != WINDOWLESS {
             windows.active = Some(target);
+            windows.leading = None;
         }
         let slot = windows.slots.get_mut(&target).expect("target slot");
         let displaced = if target == WINDOWLESS {
@@ -931,8 +991,7 @@ impl Host {
         if let Some(err) = self.recovering_error_for(Some(&id)) {
             return Err(err);
         }
-        if let Some(window) = self.window_of(&id) {
-            self.activate_window(window);
+        if self.bring_forward(&id) {
             let p = self.kernel.published(&id).ok_or_else(stopped)?;
             return Ok(with_extensions(
                 identity(&p),
@@ -993,11 +1052,7 @@ impl Host {
         let (target, old) = self.place(session.clone());
         // A window closes the project it showed once it shows the new one; MCP
         // closes only what no window shows (see `place`).
-        if let Some(old) = old.filter(|s| {
-            self.kernel
-                .published(&s.project)
-                .is_some_and(|p| p.session.as_ref().map(|m| &m.handle) == Some(s))
-        }) {
+        if let Some(old) = old.filter(|s| self.is_open(s)) {
             match self.shell(ShellCall::Close(old.clone())) {
                 Ok(ShellReply::Closed {
                     recovery_copy: None,

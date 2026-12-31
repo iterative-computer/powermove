@@ -4956,29 +4956,28 @@ impl Controller {
         if self.opening || self.close_pending {
             return;
         }
-        // Taken atomically: an MCP open racing this one can't close it now.
-        let Some(session) = self.mcp.claim_placed(self.window_key) else {
-            return;
-        };
-        if Some(&session) == self.session.as_ref() {
-            return;
-        }
-        if self.kernel.published(&session.project).is_none() {
-            // Gone before the window took it: keep showing what it showed.
-            self.mcp.bind_window(self.window_key, self.session.clone());
-            return;
-        }
         if self.session.is_some() {
             // This window still shows its own project; an agent's project
             // opens in a window of its own (one project per window), never
             // in place of the one the person is working on.
-            self.mcp.bind_window(self.window_key, self.session.clone());
+            let Some(session) = self.mcp.hand_over(self.window_key) else {
+                return;
+            };
             if pm_shell::tabs_mode() {
                 let leader = self.shell_window_id(cx);
                 crate::entry::open_in_new_tab(crate::entry::Pending::Session(session), leader, cx);
             } else {
                 crate::entry::open_in_new_window(crate::entry::Pending::Session(session), cx);
             }
+            return;
+        }
+        // Taken atomically: an MCP open racing this one can't close it now.
+        let Some(session) = self.mcp.claim_placed(self.window_key) else {
+            return;
+        };
+        if self.kernel.published(&session.project).is_none() {
+            // Gone before the window took it: the window stays empty.
+            self.mcp.bind_window(self.window_key, None);
             return;
         }
         self.adopt(session, pm_kernel::locks::OpenDecision::Writable, false, cx);
