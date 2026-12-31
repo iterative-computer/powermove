@@ -12836,6 +12836,11 @@ impl Host {
         window.makeFirstResponder(Some(&target.ivars().text));
         *self.definition.borrow_mut() = Some(target);
     }
+    /// Whether the key pressed as `token` offers one of these after what it
+    /// offers now.
+    pub fn offers_later(&self, token: u64, one: impl Fn(&str) -> bool) -> bool {
+        self.resolver.later(token).any(one)
+    }
     /// Sends `name` once when the key that sent the pending `token` comes up
     /// (or the window stops being key). False: the token has no key event.
     pub fn on_release(&self, token: u64, name: &str, args: Vec<serde_json::Value>) -> bool {
