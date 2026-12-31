@@ -54,7 +54,7 @@ fn main() {
         assert_eq!(action, Some(sel!(act:)));
         assert_eq!(item.style(), objc2_app_kit::NSToolbarItemStyle::Prominent);
 
-        let preparing = ExportActivity { percent: None, count: 1 };
+        let preparing = ExportActivity { percent: None, count: 1, sends: false };
         host.set_export_progress(Some(preparing));
         assert_eq!(item.title().to_string(), "Exporting…");
         let ring = item.image().unwrap();

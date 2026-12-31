@@ -3750,24 +3750,30 @@ pub struct SyncStatus {
 pub struct ExportActivity {
     pub percent: Option<u8>,
     pub count: usize,
+    /// They are made, and on their way to clients.
+    pub sends: bool,
 }
 
 impl ExportActivity {
+    fn doing(self) -> &'static str {
+        if self.sends { "Sending" } else { "Exporting" }
+    }
     fn title(self) -> String {
+        let doing = self.doing();
         match (self.percent, self.count) {
-            (Some(percent), _) => format!("Exporting {percent}%"),
-            (None, count) if count > 1 => format!("Exporting ({count})…"),
-            (None, _) => "Exporting…".into(),
+            (Some(percent), _) => format!("{doing} {percent}%"),
+            (None, count) if count > 1 => format!("{doing} ({count})…"),
+            (None, _) => format!("{doing}…"),
         }
     }
 
     fn tooltip(self) -> String {
         let progress = match self.percent {
-            Some(percent) => format!("Exporting · {percent}%"),
-            None => "Exporting…".into(),
+            Some(percent) => format!("{} · {percent}%", self.doing()),
+            None => format!("{}…", self.doing()),
         };
         let count = if self.count > 1 {
-            format!(" · {} exports", self.count)
+            format!(" · {} {}", self.count, if self.sends { "videos" } else { "exports" })
         } else {
             String::new()
         };
@@ -3777,7 +3783,7 @@ impl ExportActivity {
 
 #[test]
 fn export_toolbar_formats_activity() {
-    let preparing = ExportActivity { percent: None, count: 1 };
+    let preparing = ExportActivity { percent: None, count: 1, sends: false };
     assert_eq!(preparing.title(), "Exporting…");
     assert_eq!(preparing.tooltip(), "Exporting… — Click to view Export");
 
@@ -3786,6 +3792,8 @@ fn export_toolbar_formats_activity() {
     let rendering = ExportActivity { percent: Some(42), ..multiple };
     assert_eq!(rendering.title(), "Exporting 42%");
     assert_eq!(rendering.tooltip(), "Exporting · 42% · 2 exports — Click to view Export");
+    let sending = ExportActivity { sends: true, ..rendering };
+    assert_eq!((&*sending.title(), &*sending.tooltip()), ("Sending 42%", "Sending · 42% · 2 videos — Click to view Export"));
 }
 
 fn export_progress_image(percent: Option<u8>) -> Retained<NSImage> {

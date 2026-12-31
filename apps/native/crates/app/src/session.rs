@@ -1845,6 +1845,7 @@ impl Controller {
         .detach();
         cx.observe_global::<crate::pro_media::MediaPassDone>(|v, cx| v.refresh_waiting_folders(cx))
             .detach();
+        cx.observe_global::<crate::review::links::Links>(|v, cx| v.links_changed(cx)).detach();
         crate::render_frames::install(engine.render_cache());
         sync_render_storage(&pro_media, &engine);
         engine
