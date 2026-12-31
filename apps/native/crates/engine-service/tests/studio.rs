@@ -3872,11 +3872,11 @@ fn viewer_export_estimates_measure_the_shot_without_edits() {
         }
     }
     };
-    // Fast is measured on its own, and does not stand in for the full quality.
-    let fast = settle(viewer.estimate_studio_export_scaled(stamp, Ticks::ZERO, size, 12, 1., true).unwrap());
-    assert!(fast.fast && fast.render.max_samples < 16);
+    // High is measured on its own, and does not stand in for Fast.
+    let high = settle(viewer.estimate_studio_export_scaled(stamp, Ticks::ZERO, size, 12, 1., true).unwrap());
+    assert!(high.high && high.render.max_samples == 4096);
     let estimate = settle(viewer.estimate_studio_export(stamp, Ticks::ZERO, size, 12).unwrap());
-    assert!(!estimate.fast);
+    assert!(!estimate.high);
     assert_eq!((estimate.width, estimate.height, estimate.frames), (1920,1080,12));
     assert_eq!((estimate.calibration_width, estimate.calibration_height), (480,270));
     assert!(estimate.extrapolated);
