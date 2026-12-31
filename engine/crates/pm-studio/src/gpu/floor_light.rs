@@ -269,7 +269,7 @@ impl Cleaner {
             let usage = wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
             let (image, mtl) = create_shared_buffer(&r.device, &r.queue, label, plan.points() * 16, usage);
             images.push(image);
-            shared.push(mtl.ok_or("no shared Metal buffer for the floor")?);
+            shared.push(mtl.ok_or("no shared buffer for the floor")?);
         }
         let mut c = Self {
             device,

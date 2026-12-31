@@ -1076,7 +1076,7 @@ impl ZeroCopyOidn {
                 cache: None,
             })
         };
-        let motion = r.hardware_rt.then(|| {
+        let motion = r.has_hardware_rt().then(|| {
             let layout = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("oidn motion layout"),
                 entries: &[
@@ -4004,7 +4004,8 @@ fn a_picture_takes_less_memory_than_is_asked_for_it() {
     let a_pixel = (large.0 - small.0) as f64 / f64::from(640 * 360 - 320 * 180);
     println!("{} and {} bytes, {a_pixel:.0} for each pixel", small.0, large.0);
     assert!(small.0 < small.1 && large.0 < large.1);
-    // The part that grows with the picture, without the scene's.
+    // The part that grows with the picture, without the scene's. What is shared
+    // with the denoiser is allocated beside the allocator that says this.
     let asked = (large.1 - small.1) as f64 / f64::from(640 * 360 - 320 * 180);
     assert!(a_pixel < asked, "{a_pixel:.0} bytes a pixel, and {asked:.0} are asked for");
 }
