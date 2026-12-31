@@ -11,6 +11,7 @@
 //! * [`hash`]: background BLAKE3 content hashes and the sampled fingerprint.
 //! * [`decode`]: VideoToolbox, FFmpeg, dav1d, and paired alpha decoders,
 //!   exact random access, pooled sessions, the decode service.
+//! * [`elsewhere`]: the same, read by another process.
 //! * [`bitstream`]: four-character codes, NAL units, configuration records.
 //! * [`cache`]: the decoded frame cache under a lease.
 //! * [`image`]: still image readers (ImageIO, the `image` crate, OpenEXR).
@@ -24,6 +25,7 @@ pub mod cache;
 pub mod clip;
 pub mod dav1d;
 pub mod decode;
+pub mod elsewhere;
 pub mod error;
 pub mod facts;
 pub mod ff;

@@ -15,6 +15,7 @@ use std::thread::JoinHandle;
 
 use pm_media::audio::{AudioDecoder, AudioStreamInfo};
 use pm_media::clip::ClipTiming;
+use pm_media::elsewhere::{self, Samples, Sound};
 
 use crate::error::{AudioError, Result};
 
@@ -50,6 +51,8 @@ enum Decoder {
     Mp3(Box<crate::mp3::Mp3Decoder>, u64),
     /// Electron's own FFmpeg ([`crate::chromium`]).
     Chromium(Box<crate::chromium::ChromiumDecoder>, u64),
+    /// Another process reads the file.
+    Elsewhere(Box<dyn Samples>),
 }
 
 impl Decoder {
@@ -58,6 +61,7 @@ impl Decoder {
             Decoder::Ffmpeg(d) => Ok(d.seek_anchored(index)?),
             Decoder::Mp3(d, _) => d.seek_anchored(index),
             Decoder::Chromium(d, _) => d.seek_anchored(index),
+            Decoder::Elsewhere(d) => Ok(d.seek_anchored(index)?),
         }
     }
 
@@ -74,7 +78,84 @@ impl Decoder {
                 *n += got.div_ceil(1024) as u64;
                 Ok(got)
             }
+            Decoder::Elsewhere(d) => Ok(d.read(out, frames)?),
         }
+    }
+}
+
+/// A stream's facts, its place on the clip timeline and its samples.
+/// `blocking`: today's decoded length is counted here and now.
+fn open_stream(
+    path: &Path,
+    stream: Option<usize>,
+    timing: ClipTiming,
+    blocking: bool,
+) -> Result<(AudioStreamInfo, i64, Decoder)> {
+    if let Some(opener) = elsewhere::opener() {
+        let Sound { info, lead, samples } = opener.sound(path, stream, timing)?;
+        return Ok((info, lead, Decoder::Elsewhere(samples)));
+    }
+    let decoder = AudioDecoder::open(path, stream)?;
+    let mut info = decoder.info().clone();
+    // The FFmpeg probe gives the stream's facts (layout, length, priming);
+    // MP3 samples come from today's decoder, which reads a file's
+    // default track only: a stream asked for by index is FFmpeg's.
+    let decoder = if info.codec == "mp3" && stream.is_none() {
+        match crate::mp3::Mp3Decoder::open(path, info.channels()) {
+            Ok(mp3) => Decoder::Mp3(Box::new(mp3), 0),
+            Err(_) => Decoder::Ffmpeg(Box::new(decoder)),
+        }
+    } else if stream.is_none()
+        && crate::chromium::decodes(&info.codec)
+        && crate::chromium::plays_today(&info)
+    {
+        // (Chromium reads a file's first audio stream only: a stream
+        // asked for by index is decoded as itself, by our FFmpeg.)
+        // Today's own FFmpeg where this process has it (the app's
+        // engine processes); our FFmpeg elsewhere (the CLI, tests) and
+        // for files longer than today plays at all.
+        match crate::chromium::ChromiumDecoder::open(path, info.channels()) {
+            Ok(Some(mut d)) => {
+                // Today's buffer length (its own priming and padding):
+                // counted once per file, off this thread unless the
+                // cache is an export's. Until then the container's.
+                if let Some(frames) = crate::chromium::known_length(path)
+                    .or_else(|| blocking.then(|| d.count_frames().ok()).flatten())
+                {
+                    info.length = Some(frames);
+                    info.priming = 0;
+                    info.extra_priming = 0;
+                }
+                Decoder::Chromium(Box::new(d), 0)
+            }
+            _ => Decoder::Ffmpeg(Box::new(decoder)),
+        }
+    } else {
+        Decoder::Ffmpeg(Box::new(decoder))
+    };
+    let lead = pm_media::audio::clip_lead(&info, timing);
+    Ok((info, lead, decoder))
+}
+
+/// The same for another process ([`elsewhere`]), as an export reads it.
+pub fn sound(path: &Path, stream: Option<usize>, timing: ClipTiming) -> pm_media::Result<Sound> {
+    let (info, lead, decoder) = open_stream(path, stream, timing, true).map_err(plain)?;
+    Ok(Sound { info, lead, samples: Box::new(decoder) })
+}
+
+fn plain(e: AudioError) -> pm_media::MediaError {
+    match e {
+        AudioError::Media(e) => e,
+        other => pm_media::MediaError::decode(other),
+    }
+}
+
+impl Samples for Decoder {
+    fn seek_anchored(&mut self, index: u64) -> pm_media::Result<()> {
+        Decoder::seek_anchored(self, index).map_err(plain)
+    }
+    fn read(&mut self, out: &mut [Vec<f32>], frames: usize) -> pm_media::Result<usize> {
+        Decoder::read(self, out, frames).map_err(plain)
     }
 }
 
@@ -537,48 +618,11 @@ impl SourceCache {
                 return Ok(s.clone());
             }
         }
-        let decoder = AudioDecoder::open(path, stream)?;
-        let mut info = decoder.info().clone();
-        // The FFmpeg probe gives the stream's facts (layout, length, priming);
-        // MP3 samples come from today's decoder, which reads a file's
-        // default track only: a stream asked for by index is FFmpeg's.
-        let decoder = if info.codec == "mp3" && stream.is_none() {
-            match crate::mp3::Mp3Decoder::open(path, info.channels()) {
-                Ok(mp3) => Decoder::Mp3(Box::new(mp3), 0),
-                Err(_) => Decoder::Ffmpeg(Box::new(decoder)),
-            }
-        } else if stream.is_none()
-            && crate::chromium::decodes(&info.codec)
-            && crate::chromium::plays_today(&info)
-        {
-            // (Chromium reads a file's first audio stream only: a stream
-            // asked for by index is decoded as itself, by our FFmpeg.)
-            // Today's own FFmpeg where this process has it (the app's
-            // engine processes); our FFmpeg elsewhere (the CLI, tests) and
-            // for files longer than today plays at all.
-            match crate::chromium::ChromiumDecoder::open(path, info.channels()) {
-                Ok(Some(mut d)) => {
-                    // Today's buffer length (its own priming and padding):
-                    // counted once per file, off this thread unless the
-                    // cache is an export's. Until then the container's.
-                    let blocking = self.blocking_lengths.load(Ordering::Relaxed);
-                    if let Some(frames) = crate::chromium::known_length(path)
-                        .or_else(|| blocking.then(|| d.count_frames().ok()).flatten())
-                    {
-                        info.length = Some(frames);
-                        info.priming = 0;
-                        info.extra_priming = 0;
-                    }
-                    Decoder::Chromium(Box::new(d), 0)
-                }
-                _ => Decoder::Ffmpeg(Box::new(decoder)),
-            }
-        } else {
-            Decoder::Ffmpeg(Box::new(decoder))
-        };
+        let blocking = self.blocking_lengths.load(Ordering::Relaxed);
+        let (info, lead, decoder) = open_stream(path, stream, timing, blocking)?;
         let source = Arc::new(Source {
             id,
-            lead: pm_media::audio::clip_lead(&info, timing),
+            lead,
             info,
             decoder: Mutex::new(decoder),
         });

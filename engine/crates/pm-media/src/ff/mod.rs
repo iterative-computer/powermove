@@ -131,6 +131,7 @@ impl Input {
     /// FFmpeg is given `file:<path>`, which it opens as that file whatever
     /// the path spells: no path selects a network or other protocol.
     pub fn open_raw(path: &Path) -> Result<Input> {
+        crate::elsewhere::here()?;
         init();
         let path = path
             .to_str()
@@ -410,7 +411,7 @@ impl Drop for Input {
 }
 
 /// Codec facts from FFmpeg's probe of one stream.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodecInfo {
     pub codec: String,

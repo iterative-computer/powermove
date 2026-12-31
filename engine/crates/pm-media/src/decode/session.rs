@@ -51,7 +51,8 @@ pub struct SessionStats {
 
 pub struct Session {
     index: Arc<FrameIndex>,
-    reader: PacketReader,
+    /// None when another process decodes.
+    reader: Option<PacketReader>,
     decoder: Decoder,
     /// Sample index by composition time (decoders echo it back).
     by_cts: HashMap<i64, usize>,
@@ -123,7 +124,7 @@ const FEED_CHUNK: usize = 8;
 impl Session {
     pub fn new(
         index: Arc<FrameIndex>,
-        reader: PacketReader,
+        reader: Option<PacketReader>,
         decoder: Decoder,
         color: Option<ColorDescription>,
     ) -> Session {
@@ -296,6 +297,13 @@ impl Session {
             super::diag::bump(&super::diag::WINDOW_HITS, 1);
             return Ok(Some(f.clone()));
         }
+        if let Decoder::Elsewhere(frames) = &mut self.decoder {
+            let mut frame = frames.frame(s)?;
+            (frame.pts, frame.color) = (self.index.samples[s].cts, self.color);
+            self.stats.frames_out += 1;
+            self.window = BTreeMap::from([(s, frame.clone())]);
+            return Ok(Some(frame));
+        }
         let sync = self.index.sync_for(s);
         if self.continues(s) {
             self.stats.continued += 1;
@@ -395,7 +403,8 @@ impl Session {
                 return Ok(false);
             }
             let t = std::time::Instant::now();
-            let pkts = self.reader.read(&self.index, chunk)?;
+            let reader = self.reader.as_mut().ok_or_else(|| MediaError::invalid("no samples here"))?;
+            let pkts = reader.read(&self.index, chunk)?;
             self.stats.read_us += t.elapsed().as_micros() as u64;
             let t = std::time::Instant::now();
             for (p, &k) in pkts.iter().zip(chunk) {

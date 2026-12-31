@@ -351,6 +351,9 @@ impl Pool {
 
     #[cfg(unix)]
     pub fn run(&self, request: Request, timeout: Duration) -> Result<Response, Failure> {
+        if let Some(elsewhere) = ELSEWHERE.get() {
+            return elsewhere(request, timeout);
+        }
         use std::os::fd::OwnedFd;
         // Background work takes one slot at most, so it is never far ahead of
         // a request somebody waits for.
@@ -446,6 +449,15 @@ impl Pool {
         let _ = worker.0.try_wait();
         response
     }
+}
+
+type Elsewhere = Box<dyn Fn(Request, Duration) -> Result<Response, Failure> + Send + Sync>;
+static ELSEWHERE: OnceLock<Elsewhere> = OnceLock::new();
+
+/// From here on `run` has every request of this process done by another one,
+/// whose pool starts the compiler (`docs/engine/walls.md`). Once only.
+pub fn set_elsewhere(run: Elsewhere) {
+    assert!(ELSEWHERE.set(run).is_ok(), "a compiler was set before");
 }
 
 pub fn default_pool() -> &'static Pool {

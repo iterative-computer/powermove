@@ -3,12 +3,12 @@
 //! delay), assuming 2112 only for Apple-encoded AAC without metadata.
 
 use crate::index::mp4::{Movie, TrackSelect, child, children};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PrimingSource {
     /// MP4/MOV `elst` media time of the first media edit.
@@ -25,7 +25,7 @@ pub enum PrimingSource {
 
 /// Samples at the start of an audio stream that are encoder priming, not
 /// program audio.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Priming {
     /// Priming in samples at the stream's sample rate.
