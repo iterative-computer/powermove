@@ -56,7 +56,7 @@ project finds the layer by it. One `stopped` line for every place, at most 64.
 | 20 | a layer cannot be drawn here, or its text was not sent |
 | 21 | a layer's file is not in the folder |
 | 22 | a source frame is damaged |
-| 23 | a source frame does not read for another reason |
+| 23 | a source frame or sound does not read for another reason |
 | 30 | drawing failed |
 | 31 | mixing failed |
 | 40 | there is no card that draws |

@@ -37,7 +37,7 @@ pub enum Code {
     NoFile = 21,
     /// A source frame that does not read: the file is damaged.
     Damaged = 22,
-    /// A source frame that does not read for another reason.
+    /// A source frame or sound that does not read for another reason.
     Unread = 23,
     Draw = 30,
     Sound = 31,
@@ -145,13 +145,16 @@ pub fn make(
     job.destination = out.to_owned();
     let plan = plan_export_for(&job, &renderer)?;
     if !plan.offline.is_empty() {
-        let mut stopped = Stopped::new(Code::NoFile, "files are missing");
-        stopped.places = plan.offline.iter().map(|clip| Problem {
-            text: format!("{} has no file", clip.name),
+        let names: Vec<_> = plan.offline.iter().map(|clip| clip.name.as_str()).collect();
+        let words = format!("no file for {}", names.join(", "));
+        let places = plan.offline.iter().map(|clip| Problem {
             asset: Some(clip.asset.clone()),
             ..Problem::default()
-        }).collect();
-        return Err(stopped);
+        });
+        return Err(Stopped {
+            places: places.collect(),
+            ..Stopped::new(Code::NoFile, words)
+        });
     }
     let sink = sink_for(&plan)?;
     tell.line(format_args!("frames {}", plan.spec.frames), cancel);
@@ -196,7 +199,6 @@ impl<W: Write> Lines<W> {
     }
 
     pub fn stopped(&mut self, stopped: &Stopped, cancel: &AtomicBool) {
-        let code = stopped.code as u8;
         let frame = stopped.frame.map_or("-".into(), |n| n.to_string());
         let nowhere = [Problem::default()];
         let places = match stopped.places.as_slice() {
@@ -204,6 +206,11 @@ impl<W: Write> Lines<W> {
             some => &some[..some.len().min(PLACES)],
         };
         for p in places {
+            let code = match stopped.code {
+                // What a job says of an asset is that it does not read.
+                Code::CannotDraw if p.asset.is_some() => Code::Unread,
+                code => code,
+            } as u8;
             let [composition, layer, asset] =
                 [&p.composition, &p.layer, &p.asset].map(|id| short(id.as_deref()));
             self.line(
@@ -244,6 +251,11 @@ mod tests {
         let (mut out, cancel) = (Lines(vec![]), AtomicBool::new(false));
         out.stopped(&stopped, &cancel);
         out.stopped(&JobError::Export(Error::DiskFull).into(), &cancel);
+        let asset = Problem {
+            asset: Some("asset_1".into()),
+            ..Problem::default()
+        };
+        out.stopped(&JobError::Unsupported(vec![asset]).into(), &cancel);
         let many = (0..100).map(|n| on(&n.to_string())).collect();
         out.stopped(&JobError::Unsupported(many).into(), &cancel);
         let text = String::from_utf8(out.0).unwrap();
@@ -253,7 +265,9 @@ mod tests {
         let layer = short(Some("layer_1"));
         assert_eq!(lines[0], format!("stopped 22 19 {composition} {layer} -"));
         assert_eq!(lines[1], "stopped 51 - - - -");
-        assert_eq!(lines.len(), 2 + PLACES);
+        let asset = short(Some("asset_1"));
+        assert_eq!(lines[2], format!("stopped 23 - - - {asset}"));
+        assert_eq!(lines.len(), 3 + PLACES);
         assert!(!text.contains("secret"));
         assert!(!cancel.load(Ordering::Relaxed));
     }

@@ -66,9 +66,6 @@ fn main() -> ExitCode {
         Err(stopped) => {
             lines.stopped(&stopped, &CANCEL);
             eprintln!("pm-movie: {}", stopped.words);
-            for place in stopped.places {
-                eprintln!("  {place}");
-            }
             ExitCode::FAILURE
         }
     }
