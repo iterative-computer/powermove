@@ -40,6 +40,7 @@ pub mod js;
 pub mod media;
 pub mod motion;
 mod nearest_half;
+pub mod noise;
 pub mod offline_card;
 pub mod parity;
 mod pipelines;

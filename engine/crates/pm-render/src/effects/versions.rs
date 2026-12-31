@@ -235,58 +235,43 @@ pub(crate) fn for_document(
     set
 }
 
-/// Whether this build can draw an effect, given its type and saved version:
-/// `Some(None)` no provider, `Some(Some(revision))` no such revision.
-pub type Unavailable<'a> = dyn Fn(&str, Option<&pm_model::Node>) -> Option<Option<String>> + 'a;
-
-/// An effect type the document uses that no definition in its set provides.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissingEffect {
-    pub effect: String,
-    /// Set when this build has the effect but not the saved revision (a
-    /// newer Powermove saved it); `None` when no provider is installed.
-    pub revision: Option<String>,
-    /// Layers that use it.
-    pub layers: usize,
+/// `on` as authored: a plain false, or a property held at false, never draws.
+pub(crate) fn switched_off(on: Option<&pm_model::Node>) -> bool {
+    use pm_eval::node;
+    use pm_model::NodeKind;
+    match on.map(pm_model::Node::kind) {
+        Some(NodeKind::Bool(false)) => true,
+        _ if node::is_property(on) => {
+            !node::has_kf_array(on)
+                && matches!(
+                    node::member(on, "v").map(pm_model::Node::kind),
+                    Some(NodeKind::Bool(false))
+                )
+        }
+        _ => false,
+    }
 }
 
-/// The enabled effects the layers drawn by `composition` (and the
-/// compositions it nests) use that this build cannot draw, commonest first:
-/// `unavailable(type, saved version)` is `Some(None)` when no provider is
-/// installed, `Some(Some(revision))` when this build lacks the saved
-/// revision, `None` when it draws. Effects
-/// switched off, on layers switched off, in hidden groups or in compositions
-/// it never reaches don't count: they never draw.
-pub fn missing_effects(
-    document: &pm_model::Document,
+/// Calls `visit` with each layer that `composition`, and what it nests, may
+/// draw, and the id of the composition it is in. Layers switched off, in
+/// hidden groups or in compositions it never reaches never draw.
+pub(crate) fn drawn_layers<'d>(
+    document: &'d pm_model::Document,
     composition: &str,
-    unavailable: &Unavailable<'_>,
-) -> Vec<MissingEffect> {
+    visit: &mut dyn FnMut(&str, &'d pm_model::Node),
+) {
     use pm_eval::node;
-    use pm_model::{Node, NodeKind};
+    use pm_model::Node;
     let Some(root) = document.root() else {
-        return vec![];
+        return;
     };
     let open = crate::capability::open_composition_id(root);
-    let comp_node = |id: &str| -> Option<&Node> {
+    let comp_node = |id: &str| -> Option<&'d Node> {
         if open.as_deref() == Some(id) && node::member(Some(root), "layers").is_some() {
             return Some(root);
         }
         node::member(node::member(Some(root), "comps"), id)
     };
-    // `on` as authored: a plain false, or a property held at false, is off.
-    let off = |n: Option<&Node>| match n.map(Node::kind) {
-        Some(NodeKind::Bool(false)) => true,
-        _ if node::is_property(n) => {
-            !node::has_kf_array(n)
-                && matches!(
-                    node::member(n, "v").map(Node::kind),
-                    Some(NodeKind::Bool(false))
-                )
-        }
-        _ => false,
-    };
-    let mut counts = std::collections::BTreeMap::<(String, Option<String>), usize>::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut stack = vec![composition.to_owned()];
     while let Some(id) = stack.pop() {
@@ -334,7 +319,7 @@ pub fn missing_effects(
                 let Some(&group_idx) = by_id.get(g.as_str()) else {
                     break;
                 };
-                if off(node::member(Some(&layers[group_idx]), "on")) {
+                if switched_off(node::member(Some(&layers[group_idx]), "on")) {
                     hidden = true;
                     break;
                 }
@@ -348,7 +333,8 @@ pub fn missing_effects(
             hidden
         };
         for (idx, layer) in layers.iter().enumerate() {
-            if (off(node::member(Some(layer), "on")) || hidden_group(idx, &mut hidden_cache))
+            let on = node::member(Some(layer), "on");
+            if (switched_off(on) || hidden_group(idx, &mut hidden_cache))
                 && !matte_sources.contains(&layer_ids[idx])
             {
                 continue;
@@ -359,23 +345,57 @@ pub fn missing_effects(
             {
                 stack.push(node::js_value_opt(Some(c)).to_js_string().to_string_lossy());
             }
-            let mut types = std::collections::BTreeSet::new();
-            for fx in node::array(node::member(Some(layer), "fx")).unwrap_or(&[]) {
-                if off(node::member(Some(fx), "on")) {
-                    continue;
-                }
-                if let Some(ty) = node::string(node::member(Some(fx), "type")) {
-                    let ty = ty.to_string_lossy();
-                    if let Some(revision) = unavailable(&ty, node::member(Some(fx), "version")) {
-                        types.insert((ty, revision));
-                    }
-                }
-            }
-            for ty in types {
-                *counts.entry(ty).or_default() += 1;
-            }
+            visit(&id, layer);
         }
     }
+}
+
+/// Whether this build can draw an effect, given its type and saved version:
+/// `Some(None)` no provider, `Some(Some(revision))` no such revision.
+pub type Unavailable<'a> = dyn Fn(&str, Option<&pm_model::Node>) -> Option<Option<String>> + 'a;
+
+/// An effect type the document uses that no definition in its set provides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingEffect {
+    pub effect: String,
+    /// Set when this build has the effect but not the saved revision (a
+    /// newer Powermove saved it); `None` when no provider is installed.
+    pub revision: Option<String>,
+    /// Layers that use it.
+    pub layers: usize,
+}
+
+/// The enabled effects the layers drawn by `composition` (and the
+/// compositions it nests) use that this build cannot draw, commonest first:
+/// `unavailable(type, saved version)` is `Some(None)` when no provider is
+/// installed, `Some(Some(revision))` when this build lacks the saved
+/// revision, `None` when it draws. Effects
+/// switched off, on layers switched off, in hidden groups or in compositions
+/// it never reaches don't count: they never draw.
+pub fn missing_effects(
+    document: &pm_model::Document,
+    composition: &str,
+    unavailable: &Unavailable<'_>,
+) -> Vec<MissingEffect> {
+    use pm_eval::node;
+    let mut counts = std::collections::BTreeMap::<(String, Option<String>), usize>::new();
+    drawn_layers(document, composition, &mut |_, layer| {
+        let mut types = std::collections::BTreeSet::new();
+        for fx in node::array(node::member(Some(layer), "fx")).unwrap_or(&[]) {
+            if switched_off(node::member(Some(fx), "on")) {
+                continue;
+            }
+            if let Some(ty) = node::string(node::member(Some(fx), "type")) {
+                let ty = ty.to_string_lossy();
+                if let Some(revision) = unavailable(&ty, node::member(Some(fx), "version")) {
+                    types.insert((ty, revision));
+                }
+            }
+        }
+        for ty in types {
+            *counts.entry(ty).or_default() += 1;
+        }
+    });
     let mut out: Vec<_> = counts
         .into_iter()
         .map(|((effect, revision), layers)| MissingEffect {
