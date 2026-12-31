@@ -289,7 +289,7 @@ mod tests {
         assert_eq!(ask(&draw, libc::SYS_socketpair, libc::AF_UNIX as u64), UNKNOWN);
         // Nor does either ask a socket about its network.
         let control = |p: &[_], what| run(p, libc::SYS_ioctl, PROCESSOR, [3, what]);
-        for what in [libc::SIOCGIFCONF as u64, libc::SIOCGIFHWADDR as u64, 0x89f0, 0x8b01, 0xffff_ffff_8008_8912] {
+        for what in [libc::SIOCGIFCONF, libc::SIOCGIFHWADDR, 0x89f0, 0x8b01, 0xffff_ffff_8008_8912] {
             assert_eq!((control(&draw, what), control(&open, what)), (REFUSED, REFUSED), "{what:x}");
         }
         for card in [0xc020_462a, 0x3000_0001, 0x4b, 0xc010_6d00, 0xc010_6400] {

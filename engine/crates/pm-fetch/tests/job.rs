@@ -161,7 +161,10 @@ fn nobody_is_dumped() {
     let mut limited = vec![];
     for entry in fs::read_dir("/proc").unwrap().flatten() {
         let read = |name: &str| fs::read_to_string(entry.path().join(name)).unwrap_or_default();
-        if let Some(user) = read("status").lines().find_map(|line| line.strip_prefix("Uid:\t6100")) {
+        let status = read("status");
+        // Whoever was killed in another test may still be on the list.
+        let user = status.lines().find_map(|line| line.strip_prefix("Uid:\t6100"));
+        if let Some(user) = user.filter(|_| !status.contains("State:\tZ")) {
             let limits = read("limits");
             let line = limits.lines().find(|line| line.starts_with("Max core file size")).unwrap();
             assert!(line.split_whitespace().rev().skip(1).take(2).eq(["1", "1"]), "{line}");
