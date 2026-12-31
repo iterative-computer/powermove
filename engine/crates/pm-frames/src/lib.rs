@@ -30,8 +30,9 @@ use pm_protocol::common::{TICKS_PER_SECOND, Ticks};
 use pm_protocol::definitions::DefinitionSnapshot;
 use pm_render::Renderer;
 use pm_render::text::lines::SentFonts;
+use pm_studio_scene::Fonts;
 
-use contract::{Asset, Folder, Sequence};
+use contract::{Asset, Folder, Sequence, Solid};
 use reading::Reading;
 
 /// Why a folder was not read or drawn.
@@ -141,20 +142,21 @@ impl Sent {
         })
     }
 
-    /// Gives `renderer` what the export draws with: its effects, its laid-out
-    /// text in place of fonts, and the layers extensions drew.
+    /// Gives `renderer` what the export draws with: its effects, its 3D, its
+    /// laid-out text in place of fonts, and the layers extensions drew.
     pub fn equip(&self, renderer: &mut Renderer) -> Result<(), Stop> {
         let manifest = &self.folder.manifest;
         let fonts = SentFonts::open(&self.folder.read(&manifest.text)?)
             .map_err(|e| Stop::Folder(format!("the text: {e}")))?;
-        renderer.set_text_fonts(Some(Box::new(fonts)));
+        renderer.set_text_fonts(Some(Box::new(fonts.clone())));
         let layers = manifest.layers.as_ref();
         let layers = layers.map(|list| layers::Sent::open(&self.folder, list)).transpose()?;
         renderer.set_compat_rasters(match layers {
             Some(layers) => Some(Arc::new(layers)),
             None => None,
         });
-        all_drawn(give_effects(renderer, &self.job, &self.definitions)?)
+        all_drawn(give_effects(renderer, &self.job, &self.definitions)?)?;
+        give_3d(renderer, &self.job, &manifest.solid, Fonts::sent(fonts))
     }
 }
 
@@ -262,6 +264,35 @@ fn give_effects(
         None => format!("effect {} isn't installed", m.effect),
     });
     Ok(refused.into_iter().map(|e| e.message).chain(missing).map(problem).collect())
+}
+
+/// Whether 3D is drawn away from a Mac, and so whether it is sent. It is
+/// refused by name until a graphics card's has been compared with a Mac's;
+/// `PM_FRAMES_3D=1` is for comparing it.
+fn draws_3d() -> bool {
+    std::env::var_os("PM_FRAMES_3D").is_some_and(|v| v == "1")
+}
+
+/// Gives `renderer` the project's 3D as an export on a Mac has it, with the
+/// effects it was given already.
+fn give_3d(
+    renderer: &mut Renderer,
+    job: &ExportJob,
+    solid: &Solid,
+    fonts: Fonts,
+) -> Result<(), Stop> {
+    renderer.set_draws_3d(draws_3d());
+    pm_studio_scene::attach_with_export_options(
+        renderer,
+        job.document.clone(),
+        &job.media,
+        &job.composition,
+        solid.quality.clone(),
+        solid.scale,
+        Some(fonts),
+        pm_studio_scene::is_sequence(&job.settings),
+    )
+    .map_err(|why| Stop::Failed(format!("3D: {why}")))
 }
 
 /// An export ready to draw frames of.

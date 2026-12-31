@@ -25,6 +25,7 @@ mod mac {
     use pm_render::Renderer;
     use pm_render::compat::{CompatAnswer, CompatFormat, CompatRaster, CompatRasters};
     use pm_render::text::TextFonts;
+    use pm_studio_scene::Fonts;
     use serde_json::{Value, json};
 
     use crate::doc::*;
@@ -32,13 +33,13 @@ mod mac {
     const W: u32 = 320;
     const H: u32 = 180;
 
-    fn fonts() -> Option<Box<dyn TextFonts>> {
+    fn fonts() -> Box<dyn TextFonts> {
         use pm_render::text::served::{FixedSeeds, ServedFonts};
         let server = Arc::new(pm_text::served::DirectServer::new(
             pm_text::registry::CoreTextRegistry::new(),
             |r| r.generation(),
         ));
-        Some(Box::new(ServedFonts::new(server, Arc::new(FixedSeeds(vec![])))))
+        Box::new(ServedFonts::new(server, Arc::new(FixedSeeds(vec![]))))
     }
 
     fn settings() -> ExportSettings {
@@ -126,6 +127,7 @@ mod mac {
                 document: &load(&self.document),
                 composition: "Ptest-root".into(),
                 settings: self.settings.clone(),
+                solid: Default::default(),
                 definitions: self.definitions.clone(),
                 media: &self.media,
                 without_offline: false,
@@ -134,7 +136,7 @@ mod mac {
 
         fn mac<'a>(&self, cancel: &'a AtomicBool) -> Mac<'a> {
             Mac {
-                fonts: &fonts,
+                fonts: Fonts::new(fonts),
                 layers: self.layers.clone(),
                 cancel,
             }
@@ -155,7 +157,7 @@ mod mac {
         fn here(&self) -> Frames {
             let gpu = pm_gpu::Gpu::new("mac").unwrap();
             let mut renderer = Renderer::new(gpu.device, gpu.queue);
-            renderer.set_text_fonts(fonts());
+            renderer.set_text_fonts(Some(fonts()));
             renderer.set_compat_rasters(self.layers.clone());
             let mut job: ExportJob = self.lock().unwrap().job().unwrap();
             job.document = Arc::new(load(&self.document));

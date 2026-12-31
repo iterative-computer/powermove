@@ -68,6 +68,7 @@ impl Dir {
             composition: "main".into(),
             saving_app_version: None,
             settings: settings(),
+            solid: Default::default(),
             project: Hash::of(PROJECT.as_bytes()),
             definitions: None,
             text: Hash::of(b"text"),

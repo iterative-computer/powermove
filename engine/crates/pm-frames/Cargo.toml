@@ -10,6 +10,8 @@ publish.workspace = true
 [features]
 # For tests on a machine without a card (`pm-export`'s). Never shipped.
 lossless = ["pm-export/lossless"]
+# The denoiser 3D is drawn with (`docs/engine/scene3d.md`).
+oidn = ["pm-studio-scene/oidn"]
 
 [dependencies]
 flate2 = "1.1"
@@ -21,6 +23,7 @@ pm-media = { path = "../pm-media" }
 pm-model = { path = "../pm-model" }
 pm-protocol = { path = "../pm-protocol" }
 pm-render = { path = "../pm-render" }
+pm-studio-scene = { path = "../../../apps/native/crates/studio-scene" }
 pm-time = { path = "../pm-time" }
 png = "0.18"
 serde.workspace = true
