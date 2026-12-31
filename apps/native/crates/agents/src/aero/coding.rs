@@ -294,7 +294,7 @@ pub(super) fn call(
             result: r,
             exit_code: None,
         }),
-        "skill" => run_skill(&args, ctx).map(|r| Outcome {
+        "skill" => run_skill(&args, ctx.workspace, ctx.access).map(|r| Outcome {
             result: r,
             exit_code: None,
         }),
@@ -1347,12 +1347,17 @@ fn discover_skills(workspace: &Path) -> BTreeMap<String, PathBuf> {
     found
 }
 
-fn run_skill(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
+/// Whether `path` is in the folder of `skill` (its SKILL.md), wherever links lead.
+fn beside(skill: &Path, path: &Path) -> bool {
+    let real = |path: &Path| fs::canonicalize(path).ok();
+    skill.parent().and_then(real).zip(real(path)).is_some_and(|(folder, path)| path.starts_with(folder))
+}
+fn run_skill(args: &Value, workspace: &Path, access: Access) -> Result<ToolResult, String> {
     let action = args["action"].as_str().unwrap_or("list");
     // The editing skills every agent shares come first (pm.skills reads the
     // same library); workspace and home skill folders follow.
     let editing = crate::skills::library();
-    let skills = discover_skills(ctx.workspace);
+    let skills = discover_skills(workspace);
     match action {
         "list" => {
             let list: Vec<Value> = editing
@@ -1369,7 +1374,7 @@ fn run_skill(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
         }
         "read" => {
             let path = if let Some(raw) = args["path"].as_str().filter(|s| !s.is_empty()) {
-                resolve_path(ctx.workspace, raw)
+                resolve_path(workspace, raw)
             } else if let Some(name) = args["name"].as_str().filter(|s| !s.is_empty()) {
                 if let Some(skill) = editing.into_iter().find(|s| s.name == name) {
                     return Ok(ToolResult::text(clip_utf8(&skill.text, MAX_READ_BYTES)));
@@ -1381,6 +1386,10 @@ fn run_skill(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
             } else {
                 return Err("skill read requires name or path.".into());
             };
+            // Without file tools, a path is only for what a skill brings along.
+            if access.confined() && !skills.values().any(|skill| beside(skill, &path)) {
+                return Err("That path isn't part of a skill, and other files are outside Editor access.".into());
+            }
             let text =
                 fs::read_to_string(&path).map_err(|e| format!("Cannot read skill {}: {e}", path.display()))?;
             Ok(ToolResult::text(clip_utf8(&text, MAX_READ_BYTES)))
@@ -1537,6 +1546,31 @@ fn aero_mcp_lists_and_calls_only_servers_from_an_opted_in_launch() {
     fs::remove_dir_all(home).unwrap();
     assert_eq!(list(&on), json!(["fixture"]));
     assert_eq!(list(&off), json!([]));
+}
+
+#[cfg(test)]
+#[test]
+fn without_file_tools_a_skill_path_is_a_skills_own() {
+    let workspace = std::env::temp_dir().join(format!("pm-skill-paths-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&workspace);
+    let skill = workspace.join(".agents/skills/titles");
+    fs::create_dir_all(&skill).unwrap();
+    for (file, text) in [("SKILL.md", "Titles"), ("easing.md", "Easing")] {
+        fs::write(skill.join(file), text).unwrap();
+    }
+    fs::write(workspace.join("secret.txt"), "SECRET").unwrap();
+    std::os::unix::fs::symlink(workspace.join("secret.txt"), skill.join("link.md")).unwrap();
+    let read = |path: &str, access| run_skill(&json!({"action":"read","path":path}), &workspace, access).map(|r| r.text);
+    let own = ".agents/skills/titles";
+    for access in [Access::Editor, Access::Project] {
+        assert_eq!(read(&format!("{own}/SKILL.md"), access).unwrap(), "Titles");
+        assert_eq!(read(&format!("{own}/easing.md"), access).unwrap(), "Easing");
+    }
+    for path in ["secret.txt".to_owned(), format!("{own}/link.md"), format!("{own}/../../../secret.txt")] {
+        assert!(read(&path, Access::Editor).unwrap_err().contains("outside Editor access"), "{path}");
+        assert_eq!(read(&path, Access::Project).unwrap(), "SECRET");
+    }
+    fs::remove_dir_all(workspace).unwrap();
 }
 
 fn clip_utf8(s: &str, max_bytes: usize) -> String {
