@@ -15,29 +15,29 @@
 //! * [`software`]: headless FFmpeg software codecs through the same [`Sink`] trait.
 //! * [`export`]: platform delivery for every format ([`OutputSink`]).
 //! * [`mp4box`]: the container reader verification uses.
-//! * `render` (macOS engine integration): the job engine's export and agent-still pipeline: capability
+//! * `render` (engine integration): the job engine's export and agent-still pipeline: capability
 //!   routing, pm-render frames (sliced through a `render::GpuGate`), pm-audio's
 //!   offline mix, and the encoder above.
 
 pub mod atomic;
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(feature = "engine")]
 pub mod chroma_policy;
 pub mod convert;
 pub mod evidence;
 #[cfg(all(feature = "engine", target_os = "macos"))]
 pub mod gpu_convert;
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(feature = "engine")]
 pub mod gpu_time;
 pub mod hdr;
 pub mod mp4box;
 pub(crate) mod par;
 pub mod pipeline;
 pub mod png;
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(feature = "engine")]
 pub mod raster;
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(feature = "engine")]
 mod readback;
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(feature = "engine")]
 pub mod render;
 pub mod schedule;
 pub mod settings;
@@ -190,11 +190,10 @@ impl Sink for OutputSink {
         }
     }
 
+    #[cfg(all(feature = "engine", target_os = "macos"))]
     fn count_checked(&mut self, checked: std::sync::Arc<std::sync::atomic::AtomicU64>) {
-        match self {
-            #[cfg(all(feature = "engine", target_os = "macos"))]
-            OutputSink::VideoToolbox(s) => s.count_checked(checked),
-            _ => {}
+        if let OutputSink::VideoToolbox(s) = self {
+            s.count_checked(checked);
         }
     }
 

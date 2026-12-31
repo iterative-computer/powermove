@@ -9,8 +9,8 @@ publish.workspace = true
 
 [features]
 default = ["engine"]
-# Renderer/media integration needs the macOS engine. The encoding core can be
-# built and tested on Linux with the default features, or with no default features.
+# Renderer and media integration. Encoding to a movie needs the Mac; on Linux the
+# engine draws frames. The encoding core builds anywhere without this feature.
 engine = ["dep:pm-gpu", "dep:pm-protocol", "dep:pm-model", "dep:pm-eval", "dep:pm-render", "dep:pm-audio", "dep:pm-media", "dep:wgpu"]
 # Test-only sinks (in-memory and raw-file encoder-input sinks) for other crates' tests.
 test-sinks = []
@@ -24,9 +24,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 serde_json.workspace = true
 thiserror.workspace = true
 libc = "0.2"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# Job renderer/audio and bundled FFmpeg bindings are macOS integration only.
 pm-gpu = { path = "../pm-gpu", optional = true }
 pm-protocol = { path = "../pm-protocol", optional = true }
 pm-model = { path = "../pm-model", optional = true }
@@ -35,6 +32,8 @@ pm-render = { path = "../pm-render", optional = true }
 pm-audio = { path = "../pm-audio", optional = true }
 pm-media = { path = "../pm-media", optional = true }
 wgpu = { version = "30", default-features = false, features = ["metal", "wgsl"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 # exception: AVFoundation reports misuse by raising Objective-C exceptions; they become errors.
 objc2 = { version = "0.6.5", features = ["exception"] }
 block2 = "0.6.2"
