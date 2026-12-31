@@ -5,6 +5,8 @@ A client opens a link, watches a video and writes on it, without an account. Thi
 
 - `src/*.ts` is the Worker, `src/page` the page itself. What the page and the cloud say to each other is `ReviewPage` in
   `packages/registry/src/wire/reviews.ts`.
+- The secret in an address, and the pass of a link with a password, are kept out of every log: requests aren't logged here
+  (`invocation_logs`), and the cloud is told both, and the visitor's token, in headers whose names its logs leave out.
 - It has no database address, no secret and no cookie. It asks Powermove Cloud over a service binding to `ReviewPages`
   (`apps/cloud/src/index.ts`), which answers for the link whose secret is in the address and for nothing else.
 - Files come straight from the bucket `REVIEWS`, which holds nothing but review links. Each request is first asked about at
@@ -31,7 +33,9 @@ ports (the cloud is on base+1, the page on base+5):
 PM_CLOUD_STACK=mine PM_CLOUD_PORT_BASE=54810 bun run local:billing
 ```
 
-The Worker serves the page from `dist`; until it is built, a line that says so. It picks up a new build by itself.
+The Worker serves the page from `dist`; until it is built, a line that says so. It picks up a new build by itself. Its files have
+the same names in every build, and browsers ask for them anew each time: a deploy keeps nothing of the one before it, so a page
+that was loading just then would otherwise find no script and no styles.
 
 A link in the browser is a secret: anyone with the address gets in. The visitor's name and pass are kept by the page and sent
 as `X-Visitor` and `X-Pass`. With `curl`, for a link's secret in `$S`:

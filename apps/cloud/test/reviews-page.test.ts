@@ -228,3 +228,18 @@ test('nothing a visitor gets says who else is behind the link', at(async (r, dat
   // Neither the link's secret nor a visitor's token is kept as it is.
   expect(stored).not.toContain(nova.secret); expect(stored).not.toContain(nova.keeps['X-Visitor']!);
 }));
+
+test('nothing the cloud logs of a request lets anyone in, and the page\'s files are asked about every time', at(async (r) => {
+  const link = await r.link(r.member, { password: 'open sesame' }), nova = await r.visitor(link);
+  await r.send(link);
+  await nova.open('open sesame'); await nova.enter('Nova');
+  const [video] = (await nova.page()).videos, note = await nova.write(video!.id);
+  expect((await nova.ask('PATCH', `/notes/${note.id}`, { text: 'Shorter' })).status).toBe(200);
+  expect((await nova.play(video!.src!)).status).toBe(206);
+  await r.visit(`/${nova.secret}`);
+  expect(r.asked.length).toBeGreaterThan(6);
+  for (const { url, headers } of r.asked) for (const key of [nova.secret, nova.keeps['X-Pass']!, nova.keeps['X-Visitor']!]) expect(`${url}\n${headers}`).not.toContain(key);
+  // A build replaces its files under the same names, so an old copy must not be used unasked, nor a miss kept.
+  expect((await r.visit('/page.js')).headers.get('Cache-Control')).toBe('public, no-cache');
+  expect((await r.visit('/nothing.js')).headers.get('Cache-Control')).toBe('no-store');
+}));

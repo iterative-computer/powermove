@@ -4,7 +4,7 @@
   // alone. Deployed only by scripts/staging at the top of the repository, which fills in ORIGIN.
   "name": "powermove-review-staging",
   "main": "src/index.ts",
-  "build": { "command": "bun ../cloud/scripts/staging-guard.ts" },
+  "build": { "command": "bun ../cloud/scripts/staging-guard.ts", "watch_dir": ["src", "dist"] },
   "workers_dev": true,
   "preview_urls": false,
   "compatibility_date": "2026-09-01",
@@ -17,5 +17,6 @@
     { "name": "RL_GONE", "type": "ratelimit", "namespace_id": "9008", "simple": { "limit": 30, "period": 60 } }
   ] },
   "vars": { "ORIGIN": "" },
-  "observability": { "enabled": true, "redact_query_string": true }
+  // The address of every request has a link's secret in it. What goes wrong is logged; requests aren't.
+  "observability": { "enabled": true, "redact_query_string": true, "logs": { "enabled": true, "invocation_logs": false } }
 }

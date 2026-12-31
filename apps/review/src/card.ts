@@ -6,7 +6,7 @@ export interface Card { title: string; by: string; picture: string | null; width
 /** Null when the link says nothing of itself. */
 export async function card(cloud: Fetcher, secret: string, from: string): Promise<Card | 'gone' | null> {
   try {
-    const said = await cloud.fetch(new Request(`https://cloud/api/${secret}/card`, { headers: { 'X-From': from } }));
+    const said = await cloud.fetch(new Request('https://cloud/card', { headers: { 'X-From': from, 'X-Secret': secret } }));
     return said.ok ? await said.json() as Card : said.status === 404 ? 'gone' : null;
   } catch { return null; }
 }

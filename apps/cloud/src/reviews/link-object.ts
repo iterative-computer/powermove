@@ -49,7 +49,7 @@ export class ReviewLink {
   constructor(private readonly ctx: LinkState, private readonly env: CloudflareBindings, private readonly data: (env: CloudflareBindings) => Data = dataFor) {}
 
   async fetch(request: Request): Promise<Response> {
-    const link = request.headers.get('X-Link')!, pass = request.headers.get('X-Pass');
+    const link = request.headers.get('X-Link')!, pass = request.headers.get('X-Pass-Secret');
     switch (new URL(request.url).pathname) {
       case '/changed': await this.changed(link); return new Response(null, { status: 204 });
       case '/stirred': await this.stirred(link); return new Response(null, { status: 204 });

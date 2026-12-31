@@ -7,7 +7,7 @@ import { FACE_COLOURS, FACES, REVIEW_LIMITS, shownText, type Page, type PageNote
 import { gone, openLink, type OpenLink } from '../access';
 import { base64url } from '../base64url';
 import type { Data, Db } from '../db/client';
-import { rowsOf } from '../db/list';
+import { outer, rowsOf } from '../db/list';
 import { reviewAnswers, reviewDone, reviewFiles, reviewNotes, reviewReplies, reviewReports, reviews, reviewVideos, reviewVisitors } from '../db/schema';
 import { changed } from '../live';
 import { V2Error } from '../v2-error';
@@ -56,7 +56,7 @@ export async function page(db: Db, at: At): Promise<Page> {
 }
 /** Notes on what is there. One is done for its writer from the video on that was sent as the answer to it. */
 async function notesAt(db: Db, at: At, only?: string): Promise<PageNote[]> {
-  const { link, visitor } = at, told = sql<boolean>`exists (select 1 from ${reviewDone} d join ${reviewVideos} v on v.review_id = d.review_id and v.id = d.video_id and v.state in ('ready', 'removed') where d.review_id = ${reviewNotes.reviewId} and d.note_id = ${reviewNotes.id})`;
+  const { link, visitor } = at, told = sql<boolean>`exists (select 1 from ${reviewDone} d join ${reviewVideos} v on v.review_id = d.review_id and v.id = d.video_id and v.state in ('ready', 'removed') where d.review_id = ${outer(reviewNotes.reviewId)} and d.note_id = ${outer(reviewNotes.id)})`;
   const [notes, replies] = await Promise.all([
     db.select({ note: reviewNotes, by: reviewVisitors, told }).from(reviewNotes).innerJoin(reviewVisitors, eq(reviewVisitors.id, reviewNotes.visitorId)).innerJoin(reviewVideos, and(eq(reviewVideos.reviewId, reviewNotes.reviewId), eq(reviewVideos.id, reviewNotes.videoId), shown))
       .where(and(eq(reviewNotes.reviewId, link.id), only ? eq(reviewNotes.id, only) : undefined)).orderBy(reviewNotes.at, reviewNotes.id),

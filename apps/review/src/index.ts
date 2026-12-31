@@ -36,11 +36,14 @@ export default {
     if (first === 'api') {
       if (!(await env.RL_PAGE.limit({ key: by })).success) return refuse(429, 'rate_limited', { 'Retry-After': '60' });
       if (!SECRET.test(secret)) return refuse(404, 'gone');
-      const asking = new Headers({ 'X-From': from });
+      // The cloud logs what it is asked, addresses and headers, but for the values of headers with `secret` or `token` in their
+      // name. Our own requests aren't logged (wrangler.jsonc): a browser can only send the pass of a video or a live line in an address.
+      const asking = new Headers({ 'X-From': from, 'X-Secret': secret });
       // Nothing else a browser says goes on.
-      for (const name of ['Content-Type', 'Upgrade', 'X-Visitor', 'X-Pass']) { const value = request.headers.get(name); if (value !== null) asking.set(name, value); }
+      for (const [name, value] of [['Content-Type', request.headers.get('Content-Type')], ['Upgrade', request.headers.get('Upgrade')], ['X-Visitor-Token', request.headers.get('X-Visitor')],
+        ['X-Pass-Secret', request.headers.get('X-Pass') ?? url.searchParams.get('pass')]] as const) if (value !== null) asking.set(name, value);
       const ask = async () => {
-        const said = await env.CLOUD.fetch(new Request(`https://cloud${url.pathname}${passOnly(url)}`, { method: request.method === 'HEAD' ? 'GET' : request.method, headers: asking, body: reading ? null : request.body }));
+        const said = await env.CLOUD.fetch(new Request(`https://cloud${url.pathname.slice(`/api/${secret}`.length) || '/'}`, { method: request.method === 'HEAD' ? 'GET' : request.method, headers: asking, body: reading ? null : request.body }));
         // Whoever tries one address after the other.
         if (said.status === 404 && !(await env.RL_GONE.limit({ key: by })).success) return refuse(429, 'rate_limited', { 'Retry-After': '60' });
         return said;
@@ -58,8 +61,9 @@ export default {
     // `/<secret>`, and only that, is a page. Everything else is a file of it, or nothing.
     if (secret !== '' || !SECRET.test(first)) {
       const asset = first === '' || url.pathname === '/index.html' ? null : await env.ASSETS.fetch(new Request(`https://page${url.pathname}`, { method: request.method, headers: request.headers }));
-      if (asset && (asset.ok || asset.status === 304)) return withHeaders(asset, env);
-      return new Response(null, { status: 404, headers: pageHeaders(env.ORIGIN) });
+      // Its files have the same names in every build: a browser asks each time whether it has the latest.
+      if (asset && (asset.ok || asset.status === 304)) return withHeaders(asset, env, { 'Cache-Control': 'public, no-cache' });
+      return new Response(null, { status: 404, headers: { ...pageHeaders(env.ORIGIN), 'Cache-Control': 'no-store' } });
     }
     if (!(await env.RL_PAGE.limit({ key: by })).success) return new Response(null, { status: 429, headers: { ...pageHeaders(env.ORIGIN), 'Retry-After': '60' } });
     const [page, shown] = await Promise.all([env.ASSETS.fetch(new Request('https://page/index.html')), card(env.CLOUD, first, from)]);
@@ -67,11 +71,10 @@ export default {
   },
 };
 
-const passOnly = (url: URL) => { const pass = url.searchParams.get('pass'); return pass === null ? '' : `?pass=${encodeURIComponent(pass)}`; };
 function withHeaders(response: Response, env: Bindings, more: Record<string, string> = {}, status = response.status): Response {
   const headers = new Headers(response.headers);
   // The HTML says what its link does, so it isn't the file it was made from.
-  if ('Cache-Control' in more) headers.delete('ETag');
+  if (more['Cache-Control'] === 'no-store') headers.delete('ETag');
   for (const [name, value] of Object.entries({ ...pageHeaders(env.ORIGIN), ...more })) headers.set(name, value);
   return new Response(response.body, { status, headers });
 }

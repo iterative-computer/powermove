@@ -72,11 +72,14 @@ export class FakeLinks {
 }
 
 export async function reviewing(data: Data, queries?: string[]) {
+  /** What the page's Worker asked the cloud, as a log would have it. */
+  const asked: { url: string; headers: string }[] = [];
+  const logged = (request: Request) => { const headers: string[] = []; request.headers.forEach((value, name) => { if (!/auth|jwt|key|secret|token|^cookie$/.test(name)) headers.push(`${name}: ${value}`); }); return { url: request.url, headers: headers.join('\n') }; };
   const s = await studio(data), { env } = s, { ctx, done: told } = afterwards(), links = new FakeLinks(env, data), live = new FakeLive(), files = env.REVIEWS as unknown as FakeR2;
   Object.assign(env, { REVIEW_LINKS: links, LIVE: live });
   const cloud = createReviewPage({ data: () => data }), gone = { left: Infinity };
   const bindings: Bindings = {
-    ORIGIN: env.REVIEW_ORIGIN, REVIEWS: env.REVIEWS, CLOUD: { fetch: async (request: Request) => cloud.fetch(request, env, ctx) } as unknown as Fetcher,
+    ORIGIN: env.REVIEW_ORIGIN, REVIEWS: env.REVIEWS, CLOUD: { fetch: async (request: Request) => { asked.push(logged(request)); return cloud.fetch(request, env, ctx); } } as unknown as Fetcher,
     ASSETS: { fetch: async (request: Request) => new URL(request.url).pathname === '/index.html' ? new Response('<!doctype html><html><head><title>Review</title></head><body></body></html>', { headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: '"page"' } }) : new URL(request.url).pathname === '/page.js' ? new Response('0', { headers: { 'Content-Type': 'text/javascript' } }) : new Response(null, { status: 404 }) } as unknown as Fetcher,
     RL_PAGE: { limit: async () => ({ success: true }) } as RateLimit, RL_GONE: { limit: async () => ({ success: gone.left-- > 0 }) } as RateLimit,
   };
@@ -129,7 +132,7 @@ export async function reviewing(data: Data, queries?: string[]) {
       write: async (videoId: string, words = 'Longer, please.', more: object = {}): Promise<PageNote> => { const answer = await ask('POST', '/notes', { id: crypto.randomUUID(), videoId, frame: 3, text: words, ...more }); if (answer.status !== 200) throw new Error(`not written: ${answer.status} ${JSON.stringify(answer.body)}`); return answer.body; },
       /** The first bytes of an address the page gave. */
       play: (address: string, range: string | null = 'bytes=0-1', headers: Record<string, string> = {}) => visit(address, { headers: { ...range !== null && { Range: range }, ...headers } }, from),
-      watch: async () => { const before = links.of(hash).length, answer = await Promise.resolve(cloud.fetch(new Request(`https://cloud/api/${secret}/live${keeps['X-Pass'] ? `?pass=${keeps['X-Pass']}` : ''}`, { headers: { Upgrade: 'websocket', 'X-From': from ?? '192.0.2.1' } }), env, ctx)).catch((error: unknown) => { if (error instanceof RangeError) return null; throw error; }); const line = links.of(hash)[before]; if (!line) throw new Error(`no line: ${answer?.status}`); return line; },
+      watch: async () => { const before = links.of(hash).length, answer = await Promise.resolve(cloud.fetch(new Request('https://cloud/live', { headers: { ...keeps['X-Pass'] && { 'X-Pass-Secret': keeps['X-Pass'] }, Upgrade: 'websocket', 'X-Secret': secret, 'X-From': from ?? '192.0.2.1' } }), env, ctx)).catch((error: unknown) => { if (error instanceof RangeError) return null; throw error; }); const line = links.of(hash)[before]; if (!line) throw new Error(`no line: ${answer?.status}`); return line; },
     };
     let hash = '';
     return (async () => { hash = await sha256Hex(text(secret)); if (name) await enter(name); return { ...me, hash }; })();
@@ -138,7 +141,7 @@ export async function reviewing(data: Data, queries?: string[]) {
   /** So much later, with whatever was to ring in between. */
   const later = async (ms: number) => { setSystemTime(new Date(Date.now() + ms)); await links.ring(); };
   const done = async () => { await told(); await s.done(); };
-  return { ...s, done, files, links, live, bindings, gone, visit, link, announce, picture, upload, ready, send, post, visitor, notes, later, secretOf, queries };
+  return { ...s, asked, done, files, links, live, bindings, gone, visit, link, announce, picture, upload, ready, send, post, visitor, notes, later, secretOf, queries };
 }
 export type Reviewing = Awaited<ReturnType<typeof reviewing>>;
 export const at = (run: (r: Reviewing, data: Data) => Promise<void>) => () => withData(async (data) => { const r = await reviewing(data); try { await run(r, data); } finally { await r.done(); setSystemTime(); } });

@@ -2,11 +2,12 @@
    gets here, over a service binding to `ReviewPages` (index.ts); no address of ours leads to it. It knows no accounts: a
    visitor is let into one link by its secret, and what they do there is `src/reviews/page.ts`.
 
-   `X-From` is the visitor's address, as that Worker saw it. */
+   `X-From` is the visitor's address, as that Worker saw it. `X-Secret`, `X-Pass-Secret` and `X-Visitor-Token` are what lets them
+   in: our logs have the addresses and headers of requests, but leave out the values of headers with such names. */
 import { Hono, type Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { ZodError, type ZodType } from 'zod';
-import { PASS_HEADER, ReviewPage, ReviewSecret, shownText, VISITOR_HEADER } from '@powermove/registry/wire';
+import { ReviewPage, ReviewSecret, shownText } from '@powermove/registry/wire';
 import { gone, openLink, visitorAt } from '../access';
 import { addressOf, consume, type Scope } from '../abuse';
 import { readJsonLimited } from '../body';
@@ -22,15 +23,15 @@ import { V2Error, v2Body } from '../v2-error';
 
 const BODY_BYTES = 256 * 1024;
 type C = Context<Env>;
-const secretOf = (c: C): string => { const found = ReviewSecret.safeParse(c.req.param('secret')); if (!found.success) throw gone(); return found.data; };
-const passOf = (c: C) => c.req.header(PASS_HEADER) ?? c.req.query('pass');
+const secretOf = (c: C): string => { const found = ReviewSecret.safeParse(c.req.header('X-Secret')); if (!found.success) throw gone(); return found.data; };
+const passOf = (c: C) => c.req.header('X-Pass-Secret');
 const bodyOf = async <T>(c: C, schema: { shape: { body: ZodType<T> } }): Promise<T> => schema.shape.body.parse(await readJsonLimited(c, BODY_BYTES));
 const from = (c: C) => addressOf(c.req.header('X-From'));
 
 /** The link, and who this browser said it is there. */
 async function at(c: C): Promise<At> {
   const { db } = c.var.data, secret = secretOf(c), link = await visitorAt(db, c.env, secret, passOf(c));
-  return { link, secret, visitor: await visitorBy(db, link, c.req.header(VISITOR_HEADER)) };
+  return { link, secret, visitor: await visitorBy(db, link, c.req.header('X-Visitor-Token')) };
 }
 async function limit(c: C, scope: Scope, key: string): Promise<void> {
   const used = await consume(c.var.data.db, scope, key);
@@ -66,22 +67,22 @@ export function createReviewPage(deps: { data: (env: CloudflareBindings) => Data
   });
   app.notFound((c) => c.json({ error: { code: 'gone' } }, 404));
 
-  const id = <K extends string>(c: C, schema: { shape: { params: ZodType<Record<K, string>> } }) => { const found = schema.shape.params.safeParse(c.req.param()); if (!found.success) throw gone(); return found.data; };
+  const id = <K extends string>(c: C, schema: { shape: { params: ZodType<Record<K, string>> } }) => { const found = schema.shape.params.safeParse({ ...c.req.param(), secret: secretOf(c) }); if (!found.success) throw gone(); return found.data; };
   // These three are asked of the link's object, and wake no database while it knows.
   const watch = async (c: C, what: 'file' | 'live', headers: Record<string, string>) => {
     const pass = passOf(c);
-    return reachLink(c.env, await sha256Hex(new TextEncoder().encode(secretOf(c))), what, { ...headers, ...pass !== undefined && { 'X-Pass': pass } });
+    return reachLink(c.env, await sha256Hex(new TextEncoder().encode(secretOf(c))), what, { ...headers, ...pass !== undefined && { 'X-Pass-Secret': pass } });
   };
   return app
-    .get('/api/:secret/file/:fileId', (c) => watch(c, 'file', { 'X-File': c.req.param('fileId') }))
-    .get('/api/:secret/live', (c) => c.req.header('Upgrade')?.toLowerCase() === 'websocket' ? watch(c, 'live', { Upgrade: 'websocket', 'X-From': from(c) }) : c.json({ error: { code: 'bad_request' } }, 426))
+    .get('/file/:fileId', (c) => watch(c, 'file', { 'X-File': c.req.param('fileId') }))
+    .get('/live', (c) => c.req.header('Upgrade')?.toLowerCase() === 'websocket' ? watch(c, 'live', { Upgrade: 'websocket', 'X-From': from(c) }) : c.json({ error: { code: 'bad_request' } }, 426))
     // The name and picture a messenger shows of a link. One with a password shows neither.
-    .get('/api/:secret/card', async (c) => {
+    .get('/card', async (c) => {
       const { link, secret } = await at(c), [newest] = (await page(c.var.data.db, { link, secret, visitor: null })).videos;
       return c.json({ title: link.title, by: link.by, picture: newest?.poster ?? null, width: newest?.width ?? null, height: newest?.height ?? null });
     })
-    .get('/api/:secret', async (c) => c.json(await page(c.var.data.db, await at(c))))
-    .post('/api/:secret/open', async (c) => {
+    .get('/', async (c) => c.json(await page(c.var.data.db, await at(c))))
+    .post('/open', async (c) => {
       const { password } = await bodyOf(c, ReviewPage.Open.Req), { db } = c.var.data, link = await openLink(db, c.env, await sha256Hex(new TextEncoder().encode(secretOf(c))));
       if (!link) throw gone();
       if (link.pass === null) return c.json({ pass: '' });
@@ -90,34 +91,34 @@ export function createReviewPage(deps: { data: (env: CloudflareBindings) => Data
       if (!await isPassword(password, link.password!)) throw new V2Error(403, 'wrong_password');
       return c.json({ pass: link.pass });
     })
-    .post('/api/:secret/enter', async (c) => {
+    .post('/enter', async (c) => {
       const here = await at(c), typed = await readJsonLimited(c, BODY_BYTES) as { name?: unknown } | null;
       // A name pasted with characters nobody sees is the name without them.
       const { name } = ReviewPage.Enter.Req.shape.body.parse(typeof typed?.name === 'string' ? { ...typed, name: shownText(typed.name) } : typed);
       await limit(c, 'review_enter_ip', from(c));
       if (!here.visitor) await limit(c, 'review_enter_link', here.link.id);
-      return c.json(await enter(c.var.data, here, c.req.header(VISITOR_HEADER), name));
+      return c.json(await enter(c.var.data, here, c.req.header('X-Visitor-Token'), name));
     })
-    .post('/api/:secret/notes', async (c) => {
+    .post('/notes', async (c) => {
       const here = await writer(c), note = await write(c.var.data, c.env, here, await bodyOf(c, ReviewPage.Write.Req));
       await stirred(c, here);
       return c.json(note);
     })
-    .patch('/api/:secret/notes/:noteId', async (c) => {
+    .patch('/notes/:noteId', async (c) => {
       const here = await writer(c), { noteId } = id(c, ReviewPage.Edit.Req), note = await edit(c.var.data, c.env, here, noteId, (await bodyOf(c, ReviewPage.Edit.Req)).text);
       await stirred(c, here);
       return c.json(note);
     })
-    .delete('/api/:secret/notes/:noteId', async (c) => { await unwrite(c.var.data, c.env, await writer(c), id(c, ReviewPage.Delete.Req).noteId); return c.body(null, 204); })
-    .post('/api/:secret/notes/:noteId/replies', async (c) => {
+    .delete('/notes/:noteId', async (c) => { await unwrite(c.var.data, c.env, await writer(c), id(c, ReviewPage.Delete.Req).noteId); return c.body(null, 204); })
+    .post('/notes/:noteId/replies', async (c) => {
       const here = await writer(c), { noteId } = id(c, ReviewPage.Reply.Req), note = await reply(c.var.data, c.env, here, noteId, await bodyOf(c, ReviewPage.Reply.Req));
       await stirred(c, here);
       return c.json(note);
     })
-    .delete('/api/:secret/notes/:noteId/replies/:replyId', async (c) => { const { noteId, replyId } = id(c, ReviewPage.DeleteReply.Req); return c.json(await unreply(c.var.data, c.env, await writer(c), noteId, replyId)); })
-    .put('/api/:secret/answer', async (c) => c.json(await answer(c.var.data, c.env, await writer(c), await bodyOf(c, ReviewPage.Answer.Req))))
-    .post('/api/:secret/played', async (c) => { await played(c.var.data.db, (await at(c)).link, (await bodyOf(c, ReviewPage.Played.Req)).videoId); return c.body(null, 204); })
-    .post('/api/:secret/report', async (c) => {
+    .delete('/notes/:noteId/replies/:replyId', async (c) => { const { noteId, replyId } = id(c, ReviewPage.DeleteReply.Req); return c.json(await unreply(c.var.data, c.env, await writer(c), noteId, replyId)); })
+    .put('/answer', async (c) => c.json(await answer(c.var.data, c.env, await writer(c), await bodyOf(c, ReviewPage.Answer.Req))))
+    .post('/played', async (c) => { await played(c.var.data.db, (await at(c)).link, (await bodyOf(c, ReviewPage.Played.Req)).videoId); return c.body(null, 204); })
+    .post('/report', async (c) => {
       const { link } = await at(c), { reason } = await bodyOf(c, ReviewPage.Report.Req);
       await limit(c, 'review_report_ip', from(c));
       await report(c.var.data.db, link, reason);
