@@ -870,6 +870,7 @@ impl Controller {
             self.end_changes_pass();
         }
         self.end_cut_before();
+        self.fix_preview.end(&self.kernel);
     }
 
     /// The agent runs running now (`None`: not known this frame): each run
