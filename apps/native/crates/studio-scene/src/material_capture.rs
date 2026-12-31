@@ -633,7 +633,7 @@ impl DocumentSource {
         tier: Tier,
     ) -> Result<bool, String> {
         let refs = self.material_references(request)?;
-        let interrupt = crate::MATERIAL_PLAYBACK.with(|value| value.borrow().clone());
+        let interrupt = super::MATERIAL_PLAYBACK.with(|value| value.borrow().clone());
         let playback = interrupt.is_some() && !matches!(tier, Tier::Final { .. });
         if refs.is_empty() {
             return Ok(false);

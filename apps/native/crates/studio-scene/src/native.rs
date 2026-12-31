@@ -359,8 +359,17 @@ impl SceneCache {
     }
 }
 
+/// Puts the calling thread behind what a person waits for.
+fn behind_everything() {
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: sets the calling thread's class; no pointers involved.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
 impl DocumentSource {
-    pub(super) fn revision(&self) -> u64 {
+    pub fn revision(&self) -> u64 {
         self.snapshot.revision
     }
     pub fn new(document: Arc<pm_model::Document>, media: pm_export::render::MediaPaths) -> Self {
@@ -442,7 +451,7 @@ impl DocumentSource {
         };
         let ids: Vec<_> = comp.layers().into_iter()
             .filter(|layer| pm_eval::parenting::Role3d::of(layer) == Some(pm_eval::parenting::Role3d::Object))
-            .filter_map(|layer| crate::frame_inputs::model_asset_id(layer))
+            .filter_map(|layer| model_asset_id(layer))
             .collect();
         if ids.is_empty() {
             return;
@@ -451,13 +460,13 @@ impl DocumentSource {
         let _ = std::thread::Builder::new()
             .name("pm-studio-prewarm".into())
             .spawn(move || {
-                let _ = crate::qos::set_job_qos(crate::qos::JobQos::Utility);
+                behind_everything();
                 source.warm_models(ids, u64::MAX);
             });
     }
 
     /// Runs on a utility worker. Even file metadata can block on cloud media.
-    pub(crate) fn warm_models(
+    pub fn warm_models(
         &self,
         ids: impl IntoIterator<Item = String>,
         mut remaining_bytes: u64,
@@ -2668,7 +2677,7 @@ mod immutable_mesh_cache_tests {
         use pm_scene3d::{import, render::Resource};
         let resource = Resource::new(import::load(
             "skin.fbx",
-            include_bytes!("../../../../../../engine/crates/pm-import-fbx/fixtures/tiny-animated.fbx"),
+            include_bytes!("../../../../../engine/crates/pm-import-fbx/fixtures/tiny-animated.fbx"),
         ).unwrap());
         let source = DocumentSource::new(Arc::new(pm_model::Document::new(None, 0)), Default::default())
             .with_resource_cache(StudioResourceCache::default());
