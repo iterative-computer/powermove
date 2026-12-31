@@ -100,17 +100,19 @@ pub fn credit_rows(billing: &Billing, owner: bool) -> Vec<Value> {
 pub fn storage_rows(storage: &Storage, at: &Workspace, day: &dyn Fn(Time) -> String) -> Vec<Value> {
     let mut rows = vec![];
     if let Some(ending) = &storage.ending {
+        let only = ending.only_reviews;
         let why = match ending.why {
             EndingWhy::Plan if at.plan.is_none() => "The workspace has no plan any more.",
+            EndingWhy::Plan if only => "The workspace’s plan has no review links.",
             EndingWhy::Plan => "The workspace stores more than its plan holds.",
             EndingWhy::Extra => "What was paid for extra storage runs out.",
         };
-        let (label, then) = if ending.at.0 > pm_kernel::locks::now_ms() as i64 {
-            let label = format!("Footage Leaves the Cloud on {}", day(ending.at));
-            (label, "Until then all of it can be downloaded. The edit and its history stay.")
-        } else {
-            let then = "Paying for it keeps it, and brings back what left in the last two days. The edit and its history stay.";
-            ("Footage Is Leaving the Cloud".into(), then)
+        let on = day(ending.at);
+        let (label, then) = match (ending.at.0 > pm_kernel::locks::now_ms() as i64, only) {
+            (true, false) => (format!("Footage Leaves the Cloud on {on}"), "Until then all of it can be downloaded. The edit and its history stay."),
+            (true, true) => (format!("Review Videos Leave the Cloud on {on}"), "Clients can watch them until then. Their comments stay."),
+            (false, false) => ("Footage Is Leaving the Cloud".into(), "Paying for it keeps it, and brings back what left in the last two days. The edit and its history stay."),
+            (false, true) => ("Review Videos Are Leaving the Cloud".into(), "Aero keeps them, and brings back what left in the last two days. Their comments stay."),
         };
         let line = format!("{why} {then}");
         rows.push(said(row("ending", GROUP, &label, "status"), line));
@@ -284,8 +286,9 @@ fn plan_words(billing: &Billing, workspace: &Workspace, next: Option<&str>) -> W
 fn exact(cents: u64) -> String {
     format!("${}.{:02}", cents / 100, cents % 100)
 }
-/// What the change costs and does, for the last yes.
-fn quote_words(quote: &PlanQuote, from: &str, name: Option<&str>, workspace: &str, day: &dyn Fn(Time) -> String) -> Words<()> {
+/// What the change costs and does, for the last yes. `links`: there are review
+/// links.
+fn quote_words(quote: &PlanQuote, from: &str, name: Option<&str>, workspace: &str, links: bool, day: &dyn Fn(Time) -> String) -> Words<()> {
     let on = day(quote.at);
     let monthly = format!("{} a month", exact(quote.monthly_cents));
     let over = quote.storage.used > quote.storage.limit;
@@ -317,11 +320,19 @@ fn quote_words(quote: &PlanQuote, from: &str, name: Option<&str>, workspace: &st
             (Words::new(format!("Keep {name}?"), format!("It goes on after {on}, at {monthly}.")), "Keep It")
         }
         (_, Some(name)) => {
-            let text = format!("You keep {from} until {on}, and nothing is charged now. Then it’s {name}, at {monthly}.{footage}");
+            let links = match links && quote.plan.as_deref() != Some(super::AERO) {
+                true => format!(" {name} has no review links, so they stop working 30 days later. Their comments stay."),
+                false => String::new(),
+            };
+            let text = format!("You keep {from} until {on}, and nothing is charged now. Then it’s {name}, at {monthly}.{footage}{links}");
             (Words::new(format!("Change to {name} on {on}?"), text), "Change")
         }
         (_, None) => {
-            let text = format!("You keep {from} until {on}, and nothing more is charged. After that nothing new can be stored, and footage leaves the cloud 30 days later. The edits and their history stay.");
+            let (footage, stay) = match links {
+                true => ("footage leaves the cloud and review links stop", "The edits, their history and clients’ comments stay."),
+                false => ("footage leaves the cloud", "The edits and their history stay."),
+            };
+            let text = format!("You keep {from} until {on}, and nothing more is charged. After that nothing new can be stored, and {footage} 30 days later. {stay}");
             (Words::new(format!("End {from} on {on}?"), text), "End Plan")
         }
     };
@@ -357,8 +368,12 @@ pub fn ask_plan(
         let from = billing.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default();
         let to = plan.as_deref().and_then(name);
         let (of, wanted) = (workspace.id.clone(), plan.clone());
-        doing(who.step(), cx, move |c| c.plan_quote(&of, wanted.as_deref()), move |quote, cx| {
-            let words = quote_words(&quote, &from, to.as_deref(), &workspace.name, &super::day);
+        let quoted = move |c: &pm_cloud_client::Cloud| {
+            let links = super::review_links::read(c, &of).is_ok_and(|all| !all.is_empty());
+            Ok((c.plan_quote(&of, wanted.as_deref())?, links))
+        };
+        doing(who.step(), cx, quoted, move |(quote, links), cx| {
+            let words = quote_words(&quote, &from, to.as_deref(), &workspace.name, links, &super::day);
             let sign = asks.clone();
             cx.defer(move |cx| {
                 ask_sheet::open(words, &asks, cx, move |said, cx| {
@@ -473,14 +488,45 @@ mod tests {
     #[test]
     fn a_change_says_exactly_what_is_paid_and_when() {
         let day = |_: Time| "Jan 12".to_owned();
-        let now = quote_words(&quote(When::Now, Some("aero")), "Aerolite", Some("Aero"), "Mine", &day);
+        let now = quote_words(&quote(When::Now, Some("aero")), "Aerolite", Some("Aero"), "Mine", false, &day);
         assert_eq!(now.title, "Change to Aero for $14.87?");
         let rows: Vec<(&str, &str)> = now.parts[0].rows.iter().map(|r| (&*r.label, &*r.value)).collect();
         assert_eq!(rows, [("Aero", "$19.99"), ("Left of Aerolite", "−$6.12"), ("Tax", "$1.00"), ("Due Now", "$14.87"), ("From Then On", "$19.99 a month")]);
-        let later = quote_words(&quote(When::PeriodEnd, Some("aerolite")), "Aero", Some("Aerolite"), "Mine", &day);
+        let later = quote_words(&quote(When::PeriodEnd, Some("aerolite")), "Aero", Some("Aerolite"), "Mine", false, &day);
         assert_eq!(later.title, "Change to Aerolite on Jan 12?");
         assert!(later.text.contains("nothing is charged now") && later.text.contains("stores 12 GB"));
-        let end = quote_words(&quote(When::PeriodEnd, None), "Aero", None, "Mine", &day);
+        let end = quote_words(&quote(When::PeriodEnd, None), "Aero", None, "Mine", false, &day);
         assert_eq!((&*end.title, end.yes.unwrap().0), ("End Aero on Jan 12?", "End Plan"));
+    }
+    #[test]
+    fn paying_less_says_that_review_links_stop() {
+        let day = |_: Time| "Jan 12".to_owned();
+        let says = |when, plan: Option<&str>, name: Option<&str>, links| quote_words(&quote(when, plan), "Aero", name, "Mine", links, &day).text;
+        let less = says(When::PeriodEnd, Some("aerolite"), Some("Aerolite"), true);
+        assert!(less.ends_with("Aerolite has no review links, so they stop working 30 days later. Their comments stay."), "{less}");
+        let none = says(When::PeriodEnd, None, None, true);
+        assert!(none.ends_with("footage leaves the cloud and review links stop 30 days later. The edits, their history and clients’ comments stay."), "{none}");
+        // Not where there are none, or where they go on.
+        for text in [says(When::PeriodEnd, Some("aerolite"), Some("Aerolite"), false), says(When::PeriodEnd, None, None, false), says(When::PeriodEnd, Some("aero"), Some("Aero"), true)] {
+            assert!(!text.contains("review links"), "{text}");
+        }
+    }
+    #[test]
+    fn what_leaves_the_cloud_is_called_what_it_is() {
+        let ending = |plan: Option<&str>, only: bool, at: &str| {
+            let storage: Storage = serde_json::from_value(json!({
+                "used": 12 * GB, "uploading": 0, "held": 0, "limit": 10 * GB, "ending": {"at": at, "why": "plan", "onlyReviews": only}, "extra": null,
+            })).unwrap();
+            let fake = pm_cloud_client::Cloud::new(std::sync::Arc::new(super::super::fake::Fake::studio()));
+            let at = Workspace { plan: plan.map(str::to_owned), ..fake.workspaces().unwrap()[0].clone() };
+            let one = storage_rows(&storage, &at, &|_| "Jan 12".to_owned()).remove(0);
+            (one["label"].as_str().unwrap().to_owned(), one["detail"].as_str().unwrap().to_owned())
+        };
+        let (later, before) = ("2100-01-12T09:00:00.000Z", "2020-01-12T09:00:00.000Z");
+        let (label, line) = ending(Some("aerolite"), true, later);
+        assert_eq!((&*label, &*line), ("Review Videos Leave the Cloud on Jan 12", "The workspace’s plan has no review links. Clients can watch them until then. Their comments stay."));
+        assert_eq!(ending(Some("aerolite"), true, before).0, "Review Videos Are Leaving the Cloud");
+        assert!(ending(None, true, later).1.starts_with("The workspace has no plan any more."));
+        assert_eq!(ending(Some("aerolite"), false, later).0, "Footage Leaves the Cloud on Jan 12");
     }
 }

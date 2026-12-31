@@ -15,6 +15,7 @@ import { missingObjects, readObject, storeObjects, type ReadObject, type Rejecti
 import { parseMultipart } from '../objects/multipart';
 import { objectFrames } from '../objects/frames';
 import { requirePerson } from '../person';
+import { ranged } from '../ranged';
 import { usage } from '../storage';
 import { block, clear } from '../sync/blocks';
 import { branchAt, createBranch, nameVersion, removeBranch, removedBranches, renameBranch, restoreBranch, takeIn } from '../sync/branches';
@@ -210,16 +211,7 @@ export const mediaRoutes = new Hono<Env>().get('/:link', async (c) => {
   if (!file) throw new V2Error(404, 'not_found');
   return giveFile(c, { ...file, sha256: link.sha256 });
 });
-/** A file's bytes, or the range that was asked for. */
-export async function giveFile(c: Context<Env>, file: { key: string; size: number; sha256: string }): Promise<Response> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/octet-stream', 'X-Content-Type-Options': 'nosniff', 'Content-Disposition': 'attachment', 'Cache-Control': 'private, no-store', 'Accept-Ranges': 'bytes', ETag: `"${file.sha256}"` };
-  const asked = /^bytes=(\d+)-(\d*)$/.exec(c.req.header('range') ?? ''), offset = Number(asked?.[1] ?? 0), end = Math.min(asked?.[2] ? Number(asked[2]) : file.size - 1, file.size - 1);
-  if (asked && (offset >= file.size || end < offset)) return c.body(null, 416, { 'Content-Range': `bytes */${file.size}` });
-  const object = await c.env.MEDIA.get(file.key, asked ? { range: { offset, length: end - offset + 1 } } : undefined);
-  if (!object) throw new V2Error(404, 'not_found');
-  if (asked) headers['Content-Range'] = `bytes ${offset}-${end}/${file.size}`;
-  return c.body(object.body, asked ? 206 : 200, { ...headers, 'Content-Length': String(end - offset + 1) });
-}
+export const giveFile = (c: Context<Env>, { sha256, ...file }: { key: string; size: number; sha256: string }): Promise<Response> => ranged(c.req.raw, c.env.MEDIA, { ...file, type: 'application/octet-stream', etag: `"${sha256}"` });
 
 const workspaceOf = (c: Context<Env>) => Storage.Get.Req.shape.params.parse(c.req.param()).workspaceId;
 /** What a workspace holds, and which extension versions it blocks. */

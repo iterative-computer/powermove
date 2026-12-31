@@ -2231,13 +2231,16 @@ impl DirectRow {
             if wrap {
                 // Its first line sits where a one-line title's would, and the
                 // band grows to hold the rest, with the same air under it.
+                let one = NSTextField::labelWithString(&NSString::from_str("X"), container.mtm());
+                one.setFont(l.downcast_ref::<NSTextField>().and_then(|l| l.font()).as_deref());
+                let air = (self.line_height - one.fittingSize().height) / 2.;
                 next.push(
                     l.topAnchor()
-                        .constraintEqualToAnchor_constant(&band.topAnchor(), title_air()),
+                        .constraintEqualToAnchor_constant(&band.topAnchor(), air),
                 );
                 next.push(
                     band.bottomAnchor()
-                        .constraintGreaterThanOrEqualToAnchor_constant(&l.bottomAnchor(), title_air()),
+                        .constraintGreaterThanOrEqualToAnchor_constant(&l.bottomAnchor(), air),
                 );
                 let snug = band.heightAnchor().constraintEqualToConstant(self.line_height);
                 snug.setPriority(NSLayoutPriorityDefaultLow);
@@ -3777,6 +3780,7 @@ fn text_label(
     // row's controls, which keep theirs (`hold_width`).
     let field = if let Some(lines) = row_copy.and_then(wrap_title).filter(|_| !heading) {
         let field = NSTextField::wrappingLabelWithString(&title, mtm);
+        field.setSelectable(false);
         field.setMaximumNumberOfLines(lines as isize);
         field.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
         if let Some(cell) = field.cell() {

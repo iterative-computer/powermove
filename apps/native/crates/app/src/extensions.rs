@@ -1104,6 +1104,7 @@ impl Controller {
                 let moved = this.update(cx, |v, cx| {
                     match request {
                         TransportRequest::Seek(time) => v.seek(time),
+                        TransportRequest::Play if crate::review::flip::is_on(v) => {}
                         TransportRequest::Play | TransportRequest::Pause => {
                             if let Some(viewer) = &v.viewer {
                                 let _ = viewer.command(if request == TransportRequest::Play {
@@ -1347,10 +1348,10 @@ impl Controller {
                 if let Some(zoom) = request["zoom"].as_f64().filter(|z| z.is_finite()) {
                     let pan = match request["pan"].as_array().map(Vec::as_slice) {
                         Some([x, y]) => [x.as_f64().unwrap_or(0.), y.as_f64().unwrap_or(0.)],
-                        _ => self.view.pan,
+                        _ => crate::review::flip::own_view(self).pan,
                     };
                     let top = ZOOM_MAX.min(self.zoom_limit()).max(ZOOM_MIN);
-                    self.view.place(Some(zoom.clamp(ZOOM_MIN, top)), pan);
+                    crate::review::flip::own_view_mut(self).place(Some(zoom.clamp(ZOOM_MIN, top)), pan);
                     self.write_view(None, cx);
                 }
             }

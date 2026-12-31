@@ -357,6 +357,9 @@ pub struct Controller {
     /// What the latest agent turn changed, shown on the timeline.
     pub review: crate::see_changes::State,
     pub agent_changes: crate::agent_changes::State,
+    /// The edit with what an agent did about a client's note, while it is
+    /// looked at.
+    pub fix_preview: crate::review::fix::Preview,
     pub transcript: crate::transcript_panel::State,
     pub shader: crate::shader_panel::State,
     pub takes: crate::takes_panel::State,
@@ -399,6 +402,8 @@ pub struct Controller {
     /// The revision [`RAW_ERROR_NOTE`] was shown at ([`Self::settle_message`]).
     raw_note_at: Option<u64>,
     pub(crate) action_toast: Option<Entity<crate::action_toast::ToastView>>,
+    /// The client's side of the viewer and the timeline (`review::flip`).
+    pub(crate) flip: crate::review::flip::Side,
     /// The agent overwrites the showing toast offers to undo, and that toast:
     /// another one lands in the same toast while it is still up.
     agent_overwrites: (
@@ -1293,16 +1298,17 @@ impl pm_shell::integration::Integration for Bridge {
         if c.published.is_none() {
             return String::new();
         }
-        let presented = c.viewer.as_ref().map_or(0, |v| v.status().presented);
-        let playback =
-            c.frame_facts
-                .playback_state(c.playing(), presented, std::time::Instant::now());
-        let small = c.media_mode != pm_engine_service::MediaMode::Originals
+        // Of what is looked at: a client's video too.
+        let film = crate::review::flip::state(c);
+        let presented = crate::review::flip::viewer(c).map_or(0, |v| v.status().presented);
+        let playing = film.as_ref().map_or_else(|| c.playing(), |film| film.plays);
+        let playback = c.frame_facts.playback_state(playing, presented, std::time::Instant::now());
+        let small = film.is_none() && c.media_mode != pm_engine_service::MediaMode::Originals
             && c.frame_facts.shows_small(c.published.as_ref(), &c.builtins.small, c.time());
         format!(
             "{playback}{} · {}",
             if small { " · Small Copy" } else { "" },
-            panels::format_facts(c.dimensions, c.rate.to_f64())
+            panels::format_facts(c.dimensions, crate::review::flip::measures(c).1.to_f64())
         )
     }
     fn status_alert(&self, cx: &App) -> String {
@@ -1839,6 +1845,7 @@ impl Controller {
         .detach();
         cx.observe_global::<crate::pro_media::MediaPassDone>(|v, cx| v.refresh_waiting_folders(cx))
             .detach();
+        cx.observe_global::<crate::review::links::Links>(|v, cx| v.links_changed(cx)).detach();
         crate::render_frames::install(engine.render_cache());
         sync_render_storage(&pro_media, &engine);
         engine
@@ -1939,6 +1946,13 @@ impl Controller {
                                 {
                                     v.notice(notice, cx);
                                 }
+                                // An edit of theirs while they look at what the
+                                // client saw: it wasn't made.
+                                KernelEvent::LooksOnly { project }
+                                    if v.session.as_ref().is_some_and(|s| s.project == project) =>
+                                {
+                                    crate::review::flip::commands::told(v, cx);
+                                }
                                 // Settings › General › Appearance chosen (here or in
                                 // another window): the whole app takes it.
                                 KernelEvent::StateChanged { change, .. } => {
@@ -1969,8 +1983,7 @@ impl Controller {
         )
         .expect("viewer layer");
         host.borrow().set_viewer_label("Composition viewer");
-        let mut builtins = crate::builtins::Host::default();
-        builtins.export_tasks = crate::export_coordinator::tasks();
+        let builtins = crate::builtins::Host::default();
         // A viewer made before the window's extensions start draws their
         // first state (still loading), not an empty settled one.
         let extensions = crate::extensions::Extensions::default();
@@ -2053,6 +2066,7 @@ impl Controller {
             sync: Default::default(),
             review: Default::default(),
             agent_changes: Default::default(),
+            fix_preview: Default::default(),
             transcript: Default::default(),
             shader: Default::default(),
             takes: Default::default(),
@@ -2081,6 +2095,7 @@ impl Controller {
             message: "No project".into(),
             raw_note_at: None,
             action_toast: None,
+            flip: Default::default(),
             notes_toast: None,
             agent_overwrites: (None, Vec::new()),
             path: None,
@@ -2156,7 +2171,8 @@ impl Controller {
     }
     pub(crate) fn sync_export_toolbar(&self) {
         let activity = {
-            let tasks = self.builtins.export_tasks.lock().unwrap();
+            let tasks = crate::export_coordinator::tasks();
+            let tasks = tasks.lock().unwrap();
             crate::export_coordinator::toolbar_activity(self.builtins.export_job.as_deref(), &tasks)
         };
         self.host.borrow_mut().set_export_progress(activity);
@@ -2168,7 +2184,8 @@ impl Controller {
             let mut sequence = None;
             loop {
                 let state = this.update(cx, |v, _| {
-                    let tasks = v.builtins.export_tasks.lock().unwrap();
+                    let tasks = crate::export_coordinator::tasks();
+                    let tasks = tasks.lock().unwrap();
                     let current = tasks.sequence();
                     let active = v.builtins.export_job.is_some()
                         || tasks.iter().next().is_some();
@@ -2643,10 +2660,11 @@ impl Controller {
             } else {
                 0.
             };
-            self.view.written();
             self.view_write = None;
+            let view = crate::review::flip::own_view_mut(self);
+            view.written();
             if let Ok(chrome) = pm_panel_viewerchrome::Chrome::read(&next.ui_state) {
-                self.view.adopt(&chrome.navigation);
+                view.adopt(&chrome.navigation);
             }
             p = Arc::new(next);
             self.published = Some(p.clone());
@@ -2741,7 +2759,7 @@ impl Controller {
         self.selected = p.selection.primary().map(str::to_owned);
         let mut viewer_changed = false;
         if let Ok(chrome) = pm_panel_viewerchrome::Chrome::read(&p.ui_state) {
-            self.view.adopt(&chrome.navigation);
+            crate::review::flip::own_view_mut(self).adopt(&chrome.navigation);
             // Preview Resolution in the viewer bar: the engine renders at it.
             let mut quality = crate::viewer2::engine_quality(chrome.quality);
             // Older projects can carry a fixed low preview resolution. Keep
@@ -2855,6 +2873,7 @@ impl Controller {
         }
         if saved {
             self.count_unsent(cx);
+            crate::review::fix::saved(self, cx);
         }
         if push_changed {
             self.show_sync(cx);
@@ -3642,11 +3661,12 @@ impl Controller {
             ),
         );
         let mut viewer = pm_model::Map::new();
-        viewer.insert("zoom", pm_model::Value::from(self.view.zoom.unwrap_or(1.)));
-        viewer.insert("fit", pm_model::Value::from(self.view.zoom.is_none()));
+        let view = crate::review::flip::own_view(self);
+        viewer.insert("zoom", pm_model::Value::from(view.zoom.unwrap_or(1.)));
+        viewer.insert("fit", pm_model::Value::from(view.zoom.is_none()));
         viewer.insert(
             "pan",
-            pm_model::Value::Array(vec![self.view.pan[0].into(), self.view.pan[1].into()]),
+            pm_model::Value::Array(vec![view.pan[0].into(), view.pan[1].into()]),
         );
         // Only these members: the timeline, its header and the tools write
         // the same entry, and `published` may not have their last write yet.
@@ -4607,6 +4627,7 @@ impl Controller {
                     cx.notify();
                     return;
                 }
+                crate::review::flip::close(v, cx);
                 if let Some(viewer) = v.viewer.take() {
                     viewer.retire();
                 }
@@ -4854,6 +4875,7 @@ impl Controller {
             // It draws, which reads the controller: after this update.
             cx.defer(move |cx| g.update(cx, |g, cx| g.studio_fly_end(false, cx)));
         }
+        crate::review::flip::close(self, cx);
         if let Some(viewer) = self.viewer.take() {
             viewer.retire();
         }
@@ -4978,10 +5000,13 @@ impl Controller {
                 self.extensions_shown = Some(now);
             }
         }
+        crate::review::flip::follow_shown(self, shown);
+        // The editor's own draws nothing while the client's side is looked at.
+        let seen = shown && !crate::review::flip::is_on(self);
         let Some(viewer) = &self.viewer else {
             return;
         };
-        let now = (viewer.identity(), shown);
+        let now = (viewer.identity(), seen);
         if self.viewer_shown == Some(now) {
             return;
         }
@@ -4993,13 +5018,15 @@ impl Controller {
         let Some(viewer) = &self.viewer else {
             return;
         };
-        if viewer.set_shown(shown).is_ok() {
+        if viewer.set_shown(seen).is_ok() {
             self.viewer_shown = Some(now);
         }
     }
     /// Takes the open composition's size and background from a publication.
     fn follow_frame(&mut self, (dimensions, background): ([f64; 2], Option<u32>), cx: &mut Context<Self>) {
-        if self.dimensions == dimensions && self.background == background {
+        if crate::review::flip::takes_frame(self, dimensions, background)
+            || self.dimensions == dimensions && self.background == background
+        {
             return;
         }
         self.dimensions = dimensions;
@@ -5030,7 +5057,10 @@ impl Controller {
             return retire(old);
         };
         let composition = pm_kernel::model::comp_node(root, Some(&comp)).unwrap_or(root);
-        (self.dimensions, self.background) = composition_frame(composition);
+        let (dimensions, background) = composition_frame(composition);
+        if !crate::review::flip::takes_frame(self, dimensions, background) {
+            (self.dimensions, self.background) = (dimensions, background);
+        }
         self.rate = composition_rate(composition);
         pm_telemetry::note_playback_target(self.rate.to_f64() as f32);
         let media = self.media.clone();
@@ -5045,7 +5075,7 @@ impl Controller {
                 headroom: 1.,
                 crop: None,
             },
-            layer: Some(self.host.borrow().viewer_layer()),
+            layer: Some(self.host.borrow().own_viewer_layer()),
             rate: self.rate,
             end: Some((self.duration() * TICKS_PER_SECOND as f64) as i64),
             audio: true,
@@ -5643,6 +5673,9 @@ impl Controller {
             &self.kernel,
             self.session.as_ref().map(|s| s.project.as_str()),
         );
+        if let Some(done) = crate::review::flip::commands::gate(self, cmd, window, cx) {
+            return done;
+        }
         if let Some(runtime) = &self.builtins.runtime {
             runtime.emit_event(
                 "command",
@@ -5887,6 +5920,9 @@ impl Controller {
             self.sync_comment_layer(cx);
             return true;
         }
+        if let Some(what) = cmd.name.strip_prefix("review.") {
+            return self.client_command(what, cx);
+        }
         if cmd.name.starts_with("comment.") {
             self.builtins.comment_parent = Some(window.window_handle());
             let id = cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned);
@@ -6014,7 +6050,7 @@ impl Controller {
                 _ => {}
             }
         }
-        if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.cancel_gesture(cx) {
+        if matches!(cmd.name.as_str(), "deselect" | "cancel") && (self.cancel_gesture(cx) || self.close_client_note(cx)) {
             return true;
         }
         // Escape with no comment open puts the Comment tool down.
@@ -6869,9 +6905,10 @@ impl Controller {
                 self.open_settings("project", window, cx);
             }
             // A sheet is answered before another is asked for.
-            "projectHistory" | "share" | "sync" | "newBranch" if self.host.borrow().window.attachedSheet().is_some() => {}
+            "projectHistory" | "share" | "reviewLink" | "sync" | "newBranch" if self.host.borrow().window.attachedSheet().is_some() => {}
             "projectHistory" => self.project_history(cx),
             "share" => self.share_project(cx),
+            "reviewLink" => crate::review::sending::open(self, None, window, cx),
             "sync" if cmd.args.first().is_some_and(|how| how == "look") => {
                 self.sync_looked(cmd.args.get(1).is_some(), cx)
             }
@@ -7137,8 +7174,9 @@ fn open_failure(error: &KernelFailure) -> crate::surfaces::documents::OpenFailur
         KernelFailure::NoProject(_) => NotFound,
         // Unsaved work can't be protected without its journal: say so.
         KernelFailure::Journal(_) => return OpenFailure::Journal,
-        // An open never faults a project; a stopped one only refuses edits.
-        KernelFailure::Faulted(_) => Unavailable,
+        // An open never faults a project; a stopped one only refuses edits, and
+        // so does one that is only looked at.
+        KernelFailure::Faulted(_) | KernelFailure::LooksOnly => Unavailable,
         KernelFailure::Storage(text) if text.contains(pm_kernel::error::STILL_COPYING) => {
             return OpenFailure::StillCopying;
         }

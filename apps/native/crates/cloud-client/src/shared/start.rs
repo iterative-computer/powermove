@@ -210,7 +210,8 @@ pub(super) struct Instead {
 
 impl Shared<'_> {
     /// The workspace's project for this one, new in it until it is pushed.
-    pub(super) fn start_sharing(&self, workspace: &Uuid) -> Result<()> {
+    /// `reviews`: see [`super::Answers::reviews`].
+    pub(super) fn start_sharing(&self, workspace: &Uuid, reviews: bool) -> Result<()> {
         self.not_elsewhere()?;
         let open = self.mac.open().map_err(Error::Here)?;
         let name = open.project.get("name").and_then(|name| name.as_str()).unwrap_or("Untitled");
@@ -224,7 +225,7 @@ impl Shared<'_> {
                 "This project is shared already. Open the shared one, or make a copy.".into(),
             ));
         }
-        let made = self.transfer.ask(|_| self.cloud.create_project(workspace, self.id(), name))?;
+        let made = self.transfer.ask(|_| self.cloud.create_project(workspace, self.id(), name, reviews))?;
         self.connect(&made)
     }
     /// Remembers where the project is in the cloud, and makes the newest

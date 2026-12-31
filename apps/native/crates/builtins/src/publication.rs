@@ -407,6 +407,7 @@ impl Inputs {
             "inspector" => &["playing", "layerFailures", "focusPart", "vectorEdit", "vectorGhosts"][..],
             "viewer" => &[
                 "stage",
+                "look",
                 "effectiveQuality",
                 "studioRender",
                 "studioRefineProgress",
@@ -414,6 +415,7 @@ impl Inputs {
                 "playing",
                 "looping",
                 "channels",
+                "review",
                 "frameLoading",
                 "frameFailed",
             ],

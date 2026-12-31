@@ -61,6 +61,13 @@ export function initial(): ExportSnapshot {
         "audioCoding",
         "preset",
         "presetName",
+        "linkClient",
+        "linkTitle",
+        "linkPassword",
+        "linkEnds",
+        "linkDownload",
+        "linkPart",
+        "linkDone",
       ].map((k) => [k, `fixture:export:${k}`]),
     ),
     capabilities: Object.fromEntries(

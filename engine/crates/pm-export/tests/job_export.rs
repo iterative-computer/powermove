@@ -310,6 +310,7 @@ fn job_codec(format: ExportFormat) -> Codec {
         ExportFormat::ProRes { .. } => Codec::ProRes(ProResProfile::Hq),
         _ => Codec::H264 {
             bitrate_bps: 16_000_000,
+            web: false,
         },
     }
 }

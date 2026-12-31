@@ -101,6 +101,8 @@ export interface Row {
   detail?: string;
   /** The detail is the row's state (a session that ended), always in view. */
   reading?: boolean;
+  /** The label is a name somebody gave: a long one wraps to a second line. */
+  wraps?: boolean;
   control: Control;
   value?: Json;
   options?: Option[];

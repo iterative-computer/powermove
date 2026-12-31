@@ -64,6 +64,17 @@ test('an ordinary name reads as it was typed', async () => {
   expect(loops.outbox[0]!.subject.replaceAll('\u2060', '')).toBe('Footage in “Tom & Mara’s “Film” #2” leaves the cloud on December 30');
 });
 
+test('when only review videos go, the reminder says nothing of footage that goes', async () => {
+  const { env, loops } = setup();
+  for (const owner of [true, false]) await deliver(env, 'mara@example.com', footageEndingEmail('Studio', { why: 'plan', sent: 'only', on: new Date('2026-12-30T00:00:00Z'), bytes: owner ? 96e6 : null, owner }));
+  const [own, other] = loops.outbox.map(({ subject, text }) => ({ subject, text: text.replaceAll('\u2060', '') }));
+  expect(own!.subject.replaceAll('\u2060', '')).toBe('Review videos in “Studio” leave the cloud on December 30');
+  expect(own!.text).toContain('take the videos (96 MB) out of the cloud. Comments stay.');
+  expect(own!.text).toContain('To keep them in the cloud');
+  expect(other!.text).toContain('take the videos out of the cloud.');
+  expect(other!.text).toContain('by paying for them in Settings');
+});
+
 for (const [what, first] of [['too many a second', { status: 429 }], ['a fault of theirs', { status: 503 }], ['a fault after it was taken', { status: 502, taken: true }]] as const) {
   test(`${what} is tried once more, and the code arrives`, async () => {
     const { env, loops } = setup();

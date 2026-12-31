@@ -1174,7 +1174,8 @@ impl NativeTextSlot {
                 crate::hierarchy::add(&content, &state.wrapper, None);
                 if let Some((host, _)) = &state.caret {
                     host.setAutoresizingMask(top);
-                    crate::hierarchy::add(&content, host, Some(&state.wrapper));
+                    // On the canvas, under every control that floats over it.
+                    crate::hierarchy::add(&content, host, Some(gpui));
                 }
             }
             SLOTS.with(|slots| {

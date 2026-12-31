@@ -2793,6 +2793,30 @@ fn render_queue_keyboard_focus_reveals_inline_actions(cx: &mut TestAppContext) {
     assert!(revealed.get(), "keyboard focus reveals the row's actions");
 }
 
+/// A client's video being drawn leaves the sheet free, and its Queue page opens
+/// and follows it.
+#[gpui::test]
+fn the_queue_opens_while_a_clients_video_is_drawn(_: &mut TestAppContext) {
+    let rig = rig("export", 1);
+    let settle = |ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(done) = ticket.try_take() { return done.unwrap(); }
+            assert!(Instant::now() < deadline, "export realm did not settle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let row = |id: u64, status: &str, progress: f64| json!({"id":id,"name":"Garden Film","status":status,"finishedAt":(status == "Done").then_some(1798724194),
+        "format":"link","client":"Alder · V2","path":"","error":null,"progress":progress});
+    settle(rig.runtime.observe_render_queue(json!([row(3, "Done", 1.), row(4, "Rendering", 0.02)])).unwrap());
+    settle(rig.runtime.show("export").unwrap());
+    settle(rig.runtime.show_section("export", "queue").unwrap());
+    settle(rig.runtime.observe_render_queue(json!([row(3, "Done", 1.), row(4, "Sending", 0.5)])).unwrap());
+    let shown = publication(&rig);
+    let has = |id: &str| shown.surface.nodes().values().any(|n| n.props.get("id").and_then(Value::as_str) == Some(id));
+    assert!(has("queue.job.4") && has("queue.cancel.4") && has("queue.job.3"));
+}
+
 #[gpui::test]
 /// A deep panel tree renders on a test thread's 2 MB stack: each level of
 /// the recursive render keeps a small frame (what a node is before and after

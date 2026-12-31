@@ -552,6 +552,9 @@ pub struct StateSnapshot {
     /// Ordered stacks; last provider wins. Disposal reveals previous providers.
     pub registries: Arc<BTreeMap<String, Vec<Registration>>>,
     pub extensions: Arc<BTreeMap<String, ExtensionEntry>>,
+    /// Each open draft ([`crate::OpenSource::Draft`]) and the project it is
+    /// of, whose extensions it has.
+    pub drafts: Arc<BTreeMap<String, String>>,
 }
 /// The kernel's own effect and transition providers (v1 registered its
 /// built-in transitions at boot too). They sit first in the stack, so an
@@ -680,7 +683,12 @@ impl StateSnapshot {
             .rev()
             .find(|r| r.id == id)
     }
+    /// The project whose registrations `project` has: its own, or a draft's.
+    pub fn owner<'a>(&'a self, project: &'a str) -> &'a str {
+        self.drafts.get(project).map_or(project, String::as_str)
+    }
     pub fn for_project(&self, project: &str) -> Self {
+        let project = self.owner(project);
         let mut state = self.clone();
         if self
             .registries

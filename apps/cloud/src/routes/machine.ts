@@ -1,7 +1,7 @@
 /* A machine that draws a render in the cloud: the routes of wire/cloud-renders.ts under `Machine`. No sign-in counts here, and a
    pass counts nowhere else. */
 import { Hono, type Context } from 'hono';
-import { Machine, PASS_HEADER } from '@powermove/registry/wire';
+import { Machine, MACHINE_PASS_HEADER } from '@powermove/registry/wire';
 import { readJsonLimited } from '../body';
 import { doorOf } from '../cloud/door';
 import { poke } from '../cloud/driver';
@@ -13,7 +13,7 @@ import { giveFile } from './sync';
 const body = async <T>(c: Context<Env>, schema: { shape: { body: { parse(value: unknown): T } } }): Promise<T> => schema.shape.body.parse(await readJsonLimited(c, 4096));
 const calm = async (c: Context<Env>, key: string) => { if (!(await c.env.RL_SYNC.limit({ key: `machine:${key}` })).success) throw new V2Error(429, 'rate_limited', 60); };
 async function at(c: Context<Env>): Promise<At> {
-  const found = await passed(c.var.data.db, c.req.header(PASS_HEADER));
+  const found = await passed(c.var.data.db, c.req.header(MACHINE_PASS_HEADER));
   await calm(c, found!.attempt.ticketHash);
   return found!;
 }
@@ -42,7 +42,7 @@ export const machineRoutes = new Hono<Env>()
   .post('/finish', async (c) => {
     const { uploadId } = await body(c, Machine.Finish.Req);
     // Said again after the answer was lost.
-    const found = await passed(c.var.data.db, c.req.header(PASS_HEADER), ({ render, attempt }) => render.videoId === uploadId && render.attempt === attempt.number);
+    const found = await passed(c.var.data.db, c.req.header(MACHINE_PASS_HEADER), ({ render, attempt }) => render.videoId === uploadId && render.attempt === attempt.number);
     if (found) await driven(c, finish(c.var.data, c.env, found, uploadId));
     return c.body(null, 204);
   })

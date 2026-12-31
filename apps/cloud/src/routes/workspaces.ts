@@ -15,6 +15,7 @@ import { holdOwnerships, keepsOne, ownersIn } from '../ownership';
 import { goneAt, guestsIn, limited, membersOf, named, ownersOf, peopleById, personColumns, record, stillHeld, tell, toPerson, withAvatars, within } from '../people';
 import { requirePerson } from '../person';
 import { projectsIn } from '../projects';
+import { endReviewsOf, linksChanged } from '../reviews/files';
 import { readBy } from '../sync/refs';
 import { V2Error } from '../v2-error';
 import { bodyOf } from './session';
@@ -60,6 +61,7 @@ async function takeOut(tx: Db, workspaceId: string, userId: string) {
   if (!gone) throw notFound();
   await tx.execute(sql`delete from project_guests g using projects p where p.id = g.project_id and p.workspace_id = ${workspaceId}::uuid and g.user_id = ${userId}`);
   await closeInvitesFor(tx, workspaceId, userId, 'both');
+  await endReviewsOf(tx, userId, workspaceId);
 }
 
 export const workspaceRoutes = new Hono<Env>()
@@ -120,6 +122,7 @@ export const workspaceRoutes = new Hono<Env>()
       await tell(tx, [...await membersOf(tx, id), ...await guestsIn(tx, id)], 'workspace_deleted', { workspace, person: await named(tx, caller.userId) }, caller.userId);
       await tx.update(workspaces).set({ deletedAt: new Date() }).where(eq(workspaces.id, id));
       for (const owner of owners) await keepsOne(tx, owner, owner === caller.userId);
+      await linksChanged(tx, sql`r.workspace_id = ${id}::uuid`);
       await record(tx, id, caller.userId, 'workspace_deleted', { workspace });
       // Its plan ends with it. Restored, it needs a new one.
       await endPlan(c.env, await existingCustomer(tx, id));
@@ -134,6 +137,7 @@ export const workspaceRoutes = new Hono<Env>()
         .where(and(eq(workspaces.id, id), eq(workspaceMembers.userId, caller.userId), eq(workspaceMembers.role, 'owner'), stillHeld(workspaces.deletedAt))).limit(1);
       if (!row) throw notFound();
       await tx.update(workspaces).set({ deletedAt: null }).where(eq(workspaces.id, id));
+      await linksChanged(tx, sql`r.workspace_id = ${id}::uuid`);
       const workspace = await about(tx, id);
       await tell(tx, [...await membersOf(tx, id), ...await guestsIn(tx, id)], 'workspace_restored', { workspace, person: await named(tx, caller.userId) }, caller.userId);
       await record(tx, id, caller.userId, 'workspace_restored', { workspace });

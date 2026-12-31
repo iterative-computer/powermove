@@ -96,6 +96,8 @@ fn receive_review(rest: &str, cx: &mut App) -> bool {
         "billing" => crate::cloud::review_billing(arg, cx),
         "collab" => crate::collab::review(arg, cx),
         "command" => pm_shell::send_menu_command(arg),
+        "links" => crate::collab::settings::links_story(arg, cx),
+        "notes" => crate::review::links::review_story(arg, cx),
         "filedrop" => {
             if let Some((points, paths)) = arg.split_once('/') {
                 let paths: Vec<PathBuf> = decode_percent(paths).lines().map(PathBuf::from).collect();
@@ -111,6 +113,7 @@ fn receive_review(rest: &str, cx: &mut App) -> bool {
             }
         }
         "pointer" => review_input(review_points(arg), None, cx),
+        "hover" => review_hover(review_points(arg), cx),
         "scroll" => {
             if let Some((panel, by)) = arg.split_once('/')
                 && let Ok(by) = by.parse::<f32>()
@@ -130,6 +133,11 @@ fn receive_review(rest: &str, cx: &mut App) -> bool {
                 if let Some(timeline) = controller.read(cx).builtins.timeline.clone() {
                     timeline.update(cx, |t, cx| t.review_row(row.map(|r| (r, seconds)), cx));
                 }
+            }
+        }
+        "flip" => {
+            if let Some(editor) = editors(cx).first() {
+                crate::review::flip::dev::link(editor, arg, cx);
             }
         }
         "skim" => {
@@ -564,6 +572,21 @@ fn review_steps(points: &[Point<Pixels>], paths: Option<Vec<PathBuf>>) -> Vec<Pl
         })))
         .collect(),
     }
+}
+
+/// The pointer goes over these points with nothing pressed, one a frame, and
+/// stays on the last.
+#[cfg(debug_assertions)]
+fn review_hover(points: Vec<Point<Pixels>>, cx: &mut App) {
+    let Some(&(_, handle)) = cx.default_global::<Entries>().editors.first() else { return };
+    cx.spawn(async move |cx| {
+        for position in points {
+            cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+            let moves = PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() });
+            let _ = cx.update_window(handle, |_, window, cx| window.dispatch_event(moves, cx));
+        }
+    })
+    .detach();
 }
 
 /// Sends a review pointer path into the first editor window, one step a

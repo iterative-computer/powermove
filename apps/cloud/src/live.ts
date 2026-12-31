@@ -1,6 +1,7 @@
 /* `GET /v1/live`: a WebSocket on which the app hears that something changed, so that it needn't keep asking.
 
-   Server to app, one key each: `{"project":"<id>"}`, `{"workspace":"<id>"}` or `{"you":true}` (their invites, notices, Macs
+   Server to app, one key each: `{"project":"<id>"}`, `{"workspace":"<id>"}`, `{"review":"<id>"}` (a review link, or its notes)
+   or `{"you":true}` (their invites, notices, Macs
    and account). A message is only a reason to look: what changed, the app reads as it always does, and is let in or not.
    The app says nothing; it keeps the line open with the protocol's own pings. Closed with 4401 it is signed out. After any
    other close it connects again, after a moment that isn't the same for everyone (a deploy closes every line at once), and
@@ -20,12 +21,15 @@ import type { Data, Db } from './db/client';
 import { session as sessions } from './db/auth-schema';
 import { rows, rowsOf } from './db/list';
 import type { Env } from './env';
+import { reviewReaders } from './access';
 import type { Telling } from './live-object';
+import { reachLink } from './reviews/reach';
 import { requireSession } from './routes/session';
 import { V2Error } from './v2-error';
 
-/** What changed: something in a project or about it, about a workspace, an invite, or an account. */
-export type Change = { project: string } | { workspace: string } | { invite: string } | { you: string };
+/** What changed: something in a project or about it, about a workspace, an invite, a review link, or an account. `link`: a
+    review link by the hash of its secret, whose own object has to know (reviews/link-object.ts). */
+export type Change = { project: string } | { workspace: string } | { invite: string } | { review: string } | { you: string } | { link: string };
 type Changes = Map<string, Change>;
 const current = new AsyncLocalStorage<Changes>();
 const add = (changes: Changes | undefined, change: Change) => { changes?.set(JSON.stringify(change), change); };
@@ -39,7 +43,7 @@ const QUIET = [
   // A machine isn't anyone; what it changes is noted where that is written.
   /^\/v2\/machine\b/,
   // These note it where they write.
-  /^\/v1\/auth\/(desktop|email|sign-in|web)\b/, /^\/v2\/(billing|stripe)\b/, /^\/v2\/(projects|workspaces)$/,
+  /^\/v1\/auth\/(desktop|email|sign-in|web)\b/, /^\/v2\/(billing|stripe)\b/, /^\/v2\/(projects|workspaces)$/, /^\/v2\/(workspaces\/:workspaceId\/)?reviews\b/,
   // What is on its way up is nothing yet: the push that uses it is. The others only read.
   /\/(missing|media|downloads|objects(\/list|\/fetch)?|uploads(\/.+)?)$/,
   // Everyone does this for each push they get, and would be told of everyone's.
@@ -59,13 +63,14 @@ export function changeAt(route: string, path: string, userId: string): Change | 
 async function audience(db: Db, changes: Change[]): Promise<Map<string, Set<string>>> {
   const ids = (kind: string) => rows(changes.flatMap((change) => kind in change ? [{ id: Object.values(change)[0] }] : []), 'id uuid');
   // A deleted workspace is still its owners' to see. An invite is whoever's address or account it names.
-  const found = rowsOf<{ user_id: string; about: 'project' | 'workspace' | 'you'; id: string }>(await db.execute(sql`
+  const found = rowsOf<{ user_id: string; about: 'project' | 'workspace' | 'review' | 'you'; id: string }>(await db.execute(sql`
     select m.user_id, 'project' as about, p.id::text from ${ids('project')} join projects p on p.id = r.id and p.deleted_at is null
       join workspaces w on w.id = p.workspace_id and w.deleted_at is null join workspace_members m on m.workspace_id = w.id
     union select g.user_id, 'project', p.id::text from ${ids('project')} join projects p on p.id = r.id and p.deleted_at is null
       join workspaces w on w.id = p.workspace_id and w.deleted_at is null join project_guests g on g.project_id = p.id
     union select m.user_id, 'workspace', w.id::text from ${ids('workspace')} join workspaces w on w.id = r.id
       join workspace_members m on m.workspace_id = w.id where w.deleted_at is null or m.role = 'owner'
+    union select who.user_id, 'review', r.id::text from (select id from ${ids('review')}) asked join reviews r on r.id = asked.id cross join lateral ${reviewReaders} who
     union select u.id, 'you', '' from ${ids('invite')}
       join (select id, user_id, email from workspace_invites union all select id, user_id, email from project_invites) i on i.id = r.id
       join "user" u on u.email_verified and (u.id = i.user_id or lower(u.email) = i.email)`));
@@ -87,7 +92,8 @@ async function reach(live: DurableObjectNamespace, userId: string, telling: Tell
   catch (error) { console.error('live', (error as Error)?.name); return 0; }
 }
 /** Tells everyone who may know. Never throws: they find out when they next look. */
-async function send(env: CloudflareBindings, open: () => Data, changes: Change[]): Promise<void> {
+async function send(env: CloudflareBindings, open: () => Data, all: Change[]): Promise<void> {
+  const changes = all.filter((change) => !('link' in change));
   const live = env.LIVE;
   if (!live || !changes.length) return;
   try {
@@ -100,11 +106,24 @@ async function send(env: CloudflareBindings, open: () => Data, changes: Change[]
   } catch (error) { console.error('live', (error as Error)?.name); }
 }
 
+/** Tells the objects of the links that changed. False when one couldn't be reached: whoever asked is to ask again. */
+async function tellLinks(env: CloudflareBindings, changes: Changes): Promise<boolean> {
+  const links = [...changes.values()].flatMap((change) => 'link' in change ? [change.link] : []);
+  let all = true;
+  for (let at = 0; at < links.length; at += 20) all = (await Promise.all(links.slice(at, at + 20).map(async (link) => {
+    for (let tries = 0; tries < 3; tries++) try { if ((await reachLink(env, link, 'changed')).ok) return true; } catch (error) { console.error('review link', (error as Error)?.name); }
+    return false;
+  }))).every(Boolean) && all;
+  return all;
+}
+
 /** Around every request: once it is answered, tells of what it changed. */
 export const telling: MiddlewareHandler<Env> = async (c, next) => {
   const changes: Changes = new Map();
   await current.run(changes, next);
   const { session, openData } = c.var;
+  // Before it is answered, and also when it was refused halfway: what a link no longer shows can't be had from here on.
+  if (!await tellLinks(c.env, changes) && c.res.status < 400) c.res = c.json({ error: { code: 'try_again' } }, 503);
   if (!openData || c.res.status >= 400) return;
   if (session && !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) {
     const change = changeAt(routePath(c), c.req.path, session.userId);
@@ -117,7 +136,7 @@ export const telling: MiddlewareHandler<Env> = async (c, next) => {
 /** The same around the scheduled run. */
 export async function tellingAfter(env: CloudflareBindings, open: () => Data, run: () => Promise<void>): Promise<void> {
   const changes: Changes = new Map();
-  try { await current.run(changes, run); } finally { await send(env, open, [...changes.values()]); }
+  try { await current.run(changes, run); } finally { await tellLinks(env, changes); await send(env, open, [...changes.values()]); }
 }
 
 /** Which of these accounts have the app open. */

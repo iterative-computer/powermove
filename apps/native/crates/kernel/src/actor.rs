@@ -281,6 +281,33 @@ pub struct Published {
 }
 
 impl Published {
+    /// `document` of `project`, which nothing has open: to draw it as it was.
+    pub fn alone(project: String, document: Arc<pm_model::Document>) -> Self {
+        Self {
+            actor_work: Default::default(),
+            publication_work: Default::default(),
+            project,
+            snapshot: Snapshot { doc_id: 1, revision: 0, document },
+            changes: Arc::new([]),
+            history: Default::default(),
+            entry: None,
+            entry_before: None,
+            selection: Default::default(),
+            workspace: Value::Null,
+            ui_state: Default::default(),
+            dirty: false,
+            needs_save: false,
+            metadata_revision: 0,
+            saving: false,
+            session: None,
+            media: Default::default(),
+            path: None,
+            file_project: None,
+            cloud: None,
+            arriving: false,
+            fault: None,
+        }
+    }
     pub fn revision(&self) -> u64 {
         self.snapshot.revision
     }
@@ -529,6 +556,11 @@ pub enum KernelEvent {
         project: String,
         message: String,
     },
+    /// The person tried to change `project`, which they only look at now
+    /// ([`KernelHandle::looks`]).
+    LooksOnly {
+        project: String,
+    },
     /// Something the person is not asked about but can look up: a line for
     /// the host's Error Log.
     Log {
@@ -638,6 +670,10 @@ enum Msg {
         path: std::path::PathBuf,
         prelude: Option<Box<crate::session::OpenPrelude>>,
         reply: Reply<Result<crate::session::ShellReply, KernelFailure>>,
+    },
+    Looks {
+        project: String,
+        looks: Option<crate::tx::Looks>,
     },
     Call {
         project: String,
@@ -1057,6 +1093,12 @@ impl KernelHandle {
         p
     }
 
+    /// From here on the person can only look at `project`; `None`: they can
+    /// change it again. What they did before this still counts.
+    pub fn looks(&self, project: &str, looks: Option<crate::tx::Looks>) {
+        self.send(Msg::Looks { project: project.to_owned(), looks });
+    }
+
     /// The latest published state (pointer copy).
     pub fn published(&self, project: &str) -> Option<Arc<Published>> {
         self.shared
@@ -1210,6 +1252,7 @@ struct Turns {
     deferred: HashMap<(String, u64), Reply<Result<Ack, KernelFailure>>>,
     pro_clocks: HashMap<String, (u64, Option<String>, bool, u64)>,
     pro_clock_token: u64,
+    looks: HashMap<String, crate::tx::Looks>,
 }
 
 /// What a message can change, so a panic in it stops exactly that.
@@ -1258,6 +1301,7 @@ fn scope(msg: &Msg) -> Scope {
         | Msg::PrepareExport { .. }
         | Msg::Recover { .. }
         | Msg::Sync { .. }
+        | Msg::Looks { .. }
         | Msg::DurabilityErrors
         | Msg::Shutdown => Scope::Nothing,
         #[cfg(any(test, feature = "fault-injection"))]
@@ -1553,6 +1597,7 @@ fn step(kernel: &mut Kernel, shared: &Arc<Shared>, turns: &mut Turns, msg: Msg) 
         deferred,
         pro_clocks,
         pro_clock_token,
+        looks,
     } = turns;
     // Prepare and execute in this same actor turn: no snapshot/read/write
     // race, and all writes retain the ordinary publication/event paths.
@@ -1640,6 +1685,12 @@ fn step(kernel: &mut Kernel, shared: &Arc<Shared>, turns: &mut Turns, msg: Msg) 
     };
     match msg {
         Msg::ProEditing { .. } | Msg::ProClock { .. } => unreachable!("prepared above"),
+        Msg::Looks { project, looks: only } => {
+            match only {
+                Some(only) => looks.insert(project, only),
+                None => looks.remove(&project),
+            };
+        }
         Msg::Profile { call, reply } => {
             let revision = kernel.state().revision;
             let result = kernel.profile(call);
@@ -1886,6 +1937,11 @@ fn step(kernel: &mut Kernel, shared: &Arc<Shared>, turns: &mut Turns, msg: Msg) 
                 reply(kernel.handle(&project, request).map(|h| h.reply.expect("a read answers at once")));
                 return;
             }
+            if looks.get(&project).is_some_and(|looks| looks.refuses(&request)) {
+                reply(Err(KernelFailure::LooksOnly));
+                emit(shared, KernelEvent::LooksOnly { project });
+                return;
+            }
             let before_state = shared.state.lock().expect("state").clone();
             let before_selection = kernel
                 .project(&project)
@@ -2034,6 +2090,7 @@ fn step(kernel: &mut Kernel, shared: &Arc<Shared>, turns: &mut Turns, msg: Msg) 
         } => {
             let result = kernel.open(&project, *source);
             if result.is_ok() {
+                *shared.state.lock().expect("state") = Arc::new(kernel.state().clone());
                 publish(kernel, shared, &project);
             }
             reply(result.clone());

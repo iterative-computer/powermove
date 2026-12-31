@@ -390,6 +390,7 @@ fn h264_at(dir: &Path, bpp: f64, dither: Dither, software: bool) -> (Vec<f64>, f
         frames,
         codec: Codec::H264 {
             bitrate_bps: (bpp * f64::from(W * rows) * 24.0) as u32,
+            web: false,
         },
         container: Container::Mp4,
         tags: ColorTags::Rec709QuickTime,

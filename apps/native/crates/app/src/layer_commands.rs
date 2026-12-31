@@ -2865,6 +2865,7 @@ const DOCUMENT: &[&str] = &[
     "projectSettings",
     "projectHistory",
     "share",
+    "reviewLink",
     "sync",
     "newBranch",
     "fitView",

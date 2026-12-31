@@ -98,12 +98,14 @@ const AdminAccount = AdminUser.extend({
   activeSessions: z.number().int().nonnegative(), lastSessionAt: IsoDate.nullable(),
 });
 const AdminGrant = z.object({ user: AdminUser, grantedAt: IsoDate, grantedBy: AdminUser.nullable() });
-const LogTarget = z.object({ kind: z.enum(['repo', 'publisher', 'user', 'workspace', 'project']), id: z.string(), label: z.string().nullable() });
+const LogTarget = z.object({ kind: z.enum(['repo', 'publisher', 'user', 'workspace', 'project', 'review']), id: z.string(), label: z.string().nullable() });
 const LogEntry = z.object({ id: Uuid, action: z.string(), reason: z.string(), createdAt: IsoDate, actor: z.object({ id: z.string(), label: z.string().nullable() }), target: LogTarget.nullable() });
 const WorkspaceReport = z.object({
   id: Uuid, reason: z.string(), createdAt: IsoDate, reporter: AdminUser.nullable(),
   workspace: z.object({ id: Uuid, name: z.string(), suspended: z.boolean(), owners: z.array(AdminUser) }),
   project: z.object({ id: Uuid, name: z.string(), suspended: z.boolean() }).nullable(),
+  /** A review link, by a visitor of it, who has no account: `reporter` is null. `id` is null once the link is gone. */
+  review: z.object({ id: Uuid.nullable(), title: z.string(), suspended: z.boolean() }).nullable(),
 });
 export type WorkspaceReport = z.infer<typeof WorkspaceReport>;
 /** A render in the cloud whose person says that the video is no good, past what is paid back on their word alone. */
@@ -159,6 +161,8 @@ export const Admin = {
   LookedAtCloud: { Req: Req(z.object({ workspaceId: Uuid }), Empty, z.object({ reason: z.string().max(1000) })), Res: NoContent },
   /** Decides a claim. Paid back, its video is deleted. */
   DecideCloudClaim: { Req: Req(z.object({ renderId: Uuid }), Empty, z.object({ pay: z.boolean(), reason: z.string().max(1000) })), Res: NoContent },
+  /** A review link: it opens for nobody and can't be changed or ended, until it is lifted. */
+  SuspendReview: { Req: Req(z.object({ reviewId: Uuid }), Empty, Suspension), Res: NoContent },
   Admins: { Req: Req(), Res: z.object({ items: z.array(AdminGrant) }) },
   /** Grants admin to an existing account by email. Idempotent. */
   Grant: { Req: Req(Empty, Empty, z.object({ email: z.email() })), Res: AdminGrant },

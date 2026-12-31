@@ -1986,7 +1986,7 @@ fn one_opened_before_its_first_push_arrived_fills_once_it_has() {
     let studio = team(&world, &sam, &[&bo]);
     let one = sam.open(&sam.file("show.pmv", &project("show", &[layer("a", None)])));
     let document = one.here.mac.project.clone();
-    let made = sam.cloud().create_project(&studio, &document, "show").unwrap();
+    let made = sam.cloud().create_project(&studio, &document, "show", false).unwrap();
     // Sam's Mac is still getting it ready.
     let folder = bo.0.path().join("Projects");
     let file = receive(&bo.cloud(), &bo.profile(), &made, &folder).unwrap().0;

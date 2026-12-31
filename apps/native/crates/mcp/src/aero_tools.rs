@@ -224,7 +224,7 @@ impl Tools {
             )));
         }
         let stage_path = scope.join("stage.json");
-        if access != pm_agents::Access::Editor
+        if !access.confined()
             && let Some(host) = guard.extensions.as_deref()
         {
             let staging = scope.join("extensions");
@@ -415,9 +415,11 @@ impl Tools {
                 ));
             }
             Permission::Deny => {
-                return Err(Error::invalid(
-                    "This tool is outside this run's Access. Ask the user to change Access and start a new turn.",
-                ));
+                return Err(Error::invalid(if self.access == pm_agents::Access::Held {
+                    pm_agents::launch::CLOSED
+                } else {
+                    "This tool is outside this run's Access. Ask the user to change Access and start a new turn."
+                }));
             }
         }
         match tool {

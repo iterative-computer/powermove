@@ -18,6 +18,10 @@ mod branch_list;
 mod film_bar;
 #[path = "hold.rs"]
 mod hold;
+#[path = "note_card.rs"]
+pub mod note_card;
+#[path = "note_switch.rs"]
+pub mod note_switch;
 use branch_list::{Flight, List};
 use film_bar::{Bar, Screen};
 use hold::Hold;
@@ -101,7 +105,7 @@ define_class!(
     unsafe impl NSObjectProtocol for Press {}
 );
 impl Press {
-    fn new(target: &View, frame: NSRect, tag: usize, action: objc2::runtime::Sel, says: &str) -> Retained<Self> {
+    fn new(target: &NSView, frame: NSRect, tag: usize, action: objc2::runtime::Sel, says: &str) -> Retained<Self> {
         let mtm = target.mtm();
         let press: Retained<Self> = unsafe { msg_send![super(Self::alloc(mtm).set_ivars(Pressed::default())), initWithFrame: frame] };
         press.setClipsToBounds(true);

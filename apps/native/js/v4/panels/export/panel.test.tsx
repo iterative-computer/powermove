@@ -1376,3 +1376,130 @@ test("nobody who can: the sheet says why, and the host can turn it to them", asy
   expect(f.model.canAsk).toBe(false);
   await f.root.dispose();
 });
+
+const alder = (links = 1): NonNullable<ExportSnapshot["send"]> => ({
+  title: "Launch Film",
+  links: ["Alder", "Dana at Meridian", "Test Screening"].slice(0, links).map((client, i) => ({
+    id: `link-${i + 1}`,
+    client,
+    next: 3 - i,
+    done: i ? [] : [{ id: "n1", by: "Dana", text: "Music quieter here" }, { id: "n2", by: "Priya", text: "A drawing" }],
+  })),
+  most: "4K",
+  part: null,
+  hdr: false,
+  problem: null,
+  cant: {},
+  reads: false,
+  refused: null,
+  waits: false,
+  wanted: 0,
+  to: null,
+});
+const sent = (f: { requests: { operation: unknown }[] }, command = "export.send") =>
+  f.requests.map((r) => r.operation as any).filter((op) => op.command === command).map((op) => op.args);
+test("a video goes to the only client with one press, told what is done", async () => {
+  const s = initial();
+  s.send = alder();
+  const f = await mounted(s);
+  // Until they turn to it, the sheet is one row longer.
+  expect(read(f.commits).lines.filter((l) => !ready.lines.includes(l))).toEqual([
+    'RadioGroup "Send To"',
+    'RadioButton "File" on',
+    'RadioButton "Review Link" off',
+  ]);
+  f.model.goTo("link");
+  await Bun.sleep(5);
+  const { lines } = read(f.commits);
+  expect(lines).toContain('ListItem "Alder" selected');
+  expect(lines).toContain('Button "Send V3"');
+  // What a link already has isn't asked again, nor anything a file needs.
+  for (const gone of ["Options", "Destination", "Add to Queue", "Codec"])
+    expect(lines.some((l) => l.includes(gone))).toBe(false);
+  await event(f.root, named(f.root, "export.done.n2").id, "change", { value: false });
+  await f.root.flush();
+  await event(f.root, named(f.root, "export.send").id, "click");
+  await Bun.sleep(0);
+  expect(sent(f)).toEqual([{ to: "link-1", size: "hd", all: true, done: ["n1"] }]);
+  check(replay(f.commits));
+  await f.root.dispose();
+});
+test("of several clients none is picked for them; a typed name makes a link", async () => {
+  const s = initial();
+  s.send = alder(3);
+  const f = await mounted(s);
+  f.model.goTo("link");
+  await Bun.sleep(5);
+  expect(f.model.canSend).toBe(false);
+  await event(f.root, named(f.root, "export.link.link-2").id, "click");
+  await f.root.flush();
+  expect(read(f.commits).lines).toContain('Button "Send V2"');
+  await event(f.root, named(f.root, "export.link.client").id, "input", { value: "Harbour Films" });
+  await f.root.flush();
+  expect(read(f.commits).lines).toContain('ListItem "Dana at Meridian"');
+  f.model.draft(() => {
+    f.model.link.password = "tulip";
+    f.model.link.ends = 30;
+  });
+  await event(f.root, named(f.root, "export.send").id, "click");
+  await Bun.sleep(0);
+  expect(sent(f)).toEqual([
+    { to: null, size: "hd", all: true, done: [], client: "Harbour Films", title: "Launch Film", password: "tulip", ends: 30, download: false },
+  ]);
+  await f.root.dispose();
+});
+test("what stands in the way is said with the way out, before anything is drawn", async () => {
+  const s = initial();
+  const problem = { title: "Review links need Aero.", note: "Your client needs nothing.", actions: [{ id: "workspace", label: "See Plans…" }] };
+  s.send = { ...alder(0), problem };
+  const f = await mounted(s);
+  f.model.goTo("link");
+  f.model.draft(() => (f.model.link.client = "Alder"));
+  await Bun.sleep(5);
+  expect(read(f.commits).lines).toContain('"Review links need Aero."');
+  expect(f.model.canSend).toBe(false);
+  await event(f.root, named(f.root, "export.link.workspace").id, "click");
+  expect(sent(f, "export.send.press")).toEqual([{ action: "workspace" }]);
+  // Only 4K is too much here.
+  s.send = { ...alder(0), cant: { "most.all": { title: "Too large in 4K.", note: "Send it in 1080p.", actions: [] } } };
+  await f.model.connect("export.fixture");
+  await f.publish(s);
+  expect(f.model.canSend).toBe(true);
+  f.model.draft(() => (f.model.link.size = "most"));
+  expect(f.model.link.problem?.title).toBe("Too large in 4K.");
+  expect(f.model.canSend).toBe(false);
+  await f.root.dispose();
+});
+test("the host turns the sheet to a link, chosen", async () => {
+  const s = initial();
+  s.send = alder(3);
+  const f = await mounted(s);
+  await f.model.connect("export.fixture");
+  s.send = { ...s.send, wanted: 1, to: "link-3" };
+  await f.publish(s);
+  await Bun.sleep(5);
+  expect(f.model.linking).toBe(true);
+  expect(read(f.commits).lines).toContain('ListItem "Test Screening" selected');
+  expect(read(f.commits).lines).toContain('Button "Send V1"');
+  await f.root.dispose();
+});
+test("a video on its way leaves the sheet free and keeps no place in line", async () => {
+  const s = initial();
+  const job = { name: "Launch Film", format: "link", path: "", progress: 0.4, error: "", client: "Alder · V3" };
+  s.queue = [
+    { ...job, id: 1, status: "Sending" },
+    { ...job, id: 2, status: "Pending", client: "Dana · V1" },
+    { ...job, id: 3, status: "Interrupted", client: "Priya · V1", error: "The composition couldn’t be drawn." },
+  ];
+  const f = await mounted(s);
+  expect(named(f.root, "export.start")).toBeTruthy();
+  f.model.showQueue();
+  await Bun.sleep(5);
+  const { lines } = read(f.commits);
+  expect(lines).toContain('"Launch Film · Uploading"');
+  expect(lines).toContain('"Launch Film · The composition couldn’t be drawn."');
+  expect(lines.filter((l) => l.startsWith('Button "Cancel'))).toHaveLength(2);
+  expect(lines).toContain('Button "Render Pending" disabled (Render pending jobs)');
+  expect(lines.some((l) => l.includes("Move up"))).toBe(false);
+  await f.root.dispose();
+});

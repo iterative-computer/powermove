@@ -24,7 +24,7 @@ function bindings(config: Config): Map<string, unknown> {
 /** Every value of a part that isn't about how it works: numbers of a limit and types say that. */
 function values(part: unknown, at = ''): string[] {
   if (part == null || typeof part === 'boolean' || typeof part === 'number') return [];
-  if (typeof part === 'string') return ['type', 'binding', 'simple'].includes(at) || part === '' ? [] : [part];
+  if (typeof part === 'string') return ['type', 'binding', 'simple', 'entrypoint'].includes(at) || part === '' ? [] : [part];
   if (Array.isArray(part)) return part.flatMap((one) => values(one, at));
   return Object.entries(part as Named).flatMap(([key, value]) => key === 'name' && 'type' in (part as Named) ? [] : values(value, key));
 }
