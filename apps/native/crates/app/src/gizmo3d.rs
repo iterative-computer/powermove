@@ -2366,7 +2366,9 @@ impl GizmoSurface {
         }
         if self.studio.hovered != layer {
             self.studio.hovered = layer;
-            self.draw(cx);
+            // The Outliner's `layerHover:` runs inside the controller's own
+            // update, and drawing reads the controller: after it, like `refresh`.
+            self.redraw(cx);
         }
     }
     pub(super) fn studio_hover_leave(&mut self, cx: &mut Context<Self>) {

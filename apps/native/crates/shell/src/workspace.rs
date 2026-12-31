@@ -913,20 +913,19 @@ impl Store {
             return kept(p.clone()).unwrap_or_else(|| self.fallback());
         }
         // A project with no workspace of its own (a new one) starts with the
-        // workspace picked in this window, else the default workspace, a
-        // built-in as shipped: never the last one used in some other window,
-        // whose sizes were dragged for another project and another window's
-        // height (PM-394).
+        // workspace picked in this window, else the default workspace, else
+        // the last one the person used; a built-in as shipped, never with
+        // sizes dragged for another project (PM-394).
         if self.project_id.is_some() {
-            if let Some(record) = preferred.and_then(|id| self.get(id)).filter(|r| usable(r)) {
+            if let Some(record) = preferred.and_then(|id| self.get(id)) {
                 return record.clone();
             }
-            let id = self.default.as_deref().unwrap_or(FALLBACK);
-            if let Some(record) = self.get(id).filter(|r| !is_builtin(r)).cloned() {
-                return record;
-            }
-            let shipped = BUILTIN.contains(&id).then(|| preset(id)).flatten();
-            if let Some(record) = shipped.or_else(|| preset(FALLBACK)) {
+            let id = [self.default.as_deref(), self.current.as_deref()]
+                .into_iter()
+                .flatten()
+                .find(|id| BUILTIN.contains(id) || self.offers(id))
+                .unwrap_or(FALLBACK);
+            if let Some(record) = self.as_picked(id).or_else(|| preset(FALLBACK)) {
                 return record;
             }
         }
@@ -938,6 +937,30 @@ impl Store {
             .cloned()
             .or_else(|| preset(FALLBACK))
             .unwrap_or_default()
+    }
+    /// What a project that opens shows in place of its own workspace: the
+    /// layout is the person's, as in every editor, so the one they last used
+    /// (`preferred`, this window's own choice for it, first) comes with them.
+    /// None when the project's own is that one already (its sizes stay) or
+    /// the person has picked none.
+    pub fn on_open(&self, preferred: Option<&str>) -> Option<Value> {
+        let own = self.project.as_ref().filter(|p| usable(p)).and_then(record_id)?;
+        let id = [preferred, self.current.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|id| self.offers(id))?;
+        (id != own).then(|| self.as_picked(id)).flatten()
+    }
+    fn offers(&self, id: &str) -> bool {
+        self.offered().iter().any(|r| record_id(r) == Some(id))
+    }
+    /// The record `id` for a project that did not have it: a built-in as
+    /// shipped, one of the person's own as they left it.
+    fn as_picked(&self, id: &str) -> Option<Value> {
+        self.get(id)
+            .filter(|r| !is_builtin(r))
+            .cloned()
+            .or_else(|| BUILTIN.contains(&id).then(|| preset(id)).flatten())
     }
     /// `record` was deleted (it's in the trash, not among the records).
     pub fn deleted(&self, record: &Value) -> bool {
@@ -1177,6 +1200,14 @@ mod tests {
         let s = Store {
             records: seeded(&[mine.clone()]),
             default: Some("mine".into()),
+            project_id: Some("new".into()),
+            ..Default::default()
+        };
+        assert_eq!(record_id(&s.active(None)), Some("mine"));
+        // No default set: the one of their own they last used.
+        let s = Store {
+            records: seeded(&[mine.clone()]),
+            current: Some("mine".into()),
             project_id: Some("new".into()),
             ..Default::default()
         };

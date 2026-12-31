@@ -1450,6 +1450,16 @@ fn refreshing_during_the_owners_update_never_reads_it_while_leased(cx: &mut Test
     });
     let check = owner.clone();
     settle(cx, move |cx| check.read_with(cx, |o, _| o.overlays >= 2));
+    // The pointer over an Outliner row (`layerHover:`), then off it.
+    for row in [Some("l0".to_owned()), None] {
+        let drawn = owner.read_with(cx, |o, _| o.overlays);
+        owner.update(cx, |o, cx| {
+            let surface = o.surface.clone().unwrap();
+            surface.update(cx, |s, cx| s.studio_hover_layer(row, cx));
+        });
+        let check = owner.clone();
+        settle(cx, move |cx| check.read_with(cx, |o, _| o.overlays > drawn));
+    }
 }
 #[gpui::test]
 fn zoom_stops_at_what_the_view_state_accepts_and_the_display_can_show(_: &mut TestAppContext) {

@@ -265,6 +265,9 @@ pub struct Editor {
     /// project bound to the window later never takes it: a new project
     /// starts with the default workspace as shipped (PM-454).
     preferred_for: Option<String>,
+    /// The open project whose layout this window has settled: from then on
+    /// the project's own workspace is what it shows.
+    opened_for: Option<String>,
     /// Writes for the kernel, sent on the next frame.
     outbox: Vec<workspace::Write>,
     /// The window took another project and its store still describes the
@@ -486,6 +489,7 @@ impl Editor {
             seen: None,
             preferred: None,
             preferred_for: None,
+            opened_for: None,
             outbox: vec![],
             binding: false,
             ink_quiet_until: None,
@@ -1587,6 +1591,7 @@ impl Editor {
         // the write is sent, and a new project (no workspace yet) took the
         // edited layout a new tab showed before it (PM-454).
         self.seen = None;
+        self.opened_for = None;
         self.binding = true;
         self.quiet_ink_for_open();
         self.pending.clear();
@@ -1848,6 +1853,30 @@ impl Editor {
         }
         if self.binding && self.workspaces.project_id == integration.project_id(cx) {
             self.binding = false;
+        }
+        if self.opened_for.is_none() || self.opened_for != self.workspaces.project_id {
+            // While it opens the store names no project yet, only its workspace.
+            let mine = self.preferred_here().or_else(|| {
+                self.preferred
+                    .as_deref()
+                    .filter(|_| self.preferred_for.as_ref() == Some(&self.project))
+            });
+            let picked = self.workspaces.on_open(mine);
+            let own = self.workspaces.active(mine);
+            let open = self.workspaces.project_id.is_some() && !self.binding;
+            if open {
+                self.opened_for = self.workspaces.project_id.clone();
+            }
+            if let Some(record) = picked {
+                if open {
+                    // Its own, published until this write lands, is no news.
+                    self.seen = Some(own);
+                    self.activate_record(record);
+                } else if self.record != record {
+                    self.show_record(record);
+                }
+                return;
+            }
         }
         let target = self.workspaces.active(self.preferred_here());
         // Freeze the inherited workspace even if no layout edit follows.
@@ -9991,20 +10020,120 @@ mod tests {
             .unwrap();
     }
 
-    /// Acceptance run 22: a window that showed an edited copy of Design (its
-    /// timeline collapsed) takes a new project, which has no workspace of
-    /// its own: the project starts with Design as shipped (PM-454).
+    /// The layout a person works in comes with them: a project last saved
+    /// with another one opens in theirs, and keeps it.
     #[gpui::test]
-    fn a_new_project_in_a_window_never_takes_the_windows_last_workspace(cx: &mut TestAppContext) {
+    fn a_project_opens_in_the_layout_the_person_last_used(cx: &mut TestAppContext) {
+        let mut mine = workspace::preset("design").unwrap();
+        mine["id"] = "wsmine".into();
+        mine["name"] = "Design copy".into();
+        mine["builtin"] = false.into();
+        mine["layout"]["docks"] = serde_json::json!([{"id": "center", "panels": ["viewer"]}]);
+        let design = workspace::preset("design").unwrap();
+        let kernel = Rc::new(Kernel::default());
+        *kernel.project.borrow_mut() = Some("p".into());
+        let store = |project: &serde_json::Value, id: Option<&str>| {
+            Rc::new(workspace::Store {
+                records: workspace::seeded(std::slice::from_ref(&mine)),
+                current: Some("wsmine".into()),
+                project: Some(project.clone()),
+                project_id: id.map(str::to_owned),
+                ..Default::default()
+            })
+        };
+        // While it opens, only its saved workspace is known.
+        *kernel.store.borrow_mut() = store(&design, None);
+        let stub = kernel.clone();
+        let window = cx.add_window(|_, cx| {
+            let mut e = Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx);
+            e.integration = Some(Rc::new(Stub(stub)));
+            e
+        });
+        window
+            .update(cx, |v, _, cx| {
+                v.sync_workspaces(cx);
+                assert_eq!(v.layout.workspace, "wsmine", "from its first frame");
+                assert!(kernel.writes.borrow().is_empty());
+                // Open: the project takes it, once.
+                *kernel.store.borrow_mut() = store(&design, Some("p"));
+                v.sync_workspaces(cx);
+                assert_eq!(v.layout.workspace, "wsmine");
+                // Its own is still what the kernel says until the write lands.
+                *kernel.store.borrow_mut() = store(&design, Some("p"));
+                v.sync_workspaces(cx);
+                assert_eq!(v.layout.workspace, "wsmine");
+                let written = {
+                    let writes = kernel.writes.borrow();
+                    let [workspace::Write::Active { before, after }] = &writes[..] else {
+                        panic!("{writes:?}")
+                    };
+                    assert_eq!(workspace::record_id(before), Some("design"));
+                    after.clone()
+                };
+                assert_eq!(workspace::record_id(&written), Some("wsmine"));
+                *kernel.store.borrow_mut() = store(&written, Some("p"));
+                v.sync_workspaces(cx);
+                assert!(v.pending.is_empty());
+                // Another window's later choice leaves this open one alone.
+                let mut other = (*store(&written, Some("p"))).clone();
+                other.current = Some("edit".into());
+                *kernel.store.borrow_mut() = Rc::new(other);
+                v.sync_workspaces(cx);
+                assert_eq!(v.layout.workspace, "wsmine");
+                assert_eq!(kernel.writes.borrow().len(), 1);
+            })
+            .unwrap();
+    }
+
+    /// A relaunched window keeps the layout it had, whatever another window
+    /// used last and whatever its project was last saved with.
+    #[gpui::test]
+    fn a_restored_window_keeps_its_own_layout(cx: &mut TestAppContext) {
+        let kernel = Rc::new(Kernel::default());
+        *kernel.project.borrow_mut() = Some("p".into());
+        *kernel.store.borrow_mut() = Rc::new(workspace::Store {
+            records: workspace::seeded(&[]),
+            current: Some("edit".into()),
+            project: workspace::preset("design"),
+            project_id: Some("p".into()),
+            ..Default::default()
+        });
+        let stub = kernel.clone();
+        let window = cx.add_window(|_, cx| {
+            let mut e = Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx);
+            e.integration = Some(Rc::new(Stub(stub)));
+            e.restore(&crate::session::WindowState {
+                id: 1,
+                frame: [0., 0., 1440., 900.],
+                project: "p".into(),
+                workspace: "review".into(),
+                tab_group: None,
+                tab_index: 0,
+                pages: vec![],
+                fullscreen: false,
+                name: None,
+            });
+            e
+        });
+        window
+            .update(cx, |v, _, cx| {
+                v.sync_workspaces(cx);
+                assert_eq!(v.layout.workspace, "review");
+            })
+            .unwrap();
+    }
+
+    /// Acceptance run 22: a window that showed Design with its timeline
+    /// collapsed takes a new project, which has no workspace of its own: the
+    /// project starts with Design as shipped (PM-454).
+    #[gpui::test]
+    fn a_new_project_in_a_window_never_takes_the_windows_dragged_sizes(cx: &mut TestAppContext) {
         let mut edited = workspace::preset("design").unwrap();
-        edited["id"] = "wsedited".into();
-        edited["name"] = "Design (edited)".into();
-        edited["builtin"] = false.into();
         edited["layout"]["docks"] = serde_json::json!([{"id": "center", "panels": ["viewer"]}]);
         let kernel = Rc::new(Kernel::default());
         *kernel.store.borrow_mut() = Rc::new(workspace::Store {
             records: workspace::seeded(std::slice::from_ref(&edited)),
-            current: Some("wsedited".into()),
+            current: Some("design".into()),
             default: None,
             project: Some(edited.clone()),
             project_id: Some("old".into()),
@@ -10019,7 +10148,7 @@ mod tests {
                 id: 1,
                 frame: [0., 0., 1440., 900.],
                 project: "old".into(),
-                workspace: "wsedited".into(),
+                workspace: "design".into(),
                 tab_group: None,
                 tab_index: 0,
                 pages: vec![],
@@ -10031,7 +10160,7 @@ mod tests {
         window
             .update(cx, |v, _, cx| {
                 v.sync_workspaces(cx);
-                assert_eq!(v.layout.workspace, "wsedited", "its own project keeps it");
+                assert_eq!(v.layout.docks.len(), 1, "its own project keeps it");
                 // The window takes a new project with no workspace of its own.
                 let before = (**kernel.store.borrow()).clone();
                 *kernel.store.borrow_mut() = Rc::new(workspace::Store {
