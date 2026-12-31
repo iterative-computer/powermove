@@ -2702,8 +2702,8 @@ impl TimelineSurface {
                     let layer = self.model.index.layer(&id)?;
                     let (ground, ink) = crate::v4_compile::kind_badge(&layer.kind, t);
                     let depth = m.timeline_indent * row.depth.min(4) as f32;
-                    base.children((!layer.visible).then(|| sign("eye.slash", t.colors.muted, first, window)))
-                        .children(layer.visible.then(|| sign("eye", t.colors.text, first, window)))
+                    let (on, off) = if &*layer.kind == "audio" { ("speaker.wave.2", "speaker.slash") } else { ("eye", "eye.slash") };
+                    base.child(if layer.visible { sign(on, t.colors.text, first, window) } else { sign(off, t.colors.muted, first, window) })
                         .children(layer.locked.then(|| sign("lock.fill", t.colors.text, first + each * 2., window)))
                         .child(
                             div()
