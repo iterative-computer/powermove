@@ -137,11 +137,8 @@ export async function finish(data: Data, env: CloudflareBindings, at: At, upload
   });
   if (!film) throw over();
 }
-/** It gave up. What it says of why is a code and numbers, and a file only if the render has it. */
-export async function gaveUp(data: Data, env: CloudflareBindings, at: At, { reason, file, item, frame }: z.infer<typeof Machine.Stop.Req>['body']): Promise<void> {
+/** It gave up. What it says of why is a code, and where, in shortened ids: only someone who has the project can tell what they are. */
+export async function gaveUp(data: Data, env: CloudflareBindings, at: At, { reason, composition, layer, asset, frame }: z.infer<typeof Machine.Stop.Req>['body']): Promise<void> {
   if (reason === 'walls') console.error('cloud: a machine had no walls', at.render.id, at.attempt.machineId);
-  await step(data, at, async (tx, { render }) => {
-    const files = file && await fileFor(tx, render.id, file) ? [file] : [];
-    await fail(tx, env, render, reason, { files, item: item ?? null, frame: frame !== undefined && frame <= render.frames ? frame : null });
-  });
+  await step(data, at, (tx, { render }) => fail(tx, env, render, reason, { composition: composition ?? null, layer: layer ?? null, asset: asset ?? null, frame: frame !== undefined && frame <= render.frames ? frame : null }));
 }

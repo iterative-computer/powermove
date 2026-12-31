@@ -63,4 +63,4 @@ export function priceOf({ drawnNano, estimate, limits, unit }: Settings & { unit
   if (seconds > limits.seconds || !Number.isSafeInteger(room)) throw new V2Error(422, 'too_long');
   return { frames, expected, seconds, maximumNano: Math.ceil(seconds * drawnNano / unit) * unit, room };
 }
-export const failure = (reason: CloudFailure['reason'], more: Partial<CloudFailure> = {}): CloudFailure => ({ reason, files: [], item: null, frame: null, ...more });
+export const failure = (reason: CloudFailure['reason'], more: Partial<CloudFailure> = {}): CloudFailure => ({ reason, files: [], composition: null, layer: null, asset: null, frame: null, ...more });
