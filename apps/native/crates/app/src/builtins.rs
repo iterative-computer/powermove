@@ -6092,7 +6092,7 @@ mod extension_edit_tests {
     use serde_json::{Value, json};
 
     #[test]
-    fn the_layers_and_tracks_switch_shows_only_where_an_interface_asks_for_it() {
+    fn the_layers_and_tracks_switch_shows_unless_an_interface_hides_it() {
         use pm_shell::control_plane::TimelineChromeOverride;
         let hidden = |show_mode_switch| {
             let look = TimelineChromeOverride { show_mode_switch, ..Default::default() };
@@ -6101,8 +6101,8 @@ mod extension_edit_tests {
                 .get("timeline:mode")
                 .is_some_and(|c| c.hidden == Some(true))
         };
-        assert!(hidden(None) && hidden(Some(false)) && !hidden(Some(true)));
-        assert_eq!(TimelineChromeOverride::default().to_camel_json()["showModeSwitch"], false);
+        assert!(!hidden(None) && hidden(Some(false)) && !hidden(Some(true)));
+        assert_eq!(TimelineChromeOverride::default().to_camel_json()["showModeSwitch"], true);
     }
 
     #[gpui::test]
@@ -6218,9 +6218,7 @@ impl Controller {
         if tl.show_graph_toggle == Some(false) {
             hide(&mut out, "timeline:graph-options");
         }
-        // Layers or Tracks is chosen in Timeline Options; an interface that
-        // wants the switch in the header too asks for it.
-        if tl.show_mode_switch != Some(true) {
+        if tl.show_mode_switch == Some(false) {
             hide(&mut out, "timeline:mode");
         }
         if tl.show_comp_tabs == Some(false) {
@@ -7967,10 +7965,13 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
     }
     // Column headers share the ruler's band (the outline's 20-point strip):
     // the ruler grows by that so the rows stay level with their names. In the
-    // editor's look a height saved for the taller ruler before it holds the
-    // strip already.
+    // editor's look v1's written default (24) gives way to the native ruler,
+    // and a height saved for a taller one holds the strip already.
     let band = column_header_band(&chrome);
-    if t.compact_timeline_ruler() {
+    if t.aqua() && t.metrics.ruler == 24. {
+        t.metrics.ruler = own_ruler;
+    }
+    if t.aqua() && t.metrics.ruler > own_ruler {
         t.metrics.ruler = t.metrics.ruler.max(own_ruler + band);
     } else {
         t.metrics.ruler += band;

@@ -16,8 +16,8 @@ export type TabAction =
 type Send = (intent: TabAction) => unknown;
 const t = UI.token;
 const line = {display:"flex", flexDirection:"row", alignItems:"center"};
-/** An open composition is a word in the path, not a pill: the one shown is
- * bold. The reserved close slot never changes the label's width. */
+/** One composition is the viewer's title; several are tabs, as a panel
+ * stack's are. The reserved close slot never changes the label's width. */
 function CompositionTab({
   tab,
   closable,
@@ -69,13 +69,15 @@ function CompositionTab({
         height: t("metrics.comp_tab_height"),
         minHeight: t("metrics.comp_tab_height"),
         minWidth: t("metrics.comp_tab_height"),
-        paddingLeft: t("space.xs"),
+        paddingLeft: t(closable ? "metrics.gap" : "space.xs"),
         paddingRight: t("space.xs"),
         gap: t("metrics.comp_tab_content_gap"),
         borderRadius: t("metrics.inner_radius"),
         color: t(tab.active ? "colors.text" : "colors.secondary"),
         fontSize: t("typography.body"),
-        ...(tab.active ? { fontWeight: t("typography.semibold_weight") } : {}),
+        ...(closable
+          ? tab.active && { background: t("colors.fill") }
+          : { fontWeight: t("typography.semibold_weight") }),
       }}
     >
       {tab.kind === "group" && (

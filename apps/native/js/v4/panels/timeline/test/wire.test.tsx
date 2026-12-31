@@ -95,6 +95,7 @@ test("a composition with one layer", () => {
     'RadioGroup "Timeline mode"',
     'RadioButton "Layers" on',
     'RadioButton "Tracks" off',
+    'Button "Snapping" on',
     'Button "Timeline Options"',
     'Tree "Layers"',
     'TreeItem "Headline, text layer, 0:00 to 0:10" closed',
@@ -220,9 +221,11 @@ test.each<[keyof typeof states, string[]]>([
 
 test("the graph controls come before the menu; a track's name after its chevron's place", async () => {
   const graph = (await show(states["graph-empty"]())).reading.lines;
-  expect(graph[graph.indexOf('Button "Graph Options"') + 1]).toBe(
+  const after = graph.indexOf('Button "Graph Options"') + 1;
+  expect(graph.slice(after, after + 2)).toEqual([
+    'Button "Snapping" on',
     'Button "Timeline Options"',
-  );
+  ]);
   const { nodes } = await show(states.tracks());
   const around = (id: number) => nodes.find((n) => n.children.includes(id))!;
   const name = around(nodes.find((n) => n.text === "A1")!.id);
@@ -337,6 +340,7 @@ test("one track-area focus stop, non-focusable rows, conditional graph menu and 
     "timeline:play",
     "timeline:time",
     "P0-0:Layers",
+    "timeline:snap",
     "timeline:options",
     "timeline:tracks",
   ]);
@@ -407,7 +411,8 @@ test("the single ruler row opens its options in a system menu at the button", as
   const { root, commits } = recorder();
   const actions: Intent[] = [];
   await root.render(<TimelinePanel frame={frame()} send={a => actions.push(a)} />);
-  expect(byId(root, "timeline:snap")).toBeUndefined();
+  await drive(root, "timeline:snap");
+  expect(actions.splice(0)).toEqual([{ type: "snap" }]);
   expect(byId(root, "timeline:tabs")).toBeUndefined();
   expect(byId(root, "timeline:search")).toBeUndefined();
   expect(byId(root, "timeline:column-headers")).toBeUndefined();

@@ -3115,9 +3115,14 @@ impl NativeControl {
     pub fn stretches(&self) -> bool {
         self.stretch
     }
-    /// A segmented control fills its row with equal segments (a sheet's
-    /// destinations), instead of standing at the width of its titles.
+    /// A slider runs as far as its row goes. A segmented control fills its
+    /// row with equal segments (a sheet's destinations), instead of standing
+    /// at the width of its titles.
     pub fn stretch(&mut self) {
+        if let Control::Slider(_) = &self.control {
+            self.stretch = true;
+            return;
+        }
         let Control::Segmented(v) = &self.control else {
             return;
         };

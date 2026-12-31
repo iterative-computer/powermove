@@ -1129,7 +1129,7 @@ impl TimelineChromeOverride {
             "showZoomSlider": self.show_zoom_slider.unwrap_or(true),
             "showFooter": self.show_footer.unwrap_or(false),
             "showGraphToggle": self.show_graph_toggle.unwrap_or(true),
-            "showModeSwitch": self.show_mode_switch.unwrap_or(false),
+            "showModeSwitch": self.show_mode_switch.unwrap_or(true),
             "showCompTabs": self.show_comp_tabs.unwrap_or(true),
             "showEmptyPrompt": self.show_empty_prompt.unwrap_or(true),
             "columns": self.effective_columns(),
