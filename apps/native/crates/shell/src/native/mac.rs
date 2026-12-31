@@ -1942,32 +1942,6 @@ fn named_item(mtm: MainThreadMarker, label: &str, command: &str) -> Retained<NSM
     });
     item
 }
-/// The strip's page cells (window, place, title, lit): this window's pages,
-/// then the other tabs' pages it does not have. A page is one cell for the
-/// group, the front tab's when it has it open: two tabs with the Store open
-/// show one Store cell, not two.
-fn strip_pages(
-    own: isize,
-    own_pages: &[(String, String)],
-    shown: Option<usize>,
-    others: &[(isize, Vec<(String, String)>)],
-) -> Vec<(isize, usize, String, bool)> {
-    let mut seen: Vec<&str> = vec![];
-    let mut cells = vec![];
-    for (i, (id, title)) in own_pages.iter().enumerate() {
-        seen.push(id);
-        cells.push((own, i, title.clone(), shown == Some(i)));
-    }
-    for (number, pages) in others {
-        for (i, (id, title)) in pages.iter().enumerate() {
-            if !seen.contains(&id.as_str()) {
-                seen.push(id);
-                cells.push((*number, i, title.clone(), false));
-            }
-        }
-    }
-    cells
-}
 fn rebuild_menu(menu: &NSMenu, kind: MenuKind) {
     let mtm = MainThreadMarker::new().unwrap();
     let state = active_state();
@@ -2066,20 +2040,9 @@ fn toolbar_stack(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
     stack
 }
 
-
 fn vector_segments(group: &NSStackView) -> Option<Retained<SegmentedControl>> {
     group.arrangedSubviews().to_vec().first()?.clone().downcast().ok()
 }
-/// `TOOLS` indices (and stock segments) of the tools with variant menus.
-const SHAPE_SEGMENT: isize = 2;
-/// The Select segment also holds the timeline's edit tools
-/// (`menu::TIMELINE_TOOLS`); its symbol follows the active one, as the Shape
-/// segment's follows its variant.
-const SELECT_SEGMENT: isize = 0;
-/// Segments with a variants menu and its chevron.
-const VARIANT_SEGMENTS: [isize; 2] = [SELECT_SEGMENT, SHAPE_SEGMENT];
-/// A toolbar tool segment's width, before its optional menu indicator.
-const TOOL_SEGMENT: f64 = 34.;
 #[cfg(test)]
 mod strip_page_tests {
     /// Two tabs with the Store open: one Store cell, the front tab's (lit
@@ -2171,16 +2134,6 @@ mod toolbar_tag_tests {
     }
 }
 const ADD_3D_TAG: isize = 3001;
-/// One open project in the toolbar's tab strip.
-#[derive(Clone, Debug, PartialEq)]
-struct Tab {
-    window: isize,
-    title: String,
-    edited: bool,
-    selected: bool,
-    /// The project's file, when it has one (the window's represented URL).
-    file: Option<String>,
-}
 struct TabIvars {
     /// A project tab's close button, at the trailing end under the pointer.
     /// Home and the strip's own buttons have none.
@@ -3122,87 +3075,6 @@ fn select_window_tab(window: &NSWindow) {
     show_in_tab_group(window);
     gpui_macos::child_window::present(window, true);
 }
-/// Whether another tab's different title starts and ends as `title` does, so
-/// cutting both in the middle would show the same text.
-fn alike_ends(title: &str, tabs: &[Tab]) -> bool {
-    const ENDS: usize = 8;
-    let ends = |t: &str| {
-        let chars: Vec<char> = t.chars().collect();
-        let n = chars.len();
-        (
-            chars[..ENDS.min(n)].iter().collect::<String>(),
-            chars[n.saturating_sub(ENDS)..].iter().collect::<String>(),
-        )
-    };
-    let mine = ends(title);
-    tabs.iter()
-        .any(|t| t.title != title && ends(&t.title) == mine)
-}
-/// What a tab shows when its name would read like another tab's however it
-/// is cut (copies: "Accept — Recovered — Native", "Accept — Native"): the
-/// name from the word where the two part, after an ellipsis, so the part
-/// that tells them apart is what shows. `None`: the name as it is.
-/// What a tab's cell says, and whether it is cut at its end (else in the
-/// middle). Names that read alike show from where they part; a name another
-/// tab has exactly leads with what tells the two apart: its file's name, or
-/// the folder it is in when the file names are the same too.
-fn tab_label(tab: &Tab, tabs: &[Tab]) -> (String, bool) {
-    if let Some(distinct) = distinct_title(&tab.title, tabs) {
-        return (distinct, true);
-    }
-    let twins: Vec<&Tab> = tabs
-        .iter()
-        .filter(|t| t.window != tab.window && t.title == tab.title)
-        .collect();
-    if twins.is_empty() {
-        return (tab.title.clone(), false);
-    }
-    fn path(t: &Tab) -> Option<&std::path::Path> {
-        t.file.as_deref().map(std::path::Path::new)
-    }
-    let stem = |t: &Tab| {
-        path(t)
-            .and_then(|p| p.file_stem())
-            .map(|s| s.to_string_lossy().into_owned())
-    };
-    let folder = |t: &Tab| {
-        path(t)
-            .and_then(|p| p.parent())
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
-    };
-    let hint = match stem(tab) {
-        Some(own)
-            if twins
-                .iter()
-                .all(|t| stem(t).as_deref() != Some(own.as_str())) =>
-        {
-            Some(own)
-        }
-        _ => folder(tab).filter(|own| {
-            twins
-                .iter()
-                .all(|t| folder(t).as_deref() != Some(own.as_str()))
-        }),
-    };
-    match hint {
-        Some(hint) => (format!("{hint} · {}", tab.title), true),
-        // Projects of the library (no file) named alike: the later ones in
-        // the strip say which they are, as copies are numbered.
-        None => {
-            let place = tabs
-                .iter()
-                .filter(|t| t.title == tab.title)
-                .position(|t| t.window == tab.window)
-                .unwrap_or(0);
-            if place == 0 {
-                (tab.title.clone(), false)
-            } else {
-                (format!("{} ({})", tab.title, place + 1), false)
-            }
-        }
-    }
-}
 thread_local! {
     /// Windows whose tab carries the attention mark ([`Host::set_attention`]).
     static ATTENTION: RefCell<std::collections::HashSet<isize>> = RefCell::new(Default::default());
@@ -3217,14 +3089,6 @@ fn attention_marks(tabs: &[Tab]) -> Vec<isize> {
         .filter(|w| needs_attention(*w))
         .collect()
 }
-/// A tab's tooltip: its whole name, and where the project is: its file's
-/// full path, or the library.
-fn tab_tooltip(tab: &Tab) -> String {
-    match &tab.file {
-        Some(file) => format!("{}\n{file}", tab.title),
-        None => format!("{}\nLibrary", tab.title),
-    }
-}
 /// The first items of a tab's menu: where the project is, and Rename.
 fn tab_place_items(file: bool) -> Vec<(&'static str, objc2::runtime::Sel)> {
     if file {
@@ -3236,29 +3100,6 @@ fn tab_place_items(file: bool) -> Vec<(&'static str, objc2::runtime::Sel)> {
     } else {
         vec![("Show in Home", sel!(revealTab:)), ("Rename…", sel!(renameTab:))]
     }
-}
-fn distinct_title(title: &str, tabs: &[Tab]) -> Option<String> {
-    if !alike_ends(title, tabs) {
-        return None;
-    }
-    let chars: Vec<char> = title.chars().collect();
-    let shared = tabs
-        .iter()
-        .filter(|t| t.title != title && alike_ends(&t.title, tabs))
-        .map(|t| {
-            chars
-                .iter()
-                .zip(t.title.chars())
-                .take_while(|(a, b)| **a == *b)
-                .count()
-        })
-        .max()?;
-    // Back to the start of the word where they part.
-    let start = chars[..shared.min(chars.len())]
-        .iter()
-        .rposition(|c| c.is_whitespace())
-        .map_or(0, |i| i + 1);
-    (start > 0).then(|| format!("…{}", chars[start..].iter().collect::<String>()))
 }
 /// Takes `window` out of its tab group into a window of its own (Move Tab to
 /// New Window, a tab torn off the strip, Separate Windows chosen). The
@@ -3304,39 +3145,6 @@ fn move_tab(window: &NSWindow, by: isize) {
         route(tab.windowNumber(), "persistSession".into());
     }
 }
-/// The tab spec shared with panel stacks (`pm_design::tab`), in AppKit's units.
-/// Widest a project tab grows; its title truncates in the middle.
-const TAB_MAX: f64 = pm_design::tab::MAX as f64;
-/// How far above or below the strip a dragged tab tears off into a window.
-const TAB_TEAR: f64 = 36.;
-/// How far down from a window's top edge its tab strip takes a dropped tab:
-/// the toolbar's height.
-const STRIP_REACH: f64 = 52.;
-/// Narrowest a long title's tab gets: enough of a name to tell projects apart.
-const TAB_MIN: f64 = pm_design::tab::MIN as f64;
-/// Between the strip's cells.
-const TAB_GAP: f64 = pm_design::tab::GAP as f64;
-/// A cell's corner, concentric with the toolbar's glass.
-const TAB_RADIUS: f64 = 8.;
-/// A title stands this far inside each end of its tab.
-const TAB_PAD: f64 = pm_design::tab::PAD as f64;
-/// An edited project's dot before its title, and the space after the dot.
-const TAB_DOT: f64 = 6.;
-const TAB_DOT_GAP: f64 = 6.;
-/// The close button: its side, how far it stands from the tab's trailing
-/// end, and how much of the title fades out before it.
-const TAB_CLOSE: f64 = pm_design::tab::CLOSE as f64;
-const TAB_CLOSE_PAD: f64 = pm_design::tab::CLOSE_PAD as f64;
-const TAB_FADE: f64 = pm_design::tab::FADE as f64;
-/// Where the strip starts before the toolbar has laid it out (after the
-/// window buttons), the tools' width before they exist, and the clear space
-/// kept between the strip and the tools.
-const TAB_LEADING: f64 = 92.;
-const TAB_TOOLS: f64 =
-    TOOL_SEGMENT * STOCK_TOOLS as f64 + SEGMENT_MENU_INDICATOR * VARIANT_SEGMENTS.len() as f64;
-const TAB_CLEAR: f64 = 16.;
-/// How far the pointer travels on a tab before it is a drag, not a click.
-const TAB_DRAG_SLOP: f64 = 4.;
 struct ToolbarState {
     target: Retained<Target>,
     tokens: Tokens,
@@ -3494,9 +3302,6 @@ pub(crate) fn toolbar_symbol(s: &str, label: &str, t: &Tokens) -> Retained<NSIma
         objc2_app_kit::NSImageSymbolConfiguration::configurationWithPointSize_weight(points, weight);
     image.imageWithSymbolConfiguration(&config).unwrap_or(image)
 }
-
-
-
 
 fn export_progress_image(percent: Option<u8>) -> Retained<NSImage> {
     progress_image(percent, "Export progress")
@@ -4491,25 +4296,6 @@ fn bind_panel_state(
     }
     bound
 }
-
-/// Between a toolbar cluster's segment commands in its identifier.
-const GROUP_SEPARATOR: char = '\u{1e}';
-/// A toolbar control's identifier read back as its command and arguments.
-fn command_and_args(id: &str) -> (String, Vec<serde_json::Value>) {
-    let Some((name, json)) = id.split_once(COMMAND_ARGS) else {
-        return (id.to_owned(), vec![]);
-    };
-    let args = match serde_json::from_str::<serde_json::Value>(json) {
-        Ok(serde_json::Value::Array(items)) => items,
-        Ok(other) => vec![other],
-        Err(_) => vec![],
-    };
-    (name.to_owned(), args)
-}
-
-/// Separates a toolbar control's command from its arguments in the
-/// identifier `extToolbarAct:` reads (`command` + this + JSON).
-const COMMAND_ARGS: char = '\u{1f}';
 
 fn wire_component_command(view: &NSView, target: &Target, command: Option<&str>, fallback_id: &str) {
     wire_component_command_with(view, target, command, fallback_id, None);
@@ -7243,8 +7029,6 @@ fn reconcile_toolbar_order(toolbar: &NSToolbar, order: Vec<String>) {
     sync_gap(toolbar);
 }
 
-
-
 #[derive(Clone)]
 struct ToolbarAppearance {
     label: Retained<NSString>,
@@ -7274,18 +7058,6 @@ impl ToolbarAppearance {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
 fn extension_toolbar_image(icon: &str, label: &str, tokens: &Tokens) -> Option<Retained<NSImage>> {
     crate::icons::glyph(icon)
         .and_then(|glyph| glyph_image(glyph, f64::from(tokens.metrics.symbol_toolbar), label))
@@ -7296,9 +7068,6 @@ fn extension_toolbar_image(icon: &str, label: &str, tokens: &Tokens) -> Option<R
             )
         })
 }
-
-
-
 
 /// Tag used to identify extension-contributed menu bar items & custom top-level menus.
 const EXT_MENU_TAG: isize = 0x504D_4558;
@@ -8012,7 +7781,6 @@ fn cached_raster_covers(cached: SlotGeometry, cached_frame: NSRect, target: Slot
     let tt = tb + target.layer.size.height;
     cl <= tl + EPS && cb <= tb + EPS && cr >= tr - EPS && ct >= tt - EPS
 }
-
 
 pub struct Host {
     pub window: Retained<NSWindow>,
@@ -16761,7 +16529,6 @@ mod sidebar_rect_tests {
     }
 }
 
-
 #[cfg(test)]
 mod anchor_toolbar_tests {
     use super::toolbar_click_command;
@@ -16784,8 +16551,6 @@ fn popup_rect(r: NSRect) -> crate::layout::Rect {
         h: r.size.height as f32,
     }
 }
-
-
 
 #[cfg(test)]
 mod provider_state_tests {
@@ -17005,7 +16770,6 @@ mod restore_tab_tests {
         assert_eq!(super::tab_insert_index(&[Some(0), None], 1), None);
     }
 }
-
 
 #[cfg(test)]
 #[test]

@@ -1069,3 +1069,211 @@ pub enum FlowchartRow {
         current: bool,
     },
 }
+/// The strip's page cells (window, place, title, lit): this window's pages,
+/// then the other tabs' pages it does not have. A page is one cell for the
+/// group, the front tab's when it has it open: two tabs with the Store open
+/// show one Store cell, not two.
+pub(super) fn strip_pages(
+    own: isize,
+    own_pages: &[(String, String)],
+    shown: Option<usize>,
+    others: &[(isize, Vec<(String, String)>)],
+) -> Vec<(isize, usize, String, bool)> {
+    let mut seen: Vec<&str> = vec![];
+    let mut cells = vec![];
+    for (i, (id, title)) in own_pages.iter().enumerate() {
+        seen.push(id);
+        cells.push((own, i, title.clone(), shown == Some(i)));
+    }
+    for (number, pages) in others {
+        for (i, (id, title)) in pages.iter().enumerate() {
+            if !seen.contains(&id.as_str()) {
+                seen.push(id);
+                cells.push((*number, i, title.clone(), false));
+            }
+        }
+    }
+    cells
+}
+/// `TOOLS` indices (and stock segments) of the tools with variant menus.
+pub(super) const SHAPE_SEGMENT: isize = 2;
+/// The Select segment also holds the timeline's edit tools
+/// (`menu::TIMELINE_TOOLS`); its symbol follows the active one, as the Shape
+/// segment's follows its variant.
+pub(super) const SELECT_SEGMENT: isize = 0;
+/// Segments with a variants menu and its chevron.
+pub(super) const VARIANT_SEGMENTS: [isize; 2] = [SELECT_SEGMENT, SHAPE_SEGMENT];
+/// A toolbar tool segment's width, before its optional menu indicator.
+pub(super) const TOOL_SEGMENT: f64 = 34.;
+/// One open project in the toolbar's tab strip.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Tab {
+    pub(super) window: isize,
+    pub(super) title: String,
+    pub(super) edited: bool,
+    pub(super) selected: bool,
+    /// The project's file, when it has one (the window's represented URL).
+    pub(super) file: Option<String>,
+}
+/// Whether another tab's different title starts and ends as `title` does, so
+/// cutting both in the middle would show the same text.
+pub(super) fn alike_ends(title: &str, tabs: &[Tab]) -> bool {
+    const ENDS: usize = 8;
+    let ends = |t: &str| {
+        let chars: Vec<char> = t.chars().collect();
+        let n = chars.len();
+        (
+            chars[..ENDS.min(n)].iter().collect::<String>(),
+            chars[n.saturating_sub(ENDS)..].iter().collect::<String>(),
+        )
+    };
+    let mine = ends(title);
+    tabs.iter()
+        .any(|t| t.title != title && ends(&t.title) == mine)
+}
+/// What a tab shows when its name would read like another tab's however it
+/// is cut (copies: "Accept — Recovered — Native", "Accept — Native"): the
+/// name from the word where the two part, after an ellipsis, so the part
+/// that tells them apart is what shows. `None`: the name as it is.
+/// What a tab's cell says, and whether it is cut at its end (else in the
+/// middle). Names that read alike show from where they part; a name another
+/// tab has exactly leads with what tells the two apart: its file's name, or
+/// the folder it is in when the file names are the same too.
+pub(super) fn tab_label(tab: &Tab, tabs: &[Tab]) -> (String, bool) {
+    if let Some(distinct) = distinct_title(&tab.title, tabs) {
+        return (distinct, true);
+    }
+    let twins: Vec<&Tab> = tabs
+        .iter()
+        .filter(|t| t.window != tab.window && t.title == tab.title)
+        .collect();
+    if twins.is_empty() {
+        return (tab.title.clone(), false);
+    }
+    fn path(t: &Tab) -> Option<&std::path::Path> {
+        t.file.as_deref().map(std::path::Path::new)
+    }
+    let stem = |t: &Tab| {
+        path(t)
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+    };
+    let folder = |t: &Tab| {
+        path(t)
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+    };
+    let hint = match stem(tab) {
+        Some(own)
+            if twins
+                .iter()
+                .all(|t| stem(t).as_deref() != Some(own.as_str())) =>
+        {
+            Some(own)
+        }
+        _ => folder(tab).filter(|own| {
+            twins
+                .iter()
+                .all(|t| folder(t).as_deref() != Some(own.as_str()))
+        }),
+    };
+    match hint {
+        Some(hint) => (format!("{hint} · {}", tab.title), true),
+        // Projects of the library (no file) named alike: the later ones in
+        // the strip say which they are, as copies are numbered.
+        None => {
+            let place = tabs
+                .iter()
+                .filter(|t| t.title == tab.title)
+                .position(|t| t.window == tab.window)
+                .unwrap_or(0);
+            if place == 0 {
+                (tab.title.clone(), false)
+            } else {
+                (format!("{} ({})", tab.title, place + 1), false)
+            }
+        }
+    }
+}
+/// A tab's tooltip: its whole name, and where the project is: its file's
+/// full path, or the library.
+pub(super) fn tab_tooltip(tab: &Tab) -> String {
+    match &tab.file {
+        Some(file) => format!("{}\n{file}", tab.title),
+        None => format!("{}\nLibrary", tab.title),
+    }
+}
+pub(super) fn distinct_title(title: &str, tabs: &[Tab]) -> Option<String> {
+    if !alike_ends(title, tabs) {
+        return None;
+    }
+    let chars: Vec<char> = title.chars().collect();
+    let shared = tabs
+        .iter()
+        .filter(|t| t.title != title && alike_ends(&t.title, tabs))
+        .map(|t| {
+            chars
+                .iter()
+                .zip(t.title.chars())
+                .take_while(|(a, b)| **a == *b)
+                .count()
+        })
+        .max()?;
+    // Back to the start of the word where they part.
+    let start = chars[..shared.min(chars.len())]
+        .iter()
+        .rposition(|c| c.is_whitespace())
+        .map_or(0, |i| i + 1);
+    (start > 0).then(|| format!("…{}", chars[start..].iter().collect::<String>()))
+}
+/// The tab spec shared with panel stacks (`pm_design::tab`), in AppKit's units.
+/// Widest a project tab grows; its title truncates in the middle.
+pub(super) const TAB_MAX: f64 = pm_design::tab::MAX as f64;
+/// How far above or below the strip a dragged tab tears off into a window.
+pub(super) const TAB_TEAR: f64 = 36.;
+/// How far down from a window's top edge its tab strip takes a dropped tab:
+/// the toolbar's height.
+pub(super) const STRIP_REACH: f64 = 52.;
+/// Narrowest a long title's tab gets: enough of a name to tell projects apart.
+pub(super) const TAB_MIN: f64 = pm_design::tab::MIN as f64;
+/// Between the strip's cells.
+pub(super) const TAB_GAP: f64 = pm_design::tab::GAP as f64;
+/// A cell's corner, concentric with the toolbar's glass.
+pub(super) const TAB_RADIUS: f64 = 8.;
+/// A title stands this far inside each end of its tab.
+pub(super) const TAB_PAD: f64 = pm_design::tab::PAD as f64;
+/// An edited project's dot before its title, and the space after the dot.
+pub(super) const TAB_DOT: f64 = 6.;
+pub(super) const TAB_DOT_GAP: f64 = 6.;
+/// The close button: its side, how far it stands from the tab's trailing
+/// end, and how much of the title fades out before it.
+pub(super) const TAB_CLOSE: f64 = pm_design::tab::CLOSE as f64;
+pub(super) const TAB_CLOSE_PAD: f64 = pm_design::tab::CLOSE_PAD as f64;
+pub(super) const TAB_FADE: f64 = pm_design::tab::FADE as f64;
+/// Where the strip starts before the toolbar has laid it out (after the
+/// window buttons), the tools' width before they exist, and the clear space
+/// kept between the strip and the tools.
+pub(super) const TAB_LEADING: f64 = 92.;
+pub(super) const TAB_TOOLS: f64 =
+    TOOL_SEGMENT * STOCK_TOOLS as f64 + SEGMENT_MENU_INDICATOR * VARIANT_SEGMENTS.len() as f64;
+pub(super) const TAB_CLEAR: f64 = 16.;
+/// How far the pointer travels on a tab before it is a drag, not a click.
+pub(super) const TAB_DRAG_SLOP: f64 = 4.;
+/// Between a toolbar cluster's segment commands in its identifier.
+pub(super) const GROUP_SEPARATOR: char = '\u{1e}';
+/// A toolbar control's identifier read back as its command and arguments.
+pub(super) fn command_and_args(id: &str) -> (String, Vec<serde_json::Value>) {
+    let Some((name, json)) = id.split_once(COMMAND_ARGS) else {
+        return (id.to_owned(), vec![]);
+    };
+    let args = match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(serde_json::Value::Array(items)) => items,
+        Ok(other) => vec![other],
+        Err(_) => vec![],
+    };
+    (name.to_owned(), args)
+}
+/// Separates a toolbar control's command from its arguments in the
+/// identifier `extToolbarAct:` reads (`command` + this + JSON).
+pub(super) const COMMAND_ARGS: char = '\u{1f}';
