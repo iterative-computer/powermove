@@ -135,6 +135,8 @@ pub fn commands(table: &[Binding]) -> Vec<(String, String, String, String, Vec<V
 pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value {
     let table = keymap::effective(map);
     let entries = commands(&table);
+    #[cfg(not(target_os = "macos"))]
+    let table = keymap::platform_assignments(table);
     let mut chords_by_target: std::collections::HashMap<(&str, &[Value]), Vec<&str>> =
         std::collections::HashMap::with_capacity(table.len());
     for b in &table {
@@ -242,7 +244,11 @@ fn target(id: &str) -> (String, Vec<Value>) {
 pub fn assign(mut map: Keymap, id: &str, keys: Vec<String>) -> Result<Keymap, String> {
     let (command, args) = target(id);
     if menu::is_fixed(&command) {
-        return Err("This key belongs to macOS.".into());
+        return Err(if cfg!(target_os = "macos") {
+            "This key belongs to macOS."
+        } else {
+            "This shortcut is fixed."
+        }.into());
     }
     map.bindings
         .retain(|a| !(a.command == command && a.args == args));
@@ -300,16 +306,24 @@ pub enum Recorded {
 /// menu bar owns it (such a key never moves).
 pub fn holder(map: &Keymap, id: &str, chord: &str) -> Option<(String, String, bool)> {
     let table = keymap::effective(map);
+    #[cfg(not(target_os = "macos"))]
+    let table = keymap::platform_bindings(table);
     let own = target(id);
+    let matches = |key: &str| {
+        #[cfg(target_os = "macos")]
+        return key == chord;
+        #[cfg(not(target_os = "macos"))]
+        return keymap::platform_chord(key) == keymap::platform_chord(chord);
+    };
     let held = table
         .iter()
-        .find(|b| b.chord == chord && (b.command.as_str(), &b.args) != (own.0.as_str(), &own.1))
+        .find(|b| matches(&b.chord) && (b.command.as_str(), &b.args) != (own.0.as_str(), &own.1))
         .map(|b| (b.command.clone(), b.args.clone()))
         // A menu item the person has not changed answers its own key.
         .or_else(|| {
             menu::equivalents()
                 .iter()
-                .find(|e| e.command != own.0 && !changed(map, e.command) && e.chord == chord)
+                .find(|e| e.command != own.0 && !changed(map, e.command) && matches(&e.chord))
                 .map(|e| (e.command.to_owned(), vec![]))
         });
     // The menu bar's own items (Minimize, Hide, Quit) never give theirs up.
@@ -317,7 +331,8 @@ pub fn holder(map: &Keymap, id: &str, chord: &str) -> Option<(String, String, bo
         let role = menu::menus()
             .into_iter()
             .flat_map(|(_, items)| items)
-            .find(|i| i.role.is_some() && i.chord == chord)?;
+            .find(|i| i.role.is_some() && matches(&i.chord)
+                && (cfg!(target_os = "macos") || matches!(i.command.as_str(), menu::QUIT_ACTION | "performMiniaturize:")))?;
         return Some((role.command, role.label, true));
     };
     let other = row_id(&held.0, &held.1);
@@ -335,6 +350,12 @@ pub fn holder(map: &Keymap, id: &str, chord: &str) -> Option<(String, String, bo
         .unwrap_or_else(|| held.0.clone());
     Some((other, label, menu::is_fixed(&held.0)))
 }
+#[cfg(not(target_os = "macos"))]
+fn reserved(chord: &str) -> bool {
+    matches!(keymap::platform_chord(chord).as_str(), "ctrl+tab" | "ctrl+shift+tab" | "f10" | "f11")
+}
+
+#[cfg(target_os = "macos")]
 /// Keys macOS answers before any app sees them (switching apps, Spotlight,
 /// Force Quit, Lock Screen, screenshots, cycling windows): never recorded.
 fn reserved(chord: &str) -> bool {
@@ -378,7 +399,8 @@ pub fn recorded(map: Keymap, id: &str, chord: &str, asked: Option<&str>) -> Reco
     };
     if reserved(&chord) {
         return Recorded::Error(format!(
-            "macOS uses {} itself. Type another.",
+            "{} uses {} itself. Type another.",
+            if cfg!(target_os = "macos") { "macOS" } else { "Powermove" },
             menu::glyphs(&chord)
         ));
     }
@@ -398,7 +420,10 @@ pub fn recorded(map: Keymap, id: &str, chord: &str, asked: Option<&str>) -> Reco
     let twin = chord
         .strip_prefix("cmd+")
         .map(|rest| format!("ctrl+{rest}"));
-    let rest: Vec<String> = keymap::effective(&map)
+    let table = keymap::effective(&map);
+    #[cfg(not(target_os = "macos"))]
+    let table = keymap::platform_assignments(table);
+    let rest: Vec<String> = table
         .into_iter()
         .filter(|b| b.command == command && b.args == args && b.chord != chord)
         .filter(|b| twin.as_deref() != Some(b.chord.as_str()))
@@ -610,8 +635,14 @@ mod tests {
         let split_tool = row(&page, "timeline.tool:split");
         assert_eq!(split_tool["label"], "Split Tool");
         assert_eq!(split_tool["keys"], json!(["C"]));
-        assert_eq!(row(&page, "rippleTrimIn")["keys"], json!(["⌥⇧["]));
-        assert_eq!(row(&page, "fitView")["keys"], json!(["⇧\\"]));
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(row(&page, "save")["keys"], json!(["Ctrl+S"]));
+            assert_eq!(row(&page, "saveAs")["keys"], json!(["Ctrl+Shift+S"]));
+            assert_eq!(row(&page, "timeline.adjacentKeyframe:prev")["keys"], json!(["Ctrl+Page Up", "Shift+J"]));
+        }
+        assert_eq!(row(&page, "rippleTrimIn")["keys"], json!([menu::glyphs("alt+shift+[")]));
+        assert_eq!(row(&page, "fitView")["keys"], json!([menu::glyphs("shift+\\")]));
         // The viewer's keys are listed too, under View.
         for (id, glyph) in [
             ("viewer.grid", "⌘'"),
@@ -620,7 +651,7 @@ mod tests {
             ("viewer.showRed", "⌥1"),
             ("viewer.showAlphaOverlay", "⌥5"),
         ] {
-            assert_eq!(row(&page, id)["keys"], json!([glyph]), "{id}");
+            assert_eq!(row(&page, id)["keys"], json!([if cfg!(target_os = "macos") { glyph.into() } else { menu::glyphs(glyph) }]), "{id}");
             assert_eq!(row(&page, id)["menu"], "View", "{id}");
         }
         // One shortcut per key: the Control twin of Command-S is not listed.
@@ -636,17 +667,36 @@ mod tests {
             .iter()
             .filter_map(|c| c["chord"].as_str())
             .collect();
-        assert!(shared.contains(&"alt+shift+s") && shared.contains(&"cmd+alt+h"));
-        let hold = page["conflicts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["chord"] == "cmd+alt+h")
-            .unwrap();
-        assert_eq!(
-            hold["labels"],
-            json!(["Toggle Hold Keyframe", "Hide Others"])
-        );
+        assert!(shared.contains(&"alt+shift+s"));
+        #[cfg(not(target_os = "macos"))]
+        assert!(!shared.contains(&"cmd+alt+h"));
+        #[cfg(target_os = "macos")]
+        {
+            let hold = page["conflicts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["chord"] == "cmd+alt+h")
+                .unwrap();
+            assert_eq!(
+                hold["labels"],
+                json!(["Toggle Hold Keyframe", "Hide Others"])
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn reassigning_a_moved_shortcut_preserves_its_other_keys() {
+        let map = Keymap::default();
+        let chord = "cmd+pageup";
+        assert!(matches!(recorded(map.clone(), "save", chord, None), Recorded::Ask { .. }));
+        let Recorded::Store(next) = recorded(map, "save", chord, Some(chord)) else {
+            panic!("the second press should move Ctrl+Page Up");
+        };
+        let page = fact(&next, None, None);
+        assert_eq!(row(&page, "timeline.adjacentKeyframe:prev")["keys"], json!(["Shift+J"]));
+        assert_eq!(row(&page, "save")["keys"], json!(["Ctrl+Page Up"]));
     }
 
     #[test]
@@ -774,7 +824,12 @@ mod tests {
         assert!(assign(map.clone(), "quit", vec!["cmd+k".into()]).is_err());
         // Keys macOS takes first are refused; the menu bar's own (Minimize)
         // ask and never move.
-        for taken in ["cmd+tab", "cmd+space", "cmd+shift+3"] {
+        let reserved = if cfg!(target_os = "macos") {
+            ["cmd+tab", "cmd+space", "cmd+shift+3"]
+        } else {
+            ["cmd+tab", "f10", "f11"]
+        };
+        for taken in reserved {
             let chord = keymap::normalize(&taken.replace('+', "-")).unwrap_or(taken.into());
             assert!(
                 matches!(

@@ -38,6 +38,7 @@ struct Open {
     id: Rc<Cell<u64>>,
     sender: async_channel::Sender<Command>,
     active: Rc<Cell<bool>>,
+    app: AsyncApp,
 }
 thread_local! {
     static OPEN: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
@@ -127,6 +128,7 @@ pub struct Host {
     bounds: Cell<Bounds<Pixels>>,
     fullscreen: Cell<bool>,
     scale: Cell<f32>,
+    pointer: Cell<Point<Pixels>>,
 }
 
 impl Host {
@@ -186,11 +188,11 @@ impl Host {
             bounds: Cell::default(),
             fullscreen: Cell::default(),
             scale: Cell::new(1.),
+            pointer: Cell::default(),
         }));
         host.borrow().follow(window);
-        OPEN.with_borrow_mut(|open| {
-            open.push(Open { window: handle, host: Rc::downgrade(&host), id, sender, active })
-        });
+        let one = Open { window: handle, host: Rc::downgrade(&host), id, sender, active, app: cx.to_async() };
+        OPEN.with_borrow_mut(|open| open.push(one));
         (host, receiver)
     }
     /// Takes in where the window stands, for whoever asks without having it.
@@ -200,6 +202,7 @@ impl Host {
         self.fullscreen.set(window.is_fullscreen());
         self.scale.set(window.scale_factor());
         self.active.set(window.is_window_active());
+        self.pointer.set(window.mouse_position());
     }
     /// What the window shows: the editor's `content`, with the window's own
     /// bar, edges and menus around it.
@@ -230,17 +233,21 @@ impl Host {
     /// Does `act` to the window once nobody has it: most callers hold the
     /// window, the editor or this host.
     fn later(&self, act: impl FnOnce(&mut Window, &mut App) + 'static) {
-        let handle = self.window.handle();
-        self.app
-            .spawn(async move |cx| {
-                let _ = handle.update(cx, |_, window, cx| act(window, cx));
-            })
-            .detach();
+        later(&self.app, self.window.handle(), act);
     }
     /// The window's size in points, bar and all.
     pub fn size(&self) -> [f32; 2] {
         let size = self.bounds.get().size;
         [size.width.into(), size.height.into()]
+    }
+    /// Where the pointer was at the last frame, in the window's points.
+    pub fn pointer(&self) -> (f32, f32) {
+        let at = self.pointer.get();
+        (at.x.into(), at.y.into())
+    }
+    /// How many pixels a point has on the window's screen.
+    pub fn scale(&self) -> f32 {
+        self.scale.get()
     }
     /// The picture and its box, under the panels, and what plays over them.
     /// Both stand in `content`'s coordinates.
@@ -482,6 +489,8 @@ impl Host {
     pub fn edit_workspace_definition(&self, _json: &str) {}
     #[doc(hidden)]
     pub fn dismiss_transients(&self) {}
+    /// The palette's rows as a menu of a field's choices.
+    pub fn popup(&mut self, _field: bool) {}
     /// The menu under a control of ours (the font picker): `choices` under
     /// `anchor`, `page` rows at a time with their search field.
     #[allow(clippy::too_many_arguments)]
@@ -668,12 +677,16 @@ pub fn quit_blocker_window() -> Option<(OsWindow, OsWindow)> {
     None
 }
 /// Does `act` to `window` once nobody has it.
+fn later(app: &AsyncApp, window: AnyWindowHandle, act: impl FnOnce(&mut Window, &mut App) + 'static) {
+    app.spawn(async move |cx| {
+        let _ = window.update(cx, |_, window, cx| act(window, cx));
+    })
+    .detach();
+}
+/// As [`later`], for an editor window whose host may be in use.
 fn in_window(window: &OsWindowRef, act: impl FnOnce(&mut Window, &mut App) + 'static) {
-    let hosts = open(|one| (one.window == window.handle()).then(|| one.host.upgrade()).flatten());
-    if let Some(host) = hosts.first()
-        && let Ok(host) = host.try_borrow()
-    {
-        host.later(act);
+    if let Some(app) = open(|one| (one.window == window.handle()).then(|| one.app.clone())).first() {
+        later(app, window.handle(), act);
     }
 }
 /// Brings `window` forward to be answered.

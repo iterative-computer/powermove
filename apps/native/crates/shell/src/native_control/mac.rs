@@ -10,7 +10,7 @@
 //! frame and never draws outside its panel.
 use super::{
     BuildSnapshot, ControlSpec, HEADER_SEARCH_HEIGHT, Kind, Range, RowSource, SliderDrag,
-    SliderStep, readable, reveal_paint, row_value,
+    SliderStep, opens_variant_menu, readable, reveal_paint, row_value,
 };
 use crate::appkit::{
     clear_flat_layer, flat_layer, font_weight, gpui_view, native_color, retrack_pointer,
@@ -36,11 +36,6 @@ struct SliderState {
     /// What the action being sent stands for, while a live pull sends it.
     step: Cell<Option<SliderStep>>,
 }
-
-
-
-
-
 
 define_class!(
     #[unsafe(super(NSSlider))]
@@ -1239,68 +1234,6 @@ impl SegmentedControl {
     }
 }
 
-/// Leave room for the indicator beside a full-size toolbar glyph. The
-/// segment has this same width reserved for its indicator hit target.
-pub(crate) const SEGMENT_MENU_INDICATOR: f64 = 12.;
-
-fn opens_variant_menu(
-    x: f64,
-    width: f64,
-    selected: bool,
-    indicator: bool,
-    secondary: bool,
-) -> bool {
-    // The toolbar's chevron sits inside the trailing padding. The
-    // padding outside the chevron is still part of the tool button.
-    const INDICATOR_INSET: f64 = 14.;
-    let center = width - INDICATOR_INSET;
-    let on_indicator = indicator && (x - center).abs() <= SEGMENT_MENU_INDICATOR / 2.;
-    (0. ..width).contains(&x) && (secondary || selected || on_indicator)
-}
-
-#[cfg(test)]
-mod variant_click_tests {
-    use super::opens_variant_menu;
-
-    const WIDTH: f64 = 51.;
-    const POINTS: [f64; 5] = [0.5, 16., 27., 37., 50.5];
-
-    #[test]
-    fn inactive_primary_only_opens_the_chevron() {
-        assert_eq!(
-            POINTS.map(|x| opens_variant_menu(x, WIDTH, false, true, false)),
-            [false, false, false, true, false],
-        );
-    }
-
-    #[test]
-    fn active_primary_opens_the_menu_across_the_whole_segment() {
-        assert!(
-            POINTS
-                .into_iter()
-                .all(|x| opens_variant_menu(x, WIDTH, true, true, false))
-        );
-    }
-
-    #[test]
-    fn secondary_opens_the_menu_across_the_whole_segment_in_both_states() {
-        for selected in [false, true] {
-            assert!(
-                POINTS
-                    .into_iter()
-                    .all(|x| opens_variant_menu(x, WIDTH, selected, true, true))
-            );
-        }
-    }
-
-    #[test]
-    fn the_menu_hit_area_stops_at_the_adjacent_segment() {
-        assert!(!opens_variant_menu(37., WIDTH, false, false, false));
-        assert!(!opens_variant_menu(WIDTH, WIDTH, true, true, true));
-        assert!(!opens_variant_menu(-1., WIDTH, true, true, true));
-    }
-}
-
 enum ControlSink {
     Channel(async_channel::Sender<Value>),
     Callback(Box<dyn Fn(Value)>),
@@ -2011,7 +1944,6 @@ impl NativeControl {
         self.height
     }
 }
-
 
 /// What a button's or a switch's size follows: one made with the same
 /// look is the same size, so it is measured once (`measured`).

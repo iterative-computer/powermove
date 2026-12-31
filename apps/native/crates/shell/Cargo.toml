@@ -22,7 +22,6 @@ unicode-segmentation = "1"
 resvg = { version = "=0.48.1", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_linux = { package = "gpui_ce_linux", path = "../../vendor/gpui-ce/crates/gpui_linux", features = ["frame-capture"] }
-gpui_wgpu = { package = "gpui_ce_wgpu", path = "../../vendor/gpui-ce/crates/gpui_wgpu" }
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos", features = ["frame-capture"] }
 metal = "0.33"

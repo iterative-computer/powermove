@@ -1,9 +1,8 @@
-//! Linux's application host: a Wayland or X11 session, and windows drawn with
-//! the engine's own device.
+//! Linux's application host: a Wayland or X11 session. GPUI makes the device
+//! its windows are drawn with; the engine has its own.
 use super::{Finish, Gate, OpenUrls, restore_session};
 use crate::{integration, native};
 use gpui::*;
-use gpui_wgpu::{DeviceMaker, WgpuDeviceRequirements};
 use pm_design::{Scheme, Tokens};
 use std::{
     cell::{Cell, RefCell},
@@ -21,24 +20,21 @@ thread_local! {
 pub fn platform() -> Option<Rc<dyn Platform>> {
     PLATFORM.with_borrow(Clone::clone)
 }
-/// Launch with the maker of the engine's device and the app's panels and
-/// commands.
-pub fn run_integrated(device: DeviceMaker, factory: integration::Factory) -> anyhow::Result<()> {
-    launch(device, factory, None, None)
+/// Launch with the app's panels and commands.
+pub fn run_integrated(factory: integration::Factory) -> anyhow::Result<()> {
+    launch(factory, None, None)
 }
 /// As `run_integrated`, with no editor window until `gate` calls its `Finish`.
 /// Files dropped here are files already: none is written to a folder for them.
 pub fn run_gated(
-    device: DeviceMaker,
     factory: integration::Factory,
     gate: Gate,
     open_urls: OpenUrls,
     _drop_directory: PathBuf,
 ) -> anyhow::Result<()> {
-    launch(device, factory, Some(gate), Some(open_urls))
+    launch(factory, Some(gate), Some(open_urls))
 }
 fn launch(
-    device: DeviceMaker,
     factory: integration::Factory,
     gate: Option<Gate>,
     open_urls: Option<OpenUrls>,
@@ -51,10 +47,6 @@ fn launch(
         let _ = urls_tx.try_send(urls);
     });
     app.run(move |cx| {
-        cx.set_gpu_requirements(Box::new(WgpuDeviceRequirements {
-            device: Some(device),
-            ..Default::default()
-        }));
         if let Some(open_urls) = open_urls {
             cx.spawn(async move |cx| {
                 while let Ok(urls) = urls_rx.recv().await {
