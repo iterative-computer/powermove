@@ -27,7 +27,7 @@
 
 <header class="heading">
   <h1>Reports</h1>
-  <p>The latest 100, newest first. Nothing suspended is deleted.</p>
+  <p>The latest 100 by people with an account and the latest 100 by visitors of review links, five of each link at most. Nothing suspended is deleted.</p>
 </header>
 
 {#each data.items as r (r.id)}
