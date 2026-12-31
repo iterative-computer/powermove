@@ -558,7 +558,7 @@ mod mac {
                 with.set_text_fonts(Some(fonts()));
                 without.set_text_fonts(Some(Box::new(SentFonts::open(&bytes).unwrap())));
                 for (at, request) in &frames {
-                    let mut draw = |renderer: &mut Renderer| {
+                    let draw = |renderer: &mut Renderer| {
                         renderer
                             .render(&p.document, &p.composition, *at, request, &p.resolver)
                             .map_err(|e| e.to_string())
