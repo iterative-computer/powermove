@@ -20,6 +20,9 @@ pub use crate::surfaces::sheet_layout;
 #[cfg(target_os = "macos")]
 #[path = "library_appkit.rs"]
 pub mod appkit;
+#[cfg(not(target_os = "macos"))]
+#[path = "library_drawn.rs"]
+pub mod appkit;
 #[path = "library_controller.rs"]
 pub mod controller;
 #[path = "library_form.rs"]

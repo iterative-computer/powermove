@@ -6634,7 +6634,6 @@ impl Controller {
                     &self.host.borrow().window,
                     &draft,
                     &pm_shell::tokens(),
-                    objc2::MainThreadMarker::new().expect("menu commands run on the main thread"),
                 );
                 cx.spawn(async move |this, cx| {
                     let answer = sheet.result.recv().await;
