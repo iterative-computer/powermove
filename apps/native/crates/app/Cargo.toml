@@ -55,15 +55,6 @@ pm-render = { path = "../../../../engine/crates/pm-render" }
 pm-eval = { path = "../../../../engine/crates/pm-eval" }
 pm-text = { path = "../../../../engine/crates/pm-text", default-features = false, features = ["system"] }
 gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default-features = false, features = ["frame-capture", "headless-support"] }
-metal = "0.33"
-foreign-types = "0.5"
-objc2 = "0.6"
-objc2-app-kit = "0.3"
-objc2-foundation = "0.3"
-objc2-core-foundation = "0.3"
-objc2-quartz-core = "0.3"
-objc2-core-graphics = "0.3"
-block2 = "0.6"
 async-channel = "2"
 libc = "0.2"
 serde_json = "1"
@@ -80,15 +71,14 @@ pm-agents = { path = "../agents" }
 pm-media = { path = "../../../../engine/crates/pm-media" }
 pm-audio = { path = "../../../../engine/crates/pm-audio" }
 png = "0.18"
-pm-compat-runner = { path = "../compat-runner", features = ["macos-sandbox"] }
+pm-compat-runner = { path = "../compat-runner" }
 pm-compat-host = { path = "../compat-host" }
 pm-recorder = { path = "../recorder" }
 pm-surface = { path = "../surface" }
-pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
+pm-runtime-v8 = { path = "../runtime-v8" }
 raw-window-handle = "0.6"
 pm-promedia = { path = "../promedia" }
 pm-proxy = { path = "../../../../engine/crates/pm-proxy" }
-gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos", features = ["frame-capture"] }
 
 pm-panel-media = { path = "../panel-media" }
 pm-panel-studio3d = { path = "../panel-studio3d" }
@@ -99,7 +89,6 @@ pm-services = { path = "../services" }
 pm-captions = { path = "../../../../engine/crates/pm-captions" }
 pm-transcribe = { path = "../transcribe" }
 pm-panel-agentpanel = { path = "../panel-agentpanel" }
-objc2-user-notifications = "0.3"
 pm-panel-viewerchrome = { path = "../panel-viewerchrome" }
 pm-panel-timeline = { path = "../panel-timeline" }
 
@@ -163,6 +152,19 @@ features = ["test-support"]
 path = "../kernel"
 features = ["fault-injection", "field-audit"]
 [target.'cfg(target_os = "macos")'.dependencies]
+pm-compat-runner = { path = "../compat-runner", features = ["macos-sandbox"] }
+pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
+metal = "0.33"
+foreign-types = "0.5"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+objc2-core-foundation = "0.3"
+objc2-quartz-core = "0.3"
+objc2-core-graphics = "0.3"
+objc2-user-notifications = "0.3"
+block2 = "0.6"
+gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos", features = ["frame-capture"] }
 gpui_apple = { package = "gpui_ce_apple", path = "../../vendor/gpui-ce/crates/gpui_apple", features = ["headless-support"] }
 gpui_parley = { package = "gpui_ce_parley", path = "../../vendor/gpui-ce/crates/gpui_ce_parley" }
 

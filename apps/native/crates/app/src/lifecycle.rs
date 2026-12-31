@@ -172,8 +172,8 @@ struct QuitCoordinator {
     /// A second Quit's prompt is showing: the window and its sheet, ended
     /// before the app terminates (AppKit refuses to while a sheet is up).
     asking_now: Option<(
-        objc2::rc::Retained<objc2_app_kit::NSWindow>,
-        objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        pm_shell::OsWindow,
+        pm_shell::OsWindow,
     )>,
     host: std::sync::Arc<crate::mcp::Host>,
 }
@@ -321,7 +321,7 @@ fn quit_entry(terminating: bool, quitting: bool, asking_now: bool, blocked: bool
 /// editor, a popover, Settings, the Store, a pop-out viewer), the editor it
 /// belongs to when there is one, and what to call it.
 struct Blocker {
-    window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+    window: pm_shell::OsWindow,
     owner: Option<Entity<Controller>>,
     what: &'static str,
 }
@@ -368,7 +368,7 @@ fn hold_quit(blocker: Blocker, quitting: bool, cx: &mut App) {
 }
 /// `pm_shell::bring_forward`, except a development lane launched in the
 /// background, which takes no focus.
-fn bring_forward(window: &objc2_app_kit::NSWindow) {
+fn bring_forward(window: &pm_shell::OsWindowRef) {
     if !gpui_macos::child_window::would_hold() {
         pm_shell::bring_forward(window);
     }

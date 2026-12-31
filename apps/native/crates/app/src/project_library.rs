@@ -194,7 +194,7 @@ pub struct ProjectLibrary {
     /// cards are placed at once; otherwise (a sort, a search) they slide.
     grid: (usize, u32),
     /// The editor window Home is drawn in: its sheets and alerts attach here.
-    editor: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+    editor: Option<pm_shell::OsWindow>,
     /// v1's `projectsView`.
     pub layout: Layout,
     /// The grid/list switch: the system's segmented control.
@@ -262,7 +262,7 @@ impl ProjectLibrary {
         rx: async_channel::Receiver<()>,
         tokens: Tokens,
         sink: Sink,
-        editor: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+        editor: Option<pm_shell::OsWindow>,
         kernel: KernelHandle,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -430,7 +430,7 @@ impl ProjectLibrary {
     }
     /// Sheets and alerts attach to the editor window Home is drawn in,
     /// whether or not the app is active.
-    fn parent(&self) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    fn parent(&self) -> Option<pm_shell::OsWindow> {
         if let Some(window) = self.editor.clone() {
             return Some(window);
         }

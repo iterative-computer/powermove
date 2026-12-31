@@ -7,8 +7,6 @@ use crate::{
     sheets::from_surface,
 };
 use gpui::App;
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
 use pm_cloud_client::{
     Cloud, Error,
     person::{Action, Keys, NoKey, NoYes, Person, Proof},
@@ -20,7 +18,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 /// Where a yes is asked for.
 #[derive(Clone)]
 pub struct At {
-    pub window: Retained<NSWindow>,
+    pub window: pm_shell::OsWindow,
     pub tokens: Tokens,
 }
 type Call<T> = Arc<dyn Fn(&Cloud, Proof) -> Result<T, Error> + Send + Sync>;

@@ -6,8 +6,6 @@
 //! block; the registry calls are `cloud`'s (`send_code`, `verify_code`,
 //! Google's return link, the handle).
 use gpui::{AnyWindowHandle, App, AppContext as _, Bounds, Entity, WindowBounds, WindowKind};
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
 use pm_shell::welcome::{Button, Frame, SignIn as SignInFrame, SignInStage};
 use pm_shell::welcome_view::{OnAction, WelcomeView, sheet_size};
 use std::{
@@ -369,7 +367,7 @@ fn sheet_frame(flow: &SignInFlow) -> Frame {
 }
 
 /// The sign-in sheet on `parent`: the email first. One sheet at a time.
-pub fn open(parent: Retained<NSWindow>, cx: &mut App) {
+pub fn open(parent: pm_shell::OsWindow, cx: &mut App) {
     if OPEN.with(|open| open.borrow().is_some()) {
         return;
     }
@@ -377,7 +375,7 @@ pub fn open(parent: Retained<NSWindow>, cx: &mut App) {
     let Some(owner) = cx.windows().into_iter().find(|handle| {
         handle
             .update(cx, |_, window, _| {
-                pm_shell::appkit::ns_window(window).is_some_and(|w| std::ptr::eq(&*w, &*parent))
+                pm_shell::os_window(window).is_some_and(|w| std::ptr::eq(&*w, &*parent))
             })
             .unwrap_or(false)
     }) else {

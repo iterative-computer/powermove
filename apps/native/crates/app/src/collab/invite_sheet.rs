@@ -13,7 +13,6 @@ use crate::{
 };
 use gpui::App;
 use objc2::MainThreadMarker;
-use objc2_app_kit::NSWindow;
 use pm_cloud_client::{
     person::Action,
     wire::people::{About, Accepted, ReceivedInvite, WorkspaceRole},
@@ -83,7 +82,7 @@ fn sheet(words: &Words, tokens: &Tokens) -> Sheet {
 /// Shows the open invite `id`. `joined` gets where its projects are listed.
 pub fn open(
     id: &str,
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     tokens: &Tokens,
     cx: &mut App,
     joined: impl FnOnce(Place, &mut App) + 'static,
@@ -145,7 +144,7 @@ fn place(accepted: &Accepted) -> Place {
     }
 }
 /// Something the person asked for wasn't done, and why.
-pub fn refused(message: &str, why: &str, window: &NSWindow) {
+pub fn refused(message: &str, why: &str, window: &pm_shell::OsWindowRef) {
     let ok = vec![Button::new("OK", ()).default()];
     drop(Alert::new(message, why, ok).notice().sheet(window));
 }

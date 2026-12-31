@@ -116,7 +116,7 @@ impl crate::session::Controller {
     /// Bring In Recent Work…, from Home's line or Settings › Storage.
     pub(crate) fn bring_in_recent_work(
         &mut self,
-        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        window: pm_shell::OsWindow,
         cx: &mut gpui::Context<Self>,
     ) {
         let Some(original) = self.electron.clone() else {

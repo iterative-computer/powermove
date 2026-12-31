@@ -497,7 +497,7 @@ impl Controller {
     pub(crate) fn archive_extension_in(
         &mut self,
         id: String,
-        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        window: pm_shell::OsWindow,
         confirm: bool,
         on_confirm: Option<Box<dyn FnOnce(&mut App)>>,
         cx: &mut Context<Self>,
@@ -575,11 +575,11 @@ impl Controller {
     fn account_window(
         &self,
         cx: &mut Context<Self>,
-    ) -> objc2::rc::Retained<objc2_app_kit::NSWindow> {
+    ) -> pm_shell::OsWindow {
         self.builtins
             .windows
             .get("settings")
-            .and_then(|h| h.update(cx, |_, w, _| pm_shell::appkit::ns_window(w)).ok())
+            .and_then(|h| h.update(cx, |_, w, _| pm_shell::os_window(w)).ok())
             .flatten()
             .unwrap_or_else(|| self.host.borrow().window.clone())
     }

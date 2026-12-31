@@ -320,7 +320,7 @@ pub fn effect_options(state: &pm_kernel::state::StateSnapshot) -> Vec<Value> {
     result
 }
 
-pub fn announce(window: &objc2_app_kit::NSWindow, message: &str) {
+pub fn announce(window: &pm_shell::OsWindowRef, message: &str) {
     use objc2_app_kit::{
         NSAccessibilityAnnouncementKey, NSAccessibilityAnnouncementRequestedNotification,
         NSAccessibilityPostNotificationWithUserInfo, NSAccessibilityPriorityKey,

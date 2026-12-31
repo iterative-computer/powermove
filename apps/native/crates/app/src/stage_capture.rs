@@ -491,7 +491,7 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
         let _ = window.update(cx, |_, w, _| {
             // As with VoiceOver on, so an id given twice shows up here.
             w.set_a11y_forced(true);
-            if let Some(ns) = pm_shell::appkit::ns_window(w) {
+            if let Some(ns) = pm_shell::os_window(w) {
                 use objc2_app_kit::NSWindowButton;
                 let enabled = |b| ns.standardWindowButton(b).is_some_and(|b| b.isEnabled());
                 println!(
@@ -520,7 +520,7 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
                     .await;
                 let _ = cx.update(|cx| {
                     let _ = window.update(cx, |_, w, _| {
-                        match pm_shell::appkit::ns_window(w)
+                        match pm_shell::os_window(w)
                             .and_then(|ns| {
                                 pm_shell::window_capture::capture(
                                     ns.windowNumber() as u32,

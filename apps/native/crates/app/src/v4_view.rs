@@ -2168,7 +2168,7 @@ impl SurfaceView {
         if messages.is_empty() || !self.appkit {
             return;
         }
-        if let Some(ns_window) = pm_shell::appkit::ns_window(window) {
+        if let Some(ns_window) = pm_shell::os_window(window) {
             for message in messages {
                 crate::v4_native::announce(&ns_window, &message);
             }

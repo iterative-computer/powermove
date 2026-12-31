@@ -7,8 +7,6 @@
 use crate::cloud::Items as _;
 use crate::sheets::{OpenSheet, from_surface};
 use gpui::{App, AsyncApp, Global};
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
 use pm_agents::edge::{Chunk, Net, NetRequest, Secrets};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -173,7 +171,7 @@ impl Global for KeySheet {}
 /// (the agents' keys) or to transcription (ElevenLabs).
 pub fn open(
     kind: Kind,
-    window: Retained<NSWindow>,
+    window: pm_shell::OsWindow,
     accounts: Option<Arc<pm_agents::account::Accounts>>,
     cx: &mut App,
 ) {
@@ -284,7 +282,7 @@ impl Global for CodeSheet {}
 /// closes once signed in, however that happened (the browser may come back
 /// on its own meanwhile).
 pub fn open_code(
-    window: Retained<NSWindow>,
+    window: pm_shell::OsWindow,
     accounts: Arc<pm_agents::account::Accounts>,
     cx: &mut App,
 ) {
