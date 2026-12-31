@@ -1,6 +1,7 @@
 @font-face { font-family: Geist; src: url('/geist.woff2') format('woff2'); font-weight: 400 600; font-display: swap; }
 :root {
   color-scheme: light dark;
+  caret-color: var(--ink);
   --page: light-dark(#faf8f5, #0c0a09);
   --ink: light-dark(#1c1917, #f5f5f4);
   --second: light-dark(#57534e, #b4b3b2);
@@ -50,13 +51,13 @@ input:focus-visible, textarea:focus-visible { outline: 0; }
 
 /** The buttons: round ones, and capsules with a word. */
 .round { display: grid; place-items: center; flex: none; width: 32px; height: 32px; border-radius: 50%; color: var(--second); transition: background .14s, color .14s, scale .14s; }
-.round:hover { background: var(--wash); color: var(--ink); }
+@media (hover: hover) { .round:hover { background: var(--wash); color: var(--ink); } }
 .round:active { background: var(--press); scale: .94; }
 .pill { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 44px; padding: 0 18px; border-radius: 22px; font-weight: 500; white-space: nowrap; background: var(--wash); transition: background .14s, color .14s, scale .14s, opacity .14s; }
-.pill:hover { background: var(--press); }
+@media (hover: hover) { .pill:hover { background: var(--press); } }
 .pill:active { scale: .975; }
 .pill.main { background: var(--ink); color: var(--page); }
-.pill.main:hover { background: color-mix(in srgb, var(--ink) 88%, var(--page)); }
+@media (hover: hover) { .pill.main:hover { background: color-mix(in srgb, var(--ink) 88%, var(--page)); } }
 .quiet { color: var(--muted); font-size: 13px; line-height: 18px; font-weight: 500; transition: color .14s; }
-.quiet:hover { color: var(--ink); }
+@media (hover: hover) { .quiet:hover { color: var(--ink); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; } .turns { animation-duration: 1.6s !important; } }

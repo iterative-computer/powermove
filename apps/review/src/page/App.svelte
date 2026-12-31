@@ -228,7 +228,7 @@
     {#if narrow && video && link.page.comments}<div class="hand" class:busy={composing} bind:clientHeight={hand}>{@render write()}</div>{/if}
   </main>
 {/if}
-{#if link.state === 'password' || (link.state === 'open' && !link.me)}<Gate asks={link.state === 'password' ? 'password' : 'name'} onenter={enter} />{/if}
+{#if link.state === 'password' || (link.state === 'open' && !link.me)}<Gate asks={link.state === 'password' ? 'password' : 'name'} {top} {high} onenter={enter} />{/if}
 
 <style>
   .room { --side: 348px; --gap: 12px; position: fixed; inset: 0; display: grid; grid-template-columns: minmax(0, 1fr) var(--side); column-gap: var(--gap); padding: var(--gap); transition: grid-template-columns .36s var(--ease), column-gap .36s var(--ease); }
@@ -270,6 +270,8 @@
   .hand.busy { margin-bottom: 8px; }
   /* Between a keyboard and the film is room for the box only. */
   .narrow .side { transition: opacity .16s; } .narrow.writes .side { opacity: 0; }
+  /* On black, whatever the room. */
+  .low .stage, .stage:fullscreen { color-scheme: dark; color: var(--ink); }
   .low { display: block; overflow-y: auto; padding: 0; }
   .low .stage { height: 100%; position: relative; background: #000; }
   .low .fit { width: min(100cqw, 100cqh * var(--ratio)); border-radius: 0; box-shadow: none; }

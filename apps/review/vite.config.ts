@@ -5,7 +5,7 @@ import { defineConfig, type Plugin } from 'vite';
 
 /* `bun run dev` shows the page over an in-memory stand-in for the server: http://localhost:5189/?demo (see
    src/page/stand-in.ts). `bun run dev -- --mode worker` goes to the local Worker instead, at any link of its own. Its films
-   are what `src/page/check/films.mjs` made in `.films`, or a folder of your own in REVIEW_FILMS. */
+   are what `src/page/check/films.mjs` made beside itself, or a folder of your own in REVIEW_FILMS. */
 const films = (folder: string): Plugin => ({
   name: 'films',
   configureServer(server) {
@@ -25,7 +25,7 @@ const films = (folder: string): Plugin => ({
 });
 
 export default defineConfig(({ mode }) => ({
-  plugins: [svelte(), films(process.env.REVIEW_FILMS ?? join(import.meta.dirname, '.films'))],
+  plugins: [svelte(), films(process.env.REVIEW_FILMS ?? join(import.meta.dirname, 'src/page/check/.films'))],
   build: { target: 'es2022', modulePreload: { polyfill: false }, assetsInlineLimit: 0 },
   server: {
     port: 5189, strictPort: true, host: 'localhost',

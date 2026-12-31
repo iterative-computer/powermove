@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { chromium } from './playwright.mjs';
 
-const run = promisify(execFile), out = join(import.meta.dirname, '../../../.films');
+const run = promisify(execFile), out = join(import.meta.dirname, '.films');
 const ffmpeg = (...args) => run('ffmpeg', ['-v', 'error', '-y', ...args]);
 mkdirSync(out, { recursive: true });
 const missing = (name) => !existsSync(join(out, `${name}.mp4`));

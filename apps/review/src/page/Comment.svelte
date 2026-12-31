@@ -86,7 +86,7 @@
 
 <style>
   .one { position: relative; display: flex; gap: 12px; padding: 10px; border-radius: var(--inner); transition: background .16s; }
-  .one:hover { background: var(--wash); }
+  @media (hover: hover) { .one:hover { background: var(--wash); } }
   .one.near { background: var(--wash); }
   .body { flex: 1; min-width: 0; }
   .top { display: flex; align-items: baseline; font-size: 14px; line-height: 19px; }

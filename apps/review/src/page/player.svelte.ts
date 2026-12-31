@@ -253,6 +253,11 @@ export class Player {
 
   /** Whether it is there at all: not on every phone. */
   get floats() { return this.store.pictureInPictureAvailability !== 'unsupported'; }
-  fullscreen = () => { (document.fullscreenElement || this.store.isFullscreen ? this.store.exitFullscreen() : this.store.requestFullscreen())?.catch?.(() => {}); };
+  fullscreen = () => {
+    const go = () => { (document.fullscreenElement || this.store.isFullscreen ? this.store.exitFullscreen() : this.store.requestFullscreen())?.catch?.(() => {}); };
+    // An iPhone's own full screen takes a film only once it plays.
+    if (document.fullscreenEnabled || this.shows) return go();
+    this.video.addEventListener('playing', go, { once: true }); this.play();
+  };
   float = () => { (this.store.isPictureInPicture ? this.store.exitPictureInPicture() : this.store.requestPictureInPicture())?.catch?.(() => {}); };
 }

@@ -74,6 +74,11 @@
       }
     }
     to.putImageData(image, 0, 0);
+    // An iPhone's bars take the colour of what is under the page, so the light goes on there.
+    const edge = [0, 0, 0], from = (H - 3) * W * 3;
+    for (let i = from; i < tone.length; i++) edge[i % 3]! += tone[i]! / (W * 3);
+    const colour = `rgb(${edge.map(Math.round).join(' ')})`;
+    if (document.body.style.backgroundColor !== colour) { document.body.style.backgroundColor = canvas.style.backgroundColor = colour; for (const m of document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')) m.content = colour; }
     lit = true;
   }
   /** Follows the film slowly: a cut shouldn't flash through the room. */

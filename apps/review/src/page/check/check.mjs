@@ -83,7 +83,7 @@ const parts = {
   },
   async writing() {
     const p = await open('demo');
-    await p.tapKey('Space'); await wait(400); await p.click('textarea'); await p.keyboard.press('N'); const first = await p.evaluate(() => document.querySelector('video').currentTime);
+    await p.tapKey('Space'); await wait(400); await p.click('textarea'); await p.evaluate(() => addEventListener('input', () => { window.first ??= document.querySelector('video').currentTime; }, true)); await p.keyboard.press('N'); const first = await p.evaluate(() => first);
     await p.keyboard.type('ice, but slower', { delay: 40 }); say('plays on while one writes', !(await p.v('paused')) && (await p.v('currentTime')) > first + 0.4);
     say('the placeholder is what it is', (await p.getAttribute('.write textarea', 'placeholder')) === 'Write a comment');
     await p.keyboard.press('Enter'); await p.till(() => server.data.notes.length === 5);
