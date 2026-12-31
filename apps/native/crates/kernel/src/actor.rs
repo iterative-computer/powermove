@@ -281,6 +281,33 @@ pub struct Published {
 }
 
 impl Published {
+    /// `document` of `project`, which nothing has open: to draw it as it was.
+    pub fn alone(project: String, document: Arc<pm_model::Document>) -> Self {
+        Self {
+            actor_work: Default::default(),
+            publication_work: Default::default(),
+            project,
+            snapshot: Snapshot { doc_id: 1, revision: 0, document },
+            changes: Arc::new([]),
+            history: Default::default(),
+            entry: None,
+            entry_before: None,
+            selection: Default::default(),
+            workspace: Value::Null,
+            ui_state: Default::default(),
+            dirty: false,
+            needs_save: false,
+            metadata_revision: 0,
+            saving: false,
+            session: None,
+            media: Default::default(),
+            path: None,
+            file_project: None,
+            cloud: None,
+            arriving: false,
+            fault: None,
+        }
+    }
     pub fn revision(&self) -> u64 {
         self.snapshot.revision
     }
