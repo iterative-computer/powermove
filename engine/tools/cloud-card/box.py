@@ -3,8 +3,11 @@
   sudo python3 box.py JOB.json      exit code of the program, or 125 if the box could not be built
 
 JOB is {"run": [...], "files": [...], "devices": [...], "in": DIR, "out": DIR, "calls": [...] or null,
-        "memory": bytes, "processes": n, "file": bytes, "without": [walls to leave out], "sys": true to show /sys}.
+        "memory": bytes, "processes": n, "file": bytes, "without": [walls to leave out], "sys": true to show /sys, or a list of places in it}.
 Walls: files, processes, network, user, calls, limits.
+To be like the walls of pm-box (docs/engine/walls.md) it may have "only": the whole list of system calls (any other is one the kernel doesn't have), "fork" among them if it may
+start programs, "ioctl:socket" if it may ask sockets things, and "prctl:NAME" for each thing prctl may do; "show": [[folder, where the box has it], ...]; and "proc": "own" for a
+/proc with nothing but its own processes.
 """
 import ctypes, json, os, resource, shutil, struct, subprocess, sys
 
@@ -41,20 +44,33 @@ def numbers():
     return {p[1][5:]: int(p[2]) for p in map(str.split, out.stdout.splitlines()) if len(p) == 3 and p[1].startswith("__NR_") and p[2].isdigit()}
 
 
-def call_filter(names):
+PRCTL = {"PR_SET_PDEATHSIG": 1, "PR_GET_DUMPABLE": 3, "PR_SET_DUMPABLE": 4, "PR_SET_NAME": 15, "PR_GET_NAME": 16, "PR_CAPBSET_READ": 23, "PR_SET_TIMERSLACK": 29,
+         "PR_SET_THP_DISABLE": 41, "PR_SET_VMA": 0x53564D41}
+
+
+def call_filter(names, only=None):
     """A seccomp program: listed calls pass, all others get "not permitted"; no new namespaces through clone."""
     known = numbers()
-    allowed = sorted({known[n] for n in {*BASE, *names} - NEVER - {"clone", "clone3"} if n in known})
+    names = {*BASE, *names} - NEVER if only is None else set(only)
+    allowed = sorted({known[n] for n in names - {"clone", "clone3"} if n in known})
     refuse, allow, missing = 0x00050001, 0x7FFF0000, 0x00050026
     arch = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}[os.uname().machine]
     op = lambda code, k, t=0, f=0: struct.pack("HBBI", code, t, f, k)
     # Load the architecture and the number; every other architecture (and x32's high numbers) falls through to a refusal.
     code = [op(0x20, 4), op(0x15, arch, 1, 0), op(0x06, 0x80000000), op(0x20, 0)]
     code += [op(0x15, known["clone3"], 0, 1), op(0x06, missing)]
-    code += [op(0x15, known["clone"], 0, 4), op(0x20, 16), op(0x45, 0x7E020000, 0, 1), op(0x06, refuse), op(0x06, allow)]
+    # Nothing more to ask, or only threads.
+    end = [op(0x06, allow)] if only is None or "fork" in only else [op(0x45, 0x10000, 0, 1), op(0x06, allow), op(0x06, refuse)]
+    code += [op(0x15, known["clone"], 0, 3 + len(end)), op(0x20, 16), op(0x45, 0x7E020000, 0, 1), op(0x06, refuse), *end]
+    for name in names:
+        if name.startswith("prctl:") and name[6:] in PRCTL:
+            code += [op(0x15, known["prctl"], 0, 4), op(0x20, 16), op(0x15, PRCTL[name[6:]], 0, 1), op(0x06, allow), op(0x20, 0)]
+    if only is not None and "ioctl:socket" not in only:
+        # Their letters are 0x89 and 0x8b.
+        code += [op(0x15, known["ioctl"], 0, 5), op(0x20, 24), op(0x54, 0xFF00), op(0x15, 0x8900, 1, 0), op(0x15, 0x8B00, 0, 1), op(0x06, refuse), op(0x20, 0)]
     for n in allowed:
         code += [op(0x15, n, 0, 1), op(0x06, allow)]
-    code.append(op(0x06, refuse))
+    code.append(op(0x06, refuse if only is None else missing))
     return b"".join(code), len(code)
 
 
@@ -94,9 +110,22 @@ def fill(root, job):
             mount(path, root + path, flags=BIND)
     for name in ("tmp", "dev/shm", "proc", "sys"):
         os.makedirs(f"{root}/{name}", exist_ok=True)
-    if job.get("sys"):
-        mount("/sys", f"{root}/sys", flags=BIND)
-        mount(None, f"{root}/sys", flags=BIND | REMOUNT | RDONLY | NOSUID | NODEV | NOEXEC)
+    for place in ["/sys"] if job.get("sys") is True else job.get("sys") or []:
+        if os.path.isdir(place):
+            os.makedirs(root + place, exist_ok=True)
+        elif os.path.isfile(place):
+            os.makedirs(os.path.dirname(root + place), exist_ok=True)
+            open(root + place, "w").close()
+        else:
+            continue
+        mount(place, root + place, flags=BIND)
+        mount(None, root + place, flags=BIND | REMOUNT | RDONLY | NOSUID | NODEV | NOEXEC)
+    for folder, place in job.get("show", []):
+        os.makedirs(root + place, exist_ok=True)
+        mount(folder, root + place, flags=BIND)
+        mount(None, root + place, flags=BIND | REMOUNT | RDONLY | NOSUID | NODEV)
+    if job.get("show") and not os.path.lexists(f"{root}/lib64"):
+        os.symlink("lib", f"{root}/lib64")
     mount("tmpfs", f"{root}/tmp", "tmpfs", NOSUID | NODEV, "size=1g,mode=1777")
     mount("tmpfs", f"{root}/dev/shm", "tmpfs", NOSUID | NODEV | NOEXEC, "size=1g,mode=1777")
 
@@ -111,7 +140,7 @@ def give(root, job):
 
 def main(job):
     walls = {"files", "processes", "network", "user", "calls", "limits"} - set(job.get("without", []))
-    program = call_filter(job["calls"] or []) if "calls" in walls else None
+    program = call_filter(job.get("calls") or [], job.get("only")) if "calls" in walls else None
     call(libc.unshare(sum(flag for wall, flag in NEW.items() if wall in walls) | MOUNTS_IPC_NAMES), "unshare")
     child = os.fork()
     if child:
@@ -131,7 +160,7 @@ def main(job):
     if root:
         # A fresh /proc shows only this box's processes. Without that wall it would show everyone's, so there is none.
         if "processes" in walls:
-            mount("proc", f"{root}/proc", "proc", NOSUID | NODEV | NOEXEC)
+            mount("proc", f"{root}/proc", "proc", NOSUID | NODEV | NOEXEC, "subset=pid,hidepid=invisible" if job.get("proc") == "own" else None)
         os.makedirs(f"{root}/old")
         os.chdir(root)
         call(libc.pivot_root(b".", b"old"), "pivot_root")
