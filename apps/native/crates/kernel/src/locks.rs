@@ -365,6 +365,12 @@ pub fn user_lock_root() -> PathBuf {
     }
 }
 /// A volume only this Mac writes (`MNT_LOCAL`), where flock is authoritative.
+/// Elsewhere none is known to be one.
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) fn is_local_volume(_: &Path) -> bool {
+    false
+}
+#[cfg(target_vendor = "apple")]
 pub(crate) fn is_local_volume(path: &Path) -> bool {
     let Ok(c) = std::ffi::CString::new(existing(path).as_os_str().as_bytes()) else {
         return false;
@@ -441,6 +447,11 @@ pub fn is_synced(path: &Path) -> bool {
                 || s.starts_with("com~apple~clouddocs")
         })
     }
+    #[cfg(not(target_vendor = "apple"))]
+    fn provided(_: &Path) -> bool {
+        false
+    }
+    #[cfg(target_vendor = "apple")]
     fn provided(path: &Path) -> bool {
         let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
             return false;
@@ -527,7 +538,7 @@ pub fn electron_owner(profile: &Path) -> ElectronOwner {
     let Some((host, pid)) = value.trim().rsplit_once('-') else {
         return ElectronOwner::Unknown;
     };
-    let mut hostname = [0i8; 256];
+    let mut hostname = [0 as libc::c_char; 256];
     // SAFETY: writable hostname buffer; NUL ensured by final initialized byte.
     unsafe {
         if libc::gethostname(hostname.as_mut_ptr(), 255) != 0 {
