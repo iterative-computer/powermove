@@ -1727,4 +1727,30 @@ fn a_stopped_task_lets_go_of_the_library_and_the_agent_stays() {
         "Stopped"
     );
     client.finish();
+
+    // Two exports sent together: the second doesn't take the first one's place.
+    let (_both, profile, mut client, _) = begin();
+    client.tool(
+        "apply_commands",
+        json!({"commands":[{"type":"add_layer","id":"solid","layerType":"solid","name":"Solid"}]}),
+    );
+    let calls: String = [101, 102]
+        .map(|id| {
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":"export_video","arguments":{"audio":false}}})
+            .to_string()
+                + "\n"
+        })
+        .concat();
+    client.input.as_mut().unwrap().write_all(calls.as_bytes()).unwrap();
+    take(&profile);
+    for id in [101, 102] {
+        let line = client.output.recv_timeout(Duration::from_secs(30)).unwrap();
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(answer["id"], id);
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+    }
+    let files = std::fs::read_dir(profile.join("exports")).map_or(0, |files| files.count());
+    assert_eq!(files, 0, "a cancelled export left a file");
+    client.finish();
 }

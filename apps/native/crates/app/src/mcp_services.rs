@@ -433,8 +433,17 @@ struct HeadlessHandoff {
     mode: Arc<Mutex<HeadlessMode>>,
     export_jobs: Arc<pm_mcp::export_jobs::ExportJobs>,
 }
+impl HeadlessHandoff {
+    /// The stopped call may have started an export after the others ended.
+    fn cancel_if_stopping(&self) {
+        if crate::headless_input::stopping() {
+            self.export_jobs.cancel_running();
+        }
+    }
+}
 impl pm_mcp::transport::HandoffHandler for HeadlessHandoff {
     fn check(&self) -> Result<()> {
+        self.cancel_if_stopping();
         if self.export_jobs.has_running() {
             return Err(Error::invalid(
                 "Powermove MCP is finishing a background export; try again once it completes.",
@@ -452,12 +461,14 @@ impl pm_mcp::transport::HandoffHandler for HeadlessHandoff {
         // The call that was finished may have started an export after `check`.
         // It ends first, and meanwhile the client can ask about it.
         let mut mode = loop {
+            self.cancel_if_stopping();
             let drained = self.export_jobs.drain(self.export_jobs.limit);
             let mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
             if drained.is_err() || !self.export_jobs.has_running() {
                 break mode;
             }
         };
+        crate::headless_input::stop_is_over();
         match std::mem::replace(&mut *mode, HeadlessMode::HandedOff) {
             HeadlessMode::Headless(runtime) => runtime.shutdown(false),
             other => {
@@ -649,7 +660,7 @@ impl AdaptiveSession {
         let _hosted = match &*mode {
             HeadlessMode::Headless(runtime) => Some(crate::headless_input::hosted_call(
                 pm_mcp::transport::ToolConnection::lost_flag(&runtime.connection),
-            )),
+            )?),
             _ => None,
         };
         let answer = call(&mut mode, args);

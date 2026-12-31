@@ -854,10 +854,14 @@ completion or Mac/application conformance claim.
   call or an export waits up to 60 s for it, saying so, then reports that the agent
   is still working and can try again. A helper that exports beside its calls
   answers `busy` and serves on until the export is done; one that agreed holds
-  `mcp/handoff.lock` until it has let go of the library. The app never stops
-  such a helper by itself. When the person confirms Stop Agent and Open, it
-  names the helper's PID in `mcp/handoff.stop`: the running script halts and
-  rolls back, exports are cancelled, and the helper goes on with its client. A
+  `mcp/handoff.lock` until it has let go of the library, which it does after its
+  call and any export that call started. The app never stops such a helper by
+  itself. When the person confirms Stop Agent and Open, it names the helper's
+  PID in `mcp/handoff.stop`: the running script halts and rolls back, exports
+  are cancelled, calls the client sent behind them are refused, and the helper
+  goes on with its client. A second client that joined a helper isn't waited
+  for: its connection closes when the helper agrees, which halts its script,
+  while its exports finish. A
   helper that hasn't let go 10 s later is ended, and its project then offers
   recovery, as after a crash. As with every handover, edits
   of a session the client hasn't finished are undone. A helper whose client
