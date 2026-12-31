@@ -112,6 +112,38 @@ test("parts stand in folders under their model, or as its file nests them", () =
   ]);
 });
 
+test("a row says how many it holds, or what it is", () => {
+  const state = scene([
+    row("phone", { parts: camera }),
+    row("rig", { kind: "null", children: 1 }),
+    row("lamp", { kind: "light3d", depth: 1, parent: "rig" }),
+    row("empty", { kind: "null" }),
+  ]);
+  const open = view("", false, [
+    ["layer:phone", true],
+    ["folder:phone:Camera", true],
+  ]);
+  expect(lines(state, open).map((l) => [l.label, l.detail])).toEqual([
+    ["phone", "2"],
+    ["Camera", "1"],
+    ["Lens", "Glass"],
+    ["Frame", "1"],
+    ["rig", "1"],
+    ["lamp", "Light"],
+    ["empty", "Null"],
+  ]);
+});
+
+test("a part named after its material does not say it twice", () => {
+  const parts = [
+    part("0", { label: "Glass #2", material: "Glass" }),
+    part("1", { label: "Lens", material: "Glass" }),
+  ];
+  expect(
+    lines(scene([row("m", { parts })]), view()).map((l) => l.detail),
+  ).toEqual(["2", "", "Glass"]);
+});
+
 test("a nested part's parents open with it, and only children open themselves", () => {
   const tree = [
     part("0", { children: 2 }),
@@ -186,6 +218,7 @@ async function fixture(first: SceneState) {
     <OutlinerPanel
       model={model}
       bindings={{ search: "s", rename: "r" }}
+      rowHeight={34}
       point={(line) => pointed.push(line && line.key)}
       reveal={(index) => revealed.push(index)}
     />,
@@ -247,6 +280,9 @@ test("rows select, hide, outline and rename what they stand for", async () => {
   await f.fire("outliner:part:phone:1", "pointerenter");
   await f.fire(ROWS, "pointerleave");
   expect(f.pointed).toEqual(["part:phone:1", null]);
+  await f.fire("outliner:original", "click");
+  expect(f.node("outliner:folder:phone:Frame")).toBeUndefined();
+  expect(f.node("outliner:part:phone:1")).toBeDefined();
   await f.fire("outliner:name:layer:lamp", "doubleclick");
   await f.fire("outliner:rename:lamp", "change", { value: "Key Light" });
   expect(f.actions.at(-1)).toEqual({

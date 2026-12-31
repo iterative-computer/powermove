@@ -5508,7 +5508,10 @@ fn show_interface_page(c: &Entity<Controller>, editor: &Entity<Editor>, cx: &mut
         (page, e.control_plane())
     };
     let Ok(layout) = serde_json::from_value::<pm_shell::layout::Layout>(page["layout"].clone()) else { return Ok(()); };
-    if layout.validate().is_err() || page["id"] == plane.active_workspace_id.as_str() && layout == plane.layout {
+    if layout.validate().is_err()
+        || page["id"] == plane.active_workspace_id.as_str()
+            && pm_shell::workspace::same_arrangement(&layout, &plane.layout)
+    {
         return Ok(());
     }
     let previous = plane.clone();

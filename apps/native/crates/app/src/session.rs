@@ -4774,6 +4774,7 @@ impl Controller {
             let _ = cx.update(|cx| {
                 let Some(c) = this.upgrade() else { return };
                 let Some(shell) = c.read(cx).shell.as_ref().and_then(|shell| shell.upgrade()) else { return };
+                shell.update(cx, |e, _| e.quiet_ink_for_open());
                 if let Err(error) = crate::panel_bridge::enter_project_interface(&c, &shell, &project, cx) {
                     c.update(cx, |v, cx| {
                         v.message = format!("Couldn't show this project's interface: {error}");
