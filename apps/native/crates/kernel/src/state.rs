@@ -1616,7 +1616,7 @@ mod tool_defaults_tests {
         assert_eq!(ui.tool.get("toolShape").and_then(Value::as_str), Some("rect"));
         let defaults = tool_defaults_from_ui(&ui);
         assert_eq!(defaults, ToolDefaults::default());
-        assert_eq!(defaults.text.font, "SF Pro Display");
+        assert_eq!(defaults.text.font, pm_text::new_text::DEFAULT);
         assert_eq!(defaults.text.weight, 600.0);
         assert_eq!(defaults.text.size, 128.0);
         assert_eq!(defaults.text.color, "#F2F2F2");
@@ -1683,6 +1683,6 @@ mod tool_defaults_tests {
         assert_eq!(ui.tool.get("toolShape").and_then(Value::as_str), Some("ellipse"));
         let defaults = tool_defaults_from_ui(&ui);
         assert_eq!(defaults.shape.variant, "ellipse");
-        assert_eq!(defaults.text.font, "SF Pro Display");
+        assert_eq!(defaults.text.font, pm_text::new_text::DEFAULT);
     }
 }
