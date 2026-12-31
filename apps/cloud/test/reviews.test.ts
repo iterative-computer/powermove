@@ -5,6 +5,7 @@ import { admins, projectGuests, reviewVisitors } from '../src/db/schema';
 import { Admin } from '@powermove/registry/wire';
 import { rowsOf } from '../src/db/list';
 import { onPanel } from './helpers';
+import { endReviewsOf } from '../src/reviews/files';
 import { WRITTEN_BYTES } from '../src/reviews/page';
 import { at, FILM, jpeg, mp4 } from './reviews-fixture';
 
@@ -321,6 +322,24 @@ test('who reads a link, and who sends to it: its maker, or everyone in a shared 
   // Out of the project, out of its links.
   await data.db.delete(projectGuests).where(eq(projectGuests.userId, r.guest.id));
   expect(await may(r.guest, shared.id)).toBe(404);
+}));
+
+test('a link made before its project was shared goes along with it, and no longer ends with its maker', at(async (r, data) => {
+  const link = await r.link(), other = await r.link(r.member, { documentId: 'another-film' }), theirs = await r.link(r.owner);
+  const nova = await r.visitor(link, 'Nova'), video = await r.send(link);
+  await nova.write(video);
+  expect((await r.owner.ask('GET', `/v2/reviews/${link.id}`)).status).toBe(404);
+  const shared = await r.member.ask('POST', '/v2/projects', { workspaceId: r.workspace, documentId: 'own-film', name: 'Own film' });
+  expect(shared.status).toBe(201);
+  expect((await r.owner.ask('GET', `/v2/reviews/${link.id}`)).body).toMatchObject({ projectId: shared.body.id, may: 'send', notes: { all: 1 } });
+  // Only their own, and only of that project.
+  expect((await r.owner.ask('GET', `/v2/reviews/${other.id}`)).status).toBe(404);
+  expect((await r.member.ask('GET', `/v2/reviews/${theirs.id}`)).status).toBe(404);
+  // Whoever has the same project and shares it later brings theirs.
+  expect((await r.owner.ask('POST', '/v2/projects', { workspaceId: r.workspace, documentId: 'own-film', name: 'Own film' })).status).toBe(200);
+  expect((await r.member.ask('GET', `/v2/reviews/${theirs.id}`)).body.projectId).toBe(shared.body.id);
+  await data.tx((tx) => endReviewsOf(tx, r.member.id, r.workspace));
+  expect((await nova.page()).notes).toHaveLength(1);
 }));
 
 test('the app’s own viewer plays a video by a link that is good for a while, and for its reader alone', at(async (r) => {
