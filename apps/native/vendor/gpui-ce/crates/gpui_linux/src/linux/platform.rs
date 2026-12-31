@@ -421,6 +421,9 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
                     .accept_label(options.prompt.as_ref().map(gpui::SharedString::as_str))
                     .multiple(options.multiple)
                     .directory(options.directories)
+                    .current_folder::<&Path>(options.start.as_deref())
+                    .expect("pathbuf should not be nul terminated")
+                    .filters(file_filter(&options.extensions))
                     .send()
                     .await
                 {
@@ -482,7 +485,12 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
                             .expect("pathbuf should not be nul terminated");
 
                     if let Some(suggested_name) = suggested_name {
-                        request_builder = request_builder.current_name(suggested_name.as_str());
+                        let extension = Path::new(&suggested_name)
+                            .extension()
+                            .map(|extension| extension.to_string_lossy().into_owned().into());
+                        request_builder = request_builder
+                            .filters(file_filter(extension.as_slice()))
+                            .current_name(suggested_name.as_str());
                     }
 
                     let request = match request_builder.send().await {
@@ -879,6 +887,45 @@ pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::S
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// The dialog's filter for these extensions, in both cases because a pattern
+/// tells them apart; none for no extensions.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn file_filter(extensions: &[SharedString]) -> Option<ashpd::desktop::file_chooser::FileFilter> {
+    let label = match extensions {
+        [] => return None,
+        [one] => format!("{} files", one.to_uppercase()),
+        _ => "Supported files".to_owned(),
+    };
+    Some(extensions.iter().fold(
+        ashpd::desktop::file_chooser::FileFilter::new(&label),
+        |filter, extension| {
+            filter
+                .glob(&format!("*.{}", extension.to_lowercase()))
+                .glob(&format!("*.{}", extension.to_uppercase()))
+        },
+    ))
+}
+
+/// The files in a `text/uri-list`; other addresses and comments are left out.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn paths_from_uri_list(list: &str) -> gpui::ExternalPaths {
+    gpui::ExternalPaths(
+        list.lines()
+            .filter_map(|line| url::Url::parse(line).ok())
+            .filter_map(|url| url.to_file_path().ok())
+            .collect(),
+    )
+}
+
+/// These files as a `text/uri-list`; a relative path has no address.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn uri_list_from_paths<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> String {
+    paths
+        .filter_map(|path| url::Url::from_file_path(path).ok())
+        .map(|url| format!("{url}\r\n"))
+        .collect()
+}
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn read_fd_with_timeout(
@@ -1321,6 +1368,25 @@ mod tests {
             error.to_string(),
             "libxkbcommon failed to create an XKB context"
         );
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn a_uri_list_keeps_files_and_drops_the_rest() {
+        let files = [PathBuf::from("/tmp/a clip.mov"), PathBuf::from("/tmp/b.png")];
+        let list = uri_list_from_paths(files.iter());
+        assert_eq!(list, "file:///tmp/a%20clip.mov\r\nfile:///tmp/b.png\r\n");
+        let list = format!("# copied\r\nhttps://example.com/c.png\r\n{list}");
+        assert_eq!(paths_from_uri_list(&list).paths(), files);
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn a_file_filter_takes_both_cases() {
+        assert!(file_filter(&[]).is_none());
+        let filter = file_filter(&["mov".into()]).unwrap();
+        assert_eq!(filter.label(), "MOV files");
+        assert_eq!(filter.pattern_filters(), ["*.mov", "*.MOV"]);
     }
 
     #[test]
