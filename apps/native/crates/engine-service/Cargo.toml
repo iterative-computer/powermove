@@ -6,7 +6,7 @@ publish = false
 
 [features]
 default = ["kernel"]
-kernel = ["dep:pm-kernel", "dep:pm-scene3d", "dep:pm-code3d"]
+kernel = ["dep:pm-kernel", "dep:pm-scene3d", "pm-studio-scene/kernel"]
 studio-oidn = ["pm-studio3d-engine/oidn"]
 native-cad-tests = ["kernel", "pm-scene3d/native-cad-tests"]
 
@@ -14,10 +14,10 @@ native-cad-tests = ["kernel", "pm-scene3d/native-cad-tests"]
 pm-telemetry = { path = "../telemetry" }
 pm-memory = { path = "../../../../engine/crates/pm-memory" }
 pm-studio3d-engine = { path = "../studio3d-engine" }
+pm-studio-scene = { path = "../studio-scene", default-features = false }
 anyhow = "1"
 async-channel = "2"
 pm-scene3d = { path = "../scene3d", optional = true }
-pm-code3d = { path = "../code3d", optional = true }
 pm-kernel = { path = "../kernel", optional = true }
 pm-eval = { path = "../../../../engine/crates/pm-eval" }
 pm-audio = { path = "../../../../engine/crates/pm-audio" }

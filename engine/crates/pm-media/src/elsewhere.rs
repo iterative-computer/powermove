@@ -33,6 +33,8 @@ pub trait Opener: Send + Sync {
         pool: &FramePool,
     ) -> Result<Box<dyn Frames>>;
     fn still(&self, path: &Path, pool: &FramePool, rendition: Rendition) -> Result<StillImage>;
+    /// A picture inside another file: a model's texture.
+    fn still_of(&self, bytes: &[u8], pool: &FramePool) -> Result<StillImage>;
     fn animation(&self, path: &Path) -> Result<Option<Animation>>;
     fn has_gain_map(&self, path: &Path) -> Result<bool>;
     /// The sound `pm-audio` plays of the file.

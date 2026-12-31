@@ -7,3 +7,12 @@
 # 1889e62e2d35ff7aa9baca2bceb14f053785e6f1), byte for byte; the licence is at
 # the top of each header.
 nv-codec-headers  12.1.14.0  62b30ab37e4e9be0d0c5b37b8fee4b094e38e570984d56e1135a6b6c2c164c9f  nv-codec-headers-12.1.14.0  MIT  include/ffnvcodec/nvEncodeAPI.h  https://github.com/FFmpeg/nv-codec-headers/releases/download/n12.1.14.0/nv-codec-headers-12.1.14.0.tar.gz
+#
+# The denoiser of 3D, the Mac app's version (release-inputs.json). Its own build
+# for x86-64: the part for NVIDIA cards opens the driver's library (libcuda)
+# when it runs, and has nothing of CUDA's runtime in it. On ARM, where that
+# build doesn't exist, it is made from its source for the processor alone, for
+# tests; ISPC compiles it and stays behind.
+oidn-x86_64   2.5.1   743c3e2aff8c220d5d70fe6cb970fb3d36f2702d2693c61d1d148e404cf37cd6  oidn-2.5.1.x86_64.linux  Apache-2.0  doc/LICENSE.txt  https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.x86_64.linux.tar.gz
+oidn-aarch64  2.5.1   e71fd043a70f1cc80e301d1b90df6c1f536098c4dd94baa612742f6db3369c36  oidn-2.5.1  Apache-2.0  LICENSE.txt  https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.src.tar.gz
+ispc-aarch64  1.32.0  ddb892a25ffb2f212a63c59540262556e50cc72b1b0c89bed7735d66da69626d  ispc-v1.32.0-linux.aarch64  BSD-3-Clause  LICENSE.txt  https://github.com/ispc/ispc/releases/download/v1.32.0/ispc-v1.32.0-linux.aarch64.tar.gz

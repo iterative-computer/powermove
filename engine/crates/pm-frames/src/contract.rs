@@ -21,7 +21,7 @@ use crate::Stop;
 
 /// The format. Whoever changes what a folder holds, or what a field of it
 /// means, counts it up.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The engine this was built from. Both machines have to be the same one: the
 /// text of a folder is found by the exact numbers it was laid out for. A
@@ -128,6 +128,7 @@ pub struct Manifest {
     /// an old project draws.
     pub saving_app_version: Option<String>,
     pub settings: ExportSettings,
+    pub solid: Solid,
     /// The project: canonical JSON of the compositions and assets the export
     /// reaches.
     pub project: Hash,
@@ -144,6 +145,23 @@ pub struct Manifest {
     pub left_out: BTreeSet<String>,
     /// Every file named above or by the list of layers, with its length.
     pub files: BTreeMap<Hash, u64>,
+}
+
+/// How the 3D in it is drawn, beyond what the project says.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Solid {
+    /// A quality chosen for this export: a preset's name, or the settings
+    /// that differ from the project's.
+    pub quality: Option<serde_json::Value>,
+    /// The size it is drawn at, against the picture's: above 0 and at most 1.
+    pub scale: f32,
+}
+
+impl Default for Solid {
+    fn default() -> Self {
+        Solid { quality: None, scale: 1. }
+    }
 }
 
 /// An asset's media.
@@ -231,6 +249,8 @@ impl Manifest {
         name(&self.composition)?;
         self.saving_app_version.as_deref().map(name).transpose()?;
         self.assets.keys().chain(&self.left_out).try_for_each(|id| name(id))?;
+        pm_studio_scene::check_export_options(self.solid.quality.as_ref(), self.solid.scale)
+            .map_err(|why| format!("3D: {why}"))?;
         let side = self.settings.size.width.max(self.settings.size.height);
         if side > limits::SIDE {
             return Err(format!("a picture {side} pixels wide or tall"));

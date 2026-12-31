@@ -53,6 +53,7 @@ mod mac {
         Unrestricted, composition_size, plan_export_for, run_export_into, sink_for,
     };
     use pm_export::{EncoderInput, Error, Overwrite, Sink};
+    use pm_frames::contract::Solid;
     use pm_frames::pack::{Export, Locked, Mac};
     use pm_frames::{Frames, save};
     use pm_model::{Document, Value};
@@ -63,6 +64,7 @@ mod mac {
         AlphaOutput, Container, DeliveryOptions, ExportFormat, ExportSettings, QualityTier,
     };
     use pm_render::Renderer;
+    use pm_studio_scene::Fonts;
 
     use super::{corpus, fonts};
 
@@ -131,6 +133,7 @@ mod mac {
             document: &project.document,
             composition: project.composition.clone(),
             settings,
+            solid: Solid::default(),
             definitions: options.definitions.clone(),
             media: &project.media,
             without_offline: true,
@@ -139,7 +142,9 @@ mod mac {
         let folder = root.join("sent").join(&project.name);
         let cancel = AtomicBool::new(false);
         let mac = Mac {
-            fonts: &|| fonts::registry_fonts(fonts::DEFAULT_UI_SCALE),
+            fonts: Fonts::new(|| {
+                fonts::registry_fonts(fonts::DEFAULT_UI_SCALE).expect("the fonts start")
+            }),
             layers: None,
             cancel: &cancel,
         };
@@ -170,8 +175,20 @@ mod mac {
         let renderer = || -> Result<_> {
             let gpu = pm_gpu::Gpu::new("mac").map_err(|e| e.to_string())?;
             let mut renderer = Renderer::new(gpu.device, gpu.queue);
-            renderer.set_text_fonts((mac.fonts)());
+            renderer.set_text_fonts(Some(mac.fonts.make()));
             renderer.set_document_effects(&job.document, &options.definitions)?;
+            let Solid { quality, scale } = Solid::default();
+            let sequence = pm_studio_scene::is_sequence(&job.settings);
+            pm_studio_scene::attach_with_export_options(
+                &mut renderer,
+                job.document.clone(),
+                &job.media,
+                &job.composition,
+                quality,
+                scale,
+                Some(mac.fonts.clone()),
+                sequence,
+            )?;
             Ok(renderer)
         };
         if options.planes {

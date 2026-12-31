@@ -19,9 +19,10 @@ pub mod mesh;
 pub mod nature;
 pub mod scene;
 pub mod validation;
+pub mod memory;
 pub mod sampling;
 pub mod strategy;
-#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[cfg(feature = "oidn")]
 mod denoise;
 #[cfg(feature = "oidn")]
 pub mod oidn;

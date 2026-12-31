@@ -1,0 +1,33 @@
+[package]
+name = "pm-studio-scene"
+description = "A project's 3D layers as the scene the Studio renderer draws"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["kernel"]
+kernel = ["dep:pm-kernel", "dep:pm-scene3d", "dep:pm-code3d"]
+oidn = ["pm-studio3d-engine/oidn"]
+
+[dependencies]
+blake3 = "1"
+pm-code3d = { path = "../code3d", optional = true }
+pm-eval = { path = "../../../../engine/crates/pm-eval" }
+pm-export = { path = "../../../../engine/crates/pm-export" }
+pm-kernel = { path = "../kernel", optional = true }
+pm-model = { path = "../../../../engine/crates/pm-model" }
+pm-protocol = { path = "../../../../engine/crates/pm-protocol" }
+pm-render = { path = "../../../../engine/crates/pm-render" }
+pm-scene3d = { path = "../scene3d", optional = true }
+pm-studio3d-engine = { path = "../studio3d-engine" }
+serde = { version = "1", features = ["derive"] }
+# Outlines come back to the bit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

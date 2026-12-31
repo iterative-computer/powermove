@@ -60,6 +60,28 @@ fn visit_plan<'a>(
     }
 }
 
+/// The Studio scenes a plan draws, nested compositions and the inputs of
+/// effects included.
+pub(super) fn studio_scenes(plan: &CompPlan) -> Vec<(crate::scene3d::provider::SceneRequest, crate::scene3d::provider::Settings)> {
+    let (mut out, mut chains) = (Vec::new(), Vec::new());
+    visit_plan(
+        plan,
+        &mut |_, source| {
+            if let Source::Object3d(object) = source
+                && let crate::scene3d::Render3d::Studio { request, settings, .. } = &object.kind
+                && !out.iter().any(|(known, _)| known == request)
+            {
+                out.push((request.clone(), *settings));
+            }
+        },
+        &mut |effects| chains.push(effects),
+    );
+    for input in chains.iter().flat_map(|chain| chain.passes.input_plans()) {
+        out.extend(studio_scenes(&input.plan));
+    }
+    out
+}
+
 /// Vectors the plan can resolve more than once. A cutoff must keep these
 /// even if one of their draws already ran. Include nested effect inputs.
 pub(crate) fn repeated_vectors(plan: &CompPlan) -> std::collections::HashSet<[u8; 32]> {

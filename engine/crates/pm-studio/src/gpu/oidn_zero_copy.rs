@@ -1,5 +1,5 @@
-//! Zero-copy Metal GPU Open Image Denoise sharing wgpu's exact MTLCommandQueue
-//! and the path tracer’s private Metal buffers. No per-frame copies or blits.
+//! The denoiser on the path tracer's own buffers and queue: no copies on a
+//! graphics card (`crate::denoise`).
 use super::{Renderer, storage, uniform};
 use wgpu::util::DeviceExt;
 use std::{
@@ -7,80 +7,7 @@ use std::{
     time::Instant,
 };
 
-use crate::denoise::{self, Buffer, Device, Filter, Work};
-
-/// Retained Metal private buffer shared between wgpu (`accum`/`bgsum`/`gbuf`)
-/// and OIDN (`oidnNewSharedBufferFromMetal`) on the same `MTLCommandQueue`.
-#[derive(Clone)]
-pub(super) struct SharedMetalBuffer(
-    objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>,
-);
-
-// SAFETY: Exclusive access through &mut Renderer; ObjC retain/release is atomic.
-unsafe impl Send for SharedMetalBuffer {}
-
-impl SharedMetalBuffer {
-    pub(super) fn as_raw(&self) -> *mut c_void {
-        objc2::rc::Retained::as_ptr(&self.0) as *mut c_void
-    }
-}
-
-/// The denoiser's own memory as a buffer, until it next runs: see
-/// `studioDenoiseScratch`.
-fn denoiser_scratch(device: &wgpu::Device, denoiser: Device, desc: &wgpu::BufferDescriptor) -> Option<wgpu::Buffer> {
-    // SAFETY: The denoiser returns one of its live buffers, or null. Retained
-    // here, on the device that both share. Every pass writes before it reads.
-    unsafe {
-        let raw = denoise::studioDenoiseScratch(denoiser, desc.size as usize);
-        let metal = objc2::rc::Retained::retain(raw.cast())?;
-        let buffer = wgpu::hal::metal::Device::buffer_from_raw(metal, desc.size);
-        Some(device.create_buffer_from_hal::<wgpu::hal::api::Metal>(buffer, desc))
-    }
-}
-
-pub(super) fn create_shared_buffer(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    size: u64,
-    usage: wgpu::BufferUsages,
-) -> (wgpu::Buffer, Option<SharedMetalBuffer>) {
-    use objc2_metal::{
-        MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-        MTLDevice, MTLResourceOptions,
-    };
-    let desc = wgpu::BufferDescriptor {
-        label: Some(label),
-        size,
-        usage,
-        mapped_at_creation: false,
-    };
-    // SAFETY: Import only private, non-mappable planes on this same Metal
-    // device. Submit a full initialization before the buffer is visible to
-    // either consumer. Metal tracks all access on the same ordered queue.
-    let mtl = objc2::rc::autoreleasepool(|_| {
-        let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
-        let raw = hal.raw_device().newBufferWithLength_options(
-            size as usize, MTLResourceOptions::StorageModePrivate,
-        )?;
-        drop(hal);
-        let q = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }?;
-        let cmd = q.as_raw().commandBuffer()?;
-        let blit = cmd.blitCommandEncoder()?;
-        blit.fillBuffer_range_value(&raw, (0..size as usize).into(), 0);
-        blit.endEncoding();
-        cmd.commit();
-        Some(raw)
-    });
-    if let Some(raw) = mtl {
-        let shared = SharedMetalBuffer(raw.clone());
-        let hal_buf = unsafe { wgpu::hal::metal::Device::buffer_from_raw(raw, size) };
-        let wgpu_buf =
-            unsafe { device.create_buffer_from_hal::<wgpu::hal::api::Metal>(hal_buf, &desc) };
-        return (wgpu_buf, Some(shared));
-    }
-    (device.create_buffer(&desc), None)
-}
+use crate::denoise::{self, Buffer, Device, Filter, SharedBuffer, Work, create_shared_buffer};
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -788,7 +715,7 @@ struct LayeredOidn {
     beauty: Filter,
     shade: Filter,
     wgpu_buffers: [Option<wgpu::Buffer>; 4],
-    mtl_buffers: [Option<SharedMetalBuffer>; 4],
+    shared_buffers: [Option<SharedBuffer>; 4],
     oidn_buffers: [Buffer; 4],
     size: (u32, u32),
     beauty_cfg: std::cell::Cell<Option<((u32, u32, u32, u32), i32, bool)>>,
@@ -803,7 +730,7 @@ struct LayeredOidn {
 impl LayeredOidn {
     fn release_buffers(&mut self, device: Device) {
         let has_any = self.oidn_buffers.iter().any(|b| !b.is_null())
-            || self.mtl_buffers.iter().any(Option::is_some);
+            || self.shared_buffers.iter().any(Option::is_some);
         if has_any && !device.is_null() {
             unsafe {
                 denoise::studioSyncDenoise(device);
@@ -833,7 +760,7 @@ impl LayeredOidn {
             }
         }
         self.wgpu_buffers = std::array::from_fn(|_| None);
-        self.mtl_buffers = std::array::from_fn(|_| None);
+        self.shared_buffers = std::array::from_fn(|_| None);
         self.size = (0, 0);
         self.beauty_cfg.set(None);
         self.shade_cfg.set(None);
@@ -861,7 +788,7 @@ pub(super) struct ZeroCopyOidn {
     normal_filter: Filter,
     // Hold all four Metal planes, including the distinct output, so they stay
     // alive until after oidnSyncDevice + oidnReleaseBuffer on drop/resize.
-    mtl_buffers: [Option<SharedMetalBuffer>; 4],
+    shared_buffers: [Option<SharedBuffer>; 4],
     oidn_buffers: [Buffer; 4],
     output: Option<wgpu::Buffer>,
     bound_ptrs: [*mut c_void; 3],
@@ -923,7 +850,7 @@ impl Drop for ZeroCopyOidn {
                     *b = std::ptr::null_mut();
                 }
             }
-            self.mtl_buffers = std::array::from_fn(|_| None);
+            self.shared_buffers = std::array::from_fn(|_| None);
             if !self.device.is_null() {
                 denoise::studioReleaseDenoiseDevice(self.device);
             }
@@ -941,11 +868,7 @@ impl ZeroCopyOidn {
     }
 
     fn new(r: &Renderer) -> Result<Self, String> {
-        let queue_hal = unsafe { r.queue.as_hal::<wgpu::hal::api::Metal>() }
-            .ok_or("Zero-copy OIDN requires Metal queue")?;
-        let raw_queue: *mut c_void = (queue_hal.as_raw() as *const _ as *mut c_void).cast();
-        drop(queue_hal);
-        let device = denoise::device(raw_queue)?;
+        let device = denoise::device(&r.device, &r.queue)?;
         let filter = unsafe { denoise::studioNewDenoiseFilter(device, false) };
         if filter.is_null() {
             unsafe {
@@ -1153,7 +1076,7 @@ impl ZeroCopyOidn {
                 cache: None,
             })
         };
-        let motion = r.hardware_rt.then(|| {
+        let motion = r.has_hardware_rt().then(|| {
             let layout = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("oidn motion layout"),
                 entries: &[
@@ -1221,7 +1144,7 @@ impl ZeroCopyOidn {
             filter,
             albedo_filter,
             normal_filter,
-            mtl_buffers: std::array::from_fn(|_| None),
+            shared_buffers: std::array::from_fn(|_| None),
             oidn_buffers: [std::ptr::null_mut(); 4],
             output: None,
             bound_ptrs: [std::ptr::null_mut(); 3],
@@ -1274,7 +1197,7 @@ impl ZeroCopyOidn {
 
     pub(super) fn unbind_shared_buffers(&mut self) {
         let has_any = self.oidn_buffers.iter().any(|b| !b.is_null())
-            || self.mtl_buffers.iter().any(Option::is_some);
+            || self.shared_buffers.iter().any(Option::is_some);
         if has_any && !self.device.is_null() {
             unsafe {
                 denoise::studioSyncDenoise(self.device);
@@ -1299,7 +1222,7 @@ impl ZeroCopyOidn {
                 *b = std::ptr::null_mut();
             }
         }
-        self.mtl_buffers = std::array::from_fn(|_| None);
+        self.shared_buffers = std::array::from_fn(|_| None);
         self.bound_ptrs = [std::ptr::null_mut(); 3];
         self.output = None;
         self.bound_size = (0, 0);
@@ -1343,7 +1266,7 @@ impl ZeroCopyOidn {
         clean_aux: bool,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        shared: &[Option<SharedMetalBuffer>; 3],
+        shared: &[Option<SharedBuffer>; 3],
     ) -> Result<(), String> {
         let bufs = [
             shared[0].as_ref().ok_or("Missing shared Metal accum buffer")?,
@@ -1369,7 +1292,7 @@ impl ZeroCopyOidn {
                     Self::check_device(self.device)?;
                     return Err("oidnNewSharedBufferFromMetal returned null".into());
                 }
-                self.mtl_buffers[i] = Some(buf.clone());
+                self.shared_buffers[i] = Some(buf.clone());
                 self.oidn_buffers[i] = obuf;
             }
             self.bound_ptrs = ptrs;
@@ -1543,7 +1466,7 @@ impl ZeroCopyOidn {
                 beauty,
                 shade,
                 wgpu_buffers: std::array::from_fn(|_| None),
-                mtl_buffers: std::array::from_fn(|_| None),
+                shared_buffers: std::array::from_fn(|_| None),
                 oidn_buffers: [std::ptr::null_mut(); 4],
                 size: (0, 0),
                 beauty_cfg: std::cell::Cell::new(None),
@@ -1585,7 +1508,7 @@ impl ZeroCopyOidn {
                 return Err("oidnNewSharedBufferFromMetal returned null".into());
             }
             layered.wgpu_buffers[i] = Some(buf);
-            layered.mtl_buffers[i] = Some(mtl);
+            layered.shared_buffers[i] = Some(mtl);
             layered.oidn_buffers[i] = obuf;
         }
         if let Err(error) = Self::check_device(self.device) {
@@ -1723,7 +1646,7 @@ enum Stage {
 impl Renderer {
     /// Returns true if native zero-copy Metal GPU OIDN is available on this Mac.
     pub fn has_zero_copy_oidn(&mut self) -> bool {
-        if self.oidn_zc_failed || self.oidn_mtl.iter().any(Option::is_none) {
+        if self.oidn_zc_failed || self.oidn_shared.iter().any(Option::is_none) {
             return false;
         }
         match self.ensure_zero_copy_oidn() {
@@ -1735,9 +1658,13 @@ impl Renderer {
         }
     }
 
-    fn ensure_zero_copy_oidn(&mut self) -> Result<(), String> {
+    /// Why it isn't, for a machine that has nothing in its place.
+    pub fn ensure_zero_copy_oidn(&mut self) -> Result<(), String> {
         if self.oidn_zc_failed {
-            return Err("Studio zero-copy Metal OIDN previously failed to initialize".into());
+            return Err("Studio's denoiser could not be started before".into());
+        }
+        if self.oidn_shared.iter().any(Option::is_none) {
+            return Err("Studio cannot share its pictures with the denoiser".into());
         }
         if self.oidn_zc.is_none() {
             self.oidn_zc = Some(ZeroCopyOidn::new(self).inspect_err(|_| self.oidn_zc_failed = true)?);
@@ -1859,7 +1786,7 @@ impl Renderer {
             Ok((pixels, _)) => {
                 if cancelled() { return Err(crate::SUPERSEDED.into()); }
                 self.last_zc_oidn_timings = Some(crate::oidn::FilterTimings {
-                    backend: crate::oidn::Backend::Metal,
+                    backend: denoise::BACKEND,
                     guide_scale: 1,
                     total_ms: self.timings.denoise_ms,
                     beauty_pixels: u64::from(self.width) * u64::from(self.height) * layers.get(),
@@ -2600,7 +2527,7 @@ impl Renderer {
         self.queue.write_buffer(&t.params, 0, bytemuck::bytes_of(&params));
         let history = t.history.as_ref().unwrap();
         // Nothing in it is kept from before the filter to after it.
-        let scratch = &denoiser_scratch(&device, zc.device, &plane).unwrap_or_else(|| device.create_buffer(&plane));
+        let scratch = &denoise::scratch(&device, zc.device, &plane).unwrap_or_else(|| device.create_buffer(&plane));
         let output = zc.output.as_ref().unwrap();
         let (subject, other) = if before { (&self.accum, output) } else { (output, &self.accum) };
         // `blend` reads the history around a pixel, so it cannot also write it in
@@ -2822,7 +2749,7 @@ impl Renderer {
             && !use_guides
             && self.pixel_filter == crate::film::PixelFilter::default();
         self.oidn_zc.as_mut().unwrap().ensure_bound(
-            w, h, q_int, use_guides, &self.device, &self.queue, &self.oidn_mtl,
+            w, h, q_int, use_guides, &self.device, &self.queue, &self.oidn_shared,
         )?;
         if stage == Stage::Trace {
             self.exposure_photons = self.photons_emitted;
@@ -2922,7 +2849,7 @@ impl Renderer {
         let zc = self.oidn_zc.as_ref().unwrap();
         // The guides of a still are in the film's planes by now, and are drawn
         // again for the next: the denoiser can have their first home.
-        let spent = self.aov_mtl.as_ref().filter(|_| use_adaptive && !self.shutter_guides);
+        let spent = self.aov_shared.as_ref().filter(|_| use_adaptive && !self.shutter_guides);
         // SAFETY: Taken back before `self.aov` can be replaced or used.
         unsafe { denoise::studioLendDenoiseMemory(zc.device, spent.map_or(std::ptr::null_mut(), |b| b.as_raw())) };
         let filtered = zc.filter_native(use_neural_aux, cancelled);
@@ -2931,7 +2858,7 @@ impl Renderer {
 
         let oidn_gpu_ms = t_oidn.elapsed().as_secs_f64() * 1000.0;
         self.last_zc_oidn_timings = Some(crate::oidn::FilterTimings {
-            backend: crate::oidn::Backend::Metal,
+            backend: denoise::BACKEND,
             cpu_fallback: false,
             guide_scale: 1,
             beauty_ms: oidn_gpu_ms,
@@ -3281,7 +3208,7 @@ fn smooth_dof_aux_preserves_in_focus_and_smooths_defocused_without_race() {
     r.oidn_zc
         .as_mut()
         .unwrap()
-        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_mtl)
+        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_shared)
         .expect("bind");
     let pixels = (w * h) as usize;
     let mut alb = vec![0.0f32; pixels * 4];
@@ -3332,7 +3259,7 @@ fn a_blurred_edge_met_by_few_lens_samples_leaves_no_dots_in_the_guide() {
     r.oidn_zc
         .as_mut()
         .unwrap()
-        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_mtl)
+        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_shared)
         .expect("bind");
     let at = |x: u32, y: u32| (y * w + x) as usize * 4;
     let mut albedo = vec![0.0f32; (w * h) as usize * 4];
@@ -3380,7 +3307,7 @@ fn blurred_coverage_loses_its_grain_and_sharp_coverage_stays_exact() {
     r.oidn_zc
         .as_mut()
         .unwrap()
-        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_mtl)
+        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_shared)
         .expect("bind");
     let at = |x: u32, y: u32| (y * w + x) as usize * 4;
     let grain = |x: u32, y: u32| f32::from((x * 7 + y * 13) % 5 < 2);
@@ -3422,7 +3349,7 @@ fn the_edge_of_a_glow_is_even_and_lettering_in_it_stays_sharp() {
     r.oidn_zc
         .as_mut()
         .unwrap()
-        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_mtl)
+        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_shared)
         .expect("bind");
     let at = |x: u32, y: u32| (y * w + x) as usize * 4;
     // How many of 16 rays meet something that covers this share of a pixel.
@@ -3652,7 +3579,7 @@ fn a_blurred_lamp_is_as_bright_in_a_still_as_in_video() {
 #[cfg(test)]
 #[test]
 fn adaptive_still_honors_custom_sample_bounds_and_reports_metal_timings() {
-    use crate::{oidn::{Backend, Quality}, scene};
+    use crate::{oidn::Quality, scene};
     let (w, h) = (128, 72);
     let mut r = Renderer::new(w, h).expect("GPU");
     if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
@@ -3679,7 +3606,7 @@ fn adaptive_still_honors_custom_sample_bounds_and_reports_metal_timings() {
         r.samples
     );
     let timings = r.last_zc_oidn_timings.expect("zero-copy Metal OIDN timings recorded");
-    assert_eq!(timings.backend, Backend::Metal);
+    assert_eq!(timings.backend, crate::denoise::BACKEND);
     assert_eq!(timings.beauty_pixels, u64::from(w) * u64::from(h));
     assert!(timings.total_ms > 0.0);
 
@@ -4054,4 +3981,31 @@ fn an_exposure_averages_its_moments() {
         assert!((left - 0.5).abs() < 0.03, "{scale} of {moments}: left {left}");
         assert!((right - 0.5).abs() < 0.03, "{scale} of {moments}: right {right}");
     }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+#[test]
+fn a_picture_takes_less_memory_than_is_asked_for_it() {
+    use crate::{memory, oidn::Quality, scene};
+    assert!(memory::needed(8192, 4320).is_err());
+    let used = |w: u32, h: u32| {
+        let mut r = Renderer::new(w, h).expect("GPU");
+        let scene = scene::preset("hero", "blue", 0.).unwrap();
+        r.set_scene(&scene, &scene.prepare());
+        r.export_temporal = true;
+        for _ in 0..2 {
+            r.render_instant_cycles_texture(1, 2, Quality::High, false).unwrap();
+        }
+        let report = r.device.generate_allocator_report().expect("Vulkan says what it gave");
+        assert!(memory::fits(&r.device, w, h).is_ok());
+        (report.total_allocated_bytes, memory::needed(w, h).unwrap())
+    };
+    let (small, large) = (used(320, 180), used(640, 360));
+    let a_pixel = (large.0 - small.0) as f64 / f64::from(640 * 360 - 320 * 180);
+    println!("{} and {} bytes, {a_pixel:.0} for each pixel", small.0, large.0);
+    assert!(small.0 < small.1 && large.0 < large.1);
+    // The part that grows with the picture, without the scene's. What is shared
+    // with the denoiser is allocated beside the allocator that says this.
+    let asked = (large.1 - small.1) as f64 / f64::from(640 * 360 - 320 * 180);
+    assert!(a_pixel < asked, "{a_pixel:.0} bytes a pixel, and {asked:.0} are asked for");
 }

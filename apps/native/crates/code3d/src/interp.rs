@@ -126,6 +126,7 @@ struct Run<'a> {
     shapes: Vec<Shape>,
     knobs: Vec<(String, Knob)>,
     wants: Vec<String>,
+    letters: Vec<crate::Letters>,
     log: Vec<String>,
     logs: Vec<Changes>,
     /// Statements and calls left before the code is stopped.
@@ -330,6 +331,7 @@ impl<'a> Run<'a> {
             shapes: vec![],
             knobs: vec![],
             wants: vec![],
+            letters: vec![],
             log: vec![],
             logs: vec![],
             fuel: 3_000_000,
@@ -364,7 +366,7 @@ impl<'a> Run<'a> {
         Ok(())
     }
     fn finish(mut self) -> Result<Scene> {
-        let mut scene = Scene { moves: self.uses_time, lasts: self.uses_length, heavy: self.fine[1] || self.fine[0] && !self.strewn, knobs: self.knobs, wants: self.wants, log: self.log, sky: self.sky, ..Scene::default() };
+        let mut scene = Scene { moves: self.uses_time, lasts: self.uses_length, heavy: self.fine[1] || self.fine[0] && !self.strewn, knobs: self.knobs, wants: self.wants, letters: self.letters, log: self.log, sky: self.sky, ..Scene::default() };
         for s in std::mem::take(&mut self.shapes) {
             if !s.drawn {
                 continue;
@@ -2005,7 +2007,12 @@ impl<'a> Run<'a> {
                 };
                 let Some(make) = crate::LETTERING.get() else { return self.err(at, "Text is not available here") };
                 match make(&ask) {
-                    Ok(g) => (*g).clone(),
+                    Ok(g) => {
+                        if !self.letters.contains(&ask) {
+                            self.letters.push(ask);
+                        }
+                        (*g).clone()
+                    }
                     Err(e) => return self.err(at, e),
                 }
             }

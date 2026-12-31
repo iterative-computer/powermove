@@ -69,6 +69,7 @@ fn manifest(files: &[PathBuf], put: impl Fn(&[u8]) -> Hash) -> Manifest {
         composition: "main".into(),
         saving_app_version: None,
         settings,
+        solid: Default::default(),
         text: project.clone(),
         project,
         definitions: None,
@@ -84,6 +85,10 @@ fn look(path: &Path) -> Vec<String> {
     let reading = Reading::of(path);
     let mut all = vec![format!("{reading:?}")];
     let pool = FramePool::new(0);
+    // As a texture inside a model.
+    let inside = image::read_bytes(&std::fs::read(path).unwrap(), &pool);
+    let inside = inside.map(|still| (still.frame.md5_hex().unwrap(), format!("{still:?}")));
+    all.push(format!("{inside:?}"));
     for rendition in [Rendition::Hdr, Rendition::SdrBase] {
         let still = image::read_with(path, &pool, rendition).map(|still| {
             (still.frame.md5_hex().unwrap(), still.frame.format.clone(), format!("{still:?}"))

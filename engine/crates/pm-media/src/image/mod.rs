@@ -284,6 +284,21 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
     read_with(path, pool, Rendition::Hdr)
 }
 
+/// [`read`] for a picture inside another file, a model's texture. The readers
+/// take files, so it is one for as long as that takes.
+pub fn read_bytes(bytes: &[u8], pool: &FramePool) -> Result<StillImage> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    if let Some(opener) = crate::elsewhere::opener() {
+        return opener.still_of(bytes, pool);
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("powermove-{}-{number}.img", std::process::id()));
+    let still = std::fs::write(&path, bytes).map_err(Into::into).and_then(|()| read(&path, pool));
+    let _ = std::fs::remove_file(&path);
+    still
+}
+
 /// [`read`], choosing the rendition of a still with a gain map. JPEG and
 /// AVIF stills are asked of ImageIO only when their headers carry the
 /// structure a gain map needs (a JPEG's MPF segment, an AVIF's `tmap`), so

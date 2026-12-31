@@ -60,11 +60,13 @@ project finds the layer by it. One `stopped` line for every place, at most 64.
 | 24 | a file changed on the Mac since the export was asked for; only packing says it |
 | 30 | drawing failed |
 | 31 | mixing failed |
+| 32 | nothing was finished for 15 minutes (`PM_MOVIE_PATIENCE`, in seconds) |
 | 40 | there is no card that draws |
 | 41 | there is no card that encodes, or its driver is too old |
 | 42 | the card has no HEVC |
 | 43 | the card has no 10-bit HEVC |
 | 44 | the card does not encode this size |
+| 45 | the card has too little memory for the 3D, by what is free before the start or while drawing |
 | 50 | encoding failed |
 | 51 | the disk is full |
 | 52 | the file could not be written |

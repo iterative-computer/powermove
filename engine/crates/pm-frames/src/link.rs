@@ -38,6 +38,8 @@ pub const FIRST: RawFd = 3;
 const MOST: usize = 512 << 20;
 /// The most samples of one picture, and its longest side.
 const PICTURE: usize = 2 << 30;
+/// The most a picture inside another file takes there.
+const INSIDE: usize = 512 << 20;
 const SIDE: usize = 65_536;
 
 /// What the drawer asks for. Files have no other names than their hashes.
@@ -46,6 +48,8 @@ enum Ask {
     Movie(Hash),
     Probe(Hash),
     Still(Hash, Rendition),
+    /// A picture that is in no file of its own: so many bytes follow.
+    StillOf(usize),
     Animation(Hash),
     GainMap(Hash),
     /// Opens a movie's frames, by a number of the drawer's.

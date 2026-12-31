@@ -250,8 +250,7 @@ pub fn unsupported_with_fonts(
 /// The check for a renderer as configured: media facts when `assets` is
 /// given, effects, transitions, and extension layers against `effects`
 /// when the renderer holds definitions (`Effects::configured`), and text
-/// drawn when it has fonts; 3D when `metal`, on a device that takes the
-/// engine's own Metal shaders. What the job engine, stills, and `pm-cli`
+/// drawn when it has fonts; 3D when `solid` (`Renderer::set_draws_3d`). What the job engine, stills, and `pm-cli`
 /// route with (`Renderer::unsupported_with_media`).
 pub fn unsupported_for(
     document: &Document,
@@ -259,7 +258,7 @@ pub fn unsupported_for(
     assets: Option<&dyn AssetResolver>,
     effects: Option<&crate::effects::Effects>,
     fonts: bool,
-    metal: bool,
+    solid: bool,
 ) -> Vec<Unsupported> {
     check(
         document,
@@ -267,7 +266,7 @@ pub fn unsupported_for(
         assets,
         effects.filter(|e| e.configured()),
         fonts,
-        metal,
+        solid,
     )
 }
 
@@ -280,7 +279,7 @@ fn check(
     assets: Option<&dyn AssetResolver>,
     effects: Option<&crate::effects::Effects>,
     fonts: bool,
-    metal: bool,
+    solid: bool,
 ) -> Vec<Unsupported> {
     // One look at each media file per check (`media::StampFrame`).
     let _stamps = crate::media::StampFrame::begin();
@@ -324,7 +323,7 @@ fn check(
             continue;
         };
         check_composition(
-            root, &id, comp, sampled, assets, effects, fonts, metal, &mut out, &mut stack,
+            root, &id, comp, sampled, assets, effects, fonts, solid, &mut out, &mut stack,
         );
     }
     out.into_iter().collect()
@@ -339,7 +338,7 @@ fn check_composition(
     assets: Option<&dyn AssetResolver>,
     effects: Option<&crate::effects::Effects>,
     fonts: bool,
-    metal: bool,
+    solid: bool,
     out: &mut BTreeSet<Unsupported>,
     stack: &mut Vec<(String, bool)>,
 ) {
@@ -349,8 +348,13 @@ fn check_composition(
     };
     let mut has_3d = false;
     let groups = GroupIndex::new(layers);
+    // The old scenes draw what is extruded flat, on a Mac too.
+    let flat = node::is_str(node::member(Some(root), "render3d"), "electron");
     for layer in layers {
         let ty = js::layer_type(layer);
+        if !solid && !flat && ty.as_str() != "extension" && pm_eval::space3d::has_depth(layer) {
+            add(layer, Feature::LayerType("3D".into()));
+        }
         if !DRAWN.contains(&ty.as_str()) && !NOT_VISUAL.contains(&ty.as_str()) {
             match ty.as_str() {
                 "extension" => {
@@ -358,8 +362,7 @@ fn check_composition(
                         .map(|d| node::js_value_opt(Some(d)).to_js_string().to_string_lossy())
                         .unwrap_or_default();
                     match def.as_str() {
-                        // 3D is drawn on the Mac only, so far.
-                        def if !metal && is_3d(def, effects) => {
+                        def if !solid && is_3d(def, effects) => {
                             add(layer, Feature::LayerType("3D".into()));
                         }
                         pm_eval::parenting::Role3d::OBJECT => {

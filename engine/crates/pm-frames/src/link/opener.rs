@@ -1,7 +1,7 @@
 //! The side that has the files: every C library that reads one runs here.
 
 use std::collections::HashMap;
-use std::io::{ErrorKind, Result, Write};
+use std::io::{ErrorKind, Read, Result, Write};
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -10,11 +10,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig, SessionGuard};
 use pm_media::elsewhere::Sound;
 use pm_media::frame::DecodedFrame;
+use pm_media::image::StillImage;
 use pm_media::pool::FramePool;
 use pm_media::{MediaError, image, probe};
 use serde_json::Value;
 
-use super::{Ask, Film, No, Picture, Rest, Rows, all_of, hear, planes, say};
+use super::{Ask, Film, INSIDE, No, Picture, Rest, Rows, all_of, hear, planes, say};
 use crate::Stop;
 use crate::contract::{Asset, Hash, Manifest};
 
@@ -128,23 +129,15 @@ impl Opener {
             Ask::GainMap(file) => say(link, &whole(|| image::has_gain_map(&self.path(&file)))),
             Ask::Still(file, rendition) => {
                 let read = || image::read_with(&self.path(&file), &FramePool::new(0), rendition);
-                let still = match whole(read) {
-                    Ok(still) => still,
-                    Err(no) => return say(link, &Answer::<Picture>::Err(no)),
-                };
-                let picture = Picture {
-                    samples: (*still.frame.format).clone(),
-                    format: still.format,
-                    backend: still.backend,
-                    bit_depth: still.bit_depth,
-                    float: still.float,
-                    icc: still.color.icc.clone(),
-                    color: still.color,
-                    orientation: still.orientation,
-                    oriented: still.oriented,
-                };
-                say(link, &Answer::Ok(picture))?;
-                samples(link, &still.frame)
+                still(link, whole(read))
+            }
+            Ask::StillOf(length) => {
+                if length > INSIDE {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                let mut bytes = Vec::new();
+                link.take(length as u64).read_to_end(&mut bytes)?;
+                still(link, whole(|| image::read_bytes(&bytes, &FramePool::new(0))))
             }
             Ask::Frames { file, purpose, prefer, as_number } => {
                 let decoder = self.movie(&file).and_then(|movie| {
@@ -212,6 +205,26 @@ impl Opener {
             }
         }
     }
+}
+
+fn still(link: &mut UnixStream, read: Answer<StillImage>) -> Result<()> {
+    let still = match read {
+        Ok(still) => still,
+        Err(no) => return say(link, &Answer::<Picture>::Err(no)),
+    };
+    let picture = Picture {
+        samples: (*still.frame.format).clone(),
+        format: still.format,
+        backend: still.backend,
+        bit_depth: still.bit_depth,
+        float: still.float,
+        icc: still.color.icc.clone(),
+        color: still.color,
+        orientation: still.orientation,
+        oriented: still.oriented,
+    };
+    say(link, &Answer::Ok(picture))?;
+    samples(link, &still.frame)
 }
 
 /// Sends what `frame` shows, plane by plane.

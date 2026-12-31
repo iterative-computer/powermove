@@ -1422,7 +1422,7 @@ impl Renderer {
     /// Traces a still at its full size, to be cleaned by a scaler of that size.
     /// It is made on another thread meanwhile, so that `cancelled` never waits
     /// for more than a piece of the trace. [`Self::finish_settled`] ends it.
-    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[cfg(feature = "oidn")]
     pub fn trace_settled(&mut self, config: super::AdaptiveConfig, bounces: u32, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
         let size = (self.width, self.height);
         if self.metalfx_enabled
@@ -1451,7 +1451,7 @@ impl Renderer {
         ready
     }
     /// Gives the viewer's scalers their places back, as before the still.
-    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[cfg(feature = "oidn")]
     pub fn finish_settled(&mut self) {
         let Some(Settling { before, next, spare }) = self.settling.take() else { return };
         self.parked_fx = spare;
@@ -2107,7 +2107,7 @@ impl Renderer {
             return Err(crate::SUPERSEDED.into());
         }
         // Release export OIDN scratch heaps when switching back to interactive playback.
-        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        #[cfg(feature = "oidn")]
         if self.oidn_zc.is_some() {
             self.oidn_zc = None;
         }
@@ -2268,7 +2268,7 @@ impl Renderer {
         if !self.metalfx_enabled {
             return Err("MetalFX is disabled or unavailable; use portable denoising".into());
         }
-        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        #[cfg(feature = "oidn")]
         if let Some(zc) = &mut self.oidn_zc {
             zc.release_transient();
         }

@@ -40,22 +40,29 @@ engine)
   VERSION="${3:?the version of the app}"
   LIBS="${PM_LIBS:?where the libraries are}"
   export PM_ENGINE_BUILD="$VERSION"
-  FEATURES=()
+  FEATURES=(--features pm-frames/oidn)
   if [[ -n "${PM_LOSSLESS:-}" ]]; then
     # Encodes without a card, and draws what a build of the source packed. No
     # server asks for this version.
     [[ "$VERSION" == trial ]] || { echo "a build for tests is called trial" >&2; exit 1; }
     unset PM_ENGINE_BUILD
-    FEATURES=(--features pm-frames/lossless)
+    FEATURES+=(--features pm-frames/lossless)
   fi
   "$HERE/../linux/libs.sh" "$LIBS" "$LIBS.work"
-  export PM_FFMPEG_DIR="$LIBS/ffmpeg" PM_MEDIA_NATIVE_DIR="$LIBS/media" LD_LIBRARY_PATH="$LIBS/ffmpeg/lib"
-  (cd "$HERE/../.." && cargo build --locked --profile "$PROFILE" -p pm-frames -p pm-glsl --bins ${FEATURES[@]+"${FEATURES[@]}"})
+  export PM_FFMPEG_DIR="$LIBS/ffmpeg" PM_MEDIA_NATIVE_DIR="$LIBS/media" OIDN_DIR="$LIBS/oidn" \
+    LD_LIBRARY_PATH="$LIBS/ffmpeg/lib:$LIBS/oidn/lib"
+  (cd "$HERE/../.." && cargo build --locked --profile "$PROFILE" -p pm-frames -p pm-glsl --bins "${FEATURES[@]}")
   engine="$OUT/engines/$VERSION"
   for name in pm-movie pm-open pm-glsl-compiler; do
     install -D -t "$engine/bin" "$BUILT/$PROFILE/$name"
   done
   with_libraries "$engine/lib" "$engine"/bin/*
+  # The denoiser of 3D opens its part for the card, or for the processor, by
+  # name. Its licence and notices go where it goes.
+  cp -L "$LIBS"/oidn/lib/libOpenImageDenoise_device_*.so.* "$engine/lib/"
+  with_libraries "$engine/lib" "$engine"/lib/libOpenImageDenoise_device_*
+  mkdir -p "$engine/notices"
+  cp -R "$LIBS/oidn/share/doc/oidn" "$engine/notices/"
   # Opened by name when a card is asked for, and what its driver is linked with.
   for name in libvulkan.so.1 libdl.so.2 libpthread.so.0 librt.so.1; do
     cp -L "$(ldconfig -p | awk -v name="$name" '$1 == name { print $NF; exit }')" "$engine/lib/"

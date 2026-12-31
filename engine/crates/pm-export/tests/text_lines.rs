@@ -24,7 +24,7 @@ mod mac {
     use pm_protocol::priority::{AlphaOutput, ExportFormat, ExportSettings, QualityTier};
     use pm_render::Renderer;
     use pm_render::text::TextFonts;
-    use pm_render::text::lines::SentFonts;
+    use pm_render::text::lines::{SentFonts, Tape};
     use serde_json::json;
 
     use crate::support::doc::*;
@@ -101,9 +101,10 @@ mod mac {
     }
 
     fn lay_out(renderer: &mut Renderer, job: &ExportJob) -> Vec<u8> {
-        renderer.set_text_fonts(Some(fonts()));
+        let tape = Tape::default();
+        renderer.set_text_fonts(Some(Box::new(tape.record(fonts()))));
         let plan = plan_export_for(job, renderer).unwrap();
-        lay_out_text(renderer, fonts(), job, &plan, &AtomicBool::new(false)).unwrap()
+        lay_out_text(renderer, &tape, job, &plan, &AtomicBool::new(false)).unwrap()
     }
 
     fn sent(bytes: &[u8]) -> Option<Box<dyn TextFonts>> {

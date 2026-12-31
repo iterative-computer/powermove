@@ -2816,10 +2816,10 @@ fn draw_one_ahead(
         hold();
     }
     engine.set_playback_interrupt(Some(interrupt.clone()));
-    MATERIAL_PLAYBACK.replace(Some(interrupt.clone()));
+    studio::MATERIAL_PLAYBACK.replace(Some(interrupt.clone()));
     let overlays = OverlayGeometry::default();
     let frame = engine.frame(scene, spec, None, &overlays, render::Readback::Ahead, trace);
-    MATERIAL_PLAYBACK.replace(None);
+    studio::MATERIAL_PLAYBACK.replace(None);
     engine.set_playback_interrupt(None);
     // Override layers it still waits for are asked for now: by its turn they
     // may have landed.
@@ -3206,12 +3206,6 @@ const MAX_LEAD_REFRESHES: f64 = 6.;
 /// A jump of more frames than this (2 s at 24 fps) between played frames
 /// is a seek, not a stall; a short seek taken for one only renders more.
 const DROPS_AT_MOST: i64 = 48;
-thread_local! {
-    // Studio captures use a separate renderer, reached through the compositor
-    // on this same worker. Exact reads and offscreen jobs keep their own policy.
-    static MATERIAL_PLAYBACK: std::cell::RefCell<Option<pm_render::media::Interrupt>> =
-        const { std::cell::RefCell::new(None) };
-}
 
 /// One frame taken from the shared state, drawn without its lock.
 struct Work {
@@ -5525,12 +5519,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             } else {
                                 interrupt.clone()
                             };
-                            MATERIAL_PLAYBACK.replace(Some(mat_interrupt));
+                            studio::MATERIAL_PLAYBACK.replace(Some(mat_interrupt));
                         }
                         engine.keep_playback_loop = keep_playback_loop;
                         let frame =
                             engine.frame(&scene, spec, layer.as_ref(), &overlays, read, trace);
-                        MATERIAL_PLAYBACK.replace(None);
+                        studio::MATERIAL_PLAYBACK.replace(None);
                         if interactive_unsliced {
                             engine.set_playback_interrupt(None);
                         } else {

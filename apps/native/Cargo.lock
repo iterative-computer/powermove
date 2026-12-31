@@ -6024,7 +6024,6 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "pm-audio",
- "pm-code3d",
  "pm-color",
  "pm-eval",
  "pm-export",
@@ -6043,6 +6042,7 @@ dependencies = [
  "pm-proxy",
  "pm-render",
  "pm-scene3d",
+ "pm-studio-scene",
  "pm-studio3d-engine",
  "pm-telemetry",
  "pm-text",
@@ -6798,6 +6798,7 @@ dependencies = [
 name = "pm-studio"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
  "glam",
  "image",
@@ -6808,6 +6809,26 @@ dependencies = [
  "serde",
  "serde_json",
  "wgpu",
+]
+
+[[package]]
+name = "pm-studio-scene"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "pm-code3d",
+ "pm-eval",
+ "pm-export",
+ "pm-kernel",
+ "pm-model",
+ "pm-protocol",
+ "pm-render",
+ "pm-scene3d",
+ "pm-studio3d-engine",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

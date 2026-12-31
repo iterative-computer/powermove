@@ -367,9 +367,8 @@ pub struct Scene3dRenderer {
     /// Studio renders object layers when on (path traced, scene3d/studio.rs).
     studio: Option<super::studio::StudioPass>,
     pub(crate) provider: Option<super::provider::Pass>,
-    /// The resolve weighting pass, once asked for (`None` inside: the
-    /// device has no passthrough MSL).
-    weighting: Option<Option<super::karis::Weighting>>,
+    /// The resolve weighting pass, once asked for.
+    weighting: Option<super::karis::Weighting>,
 }
 
 impl Default for Scene3dRenderer {
@@ -1067,16 +1066,22 @@ impl Scene3dRenderer {
                 .create_view(&wgpu::TextureViewDescriptor::default())
         };
         // Every pass clears the color samples and discards them after the
-        // resolve, so they live in tile memory only (memoryless on Metal).
+        // resolve, so they live in tile memory only (memoryless on Metal),
+        // but where another pass weights them ([`super::karis`]).
         // Depth is kept between the prepass and the layers of a depth set.
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let color = if super::karis::in_tile(device) || samples < 2 {
+            wgpu::TextureUsages::TRANSIENT_ATTACHMENT
+        } else {
+            wgpu::TextureUsages::TEXTURE_BINDING
+        };
         self.attachments = Some(Attachments {
             width,
             height,
             samples,
             color: make(
                 wgpu::TextureFormat::Rgba16Float,
-                attachment | wgpu::TextureUsages::TRANSIENT_ATTACHMENT,
+                attachment | color,
                 "3d msaa color",
             ),
             depth: make(
@@ -1671,20 +1676,26 @@ impl Scene3dRenderer {
                         list.push(prepared);
                     }
                 }
-                let weighting = if samples > 1 {
-                    self.weighting
-                        .get_or_insert_with(|| super::karis::Weighting::new(device, SAMPLES))
-                        .as_mut()
-                        .map(|w| {
-                            let params = w.params(device, scene.exposure as f32);
-                            (&*w, params)
-                        })
+                let exposure = scene.exposure as f32;
+                let (in_tile, apart) = if samples > 1 {
+                    let w = self
+                        .weighting
+                        .get_or_insert_with(|| super::karis::Weighting::new(device, SAMPLES));
+                    match w {
+                        super::karis::Weighting::InTile(w) => {
+                            let params = w.params(device, exposure);
+                            (Some((&*w, params)), None)
+                        }
+                        super::karis::Weighting::Apart(w) => (None, Some(&*w)),
+                    }
                 } else {
-                    None
+                    (None, None)
                 };
                 let a = self.attachments.as_ref().expect("attachments");
                 let resolve = resolve.expect("a resolve target");
-                let (view, resolve_target, store) = if samples > 1 {
+                let (view, resolve_target, store) = if apart.is_some() {
+                    (&a.color, None, wgpu::StoreOp::Store)
+                } else if samples > 1 {
                     (&a.color, Some(resolve), wgpu::StoreOp::Discard)
                 } else {
                     (resolve, None, wgpu::StoreOp::Store)
@@ -1720,8 +1731,12 @@ impl Scene3dRenderer {
                 for p in &list {
                     p.draw(&mut rp);
                 }
-                if let Some((w, params)) = &weighting {
+                if let Some((w, params)) = &in_tile {
                     w.draw(&mut rp, params);
+                }
+                drop(rp);
+                if let Some(w) = apart {
+                    w.resolve(device, encoder, &a.color, resolve, exposure);
                 }
             }
         }
@@ -2039,8 +2054,8 @@ impl Scene3dRenderer {
     }
 
     /// Whether a color pass weights its samples ([`super::karis`]).
-    fn weighted(&self, device: &wgpu::Device) -> bool {
-        self.samples > 1 && pm_gpu::msl::supported(device)
+    fn weighted(&self) -> bool {
+        self.samples > 1
     }
 
     fn output(&self, device: &wgpu::Device, pool: &mut TargetPool, w: u32, h: u32) -> Target {
@@ -2139,7 +2154,7 @@ impl Scene3dRenderer {
             color: out,
             depth,
             color_space: OutputColor3d::LinearScene {
-                weighted: self.weighted(device),
+                weighted: self.weighted(),
                 exposure: scene.exposure as f32,
                 background: background
                     .then_some(scene.background)
@@ -2205,7 +2220,7 @@ impl Scene3dRenderer {
             color: out,
             depth,
             color_space: OutputColor3d::LinearScene {
-                weighted: self.weighted(device),
+                weighted: self.weighted(),
                 exposure: scene.exposure as f32,
                 background: scene
                     .background

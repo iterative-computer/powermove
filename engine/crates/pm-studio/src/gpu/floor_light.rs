@@ -5,7 +5,8 @@
 //! So store the answers in a map instead: a couple of rays per point, cleaned
 //! as a picture of the floor, where nothing but light and shadow has an edge.
 //! Then a look at the floor, straight on or in a reflection, is one lookup.
-use super::oidn_zero_copy::{self as oidn, SharedMetalBuffer};
+use super::oidn_zero_copy as oidn;
+use crate::denoise::{SharedBuffer, create_shared_buffer};
 use super::*;
 use crate::denoise;
 use crate::math::{Vec3, v3};
@@ -238,7 +239,7 @@ pub(super) struct Cleaner {
     filters: Vec<denoise::Filter>,
     images: [wgpu::Buffer; 2],
     // Keep the storage alive until the filters are done with it.
-    _shared: [SharedMetalBuffer; 2],
+    _shared: [SharedBuffer; 2],
     buffers: [denoise::Buffer; 2],
 }
 
@@ -266,9 +267,9 @@ impl Cleaner {
         let mut shared = Vec::new();
         for label in ["floor light", "clean floor light"] {
             let usage = wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
-            let (image, mtl) = oidn::create_shared_buffer(&r.device, &r.queue, label, plan.points() * 16, usage);
+            let (image, mtl) = create_shared_buffer(&r.device, &r.queue, label, plan.points() * 16, usage);
             images.push(image);
-            shared.push(mtl.ok_or("no shared Metal buffer for the floor")?);
+            shared.push(mtl.ok_or("no shared buffer for the floor")?);
         }
         let mut c = Self {
             device,

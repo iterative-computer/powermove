@@ -90,6 +90,7 @@ impl Out {
                 draft_from_proxies: false,
                 delivery: Default::default(),
             },
+            solid: Default::default(),
             project,
             definitions,
             text,

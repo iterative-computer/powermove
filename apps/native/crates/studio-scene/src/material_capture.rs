@@ -609,14 +609,7 @@ impl DocumentSource {
         renderer: &mut pm_render::Renderer,
     ) -> Result<(), String> {
         if renderer.material_capture_binding() != Some(self.capture_id) {
-            if let Some(fonts) = &self.capture_fonts {
-                renderer.set_text_fonts(Some(Box::new(pm_render::text::host::EngineFonts::new(
-                    &fonts.broker,
-                    &fonts.health,
-                ))));
-            } else {
-                renderer.set_text_fonts(None);
-            }
+            renderer.set_text_fonts(self.fonts.as_ref().map(super::super::Fonts::make));
             renderer.set_document_effects(
                 &self.snapshot.document,
                 &self.capture_definitions.definitions,
@@ -633,7 +626,7 @@ impl DocumentSource {
         tier: Tier,
     ) -> Result<bool, String> {
         let refs = self.material_references(request)?;
-        let interrupt = crate::MATERIAL_PLAYBACK.with(|value| value.borrow().clone());
+        let interrupt = super::MATERIAL_PLAYBACK.with(|value| value.borrow().clone());
         let playback = interrupt.is_some() && !matches!(tier, Tier::Final { .. });
         if refs.is_empty() {
             return Ok(false);

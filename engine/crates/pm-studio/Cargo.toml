@@ -24,11 +24,16 @@ objc2-metal = { version = "0.3.2", optional = true, default-features = false, fe
     "MTLCommandEncoder", "MTLCommandQueue", "MTLDevice", "MTLResource",
 ] }
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+# Vulkan as wgpu has it: the memory of a buffer, for the denoiser.
+ash = { version = "0.38", optional = true, default-features = false }
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+
 [features]
 yardstick = []
 # Final-frame denoising with Intel Open Image Denoise (Apache-2.0), linked
 # from OIDN_DIR or Homebrew's open-image-denoise.
-oidn = ["dep:objc2", "dep:objc2-metal"]
+oidn = ["dep:ash", "dep:objc2", "dep:objc2-metal"]
 # macOS 26+ temporal denoising/upscaling; older systems use WGSL history/à-trous.
 metalfx = []
 

@@ -43,7 +43,7 @@ pub fn ready(
     cancel: &AtomicBool,
 ) -> Result<Ready, Stop> {
     let records = pm_eval::node::member(job.document.root(), "assets");
-    let effects = effect_assets(job);
+    let raw = read_raw(job);
     // One for each file: a sequence has as many as frames.
     let mut each = vec![];
     for (id, media) in &locked.media {
@@ -61,7 +61,7 @@ pub fn ready(
         if cancel.load(Ordering::Relaxed) {
             return Err(Stop::Cancelled);
         }
-        one(&locked.files[*path], path, interp, effects.contains(*id), files)
+        one(&locked.files[*path], path, interp, raw.contains(*id), files)
     });
     let mut sent = each.iter().zip(sent);
     let mut out = Ready::default();
@@ -125,9 +125,9 @@ pub fn ready(
     Ok(out)
 }
 
-/// The assets an effect reads by itself (a LUT, an image). It opens the file
-/// its own way, so the file goes as it is.
-fn effect_assets(job: &ExportJob) -> BTreeSet<String> {
+/// The assets an effect (a LUT, an image) or a 3D object (a model, a texture)
+/// reads by itself. It opens the file its own way, so the file goes as it is.
+fn read_raw(job: &ExportJob) -> BTreeSet<String> {
     use pm_model::NodeKind;
     let mut out = BTreeSet::new();
     let mut look: Vec<_> = job.document.root().into_iter().collect();
@@ -141,6 +141,10 @@ fn effect_assets(job: &ExportJob) -> BTreeSet<String> {
                     {
                         out.insert(id.to_string_lossy());
                     }
+                    // A 3D object names its textures by their ids alone.
+                    if matches!(key.as_str(), Some("data" | "extrusion")) {
+                        strings(value, &mut out);
+                    }
                     look.push(value);
                 }
             }
@@ -150,12 +154,22 @@ fn effect_assets(job: &ExportJob) -> BTreeSet<String> {
     out
 }
 
+/// Every string in `node`: any of them may be an asset's id.
+fn strings(node: &pm_model::Node, out: &mut BTreeSet<String>) {
+    match node.kind() {
+        pm_model::NodeKind::String(s) => _ = out.insert(s.to_string_lossy()),
+        pm_model::NodeKind::Array(items) => items.iter().for_each(|item| strings(item, out)),
+        pm_model::NodeKind::Object(map) => map.iter().for_each(|(_, item)| strings(item, out)),
+        _ => {}
+    }
+}
+
 /// The file at `path` for another machine, or why it can't have one.
 fn one(
     file: &File,
     path: &Path,
     interp: &Interpretation,
-    for_effect: bool,
+    raw: bool,
     files: &Path,
 ) -> Result<Result<Sent, Refusal>, Stop> {
     let failed = |e: std::io::Error| Stop::Failed(format!("{}: {e}", name(path)));
@@ -186,8 +200,8 @@ fn one(
             Err(ProbeIssue::Unreadable(why)) => return refused(why),
         },
     };
-    if made.is_some() && for_effect {
-        return refused("an effect reads it, and only a Mac opens it".into());
+    if made.is_some() && raw {
+        return refused("an effect or a 3D object reads it, and only a Mac opens it".into());
     }
     Ok(Ok(match made {
         Some(bytes) => Sent {

@@ -3,6 +3,7 @@
 # the image of this folder: FFmpeg from third_party/ffmpeg/sources.lock (the
 # Mac's version and rules: LGPL parts only, no ProRes encoder, no ProRes RAW)
 # and dav1d, OpenEXRCore and libjpeg-turbo from pm-media/native/sources.lock.
+# Beside them Open Image Denoise, for 3D, with its licence and its notices.
 #
 # What the footage reader opens comes from strangers, so FFmpeg is built with
 # the containers and decoders Powermove supports (required-components.tsv) and
@@ -10,8 +11,9 @@
 # H.264 and HEVC are encoded by an NVIDIA card (NVENC), whose driver is opened
 # when a movie is made.
 #
-#   libs.sh <out> <work>     out/ffmpeg and out/media, for PM_FFMPEG_DIR and
-#                            PM_MEDIA_NATIVE_DIR; <work> keeps the downloads
+#   libs.sh <out> <work>     out/ffmpeg, out/media and out/oidn, for
+#                            PM_FFMPEG_DIR, PM_MEDIA_NATIVE_DIR and OIDN_DIR;
+#                            <work> keeps the downloads
 #
 # PM_LOSSLESS=1 adds FFV1, for pm-export's `lossless` tests. Never ship that.
 set -euo pipefail
@@ -24,6 +26,8 @@ ARCH="$(uname -m)"
 FFMPEG_LOCK="$ENGINE/third_party/ffmpeg/sources.lock"
 MEDIA_LOCK="$ENGINE/crates/pm-media/native/sources.lock"
 LINUX_LOCK="$HERE/sources.lock"
+OIDN=("oidn-$ARCH")
+[[ "$ARCH" == x86_64 ]] || OIDN+=("ispc-$ARCH")
 COMPONENTS="$ENGINE/third_party/ffmpeg/required-components.tsv"
 
 [[ "$(uname -s)" == Linux ]] || { echo "builds on Linux only" >&2; exit 1; }
@@ -127,18 +131,43 @@ build_ffmpeg() {
   make -j"$JOBS"
   make install
 }
+# The processor's part, the one for NVIDIA cards where there is one, and TBB,
+# which both take from beside them.
+build_oidn() {
+  local from="$WORK/src/oidn-$ARCH" lib="$OUT/oidn/lib" notices="$OUT/oidn/share/doc/oidn"
+  mkdir -p "$lib" "$notices"
+  if [[ "$ARCH" == aarch64 ]]; then
+    cmake -S "$from" -B "$WORK/build/oidn" -G Ninja -DCMAKE_BUILD_TYPE=Release -DOIDN_APPS=OFF \
+      -DISPC_EXECUTABLE="$WORK/src/ispc-$ARCH/bin/ispc" -DCMAKE_INSTALL_PREFIX="$P/oidn" -DCMAKE_INSTALL_LIBDIR=lib
+    cmake --build "$WORK/build/oidn" -j "$JOBS"
+    cmake --install "$WORK/build/oidn"
+    cp "$from"/{LICENSE.txt,third-party-programs*.txt} "$notices/"
+    cp -L /usr/lib/aarch64-linux-gnu/libtbb.so.12 "$lib/"
+    from="$P/oidn"
+  else
+    cp "$from"/doc/{LICENSE.txt,third-party-programs.txt,third-party-programs-oneTBB.txt} "$notices/"
+    cp -P "$from"/lib/{libtbb.so.12*,libOpenImageDenoise_device_cuda.so.*} "$lib/"
+  fi
+  cp -P "$from"/lib/libOpenImageDenoise{.so*,_core.so.*,_device_cpu.so.*} "$lib/"
+  cp -R "$from/include" "$OUT/oidn/"
+}
 
-for name in zlib libvpx opus dav1d meson openexr imath libjpeg-turbo nv-codec-headers ffmpeg; do source_of "$name" & pids+=($!); done
+for name in zlib libvpx opus dav1d meson openexr imath libjpeg-turbo nv-codec-headers ffmpeg "${OIDN[@]}"; do source_of "$name" & pids+=($!); done
 for pid in "${pids[@]}"; do wait "$pid"; done
 
+# Ends at the first command that fails, which `build_x || …` would not.
+build() {
+  "build_$1" >"$WORK/log/$1" 2>&1 &
+  wait $! || { tail -60 "$WORK/log/$1" >&2; echo "$1 failed" >&2; exit 1; }
+}
 # The small ones beside each other, then FFmpeg over them.
 pids=()
-for name in zlib libvpx opus dav1d openexr jpeg; do
-  ( "build_$name" ) >"$WORK/log/$name" 2>&1 || { tail -40 "$WORK/log/$name" >&2; echo "$name failed" >&2; exit 1; } &
+for name in zlib libvpx opus dav1d openexr jpeg oidn; do
+  build "$name" &
   pids+=($!)
 done
 for pid in "${pids[@]}"; do wait "$pid"; done
-( build_ffmpeg ) >"$WORK/log/ffmpeg" 2>&1 || { tail -60 "$WORK/log/ffmpeg" >&2; exit 1; }
+build ffmpeg
 
 M="$OUT/media"
 mkdir -p "$M/lib" "$M/include/openexr/Imath" "$M/include/turbojpeg"

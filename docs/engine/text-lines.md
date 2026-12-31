@@ -29,13 +29,21 @@ or grows past the mask limit sends its contours once.
 On the Mac:
 
 ```rust
-renderer.set_text_fonts(Some(fonts()));
+let tape = Tape::default();
+renderer.set_text_fonts(Some(Box::new(tape.record(fonts()))));
 let plan = plan_export_for(&job, &renderer)?;
-let text = lay_out_text(&mut renderer, fonts(), &job, &plan, &cancel)?;
+let text = lay_out_text(&mut renderer, &tape, &job, &plan, &cancel)?;
 ```
 
 This plans every frame the export plans and draws none: motion-blur samples,
 nested compositions, and the frames that `ChromaPolicy` looks ahead at.
+
+3D has text of its own: letters with depth, compositions on the screens and
+surfaces of objects, and `text()` in a model written as code. Each asks other
+fonts than the renderer's, so all of them record on the one tape
+(`pm_studio_scene::Fonts`), and `Renderer::laid_out` prepares the scenes of a
+frame without tracing them. The letters of code are CoreText's outlines, kept
+as they are.
 
 On the other machine:
 
@@ -47,7 +55,7 @@ Then `plan_export_for` and `run_export` as usual, with the same document, job an
 size, scale or motion-blur setting asks other questions.
 
 To record something other than an export, give the renderer
-`RecordingFonts::new(fonts)` before its first frame and read the `Tape`.
+`Tape::record(fonts)` before its first frame and read the tape.
 
 ## A question without an answer
 

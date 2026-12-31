@@ -179,6 +179,7 @@ impl StudioService {
                 m.backend = match d.backend() {
                     crate::oidn::Backend::Cpu => "cpu",
                     crate::oidn::Backend::Metal => "metal",
+                    crate::oidn::Backend::Card => "card",
                 };
                 m.beauty_pixels = d.timings().beauty_pixels;
                 (m.projected_beauty_pixels, m.beauty_layers) = projected.get();
@@ -282,6 +283,7 @@ fn denoise_backend() -> Result<&'static str, String> {
         Ok(match slot.as_ref().unwrap().backend() {
             crate::oidn::Backend::Cpu => "cpu",
             crate::oidn::Backend::Metal => "metal",
+            crate::oidn::Backend::Card => "card",
         })
     })
 }

@@ -481,6 +481,7 @@ pub struct Renderer {
     bracket: Option<Arc<dyn CommandBracket>>,
     /// A fallback runner the renderer waits on ([`Renderer::set_fallback_host`]).
     fallback_host: Option<Arc<dyn crate::shader_layers::FallbackHost>>,
+    draws_3d: bool,
     /// Effect, transition, and layer definitions and their programs
     /// (`crate::effects`, contract 10): the renderer's own effect host.
     effects: Effects,
@@ -554,6 +555,7 @@ impl Renderer {
     /// `FLOAT32_FILTERABLE` and `FLOAT32_BLENDABLE` (`pm_gpu::Gpu` requests
     /// them when present).
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Renderer {
+        let draws_3d = pm_gpu::msl::supported(&device);
         let pipelines = Pipelines::new(&device);
         let media = MediaCache::new(&device, &queue);
         let text_gpu = crate::text::gpu::TextGpu::new(&device);
@@ -581,6 +583,7 @@ impl Renderer {
             effect_host: None,
             shaders: Default::default(),
             fallback_host: None,
+            draws_3d,
             explicit_meshes: Default::default(),
             compat: None,
             reuse: crate::reuse::DrawReuse::new(),
@@ -1433,13 +1436,26 @@ impl Renderer {
             Some(assets),
             effects,
             self.text.has_fonts(),
-            pm_gpu::msl::supported(&self.device),
+            self.draws_3d,
         );
         // A runner the renderer waits on draws what only WebGL can.
         if self.fallback_host.is_some() {
             list.retain(|u| !matches!(u.feature, Feature::ShaderFallback(_)));
         }
         list
+    }
+
+    /// Whether 3D is drawn or refused by name. At first it is drawn on a Mac
+    /// alone: whoever draws it on another machine has compared the two.
+    pub fn set_draws_3d(&mut self, draws: bool) {
+        self.draws_3d = draws;
+    }
+
+    /// Whether `composition` has layers that are refused where 3D is.
+    pub fn has_3d(&self, document: &Document, composition: &str) -> bool {
+        let effects = self.effect_host.is_none().then_some(&self.effects);
+        let list = capability::unsupported_for(document, composition, None, effects, true, false);
+        list.iter().any(|u| u.feature == Feature::LayerType("3D".into()))
     }
 
     /// The fonts text and captions layers lay out with (`None`: those

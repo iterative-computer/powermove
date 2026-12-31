@@ -94,7 +94,7 @@ fn switch2_fast_preview_matches_full(file: &Path, output: &Path, fonts: &RenderF
             &scene,
             preview,
             studio::ViewCamera::Active,
-            Some(fonts),
+            Some(fonts.into()),
         )
         .unwrap();
         let mut request = RenderRequest::sized(size, Precision::Float16);

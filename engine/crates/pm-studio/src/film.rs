@@ -17,7 +17,7 @@ impl PixelFilter {
     /// Match the variance of the offline film with four axial neighbours.
     /// A unit box contributes 1/12 per axis, each neighbour pair adds 2w.
     /// The Blackman-Harris kernel on [-1, 1] has second moment 0.07673711.
-    #[cfg(any(test, all(feature = "oidn", target_os = "macos")))]
+    #[cfg(any(test, feature = "oidn"))]
     pub(crate) fn neighbour_weight(self) -> f32 {
         match self {
             Self::Box => 0.,

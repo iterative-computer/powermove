@@ -511,6 +511,17 @@ impl PlaneOrder {
     }
 }
 
+/// Whether `layer` has a depth of its own: a 3D object, or text or a shape
+/// that is extruded. A flat layer in space has none.
+pub fn has_depth(layer: &Node) -> bool {
+    Role3d::of(layer) == Some(Role3d::Object)
+        || (flag(layer, "threeD")
+            && (node::is_str(layer.get("type"), "shape")
+                || node::is_str(layer.get("type"), "text"))
+            && layer.get("d").and_then(|d| d.get("extrusion"))
+                .is_some_and(|e| flag(e, "enabled")))
+}
+
 impl<'d> Scope<'_, 'd> {
     /// `value(PM, L, key, T, fallback)`: the channel as a finite number, or
     /// `fallback` when the channel is missing (`L.p?.[key] == null`) or not
@@ -927,18 +938,10 @@ impl<'d> Scope<'_, 'd> {
     /// The compositor and the scene builder must agree on which layers
     /// share depth. Keep plane-only compositions on their pixel-space lens.
     pub fn studio_surface(&self, layer: &Node) -> bool {
-        fn geometry(layer: &Node) -> bool {
-            Role3d::of(layer) == Some(Role3d::Object)
-                || (flag(layer, "threeD")
-                    && (node::is_str(layer.get("type"), "shape")
-                        || node::is_str(layer.get("type"), "text"))
-                    && layer.get("d").and_then(|d| d.get("extrusion"))
-                        .is_some_and(|e| flag(e, "enabled")))
-        }
-        geometry(layer)
+        has_depth(layer)
             || (node::is_str(layer.get("type"), "text")
                 && flag(layer, "threeD")
-                && *self.studio_geometry.get_or_init(|| self.layers().iter().any(geometry)))
+                && *self.studio_geometry.get_or_init(|| self.layers().iter().any(has_depth)))
     }
 
     pub fn projection_camera_3d(&mut self, time: f64) -> JsResult<Option<Camera3d>> {

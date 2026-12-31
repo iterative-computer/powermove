@@ -1,6 +1,6 @@
 //! The side that draws: it asks for what it would otherwise open.
 
-use std::io::{Error, ErrorKind, Read, Result};
+use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -80,8 +80,19 @@ impl Drawer {
         ask: &Ask,
         more: impl FnOnce(&T, &mut UnixStream) -> Result<M>,
     ) -> pm_media::Result<(T, M)> {
+        self.ask_with(ask, &[], more)
+    }
+
+    /// The same, for a question that ends with `bytes`.
+    fn ask_with<T: DeserializeOwned, M>(
+        &self,
+        ask: &Ask,
+        bytes: &[u8],
+        more: impl FnOnce(&T, &mut UnixStream) -> Result<M>,
+    ) -> pm_media::Result<(T, M)> {
         let answer = self.over(|link| {
             say(link, ask)?;
+            link.write_all(bytes)?;
             Ok(match hear::<std::result::Result<T, No>>(link)? {
                 Ok(fact) => {
                     let more = more(&fact, link)?;
@@ -95,6 +106,25 @@ impl Drawer {
 
     fn ask<T: DeserializeOwned>(&self, ask: &Ask) -> pm_media::Result<T> {
         self.ask_for(ask, |_, _| Ok(())).map(|(fact, ())| fact)
+    }
+
+    /// The picture `ask` is about, whose question ends with `bytes`.
+    fn picture(&self, ask: &Ask, bytes: &[u8], pool: &FramePool) -> pm_media::Result<StillImage> {
+        let (picture, frame) =
+            self.ask_with(ask, bytes, |picture: &Picture, link| frame(link, &picture.samples, pool))?;
+        if !(1..=8).contains(&picture.orientation) {
+            return Err(MediaError::invalid("a picture turned in no way there is"));
+        }
+        Ok(StillImage {
+            frame,
+            format: picture.format,
+            backend: picture.backend,
+            bit_depth: picture.bit_depth,
+            float: picture.float,
+            color: ImageColor { icc: picture.icc, ..picture.color },
+            orientation: picture.orientation,
+            oriented: picture.oriented,
+        })
     }
 
     fn number(&self) -> u64 {
@@ -149,22 +179,11 @@ impl elsewhere::Opener for &'static Drawer {
     }
 
     fn still(&self, path: &Path, pool: &FramePool, rendition: Rendition) -> pm_media::Result<StillImage> {
-        let ask = Ask::Still(self.file(path)?, rendition);
-        let (picture, frame) =
-            self.ask_for(&ask, |picture: &Picture, link| frame(link, &picture.samples, pool))?;
-        if !(1..=8).contains(&picture.orientation) {
-            return Err(MediaError::invalid("a picture turned in no way there is"));
-        }
-        Ok(StillImage {
-            frame,
-            format: picture.format,
-            backend: picture.backend,
-            bit_depth: picture.bit_depth,
-            float: picture.float,
-            color: ImageColor { icc: picture.icc, ..picture.color },
-            orientation: picture.orientation,
-            oriented: picture.oriented,
-        })
+        self.picture(&Ask::Still(self.file(path)?, rendition), &[], pool)
+    }
+
+    fn still_of(&self, bytes: &[u8], pool: &FramePool) -> pm_media::Result<StillImage> {
+        self.picture(&Ask::StillOf(bytes.len()), bytes, pool)
     }
 
     fn animation(&self, path: &Path) -> pm_media::Result<Option<Animation>> {
@@ -278,7 +297,6 @@ mod tests {
     use pm_media::elsewhere::Opener;
     use pm_protocol::color::{AlphaMode, Transfer};
     use serde_json::{Value, json};
-    use std::io::Write;
 
     /// A drawer whose one connection answers `said`, whatever it is asked.
     fn told(name: &str, said: Vec<u8>) -> (&'static Drawer, PathBuf) {

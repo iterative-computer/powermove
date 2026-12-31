@@ -152,6 +152,7 @@ fn why(ended: &str, told: &Told) -> Stop {
             10 | 11 => "folder",
             12 | 20 | 22 | 23 => "cannot_draw",
             21 => "missing",
+            45 => "memory",
             51 => "disk",
             60 => "broken",
             _ => "crashed",

@@ -5,7 +5,7 @@ pub use pm_studio::oidn;
 /// This build denoises Quality preview and Production/Final frames with Open
 /// Image Denoise; without it they use the engine's own guided filter.
 pub const OIDN: bool = cfg!(feature = "oidn");
-pub use pm_studio::{bvh, environment, gpu, sampling, math, mesh, nature, scatter, scene, terrain};
+pub use pm_studio::{bvh, environment, gpu, memory, sampling, math, mesh, nature, scatter, scene, terrain};
 pub mod compositor;
 pub mod extract;
 pub mod service;

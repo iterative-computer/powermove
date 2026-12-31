@@ -134,18 +134,8 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedImage, String> {
         return Err(format!("{format:?} images do not decode in Chromium"));
     }
     let key = crate::scene3d::model::sha_key(&[b"gltf image 1", bytes]);
-    // `pm-media` reads files: the bytes go to a content-addressed file in
-    // the temporary directory (written once).
-    let dir = std::env::temp_dir().join("powermove-gltf-images");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("{key:016x}.img"));
-    if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(bytes.len() as u64) {
-        let tmp = dir.join(format!("{key:016x}.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    }
     let pool = pm_media::pool::FramePool::new(0);
-    let still = pm_media::image::read(&path, &pool).map_err(|e| e.to_string())?;
+    let still = pm_media::image::read_bytes(bytes, &pool).map_err(|e| e.to_string())?;
     if still.frame.format.layout != pm_media::frame::Layout::Rgba {
         return ycbcr_image(key, &still);
     }

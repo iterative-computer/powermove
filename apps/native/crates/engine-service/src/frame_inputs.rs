@@ -489,19 +489,13 @@ pub fn draws_studio(doc: &pm_model::Document, comp: &str) -> bool {
     false
 }
 
-#[cfg(feature = "kernel")]
-pub(crate) fn model_asset_id(layer: &Node) -> Option<String> {
-    let source = layer.get("d")?.get("data")?.get("object")?.get("source")?;
-    string(source.get("assetId")?).filter(|id| !id.is_empty())
-}
-
 /// An imported model, or one written as code: not a light, or a plain shape.
 #[cfg(feature = "kernel")]
 fn loads_model(layer: &Node) -> bool {
     let code = || {
         string(layer.get("d")?.get("data")?.get("object")?.get("source")?.get("code")?)
     };
-    model_asset_id(layer).is_some() || code().is_some_and(|code| !code.trim().is_empty())
+    crate::studio::model_asset_id(layer).is_some() || code().is_some_and(|code| !code.trim().is_empty())
 }
 
 /// A moment at which 3D models with much to load appear.
@@ -663,7 +657,7 @@ impl StudioActivity {
                         entry.1 += cut.offset + cut.duration;
                     }
                     let Some(id) = child else {
-                        if let Some(asset) = model_asset_id(layer) {
+                        if let Some(asset) = crate::studio::model_asset_id(layer) {
                             activity.models.push((entry.0, entry.1, asset));
                         }
                         continue;

@@ -27,11 +27,12 @@ use pm_protocol::definitions::DefinitionSnapshot;
 use pm_protocol::priority::ExportSettings;
 use pm_render::Renderer;
 use pm_render::compat::CompatRasters;
-use pm_render::text::TextFonts;
+use pm_render::text::lines::Tape;
+use pm_studio_scene::Fonts;
 use pm_text::file_version::FileVersion;
 use serde::{Deserialize, Serialize};
 
-use crate::contract::{ENGINE, FILES, Hash, Hasher, MANIFEST, Manifest, VERSION, part, write_new};
+use crate::contract::{ENGINE, FILES, Hash, Hasher, MANIFEST, Manifest, Solid, VERSION, part, write_new};
 use crate::{Stop, layers, without_a_file};
 pub use refuse::Refusal;
 
@@ -41,6 +42,7 @@ pub struct Export<'a> {
     pub document: &'a Document,
     pub composition: String,
     pub settings: ExportSettings,
+    pub solid: Solid,
     /// What the project's extensions contribute.
     pub definitions: Vec<DefinitionSnapshot>,
     /// Where the originals are, by asset.
@@ -59,6 +61,7 @@ pub struct Locked {
     saving_app_version: Option<String>,
     composition: String,
     settings: ExportSettings,
+    solid: Solid,
     definitions: Vec<DefinitionSnapshot>,
     media: BTreeMap<String, Media>,
     left_out: BTreeSet<String>,
@@ -85,7 +88,7 @@ struct File {
 /// What the app gives a pack that isn't in the document.
 pub struct Mac<'a> {
     /// The fonts the project is drawn with here.
-    pub fonts: &'a dyn Fn() -> Option<Box<dyn TextFonts>>,
+    pub fonts: Fonts,
     /// The extensions that draw layers themselves, for an export whose
     /// settings name them (`DeliveryOptions::compat`).
     pub layers: Option<Arc<dyn CompatRasters>>,
@@ -107,6 +110,7 @@ impl Locked {
             saving_app_version: export.document.saving_app_version().map(str::to_owned),
             composition: export.composition,
             settings: export.settings,
+            solid: export.solid,
             definitions,
             media: BTreeMap::new(),
             left_out: BTreeSet::new(),
@@ -227,11 +231,15 @@ impl Locked {
         let media = media::ready(self, &job, &files, mac.cancel)?;
         refused.extend(media.refused.iter().cloned());
 
-        // A renderer like the other machine's, but for its fonts.
+        // A renderer like the other machine's, but for its fonts, whose every
+        // answer is kept.
+        let tape = Tape::default();
         let gpu = pm_gpu::Gpu::without_msl("pack").map_err(|e| Stop::Failed(e.to_string()))?;
         let mut renderer = Renderer::new(gpu.device, gpu.queue);
-        renderer.set_text_fonts((mac.fonts)());
+        let fonts = mac.fonts.clone().recorded(&tape);
+        renderer.set_text_fonts(Some(fonts.make()));
         let effects = crate::give_effects(&mut renderer, &job, &self.definitions)?;
+        crate::give_3d(&mut renderer, &job, &self.solid, fonts)?;
         refused.extend(effects.into_iter().map(|p| Refusal::Engine(p.text)));
         refused.extend(refuse::project(&job, &renderer));
         refused.sort();
@@ -241,6 +249,7 @@ impl Locked {
             job,
             media,
             renderer,
+            tape,
         })
     }
 
@@ -265,8 +274,7 @@ impl Locked {
             renderer.set_compat_rasters(Some(recorder.clone()));
         }
         let plan = plan_export_for(&job, &renderer)?;
-        let fonts = (mac.fonts)().ok_or_else(|| Stop::Failed("the fonts did not start".into()))?;
-        let text = lay_out_text(&mut renderer, fonts, &job, &plan, mac.cancel)?;
+        let text = lay_out_text(&mut renderer, &look.tape, &job, &plan, mac.cancel)?;
         let text = write(&text)?;
         let mut made = BTreeSet::from([text.clone()]);
         let layers = match recorder {
@@ -294,6 +302,7 @@ impl Locked {
             composition: self.composition.clone(),
             saving_app_version: self.saving_app_version.clone(),
             settings: self.settings.clone(),
+            solid: self.solid.clone(),
             project,
             definitions,
             text,
@@ -335,6 +344,7 @@ struct Look {
     job: ExportJob,
     media: media::Ready,
     renderer: Renderer,
+    tape: Tape,
 }
 
 impl Media {

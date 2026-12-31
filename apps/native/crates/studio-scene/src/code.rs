@@ -40,6 +40,7 @@ pub(super) fn apply(
     composition: &str,
     failures: &mut Vec<pm_render::LayerFailure>,
     moving: bool,
+    fonts: Option<&crate::Fonts>,
 ) -> Result<Option<Fill>, String> {
     let mut fill = None;
     let objects = r.scene["objects"].as_array().ok_or("Missing Studio objects")?;
@@ -53,6 +54,9 @@ pub(super) fn apply(
     let make = |object: &Value, shapes| {
         let code = pm_scene3d::code::of(object).unwrap_or("");
         let built = pm_scene3d::code::build(code, pm_scene3d::code::inputs(object, shapes, moving)).map_err(|e| e.to_string())?;
+        if let Some(fonts) = fonts {
+            fonts.keep(&built.letters)?;
+        }
         let meshes = meshes(&built)?;
         Ok::<_, String>((built, meshes))
     };

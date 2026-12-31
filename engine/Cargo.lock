@@ -61,6 +61,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fb5dfbc6d8d2675589ccbe4d0fd61df2419075625f8c1a62325e718e2b0049f9"
 
 [[package]]
+name = "arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+dependencies = [
+ "derive_arbitrary",
+]
+
+[[package]]
 name = "array-init"
 version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -147,6 +156,12 @@ dependencies = [
  "dunce",
  "pkg-config",
 ]
+
+[[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "base64"
@@ -498,6 +513,17 @@ name = "data-url"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
+
+[[package]]
+name = "derive_arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.8",
+]
 
 [[package]]
 name = "digest"
@@ -2140,6 +2166,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-code3d"
+version = "0.1.0"
+
+[[package]]
 name = "pm-color"
 version = "0.1.0"
 dependencies = [
@@ -2229,7 +2259,7 @@ name = "pm-fetch"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
- "base64",
+ "base64 0.23.1",
  "libc",
  "pm-box",
  "serde",
@@ -2253,6 +2283,7 @@ dependencies = [
  "pm-model",
  "pm-protocol",
  "pm-render",
+ "pm-studio-scene",
  "pm-text",
  "pm-time",
  "pm-vector",
@@ -2260,6 +2291,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "wgpu",
 ]
 
 [[package]]
@@ -2332,6 +2364,32 @@ dependencies = [
  "bytemuck",
  "serde_json",
  "ufbx",
+]
+
+[[package]]
+name = "pm-kernel"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "libc",
+ "pm-captions",
+ "pm-edit",
+ "pm-eval",
+ "pm-expr",
+ "pm-fx-defs",
+ "pm-model",
+ "pm-perf",
+ "pm-protocol",
+ "pm-scene3d",
+ "pm-telemetry",
+ "pm-text",
+ "pm-vector",
+ "pm-wasm",
+ "serde",
+ "serde_json",
+ "sha2",
+ "zstd",
 ]
 
 [[package]]
@@ -2463,6 +2521,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-scene3d"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "image",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
+ "pm-code3d",
+ "pm-geom3d",
+ "pm-import-fbx",
+ "pm-model",
+ "roxmltree 0.21.1",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "pm-stretch"
 version = "0.1.0"
 dependencies = [
@@ -2473,6 +2552,7 @@ dependencies = [
 name = "pm-studio"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
  "glam",
  "image",
@@ -2483,6 +2563,48 @@ dependencies = [
  "serde",
  "serde_json",
  "wgpu",
+]
+
+[[package]]
+name = "pm-studio-scene"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "pm-code3d",
+ "pm-eval",
+ "pm-export",
+ "pm-kernel",
+ "pm-model",
+ "pm-protocol",
+ "pm-render",
+ "pm-scene3d",
+ "pm-studio3d-engine",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pm-studio3d-engine"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "pm-protocol",
+ "pm-render",
+ "pm-studio",
+ "serde",
+ "wgpu",
+]
+
+[[package]]
+name = "pm-telemetry"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "objc2-foundation",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3098,6 +3220,8 @@ version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -3589,7 +3713,7 @@ version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b019e091c7f0b7d69ff216293c10bfaffc2073516b55ee4bb38e897fbed17559"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "log",
  "percent-encoding",
  "rustls",
@@ -3605,7 +3729,7 @@ version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c52bf72dd94070b2931265ffa590a5a6db92a6878e1795ce0c5591196edb0704"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "http",
  "httparse",
  "log",
@@ -3617,7 +3741,7 @@ version = "0.48.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "977d0a4abdef933f424a99fe09f95576e089b90aebc6f016a3bc813762493e91"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "data-url",
  "fontdb",
  "harfrust 0.12.0",
@@ -4276,6 +4400,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "zip"
+version = "4.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caa8cd6af31c3b31c6631b8f483848b91589021b28fffe50adada48d4f4d2ed1"
+dependencies = [
+ "arbitrary",
+ "crc32fast",
+ "flate2",
+ "indexmap",
+ "memchr",
+ "zopfli",
+]
+
+[[package]]
 name = "zlib-rs"
 version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4286,6 +4424,46 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zopfli"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
+dependencies = [
+ "bumpalo",
+ "crc32fast",
+ "log",
+ "simd-adler32",
+]
+
+[[package]]
+name = "zstd"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d25f36787002b70aac879a442581115c6e081666bcb8c3ed9e84ce39d7808e7f"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "8.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f95732a2aa71ff534f91aeeab9563307c63f6cf74e84c6dac899e6bcdec8fcc"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.1+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
+dependencies = [
+ "cc",
+ "pkg-config",
+]
 
 [[package]]
 name = "zune-core"

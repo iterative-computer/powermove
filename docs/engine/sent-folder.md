@@ -22,11 +22,12 @@ project shares every file that stayed the same.
 
 | Field | What it is |
 | --- | --- |
-| `version` | The format's number, 1 |
+| `version` | The format's number, 2 |
 | `engine` | The build that packed it. Both machines have to be the same one |
 | `composition` | The id of the exported composition |
 | `savingAppVersion` | The app that saved the project, or `null`: it decides which revision of an effect an old project draws |
 | `settings` | `ExportSettings`, whole |
+| `solid` | How 3D is drawn, beyond what the project says: `quality`, a preset's name or the settings that differ from the project's, or `null`; `scale`, its size against the picture's, above 0 and at most 1 |
 | `project` | The project, canonical JSON |
 | `definitions` | The definitions of the extensions it uses, a JSON list of `DefinitionSnapshot`, or `null` |
 | `text` | Its text, laid out ([laid-out text](text-lines.md)) |
@@ -60,6 +61,9 @@ Most files are the originals, byte for byte. These are made on the Mac:
   (`pm_media::image::opened`).
 - **An SVG with text** has the text as shapes.
 
+A 3D model goes as it is, and so does a picture on one: 3D has readers of its
+own, the same on every machine. One that only a Mac reads is refused.
+
 ### Layers of extensions
 
 An extension of api 1 to 3 may draw a layer itself, with code that only runs in
@@ -78,8 +82,6 @@ samples, rows packed tight.
 
 Each is refused by name, or decides nothing in a folder that was packed:
 
-- 3D is refused, so the quality and the scale of 3D decide nothing. When 3D
-  comes, both become fields and `version` counts up.
 - Fonts: their answers are in `text`. No font is sent.
 - The preview of the running export is off.
 - A render from proxies is refused.
@@ -89,7 +91,10 @@ Each is refused by name, or decides nothing in a folder that was packed:
 `pack` looks at everything first and names everything at once, before a byte is
 sent. When it can't tell, it says no.
 
-- 3D layers, scenes and models, and extension layers that draw a mesh.
+- 3D layers, scenes and models, and extension layers that draw a mesh, until
+  a graphics card's picture of them was compared with a Mac's.
+  `PM_FRAMES_3D=1` takes them on both sides, to compare
+  ([3D on Linux](linux-frames.md#3d)).
 - An effect or shader whose noise decides *where* a picture is read, or by a
   branch *whether* it is.
   `fract(sin(x) * 43758.5)` is another number on every graphics card. As grain
@@ -110,7 +115,7 @@ sent. When it can't tell, it says no.
 - A picture over 8192 pixels a side, more than 150 GB, or more than 200,000
   files.
 - A field of the project that no version of the app writes.
-- A picture that an effect reads by itself and only a Mac opens.
+- A picture that an effect or a 3D object reads by itself and only a Mac opens.
 - Whatever the engine itself can't draw without Metal and fonts, animated
   pictures among it, which no export draws yet.
 
@@ -147,13 +152,14 @@ Then:
 
 ```rust
 let sent = Sent::open(folder, work)?;        // work: an empty folder of your own
-sent.equip(&mut renderer)?;                  // effects, laid-out text, layers
+sent.equip(&mut renderer)?;                  // effects, 3D, laid-out text, layers
 let plan = plan_export_for(&sent.job, &renderer)?;
 ```
 
 `sent.job` is an `ExportJob`; its destination is the caller's to set.
 `Stop::Folder` means the folder is wrong, `Stop::CannotDraw` that this machine
-can't draw it, each thing by name.
+can't draw it, each thing by name, and `Stop::NoRoom` that its card has too
+little memory for the 3D.
 
 Whoever adds something that decides a picture or a sound adds a field, or a
 refusal, and counts `VERSION` up.

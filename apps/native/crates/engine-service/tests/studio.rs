@@ -3579,12 +3579,12 @@ fn four_worker_views_keep_their_camera_tier_and_pick_state_independent() {
             tier: Preview::Refine,
         })
         .unwrap();
-    views.apply_to(&viewers).unwrap();
+    studio::apply_views(&views, &viewers).unwrap();
     for (i, viewer) in viewers.iter().enumerate() {
         assert_eq!(viewer.studio_state().unwrap(), views.panes()[i]);
     }
     let stamps: Vec<_> = viewers.iter().map(|v| v.stamp()).collect();
-    views.apply_to(&viewers).unwrap();
+    studio::apply_views(&views, &viewers).unwrap();
     assert_eq!(
         viewers.iter().map(|v| v.stamp()).collect::<Vec<_>>(),
         stamps,

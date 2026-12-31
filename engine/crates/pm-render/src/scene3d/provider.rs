@@ -100,6 +100,11 @@ pub trait Backend: Send {
     fn begin_frame(&mut self);
     fn prewarm(&mut self, _document: &pm_model::Document, _request: &SceneRequest, _tier: Tier) {}
     fn counters(&self) -> Counters;
+    /// Asks for everything [`Self::render`] would draw `request` from, its text
+    /// above all, without tracing it. The layers that can't be drawn.
+    fn lay_out(&mut self, _request: &SceneRequest, _tier: Tier) -> Result<Vec<crate::LayerFailure>, String> {
+        Ok(vec![])
+    }
     /// Premultiplied display-sRGB pixels in compositor (bottom-up) row order.
     fn render(
         &mut self,
@@ -275,6 +280,17 @@ impl Pass {
         self.backend
             .as_ref()
             .map_or_else(Counters::default, |b| b.counters())
+    }
+    /// See [`Backend::lay_out`].
+    pub fn lay_out(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        request: &SceneRequest,
+        settings: Settings,
+    ) -> Result<Vec<crate::LayerFailure>, String> {
+        let tier = self.tier(request, settings, true, 1)?;
+        self.backend(device, queue, request)?.lay_out(request, tier)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn render(

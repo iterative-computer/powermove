@@ -68,6 +68,7 @@ impl Dir {
             composition: "main".into(),
             saving_app_version: None,
             settings: settings(),
+            solid: Default::default(),
             project: Hash::of(PROJECT.as_bytes()),
             definitions: None,
             text: Hash::of(b"text"),
@@ -113,7 +114,7 @@ fn a_manifest_is_written_one_way() {
         serde_json::to_vec(&value).unwrap()
     };
     // Another version is named whatever else it holds.
-    dir.refuses(br#"{"version":2,"frames":7}"#, "format 2, and this reads 1");
+    dir.refuses(br#"{"version":3,"frames":7}"#, "format 3, and this reads 2");
     dir.refuses(&edit(&|m| m["quality3d"] = json!(1)), "unknown field `quality3d`");
     let mut other = dir.manifest(&[]);
     other.engine = "another".into();

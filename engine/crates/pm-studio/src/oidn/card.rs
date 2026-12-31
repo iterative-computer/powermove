@@ -1,19 +1,17 @@
-//! Metal buffers that the denoiser shares. Ordinary Rust Vec pointers are never bound.
+//! Memory that the denoiser of a graphics card shares. Ordinary Rust Vec pointers are never bound.
 use super::*;
-use crate::denoise::{self, Buffer, Work};
-use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_metal::{MTLBuffer, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions};
+use crate::denoise::{self, Buffer, Memory, Own, Work};
 
 struct Owned {
     raw: Buffer,
-    metal: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    memory: Option<Memory>,
     bytes: usize,
 }
 impl Default for Owned {
     fn default() -> Self {
         Self {
             raw: std::ptr::null_mut(),
-            metal: None,
+            memory: None,
             bytes: 0,
         }
     }
@@ -24,7 +22,7 @@ impl Owned {
             unsafe { denoise::studioReleaseDenoiseBuffer(self.raw) };
             self.raw = std::ptr::null_mut();
         }
-        self.metal = None;
+        self.memory = None;
         self.bytes = 0;
     }
 }
@@ -55,9 +53,8 @@ enum Committed {
     },
 }
 
-pub(super) struct Metal {
-    device: Device,
-    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+pub(super) struct Card {
+    own: Own,
     filters: Vec<Filter>,
     committed: Vec<Option<Committed>>,
     // Filters execute serially. The next input can overwrite the
@@ -65,7 +62,7 @@ pub(super) struct Metal {
     // independent until the last beauty layer has consumed them.
     buffers: [Owned; 4],
 }
-impl Drop for Metal {
+impl Drop for Card {
     fn drop(&mut self) {
         for &f in &self.filters {
             if !f.is_null() {
@@ -75,18 +72,13 @@ impl Drop for Metal {
         for b in &mut self.buffers {
             b.release();
         }
-        unsafe { denoise::studioReleaseDenoiseDevice(self.device) };
+        unsafe { denoise::studioReleaseDenoiseDevice(self.own.device) };
     }
 }
-impl Metal {
+impl Card {
     pub(super) fn new() -> Result<Self, String> {
-        let queue = MTLCreateSystemDefaultDevice()
-            .and_then(|d| d.newCommandQueue())
-            .ok_or("Open Image Denoise Metal device unavailable")?;
-        let device = denoise::device(Retained::as_ptr(&queue) as *mut c_void)?;
         let mut this = Self {
-            device,
-            queue,
+            own: Own::new()?,
             filters: Vec::new(),
             committed: Vec::new(),
             buffers: Default::default(),
@@ -97,12 +89,12 @@ impl Metal {
         Ok(this)
     }
     fn add_filter(&mut self) -> Result<(), String> {
-        let filter = unsafe { denoise::studioNewDenoiseFilter(self.device, false) };
+        let filter = unsafe { denoise::studioNewDenoiseFilter(self.own.device, false) };
         self.filters.push(filter);
         self.committed.push(None);
         self.check()?;
         if filter.is_null() {
-            return Err("Open Image Denoise Metal filter unavailable".into());
+            return Err("Open Image Denoise filter unavailable".into());
         }
         Ok(())
     }
@@ -121,23 +113,17 @@ impl Metal {
         Ok(index)
     }
     fn check(&self) -> Result<(), String> {
-        denoise::check(self.device)
+        denoise::check(self.own.device)
     }
     fn ensure(&mut self, slot: usize, floats: usize) -> Result<(), String> {
-        let bytes = floats.checked_mul(4).ok_or("OIDN Metal buffer overflow")?;
+        let bytes = floats.checked_mul(4).ok_or("OIDN buffer overflow")?;
         if self.buffers[slot].bytes < bytes {
             self.buffers[slot].release();
             self.committed.fill(None);
-            let metal = self.queue.device()
-                .newBufferWithLength_options(bytes.max(16), MTLResourceOptions::StorageModeShared)
-                .ok_or("OIDN Metal allocation failed")?;
-            let raw = unsafe { denoise::studioNewDenoiseBuffer(self.device, Retained::as_ptr(&metal) as *mut c_void) };
-            let owned = Owned { raw, metal: Some(metal), bytes };
+            let made = self.own.memory(bytes.max(16));
             self.check()?;
-            if owned.raw.is_null() {
-                return Err("OIDN Metal allocation failed".into());
-            }
-            self.buffers[slot] = owned;
+            let (raw, memory) = made.ok_or("the denoiser has no memory left")?;
+            self.buffers[slot] = Owned { raw, memory: Some(memory), bytes };
         }
         Ok(())
     }
@@ -151,14 +137,14 @@ impl Metal {
         Ok(())
     }
     fn contents(&self, slot: usize) -> *mut f32 {
-        self.buffers[slot].metal.as_ref().expect("allocated").contents().as_ptr().cast()
+        self.buffers[slot].memory.as_ref().expect("allocated").data()
     }
     fn download(&self, slot: usize, floats: usize) -> Result<Vec<f32>, String> {
         assert!(floats * 4 <= self.buffers[slot].bytes);
         // SAFETY: The filter that wrote this was waited for.
         let out = unsafe { std::slice::from_raw_parts(self.contents(slot), floats) }.to_vec();
         if out.iter().any(|v| !v.is_finite()) {
-            return Err("Open Image Denoise Metal produced non-finite output".into());
+            return Err("Open Image Denoise produced non-finite output".into());
         }
         Ok(out)
     }
@@ -305,7 +291,7 @@ impl Metal {
                 );
             }
             denoise::studioExecuteDenoise(filter);
-            denoise::studioSyncDenoise(self.device);
+            denoise::studioSyncDenoise(self.own.device);
             denoise::studioSetDenoiseMonitor(filter, None, std::ptr::null_mut());
         }
         self.check()
@@ -326,7 +312,7 @@ impl Metal {
         let start = std::time::Instant::now();
         let pixels = w * h;
         let mut times = FilterTimings {
-            backend: Backend::Metal,
+            backend: denoise::BACKEND,
             guide_scale: 1,
             ..Default::default()
         };

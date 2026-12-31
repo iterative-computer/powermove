@@ -91,7 +91,11 @@ compiled in a process of its own, and the program that comes back is checked by
 the translator's own validation before the card sees it.
 
 Some files are still read in the drawer, all by Rust code without C: the
-project, its laid-out text, the list of extension layers, LUTs, and SVG shapes.
+project, its laid-out text, the list of extension layers, LUTs, SVG shapes, and
+the models, textures and surroundings of 3D, which has readers of its own. The
+textures inside a model of an old scene (`"render3d": "electron"`) are read by
+the libraries above, so their bytes go to the opener like a file. The denoiser
+of 3D is C++ and in the drawer; what it gets are the renderer's own pixels.
 
 FFmpeg on Linux is built with the demuxers, decoders and parsers in use and
 nothing else, and opens only the `file` protocol. In a sent folder it opens the
@@ -137,7 +141,7 @@ is never opened as a video there.
 | a layer's file isn't there (21) | `missing` |
 | no room (51, or before it began) | `disk` |
 | the video failed its check (60) | `broken` |
-| a box used up its memory | `memory` |
+| a box used up its memory, or the card has too little for the 3D (45) | `memory` |
 | too much time, a signal, or anything else | `crashed` |
 | a file isn't what the list says, or the server's name leads nowhere | `lost` |
 | a wall isn't there, or doesn't hold | `walls` |
@@ -152,6 +156,7 @@ server can't.
 ```text
 /opt/powermove/pm-machine, pm-fetch, try/     one for all versions, always the newest
 /opt/powermove/engines/<version>/{bin,lib}    the renderer of one version of the app
+/opt/powermove/engines/<version>/notices/     the denoiser's licence and notices
 /opt/powermove/card/                          the driver, copied on the machine itself
 ```
 
