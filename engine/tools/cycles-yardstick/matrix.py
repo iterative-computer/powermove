@@ -298,8 +298,12 @@ def execute(options, blender, folder, scene, variant, pose):
     fiber_layers = getattr(options, 'fiber_layers', None)
     if fiber_layers:
         command.extend(['--fiber-layers', fiber_layers])
+    if getattr(options, 'comparable', False):
+        command.append('--comparable')
     if getattr(options, 'diagnose', False):
         command.append('--diagnose')
+    if getattr(options, 'export', None) is not None:
+        command.extend(['--export', options.export])
     # macOS strips DYLD variables when launching /usr/bin/nice. Set them in its child.
     if os.environ.get('OIDN_DIR'):
         command = ['env', f"DYLD_LIBRARY_PATH={os.environ['OIDN_DIR']}/lib", *command]
@@ -390,6 +394,8 @@ def main():
                         help='Separate Cycles reference with the planar wet scene droplet normals')
     parser.add_argument('--fiber-layers', choices=['base', 'sheen', 'anisotropy'],
                         help='Keep neither optional fiber layer or only the selected one in both renderers')
+    parser.add_argument('--comparable', action='store_true',
+                        help='leave out what the renderers define differently: lamps before other lamps, extreme brushing')
     parser.add_argument('--cycles-samples', type=int, default=128)
     parser.add_argument('--scenes', nargs='+', choices=BASES)
     parser.add_argument('--all', action='store_true', help='four lighting/lens variants and four poses per scene')
@@ -397,6 +403,8 @@ def main():
     parser.add_argument('--reuse', type=Path, help='reuse a --keep run after checking every exported input')
     parser.add_argument('--diagnose', action='store_true',
                         help='retain per-stage Studio output diagnostics, excluding this run from timing comparisons')
+    parser.add_argument('--export', type=int, nargs='?', const=8, metavar='FRAMES',
+                        help='judge a frame of a slow camera move drawn as a video export, after this many others')
     parser.add_argument('--keep', action='store_true', help='retain all intermediate geometry and frames')
     parser.add_argument('--baseline', type=Path,
                         help='check this run against matched baseline results.jsonl')
@@ -404,6 +412,8 @@ def main():
     args = parser.parse_args()
     if args.baseline and (args.diagnose or not args.baseline.is_file()):
         parser.error('--baseline requires a results file and normal rendering')
+    if args.export is not None and (args.export < 0 or args.diagnose or args.fiber_layers):
+        parser.error('--export takes a frame count and normal rendering')
     if args.diagnose:
         args.keep = True
     if not 1 <= args.frames <= 180 or not 1 <= args.samples <= 4096 or args.cycles_samples < 1:

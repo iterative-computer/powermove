@@ -4,6 +4,9 @@ use pm_eval::{Comp, Evaluator, Scope};
 use serde_json::json;
 use std::collections::{BTreeSet, HashSet};
 
+/// The side of a live map; a playing one is drawn at half of it.
+const FULL_MAP: u32 = 1024;
+
 #[derive(Clone)]
 struct Child {
     receiver: String,
@@ -604,6 +607,29 @@ impl DocumentSource {
             .clone()
     }
 
+    /// Whether the frame before this one asked for it, whatever came of that.
+    fn was_material_bound(&self, binding_key: &(String, String)) -> bool {
+        self.capture_bindings
+            .lock()
+            .is_ok_and(|bound| bound.as_ref().is_some_and(|b| b.frames.contains_key(binding_key)))
+    }
+
+    /// Whatever draws the captures of `other` goes on with those of this
+    /// source: they are of one document, with the same fonts and effects.
+    pub(crate) fn share_captures(&mut self, other: &Self) {
+        let fonts = match (&self.fonts, &other.fonts) {
+            (Some(own), Some(others)) => own.same(others),
+            (None, None) => true,
+            _ => false,
+        };
+        if fonts
+            && Arc::ptr_eq(&self.snapshot.document, &other.snapshot.document)
+            && self.capture_definitions == other.capture_definitions
+        {
+            self.capture_id = other.capture_id;
+        }
+    }
+
     pub(super) fn bind_capture_renderer(
         &self,
         renderer: &mut pm_render::Renderer,
@@ -628,6 +654,11 @@ impl DocumentSource {
         let refs = self.material_references(request)?;
         let interrupt = super::MATERIAL_PLAYBACK.with(|value| value.borrow().clone());
         let playback = interrupt.is_some() && !matches!(tier, Tier::Final { .. });
+        let interrupted = || {
+            interrupt.as_ref().is_some_and(|(now, armed)| {
+                now.load(std::sync::atomic::Ordering::Acquire) != *armed
+            })
+        };
         if refs.is_empty() {
             return Ok(false);
         }
@@ -661,6 +692,7 @@ impl DocumentSource {
                 .layers()
                 .iter()
                 .find(|layer| pm_eval::node::is_str(layer.get("id"), &owner));
+            let mut early = false;
             // Start decoding the first map just before its receiver's cut.
             // When the composition has a scatter layer, a hidden/out-of-range
             // Studio object can still supply geometry and materials to it.
@@ -670,10 +702,11 @@ impl DocumentSource {
             {
                 let end =
                     pm_eval::node::number(receiver.get("dur")).map(|duration| start + duration);
-                let lookahead = if playback { 0.25 } else { 1e-6 };
+                let lookahead = if playback && !renderer.next_shot_captured() { 0.25 } else { 1e-6 };
                 if time < start - lookahead || end.is_some_and(|end| time > end + 1e-6) {
                     continue;
                 }
+                early = time < start - 1e-6;
                 time.max(start)
             } else {
                 time
@@ -760,7 +793,7 @@ impl DocumentSource {
                 {
                     return Ok(None);
                 }
-                let size = if playback { 512 } else { 1024 };
+                let size = if playback { FULL_MAP / 2 } else { FULL_MAP };
                 let at_ticks = (at * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i64;
                 let frame_key = plan.clock.key(&self.snapshot.document, at)?;
                 let dedup_key = (
@@ -774,7 +807,7 @@ impl DocumentSource {
                 if let Some(cached) = frame_dedup.get(&dedup_key) {
                     return Ok(cached.clone());
                 }
-                let mut key = base_key;
+                let mut key = base_key.clone();
                 if playback {
                     // Retimed receivers can use different frames of one
                     // source. A queued preview belongs to its own receiver.
@@ -806,6 +839,29 @@ impl DocumentSource {
                         .capture_material(&self.snapshot.document, &capture, &self.media)
                         .map(Some)
                 };
+                // The first picture of a shot: the model would show without its
+                // screen until the one asked for now is read back. One that was
+                // taken ahead of the shot does, or it is waited for, once.
+                let first = playback && !early && !self.was_material_bound(&binding_key);
+                let result = match result {
+                    Ok(None) | Err(pm_render::RenderError::MediaPending)
+                        if first && !interrupted() =>
+                    {
+                        let ahead = pm_render::MaterialCaptureRequest {
+                            source_key: base_key,
+                            width: FULL_MAP,
+                            height: FULL_MAP,
+                            ..capture.clone()
+                        };
+                        match renderer.retained_material(&self.snapshot.document, &ahead) {
+                            Some(frame) => Ok(Some(frame)),
+                            None => renderer
+                                .capture_material(&self.snapshot.document, &capture, &self.media)
+                                .map(Some),
+                        }
+                    }
+                    result => result,
+                };
                 let previous = self.previous_material(&binding_key);
                 match result {
                     Ok(Some(frame)) => {
@@ -814,7 +870,7 @@ impl DocumentSource {
                             if let Some(frame) = previous.filter(|frame| frame.key == key) {
                                 frame
                             } else {
-                                let pixels = if playback {
+                                let pixels = if frame.width < FULL_MAP {
                                     Arc::new(expand_playback_map(&frame.pixels, size as usize))
                                 } else {
                                     frame.pixels.clone()
@@ -836,6 +892,10 @@ impl DocumentSource {
                     Err(error) => Err(error.to_string()),
                 }
             })();
+            // Not there yet is not an answer for the frame that shows it.
+            if early && !matches!(result, Ok(Some(_))) {
+                continue;
+            }
             frames.insert(binding_key, result);
         }
         let mut bindings = self
@@ -961,5 +1021,72 @@ mod tests {
 
         let with_expr = json!({"p": {"x": {"expr": "time * 10", "v": 0.0, "kf": []}}});
         assert!(!collect_dynamic_spans(&with_expr, 0.0, &mut ranges, &mut edges));
+    }
+
+    /// The first frame that plays has the picture its surface shows: the one
+    /// taken ahead of the shot, or its own. It used to have the model's.
+    #[test]
+    fn the_first_playing_frame_shows_its_live_surface() {
+        use pm_studio3d_engine::compositor::Source;
+        let art = json!({"layerId":"art"});
+        let mut comp = json!({"id":"test","w":64,"h":64,"fps":30,"dur":2,"layers":[]});
+        let mut object = pm_scene3d::service::new_layer(
+            &comp, "object", "Object", pm_scene3d::schema::Role::Object,
+            json!({"object":{"source":{"primitive":"box"},"material":{"maps":{"color":art}}}}),
+            json!({}), true, None, 0.,
+        ).unwrap();
+        object["from"] = json!(1.);
+        let solid = json!({
+            "id":"art","type":"solid","name":"Hidden art","on":false,"from":0,"dur":2,
+            "d":{"w":64,"h":64,"color":"#FF0000"},"p":{"opacity":{"v":100}}
+        });
+        comp["layers"] = json!([object, solid]);
+        let project = json!({"id":"project","compId":"test","comps":{"test":comp},"assets":{}});
+        let doc = pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&project)).snapshot().document;
+        let request = |seconds: f64| SceneRequest {
+            composition: "test".into(),
+            revision: doc.revision(),
+            ticks: (seconds * pm_protocol::common::TICKS_PER_SECOND as f64) as i64,
+            width: 64,
+            height: 64,
+            still: None,
+        };
+        let red = |source: &DocumentSource, request: &SceneRequest| {
+            source.captured_material(request, "object", &art).unwrap().is_some_and(|(_, pixels)| {
+                pixels.len() == (FULL_MAP * FULL_MAP * 4) as usize && pixels.chunks_exact(4).all(|p| p == [255, 0, 0, 255])
+            })
+        };
+        let play = |source: &DocumentSource, renderer: &mut pm_render::Renderer, request: &SceneRequest| {
+            crate::MATERIAL_PLAYBACK.replace(Some((Arc::new(std::sync::atomic::AtomicU64::new(0)), 0)));
+            let done = source.prepare_materials(renderer, request, Tier::QualityPlayback);
+            crate::MATERIAL_PLAYBACK.replace(None);
+            done.unwrap();
+        };
+        // Nothing was taken ahead.
+        let mut renderer = pm_render::Renderer::headless().unwrap();
+        let source = DocumentSource::new(doc.clone(), Default::default());
+        play(&source, &mut renderer, &request(1.));
+        assert!(red(&source, &request(1.)));
+        // Another source took one ahead, with the renderer that goes on.
+        let mut renderer = pm_render::Renderer::headless().unwrap();
+        DocumentSource::new(doc.clone(), Default::default())
+            .prepare_materials(&mut renderer, &request(1.), Tier::QualityPlayback)
+            .unwrap();
+        let source = DocumentSource::new(doc.clone(), Default::default());
+        play(&source, &mut renderer, &request(1. + 1. / 30.));
+        assert!(red(&source, &request(1. + 1. / 30.)));
+        assert_eq!(renderer.material_capture_stats().captures, 1, "the other is still being read");
+        // Just before the shot its picture is started, unless that is done
+        // elsewhere.
+        for elsewhere in [false, true] {
+            let mut renderer = pm_render::Renderer::headless().unwrap();
+            renderer.set_next_shot_captured(elsewhere);
+            let source = DocumentSource::new(doc.clone(), Default::default());
+            for _ in 0..200 {
+                play(&source, &mut renderer, &request(0.9));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(renderer.material_capture_stats().captures > 0, !elsewhere);
+        }
     }
 }

@@ -112,9 +112,7 @@ impl Renderer {
                 "{types}\n{}",
                 include_str!("../shaders/emitter-bounds.wgsl")
             );
-            let module = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
+            let module = super::own_kernel(&self.device, wgpu::ShaderModuleDescriptor {
                     label: Some("emitter bounds"),
                     source: wgpu::ShaderSource::Wgsl(src.into()),
                 });

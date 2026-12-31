@@ -51,6 +51,19 @@ impl Mesh {
     }
 }
 
+/// A triangle's corners as the tracer keeps them. Metal's acceleration structure
+/// can lose a triangle that shares an edge with one without area next to it in
+/// the list, which poles, bevels and many imported models have. Such a one shows
+/// nowhere, so make it a single point: then it has no edge to share.
+pub fn packed_corners(p: [Vec3; 3]) -> [[f32; 4]; 3] {
+    let sides = [p[1] - p[0], p[2] - p[0], p[2] - p[1]];
+    let longest = sides.map(|s| s.dot(s)).into_iter().fold(0., f32::max);
+    let area = sides[0].cross(sides[1]);
+    // Thinner than a millionth of its length is what rounding makes of nothing.
+    let empty = area.length() <= 1e-6 * longest;
+    if empty { [p[0].to4(0.); 3] } else { p.map(|p| p.to4(0.)) }
+}
+
 /// A rounded rectangle outline in the xz plane: points and outward normals,
 /// counter-clockwise seen from +y.
 fn rounded_rect(half_w: f32, half_d: f32, radius: f32, segments: usize) -> Vec<(Vec3, Vec3)> {

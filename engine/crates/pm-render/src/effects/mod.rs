@@ -2014,6 +2014,7 @@ impl crate::composite::EffectHost for Effects {
         // Electron's output raster.
         if !frame.final_output {
             for step in &mut steps {
+                step.composition_space = step.raster_space;
                 step.raster_space = false;
             }
         }

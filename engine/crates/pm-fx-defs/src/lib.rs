@@ -13,6 +13,7 @@ pub mod inputs;
 pub mod native_effects;
 pub mod spatial;
 pub mod handles;
+pub mod ramp;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

@@ -153,6 +153,11 @@ fn with_project(generation: u64, fonts: Option<&FontSet>) -> u64 {
 }
 
 impl FontBroker {
+    /// Whether both ask the same font service.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     pub fn new() -> Self {
         FontBroker {
             project: None,

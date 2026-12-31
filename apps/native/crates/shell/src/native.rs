@@ -12314,6 +12314,10 @@ impl Host {
             window.as_ref().map(|w| w.frame())
         };
         let f = shown.unwrap_or_else(|| self.window.frame());
+        // At work behind the first run, off every display: where it will be.
+        if let Some((x, top)) = gpui_macos::held_place(&self.window) {
+            return [x, top - f.size.height, f.size.width, f.size.height];
+        }
         [f.origin.x, f.origin.y, f.size.width, f.size.height]
     }
     /// The other tabs of this window's group record their state again (the
@@ -12375,6 +12379,13 @@ impl Host {
             })
             .collect();
         let f = crate::session::constrain_to_screens(crate::session::sane_frame(frame), &screens);
+        // Held behind the first run: its size now, its place when it is shown.
+        if gpui_macos::set_held_place(&self.window, f[0], f[1] + f[3]) {
+            let mut held = self.window.frame();
+            held.size = NSSize::new(f[2], f[3]);
+            self.window.setFrame_display(held, true);
+            return;
+        }
         self.window.setFrame_display(
             NSRect::new(NSPoint::new(f[0], f[1]), NSSize::new(f[2], f[3])),
             true,
@@ -12388,6 +12399,10 @@ impl Host {
     /// New windows cascade from `from` (the current key editor window).
     pub fn cascade_from(&self, from: [f64; 4]) {
         let top_left = NSPoint::new(from[0], from[1] + from[3]);
+        // The offset AppKit's own cascade steps by.
+        if gpui_macos::set_held_place(&self.window, top_left.x + 26., top_left.y - 26.) {
+            return;
+        }
         let next = self.window.cascadeTopLeftFromPoint(top_left);
         self.window.cascadeTopLeftFromPoint(next);
     }

@@ -796,7 +796,7 @@ fn test_guard() {
                     select(0., 1., swept_hit(ro + vec3f(0., 1., 0.), rd, BIG)), 1.);
 }
 "#;
-        let module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = crate::gpu::own_kernel(&r.device, wgpu::ShaderModuleDescriptor {
             label: Some("photon replay slab test"),
             source: wgpu::ShaderSource::Wgsl(
                 format!("{}\n{source}", super::super::TRACE_WGSL).into(),

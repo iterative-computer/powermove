@@ -45,6 +45,17 @@ fn tag<'a>(icc: &'a [u8], sig: &[u8; 4]) -> Option<&'a [u8]> {
     None
 }
 
+/// The H.273 primaries and transfer a profile's `cicp` tag states (ICC.1:2022,
+/// 9.2.17), for RGB: a tag with other matrix coefficients is not one.
+pub fn cicp(icc: &[u8]) -> Option<(u8, u8)> {
+    match *tag(icc, b"cicp")? {
+        [b'c', b'i', b'c', b'p', _, _, _, _, primaries, transfer, 0, _] => {
+            Some((primaries, transfer))
+        }
+        _ => None,
+    }
+}
+
 fn xyz(icc: &[u8], sig: &[u8; 4]) -> Option<[f64; 3]> {
     let t = tag(icc, sig)?;
     if t.get(..4)? != b"XYZ " {
@@ -233,6 +244,25 @@ mod tests {
             "gamma 2.2 is not the sRGB curve"
         );
         assert_eq!(classify(&[0u8; 40]), IccClass::Other);
+    }
+
+    #[test]
+    fn reads_the_signal_a_profile_states() {
+        let with = |body: &[u8]| {
+            let mut icc = vec![0u8; 128];
+            icc.extend_from_slice(&1u32.to_be_bytes());
+            icc.extend_from_slice(b"cicp");
+            icc.extend_from_slice(&144u32.to_be_bytes());
+            icc.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            icc.extend_from_slice(body);
+            icc
+        };
+        assert_eq!(cicp(&with(b"cicp\0\0\0\0\x09\x10\0\x01")), Some((9, 16)));
+        assert_eq!(cicp(&with(b"cicp\0\0\0\0\x09\x12\0\x01")), Some((9, 18)));
+        // Y'CbCr codes, a cut-off tag, and no tag at all.
+        assert_eq!(cicp(&with(b"cicp\0\0\0\0\x09\x10\x09\0")), None);
+        assert_eq!(cicp(&with(b"cicp\0\0\0\0\x09")), None);
+        assert_eq!(cicp(&[0u8; 140]), None);
     }
 
     #[test]

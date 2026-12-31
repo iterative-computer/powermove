@@ -199,6 +199,9 @@ pub struct DocumentSource {
     capture_plans: Mutex<HashMap<(String, String), Arc<material_capture::Plan>>>,
     material_references: Mutex<HashMap<String, Arc<Vec<(String, Value)>>>>,
     extruded: Mutex<Vec<(String, Arc<pm_scene3d::extrusion::Extrusion>)>>,
+    /// The vertex colours of each, and which of its surfaces are white in them:
+    /// a title that stands still needs them again for every frame.
+    extruded_colors: Mutex<Vec<((String, u8), Arc<pm_studio3d_engine::extract::VertexAttributes>)>>,
     snapshot: pm_kernel::Snapshot,
     media: pm_export::render::MediaPaths,
     meshes: Mutex<HashMap<String, Arc<Mesh>>>,
@@ -211,6 +214,7 @@ pub struct DocumentSource {
     // Only frozen export sources set this, including full-size (1.0) jobs.
     export_render_scale: Option<f32>,
     video_sequence: bool,
+    frames: Option<pm_export::schedule::FrameSchedule>,
     camera: super::ViewCamera,
     view_composition: Option<String>,
     environment_maps: Mutex<Vec<(String, Arc<pm_studio3d_engine::environment::EnvironmentMap>)>>,
@@ -398,6 +402,7 @@ impl DocumentSource {
             material_references: Mutex::default(),
             text: Mutex::new(text),
             extruded: Mutex::default(),
+            extruded_colors: Mutex::default(),
             snapshot: pm_kernel::Snapshot {
                 doc_id: 0,
                 revision: document.revision(),
@@ -413,6 +418,7 @@ impl DocumentSource {
             glance: false,
             export_render_scale: None,
             video_sequence: false,
+            frames: None,
             camera: super::ViewCamera::Active,
             view_composition: None,
             environment_maps: Mutex::default(),
@@ -441,6 +447,11 @@ impl DocumentSource {
     }
     pub fn with_video_sequence(mut self, video_sequence: bool) -> Self {
         self.video_sequence = video_sequence;
+        self
+    }
+    /// The frames an export draws in turn.
+    pub fn with_frames(mut self, frames: Option<pm_export::schedule::FrameSchedule>) -> Self {
+        self.frames = frames;
         self
     }
     pub fn with_resource_cache(mut self, cache: StudioResourceCache) -> Self {
@@ -1046,6 +1057,18 @@ impl pm_studio3d_engine::compositor::Source for DocumentSource {
         }
         Ok(request.clone())
     }
+    fn frames_beside(&self, ticks: i64) -> [Option<i64>; 2] {
+        let Some(frames) = self.frames else { return [None; 2] };
+        let unit = i128::from(frames.rate.den()) * i128::from(pm_protocol::common::TICKS_PER_SECOND);
+        let since = (i128::from(ticks) - i128::from(frames.start)) * i128::from(frames.rate.num());
+        let n = (2 * since + unit).div_euclid(2 * unit) as i64;
+        let count = frames.frames as i64;
+        // Between two frames there is only a sample of one.
+        if !(0..count).contains(&n) || (frames.tick_at(n) - ticks).abs() > 2 {
+            return [None; 2];
+        }
+        [n - 1, n + 1].map(|m| (0..count).contains(&m).then(|| frames.tick_at(m) - frames.tick_at(n)))
+    }
     fn needs_materials(&self, request: &SceneRequest) -> Result<bool, String> {
         Ok(!self.material_references(request)?.is_empty())
     }
@@ -1265,6 +1288,19 @@ impl SceneSource for DocumentSource {
             _ => true,
         }
     }
+    fn layers_on(&self, request: &SceneRequest) -> Vec<String> {
+        let Ok(resolved) = self.resolve(request) else { return vec![] };
+        let list = |key: &str| resolved.scene[key].as_array().into_iter().flatten();
+        let on = |o: &&serde_json::Value| val(&o["p"]["visible"]) != false;
+        let mut layers: Vec<_> = list("objects").filter(on).filter_map(|o| o["id"].as_str().map(str::to_owned)).collect();
+        layers.extend(self.shown_surfaces(request).unwrap_or_default());
+        let Ok(comp) = pm_eval::Comp::resolve(&self.snapshot.document, &request.composition) else { return layers };
+        let order: Vec<_> = comp.layers().iter()
+            .filter_map(|layer| pm_eval::node::string(pm_eval::node::member(Some(layer), "id"))?.as_str())
+            .collect();
+        layers.sort_by_key(|id| order.iter().position(|&other| other == id));
+        layers
+    }
     fn layer_failures(
         &self,
         request: &SceneRequest,
@@ -1314,27 +1350,13 @@ impl SceneSource for DocumentSource {
                     },
             })
             .collect();
-        // Reserve transparent outputs even when text is empty at this tick
-        // and has no glyph triangles to contribute to the scene.
-        let comp = pm_eval::Comp::resolve(&self.snapshot.document, &request.composition)
-            .map_err(|e| e.to_string())?;
-        let mut ev = pm_eval::Evaluator::new();
-        let scope = pm_eval::Scope::open(&mut ev, &comp);
-        for layer in comp.layers() {
-            let kind = layer.get("type");
-            if (pm_eval::node::is_str(kind, "text") || pm_eval::node::is_str(kind, "shape"))
-                && scope.studio_surface(layer)
-            {
-                let id = pm_eval::node::string(layer.get("id"))
-                    .and_then(pm_model::JsString::as_str).ok_or("Artwork has no ID")?;
-                if !failures.iter().any(|f| f.layer == id) {
-                    layers.push(pm_studio3d_engine::extract::AuxiliaryLayer {
-                        id: id.into(),
-                        include_void: false,
-                    });
-                }
-            }
-        }
+        // A layer with no letters at this tick still gets its transparent output.
+        layers.extend(
+            self.shown_surfaces(request)?
+                .into_iter()
+                .filter(|id| !failures.iter().any(|f| f.layer == *id))
+                .map(|id| pm_studio3d_engine::extract::AuxiliaryLayer { id, include_void: false }),
+        );
         if !layers.iter().any(|l| l.include_void) {
             let owner = self
                 .backdrop_owner
@@ -1388,8 +1410,6 @@ impl SceneSource for DocumentSource {
         let min_samples = q["minSamples"].as_u64().unwrap() as u32;
         let max_samples = q["maxSamples"].as_u64().unwrap() as u32;
         let noise_threshold = q["noiseThreshold"].as_f64().unwrap() as f32;
-        let fast_denoise = q["preset"] == "draft";
-        let explicit_full = q["preset"] == "cinema";
         let custom = q["preset"] == "custom";
         Ok(Some(
             pm_studio3d_engine::extract::FinalQuality {
@@ -1406,9 +1426,9 @@ impl SceneSource for DocumentSource {
                 max_bounces: q["maxBounces"].as_u64().unwrap() as u32,
                 caustics: q["caustics"].as_bool().unwrap(),
                 denoise: q["denoise"].as_bool().unwrap(),
-                fast_denoise,
-                half_resolution_guides: !explicit_full,
+                half_resolution_guides: true,
                 custom,
+                high: q["preset"] == "high",
             }
             .validate()?,
         ))

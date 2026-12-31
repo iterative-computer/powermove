@@ -50,6 +50,10 @@ pub struct EffectStep {
     /// (exports and captures at any size). Viewer frames clear it, and
     /// built-ins never set it: their pixels are composition pixels.
     pub raster_space: bool,
+    /// An extension in a viewer frame: the frame is the full picture sampled
+    /// down, so to its program one pixel is one composition pixel, whatever
+    /// the frame's density.
+    pub composition_space: bool,
     /// Modern kernels apply u_effectScale explicitly; their texel is a raster pixel.
     pub raster_texel: bool,
     pub owner: Option<std::sync::Arc<Owner>>,
@@ -278,6 +282,7 @@ pub fn effect_step(
     EffectStep {
         fps: 30.,
         raster_space: def.origin != pm_protocol::definitions::DefinitionOrigin::BuiltIn,
+        composition_space: false,
         raster_texel: def
             .glsl
             .as_ref()
@@ -1503,6 +1508,7 @@ mod stop_transport_tests {
         let step = EffectStep {
             fps: 30.0,
             raster_space: false,
+            composition_space: false,
             raster_texel: false,
             owner: None,
             source_domain: None,

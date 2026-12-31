@@ -57,7 +57,7 @@ fn screen_sampler() -> Option<async_channel::Receiver<Result<[f32; 4], String>>>
 
 /// What stands behind a colour that lets something through: two quiet greys,
 /// with the corners of the shape they fill.
-fn paint_checker(
+pub(crate) fn paint_checker(
     window: &mut Window,
     t: &pm_design::Tokens,
     b: Bounds<Pixels>,

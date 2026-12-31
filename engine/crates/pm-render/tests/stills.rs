@@ -1319,7 +1319,8 @@ fn pq_and_hlg_stills_keep_their_light_in_an_hdr_project() {
                 ..Default::default()
             },
         );
-        assert!(probe_image(&heic).is_ok(), "{name}.heic is drawn");
+        let probed = probe_image(&heic);
+        assert!(probed.is_ok(), "{name}.heic is drawn: {probed:?}");
         let (px, ..) = render_in(&mut renderer, &heic, Some(hdr));
         for (i, (code, nits)) in levels.iter().enumerate() {
             let got = f64::from(pm_color::transfer::display_decode_f32(px[i * 4 + 1]));

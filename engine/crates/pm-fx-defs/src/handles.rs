@@ -134,25 +134,10 @@ pub struct Stop {
     pub position: f64,
     pub color: [f64; 4],
 }
+/// Places a stop on a ramp that blends in RGB (every ramp but the Gradient
+/// effect's own, whose blend `ramp::add` takes).
 pub fn add_stop(stops: &mut Vec<Stop>, position: f64) -> usize {
-    let t = position.clamp(0., 1.);
-    stops.sort_by(|a, b| a.position.total_cmp(&b.position));
-    let right = stops.partition_point(|s| s.position < t);
-    let a = stops.get(right.saturating_sub(1));
-    let b = stops.get(right).or_else(|| stops.last());
-    let color = match (a, b) {
-        (Some(a), Some(b)) => {
-            let u = if b.position > a.position {
-                (t - a.position) / (b.position - a.position)
-            } else {
-                0.
-            };
-            std::array::from_fn(|i| a.color[i] + (b.color[i] - a.color[i]) * u)
-        }
-        _ => [0., 0., 0., 1.],
-    };
-    stops.insert(right, Stop { position: t, color });
-    right
+    crate::ramp::add(stops, position, crate::ramp::Blend::Rgb).unwrap_or(0)
 }
 pub fn move_stop(stops: &mut [Stop], index: usize, position: f64) {
     if let Some(s) = stops.get_mut(index) {

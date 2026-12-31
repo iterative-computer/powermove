@@ -7,6 +7,7 @@
 
 pub mod bvh;
 pub mod environment;
+mod light_table;
 pub mod terrain;
 pub mod displacement;
 pub mod scatter;

@@ -33,6 +33,18 @@ pub(super) struct Mirrors {
 }
 
 impl Mirrors {
+    pub fn complete(&self) -> bool {
+        self.parts.len() <= MAX_PARTS
+    }
+    pub fn keep(&mut self, old: &Self, was: u32, count: u32, materials: &[u32]) {
+        let start = old.parts.partition_point(|p| p.first < was);
+        for p in old.parts[start..].iter().take_while(|p| p.first < was + count) {
+            self.parts.push(Part { first: self.triangles + p.first - was, material: materials[p.material as usize], ..*p });
+        }
+        self.triangles += count;
+        self.run = None;
+    }
+
     pub fn begin_triangles(&mut self, geometries: &[RtGeometry]) {
         self.parts.clear();
         self.meshes = geometries.iter().map(|g| g.first_vertex / 3).collect();

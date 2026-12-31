@@ -1,9 +1,9 @@
 /**
- * The turn's clock and phase, and the "Latest" capsule. The running turn
+ * The turn's clock and phase, and the scroll-to-latest button. The running turn
  * counts under the person's message and says what it is doing on its own
  * line at the end of the transcript (view.tsx), one clock from the send; a provider gone quiet is an in-flow notice there too. Only while
  * the person has scrolled away does a capsule float above the composer:
- * "Latest", drawn by the host as the system's glass capsule (`v4_glass`,
+ * a down chevron, drawn by the host as the system's glass capsule (`v4_glass`,
  * from `metadata.glassPill`); its children are the flat drawing shown where
  * glass can't be (Reduce Transparency, headless captures).
  */
@@ -21,10 +21,8 @@ export const SHOW_AFTER_MS = 400;
 
 export interface PillButton {
   id: string;
-  title: string;
-  /** What VoiceOver says (the title when absent). */
-  label?: string;
-  symbol?: string;
+  label: string;
+  symbol: string;
   action: "latest";
 }
 export interface Pill {
@@ -39,7 +37,6 @@ export interface Pill {
 
 const LATEST: PillButton = {
   id: "agent-pill-latest",
-  title: "Latest",
   label: "Scroll to latest",
   symbol: "chevron.down",
   action: "latest",
@@ -96,35 +93,29 @@ function PillAction({ b, onPress }: { key?: string; b: PillButton; onPress: () =
     <button
       id={b.id}
       role="button"
-      label={b.label ?? b.title}
-      title={b.label ?? b.title}
+      label={b.label}
+      title={b.label}
       tabIndex={0}
       onClick={onPress}
       metadata={{
-        glassItem: { title: b.title, ...(b.symbol ? { symbol: b.symbol } : {}) },
+        glassItem: { symbol: b.symbol },
         hoverGroup: true,
         hoverStyle: { background: t("colors.hover") },
       }}
       style={{
         ...row,
         flexShrink: 0,
-        gap: t("space.xs"),
-        height: t("metrics.hit"),
+        justifyContent: "center",
         minWidth: t("metrics.hit"),
         minHeight: t("metrics.hit"),
-        paddingLeft: t("metrics.gap"),
-        paddingRight: t("metrics.gap"),
-        borderRadius: t("metrics.inner_radius"),
+        borderRadius: t("metrics.panel_radius"),
         background: t("colors.fill"),
       }}
     >
-      {b.symbol && (
-        <div
-          metadata={{ symbol: b.symbol }}
-          style={{ color: t("colors.text"), symbolSize: t("metrics.symbol_inline") }}
-        />
-      )}
-      <text style={{ fontSize: t("typography.body"), color: t("colors.text") }}>{b.title}</text>
+      <div
+        metadata={{ symbol: b.symbol }}
+        style={{ color: t("colors.text"), symbolSize: t("metrics.symbol_inline") }}
+      />
     </button>
   );
 }
@@ -177,7 +168,7 @@ export function StatusPill({ away, onLatest }: { away: boolean; onLatest: () => 
       <div
         id="agent-status-pill"
         role="status"
-        label={LATEST.label!}
+        label={LATEST.label}
         metadata={{
           glassPill: { label: "", detail: "", tone: null, lead: null, stacked: false } as Json,
         }}
@@ -194,7 +185,7 @@ export function StatusPill({ away, onLatest }: { away: boolean; onLatest: () => 
           background: t("colors.floating"),
           borderWidth: t("metrics.border"),
           borderColor: t("colors.hairline"),
-          borderRadius: t("metrics.popover_radius"),
+          borderRadius: t("metrics.capsule_radius"),
         }}
       >
         {pill.buttons.map((b) => <PillAction key={b.id} b={b} onPress={onLatest} />)}

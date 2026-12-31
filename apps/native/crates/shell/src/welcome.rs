@@ -155,8 +155,8 @@ pub struct Frame {
     /// The Welcome's preview of the steps ahead.
     pub outline: Option<Outline>,
     /// On the stage: the product picture beside the step (`welcome_view::
-    /// preview`): `welcome`, `home`, `workspace`, `timeline-layers`, `timeline-tracks`, `agent`
-    /// or `speech`.
+    /// preview`): `home`, `workspace`, `timeline-layers`, `timeline-tracks` or
+    /// `effects`.
     pub preview: Option<String>,
     /// The Powermove account's sign-in, in the window: an email, then the
     /// code sent to it.
@@ -172,6 +172,106 @@ pub struct Frame {
     /// under it, sending `choose:<id>`. Tab gives each the keys in turn and
     /// Space presses it; Return stays the default's.
     pub tiles: bool,
+    /// One of onboarding's own pages, over the whole window
+    /// (`welcome_view::scene`): the editor, the prompt box and the dots.
+    pub scene: Option<Scene>,
+}
+/// Onboarding's pages, in order (`Yours`: over any of them, once the editor
+/// asked for is ready).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    /// "This is Powermove", then the prompt box, then the two together.
+    #[default]
+    Ask,
+    Building,
+    Yours,
+    Account,
+    Speech,
+    Done,
+}
+/// The editor the person asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Build {
+    /// Nothing asked for: Powermove as it is.
+    #[default]
+    None,
+    Working,
+    Ready,
+    /// The agent could not start, or stopped with an error.
+    Failed,
+}
+/// An onboarding page, beside what `Frame` already has (its title and line,
+/// buttons, sign-in, speech models and plan).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scene {
+    pub page: Page,
+    /// The first arrival: the editor's introduction plays.
+    pub intro: bool,
+    pub build: Build,
+    /// Rises with each request sent; its words break into the dots.
+    pub sent: u64,
+    pub request: String,
+    /// The app's own window as it draws now, once it is open behind setup.
+    pub live: Option<LiveImage>,
+    pub composer: Option<Composer>,
+    /// Where speech to text runs: `segment:<id>` picks one.
+    pub sources: Vec<Choice>,
+}
+/// The Agent panel's prompt box. Typed text goes as `field:request:<text>`,
+/// Send as `send`; a menu's row sends its own action.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Composer {
+    pub label: String,
+    pub text: String,
+    /// A new revision puts `text` into the field even while it is typed in.
+    pub revision: u64,
+    /// Shown in turn while the box is empty; Tab takes the one shown.
+    pub ideas: Vec<String>,
+    /// The agent in use: its mark and its model's name. `None`: connect one.
+    pub agent: Option<(String, String)>,
+    /// The agents' menu, under a line saying what it is for.
+    pub agents_title: String,
+    pub agents: Vec<MenuRow>,
+    pub effort: Option<String>,
+    pub efforts: Vec<MenuRow>,
+    pub access: String,
+    pub accesses: Vec<MenuRow>,
+    /// Rises to open the agents' menu: Send was pressed with none connected.
+    pub ask: u64,
+}
+/// One row of a prompt box's menu.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuRow {
+    /// The action a press sends.
+    pub action: String,
+    pub label: String,
+    pub detail: Option<String>,
+    pub mark: Option<String>,
+    pub checked: bool,
+    /// At work (a sign-in in the browser).
+    pub busy: bool,
+    /// A small button at the row's end; the menu stays open for it.
+    pub pill: Option<String>,
+    /// What the button sends, where that isn't what the row does.
+    pub pill_action: Option<String>,
+    /// One of the row above's own (a provider's model).
+    pub under: bool,
+    /// The menu stays open for it (a provider: its models follow).
+    pub stays: bool,
+}
+/// A picture of a window drawn elsewhere, and its scale: frames compare by
+/// the picture itself, not its pixels.
+#[derive(Clone)]
+pub struct LiveImage(pub std::sync::Arc<gpui::RenderImage>, pub f32);
+impl PartialEq for LiveImage {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) && self.1 == other.1
+    }
+}
+impl std::fmt::Debug for LiveImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveImage")
+    }
 }
 /// A plan's card, as the website draws it: its name, price and period, one
 /// line on who it is for, its features, its button.

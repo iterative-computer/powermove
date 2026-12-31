@@ -570,11 +570,11 @@ fn direct_candidate(li: u32, pmf: f32, sample_seed: u32, p: vec3f, n: vec3f, v: 
       pb = nl / PI;
     } else if (glass_exit_nee && dot(n, s.dir) < 0.0) {
       let tp_tr = eval_transmit_pdf(m, w, n, v, s.dir);
-      f = tp_tr.total;
+      f = tp_tr.total * photon_owed;
       pb = tp_tr.pdf;
     } else {
       let rp = eval_reflect_pdf(m, w, n, v, s.dir);
-      f = select(rp.total, rp.residual, photon_lighting);
+      f = beside_photons(rp);
       pb = rp.pdf;
     }
     let pl = s.pdf * pmf;

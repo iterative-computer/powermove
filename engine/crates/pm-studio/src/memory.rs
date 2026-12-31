@@ -9,12 +9,32 @@ const SCENE: u64 = 1536 << 20;
 const DENOISER: u64 = 1536;
 const PIECE: u64 = 2160 * 2160;
 
+/// How many frames on either side a video frame is averaged with. Every one
+/// kept for that takes 16 bytes a pixel, so all of them together about 300 MB.
+/// A larger picture has finer noise to begin with.
+pub fn reach(width: u32, height: u32) -> usize {
+    match u64::from(width) * u64::from(height) {
+        0..=2_088_960 => 4,
+        ..=3_686_400 => 2,
+        _ => 1,
+    }
+}
+
+/// What each pixel of a frame kept for that takes, in two layers: a guide
+/// and their pictures (`gpu/window.rs`).
+const KEPT: u64 = 12 + 2 * 4;
+
+/// What each pixel takes while a frame is made: laying frames over each other,
+/// the relief of surfaces and the first hits (`gpu/surface_grain.rs`).
+const PASSES: u64 = 32 + 16 + 16;
+
 /// The most a picture of this size takes, its scene, the denoiser and what is
-/// kept from the picture before included.
+/// kept from the pictures around it included.
 pub fn needed(width: u32, height: u32) -> Result<u64, String> {
     let film = crate::validation::target_bytes(width, height, u64::MAX)?;
     let pixels = u64::from(width) * u64::from(height);
-    Ok(film + pixels.min(PIECE) * DENOISER + SCENE)
+    let around = pixels * (KEPT * (2 * reach(width, height) as u64 + 1) + PASSES);
+    Ok(film + around + pixels.min(PIECE) * DENOISER + SCENE)
 }
 
 /// `Err` says what a picture needs and what this card has. A card that

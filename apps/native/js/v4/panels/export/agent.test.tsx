@@ -19,11 +19,9 @@ const renamed: Record<string, string> = {
   // The sheet's reduced size is a 3D render scale of 0.75.
   studioReducedSize: "studioRenderScale",
 };
-/** Choices an agent makes another way: a custom size by `width` and `height`,
- * the composition's own 3D quality by leaving the field out. */
+/** Choices an agent makes another way: a custom size by `width` and `height`. */
 const otherwise: Record<string, string> = {
   scale: "custom",
-  studioQuality: "composition",
 };
 const CONTROLS = ["pop-up-button", "switch", "number-field", "text-field"];
 /** The sheet's presets fill in the other options; they are none themselves. */
@@ -43,7 +41,7 @@ for (const options of [
   Object.assign(seed.options, options);
   Object.assign(seed.project!, {
     hdr: true,
-    studio: { saved: "Final", preset: "final" },
+    studio: {},
   });
   const f = fixture(seed);
   f.model.open = true;

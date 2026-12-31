@@ -47,7 +47,7 @@ fn droplets(n: vec3f, uv: vec2f, amount: f32) -> vec3f {
 // Keep the historical upper bound and support hosts without bounds.
 fn ray_epsilon() -> f32 {
   let magnitude = max(P.bounds.w, max(max(abs(P.bounds.x), abs(P.bounds.y)), abs(P.bounds.z)));
-  let scene = select(LEGACY_EPS, clamp(magnitude * 1e-6, 1e-6, LEGACY_EPS), P.bounds.w > 0.);
+  let scene = select(LEGACY_EPS, clamp(magnitude * 4e-6, 1e-6, LEGACY_EPS), P.bounds.w > 0.);
   return min(scene, near_epsilon);
 }
 // A tolerance for a whole city is as wide as a hand. Rays that leave a surface

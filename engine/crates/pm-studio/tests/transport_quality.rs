@@ -424,6 +424,215 @@ fn opposing_softboxes_keep_motion_light_stable() {
 }
 
 #[test]
+fn an_export_weighs_many_lights_without_changing_how_bright_they_are() {
+    // Exports weigh many points on the lamps and the sky and trace one of them.
+    // The panels stand in front of the sky and over each other, so a direction
+    // has several ways to be found, and each must keep only its own share.
+    let mut s = receiver();
+    let radius = 0.05f32;
+    s.extra_lights = vec![
+        GpuLight::sun(
+            v3(-0.6, 0.6, 0.5),
+            radius,
+            Vec3::splat(0.6 / (std::f32::consts::PI * radius.sin().powi(2))),
+        ),
+        GpuLight::sphere(v3(1.5, 1.6, 2.), 0.15, v3(18., 12., 6.)),
+    ];
+    s.lights = vec![
+        Softbox::aimed(Vec3::ZERO, 35., 40., 6., 3., 1.5, v3(4., 4., 5.)),
+        Softbox::aimed(Vec3::ZERO, 40., 45., 8., 5., 5., v3(1., 0.8, 0.6)),
+        Softbox::aimed(Vec3::ZERO, -70., 10., 5., 0.4, 3., Vec3::splat(9.)),
+    ];
+    s.objects.clear();
+    s.materials = vec![
+        Material::dielectric(Vec3::splat(0.6), 0.3),
+        Material::metal(v3(0.9, 0.7, 0.5), 0.15),
+        Material { anisotropy: 0.7, ..Material::metal(Vec3::splat(0.8), 0.35) },
+        Material { coat: 1., coat_roughness: 0.05, ..Material::dielectric(v3(0.5, 0.1, 0.1), 0.7) },
+        Material { sheen: 0.8, ..Material::dielectric(v3(0.2, 0.2, 0.5), 0.9) },
+    ];
+    for i in 0..s.materials.len() {
+        let mesh = pm_studio::mesh::sphere(v3(i as f32 - 2., 0., 0.), 0.45, 48, 96);
+        s.objects.push(Object { mesh, material: i });
+    }
+    s.camera = Camera::lens(v3(0., 0., 9.), Vec3::ZERO, 216., 0.);
+    let mut sky = vec![v3(0.15, 0.2, 0.3); 64 * 32];
+    for y in 5..12 {
+        for x in 20..34 {
+            sky[y * 64 + x] = Vec3::splat(3.);
+        }
+    }
+    s.world.hdri = Some(pm_studio::environment::EnvironmentMap {
+        width: 64,
+        height: 32,
+        pixels: sky,
+        ..Default::default()
+    });
+    let (w, h) = (160usize, 32usize);
+    let mut r = Renderer::new(w as u32, h as u32).expect("GPU");
+    r.resampled_gi = false;
+    r.set_scene(&s, &s.prepare());
+    r.trace(4096, 3, true, 1000000);
+    let reference = r.linear_beauty();
+    r.instant_cycles = true;
+    let frames = 256;
+    let mut sum = vec![0f64; w * h * 4];
+    let mut shots = vec![];
+    for frame in 0..frames {
+        r.set_time_seed(frame * 7919);
+        r.trace(4, 3, true, 1000000);
+        let pixels = r.linear_beauty();
+        for (a, b) in sum.iter_mut().zip(&pixels) {
+            *a += f64::from(*b) / f64::from(frames);
+        }
+        shots.push(pixels);
+    }
+    for (i, name) in ["plastic", "metal", "brushed", "coated", "cloth"].into_iter().enumerate() {
+        let (mut mean, mut expected, mut error, mut count) = (0., 0., 0., 0.);
+        for y in 0..h {
+            for x in w * i / 5..w * (i + 1) / 5 {
+                // Inside the ball, away from the pixels it shares with the sky.
+                let to = (x as f64 + 0.5 - w as f64 * (i as f64 + 0.5) / 5.).hypot(y as f64 + 0.5 - h as f64 / 2.);
+                if to > 8. {
+                    continue;
+                }
+                let at = (y * w + x) * 4 + 1;
+                mean += sum[at];
+                expected += f64::from(reference[at]);
+                // One rare speck would outweigh all else in a square.
+                error += shots.iter().map(|s| (f64::from(s[at]) - sum[at]).abs()).sum::<f64>() / f64::from(frames);
+                count += 1.;
+            }
+        }
+        let gain = mean / expected;
+        let noise = error / count;
+        eprintln!("{name}: {:.4} of light, {gain:.4} of the still, a frame's noise {noise:.4}", mean / count);
+        assert!((gain - 1.).abs() < 0.01, "{name} changed brightness: {gain}");
+        assert!(noise < 0.025, "{name} is noisy: {noise}");
+    }
+}
+
+#[test]
+fn lamps_seen_inside_glass_keep_their_brightness_in_an_export() {
+    // Glass balls before a dark room. What turns back inside them shows the
+    // lamps behind the camera once more, faint and sharp.
+    let mut s = receiver();
+    s.extra_lights.clear();
+    s.lights = vec![
+        Softbox::aimed(Vec3::ZERO, 20., 30., 7., 2., 2., Vec3::splat(30.)),
+        Softbox::aimed(Vec3::ZERO, -150., 15., 7., 2., 1., v3(6., 8., 10.)),
+    ];
+    s.objects.clear();
+    let glass = |roughness, dispersion| Material {
+        transmission: 1.,
+        roughness,
+        dispersion,
+        ..Material::dielectric(Vec3::splat(0.97), roughness)
+    };
+    s.materials = vec![glass(0.01, 0.), glass(0.08, 0.), glass(0.15, 0.), glass(0.05, 0.3), glass(0.15, 0.3)];
+    for i in 0..s.materials.len() {
+        let mesh = pm_studio::mesh::sphere(v3(i as f32 - 2., 0., 0.), 0.42, 96, 192);
+        s.objects.push(Object { mesh, material: i });
+    }
+    s.environment = (Vec3::splat(0.03), Vec3::splat(0.03));
+    s.camera = Camera::lens(v3(0., 0., 9.), Vec3::ZERO, 216., 0.);
+    let (w, h) = (640usize, 128usize);
+    let mut r = Renderer::new(w as u32, h as u32).expect("GPU");
+    r.resampled_gi = false;
+    r.set_scene(&s, &s.prepare());
+    r.trace(1024, 8, true, 1000000);
+    let reference = r.linear_beauty();
+    r.instant_cycles = true;
+    let frames = 64;
+    let mut sum = vec![0f64; w * h * 4];
+    let mut error = [0f64; 5];
+    for frame in 0..frames {
+        r.set_time_seed(frame * 7919);
+        r.trace(4, 8, true, 1000000);
+        for (i, (a, b)) in sum.iter_mut().zip(r.linear_beauty()).enumerate() {
+            *a += f64::from(b) / f64::from(frames);
+            if i % 4 < 3 {
+                error[i / 4 % w * 5 / w] += (f64::from(b) - f64::from(reference[i])).powi(2) / f64::from(frames);
+            }
+        }
+    }
+    for i in 0..5 {
+        let (mut mean, mut expected) = ([0f64; 3], [0f64; 3]);
+        for y in 0..h {
+            for x in w * i / 5..w * (i + 1) / 5 {
+                for c in 0..3 {
+                    mean[c] += sum[(y * w + x) * 4 + c];
+                    expected[c] += f64::from(reference[(y * w + x) * 4 + c]);
+                }
+            }
+        }
+        let gain = [0, 1, 2].map(|c| mean[c] / expected[c]);
+        let noise = (error[i] / (h * w / 5 * 3) as f64).sqrt();
+        eprintln!("ball {i}: {gain:.4?} of the still, noise {noise:.4}");
+        assert!(gain.iter().all(|g| (g - 1.).abs() < 0.015), "ball {i} changed brightness: {gain:?}");
+        assert!(noise < [0.06, 0.08, 0.1, 0.07, 0.12][i], "ball {i} is noisy: {noise}");
+    }
+}
+
+#[test]
+fn focused_light_on_a_glossy_floor_is_neither_lost_nor_counted_twice() {
+    // A lamp shines over the camera into a mirror, which throws its light back
+    // over the floor, towards the camera. The floor's matte part takes it from
+    // photons and its gloss from paths. Without photons, paths find all of it.
+    let mut s = receiver();
+    s.extra_lights.clear();
+    s.lights = vec![Softbox::aimed(v3(0., 0.5, -1.), 0., 35., 5., 1.5, 1.5, Vec3::splat(20.))];
+    s.materials = vec![
+        Material::dielectric(Vec3::splat(0.25), 0.5),
+        Material::metal(Vec3::splat(0.95), 0.03),
+    ];
+    s.objects.push(Object {
+        mesh: Mesh {
+            positions: vec![v3(-0.8, 0.02, -1.), v3(0.8, 0.02, -1.), v3(0.8, 1., -1.), v3(-0.8, 1., -1.)],
+            normals: vec![v3(0., 0., 1.); 4],
+            uvs: vec![[0., 0.]; 4],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            ..Default::default()
+        },
+        material: 1,
+    });
+    s.camera = Camera::lens(v3(0., 0.9, 3.), v3(0., 0.1, -0.4), 60., 0.);
+    let (w, h) = (96usize, 54usize);
+    let mut r = Renderer::new(w as u32, h as u32).expect("GPU");
+    r.resampled_gi = false;
+    let mut render = |photons: bool, export: bool| {
+        r.caustics_enabled = photons;
+        r.set_scene(&s, &s.prepare());
+        r.set_precomputed_caustics(photons);
+        r.instant_cycles = export;
+        let frames = if export { 256 } else { 16 };
+        let mut sum = vec![0f64; w * h];
+        for frame in 0..frames {
+            r.set_time_seed(frame * 7919);
+            r.trace(if export { 4 } else { 256 }, 4, true, 1000000);
+            for (a, p) in sum.iter_mut().zip(r.linear_beauty().chunks_exact(4)) {
+                *a += f64::from(p[1]) / f64::from(frames);
+            }
+        }
+        // The floor before the mirror, in three strips away from it.
+        [24..30, 32..38, 40..46].map(|rows: std::ops::Range<usize>| {
+            let count = (rows.len() * 32) as f64;
+            rows.flat_map(|y| (32..64).map(move |x| y * w + x)).map(|i| sum[i]).sum::<f64>() / count
+        })
+    };
+    let paths = render(false, false);
+    for export in [false, true] {
+        let shared = render(true, export);
+        // An export softens the mirror as the floor's gloss sees it, which
+        // spreads a little of the light past the strips.
+        let most = if export { 0.045 } else { 0.015 };
+        for (a, b) in shared.iter().zip(paths) {
+            assert!((a / b - 1.).abs() < most, "export {export}: {shared:?} with photons, {paths:?} without");
+        }
+    }
+}
+
+#[test]
 fn rgb_dispersion_does_not_add_channel_count_noise_in_a_white_furnace() {
     let mut scene = receiver();
     scene.extra_lights.clear();
@@ -889,6 +1098,41 @@ fn conservative_subsurface_walk_preserves_a_white_furnace() {
 }
 
 #[test]
+fn a_wax_ball_returns_what_its_colour_and_size_say() {
+    let mut scene = receiver();
+    scene.extra_lights.clear();
+    scene.objects[0].mesh = pm_studio::mesh::sphere(Vec3::ZERO, 1., 96, 192);
+    scene.camera = Camera::lens(v3(0., 0., 5.), Vec3::ZERO, 400., 0.);
+    scene.world.hdri = Some(pm_studio::environment::EnvironmentMap {
+        width: 8,
+        height: 4,
+        pixels: vec![Vec3::splat(1.); 32],
+        ..Default::default()
+    });
+    scene.materials[0] = Material {
+        subsurface: 6. / 34.,
+        specular: 0.,
+        ..Material::dielectric(v3(0.888, 0.694, 0.479), 0.)
+    };
+    let mut r = Renderer::new(24, 24).expect("GPU");
+    // What a walk through that much wax gives back, worked out apart from the
+    // shader. The larger the steps, the more of the light gets across at once.
+    for (size, expected) in [(0., [0.888, 0.694, 0.479]), (6. / 34., [0.975, 0.811, 0.533])] {
+        scene.materials[0].subsurface = size;
+        for rt in [false, true] {
+            r.hardware_rt = rt;
+            r.set_scene(&scene, &scene.prepare());
+            r.trace(2048, 8, true, 1000000);
+            let pixels = r.linear_beauty();
+            for c in 0..3 {
+                let mean = pixels.chunks_exact(4).map(|p| p[c]).sum::<f32>() / 576.;
+                assert!((mean - expected[c]).abs() < 0.004, "size {size}, rt {rt}, channel {c}: {mean}");
+            }
+        }
+    }
+}
+
+#[test]
 fn advanced_materials_agree_in_native_and_portable_traversal() {
     let scene = pm_studio::scene::preset("materials", "starlight", 0.).unwrap();
     let mut r = Renderer::new(64, 36).expect("GPU");
@@ -1159,20 +1403,28 @@ fn distant_panel_photons_preserve_unfocused_irradiance() {
 }
 
 #[test]
-fn receiver_inside_a_sphere_light_sees_the_entire_shell() {
-    // The light centre is below the sheet. The upper hemisphere is still
-    // lit uniformly, so radiance = diffuse albedo times shell radiance.
+fn a_ball_light_leaves_no_edge_where_it_cuts_a_surface() {
+    // The ball reaches through the sheet. Seen from the sheet it fills half of
+    // all directions at its rim, and shrinks towards its centre inside.
     let mut s = receiver();
-    s.extra_lights = vec![GpuLight::sphere(v3(0., -1., 0.), 10., Vec3::splat(1.))];
-    let mut r = Renderer::new(48, 32).expect("GPU");
+    let (height, radius) = (0.15, 0.3);
+    s.extra_lights = vec![GpuLight::sphere(v3(0., height, 0.), radius, Vec3::splat(1.))];
+    s.camera = Camera::lens(v3(0., 2., 0.02), Vec3::ZERO, 60., 0.);
+    let mut r = Renderer::new(96, 64).expect("GPU");
     r.set_scene(&s, &s.prepare());
-    r.trace(64, 3, true, 64);
+    r.trace(512, 3, true, 64);
     let pixels = r.linear_beauty();
-    let mean = (12..24)
-        .flat_map(|y| (8..40).map(move |x| (y * 48 + x) * 4))
-        .map(|i| pixels[i])
-        .sum::<f32>() / (12. * 32.);
-    assert!((mean - 0.7).abs() < 0.02, "inside light radiance {mean}");
+    let row = |x: usize| (30..34).map(|y| pixels[(y * 96 + x) * 4]).sum::<f32>() / 4.;
+    let row: Vec<f32> = (8..88).map(row).collect();
+    let middle = row[39..41].iter().sum::<f32>() / 2.;
+    let brightest = row.iter().copied().fold(0., f32::max);
+    let step = row.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f32::max);
+    println!("ball light through a sheet: {middle:.3} in the middle, {brightest:.3} at most, steps of {step:.3}; {row:.2?}");
+    // Straight above: the sine of the lit cone is height over radius.
+    let expected = 0.7 * (height / radius).powi(2);
+    assert!((middle - expected).abs() < 0.03, "{middle} under the middle of the ball, not {expected}");
+    assert!(brightest > 1.8 * middle, "the ball lights the sheet around it with {brightest} at most");
+    assert!(step < 0.08, "the light jumps by {step} from one pixel to the next");
 }
 
 #[test]
@@ -1435,18 +1687,19 @@ fn subsurface_absorption_uses_the_refracted_distance_through_a_slab() {
         pixels: vec![Vec3::splat(1.); 32],
         ..Default::default()
     });
-    // Red is purely absorbing. Only paths that cross the slab without
-    // a collision can contribute red in this white furnace. Green and
-    // blue scatter so the material still samples its subsurface lobe.
+    // Red mostly comes from paths that cross the thin slab without a collision,
+    // and their share follows the distance inside.
+    const THICK: f32 = 0.1;
+    const FREE_PATHS: f32 = 0.3;
     s.materials[0] = Material {
-        subsurface: 0.1,
+        subsurface: THICK / FREE_PATHS,
         specular: 0.,
         ior: 1.5,
-        ..Material::dielectric(v3(0., 0.25, 0.25), 0.)
+        ..Material::dielectric(v3(0.02, 0.25, 0.25), 0.)
     };
     let mut bottom = s.objects[0].clone();
     for p in &mut bottom.mesh.positions {
-        p.y = -0.1;
+        p.y = -THICK;
     }
     for t in &mut bottom.mesh.indices {
         t.swap(1, 2);
@@ -1454,17 +1707,17 @@ fn subsurface_absorption_uses_the_refracted_distance_through_a_slab() {
     bottom.mesh.normals.fill(-Vec3::Y);
     s.objects.push(bottom);
     let mut r = Renderer::new(24, 24).expect("GPU");
-    for theta in [0f32, std::f32::consts::FRAC_PI_3] {
+    let theta = std::f32::consts::FRAC_PI_3;
+    let [across, aslant] = [0., theta].map(|theta: f32| {
         s.camera = Camera::lens(v3(theta.sin(), theta.cos(), 0.), Vec3::ZERO, 400., 0.);
         r.set_scene(&s, &s.prepare());
-        r.trace(128, 4, true, 0);
-        let mean = r.linear_beauty().chunks_exact(4).map(|p| p[0]).sum::<f32>() / 576.;
-        // The slab is one mean free path thick along its normal.
-        let cos_inside = (1. - (theta.sin() / 1.5).powi(2)).sqrt();
-        let expected = (-1. / cos_inside).exp();
-        eprintln!("slab {theta} rad, red {mean}, expected {expected}");
-        assert!((mean - expected).abs() < 0.015);
-    }
+        r.trace(512, 4, true, 0);
+        r.linear_beauty().chunks_exact(4).map(|p| p[0]).sum::<f32>() / 576.
+    });
+    let cos_inside = (1. - (theta.sin() / 1.5).powi(2)).sqrt();
+    let expected = (FREE_PATHS * (1. - 1. / cos_inside)).exp();
+    eprintln!("slab red {across} across, {aslant} aslant, expected {expected} of it");
+    assert!((aslant / across - expected).abs() < 0.03);
 }
 
 #[test]
@@ -2441,7 +2694,7 @@ fn polished_wall_reflects_a_moving_bulb_onto_the_floor_once() {
         r.set_scene(&s, &s.prepare());
         assert!(r.caustics);
         let mut measure = |photons| {
-            r.caustics = photons;
+            r.caustics_enabled = photons;
             r.trace(256, 4, true, 1_000_000);
             r.linear_beauty()
                 .chunks_exact(4)

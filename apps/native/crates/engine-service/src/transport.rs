@@ -352,6 +352,10 @@ impl Transport {
     pub fn running(&self) -> bool {
         self.clock.is_playing() || self.awaiting.is_some()
     }
+    /// The range it plays around in.
+    pub(crate) fn turns(&self) -> Option<pm_protocol::common::TickRange> {
+        self.clock.loop_range().filter(|r| r.is_valid())
+    }
     pub fn rate(&self) -> PlaybackRate {
         self.awaiting.map_or(self.clock.rate(), |a| a.2)
     }

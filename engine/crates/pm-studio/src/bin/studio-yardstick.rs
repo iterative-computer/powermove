@@ -9,6 +9,34 @@ use std::{
     time::Instant,
 };
 
+/// Degrees the camera turns between the frames of an `--export` move.
+#[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+const EXPORT_TURN: f32 = 0.25;
+
+#[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+fn finished(device: &wgpu::Device) {
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+}
+
+/// The renderer draws its next frames over the pictures it handed out.
+#[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+fn own_copy(r: &Renderer, picture: &wgpu::Texture) -> wgpu::Texture {
+    let copy = r.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("yardstick frame"),
+        size: picture.size(),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: picture.dimension(),
+        format: picture.format(),
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut encoder = r.device().create_command_encoder(&Default::default());
+    encoder.copy_texture_to_texture(picture.as_image_copy(), copy.as_image_copy(), picture.size());
+    r.queue().submit([encoder.finish()]);
+    copy
+}
+
 fn arg(args: &[String], name: &str, default: &str) -> String {
     args.iter()
         .position(|a| a == name)
@@ -95,6 +123,23 @@ fn fiber_controls_change_only_the_selected_material_fields() {
     }
 }
 
+/// Leaves out what the two renderers define differently, so that the rest of a
+/// picture can be compared: a lamp in front of another one hides it from some
+/// ways of sampling and not from others, and Cycles brushes metal only so far.
+fn make_comparable(s: &mut scene::Scene) {
+    let large = |l: &scene::Softbox| l.u.length() * l.v.length() > 250_000.;
+    let before = s.lights.len();
+    s.lights.retain(|l| !large(l));
+    if s.lights.len() < before {
+        for light in &mut s.lights {
+            light.radiance = light.radiance * 1.6;
+        }
+    }
+    for material in &mut s.materials {
+        material.anisotropy = material.anisotropy.clamp(-9. / 11., 9. / 11.);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let name = arg(&args, "--scene", "hero");
@@ -128,6 +173,9 @@ fn main() {
     if !fiber_layers.is_empty() {
         isolate_fiber_layers(&mut s, &fiber_layers);
     }
+    if args.iter().any(|a| a == "--comparable") {
+        make_comparable(&mut s);
+    }
     s.world.adaptive.enabled = false;
     let frame: u32 = arg(&args, "--orbit-frame", "0").parse().unwrap();
     let variant: u32 = arg(&args, "--variant", "0").parse().unwrap();
@@ -148,6 +196,12 @@ fn main() {
     }
     let camera = s.camera;
     let candidate = args.iter().any(|a| a == "--candidate");
+    // Judge a frame of a slow camera move, drawn the way a video export draws
+    // it: few samples, new ones each frame, averaged with the frames beside it.
+    let export_lead: Option<u32> = args.iter().any(|a| a == "--export")
+        .then(|| arg(&args, "--export", "8").parse().expect("frames before the judged one"));
+    let rest = args.iter().any(|a| a == "--rest");
+    assert!(export_lead.is_none() || (candidate && fiber_layers.is_empty() && !args.iter().any(|a| a == "--diagnose")));
     let poses: Vec<u32> = arg(&args, "--poses", "")
         .split(',')
         .filter(|s| !s.is_empty())
@@ -227,18 +281,111 @@ fn main() {
                 if !fiber_layers.is_empty() {
                     policy.fiber = true;
                 }
-                let mut path = policy.choose(false, native, temporal, false);
+                let mut path = policy.choose(native, temporal, false);
                 if moving && temporal && policy.temporal_motion(w, h) {
                     path = Strategy::Temporal;
                 }
-                r.resampled_gi = policy.cache_indirect(path, moving);
+                r.resampled_gi = policy.cache_indirect(path);
                 r.set_precomputed_caustics(r.caustics);
                 // Match the exporter's fixed seed. Temporal reconstruction
                 // advances its own jitter sequence across video frames.
                 r.set_time_seed(0);
                 let diagnose = args.iter().any(|a| a == "--diagnose");
                 let timer = Instant::now();
+                let mut frame_seconds = vec![];
+                let mut join_seconds = 0.;
                 let pixels = match path {
+                    _ if export_lead.is_some() => {
+                        r.resampled_gi = policy.cache_indirect(Strategy::Native);
+                        r.watch_caustics = Some(pm_studio::gpu::Cadence::Export);
+                        r.export_temporal = true;
+                        r.centred = true;
+                        // Tells which part of the export a fault comes from.
+                        for part in arg(&args, "--without", "").split(',').filter(|p| !p.is_empty()) {
+                            match part {
+                                "reuse" => r.resampled_gi = false,
+                                "watch" => r.watch_caustics = None,
+                                "history" => r.export_temporal = false,
+                                "floor" => r.store_floor_light = false,
+                                "caustics" => r.caustics = false,
+                                "stored-caustics" => r.set_precomputed_caustics(false),
+                                _ => panic!("--without takes reuse, watch, history, floor, caustics or stored-caustics"),
+                            }
+                        }
+                        r.reset_export_temporal();
+                        let lead = export_lead.unwrap();
+                        let last = s.camera;
+                        // The app's `Compositor::centred`: a frame is averaged with
+                        // the four on either side, so go on for four more.
+                        let mut film = Vec::new();
+                        let reach: usize = arg(&args, "--reach", "4").parse().unwrap();
+                        r.takes = if rest { 2 * reach as u32 + 1 } else { 1 };
+                        for step in 0..lead + 1 + reach as u32 {
+                            // `--rest`: a still takes the same instant over and over.
+                            let turn = if rest { 0. } else { (lead as f32 - step as f32) * EXPORT_TURN.to_radians() };
+                            s.camera = scene::Camera {
+                                position: last.target + (last.position - last.target).rotate_y(turn),
+                                ..last
+                            };
+                            r.set_camera(&s);
+                            r.set_time_seed(step * 8);
+                            let timer = Instant::now();
+                            // `--high N`: as High exports, with up to N rays a pixel.
+                            let high: u32 = arg(&args, "--high", "0").parse().unwrap();
+                            if high > 0 {
+                                r.whole_paths = true;
+                                if let Some(rays) = args.iter().position(|a| a == "--rays") {
+                                    r.rays_per_level = args[rays + 1].parse().unwrap();
+                                }
+                                r.resampled_gi = false;
+                                r.export_temporal = false;
+                            }
+                            // As many rays as `FinalQuality::video_scale` asks for.
+                            let (picture, _) = if high > 0 {
+                                r.render_instant_cycles_adaptive_texture_interruptible(
+                                    1, 8, pm_studio::oidn::Quality::Balanced, false,
+                                    pm_studio::gpu::AdaptiveConfig { min_samples: 32, max_samples: high, relative_error: 0., absolute_error: 0., budget_ms: 0, fast_adaptive: false }, None,
+                                ).unwrap()
+                            } else { r
+                                .render_instant_cycles_texture(
+                                    policy.native_scale(spp).max(4),
+                                    8,
+                                    pm_studio::oidn::Quality::Balanced,
+                                    false,
+                                )
+                                .unwrap() };
+                            let guide = r.take_film_guide();
+                            finished(r.device());
+                            frame_seconds.push(timer.elapsed().as_secs_f64());
+                            film.push((own_copy(&r, &picture), guide));
+                            if film.len() > 2 * reach + 1 {
+                                film.remove(0);
+                            }
+                        }
+                        s.camera = last;
+                        let at = film.len() - 1 - reach;
+                        let side = |k: Option<usize>| k.and_then(|k| film.get(k)).and_then(|(picture, guide)| Some((picture, guide.as_ref()?)));
+                        let pair = |k: usize| [side(at.checked_sub(k)), side(Some(at + k))];
+                        let further: Vec<_> = (2..=reach).map(pair).collect();
+                        let mut laid = None;
+                        // The first time builds what the others reuse.
+                        for _ in 0..2 {
+                            let timer = Instant::now();
+                            laid = film[at].1.as_ref().and_then(|guide| r.lay_over(
+                                (&film[at].0, guide),
+                                pair(1),
+                                &further,
+                                false,
+                            ));
+                            finished(r.device());
+                            join_seconds = timer.elapsed().as_secs_f64();
+                        }
+                        let pixels = r.read_picture(laid.as_ref().unwrap_or(&film[at].0));
+                        r.centred = false;
+                        r.takes = 1;
+                        r.export_temporal = false;
+                        pixels
+                    }
                     Strategy::Native => {
                         r.render_instant_cycles(
                             policy.native_scale(spp),
@@ -253,7 +400,7 @@ fn main() {
                             w,
                             h,
                             if history {
-                                policy.temporal_samples(false)
+                                policy.temporal_samples()
                             } else if spp > 64 {
                                 2
                             } else {
@@ -322,10 +469,20 @@ fn main() {
                         pixels
                     }
                 };
-                let seconds = timer.elapsed().as_secs_f64();
+                let mut seconds = timer.elapsed().as_secs_f64();
+                if export_lead.is_some() {
+                    // The first frame builds what the others reuse.
+                    let mut later = frame_seconds[usize::from(frame_seconds.len() > 1)..].to_vec();
+                    later.sort_by(f64::total_cmp);
+                    seconds = later[later.len() / 2] + join_seconds;
+                }
                 let reused = history && path == Strategy::Temporal;
                 history = !independent && path == Strategy::Temporal;
                 measure = serde_json::json!({"strategy":path,"history":reused,"requested_indirect_reuse":r.resampled_gi,"gi_history_available":r.timings.gi_history_available,"features":features,"seconds":seconds,"device_bytes":r.allocated_gpu_bytes()});
+                if export_lead.is_some() {
+                    measure["strategy"] = serde_json::json!("Export");
+                    measure["frame_seconds"] = serde_json::json!(frame_seconds);
+                }
                 write_png(&out.join("candidate.png"), w, h, &pixels).unwrap();
                 if diagnose {
                     measure["diagnostic"] = serde_json::json!(true);
@@ -358,7 +515,26 @@ fn main() {
             #[cfg(not(all(feature = "oidn", feature = "metalfx", target_os = "macos")))]
             panic!("--candidate requires macOS with oidn and metalfx");
         } else {
-            r.trace(spp, 8, true, clamp);
+            // `--looks N`: that many plain renders with rays of their own, as light
+            // before the backdrop and how much of the pixel that covers, in looks.f32,
+            // and how bright the floor behind it is, in shades.f32.
+            let looks: u32 = arg(&args, "--looks", "0").parse().unwrap();
+            let (mut seen, mut lit) = (Vec::new(), Vec::new());
+            for look in 0..looks {
+                r.set_time_seed(arg(&args, "--seed", "0").parse::<u32>().unwrap() + 1 + look);
+                r.trace(spp, arg(&args, "--bounces", "8").parse().unwrap(), true, clamp);
+                let shades = r.radiance();
+                for (light, shade) in r.linear_beauty().chunks_exact(4).zip(shades.chunks_exact(4)) {
+                    seen.extend([light[0] * s.exposure, light[1] * s.exposure, light[2] * s.exposure, light[3]].iter().flat_map(|v| v.to_le_bytes()));
+                    lit.extend(shade[3].to_le_bytes());
+                }
+            }
+            if looks > 0 {
+                std::fs::write(out.join("looks.f32"), seen).unwrap();
+                std::fs::write(out.join("shades.f32"), lit).unwrap();
+            }
+            r.set_time_seed(arg(&args, "--seed", "0").parse().unwrap());
+            r.trace(spp, arg(&args, "--bounces", "8").parse().unwrap(), true, clamp);
             let pixels = r.linear_beauty();
             exr(&out.join("studio.exr"), w, h, pixels.clone());
             let mut bytes = Vec::with_capacity(pixels.len() * 4);

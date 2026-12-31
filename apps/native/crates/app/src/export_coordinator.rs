@@ -1728,11 +1728,9 @@ impl Frozen {
             request.use_fonts(self.fonts.clone());
         }
         request.replace = self.replace;
-        // The sheet's per-export 3D quality; the composition's saved one otherwise.
         let studio = |key: &str| self.options.opaque.get(key);
-        request.studio_quality =
-            studio("studioQuality").filter(|q| q.as_str().is_some_and(|q| q != "composition")).cloned();
         request.studio_render_scale = studio("studioReducedSize").filter(|v| **v == true).map(|_| 0.75);
+        request.studio_quality = studio("studioRender").filter(|v| **v == "high").cloned();
         Ok(pm_engine_service::jobs::JobSession::new(request))
     }
     pub(crate) fn record(&self) -> Result<Value, String> {

@@ -687,7 +687,7 @@ const MULTILINE_TEXT_ORIGIN: (f32, f32) = (9., 3.);
 /// Where a composer's first line box starts: its draft is written straight
 /// on the composer, level with the controls under it
 /// (`gpui_macos::native_text::COMPOSER_INSET` and the line fragment padding).
-const COMPOSER_TEXT_ORIGIN: (f32, f32) = (7., 7.);
+pub(crate) const COMPOSER_TEXT_ORIGIN: (f32, f32) = (7., 7.);
 /// How far under a dense well's top its one-line editor starts, so the
 /// text being edited stands on the baseline of the value drawn at rest.
 const DENSE_EDIT_DROP: f32 = 4.5;

@@ -214,6 +214,8 @@ fn valid_style(key: &str, value: &Value, table: &Value) -> bool {
         "display" => &["flex", "grid", "none"][..],
         "position" => &["relative", "absolute"][..],
         "inset" => &["fill"][..],
+        // All of the parent, like `inset: "fill"`; a part of it is a size.
+        "width" | "height" => &["100%"][..],
         "flexDirection" => &["row", "column"][..],
         "flexWrap" => &["wrap", "nowrap"][..],
         "alignItems" | "justifyContent" => {

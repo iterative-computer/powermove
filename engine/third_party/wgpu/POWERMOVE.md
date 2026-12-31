@@ -61,6 +61,6 @@ while playback submits on another, both waited forever.
 `src/pm_queue_gate.rs` (new; `mod pm_queue_gate;` in `src/lib.rs`) is a
 read-write lock taken in `src/backend/wgpu_core.rs`: for writing by
 `compact_blas`, for reading by what takes both locks in core (`submit`,
-`map_async`, `present`). Submissions still pass each other, and a compaction only
+`map_async`, `on_submitted_work_done`, `present`). Submissions still pass each other, and a compaction only
 records commands, so it holds them up for microseconds.
 `apps/native/crates/studio3d-engine/tests/queue_locks.rs` hangs without it.

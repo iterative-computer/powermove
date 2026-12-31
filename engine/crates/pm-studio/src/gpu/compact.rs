@@ -151,7 +151,7 @@ impl Compaction {
             label: Some("studio compact read"),
             entries: &[storage(0, true), storage(1, true)],
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
             label: Some("compact.wgsl"),
             source: wgpu::ShaderSource::Wgsl(concat!(
                 include_str!("../shaders/queue-grid.wgsl"),
@@ -309,7 +309,7 @@ impl Compaction {
         trace_layout: &wgpu::BindGroupLayout,
     ) -> &wgpu::ComputePipeline {
         if self.sw_trace.is_none() {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
                 label: Some("trace sw compact"),
                 source: wgpu::ShaderSource::Wgsl(
                     format!("{}\n{COMPACT_SW_ENTRY}{COMPACT_MAIN}", trace_source()).into(),
@@ -333,6 +333,30 @@ impl Compaction {
         }
         self.sw_trace.as_ref().unwrap()
     }
+}
+
+/// The rays a pixel gets from each of the `moments` of an exposure, every time
+/// they are gone through: twice as many in all each time, from about `least` to
+/// about `most`.
+pub(super) fn exposure_shares(moments: u32, least: u32, most: u32) -> Vec<u32> {
+    let mut shares = vec![(least / moments).max(1)];
+    loop {
+        let each: u32 = shares.iter().sum();
+        let left = (most / moments).saturating_sub(each);
+        let more = if left < 2 * each { left } else { each };
+        if more == 0 {
+            return shares;
+        }
+        shares.push(more);
+    }
+}
+
+#[test]
+fn an_exposure_spends_what_a_sharp_frame_may() {
+    assert_eq!(exposure_shares(8, 32, 256), [4, 4, 8, 16]);
+    assert_eq!(exposure_shares(5, 32, 256), [6, 6, 12, 27]);
+    assert_eq!(exposure_shares(31, 32, 256), [1, 1, 2, 4]);
+    assert_eq!(exposure_shares(2, 32, 32), [16]);
 }
 
 impl Renderer {
@@ -685,7 +709,7 @@ mod tests {
         // turns differs with the GPU: at 16 samples one path is worth 24
         // levels. Compare converged pictures, where only a real difference
         // between the kernels is left.
-        const SAMPLES: u32 = 1024;
+        const SAMPLES: u32 = 2048;
         r.set_scene(&scene, &prepared);
         assert!(r.uses_hardware_rt());
         r.set_adaptive_sampling(adaptive);

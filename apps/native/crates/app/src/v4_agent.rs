@@ -45,6 +45,7 @@ fn is_draggable_node(view: &NodeView) -> bool {
                     | Component::EaseCurve
                     | Component::PointPad
                     | Component::GradientBar
+                    | Component::RampEditor
             )
         )
 }
@@ -79,7 +80,8 @@ fn control_kind(view: &NodeView, node_type: Option<&str>) -> &'static str {
             | Component::CurveEditor
             | Component::EaseCurve
             | Component::PointPad
-            | Component::GradientBar,
+            | Component::GradientBar
+            | Component::RampEditor,
         ) => "Slider",
         None if node_type == Some("textarea") => "TextArea",
         None if node_type == Some("input") => "TextInput",
@@ -106,7 +108,8 @@ fn role_name(view: &NodeView, node_type: Option<&str>) -> String {
             | Component::CurveEditor
             | Component::EaseCurve
             | Component::PointPad
-            | Component::GradientBar,
+            | Component::GradientBar
+            | Component::RampEditor,
         ) => "slider".into(),
         None if matches!(node_type, Some("input" | "textarea")) => "textbox".into(),
         _ => view.ax.as_ref().and_then(|ax| ax.role).map_or_else(
@@ -281,6 +284,7 @@ impl SurfaceView {
                             | Component::EaseCurve
                             | Component::PointPad
                             | Component::GradientBar
+                            | Component::RampEditor
                     )
                 ))
     }
@@ -397,7 +401,8 @@ impl SurfaceView {
                 | Component::CurveEditor
                 | Component::EaseCurve
                 | Component::PointPad
-                | Component::GradientBar,
+                | Component::GradientBar
+                | Component::RampEditor,
             ) => {
                 actions.push("drag");
             }
