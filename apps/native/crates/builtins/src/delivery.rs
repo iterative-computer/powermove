@@ -543,7 +543,6 @@ pub fn portable_capability(snapshot: &Snapshot, originals: &BTreeMap<String, Pat
 
 /// Actual worker-side planner + encoder initialization, never an OS-name flag.
 /// No frames are fabricated or delivered; codec-init failure remains unavailable.
-#[cfg(target_os = "macos")]
 /// The encoders [`capabilities`] checks (the portable project is `json`).
 pub const FORMATS: &[&str] = &["prores", "mp4", "webm", "png", "still"];
 
@@ -620,7 +619,6 @@ pub fn capabilities(
 /// extension layers against the built-in and installed definitions (a missing
 /// one stops the job with its name and the choice to export without it), so
 /// only the rest (media, image sequences, ...) can make a format unavailable.
-#[cfg(target_os = "macos")]
 fn probe_check(
     document: &pm_model::Document,
     composition: &str,
@@ -757,7 +755,6 @@ mod tests {
         let prores = plan(&hdr_project, &o, 0.).unwrap().settings.unwrap();
         assert_eq!(prores.color, OutputColor::Rec2100Pq);
     }
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_remembered_hdr_choice_leaves_every_format_available() {
         let mut o = options();
@@ -781,7 +778,6 @@ mod tests {
     }
     /// The sheet must not refuse what the export job draws: text (system
     /// fonts) and effects (definitions the job loads). A real project has both.
-    #[cfg(target_os = "macos")]
     #[test]
     fn text_and_effects_leave_video_formats_available() {
         let project = DocumentStore::new_untitled(
@@ -940,7 +936,6 @@ impl MediaProbes {
     pub fn runs(&self) -> u64 {
         self.runs.load(Ordering::Relaxed)
     }
-    #[cfg(target_os = "macos")]
     fn result(&self, path: &Path, kind: &str) -> Result<Option<String>, String> {
         use std::os::unix::fs::MetadataExt;
         let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
@@ -991,9 +986,6 @@ pub(crate) fn probe_media_hdr(path: &Path, kind: &str) -> Result<Option<String>,
                 pm_render::media::ProbeIssue::Unreadable(message) => message,
                 pm_render::media::ProbeIssue::Unsupported(feature) => feature.to_string(),
             }),
-        #[cfg(not(target_os = "macos"))]
-        "video" => Err("Video decoding needs macOS".into()),
-        #[cfg(target_os = "macos")]
         "video" => pm_render::media::probe_video(path).and_then(|_| {
             use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
             let service = DecodeService::new(ServiceConfig {
@@ -1026,7 +1018,6 @@ pub(crate) fn probe_media_hdr(path: &Path, kind: &str) -> Result<Option<String>,
     }
 }
 /// Native decoder probes; no metadata-only Ready state or proxy promotion.
-#[cfg(target_os = "macos")]
 pub fn observe_media(
     project: &str,
     snapshot: &Snapshot,
@@ -1111,7 +1102,6 @@ mod probe_tests {
     /// An HDR video says what its light is in the Project panel: an HLG
     /// HEVC file with Dolby Vision 8.4 (as an iPhone or an HLG export writes
     /// it), the same picture without it, and an SDR file saying nothing.
-    #[cfg(target_os = "macos")]
     #[test]
     fn an_hdr_video_says_what_its_light_is() {
         use pm_export::*;

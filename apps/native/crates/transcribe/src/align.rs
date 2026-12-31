@@ -37,6 +37,7 @@ const MAX_LETTER_GAP: f64 = 0.3;
 /// A word this long after the one before starts at the sound's rise.
 const SNAP_PAUSE: f64 = 0.12;
 
+#[cfg(target_os = "macos")]
 #[allow(non_snake_case)]
 mod blas {
     #[link(name = "Accelerate", kind = "framework")]
@@ -57,6 +58,56 @@ mod blas {
             c: *mut f32,
             ldc: i32,
         );
+    }
+}
+/// The one product the aligner asks of Accelerate, in plain loops: `a` as it
+/// stands, `b` as it stands or transposed, row-major.
+#[cfg(not(target_os = "macos"))]
+mod blas {
+    /// # Safety
+    /// As `cblas_sgemm`'s: the sizes and row lengths lie within the memory.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn cblas_sgemm(
+        _: i32,
+        _: i32,
+        tb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    ) {
+        let (m, n, k) = (m as usize, n as usize, k as usize);
+        let (lda, ldb, ldc) = (lda as usize, ldb as usize, ldc as usize);
+        for i in 0..m {
+            // SAFETY: row `i` of `a` and of `c`, by the caller's sizes.
+            let (row, out) = unsafe {
+                (
+                    std::slice::from_raw_parts(a.add(i * lda), k),
+                    std::slice::from_raw_parts_mut(c.add(i * ldc), n),
+                )
+            };
+            out.iter_mut().for_each(|c| *c = if beta == 0. { 0. } else { *c * beta });
+            if tb == 112 {
+                for (j, out) in out.iter_mut().enumerate() {
+                    // SAFETY: row `j` of `b`.
+                    let b = unsafe { std::slice::from_raw_parts(b.add(j * ldb), k) };
+                    *out += alpha * row.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+                }
+            } else {
+                for (j, a) in row.iter().enumerate() {
+                    // SAFETY: row `j` of `b`.
+                    let b = unsafe { std::slice::from_raw_parts(b.add(j * ldb), n) };
+                    out.iter_mut().zip(b).for_each(|(c, b)| *c += alpha * a * b);
+                }
+            }
+        }
     }
 }
 /// `c[m×n] = a[m×k] · bᵀ` with `b` stored `[n×k]` (a PyTorch weight), row-major.

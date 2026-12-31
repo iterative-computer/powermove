@@ -2614,66 +2614,58 @@ impl Backend {
             }
         }
         self.native.export["presets"] = self.export_presets();
-        #[cfg(target_os = "macos")]
-        {
-            // Each format's check sets its own format, so the chosen one is
-            // not part of what they depend on: switching kind checks nothing.
-            let mut checked = options.clone();
-            checked.format = pm_promedia::export_panel::Format::Mp4;
-            let key = format!(
-                "{}:{}:{}:{:?}",
-                p.snapshot.doc_id,
-                p.revision(),
-                serde_json::to_string(&checked).map_err(|e| e.to_string())?,
-                self.native.originals
+        // Each format's check sets its own format, so the chosen one is
+        // not part of what they depend on: switching kind checks nothing.
+        let mut checked = options.clone();
+        checked.format = pm_promedia::export_panel::Format::Mp4;
+        let key = format!(
+            "{}:{}:{}:{:?}",
+            p.snapshot.doc_id,
+            p.revision(),
+            serde_json::to_string(&checked).map_err(|e| e.to_string())?,
+            self.native.originals
+        );
+        // The checks plan the whole project and start each encoder (0.75
+        // to 3.1 s on a real project): on a worker, so the sheet answers
+        // at once and Escape never waits behind them. Until they end, the
+        // formats say what the last check said ("Checking…" the first time).
+        if self.native.export_probe_stamp != key {
+            self.native.export_probe_stamp = key.clone();
+            self.native.export_probe.lock().unwrap().asked = key.clone();
+            let (probe, snapshot, time, originals) = (
+                self.native.export_probe.clone(),
+                p.snapshot.clone(),
+                self.time(),
+                self.native.originals.clone(),
             );
-            // The checks plan the whole project and start each encoder (0.75
-            // to 3.1 s on a real project): on a worker, so the sheet answers
-            // at once and Escape never waits behind them. Until they end, the
-            // formats say what the last check said ("Checking…" the first time).
-            if self.native.export_probe_stamp != key {
-                self.native.export_probe_stamp = key.clone();
-                self.native.export_probe.lock().unwrap().asked = key.clone();
-                let (probe, snapshot, time, originals) = (
-                    self.native.export_probe.clone(),
-                    p.snapshot.clone(),
-                    self.time(),
-                    self.native.originals.clone(),
-                );
-                std::thread::Builder::new()
-                    .name("pm-export-checks".into())
-                    .spawn(move || {
-                        let found =
-                            crate::delivery::capabilities(&snapshot, &checked, time, &originals);
-                        let mut probe = probe.lock().unwrap();
-                        // A newer check was asked meanwhile: it reports instead.
-                        if probe.asked == key {
-                            probe.done = Some((key, found));
-                            probe.unpublished = true;
-                            drop(probe);
-                            crate::wakers::wake_all();
-                        }
-                    })
-                    .map_err(|e| e.to_string())?;
-            }
-            let probe = self.native.export_probe.lock().unwrap();
-            if let Some((key, found)) = &probe.done
-                && *key == self.native.export_probe_stamp
-            {
-                self.native.export["capabilities"] = found.clone();
-            }
-            drop(probe);
-            for format in crate::delivery::FORMATS {
-                if !self.native.export["capabilities"][*format].is_object() {
-                    self.native.export["capabilities"][*format] =
-                        json!({"available":false,"reason":"Checking…"});
-                }
-            }
+            std::thread::Builder::new()
+                .name("pm-export-checks".into())
+                .spawn(move || {
+                    let found =
+                        crate::delivery::capabilities(&snapshot, &checked, time, &originals);
+                    let mut probe = probe.lock().unwrap();
+                    // A newer check was asked meanwhile: it reports instead.
+                    if probe.asked == key {
+                        probe.done = Some((key, found));
+                        probe.unpublished = true;
+                        drop(probe);
+                        crate::wakers::wake_all();
+                    }
+                })
+                .map_err(|e| e.to_string())?;
         }
-        #[cfg(not(target_os = "macos"))]
-        for format in ["prores", "mp4", "webm", "png", "still"] {
-            self.native.export["capabilities"][format] =
-                json!({"available":false,"reason":"Native encoder probes require macOS."});
+        let probe = self.native.export_probe.lock().unwrap();
+        if let Some((key, found)) = &probe.done
+            && *key == self.native.export_probe_stamp
+        {
+            self.native.export["capabilities"] = found.clone();
+        }
+        drop(probe);
+        for format in crate::delivery::FORMATS {
+            if !self.native.export["capabilities"][*format].is_object() {
+                self.native.export["capabilities"][*format] =
+                    json!({"available":false,"reason":"Checking…"});
+            }
         }
         self.native.export["capabilities"]["json"] =
             crate::delivery::portable_capability(&p.snapshot, &self.native.originals);

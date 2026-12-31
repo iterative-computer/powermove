@@ -2,6 +2,14 @@
 use crate::{Error, Result};
 use serde_json::{Value, json};
 pub const STORE_SEATBELT: &str = include_str!("../store.sb");
+/// Whether this system has walls an extension of others may run behind. Without
+/// them its code is never evaluated, not even to ask.
+pub fn require_walls() -> Result<()> {
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    Err(Error::Invalid("Store confinement isn't available on this system"))
+}
 pub trait StoreSandbox {
     fn confine(&self) -> Result<Value>;
 }
