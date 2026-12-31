@@ -1887,6 +1887,9 @@ impl Editor {
         {
             if self.pending.is_empty() {
                 self.show_record(target.clone());
+                // The project's copy coming back is news, even of the layout
+                // this window already showed as Home.
+                self.seen = None;
                 self.commit(target);
                 self.persist_session();
             }
@@ -9959,7 +9962,7 @@ mod tests {
     /// last used workspace, an edited Design with its timeline collapsed. A
     /// layout write it queued then, or one made before the store hears of
     /// the project the tab took, never becomes that new project's
-    /// workspace: the project opens with Design as shipped (PM-454).
+    /// workspace: the project opens with that layout as saved (PM-454).
     #[gpui::test]
     fn a_new_tab_never_files_the_layout_it_showed_as_home_under_its_new_project(
         cx: &mut TestAppContext,
@@ -10028,15 +10031,16 @@ mod tests {
                     ..home.clone()
                 });
                 v.sync_workspaces(cx);
-                let design = workspace::preset("design").unwrap();
-                assert_eq!(v.workspace_record(), &design);
+                // It takes the person's layout as saved, none of the resizing above.
+                let saved = home.get("wsedited").unwrap().clone();
+                assert_eq!(v.workspace_record(), &saved);
                 v.sync_workspaces(cx);
                 assert!(matches!(kernel.writes.borrow().as_slice(), [
                     workspace::Write::Active { before, after }
-                ] if before.is_null() && *after == design));
+                ] if before.is_null() && *after == saved));
                 *kernel.store.borrow_mut() = Rc::new(workspace::Store {
                     project_id: Some("new".into()),
-                    project: Some(design),
+                    project: Some(saved),
                     ..home.clone()
                 });
                 v.sync_workspaces(cx);

@@ -1360,11 +1360,11 @@ mod workspace_restore_tests {
     }
 
     #[test]
-    fn old_project_falls_back_and_project_snapshots_stay_independent() {
+    fn old_project_takes_the_last_used_and_project_snapshots_stay_independent() {
         let mut first = Store { records: seeded(&[]), current: Some("review".into()), project: Some(Value::Null), project_id: Some("one".into()), ..Default::default() };
         let inherited = first.active(None);
-        assert_eq!(record_id(&inherited), Some("design"));
-        assert_eq!(record_id(&first.active(Some("review"))), Some("review"));
+        assert_eq!(record_id(&inherited), Some("review"), "the last one the person used");
+        assert_eq!(record_id(&first.active(Some("edit"))), Some("edit"));
         first.project = Some(inherited.clone());
         let second = Store { project: Some(preset("edit").unwrap()), project_id: Some("two".into()), ..first.clone() };
         first.current = Some("design".into());
