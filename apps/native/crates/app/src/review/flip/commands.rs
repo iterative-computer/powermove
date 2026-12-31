@@ -198,6 +198,10 @@ pub(crate) fn told(v: &mut Controller, cx: &mut Context<Controller>) {
     on.said = true;
     let client = &on.review.client;
     let message = format!("This is what {} saw", if client.chars().count() > 40 { "your client" } else { client });
+    say(v, message, cx);
+}
+/// Says it over the window's foot, with the way back.
+pub(super) fn say(v: &mut Controller, message: String, cx: &mut Context<Controller>) {
     crate::v4_native::announce(&v.host.borrow().window, &message);
     let back = cx.entity().downgrade();
     v.action_toast = Some(cx.new(|cx| ToastView::with_action(message, "Go to Mine", move |cx| drop(back.update(cx, |v, cx| leave(v, cx))), cx)));

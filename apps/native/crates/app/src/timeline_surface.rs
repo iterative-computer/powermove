@@ -2662,7 +2662,7 @@ impl TimelineSurface {
         let rows = scene.visible_range(scroll, height).filter_map(|ordinal| {
             let (row, top, bottom) = scene.span(ordinal)?;
             let base = div().absolute().left_0().w_full().top(px((top - scroll) as f32)).h(px((bottom - top) as f32)).overflow_hidden();
-            let name = |left: f32, name: String| {
+            let name = |left: f32, before: Option<Div>, name: String| {
                 let fades = linear_gradient(90., linear_color_stop(rgba(t.colors.panel << 8), 0.), linear_color_stop(rgb(t.colors.panel), 1.));
                 let long = name.chars().count() as f32 * t.typography.body * 0.5 > width - left;
                 div()
@@ -2674,6 +2674,7 @@ impl TimelineSurface {
                     .items_center()
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .children(before)
                     .child(name)
                     .when(long, |d| d.child(div().absolute().right_0().h_full().w(px(m.hit)).bg(fades)))
             };
@@ -2684,17 +2685,14 @@ impl TimelineSurface {
                     many => format!("{} clips", many.len()),
                 };
                 let label = div()
-                    .absolute()
-                    .left(px(m.gap * 2. + m.hit))
-                    .h_full()
-                    .flex()
-                    .items_center()
+                    .flex_shrink_0()
+                    .mr(px(m.gap))
+                    .font_features(pm_shell::kit::tabular())
                     .font_weight(gpui::FontWeight(t.typography.medium_weight))
-                    .when(clips.is_empty(), |d| d.text_color(rgb(t.colors.muted)))
+                    .text_color(rgb(if clips.is_empty() { t.colors.muted } else { t.colors.text }))
                     .child(track_name(&row.id, linked)?);
                 return Some(
-                    base.child(label)
-                        .child(name(m.gap * 3. + m.hit * 2., holds).text_color(rgb(t.colors.secondary)))
+                    base.child(name(m.gap * 2. + m.hit, Some(label), holds).text_color(rgb(t.colors.secondary)))
                         .border_b(px(m.border))
                         .border_color(rgb(t.colors.separator)),
                 );
@@ -2720,10 +2718,10 @@ impl TimelineSurface {
                                 .justify_center()
                                 .children(crate::review::flip::kind_symbol(&layer.kind).map(|name| symbol(name, m.symbol_inline, Weight::Regular, ink, window))),
                         )
-                        .child(name(name_at + depth, layer.name.to_string()))
+                        .child(name(name_at + depth, None, layer.name.to_string()))
                 }
-                RowId::Property { channel, .. } => base.child(name(name_at + m.timeline_indent, pm_panel_timeline::property_label(&channel))),
-                _ => base.child(name(name_at, row.accessibility_label.clone())),
+                RowId::Property { channel, .. } => base.child(name(name_at + m.timeline_indent, None, pm_panel_timeline::property_label(&channel))),
+                _ => base.child(name(name_at, None, row.accessibility_label.clone())),
             };
             Some(base.border_b(px(m.border)).border_color(rgb(t.colors.separator)))
         });

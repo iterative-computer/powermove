@@ -247,6 +247,37 @@ impl Placeholder {
             Some(Self { layer, doc_id })
         }
     }
+    /// An empty frame over the viewer that says why there is no picture.
+    pub(crate) fn empty(viewer: &metal::MetalLayer, why: &str, t: &pm_design::Tokens) -> Option<Self> {
+        unsafe {
+            let layer: Retained<AnyObject> = Retained::from_raw(msg_send![objc2::class!(CALayer), new])?;
+            let words: Retained<AnyObject> = Retained::from_raw(msg_send![objc2::class!(CATextLayer), new])?;
+            let parent = foreign_types::ForeignType::as_ptr(viewer) as *mut AnyObject;
+            let bounds: NSRect = msg_send![parent, bounds];
+            let scale: f64 = msg_send![parent, contentsScale];
+            let font = objc2_app_kit::NSFont::systemFontOfSize(t.typography.body as f64);
+            let font_ref = Retained::as_ptr(&font) as *const std::ffi::c_void;
+            let line = f64::from(t.metrics.hit);
+            let _: () = msg_send![objc2::class!(CATransaction), begin];
+            let _: () = msg_send![objc2::class!(CATransaction), setDisableActions: true];
+            let _: () = msg_send![&*layer, setBackgroundColor: &*crate::playhead::colour(t.colors.fill_strong, 1.)];
+            let _: () = msg_send![&*layer, setFrame: bounds];
+            let _: () = msg_send![&*layer, setAutoresizingMask: 0x2u32 | 0x10u32];
+            let _: () = msg_send![&*words, setFont: font_ref];
+            let _: () = msg_send![&*words, setFontSize: t.typography.body as f64];
+            let _: () = msg_send![&*words, setForegroundColor: &*crate::playhead::colour(t.colors.secondary, 1.)];
+            let _: () = msg_send![&*words, setAlignmentMode: objc2_quartz_core::kCAAlignmentCenter];
+            let _: () = msg_send![&*words, setContentsScale: scale];
+            let _: () = msg_send![&*words, setString: &*objc2_foundation::NSString::from_str(why)];
+            let _: () = msg_send![&*words, setFrame: NSRect::new(NSPoint::new(0., (bounds.size.height - line) / 2.), NSSize::new(bounds.size.width, line))];
+            // As wide as the frame, and in its middle (kCALayerMinYMargin | kCALayerMaxYMargin).
+            let _: () = msg_send![&*words, setAutoresizingMask: 0x2u32 | 0x8u32 | 0x20u32];
+            let _: () = msg_send![&*layer, addSublayer: &*words];
+            let _: () = msg_send![parent, addSublayer: &*layer];
+            let _: () = msg_send![objc2::class!(CATransaction), commit];
+            Some(Self { layer, doc_id: 0 })
+        }
+    }
 }
 /// Whether a viewer bound again keeps the placeholder it has: one for the
 /// same document, when no new poster was staged for it.

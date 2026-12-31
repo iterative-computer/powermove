@@ -18,7 +18,7 @@ mod film;
 pub(crate) mod look;
 mod stills;
 
-use crate::{gizmo::ViewPlacement, playback::Placeholder, review::files, session::Controller};
+use crate::{gizmo::ViewPlacement, playback::Placeholder, review::{files, links}, session::Controller};
 use film::{Frames, Screen, seconds};
 use gpui::{Context, Entity};
 use pm_cloud_client::{Error, wire::{Uuid, reviews::{Review, ReviewVideo, VideoState}}};
@@ -35,6 +35,16 @@ pub enum Picture {
     Gone,
     /// Not on this Mac, and the cloud is out of reach.
     Away,
+}
+impl Picture {
+    /// Why there is no video, for the person.
+    fn why(self) -> &'static str {
+        match self {
+            Picture::Loading | Picture::There => "",
+            Picture::Gone => "This video was removed",
+            Picture::Away => "This video can’t be shown right now",
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Flip {
@@ -92,6 +102,8 @@ struct On {
     said: bool,
     left: Left,
     stop: Arc<AtomicBool>,
+    /// The picture of a note may come while there is no video.
+    _links: gpui::Subscription,
 }
 impl Drop for On {
     fn drop(&mut self) {
@@ -161,6 +173,11 @@ pub fn enter(v: &mut Controller, review: &Review, video: &ReviewVideo, frame: Op
         said: false,
         left,
         stop: Arc::default(),
+        _links: cx.observe_global::<links::Links>(|v, cx| {
+            if v.flip.screen.is_none() && v.flip.on.as_ref().is_some_and(|on| on.seen) {
+                stand(v, cx);
+            }
+        }),
     });
     // As large as theirs where it has the same shape, so that nothing moves.
     let (own, film) = (v.dimensions, [f64::from(video.film.width), f64::from(video.film.height)]);
@@ -195,6 +212,9 @@ pub fn go(v: &mut Controller, frame: u32, cx: &mut Context<Controller>) {
     on.frame = frame.min(on.frames.map_or(0, |frames| frames.count - 1));
     on.plays = false;
     seek(v);
+    if v.flip.screen.is_none() {
+        stand(v, cx);
+    }
     changed(v, cx);
 }
 /// Back to the editor's own edit, just as it was left.
@@ -449,6 +469,9 @@ fn play_file(v: &mut Controller, cx: &mut Context<Controller>) {
                     on.picture = Picture::Away;
                 }
             }
+            if v.flip.screen.is_none() {
+                stand(v, cx);
+            }
             changed(v, cx);
         });
     });
@@ -458,30 +481,38 @@ fn stand_in(v: &mut Controller, cx: &mut Context<Controller>) {
     let Some(on) = &v.flip.on else { return };
     let (turn, profile) = (v.flip.turn, v.profile.clone());
     let (review, video) = (on.review.id.clone(), on.video.clone());
-    let kept = stills::kept(&profile, &video);
-    if kept.any() {
-        put_small(v, &kept);
+    let waited = on.begun.elapsed() >= PATIENCE;
+    if waited || stills::kept(&profile, &video).any() {
+        stand(v, cx);
     }
     let this = cx.entity().downgrade();
-    crate::collab::run(cx, move |cloud| Ok(stills::small(cloud, &profile, &review, &video)), move |small, cx| {
+    crate::collab::run(cx, move |cloud| Ok(stills::small(cloud, &profile, &review, &video)), move |_, cx| {
         let _ = this.update(cx, |v, cx| {
-            if v.flip.turn == turn && let Ok(small) = small {
-                put_small(v, &small);
+            if v.flip.turn == turn {
+                stand(v, cx);
                 changed(v, cx);
             }
         });
     });
 }
-fn put_small(v: &mut Controller, small: &stills::Small) {
-    let Some(on) = v.flip.on.as_mut().filter(|on| on.picture != Picture::There) else { return };
-    let Some((file, part)) = small.of(&on.video, on.frame) else { return };
-    on.small = Placeholder::over(&v.host.borrow().viewer_layer(), &file, 0, part);
-    if on.small.is_some() && !on.seen {
-        on.seen = true;
+/// Puts up the best there is of the frame while there is no video: the
+/// picture of a note written on it, one of the small ones, or an empty frame
+/// that says why. Never the editor's own picture.
+fn stand(v: &mut Controller, cx: &mut Context<Controller>) {
+    let Some(on) = v.flip.on.as_ref().filter(|on| on.picture != Picture::There) else { return };
+    let note = links::notes(&on.review.id, cx).into_iter().find(|note| note.video_id == on.video.id && note.frame == Some(on.frame));
+    let note = note.and_then(|note| links::still(&on.review.id, &note, cx)).map(|file| (file, stills::WHOLE));
+    let picture = note.or_else(|| stills::kept(&v.profile, &on.video).of(&on.video, on.frame));
+    let (layer, tokens) = (v.host.borrow().viewer_layer(), v.host.borrow().tokens.clone());
+    let small = picture.and_then(|(file, part)| Placeholder::over(&layer, &file, 0, part));
+    let small = small.or_else(|| Placeholder::empty(&layer, on.picture.why(), &tokens));
+    let Some(on) = &mut v.flip.on else { return };
+    on.small = small;
+    if on.small.is_some() && !std::mem::replace(&mut on.seen, true) {
         v.host.borrow_mut().viewer_covered(true);
     }
 }
-/// Has the film stand at the frame gone to.
+/// Has the film, or what stands in for it, be at the frame gone to.
 fn seek(v: &mut Controller) {
     let Some((on, frames)) = v.flip.on.as_ref().and_then(|on| Some((on, on.frames?))) else { return };
     if let Some(screen) = &v.flip.screen {
@@ -532,7 +563,11 @@ fn wait_for(v: &Controller, time: Duration, cx: &mut Context<Controller>) {
             if v.flip.back.is_some() {
                 uncover(v);
             } else if v.flip.on.as_ref().is_some_and(|on| !on.seen) {
-                stand_in(v, cx);
+                // The video is here, and its frame only late: once more.
+                match v.flip.screen.is_some() && time < BACK && !stills::kept_any(v) {
+                    true => wait_for(v, BACK, cx),
+                    false => stand_in(v, cx),
+                }
             }
         });
     })
@@ -554,6 +589,9 @@ fn changed(v: &mut Controller, cx: &mut Context<Controller>) {
 
 /// Plays, or stops.
 fn play(v: &mut Controller, rate: PlaybackRate, cx: &mut Context<Controller>) {
+    if let Some(why) = v.flip.on.as_ref().filter(|_| v.flip.screen.is_none()).map(|on| on.picture.why()).filter(|why| !why.is_empty()) {
+        return commands::say(v, why.into(), cx);
+    }
     let (Some(on), Some(screen)) = (&mut v.flip.on, &v.flip.screen) else { return };
     let Some(frames) = on.frames else { return };
     if rate == PlaybackRate::STOPPED {

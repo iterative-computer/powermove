@@ -26,7 +26,6 @@ impl Small {
     /// The nearest there is to `frame`: the first one is the poster, which is
     /// larger.
     pub fn of(&self, video: &ReviewVideo, frame: u32) -> Option<(PathBuf, Part)> {
-        const WHOLE: Part = [0., 0., 1., 1.];
         let poster = || self.poster.clone().map(|poster| (poster, WHOLE));
         let strip = || {
             let (file, strip) = (self.strip.clone()?, video.strip.filter(|strip| strip.every > 0 && strip.columns > 0 && strip.count > 0)?);
@@ -47,6 +46,10 @@ pub(super) fn kept(profile: &Path, video: &ReviewVideo) -> Small {
     let kept = |which| Some(place(profile, &video.id, which)).filter(|file| file.is_file());
     Small { poster: kept("poster"), strip: kept("strip").filter(|_| video.strip.is_some()) }
 }
+/// Whether there is one of the video that is looked at.
+pub(super) fn kept_any(v: &Controller) -> bool {
+    v.flip.on.as_ref().is_some_and(|on| kept(&v.profile, &on.video).any())
+}
 /// The same, with the ones that aren't here fetched. A picture that can't be
 /// had is left out: something else stands in, or nothing does.
 pub(super) fn small(cloud: &Cloud, profile: &Path, review: &Uuid, video: &ReviewVideo) -> Small {
@@ -65,6 +68,9 @@ pub(super) fn small(cloud: &Cloud, profile: &Path, review: &Uuid, video: &Review
         strip: have.strip.or_else(|| video.strip.and_then(|_| fetch("strip", &|| cloud.strip(review, &video.id)))),
     }
 }
+
+/// All of a picture.
+pub(super) const WHOLE: Part = [0., 0., 1., 1.];
 
 /// Which notes had their picture made, or were tried, for as long as the
 /// project is open.
