@@ -583,11 +583,19 @@ unsafe fn gain_map(src: CGImageSourceRef) -> bool {
 
 /// The H.273 primaries and transfer of a BT.2100 PQ or HLG color space
 /// (ImageIO's reading of an HDR HEIC, and of a gain-map still decoded as
-/// HDR), by its name.
-fn hdr_signal(space: CGColorSpaceRef) -> Option<(u8, u8)> {
+/// HDR), by its name, or by what its profile states: macOS 27 gives the space
+/// of an HDR HEIC it wrote itself no name (its profile holds HDR metadata).
+fn hdr_signal(space: CGColorSpaceRef, icc: Option<&[u8]>) -> Option<(u8, u8)> {
     if space.is_null() {
         return None;
     }
+    named_signal(space).or_else(|| {
+        icc.and_then(icc::cicp)
+            .filter(|s| matches!(s, (1 | 9 | 12, 16 | 18)))
+    })
+}
+
+fn named_signal(space: CGColorSpaceRef) -> Option<(u8, u8)> {
     let name = unsafe { Cf::from_create(CGColorSpaceCopyName(space)) }?;
     let name = unsafe { cf_string_value(name.as_ptr()) }?;
     let primaries = if name.contains("ITUR_709") {
@@ -762,7 +770,7 @@ fn read_frame_inner(
     // BT.709 PQ with SDR white at 203 cd/m²): the codes as stored, described
     // by H.273, so the still is read as video of that signal is. Opaque
     // only: a partly transparent one is converted as other models are.
-    let coded = match hdr_signal(space).filter(|_| model == MODEL_RGB) {
+    let coded = match hdr_signal(space, icc_bytes.as_deref()).filter(|_| model == MODEL_RGB) {
         Some(signal) => unsafe { draw_codes(p, space, w, h)? }.map(|codes| (signal, codes)),
         None => None,
     };
