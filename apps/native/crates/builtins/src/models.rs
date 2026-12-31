@@ -1399,6 +1399,10 @@ impl Backend {
             "shortcuts":self.native.facts["shortcuts"],
             // Settings › Project's header (poster, path, the projects open).
             "header":self.native.facts["settingsHeader"]});
+        #[cfg(not(target_os = "macos"))]
+        {
+            publication["drawn"] = json!(true);
+        }
         let shortcut_rows = self.shortcut_rows();
         if let Some(rows) = publication["rows"].as_array_mut() {
             rows.extend(speech_rows.iter().cloned());

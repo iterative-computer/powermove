@@ -9,11 +9,15 @@
 use std::path::Path;
 
 const VIEWS: &[&str] = &[
-    "../shell/src/settings_window.rs",
+    "../shell/src/settings_window/mod.rs",
+    "../shell/src/settings_window/mac.rs",
+    "../shell/src/settings_window/drawn.rs",
     "../shell/src/welcome_view.rs",
-    "../app/src/settings_window/form.rs",
-    "../app/src/settings_window/form/previews.rs",
-    "../app/src/settings_window/form/agent_app_icons.rs",
+    "../app/src/settings_window/form/mod.rs",
+    "../app/src/settings_window/form/mac.rs",
+    "../app/src/settings_window/form/drawn.rs",
+    "../app/src/settings_window/form/mac/previews.rs",
+    "../app/src/settings_window/form/mac/agent_app_icons.rs",
     "../app/src/sign_in.rs",
     "../shell/src/agent_chooser.rs",
     "../shell/src/pill.rs",

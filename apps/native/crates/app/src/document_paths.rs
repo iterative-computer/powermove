@@ -6,7 +6,7 @@ pub fn needs_panel(has_file: bool, save_as: bool) -> bool {
 }
 pub fn project_directory(home: &Path, last: Option<&Path>) -> PathBuf {
     last.map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join("Movies").join(pm_environment::NAME))
+        .unwrap_or_else(|| pm_environment::folders_in(home).videos.join(pm_environment::NAME))
 }
 fn writable_directory(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
@@ -33,7 +33,7 @@ pub fn export_directory(
         })
         .or_else(|| session_last.filter(|folder| folder.is_dir()))
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join("Movies"))
+        .unwrap_or_else(|| pm_environment::folders_in(home).videos)
 }
 fn home() -> PathBuf {
     std::env::var_os("HOME")
@@ -92,7 +92,7 @@ fn prepare_save_folder(profile: &Path, home: &Path) -> PathBuf {
     }
     // A full or read-only default volume must not prevent the person from
     // opening the panel and choosing another location.
-    let movies = home.join("Movies");
+    let movies = pm_environment::folders_in(home).videos;
     if movies.is_dir() {
         movies
     } else {
@@ -143,7 +143,7 @@ mod tests {
     fn first_save_uses_movies_powermove() {
         assert_eq!(
             project_directory(Path::new("/editor"), None),
-            Path::new("/editor/Movies").join(pm_environment::NAME)
+            pm_environment::folders_in(Path::new("/editor")).videos.join(pm_environment::NAME)
         );
     }
     #[test]
@@ -173,7 +173,7 @@ mod tests {
         );
         assert_eq!(start(Some(&file), None, Some(&last)), project);
         assert_eq!(start(None, None, Some(&last)), last);
-        assert_eq!(start(None, None, None), home.join("Movies"));
+        assert_eq!(start(None, None, None), pm_environment::folders_in(home).videos);
         std::fs::remove_dir(&remembered).unwrap();
         assert_eq!(start(Some(&file), Some(&remembered), Some(&last)), project);
     }
@@ -250,7 +250,10 @@ mod unavailable_folder_tests {
         let root =
             std::env::temp_dir().join(format!("pm-save-default-test-{}", std::process::id()));
         let home = root.join("home");
-        let movies = home.join("Movies");
+        let movies = pm_environment::folders_in(&home).videos;
+        if !movies.starts_with(&home) {
+            return;
+        }
         let profile = root.join("profile");
         std::fs::create_dir_all(&movies).unwrap();
         std::fs::write(movies.join(pm_environment::NAME), b"synthetic obstruction").unwrap();

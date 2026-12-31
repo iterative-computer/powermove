@@ -672,3 +672,36 @@ test("an extension's page opens from elsewhere whatever the list's filter hides,
   expect(model.detailId).toBe("fixture-0");
   model.dispose();
 });
+
+test("drawn Settings reuses Playback rows, bindings and profile values across mounts", async () => {
+  const patch = {
+    drawn: true,
+    shortcuts: { rows: [], changed: false, conflicts: [] },
+    extensions: [extension()],
+    rows: [{
+      id: "timeline.skimming", section: "general", group: "Playback",
+      label: "Hover to Scrub", control: "switch", value: false, binding: "lease",
+    }],
+  } satisfies Partial<Publication>;
+  const { host, model, actions, window } = fixture(patch);
+  expect(model.availableSections).toEqual(["general", "playback", "shortcuts"]);
+  model.show("playback");
+  expect(model.active).toBe("playback");
+  expect(model.rows.filter(r => r.section === "playback").map(r => r.id))
+    .toEqual(["preview-memory", "timeline.skimming"]);
+  expect(await model.write("timeline.skimming", true)).toBe(true);
+  expect(actions).toContainEqual({ type: "write", id: "timeline.skimming", value: true });
+  expect(await model.write("preview-memory", 512)).toBe(true);
+  expect(await model.write("appearance", "dark")).toBe(true);
+  model.dispose();
+  const reopened = new SettingsModel(host, publication(patch), window, undefined, profileFor(host));
+  await reopened.hydrate();
+  expect(reopened.rows.find(r => r.id === "preview-memory")?.value).toBe(512);
+  expect(reopened.rows.find(r => r.id === "appearance")?.value).toBe("dark");
+  await reopened.search("scrub");
+  expect(reopened.visibleSections).toEqual(["playback"]);
+  await reopened.search("Fixture effect");
+  expect(reopened.matches.count).toBe(0);
+  reopened.show("account");
+  expect(reopened.active).toBe("general");
+});
