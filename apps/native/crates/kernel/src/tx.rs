@@ -136,6 +136,25 @@ pub struct Request {
     pub call: Call,
 }
 
+/// How much a person can do in a project they are only looking at: a client's
+/// side of it, or their own while that shows. Agents go on in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Looks {
+    /// Nothing at all.
+    Still,
+    /// Pick layers and keys.
+    Around,
+}
+impl Looks {
+    pub(crate) fn refuses(self, request: &Request) -> bool {
+        matches!(request.caller.origin, Origin::Interface | Origin::Extension)
+            // It keeps something in step with a change that was let in.
+            && !request.follows
+            && !(self == Looks::Around && matches!(request.call, Call::Selection(_)))
+            && request.call.acts()
+    }
+}
+
 impl Request {
     pub fn new(caller: Caller, call: impl Into<Call>) -> Request {
         Request {
@@ -294,6 +313,52 @@ impl Call {
                 HistoryCall::Mark | HistoryCall::TurnBefore { .. } | HistoryCall::TurnHolds { .. }
             )
         )
+    }
+    /// Changes the project or its history, what is picked in it, or which
+    /// composition is open: what a person can't do while they only look
+    /// ([`Looks`]). Not what ends an edit begun before that, what the host does
+    /// by itself, or what others who share the project did.
+    pub(crate) fn acts(&self) -> bool {
+        match self {
+            Call::Edit(call) => matches!(
+                call,
+                EditCall::Begin { .. }
+                    | EditCall::Dispatch { .. }
+                    | EditCall::Apply { .. }
+                    | EditCall::Mutate { .. }
+                    | EditCall::MutateBegin { .. }
+            ),
+            Call::Gesture(call) => matches!(
+                call,
+                GestureCall::Begin { .. } | GestureCall::Preview { .. } | GestureCall::Step { .. }
+            ),
+            Call::History(call) => !matches!(
+                call,
+                HistoryCall::AgentTurn { .. }
+                    | HistoryCall::Commit { .. }
+                    | HistoryCall::Cancel
+                    | HistoryCall::Rollback
+                    | HistoryCall::Seal
+                    | HistoryCall::Lapse
+            ) && !self.only_reads(),
+            Call::Workspace(call) => !matches!(call, WorkspaceCall::Get),
+            Call::Memory(_)
+            | Call::AdmitMedia(_)
+            | Call::Selection(_)
+            | Call::Restore { .. }
+            | Call::TakeBranch { .. }
+            | Call::Transact { .. }
+            | Call::TransactWithSelection { .. }
+            | Call::DirectWrite { .. }
+            | Call::OpenComposition { .. } => true,
+            Call::Extension(_)
+            | Call::TakeShared { .. }
+            | Call::FindOriginals
+            | Call::ReconcileMissingDefinitions { .. }
+            | Call::QueryTx { .. }
+            | Call::RealmFailed
+            | Call::ExternalDone { .. } => false,
+        }
     }
 }
 

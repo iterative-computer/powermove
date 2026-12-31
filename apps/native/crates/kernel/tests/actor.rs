@@ -255,3 +255,62 @@ fn a_panic_in_one_request_is_contained_and_reported() {
     assert_eq!(kernel.published("P").unwrap().revision(), ack.revision);
     assert!(block_on(kernel.close("P")).unwrap());
 }
+
+/// While they look at a client's side the person's own project stands: not a
+/// byte of it, no undo step, nothing else picked. An agent goes on in it.
+#[test]
+fn a_project_that_is_looked_at_takes_nothing_from_the_person() {
+    use pm_kernel::{EditCall, GestureCall, KernelFailure, Looks, SelectionCall, WorkspaceCall};
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    block_on(kernel.open("P", OpenSource::Untitled(parse(PROJECT).unwrap()))).unwrap().unwrap();
+    kernel.call_blocking("P", Request::new(Caller::native(), opacity(40.))).unwrap();
+    let was = kernel.published("P").unwrap();
+    let events = kernel.subscribe();
+    kernel.looks("P", Some(Looks::Still));
+    let body = || match opacity(10.) {
+        Call::Transact { body, .. } => body,
+        _ => unreachable!(),
+    };
+    let label = || "Tries".to_owned();
+    let tries: Vec<Call> = vec![
+        opacity(10.),
+        Call::DirectWrite { ops: vec![] },
+        Call::OpenComposition { comp_id: "C1".into(), document: was.snapshot.doc_id },
+        HistoryCall::Undo.into(),
+        HistoryCall::EditorUndo { seal_left_open: true }.into(),
+        HistoryCall::Redo.into(),
+        HistoryCall::Clear.into(),
+        HistoryCall::Do { label: label(), body: body() }.into(),
+        HistoryCall::Begin { label: label() }.into(),
+        EditCall::Begin { label: label() }.into(),
+        EditCall::Dispatch { body: body() }.into(),
+        EditCall::Mutate { label: label(), ops: vec![] }.into(),
+        GestureCall::Begin { label: label() }.into(),
+        SelectionCall::Layers { ids: vec!["layer0".into()], add: false }.user().into(),
+        WorkspaceCall::Mutate { next: parse("{\"a\":1}").unwrap(), threw: None }.into(),
+    ];
+    let number = tries.len();
+    for call in tries {
+        for origin in [Origin::Interface, Origin::Extension] {
+            let said = format!("{call:?}");
+            let caller = Caller::realm(9, 1, origin);
+            let answer = kernel.call_blocking("P", Request::new(caller, call.clone()));
+            assert!(matches!(answer, Err(KernelFailure::LooksOnly)), "{said}");
+        }
+    }
+    let now = kernel.published("P").unwrap();
+    assert!(Arc::ptr_eq(&was, &now), "nothing was even published");
+    let told = events.try_iter().filter(|e| matches!(e, KernelEvent::LooksOnly { .. })).count();
+    assert_eq!(told, number * 2);
+
+    let agent = Caller::realm(9, 1, Origin::Agent);
+    kernel.call_blocking("P", Request::new(agent, opacity(20.))).unwrap();
+    assert!(kernel.published("P").unwrap().revision() > was.revision());
+    kernel.looks("P", Some(Looks::Around));
+    let picks = SelectionCall::Layers { ids: vec!["layer0".into()], add: false };
+    kernel.call_blocking("P", Request::new(Caller::native(), picks)).unwrap();
+    assert!(kernel.call_blocking("P", Request::new(Caller::native(), opacity(1.))).is_err());
+    kernel.looks("P", None);
+    kernel.call_blocking("P", Request::new(Caller::native(), opacity(1.))).unwrap();
+}

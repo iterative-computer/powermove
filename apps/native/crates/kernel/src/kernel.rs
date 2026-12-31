@@ -147,6 +147,8 @@ pub enum KernelFailure {
     /// The project stopped after an internal error ([`Kernel::quarantine`]):
     /// it takes no edits or saves until it is reopened from its journal.
     Faulted(String),
+    /// The person only looks at the project now ([`crate::tx::Looks`]).
+    LooksOnly,
 }
 
 impl std::fmt::Display for KernelFailure {
@@ -158,6 +160,7 @@ impl std::fmt::Display for KernelFailure {
             KernelFailure::Journal(m) => {
                 write!(f, "The recovery journal could not be started: {m}")
             }
+            KernelFailure::LooksOnly => write!(f, "The project can only be looked at now"),
         }
     }
 }
