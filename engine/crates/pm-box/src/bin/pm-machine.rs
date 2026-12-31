@@ -71,6 +71,7 @@ mod machine {
         sys::unshare(libc::CLONE_NEWNS)?;
         sys::mount("".as_ref(), "/".as_ref(), "", libc::MS_REC | libc::MS_PRIVATE, "")?;
         let boxes = Group::all()?;
+        scratch::clear();
         let (ours, theirs) = sys::pair(libc::SOCK_SEQPACKET)?;
         let (read, write) = sys::pipe()?;
         let fetcher = fetcher(&folder, theirs, read)?;

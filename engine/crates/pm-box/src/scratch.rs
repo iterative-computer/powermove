@@ -4,14 +4,16 @@
 
 use std::fs::{self, File};
 use std::io::{Error, Read, Result, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, chown};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::sys;
+use crate::sys::{self, prctl};
 
 const PLACE: &str = "/run/powermove";
-/// On the machine's disk, for as long as it takes to open it.
+/// On the machine's disk, until it is open.
 const DISK: &str = "/var/tmp/powermove";
 const NAME: &str = "powermove";
 /// More files than a job may have.
@@ -32,6 +34,12 @@ pub fn in_memory(memory: u64) -> u64 {
     memory / 4
 }
 
+/// Takes away what is left of a machine that was ended while it made its room.
+pub fn clear() {
+    let _ = fs::remove_file(DISK);
+    let _ = run("cryptsetup", &["close", "--deferred", NAME], &[]);
+}
+
 impl Scratch {
     /// Room for `bytes`: `/in`, which `fetcher` fills, and `/out` for `drawer`
     /// alone.
@@ -44,10 +52,7 @@ impl Scratch {
             sys::mount(Path::new("scratch"), place, "tmpfs", PLAIN, &options)?;
         } else {
             let disk = encrypted(bytes)?;
-            let mounted = sys::mount(&disk, place, "ext4", PLAIN, "");
-            // Gone, with its key, as soon as it is no longer mounted.
-            run("cryptsetup", &["close", "--deferred", NAME], &[])?;
-            mounted?;
+            sys::mount(Path::new(&path(&disk)), place, "ext4", PLAIN, "")?;
         }
         for (name, owner, mode) in [("in", fetcher, 0o755), ("out", drawer, 0o700)] {
             let folder = place.join(name);
@@ -72,44 +77,49 @@ impl Drop for Scratch {
     }
 }
 
-/// A disk of `bytes` in a file without a name, with a key nobody keeps.
-fn encrypted(bytes: u64) -> Result<PathBuf> {
-    let mut key = [0; 64];
-    File::open("/dev/urandom")?.read_exact(&mut key)?;
-    let file = File::options().write(true).create_new(true).open(DISK)?;
+/// A disk of `bytes` in a file without a name, with a key nobody keeps. It
+/// is gone as soon as nobody has it open or mounted.
+fn encrypted(bytes: u64) -> Result<File> {
+    let file = File::options().read(true).write(true).create_new(true).open(DISK)?;
+    fs::remove_file(DISK)?;
     // What its own lists of files take besides, in whole blocks.
     let bytes = bytes.saturating_add(128 << 20).next_multiple_of(1 << 20);
-    let opened = (|| {
-        // All of it now, so that it can't run out halfway.
-        // SAFETY: a handle of ours and numbers.
-        sys::ok(unsafe { libc::fallocate(std::os::fd::AsRawFd::as_raw_fd(&file), 0, 0, i64::try_from(bytes).map_err(Error::other)?) })?;
-        run(
-            "cryptsetup",
-            &[
-                "open", "--type", "plain", "--cipher", "aes-xts-plain64", "--key-size", "512", "--key-file", "-",
-                "--sector-size", "4096", DISK, NAME,
-            ],
-            &key,
-        )
-    })();
-    std::hint::black_box(&mut key).fill(0);
-    fs::remove_file(DISK)?;
-    opened?;
-    let disk = Path::new("/dev/mapper").join(NAME);
-    let made = run(
-        "mkfs.ext4",
-        &["-q", "-m", "0", "-N", FILES, "-O", "^has_journal", "-E", "nodiscard", disk.to_str().unwrap_or_default()],
-        &[],
+    // All of it now, so that it can't run out halfway.
+    // SAFETY: a handle of ours and numbers.
+    sys::ok(unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, i64::try_from(bytes).map_err(Error::other)?) })?;
+    let mut key = [0; 64];
+    File::open("/dev/urandom")?.read_exact(&mut key)?;
+    let opened = run(
+        "cryptsetup",
+        &[
+            "open", "--type", "plain", "--cipher", "aes-xts-plain64", "--key-size", "512", "--key-file", "-",
+            "--sector-size", "4096", &path(&file), NAME,
+        ],
+        &key,
     );
-    if made.is_err() {
-        let _ = run("cryptsetup", &["close", NAME], &[]);
-    }
-    made.map(|()| disk)
+    std::hint::black_box(&mut key).fill(0);
+    opened?;
+    let disk = File::open(Path::new("/dev/mapper").join(NAME));
+    // It goes with the last one who has it open, which is this process
+    // already, however it ends.
+    run("cryptsetup", &["close", "--deferred", NAME], &[])?;
+    let disk = disk?;
+    let options = ["-q", "-m", "0", "-N", FILES, "-O", "^has_journal", "-E", "nodiscard", &path(&disk)];
+    run("mkfs.ext4", &options, &[])?;
+    Ok(disk)
 }
 
-/// Runs a program of the machine, which reads `input`.
+/// Where a file is that has no name any more, for whoever only takes one.
+fn path(file: &File) -> String {
+    format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd())
+}
+
+/// Runs a program of the machine, which reads `input` and ends with us.
 fn run(program: &str, arguments: &[&str], input: &[u8]) -> Result<()> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    // SAFETY: one call, and nothing that allocates.
+    unsafe { command.pre_exec(|| prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as _)) };
+    let mut child = command
         .args(arguments)
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")

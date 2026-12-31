@@ -296,6 +296,39 @@ fn killed_at_any_step_it_leaves_nothing() {
     }
 }
 
+/// Killed while the encrypted disk is made, which nobody else could take away
+/// but the next one: it finds no name taken.
+#[test]
+#[ignore = "root in a container"]
+fn killed_while_it_makes_room_it_is_in_nobodys_way() {
+    let large = || {
+        let server = Server::new("good", &[b"one file"]);
+        server.room(3 << 30);
+        server
+    };
+    let names = ["/dev/mapper/powermove", "/var/tmp/powermove"];
+    let mut left = 0;
+    for step in 0..30 {
+        let server = large();
+        let mut machine = start(&server);
+        server.reaches("exchange");
+        std::thread::sleep(Duration::from_millis(step * 12));
+        machine.kill().unwrap();
+        machine.wait().unwrap();
+        left += u32::from(names.iter().any(|name| Path::new(name).exists()));
+    }
+    println!("{left} of 30 left something");
+    assert_eq!(ends(&mut start(&large())), 0);
+
+    // All that can be left, at once.
+    fs::File::create_new(names[1]).unwrap().set_len(16 << 20).unwrap();
+    let key = ["open", "--type", "plain", "--cipher", "aes-xts-plain64", "--key-size", "512", "--key-file"];
+    let opened = Command::new("cryptsetup").args(key).args(["/proc/self/exe", names[1], "powermove"]).status();
+    assert!(opened.unwrap().success() && Path::new(names[0]).exists());
+    let server = large();
+    assert_eq!(ends(&mut start(&server)), 0, "{:?}", server.stopped());
+}
+
 /// The machine's folder with the renderer in it, and a project.
 fn project() -> (PathBuf, Server) {
     let from = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
