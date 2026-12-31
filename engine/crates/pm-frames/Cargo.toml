@@ -7,7 +7,12 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# For tests on a machine without a card (`pm-export`'s). Never shipped.
+lossless = ["pm-export/lossless"]
+
 [dependencies]
+libc = "0.2"
 pm-eval = { path = "../pm-eval" }
 pm-export = { path = "../pm-export" }
 pm-gpu = { path = "../pm-gpu" }
@@ -19,6 +24,7 @@ pm-render = { path = "../pm-render" }
 pm-time = { path = "../pm-time" }
 png = "0.18"
 serde_json.workspace = true
+sha2 = { workspace = true, features = ["std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 pm-text = { path = "../pm-text", features = ["system"] }
@@ -26,4 +32,3 @@ pm-text = { path = "../pm-text", features = ["system"] }
 [dev-dependencies]
 pm-vector = { path = "../pm-vector", features = ["render"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-sha2 = { workspace = true, features = ["std"] }

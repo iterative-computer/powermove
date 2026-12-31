@@ -1,8 +1,8 @@
 # Frames on Linux
 
 `pm-frames` draws frames of a project to PNG on Vulkan, through the plan and
-render path of an export. It is a test of the picture, not the cloud's
-exporter: it writes no movie and uses no graphics card encoder.
+render path of an export. It is a test of the picture; `pm-movie` makes
+the finished video ([whole-video.md](whole-video.md)).
 
 ## Build
 

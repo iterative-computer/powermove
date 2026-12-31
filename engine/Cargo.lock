@@ -2152,6 +2152,7 @@ name = "pm-frames"
 version = "0.1.0"
 dependencies = [
  "image",
+ "libc",
  "pm-eval",
  "pm-export",
  "pm-gpu",
