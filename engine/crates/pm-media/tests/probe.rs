@@ -8,7 +8,7 @@ use common::*;
 use pm_media::probe::timing::PrimingSource;
 use pm_media::probe::{AlphaSource, CostClass, FieldOrder, probe};
 use pm_media::time::RateMethod;
-use pm_protocol::color::{MatrixCoefficients, Primaries, Range};
+use pm_protocol::color::{AlphaMode, MatrixCoefficients, Primaries, Range};
 use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
@@ -137,7 +137,7 @@ fn color_interpretation_follows_section_9() {
     let hvcc = &bytes[at + 4..at - 4 + size];
     assert_eq!(
         pm_media::bitstream::hevc_alpha_premultiplied(hvcc),
-        Some(v.color.alpha == AlphaMode::Premultiplied)
+        Some(v.color.interpreted.alpha == AlphaMode::Premultiplied)
     );
 }
 

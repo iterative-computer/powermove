@@ -820,7 +820,7 @@ void main() {
     fract(sin(dot(p, vec4(269.5, 183.3, 246.1, 113.5))) * 43758.5453),
     dot(p.zw, vec2(0.0113, 0.0719)));
 }";
-        let prepared = pm_glsl::prepare_trusted_in_process(NOISE, 0).unwrap();
+        let prepared = pm_glsl::pipeline::prepare_trusted_in_process(NOISE, 0).unwrap();
         let [metal, written_out] = [pm_gpu::Gpu::new("dot"), pm_gpu::Gpu::without_msl("dot")]
             .map(|gpu| draw(&gpu.unwrap(), &prepared));
         let apart = metal.iter().zip(&written_out).filter(|(a, b)| a.to_bits() != b.to_bits());
