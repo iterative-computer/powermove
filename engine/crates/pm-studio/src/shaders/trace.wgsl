@@ -6637,7 +6637,9 @@ fn path_core(px: vec2f)->Sample {
     if ((u32(m.policy.y) & 8u) != 0u || last_look) { break; }
     let was_primary = primary;
     if (shares_light() && was_primary) {
-      lent = matte_reflectance(m);
+      // Far out of focus each pixel meets another point under another light.
+      // One bright point lent to the pixels around would show as a blotch.
+      if (blur_radius_pixels(dot(sf.p - P.cam_pos.xyz, P.cam_fwd.xyz)) < 12.) { lent = matte_reflectance(m); }
       if (borrows && lent > 0.) { break; }
     }
     glow_shared = false;

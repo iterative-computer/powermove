@@ -5,8 +5,8 @@
 //! costs next to nothing to find. So each pixel still sends its own ray, but
 //! three of four stop where it lands and take the light their neighbours on the
 //! same surface got (shaders/share-light.wgsl). The frames take turns. What is
-//! smooth, clear or glowing is traced in full, and so is a pixel with no
-//! neighbour like it.
+//! smooth, clear, glowing or far out of focus is traced in full, and so is a
+//! pixel with no neighbour like it.
 use super::{CAP_VOLUMES, Renderer, TraceKernel, named_pass, own_kernel, storage};
 
 /// `P.opts.y` in trace.wgsl.
