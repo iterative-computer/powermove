@@ -28,6 +28,25 @@ pub struct CanvasFont {
 }
 
 impl CanvasFont {
+    /// Preflight for a caller recording live text. An unnamed layer asks
+    /// for the historical default, even when new text uses another family.
+    /// Use the same resolver as layout, with this project's files installed.
+    #[cfg(target_os = "linux")]
+    pub fn substitution<'a>(
+        &'a self,
+        content: &'a TextContent,
+        resolver: &mut dyn FontResolver,
+    ) -> Result<Option<(&'a str, &'a str)>, String> {
+        let asked = content.font.as_deref().filter(|s| !s.is_empty())
+            .unwrap_or(crate::new_text::PREFERRED);
+        if !content.axes.is_empty() && resolver.variable_face(asked.trim()).is_some() {
+            return Ok(None);
+        }
+        let drawn = self.names().find(|name| resolver.family(name, &self.desc).is_some())
+            .ok_or_else(|| format!("No font is available to draw text set in {asked}."))?;
+        Ok((asked != drawn).then_some((asked, drawn)))
+    }
+
     /// The families the canvas tries, in order, a layer's variable font aside.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.families.iter().filter_map(|family| match family {

@@ -68,7 +68,28 @@ pub(crate) fn fonts_to_carry(
     }
     Some(project_fonts()?.for_kernel())
 }
+/// Keep each missing family with its own replacement. A title can need
+/// both a substitute for its primary face and one for its emoji.
+#[cfg(target_os = "linux")]
+pub(crate) fn missing_fonts_line(news: &[FontNotice]) -> Option<String> {
+    let lines: Vec<_> = news.iter().map(|notice| {
+        let (family, drawn) = (&notice.family, &notice.drawn);
+        if notice.problem == Problem::Different {
+            return format!("This computer has a different version of {family}. Text in it may look different.");
+        }
+        if family == drawn {
+            return format!("The project’s copy of {family} can’t be read. The installed copy is used.");
+        }
+        match notice.layers.as_slice() {
+            [layer] => format!("“{layer}” uses {family}, which isn’t on this computer. It’s drawn in {drawn}."),
+            _ => format!("{family} isn’t on this computer. Its text is drawn in {drawn}."),
+        }
+    }).collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
 /// Which fonts a project is missing or draws differently here, in one line.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn missing_fonts_line(news: &[FontNotice]) -> Option<String> {
     let (other, news): (Vec<_>, Vec<_>) = news.iter().partition(|f| f.problem == Problem::Different);
     // Drawn in its own name: the project's file can't be read, and this Mac
@@ -111,6 +132,7 @@ pub(crate) fn missing_fonts_line(news: &[FontNotice]) -> Option<String> {
     let said: Vec<String> = gone.into_iter().chain(own).chain(other).collect();
     (!said.is_empty()).then(|| said.join(" "))
 }
+#[cfg(not(target_os = "linux"))]
 fn listed(names: &[String]) -> String {
     match names {
         [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
@@ -291,6 +313,20 @@ pub fn page_faces(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_substitution_names_the_font_that_draws_it() {
+        let missing = |family: &str, drawn: &str| FontNotice {
+            family: family.into(), style: "400".into(), problem: Problem::Missing,
+            layers: vec!["Title".into()], drawn: drawn.into(),
+        };
+        let news = [missing("SF Pro Display", "Inter"), missing("Apple Color Emoji", "Noto Color Emoji")];
+        assert_eq!(missing_fonts_line(&[]), None);
+        assert_eq!(missing_fonts_line(&news).unwrap(),
+            "“Title” uses SF Pro Display, which isn’t on this computer. It’s drawn in Inter. “Title” uses Apple Color Emoji, which isn’t on this computer. It’s drawn in Noto Color Emoji.");
+    }
+
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn a_missing_font_is_said_with_what_is_drawn() {
         let notice = |family: &str, drawn: &str| FontNotice {

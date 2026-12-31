@@ -1,13 +1,8 @@
 //! The font new text is set in: the one place that decides it.
 //!
-//! Text that names no font is drawn in the first family of the canvas's list
-//! this Mac has ([`canvas_font`]). New text names that family: SF Pro Display,
-//! which is the Mac's own San Francisco where Apple's download is not
-//! installed, and without either what is drawn in its place, so a new project
-//! has no missing font to report.
-//!
-//! The registry settles it ([`crate::host::FontService`]). A process without
-//! one, which draws no text either, has [`PREFERRED`].
+//! Unnamed text still asks for SF Pro Display, so a missing font can be
+//! reported without changing the document. New text names the family the
+//! registry settled on, with bundled Inter as the Linux default.
 
 use crate::compat::TextContent;
 use crate::compat::canvas::canvas_font;
@@ -18,22 +13,27 @@ use std::sync::RwLock;
 /// text whose own font is not there or not named.
 pub const PREFERRED: &str = "SF Pro Display";
 
+#[cfg(target_os = "linux")]
+pub const DEFAULT: &str = "Inter";
+#[cfg(not(target_os = "linux"))]
+pub const DEFAULT: &str = PREFERRED;
+
 static FAMILY: RwLock<Option<String>> = RwLock::new(None);
 
 /// The family new text names.
 pub fn family() -> String {
     let settled = FAMILY.read().unwrap_or_else(|e| e.into_inner());
-    settled.as_deref().unwrap_or(PREFERRED).to_owned()
+    settled.as_deref().unwrap_or(DEFAULT).to_owned()
 }
 
 /// `font`, unless it is a default remembered by name: that one is
 /// [`family`], whatever is installed by now.
 pub fn or_default(font: String) -> String {
-    if font == PREFERRED { family() } else { font }
+    if font == DEFAULT || font == PREFERRED { family() } else { font }
 }
 
 /// Looks at the installed fonts, with no project's own in use.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(feature = "system"), allow(dead_code))]
 pub(crate) fn settle(resolver: &mut dyn FontResolver) {
     let unnamed = canvas_font(
         &TextContent {
