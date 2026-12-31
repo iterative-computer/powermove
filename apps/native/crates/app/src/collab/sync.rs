@@ -344,14 +344,14 @@ fn first_words(project: &str, of: &Workspace, moves: bool, all: &[Workspace]) ->
 /// Whether the review links the person made of a project go along with it to
 /// `of`, where they are.
 fn links_too(of: &Workspace, links: usize) -> Option<Also<First>> {
-    let title = match links {
+    let (title, those) = match links {
         0 => return None,
-        1 => "Include Its Review Link".to_owned(),
-        n => format!("Include Its {n} Review Links"),
+        1 => ("Include Its Review Link".to_owned(), "its comments and send to it"),
+        n => (format!("Include Its {n} Review Links"), "their comments and send to them"),
     };
     let note = match of.members {
-        0 | 1 => "Whoever joins can read their comments and send to them.".to_owned(),
-        _ => format!("Everyone in {} can read their comments and send to them.", of.name),
+        0 | 1 => format!("Whoever joins can read {those}."),
+        _ => format!("Everyone in {} can read {those}.", of.name),
     };
     Some(Also { title, note, to: First::Share(of.id.clone()), answer: First::WithLinks(of.id.clone()) })
 }
@@ -1400,7 +1400,7 @@ mod tests {
         let (own, studio) = (&all[0], &all[1]);
         assert!(links_too(studio, 0).is_none());
         let one = links_too(studio, 1).unwrap();
-        assert_eq!((&*one.title, &*one.note), ("Include Its Review Link", "Everyone in Studio can read their comments and send to them."));
+        assert_eq!((&*one.title, &*one.note), ("Include Its Review Link", "Everyone in Studio can read its comments and send to it."));
         assert_eq!((one.to, one.answer), (First::Share(studio.id.clone()), First::WithLinks(studio.id.clone())));
         let own = links_too(own, 3).unwrap();
         assert_eq!((&*own.title, &*own.note), ("Include Its 3 Review Links", "Whoever joins can read their comments and send to them."));
