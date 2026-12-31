@@ -1894,6 +1894,89 @@ fn edit_request_stops_the_build_and_keeps_the_words() {
     }));
     assert_eq!(build(&flow), Build::None);
 }
+/// The library couldn't open during setup, as while an agent works in it: the
+/// request isn't lost, and the steps say when it starts. Edit takes it back.
+#[test]
+fn a_request_the_library_did_not_open_for_starts_after_setup() {
+    let (_temp, mut flow) = asking();
+    flow.message(Message::Account(pm_agents::Provider::Claude, Some("Connected".into())));
+    sent(&flow.action("send"));
+    flow.message(Message::InterfaceLater(1));
+    assert_eq!(build(&flow), Build::Later);
+    titled(&flow.frame(), "Building Starts After Setup");
+    assert_eq!(flow.action("edit"), vec![Effect::StopInterface(1)]);
+    assert_eq!(flow.frame().scene.unwrap().composer.unwrap().text, "Make it light");
+    assert_eq!(sent(&flow.action("send")).number, 2);
+    // The answer to the request before.
+    flow.message(Message::InterfaceLater(1));
+    titled(&flow.frame(), "Building Your Editor");
+    flow.message(Message::InterfaceLater(2));
+    for step in ["continue", "not_now", "continue"] {
+        assert_eq!(flow.action(step), vec![]);
+    }
+    let last = flow.frame();
+    titled(&last, "Welcome to Powermove");
+    assert!(last.line.contains("starts building when"), "{}", last.line);
+    assert!(matches!(flow.action("continue")[..], [Effect::Enter(Some(_))]));
+}
+/// The request itself stays for the editor that opens after setup, which takes
+/// it (`firstRunInterface`).
+#[test]
+fn the_driver_keeps_a_request_the_library_did_not_open_for() {
+    let (_temp, home) = home();
+    let mut plan = plan(&home);
+    plan.config = None;
+    // A file where the library's folder goes: it can't open.
+    fs::create_dir_all(&plan.profile).unwrap();
+    fs::write(plan.profile.join("store"), "").unwrap();
+    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    let host = crate::mcp::Host::new(actor.handle(), plan.profile.clone());
+    let mut flow = Flow::new(plan.clone());
+    start(&mut flow);
+    flow.action("field:request:Make it light");
+    flow.message(Message::Account(pm_agents::Provider::Claude, Some("Connected".into())));
+    let asked = sent(&flow.action("send")).clone();
+    // No window opens for it here.
+    flow.entered();
+    let opened = Rc::new(std::cell::Cell::new(false));
+    let driver = Driver {
+        started: Default::default(),
+        starting: Default::default(),
+        library: Library {
+            kernel: actor.handle(),
+            tools: crate::mcp::Tools::new(host, home.join("exports")),
+            server: Default::default(),
+            attached: Default::default(),
+            handing_over: Default::default(),
+            agent_wait: Default::default(),
+            opening: Default::default(),
+            plan,
+        },
+        finish: Rc::new({
+            let opened = opened.clone();
+            move |_| opened.set(true)
+        }),
+        pause: Default::default(),
+        activity: Default::default(),
+        running: Default::default(),
+        flow: Rc::new(RefCell::new(flow)),
+        window: Rc::default(),
+        tx: async_channel::unbounded().0,
+        accounts: Rc::default(),
+        connecting: Arc::default(),
+    };
+    let mut cx = crate::stage_capture::headless();
+    cx.update(|cx| driver.start_interface(asked.clone(), cx));
+    assert!(driver.starting.get());
+    cx.run_until_parked();
+    cx.advance_clock(Duration::from_secs_f64(pm_shell::welcome_view::SENT_SECONDS + 1.));
+    cx.run_until_parked();
+    assert!(!opened.get(), "the library opened");
+    assert!(!driver.starting.get(), "a request sent again would open nothing");
+    assert_eq!(build(&driver.flow.borrow()), Build::Later);
+    assert_eq!(request::take_request(), Some(asked));
+    actor.shutdown();
+}
 /// Ready during setup: View shows it, another request goes to the same
 /// thread, Continue goes back to where setup was, and Undo starts over.
 #[test]
