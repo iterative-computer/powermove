@@ -1433,6 +1433,7 @@ impl Renderer {
             Some(assets),
             effects,
             self.text.has_fonts(),
+            pm_gpu::msl::supported(&self.device),
         );
         // A runner the renderer waits on draws what only WebGL can.
         if self.fallback_host.is_some() {
