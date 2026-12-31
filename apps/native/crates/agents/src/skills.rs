@@ -403,8 +403,9 @@ mod tests {
                 // Behaviour per editor (keys, timeline, pages, workflows)
                 // and its checks, not only a look.
                 "mash-editors" => 10 * 1024,
-                // Every route to an interface change, once in every prompt.
-                "customize-editor" => 5 * 1024,
+                // Every route to an interface change, screens and tweaks
+                // included, once in every prompt.
+                "customize-editor" => 6656,
                 // Timing, look and the calls; and every kind of extension.
                 "motion" => 4608,
                 // Effects, panels, whole-window interfaces, and the steps for

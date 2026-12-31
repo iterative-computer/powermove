@@ -3185,7 +3185,15 @@ fn live_interface_tree(
     let ctrl = c.read(cx);
     let plane = editor_plane_with_controller(c, editor, cx);
     let panels = e.panels(cx);
+    let active_screen = if ctrl.pages.shown.as_deref() == Some("store") {
+        "store"
+    } else if ctrl.home_shown() {
+        ctrl.library.as_ref().map_or("home", |v| v.read(cx).controller.query.section.key())
+    } else {
+        "editor"
+    };
     let mut facts = Facts {
+        active_screen: Some(active_screen.into()),
         size: e.window_state().map(|s| json!({"width":s.frame[2],"height":s.frame[3]})).unwrap_or(Value::Null),
         panel_bounds: panels.ids().into_iter().filter_map(|id| e.panel_rect(id).map(|r| (id.to_owned(), json!(r)))).collect(),
         titles: panels.ids().into_iter().map(|id| (id.to_owned(), panels.title(id).to_owned())).collect(),
@@ -3311,6 +3319,11 @@ fn dispatch_control_sync(
     cx: &mut App,
 ) -> Result<Value> {
     match op {
+        "interfaceMod.tweaks.list" => return Ok(editor.read(cx).interface_mods_fact()["tweaks"].clone()),
+        "interfaceMod.tweaks.mount" => {
+            crate::interface_library::apply_tweak(c, "tweak.mount", "", args, cx)?;
+            return Ok(editor.read(cx).interface_mods_fact()["tweaks"].clone());
+        }
         "interfaceMod.list" => return Ok(saved_interfaces(c, cx)),
         "interfaceMod.use" => {
             use_saved_interface(c, editor, args, cx)?;
@@ -4701,6 +4714,8 @@ struct LiveKernelUi {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct LiveUiSnapshot {
     editor: UiSnapshot,
+    #[serde(default)]
+    tweaks: Option<pm_shell::interface_tweaks::Preferences>,
     #[serde(default, skip_serializing_if = "pm_design::ControlStyleRegistry::is_empty")]
     controls: pm_design::ControlStyleRegistry,
     tool: String,
@@ -5496,6 +5511,7 @@ fn show_interface_page(c: &Entity<Controller>, editor: &Entity<Editor>, cx: &mut
     if layout.validate().is_err() || page["id"] == plane.active_workspace_id.as_str() && layout == plane.layout {
         return Ok(());
     }
+    let previous = plane.clone();
     plane.layout = layout;
     if let Some(id) = page["id"].as_str() {
         plane.active_workspace_id = id.to_owned();
@@ -5506,6 +5522,7 @@ fn show_interface_page(c: &Entity<Controller>, editor: &Entity<Editor>, cx: &mut
     {
         plane.workspaces.push(record.clone());
     }
+    plane.carry_panels(&previous);
     editor.update(cx, |e, cx| e.apply_control_plane(&plane, cx)).map_err(Error::invalid)?;
     if let Some(record) = record {
         c.update(cx, |ctrl, cx| write_kernel_workspace_record(ctrl, record, cx))?.detach();
@@ -6148,6 +6165,24 @@ fn switch_interface_mod(
     };
     plane.active_tool = tool;
     plane.active_shape_variant = shape;
+    let ctrl = c.read(cx);
+    let mut retiring = std::collections::BTreeSet::new();
+    if !enabled && !extensions.is_empty() {
+        retiring.extend(extensions.iter().cloned());
+        for (id, (owner, _)) in &ctrl.extensions.stores {
+            if extensions.contains(owner) { retiring.insert(id.clone()); }
+        }
+        let state = ctrl.kernel.state();
+        for entry in state.registries.get("panels").into_iter().flatten() {
+            if ctrl.session.as_ref().is_some_and(|session| entry.visible_to(&session.project))
+                && entry.definition.get("owner").and_then(pm_model::Value::as_str)
+                    .is_some_and(|owner| extensions.iter().any(|id| id == owner))
+            {
+                retiring.insert(entry.id.clone());
+            }
+        }
+    }
+    plane.carry_panels_except(&current.plane, &retiring);
     if current.plane.layout.find("agent").is_some() && plane.layout.find("agent").is_none() {
         c.update(cx, |ctrl, cx| {
             // A mod changed the workspace, not the user's Agent visibility
@@ -6232,6 +6267,7 @@ fn capture_live_snapshot(
         .map(model_to_json);
     Ok(LiveUiSnapshot {
         editor: plane.capture_ui_snapshot(),
+        tweaks: Some(editor.read(cx).tweak_preferences().clone()),
         controls: editor.read(cx).controls.clone(),
         tool: ctrl.tool.clone(),
         shape_variant: ctrl.shape_variant.clone(),
@@ -6256,6 +6292,9 @@ fn restore_live_snapshot(
         .update(cx, |e, cx| e.restore_ui_snapshot(&snap.editor, cx))
         .map_err(Error::invalid)?;
 
+    if let Some(prefs) = &snap.tweaks {
+        crate::interface_library::restore_tweaks(c, editor.clone(), prefs.clone(), cx)?;
+    }
     if let Some(ref extra) = Some(&snap.extra_ui) {
         windows
             .borrow_mut()

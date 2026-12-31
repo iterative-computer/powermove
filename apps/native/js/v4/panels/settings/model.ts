@@ -13,7 +13,9 @@ import {
 
 export type ExtensionCategory = Exclude<ExtensionType, "All Types">;
 export type ExtensionFilter = "all" | "enabled" | "off" | "attention";
-export type ModTabFilter = "all" | "mods" | "forks" | "extensions";
+export function extensionSection(type: ExtensionCategory) {
+  return type === "Built-in Forks" || type === "Appearance" ? "interface" : "extensions";
+}
 
 export interface InterfaceModItem {
   id: string;
@@ -33,7 +35,18 @@ export interface InterfaceModItem {
   versions?: readonly { id: string; name: string }[];
 }
 
+export interface Tweak {
+  id: string;
+  name: string;
+  subtitle: string;
+  enabled: boolean;
+  fields?: { toggle: string; menu: string; name: string };
+}
+
 export interface InterfaceModsSnapshot {
+  tweaks?: readonly Tweak[];
+  keepPanels?: boolean;
+  keepBinding?: string;
   revision: number;
   activeName: string;
   activeSubtitle: string;
@@ -67,7 +80,7 @@ export const extensionFilterLabels: Record<ExtensionFilter, string> = {
 };
 function provides(extension: Extension, category: ExtensionCategory) {
   return extension.type === category ||
-    capabilities[category].some((kind) => extension.includes.includes(kind));
+    capabilities[category].some((kind) => (extension.contributes ?? extension.includes).includes(kind));
 }
 function extensionSearchText(extension: Extension) {
   return [
@@ -75,11 +88,28 @@ function extensionSearchText(extension: Extension) {
     extension.source, extension.about,
     extension.attention ? "Needs attention" : extension.enabled ? "Enabled" : "Off",
     ...extension.includes, ...extension.shortcuts, ...extension.files,
+    ...(extension.effects ?? []).flatMap((effect) => [effect.id, effect.label, effect.group]),
     ...extension.variables.map(searchable),
   ].join(" ").toLocaleLowerCase();
 }
 
+interface InstalledEffect {
+  id: string;
+  label: string;
+  group: string;
+  order: number;
+  recent: number | null;
+}
+
+export function effectCategories(extension: Extension) {
+  const groups = new Set(extension.effects?.map((item) => item.group).filter(Boolean));
+  if (!groups.size)
+    groups.add((extension.contributes ?? extension.includes).includes("transitions") ? "Transitions" : "Other Effects");
+  return [...groups];
+}
+
 export interface Extension {
+  effects?: readonly InstalledEffect[];
   id: string;
   name: string;
   type: ExtensionCategory;
@@ -96,6 +126,7 @@ export interface Extension {
   enabled: boolean;
   about: string;
   includes: string[];
+  contributes?: string[];
   isFork?: boolean;
   replaces?: string[];
   shortcuts: string[];
@@ -200,6 +231,10 @@ export type Action =
   | { type: "extension.restore"; id: string; version: string }
   | { type: "extension.allow"; id: string }
   | { type: "store.open" }
+  | { type: "tweak.toggle"; id: string; enabled: boolean }
+  | { type: "tweak.rename"; id: string; name: string }
+  | { type: "tweak.delete"; id: string }
+  | { type: "tweak.keep"; enabled: boolean }
   | { type: "mod.use"; id: string; everywhere?: boolean }
   | { type: "mod.rename" | "mod.delete"; id: string }
   | { type: "mod.everywhere"; id: string; on: boolean }
@@ -262,9 +297,12 @@ export class SettingsModel {
   searching = false;
   matches = emptyMatches();
   extensionFilter: ExtensionFilter = "all";
-  modTab: ModTabFilter = "all";
   extensionTypeOptions: readonly ExtensionType[] = extensionTypes;
   extensionCounts: Record<ExtensionFilter, number> = { all: 0, enabled: 0, off: 0, attention: 0 };
+  effectScope = "all";
+  effectScopes: { v: string; label: string }[] = [];
+  effectSections: { key: string; title: string }[] = [];
+  private readonly collapsedEffects = new Set<string>();
   private readonly openExtensionGroups = new Set<string>();
   private readonly closedSearchGroups = new Set<string>();
   readonly pending = new Set<string>();
@@ -280,14 +318,14 @@ export class SettingsModel {
   private searchEpoch = 0;
   private alive = true;
   private filtered: readonly Extension[] = [];
-  private extensionGroups = new Map<ExtensionCategory, Extension[]>();
+  private extensionGroups = new Map<string, Extension[]>();
   /** A requested page may become available after the project opens. */
   private awaited?: Section;
   /** An extension whose page was asked for before the host listed it (the
    * Store's Show History, as Settings opens): its page opens when it is. */
   private awaitedExtension?: string;
   private readonly viewports = new Map<
-    ExtensionCategory,
+    string,
     { count: number; anchorId?: string }
   >();
   constructor(
@@ -365,7 +403,8 @@ export class SettingsModel {
     return this.publication.extensions.find((e) => e.id === this.detailId);
   }
   extensionCategory(extension: Extension): ExtensionCategory {
-    return this.extensionType === "All Types" ? extension.type : this.extensionType;
+    return extensionSection(extension.type) === "interface" || this.extensionType === "All Types"
+      ? extension.type : this.extensionType;
   }
   get searchingExtensions() {
     return !!(this.query.trim() || this.extensionQuery.trim());
@@ -375,8 +414,7 @@ export class SettingsModel {
   }
   extensionGroupOpen(category: ExtensionCategory) {
     return this.openExtensionGroups.has(category) ||
-      ((this.autoExpandExtensionGroups || (this.modTab === "forks" && category === "Built-in Forks")) &&
-        !this.closedSearchGroups.has(category));
+      (this.autoExpandExtensionGroups && !this.closedSearchGroups.has(category));
   }
   setExtensionGroupOpen(category: ExtensionCategory, open: boolean) {
     if (open) {
@@ -387,6 +425,74 @@ export class SettingsModel {
       this.closedSearchGroups.add(category);
     }
     this.changed();
+  }
+  effectGroupOpen(key: string) {
+    return !this.collapsedEffects.has(key);
+  }
+  toggleEffectGroup(key: string) {
+    if (!this.collapsedEffects.delete(key)) this.collapsedEffects.add(key);
+    this.changed();
+  }
+  pickEffectScope(value: string) {
+    if (!this.effectScopes.some((scope) => scope.v === value)) return;
+    this.effectScope = value;
+    this.indexEffects();
+    this.changed();
+  }
+  private indexEffects() {
+    for (const section of this.effectSections) this.extensionGroups.delete(section.key);
+    this.effectSections = [];
+    this.effectScopes = [];
+    const rows = this.extensionGroups.get("Effects");
+    if (!rows?.some((row) => row.effects?.length || (row.contributes ?? row.includes).includes("transitions"))) {
+      if (!this.searchingExtensions) this.effectScope = "all";
+      return;
+    }
+    // The registry supplies the category order. Use an extension's first
+    // category for browsing, but find a pack in every category it supports.
+    const order = new Map<string, number>();
+    const groups = new Map<string, Extension[]>();
+    const recent = new Map<Extension, number>();
+    for (const row of rows) {
+      const names = effectCategories(row);
+      for (const effect of row.effects ?? []) {
+        if (effect.group) order.set(effect.group, effect.order);
+        if (effect.recent != null)
+          recent.set(row, Math.min(recent.get(row) ?? Infinity, effect.recent));
+      }
+      for (const name of names) {
+        if (!order.has(name)) order.set(name, Infinity);
+      }
+      const name = names[0]!;
+      const group = groups.get(name) ?? [];
+      group.push(row);
+      groups.set(name, group);
+    }
+    const names = [...order.keys()].sort((a, b) => order.get(a)! - order.get(b)!);
+    this.effectScopes = [
+      { v: "all", label: "All Categories" },
+      ...(recent.size ? [{ v: "recent", label: "Recent" }] : []),
+      ...names.map((name) => ({ v: "group:" + name, label: name })),
+    ];
+    if (!this.searchingExtensions && !this.effectScopes.some((scope) => scope.v === this.effectScope))
+      this.effectScope = "all";
+    const section = (title: string, entries: Extension[]) => {
+      const key = "fx:" + encodeURIComponent(title);
+      this.extensionGroups.set(key, entries);
+      this.effectSections.push({ key, title });
+    };
+    if (this.searchingExtensions) section("Results", rows);
+    else if (this.effectScope === "recent")
+      section("Recent", [...recent.keys()].sort((a, b) => recent.get(a)! - recent.get(b)!));
+    else if (this.effectScope !== "all") {
+      const name = this.effectScope.slice(6);
+      section(name, rows.filter((row) => effectCategories(row).includes(name)));
+    } else {
+      for (const name of names) {
+        const group = groups.get(name);
+        if (group) section(name, group);
+      }
+    }
   }
   setExtensionFilter(filter: ExtensionFilter) {
     if (filter === this.extensionFilter) return;
@@ -400,7 +506,7 @@ export class SettingsModel {
         type !== "All Types" && this.extensionGroups.has(type),
     );
   }
-  extensionList(category: ExtensionCategory) {
+  extensionList(category: string) {
     const rows = this.extensionGroups.get(category) ?? [];
     const viewport = this.viewports.get(category);
     const anchor = viewport?.anchorId && rows.findIndex((row) => row.id === viewport.anchorId);
@@ -547,12 +653,6 @@ export class SettingsModel {
     );
     this.changed();
   }
-  setModTab(tab: ModTabFilter) {
-    if (this.modTab === tab) return;
-    this.closedSearchGroups.clear();
-    this.modTab = tab;
-    this.changed();
-  }
   filterExtensions(query: string, type: ExtensionType = this.extensionType) {
     if (query === this.extensionQuery && type === this.extensionType) return;
     if (query.trim() !== this.extensionQuery.trim() || type !== this.extensionType)
@@ -574,26 +674,42 @@ export class SettingsModel {
     for (const mod of this.publication.interfaceMods?.mods ?? []) {
       const text = `${mod.name} ${mod.subtitle} ${mod.id} ${mod.kind}`.toLocaleLowerCase();
       if (!query || text.includes(query)) {
-        matches.sections.add("extensions");
+        matches.sections.add("interface");
         matches.count++;
       }
     }
+    const tweaks = this.publication.interfaceMods?.tweaks ?? [];
+    if (query && ("interface powermove tweaks keep open extension panels".includes(query) ||
+      tweaks.some(t => (t.name + " " + t.subtitle).toLocaleLowerCase().includes(query)))) {
+      matches.sections.add("interface");
+      matches.count++;
+    }
     const installed = this.publication.extensions.filter((item) => item.source !== "Built in");
+    const packages = installed.filter((item) => extensionSection(item.type) === "extensions");
     this.extensionTypeOptions = extensionTypes.filter((type) =>
-      type === "All Types" || installed.some((extension) => provides(extension, type)),
+      type === "All Types" || (extensionSection(type) === "extensions" &&
+        packages.some((extension) => provides(extension, type))),
     );
     if (!this.extensionTypeOptions.includes(this.extensionType)) this.extensionType = "All Types";
     const extensionQuery = this.extensionQuery.trim().toLocaleLowerCase();
     const filtered: Extension[] = [];
-    const counts = { all: installed.length, enabled: 0, off: 0, attention: 0 };
+    const counts = { all: packages.length, enabled: 0, off: 0, attention: 0 };
     for (const extension of installed) {
-      counts[extension.enabled ? "enabled" : "off"]++;
-      if (extension.attention) counts.attention++;
+      const section = extensionSection(extension.type);
+      if (section === "extensions") {
+        counts[extension.enabled ? "enabled" : "off"]++;
+        if (extension.attention) counts.attention++;
+      }
       const text = query || extensionQuery ? extensionSearchText(extension) : "";
       if (query && !text.includes(query)) continue;
       matches.extensions.add(extension.id);
-      matches.sections.add("extensions");
+      matches.sections.add(section);
       matches.count++;
+      // The local filters on Panels & Effects never hide Interface rows.
+      if (section === "interface") {
+        filtered.push(extension);
+        continue;
+      }
       if (extensionQuery && !text.includes(extensionQuery)) continue;
       if (this.extensionType !== "All Types" && !provides(extension, this.extensionType)) continue;
       const filter = this.extensionFilter;
@@ -615,6 +731,7 @@ export class SettingsModel {
       }
       group.push(extension);
     }
+    this.indexEffects();
     this.extensionCounts = counts;
     // A shortcut is found by its command, its menu, or its key written as
     // glyphs (⌥⇧S) or words (option shift s, opt-shift-s, alt+shift+s).
@@ -673,7 +790,7 @@ export class SettingsModel {
     this.matches = matches;
   }
   /** Each native category list reports its own logical row indices. */
-  viewport(category: ExtensionCategory, first: number, count: number) {
+  viewport(category: string, first: number, count: number) {
     if (![first, count].every(Number.isSafeInteger) || first < 0 || count < 0)
       throw new RangeError("Invalid viewport");
     const rows = this.extensionGroups.get(category) ?? [];
@@ -700,13 +817,15 @@ export class SettingsModel {
   /** Settings comes forward on extension `id`'s page, whatever the list's
    * filter hides. */
   openExtension(id: string) {
-    this.show("extensions");
+    const extension = this.publication.extensions.find((item) => item.id === id);
+    this.show(extension ? extensionSection(extension.type) : "extensions");
     this.awaitedExtension = undefined;
-    if (!this.publication.extensions.some((e) => e.id === id)) {
+    if (!extension) {
       this.awaitedExtension = id;
       return;
     }
     this.extensionFilter = "all";
+    this.extensionQuery = "";
     this.extensionType = "All Types";
     this.reindex();
     this.viewExtension(id);

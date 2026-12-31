@@ -30,6 +30,7 @@ Colours are premultiplied, so keep the alpha. light is the colour to lay over (0
 ## Panels
 - Unless the person asked for another style or named an editor, it looks as if it shipped with the app: design tokens, light and dark, no second card or title bar, own palette, gradients, big headings or raised buttons.
 - About five main controls, the rest under More. Controls edit the real layers, with keyframes and Undo.
+- Make new panels adaptive by default with native controls and live theme tokens for colors, spacing and type. Keep user colors and artwork intact.
 - For one new panel, `pm.panels.begin` first, `pm.panels.build` as parts are ready, then its ready step with the panel's id, or cancel with the error.
 - Add rather than replace where that does it: slots, toolbar, panelHeader, menuBar, tools, menus, commands, themes.
 
@@ -37,6 +38,7 @@ Colours are premultiplied, so keep the alpha. light is the colour to lay over (0
 - Asked for an interface ("like After Effects", "a mockup tool"), make one extension that is the whole window, its files one per area, `"apiVersion": 4, "contributes": ["window"]` in its manifest: declared so, anyone who installs it finds it in Settings beside the other interfaces. Parts swapped into Powermove's docks and toolbar still look like Powermove: only for a change to the standard interface.
 - `pm.chrome.window.set({ panel: id })` makes it the window; the person's layout waits, and Settings > Mods & Extensions turns yours off (add no rollback of your own).
 - `<Viewer fit="contain" inset={24} />` is the live composition with its handles, one per window. Put panels beside or over it; never rebuild the picture.
+- Check `await pm.ui.read("workspace")` and `await pm.panels.listRegistered()` before taking over the window. Give open user panels a tab or dock with `<Panel id={panelId} />` using the existing registered id. Mount each at most once and preserve the original extension.
 - `<Panel id="timeline" />` is Powermove's own panel (timeline, inspector, assets, mixer, agent …) in a box of yours. In a window like another editor, draw your own instead.
 - Give what finishes the job: play, scrub, undo, export, all through the same commands.
 - The top 52 points are for getting around: the app draws Home and the project's name at the left, Agent and Settings at the right. Between them go your pages and one main action, each running a real command. `navigation: false` only when you draw Home and the project menu yourself.
@@ -46,7 +48,7 @@ Colours are premultiplied, so keep the alpha. light is the colour to lay over (0
 "Like After Effects", "make it Premiere", "1:1" all ask the same: someone who knows that editor should take yours for it. Its look wins over Powermove's in every part.
 1. See it first. Find a picture of its default workspace in its current version. A search that is refused or limited: wait as long as it says and ask again, then open the maker's own help pages or a review and look at the pictures there. Only when all of that fails go by memory, and say so in your answer.
 2. List what you see, part by part: tool bar, every panel and its tabs, the timeline's columns and rows, the right side, the bottom edge; with sizes as shares of the window, colours, type size, icons in their order.
-3. Draw every part yourself, the timeline, properties and project panels too: a `<Panel>` there looks like Powermove. `<Viewer>` stays. Rows are as dense as the original's, icons as fine.
+3. Draw every part yourself, the timeline, properties and project panels too: a `<Panel>` of Powermove's looks like Powermove. `<Viewer>` and the person's own extension panels stay. Rows are as dense as the original's, icons as fine.
 4. Capture the window and go down the list against the picture. Mend all that differs, capture again, and repeat until nothing on the list does. Quick is not the aim here: the first capture is never the last.
 
 ## Check

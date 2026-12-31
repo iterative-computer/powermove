@@ -225,7 +225,8 @@ pub enum Event {
 pub fn group_of(id: &str) -> Option<&'static str> {
     match id {
         "providers" | "agents" | "transcription" => Some("Agents & Providers"),
-        "extensions" | "privacy" | "about" => Some("Powermove"),
+        "interface" | "extensions" => Some("Mods & Extensions"),
+        "privacy" | "about" => Some("Powermove"),
         _ => None,
     }
 }
@@ -1313,6 +1314,7 @@ fn glyph(id: &str) -> Option<&'static str> {
         "storage" => drawn!("drive"),
         "providers" => pierre!("KeyFill"),
         "agents" => pierre!("Sparkles"),
+        "interface" => drawn!("window"),
         "extensions" => drawn!("blocks"),
         "privacy" => pierre!("ShieldFill"),
         "about" => pierre!("InfoFill"),
@@ -1642,7 +1644,7 @@ pub fn remember_section(id: &str) {
 mod tile_tests {
     use super::*;
 
-    const IDS: [&str; 14] = [
+    const IDS: [&str; 15] = [
         "general",
         "project",
         "media",
@@ -1651,6 +1653,7 @@ mod tile_tests {
         "providers",
         "agents",
         "transcription",
+        "interface",
         "extensions",
         "privacy",
         "about",

@@ -36,17 +36,13 @@ impl DocumentSource {
         let layers: Vec<_> = scope.layers().iter().collect();
         for layer in layers {
             let ty = pm_eval::node::member(Some(layer), "type");
-            let data = pm_eval::node::member(pm_eval::node::member(Some(layer), "d"), "extrusion");
             if !(pm_eval::node::is_str(ty, "text") || pm_eval::node::is_str(ty, "shape"))
-                || !pm_eval::node::truthy(pm_eval::node::member(Some(layer), "threeD"))
-                || !pm_eval::node::truthy(pm_eval::node::member(data, "enabled"))
+                || !scope.studio_surface(layer)
             {
                 continue;
             }
             let stored = pm_scene3d::from_model(&layer.to_value()).map_err(|e| e.to_string())?;
-            if !extrusion::enabled(&stored) {
-                continue;
-            }
+            let flat = !extrusion::enabled(&stored);
             let id = stored["id"].as_str().ok_or("Extruded layer has no ID")?;
             let time = super::pose_time(request, id);
             let checkpoint = (
@@ -59,8 +55,13 @@ impl DocumentSource {
                 if !scope.active(&layer, time).map_err(|e| e.message)? {
                     return Ok(());
                 }
-                let mut data =
-                    extrusion::parse(&stored["d"]["extrusion"]).map_err(|e| e.to_string())?;
+                // A flat title contributes only its ink at Z=0. Do not revive
+                // saved depth, bevels or materials when extrusion is disabled.
+                let mut data = if flat {
+                    serde_json::json!({})
+                } else {
+                    extrusion::parse(&stored["d"]["extrusion"]).map_err(|e| e.to_string())?
+                };
                 let channels: Vec<_> = extrusion::channels(
                     &serde_json::json!({"type":stored["type"],"d":{"extrusion":data}}),
                 )
@@ -181,7 +182,21 @@ impl DocumentSource {
                     }
                 }
                 let mut palette = vec![];
-                for (index, surface) in extrusion::SURFACES.iter().enumerate() {
+                let surfaces = if flat {
+                    // Double-sided, unlit vertex colours. Intersect camera rays
+                    // without turning a title into a light or a shadow caster.
+                    let mut ink = Material::dielectric(Vec3::splat(1.), 1.);
+                    ink.emission = Vec3::splat(1.);
+                    let mut gpu = ink.gpu();
+                    gpu.policy[1] = (4 | 8 | 32) as f32;
+                    palette.push(materials.len());
+                    materials.push(gpu);
+                    scene.materials.push(ink);
+                    &[][..]
+                } else {
+                    extrusion::SURFACES
+                };
+                for (index, surface) in surfaces.iter().enumerate() {
                     let material = &data["surfaces"][surface];
                     let properties = &material["properties"];
                     let mut m = Material::dielectric(

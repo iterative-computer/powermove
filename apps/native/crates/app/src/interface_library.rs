@@ -333,6 +333,30 @@ impl Controller {
         }).detach();
     }
 
+    pub(crate) fn tweak_command(&mut self, args: &[Value], cx: &mut Context<Self>) {
+        let [Value::String(op), Value::String(id), value] = args else { return };
+        let (op, id, value) = (op.clone(), id.clone(), value.clone());
+        let apply = move |c: &Entity<Controller>, cx: &mut App| {
+            apply_tweak(c, &op, &id, &value, cx)
+        };
+        if args[0] != "tweak.delete" {
+            self.on_interfaces("Couldn’t update the tweak", cx, apply);
+            return;
+        }
+        let Some(name) = self.builtins.interface_mods["tweaks"].as_array().into_iter().flatten()
+            .find(|row| row["id"] == args[1]).and_then(|row| row["name"].as_str()) else { return };
+        let answer = Alert::new(
+            format!("Delete “{name}”?"),
+            "This removes the tweak from Powermove. You can’t undo this.",
+            vec![Button::new("Cancel", false).default().cancel(), Button::new("Delete", true).destructive()],
+        ).sheet(&self.settings_owner(cx));
+        cx.spawn(async move |this, cx| {
+            if answer.recv().await == Ok(Some(true)) {
+                let _ = this.update(cx, |v, cx| v.on_interfaces("Couldn’t delete the tweak", cx, apply));
+            }
+        }).detach();
+    }
+
     fn delete_interface(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some((name, ids)) = self.interface_card(id) else { return };
         let versions = match ids.len() - 1 {
@@ -359,6 +383,29 @@ impl Controller {
             }
         }).detach();
     }
+}
+
+pub(crate) fn apply_tweak(
+    c: &Entity<Controller>, op: &str, id: &str, value: &Value, cx: &mut App,
+) -> pm_mcp::Result<()> {
+    let Some(editor) = c.read(cx).shell.as_ref().and_then(WeakEntity::upgrade) else { return Ok(()) };
+    let prefs = editor.read(cx).edit_tweak(op, id, value).map_err(pm_mcp::Error::invalid)?;
+    restore_tweaks(c, editor, prefs, cx)
+}
+
+pub(crate) fn restore_tweaks(
+    c: &Entity<Controller>, editor: Entity<pm_shell::view::Editor>,
+    prefs: pm_shell::interface_tweaks::Preferences, cx: &mut App,
+) -> pm_mcp::Result<()> {
+    if editor.read(cx).tweak_preferences() == &prefs { return Ok(()); }
+    editor.read(cx).save_tweaks(&prefs).map_err(pm_mcp::Error::invalid)?;
+    let mut windows = other_windows(c, cx);
+    windows.push((c.clone(), editor));
+    for (ctrl, editor) in windows {
+        editor.update(cx, |e, cx| e.show_tweaks(prefs.clone(), cx));
+        ctrl.update(cx, |v, cx| v.sync_from_shell(&editor, cx));
+    }
+    Ok(())
 }
 
 /// Deletes the pictures no interface has any more, but `new`.
@@ -448,7 +495,7 @@ fn delete_interfaces(c: &Entity<Controller>, ids: &[String], cx: &mut App) -> pm
     }
     drop_interface_pictures(c, String::new(), cx);
     // An extension that was the whole of it goes off with it, or it would be
-    // offered again at once. Its switch in the list of extensions brings it back.
+    // offered again at once. Its switch, found by searching Settings, brings it back.
     let still: BTreeSet<String> = shelf.all().iter().filter_map(|(_, it)| window_of(&it.saved))
         .chain(other_windows(c, cx).into_iter().map(|(_, editor)| editor)
             .chain(c.read(cx).shell.as_ref().and_then(WeakEntity::upgrade))

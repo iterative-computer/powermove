@@ -59,6 +59,8 @@ struct Recorder {
     /// Model geometry a part pick loads, and the parts it focused.
     assets: RefCell<Option<Arc<dyn pm_scene3d::geometry::AssetGeometry>>>,
     parts: RefCell<Vec<(String, Option<u64>)>>,
+    /// The gizmos `focus_part` reads, as Properties' facts read the app's.
+    handles: RefCell<Option<Entity<GizmoSurface>>>,
     /// An entity `frame` reads, as the app's host reads its controller.
     lease: RefCell<Option<Entity<u8>>>,
     /// Files dropped on the viewer.
@@ -304,7 +306,10 @@ impl Host for Recording {
     fn scene3d_assets(&self, _: &App) -> Option<Arc<dyn pm_scene3d::geometry::AssetGeometry>> {
         self.0.assets.borrow().clone()
     }
-    fn focus_part(&self, layer: &str, slot: Option<u64>, _: &mut App) {
+    fn focus_part(&self, layer: &str, slot: Option<u64>, cx: &mut App) {
+        if let Some(handles) = self.0.handles.borrow().as_ref() {
+            let _ = handles.read(cx).vector_facts(false);
+        }
         self.0.parts.borrow_mut().push((layer.into(), slot));
     }
     fn studio_shape(&self, free: bool, _: &mut App) {
@@ -3311,6 +3316,7 @@ fn a_double_click_on_an_imported_model_focuses_the_part_under_the_pointer(cx: &m
     settle(cx, move |cx| {
         surface.read_with(cx, |g, _| g.studio_active())
     });
+    s.recorder.handles.replace(Some(s.surface.clone()));
     // The first click selects the model, the second picks its part.
     click(&mut s, cx, [320., 180.], Modifiers::none(), 1);
     click(&mut s, cx, [320., 180.], Modifiers::none(), 2);
@@ -3338,6 +3344,7 @@ fn a_double_click_on_an_imported_model_focuses_the_part_under_the_pointer(cx: &m
         s.recorder.parts.borrow().last(),
         Some(&("model".to_string(), Some(1)))
     );
+    s.recorder.handles.take();
     let _ = std::fs::remove_dir_all(dir);
 }
 /// The stage with a camera, a softbox and a box added as Studio 3D layers.
@@ -3577,6 +3584,26 @@ fn the_object_under_the_pointer_is_outlined(cx: &mut TestAppContext) {
     settle(cx, |_| hovered(&s).is_none());
     s.surface.update(&mut s.vcx, |g, cx| g.studio_hover_layer(Some("box".into()), cx));
     assert_eq!(hovered(&s).as_deref(), Some("box"));
+}
+
+/// An Outliner row's highlight is a command: it comes while the controller
+/// the host reads is being updated, which used to end the app.
+#[gpui::test]
+fn an_outliner_row_highlights_while_the_controller_is_updating(cx: &mut TestAppContext) {
+    let mut s = studio_stage(cx);
+    select_ids(&mut s, cx, &[]);
+    refresh_3d(&mut s, cx);
+    let controller = s.vcx.new(|_| 0u8);
+    s.recorder.lease.replace(Some(controller.clone()));
+    let surface = s.surface.clone();
+    for layer in [Some("box"), None] {
+        let drawn = s.recorder.placements.borrow().len();
+        controller.update(&mut s.vcx, |_, cx| {
+            surface.update(cx, |g, cx| g.studio_hover_layer(layer.map(str::to_owned), cx));
+        });
+        assert_eq!(surface.read_with(&s.vcx, |g, _| g.studio_hovered()).as_deref(), layer);
+        assert!(s.recorder.placements.borrow().len() > drawn, "the outline is redrawn");
+    }
 }
 
 #[gpui::test]

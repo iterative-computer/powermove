@@ -269,17 +269,14 @@ function Action(props: {
 const alignments = {
   x: alignmentButtons.slice(0, 3),
   y: alignmentButtons.slice(3),
+  header: alignmentButtons.filter(({ id }) => id !== "top" && id !== "bottom"),
 };
-/** The ways to line a layer up across or down, one well of three. The arrow
- * keys go through them. */
+/** Arrow keys move within the heading or the current alignment well. */
 function AlignActions({
   way,
   session,
-  bare,
 }: {
-  way: "x" | "y";
-  /** In a heading: the icons alone, with no well around them. */
-  bare?: boolean;
+  way: keyof typeof alignments;
   session: InspectorSession;
 }) {
   const [focused, setFocused] = useState(0);
@@ -287,10 +284,14 @@ function AlignActions({
   const target = session.inspect().target;
   if (target.kind !== "layers") return null;
   const buttons = alignments[way];
+  const inHeader = way === "header";
+  // Vertical centering also appears in the full vertical alignment well.
+  const controlId = (id: Alignment) =>
+    inHeader && id === "vcenter" ? "align:vcenter:header" : `align:${id}`;
   return (
     <ActionWell
-      bare={bare}
-      label={way === "x" ? "Align Across" : "Align Down"}
+      bare={inHeader}
+      label={inHeader ? "Align" : way === "x" ? "Align Across" : "Align Down"}
       focusRequest={focusRequest}
       preventDefault={{ keydown: ["ArrowLeft", "ArrowRight"] }}
       onKeyDown={(event) => {
@@ -300,17 +301,17 @@ function AlignActions({
           (focused + (event.key === "ArrowLeft" ? -1 : 1) + buttons.length) %
           buttons.length;
         setFocused(next);
-        setFocusRequest(`align:${buttons[next].id}`);
+        setFocusRequest(controlId(buttons[next].id));
       }}
     >
       {buttons.map((button, index) => (
         <Action
           key={button.id}
-          id={`align:${button.id}`}
+          id={controlId(button.id)}
           label={button.label}
           tooltip={`${button.label}\nAnchor points · ${target.count === 1 ? "To composition" : "To selection"}`}
           symbol={button.symbol}
-          style={bare ? { ...glyph, symbolSize: token("metrics.symbol_panel"), color: token("colors.secondary") } : share}
+          style={inHeader ? { ...glyph, symbolSize: token("metrics.symbol_panel"), color: token("colors.secondary") } : share}
           disabled={target.first.locked && target.count === 1}
           tabIndex={focused === index ? 0 : -1}
           onActivate={() =>
@@ -3497,7 +3498,7 @@ export function InspectorPanel({
                 accessory={
                   part.alignAcross ? (
                     <div style={{ ...horizontal, gap: token("space.hair") }}>
-                      <AlignActions way="x" session={session} bare />
+                      <AlignActions way="header" session={session} />
                       {section.id === "transform" ? (
                         <>
                           <div role="presentation" style={{ width: token("metrics.border"), height: token("space.xl"), marginLeft: token("space.hair"), background: token("colors.separator") }} />

@@ -139,10 +139,18 @@ fn forget_ops(
 }
 
 /// Every running host's inbox; a closed one drops out on the next send.
+// Projectless application windows have no project inbox. They observe the
+// same invalidations without starting a document or a compatibility realm.
+static RESCAN_REVISION: AtomicU64 = AtomicU64::new(0);
+pub fn rescan_revision() -> u64 {
+    RESCAN_REVISION.load(Ordering::Acquire)
+}
+
 static HOSTS: Mutex<Vec<Sender<Input>>> = Mutex::new(Vec::new());
 /// Extensions changed on disk (an agent published, Undo restored): every
 /// window rescans now instead of at its next disk poll.
 pub fn rescan_all() {
+    RESCAN_REVISION.fetch_add(1, Ordering::Release);
     HOSTS
         .lock()
         .unwrap()
@@ -151,6 +159,7 @@ pub fn rescan_all() {
 
 /// Settings uses the same per-extension recovery as the panel's Reload.
 pub fn reload_all(id: &str) {
+    RESCAN_REVISION.fetch_add(1, Ordering::Release);
     HOSTS.lock().unwrap().retain(|inbox| {
         inbox.send(Input::ReloadExtension(id.to_owned())).is_ok()
     });

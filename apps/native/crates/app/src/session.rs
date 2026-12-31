@@ -772,13 +772,13 @@ impl pm_shell::integration::Integration for Bridge {
             let (Some(shell), Some(controller)) = (shell.upgrade(), controller.upgrade()) else {
                 return;
             };
-            let (tokens, controls, timeline_chrome, interface_mods, hidden_panel_headers) =
+            let (tokens, controls, interface_mods, timeline_chrome, hidden_panel_headers) =
                 shell.read_with(cx, |editor, _| {
                     (
                         editor.tokens.clone(),
                         editor.controls.clone(),
-                        editor.chrome.timeline.clone(),
                         editor.interface_mods_fact(),
+                        editor.displayed_timeline(),
                         editor.hidden_panel_headers(),
                     )
                 });
@@ -6332,6 +6332,7 @@ impl Controller {
                     });
                 }
             }
+            "interfaceTweak" => self.tweak_command(&cmd.args, cx),
             "modUse" | "modRename" | "modDelete" => self.interface_command(&cmd.name, &cmd.args, cx),
             "modToggle" => {
                 if let (Some(id), Some(enabled)) = (

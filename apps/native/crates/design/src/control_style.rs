@@ -115,6 +115,7 @@ const PRESET_TARGETS: [&str; 16] = [
 
 /// Valid target prefixes for mounting sanctioned [`UiComponentSpec`] trees.
 pub const VALID_MOUNT_PREFIXES: &[&str] = &[
+    "screen.",
     "toolbar.",
     "statusBar.",
     "panelHeader.",
@@ -1607,6 +1608,14 @@ fn validate_mount_target(target: &str) -> Result<(), String> {
     if let Some(reason) = is_protected_ui_target(trimmed) {
         return Err(reason.to_owned());
     }
+    if let Some(path) = trimmed.strip_prefix("screen.") {
+        let (screen, region) = path.split_once('.').unwrap_or((path, ""));
+        if !matches!(screen, "home" | "recents" | "trash" | "store")
+            || !(region.is_empty() && path == screen || matches!(region, "sidebar" | "content"))
+        {
+            return Err(format!("Unsupported screen mount {trimmed:?}"));
+        }
+    }
     if trimmed.contains('*') {
         return Err(format!(
             "Component mount target {trimmed:?} cannot use wildcards"
@@ -1741,6 +1750,10 @@ impl ControlInventory {
             inv("kit.progress", "gpui-kit", "progress", "panel", "GPUI kit progress indicator", false, true),
             inv("kit.row", "gpui-kit", "row", "panel", "GPUI kit list/inspector row", false, true),
             // GPUI Workspace
+            inv("screen.home", "gpui-workspace", "card", "home", "Home including Recents and Trash", false, true),
+            inv("screen.recents", "gpui-workspace", "card", "home", "Recent projects", false, true),
+            inv("screen.trash", "gpui-workspace", "card", "home", "Deleted projects", false, true),
+            inv("screen.store", "gpui-workspace", "card", "store", "Extension Store", false, true),
             inv("chrome.panelHeader", "gpui-workspace", "tabBar", "panelHeader", "Docked panel header band and action bar", false, true),
             inv("chrome.tab", "gpui-workspace", "tab", "panelHeader", "Docked panel group tab", false, true),
             inv("chrome.floatingPanel", "gpui-workspace", "card", "floating", "Floating panel container frame and title bar", true, true),

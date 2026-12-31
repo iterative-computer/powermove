@@ -731,6 +731,7 @@ fn v4_effect_registration_enters_the_kernel_and_disposal_removes_it() {
     let state = actor.handle().state();
     let provider = state.provider("effects", "v4-probe.fx").unwrap();
     let definition = data::wire(&provider.definition);
+    assert_eq!(definition["owner"], "v4-probe");
     assert_eq!(definition["params"][0]["def"], 0.5);
     let snapshot: pm_protocol::definitions::DefinitionSnapshot =
         serde_json::from_value(definition["nativeSnapshot"].clone()).unwrap();
