@@ -1204,10 +1204,12 @@ impl EngineJobs {
         if let Some(delay) = self.gives_way.get() {
             session.in_background(delay.clone());
         }
-        if let Some(overrides) = self.overrides.of(published.snapshot.doc_id) {
+        let document = self.window_document(published);
+        if let Some(overrides) = self.overrides.of(document) {
             // A look at the window's project now may ask its realm; a frame of
-            // a frozen publication (an export realm's capture) is that realm's.
-            let current = self
+            // a frozen publication (an export realm's capture) or of a draft is
+            // that of a realm of its own.
+            let current = document == published.snapshot.doc_id && self
                 .kernel
                 .published(&published.project)
                 .is_some_and(|now| Arc::ptr_eq(&now, published));
