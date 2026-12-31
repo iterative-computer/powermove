@@ -199,6 +199,9 @@ struct Slot {
     /// agents can open several before the window catches up.
     placed: std::collections::VecDeque<SessionHandle>,
     changed: Option<async_channel::Sender<()>>,
+    /// The window has yet to reopen the project it showed at the last quit
+    /// (or closes, having failed to): what MCP placed goes to another if it can.
+    restoring: bool,
     /// Set while this window waits on a human recovery or extension consent choice.
     recovering: Option<RecoveringWindow>,
 }
@@ -221,13 +224,17 @@ impl Windows {
     /// Where MCP opens a project: the key window if it's empty and not awaiting
     /// recovery, else another non-recovering empty window, else the key window
     /// if not recovering, else another non-recovering window, else WINDOWLESS.
+    /// A window yet to reopen its own project comes after all the others.
     /// Never displaces a window currently holding a human recovery choice.
     fn open_target(&self) -> u64 {
         let target = self.target();
+        let ready = |w: &u64| {
+            *w != WINDOWLESS
+                && self.slots.get(w).is_some_and(|s| !s.is_recovering() && !s.restoring)
+        };
         let empty_free = |w: &u64| {
-            self.slots
-                .get(w)
-                .is_some_and(|s| s.session().is_none() && !s.is_recovering())
+            (ready(w) || *w == WINDOWLESS)
+                && self.slots.get(w).is_some_and(|s| s.session().is_none())
         };
         if empty_free(&target) {
             return target;
@@ -240,6 +247,12 @@ impl Windows {
         {
             return w;
         }
+        if ready(&target) {
+            return target;
+        }
+        if let Some(w) = self.slots.keys().copied().find(ready) {
+            return w;
+        }
         if self.slots.get(&target).is_some_and(|s| !s.is_recovering()) {
             return target;
         }
@@ -248,6 +261,33 @@ impl Windows {
             .copied()
             .find(|w| *w != WINDOWLESS && self.slots.get(w).is_some_and(|s| !s.is_recovering()))
             .unwrap_or(WINDOWLESS)
+    }
+    /// Projects waiting for a window wait for `target` instead, which is told.
+    /// The one MCP means by default (`was`, from before) stays it.
+    fn wait_in(
+        &mut self,
+        target: u64,
+        waiting: std::collections::VecDeque<SessionHandle>,
+        was: Option<SessionHandle>,
+    ) {
+        let slot = self.slots.get_mut(&target).expect("target slot");
+        slot.placed.extend(waiting);
+        if !slot.placed.is_empty()
+            && let Some(tx) = &slot.changed
+        {
+            let _ = tx.try_send(());
+        }
+        let was = was.filter(|s| self.showing(&s.project).is_some_and(|(_, now)| now == *s));
+        if was.is_some() && self.meant() != was {
+            self.leading = was;
+        }
+    }
+    /// What `Host::current` answers, unless `leading` has closed.
+    fn meant(&self) -> Option<SessionHandle> {
+        self.leading
+            .as_ref()
+            .or_else(|| self.slots.get(&self.target())?.session())
+            .cloned()
     }
     fn showing(&self, project: &str) -> Option<(u64, SessionHandle)> {
         self.slots.iter().find_map(|(w, slot)| {
@@ -684,9 +724,13 @@ impl Host {
         assert_ne!(window, WINDOWLESS, "window ids start at 1");
         let (tx, rx) = async_channel::bounded(1);
         let mut windows = self.windows.lock().unwrap();
-        let early = windows.slots.get_mut(&WINDOWLESS).and_then(|s| s.shown.take());
-        let placed: std::collections::VecDeque<_> =
-            early.into_iter().filter(|s| self.is_open(s)).collect();
+        let early = windows.slots.get_mut(&WINDOWLESS);
+        let placed: std::collections::VecDeque<_> = early
+            .map(|s| std::mem::take(&mut s.placed).into_iter().chain(s.shown.take()))
+            .into_iter()
+            .flatten()
+            .filter(|s| self.is_open(s))
+            .collect();
         if !placed.is_empty() {
             let _ = tx.try_send(());
         }
@@ -701,26 +745,89 @@ impl Host {
         windows.active.get_or_insert(window);
         rx
     }
-    /// The window could not take a project while it opened its own, and can
-    /// now: it is told again if one waits.
-    pub fn remind_window(&self, window: u64) {
-        let windows = self.windows.lock().unwrap();
-        if let Some(slot) = windows.slots.get(&window).filter(|s| !s.placed.is_empty())
-            && let Some(tx) = &slot.changed
-        {
-            let _ = tx.try_send(());
+    /// `window` is due to reopen the project it showed at the last quit: it
+    /// takes none of MCP's until it is ready (`window_ready`).
+    pub fn window_restoring(&self, window: u64) {
+        if let Some(slot) = self.windows.lock().unwrap().slots.get_mut(&window) {
+            slot.restoring = true;
         }
     }
-    /// An editor window closed; its project is no longer anyone's.
+    pub fn is_restoring(&self, window: u64) -> bool {
+        let windows = self.windows.lock().unwrap();
+        windows.slots.get(&window).is_some_and(|s| s.restoring)
+    }
+    /// `window` is done opening its own project, or has none to open. It is
+    /// told of the projects that wait for it, and takes on those waiting for
+    /// windows that still have theirs to reopen.
+    pub fn window_ready(&self, window: u64) {
+        let mut windows = self.windows.lock().unwrap();
+        let was = windows.meant();
+        let Some(slot) = windows.slots.get_mut(&window) else {
+            return;
+        };
+        slot.restoring = false;
+        let waiting = windows
+            .slots
+            .values_mut()
+            .filter(|s| s.restoring)
+            .flat_map(|s| std::mem::take(&mut s.placed))
+            .collect();
+        windows.wait_in(window, waiting, was);
+    }
+    /// `window` could not reopen its project and closes: what waits for it
+    /// waits for another.
+    pub fn window_leaving(&self, window: u64) {
+        let mut windows = self.windows.lock().unwrap();
+        let was = windows.meant();
+        let Some(mut slot) = windows.slots.remove(&window) else {
+            return;
+        };
+        slot.restoring = true;
+        let waiting = std::mem::take(&mut slot.placed);
+        // Any window but this one.
+        let target = windows.open_target();
+        windows.slots.insert(window, slot);
+        windows.wait_in(target, waiting, was);
+    }
+    /// `window` is due to show `project`, which MCP opened first: if it still
+    /// waits for a window, it waits for this one, ahead of the others.
+    pub fn claim_waiting(&self, window: u64, project: &str) -> bool {
+        let mut windows = self.windows.lock().unwrap();
+        if !windows.slots.contains_key(&window) {
+            return false;
+        }
+        let was = windows.meant();
+        let found = windows.slots.values_mut().find_map(|slot| {
+            let at = slot.placed.iter().position(|s| s.project == project)?;
+            slot.placed.remove(at)
+        });
+        let Some(session) = found else {
+            return false;
+        };
+        let slot = windows.slots.get_mut(&window).expect("window slot");
+        let mut waiting = std::mem::take(&mut slot.placed);
+        waiting.push_front(session);
+        windows.wait_in(window, waiting, was);
+        true
+    }
+    /// An editor window closed; its project is no longer anyone's. Those that
+    /// waited for it wait for another window, or for the next to open.
     pub fn detach_window(&self, window: u64) {
         let mut windows = self.windows.lock().unwrap();
-        if let Some(slot) = windows.slots.remove(&window) {
-            if let Some(session) = slot.session() {
-                self.resume_project(&session.project);
-            }
-        }
+        let was = windows.meant();
+        let slot = windows.slots.remove(&window);
         if windows.active == Some(window) {
             windows.active = None;
+        }
+        if let Some(mut slot) = slot {
+            if let Some(session) = &slot.shown {
+                self.resume_project(&session.project);
+            }
+            slot.placed.retain(|s| self.is_open(s));
+            if !slot.placed.is_empty() {
+                let target = windows.open_target();
+                windows.wait_in(target, slot.placed, was);
+            }
         }
     }
     /// The key editor window changed: MCP acts there from now on.

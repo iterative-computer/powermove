@@ -470,14 +470,92 @@ fn a_project_created_before_the_first_window_can_be_worked_in() {
     assert!(two.try_recv().is_err(), "and only that one");
     assert_eq!(app.window_of(&id), Some(1));
     // Busy opening its own project then, it is told again when it can take it.
-    app.remind_window(1);
+    app.window_ready(1);
     assert!(one.try_recv().is_ok());
     assert_eq!(app.claim_placed(1).unwrap().project, id);
-    app.remind_window(1);
+    app.window_ready(1);
     assert!(one.try_recv().is_err(), "nothing waits any more");
     assert_eq!(started_in(&mut session), id);
     ok(add_layer(&mut session, "mine"));
     assert_eq!(layers(&host, &id), 1);
+}
+/// Creates a project and answers its id.
+fn new_project(host: &mut Automation, name: &str) -> String {
+    host.create_project(&json!({ "name": name })).unwrap()["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+/// Launch reopens three windows' projects, the key one first. What agents
+/// open meanwhile goes to the first window that is ready, never to a tab
+/// that waits its turn, and stays MCP's default.
+#[test]
+fn projects_opened_while_windows_reopen_theirs_go_to_the_first_ready_one() {
+    let (_root, _actor, app, mut host) = no_windows();
+    let early = new_project(&mut host, "Synthetic early");
+    let one = app.attach_window(1);
+    let two = app.attach_window(2);
+    let _three = app.attach_window(3);
+    for window in 1..=3 {
+        app.window_restoring(window);
+    }
+    app.activate_window(2);
+    let late = new_project(&mut host, "Synthetic late");
+    assert_eq!(host.active_project().unwrap(), late);
+    while one.try_recv().is_ok() {}
+    while two.try_recv().is_ok() {}
+    app.window_ready(2);
+    assert!(two.try_recv().is_ok() && one.try_recv().is_err());
+    assert_eq!((app.window_of(&early), app.window_of(&late)), (Some(2), Some(2)));
+    assert_eq!(host.active_project().unwrap(), late);
+    // From here on they open where they can be seen, also from a waiting tab.
+    app.activate_window(1);
+    let next = new_project(&mut host, "Synthetic next");
+    assert_eq!(app.window_of(&next), Some(2));
+    assert_eq!(host.active_project().unwrap(), next);
+}
+/// Windows that close (one with projects waiting, then the last one) leave
+/// none of them without a window to come.
+#[test]
+fn projects_waiting_for_a_window_that_closes_wait_for_another() {
+    let (_root, _actor, app, mut host, _a, _b) = two_windows();
+    app.activate_window(1);
+    let first = new_project(&mut host, "Synthetic first");
+    let second = new_project(&mut host, "Synthetic second");
+    assert_eq!(app.window_of(&first), Some(1));
+    app.detach_window(1);
+    assert_eq!((app.window_of(&first), app.window_of(&second)), (Some(2), Some(2)));
+    assert_eq!(host.active_project().unwrap(), second);
+    host.save_library(&first).unwrap();
+    app.detach_window(2);
+    host.save_library(&first).unwrap();
+    let three = app.attach_window(3);
+    assert!(three.try_recv().is_ok());
+    assert_eq!(app.claim_placed(3).unwrap().project, first);
+    assert_eq!(app.hand_over(3).unwrap().project, second);
+}
+/// A restored window that can't reopen its project closes without what waits
+/// for it; one whose project an agent opened first takes that one.
+#[test]
+fn a_restored_window_takes_its_own_project_or_leaves_without_any() {
+    let (_root, _actor, app, mut host) = no_windows();
+    let own = new_project(&mut host, "Synthetic own");
+    let _one = app.attach_window(1);
+    let _two = app.attach_window(2);
+    app.window_restoring(1);
+    app.window_restoring(2);
+    let other = new_project(&mut host, "Synthetic other");
+    app.window_ready(1);
+    app.window_leaving(1);
+    assert!(app.is_restoring(1));
+    assert_eq!((app.window_of(&own), app.window_of(&other)), (Some(2), Some(2)));
+    // Had it taken both, its own would still be the one it shows.
+    app.window_ready(2);
+    assert!(app.claim_waiting(1, &other) && app.claim_waiting(1, &own));
+    assert_eq!((app.window_of(&own), app.window_of(&other)), (Some(1), Some(1)));
+    assert_eq!(app.claim_placed(1).unwrap().project, own);
+    assert!(!app.claim_waiting(2, &own), "a window shows it");
+    assert_eq!(host.active_project().unwrap(), other);
 }
 /// A project that closed before the first window opened is not shown there.
 #[test]

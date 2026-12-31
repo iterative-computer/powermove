@@ -1107,9 +1107,13 @@ fn window_jumps_import_completion_keeps_the_key_windows_project() {
         "MCP doesn't close a project a window still shows"
     );
     assert_eq!(host.window_session(2), Some(beta));
-    // A closed window's project is no longer anyone's.
+    // A closed window's project is no longer anyone's; the one that waited
+    // there waits for another window, which is told.
     host.detach_window(1);
-    assert_eq!(host.session_of("gamma"), None);
+    assert_eq!(host.session_of("alpha"), None);
+    assert_eq!(host.current().unwrap().project, "gamma");
+    assert!(woke(&second) && !woke(&third));
+    assert_eq!(host.hand_over(2).unwrap().project, "gamma");
     // Two opens before a window catches up: both stay open and MCP means the
     // later one. The empty window shows the first and is told again, then
     // hands the second over to a window of its own.
