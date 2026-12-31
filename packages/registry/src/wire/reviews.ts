@@ -82,8 +82,8 @@ export const Review = z.object({
   id: Uuid, workspaceId: Uuid,
   /** The project's own id, as in its file. It says which links to show with a project and opens nothing. */
   documentId: z.string(),
-  /** The shared project it belongs to: everyone in that reads its notes. Null: only whoever made it does. Once they share the
-      project, their links to it go along. */
+  /** The shared project it belongs to: everyone in that reads its notes. Null: only whoever made it does. It goes
+      along when they share the project and say so (`Projects.Create`). */
   projectId: Uuid.nullable(),
   comp: z.string(), /** Who it is for, which only this side sees. */ client: z.string(), /** What the page calls the video. */ title: z.string(),
   state: ReviewState,

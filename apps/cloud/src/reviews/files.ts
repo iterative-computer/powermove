@@ -36,8 +36,8 @@ export async function endReviews(tx: Db, where: SQL): Promise<void> {
     looks into it, and goes in the scheduled run once that is lifted. */
 export const endReviewsOf = (tx: Db, userId: string, workspaceId?: string) => endReviews(tx, sql`r.project_id is null and r.suspended_at is null and r.by = ${userId} ${workspaceId ? sql`and r.workspace_id = ${workspaceId}::uuid` : sql``}`);
 
-/** The links someone made of a project before it was in the cloud go along with it: from then on everyone in it reads them, and
-    they no longer end with their maker's place. */
+/** The links someone made of a project before it was in the cloud go along with it, as they asked: from then on everyone in it
+    reads them, and they no longer end with their maker's place. */
 export async function shareReviews(tx: Db, userId: string, project: { id: string; workspaceId: string; documentId: string }): Promise<void> {
   const mine = sql`r.project_id is null and r.ended_at is null and r.by = ${userId} and r.workspace_id = ${project.workspaceId}::uuid and r.document_id = ${project.documentId}`;
   const went = rowsOf<{ id: string }>(await tx.execute(sql`update reviews r set project_id = ${project.id}::uuid where ${mine} returning r.id`)).map(({ id }) => id);
