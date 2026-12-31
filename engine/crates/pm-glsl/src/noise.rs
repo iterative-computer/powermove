@@ -20,8 +20,8 @@ use naga::{
 /// What a program does with such noise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Noise {
-    /// It decides a place a picture, or a table, is read at, or is smoothed
-    /// into shapes.
+    /// It decides a place a picture is read at, or is smoothed into clouds
+    /// that someone sees.
     pub bends: bool,
     /// It is in what the program draws, where someone sees it.
     pub draws: bool,
@@ -51,6 +51,8 @@ const FAINT: f32 = 1. / 32.;
 struct Value {
     /// How strong the noise in it is, about. 0: none.
     noise: f32,
+    /// How strong the clouds in it are: noise that was smoothed.
+    cloud: f32,
     /// It comes from a picture.
     read: bool,
     /// It is another one at every pixel.
@@ -69,6 +71,7 @@ impl Default for Value {
     fn default() -> Value {
         Value {
             noise: 0.,
+            cloud: 0.,
             read: false,
             varies: false,
             wave: 0.,
@@ -96,8 +99,10 @@ impl Value {
 
     /// The same value, but `why` decided that it is this one.
     fn because(self, why: Value) -> Value {
+        let why = why.loud();
         Value {
-            noise: self.noise.max(why.loud().noise),
+            noise: self.noise.max(why.noise),
+            cloud: self.cloud.max(why.cloud),
             read: self.read || why.read,
             varies: self.varies || why.varies,
             wave: self.wave.max(why.wave),
@@ -109,6 +114,7 @@ impl Value {
     fn and(self, other: Value) -> Value {
         Value {
             noise: self.noise.max(other.noise),
+            cloud: self.cloud.max(other.cloud),
             read: self.read || other.read,
             varies: self.varies || other.varies,
             wave: self.wave.max(other.wave),
@@ -132,9 +138,10 @@ impl Value {
             None if of.waves => f32::MAX,
             known => (of.wave * known.unwrap_or(factor.size)).min(f32::MAX),
         };
-        let noise = (self.noise * other.size).max(other.noise * self.size);
+        let strength = |a: f32, b: f32| (a * other.size).max(b * self.size).min(f32::MAX);
         Value {
-            noise: noise.min(f32::MAX),
+            noise: strength(self.noise, other.noise),
+            cloud: strength(self.cloud, other.cloud),
             wave: by(self, other).max(by(other, self)),
             known: self.known.zip(other.known).map(|(a, b)| a * b),
             size: (self.size * other.size).min(f32::MAX),
@@ -158,8 +165,10 @@ impl Value {
     /// Through something that makes much of a little: a threshold, a fraction.
     /// A dither moves a threshold by a hair, and stays one.
     fn loud(self) -> Value {
+        let loud = |strength: f32| if strength > FAINT { strength.max(1.) } else { strength };
         Value {
-            noise: if self.noise > FAINT { self.noise.max(1.) } else { self.noise },
+            noise: loud(self.noise),
+            cloud: loud(self.cloud),
             ..self
         }
     }
@@ -211,6 +220,7 @@ pub fn of(module: &Module) -> Noise {
         let arguments = vec![place; entry.function.arguments.len()];
         let (result, _) = walk.call(&entry.function, arguments, Memory::new());
         walk.found.draws |= result.noise > FAINT;
+        walk.found.bends |= result.cloud > FAINT;
     }
     walk.found
 }
@@ -515,9 +525,11 @@ impl<'m> Walk<'m> {
                         .and(rest[1].unwrap_or_default()),
                     MathFunction::Abs => first,
                     MathFunction::Mix => {
-                        let to = rest[0].unwrap_or_default();
-                        self.found.bends |= first.noise > FAINT && to.noise > FAINT;
-                        all
+                        let both = first.noise.min(rest[0].unwrap_or_default().noise);
+                        Value {
+                            cloud: if both > FAINT { all.cloud.max(both) } else { all.cloud },
+                            ..all
+                        }
                     }
                     MathFunction::Min
                     | MathFunction::Max

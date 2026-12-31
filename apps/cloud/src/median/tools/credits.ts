@@ -30,7 +30,7 @@ export function creditTools(data: Data, env: CloudflareBindings) {
             at: creditLedger.createdAt, model: creditLedger.model, kind: creditLedger.kind, cost: creditLedger.costNanoUsd, hold: creditLedger.holdNanoUsd, extra: creditLedger.extraNanoUsd,
             estimated: creditLedger.estimated, source: creditLedger.usageSource,
           }).from(creditLedger)
-            .where(and(eq(creditLedger.workspaceId, account.workspaceId), inArray(creditLedger.kind, ['spend', 'hold']), ne(creditLedger.pool, 'storage'), sql`${creditLedger.periodStart} = ${state.period.start}::timestamptz`))
+            .where(and(eq(creditLedger.workspaceId, account.workspaceId), inArray(creditLedger.kind, ['spend', 'hold', 'payback']), ne(creditLedger.pool, 'storage'), sql`${creditLedger.periodStart} = ${state.period.start}::timestamptz`))
             .orderBy(desc(creditLedger.createdAt)).limit(Math.min(20, Math.max(1, Math.round(recent ?? 10))));
           return {
             known: true,
@@ -43,6 +43,7 @@ export function creditTools(data: Data, env: CloudflareBindings) {
               at: row.at.toISOString(),
               model: row.model,
               running: row.kind === 'hold',
+              paidBack: row.kind === 'payback',
               credits: Math.round(((row.kind === 'hold' ? row.hold : row.cost) / unit) * 100) / 100,
               fromExtraUsage: Math.round((row.extra / unit) * 100) / 100,
               estimated: row.estimated || row.source === 'hold',

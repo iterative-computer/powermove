@@ -14,6 +14,7 @@ export const WorkspaceDto = z.object({
   /** The plan lets it invite members. */ takesMembers: z.boolean(),
   members: z.number().int(), createdAt: IsoDate, suspended: z.boolean(),
   /** Its projects take small proxies and leave the originals on people's drives. */ proxiesOnly: z.boolean(),
+  /** With `proxiesOnly`: its people may let originals go up for one render in Powermove Cloud, each time with a yes. */ cloudOriginals: z.boolean(),
   /** Deleted, and when its data goes. Only its owners still see it. */
   deletedAt: IsoDate.nullable(), goneAt: IsoDate.nullable(),
 });
@@ -34,8 +35,8 @@ export const Workspaces = {
       `extensions`: all that everyone in it reads the source of, in its Library or held in a project. */
   Get: { Req: Req(Id), Res: z.object({ workspace: WorkspaceDto, people: z.array(WorkspaceMember), invites: z.array(SentInvite), extensions: z.array(z.object({ id: ExtensionCloudId, extensionId: z.string() })) }) },
   /** PATCH /v2/workspaces/:workspaceId, owners. `proxiesOnly` is for what is pushed from now on: originals that are there
-      stay. */
-  Change: { Req: Req(Id, Empty, z.object({ name: Name.optional(), proxiesOnly: z.boolean().optional() }).refine((asked) => Object.values(asked).some((value) => value !== undefined))), Res: WorkspaceDto },
+      stay. `cloudOriginals`: turning it on needs `allow_cloud_originals`. */
+  Change: { Req: Req(Id, Empty, z.object({ name: Name.optional(), proxiesOnly: z.boolean().optional(), cloudOriginals: z.boolean().optional() }).refine((asked) => Object.values(asked).some((value) => value !== undefined))), Res: WorkspaceDto },
   /** DELETE /v2/workspaces/:workspaceId, owners: gone for everyone at once, restorable for 30 days. Its plan ends now. */
   Delete: { Req: Req(Id), Res: NoContent },
   /** POST /v2/workspaces/:workspaceId/restore, owners. */

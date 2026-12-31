@@ -75,11 +75,11 @@ export const guestsIn = async (db: Db, workspaceId: string) =>
 
 export type NoticeKind = 'guest_joined' | 'member_joined' | 'guest_left' | 'member_left' | 'removed_from_workspace' | 'removed_from_project' | 'role_changed'
   | 'project_deleted' | 'project_restored' | 'project_moved' | 'workspace_deleted' | 'workspace_restored' | 'owner_closed_account' | 'suspended' | 'unsuspended'
-  | 'guest_change_accepted' | 'extension_blocked' | 'render_asked' | 'render_accepted' | 'render_declined' | 'render_cancelled' | 'render_failed' | 'render_finished' | 'mac_asking' | 'mac_approved' | 'mac_recovering' | 'mac_removed' | 'signed_in' | 'footage_ending' | 'footage_removed' | 'footage_back' | 'project_finished';
+  | 'guest_change_accepted' | 'extension_blocked' | 'render_asked' | 'render_accepted' | 'render_declined' | 'render_cancelled' | 'render_failed' | 'render_finished' | 'mac_asking' | 'mac_approved' | 'mac_recovering' | 'mac_removed' | 'signed_in' | 'footage_ending' | 'footage_removed' | 'footage_back' | 'project_finished' | 'cloud_render_done' | 'cloud_render_failed';
 export type ActivityAction = 'workspace_created' | 'workspace_renamed' | 'workspace_deleted' | 'workspace_restored' | 'member_invited' | 'member_joined' | 'member_left'
   | 'member_removed' | 'role_changed' | 'invite_cancelled' | 'invite_declined' | 'project_created' | 'project_renamed' | 'project_deleted' | 'project_restored' | 'project_moved'
   | 'guest_invited' | 'guest_joined' | 'guest_left' | 'guest_removed' | 'guest_change_accepted' | 'guests_may_read'
-  | 'extension_blocked' | 'extension_unblocked' | 'extension_updated' | 'history_started_again' | 'branch_removed' | 'branch_restored' | 'media_removed' | 'media_restored' | 'footage_removed' | 'footage_back' | 'project_finished' | 'proxies_only' | 'originals_too' | 'render_asked' | 'render_finished' | 'suspended' | 'unsuspended';
+  | 'extension_blocked' | 'extension_unblocked' | 'extension_updated' | 'history_started_again' | 'branch_removed' | 'branch_restored' | 'media_removed' | 'media_restored' | 'footage_removed' | 'footage_back' | 'project_finished' | 'proxies_only' | 'originals_too' | 'cloud_originals' | 'no_cloud_originals' | 'render_asked' | 'render_finished' | 'suspended' | 'unsuspended';
 
 /** Leaves a notice for each of `people` but the one whose doing it was. What it says of a render takes the place of what
     they were told of it before: a new one, so that having read the last is not having read this. */

@@ -13,6 +13,10 @@ import { stagingRoutes } from '../src/routes/staging';
 import { seal } from '../src/sealed';
 import { letsIn } from '../src/staging';
 import type { Data } from '../src/db/client';
+import { studio as cloudStudio } from './cloud-fixture';
+import { film, machine } from './machines';
+import { bytesOf } from './sync-fixture';
+import { sha256Hex } from '@powermove/registry/git';
 import { withData } from './db';
 import { makeEnv } from './env';
 import { loopsOf, mailSettings } from './loops';
@@ -148,7 +152,8 @@ const OPEN = ['GET /health', 'GET /v1/version', 'GET /v1/updates/:file', 'POST /
   'POST /v1/auth/email/send', 'POST /v1/auth/email/verify', 'POST /v1/auth/sign-out', 'GET /v1/auth/oauth2/callback/google', 'GET /v1/auth/error',
   'GET /v1/store/*', 'GET /v1/store/browse', 'GET /v1/store/extensions', 'GET /v1/store/x/:handle/:slug', 'GET /v1/store/x/:handle/:slug/r/:version', 'GET /v1/store/x/:handle/:slug/r/:version/tree', 'GET /v1/store/x/:handle/:slug/r/:version/tar', 'GET /v1/store/x/:handle/:slug/r/:version/file/:path',
   'GET /v1/store/releases/:releaseId', 'GET /v1/store/releases/:releaseId/tree', 'GET /v1/store/releases/:releaseId/tar', 'GET /v1/store/releases/:releaseId/objects', 'GET /v1/store/compare', 'POST /v1/store/versions', 'GET /v1/store/icons/:key',
-  'POST /v2/stripe/webhook', 'GET /v2/billing/return', 'GET /v2/invites/open', 'GET /v2/media/:link'];
+  'POST /v2/stripe/webhook', 'GET /v2/billing/return', 'GET /v2/invites/open', 'GET /v2/media/:link',
+  'POST /v2/machine/exchange', 'GET /v2/machine/files', 'GET /v2/machine/files/:sha256', 'POST /v2/machine/alive', 'POST /v2/machine/uploads', 'PUT /v2/machine/uploads/:uploadId/parts/:part', 'POST /v2/machine/uploads/:uploadId/finish', 'POST /v2/machine/finish', 'POST /v2/machine/stop'];
 test('without a session everything is closed but this', () => withData(async (data) => {
   const env = await marked(data), app = createApp({ data: () => data });
   const routes = new Set(app.routes.filter(({ path }) => path !== '/*').flatMap(({ method, path }) => (method === 'ALL' ? ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] : [method]).map((one) => `${one} ${path.replace(/\{[^}]*\}/g, '')}`)));
@@ -210,4 +215,27 @@ test('staging sells every plan, and its pages lead to its own app', () => withDa
     expect((await s.request('/v2/billing/checkout', { json: { plan: 'aero' } })).status).toBe(200);
     expect(await (await s.app.request('/v2/invites/open', {}, s.env)).text()).toContain('powermove-staging://invites');
   } finally { await s.stop(); }
+}));
+
+test('a machine gets through a whole render on staging without a sign-in, and to nothing beside its own routes', () => withData(async (data) => {
+  const s = await cloudStudio(data), env = with_(stagingOf(data), { MEDIA: s.env.MEDIA, MACHINES: s.door, CLOUD_RENDER: s.env.CLOUD_RENDER }), app = createApp({ data: () => data });
+  await markDatabase(data); await markBuckets(env);
+  const send = (path: string, init: RequestInit = {}) => Promise.resolve(app.request(path, init, env, { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext));
+  const footage = bytesOf('footage'), id = await s.waiting(s.member, {}, [bytesOf('manifest'), footage]); await s.go();
+  const it = await machine(send, s.door.newest.order);
+  expect((await it.exchange()).status).toBe(200);
+  expect((await it.call('GET', '/files')).body.files).toHaveLength(2);
+  expect((await it.call('GET', `/files/${await sha256Hex(footage)}`)).bytes).toEqual(footage);
+  expect((await it.alive('checking', 1000)).status).toBe(204);
+  const video = await it.send(film());
+  expect([video.status, (await it.finish(video.id)).status, (await s.row(id)).state]).toEqual([200, 204, 'done']);
+  const next = await s.waiting(s.member); await s.go(); await s.go();
+  const other = await machine(send, s.door.newest.order); await other.exchange();
+  expect([(await other.call('POST', '/stop', { reason: 'memory' })).status, (await s.row(next)).state]).toEqual([204, 'failed']);
+  // Without a pass its own routes are shut, and anything that isn't one of them is, whatever it brings.
+  expect((await send('/v2/machine/files')).status).toBe(401);
+  for (const [method, path] of [
+    ['GET', '/v2/machine'], ['GET', '/v2/machine/exchange'], ['POST', '/v2/machine/files'], ['DELETE', '/v2/machine/files/x'], ['GET', '/v2/machine/files/x/y'], ['GET', '/v2/machine/uploads'], ['DELETE', '/v2/machine/uploads/x'], ['POST', '/v2/machine/uploads/x/parts/1'],
+    ['POST', '/v2/machine/other'], ['POST', '/v2/machine/finish/x'], ['POST', '/v2/machines/exchange'], ['GET', '/v2/cloud-renders'], ['POST', '/v2/cloud-renders/price'], ['GET', `/v2/cloud-renders/${id}/video`], ['GET', '/v2/live'],
+  ] as const) expect([method, path, (await send(path, { method, headers: { 'X-Powermove-Pass': it.pass, Authorization: `Bearer ${it.pass}` } })).status]).toEqual([method, path, 401]);
 }));

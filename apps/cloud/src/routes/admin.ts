@@ -7,6 +7,7 @@ import { admins, aeroBlocks, extensions, installs, moderationLog, projects, publ
 import { lockProject, lockWorkspace } from '../access';
 import type { Db } from '../db/client';
 import { ownersOf, record, tell } from '../people';
+import { decide, waitingForUs } from '../cloud/renders';
 import { aeroOverview } from '../billing/analytics';
 import { user, session, account as authAccount } from '../db/auth-schema';
 import { listing } from './repo-management';
@@ -256,6 +257,20 @@ export const adminRoutes = new Hono<Env>()
       await tx.update(projects).set({ suspendedAt: suspended ? new Date() : null }).where(eq(projects.id, projectId));
       await suspension(tx, s.userId, suspended, reason, { project: { id: row.id, name: row.name } }, row.workspaceId);
     });
+    return c.body(null, 204);
+  })
+  .get('/cloud-renders', async (c) => c.json(await waitingForUs(c.var.data, c.env)))
+  .post('/workspaces/:workspaceId/cloud-looked', async (c) => {
+    const s = requireSession(c), { workspaceId } = Admin.LookedAtCloud.Req.shape.params.parse(c.req.param());
+    const { reason } = Admin.LookedAtCloud.Req.shape.body.parse(await c.req.json().catch(() => null));
+    if (!await c.var.data.db.$count(workspaces, eq(workspaces.id, workspaceId))) throw new ApiError({ error: 'not_found' });
+    await c.var.data.db.insert(moderationLog).values({ workspaceId, action: 'cloud_looked', reason, actor: s.userId });
+    return c.body(null, 204);
+  })
+  .post('/cloud-renders/:renderId/claim', async (c) => {
+    const s = requireSession(c), { renderId } = Admin.DecideCloudClaim.Req.shape.params.parse(c.req.param());
+    const { pay, reason } = Admin.DecideCloudClaim.Req.shape.body.parse(await c.req.json().catch(() => null));
+    await decide(c.var.data, c.env, s.userId, renderId, pay, reason);
     return c.body(null, 204);
   })
   .get('/admins', async (c) => c.json({ items: await grantRows(c) }))
