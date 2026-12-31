@@ -59,7 +59,6 @@ mod data;
 pub mod delivery;
 pub mod figma;
 pub mod media_import;
-#[cfg(target_os = "macos")]
 pub mod svg_import;
 mod models;
 mod properties;
@@ -5152,7 +5151,17 @@ fn is_main_thread() -> bool {
     unsafe { pthread_main_np() == 1 }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn is_main_thread() -> bool {
+    unsafe extern "C" {
+        fn getpid() -> std::ffi::c_int;
+        fn gettid() -> std::ffi::c_int;
+    }
+    // SAFETY: libc queries with no arguments.
+    unsafe { getpid() == gettid() }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn is_main_thread() -> bool {
     false
 }
