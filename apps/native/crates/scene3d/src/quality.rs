@@ -1,4 +1,4 @@
-//! Studio 3D has one quality, and a fast one an export may ask for. A
+//! Studio 3D has one quality, and a higher one an export may ask for. A
 //! composition stores a policy only where someone set numbers of their own;
 //! exports can set theirs without writing it.
 //! The presets there used to be (Draft, Preview, Production, Final, Cinema)
@@ -6,25 +6,29 @@
 use crate::{Error, Result, fail};
 use serde_json::{Value, json};
 const RETIRED: [&str; 5] = ["draft", "preview", "production", "final", "cinema"];
-const FAST: &str = "fast";
+pub const HIGH: &str = "high";
 /// The quality everything 3D renders with.
 pub fn standard() -> Value {
     json!({"preset":"final","noiseThreshold":0.12,"minSamples":8,"maxSamples":128,"timeLimitSeconds":3.,
         "maxBounces":8,"caustics":true,"denoise":true,"motionBlurSamples":2,"perceptualNoise":true,
         "edgeSamplesMultiplier":2,"diffuseBounces":4,"glossyBounces":8,"transmissionBounces":8})
 }
-/// An export in a fraction of the time: few rays more than the first where a frame
-/// is noisy, none for fine texture, and those that keep outlines clean. Dim rooms
-/// come out blotchy, fine texture softer.
-pub fn fast() -> Value {
+/// An export that shows what its rays found rather than what the denoiser makes of
+/// few of them. A pixel gets between these many, by how noisy its surroundings are.
+pub fn high() -> Value {
     let mut out = standard();
-    out["preset"] = json!(FAST);
-    out["minSamples"] = json!(4);
-    out["maxSamples"] = json!(8);
+    out["preset"] = json!(HIGH);
+    out["minSamples"] = json!(32);
+    out["maxSamples"] = json!(4096);
+    out["diffuseBounces"] = json!(8);
+    // Every pass through glass counts as one here.
+    for key in ["maxBounces", "glossyBounces", "transmissionBounces"] {
+        out[key] = json!(16);
+    }
     out
 }
 fn named(name: &str) -> Result<Value> {
-    if name == FAST { Ok(fast()) } else if RETIRED.contains(&name) { Ok(standard()) } else { fail("Unknown Studio quality") }
+    if name == HIGH { Ok(high()) } else if RETIRED.contains(&name) { Ok(standard()) } else { fail("Unknown Studio quality") }
 }
 pub fn get(comp: &Value) -> Result<Value> {
     saved(comp.get("studioQuality"))
@@ -95,7 +99,7 @@ pub fn validate(v: Value) -> Result<Value> {
     )?;
     if !v["preset"]
         .as_str()
-        .is_some_and(|s| s == "custom" || s == FAST || RETIRED.contains(&s))
+        .is_some_and(|s| s == "custom" || s == HIGH || RETIRED.contains(&s))
     {
         return fail("Invalid Studio quality");
     }
@@ -150,13 +154,15 @@ mod tests {
         assert_eq!(resolve(&raw, &json!("look")).unwrap(), raw);
     }
     #[test]
-    fn fast_keeps_the_look_and_takes_fewer_samples() {
-        let fast = resolve(&standard(), &json!("fast")).unwrap();
-        assert_eq!(saved(Some(&fast)).unwrap(), fast);
-        assert!(fast["maxSamples"].as_u64() < Some(16));
+    fn high_keeps_the_look_and_takes_more_samples() {
+        let high = resolve(&standard(), &json!("high")).unwrap();
+        assert_eq!(saved(Some(&high)).unwrap(), high);
+        assert!(high["maxSamples"].as_u64() > standard()["maxSamples"].as_u64());
         for (key, value) in standard().as_object().unwrap() {
-            if !["preset", "minSamples", "maxSamples"].contains(&key.as_str()) {
-                assert_eq!(&fast[key], value, "{key}");
+            if key.ends_with("Bounces") {
+                assert!(high[key].as_u64() > value.as_u64(), "{key}");
+            } else if !["preset", "minSamples", "maxSamples"].contains(&key.as_str()) {
+                assert_eq!(&high[key], value, "{key}");
             }
         }
     }

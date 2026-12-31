@@ -19,6 +19,7 @@ import {
   profiles,
   dynamicRanges,
   qualities,
+  studioRenders,
   listedRate,
   rateOptions,
   rows,
@@ -203,6 +204,8 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
         value={
           key === "dynamicRange"
             ? (o[key] ?? "sdr")
+            : key === "studioRender"
+              ? (o[key] ?? "fast")
             : key === "colorTag" || key === "audioCoding"
               ? (o[key] ?? fieldDefaults[key])
               : key === "fps"
@@ -222,7 +225,6 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
       | "alpha"
       | "captionsBurn"
       | "useProxies"
-      | "studioFast"
       | "studioReducedSize"
       | "dolbyVision",
   ) => (
@@ -746,7 +748,9 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                     </text>
                   </FormRow>
                 ) : null}
-                {p.studio && o.format !== "json" ? toggle("studioFast") : null}
+                {p.studio && o.format !== "json"
+                  ? select("studioRender", studioRenders)
+                  : null}
                 {p.studio && o.format !== "json"
                   ? toggle("studioReducedSize")
                   : null}

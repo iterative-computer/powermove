@@ -362,7 +362,7 @@ mod tests {
                 caustics: true,
                 denoise: true,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             },
             samples: 32,
             flip: false,

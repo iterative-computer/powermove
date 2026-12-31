@@ -1411,6 +1411,7 @@ impl SceneSource for DocumentSource {
                 denoise: q["denoise"].as_bool().unwrap(),
                 half_resolution_guides: true,
                 custom,
+                high: q["preset"] == "high",
             }
             .validate()?,
         ))

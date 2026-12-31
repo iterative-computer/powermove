@@ -323,9 +323,9 @@ pub fn plan(
             return fail("Expected Studio quality patch");
         }
         if let Some(preset) = args.get("preset") {
-            // Kept in the project it would make every later export a rough one.
-            if preset == "fast" {
-                return fail("Fast is chosen for one export: studioFast in export_video");
+            // Kept in the project it would slow every later export.
+            if preset == "high" {
+                return fail("High is chosen for one export: studioRender in export_video");
             }
             update["preset"] = preset.clone();
         }

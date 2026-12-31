@@ -131,9 +131,13 @@ impl VideoOptions {
                     })
             })
             .transpose()?;
-        let fast = a["studioFast"].as_bool().unwrap_or(false);
-        if fast && a.get("studioQuality").is_some() {
-            return Err(Error::invalid("Choose studioFast or studioQuality, not both"));
+        let high = match a["studioRender"].as_str() {
+            None | Some("fast") => false,
+            Some("high") => true,
+            Some(_) => return Err(Error::invalid("studioRender is fast or high")),
+        };
+        if high && a.get("studioQuality").is_some() {
+            return Err(Error::invalid("Choose studioRender or studioQuality, not both"));
         }
         Ok(Self {
             name: a["name"].as_str().map(str::to_owned),
@@ -142,7 +146,7 @@ impl VideoOptions {
             audio: a["audio"].as_bool().unwrap_or(true),
             motion_blur: a["motionBlur"].as_bool().unwrap_or(true),
             alpha,
-            studio_quality: if fast { Some("fast".into()) } else { a.get("studioQuality").cloned() },
+            studio_quality: if high { Some("high".into()) } else { a.get("studioQuality").cloned() },
             studio_render_scale,
             sheet,
             replace: a["replace"].as_bool().unwrap_or(false),

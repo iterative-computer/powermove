@@ -2277,7 +2277,7 @@ impl Backend {
                 "depth",
                 "dynamicRange",
                 "useProxies",
-                "studioFast",
+                "studioRender",
                 "studioReducedSize",
                 "colorTag",
                 "timecode",
@@ -2443,8 +2443,8 @@ impl Backend {
             } else {
                 1.
             };
-            let fast = crate::delivery::fast(&options);
-            let key = format!("{w}x{h}x{frames}@{}:{render_scale}:{fast}", p.revision());
+            let high = crate::delivery::high(&options);
+            let key = format!("{w}x{h}x{frames}@{}:{render_scale}:{high}", p.revision());
             let status = self.native.facts["studioExportEstimate"]["status"]
                 .as_str()
                 .unwrap_or("idle")
@@ -2465,12 +2465,12 @@ impl Backend {
                 self.native.export_estimate_key = Some(key);
                 self.native.platform.push((
                     "export.estimate".into(),
-                    json!({"width":w,"height":h,"frames":frames,"renderScale":render_scale,"fast":fast}),
+                    json!({"width":w,"height":h,"frames":frames,"renderScale":render_scale,"high":high}),
                 ));
             }
-            // It measures the one quality and Fast; numbers a project set itself
+            // It measures the usual quality and High; numbers a project set itself
             // keep the static guess.
-            let state = if !fast && policy["preset"] == "custom" {
+            let state = if !high && policy["preset"] == "custom" {
                 Value::Null
             } else {
                 self.native.facts["studioExportEstimate"].clone()
@@ -2480,7 +2480,7 @@ impl Backend {
             let asked = ((changed || superseded) && !exporting && !state.is_null())
                 .then(|| format!("{}measuring…", crate::delivery::ESTIMATE));
             let note = asked.or_else(|| {
-                crate::delivery::measured_estimate_scaled(&state, w, h, frames, render_scale, fast)
+                crate::delivery::measured_estimate_scaled(&state, w, h, frames, render_scale, high)
             });
             let from_viewer = note.is_some();
             let intro = format!(" · {}", crate::delivery::ESTIMATE);

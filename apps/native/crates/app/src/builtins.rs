@@ -4769,7 +4769,7 @@ impl Controller {
                             pm_protocol::common::Size::new(n("width") as u32, n("height") as u32),
                             n("frames").max(1),
                             request.input["renderScale"].as_f64().unwrap_or(1.) as f32,
-                            request.input["fast"] == true,
+                            request.input["high"] == true,
                         ) {
                             eprintln!("Studio export estimate not started: {error}");
                         }

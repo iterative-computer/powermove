@@ -1098,6 +1098,41 @@ fn conservative_subsurface_walk_preserves_a_white_furnace() {
 }
 
 #[test]
+fn a_wax_ball_returns_what_its_colour_and_size_say() {
+    let mut scene = receiver();
+    scene.extra_lights.clear();
+    scene.objects[0].mesh = pm_studio::mesh::sphere(Vec3::ZERO, 1., 96, 192);
+    scene.camera = Camera::lens(v3(0., 0., 5.), Vec3::ZERO, 400., 0.);
+    scene.world.hdri = Some(pm_studio::environment::EnvironmentMap {
+        width: 8,
+        height: 4,
+        pixels: vec![Vec3::splat(1.); 32],
+        ..Default::default()
+    });
+    scene.materials[0] = Material {
+        subsurface: 6. / 34.,
+        specular: 0.,
+        ..Material::dielectric(v3(0.888, 0.694, 0.479), 0.)
+    };
+    let mut r = Renderer::new(24, 24).expect("GPU");
+    // What a walk through that much wax gives back, worked out apart from the
+    // shader. The larger the steps, the more of the light gets across at once.
+    for (size, expected) in [(0., [0.888, 0.694, 0.479]), (6. / 34., [0.975, 0.811, 0.533])] {
+        scene.materials[0].subsurface = size;
+        for rt in [false, true] {
+            r.hardware_rt = rt;
+            r.set_scene(&scene, &scene.prepare());
+            r.trace(2048, 8, true, 1000000);
+            let pixels = r.linear_beauty();
+            for c in 0..3 {
+                let mean = pixels.chunks_exact(4).map(|p| p[c]).sum::<f32>() / 576.;
+                assert!((mean - expected[c]).abs() < 0.004, "size {size}, rt {rt}, channel {c}: {mean}");
+            }
+        }
+    }
+}
+
+#[test]
 fn advanced_materials_agree_in_native_and_portable_traversal() {
     let scene = pm_studio::scene::preset("materials", "starlight", 0.).unwrap();
     let mut r = Renderer::new(64, 36).expect("GPU");
@@ -1652,18 +1687,19 @@ fn subsurface_absorption_uses_the_refracted_distance_through_a_slab() {
         pixels: vec![Vec3::splat(1.); 32],
         ..Default::default()
     });
-    // Red is purely absorbing. Only paths that cross the slab without
-    // a collision can contribute red in this white furnace. Green and
-    // blue scatter so the material still samples its subsurface lobe.
+    // Red mostly comes from paths that cross the thin slab without a collision,
+    // and their share follows the distance inside.
+    const THICK: f32 = 0.1;
+    const FREE_PATHS: f32 = 0.3;
     s.materials[0] = Material {
-        subsurface: 0.1,
+        subsurface: THICK / FREE_PATHS,
         specular: 0.,
         ior: 1.5,
-        ..Material::dielectric(v3(0., 0.25, 0.25), 0.)
+        ..Material::dielectric(v3(0.02, 0.25, 0.25), 0.)
     };
     let mut bottom = s.objects[0].clone();
     for p in &mut bottom.mesh.positions {
-        p.y = -0.1;
+        p.y = -THICK;
     }
     for t in &mut bottom.mesh.indices {
         t.swap(1, 2);
@@ -1671,17 +1707,17 @@ fn subsurface_absorption_uses_the_refracted_distance_through_a_slab() {
     bottom.mesh.normals.fill(-Vec3::Y);
     s.objects.push(bottom);
     let mut r = Renderer::new(24, 24).expect("GPU");
-    for theta in [0f32, std::f32::consts::FRAC_PI_3] {
+    let theta = std::f32::consts::FRAC_PI_3;
+    let [across, aslant] = [0., theta].map(|theta: f32| {
         s.camera = Camera::lens(v3(theta.sin(), theta.cos(), 0.), Vec3::ZERO, 400., 0.);
         r.set_scene(&s, &s.prepare());
-        r.trace(128, 4, true, 0);
-        let mean = r.linear_beauty().chunks_exact(4).map(|p| p[0]).sum::<f32>() / 576.;
-        // The slab is one mean free path thick along its normal.
-        let cos_inside = (1. - (theta.sin() / 1.5).powi(2)).sqrt();
-        let expected = (-1. / cos_inside).exp();
-        eprintln!("slab {theta} rad, red {mean}, expected {expected}");
-        assert!((mean - expected).abs() < 0.015);
-    }
+        r.trace(512, 4, true, 0);
+        r.linear_beauty().chunks_exact(4).map(|p| p[0]).sum::<f32>() / 576.
+    });
+    let cos_inside = (1. - (theta.sin() / 1.5).powi(2)).sqrt();
+    let expected = (FREE_PATHS * (1. - 1. / cos_inside)).exp();
+    eprintln!("slab red {across} across, {aslant} aslant, expected {expected} of it");
+    assert!((aslant / across - expected).abs() < 0.03);
 }
 
 #[test]

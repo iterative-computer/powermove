@@ -327,6 +327,7 @@ fn an_authored_sample_count_raises_video_sampling() {
             denoise: true,
             half_resolution_guides: true,
             custom,
+            high: false,
         }
     };
     let passes = |max_samples, custom| quality(max_samples, custom).video_passes();

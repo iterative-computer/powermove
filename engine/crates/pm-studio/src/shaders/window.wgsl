@@ -19,10 +19,11 @@ struct View {
 }
 struct Window {
   dims: vec4u,        // width, height, flags: rows run bottom up, there is a frame
-                      // before, and one after, orthographic
+                      // before, and one after, whole paths, orthographic
   k: vec4f,           // x: noise multiple kept, y: smallest band, z: how much
                       // stronger than chance the frames must agree on detail,
                       // w: what two frames are of all laid so far, these included
+  backdrop: vec4f,    // how bright a floor may show
   views: array<View, 3>, // this frame's, the one before, the one after
 }
 struct Move { x: vec4f, y: vec4f, z: vec4f }
@@ -76,8 +77,9 @@ fn row(y: i32) -> i32 { return select(y, i32(Q.dims.y) - 1 - y, (Q.dims.z & 1u) 
 
 fn shown(side: u32, p: vec2i) -> vec4f {
   let q = vec2i(p.x, row(p.y));
-  if (side == 1u) { return textureLoad(picture_before, q, 0); }
-  return textureLoad(picture_after, q, 0);
+  let i = u32(p.y) * Q.dims.x + u32(p.x);
+  if (side == 1u) { return textureLoad(picture_before, q, 0) + rest(before[i]); }
+  return textureLoad(picture_after, q, 0) + rest(after[i]);
 }
 
 fn depth(side: u32, p: vec2i) -> f32 {
@@ -97,7 +99,14 @@ fn catmull_rom(t: f32) -> vec4f {
   );
 }
 
+fn traced() -> bool { return (Q.dims.z & 8u) != 0u; }
+// What an 8-bit picture lost of a frame of whole paths. See keep_rest().
+fn rest(kept: Kept) -> vec4f {
+  if (!traced()) { return vec4f(0.0); }
+  return unpack4x8snorm(kept.detail) / 510.0;
+}
 fn taken(side: u32, p: vec2i) -> vec3f {
+  if (traced()) { return vec3f(0.0); }
   let i = u32(p.y) * Q.dims.x + u32(p.x);
   if (side == 1u) { return detail_of(before[i].detail); }
   return detail_of(after[i].detail);
@@ -140,7 +149,8 @@ fn look(side: u32, point: vec3f, object: u32) -> Found {
     if (k < 2) { slope.x = min(slope.x, step); } else { slope.y = min(slope.y, step); }
   }
   let within = 0.003 * expected + min(0.6 * (slope.x + slope.y), 0.05 * expected);
-  if (abs(there - expected) > within) { return none; }
+  // Where a soft outline lies, whole paths tell by their colour: see settles().
+  if (!traced() && abs(there - expected) > within) { return none; }
   let base = vec2i(floor(at));
   let f = at - vec2f(base);
   let wx = catmull_rom(f.x);
@@ -192,7 +202,7 @@ fn there_and_back(f: f32) -> array<f32, 7> {
   for (var k = 0; k < 16; k++) { w[k % 4 + k / 4] += there[k % 4] * back[k / 4]; }
   return w;
 }
-fn lost(at: vec2i, own: vec4f, part: vec2f) -> vec4f {
+fn lost(at: vec2i, part: vec2f) -> vec4f {
   let wx = there_and_back(part.x);
   // Rows of the picture may run bottom up. The weights are the same both ways.
   let wy = there_and_back(part.y);
@@ -201,20 +211,42 @@ fn lost(at: vec2i, own: vec4f, part: vec2f) -> vec4f {
   for (var k = 0; k < 49; k++) {
     sum += wx[k % 7] * wy[k / 7] * textureLoad(picture, clamp(at + vec2i(k % 7, k / 7) - 3, vec2i(0), last), 0);
   }
-  return 0.5 * (own - sum);
+  return 0.5 * (textureLoad(picture, at, 0) - sum);
 }
-// The mean of the frames on either side, as sharp as this one.
-fn both(at: vec2i, own: vec4f, a: Found, b: Found, lines: f32) -> vec4f {
+// The mean of the frames on either side, as sharp as this one, and how much of
+// that they did not have.
+struct Both { color: vec4f, sharpened: f32 }
+fn both(at: vec2i, a: Found, b: Found, lines: f32) -> Both {
   let mean = (a.color + b.color) * 0.5;
   let much = smoothstep(2.0, 6.0, lines * UNIT);
-  if (much <= 0.0) { return mean; }
-  return mean + much * 0.5 * (lost(at, own, a.part) + lost(at, own, b.part));
+  if (much <= 0.0) { return Both(mean, 0.0); }
+  let more = 0.5 * (lost(at, a.part) + lost(at, b.part));
+  return Both(mean + much * more, max(max(abs(more.x), abs(more.y)), max(abs(more.z), abs(more.w))));
+}
+
+// Whether a pixel is far from everything around it, and what the frames beside it
+// show here is not: a ray that got lucky, or never met what the others did.
+fn stray(at: vec2i, own: vec4f, there: vec4f, sigma: f32) -> bool {
+  let last = vec2i(Q.dims.xy) - 1;
+  var least = vec4f(1.0);
+  var most = vec4f(0.0);
+  for (var k = 0; k < 9; k++) {
+    if (k == 4) { continue; }
+    let c = textureLoad(picture, clamp(at + vec2i(k % 3, k / 3) - 1, vec2i(0), last), 0);
+    least = min(least, c);
+    most = max(most, c);
+  }
+  let out = max(least - own, own - most);
+  let there_out = max(least - there, there - most);
+  return max(max(out.x, out.y), max(out.z, out.w)) > 2.0 * sigma
+    && max(max(there_out.x, there_out.y), max(there_out.z, there_out.w)) <= sigma;
 }
 
 // Whether `change` from this frame's colour may be noise, from 0 to 1. A
 // picture on a screen or a clear reflection has none, and may change as it likes.
-fn settles(own: vec4f, change: vec4f, slide: vec4f, kept: Kept, lines: f32) -> f32 {
+fn settles(at: vec2i, own: vec4f, there: Both, slide: vec4f, kept: Kept, lines: f32) -> f32 {
   let noise = unpack2x16float(kept.object_noise).y;
+  let change = there.color - own;
   let band = Q.k.x * noise * dot(own.xyz, LUM) / 2.2 + Q.k.y;
   // Something seen through glass or in a mirror moves its own way. It
   // changes by more than the noise, and must leave no trace at all.
@@ -231,12 +263,13 @@ fn settles(own: vec4f, change: vec4f, slide: vec4f, kept: Kept, lines: f32) -> f
 fn lay(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= Q.dims.xy)) { return; }
   let at = vec2i(vec2u(g.x, u32(row(i32(g.y)))));
-  let own = textureLoad(picture, at, 0);
   let index = g.y * Q.dims.x + g.x;
   let kept = now[index];
+  let own = textureLoad(picture, at, 0) + rest(kept);
   var out = own;
   var spread = vec2f(0.0, 1.0);
   var detail = array<u32, 3>(kept.detail, HIDDEN, HIDDEN);
+  if (traced()) { detail = array<u32, 3>(0u, 0u, 0u); }
   if (kept.distance > 0.0) {
     let point = place(g.xy, kept.distance);
     let object = kept.object_noise & 0xffffu;
@@ -247,8 +280,12 @@ fn lay(@builtin(global_invocation_id) g: vec3u) {
     // One side alone would trail, or run ahead.
     if (a.ok && b.ok) {
       let lines = contrast(at);
-      let there = both(at, own, a, b, lines);
-      spread = add(&out, spread, there, settles(own, there - own, (a.color - b.color) * 0.5, kept, lines));
+      let there = both(at, a, b, lines);
+      if (traced()) {
+        detail = apart(there, own, lines);
+      } else {
+        spread = add(&out, spread, there.color, settles(at, own, there, (a.color - b.color) * 0.5, kept, lines));
+      }
     }
   }
   laid[index] = Laid(pack2x16float(out.xy), pack2x16float(out.zw), pack2x16float(spread), detail);
@@ -260,6 +297,7 @@ fn lay(@builtin(global_invocation_id) g: vec3u) {
 fn widen(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= Q.dims.xy)) { return; }
   let index = g.y * Q.dims.x + g.x;
+  if (traced()) { laid[index].detail = array<u32, 3>(0u, 0u, 0u); }
   let kept = now[index];
   if (kept.distance <= 0.0) { return; }
   let point = place(g.xy, kept.distance);
@@ -268,16 +306,83 @@ fn widen(@builtin(global_invocation_id) g: vec3u) {
   let b = look(2u, point, object);
   if (!a.ok || !b.ok) { return; }
   let at = vec2i(vec2u(g.x, u32(row(i32(g.y)))));
-  let own = textureLoad(picture, at, 0);
+  let own = textureLoad(picture, at, 0) + rest(kept);
   var out = vec4f(unpack2x16float(laid[index].rg), unpack2x16float(laid[index].ba));
   let lines = contrast(at);
-  let there = both(at, own, a, b, lines);
-  laid[index].spread = pack2x16float(add(&out, unpack2x16float(laid[index].spread), there, settles(own, there - own, (a.color - b.color) * 0.5, kept, lines)));
+  let there = both(at, a, b, lines);
+  if (traced()) {
+    laid[index].detail = apart(there, own, lines);
+    return;
+  }
+  laid[index].spread = pack2x16float(add(&out, unpack2x16float(laid[index].spread), there.color, settles(at, own, there, (a.color - b.color) * 0.5, kept, lines)));
   laid[index].rg = pack2x16float(out.xy);
   laid[index].ba = pack2x16float(out.zw);
   let share = 1.0 / max(1.0 / Q.k.w - 0.5, 1.0);
   laid[index].detail[1] = join(laid[index].detail[1], a.detail, share);
   laid[index].detail[2] = join(laid[index].detail[2], b.detail, share);
+}
+
+// Frames of whole paths tell their true noise, but not whether what differs beside
+// it is noise: a shadow that moves, or a line read between its pixels. One pixel
+// cannot say. So write down how far the pair is from this frame, and how much of
+// that reading may be, and judge by what is around: noise cancels there.
+fn apart(there: Both, own: vec4f, lines: f32) -> array<u32, 3> {
+  let change = there.color - own;
+  let soft = Q.k.x * lines + 2.0 * there.sharpened;
+  return array<u32, 3>(pack2x16float(change.xy * UNIT), pack2x16float(change.zw * UNIT), pack2x16float(vec2f(1.0, soft * UNIT)));
+}
+const JUDGED = 2;
+@compute @workgroup_size(8, 8)
+fn judge(@builtin(global_invocation_id) g: vec3u) {
+  if (any(g.xy >= Q.dims.xy)) { return; }
+  let index = g.y * Q.dims.x + g.x;
+  let found = unpack2x16float(laid[index].detail[2]);
+  if (found.x <= 0.0) { return; }
+  var close = vec4f(0.0);
+  var wide = vec4f(0.0);
+  var squares = 0.0;
+  var chances = vec2f(0.0);
+  var count = vec2f(0.0);
+  var sigma = 0.0;
+  var change = vec4f(0.0);
+  for (var y = -JUDGED; y <= JUDGED; y++) {
+    for (var x = -JUDGED; x <= JUDGED; x++) {
+      let q = vec2i(g.xy) + vec2i(x, y);
+      if (any(q < vec2i(0)) || any(q >= vec2i(Q.dims.xy))) { continue; }
+      let i = u32(q.y) * Q.dims.x + u32(q.x);
+      let there = laid[i].detail;
+      if (unpack2x16float(there[2]).x <= 0.0) { continue; }
+      let d = vec4f(unpack2x16float(there[0]), unpack2x16float(there[1]));
+      let s = unpack2x16float(now[i].object_noise).y + 0.3;
+      // Of this frame, and of the mean of two.
+      let v = 1.5 * s * s;
+      wide += d;
+      chances.y += v;
+      count.y += 1.0;
+      if (max(abs(x), abs(y)) < 2) {
+        close += d;
+        squares += dot(d.xyz, d.xyz) / 3.0 + d.w * d.w;
+        chances.x += v;
+        count.x += 1.0;
+      }
+      if (x == 0 && y == 0) { sigma = s; change = d; }
+    }
+  }
+  let at = vec2i(vec2u(g.x, u32(row(i32(g.y)))));
+  let own = textureLoad(picture, at, 0) + rest(now[index]);
+  let noise = sigma * sigma;
+  let all = vec3f(1.0 / 3.0);
+  var bias = max(dot(close.xyz * close.xyz, all) + close.w * close.w - chances.x, 0.0) / (count.x * count.x);
+  bias = max(bias, max(dot(wide.xyz * wide.xyz, all) + wide.w * wide.w - chances.y, 0.0) / (count.y * count.y));
+  bias = max(bias, max(squares - Q.k.y * chances.x, 0.0) / count.x);
+  bias = max(bias, 0.5 * found.y * found.y);
+  let far = max(max(abs(change.x), abs(change.y)), max(abs(change.z), abs(change.w)));
+  var counts = (1.0 - smoothstep(3.0, 6.0, far / sigma)) * noise / (noise + 2.0 * bias);
+  if (stray(at, own, own + change / UNIT, sigma / UNIT)) { counts = 1.0; }
+  var out = vec4f(unpack2x16float(laid[index].rg), unpack2x16float(laid[index].ba));
+  laid[index].spread = pack2x16float(add(&out, unpack2x16float(laid[index].spread), own + change / UNIT, counts));
+  laid[index].rg = pack2x16float(out.xy);
+  laid[index].ba = pack2x16float(out.zw);
 }
 
 // Lay the mean of two more frames over what there is, for as much as they count.
@@ -513,5 +618,7 @@ fn calm(@builtin(global_invocation_id) g: vec3u) {
     }
     out = sum / total;
   }
+  // No frame of whole paths does this by itself: see finish_floor().
+  if (traced() && (now[i].object_noise & 0xffffu) == FLOOR) { out = min(out, Q.backdrop * UNIT); }
   textureStore(result, vec2u(g.x, u32(row(i32(g.y)))), clamp(out / UNIT, vec4f(0.0), vec4f(1.0)));
 }

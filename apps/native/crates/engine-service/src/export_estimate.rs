@@ -75,7 +75,7 @@ pub struct ExportEstimate {
     pub width: u32,
     pub height: u32,
     pub render_scale: f32,
-    pub fast: bool,
+    pub high: bool,
     pub render_width: u32,
     pub render_height: u32,
     pub frames: u64,
@@ -93,7 +93,7 @@ pub(crate) struct Pending {
     size: Size,
     frames: u64,
     render_scale: f32,
-    fast: bool,
+    high: bool,
     cancel: Arc<AtomicU64>,
     epoch: u64,
     reply: async_channel::Sender<Result<ExportEstimate, String>>,
@@ -133,7 +133,7 @@ impl Viewer {
         size: Size,
         frames: u64,
         render_scale: f32,
-        fast: bool,
+        high: bool,
     ) -> anyhow::Result<async_channel::Receiver<Result<ExportEstimate, String>>> {
         validate(size, frames).map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
@@ -159,7 +159,7 @@ impl Viewer {
                 && estimate.height == size.height
                 && estimate.frames == frames
                 && estimate.render_scale == render_scale
-                && estimate.fast == fast
+                && estimate.high == high
             {
                 let cached = estimate.clone();
                 cancel(v, "export estimate superseded by cached result");
@@ -183,7 +183,7 @@ impl Viewer {
             size,
             frames,
             render_scale,
-            fast,
+            high,
             reply,
             #[cfg(feature = "kernel")]
             calibration: None,
@@ -418,7 +418,7 @@ pub(crate) struct Calibration {
     target: Size,
     render_target: Size,
     render_scale: f32,
-    fast: bool,
+    high: bool,
     frames: u64,
     stage: usize,
     pair: Vec<Measurement>,
@@ -446,7 +446,7 @@ impl Calibration {
         size: Size,
         frames: u64,
         render_scale: f32,
-        fast: bool,
+        high: bool,
         definitions: pm_protocol::definitions::DefinitionSetSnapshot,
         fonts: Option<&pm_render::text::host::RenderFonts>,
         wake: std::sync::mpsc::SyncSender<()>,
@@ -508,7 +508,7 @@ impl Calibration {
             target: size,
             render_target,
             render_scale,
-            fast,
+            high,
             frames,
             stage: 0,
             pair: Vec::new(),probe:None,denoise_probe:None,denoise_model:None,timed:Some(vec![]),sample_times,
@@ -597,7 +597,7 @@ impl Calibration {
                 Ok(Some(self.1))
             }
         }
-        let q = if self.fast { pm_scene3d::quality::fast() } else { pm_scene3d::quality::standard() };
+        let q = if self.high { pm_scene3d::quality::high() } else { pm_scene3d::quality::standard() };
         if self.timed.is_none() && self.denoise_model.is_none() {
             let probe = self
                 .denoise_probe
@@ -632,6 +632,7 @@ impl Calibration {
                 denoise: true,
                 half_resolution_guides: true,
                 custom: false,
+                high: self.high,
             },
             self.frames > 1,
         );
@@ -732,7 +733,7 @@ impl Calibration {
             width: self.target.width,
             height: self.target.height,
             render_scale: self.render_scale,
-            fast: self.fast,
+            high: self.high,
             render_width: self.render_target.width,
             render_height: self.render_target.height,
             frames: self.frames,
@@ -825,7 +826,7 @@ pub(crate) fn run_one(engine: &mut render::Engine, shared: &Arc<Shared>) {
                         p.size,
                         p.frames,
                         p.render_scale,
-                        p.fast,
+                        p.high,
                         shared.wake.clone(),
                     )
                     .map_err(|e| e.to_string())?,
@@ -1035,7 +1036,7 @@ mod tests {
             width: 64,
             height: 64,
             render_scale: 1.,
-            fast: false,
+            high: false,
             render_width: 64,
             render_height: 64,
             frames: 1,

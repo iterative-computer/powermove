@@ -1176,8 +1176,8 @@ async fn execute_inner(
         .and_then(serde_json::Value::as_bool)
         .filter(|v| *v)
         .map(|_| 0.75);
-    let fast = frozen.options.opaque.get("studioFast").and_then(serde_json::Value::as_bool) == Some(true);
-    request.studio_quality = fast.then(|| "fast".into());
+    let high = frozen.options.opaque.get("studioRender").and_then(serde_json::Value::as_str) == Some("high");
+    request.studio_quality = high.then(|| "high".into());
     let mut session = pm_engine_service::jobs::JobSession::new(request);
     // Its raster overrides answer from this publication, whatever is edited
     // meanwhile; while their extensions are slow, the sheet says what for.

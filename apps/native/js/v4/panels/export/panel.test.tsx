@@ -747,7 +747,7 @@ test("offline refusal offers Export Without Them; only the person's click sends 
   ).toBe(false);
   await g.root.dispose();
 });
-test("a 3D export states its render time and offers a fast render and 75% size, with no list of qualities", async () => {
+test("a 3D export states its render time and offers High 3D quality and 75% size, with no old list of qualities", async () => {
   const s = initial();
   const project = s.project!;
   project.studio = {
@@ -755,7 +755,7 @@ test("a 3D export states its render time and offers a fast render and 75% size, 
     state: "measured",
   };
   project.summary = "300 frames · 10 s · 1920×1080 · 3D render: 12–60 min";
-  s.bindings.studioFast = "fixture:export:studioFast";
+  s.bindings.studioRender = "fixture:export:studioRender";
   s.bindings.studioReducedSize = "fixture:export:studioReducedSize";
   // Saved while there were presets: the settings still open.
   Object.assign(s.options, { studioQuality: "production" });
@@ -774,8 +774,14 @@ test("a 3D export states its render time and offers a fast render and 75% size, 
     (named(f.root, "export.studioTime").props.style as { fontWeight: unknown })
       .fontWeight,
   ).toEqual({ token: "typography.display_weight" });
-  // Fast 3D Render and Render at 75% Size are offered, and off unless chosen.
-  expect(named(f.root, "export.studioFast").props.value).toBe(false);
+  // High and Render at 75% Size are offered, and off unless chosen.
+  const quality = named(f.root, "export.studioRender").props;
+  expect(quality.label).toBe("3D Quality");
+  expect(quality.value).toBe("fast");
+  expect(quality.options).toEqual([
+    { v: "fast", label: "Fast" },
+    { v: "high", label: "High" },
+  ]);
   expect(named(f.root, "export.studioReducedSize").props.value).toBe(false);
   await f.root.dispose();
 });

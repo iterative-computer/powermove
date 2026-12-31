@@ -304,7 +304,7 @@ fn preview_reports_scaler_resets_during_continuous_camera_motion() {
                 caustics: false,
                 denoise: true,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
 
@@ -995,7 +995,7 @@ fn instant_metalfx_export_is_deterministic_and_fast_across_animated_1080p_frames
                 caustics: true,
                 denoise: true,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1134,7 +1134,7 @@ fn production_transitions_and_same_revision_edits_reset_motion() {
                 caustics: false,
                 denoise: true,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1286,7 +1286,7 @@ fn quality_playback_restarts_after_camera_cuts_and_lens_jumps() {
                 caustics: true,
                 denoise: true,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
 
@@ -1357,7 +1357,7 @@ fn quality_playback_reuses_static_intervals_and_invalidates_on_motion_or_edits()
                 caustics: false,
                 denoise: true,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
 
@@ -1452,7 +1452,7 @@ fn playback_holds_a_finished_still_of_a_glass_scene() {
                 caustics: false,
                 denoise: true,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1515,7 +1515,7 @@ fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() 
                 caustics: false,
                 denoise: true,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, _: &SceneRequest) -> Result<SceneInput, String> {
@@ -1672,7 +1672,7 @@ fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() 
                 caustics: false,
                 denoise: true,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1823,7 +1823,7 @@ fn interactive_focus_cuts_reset_history_but_smooth_pulls_keep_it() {
                 caustics: false,
                 denoise: true,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1891,7 +1891,7 @@ fn quality_live_keeps_history_across_camera_revisions_and_resets_on_edits() {
                 caustics: false,
                 denoise: true,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -2016,7 +2016,7 @@ fn export_reprojects_smooth_softbox_motion_but_relights_every_frame() {
                 caustics: false,
                 denoise: true,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
 
@@ -2073,7 +2073,7 @@ fn rotating_environment_reuses_only_unchanged_analytic_caustics() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 4, noise_threshold: 0.01, max_bounces: 6,
                 caustics: true, denoise: true, half_resolution_guides: false,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
@@ -2238,7 +2238,7 @@ fn preview_discards_stale_illumination_on_color_and_position_cuts() {
                 caustics: false,
                 denoise: true,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -2327,7 +2327,7 @@ fn preview_forgets_shadows_when_visibility_changes_on_the_timeline() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
                 caustics: false, denoise: true, half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -2427,7 +2427,7 @@ fn grouped_models_preserve_separate_world_and_individual_mask_requests() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
                 caustics: false, denoise: true, half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
     }
@@ -2491,7 +2491,7 @@ fn native_video_hands_over_its_background_without_changing_the_frame() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: if self.strict { 0. } else { 0.1 }, max_bounces: 4,
                 caustics: false, denoise: true, half_resolution_guides: true,
-                custom: self.strict,
+                custom: self.strict, high: false,
             }))
         }
     }
@@ -2580,7 +2580,7 @@ fn a_still_is_as_steady_as_a_video_frame() {
                 sampling: Default::default(),
                 min_samples: 8, max_samples: 128, noise_threshold: 0.12, max_bounces: 8,
                 caustics: true, denoise: true, half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
     }
@@ -2617,7 +2617,7 @@ fn long_playback_gives_back_the_paused_pictures_scaler() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
                 caustics: false, denoise: true, half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
     }
@@ -2670,7 +2670,7 @@ fn live_orbit_never_cancels_even_when_preview_cancelled_is_true() {
                 caustics: false,
                 denoise: true,
                 half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
     }
@@ -2724,7 +2724,7 @@ fn a_viewer_at_rest_in_auto_gets_the_picture_of_full_within_a_time_limit() {
         caustics: false,
         denoise: true,
         half_resolution_guides: true,
-        custom: false,
+        custom: false, high: false,
     };
     let mut service = StudioService::for_image_comparison();
     let mut revision = 0;
@@ -2794,7 +2794,7 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             caustics: false,
             denoise: true,
             half_resolution_guides: true,
-            custom: true,
+            custom: true, high: false,
         },
     };
     let low = service
@@ -2826,7 +2826,7 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             caustics: false,
             denoise: true,
             half_resolution_guides: true,
-            custom: true,
+            custom: true, high: false,
         },
     };
     let exact = service
@@ -2886,7 +2886,7 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             caustics: false,
             denoise: true,
             half_resolution_guides: true,
-            custom: true,
+            custom: true, high: false,
         },
     };
     let multi = service
@@ -2920,7 +2920,7 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             caustics: false,
             denoise: true,
             half_resolution_guides: true,
-            custom: true,
+            custom: true, high: false,
         },
     };
     let floor = service
@@ -2958,7 +2958,7 @@ fn deferred_shutter_samples_keep_their_own_pixels() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
                 caustics: false, denoise: true, half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
     }
@@ -3007,7 +3007,7 @@ fn a_stop_within_the_shutter_does_not_hold_its_blur() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
                 caustics: false, denoise: true, half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
     }
@@ -3064,7 +3064,7 @@ fn an_export_carries_nothing_across_a_cut() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
                 caustics: false, denoise: true, half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
     }
@@ -3114,7 +3114,7 @@ fn a_scaler_made_ahead_draws_the_same_frames() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
                 caustics: false, denoise: true, half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
     }
@@ -3162,7 +3162,7 @@ fn a_scene_released_at_rest_draws_the_same_frames() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
                 caustics: false, denoise: true, half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
     }
@@ -3219,7 +3219,7 @@ fn a_view_switched_in_play_shows_no_grain() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
                 caustics: false, denoise: true, half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
     }
@@ -3270,7 +3270,7 @@ fn a_new_size_in_play_shows_no_grain() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
                 caustics: false, denoise: true, half_resolution_guides: true,
-                custom: false,
+                custom: false, high: false,
             }))
         }
     }

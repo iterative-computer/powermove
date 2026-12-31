@@ -327,7 +327,7 @@ impl Renderer {
     pub(super) fn plan_floor_light(&mut self) {
         self.floor_light.plan = None;
         let suits = self.store_floor_light
-            && self.instant_cycles && !self.live && !self.instant_neural
+            && self.instant_cycles && !self.whole_paths && !self.live && !self.instant_neural
             && self.uses_hardware_rt()
             && self.oidn_zc.is_some()
             && !self.floor_light.failed

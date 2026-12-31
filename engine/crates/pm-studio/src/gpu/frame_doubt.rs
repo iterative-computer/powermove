@@ -37,11 +37,6 @@ const MOST_GLASS: u32 = 4;
 /// in every one: four times as many rays come out no closer to a slow render.
 const MOST_VIDEO: u32 = 2;
 
-/// A quick render lets the denoiser smooth what is left, but for a frame noisy
-/// nearly everywhere. A dim room without these comes out blotchy.
-const SOME_QUICK: f32 = 0.8;
-const MOST_QUICK: u32 = 3;
-
 pub(super) struct Pass {
     pipeline: wgpu::ComputePipeline,
     dims: wgpu::Buffer,
@@ -98,15 +93,11 @@ impl Renderer {
         let limit = if self.scene_caps & super::SPEC_TRANSMISSION != 0 { MOST_GLASS } else { most };
         let limit = match self.takes {
             // A large one has fewer beside it.
-            0 | 1 if self.centred && !self.quick && self.width * self.height <= LARGE => limit.min(MOST_VIDEO),
+            0 | 1 if self.centred && self.width * self.height <= LARGE => limit.min(MOST_VIDEO),
             // Pictures averaged later share the rays of one.
             takes => limit.div_ceil(takes.max(1)),
         };
-        let noisy = noisy / blocks.max(1.);
-        if self.quick {
-            return missing(first, noisy, SOME_QUICK, ALL, MOST_QUICK, limit);
-        }
-        missing(first, noisy, SOME, all, most, limit)
+        missing(first, noisy / blocks.max(1.), SOME, all, most, limit)
     }
 }
 
@@ -152,9 +143,5 @@ mod tests {
         assert_eq!(missing(4, 0.39, SOME, ALL, MOST, MOST_GLASS), 4);
         assert_eq!(missing(4, 1., SOME, ALL, MOST, MOST_GLASS), 12);
         assert_eq!(missing(4, 0.76, SOME, ALL_HAIR, MOST_HAIR, MOST_HAIR), 44);
-        // A quick render helps out rooms alone.
-        for (noisy, want) in [(0.11, 0), (0.76, 0), (0.92, 8), (1., 8)] {
-            assert_eq!(missing(4, noisy, SOME_QUICK, ALL, MOST_QUICK, MOST), want, "{noisy}");
-        }
     }
 }

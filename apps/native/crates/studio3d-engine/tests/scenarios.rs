@@ -752,21 +752,27 @@ impl SceneSource for Source {
                 caustics: true,
                 denoise: true,
                 half_resolution_guides: false,
-                custom: true,
+                custom: true, high: false,
             }));
         }
-        // PM_SCENARIO_FAST=1 renders as the Fast export does.
-        let fast = var("PM_SCENARIO_FAST").is_some();
+        // PM_SCENARIO_HIGH=1 renders as the High export does.
+        let high = var("PM_SCENARIO_HIGH").is_some();
+        let cap = var("PM_SCENARIO_HIGH").and_then(|v| v.parse().ok()).filter(|n| *n > 1).unwrap_or(4096);
         Ok(Some(FinalQuality {
-            sampling: pm_studio::sampling::SamplingPolicy::PRODUCTION,
-            min_samples: if fast { 4 } else { 12 },
-            max_samples: if fast { 8 } else { 128 },
+            sampling: if high {
+                pm_studio::sampling::SamplingPolicy { diffuse_bounces: 8, glossy_bounces: 16, transmission_bounces: 16, ..pm_studio::sampling::SamplingPolicy::PRODUCTION }
+            } else {
+                pm_studio::sampling::SamplingPolicy::PRODUCTION
+            },
+            min_samples: if high { 32 } else { 12 },
+            max_samples: if high { cap } else { 128 },
             noise_threshold: 0.12,
-            max_bounces: 8,
+            max_bounces: if high { 16 } else { 8 },
             caustics: true,
             denoise: true,
             half_resolution_guides: true,
             custom: false,
+            high,
         }))
     }
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {

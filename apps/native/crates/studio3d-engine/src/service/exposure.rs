@@ -82,8 +82,15 @@ impl StudioService {
         let salt = frame_salt(salt.wrapping_add(salt_offset()), last.ticks);
         let frames_worth = self.frames_worth();
         let mut scene = None;
-        for second in [false, true] {
-            if second && !self.renderer.as_ref().unwrap().wants_second_look() {
+        // Fast looks twice at most. High goes on until every pixel has the rays
+        // it needs, or `high` says that was all.
+        let mut high: Option<(pm_studio::gpu::AdaptiveConfig, bool)> = None;
+        for round in 0.. {
+            let second = round > 0;
+            if match high {
+                Some((sampling, wanted)) => second && (!wanted || round >= Renderer::exposure_rounds(moments, sampling)),
+                None => round > 1 || second && !self.renderer.as_ref().unwrap().wants_second_look(),
+            } {
                 break;
             }
             for (moment, request) in requests.iter().enumerate() {
@@ -106,19 +113,28 @@ impl StudioService {
                 configure_native(r, &q, q.caustics, true, salt);
                 r.set_output_all_objects(posed.outputs.iter().any(|(_, _, void)| *void));
                 let moment = moment as u32;
-                if second {
-                    r.refine_exposure(moment, moments);
-                } else {
-                    if moment == 0 {
-                        r.export_temporal = std::env::var_os("STUDIO_NO_EXPORT_TEMPORAL").is_none();
-                        let follows = before.as_ref()
-                            .is_some_and(|(prev, _)| next_video_frame(prev, last) && source.same_shot(prev, last));
-                        r.centred = self.centred && r.export_temporal;
-                        if !(r.export_temporal && follows) {
-                            r.reset_export_temporal();
+                if moment == 0 && !second {
+                    r.export_temporal = std::env::var_os("STUDIO_NO_EXPORT_TEMPORAL").is_none();
+                    let follows = before.as_ref()
+                        .is_some_and(|(prev, _)| next_video_frame(prev, last) && source.same_shot(prev, last));
+                    r.centred = self.centred && r.export_temporal;
+                    if !(r.export_temporal && follows) {
+                        r.reset_export_temporal();
+                    }
+                }
+                let bounces = native_bounces(q, false, posed.heavy, false);
+                if q.high {
+                    let sampling = high_sampling(&q);
+                    match r.trace_whole_exposure(round, moment, moments, bounces, sampling) {
+                        Ok(wanted) => high = Some((sampling, wanted)),
+                        Err(error) => {
+                            eprintln!("Studio exposure failed; rendering its moments apart: {error}");
+                            return Ok(None);
                         }
                     }
-                    let bounces = native_bounces(q, false, posed.heavy, false);
+                } else if second {
+                    r.refine_exposure(moment, moments);
+                } else {
                     let scale = if posed.heavy { 1 } else { posed.features.native_scale(q.max_samples) };
                     if let Err(error) = r.trace_exposure(moment, moments, q.video_scale(scale) * frames_worth, bounces) {
                         eprintln!("Studio exposure failed; rendering its moments apart: {error}");
@@ -130,7 +146,11 @@ impl StudioService {
         }
         let scene = scene.expect("an exposure has moments");
         let r = self.renderer.as_mut().unwrap();
-        let texture = match r.finish_exposure(pm_studio::oidn::Quality::Balanced, true) {
+        let picture = match high {
+            Some((sampling, _)) => r.finish_whole_exposure(true, sampling),
+            None => r.finish_exposure(pm_studio::oidn::Quality::Balanced, true),
+        };
+        let texture = match picture {
             Ok(texture) => texture,
             Err(error) => {
                 eprintln!("Studio exposure failed; rendering its moments apart: {error}");

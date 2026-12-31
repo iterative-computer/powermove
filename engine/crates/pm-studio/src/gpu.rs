@@ -623,6 +623,8 @@ pub(super) const FAST_ADAPTIVE: u32 = 1 << 17;
 const OWN_PLACES: u32 = 1 << 18;
 /// A finished still: light goes as deep into glass as in a video's frames.
 const DEEP_GLASS: u32 = 1 << 19;
+/// See has_its_share() in compact.wgsl.
+const WHOLE_PATHS: u32 = 1 << 21;
 const GUIDE_GRID_BYTES: u64 = 16384 * 16 * 4;
 /// The largest rig trace.wgsl weighs in full at a visible surface.
 const RIG_LIGHTS: u32 = 32;
@@ -2596,14 +2598,18 @@ pub struct Renderer {
     pub refine: bool,
     /// Total sample budget for fine detail, including the first pass.
     pub detail_samples: u32,
-    /// Give a noisy frame only a few more rays, and fine detail none. Outlines
-    /// still get theirs. Several times faster, and leaves the denoiser more to do.
-    pub quick: bool,
     /// The next native trace leaves each pixel's uncertainty in the film.
     note_doubt: bool,
     /// The moment being traced and how many the frame's exposure has. See
     /// `exposure()` in trace.wgsl.
     moment: Option<(u32, u32)>,
+    /// [`Self::split_background`] is to follow an adaptive frame.
+    pub keep_first_hits: bool,
+    first_hits: Option<wgpu::Buffer>,
+    /// How many times High has gone through the moments of this frame's exposure,
+    /// and the pixels that still want rays.
+    whole_round: u32,
+    whole_active: u32,
     /// Photons in the map its last traced moment left.
     #[cfg(all(feature="oidn",target_os="macos"))]
     exposure_photons: f32,
@@ -2629,7 +2635,7 @@ pub struct Renderer {
     focus: focus::Focus,
     #[cfg(all(feature="oidn",target_os="macos"))]
     floor_light: floor_light::FloorLight,
-    /// Let quick exports solve the studio floor's light once per frame. See
+    /// Let exports solve the studio floor's light once per frame. See
     /// floor_light.rs. Off, every ray works it out by itself.
     pub store_floor_light: bool,
     total_tris: usize,
@@ -2682,6 +2688,12 @@ pub struct Renderer {
     /// This video frame is averaged with the ones on either side of it later,
     /// so it keeps a [`FilmGuide`] and takes nothing from those before it.
     pub centred: bool,
+    /// Show what a frame's rays found, and of the denoised picture only that it
+    /// has no grain. For High, whose rays are many. See traced.wgsl.
+    pub whole_paths: bool,
+    /// Then a pixel gets as many rays as one of them moves it, in levels of the
+    /// finished picture, times this.
+    pub rays_per_level: f32,
     /// How many pictures of this same instant are averaged. They share the extra
     /// rays that one would get by itself.
     pub takes: u32,
@@ -3037,9 +3049,12 @@ impl Renderer {
             instant_cycles: false,
             refine: std::env::var_os("STUDIO_NO_REFINE").is_none(),
             detail_samples: 128,
-            quick: false,
             note_doubt: false,
             moment: None,
+            keep_first_hits: false,
+            first_hits: None,
+            whole_round: 0,
+            whole_active: 0,
             #[cfg(all(feature="oidn",target_os="macos"))]
             exposure_photons: 0.,
             refine_noted: None,
@@ -3101,6 +3116,8 @@ impl Renderer {
             quality_temporal: false,
             export_temporal: false,
             centred: false,
+            whole_paths: false,
+            rays_per_level: 25.,
             takes: 1,
             #[cfg(all(feature = "oidn", target_os = "macos"))]
             film_guide: None,
@@ -5224,6 +5241,10 @@ impl Renderer {
     }
 
     fn uses_photons(&self, live: bool) -> bool {
+        self.has_caustics(live) && !self.whole_paths
+    }
+
+    fn has_caustics(&self, live: bool) -> bool {
         self.caustics && self.caustics_enabled && !live && self.light_count > 0
     }
 
@@ -6730,7 +6751,7 @@ impl Renderer {
         // Satin/brushed metals (roughness >= 0.12) cannot focus sharp caustics
         // and are sampled directly by BSDF paths; skip the 27-cell photon gather
         // on those scenes to save ~1.2 s/frame while preserving glass & mirror caustics.
-        let photons = self.sharp_caustics && self.caustics_enabled && self.light_count > 0;
+        let photons = self.sharp_caustics && self.caustics_enabled && self.light_count > 0 && !self.whole_paths;
         let mapped = photons && !self.caustic_watch.muted();
         let use_rt = self.uses_hardware_rt();
         if !use_rt {
@@ -6833,7 +6854,7 @@ impl Renderer {
             p.counts = [this.light_count, bounces, reset_flag, clamp];
             p.opts = [
                 0,
-                (this.base.opts[1] & 1) | this.effective_scene_caps() | fast_flag | DEEP_GLASS,
+                (this.base.opts[1] & 1) | this.effective_scene_caps() | fast_flag | if this.whole_paths { 0 } else { DEEP_GLASS },
                 this.instance_count,
                 this.base.opts[3],
             ];
@@ -6844,9 +6865,43 @@ impl Renderer {
                     if this.precompute_caustics { 2.0 } else { 1.0 },
                     this.caustic_watch.probe_flag(),
                 ];
+            } else if this.whole_paths && this.has_caustics(false) {
+                // Rays that meet a lamp through glass by themselves: photons have
+                // to be blurred to be seen, which shows right where things touch.
+                p.caustic = [0., 0., 0.25, 0.];
             }
             p
         };
+
+        if let Some((moment, moments)) = self.moment {
+            let round = self.whole_round;
+            // A frame number of its own, in the same block of 4099: the points
+            // of a pixel go on from moment to moment.
+            self.frame = self.frame.wrapping_add(1 + round * 32 + moment);
+            let shares = compact::exposure_shares(moments, min_samples, max_samples);
+            let n = shares[round as usize];
+            let done = moments * shares[..round as usize].iter().sum::<u32>();
+            let first = round == 0 && moment == 0;
+            if round > 0 && moment == 0 {
+                self.whole_active = self.list_whole_paths(make_params(self, self.frame, 4, 0), done, moments * shares[0])
+                    .inspect_err(|_| restore(self))?;
+            } else if first {
+                self.whole_active = total_pixels as u32;
+            }
+            if self.whole_active > 0 {
+                let p = make_params(self, self.frame, n, u32::from(first));
+                self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+                let group = self.trace_group().clone();
+                self.trace_list(&group, (specialize_mask, caps2, opaque_native), first, self.whole_active, n, glow_add.as_ref(), parts.as_mut(), &cancelled);
+                self.wait();
+            }
+            restore(self);
+            self.last_trace_mode = 0;
+            self.samples = done + moments * n;
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            self.timings.trace_ms = elapsed;
+            return Ok((elapsed, self.samples, f64::from(self.samples), self.whole_active));
+        }
 
         // 2. Base pass: `min_samples` (default 8) across all pixels in 4-spp steps,
         //    classifying geometric/normal/contrast edges right after the first 4 spp.
@@ -6861,7 +6916,7 @@ impl Renderer {
                 restore(self);
                 return Err(crate::SUPERSEDED.into());
             }
-            let n = (min_samples - samples_done).min(4);
+            let n = (min_samples - samples_done).min(if self.whole_paths && samples_done > 0 { 16 } else { 4 });
             let is_first = samples_done == 0;
             self.frame = self.frame.wrapping_add(1);
             let p = make_params(self, self.frame, n, u32::from(is_first));
@@ -6874,7 +6929,7 @@ impl Renderer {
                 restore(self);
                 return Err(crate::SUPERSEDED.into());
             }
-            if is_first {
+            if is_first && !self.whole_paths {
                 self.classify_edges();
             }
             samples_done += n;
@@ -6903,7 +6958,21 @@ impl Renderer {
             // The product policy cannot drop any pixel before 16 samples.
             // Keep the same batch sizes and check cancellation each time.
             let can_stop = !instant_detail || samples_done >= 16;
-            let active = if adaptive_stop_enabled && can_stop {
+            // Few looks at who has enough, for each costs a round trip.
+            let whole = self.whole_paths;
+            let looks = !whole || samples_done == min_samples || samples_done.is_power_of_two() || (samples_done / 3).is_power_of_two();
+            let active = if whole && !looks {
+                last_active
+            } else if whole {
+                let p = make_params(self, self.frame, 4, 0);
+                match self.list_whole_paths(p, samples_done, min_samples) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        restore(self);
+                        return Err(e);
+                    }
+                }
+            } else if adaptive_stop_enabled && can_stop {
                 let p_compact = make_params(self, self.frame, 4, 0);
                 self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p_compact));
                 let mut enc = self.device.create_command_encoder(&Default::default());
@@ -6929,7 +6998,12 @@ impl Renderer {
             // promptly cancellable even on slower Apple Silicon GPUs or at 4K.
             let active_frac = active as f64 / total_pixels as f64;
             let est_ms_per_spp = (base_ms_per_full_spp * active_frac).max(0.05);
-            let mut batch = if samples_done < 16 {
+            let mut batch = if whole {
+                // A short list is traced for longer at a time, up to the next look.
+                let longer = (total_pixels / (2 * u64::from(active))).clamp(1, 8).ilog2();
+                let next = (1u32..).map(|k| if k % 2 == 0 { 3 << (k / 2) } else { 4 << (k / 2) }).find(|n| *n > samples_done);
+                (16 << longer).min(next.map_or(16, |n| n - samples_done))
+            } else if samples_done < 16 {
                 4
             } else if samples_done < 32 {
                 8
@@ -6976,6 +7050,21 @@ impl Renderer {
         self.timings.sample_mean = Some(mean_spp);
         self.timings.trace_deferred = false;
         Ok((elapsed, samples_done, mean_spp, last_active))
+    }
+
+    /// List the pixels that have not had the rays their noise asks for, and count
+    /// them. All still listed have had `done`, and none less than `least`.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    fn list_whole_paths(&mut self, mut p: Params, done: u32, least: u32) -> Result<u32, String> {
+        p.opts[1] |= WHOLE_PATHS;
+        // The takes of a still are too few to count on each other as much.
+        let helped = self.centred && self.takes <= 1;
+        p.iris = [self.rays_per_level, done as f32, least as f32, f32::from(helped)];
+        self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.encode_compact_prepare(&mut enc, true);
+        self.queue.submit([enc.finish()]);
+        self.read_compact_active_count()
     }
 
     /// Trace the active pixel list once and add the glow. With `parts` the list

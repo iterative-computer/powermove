@@ -818,11 +818,12 @@ fn hit_coverage(h: Hit, mi: u32, m: Material) -> f32 {
 // incident medium, even when the geometric winding is reversed.
 fn thin_glass(m: Material) -> bool { return (u32(m.policy.y) & 64u) != 0u; }
 
-// Only glass paths actually traced by the photon pass replace direct
+// Only glass paths actually traced, by the photon pass (caustic.z of 1 or 2) or
+// with all others (less), replace direct
 // transmission. A weaker filter still passes light beside a glass object.
 fn shadow_transmission(m: Material) -> f32 {
   let tr = m.spec.w * (1. - m.base.w);
-  return select(tr, 0., tr > 0.5 && P.caustic.z > 0.5 && mode() != 1u);
+  return select(tr, 0., tr > 0.5 && P.caustic.z > 0. && mode() != 1u);
 }
 fn opaque_shadow(h:Hit)->bool {
   if(!opaque_coverage(h)){return false;}
@@ -935,7 +936,7 @@ fn solid_coverage() -> bool {
          (!cap_on(128u) || !spec2_on(512u)));
 }
 fn surface_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
-  if (solid_coverage() && (!cap_on(128u) || (mode() != 1u && P.caustic.z > 0.5))) {
+  if (solid_coverage() && (!cap_on(128u) || (mode() != 1u && P.caustic.z > 0.))) {
     let h = intersect(ro, rd, dist - 2.0 * ray_epsilon(), true);
     return vec3f(select(0.0, 1.0, h.tri < 0));
   }
@@ -2497,8 +2498,17 @@ fn cloth_normal(m:Material, n:vec3f) -> vec3f {
 // A strand has few sides, and light from behind it would stop at the flat side
 // it just left. Near the limb start from the round surface the sides stand for,
 // as Cycles does (shadow_ray_smooth_surface_offset).
+// So does any smooth surface where every ray counts: a rounded rim would miss
+// the thin bright line that a lamp behind it draws.
+var<private> found_rise: mat3x3f;
+var<private> rise: mat3x3f;
 fn cloth_rise(m:Material, l:vec3f) -> vec3f {
-  if (!on_strand(m)) { return vec3f(0.); }
+  if (!on_strand(m)) {
+    if (trace_mode != 0u || rise[2].x <= 0.) { return vec3f(0.); }
+    let nl = abs(dot(rise[0], l));
+    let face = dot(rise[1], l);
+    return rise[0] * (rise[2].x * saturate(select(1. - face / .1, 2. - (face + nl) / .1, nl < .1)));
+  }
   let n = oct_decode(unpack2x16snorm(strand.x));
   let nl = abs(dot(n, l));
   let face = dot(oct_decode(unpack2x16snorm(strand.y)), l);
@@ -2790,7 +2800,7 @@ const GGX_ENERGY = array<f32,256>(
   0.9999073, 0.8353927, 0.7450075, 0.6791234, 0.6274775, 0.5853720, 0.5501559, 0.5201568, 0.4942426, 0.4716084, 0.4516599, 0.4339467, 0.4181179, 0.4038962, 0.3910585, 0.3794223,
   0.9998933, 0.8151684, 0.7146655, 0.6416557, 0.5845024, 0.5379095, 0.4989024, 0.4656126, 0.4367795, 0.4115101, 0.3891471, 0.3691934, 0.3512635, 0.3350532, 0.3203184, 0.3068604,
 );
-const GGX_ENERGY_AVG = array<f32,16>(1.0000000, 0.9999307, 0.9986904, 0.9941112, 0.9841617, 0.9667984, 0.9404353, 0.9041977, 0.8580536, 0.8028883, 0.7404596, 0.6731958, 0.6038664, 0.5351917, 0.4694983, 0.4085059);
+const GGX_ENERGY_AVG = array<f32,32>(1.000000, 0.999993, 0.999899, 0.999545, 0.998729, 0.997199, 0.994703, 0.990986, 0.985805, 0.978930, 0.970160, 0.959321, 0.946278, 0.930936, 0.913247, 0.893209, 0.870874, 0.846345, 0.819774, 0.791361, 0.761345, 0.730002, 0.697632, 0.664548, 0.631070, 0.597511, 0.564168, 0.531314, 0.499194, 0.468017, 0.437954, 0.409142);
 const GGX_FRESNEL_B = array<f32,256>(
   1.0000000, 0.7082456, 0.4889455, 0.3276800, 0.2120836, 0.1316872, 0.0777600, 0.0431513, 0.0221327, 0.0102400, 0.0041152, 0.0013485, 0.0003200, 0.0000421, 0.0000013, 0.0000000,
   0.9105206, 0.7027009, 0.4873964, 0.3271246, 0.2118959, 0.1316543, 0.0777897, 0.0431957, 0.0221705, 0.0102664, 0.0041308, 0.0013561, 0.0003229, 0.0000429, 0.0000014, 0.0000000,
@@ -2833,12 +2843,54 @@ const GLOSS_LAYER = array<f32,256>(
   0.0420, 0.0348, 0.0258, 0.0197, 0.0154, 0.0123, 0.0093, 0.0074, 0.0063, 0.0052, 0.0046, 0.0039, 0.0037, 0.0032, 0.0032, 0.0027,
 );
 
-// Isotropic single-scatter directional albedo for correlated Smith GGX.
+// Isotropic single-scatter directional albedo for correlated Smith GGX, by cosine
+// (across) and roughness (down), two at a time. It bends sharply where the eye
+// meets the surface at a low angle, so in as many steps as Cycles looks it up.
+const GGX_SINGLE = array<u32,512>(
+  0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
+  0xffdbfafbu, 0xfffbfff7u, 0xfffefffdu, 0xfffefffeu, 0xfffefffeu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
+  0xfd75feb5u, 0xffbdff67u, 0xffe7ffdau, 0xfff3ffefu, 0xfff8fff6u, 0xfffafff9u, 0xfffbfffbu, 0xfffcfffcu, 0xfffcfffcu, 0xfffdfffdu, 0xfffefffeu, 0xfffefffeu, 0xfffefffeu, 0xfffefffeu, 0xfffefffeu, 0xfffefffeu,
+  0xf467ff6cu, 0xfe98fcc1u, 0xff82ff39u, 0xffc0ffa9u, 0xffd8ffceu, 0xffe4ffdfu, 0xffebffe8u, 0xffefffedu, 0xfff2fff1u, 0xfff4fff3u, 0xfff5fff5u, 0xfff7fff6u, 0xfff7fff7u, 0xfff8fff7u, 0xfff9fff8u, 0xfff9fff9u,
+  0xe944ffacu, 0xfb68f65eu, 0xfe5dfd6bu, 0xff2cfedfu, 0xff7eff5du, 0xffa7ff96u, 0xffbeffb4u, 0xffcdffc6u, 0xffd6ffd1u, 0xffdcffd9u, 0xffe1ffdfu, 0xffe5ffe3u, 0xffe7ffe6u, 0xffe9ffe8u, 0xffebffeau, 0xffecffecu,
+  0xe444ffc9u, 0xf59eedddu, 0xfbe3f9b5u, 0xfde3fd21u, 0xfeb7fe61u, 0xff20fef4u, 0xff5bff41u, 0xff80ff6fu, 0xff97ff8du, 0xffa8ffa1u, 0xffb4ffafu, 0xffbdffb9u, 0xffc4ffc1u, 0xffc9ffc7u, 0xffcdffcbu, 0xffd1ffcfu,
+  0xe4d5ffd9u, 0xee87e723u, 0xf7bef422u, 0xfb88fa0au, 0xfd3dfc8au, 0xfe1dfdbeu, 0xfe9dfe66u, 0xfeedfecau, 0xff21ff09u, 0xff45ff34u, 0xff5fff53u, 0xff73ff6au, 0xff81ff7bu, 0xff8dff88u, 0xff96ff92u, 0xff9eff9au,
+  0xe7aeffe2u, 0xe85fe3e8u, 0xf24cedd7u, 0xf7e9f592u, 0xfad1f998u, 0xfc69fbb9u, 0xfd59fcf0u, 0xfdf1fdadu, 0xfe55fe28u, 0xfe9bfe7bu, 0xfecefeb6u, 0xfef3fee2u, 0xff10ff02u, 0xff26ff1cu, 0xff38ff30u, 0xff46ff40u,
+  0xeadbffe7u, 0xe46be380u, 0xec8ae84bu, 0xf338f03du, 0xf758f58bu, 0xf9d5f8bdu, 0xfb61fab1u, 0xfc62fbefu, 0xfd11fcc2u, 0xfd8cfd54u, 0xfde5fdbcu, 0xfe28fe09u, 0xfe5bfe43u, 0xfe83fe70u, 0xfea2fe93u, 0xfebcfeb0u,
+  0xed9fffebu, 0xe29fe4a2u, 0xe776e451u, 0xee00eaddu, 0xf2f5f0b4u, 0xf653f4cfu, 0xf894f790u, 0xfa1df96bu, 0xfb30fab3u, 0xfbf5fb9bu, 0xfc87fc43u, 0xfcf4fcc1u, 0xfd49fd21u, 0xfd8bfd6cu, 0xfdc0fda7u, 0xfdebfdd7u,
+  0xefceffedu, 0xe251e653u, 0xe397e1f3u, 0xe8e6e61fu, 0xee04eb95u, 0xf201f028u, 0xf4ecf394u, 0xf709f610u, 0xf893f7ddu, 0xf9b7f930u, 0xfa92fa2cu, 0xfb3afaecu, 0xfbbdfb80u, 0xfc25fbf4u, 0xfc78fc51u, 0xfcbcfc9cu,
+  0xf16effeeu, 0xe2cee802u, 0xe0f2e0cfu, 0xe461e257u, 0xe8f4e6a9u, 0xed20eb21u, 0xf082eeebu, 0xf323f1e8u, 0xf528f437u, 0xf6b5f5fbu, 0xf7e9f759u, 0xf8daf869u, 0xf999f93fu, 0xfa32f9e9u, 0xfaaefa73u, 0xfb14fae3u,
+  0xf293ffeeu, 0xe390e96bu, 0xdf41e066u, 0xe09edf7fu, 0xe420e23fu, 0xe800e614u, 0xeb88e9d4u, 0xee81ed17u, 0xf0efefc9u, 0xf2e3f1f6u, 0xf474f3b6u, 0xf5b7f51eu, 0xf6bcf640u, 0xf792f72cu, 0xf841f7eeu, 0xf8d3f88du,
+  0xf350ffeeu, 0xe443ea74u, 0xde2ae050u, 0xdd93dd61u, 0xdfb8de6fu, 0xe2e6e140u, 0xe639e493u, 0xe94ce7ceu, 0xebfaeab0u, 0xee40ed2au, 0xf027ef3fu, 0xf1bdf0fbu, 0xf30ef26du, 0xf427f3a1u, 0xf513f4a2u, 0xf5d9f57au,
+  0xf3b8ffedu, 0xe4bbeb18u, 0xdd5ae041u, 0xdb11dbb7u, 0xdbc6db27u, 0xddfcdcc2u, 0xe0cbdf5bu, 0xe3b0e240u, 0xe66ae515u, 0xe8dee7aeu, 0xeb05e9fbu, 0xece2ebfcu, 0xee7bedb6u, 0xefd9ef30u, 0xf104f074u, 0xf205f18au,
+  0xf3d8ffecu, 0xe4e0eb59u, 0xdc92e009u, 0xd8e0da41u, 0xd833d83fu, 0xd951d898u, 0xdb61da45u, 0xddd8dc95u, 0xe064df1fu, 0xe2d8e1a3u, 0xe51ce400u, 0xe728e629u, 0xe8fae818u, 0xea95e9ceu, 0xebfeeb50u, 0xed3beca2u,
+  0xf3bcffebu, 0xe4abeb41u, 0xdba6df8cu, 0xd6cdd8cau, 0xd4dfd58au, 0xd4ddd4aeu, 0xd60ad557u, 0xd7e1d6e7u, 0xda0ad8f0u, 0xdc4cdb2au, 0xde83dd6au, 0xe09ddf94u, 0xe28fe19bu, 0xe456e378u, 0xe5f1e529u, 0xe763e6afu,
+  0xf36cffeau, 0xe41cead8u, 0xda7cdebdu, 0xd4aed72eu, 0xd1a3d2deu, 0xd08cd0e4u, 0xd0c7d087u, 0xd1ddd13du, 0xd377d29eu, 0xd558d462u, 0xd757d656u, 0xd957d858u, 0xdb49da52u, 0xdd21dc38u, 0xdedade01u, 0xe072dfaau,
+  0xf2f0ffe8u, 0xe337ea27u, 0xd905dd97u, 0xd264d554u, 0xce5fd01au, 0xcc44cd1du, 0xcb8dcbc3u, 0xcbd0cb95u, 0xccbccc35u, 0xce17cd5fu, 0xcfb3cedfu, 0xd172d090u, 0xd33dd257u, 0xd505d423u, 0xd6c0d5e5u, 0xd868d797u,
+  0xf24cffe6u, 0xe201e935u, 0xd73bdc1cu, 0xcfdcd330u, 0xcaf7cd26u, 0xc7efc93fu, 0xc64dc6f7u, 0xc5b6c5e5u, 0xc5e3c5b8u, 0xc69bc630u, 0xc7b3c71du, 0xc90cc859u, 0xca8bc9c8u, 0xcc1fcb53u, 0xcdbaccecu, 0xcf53ce87u,
+  0xf187ffe4u, 0xe082e808u, 0xd51dda4fu, 0xcd0bd0bcu, 0xc75ac9f1u, 0xc377c536u, 0xc0f6c210u, 0xbf88c021u, 0xbeedbf24u, 0xbef1bedeu, 0xbf6dbf22u, 0xc040bfcdu, 0xc152c0c3u, 0xc28fc1ecu, 0xc3e7c338u, 0xc550c49au,
+  0xf0a4ffe1u, 0xdec1e6a9u, 0xd2aed835u, 0xc9eccdf6u, 0xc37dc675u, 0xbecec0f4u, 0xbb7dbcffu, 0xb93fba40u, 0xb7dbb875u, 0xb723b76cu, 0xb6f2b6fcu, 0xb72ab703u, 0xb7b4b766u, 0xb87bb811u, 0xb970b8f1u, 0xba87b9f8u,
+  0xefa5ffdfu, 0xdcc3e51bu, 0xcff3d5d6u, 0xc67fcae3u, 0xbf5ac2aeu, 0xb9edbc73u, 0xb5d8b7bdu, 0xb2d5b438u, 0xb0adb1a8u, 0xaf38afdeu, 0xae53aeb5u, 0xade3ae0eu, 0xadd2add0u, 0xae0cade6u, 0xae83ae41u, 0xaf2aaed2u,
+  0xee8effdcu, 0xda90e364u, 0xccf3d337u, 0xc2c9c786u, 0xbaf2be9fu, 0xb4d1b7b2u, 0xb004b245u, 0xac45ae06u, 0xa963aabbu, 0xa735a838u, 0xa59da658u, 0xa480a500u, 0xa3caa419u, 0xa369a390u, 0xa350a355u, 0xa371a35au,
+  0xed61ffdau, 0xd82ce189u, 0xc9b4d060u, 0xbed0c3e8u, 0xb649ba4du, 0xaf7bb2b2u, 0xaa00ac98u, 0xa593a7abu, 0xa201a3b1u, 0x9f23a07du, 0x9cdd9defu, 0x9b169bebu, 0x99ba9a5cu, 0x98b9992fu, 0x98059856u, 0x979397c5u,
+  0xec20ffd7u, 0xd59edf8du, 0xc63fcd57u, 0xba9ac00fu, 0xb164b5beu, 0xa9f0ad7au, 0xa3d1a6bbu, 0x9ec0a12bu, 0x9a8b9c8du, 0x970a98b6u, 0x94219584u, 0x91b792ddu, 0x8fbb90acu, 0x8e1c8ee1u, 0x8cce8d6cu, 0x8bc68c42u,
+  0xeaceffd4u, 0xd2ebdd74u, 0xc29aca23u, 0xb630bc04u, 0xac4db0fcu, 0xa438a811u, 0x9d7ea0b5u, 0x97d69a8bu, 0x930a9557u, 0x8ef390eau, 0x8b748d22u, 0x887689e6u, 0x85e58721u, 0x83b384c1u, 0x81d282b9u, 0x803a80feu,
+  0xe96bffd0u, 0xd018db41u, 0xbeccc6c9u, 0xb19bb7ceu, 0xa70dac0eu, 0x9e5ba281u, 0x97109a8fu, 0x90dc93d7u, 0x8b878e18u, 0x86ea8924u, 0x82e584d6u, 0x7f618114u, 0x7c4c7dcau, 0x79957ae6u, 0x7732785au, 0x7516761bu,
+  0xe7fbffcdu, 0xcd28d8f8u, 0xbadcc350u, 0xace3b375u, 0xa1aca6ffu, 0x98659cd3u, 0x90919453u, 0x89dd8d17u, 0x840d86dbu, 0x7ef9816eu, 0x7a807cabu, 0x76897875u, 0x730274b9u, 0x6fda7163u, 0x6d066e66u, 0x6a7a6bb7u,
+  0xe67dffcau, 0xca21d69cu, 0xb6d0bfbdu, 0xa80faeffu, 0x9c34a1d5u, 0x925f9712u, 0x8a0d8e0cu, 0x82e48657u, 0x7ca87facu, 0x772d79d5u, 0x725174adu, 0x6dfa7016u, 0x6a156bfbu, 0x66916848u, 0x636264f0u, 0x607c61e6u,
+  0xe4f4ffc6u, 0xc706d42eu, 0xb2aebc13u, 0xa328aa75u, 0x96ae9c9bu, 0x8c539147u, 0x838d87c4u, 0x7bfc7fa2u, 0x75637894u, 0x6f917263u, 0x6a636ce7u, 0x65c06802u, 0x6192639bu, 0x5dc75fa1u, 0x5a535c03u, 0x572b58b6u,
+  0xe360ffc3u, 0xc3dad1b2u, 0xae7db859u, 0x9e35a5dcu, 0x91229758u, 0x864b8b7au, 0x7d1b8185u, 0x75317902u, 0x6e47719fu, 0x682e6b23u, 0x62c16564u, 0x5de46042u, 0x59805ba4u, 0x55845776u, 0x51e253a9u, 0x4e8e502fu,
+);
+fn ggx_single(at:vec2u)->f32 {
+  let i = at.y*32u + at.x;
+  let two = unpack2x16unorm(GGX_SINGLE[i >> 1u]);
+  return select(two.x, two.y, (i & 1u) == 1u);
+}
 fn ggx_energy(roughness:f32, cosine:f32)->f32 {
-  let q=clamp(vec2f(cosine,roughness),vec2f(0.),vec2f(1.))*15.;
-  let p=vec2u(floor(q));let hi=min(p+vec2u(1u),vec2u(15u));let f=fract(q);
-  return mix(mix(GGX_ENERGY[p.y*16u+p.x],GGX_ENERGY[p.y*16u+hi.x],f.x),
-             mix(GGX_ENERGY[hi.y*16u+p.x],GGX_ENERGY[hi.y*16u+hi.x],f.x),f.y);
+  let q = clamp(vec2f(cosine,roughness), vec2f(0.), vec2f(1.))*31.;
+  let p = min(vec2u(q), vec2u(30u));
+  let f = q - vec2f(p);
+  return mix(mix(ggx_single(p), ggx_single(p + vec2u(1u,0u)), f.x),
+             mix(ggx_single(p + vec2u(0u,1u)), ggx_single(p + vec2u(1u,1u)), f.x), f.y);
 }
 // Split-sum Schlick integral estimates the directional energy of the base
 // specular layer. The evaluated specular BSDF itself uses exact dielectric
@@ -3075,26 +3127,126 @@ fn sheen_energy(roughness:f32,cosine:f32)->f32 {
 }
 // Native dielectric fabric uses Zeltner, Burley & Chiang (2022),
 // Practical Multiple-Scattering Sheen Using Linearly Transformed Cosines.
-// Analytic coefficients from MaterialX's volumetric fits:
-// libraries/pbrlib/genglsl/lib/mx_microfacet_sheen.glsl (mx_zeltner_*).
-// Like the fitted LTC, this is approximately reciprocal.
+// The fitted transform by cosine (across) and roughness (down) that Cycles
+// looks up (sheen_ltc in scene/shader.tables, Apache-2.0). First the scale and
+// the shear of each entry, then the reflected shares two at a time.
+// Curves through it are up to a tenth off where a fold faces the eye.
+const FIBER_SHAPE = array<u32,1024>(
+  1311184u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+  0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+  4289987196u, 4282516026u, 4278453735u, 4279110981u, 4242475006u, 4289797792u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+  0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+  4264362615u, 4290314861u, 4290773976u, 4286711042u, 4280616530u, 4271179445u, 4278978484u, 4260825176u, 4272360080u, 4262861568u, 4262137949u, 4264302684u, 4267578246u, 4250473786u, 0u, 0u,
+  0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+  4189520883u, 4279698641u, 4289922319u, 4290643261u, 4288546221u, 4283237995u, 4277077793u, 4270917620u, 4267182214u, 4258662941u, 4259777773u, 4257680849u, 4251323804u, 4253159464u, 4244443605u, 4232450983u,
+  4239922334u, 4232647338u, 4229112755u, 4229635317u, 4208138299u, 4225702369u, 4221052606u, 4230033696u, 4217451000u, 4251532102u, 4239341867u, 0u, 0u, 0u, 0u, 0u,
+  4065854789u, 4235462296u, 4279568212u, 4285925249u, 4287432606u, 4286384095u, 4283762753u, 4280420599u, 4276357619u, 4271377164u, 4266396755u, 4260826511u, 4257942968u, 4251127712u, 4246933803u, 4241232266u,
+  4237759379u, 4234810203u, 4226487960u, 4227406080u, 4223146666u, 4220328267u, 4220591866u, 4227869243u, 4224067455u, 4230361774u, 4226298133u, 4240914023u, 4226364732u, 4259133034u, 4231016190u, 4286528389u,
+  3951232643u, 4175759437u, 4267641306u, 4274981547u, 4282452756u, 4284091253u, 4283567067u, 4281732206u, 4277931250u, 4274589176u, 4269936340u, 4264431591u, 4259844255u, 4255060305u, 4246934335u, 4242346857u,
+  4236710988u, 4227405139u, 4223670043u, 4224194321u, 4220000631u, 4222688000u, 4214823932u, 4210564747u, 4211679358u, 4218102544u, 4207158415u, 4217578835u, 4212008321u, 4218235603u, 4238683837u, 2699672u,
+  3905554368u, 4104456670u, 4234873919u, 4263710201u, 4272361247u, 4275572726u, 4276424854u, 4275704105u, 4273082794u, 4271116886u, 4265874162u, 4260303785u, 4253684841u, 4249556316u, 4244248183u, 4239005436u,
+  4232976228u, 4224784562u, 4220000692u, 4217510565u, 4215217081u, 4212792645u, 4212661915u, 4210827177u, 4207550979u, 4200866388u, 4212073682u, 4215744296u, 4208404472u, 4227607854u, 4244188551u, 4288950133u,
+  3907520782u, 4062907261u, 4188475001u, 4243067123u, 4259910354u, 4266333229u, 4269086012u, 4269676055u, 4269217474u, 4267382615u, 4264761327u, 4261222515u, 4256438569u, 4251130319u, 4247001737u, 4240972562u,
+  4234353604u, 4226948312u, 4216987069u, 4212530780u, 4208533273u, 4195229746u, 4199752073u, 4195230321u, 4201128932u, 4187432197u, 4191692538u, 4193658984u, 4205259421u, 4219022568u, 4238421926u, 4206741u,
+  3918531206u, 4012903758u, 4121170095u, 4207678377u, 4242740754u, 4254930901u, 4260174126u, 4262795840u, 4263648034u, 4263058383u, 4261682297u, 4259192079u, 4256308649u, 4252376620u, 4248051373u, 4242939702u,
+  4238352343u, 4233306291u, 4227670359u, 4220789346u, 4215415571u, 4210566132u, 4197328162u, 4191954437u, 4187825949u, 4189661272u, 4190972386u, 4198443852u, 4202442071u, 4210700081u, 4236783966u, 2241235u,
+  3921415241u, 3972796243u, 4071756528u, 4160165429u, 4215544047u, 4237695758u, 4248050850u, 4252835293u, 4255129308u, 4256112570u, 4255719541u, 4254540063u, 4252246448u, 4249821784u, 4246807283u, 4242875289u,
+  4238877722u, 4234683591u, 4229571945u, 4226033162u, 4221707962u, 4216268671u, 4211615875u, 4205848965u, 4202113692u, 4200999817u, 4196412649u, 4196413028u, 4204736501u, 4212142567u, 4229575604u, 537958u,
+  3915189837u, 3946451335u, 4035777920u, 4106492103u, 4171570076u, 4211613180u, 4229636063u, 4238745931u, 4243202665u, 4245824362u, 4246742082u, 4247004423u, 4245956016u, 4244514384u, 4242482939u, 4239992731u,
+  4236453947u, 4233570504u, 4229572960u, 4226296342u, 4221577946u, 4217252772u, 4213976172u, 4210830652u, 4207554094u, 4206112559u, 4207685636u, 4206375274u, 4210897587u, 4214174870u, 4231476786u, 473156u,
+  3909488761u, 3931575305u, 4002224160u, 4061862755u, 4119666239u, 4173340885u, 4203553513u, 4219348112u, 4227868121u, 4232783597u, 4235732956u, 4237240500u, 4238027136u, 4237634090u, 4236716762u, 4235209583u,
+  4233178134u, 4230818985u, 4227607892u, 4224921067u, 4221316778u, 4218367828u, 4214632508u, 4213518584u, 4210045432u, 4209062627u, 4208800703u, 4211487929u, 4214699504u, 4222301986u, 4234623273u, 277221u,
+  3909423822u, 3923580626u, 3976338142u, 4027457049u, 4077527305u, 4125041574u, 4168623579u, 4193724333u, 4208208159u, 4216859214u, 4221971285u, 4225313849u, 4227018002u, 4228132309u, 4228329102u, 4227673915u,
+  4226822116u, 4225708165u, 4224004383u, 4221841862u, 4219482723u, 4217778979u, 4214895586u, 4212864166u, 4211029387u, 4209915521u, 4210177908u, 4211751021u, 4216666487u, 4224465578u, 4237900872u, 4294917600u,
+  3912701298u, 3919190471u, 3957661103u, 4002488576u, 4045874169u, 4085327503u, 4124780748u, 4160498361u, 4181666905u, 4195823013u, 4204408516u, 4210110394u, 4213977237u, 4216271203u, 4218171938u, 4218499804u,
+  4219155340u, 4219024437u, 4218172640u, 4217517444u, 4216469036u, 4214961888u, 4213585824u, 4212734038u, 4212275489u, 4211292675u, 4211555065u, 4214176748u, 4218174734u, 4226301486u, 4237442982u, 4294918398u,
+  3917682803u, 3916373187u, 3946389687u, 3984466959u, 4021430024u, 4055312807u, 4087360499u, 4119145954u, 4148506510u, 4168560891u, 4182454830u, 4192023351u, 4198380578u, 4202640633u, 4205852097u, 4208408190u,
+  4209653558u, 4210243559u, 4210309270u, 4210899264u, 4211489260u, 4211489435u, 4211030863u, 4211162121u, 4210769105u, 4210900389u, 4212801152u, 4215488363u, 4220600431u, 4228006275u, 4241638080u, 4294525960u,
+  3923188648u, 3917029346u, 3940361197u, 3972409171u, 4003867208u, 4033817836u, 4061409076u, 4087427385u, 4113445603u, 4135793759u, 4156175782u, 4169414341u, 4179638208u, 4186650788u, 4191435124u, 4196481594u,
+  4199693044u, 4200217506u, 4202576981u, 4204477700u, 4205657524u, 4205985375u, 4207820562u, 4208410568u, 4209655942u, 4211097928u, 4213391899u, 4216865528u, 4221191136u, 4229907677u, 4241442279u, 83735u,
+  3928825581u, 3920503588u, 3938985819u, 3965201091u, 3991940529u, 4018679898u, 4042994347u, 4065211569u, 4086052467u, 4105648116u, 4124391746u, 4141693547u, 4157750133u, 4168236134u, 4174134588u, 4181736971u,
+  4187307723u, 4191698821u, 4193992755u, 4195827932u, 4198973834u, 4200481331u, 4202971875u, 4206052249u, 4207297603u, 4210771210u, 4212278725u, 4216669834u, 4222764899u, 4231088187u, 4246489400u, 281153u,
+  3935773255u, 3927123618u, 3940756208u, 3962580577u, 3985977685u, 4009112563u, 4030543427u, 4050270283u, 4068293133u, 4085595045u, 4101848320u, 4116659766u, 4130488135u, 4144382013u, 4156768546u, 4164436466u,
+  4171514548u, 4177085296u, 4182524963u, 4187243728u, 4192683394u, 4195436069u, 4199368403u, 4202383228u, 4205070368u, 4207823047u, 4212803969u, 4216801840u, 4224273147u, 4234038216u, 4248128663u, 347533u,
+  3944818131u, 3935578696u, 3945606828u, 3963433504u, 3983815956u, 4003608487u, 4022745587u, 4041030658u, 4057087435u, 4072357735u, 4086513872u, 4099817999u, 4112335661u, 4124918828u, 4136256792u, 4145038829u,
+  4153624244u, 4163782514u, 4168632352u, 4175579340u, 4182985082u, 4188162587u, 4193209022u, 4197796704u, 4201335801u, 4206447776u, 4211887428u, 4217130469u, 4224863892u, 4233711417u, 4248915950u, 282825u,
+  3955698071u, 3946262051u, 3953144463u, 3967956488u, 3985258743u, 4003150729u, 4020059589u, 4036050884u, 4050862479u, 4064887600u, 4077667485u, 4089660900u, 4100802313u, 4111288337u, 4121643267u, 4130884064u,
+  4139403948u, 4148644715u, 4155264028u, 4162800839u, 4172107123u, 4179185171u, 4186066607u, 4192685901u, 4198125538u, 4203892851u, 4208021749u, 4216934809u, 4225913399u, 4234891956u, 4250227535u, 4294923272u,
+  3968150930u, 3958714911u, 3963958946u, 3976870441u, 3991420176u, 4006559629u, 4021830080u, 4035855276u, 4049814891u, 4062332663u, 4073867359u, 4084353440u, 4094708424u, 4104211411u, 4113255623u, 4122168742u,
+  4130754168u, 4138684215u, 4146417643u, 4153692308u, 4161098041u, 4168896989u, 4176237173u, 4183708428u, 4191441823u, 4197798947u, 4205663403u, 4214510905u, 4224800191u, 4235089455u, 4250490527u, 87879u,
+  3982569922u, 3974182488u, 3978115813u, 3988799082u, 4001382730u, 4014818242u, 4028384742u, 4040640446u, 4052699490u, 4063644375u, 4074589225u, 4083895637u, 4093398639u, 4102246257u, 4110438496u, 4118827326u,
+  4126364172u, 4134490827u, 4141765503u, 4149236776u, 4156249291u, 4163261801u, 4170274300u, 4177417859u, 4185347863u, 4192688015u, 4201207828u, 4210055308u, 4221720851u, 4234566028u, 4251671031u, 154197u,
+  3999413792u, 3992402622u, 3995549515u, 4004528839u, 4015474083u, 4027009034u, 4038412825u, 4049619940u, 4059843954u, 4070133460u, 4079636494u, 4088025382u, 4096807464u, 4104278805u, 4112077804u, 4119811255u,
+  4126496120u, 4133836332u, 4140914390u, 4148254583u, 4154939411u, 4161755303u, 4168767798u, 4175714755u, 4183185990u, 4191378110u, 4199897916u, 4209335217u, 4219952167u, 4232731794u, 4250361093u, 89438u,
+  4019337911u, 4013702982u, 4016260038u, 4024059701u, 4033563134u, 4043459668u, 4052897359u, 4062466053u, 4071510398u, 4080358091u, 4088353778u, 4096480501u, 4103427559u, 4110833341u, 4117714819u, 4124465210u,
+  4131346658u, 4137638280u, 4144257569u, 4150942385u, 4157365055u, 4164443065u, 4170996798u, 4177812668u, 4185087285u, 4193279394u, 4201537044u, 4210646662u, 4221263596u, 4233912149u, 4251541430u, 155682u,
+  4042604397u, 4038214623u, 4040640585u, 4047063965u, 4054863436u, 4063318153u, 4071445101u, 4079309836u, 4086781299u, 4094449319u, 4101461945u, 4108146862u, 4114635142u, 4120664655u, 4127021825u, 4132723629u,
+  4139015235u, 4145241300u, 4151336279u, 4157169119u, 4163329626u, 4169293519u, 4176043835u, 4182663083u, 4189937679u, 4197081218u, 4205469920u, 4214776126u, 4225065369u, 4237844983u, 4254949960u, 156340u,
+  4069671984u, 4066461813u, 4068756661u, 4073869286u, 4080095864u, 4086977687u, 4093597282u, 4100020205u, 4106180927u, 4111948385u, 4118240091u, 4123810871u, 4129447167u, 4134755766u, 4139998815u, 4145176309u,
+  4150484859u, 4155596798u, 4161233006u, 4166607080u, 4172177755u, 4177682883u, 4183777823u, 4189938304u, 4196819674u, 4203701047u, 4211041170u, 4219626468u, 4229719091u, 4242236528u, 4257703117u, 156956u,
+  4100081887u, 4098116846u, 4099821819u, 4103951368u, 4108932724u, 4114176115u, 4119484962u, 4124334997u, 4129447118u, 4134100443u, 4138688199u, 4143079317u, 4147535947u, 4152058094u, 4156449163u, 4160774673u,
+  4165165707u, 4169687804u, 4174472036u, 4179256257u, 4184237084u, 4189348984u, 4194919622u, 4200293655u, 4206257518u, 4212614594u, 4219823621u, 4227360337u, 4236535436u, 4247152349u, 4261635859u, 223065u,
+  4134358366u, 4133048625u, 4134425864u, 4137506788u, 4141111855u, 4144978966u, 4148780454u, 4152516345u, 4156186652u, 4159660315u, 4163133941u, 4166673070u, 4170081109u, 4173554662u, 4176897134u, 4180370667u,
+  4184040790u, 4187645378u, 4191577624u, 4195378802u, 4199507647u, 4203702033u, 4208158557u, 4213139358u, 4218316760u, 4224018433u, 4229916746u, 4236798088u, 4244531401u, 4253509899u, 4265634105u, 92525u,
+  4171452836u, 4170798392u, 4171782349u, 4173814658u, 4176240044u, 4178796401u, 4181418218u, 4183974439u, 4186465075u, 4188955669u, 4191380701u, 4193740175u, 4196099622u, 4198786722u, 4201277212u, 4203833229u,
+  4206323701u, 4209141836u, 4211828897u, 4214974696u, 4218120496u, 4221331827u, 4224805305u, 4228671988u, 4232735263u, 4237257295u, 4242107001u, 4247612070u, 4253641443u, 4261178122u, 4270746436u, 27503u,
+  4211168667u, 4210907379u, 4211432530u, 4212612821u, 4214055133u, 4215497349u, 4217005024u, 4218578176u, 4220085759u, 4221527765u, 4222969743u, 4224477224u, 4226050230u, 4227557678u, 4229130660u, 4230769167u,
+  4232407640u, 4234242725u, 4236077812u, 4238109489u, 4240141190u, 4242566043u, 4244925397u, 4247546888u, 4250430505u, 4253314142u, 4256722051u, 4260588717u, 4265176268u, 4270419172u, 4277562649u, 93500u,
+  4252653892u, 4252458083u, 4252721030u, 4253180387u, 4253836224u, 4254426455u, 4255082142u, 4255606702u, 4256327835u, 4257048914u, 4257704437u, 4258228879u, 4258884362u, 4259670911u, 4260391905u, 4261112891u,
+  4261964935u, 4262816976u, 4263734546u, 4264783178u, 4265897340u, 4267011494u, 4268125670u, 4269436423u, 4270943776u, 4272647732u, 4274548307u, 4276579951u, 4278873759u, 4281822901u, 4285689554u, 93937u,
+  23711u, 4294926210u, 25200u, 4294927521u, 4294927967u, 26577u, 26889u, 4294928908u, 4294929122u, 4294929303u, 4294863919u, 4294929590u, 27942u, 28050u, 28139u, 28222u,
+  4294864508u, 4294930110u, 4294930154u, 4294930217u, 28506u, 94093u, 94138u, 94159u, 94196u, 94223u, 159784u, 94265u, 159813u, 159861u, 225427u, 94357u,
+);
+const FIBER_SHARE = array<u32,512>(
+  1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+  3084019u, 65541u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+  419521386u, 6423231u, 524314u, 131076u, 65537u, 65537u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+  1281068464u, 157949464u, 12386948u, 1966146u, 589839u, 262151u, 131075u, 65537u, 65537u, 65537u, 1u, 0u, 0u, 0u, 0u, 0u,
+  1846780410u, 560086995u, 104402721u, 18612867u, 4522115u, 1703977u, 786448u, 393225u, 262149u, 196611u, 65538u, 65537u, 65537u, 65537u, 65537u, 65537u,
+  2181737362u, 956258369u, 316744204u, 86182374u, 24511140u, 8454356u, 3407952u, 1703975u, 917524u, 589836u, 393224u, 327685u, 196612u, 131075u, 65538u, 65537u,
+  2378870793u, 1271884049u, 578237550u, 220534166u, 79955934u, 30343910u, 13041962u, 6226059u, 3342403u, 1966119u, 1310744u, 851984u, 589835u, 458760u, 327685u, 262148u,
+  2502406620u, 1516926198u, 830751779u, 403317490u, 179638304u, 79234847u, 37094201u, 18088332u, 9765063u, 5570673u, 3407937u, 2228267u, 1441821u, 1048595u, 786446u, 589835u,
+  2581312171u, 1709473192u, 1060131158u, 599732248u, 314382890u, 160959858u, 82249440u, 42795909u, 23724512u, 13828368u, 8323234u, 5439591u, 3539011u, 2555949u, 1835039u, 1310744u,
+  2640294616u, 1860600897u, 1260674081u, 794180638u, 470754458u, 269227333u, 151981057u, 86574803u, 49808355u, 29360710u, 17891676u, 11600091u, 7667856u, 5308513u, 3735618u, 2621488u,
+  2682499786u, 1985448365u, 1427399957u, 975914745u, 632958710u, 396107243u, 242225787u, 148638547u, 90769135u, 56230973u, 35717802u, 22938036u, 15270172u, 10354877u, 7274627u, 5308509u,
+  2715071129u, 2088013260u, 1576561773u, 1140281408u, 790378699u, 531703491u, 349968862u, 227217636u, 147262194u, 95422232u, 62522528u, 41616143u, 28049931u, 18940254u, 13172977u, 9633965u,
+  2737877575u, 2172883344u, 1702785769u, 1288525989u, 939409884u, 668675952u, 468197751u, 322508593u, 219549666u, 148507328u, 101189445u, 68879611u, 47907692u, 32899678u, 23003555u, 16777515u,
+  2761536010u, 2246874180u, 1808824450u, 1417961422u, 1081821768u, 805844959u, 588654866u, 425139659u, 302781799u, 214372154u, 151325365u, 106760093u, 75760982u, 53412816u, 37880497u, 27394547u,
+  2777854455u, 2307495621u, 1905884478u, 1539466883u, 1215320490u, 936853441u, 711143615u, 532423875u, 396827505u, 292557915u, 213061343u, 154929884u, 113838062u, 82052546u, 59507756u, 43123466u,
+  2795024812u, 2363857133u, 1993507219u, 1648978991u, 1335318641u, 1062815503u, 833239077u, 644295635u, 497230252u, 378083802u, 286331801u, 214765249u, 160828179u, 119932999u, 88933931u, 65340571u,
+  2807607704u, 2415041285u, 2071037279u, 1747480999u, 1449746199u, 1182289453u, 950746931u, 759247580u, 599074877u, 471932855u, 367663309u, 283579205u, 218238693u, 167578479u, 127535287u, 94832273u,
+  2825302424u, 2463145197u, 2142865693u, 1838708372u, 1553884353u, 1295668383u, 1067337277u, 873216384u, 709177074u, 570435059u, 455417430u, 361502767u, 286659378u, 225054494u, 174394322u, 133105956u,
+  2838868444u, 2504761022u, 2206501969u, 1923447542u, 1651665497u, 1402559188u, 1176915137u, 984236064u, 814953856u, 673131582u, 549921856u, 447225235u, 362289163u, 291443550u, 232722306u, 181406802u,
+  2855252548u, 2542968938u, 2269089594u, 2000453426u, 1745448828u, 1505976510u, 1286886156u, 1092241058u, 922303470u, 776745614u, 647309883u, 537404208u, 445193520u, 366221357u, 299307956u, 240062480u,
+  2870391451u, 2584519184u, 2324861494u, 2075165476u, 1834185864u, 1602250328u, 1390172438u, 1198869742u, 1031553615u, 883439856u, 748892291u, 633874712u, 535569075u, 449191235u, 375003247u, 308352095u,
+  2891428652u, 2623054797u, 2381616388u, 2147190542u, 1916565787u, 1695640502u, 1491885803u, 1305367338u, 1138051212u, 988561198u, 851982013u, 735588147u, 632629393u, 540877528u, 458235302u, 386734370u,
+  2912334808u, 2660869544u, 2435684306u, 2215676561u, 1998683500u, 1786605779u, 1587963028u, 1407867166u, 1240616622u, 1093158249u, 957824256u, 837105004u, 732180130u, 636627116u, 550904650u, 473112177u,
+  2933634245u, 2699405164u, 2490407599u, 2280295953u, 2074706359u, 1874556290u, 1682467268u, 1505779429u, 1343706341u, 1197362075u, 1064977211u, 943274939u, 835990757u, 737029835u, 648685891u, 567288898u,
+  2957620659u, 2736630096u, 2540150072u, 2342556038u, 2146993576u, 1954380337u, 1770286843u, 1599693931u, 1444764333u, 1300320709u, 1168198016u, 1049117195u, 939670337u, 842282248u, 752365426u, 669526624u,
+  2983311099u, 2775296860u, 2589237190u, 2401342673u, 2211678592u, 2032959111u, 1858237425u, 1692625332u, 1540710481u, 1401509805u, 1271615382u, 1154893893u, 1046954391u, 947665754u, 859780550u, 776941745u,
+  3009460276u, 2811866416u, 2636227156u, 2457901049u, 2280820037u, 2104591014u, 1938520166u, 1780313784u, 1633707429u, 1500208465u, 1375753631u, 1261719187u, 1155483644u, 1058357749u, 969817198u, 888813407u,
+  3040393652u, 2852630351u, 2683479278u, 2515245812u, 2343932118u, 2177730211u, 2017950965u, 1865708456u, 1724410609u, 1595433713u, 1475500924u, 1365726344u, 1265913434u, 1171015814u, 1082540835u, 1003568668u,
+  3068771113u, 2891297137u, 2729158514u, 2567347676u, 2405405736u, 2244053658u, 2093973791u, 1948612716u, 1812951023u, 1688168498u, 1572823331u, 1466325623u, 1370379389u, 1281707767u, 1196837318u, 1118323945u,
+  3098590412u, 2929308543u, 2772937197u, 2620563647u, 2462881672u, 2310377004u, 2163574087u, 2024701121u, 1897559250u, 1777495395u, 1669949069u, 1567907933u, 1474845364u, 1389188431u, 1310937202u, 1236159451u,
+  3126902350u, 2967057787u, 2816322677u, 2666767204u, 2520160898u, 2372047320u, 2232125729u, 2099347722u, 1977579894u, 1864135285u, 1761176567u, 1664509440u, 1580753063u, 1499421636u, 1423529713u, 1353274032u,
+  3157966830u, 3004479352u, 2861412051u, 2714936894u, 2570493326u, 2431161614u, 2296155363u, 2171569421u, 2056224237u, 1949988704u, 1848733996u, 1760521096u, 1678009956u, 1603822007u, 1532255615u, 1468291414u,
+);
+fn fiber_entry(at:vec2u) -> vec3f {
+  let i = at.y*32u + at.x;
+  let share = unpack2x16unorm(FIBER_SHARE[i >> 1u]);
+  return vec3f(unpack2x16snorm(FIBER_SHAPE[i]), select(share.x, share.y, (i & 1u) == 1u));
+}
 // Cache the view-dependent inverse transform and directional reflectance
 // once per hit. Keep the existing minimum width for smooth fabric.
 fn microfiber(mu:f32, roughness:f32, amount:f32) -> vec3f {
   let x = saturate(mu);
-  let r = clamp(roughness, .07, 1.);
-  let r2 = r*r;
-  let sigma = r*(.0206607 + 1.58491*r) / (.0379424 + r*(1.32227 + r));
-  let mean = r*(-.193854 + r*(-1.14885 + r*(1.7932 - .95943*r2))) / (.046391 + r);
-  let offset = r*(.000654023 + r*(.119681*r - .0207818)) / (1.26264 + r*(r - 1.92021));
-  let z = (x - mean) / sigma;
-  let energy = saturate(offset + exp(-.5*z*z) / (sqrt(2.*PI)*sigma));
-  let a = r*(2.58126*x + .813703*r) / (1. + x*(.310327*x + 2.60994*r));
-  // B times the unit tangent toward the eye. Cancel sqrt(1-mu) against
-  // the tangent length so the shear vanishes smoothly at normal incidence.
-  let shear = (r-1.)*r*r2 * inverseSqrt(1.+x) /
-              (.0000254053 + x*(1.71228 - 1.71506*r) + 1.34174*r2);
-  return vec3f(a, shear, amount * energy);
+  let q = vec2f(x, clamp(roughness, .07, 1.)) * 31.;
+  let p = min(vec2u(q), vec2u(30u));
+  let f = q - vec2f(p);
+  let fit = mix(mix(fiber_entry(p), fiber_entry(p + vec2u(1u,0u)), f.x),
+                mix(fiber_entry(p + vec2u(0u,1u)), fiber_entry(p + vec2u(1u,1u)), f.x), f.y);
+  // The shear times the unit tangent toward the eye, which is this much shorter.
+  return vec3f(fit.x, fit.y / max(sqrt(max(1. - x*x, 0.)), 1e-3), amount * fit.z);
 }
 
 // Transform a cosine density including its solid angle Jacobian. z is
@@ -3156,10 +3308,11 @@ fn recovered(m: Material, escape: f32, average: f32) -> vec3f {
   let favg = m.base.xyz + (vec3f(1.) - m.base.xyz) / 21.;
   return favg * average / max(vec3f(1.) - favg * (1. - average), vec3f(1e-6)) * (1. / max(escape, 1e-3) - 1.);
 }
-fn recovered_evenly(m: Material, nv: f32) -> vec3f {
-  let q = clamp(m.spec.x, 0., 1.) * 15.;
+fn recovered_evenly(m: Material, nv: f32) -> vec3f { return recovered_at(m, m.spec.x, nv); }
+fn recovered_at(m: Material, rough: f32, nv: f32) -> vec3f {
+  let q = clamp(rough, 0., 1.) * 31.;
   let index = u32(floor(q));
-  return recovered(m, ggx_energy(m.spec.x, nv), mix(GGX_ENERGY_AVG[index], GGX_ENERGY_AVG[min(index + 1u, 15u)], fract(q)));
+  return recovered(m, ggx_energy(rough, nv), mix(GGX_ENERGY_AVG[index], GGX_ENERGY_AVG[min(index + 1u, 31u)], fract(q)));
 }
 fn metal_fresnel(m: Material, vh: f32) -> vec3f {
   return m.base.w * (m.base.xyz + (vec3f(1.) - m.base.xyz) * pow(1. - saturate(vh), 5.));
@@ -3390,9 +3543,11 @@ fn eval_reflect_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> Refl
       let f_fit = q_fit - vec2f(p_fit);
       let i_fit = p_fit.x * 6u + p_fit.y;
       let loss = aniso_loss_at(i_fit, f_fit, view.xy * ax, lambda_v, m.extra.w < 0.);
-      let c2_fit = aniso_loss_col(i_fit, f_fit, 2u);
-      let mean_loss = c2_fit.z + c2_fit.w * dot(ax, ax);
-      if (recover) { multi = metal_fresnel(m, vh) * recovered(m, 1. - loss, 1. - mean_loss) * (dg / (4. * nv)); }
+      if (recover) {
+        let c2_fit = aniso_loss_col(i_fit, f_fit, 2u);
+        let mean_loss = c2_fit.z + c2_fit.w * dot(ax, ax);
+        multi = metal_fresnel(m, vh) * recovered(m, 1. - loss, 1. - mean_loss) * (dg / (4. * nv));
+      }
       if (blend > 0.) {
         let weight = 1. - brushed_albedo(m, ax, view, 1. - loss);
         diffuse_weight = mix(diffuse_weight, weight, blend);
@@ -3454,49 +3609,121 @@ fn eval_reflect_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> Refl
   );
 }
 
-// ── Subsurface random walk (Cycles/Chiang et al. 2016 calibrated BSSRDF) ──
-// Maps surface diffuse albedo to volume single-scattering albedo via van de
-// Hulst similarity inversion, then traces an absorptive isotropic walk inside
-// the mesh. White albedo (1.0) remains lossless for furnace energy checks.
+// How much an instance enlarges its model. One, where nothing is instanced.
+fn world_size(inst: u32) -> f32 {
+  if (!spec2_on(1024u)) { return 1.; }
+  let ow = inst_base(inst) + 6u;
+  return max(length(sdata[ow].xyz), max(length(sdata[ow + 1u].xyz), length(sdata[ow + 2u].xyz)));
+}
+// How wide a triangle is, for note_epsilon(). Huge planes near the origin need an
+// offset above the precision of Metal's acceleration structures.
+fn widest(e1: vec3f, e2: vec3f) -> f32 {
+  let a = max(abs(e1), abs(e2));
+  return max(a.x, max(a.y, a.z));
+}
+
+// ── Subsurface random walk (Chiang et al. 2016, as Cycles walks it) ──
+// Maps the surface colour to how much light each scattering keeps: d'Eon, "A
+// Hitchhiker's Guide to Multiple Scattering", eq. 53.7. Half of the steps, and
+// later three quarters, are drawn towards the way out (Krivanek and d'Eon 2014;
+// Meng et al. 2016), so a walk through pale wax ends before it is cut short.
 var<private> exit_n: vec3f;
 var<private> walk_tp: vec3f;
 fn sss_single_scatter_albedo(a: vec3f) -> vec3f {
-  let c = clamp(a, vec3f(0.0), vec3f(1.0));
-  let alpha = vec3f(1.0) - exp(c * (-5.09406 + c * (2.61188 - c * 4.31805)));
-  return select(alpha, vec3f(1.0), c >= vec3f(0.9999));
+  let c = clamp(a, vec3f(0.), vec3f(1.));
+  let s = 4.20863 * c - sqrt(9.59217 + c * (41.6808 + 17.7126 * c)) + 4.09712;
+  return clamp(1. - s * s, vec3f(0.), vec3f(.999999));
 }
-fn random_walk(start: vec3f, dir0: vec3f, m: Material) -> vec4f {
+fn random_walk(start: vec3f, dir0: vec3f, inward: vec3f, m: Material) -> vec4f {
   var p = start;
   var d = dir0;
-  let alpha = sss_single_scatter_albedo(m.base.xyz);
-  let max_alpha = max(alpha.x, max(alpha.y, alpha.z));
-  var throughput = vec3f(1.0);
-  let steps = select(64, 96, max_alpha > 0.99);
-  for (var k = 0; k < steps; k++) {
-    let dist = -log(max(1.0 - rnd(), 1e-6)) * m.emit.w;
-    let h = intersect(p, d, dist, false);
-    if (h.tri >= 0) {
+  let free = m.emit.w;
+  let kept = sss_single_scatter_albedo(m.base.xyz);
+  // Below this a walk ends at once. Make it longer and carry less, as Cycles
+  // does: a dark colour also takes some of the light that meets nothing inside.
+  let alpha = max(kept, vec3f(.2));
+  var throughput = kept / alpha;
+  let most = max(alpha.x, max(alpha.y, alpha.z));
+  // Dwivedi's distribution for light that has to get back to a flat surface.
+  let len = max(1. / sqrt(1. - pow(most, 2.44294 - .0215813 * most + .578637 / most)), 1.0001);
+  let phase = log((len + 1.) / (len - 1.));
+  // How far away the other side is, if it is near enough to get out there.
+  var other = 0.;
+  for (var k = 0; k < 256; k++) {
+    var guided = 0.;
+    var ahead = 0.;
+    var ahead_stretch = 1.;
+    var back = 0.;
+    var back_stretch = 1.;
+    var back_share = 0.;
+    var rate = 1.;
+    if (k > 0) {
+      guided = select(.75, .5, k < 10);
+      if (other > 0.) {
+        let x = clamp(dot(p - start, inward), 0., other);
+        back_share = 1. / (1. + exp((other - 2. * x) / (len * free)));
+      }
+      let u = rnd2();
+      var z: f32;
+      let aimed = rnd() < guided;
+      let away = aimed && rnd() < back_share;
+      if (aimed) {
+        z = len - (len + 1.) * exp(-u.x * phase);
+        if (away) { z = -z; }
+      } else {
+        z = 1. - 2. * u.x;
+      }
+      z = clamp(z, -1., 1.);
+      let r = sqrt(max(0., 1. - z * z));
+      d = basis(-inward) * vec3f(r * cos(2. * PI * u.y), r * sin(2. * PI * u.y), z);
+      // Densities as shares of an even one, 1/(4 pi).
+      ahead = 2. / ((len - z) * phase);
+      back = 2. / ((len + z) * phase);
+      ahead_stretch = 1. - z / len;
+      back_stretch = 1. + z / len;
+      if (aimed) { rate = select(ahead_stretch, back_stretch, away); }
+    }
+    let dist = -log(max(1. - rnd(), 1e-6)) * free / rate;
+    let reach = select(dist, max(dist, 10. * free), k == 0);
+    // Only the first step starts at the surface.
+    let h = intersect_from(p, d, select(0., ray_epsilon(), k == 0), reach, false);
+    if (k == 0 && h.tri >= 0) { other = max(dot(d, inward) * h.t, 0.); }
+    let out = h.tri >= 0 && h.t < dist;
+    let t = select(dist, h.t, out) / free;
+    let clear = exp(-t);
+    var odds = clear;
+    if (k > 0) {
+      let one = ahead * exp(-ahead_stretch * t) * select(ahead_stretch, 1., out);
+      let two = back * exp(-back_stretch * t) * select(back_stretch, 1., out);
+      odds = mix(clear, mix(one, two, back_share), guided);
+    }
+    throughput *= clear / max(odds, 1e-20);
+    if (out) {
       let i = u32(h.tri);
       let p0 = pos[3u * i].xyz;
-      var ng = normal_to_world(h.inst, cross(pos[3u * i + 1u].xyz - p0, pos[3u * i + 2u].xyz - p0));
+      let e1 = pos[3u * i + 1u].xyz - p0;
+      let e2 = pos[3u * i + 2u].xyz - p0;
+      note_epsilon(p, h.t, widest(e1, e2) * world_size(h.inst));
+      var ng = normal_to_world(h.inst, cross(e1, e2));
       if (dot(ng, d) < 0.0) { ng = -ng; }
       let ns = smooth_normal(h);
       exit_n = select(ng, select(ns, -ns, dot(ns, ng) < 0.0), dot(ns, ns) > 0.5);
       walk_tp = throughput;
+      if (trace_mode == 0u) {
+        let t = tris[i];
+        let n_l = t.n0.xyz * (1. - h.b.x - h.b.y) + t.n1.xyz * h.b.x + t.n2.xyz * h.b.y;
+        let above = length(n_l) * world_size(h.inst) * round_height(e1, e2, t.n0.xyz, t.n1.xyz, t.n2.xyz, h.b);
+        rise = mat3x3f(exit_n, ng, vec3f(above, 0., 0.));
+      }
       return vec4f(p + d * h.t, 1.0);
     }
     p = p + d * dist;
     throughput *= alpha;
-    if (k >= 4) {
-      let q = clamp(max(throughput.x, max(throughput.y, throughput.z)), 0.05, 0.98);
-      if (max_alpha < 0.999 && rnd() > q) { return vec4f(0.0); }
-      if (max_alpha < 0.999) { throughput /= q; }
+    let left = max(throughput.x, max(throughput.y, throughput.z));
+    if (left < .05) {
+      if (rnd() * .05 >= left) { return vec4f(0.); }
+      throughput *= .05 / left;
     }
-    // Uniform direction on the sphere.
-    let u = rnd2();
-    let z = 1.0 - 2.0 * u.x;
-    let r = sqrt(max(0.0, 1.0 - z * z));
-    d = vec3f(r * cos(2.0 * PI * u.y), r * sin(2.0 * PI * u.y), z);
   }
   return vec4f(0.0);
 }
@@ -4185,6 +4412,13 @@ fn catcher_miss(p: vec3f, dir: vec3f) -> bool {
   return any(abs(cross(to, dir)) > projected);
 }
 
+fn lamp_ahead(p: vec3f, dir: vec3f) -> bool {
+  for (var i = 0u; i < P.counts.x; i++) {
+    if (hit_light(p, dir, light_at(i)) < BIG) { return true; }
+  }
+  return false;
+}
+
 // Shadow catcher: how much of the floor's light at `p` the objects leave.
 fn catcher_ratio(p: vec3f) -> f32 {
   var free = 0.0;
@@ -4237,7 +4471,9 @@ fn catcher_ratio(p: vec3f) -> f32 {
     let dir = cosine_dir(n, u);
     // A cosine-weighted sample estimates irradiance as pi times radiance.
     // Use the authored sky for analytic gradients as well as HDR maps.
-    let e = PI * dot(environment(dir), CATCHER) / f32(dome);
+    // Bounced light stops at a lamp's panel, and finds none of the sky behind it.
+    let sky = map_count() != 0u || !lamp_ahead(p, dir);
+    let e = select(0., PI * dot(environment(dir), CATCHER) / f32(dome), sky);
     free += e;
     var visible = 1.;
     if (!catcher_miss(p, dir)) {
@@ -4627,15 +4863,8 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   let p0 = pos[3u * i].xyz;
   let e1 = pos[3u * i + 1u].xyz - p0;
   let e2 = pos[3u * i + 2u].xyz - p0;
-  // Include triangle extent in world space so huge planes near the origin keep
-  // enough offset above Metal RT BLAS quantization precision.
-  var world_scale = 1.0;
-  if (spec2_on(1024u)) {
-    let ow = inst_base(h.inst) + 6u;
-    world_scale = max(length(sdata[ow].xyz), max(length(sdata[ow + 1u].xyz), length(sdata[ow + 2u].xyz)));
-  }
-  let local_span = max(max(abs(e1.x), max(abs(e1.y), abs(e1.z))), max(abs(e2.x), max(abs(e2.y), abs(e2.z))));
-  note_epsilon(p, h.t, local_span * world_scale);
+  let world_scale = world_size(h.inst);
+  note_epsilon(p, h.t, widest(e1, e2) * world_scale);
   let ng_l = cross(e1, e2);
   let tn0 = tris[i].n0;
   let tn1 = tris[i].n1;
@@ -4941,12 +5170,15 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   // makes every reflective BSDF return zero. Fall back to the real face normal
   // only for that invalid frame; retain authored smooth/bump normals elsewhere.
   let facing = select(-1., 1., dot(ng, -rd) >= 0.);
+  if (trace_mode == 0u) {
+    let above = length(n_l) * world_scale * round_height(e1, e2, tn0.xyz, tn1.xyz, tn2.xyz, h.b);
+    found_rise = mat3x3f(safe_normalize(normal_to_world(h.inst, n_l)), ng, vec3f(select(0., above, facing > 0.), 0., 0.));
+  }
   var strand_nv = 0.;
   if (cap_on(2048u) && m.layers.x > 0. && !is_imported) {
     // Settled before the sheen's strength is worked out below: that depends
     // steeply on this angle, and the wrong one gives strands silver outlines.
     if (path_depth == 0u) {
-      // world_scale is measured only for instanced geometry, else it is 1.
       let rise = length(n_l) * world_scale * round_height(e1, e2, tn0.xyz, tn1.xyz, tn2.xyz, h.b);
       strand = vec3u(pack2x16snorm(oct_encode(n * facing)), pack2x16snorm(oct_encode(ng * facing)), bitcast<u32>(select(0., rise, facing > 0.)));
       strand_nv = dot(n, -rd) * facing;
@@ -5860,6 +6092,8 @@ fn path_core(px: vec2f)->Sample {
   var split_leg = false;
   // Looking through several panes uses up bounces before the view begins.
   var clear_bounces = 0u;
+  // High counts every one, as Cycles does.
+  let whole_depth = mode() == 0u && (P.opts.y & 524288u) == 0u;
   var deal = deal_glass();
   var frosted = false; // this path has met frosted glass
   var leg_count = select(select(1u, 2u, ((mode() == 2u || mode() == 3u) && spec_on(134217728u)) || (mode() != 1u && !opaque_native && spec_on(131072u))),
@@ -5922,7 +6156,9 @@ fn path_core(px: vec2f)->Sample {
         chain = select(3, 0, map_count() > 0u);
       }
     }
-    let leg_max = select(max_b, select(min(max_b, 2u), max_b, mode() != 2u), split_leg);
+    var leg_max = select(max_b, select(min(max_b, 2u), max_b, mode() != 2u), split_leg);
+    // What a leg left behind it had met before it began.
+    if (whole_depth) { leg_max -= min(leg_max, select(leg, 2u, leg == 3u)); }
     var hair_exits = 0u;
     var went_on = 1.; // the chance that the block came this far
     var clear_passes = 0u;
@@ -5930,7 +6166,9 @@ fn path_core(px: vec2f)->Sample {
   var open_sky = -1.;
   for (var b = 0u; b <= leg_max + 2u + clear_bounces; b++) {
     path_depth = b;
-    if (b > leg_max + clear_bounces && !primary) { break; }
+    // The last bounce still finds the lamps and the sky, but lights nothing.
+    let last_look = b > leg_max + clear_bounces && !primary;
+    if (last_look && !whole_depth) { break; }
     sampling_lobes=vec2f(select(1.,0.,limits.x>0u && used.x>=limits.x),select(1.,0.,limits.y>0u && used.y>=limits.y));
     var h:Hit;
     if (primary) {
@@ -6032,6 +6270,7 @@ fn path_core(px: vec2f)->Sample {
             glow_air_g = med.g;
             shading.light_group = 0xffffffffu;
             primary_lighting = true;
+            rise[2].x = 0.;
             s.radiance += scattered * glow_inline_from(fog_glow_r, floor_material(), Lobes(0., 0., 1., 0., 0.));
             note_glow_odds(scattered);
             primary_lighting = false;
@@ -6049,6 +6288,7 @@ fn path_core(px: vec2f)->Sample {
       }else{
         let event=medium_event(ro,rd,segment,b == 0u && !split_leg);
         if(event>=0.){
+          if(last_look){break;}
           let point=ro+rd*event;let med=sample_medium(point);
           tp*=med.albedo;
           shading.light_group = 0xffffffffu;
@@ -6123,6 +6363,7 @@ fn path_core(px: vec2f)->Sample {
     // Keep the explicit specialization here. Even with floor_t folded to
     // BIG, the GPU compiler cannot bound the hardware intersection distance.
     if (spec_on(16384u) && tf < h.t) {
+      if (last_look) { break; }
       lamp_share = vec3f(1.);
       let p = ro + rd * tf;
       if (floor_stored()) {
@@ -6189,6 +6430,7 @@ fn path_core(px: vec2f)->Sample {
       indirect_light_sampling = indirect_single_light();
       path_share = max(tp.x, max(tp.y, tp.z));
       let origin = p + n * ray_epsilon();
+      rise[2].x = 0.;
       shading.light_group = 0u;
       shading.prev_light_group = 0u;
       let direct = sample_lights(origin, n, -rd, dummy, Lobes(0.0, 0.0, 1.0, 0.0, 0.0), true);
@@ -6378,7 +6620,7 @@ fn path_core(px: vec2f)->Sample {
         s.radiance += value - detail;
       }
     }
-    if ((u32(m.policy.y) & 8u) != 0u) { break; }
+    if ((u32(m.policy.y) & 8u) != 0u || last_look) { break; }
     let was_primary = primary;
     glow_shared = false;
     prev_glow_sampled = false;
@@ -6386,6 +6628,7 @@ fn path_core(px: vec2f)->Sample {
     if (split_leg) { film_chance = 0.; }
     plain_sight = plain_sight && last_pdf == 0.;
     let p = sf.p + ng * ray_epsilon();
+    if (trace_mode == 0u && !is_hair(m)) { rise = found_rise; }
     // In opaque_native, follow pure-black display cover glass reflections
     // through the main path loop (multi-bounce, zero mirror_radiance code).
     if (opaque_native && mode() == 3u && !is_hair(m) && m.spec.y > 0.0 && front && primary &&
@@ -6794,7 +7037,7 @@ fn path_core(px: vec2f)->Sample {
       let entry_h = frame * sample_vndf(transpose(frame) * v, max(m.spec.x * m.spec.x, 0.0005), rnd2());
       let entry_dir = refract(-v, entry_h, 1. / max(m.extra.x, 1.));
       if (dot(entry_dir, ng) >= 0.) { break; }
-      let walk = random_walk(sf.p - ng * ray_epsilon(), entry_dir, m);
+      let walk = random_walk(sf.p - ng * ray_epsilon(), entry_dir, -n, m);
       if (walk.w <= 0.0) { break; }
       tp *= walk_tp * under_coat * entry_trans * sheen_exit / max(w.diff, 1e-6);
       let exit_p = walk.xyz + exit_n * ray_epsilon();

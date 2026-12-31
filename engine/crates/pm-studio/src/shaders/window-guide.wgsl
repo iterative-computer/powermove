@@ -11,7 +11,8 @@ struct Guide {
   fwd: vec4f,
   right: vec4f,       // w: horizontal tangent scale
   up: vec4f,          // w: vertical tangent scale
-  ground: vec4f,      // x: how high the floor lies
+  ground: vec4f,      // x: how high the floor lies, y: exposure
+  backdrop: vec4f,    // the light of a floor in no shade
 }
 @group(0) @binding(0) var<uniform> Q: Guide;
 // w: first-hit distance (negative for the void).
@@ -69,22 +70,32 @@ fn removed(i: u32) -> u32 {
   return pack_detail((display(max(shown + change * step, vec3f(0.0))) - display(shown)) / step * focus);
 }
 
+struct Look { origin: vec3f, direction: vec3f }
+fn looks(at: vec2u) -> Look {
+  let ndc = (vec2f(at) + 0.5) / vec2f(Q.dims.xy) * 2.0 - 1.0;
+  let across = Q.right.xyz * ndc.x * Q.right.w - Q.up.xyz * ndc.y * Q.up.w;
+  if (Q.dims.w != 0u) { return Look(Q.pos.xyz + across, Q.fwd.xyz); }
+  return Look(Q.pos.xyz, normalize(Q.fwd.xyz + across));
+}
+// Only the object at the stored distance is the one this pixel shows.
+fn object_at(view: Look, distance: f32) -> u32 {
+  var rq: ray_query;
+  rayQueryInitialize(&rq, tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE, 3u, distance * 0.95, distance * 1.05, view.origin, view.direction));
+  rayQueryProceed(&rq);
+  let hit = rayQueryGetCommittedIntersection(&rq);
+  if (hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE) { return min(hit.instance_index, 0xffffu); }
+  return 0xffffu;
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= Q.dims.xy)) { return; }
   let i = g.y * Q.dims.x + g.x;
-  let ndc = (vec2f(g.xy) + 0.5) / vec2f(Q.dims.xy) * 2.0 - 1.0;
-  let across = Q.right.xyz * ndc.x * Q.right.w - Q.up.xyz * ndc.y * Q.up.w;
-  var origin = Q.pos.xyz;
-  var direction = normalize(Q.fwd.xyz + across);
-  if (Q.dims.w != 0u) {
-    origin += across;
-    direction = Q.fwd.xyz;
-  }
+  let view = looks(g.xy);
   var distance = guide[i].w;
   // The shadows on the floor have noise like everything else.
   let bare = Q.dims.z != 0u && distance <= 0.0;
-  if (bare) { distance = (Q.ground.x - origin.y) / direction.y; }
+  if (bare) { distance = (Q.ground.x - view.origin.y) / view.direction.y; }
   if (distance <= 0.0 || !(distance < 1e20)) {
     kept[i] = Kept(-1.0, 0u, 0u);
     return;
@@ -109,12 +120,43 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     kept[i] = Kept(distance, FLOOR | spread, 0u);
     return;
   }
-  // Only the object at the stored distance is the one this pixel shows.
-  var rq: ray_query;
-  rayQueryInitialize(&rq, tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE, 3u, distance * 0.95, distance * 1.05, origin, direction));
-  rayQueryProceed(&rq);
-  let hit = rayQueryGetCommittedIntersection(&rq);
-  var object = 0xffffu;
-  if (hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE) { object = min(hit.instance_index, 0xffffu); }
-  kept[i] = Kept(distance, object | spread, removed(i));
+  kept[i] = Kept(distance, object_at(view, distance) | spread, removed(i));
+}
+
+// How far what a pixel's rays found is likely off, in steps of the finished
+// picture, squared. The planes hold sums here: raw light with the rays in w, the
+// floor's in `denoised`, and after the emission the sum of squares. See
+// ray_variance() in compact.wgsl.
+fn off_by(p: vec2i) -> f32 {
+  let q = vec2u(clamp(p, vec2i(0), vec2i(Q.dims.xy) - 1));
+  let j = q.y * Q.dims.x + q.x;
+  let n = max(raw[j].w, 1.0);
+  let mean = (raw[j].xyz + emission[j].xyz + denoised[j].xyz) / n;
+  let light = max(mean * Q.ground.y, vec3f(0.002));
+  let step = 0.02 * light;
+  let curve = (display(light + step) - display(light)) / step * Q.ground.y;
+  let whole = max(Q.backdrop.xyz, vec3f(1e-4));
+  let slope = mix(curve, display(whole * Q.ground.y) / whole, saturate(denoised[j].xyz / max(mean * n, vec3f(1e-6))));
+  let spread = max(emission[Q.dims.x * Q.dims.y + j].xyz / n - mean * mean, vec3f(0.0)) / max(n - 1.0, 1.0);
+  return dot(spread * slope * slope, vec3f(1.0 / 3.0)) * 255.0 * 255.0;
+}
+
+// For frames that show what their rays found: nothing was taken out of them.
+@compute @workgroup_size(8, 8)
+fn traced(@builtin(global_invocation_id) g: vec3u) {
+  if (any(g.xy >= Q.dims.xy)) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  let view = looks(g.xy);
+  var distance = guide[i].w;
+  let bare = Q.dims.z != 0u && distance <= 0.0;
+  if (bare) { distance = (Q.ground.x - view.origin.y) / view.direction.y; }
+  if (distance <= 0.0 || !(distance < 1e20)) {
+    kept[i] = Kept(-1.0, 0u, 0u);
+    return;
+  }
+  var noise = 0.0;
+  for (var k = 0; k < 9; k++) { noise += off_by(vec2i(g.xy) + vec2i(k % 3, k / 3) - 1) / 9.0; }
+  noise = sqrt(max(noise, off_by(vec2i(g.xy))));
+  let spread = pack2x16float(vec2f(0.0, min(noise, 100.0))) & 0xffff0000u;
+  kept[i] = Kept(distance, select(object_at(view, distance), FLOOR, bare) | spread, 0u);
 }

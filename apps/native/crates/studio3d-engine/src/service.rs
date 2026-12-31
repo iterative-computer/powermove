@@ -60,6 +60,20 @@ const SETTLED_SAMPLING: pm_studio::gpu::AdaptiveConfig = pm_studio::gpu::Adaptiv
     fast_adaptive: false,
 };
 
+/// How a frame of a High export is traced. A pixel's own noise says when it has
+/// enough, see [`Renderer::rays_per_level`], between these two.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+fn high_sampling(q: &crate::extract::FinalQuality) -> pm_studio::gpu::AdaptiveConfig {
+    pm_studio::gpu::AdaptiveConfig {
+        min_samples: q.min_samples,
+        max_samples: q.max_samples,
+        relative_error: 0.,
+        absolute_error: 0.,
+        budget_ms: 0,
+        fast_adaptive: false,
+    }
+}
+
 /// Draw fresh paths on every video frame. The export history averages them,
 /// where a repeated pattern would stay on screen.
 #[cfg(all(feature = "oidn", target_os = "macos"))]
@@ -75,9 +89,8 @@ fn frame_salt(salt: u32, ticks: i64) -> u32 {
 fn configure_native(r: &mut Renderer, q: &crate::extract::FinalQuality, caustics: bool, video: bool, salt: u32) {
     r.live = false;
     r.sampling_policy = q.sampling;
-    r.quick = q.quick();
-    // Its few samples say how little to trace, not how finely to look at outlines.
-    r.detail_samples = if q.quick() { 128 } else { q.max_samples };
+    r.whole_paths = q.high;
+    r.detail_samples = q.max_samples;
     r.caustics_enabled = caustics;
     r.set_precomputed_caustics(caustics);
     // Tells a video's frames, which measure where to aim at glowing meshes.
@@ -1076,7 +1089,7 @@ impl StudioService {
                 && (separate_backdrop || outputs.len() == 2);
         }
         if let Some(q) = &mut quality {
-            if !strict_sampling && q.denoise && q.half_resolution_guides {
+            if !strict_sampling && !q.high && q.denoise && q.half_resolution_guides {
                 q.min_samples = features.floor(q.min_samples, q.max_samples);
             }
         }
@@ -1635,6 +1648,8 @@ impl StudioService {
             return Err(pm_studio::SUPERSEDED.into());
         }
         r.lean_paths = false;
+        r.whole_paths = false;
+        r.keep_first_hits = false;
         r.preserve_highlights = tier != Tier::QualityPlayback;
         r.export_filter = export.is_some() && !interactive_preview;
         r.resolve_emissive_maps = !live;
@@ -1857,6 +1872,7 @@ impl StudioService {
                 r.reset_export_temporal();
             }
             let split = !combined_all && outputs.len() > 1;
+            r.keep_first_hits = split && q.high;
             if combined_all || split {
                 let include_void = outputs.iter().any(|(_, _, v)| *v);
                 r.set_output_all_objects(include_void);
@@ -1882,14 +1898,21 @@ impl StudioService {
             };
             let ic_result = if film {
                 take_film(r, adaptive_cfg.budget_ms, salt, |r| {
+                    if q.high {
+                        let (texture, _) = r.render_instant_cycles_adaptive_texture_interruptible(
+                            1, bounces, pm_studio::oidn::Quality::Balanced, flip_y, high_sampling(&q), cancel_opt,
+                        )?;
+                        return Ok(layers_of(r, &texture));
+                    }
                     let scale = q.video_scale(features.native_scale(q.max_samples));
                     let (texture, _) = r.render_instant_cycles_texture_interruptible(
                         scale, bounces, pm_studio::oidn::Quality::Balanced, flip_y, cancel_opt,
                     )?;
                     Ok(layers_of(r, &texture))
                 }, flip_y)
-            } else if adaptive_still {
-                r.render_instant_cycles_adaptive_texture_interruptible(scale, bounces, oidn_q, flip_y, adaptive_cfg, cancel_opt)
+            } else if adaptive_still || q.high {
+                let sampling = if q.high { high_sampling(&q) } else { adaptive_cfg };
+                r.render_instant_cycles_adaptive_texture_interruptible(scale, bounces, oidn_q, flip_y, sampling, cancel_opt)
                     .map(|(texture, _)| layers_of(r, &texture))
             } else {
                 r.render_instant_cycles_texture_interruptible(scale, bounces, oidn_q, flip_y, cancel_opt)
@@ -2602,7 +2625,7 @@ impl StudioService {
 
 #[cfg(all(feature = "oidn", target_os = "macos"))]
 fn native_bounces(q: crate::extract::FinalQuality, preview: bool, heavy: bool, moving: bool) -> u32 {
-    if q.custom || q.strict_custom() {
+    if q.custom || q.high || q.strict_custom() {
         q.max_bounces
     } else if preview {
         q.max_bounces.min(if heavy { 5 } else { 6 })
@@ -2963,7 +2986,7 @@ mod tests {
             caustics: false,
             denoise: true,
             half_resolution_guides: true,
-            custom: true,
+            custom: true, high: false,
         };
         for depth in [1, 16, 32] {
             q.max_bounces = depth;
@@ -2989,7 +3012,7 @@ mod tests {
             caustics: true,
             denoise: true,
             half_resolution_guides: true,
-            custom: false,
+            custom: false, high: false,
         };
         let view = HeldView {
             composition: "office".into(),

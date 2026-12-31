@@ -335,6 +335,30 @@ impl Compaction {
     }
 }
 
+/// The rays a pixel gets from each of the `moments` of an exposure, every time
+/// they are gone through: twice as many in all each time, from about `least` to
+/// about `most`.
+pub(super) fn exposure_shares(moments: u32, least: u32, most: u32) -> Vec<u32> {
+    let mut shares = vec![(least / moments).max(1)];
+    loop {
+        let each: u32 = shares.iter().sum();
+        let left = (most / moments).saturating_sub(each);
+        let more = if left < 2 * each { left } else { each };
+        if more == 0 {
+            return shares;
+        }
+        shares.push(more);
+    }
+}
+
+#[test]
+fn an_exposure_spends_what_a_sharp_frame_may() {
+    assert_eq!(exposure_shares(8, 32, 256), [4, 4, 8, 16]);
+    assert_eq!(exposure_shares(5, 32, 256), [6, 6, 12, 27]);
+    assert_eq!(exposure_shares(31, 32, 256), [1, 1, 2, 4]);
+    assert_eq!(exposure_shares(2, 32, 32), [16]);
+}
+
 impl Renderer {
     #[cfg_attr(not(all(feature = "oidn", target_os = "macos")), allow(dead_code))]
     pub(super) fn ensure_compact_pipeline(

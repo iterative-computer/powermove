@@ -160,6 +160,11 @@ export const dynamicRanges = [
   { v: "pq", label: "HDR · PQ" },
   { v: "hlg", label: "HDR · HLG" },
 ];
+/** How an export renders 3D: see `studioRender`. */
+export const studioRenders = [
+  { v: "fast", label: "Fast" },
+  { v: "high", label: "High" },
+] as const;
 export const qualities = [
   { v: "draft", label: "Draft · 4 Mbps" },
   { v: "social", label: "Social · 8 Mbps" },
@@ -209,9 +214,9 @@ export const rows = {
   quality: ["Quality", "Video bitrate used for video exports."],
   mblur: ["Motion Blur", "Render motion blur for moving layers."],
   studioTime: ["Render Time", "Measured on this Mac for this scene and size."],
-  studioFast: [
-    "Fast 3D Render",
-    "Two to four times faster, for a quick look. Fine texture is softer and dim rooms can look grainy. Full quality is always the default.",
+  studioRender: [
+    "3D Quality",
+    "Fast suits most videos. High shows finer texture, reflections and outlines, and takes longer.",
   ],
   studioReducedSize: [
     "Render at 75% Size",

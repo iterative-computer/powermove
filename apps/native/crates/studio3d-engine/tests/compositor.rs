@@ -332,7 +332,7 @@ impl SceneSource for Video {
             sampling: Default::default(),
             min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
             caustics: false, denoise: true, half_resolution_guides: true,
-            custom: false,
+            custom: false, high: false,
         }))
     }
 }

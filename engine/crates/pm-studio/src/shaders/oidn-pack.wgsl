@@ -41,10 +41,14 @@ fn encode(c: vec3f) -> vec3f {
   return select(1.055 * pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
 }
 
+// A frame that shows what its rays found: see traced.wgsl.
+fn traced() -> bool { return Q.film_mode == 4u; }
+
 // The filter sees nothing past the frame and tints its outermost pixels.
 // The light just inside is the better guess there, but where the two are further
 // apart than that tint: something else begins there.
 fn filtered(xy: vec2i, idx: u32) -> vec3f {
+  if (traced()) { return max(denoised[idx].xyz, vec3f(0.)); }
   let inside = min(clamp(xy, vec2i(1), max(vec2i(Q.dims.xy) - 2, vec2i(1))), vec2i(Q.dims.xy) - 1);
   let k = u32(inside.y) * Q.dims.x + u32(inside.x);
   let same = emission_cov[k].w == emission_cov[idx].w;
@@ -460,12 +464,28 @@ fn finish_floor(xy: vec2i, idx: u32, light: vec3f) -> vec3f {
   }
   if (least >= 1.) { return display(light); }
   // Nothing else shows here: take the shade floor_even_v() left.
-  if (bare && Q.haze <= 0.) { return display(direct(idx) + backdrop_light(film[idx].y)); }
+  if (bare && Q.haze <= 0. && !traced()) { return display(direct(idx) + backdrop_light(film[idx].y)); }
 
   let full = backdrop_light(1.);
   let floor = floor_share(film[idx].w);
   let dim = floor.dim;
   let own = filtered(xy, idx) + direct(idx);
+  // Its rays also tell how much floor it shows, and how bright. That can be more
+  // than the backdrop, beside something pale, but does not show as more. Cutting
+  // off what each pixel has too much would keep the darker half of its noise:
+  // calm() in window.wgsl does so once it is gone. Go by what is around where
+  // something else covers a part.
+  if (traced() && Q.haze <= 0.) {
+    var around = vec2f(0.);
+    for (var k = 0; k < 9 && cover > 0.; k++) {
+      let p = clamp(xy + vec2i(k % 3, k / 3) - 1, vec2i(0), far);
+      let there = floor_share(film[u32(p.y) * Q.dims.x + u32(p.x)].w);
+      around += vec2f(there.light, there.open);
+    }
+    let open = floor.light * min(around.y / max(around.x, 1e-6), 1.);
+    if (cover <= 0.) { return Q.backdrop.xyz * floor.light; }
+    return over_backdrop(max(own - floor.light * dim * full, vec3f(0.)), 0., open);
+  }
   if (bare) { return over_backdrop(haze_light(xy, idx, full) + direct(idx), 0., film[idx].y); }
   let plain = dot(own, vec3f(1.)) / max(dot(full, vec3f(1.)) * dim, 1e-6);
   var sum = vec2f(0.);
@@ -575,7 +595,10 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   }
   if (Q.texture_only != 0u) {
     let y = select(g.y, Q.dims.y - 1u - g.y, Q.flip_y > 0u);
-    textureStore(frame_image, vec2u(g.x, y), clamp(c, vec4f(0.0), vec4f(1.0)));
+    let shown = clamp(c, vec4f(0.0), vec4f(1.0)) * 255.;
+    textureStore(frame_image, vec2u(g.x, y), floor(shown + .5) / 255.);
+    // What the picture has no room for, for the frames it is averaged with.
+    if (traced()) { packed[idx] = pack4x8snorm((shown - floor(shown + .5)) * 2.); }
     return;
   }
   let q = vec4u(clamp(c, vec4f(0.0), vec4f(1.0)) * 255.0 + 0.5);

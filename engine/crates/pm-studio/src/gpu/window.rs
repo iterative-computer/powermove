@@ -7,6 +7,7 @@ pub struct FilmGuide {
     size: (u32, u32),
     view: [[f32; 4]; 4],
     ortho: u32,
+    traced: bool,
     worlds: Vec<[f32; 12]>,
 }
 
@@ -17,6 +18,7 @@ struct GuideParams {
     view: [[f32; 4]; 4],
     /// How high the floor lies.
     ground: [f32; 4],
+    backdrop: [f32; 4],
 }
 
 #[repr(C)]
@@ -24,16 +26,20 @@ struct GuideParams {
 struct WindowParams {
     dims: [u32; 4],
     k: [f32; 4],
+    backdrop: [f32; 4],
     views: [[[f32; 4]; 4]; 3],
 }
 
 /// The passes that make a [`FilmGuide`] and lay frames over each other.
 pub(super) struct Window {
-    guide: wgpu::ComputePipeline,
+    guide: [wgpu::ComputePipeline; 2],
+    /// What High shows of a frame, see traced.wgsl.
+    show: [wgpu::ComputePipeline; 2],
     /// `lay`, `compare`, `gather`, `restore`, `weigh` and `calm`, in this order.
     passes: [wgpu::ComputePipeline; 6],
     /// Goes after `lay` for frames further off, a pair at a time.
     widen: wgpu::ComputePipeline,
+    judge: wgpu::ComputePipeline,
     /// What the passes hand each other, for frames of this size.
     between: Option<([wgpu::Buffer; 3], (u32, u32))>,
 }
@@ -64,11 +70,14 @@ impl Window {
         let guide = include_str!("../shaders/window-guide.wgsl").replacen(
             "enable wgpu_ray_query;", &format!("enable wgpu_ray_query;\n{DISPLAY_TONE_WGSL}"), 1);
         let guide = module("film guide", guide.into());
+        let traced = module("traced film", format!("{DISPLAY_TONE_WGSL}\n{}", include_str!("../shaders/traced.wgsl")).into());
         let window = module("film window", include_str!("../shaders/window.wgsl").into());
         Self {
-            guide: pipeline(&guide, "main"),
+            guide: ["main", "traced"].map(|entry| pipeline(&guide, entry)),
+            show: ["show", "keep_rest"].map(|entry| pipeline(&traced, entry)),
             passes: ["lay", "compare", "gather", "restore", "weigh", "calm"].map(|entry| pipeline(&window, entry)),
             widen: pipeline(&window, "widen"),
+            judge: pipeline(&window, "judge"),
             between: None,
         }
     }
@@ -128,6 +137,53 @@ impl Renderer {
     /// `floor`: 1 where partly covered pixels are finished with the floor behind
     /// them, 2 where the full ones beside them show the light they traced.
     pub(super) fn keep_film_guide(&mut self, denoised: &wgpu::Buffer, floor: u32) {
+        self.keep_guide(false, floor, [&self.bgsum, &self.accum, denoised, &self.ebuf].map(Clone::clone));
+    }
+
+    /// The same for a frame that shows what its rays found, from the sums that
+    /// they left. `floor`: whether bare pixels show one.
+    pub(super) fn keep_traced_guide(&mut self, floor: bool) {
+        self.keep_guide(true, u32::from(floor), [&self.gbuf, &self.accum, &self.bgsum, &self.ebuf].map(Clone::clone));
+    }
+
+    /// Put what the rays found where the denoiser leaves its picture, but for the
+    /// grain. The guide of the frame says how much of that there is.
+    pub(super) fn show_traced(&mut self, picture: &wgpu::Buffer) {
+        let window = self.window.get_or_insert_with(|| Window::new(&self.device));
+        let Some(guide) = &self.film_guide else { return };
+        let params = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("traced params"),
+            contents: bytemuck::cast_slice(&[guide.size.0, guide.size.1, 0, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let clean = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("denoised film"),
+            size: picture.size(),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(picture, 0, &clean, 0, picture.size());
+        let bound = [&params, &self.accum, picture, &clean, &self.ebuf, &guide.kept].map(|b| b.as_entire_binding());
+        pass(&self.device, &mut enc, &window.show[0], &(0..).zip(bound).collect::<Vec<_>>(), guide.size);
+        self.queue.submit([enc.finish()]);
+    }
+
+    /// Beside a traced frame, what its picture of 8 bits has no room for.
+    pub(super) fn keep_rest(&mut self) {
+        let (Some(window), Some(guide)) = (&self.window, &self.film_guide) else { return };
+        let params = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("traced params"),
+            contents: bytemuck::cast_slice(&[guide.size.0, guide.size.1, 0, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let bound = [(0, params.as_entire_binding()), (6, self.packed.as_entire_binding()), (7, guide.kept.as_entire_binding())];
+        pass(&self.device, &mut enc, &window.show[1], &bound, guide.size);
+        self.queue.submit([enc.finish()]);
+    }
+
+    fn keep_guide(&mut self, traced: bool, floor: u32, film: [wgpu::Buffer; 4]) {
         self.film_guide = None;
         let Some(tlas) = self.rt.as_ref().filter(|rt| rt.group.is_some()).and_then(|rt| rt.tlas.as_ref()) else { return };
         if !self.hardware_rt {
@@ -139,7 +195,7 @@ impl Renderer {
         let ortho = self.base.opts[3] & 1;
         let params = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("film guide params"),
-            contents: bytemuck::bytes_of(&GuideParams { dims: [size.0, size.1, floor, ortho], view, ground: [self.base.ground[3], 0., 0., 0.] }),
+            contents: bytemuck::bytes_of(&GuideParams { dims: [size.0, size.1, floor, ortho], view, ground: [self.base.ground[3], self.exposure, 0., 0.], backdrop: self.base.backdrop }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let kept = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -148,16 +204,16 @@ impl Renderer {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let bound = [
-            params.as_entire_binding(), self.bgsum.as_entire_binding(), self.accum.as_entire_binding(),
-            denoised.as_entire_binding(), self.ebuf.as_entire_binding(), kept.as_entire_binding(), tlas.as_binding(),
-            self.gbuf.as_entire_binding(),
-        ];
-        let bound: Vec<_> = (0..).zip(bound).collect();
+        let mut bound = vec![(0, params.as_entire_binding())];
+        bound.extend((1..).zip(film.iter().map(|b| b.as_entire_binding())));
+        bound.extend([(5, kept.as_entire_binding()), (6, tlas.as_binding())]);
+        if !traced {
+            bound.push((7, self.gbuf.as_entire_binding()));
+        }
         let mut enc = self.device.create_command_encoder(&Default::default());
-        pass(&self.device, &mut enc, &window.guide, &bound, size);
+        pass(&self.device, &mut enc, &window.guide[usize::from(traced)], &bound, size);
         self.queue.submit([enc.finish()]);
-        self.film_guide = Some(FilmGuide { kept, size, view, ortho, worlds: self.current_instance_worlds.clone() });
+        self.film_guide = Some(FilmGuide { kept, size, view, ortho, traced, worlds: self.current_instance_worlds.clone() });
     }
 
     /// `now` with the noise it does not share with the frames before and after
@@ -181,6 +237,7 @@ impl Renderer {
                 && picture.format() == wgpu::TextureFormat::Rgba8Unorm
                 && guide.worlds.len() == now.1.worlds.len()
                 && guide.ortho == now.1.ortho
+                && guide.traced == now.1.traced
         };
         let beside = beside.map(|side| side.filter(|side| fits(*side)));
         if !fits(now) || beside.iter().all(Option::is_none) {
@@ -208,8 +265,13 @@ impl Renderer {
                 moves.push([0.; 12]);
             }
             let params = WindowParams {
-                dims: [w, h, u32::from(flip_y) | there << 1, now.1.ortho],
-                k: [0.25, 1.5 / 255., 2., share],
+                dims: [w, h, u32::from(flip_y) | there << 1 | u32::from(now.1.traced) << 3, now.1.ortho],
+                k: if now.1.traced {
+                    [0.02, 1.5, 2., share]
+                } else {
+                    [0.25, 1.5 / 255., 2., share]
+                },
+                backdrop: [self.backdrop[0], self.backdrop[1], self.backdrop[2], 1.],
                 views: [now.1.view, beside[0].1.view, beside[1].1.view],
             };
             let buffer = |label, contents: &[u8], usage| {
@@ -245,15 +307,26 @@ impl Renderer {
         let tiled = (w.div_ceil(TILE), h.div_ceil(TILE));
         let uses: [(&[u32], _); 6] = [
             (&[0, 1, 2, 3, 4, 5, 6, 7, 9], (w, h)), (&[0, 9, 10], tiled), (&[0, 10, 11], tiled),
-            (&[0, 9, 11], (w, h)), (&[0, 9], (w, h)), (&[0, 8, 9], (w, h)),
+            (&[0, 9, 11], (w, h)), (&[0, 9], (w, h)), (&[0, 1, 8, 9], (w, h)),
         ];
         let mut enc = self.device.create_command_encoder(&Default::default());
+        let judge = |enc: &mut wgpu::CommandEncoder, params: &wgpu::Buffer| {
+            if now.1.traced {
+                let bound = [(0, params.as_entire_binding()), (1, all[1].clone()), (5, all[5].clone()), (9, all[9].clone())];
+                pass(&self.device, enc, &window.judge, &bound, (w, h));
+            }
+        };
         for (i, (pipeline, (used, size))) in window.passes.iter().zip(uses).enumerate() {
+            // Nothing was taken out of a frame that shows what its rays found.
+            if now.1.traced && (1..4).contains(&i) {
+                continue;
+            }
             let bound: Vec<_> = used.iter().map(|i| (*i, all[*i as usize].clone())).collect();
             pass(&self.device, &mut enc, pipeline, &bound, size);
             if i > 0 {
                 continue;
             }
+            judge(&mut enc, &params);
             for (pair, frames) in further.iter().zip((5u8..).step_by(2)) {
                 let (params, moves) = placed(*pair, 3, 2. / f32::from(frames));
                 let texture = wgpu::BindingResource::TextureView;
@@ -265,6 +338,7 @@ impl Renderer {
                     (9, laid.as_entire_binding()),
                 ];
                 pass(&self.device, &mut enc, &window.widen, &bound, (w, h));
+                judge(&mut enc, &params);
             }
         }
         self.queue.submit([enc.finish()]);
@@ -357,6 +431,7 @@ mod tests {
             size: (W, H),
             view: [[x, 0., 0., 0.], [0., 0., -1., 0.], [1., 0., 0., W as f32 / 2.], [0., 1., 0., H as f32 / 2.]],
             ortho: 1,
+            traced: false,
             worlds: vec![],
         }
     }

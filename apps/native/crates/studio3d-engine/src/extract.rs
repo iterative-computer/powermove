@@ -88,17 +88,13 @@ pub struct FinalQuality {
     pub half_resolution_guides: bool,
     /// Has sampling bounds of its own instead of the usual ones.
     pub custom: bool,
+    /// Shows what its rays found, which are many more. The export quality High.
+    pub high: bool,
 }
 impl FinalQuality {
     /// A reference picture: retains full adaptive path tracing.
     pub fn unhurried(&self) -> bool {
         !self.half_resolution_guides
-    }
-
-    /// The Fast export quality: a preset with fewer samples than any scene needs
-    /// to come out clean everywhere. Own numbers, however low, are kept as given.
-    pub fn quick(&self) -> bool {
-        !self.custom && self.max_samples < 16
     }
 
     /// Authored custom quality or explicit high-sample / zero-threshold policy
@@ -108,9 +104,10 @@ impl FinalQuality {
         // budget, not a request for a reference render. Treating every custom
         // preset as strict sent whole video exports down the per-frame
         // adaptive path (30+ s a frame at 1080p).
-        self.noise_threshold == 0.0
-            || self.min_samples >= 32
-            || (self.max_samples >= 256 && self.noise_threshold <= 0.03)
+        !self.high
+            && (self.noise_threshold == 0.0
+                || self.min_samples >= 32
+                || (self.max_samples >= 256 && self.noise_threshold <= 0.03))
     }
 
     /// How many times Final's sampling an authored ceiling asks of a video

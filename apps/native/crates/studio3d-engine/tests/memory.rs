@@ -74,7 +74,7 @@ impl SceneSource for Source {
             caustics: true,
             denoise: true,
             half_resolution_guides: true,
-            custom: false,
+            custom: false, high: false,
         }))
     }
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {

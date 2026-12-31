@@ -1632,9 +1632,14 @@ pub fn scene_summary(p: &Published) -> Result<Option<Value>> {
 /// the measured M5 worker timings: tracing
 /// scales with samples and pixels, OIDN adds a fixed cost per frame.
 pub fn estimate_seconds_per_frame(quality: &Value, width: f64, height: f64) -> f64 {
+    let pixels = (width * height / (1920. * 1080.)).max(0.05);
+    // Its limit on rays says little: most pixels stop far below. A phone takes a
+    // third of this, chrome twice as long, and a row of glass balls seven times.
+    if quality["preset"] == pm_scene3d::quality::HIGH {
+        return 15. * pixels + 0.5;
+    }
     let max = quality["maxSamples"].as_f64().unwrap_or(256.);
     let min = quality["minSamples"].as_f64().unwrap_or(32.);
-    let pixels = (width * height / (1920. * 1080.)).max(0.05);
     // Adaptive stopping usually lands between the floor and the ceiling.
     let samples = min + (max - min) * 0.35;
     // Hero at 256 samples traced in ~2.1 s; ~1.3 s OIDN + readback per frame.

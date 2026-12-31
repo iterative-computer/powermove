@@ -330,15 +330,30 @@ fn main() {
                             r.set_camera(&s);
                             r.set_time_seed(step * 8);
                             let timer = Instant::now();
+                            // `--high N`: as High exports, with up to N rays a pixel.
+                            let high: u32 = arg(&args, "--high", "0").parse().unwrap();
+                            if high > 0 {
+                                r.whole_paths = true;
+                                if let Some(rays) = args.iter().position(|a| a == "--rays") {
+                                    r.rays_per_level = args[rays + 1].parse().unwrap();
+                                }
+                                r.resampled_gi = false;
+                                r.export_temporal = false;
+                            }
                             // As many rays as `FinalQuality::video_scale` asks for.
-                            let (picture, _) = r
+                            let (picture, _) = if high > 0 {
+                                r.render_instant_cycles_adaptive_texture_interruptible(
+                                    1, 8, pm_studio::oidn::Quality::Balanced, false,
+                                    pm_studio::gpu::AdaptiveConfig { min_samples: 32, max_samples: high, relative_error: 0., absolute_error: 0., budget_ms: 0, fast_adaptive: false }, None,
+                                ).unwrap()
+                            } else { r
                                 .render_instant_cycles_texture(
                                     policy.native_scale(spp).max(4),
                                     8,
                                     pm_studio::oidn::Quality::Balanced,
                                     false,
                                 )
-                                .unwrap();
+                                .unwrap() };
                             let guide = r.take_film_guide();
                             finished(r.device());
                             frame_seconds.push(timer.elapsed().as_secs_f64());

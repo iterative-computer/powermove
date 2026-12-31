@@ -475,9 +475,13 @@
               }
             }
           },
-          "studioFast": {
-            "type": "boolean",
-            "description": "Render this export's 3D in a fraction of the time, for a look at the motion: fine texture comes out softer and dim rooms grainy. Default false: full quality. Not with studioQuality."
+          "studioRender": {
+            "type": "string",
+            "enum": [
+              "fast",
+              "high"
+            ],
+            "description": "How this export's 3D is rendered. fast, the default, suits most videos. high traces many more rays, for finer texture, reflections and outlines, and takes longer. Not with studioQuality."
           },
           "studioRenderScale": {
             "type": "number",

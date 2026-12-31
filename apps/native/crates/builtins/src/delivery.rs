@@ -97,8 +97,8 @@ pub fn studio_estimate(
     }
     let comp = summary;
     let mut policy = pm_panel_studio3d::properties::export_quality(&comp)?;
-    if fast(options) {
-        policy = pm_scene3d::quality::fast();
+    if high(options) {
+        policy = pm_scene3d::quality::high();
     }
     let scale=if options.opaque.get("studioReducedSize").and_then(Value::as_bool)==Some(true){0.75}else{1.};
     let per = pm_panel_studio3d::properties::estimate_seconds_per_frame(&policy, width*scale, height*scale);
@@ -107,9 +107,9 @@ pub fn studio_estimate(
         pm_panel_studio3d::properties::about(per * frames as f64)
     ))
 }
-/// Whether these options ask for the Fast 3D render.
-pub(crate) fn fast(options: &pm_promedia::export_panel::Options) -> bool {
-    options.opaque.get("studioFast").and_then(Value::as_bool) == Some(true)
+/// Whether these options ask for High 3D quality.
+pub(crate) fn high(options: &pm_promedia::export_panel::Options) -> bool {
+    options.opaque.get("studioRender").and_then(Value::as_str) == Some("high")
 }
 /// The measured Studio estimate (the viewer's `studioExportEstimate`) for
 /// this export, in the sheet's words: "3D render: about 2–3 min" when it's
@@ -122,7 +122,7 @@ pub fn measured_estimate_scaled(
     height: u32,
     frames: u64,
     render_scale:f64,
-    fast: bool,
+    high: bool,
 ) -> Option<String> {
     match state["status"].as_str()? {
         "queued" | "measuring" => Some(format!("{ESTIMATE}measuring…")),
@@ -133,7 +133,7 @@ pub fn measured_estimate_scaled(
                 || e["height"].as_u64() != Some(height as u64)
                 || e["frames"].as_u64() != Some(frames)
                 || (e["renderScale"].as_f64().unwrap_or(1.)-render_scale).abs()>1e-6
-                || e["fast"].as_bool().unwrap_or(false) != fast
+                || e["high"].as_bool().unwrap_or(false) != high
             {
                 return Some(format!("{ESTIMATE}measuring…"));
             }
@@ -1385,11 +1385,11 @@ mod scale_estimate_tests {
         state["estimate"].as_object_mut().unwrap().remove("renderScale");
         assert!(say(&state,1.).contains("about"));
         assert!(say(&state,0.75).contains("measuring"));
-        // So does turning Fast on.
-        let fast=|s:&serde_json::Value|super::measured_estimate_scaled(s,1920,1080,30,1.,true).unwrap();
-        assert!(fast(&state).contains("measuring"));
-        state["estimate"]["fast"]=true.into();
-        assert!(fast(&state).contains("about"));
+        // So does choosing High.
+        let high=|s:&serde_json::Value|super::measured_estimate_scaled(s,1920,1080,30,1.,true).unwrap();
+        assert!(high(&state).contains("measuring"));
+        state["estimate"]["high"]=true.into();
+        assert!(high(&state).contains("about"));
         assert!(say(&state,1.).contains("measuring"));
     }
 }

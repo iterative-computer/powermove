@@ -574,20 +574,20 @@ fn video_render_scale_is_explicit_validated_and_defaults_to_full_size() {
 }
 
 #[test]
-fn a_fast_export_is_asked_for_by_name_and_never_kept_in_the_project() {
+fn a_high_export_is_asked_for_by_name_and_never_kept_in_the_project() {
     use pm_mcp::{catalog, services::VideoOptions};
-    let args = json!({"studioFast": true});
+    let args = json!({"studioRender": "high"});
     catalog::validate("export_video", &args).unwrap();
     let quality = VideoOptions::parse(&args).unwrap().studio_quality.unwrap();
     let standard = pm_scene3d::quality::standard();
-    assert_eq!(pm_scene3d::quality::resolve(&standard, &quality).unwrap(), pm_scene3d::quality::fast());
-    for off in [json!({}), json!({"studioFast": false})] {
+    assert_eq!(pm_scene3d::quality::resolve(&standard, &quality).unwrap(), pm_scene3d::quality::high());
+    for off in [json!({}), json!({"studioRender": "fast"})] {
         assert_eq!(VideoOptions::parse(&off).unwrap().studio_quality, None);
     }
-    assert!(VideoOptions::parse(&json!({"studioFast": true, "studioQuality": {"maxSamples": 64}})).is_err());
+    assert!(VideoOptions::parse(&json!({"studioRender": "high", "studioQuality": {"maxSamples": 64}})).is_err());
     let f = Fixture::new();
     let mut s = f.session();
-    let reply = s.call("edit_3d", json!({"operation":"set_render_quality","preset":"fast"}));
+    let reply = s.call("edit_3d", json!({"operation":"set_render_quality","preset":"high"}));
     assert!(reply["isError"] == true, "{reply}");
 }
 

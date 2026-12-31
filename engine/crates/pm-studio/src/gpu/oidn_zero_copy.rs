@@ -2361,8 +2361,8 @@ impl Renderer {
     /// Divide a frame from [`Self::render_instant_cycles_texture`] into the
     /// pixels that show geometry and those that show only the background.
     /// `owners`: which of the two shows the background; at most one. Stacking both
-    /// then restores the frame. Fixed-budget frames only: adaptive ones keep no
-    /// first-hit distance.
+    /// then restores the frame. Adaptive frames only with [`Self::keep_first_hits`]:
+    /// the denoiser's guides take the place of the first-hit distance.
     pub fn split_background(&mut self, frame: &wgpu::Texture, flip_y: bool, owners: [bool; 2]) -> [wgpu::Texture; 2] {
         let (w, h) = (self.width, self.height);
         let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -2412,7 +2412,7 @@ impl Renderer {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(&frame.create_view(&Default::default())),
                 },
-                wgpu::BindGroupEntry { binding: 2, resource: self.bgsum.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.first_hits.as_ref().unwrap_or(&self.bgsum).as_entire_binding() },
             ],
         });
         let parts = ["Studio geometry", "Studio background"].map(|label| {
@@ -2452,6 +2452,7 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([enc.finish()]);
+        self.first_hits = None;
         parts
     }
 
@@ -2528,6 +2529,26 @@ impl Renderer {
         result.map(drop)
     }
 
+    /// Trace one moment of a frame with motion blur the way High traces a sharp
+    /// one. The moments are gone through [`Self::exposure_rounds`] times at most; the
+    /// film shows after each `round` who needs the next. False where nobody does.
+    /// [`Self::finish_whole_exposure`] makes a picture of them.
+    pub fn trace_whole_exposure(&mut self, round: u32, moment: u32, moments: u32, bounces: u32, sampling: AdaptiveConfig) -> Result<bool, String> {
+        self.moment = Some((moment, moments));
+        self.whole_round = round;
+        let result = self.render_instant_cycles_impl(
+            1, bounces, crate::oidn::Quality::Balanced, true, false, Some(sampling), None, Stage::Trace,
+        );
+        self.moment = None;
+        self.whole_round = 0;
+        result.map(|_| self.whole_active > 0)
+    }
+
+    /// How often [`Self::trace_whole_exposure`] may go through the moments.
+    pub fn exposure_rounds(moments: u32, sampling: AdaptiveConfig) -> u32 {
+        super::compact::exposure_shares(moments, sampling.min_samples, sampling.max_samples).len() as u32
+    }
+
     /// Give this moment its share of the second look.
     pub fn refine_exposure(&mut self, moment: u32, moments: u32) {
         let Some(noted) = self.refine_noted else { return };
@@ -2545,9 +2566,18 @@ impl Renderer {
     /// Denoise the traced moments as one frame. The last moment's scene must
     /// be current.
     pub fn finish_exposure(&mut self, quality: crate::oidn::Quality, flip_y: bool) -> Result<wgpu::Texture, String> {
+        self.finish_moments(quality, flip_y, None)
+    }
+
+    /// The same for the moments of [`Self::trace_whole_exposure`].
+    pub fn finish_whole_exposure(&mut self, flip_y: bool, sampling: AdaptiveConfig) -> Result<wgpu::Texture, String> {
+        self.finish_moments(crate::oidn::Quality::Balanced, flip_y, Some(sampling))
+    }
+
+    fn finish_moments(&mut self, quality: crate::oidn::Quality, flip_y: bool, sampling: Option<AdaptiveConfig>) -> Result<wgpu::Texture, String> {
         self.refine_noted = None;
         self.moment = Some((0, 1));
-        let result = self.render_instant_cycles_impl(1, 1, quality, true, flip_y, None, None, Stage::Filter);
+        let result = self.render_instant_cycles_impl(1, 1, quality, true, flip_y, sampling, None, Stage::Filter);
         self.moment = None;
         Ok(result?.1.unwrap())
     }
@@ -2561,7 +2591,7 @@ impl Renderer {
         // More than these take long where detail is all over, and hardly show:
         // the frames beside it bring theirs. A still has none, and is looked at
         // for longer.
-        let most = match (self.centred && !self.quick, self.takes > 1 && w * h <= super::frame_doubt::LARGE) {
+        let most = match (self.centred, self.takes > 1 && w * h <= super::frame_doubt::LARGE) {
             (false, _) => 0.,
             (true, false) => 4.,
             (true, true) => 12.,
@@ -3034,8 +3064,10 @@ impl Renderer {
             crate::oidn::Quality::High => 6,
         };
         let (w, h) = (self.width, self.height);
-        if !texture_only {
+        if !texture_only || (self.whole_paths && use_adaptive) {
             self.ensure_packed_buffer();
+        }
+        if !texture_only {
             self.ensure_readback_buffer();
         }
         let light_apart = !use_adaptive && self.draws_light_apart();
@@ -3046,7 +3078,7 @@ impl Renderer {
         self.oidn_zc.as_mut().unwrap().ensure_bound(
             w, h, q_int, use_guides, &self.device, &self.queue, &self.oidn_mtl,
         )?;
-        if stage != Stage::Filter {
+        if stage != Stage::Filter && !self.whole_paths {
             let (moment, moments) = self.moment.unwrap_or((0, 1));
             self.light_relief(moment, moments);
         }
@@ -3072,6 +3104,23 @@ impl Renderer {
         }
 
         let t_guides = Instant::now();
+        // While the film still holds the spread of every pixel's rays.
+        self.film_guide = None;
+        self.first_hits = (use_adaptive && self.keep_first_hits).then(|| {
+            let hits = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("first hits"),
+                size: self.gbuf.size(),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(&self.gbuf, 0, &hits, 0, hits.size());
+            self.queue.submit([enc.finish()]);
+            hits
+        });
+        if self.whole_paths && use_adaptive {
+            self.keep_traced_guide(self.has_shadow_catcher());
+        }
         if use_adaptive {
             if !use_guides {
                 let mut enc = self.device.create_command_encoder(&Default::default());
@@ -3132,7 +3181,7 @@ impl Renderer {
             self.encode_guides_native(&mut enc, 128, false, super::Guides::Cover);
             self.queue.submit([enc.finish()]);
         }
-        if self.base.cam_pos[3] > 0.0
+        if self.base.cam_pos[3] > 0.0 && !(self.whole_paths && use_adaptive)
             && (floor_apart || self.backdrop[3] < 0.5 || !self.film_holds_backdrop())
         {
             // The guide pass counts it with many rays (OUTLINE_COUNT), which leave
@@ -3205,12 +3254,20 @@ impl Renderer {
             zc.temporal.previous_camera = None;
         }
         // After the history, so that no frame hands its own to the next.
-        self.restore_relief(self.oidn_zc.as_ref().unwrap().output(), self.exposure);
+        if !self.whole_paths {
+            self.restore_relief(self.oidn_zc.as_ref().unwrap().output(), self.exposure);
+        }
         if self.centred && !use_adaptive {
             let denoised = self.oidn_zc.as_ref().unwrap().output().clone();
             self.keep_film_guide(&denoised, if floor_apart { 1 + u32::from(light_apart) } else { 0 });
-        } else {
-            self.film_guide = None;
+        }
+        let as_traced = self.whole_paths && use_adaptive;
+        if as_traced {
+            let picture = self.oidn_zc.as_ref().unwrap().output().clone();
+            self.show_traced(&picture);
+            if !self.centred {
+                self.film_guide = None;
+            }
         }
         // One pass adds the backdrop itself only where it also draws its floor.
         let mut backdrop = self.backdrop;
@@ -3236,7 +3293,10 @@ impl Renderer {
             // 0 = ordinary filter, 1 = directional emitter footprint,
             // 2 = residual lens sampling noise on opaque interiors,
             // 3 = all but the light seen directly, which has the whole footprint.
-            film_mode: if use_guides && self.base.cam_pos[3] > 0.0 {
+            // 4 = none at all, for the picture is the film itself.
+            film_mode: if as_traced {
+                4
+            } else if use_guides && self.base.cam_pos[3] > 0.0 {
                 2
             } else if light_apart {
                 3
@@ -3280,6 +3340,10 @@ impl Renderer {
         }
         if texture_only {
             self.queue.submit([enc.finish()]);
+            // Not where it is to be cut in layers with pictures of their own.
+            if as_traced && self.first_hits.is_none() {
+                self.keep_rest();
+            }
             self.timings.denoise_ms += oidn_start.elapsed().as_secs_f64() * 1000.0;
             let tex = self.oidn_zc.as_ref().unwrap().frame_images[slot].as_ref().unwrap().clone();
             return Ok((Vec::new(), Some(tex), start.elapsed().as_secs_f64() * 1000.0));
