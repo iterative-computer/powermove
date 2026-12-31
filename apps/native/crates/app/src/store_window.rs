@@ -546,7 +546,7 @@ pub struct StoreWindow {
     just_published: Option<String>,
     owner_forks: Option<Load<Vec<Listing>>>,
     fork_changes: Option<(String, Load<Vec<SourceChange>>)>,
-    owner: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+    owner: Option<pm_shell::OsWindow>,
     /// The extension or repository an install, update or uninstall is running for.
     pub busy: Option<String>,
     pub message: Option<String>,
@@ -747,7 +747,7 @@ impl StoreWindow {
         })
         .detach();
         self.search = Some(field);
-        self.owner = pm_shell::appkit::ns_window(window);
+        self.owner = pm_shell::os_window(window);
     }
     /// Runs `work` on a worker with a fresh Store client.
     fn run(&self, work: impl FnOnce(pm_services::Result<Client>) -> Reply + Send + 'static) {
@@ -1283,7 +1283,7 @@ impl StoreWindow {
         cx: &mut Context<Self>,
     ) {
         use crate::alert::{Alert, Button};
-        let Some(ns_window) = pm_shell::appkit::ns_window(window) else {
+        let Some(ns_window) = pm_shell::os_window(window) else {
             return;
         };
         let rx = Alert::new(
@@ -1627,7 +1627,7 @@ impl StoreWindow {
         self.catalog_items().into_iter().map(|l| l.slug).collect()
     }
     pub fn publish(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
-        self.owner = pm_shell::appkit::ns_window(window);
+        self.owner = pm_shell::os_window(window);
         if self.busy.is_some() || self.publishing.is_some() {
             return;
         }
@@ -1849,7 +1849,7 @@ impl StoreWindow {
         {
             return;
         }
-        let Some(owner) = pm_shell::appkit::ns_window(window) else {
+        let Some(owner) = pm_shell::os_window(window) else {
             return;
         };
         let rx = crate::platform::choose_paths(
@@ -1894,7 +1894,7 @@ impl StoreWindow {
         if self.busy.is_some() || self.publishing.is_some() {
             return;
         }
-        let Some(owner) = pm_shell::appkit::ns_window(window) else {
+        let Some(owner) = pm_shell::os_window(window) else {
             return;
         };
         let rx = crate::platform::choose_paths(
@@ -3571,7 +3571,7 @@ impl StoreWindow {
         if self.busy.is_some() || declarations.is_empty() {
             return;
         }
-        let Some(owner) = pm_shell::appkit::ns_window(window) else {
+        let Some(owner) = pm_shell::os_window(window) else {
             return;
         };
         let fields = declarations
@@ -3670,7 +3670,7 @@ impl StoreWindow {
         if self.busy.is_some() {
             return;
         }
-        let Some(owner) = pm_shell::appkit::ns_window(window) else {
+        let Some(owner) = pm_shell::os_window(window) else {
             return;
         };
         let rx = Alert::new(
@@ -3712,7 +3712,7 @@ impl StoreWindow {
         if self.busy.is_some() {
             return;
         }
-        let Some(owner) = pm_shell::appkit::ns_window(window) else {
+        let Some(owner) = pm_shell::os_window(window) else {
             return;
         };
         let (title, body) = waiting_words(&item.name, &item.waiting);
@@ -3789,7 +3789,7 @@ impl StoreWindow {
         use crate::alert::{Alert, Button};
         if !pick.replace
             && let Some(old) = self.replaced_by(&pick)
-            && let Some(owner) = pm_shell::appkit::ns_window(window)
+            && let Some(owner) = pm_shell::os_window(window)
         {
             let old_handle = old.repo.as_deref().and_then(|repo| {
                 self.known_listings()
@@ -3831,7 +3831,7 @@ impl StoreWindow {
             self.install(pick, cx);
             return;
         }
-        let Some(owner) = pm_shell::appkit::ns_window(window) else {
+        let Some(owner) = pm_shell::os_window(window) else {
             #[cfg(test)]
             if let Some(allowed) = consent_answer::get() {
                 if allowed {
@@ -4267,7 +4267,7 @@ impl StoreWindow {
         if self.busy.is_some() {
             return;
         }
-        let Some(owner) = pm_shell::appkit::ns_window(window) else {
+        let Some(owner) = pm_shell::os_window(window) else {
             return;
         };
         let rx = crate::platform::choose_paths(&owner, true, false, &[], "Choose Extension Folder");
@@ -4309,7 +4309,7 @@ impl StoreWindow {
             .join("\n");
         self.button(format!("store-issues-{}", item.id), "Details…", true, false)
             .on_click(cx.listener(move |_, _, window, _| {
-                if let Some(owner) = pm_shell::appkit::ns_window(window) {
+                if let Some(owner) = pm_shell::os_window(window) {
                     let _ = crate::alert::Alert::new(
                         "Manifest issues",
                         &issues,

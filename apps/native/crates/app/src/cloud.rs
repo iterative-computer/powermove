@@ -9,8 +9,6 @@
 //! exchange, its save and the refresh never interleave.
 use crate::cloud_human::{self, HumanGate};
 use gpui::{App, AsyncApp, Global};
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
 use pm_agents::inference::{Billing, BillingAnswer};
 use pm_compat_runner::{
     live::{Heard, Line, Waits},
@@ -1761,7 +1759,7 @@ pub(crate) fn sign_in_available(cx: &App) -> bool {
 
 /// Settings › Account › Sign In…, Home's and the Store's: the sign-in sheet
 /// on `window` (`sign_in`, the first run's sign-in in a sheet).
-pub fn open_sign_in(window: Retained<NSWindow>, cx: &mut App) {
+pub fn open_sign_in(window: pm_shell::OsWindow, cx: &mut App) {
     if cx.has_global::<Cloud>() {
         crate::sign_in::open(window, cx);
     }
@@ -2270,7 +2268,7 @@ impl std::fmt::Display for SoleOwner {
 impl std::error::Error for SoleOwner {}
 
 /// Settings › Account › Delete Account…, after its confirmation.
-pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
+pub fn delete_account(owner: pm_shell::OsWindow, cx: &mut App) {
     crate::collab::links_that_go(cx, move |links, cx| {
         let mut confirm = copy::delete_account();
         let going = crate::collab::goes_with_account(cx).unwrap_or_default();
@@ -2282,7 +2280,7 @@ pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
 fn ask_to_delete(
     confirm: copy::Confirmation,
     with: Vec<String>,
-    owner: Retained<NSWindow>,
+    owner: pm_shell::OsWindow,
     cx: &mut App,
 ) {
     use crate::alert::{Alert, Button};

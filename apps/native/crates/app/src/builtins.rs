@@ -2074,11 +2074,11 @@ impl Controller {
     /// The Agent popover's own window, while the panel is shown there (not
     /// docked): what its menus and questions stand on, so answering them
     /// leaves the popover open (a sheet on the editor took key from it).
-    fn agent_popover_window(&self, cx: &mut App) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    fn agent_popover_window(&self, cx: &mut App) -> Option<pm_shell::OsWindow> {
         (!self.builtins.agent_docked)
             .then(|| self.builtins.windows.get("agent").copied())
             .flatten()
-            .and_then(|w| w.update(cx, |_, w, _| pm_shell::appkit::ns_window(w)).ok())
+            .and_then(|w| w.update(cx, |_, w, _| pm_shell::os_window(w)).ok())
             .flatten()
     }
     /// Ignore a dismissal that belonged to a picker the caller replaced.
@@ -4419,7 +4419,7 @@ impl Controller {
                         if panel == "settings" {
                             // Not seen before it has something in it
                             // (`settings_window::install`).
-                            if let Some(window) = pm_shell::appkit::ns_window(window) {
+                            if let Some(window) = pm_shell::os_window(window) {
                                 window.setAlphaValue(0.);
                             }
                             cx.observe_window_appearance(
@@ -5288,7 +5288,7 @@ impl Controller {
                     Ok(Value::Null)
                 }
                 "agent.attach" => {
-                    let target = pm_shell::appkit::ns_window(window)
+                    let target = pm_shell::os_window(window)
                         .unwrap_or_else(|| self.host.borrow().window.clone());
                     let chosen = crate::platform::attach_paths(&target);
                     let runtime = self.builtins.runtime.clone();
@@ -5339,7 +5339,7 @@ impl Controller {
                         input["html"].as_str().unwrap_or_default(),
                         dark,
                     );
-                    let parent = pm_shell::appkit::ns_window(window)
+                    let parent = pm_shell::os_window(window)
                         .unwrap_or_else(|| self.host.borrow().window.clone());
                     let viewer = pm_compat_host::visual::show(
                         Some(&parent),
@@ -5492,9 +5492,9 @@ impl Controller {
                     use crate::alert::{Alert, Button};
                     // The request comes through the editor's window, never
                     // the popover's: the sheet's window is looked up.
-                    let on: objc2::rc::Retained<objc2_app_kit::NSWindow> = consent_window(
+                    let on: pm_shell::OsWindow = consent_window(
                         self.agent_popover_window(cx),
-                        pm_shell::appkit::ns_window(window),
+                        pm_shell::os_window(window),
                         self.host.borrow().window.clone(),
                     );
                     let rx = Alert::new(
@@ -7511,13 +7511,13 @@ impl SurfaceWindow {
     /// leaves the threshold (before that it is the header's own press).
     fn begin_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::popover_drag::{Area, HeaderDrag, native};
-        let (Some(me), Some(editor)) = (pm_shell::appkit::ns_window(window), self.editor) else {
+        let (Some(me), Some(editor)) = (pm_shell::os_window(window), self.editor) else {
             return;
         };
         let toolbar = f64::from(self.owner.read(cx).host.borrow().tokens.metrics.toolbar);
         let Ok(Some(content)) =
             cx.update_window(editor, |_, w, _| -> Option<crate::popover_drag::Area> {
-                pm_shell::appkit::ns_window(w).map(|n| native::content(&n))
+                pm_shell::os_window(w).map(|n| native::content(&n))
             })
         else {
             return;
@@ -7548,7 +7548,7 @@ impl SurfaceWindow {
         else {
             return false;
         };
-        let Some(me) = pm_shell::appkit::ns_window(window) else {
+        let Some(me) = pm_shell::os_window(window) else {
             return true;
         };
         native::move_to(&me, origin);
@@ -7569,7 +7569,7 @@ impl SurfaceWindow {
         };
         let panel = self.panel.clone();
         cx.update_window(editor, |root, w, cx| -> Option<bool> {
-            let native_window = pm_shell::appkit::ns_window(w)?;
+            let native_window = pm_shell::os_window(w)?;
             let content = native::content(&native_window);
             let at = in_editor(native::pointer(), content);
             let shell = root.downcast::<pm_shell::view::Editor>().ok()?;
@@ -7616,7 +7616,7 @@ impl SurfaceWindow {
                 shell.update(cx, |e, cx| e.cancel_from_outside(cx));
             }
         });
-        if let Some(me) = pm_shell::appkit::ns_window(window) {
+        if let Some(me) = pm_shell::os_window(window) {
             native::see_through(&me, false);
         }
         let popover = window.bounds().origin;
@@ -7635,7 +7635,7 @@ impl SurfaceWindow {
         let Some(drag) = self.drag.take() else {
             return;
         };
-        if let Some(me) = pm_shell::appkit::ns_window(window) {
+        if let Some(me) = pm_shell::os_window(window) {
             native::move_to(&me, drag.start());
             native::see_through(&me, false);
         }

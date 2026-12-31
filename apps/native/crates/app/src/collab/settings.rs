@@ -13,8 +13,6 @@ use crate::{
     library_surface::places::Place,
 };
 use gpui::App;
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
 use pm_agents::inference::{Billing, BillingAnswer, Status, parse_billing};
 use pm_cloud_client::{
     Cloud, Error,
@@ -848,11 +846,11 @@ pub struct For {
     row: String,
     told: Told,
     /// Where it is said why it couldn't, with no row to say it under.
-    window: Option<Retained<NSWindow>>,
+    window: Option<pm_shell::OsWindow>,
     more: bool,
 }
 impl For {
-    pub fn agent(told: Told, window: Retained<NSWindow>) -> Self {
+    pub fn agent(told: Told, window: pm_shell::OsWindow) -> Self {
         Self { told, window: Some(window), ..Self::default() }
     }
     pub fn told(&self) -> &Told {
@@ -936,7 +934,7 @@ fn agreeing(
 }
 /// `message`, and `then` if the person says yes.
 pub(super) fn confirm(
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     message: String,
     informative: impl Into<String>,
     yes: &'static str,
@@ -947,7 +945,7 @@ pub(super) fn confirm(
 }
 /// The same with `yes` for a button.
 pub(super) fn sure(
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     message: String,
     informative: impl Into<String>,
     yes: Button<bool>,
@@ -1281,7 +1279,7 @@ pub(super) fn remove_old(who: For, old: Vec<OldMedia>, workspace: Workspace, at:
 fn offer_back(
     removed: pm_cloud_client::wire::sync::RemovedMedia,
     workspace: Uuid,
-    window: Retained<NSWindow>,
+    window: pm_shell::OsWindow,
     cx: &mut App,
 ) {
     let buttons = vec![Button::new("OK", false).default(), Button::new("Put Back", true)];

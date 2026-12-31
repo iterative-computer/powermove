@@ -314,7 +314,7 @@ fn info(staging: &Staging, account: Option<&str>) -> String {
 fn open(place: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     let account = signed_in(cx);
     let rows = rows(cx.global::<Staging>(), account.as_deref(), updates::available(cx));
-    let ns = pm_shell::appkit::ns_window(window);
+    let ns = pm_shell::os_window(window);
     menu_at(window, &rows.clone(), Place::Above(place), cx, move |chosen, cx| {
         let row = chosen.and_then(|chosen| menu_item(&rows, chosen));
         match row.and_then(|row| row["do"].as_str()) {
@@ -355,7 +355,7 @@ fn confirm_alert() -> Alert<bool> {
         vec![Button::new("Reset and Relaunch", true), Button::new("Cancel", false).cancel()],
     )
 }
-fn reset(window: &objc2_app_kit::NSWindow, cx: &mut App) {
+fn reset(window: &pm_shell::OsWindowRef, cx: &mut App) {
     let (answer, profile) = (confirm_alert().sheet(window), cx.global::<Staging>().profile.clone());
     cx.spawn(async move |cx| {
         if answer.recv().await != Ok(Some(true)) || std::fs::write(profile.join(RESET), b"").is_err() {
