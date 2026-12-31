@@ -134,7 +134,8 @@ export const Reviews = {
   /** POST /reviews/:reviewId/videos, when Send is pressed: it has its number from here on. `id` is the app's. `done`: notes of
       this link that the client is shown as done with it; each has to be `done`. */
   Send: { Req: Req(One, Empty, Film.strict().extend({ id: Uuid, commit: Sha1.nullable(), comp: Comp, range: z.strictObject({ start: Ticks, end: Ticks }), done: z.array(Uuid).max(REVIEW_LIMITS.notes) })), Res: Review },
-  /** PUT /reviews/:reviewId/videos/:videoId/{poster,strip}: a JPEG, before Ready. */
+  /** PUT /reviews/:reviewId/videos/:videoId/{poster,strip}: a JPEG, before Ready. GET: the JPEG, for a Mac that
+   *  doesn't have the video yet. */
   Picture: { Req: Req(OneVideo.extend({ picture: z.enum(['poster', 'strip']) }), Empty, JPEG), Res: NoContent },
   /** POST /reviews/:reviewId/uploads. The file itself goes up in parts, as any large one does: `Sync.UploadPart`, `UploadFinish` and
       `UploadAbort` under this path. No project takes one of kind `review`, and a link takes no other. */
