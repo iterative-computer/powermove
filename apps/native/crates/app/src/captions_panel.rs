@@ -1247,7 +1247,7 @@ fn render(
                             let modifiers = e.modifiers();
                             let mode = if modifiers.shift {
                                 SelectionMode::Extend
-                            } else if modifiers.platform {
+                            } else if modifiers.secondary() {
                                 SelectionMode::Toggle
                             } else {
                                 SelectionMode::Replace
