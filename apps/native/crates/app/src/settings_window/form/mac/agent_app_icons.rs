@@ -22,16 +22,16 @@ struct Mark {
 }
 
 const OPENAI: Mark = Mark {
-    svg: include_bytes!("../../../assets/settings-agent-icons/openai-blossom.svg"),
+    svg: include_bytes!("../../../../assets/settings-agent-icons/openai-blossom.svg"),
     // The official SVG already contains clear space around the mark.
     scale: 1.,
 };
 const CLAUDE: Mark = Mark {
-    svg: include_bytes!("../../../assets/settings-agent-icons/claude-ai-icon.svg"),
+    svg: include_bytes!("../../../../assets/settings-agent-icons/claude-ai-icon.svg"),
     scale: 2. / 3.,
 };
 const OPENCODE: Mark = Mark {
-    svg: include_bytes!("../../../assets/settings-agent-icons/opencode.svg"),
+    svg: include_bytes!("../../../../assets/settings-agent-icons/opencode.svg"),
     scale: 2. / 3.,
 };
 

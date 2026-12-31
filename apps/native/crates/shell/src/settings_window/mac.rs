@@ -9,6 +9,7 @@
 //! appearance and size from SVG: Pierre's glyphs (ours in its grammar where
 //! it has none) on a monochrome lit squircle.
 
+use super::*;
 use crate::appkit::{native_color, native_color_alpha};
 use objc2::{
     AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
@@ -21,26 +22,6 @@ use objc2_foundation::{
 };
 use std::cell::{Cell, RefCell};
 
-// Every size and colour here is a token (`pm_design::Settings`, `TextSize`):
-// the window, its sidebar rows and tiles, the page header, the veil.
-fn st() -> pm_design::Settings {
-    crate::scale().settings
-}
-/// The sidebar's width (fixed; the sidebar does not collapse).
-pub fn sidebar_width() -> f64 {
-    st().sidebar as f64
-}
-/// The window's default and minimum content sizes. The width is fixed (the
-/// maximum width is the minimum): the page fills it, never a centred column
-/// in a gutter. The height is the person's, and remembered.
-pub fn default_size() -> (f64, f64) {
-    let s = st();
-    (s.window_width as f64, s.window_default_height as f64)
-}
-pub fn min_size() -> (f64, f64) {
-    let s = st();
-    (s.window_width as f64, s.window_height as f64)
-}
 /// A section row's highlight: its tile with an equal inset on all four
 /// sides. Rows stand `metrics.list_gap` apart.
 fn row_height() -> f64 {
@@ -196,41 +177,6 @@ pub fn extension_list_scroll(mtm: MainThreadMarker) -> Retained<NSScrollView> {
         msg_send![super(ExtensionListScroll::alloc(mtm).set_ivars(())), initWithFrame: NSRect::ZERO]
     };
     Retained::into_super(scroll)
-}
-
-/// One row of the sidebar.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Section {
-    pub id: String,
-    pub title: String,
-    pub account_name: Option<String>,
-    /// The signed-in account's email, under its name on the account row.
-    pub account_email: Option<String>,
-    /// Theirs, where somebody is signed in.
-    pub avatar: Option<crate::avatar::Avatar>,
-    /// A search is on and nothing in this section matches it.
-    pub dim: bool,
-}
-
-/// What the person did in the window's chrome.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Event {
-    Select(String),
-    Search(String),
-    Escape,
-    Back,
-    Forward,
-}
-
-/// The sidebar's named groups. The app's own pages come first, unnamed
-/// (as Radian's); a section not listed here belongs with them.
-pub fn group_of(id: &str) -> Option<&'static str> {
-    match id {
-        "providers" | "agents" | "transcription" => Some("Agents & Providers"),
-        "interface" | "extensions" => Some("Mods & Extensions"),
-        "privacy" | "about" => Some("Powermove"),
-        _ => None,
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1272,12 +1218,12 @@ fn tile_centre_offset(_side: f64) -> f64 {
 
 macro_rules! pierre {
     ($name:literal) => {
-        include_str!(concat!("../icons/pierre/Icon", $name, ".svg"))
+        include_str!(concat!("../../icons/pierre/Icon", $name, ".svg"))
     };
 }
 macro_rules! drawn {
     ($name:literal) => {
-        include_str!(concat!("../icons/powermove/", $name, ".svg"))
+        include_str!(concat!("../../icons/powermove/", $name, ".svg"))
     };
 }
 
@@ -1380,9 +1326,9 @@ fn look(dark: bool) -> pm_design::TilePalette {
 /// canvas with its drop shadow.
 fn app_icon_svg(dark: bool) -> String {
     let source = if dark {
-        include_str!("../assets/brand/app-icon-dark.svg")
+        include_str!("../../assets/brand/app-icon-dark.svg")
     } else {
-        include_str!("../assets/brand/app-icon-light.svg")
+        include_str!("../../assets/brand/app-icon-light.svg")
     };
     let t = look(dark);
     let s = TILE_UNITS;
