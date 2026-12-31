@@ -3,7 +3,7 @@
 //! computer_use_panel, set_panel_layout, get_workspace_state) run here on the
 //! main thread against the live shell and panels; the worker waits for the
 //! reply, the main thread never waits for the worker.
-use crate::session::Controller;
+use crate::{review::flip, session::Controller};
 use gpui::*;
 use pm_engine_service::Channels;
 use pm_kernel::{
@@ -674,7 +674,7 @@ async fn handle(
         "run_command" => {
             let command = args["command"].as_str().unwrap_or_default().to_owned();
             let run_args = args["args"].as_array().cloned().unwrap_or_default();
-            let revision = target.with(cx, |c, editor, window, cx| {
+            let (revision, _agent) = target.with(cx, |c, editor, window, cx| {
                 // Visual regression tests drive the exact Settings command
                 // through the shell, not a second implementation of the switch.
                 let test_toggle = cfg!(debug_assertions)
@@ -694,6 +694,12 @@ async fn handle(
                     c.update(cx, |ctrl, cx| begin_agent_interface(ctrl, cx));
                 }
                 let revision = c.read(cx).published.as_ref().map(|p| p.revision());
+                // While the person looks at what the client saw, it is still
+                // for their own edit, which takes it until this has settled.
+                let agent = c.update(cx, |v, _| {
+                    v.flip.commanded = flip::is_on(v);
+                    flip::agent(v)
+                });
                 // As its menu row or palette row runs it: through the shell.
                 editor.update(cx, |e, cx| {
                     e.command(
@@ -706,7 +712,8 @@ async fn handle(
                         cx,
                     )
                 });
-                Ok(revision)
+                c.update(cx, |v, _| v.flip.commanded = false);
+                Ok((revision, agent))
             })?;
             settle(call, &target, cx).await?;
             target.with(cx, |c, _, _, cx| {
@@ -1261,6 +1268,14 @@ async fn handle(
             "The Agent popover takes interact_panel actions by control ref; pointer input reaches docked panels only.",
         )),
         "computer_use_panel" => {
+            target.with(cx, |c, _, _, cx| {
+                if matches!(panel.as_str(), "viewer" | "timeline") && flip::is_on(c.read(cx)) {
+                    return Err(Error::invalid(
+                        "The person is looking at a review video, so the viewer and the timeline take no pointer now. Edit with the other tools.",
+                    ));
+                }
+                Ok(())
+            })?;
             let want = (args["action"] == "click")
                 .then(|| args["text"].as_str().map(str::to_owned))
                 .flatten();
@@ -3938,8 +3953,8 @@ fn read_viewport_snapshot(windows: &Shared, c: &Entity<Controller>, cx: &App) ->
         .map_or(true, |g| g.read(cx).controls());
     let current_time = read_live_playhead_time(windows, c, cx);
     LiveViewportSnapshot {
-        zoom: ctrl.view.zoom,
-        pan: ctrl.view.pan,
+        zoom: flip::own_view(ctrl).zoom,
+        pan: flip::own_view(ctrl).pan,
         rulers: ctrl.rulers,
         grid: ctrl.grid,
         guides: ctrl.guides,
@@ -3955,7 +3970,7 @@ fn viewport_response(windows: &Shared, c: &Entity<Controller>, cx: &App) -> Valu
     let snap = read_viewport_snapshot(windows, c, cx);
     let ctrl = c.read(cx);
     let zoom = snap.zoom.unwrap_or_else(|| {
-        let s = ctrl.view.scale.get();
+        let s = flip::own_view(ctrl).scale.get();
         if s.is_finite() && s > 0.0 { s } else { 1.0 }
     });
     json!({
@@ -4029,23 +4044,24 @@ fn dispatch_viewport_control(
 
     c.update(cx, |ctrl, cx| {
         let mut view_changed = false;
-        let next_pan = pan_override.unwrap_or(ctrl.view.pan);
+        use pm_panel_viewerchrome::{ZOOM_MAX, ZOOM_MIN};
+        let top = ZOOM_MAX.min(ctrl.zoom_limit()).max(ZOOM_MIN);
+        let view = flip::own_view_mut(ctrl);
+        let next_pan = pan_override.unwrap_or(view.pan);
         let fit = p.get("fit").and_then(Value::as_bool);
         let zoom_val = p.get("zoom").and_then(Value::as_f64);
         if fit == Some(true) {
-            ctrl.view.place(None, pan_override.unwrap_or([0.0, 0.0]));
+            view.place(None, pan_override.unwrap_or([0.0, 0.0]));
             view_changed = true;
         } else if let Some(z) = zoom_val {
-            use pm_panel_viewerchrome::{ZOOM_MAX, ZOOM_MIN};
-            let top = ZOOM_MAX.min(ctrl.zoom_limit()).max(ZOOM_MIN);
-            ctrl.view.place(Some(z.clamp(ZOOM_MIN, top)), next_pan);
+            view.place(Some(z.clamp(ZOOM_MIN, top)), next_pan);
             view_changed = true;
         } else if fit == Some(false) {
-            let z = ctrl.view.zoom.unwrap_or_else(|| ctrl.view.scale.get().max(0.01));
-            ctrl.view.place(Some(z), next_pan);
+            let z = view.zoom.unwrap_or_else(|| view.scale.get().max(0.01));
+            view.place(Some(z), next_pan);
             view_changed = true;
         } else if pan_override.is_some() {
-            ctrl.view.place(ctrl.view.zoom, next_pan);
+            view.place(view.zoom, next_pan);
             view_changed = true;
         }
         if view_changed {
@@ -6401,7 +6417,7 @@ fn restore_live_snapshot(
     // Restore viewport state on Controller
     let vp_channels = parse_channels(&snap.viewport.channels)?;
     c.update(cx, |ctrl, cx| {
-        ctrl.view.place(snap.viewport.zoom, snap.viewport.pan);
+        flip::own_view_mut(ctrl).place(snap.viewport.zoom, snap.viewport.pan);
         ctrl.write_view(None, cx);
         ctrl.rulers = snap.viewport.rulers;
         ctrl.grid = snap.viewport.grid;
