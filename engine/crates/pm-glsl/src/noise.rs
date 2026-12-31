@@ -3,12 +3,12 @@
 //!
 //! `fract(sin(x) * 43758.5)` takes the last bits of a sine and makes them the
 //! first: two cards whose sines differ by nothing anyone sees give two
-//! unrelated numbers. As grain that is no matter. Where it decides *which
-//! place* of a picture is read, one machine bends the picture another way than
-//! the next; a table in the program is a picture too (the letters of an ASCII
-//! effect). And noise that is smoothed between its points is no grain but
-//! clouds, other ones on every card. [`of`] follows the values through a
-//! translated program and tells the two apart, whatever the author called them.
+//! unrelated numbers. As grain that is no matter, nor is which small letter an
+//! ASCII effect takes from its table. Where it decides *which place* of a
+//! picture is read, one machine bends the picture another way than the next.
+//! And noise that is smoothed between its points is no grain but clouds, other
+//! ones on every card. [`of`] follows the values through a translated program
+//! and tells the two apart, whatever the author called them.
 
 use std::collections::HashMap;
 
@@ -421,7 +421,6 @@ impl<'m> Walk<'m> {
             }
             Expression::Access { base, index } => {
                 let index = self.value(call, *index);
-                self.place(index);
                 self.value(call, *base).because(index)
             }
             Expression::AccessIndex { base, .. } => self.value(call, *base),
@@ -429,7 +428,6 @@ impl<'m> Walk<'m> {
             Expression::Load { pointer } => match whole(call.function, *pointer) {
                 Some((place, _)) => {
                     let index = self.index(call, *pointer);
-                    self.place(index);
                     self.held(call, place).because(index)
                 }
                 None => Value::default(),
