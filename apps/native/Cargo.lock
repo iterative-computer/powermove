@@ -6768,6 +6768,7 @@ dependencies = [
  "resvg",
  "serde",
  "serde_json",
+ "unicode-bidi",
  "unicode-segmentation",
 ]
 
