@@ -1,9 +1,8 @@
 //! Hosting the font registry for the threads that render (plan section 12,
 //! RFC 16).
 //!
-//! The registry ([`crate::registry::CoreTextRegistry`]) uses AppKit's font
-//! manager, so it lives on the process's main thread, behind a
-//! [`FontService`]. The threads that render (the viewer presenter's render
+//! The registry lives behind a [`FontService`]. On macOS AppKit requires
+//! the main thread. Linux can serve from any thread. The threads that render (the viewer presenter's render
 //! thread, the job engine's lanes) lay text out with level 1 layout over a
 //! [`ReplayResolver`] holding the registry's answers and the **full** font
 //! files (outlines for drawing), as `pm-wasm` replays them over subsets: the
@@ -669,13 +668,13 @@ impl FontResolver for BrokerResolver {
     }
 }
 
-/// The registry behind the service: the CoreText registry on macOS.
 #[cfg(all(target_os = "macos", feature = "system"))]
 type Registry = crate::registry::CoreTextRegistry;
+#[cfg(all(target_os = "linux", feature = "system"))]
+type Registry = crate::registry::LinuxRegistry;
 
-/// The font service of one engine launch: the CoreText registry on the main
-/// thread, answering the render threads' asks ([`serve`]).
-#[cfg(all(target_os = "macos", feature = "system"))]
+/// The font service of one engine launch, answering the render threads' asks ([`serve`]).
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "system"))]
 pub struct FontService {
     layout: crate::compat::Compat<Registry>,
     /// The installed fonts new text's font was settled with
@@ -683,10 +682,13 @@ pub struct FontService {
     settled: u64,
 }
 
-#[cfg(all(target_os = "macos", feature = "system"))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "system"))]
 impl FontService {
-    /// Creates the registry. Fails off the main thread (AppKit).
+    /// Creates the registry. Only AppKit requires the main thread.
     pub fn new() -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        let mut registry = Registry::new();
+        #[cfg(target_os = "macos")]
         let mut registry =
             Registry::try_new().ok_or("the font registry must be created on the main thread")?;
         let settled = crate::system_fonts::epoch();
@@ -714,7 +716,7 @@ impl FontService {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "system"))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "system"))]
 impl FontSource for FontService {
     fn generation(&self) -> u64 {
         FontService::generation(self)
@@ -745,15 +747,14 @@ impl FontSource for FontService {
     }
 }
 
-/// Without a native registry (not macOS, or `system` off), every request is
-/// refused.
-#[cfg(not(all(target_os = "macos", feature = "system")))]
+/// Without a native registry, every request is refused.
+#[cfg(not(all(any(target_os = "macos", target_os = "linux"), feature = "system")))]
 pub struct FontService;
 
-#[cfg(not(all(target_os = "macos", feature = "system")))]
+#[cfg(not(all(any(target_os = "macos", target_os = "linux"), feature = "system")))]
 impl FontService {
     pub fn new() -> Result<Self, String> {
-        Err("the native font registry is macOS only".into())
+        Err("no native font registry is available in this build".into())
     }
 
     pub fn generation(&self) -> u64 {
@@ -761,7 +762,7 @@ impl FontService {
     }
 }
 
-#[cfg(not(all(target_os = "macos", feature = "system")))]
+#[cfg(not(all(any(target_os = "macos", target_os = "linux"), feature = "system")))]
 impl FontSource for FontService {
     fn generation(&self) -> u64 {
         0
@@ -770,7 +771,7 @@ impl FontSource for FontService {
     fn use_fonts(&mut self, _project: Option<&Arc<FontSet>>) {}
 
     fn answer(&mut self, _queries: &[Query]) -> Result<Answers, String> {
-        Err("the native font registry is macOS only".into())
+        Err("no native font registry is available in this build".into())
     }
 
     fn blob(&self, _key: &str) -> Option<FontBytes> {

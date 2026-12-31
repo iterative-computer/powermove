@@ -341,6 +341,12 @@ impl Drop for FileLock {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn user_lock_root() -> PathBuf {
+    pm_environment::folders().data.join("Powermove Locks")
+}
+
+#[cfg(not(target_os = "linux"))]
 /// Where every build and every profile of the app that this user runs on
 /// this Mac keeps its local project locks: one folder per user, so the
 /// shipped app, a development build and a second profile exclude each other
@@ -364,9 +370,29 @@ pub fn user_lock_root() -> PathBuf {
         None => std::env::temp_dir().join("com.powermove.locks"),
     }
 }
-/// A volume only this Mac writes (`MNT_LOCAL`), where flock is authoritative.
-/// Elsewhere none is known to be one.
-#[cfg(not(target_vendor = "apple"))]
+/// A volume where the local flock is authoritative.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_local_volume(path: &Path) -> bool {
+    let parent = existing(path);
+    let path = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: valid path and output storage, read only on success.
+    unsafe {
+        libc::statfs(c.as_ptr(), stat.as_mut_ptr()) == 0
+            && local_filesystem(stat.assume_init().f_type as u32)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn local_filesystem(kind: u32) -> bool {
+    // linux/magic.h: NFS, SMB, CIFS, SMB2, FUSE (including sshfs), 9P.
+    !matches!(kind, 0x6969 | 0x517b | 0xff534d42 | 0xfe534d42 | 0x65735546 | 0x01021997)
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
 pub(crate) fn is_local_volume(_: &Path) -> bool {
     false
 }
@@ -576,6 +602,39 @@ pub fn open_decision(path: &Path, electron_profile: Option<&Path>) -> OpenDecisi
 #[cfg(test)]
 mod record_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_process_cannot_open_the_same_local_project() {
+        const CHILD: &str = "PM_TEST_LOCK_PROJECT";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let result = lock_project(&user_lock_root(), Path::new(&path));
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::WouldBlock);
+            return;
+        }
+        for kind in [0x6969, 0x517b, 0xff534d42, 0xfe534d42, 0x65735546, 0x01021997] {
+            assert!(!local_filesystem(kind));
+        }
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("cut.pmv");
+        let data = home.path().join(".local/share");
+        let root = data.join("Powermove Locks");
+        assert!(is_local_volume(&project));
+        let held = lock_project(&root, &project).unwrap();
+        fs::write(&project, b"").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("another_process_cannot_open_the_same_local_project")
+            .env("HOME", home.path())
+            .env_remove("XDG_DATA_HOME")
+            .env(CHILD, &project)
+            .output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        assert!(!project_lock_path(&project).exists());
+        assert!(!home.path().join("Library").exists());
+        drop(held);
+        assert!(lock_project(&root, &project).is_ok());
+    }
 
     /// A local lock removes its file on release. Takers that race a release
     /// never end up two at once: one that locked a file the releaser had

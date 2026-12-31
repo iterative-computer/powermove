@@ -5,6 +5,7 @@ use crate::{
     kit::{Button, Kit, Recipes, ink as tint},
     motion::Motion,
     native_control::{ControlSpec, Kind, NativeControl},
+    spinner::{spinner, spinner_sized},
     symbol::Weight,
 };
 use gpui::{prelude::*, *};
