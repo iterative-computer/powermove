@@ -1,0 +1,9 @@
+# What only the Linux build of the C libraries takes (read by libs.sh), in the
+# format of third_party/ffmpeg/sources.lock.
+#
+# NVENC's headers: FFmpeg opens the driver's own library when it encodes, so
+# nothing of NVIDIA's is built in or shipped. This release asks for driver
+# 530.41 or newer. Its archive is the tree of tag n12.1.14.0 (commit
+# 1889e62e2d35ff7aa9baca2bceb14f053785e6f1), byte for byte; the licence is at
+# the top of each header.
+nv-codec-headers  12.1.14.0  62b30ab37e4e9be0d0c5b37b8fee4b094e38e570984d56e1135a6b6c2c164c9f  nv-codec-headers-12.1.14.0  MIT  include/ffnvcodec/nvEncodeAPI.h  https://github.com/FFmpeg/nv-codec-headers/releases/download/n12.1.14.0/nv-codec-headers-12.1.14.0.tar.gz

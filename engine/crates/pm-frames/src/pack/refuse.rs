@@ -89,6 +89,7 @@ pub fn settings(settings: &ExportSettings) -> impl Iterator<Item = Refusal> {
             "H.264 is at most 4096 pixels wide and tall",
         ),
         (side > limits::SIDE, "the picture is larger than 8192 pixels"),
+        (matches!(format, ExportFormat::Webm { .. }), "WebM is made on a Mac"),
         (*draft_from_proxies, "a draft is drawn from the proxies on this Mac"),
         (
             compat.iter().any(|c| *c != CompatSource::RasterOverride),
@@ -118,7 +119,8 @@ pub fn project(job: &ExportJob, renderer: &Renderer) -> Vec<Refusal> {
     match plan_export_for(job, renderer) {
         Ok(_) => {}
         Err(JobError::Unsupported(what)) => {
-            out.extend(what.into_iter().filter(|w| !said.contains(w)).map(Refusal::Engine));
+            let texts = what.into_iter().map(|p| p.text);
+            out.extend(texts.filter(|w| !said.contains(w)).map(Refusal::Engine));
         }
         Err(other) => out.push(Refusal::Engine(other.to_string())),
     }

@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use pm_protocol::priority::ExportSettings;
 use pm_protocol::snapshot::CompatSource;
@@ -282,7 +283,7 @@ pub struct Folder {
 impl Folder {
     /// Reads the manifest and hashes every file it lists. Files it doesn't
     /// list are not looked at.
-    pub fn open(root: &Path) -> Result<Folder, Stop> {
+    pub fn open(root: &Path, cancel: &AtomicBool) -> Result<Folder, Stop> {
         let bytes = whole(&root.join(MANIFEST), limits::MANIFEST_BYTES)
             .map_err(|e| Stop::Folder(format!("{MANIFEST}: {e}")))?;
         let manifest = Manifest::read(&bytes)?;
@@ -293,7 +294,7 @@ impl Folder {
         let files: Vec<_> = folder.manifest.files.iter().collect();
         let checked = pm_model::parallel::map(files.len(), |i| {
             let (hash, length) = files[i];
-            check_file(&hash.path(root), hash, *length)
+            check_file(&hash.path(root), hash, *length, cancel)
         });
         checked.into_iter().collect::<Result<(), Stop>>()?;
         Ok(folder)
@@ -338,14 +339,14 @@ pub(crate) fn write_new(files: &Path, bytes: &[u8]) -> std::io::Result<Hash> {
 
 /// A name in `files` for one that isn't whole yet, nobody else's.
 pub(crate) fn part(files: &Path) -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
     files.join(format!(".{}-{n}", std::process::id()))
 }
 
 /// The file at `path` is a file of its own, as long as it should be, with the
 /// bytes its name says.
-fn check_file(path: &Path, hash: &Hash, length: u64) -> Result<(), Stop> {
+fn check_file(path: &Path, hash: &Hash, length: u64, cancel: &AtomicBool) -> Result<(), Stop> {
     let stop = |why: &str| Stop::Folder(format!("{hash} {why}"));
     let meta = std::fs::symlink_metadata(path).map_err(|_| stop("isn't there"))?;
     if !meta.is_file() || meta.len() != length {
@@ -355,6 +356,9 @@ fn check_file(path: &Path, hash: &Hash, length: u64) -> Result<(), Stop> {
     let mut hasher = Hasher::default();
     let mut buffer = vec![0; 1 << 20];
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Stop::Cancelled);
+        }
         let n = file.read(&mut buffer).map_err(|e| stop(&e.to_string()))?;
         if n == 0 {
             break;

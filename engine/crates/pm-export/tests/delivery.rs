@@ -570,7 +570,7 @@ fn captions_left_out_for_a_caption_file() {
     let burn = job(&doc, media.clone(), s.clone(), dir.join("burn.mp4"));
     match plan_export(&burn) {
         Err(JobError::Unsupported(list)) => {
-            assert!(list.iter().any(|u| u.contains("captions")), "{list:?}")
+            assert!(list.iter().any(|u| u.text.contains("captions")), "{list:?}")
         }
         Ok(_) => {
             // The renderer draws captions now: burning in is the default.

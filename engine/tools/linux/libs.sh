@@ -6,10 +6,13 @@
 #
 # What the footage reader opens comes from strangers, so FFmpeg is built with
 # the containers and decoders Powermove supports (required-components.tsv) and
-# the `file` protocol, and nothing else. No encoder for a graphics card yet.
+# the `file` protocol, and nothing else. H.264 and HEVC are encoded by an
+# NVIDIA card (NVENC), whose driver is opened when a movie is made.
 #
 #   libs.sh <out> <work>     out/ffmpeg and out/media, for PM_FFMPEG_DIR and
 #                            PM_MEDIA_NATIVE_DIR; <work> keeps the downloads
+#
+# PM_LOSSLESS=1 adds FFV1, for pm-export's `lossless` tests. Never ship that.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,10 +22,11 @@ JOBS="${CARGO_BUILD_JOBS:-4}"
 ARCH="$(uname -m)"
 FFMPEG_LOCK="$ENGINE/third_party/ffmpeg/sources.lock"
 MEDIA_LOCK="$ENGINE/crates/pm-media/native/sources.lock"
+LINUX_LOCK="$HERE/sources.lock"
 COMPONENTS="$ENGINE/third_party/ffmpeg/required-components.tsv"
 
 [[ "$(uname -s)" == Linux ]] || { echo "builds on Linux only" >&2; exit 1; }
-STAMP="$( { cat "$FFMPEG_LOCK" "$MEDIA_LOCK" "$COMPONENTS" "${BASH_SOURCE[0]}"; echo "$ARCH"; } | sha256sum | cut -d' ' -f1)"
+STAMP="$( { cat "$FFMPEG_LOCK" "$MEDIA_LOCK" "$LINUX_LOCK" "$COMPONENTS" "${BASH_SOURCE[0]}"; echo "$ARCH ${PM_LOSSLESS:-}"; } | sha256sum | cut -d' ' -f1)"
 if [[ "$(cat "$OUT/stamp" 2>/dev/null)" == "$STAMP" ]]; then exit 0; fi
 
 rm -rf "$WORK/src" "$WORK/build" "$WORK/prefix" "$WORK/log" "$OUT"
@@ -34,7 +38,7 @@ FLAGS="-O2 -fPIC -ffile-prefix-map=$WORK=/pm"
 # source_of <name>: fetches, checks and unpacks one line of a lock into src/<name>.
 source_of() {
   local lock line sha url file
-  for lock in "$FFMPEG_LOCK" "$MEDIA_LOCK"; do
+  for lock in "$FFMPEG_LOCK" "$MEDIA_LOCK" "$LINUX_LOCK"; do
     line="$(awk -v n="$1" '$1 == n { print $3, $NF; exit }' "$lock")"
     [[ -n "$line" ]] && break
   done
@@ -96,8 +100,10 @@ build_jpeg() {
   cmake --build "$WORK/build/jpeg" --target turbojpeg-static -j "$JOBS"
 }
 build_ffmpeg() {
+  make -C "$WORK/src/nv-codec-headers" PREFIX="$P" install
   cd "$WORK/src/ffmpeg"
   local kinds=()
+  [[ -z "${PM_LOSSLESS:-}" ]] || kinds+=(--enable-encoder=ffv1 --enable-decoder=ffv1)
   while IFS=$'\t' read -r kind name expect _; do
     [[ "$expect" == present ]] || continue
     case "$kind" in demuxer | decoder) kinds+=("--enable-$kind=${name//-/_}") ;; esac
@@ -107,17 +113,19 @@ build_ffmpeg() {
     --disable-everything --disable-network --disable-avdevice --disable-avfilter \
     --enable-protocol=file --enable-parsers --enable-bsfs --enable-decoder='pcm_*,hap' "${kinds[@]}" \
     --enable-muxer=webm,mov,mp4 --enable-encoder=libvpx_vp8,libvpx_vp9,libopus,aac \
+    --enable-ffnvcodec --enable-nvenc --enable-encoder=h264_nvenc,hevc_nvenc \
     --enable-zlib --enable-libvpx --enable-libopus --enable-libdav1d \
     --pkg-config-flags=--static --extra-ldsoflags='-Wl,-rpath,$$ORIGIN'
   local forbidden
   for forbidden in CONFIG_GPL CONFIG_NONFREE CONFIG_LIBX264 CONFIG_LIBX265 CONFIG_PRORES_KS_ENCODER CONFIG_PRORES_RAW_DECODER; do
     grep -qE "^#define $forbidden 0$" config.h config_components.h || { echo "$forbidden is not 0" >&2; exit 1; }
   done
+  grep -qE '^#define CONFIG_HEVC_NVENC_ENCODER 1$' config_components.h || { echo "no NVENC" >&2; exit 1; }
   make -j"$JOBS"
   make install
 }
 
-for name in zlib libvpx opus dav1d meson openexr imath libjpeg-turbo ffmpeg; do source_of "$name" & pids+=($!); done
+for name in zlib libvpx opus dav1d meson openexr imath libjpeg-turbo nv-codec-headers ffmpeg; do source_of "$name" & pids+=($!); done
 for pid in "${pids[@]}"; do wait "$pid"; done
 
 # The small ones beside each other, then FFmpeg over them.

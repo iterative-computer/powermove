@@ -223,7 +223,7 @@ impl Locked {
         let mut refused: Vec<_> = refuse::settings(&self.settings).collect();
         refused.extend(self.unknown.iter().cloned().map(Refusal::Field));
         let missing = without_a_file(&job, &self.left_out).into_iter();
-        refused.extend(missing.map(Refusal::Engine));
+        refused.extend(missing.map(|p| Refusal::Engine(p.text)));
         let media = media::ready(self, &job, &files, mac.cancel)?;
         refused.extend(media.refused.iter().cloned());
 
@@ -232,7 +232,7 @@ impl Locked {
         let mut renderer = Renderer::new(gpu.device, gpu.queue);
         renderer.set_text_fonts((mac.fonts)());
         let effects = crate::give_effects(&mut renderer, &job, &self.definitions)?;
-        refused.extend(effects.into_iter().map(Refusal::Engine));
+        refused.extend(effects.into_iter().map(|p| Refusal::Engine(p.text)));
         refused.extend(refuse::project(&job, &renderer));
         refused.sort();
         refused.dedup();
@@ -248,7 +248,7 @@ impl Locked {
     /// person's own, or says all that keeps it from being drawn elsewhere.
     pub fn pack(&mut self, folder: &Path, mac: &Mac<'_>) -> Result<Packed, Stop> {
         let look = self.look(folder, mac)?;
-        crate::all_drawn(look.refused.iter().map(ToString::to_string).collect())?;
+        crate::all_drawn(look.refused.iter().map(crate::problem).collect())?;
         let (files, job, mut renderer) = (folder.join(FILES), look.job, look.renderer);
         let failed = |e: String| Stop::Failed(format!("{}: {e}", folder.display()));
         let mut lengths = look.media.lengths;
@@ -271,7 +271,7 @@ impl Locked {
         let mut made = BTreeSet::from([text.clone()]);
         let layers = match recorder {
             Some(recorder) => {
-                let list = recorder.list().map_err(|e| Stop::CannotDraw(vec![e]))?;
+                let list = recorder.list().map_err(|e| Stop::CannotDraw(vec![crate::problem(e)]))?;
                 made.extend(list.iter().filter_map(|e| Some(e.picture.as_ref()?.file.clone())));
                 Some(write(&serde_json::to_vec(&list).expect("a list is JSON"))?)
             }
@@ -370,7 +370,7 @@ impl File {
         let mut buffer = vec![0; 1 << 20];
         loop {
             if cancel.load(Ordering::Relaxed) {
-                return Err(Stop::Failed("cancelled".into()));
+                return Err(Stop::Cancelled);
             }
             let n = from.read(&mut buffer).map_err(failed)?;
             if n == 0 {

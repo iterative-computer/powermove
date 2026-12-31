@@ -675,7 +675,9 @@ pub fn run(options: &Options) -> Result<serde_json::Value, Failure> {
         })
     })
     .map_err(|e| match e {
-        JobError::Unsupported(list) => Failure::Unsupported(list),
+        JobError::Unsupported(list) => {
+            Failure::Unsupported(list.into_iter().map(|p| p.text).collect())
+        }
         JobError::Cancelled => Failure::Failed("interrupted; nothing was written".into()),
         other => Failure::Failed(runner_failure(angle_host.as_deref(), other.to_string())),
     })?;

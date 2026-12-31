@@ -737,7 +737,7 @@ fn job_renderer() -> std::result::Result<pm_render::Renderer, pm_render::RenderE
 fn missing_frame(error: pm_export::render::JobError) -> anyhow::Error {
     const MISSING: &str = " of the image sequence is missing: ";
     if let pm_export::render::JobError::Unsupported(items) = &error
-        && let Some(item) = items.iter().find(|i| i.contains(MISSING))
+        && let Some(item) = items.iter().map(|i| &i.text).find(|t| t.contains(MISSING))
         && let Some(at) = item.rfind(": frame ")
     {
         let (frame, file) = item[at + 2..].split_once(MISSING).unwrap_or_default();

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <memory>
 #include <new>
+#include <random>
 #if defined(__APPLE__) || defined(__linux__)
 #	include <time.h>
 #endif
@@ -106,7 +107,9 @@ struct pm_stretch_diag_scope {
 
 namespace {
 
-using Stretch = signalsmith::stretch::SignalsmithStretch<float>;
+// The engine by name: "default" is another one in every C++ library (this is
+// the Mac's), and with it a slow stretch's phases.
+using Stretch = signalsmith::stretch::SignalsmithStretch<float, std::minstd_rand>;
 
 struct Handle {
 	std::unique_ptr<Stretch> stretch;

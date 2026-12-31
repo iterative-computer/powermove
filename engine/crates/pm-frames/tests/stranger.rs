@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use pm_frames::contract::{Asset, ENGINE, Folder, Hash, MANIFEST, Manifest, Sequence, VERSION, limits};
 use pm_frames::layers::{self, Entry, Picture};
@@ -79,7 +80,7 @@ impl Dir {
 
     fn open(&self, manifest: &[u8]) -> Result<Folder, Stop> {
         std::fs::write(self.0.join(MANIFEST), manifest).unwrap();
-        Folder::open(&self.0)
+        Folder::open(&self.0, &AtomicBool::new(false))
     }
 
     #[track_caller]
@@ -198,14 +199,19 @@ fn a_file_that_reads_differently_stops_by_name() {
     let mut other = serde_json::to_value(&reads).unwrap();
     other["bits"] = json!(16);
     let work = Dir::new("reads-work");
+    std::fs::write(dir.0.join(MANIFEST), manifest.to_bytes()).unwrap();
+    let stopped = Sent::open(&dir.0, &work.0, &AtomicBool::new(true));
+    assert!(matches!(stopped, Err(Stop::Cancelled)));
     for (reads, differs) in [(reads, false), (serde_json::from_value(other).unwrap(), true)] {
         let asset = Asset::File { file: Hash::of(&picture), reads };
         manifest.assets.insert("photo".into(), asset);
         std::fs::write(dir.0.join(MANIFEST), manifest.to_bytes()).unwrap();
-        match Sent::open(&dir.0, &work.0) {
+        match Sent::open(&dir.0, &work.0, &AtomicBool::new(false)) {
             Ok(_) => assert!(!differs),
             Err(Stop::CannotDraw(what)) => {
-                assert_eq!(what, ["asset photo reads differently here: bits"]);
+                let [what] = what.as_slice() else { panic!("{what:?}") };
+                assert_eq!(what.text, "asset photo reads differently here: bits");
+                assert_eq!(what.asset.as_deref(), Some("photo"));
             }
             Err(other) => panic!("{other}"),
         }

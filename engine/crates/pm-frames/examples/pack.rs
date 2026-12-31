@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! pack <capture> <root>
-//! pack <project.pmv> <root> [--definitions <file>] [--movie] <seconds>...
+//! pack <project.pmv> <root> [--definitions <file>] [--movie [--planes]] <seconds>...
 //! pack --check <project.pmv> <root> [--definitions <file>]
 //! ```
 //!
@@ -12,8 +12,10 @@
 //! and files, is drawn at them into `<root>/mac/<name>/`.
 //!
 //! `--definitions` is a `DefinitionSetSnapshot` of the extensions it uses.
-//! `--movie` packs an H.264 movie with sound instead of pictures. `--check`
-//! only says what keeps the project on the Mac.
+//! `--movie` packs an H.264 movie with sound instead of pictures, and
+//! `--planes` writes what the Mac's encoder would be given for it: every
+//! frame's planes to `<root>/mac/<name>.yuv`, one after another, and the mix
+//! to `<name>.f32`. `--check` only says what keeps the project on the Mac.
 
 #[cfg(target_os = "macos")]
 #[path = "../../pm-cli/src/corpus.rs"]
@@ -37,10 +39,15 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod mac {
     use std::collections::BTreeMap;
+    use std::fs::File;
+    use std::io::{BufWriter, Write};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use pm_export::render::composition_size;
+    use pm_export::convert::PlaneData;
+    use pm_export::render::{Unrestricted, composition_size, plan_export_for, run_export_into};
+    use pm_export::{EncoderInput, Error, Sink};
     use pm_frames::pack::{Export, Locked, Mac};
     use pm_frames::{Frames, save};
     use pm_model::{Document, Value};
@@ -69,6 +76,7 @@ mod mac {
     struct Options {
         definitions: Vec<DefinitionSnapshot>,
         movie: bool,
+        planes: bool,
         check: bool,
     }
 
@@ -79,6 +87,7 @@ mod mac {
             match arg.as_str() {
                 "--check" => options.check = true,
                 "--movie" => options.movie = true,
+                "--planes" => options.planes = true,
                 "--definitions" => {
                     let file = args.next().ok_or("--definitions <file>")?;
                     let bytes = std::fs::read(&file).map_err(|e| format!("{file}: {e}"))?;
@@ -140,20 +149,79 @@ mod mac {
         std::fs::write(folder.with_extension("times"), times.join(" "))
             .map_err(|e| e.to_string())?;
 
-        let gpu = pm_gpu::Gpu::new("mac").map_err(|e| e.to_string())?;
-        let mut renderer = Renderer::new(gpu.device, gpu.queue);
-        renderer.set_text_fonts((mac.fonts)());
         let mut job = locked.job().map_err(failed)?;
         // The project as it is, with all that isn't sent.
-        job.document = std::sync::Arc::new(project.document.clone());
-        renderer.set_document_effects(&job.document, &options.definitions)?;
-        let mut frames = Frames::new(job, renderer).map_err(failed)?;
+        job.document = Arc::new(project.document.clone());
+        let renderer = || -> Result<_> {
+            let gpu = pm_gpu::Gpu::new("mac").map_err(|e| e.to_string())?;
+            let mut renderer = Renderer::new(gpu.device, gpu.queue);
+            renderer.set_text_fonts((mac.fonts)());
+            renderer.set_document_effects(&job.document, &options.definitions)?;
+            Ok(renderer)
+        };
+        if options.planes {
+            let mut renderer = renderer()?;
+            let plan = plan_export_for(&job, &renderer).map_err(|e| e.to_string())?;
+            let planes = Planes::create(&root.join("mac"), &project.name)?;
+            run_export_into(&mut renderer, &job, plan, planes, &Unrestricted, &cancel, &mut |_| {})
+                .map_err(|e| e.to_string())?;
+        }
+        let mut frames = Frames::new(job.clone(), renderer()?).map_err(failed)?;
         for time in &times {
             let frame = frames.draw(time.parse().expect("a number")).map_err(failed)?;
             save(&frame, &root.join("mac").join(&project.name), time, true).map_err(failed)?;
         }
         println!("{}: {} frames", project.name, times.len());
         Ok(())
+    }
+
+    /// What an encoder is given, into files.
+    struct Planes {
+        frames: BufWriter<File>,
+        sound: BufWriter<File>,
+    }
+
+    impl Planes {
+        fn create(dir: &Path, name: &str) -> Result<Planes> {
+            let file = |ending: &str| {
+                let path = dir.join(format!("{name}.{ending}"));
+                let file = File::create(&path).map_err(|e| format!("{}: {e}", path.display()));
+                Ok::<_, String>(BufWriter::new(file?))
+            };
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            Ok(Planes {
+                frames: file("yuv")?,
+                sound: file("f32")?,
+            })
+        }
+    }
+
+    fn put(out: &mut impl Write, bytes: &[u8]) -> Result<(), Error> {
+        out.write_all(bytes).map_err(|e| Error::Io(e.to_string()))
+    }
+
+    impl Sink for Planes {
+        type Output = ();
+
+        fn video(&mut self, _: u64, input: &EncoderInput) -> Result<(), Error> {
+            input.planes.iter().try_for_each(|plane| match &plane.data {
+                PlaneData::U8(v) => put(&mut self.frames, v),
+                PlaneData::U16(v) => {
+                    let bytes: Vec<u8> = v.iter().flat_map(|s| s.to_le_bytes()).collect();
+                    put(&mut self.frames, &bytes)
+                }
+            })
+        }
+
+        fn audio(&mut self, mix: &[f32]) -> Result<(), Error> {
+            let bytes: Vec<u8> = mix.iter().flat_map(|s| s.to_le_bytes()).collect();
+            put(&mut self.sound, &bytes)
+        }
+
+        fn finish(mut self) -> Result<(), Error> {
+            let flushed = self.frames.flush().and_then(|()| self.sound.flush());
+            flushed.map_err(|e| Error::Io(e.to_string()))
+        }
     }
 
     fn rate(project: &Project) -> Result<FrameRate> {

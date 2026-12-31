@@ -7,8 +7,9 @@
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 
-use pm_frames::{Frames, Sent, Stop, save};
+use pm_frames::{Frames, Sent, Stop, Work, save};
 use pm_render::Renderer;
 
 const USAGE: &str = "pm-frames <folder> <out> [--floats] [--portable] <seconds>...";
@@ -32,9 +33,8 @@ fn run(args: &[String]) -> Result<(), Stop> {
     }
     .map_err(|e| Stop::Failed(e.to_string()))?;
     eprintln!("{} ({:?})", gpu.info.name, gpu.info.backend);
-    let work = std::env::temp_dir().join(format!("pm-frames-{}", std::process::id()));
-    let _work = Work(&work);
-    let sent = Sent::open(Path::new(folder), &work)?;
+    let work = Work::new();
+    let sent = Sent::open(Path::new(folder), &work, &AtomicBool::new(false))?;
     let mut renderer = Renderer::new(gpu.device, gpu.queue);
     sent.equip(&mut renderer)?;
     let mut frames = Frames::new(sent.job.clone(), renderer)?;
@@ -51,15 +51,6 @@ fn run(args: &[String]) -> Result<(), Stop> {
     Ok(())
 }
 
-/// The names of image sequences, gone when the program ends.
-struct Work<'a>(&'a Path);
-
-impl Drop for Work<'_> {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.0);
-    }
-}
-
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
@@ -67,7 +58,7 @@ fn main() -> ExitCode {
         Err(stop) => {
             eprintln!("pm-frames: {stop}");
             match stop {
-                Stop::CannotDraw(_) => ExitCode::from(3),
+                Stop::NoFile(_) | Stop::CannotDraw(_) => ExitCode::from(3),
                 _ => ExitCode::FAILURE,
             }
         }

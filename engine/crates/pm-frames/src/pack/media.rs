@@ -59,7 +59,7 @@ pub fn ready(
     let sent = pm_model::parallel::map(each.len(), |i| {
         let (id, path, interp) = &each[i];
         if cancel.load(Ordering::Relaxed) {
-            return Err(Stop::Failed("cancelled".into()));
+            return Err(Stop::Cancelled);
         }
         one(&locked.files[*path], path, interp, effects.contains(*id), files)
     });

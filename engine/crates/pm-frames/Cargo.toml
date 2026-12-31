@@ -7,8 +7,13 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# For tests on a machine without a card (`pm-export`'s). Never shipped.
+lossless = ["pm-export/lossless"]
+
 [dependencies]
 flate2 = "1.1"
+libc = "0.2"
 pm-eval = { path = "../pm-eval" }
 pm-export = { path = "../pm-export" }
 pm-gpu = { path = "../pm-gpu" }

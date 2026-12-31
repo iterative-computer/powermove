@@ -1,6 +1,7 @@
 //! One export of a project as a folder that holds everything it is drawn from
 //! (`docs/engine/sent-folder.md`): [`pack`] writes it on the Mac the project is
-//! on, [`Sent`] opens it on any machine, and [`Frames`] draws from it.
+//! on, [`Sent`] opens it on any machine, [`Frames`] draws from it and [`movie`]
+//! makes its video.
 //!
 //! A frame is the export's: the same plan, request and render path
 //! (`pm_export::render`). What cannot be drawn is an error that names it,
@@ -8,6 +9,7 @@
 
 pub mod contract;
 pub mod layers;
+pub mod movie;
 #[cfg(target_os = "macos")]
 pub mod pack;
 pub mod reading;
@@ -19,8 +21,8 @@ use std::sync::atomic::AtomicBool;
 
 use pm_export::Overwrite;
 use pm_export::render::{
-    ExportJob, ExportPlan, JobError, MediaPaths, ReadFrame, Unrestricted, offline_audible_media,
-    offline_media_with_audio, plan_export_for, render_frame_reusing,
+    ExportJob, ExportPlan, JobError, MediaPaths, Problem, ReadFrame, Unrestricted,
+    offline_audible_media, offline_media_with_audio, plan_export_for, render_frame_reusing,
 };
 use pm_media::image::sequence;
 use pm_model::Document;
@@ -35,10 +37,13 @@ use reading::Reading;
 /// Why a folder was not read or drawn.
 #[derive(Debug)]
 pub enum Stop {
+    Cancelled,
     /// The folder is not one this can read.
     Folder(String),
+    /// Clips whose file isn't in it, though nobody chose to go without them.
+    NoFile(Vec<Problem>),
     /// What this machine cannot draw, each thing by name.
-    CannotDraw(Vec<String>),
+    CannotDraw(Vec<Problem>),
     /// This file isn't the one it was when the export was asked for.
     Changed(String),
     /// Drawing went wrong.
@@ -48,8 +53,10 @@ pub enum Stop {
 impl std::fmt::Display for Stop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Stop::Cancelled => f.write_str("cancelled"),
             Stop::Folder(why) => write!(f, "folder: {why}"),
-            Stop::CannotDraw(what) => write!(f, "cannot draw: {}", what.join("; ")),
+            Stop::NoFile(what) => f.write_str(&texts(what)),
+            Stop::CannotDraw(what) => write!(f, "cannot draw: {}", texts(what)),
             Stop::Changed(name) => write!(f, "{name} changed since the export was started"),
             Stop::Failed(why) => write!(f, "failed: {why}"),
         }
@@ -61,15 +68,29 @@ impl std::error::Error for Stop {}
 impl From<JobError> for Stop {
     fn from(e: JobError) -> Self {
         match e {
+            JobError::Cancelled => Stop::Cancelled,
             JobError::Unsupported(what) => Stop::CannotDraw(what),
-            JobError::Unread(what) => Stop::CannotDraw(vec![what]),
+            JobError::Unread { problem, .. } => Stop::CannotDraw(vec![problem]),
             other => Stop::Failed(other.to_string()),
         }
     }
 }
 
+fn texts(problems: &[Problem]) -> String {
+    let texts: Vec<_> = problems.iter().map(|p| p.text.as_str()).collect();
+    texts.join("; ")
+}
+
+/// What is wrong, where no layer or asset says where.
+fn problem(text: impl ToString) -> Problem {
+    Problem {
+        text: text.to_string(),
+        ..Problem::default()
+    }
+}
+
 /// `Ok` when there is nothing to name.
-fn all_drawn(what: Vec<String>) -> Result<(), Stop> {
+fn all_drawn(what: Vec<Problem>) -> Result<(), Stop> {
     if what.is_empty() { Ok(()) } else { Err(Stop::CannotDraw(what)) }
 }
 
@@ -85,8 +106,8 @@ impl Sent {
     /// Opens `folder`, checking all of it. `work` is an empty folder of the
     /// reader's own that stays as long as this does: image sequences get their
     /// numbered names in it.
-    pub fn open(folder: &Path, work: &Path) -> Result<Sent, Stop> {
-        let folder = Folder::open(folder)?;
+    pub fn open(folder: &Path, work: &Path, cancel: &AtomicBool) -> Result<Sent, Stop> {
+        let folder = Folder::open(folder, cancel)?;
         let manifest = &folder.manifest;
         let project = String::from_utf8(folder.read(&manifest.project)?)
             .map_err(|e| e.to_string())
@@ -109,7 +130,10 @@ impl Sent {
             mode: None,
             seed: 1,
         };
-        all_drawn(without_a_file(&job, &manifest.left_out))?;
+        let missing = without_a_file(&job, &manifest.left_out);
+        if !missing.is_empty() {
+            return Err(Stop::NoFile(missing));
+        }
         Ok(Sent {
             job,
             folder,
@@ -156,7 +180,11 @@ fn media(folder: &Folder, work: &Path) -> Result<MediaPaths, Stop> {
     for ((id, _), found) in assets.into_iter().zip(found) {
         let (path, facts) = found?;
         if !facts.is_empty() {
-            differ.push(format!("asset {id} reads differently here: {}", facts.join(", ")));
+            differ.push(Problem {
+                text: format!("asset {id} reads differently here: {}", facts.join(", ")),
+                asset: Some(id.clone()),
+                ..Problem::default()
+            });
         }
         out.insert(id, path);
     }
@@ -191,7 +219,7 @@ fn numbered(folder: &Folder, numbers: &Sequence, work: &Path) -> Result<PathBuf,
 
 /// The clips the export needs that have no file, but those it goes without.
 /// Sound is never gone without.
-fn without_a_file(job: &ExportJob, left_out: &BTreeSet<String>) -> Vec<String> {
+fn without_a_file(job: &ExportJob, left_out: &BTreeSet<String>) -> Vec<Problem> {
     let s = &job.settings;
     let (document, media) = (&*job.document, &*job.media);
     let sound = s.audio && !s.format.is_image();
@@ -208,7 +236,12 @@ fn without_a_file(job: &ExportJob, left_out: &BTreeSet<String>) -> Vec<String> {
             missing.insert(clip.asset, clip.name);
         }
     }
-    missing.into_values().map(|name| format!("{name} has no file")).collect()
+    let missing = missing.into_iter().map(|(asset, name)| Problem {
+        text: format!("{name} has no file"),
+        asset: Some(asset),
+        ..Problem::default()
+    });
+    missing.collect()
 }
 
 /// Gives `renderer` the project's effects, as an export's renderer has them,
@@ -217,7 +250,7 @@ fn give_effects(
     renderer: &mut Renderer,
     job: &ExportJob,
     definitions: &[DefinitionSnapshot],
-) -> Result<Vec<String>, Stop> {
+) -> Result<Vec<Problem>, Stop> {
     let policy = pm_render::effects::watchdog::Policy::Job;
     renderer.effects_mut().watchdog.set_policy(policy);
     let refused = renderer
@@ -228,7 +261,7 @@ fn give_effects(
         Some(revision) => format!("effect {}: version {revision} is a newer app's", m.effect),
         None => format!("effect {} isn't installed", m.effect),
     });
-    Ok(refused.into_iter().map(|e| e.message).chain(missing).collect())
+    Ok(refused.into_iter().map(|e| e.message).chain(missing).map(problem).collect())
 }
 
 /// An export ready to draw frames of.
@@ -271,10 +304,42 @@ impl Frames {
         let failures = frame.failures.iter();
         all_drawn(
             failures
-                .map(|l| format!("layer {} in {}: {}", l.layer, l.composition, l.message))
+                .map(|l| Problem {
+                    text: format!("layer {} in {}: {}", l.layer, l.composition, l.message),
+                    composition: Some(l.composition.clone()),
+                    layer: Some(l.layer.clone()),
+                    asset: None,
+                })
                 .collect(),
         )?;
         Ok(frame)
+    }
+}
+
+/// A folder for [`Sent::open`]'s names of image sequences, gone with this.
+pub struct Work(PathBuf);
+
+impl Work {
+    #[expect(clippy::new_without_default, reason = "it is this process's one")]
+    pub fn new() -> Work {
+        let folder = std::env::temp_dir().join(format!("pm-frames-{}", std::process::id()));
+        // One that was killed had the same number.
+        let _ = std::fs::remove_dir_all(&folder);
+        Work(folder)
+    }
+}
+
+impl std::ops::Deref for Work {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

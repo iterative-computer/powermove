@@ -182,7 +182,7 @@ mod mac {
     fn there(folder: &Path, work: &Path) -> Result<Frames, Stop> {
         let gpu = pm_gpu::Gpu::without_msl("there").unwrap();
         let mut renderer = Renderer::new(gpu.device, gpu.queue);
-        let sent = Sent::open(folder, work)?;
+        let sent = Sent::open(folder, work, &AtomicBool::new(false))?;
         sent.equip(&mut renderer)?;
         plan_export_for(&sent.job, &renderer)?;
         Frames::new(sent.job.clone(), renderer)
@@ -436,7 +436,10 @@ mod mac {
         assert_eq!(said[3], "3D layers (Ball)");
         let cancel = AtomicBool::new(false);
         match project.lock().unwrap().pack(&folder, &project.mac(&cancel)).err() {
-            Some(Stop::CannotDraw(all)) => assert_eq!(all, said),
+            Some(Stop::CannotDraw(all)) => {
+                let all: Vec<_> = all.into_iter().map(|p| p.text).collect();
+                assert_eq!(all, said);
+            }
             other => panic!("{other:?}"),
         }
         assert!(!folder.join(MANIFEST).exists());
