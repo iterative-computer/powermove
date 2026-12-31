@@ -405,7 +405,17 @@ fn fast_420() -> bool {
         && P.b.x == 2u && P.b.y == 2u && (P.b.z == 1u || P.b.z == 2u) && P.b.w == 1u;
 }
 
-fn area_average(p: vec2<u32>, input_dims: vec2<u32>, dims: vec2<u32>) -> vec4<f32> {
+// A read at another size than the source's. One call decodes and converts
+// the pixels for both ways: software Vulkan inlines the whole color
+// transform per call, and never got through six of them.
+fn resized(p: vec2<u32>, input_dims: vec2<u32>, dims: vec2<u32>) -> vec4<f32> {
+    // A side larger than the source (preview sizing never upscales):
+    // bilinear at the destination's pixel centres.
+    let bilinear = !all(input_dims >= dims);
+    let source = (vec2<f32>(p) + vec2<f32>(0.5)) * vec2<f32>(input_dims) / vec2<f32>(dims) - vec2<f32>(0.5);
+    let end = vec2<i32>(input_dims) - vec2<i32>(1);
+    let base = vec2<i32>(floor(source));
+    var corners: array<vec4<f32>, 4>;
     // A preview destination smaller than the source: the area average of
     // the source pixels under each destination pixel (partial pixels at
     // the footprint's edges weighted by their overlap), so detail finer
@@ -415,15 +425,26 @@ fn area_average(p: vec2<u32>, input_dims: vec2<u32>, dims: vec2<u32>) -> vec4<f3
     let scale = vec2<f32>(input_dims) / vec2<f32>(dims);
     let lo = vec2<f32>(p) * scale;
     let hi = lo + scale;
-    let p0 = vec2<u32>(floor(lo));
-    let p1 = min(vec2<u32>(ceil(hi)) - vec2<u32>(1u), input_dims - vec2<u32>(1u));
+    let p0 = select(vec2<u32>(floor(lo)), vec2<u32>(0u), bilinear);
+    let p1 = select(min(vec2<u32>(ceil(hi)) - vec2<u32>(1u), input_dims - vec2<u32>(1u)), vec2<u32>(1u), bilinear);
     var sum = vec4<f32>(0.0);
     for (var y = p0.y; y <= p1.y; y++) {
         let wy = min(f32(y + 1u), hi.y) - max(f32(y), lo.y);
         for (var x = p0.x; x <= p1.x; x++) {
-            let wt = (min(f32(x + 1u), hi.x) - max(f32(x), lo.x)) * wy;
-            sum += working(decoded(vec2<u32>(x, y))) * wt;
+            var at = vec2<u32>(x, y);
+            if (bilinear) { at = vec2<u32>(clamp(base + vec2<i32>(at), vec2<i32>(0), end)); }
+            let color = working(decoded(at));
+            if (bilinear) {
+                corners[y * 2u + x] = color;
+            } else {
+                let wt = (min(f32(x + 1u), hi.x) - max(f32(x), lo.x)) * wy;
+                sum += color * wt;
+            }
         }
+    }
+    if (bilinear) {
+        let t = fract(source);
+        return mix(mix(corners[0], corners[1], t.x), mix(corners[2], corners[3], t.x), t.y);
     }
     return sum / (scale.x * scale.y);
 }
@@ -456,26 +477,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (all(input_dims == dims)) {
         // The exact path: the source pixel itself.
         w = working(decoded(id.xy));
-    } else if (fast_420() && (all(input_dims == dims * 2u) || all(input_dims == dims * 4u))) {
-        w = dyadic_yuv(id.xy, input_dims.x / dims.x);
-        if (storage_boundary(w.rgb)) {
-            w = area_average(id.xy, input_dims, dims);
-        }
-    } else if (all(input_dims >= dims)) {
-        w = area_average(id.xy, input_dims, dims);
     } else {
-        // A side larger than the source (preview sizing never upscales):
-        // bilinear at the destination's pixel centres.
-        let source = (vec2<f32>(id.xy) + vec2<f32>(0.5)) * vec2<f32>(input_dims) / vec2<f32>(dims) - vec2<f32>(0.5);
-        let hi = vec2<i32>(input_dims) - vec2<i32>(1);
-        let base = vec2<i32>(floor(source));
-        let a = vec2<u32>(clamp(base, vec2<i32>(0), hi));
-        let b = vec2<u32>(clamp(base + vec2<i32>(1, 0), vec2<i32>(0), hi));
-        let c = vec2<u32>(clamp(base + vec2<i32>(0, 1), vec2<i32>(0), hi));
-        let d = vec2<u32>(clamp(base + vec2<i32>(1), vec2<i32>(0), hi));
-        let t = fract(source);
-        w = mix(mix(working(decoded(a)), working(decoded(b)), t.x),
-                mix(working(decoded(c)), working(decoded(d)), t.x), t.y);
+        var done = false;
+        if (fast_420() && (all(input_dims == dims * 2u) || all(input_dims == dims * 4u))) {
+            w = dyadic_yuv(id.xy, input_dims.x / dims.x);
+            done = !storage_boundary(w.rgb);
+        }
+        if (!done) {
+            w = resized(id.xy, input_dims, dims);
+        }
     }
     if ((P.c.z & 1u) != 0u) {
         w = vec4<f32>(quantizeToF16(w.r), quantizeToF16(w.g), quantizeToF16(w.b), quantizeToF16(w.a));
