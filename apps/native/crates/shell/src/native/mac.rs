@@ -11005,6 +11005,11 @@ impl Host {
         };
         (p.x as f32, y as f32)
     }
+    /// The window's size in points, bar and all.
+    pub fn size(&self) -> [f32; 2] {
+        let size = self.gpui.bounds().size;
+        [size.width as f32, size.height as f32]
+    }
     pub fn toolbar_inset(&self) -> f32 {
         toolbar_top_inset(
             (self.gpui.bounds().size.height - self.window.contentLayoutRect().size.height) as f32,

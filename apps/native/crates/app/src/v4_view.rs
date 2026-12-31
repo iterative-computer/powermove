@@ -8002,7 +8002,7 @@ impl SurfaceView {
             Kit::Progress(None) => {
                 let tokens = t.clone();
                 element = element.child(if t.accessibility.reduce_motion {
-                    pm_shell::welcome_view::spinner(0., &tokens).into_any_element()
+                    pm_shell::spinner::spinner(0., &tokens).into_any_element()
                 } else {
                     div()
                         .flex_none()
@@ -8010,7 +8010,7 @@ impl SurfaceView {
                             "progress",
                             Animation::new(std::time::Duration::from_secs(1)).repeat(),
                             move |this, turn| {
-                                this.child(pm_shell::welcome_view::spinner(turn as f64, &tokens))
+                                this.child(pm_shell::spinner::spinner(turn as f64, &tokens))
                             },
                         )
                         .animate_when_visible()
