@@ -606,23 +606,11 @@ impl GpuProgram {
         if !self.pipelines.contains_key(&format) {
             // RGBA16F stores the nearest half of the program's output.
             if format == wgpu::TextureFormat::Rgba16Float && self.fragment_half.is_none() {
-                let half = self
+                self.fragment_half = self
                     .fragment
-                    .msl
-                    .as_deref()
-                    .and_then(|msl| crate::glsl::half_store(msl, &self.fragment.entry_point));
-                if let Some(source) = half {
-                    let mut stage = crate::glsl::msl_stage(
-                        device,
-                        "pm legacy fragment (nearest half)",
-                        source,
-                        &self.fragment.entry_point,
-                    )
+                    .for_half(device, "pm legacy fragment (nearest half)")
+                    .transpose()
                     .map_err(|e| Failure::new(FailureStage::NagaValidate, e))?;
-                    stage.msl = None;
-                    self.fragment_half = Some(stage);
-                    self.fragment.msl = None;
-                }
             }
             let scopes = push_scopes(device);
             let fragment = match &self.fragment_half {
