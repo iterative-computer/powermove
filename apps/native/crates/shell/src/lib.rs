@@ -23,7 +23,6 @@ pub mod appkit;
 pub mod area;
 mod os_window;
 pub use os_window::{OsWindow, OsWindowRef, os_window};
-#[cfg(target_os = "macos")]
 pub mod avatar;
 #[cfg(target_os = "macos")]
 pub mod brand;
@@ -43,7 +42,6 @@ pub mod grade;
 pub mod integration;
 pub mod keyboard;
 pub mod keymap;
-#[cfg(target_os = "macos")]
 pub mod kit;
 pub mod layout;
 #[cfg(target_os = "macos")]
@@ -56,18 +54,14 @@ pub fn scale() -> &'static pm_design::Tokens {
 }
 pub mod menu;
 pub mod menu_input;
-#[cfg(target_os = "macos")]
 pub mod motion;
 pub mod pill;
 #[cfg(target_os = "macos")]
 pub mod slot_stage;
 #[cfg(target_os = "macos")]
 mod native;
-#[cfg(target_os = "macos")]
 pub mod native_control;
-#[cfg(target_os = "macos")]
 pub mod glass_bar;
-#[cfg(target_os = "macos")]
 mod rolling;
 #[cfg(target_os = "macos")]
 pub mod scopes;
@@ -78,11 +72,9 @@ mod panel_stage;
 #[cfg(target_os = "macos")]
 pub mod window_capture;
 pub mod settings_window;
-#[cfg(target_os = "macos")]
 pub mod icons;
 pub mod symbol;
 pub mod telemetry;
-#[cfg(target_os = "macos")]
 pub mod text;
 pub mod theme;
 pub mod transient;

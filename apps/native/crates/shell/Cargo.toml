@@ -19,6 +19,7 @@ async-channel = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 unicode-segmentation = "1"
 unicode-bidi = "0.3"
+resvg = { version = "=0.48.1", default-features = false }
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos", features = ["frame-capture"] }
 metal = "0.33"
@@ -30,7 +31,6 @@ objc2-quartz-core = "0.3"
 objc2-core-graphics = "0.3"
 objc2-core-foundation = "0.3"
 block2 = "0.6"
-resvg = { version = "=0.48.1", default-features = false }
 raw-window-handle = "0.6"
 core-graphics = "0.24"
 [target.'cfg(target_os = "macos")'.dev-dependencies]
