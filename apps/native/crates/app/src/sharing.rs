@@ -916,6 +916,9 @@ impl Controller {
     }
     /// Asks the cloud who is ahead, unless that was just asked.
     pub(crate) fn look_at_sharing(&mut self, cx: &mut Context<Self>) {
+        if let Some(document) = self.published.as_deref().and_then(crate::takes_panel::document_id) {
+            crate::review::links::look_if_old(&document, cx);
+        }
         let Some(name) = self.sharing_name() else {
             return;
         };
