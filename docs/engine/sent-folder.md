@@ -29,16 +29,17 @@ project shares every file that stayed the same.
 | `settings` | `ExportSettings`, whole |
 | `project` | The project, canonical JSON |
 | `definitions` | The definitions of the extensions it uses, a JSON list of `DefinitionSnapshot`, or `null` |
-| `text` | Its text, laid out ([laid-out text](text-lines.md)), or `null` |
+| `text` | Its text, laid out ([laid-out text](text-lines.md)) |
 | `layers` | The list of layers extensions drew, or `null` |
 | `assets` | The media by the asset's id |
 | `leftOut` | Ids of assets without a file that the person exports without |
 | `files` | Every file named here or by `layers`, with its length |
 
 `project` holds the compositions and assets the exported composition reaches,
-and what a person shares of them (`pm_model::shared_tree`). The open
-composition is the exported one. Comments, history, notes, folders, the
-library and every path of the Mac stay home.
+and what a person shares of them (`pm_model::shared_tree`). The composition
+that was open, when it isn't one of them, is only there with its frame rate:
+one without a rate of its own takes that. Comments, history, notes, folders,
+the library and every path of the Mac stay home.
 
 ### Media
 
@@ -48,8 +49,8 @@ and so on (`Reading`). The other machine reads it too, and stops with the
 asset's id and the facts that differ when it gets anything else.
 
 `{"sequence": {"first", "last", "rate": [num, den], "frames": {<number>: <hash>}}}`
-is an image sequence. A number that isn't in `frames` is a missing frame and
-draws as one.
+is an image sequence. A number that isn't in `frames` is a missing frame: an
+export that comes to it stops with its number.
 
 Most files are the originals, byte for byte. These are made on the Mac:
 
@@ -88,19 +89,24 @@ Each is refused by name, or decides nothing in a folder that was packed:
 `pack` looks at everything first and names everything at once, before a byte is
 sent. When it can't tell, it says no.
 
-- 3D layers, scenes and models.
+- 3D layers, scenes and models, and extension layers that draw a mesh.
 - An effect or shader whose noise decides *where* a picture is read.
   `fract(sin(x) * 43758.5)` is another number on every graphics card. As grain
-  nobody sees that; as a displacement the picture bends another way. The
+  nobody sees that; as a displacement the picture bends another way. A table in
+  the program counts as a picture: random letters are other letters. The
   compiled program is followed, not its name (`pm_glsl::noise`), so an
-  extension's effect counts like a built-in one. A blur of one's own noise in a
-  later pass counts too.
+  extension's effect counts like a built-in one, whatever its settings are. So
+  does one that is moved by a picture with noise in it, from an earlier pass,
+  effect or layer (`Renderer::bent_by_noise`).
 - Text in an SVG that can't become shapes.
 - ProRes, HEVC with alpha, HLG with Dolby Vision, H.264 wider or taller than
   4096, and proxies.
 - A picture over 8192 pixels a side, more than 150 GB, or more than 200,000
   files.
-- Whatever the engine itself can't draw without Metal and fonts.
+- A field of the project that no version of the app writes.
+- A picture that an effect reads by itself and only a Mac opens.
+- Whatever the engine itself can't draw without Metal and fonts, animated
+  pictures among it, which no export draws yet.
 
 ## Locked
 

@@ -1,150 +1,292 @@
-//! Folders for `pm-frames`, from the parity captures or a project file:
+//! Packs projects on a Mac and draws them there, for `compare`:
 //!
 //! ```text
-//! pack <capture> <out>
-//! pack <project.pmv> <out> <seconds>...
+//! pack <capture> <root>
+//! pack <project.pmv> <root> [--definitions <file>] [--movie] <seconds>...
+//! pack --check <project.pmv> <root> [--definitions <file>]
 //! ```
 //!
-//! Each project becomes `<out>/<name>/`, with the times to draw in
-//! `times.txt`, each the start of one of the export's frames. Its media is
-//! linked, not copied; text in an SVG becomes shapes. `pm-frames --lay-out`
-//! adds the text.
+//! Each project becomes `<root>/sent/<name>/` (`docs/engine/sent-folder.md`),
+//! with the times to draw in `<name>.times` beside it, each the start of one
+//! of the export's frames. The project itself, with this Mac's fonts, shaders
+//! and files, is drawn at them into `<root>/mac/<name>/`.
+//!
+//! `--definitions` is a `DefinitionSetSnapshot` of the extensions it uses.
+//! `--movie` packs an H.264 movie with sound instead of pictures. `--check`
+//! only says what keeps the project on the Mac.
 
-use std::path::Path;
-
+#[cfg(target_os = "macos")]
 #[path = "../../pm-cli/src/corpus.rs"]
 #[allow(dead_code)]
 mod corpus;
+#[cfg(target_os = "macos")]
+#[path = "../../pm-cli/src/fonts.rs"]
+#[allow(dead_code)]
+mod fonts;
 
-type Result<T, E = String> = std::result::Result<T, E>;
-
-fn write(path: &Path, bytes: &[u8]) -> Result<()> {
-    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+#[cfg(target_os = "macos")]
+fn main() -> Result<(), String> {
+    mac::run()
 }
 
-fn start(out: &Path) -> Result<()> {
-    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("a project is packed on a Mac");
 }
 
-/// An SVG with its text as shapes; `None` for every other file.
-fn svg_shapes(path: &Path) -> Result<Option<Vec<u8>>> {
-    let named = |e: String| format!("{}: {e}", path.display());
-    let bytes = std::fs::read(path).map_err(|e| named(e.to_string()))?;
-    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
-    if !head.trim_start_matches('\u{feff}').trim_start().starts_with('<') || !head.contains("<svg") {
-        return Ok(None);
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+
+    use pm_export::render::composition_size;
+    use pm_frames::pack::{Export, Locked, Mac};
+    use pm_frames::{Frames, save};
+    use pm_model::{Document, Value};
+    use pm_protocol::color::OutputColor;
+    use pm_protocol::common::{FrameRate, Size, TickRange, Ticks};
+    use pm_protocol::definitions::{DefinitionOrigin, DefinitionSetSnapshot, DefinitionSnapshot};
+    use pm_protocol::priority::{
+        AlphaOutput, DeliveryOptions, ExportFormat, ExportSettings, QualityTier,
+    };
+    use pm_render::Renderer;
+
+    use super::{corpus, fonts};
+
+    type Result<T, E = String> = std::result::Result<T, E>;
+
+    /// A project to pack.
+    struct Project {
+        name: String,
+        document: Document,
+        composition: String,
+        media: BTreeMap<String, PathBuf>,
+        times: Vec<f64>,
     }
-    pm_vector::render::svg::SvgDocument::text_as_shapes(&bytes).map_err(|e| named(e.to_string()))
-}
 
-/// The export's frame (30 a second) nearest to `seconds`: only those have
-/// their text laid out.
-fn on_a_frame(seconds: f64) -> String {
-    ((seconds * 30.0).round() / 30.0).to_string()
-}
-
-/// `media.json` for `media`, each file hard-linked or copied in.
-fn media<'a>(out: &Path, media: impl Iterator<Item = (&'a String, &'a Path)>) -> Result<()> {
-    let mut names = serde_json::Map::new();
-    for (n, (asset, path)) in media.enumerate() {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("bin");
-        let name = format!("{n}.{ext}");
-        let to = out.join(&name);
-        let _ = std::fs::remove_file(&to);
-        names.insert(asset.clone(), name.into());
-        if let Some(shapes) = svg_shapes(path)? {
-            write(&to, &shapes)?;
-            continue;
-        }
-        std::fs::hard_link(path, &to)
-            .or_else(|_| std::fs::copy(path, &to).map(drop))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+    #[derive(Default)]
+    struct Options {
+        definitions: Vec<DefinitionSnapshot>,
+        movie: bool,
+        check: bool,
     }
-    write(
-        &out.join("media.json"),
-        serde_json::Value::Object(names).to_string().as_bytes(),
-    )
-}
 
-fn capture(capture: &Path, out: &Path) -> Result<()> {
-    let mut dirs = corpus::projects(capture);
-    dirs.extend(corpus::real_projects(capture));
-    for dir in dirs {
-        let project = corpus::load_project(capture, &dir)?;
-        if !project.missing_media.is_empty() {
-            eprintln!("{}: missing {}", project.name, project.missing_media.join(", "));
-        }
-        let out = out.join(project.name.replace('/', "-"));
-        start(&out)?;
-        let loaded = std::fs::read(dir.join("loaded.json")).map_err(|e| e.to_string())?;
-        write(&out.join("project.json"), &loaded)?;
-        let files = project.media.paths.iter();
-        media(&out, files.map(|(a, p)| (a, p.as_path())))?;
-        let mut times: Vec<String> = project.samples.iter().map(|s| on_a_frame(s.time)).collect();
-        times.dedup();
-        write(&out.join("times.txt"), times.join(" ").as_bytes())?;
-    }
-    Ok(())
-}
-
-fn project(file: &Path, out: &Path, times: &[String]) -> Result<()> {
-    let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let container = pm_model::container::read_container_bytes(&bytes, Default::default())
-        .map_err(|e| e.to_string())?;
-    let name = file.file_stem().and_then(|n| n.to_str()).unwrap_or("project");
-    let out = out.join(name);
-    start(&out)?;
-    let project = container.project();
-    write(
-        &out.join("project.json"),
-        pm_model::json::to_canonical_string(project).as_bytes(),
-    )?;
-    let unpacked = out.join("unpacked");
-    start(&unpacked)?;
-    let mut paths = std::collections::BTreeMap::new();
-    for (n, record) in container.media.iter().enumerate() {
-        let Some(data) = container.media_bytes(&bytes, record) else {
-            continue;
-        };
-        let kind = record.media_type.to_string_lossy();
-        let ext = match kind.rsplit(['/', '+']).next().unwrap_or("bin") {
-            "quicktime" => "mov",
-            "jpeg" => "jpg",
-            "xml" => "svg",
-            other => other,
-        };
-        let path = unpacked.join(format!("{n}.{ext}"));
-        write(&path, data)?;
-        paths.insert(record.id.to_string_lossy(), path);
-    }
-    if let Some(pm_model::Value::Object(assets)) = corpus::member(project, "assets") {
-        for (id, record) in assets.iter() {
-            let id = id.to_string_lossy();
-            if let Some(source) = corpus::string(corpus::member(record, "sourcePath"))
-                && Path::new(&source).is_file()
-            {
-                paths.entry(id).or_insert(source.into());
+    pub fn run() -> Result<()> {
+        let mut args = std::env::args().skip(1);
+        let (mut options, mut rest) = (Options::default(), vec![]);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--check" => options.check = true,
+                "--movie" => options.movie = true,
+                "--definitions" => {
+                    let file = args.next().ok_or("--definitions <file>")?;
+                    let bytes = std::fs::read(&file).map_err(|e| format!("{file}: {e}"))?;
+                    let set: DefinitionSetSnapshot =
+                        serde_json::from_slice(&bytes).map_err(|e| format!("{file}: {e}"))?;
+                    let own = |d: &DefinitionSnapshot| d.origin != DefinitionOrigin::BuiltIn;
+                    options.definitions = set.definitions.into_iter().filter(own).collect();
+                }
+                _ => rest.push(arg),
             }
         }
+        let [from, root, times @ ..] = rest.as_slice() else {
+            return Err("pack <capture | project.pmv> <root> [seconds]...".into());
+        };
+        let (from, root) = (Path::new(from), Path::new(root));
+        let mut stopped = 0;
+        let projects = if from.is_dir() { capture(from)? } else { vec![file(from, root, times)?] };
+        for project in projects {
+            if let Err(why) = pack(&project, root, &options) {
+                stopped += 1;
+                println!("{}: {why}", project.name);
+            }
+        }
+        if stopped > 0 { Err(format!("{stopped} not packed")) } else { Ok(()) }
     }
-    media(&out, paths.iter().map(|(a, p)| (a, p.as_path())))?;
-    std::fs::remove_dir_all(&unpacked).map_err(|e| e.to_string())?;
-    let times: Result<Vec<String>> = times
-        .iter()
-        .map(|t| t.parse().map(on_a_frame).map_err(|_| format!("{t:?} is not a time")))
-        .collect();
-    write(&out.join("times.txt"), times?.join(" ").as_bytes())
-}
 
-fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let [from, out, times @ ..] = args.as_slice() else {
-        return Err("pack <capture | project.pmv> <out> [seconds]...".into());
-    };
-    let (from, out) = (Path::new(from), Path::new(out));
-    if from.is_dir() {
-        capture(from, out)
-    } else {
-        project(from, out, times)
+    fn pack(project: &Project, root: &Path, options: &Options) -> Result<()> {
+        let settings = settings(project, options.movie)?;
+        let mut locked = Locked::new(Export {
+            document: &project.document,
+            composition: project.composition.clone(),
+            settings,
+            definitions: options.definitions.clone(),
+            media: &project.media,
+            without_offline: true,
+        })
+        .map_err(|e| e.to_string())?;
+        let folder = root.join("sent").join(&project.name);
+        let cancel = AtomicBool::new(false);
+        let mac = Mac {
+            fonts: &|| fonts::registry_fonts(fonts::DEFAULT_UI_SCALE),
+            layers: None,
+            cancel: &cancel,
+        };
+        let failed = |e: pm_frames::Stop| e.to_string();
+        if options.check {
+            for refusal in locked.refusals(&folder, &mac).map_err(failed)? {
+                println!("{refusal:?}");
+            }
+            return Ok(());
+        }
+        let packed = locked.pack(&folder, &mac).map_err(failed)?;
+        packed.complete(&cancel).map_err(failed)?;
+        let rate = f64::from(if options.movie { rate(project)?.num } else { 30 })
+            / f64::from(if options.movie { rate(project)?.den } else { 1 });
+        let mut times: Vec<_> =
+            project.times.iter().map(|t| ((t * rate).round() / rate).to_string()).collect();
+        times.dedup();
+        std::fs::write(folder.with_extension("times"), times.join(" "))
+            .map_err(|e| e.to_string())?;
+
+        let gpu = pm_gpu::Gpu::new("mac").map_err(|e| e.to_string())?;
+        let mut renderer = Renderer::new(gpu.device, gpu.queue);
+        renderer.set_text_fonts((mac.fonts)());
+        let mut job = locked.job().map_err(failed)?;
+        // The project as it is, with all that isn't sent.
+        job.document = std::sync::Arc::new(project.document.clone());
+        renderer.set_document_effects(&job.document, &options.definitions)?;
+        let mut frames = Frames::new(job, renderer).map_err(failed)?;
+        for time in &times {
+            let frame = frames.draw(time.parse().expect("a number")).map_err(failed)?;
+            save(&frame, &root.join("mac").join(&project.name), time, true).map_err(failed)?;
+        }
+        println!("{}: {} frames", project.name, times.len());
+        Ok(())
+    }
+
+    fn rate(project: &Project) -> Result<FrameRate> {
+        let comp = pm_eval::Comp::resolve(&project.document, &project.composition)
+            .map_err(|_| "no composition")?;
+        let fps = pm_eval::node::to_number(comp.member("fps"));
+        let whole = fps.round();
+        // 29.97 and its like are 30000/1001.
+        Ok(if (fps - whole).abs() < 1e-6 {
+            FrameRate::new(whole as u32, 1)
+        } else {
+            FrameRate::new(whole as u32 * 1000, 1001)
+        })
+    }
+
+    /// An opaque export of the whole composition at its own size and depth.
+    fn settings(project: &Project, movie: bool) -> Result<ExportSettings> {
+        let (document, composition) = (&project.document, &project.composition);
+        let (width, height) =
+            composition_size(document, composition).map_err(|e| e.to_string())?;
+        let comp = pm_eval::Comp::resolve(document, composition).map_err(|_| "no composition")?;
+        let end = pm_time::ticks_from_seconds(comp.duration())
+            .ok()
+            .and_then(|t| Ticks::new(t).ok())
+            .ok_or("the composition has no length")?;
+        let root = document.root().ok_or("the project is empty")?;
+        let still = ExportSettings {
+            format: ExportFormat::PngSequence { sixteen_bit: false },
+            alpha: AlphaOutput::None,
+            quality: QualityTier::High,
+            size: Size::new(width, height),
+            frame_rate: FrameRate::new(30, 1),
+            range: TickRange { start: Ticks::ZERO, end },
+            audio: false,
+            audio_index_playhead: None,
+            motion_blur: true,
+            color: OutputColor::SrgbImage,
+            precision: pm_render::composite::project_color(root)?.precision,
+            dither: false,
+            draft_from_proxies: false,
+            delivery: DeliveryOptions::default(),
+        };
+        Ok(if movie {
+            ExportSettings {
+                format: ExportFormat::H264,
+                size: Size::new(width & !1, height & !1),
+                frame_rate: rate(project)?,
+                audio: true,
+                color: OutputColor::Rec709Broadcast,
+                dither: true,
+                ..still
+            }
+        } else {
+            still
+        })
+    }
+
+    fn capture(capture: &Path) -> Result<Vec<Project>> {
+        let mut dirs = corpus::projects(capture);
+        dirs.extend(corpus::real_projects(capture));
+        let load = |dir: PathBuf| {
+            let project = corpus::load_project(capture, &dir)?;
+            if !project.missing_media.is_empty() {
+                eprintln!("{}: missing {}", project.name, project.missing_media.join(", "));
+            }
+            Ok(Project {
+                name: project.name.replace('/', "-"),
+                document: project.document,
+                composition: project.composition,
+                media: project.media.paths,
+                times: project.samples.iter().map(|s| s.time).collect(),
+            })
+        };
+        dirs.into_iter().map(load).collect()
+    }
+
+    /// A project file, or the project alone as JSON. What is packed inside it
+    /// is unpacked beside the folders.
+    fn file(file: &Path, root: &Path, times: &[String]) -> Result<Project> {
+        let failed = |e: String| format!("{}: {e}", file.display());
+        let bytes = std::fs::read(file).map_err(|e| failed(e.to_string()))?;
+        let name = file.file_stem().and_then(|n| n.to_str()).unwrap_or("project").to_owned();
+        let mut media = BTreeMap::new();
+        let project = if bytes.starts_with(b"{") {
+            let text = std::str::from_utf8(&bytes).map_err(|e| failed(e.to_string()))?;
+            pm_model::json::parse(text).map_err(|e| failed(e.to_string()))?
+        } else {
+            let container = pm_model::container::read_container_bytes(&bytes, Default::default())
+                .map_err(|e| failed(e.to_string()))?;
+            let unpacked = root.join("media").join(&name);
+            std::fs::create_dir_all(&unpacked).map_err(|e| failed(e.to_string()))?;
+            for (n, record) in container.media.iter().enumerate() {
+                let Some(data) = container.media_bytes(&bytes, record) else {
+                    continue;
+                };
+                let kind = record.media_type.to_string_lossy();
+                let ext = match kind.rsplit(['/', '+']).next().unwrap_or("bin") {
+                    "quicktime" => "mov",
+                    "jpeg" => "jpg",
+                    "xml" => "svg",
+                    other => other,
+                };
+                let path = unpacked.join(format!("{n}.{ext}"));
+                if !path.is_file() {
+                    std::fs::write(&path, data).map_err(|e| failed(e.to_string()))?;
+                }
+                media.insert(record.id.to_string_lossy(), path);
+            }
+            container.project().clone()
+        };
+        let project = pm_model::canonical::project_of(&project).clone();
+        if let Some(Value::Object(assets)) = corpus::member(&project, "assets") {
+            for (id, record) in assets.iter() {
+                if let Some(source) = corpus::string(corpus::member(record, "sourcePath"))
+                    && Path::new(&source).is_file()
+                {
+                    media.entry(id.to_string_lossy()).or_insert(source.into());
+                }
+            }
+        }
+        let composition = pm_model::canonical::open_comp_id(&project)
+            .ok_or_else(|| failed("no open composition".into()))?
+            .to_owned();
+        let times: Result<Vec<f64>> = times
+            .iter()
+            .map(|t| t.parse().map_err(|_| format!("{t:?} is not a time")))
+            .collect();
+        Ok(Project {
+            name,
+            document: Document::new(Some(project), 1),
+            composition,
+            media,
+            times: times?,
+        })
     }
 }

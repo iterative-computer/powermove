@@ -133,7 +133,7 @@ pub struct Manifest {
     /// `DefinitionSnapshot`).
     pub definitions: Option<Hash>,
     /// Its text, laid out (`docs/engine/text-lines.md`).
-    pub text: Option<Hash>,
+    pub text: Hash,
     /// The layers extensions drew on the Mac (`crate::layers`).
     pub layers: Option<Hash>,
     /// The media, by the asset's id.
@@ -157,7 +157,7 @@ pub enum Asset {
 }
 
 /// Numbered pictures. A number between the first and the last that isn't in
-/// `frames` is a missing one, and draws as that.
+/// `frames` is a missing one: an export that comes to it stops.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Sequence {
@@ -237,7 +237,7 @@ impl Manifest {
             return Err("more than this machine holds".into());
         }
         let parts = [Some(&self.project), self.definitions.as_ref()];
-        let parts = parts.into_iter().chain([self.text.as_ref(), self.layers.as_ref()]).flatten();
+        let parts = parts.into_iter().chain([Some(&self.text), self.layers.as_ref()]).flatten();
         for part in parts.clone() {
             if self.files.get(part).is_some_and(|len| *len > limits::PART_BYTES) {
                 return Err(format!("{part} is too large"));
@@ -329,14 +329,18 @@ pub(crate) fn write_new(files: &Path, bytes: &[u8]) -> std::io::Result<Hash> {
     let hash = Hash::of(bytes);
     let path = files.join(hash.as_str());
     if !path.exists() {
-        // Whole or not at all, whoever else writes the same one.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let part = files.join(format!(".{}-{n}", std::process::id()));
+        let part = part(files);
         std::fs::write(&part, bytes)?;
         std::fs::rename(&part, &path)?;
     }
     Ok(hash)
+}
+
+/// A name in `files` for one that isn't whole yet, nobody else's.
+pub(crate) fn part(files: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    files.join(format!(".{}-{n}", std::process::id()))
 }
 
 /// The file at `path` is a file of its own, as long as it should be, with the

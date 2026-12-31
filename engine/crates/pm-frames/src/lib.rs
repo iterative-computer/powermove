@@ -8,6 +8,8 @@
 
 pub mod contract;
 pub mod layers;
+#[cfg(target_os = "macos")]
+pub mod pack;
 pub mod reading;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,6 +39,8 @@ pub enum Stop {
     Folder(String),
     /// What this machine cannot draw, each thing by name.
     CannotDraw(Vec<String>),
+    /// This file isn't the one it was when the export was asked for.
+    Changed(String),
     /// Drawing went wrong.
     Failed(String),
 }
@@ -46,6 +50,7 @@ impl std::fmt::Display for Stop {
         match self {
             Stop::Folder(why) => write!(f, "folder: {why}"),
             Stop::CannotDraw(what) => write!(f, "cannot draw: {}", what.join("; ")),
+            Stop::Changed(name) => write!(f, "{name} changed since the export was started"),
             Stop::Failed(why) => write!(f, "failed: {why}"),
         }
     }
@@ -70,7 +75,7 @@ fn all_drawn(what: Vec<String>) -> Result<(), Stop> {
 
 /// A folder opened as the export it holds.
 pub struct Sent {
-    /// The export. Its destination is whoever runs it's to say.
+    /// The export. Where it goes is for whoever runs it to say.
     pub job: ExportJob,
     folder: Folder,
     definitions: Vec<DefinitionSnapshot>,
@@ -99,7 +104,7 @@ impl Sent {
             composition: manifest.composition.clone(),
             settings: manifest.settings.clone(),
             media: Arc::new(media(&folder, work)?),
-            destination: Default::default(),
+            destination: "export".into(),
             overwrite: Overwrite::Fail,
             mode: None,
             seed: 1,
@@ -116,14 +121,9 @@ impl Sent {
     /// text in place of fonts, and the layers extensions drew.
     pub fn equip(&self, renderer: &mut Renderer) -> Result<(), Stop> {
         let manifest = &self.folder.manifest;
-        let fonts = manifest.text.as_ref().map(|hash| {
-            let fonts = SentFonts::open(&self.folder.read(hash)?);
-            fonts.map_err(|e| Stop::Folder(format!("the text: {e}")))
-        });
-        renderer.set_text_fonts(match fonts.transpose()? {
-            Some(fonts) => Some(Box::new(fonts)),
-            None => None,
-        });
+        let fonts = SentFonts::open(&self.folder.read(&manifest.text)?)
+            .map_err(|e| Stop::Folder(format!("the text: {e}")))?;
+        renderer.set_text_fonts(Some(Box::new(fonts)));
         let layers = manifest.layers.as_ref();
         let layers = layers.map(|list| layers::Sent::open(&self.folder, list)).transpose()?;
         renderer.set_compat_rasters(match layers {
