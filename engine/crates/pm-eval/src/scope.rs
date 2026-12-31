@@ -36,6 +36,7 @@ pub struct Scope<'a, 'd> {
     pub project: &'a Comp<'d>,
     /// Transient editor camera for this composition.
     pub view_camera: Option<crate::space3d::Camera3d>,
+    pub(crate) studio_geometry: std::cell::OnceCell<bool>,
     pub(crate) active_camera: Option<(u64, Option<crate::space3d::Camera3d>)>,
     pub(crate) active_camera_dof: Option<(u64, Option<(f64, f64)>)>,
     /// Local matrices and group ancestry computed in this scope, when
@@ -122,6 +123,7 @@ impl<'a, 'd> Scope<'a, 'd> {
             comp,
             project,
             view_camera: None,
+            studio_geometry: Default::default(),
             active_camera: None,
             active_camera_dof: None,
             follow_stack: Vec::new(),
@@ -136,6 +138,7 @@ impl<'a, 'd> Scope<'a, 'd> {
             comp,
             project: comp,
             view_camera: None,
+            studio_geometry: Default::default(),
             active_camera: None,
             active_camera_dof: None,
             follow_stack: Vec::new(),
