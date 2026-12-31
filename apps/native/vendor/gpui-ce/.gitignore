@@ -1,6 +1,8 @@
 # Build artifacts
 **/target
 **/cargo-target
+# Copied from apps/native to run this workspace's tests
+/Cargo.lock
 *.wasm
 
 # IDEs & Editors

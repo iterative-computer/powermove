@@ -1,4 +1,5 @@
-use gpui::{Bounds, Corners, ScaledPixels, point, size};
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
+use gpui::{Bounds, Corners, ScaledFilter, ScaledPixels, point, size};
 use gpui_render::shaders::interface as shader_interface;
 use gpui_render::{
     blur::{
@@ -7,6 +8,7 @@ use gpui_render::{
     },
     shaders::blur::BlurUniforms,
 };
+use wgsl_rs::std::vec4f;
 
 use super::{WgpuRenderer, begin_color_render_pass, pipelines};
 
@@ -18,7 +20,41 @@ pub(super) struct FrameUniformRequirements {
     pub(super) surface_count: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<BlurUniforms>() == 112);
+const _: () = assert!(std::mem::size_of::<BlurUniforms>() == 144);
+
+/// [`gpui::ScaledFilter::DotMatrix`] as the composite shader takes it.
+#[derive(Clone, Copy)]
+pub(super) struct DotMatrix {
+    detail: f32,
+    resolve: f32,
+    accent: u32,
+    scale: f32,
+}
+
+impl DotMatrix {
+    pub(super) fn from_filter(filter: &ScaledFilter) -> Option<Self> {
+        match *filter {
+            ScaledFilter::DotMatrix {
+                detail,
+                resolve,
+                accent,
+                scale,
+            } => Some(Self {
+                detail,
+                resolve,
+                accent,
+                scale,
+            }),
+            _ => None,
+        }
+    }
+
+    fn apply(self, uniforms: &mut BlurUniforms) {
+        let channel = |shift: u32| ((self.accent >> shift) & 255) as f32 / 255.0;
+        uniforms.dots = vec4f(self.detail, self.resolve, 0.0, self.scale);
+        uniforms.dot_accent = vec4f(channel(16), channel(8), channel(0), 1.0);
+    }
+}
 
 impl WgpuRenderer {
     fn draw_filter_pass(
@@ -61,6 +97,7 @@ impl WgpuRenderer {
         source: &wgpu::TextureView,
         target: &wgpu::TextureView,
         parameters: FilterCompositeParameters,
+        dots: Option<DotMatrix>,
     ) {
         if parameters.blur_radius <= 0.0
             && matches!(parameters.clip, FilterCompositeClip::RoundedBounds)
@@ -71,7 +108,7 @@ impl WgpuRenderer {
         let full_size = [self.target.width() as f32, self.target.height() as f32];
 
         let Some(kernel) = BlurKernel::for_radius(parameters.blur_radius) else {
-            self.composite_texture(encoder, source, target, parameters, full_size);
+            self.composite_texture(encoder, source, target, parameters, dots, full_size);
 
             return;
         };
@@ -134,7 +171,14 @@ impl WgpuRenderer {
             Some(scissor),
         );
 
-        self.composite_texture(encoder, &horizontal_target, target, parameters, blur_size);
+        self.composite_texture(
+            encoder,
+            &horizontal_target,
+            target,
+            parameters,
+            dots,
+            blur_size,
+        );
     }
 
     fn composite_texture(
@@ -143,6 +187,7 @@ impl WgpuRenderer {
         source: &wgpu::TextureView,
         target: &wgpu::TextureView,
         parameters: FilterCompositeParameters,
+        dots: Option<DotMatrix>,
         source_size: [f32; 2],
     ) {
         let clips_to_bounds = matches!(parameters.clip, FilterCompositeClip::RoundedBounds);
@@ -153,7 +198,7 @@ impl WgpuRenderer {
                 GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * parameters.blur_radius,
             ))
         };
-        let uniforms = BlurUniforms::composite(
+        let mut uniforms = BlurUniforms::composite(
             composite_bounds,
             parameters.content_mask,
             parameters.corner_radii,
@@ -163,6 +208,9 @@ impl WgpuRenderer {
             source_size,
             [self.target.width() as f32, self.target.height() as f32],
         );
+        if let Some(dots) = dots {
+            dots.apply(&mut uniforms);
+        }
         let resources = self.resources();
         let pipeline = if uniforms.corner_smoothing > 0.0 {
             &resources.pipelines.smoothed_blur_composite
@@ -219,6 +267,7 @@ impl WgpuRenderer {
                     opacity: 1.0,
                     clip: FilterCompositeClip::ContentShape,
                 },
+                None,
                 full_size,
             );
         }

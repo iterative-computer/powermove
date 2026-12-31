@@ -1,7 +1,8 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 use super::{
     WgpuRenderer, begin_color_render_pass,
     buffers::{InstanceTransport, InstanceUpload},
-    filters::{FILTER_UNIFORMS_PER_COMPOSITE, FrameUniformRequirements},
+    filters::{DotMatrix, FILTER_UNIFORMS_PER_COMPOSITE, FrameUniformRequirements},
     path_types,
 };
 use gpui::{
@@ -443,6 +444,7 @@ impl<'a> FrameEncoder<'a> {
                                 opacity: filter.opacity,
                                 clip: FilterCompositeClip::RoundedBounds,
                             },
+                            None,
                         );
                     }
                     pass = begin_scene_render_pass(
@@ -505,6 +507,7 @@ impl<'a> FrameEncoder<'a> {
                             opacity: boundary.opacity,
                             clip: FilterCompositeClip::ContentShape,
                         },
+                        boundary.filters.iter().find_map(DotMatrix::from_filter),
                     );
                     pass = begin_scene_render_pass(
                         self.renderer,
@@ -563,9 +566,17 @@ fn encode_inline_batch(
     pass: &mut wgpu::RenderPass<'_>,
 ) -> DrawResult {
     match batch {
-        PrimitiveBatch::Quads { range, smoothed } => {
-            renderer.draw_quads(&scene.quads[range.clone()], *smoothed, instances, pass)
-        }
+        PrimitiveBatch::Quads {
+            range,
+            smoothed,
+            erases,
+        } => renderer.draw_quads(
+            &scene.quads[range.clone()],
+            *smoothed,
+            *erases,
+            instances,
+            pass,
+        ),
         PrimitiveBatch::Shadows { range, smoothed } => {
             renderer.draw_shadows(&scene.shadows[range.clone()], *smoothed, instances, pass)
         }

@@ -1,3 +1,4 @@
+# Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 [package]
 name = "gpui_ce_linux"
 version = "0.1.0"
@@ -14,7 +15,9 @@ path = "src/gpui_linux.rs"
 
 [features]
 default = ["wayland", "x11"]
-test-support = ["gpui/test-support"]
+# Window::render_to_image outside tests (agents capture their own panels).
+frame-capture = ["gpui/frame-capture", "gpui_wgpu?/frame-capture"]
+test-support = ["gpui/test-support", "gpui_wgpu?/test-support"]
 wayland = [
   "bitflags",
   "gpui_wgpu",

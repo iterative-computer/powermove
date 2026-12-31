@@ -1,3 +1,4 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
@@ -1984,6 +1985,11 @@ impl PlatformWindow for X11Window {
         let client = state.client.clone();
         drop(state);
         client.update_ime_position(bounds);
+    }
+
+    #[cfg(feature = "frame-capture")]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+        self.0.state.borrow_mut().renderer.render_to_image(scene)
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

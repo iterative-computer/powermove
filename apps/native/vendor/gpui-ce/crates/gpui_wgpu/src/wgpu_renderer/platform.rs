@@ -1,3 +1,4 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 #[cfg(not(target_family = "wasm"))]
 use std::rc::Rc;
 use std::sync::Arc;
@@ -159,7 +160,7 @@ impl WgpuRenderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let rendered = self.render_to_view(scene, &view);
         if rendered {
-            frame.present();
+            self.resources().queue.present(frame);
         } else {
             // Vulkan's native swapchain cannot release an acquired image just
             // by dropping it. Repeated failed frames would exhaust its images

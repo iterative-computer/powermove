@@ -1,3 +1,4 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 use core::mem;
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
@@ -2297,6 +2298,11 @@ impl PlatformWindow for WaylandWindow {
             return;
         }
         state.client.update_ime_position(bounds);
+    }
+
+    #[cfg(feature = "frame-capture")]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+        self.borrow_mut().renderer.render_to_image(scene)
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

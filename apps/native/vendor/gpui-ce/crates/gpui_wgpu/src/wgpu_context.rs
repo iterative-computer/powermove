@@ -1,3 +1,4 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 #[cfg(not(target_family = "wasm"))]
 use anyhow::Context as _;
 #[cfg(not(target_family = "wasm"))]
@@ -456,11 +457,26 @@ fn create_render_target_texture(
     })
 }
 
+/// Makes the device every window draws with on the adapter GPUI chose: see
+/// [`WgpuDeviceRequirements::device`].
+pub type DeviceMaker =
+    Arc<dyn Fn(&wgpu::Adapter) -> anyhow::Result<(wgpu::Device, wgpu::Queue)> + Send + Sync>;
+
 /// Extra wgpu features and limits that an application can request on top of
 /// gpui's baseline.  Pass an instance to the platform via
 /// [`gpui::App::set_gpu_requirements`] *before* opening any windows.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct WgpuDeviceRequirements {
+    /// Makes the device, instead of GPUI: the app's own, with what its engine
+    /// needs, so that a texture the engine draws is painted without a copy
+    /// (P-WGPU-DEVICE). `features` and `limits` then say nothing. Called for
+    /// each adapter GPUI tries, the last being the one it draws with, and
+    /// again when that device is lost.
+    ///
+    /// GPUI sets the device's lost and uncaptured-error callbacks. wgpu keeps
+    /// one of each, so the app must not set its own: it asks
+    /// [`WgpuContextHandle::device_lost`].
+    pub device: Option<DeviceMaker>,
     /// Additional [`wgpu::Features`] to enable.  These are OR-ed with gpui's
     /// own required features.
     pub features: wgpu::Features,
@@ -496,6 +512,7 @@ impl WgpuContext {
                     power_preference: wgpu::PowerPreference::LowPower,
                     compatible_surface: None,
                     force_fallback_adapter: false,
+                    apply_limit_buckets: false,
                 }))
                 .map_err(|error| {
                     anyhow::anyhow!("failed to request headless GPU adapter: {error}")
@@ -640,6 +657,21 @@ impl WgpuContext {
         extra_requirements: Option<&WgpuDeviceRequirements>,
     ) -> anyhow::Result<CreatedDevice> {
         let renderer_tier = renderer_tier(adapter);
+        let color_texture_format = Self::select_color_texture_format(adapter)?;
+        if let Some(make) = extra_requirements.and_then(|reqs| reqs.device.as_ref()) {
+            let (device, queue) = make(adapter)?;
+            return Ok(CreatedDevice {
+                dual_source_blending: renderer_tier == RendererTier::Modern
+                    && device
+                        .features()
+                        .contains(wgpu::Features::DUAL_SOURCE_BLENDING),
+                device,
+                queue,
+                color_texture_format,
+                renderer_tier,
+            });
+        }
+
         // Our LCD shader uses storage buffers even when the adapter exposes dual-source
         // blending. Downlevel devices must use grayscale and the data-texture dialect.
         let dual_source_blending = renderer_tier == RendererTier::Modern
@@ -656,8 +688,6 @@ impl WgpuContext {
                 Subpixel text antialiasing will be disabled."
             );
         }
-
-        let color_texture_format = Self::select_color_texture_format(adapter)?;
 
         let baseline = match renderer_tier {
             RendererTier::Modern => wgpu::Limits::downlevel_defaults(),
@@ -882,6 +912,7 @@ impl WgpuContext {
             present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
             alpha_mode: caps.alpha_modes[0],
+            color_space: wgpu::SurfaceColorSpace::Auto,
             view_formats: vec![],
         };
 

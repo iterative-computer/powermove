@@ -1,3 +1,4 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 use anyhow::{Context as _, anyhow};
 use ashpd::WindowIdentifier;
 use calloop::{
@@ -2501,6 +2502,7 @@ fn make_scroll_wheel_event(
         scroll_delta
     };
     gpui::ScrollWheelEvent {
+        is_momentum: false,
         position,
         delta: ScrollDelta::Lines(delta),
         modifiers,

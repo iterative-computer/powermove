@@ -1,3 +1,4 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 //! Renders one of every primitive kind through the headless WGPU renderer and checks
 //! that each one actually lands on the target. This is the cross-platform smoke test for
 //! the shared render plan, instance transport, and generated shaders.
@@ -25,7 +26,7 @@ fn filled_path_resolves_without_invalidating_the_frame() {
     scene.insert_primitive(Quad {
         bounds: bounds(0.0, 0.0, 200.0, 100.0),
         content_mask: full_mask(),
-        background: solid_background(gpui::black()),
+        background: solid_background(gpui::black()).into(),
         ..Default::default()
     });
     let mut builder = gpui::PathBuilder::fill();
@@ -127,7 +128,7 @@ fn every_primitive_kind_renders() {
         order: 0,
         bounds: quad_bounds,
         content_mask: full_mask(),
-        background: solid_background(green),
+        background: solid_background(green).into(),
         ..Default::default()
     });
     // 2. Bordered quad (white border, transparent fill).
@@ -196,7 +197,7 @@ fn every_primitive_kind_renders() {
         order: 0,
         bounds: late_quad,
         content_mask: full_mask(),
-        background: solid_background(blue),
+        background: solid_background(blue).into(),
         ..Default::default()
     });
     // 8–9. Gradient drop and inset shadows. The inset gradient stays in the element's paint
@@ -333,7 +334,7 @@ fn smoothed_primitives_share_one_contour() {
     scene.insert_primitive(Quad {
         bounds: fill_bounds,
         content_mask,
-        background: solid_background(green),
+        background: solid_background(green).into(),
         corner_radii: radii,
         corner_smoothing: 1.0,
         ..Default::default()
@@ -400,7 +401,7 @@ fn smoothed_primitives_share_one_contour() {
     scene.insert_primitive(Quad {
         bounds: drop_element,
         content_mask,
-        background: solid_background(green),
+        background: solid_background(green).into(),
         corner_radii: Corners::all(ScaledPixels(15.0)),
         corner_smoothing: 0.6,
         ..Default::default()
@@ -410,7 +411,7 @@ fn smoothed_primitives_share_one_contour() {
     scene.insert_primitive(Quad {
         bounds: inset_bounds,
         content_mask,
-        background: solid_background(green),
+        background: solid_background(green).into(),
         corner_radii: Corners::all(ScaledPixels(16.0)),
         corner_smoothing: 1.0,
         ..Default::default()
@@ -432,7 +433,7 @@ fn smoothed_primitives_share_one_contour() {
     let backdrop = Quad {
         bounds: filter_bounds,
         content_mask,
-        background: checkerboard(white, 2.0),
+        background: checkerboard(white, 2.0).into(),
         ..Default::default()
     };
     scene.insert_primitive(backdrop);
@@ -553,8 +554,9 @@ fn content_mask_fades_quad_edges() {
                 bottom: ScaledPixels(0.0),
                 left: ScaledPixels(20.0),
             },
+            ..Default::default()
         },
-        background: solid_background(red),
+        background: solid_background(red).into(),
         ..Default::default()
     });
     scene.finish();

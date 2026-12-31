@@ -1,3 +1,4 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -126,6 +127,7 @@ impl KineticScrollController {
         let finished = is_kinetic_scroll_stopped(kinetic_scroll.velocity);
 
         let input = PlatformInput::ScrollWheel(ScrollWheelEvent {
+            is_momentum: true,
             position: kinetic_scroll.position,
             delta: ScrollDelta::Pixels(delta),
             modifiers: kinetic_scroll.modifiers,
@@ -160,6 +162,7 @@ impl KineticScrollController {
         Some((
             kinetic_scroll.window,
             PlatformInput::ScrollWheel(ScrollWheelEvent {
+                is_momentum: true,
                 position: kinetic_scroll.position,
                 delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
                 modifiers: kinetic_scroll.modifiers,
@@ -180,6 +183,7 @@ impl KineticScrollController {
             return Some((
                 window,
                 PlatformInput::ScrollWheel(ScrollWheelEvent {
+                    is_momentum: false,
                     position,
                     delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
                     modifiers,

@@ -1,15 +1,16 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 use crate::{CompositorGpuHint, WgpuAtlas, WgpuContext, WgpuContextHandle, WgpuDeviceRequirements};
 use gpui::{DevicePixels, GpuSpecs, Scene, Size};
 
 #[cfg(test)]
 use gpui::BackdropFilter;
-#[cfg(all(test, feature = "test-support", not(target_family = "wasm")))]
+#[cfg(test)]
 use gpui::{Bounds, ColorExt, Quad, ScaledPixels, Underline, blue, red, white};
 #[cfg(test)]
 use gpui_render::blur::{BlurKernel, MAX_GAUSSIAN_SAMPLES_PER_SIDE};
 #[cfg(test)]
 use gpui_render::shaders::interface as shader_interface;
-#[cfg(all(test, feature = "test-support", not(target_family = "wasm")))]
+#[cfg(test)]
 use smallvec::{SmallVec, smallvec};
 
 use std::cell::RefCell;
@@ -20,7 +21,7 @@ mod buffers;
 mod drawing;
 mod filters;
 mod frame;
-#[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+#[cfg(any(test, feature = "headless-support", feature = "frame-capture"))]
 mod headless;
 mod path_types;
 mod pipelines;
@@ -30,7 +31,7 @@ mod settings;
 mod surfaces;
 mod target;
 
-#[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+#[cfg(any(test, feature = "headless-support", feature = "frame-capture"))]
 pub use headless::WgpuHeadlessRenderer;
 use pipelines::WgpuPipelines as ShaderPipelines;
 use resources::{GlobalBufferLayout, ResourceMetadata, WgpuResources};
@@ -263,7 +264,7 @@ impl WgpuRenderer {
         frame::render_to_view(self, scene, frame_view, None).is_some()
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    #[cfg(any(test, feature = "headless-support", feature = "frame-capture"))]
     fn render_to_view_with_readback(
         &mut self,
         scene: &Scene,
@@ -302,10 +303,8 @@ mod tests {
     use crate::wgpu_renderer::filters::FrameUniformRequirements;
 
     // Native shader backends can differ slightly when quantizing transcendental math to UNORM8.
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     const MAX_CROSS_BACKEND_CHANNEL_DELTA: u8 = 2;
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     fn dashed_border_scene(dash_length: f32, dash_gap: f32) -> Scene {
         let full_bounds = test_bounds(0.0, 0.0, 40.0, 20.0);
         let quad_bounds = |left| test_bounds(left, 4.0, 12.0, 12.0);
@@ -318,7 +317,7 @@ mod tests {
                     bounds: full_bounds,
                     ..Default::default()
                 },
-                background: gpui::solid_background(gpui::hsla(0.05, 0.8, 0.45, 1.0)),
+                background: gpui::solid_background(gpui::hsla(0.05, 0.8, 0.45, 1.0)).into(),
                 border_style: gpui::BorderStyle::Dashed,
                 border_dashed_length: dash_length,
                 border_dashed_gap: dash_gap,
@@ -335,7 +334,6 @@ mod tests {
         scene
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     fn images_differ_in_region(
         first: &image::RgbaImage,
         second: &image::RgbaImage,
@@ -438,7 +436,6 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     #[test]
     fn underline_opacity_is_applied_once() -> anyhow::Result<()> {
         let context = WgpuContext::new_headless(None)?;
@@ -472,7 +469,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     #[test]
     fn configurable_dashes_reach_both_wgpu_quad_pipelines() -> anyhow::Result<()> {
         let context = WgpuContext::new_headless(None)?;
@@ -493,7 +489,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     #[test]
     fn quad_backgrounds_match_legacy_metal_pixels() -> anyhow::Result<()> {
         const LEGACY: &[u8] = &[
@@ -536,7 +531,7 @@ mod tests {
                     bounds,
                     ..Default::default()
                 },
-                background,
+                background: background.into(),
                 ..Default::default()
             });
         }
@@ -560,7 +555,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     #[test]
     fn quad_border_backgrounds_use_the_fill_coordinate_space() -> anyhow::Result<()> {
         let context = WgpuContext::new_headless(None)?;
@@ -601,7 +595,7 @@ mod tests {
                     bounds,
                     ..Default::default()
                 },
-                background,
+                background: background.into(),
                 ..Default::default()
             })?;
             let bordered = render(Quad {
@@ -610,7 +604,7 @@ mod tests {
                     bounds,
                     ..Default::default()
                 },
-                border_color: background,
+                border_color: background.into(),
                 border_widths: gpui::Edges::all(ScaledPixels(4.0)),
                 ..Default::default()
             })?;
@@ -636,7 +630,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     #[test]
     fn cached_filter_bindings_accept_frame_local_dynamic_offsets() -> anyhow::Result<()> {
         let context = WgpuContext::new_headless(None)?;
@@ -661,7 +654,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     #[test]
     fn odd_sized_blur_preserves_edge_symmetry() -> anyhow::Result<()> {
         let context = WgpuContext::new_headless(None)?;
@@ -677,7 +669,7 @@ mod tests {
                 bounds: full_bounds,
                 ..Default::default()
             },
-            background: gpui::solid_background(gpui::hsla(0.0, 0.0, 0.0, 1.0)),
+            background: gpui::solid_background(gpui::hsla(0.0, 0.0, 0.0, 1.0)).into(),
             ..Default::default()
         });
         scene.insert_primitive(Quad {
@@ -687,7 +679,7 @@ mod tests {
                 bounds: center_bounds,
                 ..Default::default()
             },
-            background: gpui::solid_background(gpui::hsla(0.0, 0.0, 1.0, 1.0)),
+            background: gpui::solid_background(gpui::hsla(0.0, 0.0, 1.0, 1.0)).into(),
             ..Default::default()
         });
         scene.insert_primitive(BackdropFilter {
@@ -728,7 +720,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     #[test]
     fn alternating_instance_batches_fit_the_exact_upload_arena() -> anyhow::Result<()> {
         let context = WgpuContext::new_headless(None)?;
@@ -744,7 +735,7 @@ mod tests {
                     bounds,
                     ..Default::default()
                 },
-                background: gpui::solid_background(gpui::hsla(0.0, 0.0, 0.0, 1.0)),
+                background: gpui::solid_background(gpui::hsla(0.0, 0.0, 0.0, 1.0)).into(),
                 ..Default::default()
             });
             scene.insert_primitive(Underline {
@@ -774,7 +765,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     fn test_bounds(left: f32, top: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
         Bounds::new(
             gpui::point(ScaledPixels(left), ScaledPixels(top)),
@@ -782,7 +772,6 @@ mod tests {
         )
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     fn test_quad(
         bounds: Bounds<ScaledPixels>,
         mask: Bounds<ScaledPixels>,
@@ -794,12 +783,11 @@ mod tests {
                 bounds: mask,
                 ..Default::default()
             },
-            background: gpui::solid_background(color),
+            background: gpui::solid_background(color).into(),
             ..Default::default()
         }
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     fn test_group(
         scene: &mut Scene,
         bounds: Bounds<ScaledPixels>,
@@ -828,19 +816,10 @@ mod tests {
         });
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     fn test_renderers() -> anyhow::Result<Vec<Box<dyn gpui::PlatformHeadlessRenderer>>> {
-        let mut renderers: Vec<Box<dyn gpui::PlatformHeadlessRenderer>> =
-            vec![Box::new(WgpuHeadlessRenderer::new()?)];
-
-        if let Some(native) = gpui_platform::current_headless_renderer() {
-            renderers.push(native);
-        }
-
-        Ok(renderers)
+        Ok(vec![Box::new(WgpuHeadlessRenderer::new()?)])
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     #[test]
     fn opacity_groups_preserve_overlap_alpha_and_deep_nesting() -> anyhow::Result<()> {
         let bounds = test_bounds(0.0, 0.0, 16.0, 8.0);
@@ -918,7 +897,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     #[test]
     fn opacity_groups_preserve_blur_and_inherited_backdrops() -> anyhow::Result<()> {
         let bounds = test_bounds(0.0, 0.0, 16.0, 8.0);

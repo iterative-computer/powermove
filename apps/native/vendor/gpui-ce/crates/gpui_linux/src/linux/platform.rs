@@ -1,3 +1,4 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 use std::{
     env,
     path::{Path, PathBuf},
@@ -979,6 +980,12 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
         CursorStyle::DragLink => &["alias"],
         CursorStyle::DragCopy => &["copy"],
         CursorStyle::ContextualMenu => &["context-menu"],
+        CursorStyle::Move => &["move", "fleur"],
+        CursorStyle::ZoomIn => &["zoom-in"],
+        CursorStyle::ZoomOut => &["zoom-out"],
+        // The Mac draws these itself; a cursor theme has none of them.
+        CursorStyle::Split | CursorStyle::Rotate => &["crosshair", "cross"],
+        CursorStyle::Custom(_) => &[DEFAULT_CURSOR_ICON_NAME],
     }
 }
 

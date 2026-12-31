@@ -1,3 +1,4 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 use gpui::{DevicePixels, Size};
 
 use super::WgpuSurfaceConfig;
@@ -81,6 +82,7 @@ impl RenderTarget {
                 present_mode,
                 desired_maximum_frame_latency: 2,
                 alpha_mode,
+                color_space: wgpu::SurfaceColorSpace::Auto,
                 view_formats: Vec::new(),
             },
             transparent_alpha_mode,

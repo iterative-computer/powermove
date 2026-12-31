@@ -1,3 +1,4 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 use gpui::{
     AtlasTextureId, MonochromeSprite, Path, PolychromeSprite, Quad, ScaledPixels, Shadow,
     SubpixelSprite, Underline,
@@ -17,11 +18,14 @@ impl WgpuRenderer {
         &self,
         quads: &[Quad],
         smoothed: bool,
+        erases: bool,
         instances: &mut InstanceUpload,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> frame::DrawResult {
         let pipelines = &self.resources().pipelines;
-        let pipeline = if smoothed {
+        let pipeline = if erases {
+            &pipelines.erasing_quads[usize::from(smoothed)]
+        } else if smoothed {
             &pipelines.smoothed_quads
         } else {
             &pipelines.quads
@@ -191,7 +195,12 @@ impl WgpuRenderer {
         pass: &mut wgpu::RenderPass<'_>,
     ) -> frame::DrawResult {
         let sprite_count = path_types::sprite_count(paths);
-        let Some(sprite_slice) = instances.write_iter(sprite_count, path_types::sprites(paths))
+        let texture_size = gpui::size(
+            ScaledPixels(self.target.width() as f32),
+            ScaledPixels(self.target.height() as f32),
+        );
+        let Some(sprite_slice) =
+            instances.write_iter(sprite_count, path_types::sprites(paths, texture_size))
         else {
             return Err(frame::DrawError::CapacityPlanningInvariant);
         };

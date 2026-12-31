@@ -1,3 +1,4 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 mod client;
 mod clipboard;
 mod cursor;
@@ -43,5 +44,11 @@ pub(super) fn to_shape(style: CursorStyle) -> Shape {
         CursorStyle::DragLink => Shape::Alias,
         CursorStyle::DragCopy => Shape::Copy,
         CursorStyle::ContextualMenu => Shape::ContextMenu,
+        CursorStyle::Move => Shape::Move,
+        CursorStyle::ZoomIn => Shape::ZoomIn,
+        CursorStyle::ZoomOut => Shape::ZoomOut,
+        // The Mac draws these itself; the protocol has none of them.
+        CursorStyle::Split | CursorStyle::Rotate => Shape::Crosshair,
+        CursorStyle::Custom(_) => Shape::Default,
     }
 }
