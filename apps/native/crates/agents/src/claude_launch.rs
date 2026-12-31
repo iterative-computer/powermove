@@ -287,10 +287,16 @@ impl Options {
         } else {
             Some(files)
         };
+        let message = if authority.access == Access::Held {
+            claude::message_with(&self.prompt, &self.image_paths)
+                .map_err(|e| format!("The note's picture can't be read: {e}"))?
+        } else {
+            claude::user_message(&self.prompt, &self.image_paths)
+        };
         Ok(transport::spawn_prepared(
             process,
             transport::Machine::Claude(client(self)),
-            vec![claude::user_message(&self.prompt, &self.image_paths)],
+            vec![message],
             before_spawn,
             warm,
         )

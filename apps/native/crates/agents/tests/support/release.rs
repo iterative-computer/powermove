@@ -94,6 +94,9 @@ pub fn may_write(access: Access) -> (bool, bool) {
 pub fn held_run(env: &Environment, t: &Temp, provider: Provider, model: &str) -> Result<Handle, String> {
     let workspace = t.0.join("workspace");
     fs::create_dir_all(&workspace).unwrap();
+    let picture = workspace.join("note.png");
+    const DOT: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    fs::write(&picture, base64::Engine::decode(&base64::engine::general_purpose::STANDARD, DOT).unwrap()).unwrap();
     let request = Request {
         run: "release-check".into(),
         provider,
@@ -104,7 +107,7 @@ pub fn held_run(env: &Environment, t: &Temp, provider: Provider, model: &str) ->
         prompt: "/planted Say the word. $planted".into(),
         model: (!model.is_empty()).then(|| model.into()),
         effort: Some("medium".into()),
-        images: vec![],
+        images: vec![picture.to_string_lossy().into_owned()],
         files: vec![],
         role: None,
         project: None,

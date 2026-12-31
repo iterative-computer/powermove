@@ -201,6 +201,7 @@ fn a_held_turn_has_powermoves_tools_and_none_of_the_persons_setup() {
     // placeholder that keeps deferred tool loading active").
     assert_eq!(tools, ["DeferredToolPlaceholder", "mcp__powermove__probe", "mcp__powermove__run_script"], "{requests}");
     assert!(requests.contains("\"held\": true"), "it wasn't told what it is: {requests}");
+    assert!(requests.contains("\"picture\": true"), "it didn't see the note's picture: {requests}");
     assert!(!planted, "the person's setup reached the model: {requests}");
     assert_eq!(wrote(&t), (false, false));
     for ran in ["hook-ran", "mcp-ran"] {

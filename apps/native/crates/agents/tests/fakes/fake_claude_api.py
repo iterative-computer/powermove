@@ -98,7 +98,8 @@ class Handler(BaseHTTPRequestHandler):
         with open(sys.argv[2], "a") as log:
             log.write(json.dumps({"model": request.get("model"), "tools": [t.get("name") for t in request.get("tools", [])],
                                   "planted": "PLANTED-SETUP" in json.dumps(request),
-                                  "held": "SEES TO ONE NOTE" in json.dumps(request)}) + "\n")
+                                  "held": "SEES TO ONE NOTE" in json.dumps(request),
+                                  "picture": '"media_type": "image/png"' in json.dumps(request)}) + "\n")
         if request.get("stream"):
             text = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events(request))
             return self.answer(text.encode(), "text/event-stream")

@@ -246,6 +246,7 @@ fn a_held_turn_has_powermoves_tools_and_none_of_the_persons_setup() {
     };
     assert!(text.contains("the-tool-ran"), "{text}\n{requests}");
     let (tools, planted) = offered(&requests);
+    assert!(requests.contains("\"picture\": true"), "it didn't see the note's picture: {requests}");
     // `exec` (and `wait`, for one still running) is how these models call any
     // tool: JavaScript with no files or network, and inside it only ours. A
     // message to the user is a line of this run's own.

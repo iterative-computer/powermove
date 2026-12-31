@@ -119,7 +119,8 @@ class Handler(BaseHTTPRequestHandler):
             log.write(json.dumps({"model": request["model"], "tools": sorted(offered(request)),
                                   "outputs": outputs(request),
                                   "planted": "PLANTED-SETUP" in json.dumps(request),
-                                  "held": "SEES TO ONE NOTE" in json.dumps(request)}) + "\n")
+                                  "held": "SEES TO ONE NOTE" in json.dumps(request),
+                                  "picture": 'data:image/png;base64,' in json.dumps(request)}) + "\n")
         body = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events(request))
         self.answer(body.encode(), "text/event-stream")
 

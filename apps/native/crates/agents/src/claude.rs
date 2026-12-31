@@ -24,6 +24,19 @@ pub fn user_message(prompt: &str, images: &[String]) -> Value {
     };
     json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":prompt}]}})
 }
+/// [`user_message`] for a run that can't open a file: the pictures are in it.
+pub fn message_with(prompt: &str, images: &[String]) -> std::io::Result<Value> {
+    use base64::Engine as _;
+    let mut message = user_message(prompt, &[]);
+    let content = message["message"]["content"].as_array_mut().expect("a list");
+    for path in images {
+        let bytes = std::fs::read(path)?;
+        let kind = if bytes.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        content.push(json!({"type":"image","source":{"type":"base64","media_type":kind,"data":data}}));
+    }
+    Ok(message)
+}
 struct Held {
     control: String,
     input: Value,
