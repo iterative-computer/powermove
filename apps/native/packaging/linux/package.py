@@ -36,7 +36,7 @@ def dependencies(binary, env):
             yield match[1], Path(match[2])
 
 
-def bundle(root, app, compiler, ffmpeg, oidn):
+def bundle(root, app, compiler, ffmpeg, oidn, *, local=False):
     lib = root / "lib"
     lib.mkdir(parents=True)
     binaries = [root / "bin/powermove-native", root / "bin/pm-glsl-compiler"]
@@ -57,7 +57,7 @@ def bundle(root, app, compiler, ffmpeg, oidn):
     for binary in binaries + list(lib.iterdir()):
         versions = re.findall(r"GLIBC_(\d+)\.(\d+)", command("readelf", "-V", binary))
         newest = max(((int(a), int(b)) for a, b in versions), default=(0, 0))
-        if newest > (2, 35):
+        if newest > (2, 35) and not local:
             raise SystemExit(f"{binary.name} requires glibc {newest[0]}.{newest[1]}. Rebuild on Ubuntu 22.04.")
         command("patchelf", "--set-rpath", "$ORIGIN" if binary.parent == lib else "$ORIGIN/../lib", binary)
 
@@ -75,18 +75,23 @@ def bundle(root, app, compiler, ffmpeg, oidn):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--local", action="store_true",
+                        help="Build a test folder for this system only, without a distribution archive")
     parser.add_argument("app", type=Path)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    dest = args.output / "Powermove"
+    dest = args.output / ("Powermove-local" if args.local else "Powermove")
     archive = args.output / "Powermove.tar.gz"
-    if dest.exists() or archive.exists():
+    if dest.exists() or (not args.local and archive.exists()):
         parser.error("Choose an output directory without a previous package")
     with tempfile.TemporaryDirectory(dir=args.output) as work:
         root = Path(work) / dest.name
-        bundle(root, args.app, args.compiler, Path(os.environ["PM_FFMPEG_DIR"]), Path(os.environ["OIDN_DIR"]))
+        bundle(root, args.app, args.compiler, Path(os.environ["PM_FFMPEG_DIR"]), Path(os.environ["OIDN_DIR"]), local=args.local)
+        if args.local:
+            root.rename(dest)
+            return
         with tarfile.open(Path(work) / archive.name, "w:gz") as tar:
             tar.add(root, arcname=root.name)
         root.rename(dest)

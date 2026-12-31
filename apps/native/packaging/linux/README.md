@@ -18,3 +18,6 @@ To register the app, run `Powermove/install-desktop` from the folder's final
 location. It needs Python 3 and shared-mime-info. Run it again after moving
 the folder. It installs the desktop entry, icon and project type under the
 user's XDG data directory. It leaves existing default applications alone.
+
+For a local test on a newer build system, `--local` produces only a
+`Powermove-local` folder. That folder may require a newer glibc.
