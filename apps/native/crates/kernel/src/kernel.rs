@@ -102,6 +102,9 @@ pub enum OpenSource {
         recovered: Recovered,
         supersedes: Vec<PathBuf>,
     },
+    /// The open project `of` as it is, to be worked on beside it: without
+    /// its history, and in memory only, so nothing of it outlives the app.
+    Draft { of: String },
 }
 
 /// What [`Kernel::open`] reports.
@@ -173,6 +176,8 @@ pub(crate) struct Slot {
     base_hash: String,
     /// Set by [`Kernel::quarantine`]; never cleared (reopen to recover).
     fault: Option<String>,
+    /// Opened as an [`OpenSource::Draft`]: nobody undoes in it.
+    draft: bool,
 }
 
 /// What the journal is told of `taps`: nothing while a preview shows, then
@@ -389,6 +394,7 @@ impl Kernel {
         }
         let mut supersedes = Vec::new();
         let mut ancestors = Vec::new();
+        let draft = matches!(source, OpenSource::Draft { .. });
         // The opened state is exactly its file or slot (not recovered work).
         let mut saved = matches!(
             source,
@@ -469,6 +475,15 @@ impl Kernel {
                 workspace = recovered.workspace;
                 DocumentStore::recovered(recovered.document, recovered.history)
             }
+            OpenSource::Draft { of } => {
+                self.refuse_faulted(&of)?;
+                let slot = self.slots.get(&of).ok_or(KernelFailure::NoProject(of))?;
+                workspace = slot.project.workspace().clone();
+                let store = slot.project.store();
+                // A preview isn't the project.
+                let shown = slot.preview.as_ref().map(|(document, _)| document);
+                store.beside(Document::clone(shown.unwrap_or(store.current())))
+            }
         };
         if let Some(file) = associated_file {
             store.inherit_file(file);
@@ -496,6 +511,7 @@ impl Kernel {
         let mut project = Project::new(store);
         project.set_workspace(workspace.clone());
         let dir = match durable_id {
+            _ if draft => None,
             Some(slot) => self.config.journal_root.as_ref().map(|r| r.join(slot)),
             None => self.project_dir(id),
         };
@@ -566,6 +582,7 @@ impl Kernel {
                 preview: None,
                 base_hash,
                 fault: None,
+                draft,
             },
         );
         self.maintain_history(id);
@@ -754,18 +771,23 @@ impl Kernel {
     }
 
     fn maintain_history(&mut self, active: &str) {
+        // A draft's steps never cost the person any of theirs.
+        if self.slots[active].draft {
+            return;
+        }
+        let projects = || self.slots.values().filter(|slot| !slot.draft);
         self.history_order
             .retain(|p| p != active && self.slots.contains_key(p));
         self.history_order.push(active.to_owned());
         // A lone imported history already enforces these limits itself.
-        if self.slots.len() == 1
+        if projects().count() == 1
             && self.history_max_entries >= crate::history::MAX_ENTRIES
             && self.history_max_bytes >= crate::history::DEFAULT_MAX_BYTES
             && self.slots[active].project.store().pending_history().is_some()
         {
             return;
         }
-        let (mut entries, mut bytes) = self.slots.values().fold((0, 0), |(n, b), s| {
+        let (mut entries, mut bytes) = projects().fold((0, 0), |(n, b), s| {
             let stats = s.project.store().history().stats();
             (n + stats.entries, b + stats.bytes)
         });
