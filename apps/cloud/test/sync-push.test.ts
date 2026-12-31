@@ -231,3 +231,13 @@ test('a first push of thousands of files fits: its cost grows with requests, not
   expect(performance.now() - started).toBeLessThan(20_000);
   expect((await pull(s.guest, s.film, [one.commit])).size).toBe(shas(one).length);
 }), 60_000);
+
+test('a guest’s drive clip is known to the project’s guests before and after it is uploaded', () => withData(async (data) => {
+  const s = await studio(data), clip = bytesOf('clip'), sha256 = await sha256Hex(clip);
+  const film = await commitOf({ 'assets/a.json': JSON.stringify({ kind: 'asset', id: 'a', sha256 }) });
+  expect((await pushed(s.guest, s.film, null, film, { driveMedia: [{ sha256, size: clip.length }] })).status).toBe(200);
+  const read = async (who: Who) => (await who.ask('POST', `/v2/projects/${s.film}/downloads`, { media: [sha256] })).body.media;
+  for (const who of [s.owner, s.guest]) expect(await read(who)).toMatchObject([{ state: 'drive', by: { as: 'guest' } }]);
+  await s.member.ask('POST', `/v2/projects/${s.film}/media`, await mediaForm([clip]));
+  expect(await read(s.guest)).toMatchObject([{ state: 'stored' }]);
+}));
