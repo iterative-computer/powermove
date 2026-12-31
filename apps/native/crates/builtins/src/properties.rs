@@ -3656,13 +3656,6 @@ impl Properties {
             .to_owned();
         #[cfg(target_os = "linux")]
         let family = if family.is_empty() { pm_text::new_text::PREFERRED.into() } else { family };
-        let facts = self.font_facts(model, &family);
-        let axes = model
-            .font_axes(layer, &facts, time)
-            .map_err(|e| e.to_string())?;
-        let notice = (self.font_report.fonts.iter())
-            .find(|f| f.family.eq_ignore_ascii_case(&family))
-            .cloned();
         #[cfg(target_os = "linux")]
         let other: Vec<_> = self.font_report.fonts.iter()
             .filter(|f| !f.family.eq_ignore_ascii_case(&family)
@@ -3670,6 +3663,13 @@ impl Properties {
                     .is_some_and(|name| f.layers.iter().any(|layer| layer == name)))
             .map(|f| (f.family.clone(), f.drawn.clone()))
             .collect();
+        let facts = self.font_facts(model, &family);
+        let axes = model
+            .font_axes(layer, &facts, time)
+            .map_err(|e| e.to_string())?;
+        let notice = (self.font_report.fonts.iter())
+            .find(|f| f.family.eq_ignore_ascii_case(&family))
+            .cloned();
         #[cfg(target_os = "linux")]
         let has_other = !other.is_empty();
         #[cfg(not(target_os = "linux"))]
