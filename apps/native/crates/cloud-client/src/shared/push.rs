@@ -852,7 +852,7 @@ impl Shared<'_> {
             .filter(|(sha256, _)| !going.stay.contains_key(*sha256))
             .map(|(sha256, file)| places.outgoing(sha256, file))
             .collect::<Result<_>>()?;
-        send_files(self.cloud, project, &files, transfer)?;
+        send_files(self.cloud, project.into(), &files, transfer)?;
         let extensions = self.extensions();
         let mut by_key: BTreeMap<&str, Vec<ObjectId>> = BTreeMap::new();
         for (extension, key) in &going.trees {
