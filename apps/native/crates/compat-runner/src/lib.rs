@@ -34,7 +34,7 @@ pub mod store_host;
 pub mod store_install;
 mod store_kernel;
 mod store_runtime;
-mod video;
+pub mod video;
 pub mod workspace_line;
 pub use store_dispatch::KernelStoreDispatch;
 pub mod transport;

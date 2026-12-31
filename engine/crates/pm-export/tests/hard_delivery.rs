@@ -293,6 +293,7 @@ const UHD: (u32, u32) = (3840, 2160);
 fn h264(mbps: f64) -> Codec {
     Codec::H264 {
         bitrate_bps: (mbps * 1e6) as u32,
+        web: false,
     }
 }
 

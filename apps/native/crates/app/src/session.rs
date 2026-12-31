@@ -1982,8 +1982,7 @@ impl Controller {
         )
         .expect("viewer layer");
         host.borrow().set_viewer_label("Composition viewer");
-        let mut builtins = crate::builtins::Host::default();
-        builtins.export_tasks = crate::export_coordinator::tasks();
+        let builtins = crate::builtins::Host::default();
         // A viewer made before the window's extensions start draws their
         // first state (still loading), not an empty settled one.
         let extensions = crate::extensions::Extensions::default();
@@ -2171,7 +2170,8 @@ impl Controller {
     }
     pub(crate) fn sync_export_toolbar(&self) {
         let activity = {
-            let tasks = self.builtins.export_tasks.lock().unwrap();
+            let tasks = crate::export_coordinator::tasks();
+            let tasks = tasks.lock().unwrap();
             crate::export_coordinator::toolbar_activity(self.builtins.export_job.as_deref(), &tasks)
         };
         self.host.borrow_mut().set_export_progress(activity);
@@ -2183,7 +2183,8 @@ impl Controller {
             let mut sequence = None;
             loop {
                 let state = this.update(cx, |v, _| {
-                    let tasks = v.builtins.export_tasks.lock().unwrap();
+                    let tasks = crate::export_coordinator::tasks();
+                    let tasks = tasks.lock().unwrap();
                     let current = tasks.sequence();
                     let active = v.builtins.export_job.is_some()
                         || tasks.iter().next().is_some();
@@ -6903,9 +6904,10 @@ impl Controller {
                 self.open_settings("project", window, cx);
             }
             // A sheet is answered before another is asked for.
-            "projectHistory" | "share" | "sync" | "newBranch" if self.host.borrow().window.attachedSheet().is_some() => {}
+            "projectHistory" | "share" | "reviewLink" | "sync" | "newBranch" if self.host.borrow().window.attachedSheet().is_some() => {}
             "projectHistory" => self.project_history(cx),
             "share" => self.share_project(cx),
+            "reviewLink" => crate::review::sending::open(self, None, window, cx),
             "sync" if cmd.args.first().is_some_and(|how| how == "look") => {
                 self.sync_looked(cmd.args.get(1).is_some(), cx)
             }

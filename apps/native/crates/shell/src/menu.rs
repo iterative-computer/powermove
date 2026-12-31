@@ -469,6 +469,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 r("Project History…", "projectHistory"),
                 sep(),
                 r("Share…", "share"),
+                r("Review Link…", "reviewLink"),
                 r("Push or Pull", "sync"),
                 r("New Branch…", "newBranch"),
                 sep(),

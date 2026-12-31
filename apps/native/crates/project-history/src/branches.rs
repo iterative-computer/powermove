@@ -712,6 +712,7 @@ impl ProjectHistory {
         }
         let past = Past::of(repo)?;
         let mut held: Vec<_> = past.stands_for.values().copied().collect();
+        held.extend(repo.names_under(crate::sent::SENT)?.into_iter().map(|(_, id)| id));
         let others = std::iter::once(MAIN).chain(known.branches.keys().map(String::as_str)).filter_map(BranchId::new);
         for other in others.filter(|other| *other != current) {
             for name in [other.here(), other.cloud(), other.removed()] {

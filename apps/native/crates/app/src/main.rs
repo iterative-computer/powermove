@@ -877,6 +877,7 @@ fn main() -> Result<()> {
                 collab::init(&profile, cx);
                 sharing::init(cx);
                 collab::renders::init(cx);
+                review::sending::init(cx);
                 review::fix::init(entity.read(cx).kernel.clone(), &profile, cx);
                 library_sync::init(entity.read(cx).kernel.clone(), cx);
                 live::init(cx);

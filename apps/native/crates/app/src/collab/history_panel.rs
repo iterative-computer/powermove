@@ -13,11 +13,13 @@ use super::{
     sync::Sync,
 };
 use crate::{
+    review::{links, sending::own_id},
     session::Controller,
     sharing::Ask,
     versions::{State, Versions, Want},
 };
 use gpui::{AppContext as _, Context, WeakEntity};
+use pm_cloud_client::wire::reviews::VideoState;
 use pm_design::Tokens;
 use pm_project_history::{ObjectId, ProjectHistory};
 use pm_shell::{
@@ -48,6 +50,8 @@ struct One {
     name: Option<String>,
     /// What the project is now.
     now: bool,
+    /// The clients who were sent it.
+    sent: Vec<String>,
     /// What was made from the other, once that is read.
     two: Compared,
     /// Where what it changed is seen best.
@@ -62,7 +66,7 @@ impl One {
     /// Nothing is known of it yet.
     fn new((id, base): Of, ratio: f64) -> Self {
         let (time, by, what) = (0, String::new(), String::new());
-        Self { id, base, time, by, what, touched: None, name: None, now: false, two: Compared::new(ratio), seen: None, small: None, drawn: false }
+        Self { id, base, time, by, what, touched: None, name: None, now: false, sent: vec![], two: Compared::new(ratio), seen: None, small: None, drawn: false }
     }
     fn of(&self) -> Of {
         (self.id, self.base)
@@ -108,6 +112,13 @@ impl One {
             _ => format!("the version of {day}, {time}"),
         }
     }
+    /// "Sent to Alder", nothing for one that nobody was sent.
+    fn sent_to(&self) -> String {
+        if self.sent.is_empty() {
+            return String::new();
+        }
+        format!("Sent to {}", pm_shell::avatar::names(self.sent.iter().map(String::as_str)))
+    }
     /// What others did came in with it.
     fn pulled(&self) -> bool {
         self.what.starts_with("Pulled")
@@ -130,7 +141,7 @@ impl Listed {
         let before: Vec<Of> = self.all.iter().map(One::of).collect();
         let mut was: BTreeMap<Of, One> = std::mem::take(&mut self.all).into_iter().map(|one| (one.of(), one)).collect();
         self.all = all.into_iter().map(|one| match was.remove(&one.of()).filter(|old| old.two.ratio == one.two.ratio || old.is_read()) {
-            Some(old) => One { name: one.name, now: one.now, ..old },
+            Some(old) => One { name: one.name, now: one.now, sent: one.sent, ..old },
             None => one,
         }).collect();
         let at = before.get(self.at).and_then(|of| self.all.iter().position(|one| one.id == of.0));
@@ -231,9 +242,25 @@ impl History {
     }
 }
 
+/// Who was sent which version, by the project's links.
+type Sent = BTreeMap<ObjectId, Vec<String>>;
+fn sent(document: &str, cx: &gpui::App) -> Sent {
+    let mut sent = Sent::new();
+    for review in links::of(document, cx).into_iter().rev() {
+        for video in review.videos.iter().filter(|video| video.state != VideoState::Withdrawn) {
+            let Some(version) = &video.commit else { continue };
+            let to: &mut Vec<String> = sent.entry(version.0).or_default();
+            if !to.contains(&review.client) {
+                to.push(review.client.clone());
+            }
+        }
+    }
+    sent
+}
 /// The versions of the branch that is open, newest first, and whether there
-/// are older ones. `behind`: the project was changed since the newest.
-fn read(history: &ProjectHistory, limit: usize, behind: bool, ratio: f64) -> Result<(Vec<One>, bool), String> {
+/// are older ones. `behind`: the project was changed since the newest. What a
+/// client was sent stands among them by when, though it was never saved.
+fn read(history: &ProjectHistory, limit: usize, behind: bool, ratio: f64, sent: &Sent) -> Result<(Vec<One>, bool), String> {
     let said = |e: pm_project_history::Error| e.to_string();
     let sessions = history.sessions(limit).map_err(said)?;
     let names = history.names().map_err(said)?;
@@ -246,10 +273,29 @@ fn read(history: &ProjectHistory, limit: usize, behind: bool, ratio: f64) -> Res
             what: history::what(&newest.message),
             name: session.versions.iter().find_map(|version| names.get(&version.id)).cloned(),
             now: n == 0 && !behind,
+            sent: session.versions.iter().filter_map(|version| sent.get(&version.id)).flatten().cloned().collect(),
             ..One::new((newest.id, oldest.parent), ratio)
         }
     };
-    Ok((sessions.iter().enumerate().map(one).collect(), older))
+    let mut all: Vec<One> = sessions.iter().enumerate().map(one).collect();
+    let listed = |id: &ObjectId| sessions.iter().any(|session| session.versions.iter().any(|version| version.id == *id));
+    let until = all.last().filter(|_| older).map_or(i64::MIN, |last| last.time);
+    for (id, to) in sent.iter().filter(|(id, _)| !listed(id)) {
+        // Sent from another Mac, it may not be here.
+        let Ok(version) = history.version(*id) else { continue };
+        if version.time < until {
+            continue;
+        }
+        let at = all.partition_point(|one| one.time > version.time);
+        all.insert(at, One {
+            time: version.time,
+            by: pm_project_history::person(&version.author).to_owned(),
+            name: names.get(id).cloned(),
+            sent: to.clone(),
+            ..One::new((*id, version.parent), ratio)
+        });
+    }
+    Ok((all, older))
 }
 
 /// "Title", "Title and Subtitle", "Low Angle and 3 others"; nothing for
@@ -275,7 +321,7 @@ fn touched(items: &[Item]) -> String {
 }
 /// All of the project goes back, not the change that is looked at.
 const RESTORE: &str = "Restore This Version";
-fn said(parts: [&str; 2]) -> String {
+fn said<const N: usize>(parts: [&str; N]) -> String {
     parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 fn spec(open: &Listed, people: &BTreeMap<String, Person>, more: Option<String>, t: &Tokens) -> Spec {
@@ -288,7 +334,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, more: Option<String>, 
             heading,
             name: one.called(),
             about: said([&one.by, &time]),
-            aside: String::new(),
+            aside: one.sent_to(),
             current: one.now,
             picture: one.small.clone(),
         }
@@ -306,7 +352,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, more: Option<String>, 
     Spec {
         people: vec![person],
         title: one.called(),
-        note: said([by, &format!("{day}, {time}")]),
+        note: said([by, &format!("{day}, {time}"), &one.sent_to()]),
         sides: match one.base {
             Some(_) => one.two.sides("Before", caption, t),
             None => one.two.one(caption, t),
@@ -367,9 +413,10 @@ impl Controller {
         let list = self.sync.history.get_or_insert_with(|| History::new(versions.clone()));
         list.versions = versions;
         let limit = list.limit;
+        let sent = sent(own_id(&published), cx);
         let work = cx.background_spawn(async move {
             let stuck = crate::mcp_services::keeper().and_then(|keeper| keeper.trouble(history.id()));
-            let read = read(&history, limit, published.dirty || stuck.is_some(), ratio)?;
+            let read = read(&history, limit, published.dirty || stuck.is_some(), ratio, &sent)?;
             Ok::<_, String>((read, !extensions.read(&history).is_empty(), stuck.map(|why| history::trouble(&why))))
         });
         // One that is still read is of before.
@@ -619,6 +666,7 @@ mod tests {
             touched: Some("Title".into()),
             name: None,
             now: false,
+            sent: vec![],
             two,
             seen: None,
             small: None,
@@ -697,7 +745,10 @@ mod tests {
         assert_eq!(called(|one| one.what = "Merged Warm Evening".into()), "Merged Warm Evening");
         assert_eq!(called(|one| (one.touched, one.base) = (Some(String::new()), None)), "First version");
         open.at = 1;
+        open.all[1].sent = vec!["Alder".into(), "Dana".into()];
         let shown = spec(&open, &people, None, &t);
+        assert_eq!((&*shown.entries[1].aside, &*shown.entries[0].aside), ("Sent to Alder and Dana", ""));
+        assert!(shown.note.ends_with(" · Sent to Alder and Dana"));
         assert_eq!((shown.button.as_deref(), &*shown.title, shown.other), (Some("Restore This Version"), "First Cut", None));
         // The first there is was made from nothing.
         open.all[1].base = None;

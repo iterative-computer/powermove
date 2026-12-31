@@ -201,6 +201,11 @@ mod macos {
         probe::place(&gpui);
         let clip = regions::clip(&gpui, 1).expect("its container");
         assert!(clip.window().is_some() && !slot.wrapper().isHiddenOrHasHiddenAncestor());
+        // A window made shorter keeps it as far from its top edge.
+        let from_top = || content.bounds().size.height - clip.frame().origin.y - clip.frame().size.height;
+        assert_eq!(from_top(), 50.);
+        window.setContentSize(NSSize::new(400., 480.));
+        assert_eq!((content.bounds().size.height, from_top()), (480., 50.));
         // The next draw makes no such region; the slot is kept as painted.
         regions::set(&gpui, &[]);
         slot.keep();

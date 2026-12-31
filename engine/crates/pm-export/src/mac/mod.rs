@@ -330,7 +330,7 @@ mod tests {
             height: 96,
             rate: pm_time::Rate::FPS_23_976,
             frames: 5,
-            codec: Codec::H264 { bitrate_bps: 2_000_000 },
+            codec: Codec::H264 { bitrate_bps: 2_000_000, web: false },
             container: Container::Mp4,
             tags: ColorTags::Rec709QuickTime,
             alpha: AlphaOutput::None,

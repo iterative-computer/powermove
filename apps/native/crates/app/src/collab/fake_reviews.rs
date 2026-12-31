@@ -212,6 +212,12 @@ pub fn tell(state: &mut Value, story: &str, scene: &Scene) {
             told.link(ALDER, "Alder", vec![(28, notes), (30, vec![])]);
             told.round(2, 0, Some("approved"));
         }
+        "none" => {}
+        "three" => {
+            told.link(ALDER, "Alder", vec![before(), (30, vec![])]);
+            told.link(LUMEN, "Lumen", vec![(30, vec![])]);
+            told.link(400, "Test Screening", vec![(28, vec![]), (29, vec![]), (30, vec![])]);
+        }
         "empty" => told.link(ALDER, "Alder", vec![(30, vec![])]),
         _ => {
             told.link(ALDER, "Alder", vec![before(), (30, four())]);
@@ -239,6 +245,7 @@ fn counted(state: &Value, link: &Value) -> Value {
 }
 /// `/v2/reviews` and `/v2/workspaces/:id/reviews`. A picture goes as Base64.
 pub fn answer(state: &mut Value, method: &str, parts: &[&str], query: &str, body: &Value) -> Answer {
+    let upload = id(90);
     match (method, parts) {
         ("GET", ["reviews"]) => {
             let mut asked = url::form_urlencoded::parse(query.as_bytes());
@@ -333,6 +340,12 @@ pub fn answer(state: &mut Value, method: &str, parts: &[&str], query: &str, body
                         videos.push(video);
                     }
                 }
+                ("POST", ["uploads"]) => {
+                    let (size, part) = (body["size"].as_u64().unwrap_or(0), 1u64 << 20);
+                    return Ok(json!({"state": "open", "id": upload, "partBytes": part, "partCount": size.div_ceil(part), "parts": [], "expiresAt": at(31, 0)}));
+                }
+                ("PUT", ["uploads", ..]) => return Ok(Value::Null),
+                ("POST", ["uploads", _, "finish"]) => return Ok(json!({"state": "stored"})),
                 (_, ["videos", video, what]) => {
                     let video = find(&mut link["videos"], video)?;
                     match (method, *what) {

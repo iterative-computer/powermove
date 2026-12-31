@@ -2381,7 +2381,14 @@ impl Backend {
                 "dolbyVision",
                 "preset",
                 "presetName",
-                "includeExtensions"
+                "includeExtensions",
+                "linkClient",
+                "linkTitle",
+                "linkPassword",
+                "linkEnds",
+                "linkDownload",
+                "linkPart",
+                "linkDone"
             ]))?;
             let fresh =
                 serde_json::to_value(pm_promedia::export_panel::Options::new(width, height, fps))
@@ -3819,6 +3826,11 @@ impl Backend {
                 if command == "export.ask" {
                     crate::delivery::options(&args["options"])?.validate()?;
                 }
+                self.native.platform.push((command.into(), args.clone()));
+                self.export_snapshot()?
+            }
+            // To a client by a link: the host freezes the edit and sends it.
+            "export.send" | "export.send.press" => {
                 self.native.platform.push((command.into(), args.clone()));
                 self.export_snapshot()?
             }

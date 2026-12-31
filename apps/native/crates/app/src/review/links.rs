@@ -363,13 +363,13 @@ pub fn review_story(story: &str, cx: &mut App) {
     let Some(editor) = crate::entry::editors(cx).into_iter().next() else { return };
     let Some(published) = editor.read(cx).published.clone() else { return };
     let root = published.snapshot.root();
-    let (Some(document), Some(comp)) = (document_id(&published), published.snapshot.open_comp()) else { return };
-    let node = root.and_then(|root| pm_kernel::model::comp_node(root, Some(&comp)));
+    let Some(document) = document_id(&published) else { return };
+    let node = root.and_then(|root| pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref()));
     let number = |key: &str| node.and_then(|node| crate::node_number(node.get(key)?)).unwrap_or(0.);
     let rate = number("fps").max(1.).round() as u32;
     let scene = Scene {
         document: document.clone(),
-        comp: comp.to_string(),
+        comp: published.snapshot.render_comp(),
         size: ["w", "h"].map(|side| number(side) as u32 & !1),
         rate: [rate, 1],
         frames: (number("dur") * f64::from(rate)).round().max(1.) as u32,

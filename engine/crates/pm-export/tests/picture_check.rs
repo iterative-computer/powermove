@@ -111,6 +111,7 @@ fn formats() -> Vec<Format> {
         name: "H.264 12 Mb/s",
         codec: Codec::H264 {
             bitrate_bps: 12_000_000,
+            web: false,
         },
         container: Container::Mp4,
         alpha: AlphaOutput::None,

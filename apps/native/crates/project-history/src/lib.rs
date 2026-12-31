@@ -5,7 +5,8 @@
 //! history/         a bare repository: `main` is this Mac's newest version,
 //!                  `refs/remotes/cloud/main` the cloud's as last seen, the
 //!                  same for every other branch ([`branches`]), and
-//!                  `refs/local/before-share` what came before it was shared
+//!                  `refs/local/before-share` what came before it was shared,
+//!                  and `refs/local/sent/` what clients were sent ([`sent`])
 //! branches.json    what branches and versions are called
 //! sidecar.json     what belongs to this Mac: the file the newest version was
 //!                  read from, its workspace and cloud project
@@ -56,6 +57,7 @@ mod past;
 pub mod pull;
 mod restore;
 mod said;
+mod sent;
 mod share;
 mod small;
 #[cfg(test)]

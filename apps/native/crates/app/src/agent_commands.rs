@@ -103,7 +103,7 @@ pub fn refused(command: &str) -> Option<Option<&'static str>> {
         | "moveTabToNewWindow"
         | "nextTab" | "previousTab" | "checkForUpdates" | "help" | "palette" | "fieldMenu"
         | "agent" | "importNewProjectMedia" | "bringWorkspace" | "bringSignIns" | "panelLibrary" | "welcomeIntro"
-        | "contactSupport" => None,
+        | "contactSupport" | "reviewLink" => None,
         // A client's comments, and the editor's word on them, are the person's.
         _ if command.starts_with("review.") => None,
         "open" | "openRecent" => Some("open_project"),
@@ -435,7 +435,8 @@ mod tests {
                     "bringSignIns",
                     "panelLibrary",
                     "welcomeIntro",
-                    "contactSupport"
+                    "contactSupport",
+                    "reviewLink"
                 ]
                 .contains(&command.as_str())
                     || command.starts_with("review."),

@@ -220,7 +220,7 @@ pub fn scope(place: &Place, cx: &App) -> Option<Arc<Scope>> {
     Some(Arc::new(Scope { place: collab.scope.at(place), with_others, ..collab.scope.clone() }))
 }
 /// Why nothing is known of the account's workspaces, when a read said so.
-fn unread(cx: &App) -> Option<String> {
+pub(crate) fn unread(cx: &App) -> Option<String> {
     let collab = cx.try_global::<Collab>()?;
     collab.error.as_ref().filter(|_| collab.lists.is_none()).map(why)
 }
