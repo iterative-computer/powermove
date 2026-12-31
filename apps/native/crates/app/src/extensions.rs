@@ -333,7 +333,7 @@ pub struct Extensions {
     /// finish removing the old isolate before the new one claims its id.
     surface_jobs: BTreeMap<String, async_channel::Receiver<()>>,
     native_loading: usize,
-    native_epoch: Arc<()>,
+    pub(crate) native_epoch: Arc<()>,
     native_seen: bool,
     /// Forks drawing a built-in panel in its place: id to (panel, source).
     pub(crate) forks: BTreeMap<String, (String, String)>,
@@ -1629,13 +1629,13 @@ impl Controller {
     /// (`replaces` a built-in) draws that built-in's panel instead, and the
     /// built-in comes back when the fork goes.
     fn mount_surfaces(&mut self, cx: &mut Context<Self>) {
-        let (Some(host), Some(runtime)) = (&self.extensions.host, self.builtins.runtime.clone())
-        else {
-            return;
-        };
-        let wanted = host.surfaces();
+        let Some(host) = &self.extensions.host else { return };
+        self.apply_surfaces(host.surfaces(), host.is_ready(), cx);
+    }
+
+    pub(crate) fn apply_surfaces(&mut self, wanted: Vec<Value>, ready: bool, cx: &mut Context<Self>) {
+        let Some(runtime) = self.builtins.runtime.clone() else { return };
         self.extensions.native_seen |= !wanted.is_empty();
-        let ready = host.is_ready();
         let source = |surface: &Value| surface["graph"]["hash"].as_str().map(str::to_owned);
         let still = |id: &str, hash: &str| {
             wanted
@@ -1745,6 +1745,11 @@ impl Controller {
                 // again and the ordinary panel mounts a fresh view.
                 self.builtins.forget_surface(&panel);
                 let (runtime, built_in) = (runtime.clone(), panel.clone());
+                if pm_builtins::SCREENS.contains(&panel.as_str()) {
+                    self.extensions.surface_job(&panel, cx, move || runtime.restore_screen(&built_in)).detach();
+                    cx.notify();
+                    continue;
+                }
                 let ticket = self.extensions.surface_job(&panel, cx, move || {
                     runtime.restore(&built_in)
                 });
@@ -1894,6 +1899,11 @@ impl Controller {
                             id == "toolbar" && current == hash
                         })
                     });
+                if pm_builtins::SCREENS.contains(&panel.as_str())
+                    && !Arc::ptr_eq(&v.extensions.native_epoch, &epoch)
+                {
+                    return;
+                }
                 match mounted {
                     Ok(generation) => {
                         if current_toolbar && let Some(host) = &v.extensions.host {

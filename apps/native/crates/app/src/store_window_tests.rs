@@ -3405,3 +3405,55 @@ fn returning_to_the_store_reads_this_mac_again() {
     });
     shown(cx, "store-yours-made-elsewhere");
 }
+
+#[::core::prelude::v1::test]
+fn screen_fork_store_navigation_uses_current_catalogue_rows() {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    // An earlier install of 1.0.0.
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
+        },
+    )
+    .unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront", |v| ready(&v.shelves));
+    view.update(cx, |v, cx| {
+        let state = v.screen_state();
+        assert_eq!(state["page"], "extensions");
+        assert!(state["items"].as_array().unwrap().iter().any(|i| i["id"] == GLOW_REPO));
+        v.screen_action("open", "missing", cx).unwrap();
+        assert_eq!(v.screen_page(), "extensions");
+        v.screen_action("open", GLOW_REPO, cx).unwrap();
+        assert_eq!(v.screen_page(), "detail");
+        assert_eq!(v.screen_state()["detail"], GLOW_REPO);
+        assert_eq!(v.screen_state()["busy"], true);
+        v.detail.as_mut().unwrap().1 = crate::store_window::Load::Failed("Offline".into());
+        assert_eq!(v.screen_state()["error"], "Offline");
+        v.screen_action("back", "", cx).unwrap();
+        for page in ["installed", "updates", "madeByYou", "extensions"] {
+            v.screen_action(page, "", cx).unwrap();
+            assert_eq!(v.screen_page(), page);
+        }
+        assert!(v.screen_action("settings", "", cx).is_err());
+        v.screen_action("installed", "", cx).unwrap();
+    });
+    settle(&view, cx, "installed library", |v| ready(&v.library));
+    view.update(cx, |v, cx| {
+        assert_eq!(v.screen_state()["items"][0]["openable"], true);
+        v.screen_action("open", "soft-glow", cx).unwrap();
+        assert_eq!(v.screen_state()["detail"], GLOW_REPO);
+    });
+}

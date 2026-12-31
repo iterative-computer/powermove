@@ -3185,7 +3185,15 @@ fn live_interface_tree(
     let ctrl = c.read(cx);
     let plane = editor_plane_with_controller(c, editor, cx);
     let panels = e.panels(cx);
+    let active_screen = if ctrl.pages.shown.as_deref() == Some("store") {
+        "store"
+    } else if ctrl.home_shown() {
+        ctrl.library.as_ref().map_or("home", |v| v.read(cx).controller.query.section.key())
+    } else {
+        "editor"
+    };
     let mut facts = Facts {
+        active_screen: Some(active_screen.into()),
         size: e.window_state().map(|s| json!({"width":s.frame[2],"height":s.frame[3]})).unwrap_or(Value::Null),
         panel_bounds: panels.ids().into_iter().filter_map(|id| e.panel_rect(id).map(|r| (id.to_owned(), json!(r)))).collect(),
         titles: panels.ids().into_iter().map(|id| (id.to_owned(), panels.title(id).to_owned())).collect(),

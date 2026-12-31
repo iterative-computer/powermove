@@ -1555,6 +1555,15 @@ impl Controller {
                     .into_iter()
                     .find(|s| s["hasPanel"] == true && s["id"].as_str() == Some(replacement_id))
             });
+        // A screen has no dock tab to swap. Only a v4 surface can draw it.
+        if pm_builtins::SCREENS.contains(&builtin_id) {
+            if self.extensions.forks.values().any(|(id, _)| id == builtin_id) {
+                return Err(format!("Disable the active {builtin_id} fork before replacing it."));
+            }
+            if v4_surface.is_none() || self.builtins.runtime.is_none() {
+                return Err(format!("Use a loaded v4 panel or fork {builtin_id} directly."));
+            }
+        }
         let registered = v4_surface.is_some()
             || cards(self, None)
                 .0
@@ -1573,19 +1582,7 @@ impl Controller {
             && pm_builtins::builtin_panel(builtin_id).is_some()
             && let Some(runtime) = self.builtins.runtime.clone()
         {
-            self.builtins.forget_surface(builtin_id);
-            let (target, fork, graph) = (
-                builtin_id.to_owned(),
-                replacement_id.to_owned(),
-                surface["graph"].clone(),
-            );
-            let ticket = self.extensions.surface_job(builtin_id, cx, move || {
-                runtime.replace(&target, &fork, &graph)
-            });
-            self.await_panel(builtin_id.to_owned(), replacement_id.to_owned(), ticket, cx);
-            self.extensions
-                .panel_replacements
-                .insert(builtin_id.to_owned(), replacement_id.to_owned());
+            self.mount_panel_replacement(builtin_id, replacement_id, surface["graph"].clone(), runtime, cx);
             self.remember_replacement(builtin_id, Some(replacement_id), cx);
             self.extensions.replaced_dock_tabs.remove(builtin_id);
             cx.notify();
@@ -1664,6 +1661,23 @@ impl Controller {
             "builtinId": builtin_id,
             "replacementId": replacement_id,
         }))
+    }
+
+    pub(crate) fn mount_panel_replacement(
+        &mut self,
+        builtin_id: &str,
+        replacement_id: &str,
+        graph: serde_json::Value,
+        runtime: std::sync::Arc<pm_builtins::Builtins>,
+        cx: &mut Context<Self>,
+    ) {
+        self.builtins.forget_surface(builtin_id);
+        let (target, fork) = (builtin_id.to_owned(), replacement_id.to_owned());
+        let ticket = self.extensions.surface_job(builtin_id, cx, move || {
+            runtime.replace(&target, &fork, &graph)
+        });
+        self.await_panel(builtin_id.to_owned(), replacement_id.to_owned(), ticket, cx);
+        self.extensions.panel_replacements.insert(builtin_id.to_owned(), replacement_id.to_owned());
     }
 
     /// Keeps (or forgets) a replacement with the interface mod, so the
@@ -1867,6 +1881,11 @@ impl Controller {
         let builtin_id = builtin_id.trim();
         validate_restore_builtin_target(builtin_id)?;
 
+        if pm_builtins::SCREENS.contains(&builtin_id)
+            && !self.extensions.panel_replacements.contains_key(builtin_id)
+        {
+            return Err(format!("No panel replacement is active for {builtin_id}."));
+        }
         let prior_replacement = self.extensions.panel_replacements.remove(builtin_id);
         self.remember_replacement(builtin_id, None, cx);
         let dock_replacement = self.extensions.replaced_dock_tabs.remove(builtin_id);
@@ -1890,13 +1909,17 @@ impl Controller {
         {
             self.builtins.forget_surface(builtin_id);
             let target = builtin_id.to_owned();
-            let ticket = self.extensions.surface_job(builtin_id, cx, move || {
-                runtime.restore(&target)
-            });
-            let owner = prior_replacement
-                .clone()
-                .unwrap_or_else(|| builtin_id.to_owned());
-            self.await_panel(builtin_id.to_owned(), owner, ticket, cx);
+            if pm_builtins::SCREENS.contains(&builtin_id) {
+                self.extensions.surface_job(builtin_id, cx, move || runtime.restore_screen(&target)).detach();
+            } else {
+                let ticket = self.extensions.surface_job(builtin_id, cx, move || {
+                    runtime.restore(&target)
+                });
+                let owner = prior_replacement
+                    .clone()
+                    .unwrap_or_else(|| builtin_id.to_owned());
+                self.await_panel(builtin_id.to_owned(), owner, ticket, cx);
+            }
         }
         if let Some(editor) = self.shell.as_ref().and_then(WeakEntity::upgrade) {
             editor.update(cx, |_, cx| cx.notify());
@@ -1920,7 +1943,7 @@ fn validate_replace_builtin_target(builtin_id: &str, replacement_id: &str) -> Re
     {
         return Err("Settings cannot be used as a replacement panel.".into());
     }
-    if !pm_shell::layout::PANELS.contains(&builtin_id) {
+    if !pm_shell::layout::PANELS.contains(&builtin_id) && !pm_builtins::SCREENS.contains(&builtin_id) {
         return Err(format!("Unknown built-in panel: {builtin_id}"));
     }
     if replacement_id.is_empty() || replacement_id == builtin_id {
@@ -1934,7 +1957,7 @@ fn validate_restore_builtin_target(builtin_id: &str) -> Result<(), String> {
     {
         return Err("Settings cannot be replaced or restored.".into());
     }
-    if !pm_shell::layout::PANELS.contains(&builtin_id) {
+    if !pm_shell::layout::PANELS.contains(&builtin_id) && !pm_builtins::SCREENS.contains(&builtin_id) {
         return Err(format!("Unknown built-in panel: {builtin_id}"));
     }
     Ok(())
@@ -2164,6 +2187,10 @@ mod tests {
         assert!(super::validate_replace_builtin_target("inspector", "inspector").is_err());
         assert!(super::validate_replace_builtin_target("inspector", "custom-inspector").is_ok());
         assert!(super::validate_restore_builtin_target("inspector").is_ok());
+        for screen in pm_builtins::SCREENS {
+            assert!(super::validate_replace_builtin_target(screen, "custom-screen").is_ok());
+            assert!(super::validate_restore_builtin_target(screen).is_ok());
+        }
     }
 }
 

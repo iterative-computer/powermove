@@ -4556,6 +4556,248 @@ impl Editor {
                 }
             })
     }
+    fn mounted_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let focused_target = self.mounted_input_focus.borrow().clone();
+        if let Some(target) = focused_target
+            && !e.keystroke.modifiers.platform
+            && !e.keystroke.modifiers.control
+            && !e.keystroke.modifiers.function
+        {
+            if pm_design::is_protected_ui_target(&target.key).is_some()
+                || pm_design::is_protected_command(&target.key).is_some()
+            {
+                *self.mounted_input_focus.borrow_mut() = None;
+                cx.notify();
+                return true;
+            }
+            match e.keystroke.key.as_str() {
+                "escape" => {
+                    *self.mounted_input_focus.borrow_mut() = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                "enter" => {
+                    let current_text = self.current_mounted_input_text(&target.key);
+                    if let Some(cmd) = target
+                        .command
+                        .as_deref()
+                        .filter(|c| pm_design::is_protected_command(c).is_none())
+                    {
+                        let args = crate::kit::merge_command_args_with_value(
+                            target.command_args.as_ref(),
+                            serde_json::json!(current_text),
+                        );
+                        if self.host.is_none() && self.component_cmd_tx.is_none() {
+                            self.command(
+                                Command {
+                                    name: cmd.to_owned(),
+                                    args: vec![args],
+                                    token: None,
+                                },
+                                window,
+                                cx,
+                            );
+                        } else {
+                            send_mounted_component_command(
+                                self.host.as_ref(),
+                                self.component_cmd_tx.as_ref(),
+                                cmd,
+                                Some(args),
+                            );
+                        }
+                    }
+                    *self.mounted_input_focus.borrow_mut() = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                "backspace" => {
+                    let mut text = self.current_mounted_input_text(&target.key);
+                    text.pop();
+                    self.mounted_values
+                        .borrow_mut()
+                        .insert(target.key, serde_json::Value::String(text));
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                _ => {
+                    let key_char = e
+                        .keystroke
+                        .key_char
+                        .as_deref()
+                        .or_else(|| (e.keystroke.key == "space").then_some(" "));
+                    if let Some(ch) = key_char
+                        && !ch.is_empty()
+                        && !ch.chars().any(char::is_control)
+                    {
+                        let mut text = self.current_mounted_input_text(&target.key);
+                        text.push_str(ch);
+                        self.mounted_values
+                            .borrow_mut()
+                            .insert(target.key, serde_json::Value::String(text));
+                        cx.stop_propagation();
+                        cx.notify();
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn component_context(&mut self, w: &mut Window, cx: &mut Context<Self>)
+        -> (crate::kit::ComponentInteraction, serde_json::Value)
+    {
+        if self.host.is_none()
+            && self.component_cmd_tx.is_none()
+            && !self.controls.components.is_empty()
+        {
+            let (tx, rx) = async_channel::unbounded::<Command>();
+            self.component_cmd_tx = Some(tx);
+            let handle = w.window_handle();
+            cx.spawn(async move |this, cx| {
+                while let Ok(cmd) = rx.recv().await {
+                    let r = handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |v, cx| v.command(cmd, window, cx));
+                    });
+                    if r.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        if self.component_notify_tx.is_none() && !self.controls.components.is_empty() {
+            let (tx, rx) = async_channel::unbounded::<bool>();
+            self.component_notify_tx = Some(tx);
+            let handle = w.window_handle();
+            cx.spawn(async move |this, cx| {
+                while let Ok(focus_editor) = rx.recv().await {
+                    let mut should_focus = focus_editor;
+                    while let Ok(more) = rx.try_recv() {
+                        should_focus |= more;
+                    }
+                    let r = handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |v, cx| {
+                            if should_focus {
+                                window.focus(&v.focus, cx);
+                            }
+                            cx.notify();
+                        });
+                    });
+                    if r.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        let component_interaction = if self.controls.components.is_empty() {
+            crate::kit::ComponentInteraction::command_only(Rc::new(|_, _| {}))
+        } else {
+            let host_for_cmd = self.host.clone();
+            let cmd_tx_for_comp = self.component_cmd_tx.clone();
+            let on_component_command: Rc<dyn Fn(String, Option<serde_json::Value>)> =
+                Rc::new(move |cmd, args| {
+                    send_mounted_component_command(
+                        host_for_cmd.as_ref(),
+                        cmd_tx_for_comp.as_ref(),
+                        &cmd,
+                        args,
+                    );
+                });
+            let mounted_values_for_change = self.mounted_values.clone();
+            let notify_tx_for_change = self.component_notify_tx.clone();
+            let on_value_change: Rc<dyn Fn(String, serde_json::Value)> =
+                Rc::new(move |key, value| {
+                    if pm_design::is_protected_ui_target(&key).is_some()
+                        || pm_design::is_protected_command(&key).is_some()
+                    {
+                        return;
+                    }
+                    mounted_values_for_change.borrow_mut().insert(key, value);
+                    if let Some(tx) = &notify_tx_for_change {
+                        let _ = tx.try_send(false);
+                    }
+                });
+            let mounted_focus_for_cb = self.mounted_input_focus.clone();
+            let notify_tx_for_focus = self.component_notify_tx.clone();
+            let on_focus_input: Rc<
+                dyn Fn(Option<(String, Option<String>, Option<serde_json::Value>)>),
+            > = Rc::new(move |next| {
+                let next_target = next.and_then(|(key, command, command_args)| {
+                    if pm_design::is_protected_ui_target(&key).is_some()
+                        || pm_design::is_protected_command(&key).is_some()
+                    {
+                        return None;
+                    }
+                    let safe_cmd =
+                        command.filter(|c| pm_design::is_protected_command(c).is_none());
+                    Some(MountedInputTarget {
+                        key,
+                        command: safe_cmd,
+                        command_args,
+                    })
+                });
+                let should_focus = next_target.is_some();
+                *mounted_focus_for_cb.borrow_mut() = next_target;
+                if let Some(tx) = &notify_tx_for_focus {
+                    let _ = tx.try_send(should_focus);
+                }
+            });
+            let focused_input = self
+                .mounted_input_focus
+                .borrow()
+                .as_ref()
+                .map(|t| t.key.clone());
+            crate::kit::ComponentInteraction {
+                on_command: on_component_command,
+                on_value_change: Some(on_value_change),
+                focused_input,
+                on_focus_input: Some(on_focus_input),
+            }
+        };
+        let component_state = if self.controls.components.is_empty() {
+            serde_json::Value::Null
+        } else {
+            // Each docked panel as `panels.<id>: true`, for switches that
+            // show and hide panels (Final Cut's Browser, Timeline, Inspector).
+            let docked: serde_json::Map<String, serde_json::Value> = self
+                .layout
+                .open_panels()
+                .into_iter()
+                .map(|id| (id.to_owned(), serde_json::Value::Bool(true)))
+                .collect();
+            let base = serde_json::json!({
+                "activeTool": self.tool,
+                "tool": self.tool,
+                "activeWorkspaceId": self.layout.workspace,
+                "workspace": workspace::record_name(&self.record),
+                "maximizedPanel": self.maximized_panel,
+                "status": self.status,
+                "panels": docked,
+            });
+            let mounted = self.mounted_values.borrow();
+            crate::kit::merge_component_state(&base, &mounted)
+        };
+        (component_interaction, component_state)
+    }
+
+    /// Screen mounts share editor controls, state, dispatch and interface preferences.
+    pub fn screen_mount(&mut self, target: &str, screen: &str, w: &mut Window, cx: &mut Context<Self>)
+        -> Option<(pm_design::UiMountMode, AnyElement)>
+    {
+        self.controls.components.get(target)?;
+        let (interaction, mut state) = self.component_context(w, cx);
+        state["screen"] = serde_json::json!(screen);
+        let mount = &self.controls.components[target];
+        let kit = crate::kit::Kit::new(&self.tokens, &self.motion, |v: &mut Editor| &mut v.motion, w, cx)
+            .with_controls(&self.controls);
+        Some((mount.mode, kit.render_component_interactive(&mount.component, &state, &interaction).into_any_element()))
+    }
+
     fn render_home(&mut self, home: AnyElement, top: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         if let Some(h) = &self.host {
             let h = h.borrow();
@@ -4580,6 +4822,12 @@ impl Editor {
         let host = self.host.clone();
         div()
             .id("editor")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|editor, e, window, cx| {
+                if editor.focus.is_focused(window) {
+                    editor.mounted_key_down(e, window, cx);
+                }
+            }))
             .role(Role::Group)
             .accessibility_id("shell.editor")
             .aria_label("Powermove editor")
@@ -5863,92 +6111,8 @@ impl Editor {
                 }
             })
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                let focused_target = this.mounted_input_focus.borrow().clone();
-                if let Some(target) = focused_target
-                    && !e.keystroke.modifiers.platform
-                    && !e.keystroke.modifiers.control
-                    && !e.keystroke.modifiers.function
-                {
-                    if pm_design::is_protected_ui_target(&target.key).is_some()
-                        || pm_design::is_protected_command(&target.key).is_some()
-                    {
-                        *this.mounted_input_focus.borrow_mut() = None;
-                        cx.notify();
-                        return;
-                    }
-                    match e.keystroke.key.as_str() {
-                        "escape" => {
-                            *this.mounted_input_focus.borrow_mut() = None;
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        "enter" => {
-                            let current_text = this.current_mounted_input_text(&target.key);
-                            if let Some(cmd) = target
-                                .command
-                                .as_deref()
-                                .filter(|c| pm_design::is_protected_command(c).is_none())
-                            {
-                                let args = crate::kit::merge_command_args_with_value(
-                                    target.command_args.as_ref(),
-                                    serde_json::json!(current_text),
-                                );
-                                if this.host.is_none() && this.component_cmd_tx.is_none() {
-                                    this.command(
-                                        Command {
-                                            name: cmd.to_owned(),
-                                            args: vec![args],
-                                            token: None,
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                } else {
-                                    send_mounted_component_command(
-                                        this.host.as_ref(),
-                                        this.component_cmd_tx.as_ref(),
-                                        cmd,
-                                        Some(args),
-                                    );
-                                }
-                            }
-                            *this.mounted_input_focus.borrow_mut() = None;
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        "backspace" => {
-                            let mut text = this.current_mounted_input_text(&target.key);
-                            text.pop();
-                            this.mounted_values
-                                .borrow_mut()
-                                .insert(target.key, serde_json::Value::String(text));
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        _ => {
-                            let key_char = e
-                                .keystroke
-                                .key_char
-                                .as_deref()
-                                .or_else(|| (e.keystroke.key == "space").then_some(" "));
-                            if let Some(ch) = key_char
-                                && !ch.is_empty()
-                                && !ch.chars().any(char::is_control)
-                            {
-                                let mut text = this.current_mounted_input_text(&target.key);
-                                text.push_str(ch);
-                                this.mounted_values
-                                    .borrow_mut()
-                                    .insert(target.key, serde_json::Value::String(text));
-                                cx.stop_propagation();
-                                cx.notify();
-                                return;
-                            }
-                        }
-                    }
+                if this.mounted_key_down(e, window, cx) {
+                    return;
                 }
                 if e.keystroke.key == "escape" {
                     this.cancel_gesture(cx);
@@ -6005,144 +6169,13 @@ impl Editor {
         }
         let mut native_panels = NativePanelGeometry::default();
         self.motion.frame(w);
+        let (component_interaction, component_state) = self.component_context(w, cx);
         let kit = crate::kit::Kit::new(&t, &self.motion, |v: &mut Editor| &mut v.motion, w, cx)
             .with_controls(&self.controls);
-        if self.host.is_none()
-            && self.component_cmd_tx.is_none()
-            && !self.controls.components.is_empty()
-        {
-            let (tx, rx) = async_channel::unbounded::<Command>();
-            self.component_cmd_tx = Some(tx);
-            let handle = w.window_handle();
-            cx.spawn(async move |this, cx| {
-                while let Ok(cmd) = rx.recv().await {
-                    let r = handle.update(cx, |_, window, cx| {
-                        let _ = this.update(cx, |v, cx| v.command(cmd, window, cx));
-                    });
-                    if r.is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
-        if self.component_notify_tx.is_none() && !self.controls.components.is_empty() {
-            let (tx, rx) = async_channel::unbounded::<bool>();
-            self.component_notify_tx = Some(tx);
-            let handle = w.window_handle();
-            cx.spawn(async move |this, cx| {
-                while let Ok(focus_editor) = rx.recv().await {
-                    let mut should_focus = focus_editor;
-                    while let Ok(more) = rx.try_recv() {
-                        should_focus |= more;
-                    }
-                    let r = handle.update(cx, |_, window, cx| {
-                        let _ = this.update(cx, |v, cx| {
-                            if should_focus {
-                                window.focus(&v.focus, cx);
-                            }
-                            cx.notify();
-                        });
-                    });
-                    if r.is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
-        let component_interaction = if self.controls.components.is_empty() {
-            crate::kit::ComponentInteraction::command_only(Rc::new(|_, _| {}))
-        } else {
-            let host_for_cmd = self.host.clone();
-            let cmd_tx_for_comp = self.component_cmd_tx.clone();
-            let on_component_command: Rc<dyn Fn(String, Option<serde_json::Value>)> =
-                Rc::new(move |cmd, args| {
-                    send_mounted_component_command(
-                        host_for_cmd.as_ref(),
-                        cmd_tx_for_comp.as_ref(),
-                        &cmd,
-                        args,
-                    );
-                });
-            let mounted_values_for_change = self.mounted_values.clone();
-            let notify_tx_for_change = self.component_notify_tx.clone();
-            let on_value_change: Rc<dyn Fn(String, serde_json::Value)> =
-                Rc::new(move |key, value| {
-                    if pm_design::is_protected_ui_target(&key).is_some()
-                        || pm_design::is_protected_command(&key).is_some()
-                    {
-                        return;
-                    }
-                    mounted_values_for_change.borrow_mut().insert(key, value);
-                    if let Some(tx) = &notify_tx_for_change {
-                        let _ = tx.try_send(false);
-                    }
-                });
-            let mounted_focus_for_cb = self.mounted_input_focus.clone();
-            let notify_tx_for_focus = self.component_notify_tx.clone();
-            let on_focus_input: Rc<
-                dyn Fn(Option<(String, Option<String>, Option<serde_json::Value>)>),
-            > = Rc::new(move |next| {
-                let next_target = next.and_then(|(key, command, command_args)| {
-                    if pm_design::is_protected_ui_target(&key).is_some()
-                        || pm_design::is_protected_command(&key).is_some()
-                    {
-                        return None;
-                    }
-                    let safe_cmd =
-                        command.filter(|c| pm_design::is_protected_command(c).is_none());
-                    Some(MountedInputTarget {
-                        key,
-                        command: safe_cmd,
-                        command_args,
-                    })
-                });
-                let should_focus = next_target.is_some();
-                *mounted_focus_for_cb.borrow_mut() = next_target;
-                if let Some(tx) = &notify_tx_for_focus {
-                    let _ = tx.try_send(should_focus);
-                }
-            });
-            let focused_input = self
-                .mounted_input_focus
-                .borrow()
-                .as_ref()
-                .map(|t| t.key.clone());
-            crate::kit::ComponentInteraction {
-                on_command: on_component_command,
-                on_value_change: Some(on_value_change),
-                focused_input,
-                on_focus_input: Some(on_focus_input),
-            }
-        };
         if let Some(host) = &self.host {
             let docked = self.layout.open_panels().into_iter().map(str::to_owned).collect();
             host.borrow_mut().set_open_panels(docked);
         }
-        let component_state = if self.controls.components.is_empty() {
-            serde_json::Value::Null
-        } else {
-            // Each docked panel as `panels.<id>: true`, for switches that
-            // show and hide panels (Final Cut's Browser, Timeline, Inspector).
-            let docked: serde_json::Map<String, serde_json::Value> = self
-                .layout
-                .open_panels()
-                .into_iter()
-                .map(|id| (id.to_owned(), serde_json::Value::Bool(true)))
-                .collect();
-            let base = serde_json::json!({
-                "activeTool": self.tool,
-                "tool": self.tool,
-                "activeWorkspaceId": self.layout.workspace,
-                "workspace": workspace::record_name(&self.record),
-                "maximizedPanel": self.maximized_panel,
-                "status": self.status,
-                "panels": docked,
-            });
-            let mounted = self.mounted_values.borrow();
-            crate::kit::merge_component_state(&base, &mounted)
-        };
         // An extension's part as the kit draws it, by where it goes.
         let mounted = |mount: Option<&pm_design::UiComponentMount>| {
             let mut parts = Mounted::default();
