@@ -9,6 +9,8 @@ import { sweepHolds } from './billing/ledger';
 import { renewStorage } from './billing/storage';
 import { runLapses } from './lapse';
 import { tellingAfter } from './live';
+import { doorOf } from './cloud/door';
+import { tick } from './cloud/drive';
 import { sweepStorage } from './sweep';
 import { reconcileAll } from './billing/webhook';
 import { refusal } from './mark';
@@ -85,6 +87,8 @@ export async function runGc(data: Data, env: CloudflareBindings): Promise<void> 
   // A Mac that asked and was never answered.
   await data.db.delete(personKeys).where(sql`${personKeys.usableAt} is null and ${personKeys.createdAt} < now() - interval '7 days'`);
   await data.db.delete(notices).where(sql`${notices.createdAt} < now() - interval '90 days'`);
+  // Its own driver does it every few seconds; this is for when that is gone.
+  await tick(data, env, doorOf(env)).catch((error: unknown) => console.error('cloud: tick', (error as Error)?.name));
   // Before the objects: what workspaces let go of here is nobody's from then on.
   await sweepStorage(data, env.MEDIA);
   // A deleted project can leave thousands behind, so it goes on while there is time: a cron run may take fifteen minutes.
