@@ -3,9 +3,10 @@
 //! `--use-std-math-pow` defaults to true on every platform but AIX, the C
 //! library's `pow` of the platform it runs on.
 //!
-//! Native builds therefore call the platform `pow` too (`f64::powf`), which on
-//! macOS is the same libsystem_m `pow` Electron's V8 calls: bit-identical to
-//! the shipping editor. wasm32 has no platform `pow`. With the `js-pow`
+//! On macOS that is the platform's `pow` here too (`f64::powf`), the same
+//! libsystem_m `pow` Electron's V8 calls: bit-identical to the shipping
+//! editor. Other systems' are off in other places, so they take
+//! [`correctly_rounded_pow`]. wasm32 has no platform `pow`. With the `js-pow`
 //! feature it imports the embedding JavaScript's `Math.pow` (`pm_expr.pow`),
 //! which in the editor's renderer is V8's, so the result is again identical.
 //! Without it, it falls back to [`correctly_rounded_pow`], which agrees with
@@ -34,7 +35,7 @@ pub(crate) fn js_pow(mut x: f64, y: f64) -> f64 {
     platform_pow(x, y)
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(target_os = "macos")]
 fn platform_pow(x: f64, y: f64) -> f64 {
     x.powf(y)
 }
@@ -54,7 +55,7 @@ fn platform_pow(x: f64, y: f64) -> f64 {
     host::pow(x, y)
 }
 
-#[cfg(all(target_family = "wasm", not(feature = "js-pow")))]
+#[cfg(not(any(target_os = "macos", all(target_family = "wasm", feature = "js-pow"))))]
 fn platform_pow(x: f64, y: f64) -> f64 {
     correctly_rounded_pow(x, y)
 }
@@ -65,7 +66,10 @@ fn platform_pow(x: f64, y: f64) -> f64 {
 /// zero and infinite bases with non-integer exponents, and rounds some
 /// subnormal results wrongly (`pow(2, -1075)` gives 5e-324, not 0); the first
 /// three are fixed here, the last remains for results below 2^-1022.
-#[cfg_attr(any(not(target_family = "wasm"), feature = "js-pow"), allow(dead_code))]
+#[cfg_attr(
+    any(target_os = "macos", all(target_family = "wasm", feature = "js-pow")),
+    allow(dead_code)
+)]
 pub(crate) fn correctly_rounded_pow(x: f64, y: f64) -> f64 {
     if y == 0.0 || x == 1.0 {
         return 1.0;
