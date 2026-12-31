@@ -14,11 +14,3 @@ pub fn remembered_section() -> Option<String> {
 }
 
 pub fn remember_section(_: &str) {}
-
-pub fn tile_png(_: &str, _: bool, _: f64, _: f64) -> Option<Vec<u8>> {
-    None
-}
-
-pub fn tile_image_size(side: f64) -> (f64, f64) {
-    (side, side)
-}
