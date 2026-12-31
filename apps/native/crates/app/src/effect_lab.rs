@@ -3,14 +3,18 @@
 //! prepared here. One GPU renderer serves the entire sweep.
 use crate::mcp_services::{Rgba, decode_png, fit, image, png};
 use anyhow::{Result, anyhow, bail, ensure};
+#[cfg(target_os = "macos")]
 use objc2::runtime::AnyObject;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSColor, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSGraphicsContext,
 };
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSAttributedString, NSDictionary, NSPoint, NSString};
 use pm_mcp::effect_lab::{Backdrop, Context, Request, Shape};
 use pm_mcp::services::ToolOutput;
@@ -586,6 +590,21 @@ impl Sheet {
     }
 }
 
+/// The label is said beside the picture; its place in it stays empty.
+#[cfg(not(target_os = "macos"))]
+fn paint_label(
+    width: u32,
+    height: u32,
+    title: &str,
+    score: Option<&str>,
+) -> Result<(Vec<u8>, String)> {
+    let title = match score {
+        Some(score) => format!("{title} · {score}"),
+        None => title.to_owned(),
+    };
+    Ok(([26, 26, 26, 255].repeat((width * height) as usize), title))
+}
+#[cfg(target_os = "macos")]
 /// AppKit paints the system font into a memory-only bitmap on the MCP worker.
 fn paint_label(
     width: u32,

@@ -4421,6 +4421,7 @@ impl Controller {
                         if panel == "settings" {
                             // Not seen before it has something in it
                             // (`settings_window::install`).
+                            #[cfg(target_os = "macos")]
                             if let Some(window) = pm_shell::os_window(window) {
                                 window.setAlphaValue(0.);
                             }
@@ -4454,6 +4455,7 @@ impl Controller {
                     })
                 },
             );
+            #[cfg(target_os = "macos")]
             drop(first_draw);
             let _ = this.update(cx, |v, cx| {
                 v.builtins.opening_windows.remove(&id);
@@ -4472,6 +4474,18 @@ impl Controller {
                         }
                         // Settings' AppKit frame goes on once GPUI hears its
                         // view's size changes (after the window is built).
+                        #[cfg(not(target_os = "macos"))]
+                        if settings {
+                            let owner = cx.entity();
+                            cx.defer(move |cx| {
+                                let chrome = crate::settings_window::install(owner, cx);
+                                let _ = handle.update(cx, |w, _, cx| {
+                                    w.chrome = chrome;
+                                    cx.notify();
+                                });
+                            });
+                        }
+                        #[cfg(target_os = "macos")]
                         if settings {
                             let owner = cx.entity();
                             cx.defer(move |cx| {
@@ -5334,6 +5348,9 @@ impl Controller {
                     self.show_builtin("agent", window, cx);
                     Ok(Value::Null)
                 }
+                #[cfg(not(target_os = "macos"))]
+                "agent.visual" => Err("Visualizations can\u{2019}t be shown on this system yet.".to_owned().into()),
+                #[cfg(target_os = "macos")]
                 "agent.visual" => {
                     let input = &request.input;
                     let dark = self.host.borrow().tokens.scheme == pm_design::Scheme::Dark;
@@ -6722,6 +6739,17 @@ impl Controller {
     /// layer that takes over once that is there.
     fn redraw_at_zoom(&mut self) {
         let Some(viewer) = flip::viewer(self).cloned() else { return };
+        #[cfg(not(target_os = "macos"))]
+        {
+            let host = self.host.borrow();
+            let crop = host.viewer_crop.get().map(|[x, y, canvas_width, canvas_height]| pm_engine_service::Crop { x, y, canvas_width, canvas_height });
+            let _ = (viewer, crop);
+        }
+        #[cfg(target_os = "macos")]
+        self.redraw_in_a_new_layer(viewer);
+    }
+    #[cfg(target_os = "macos")]
+    fn redraw_in_a_new_layer(&mut self, viewer: pm_engine_service::Viewer) {
         let layer = metal::MetalLayer::new();
         let old = self.host.borrow().viewer_layer();
         if pm_engine_service::layers::configure_layer(objc2::MainThreadMarker::new().unwrap(), &layer, &old.device()).is_ok()
@@ -7683,6 +7711,9 @@ impl Render for SurfaceWindow {
         // Export is a sheet: no title bar band (its window fits its content).
         let sheet = self.panel == "export";
         if panel == "settings" {
+            #[cfg(not(target_os = "macos"))]
+            return crate::settings_window::render(&self.owner, window, cx).into_any_element();
+            #[cfg(target_os = "macos")]
             return div().into_any_element();
         }
         if popover || sheet {

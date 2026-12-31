@@ -2,14 +2,13 @@
 //! which of the person's own files would appear in it.
 use super::{
     extensions::called,
-    form::Form,
+    form::{Form, blank},
     invite_sheet::refused,
     notices::verified,
     person::{At, ready},
 };
 use crate::dialogs::sheet_layout::native::Sheet;
 use gpui::App;
-use objc2::MainThreadMarker;
 use pm_cloud_client::{
     shared::render::Renderer,
     transfer::Transfer,
@@ -117,9 +116,8 @@ pub(super) fn size(settings: &ExportSettings) -> String {
     format!("{} × {}, {minutes}:{seconds:02}", settings.size.width, settings.size.height)
 }
 fn sheet(words: &Words, tokens: &Tokens) -> Sheet {
-    let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (body, c) = (tokens.typography.body.into(), &tokens.colors);
-    let mut sheet = Sheet::new(&words.title, tokens, false, mtm);
+    let mut sheet = blank(&words.title, tokens);
     sheet.line(&words.gives, body, c.secondary);
     if let Some(stop) = &words.stop {
         sheet.line(stop, body, c.danger);
@@ -195,7 +193,7 @@ fn show(words: Words, shown: RenderDetail, project: Project, profile: std::path:
         "apply" => {
             form.wait("apply");
             let (shown, project, profile) = (shown.clone(), project.clone(), profile.clone());
-            let here = At { window: form.open.sheet.window.clone(), tokens: at.tokens.clone() };
+            let here = At { window: form.window(), tokens: at.tokens.clone() };
             let form = form.clone();
             ready(here, cx, move |answer, cx| match answer {
                 Ok(()) => super::renders::accept(profile, project, shown, cx, move |answer, cx| {

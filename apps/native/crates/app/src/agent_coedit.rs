@@ -467,6 +467,7 @@ impl Controller {
         let bounds = window.bounds();
         let parent = window.window_handle();
         let native = self.host.borrow().window.clone();
+        #[cfg(target_os = "macos")]
         let responder = native.firstResponder();
         let available_h =
             f32::from(bounds.size.height) - tokens.metrics.toolbar - tokens.metrics.gap - 24.;
@@ -590,6 +591,7 @@ impl Controller {
                             s.builtins.steer_opening = false;
                         });
                         if restore_release.get() {
+                            #[cfg(target_os = "macos")]
                             native.makeFirstResponder(responder.as_deref());
                         }
                     })

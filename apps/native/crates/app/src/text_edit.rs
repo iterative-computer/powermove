@@ -21,7 +21,7 @@
 //!   Select tool, edits it.
 use super::{GizmoSurface, project_plane, studio3d};
 use gpui::{prelude::*, *};
-use gpui_macos::native_text::TextEvent;
+use pm_shell::text::TextEvent;
 use pm_kernel::{
     Call, Caller, Command, ContentCommand, GestureCall, LayerCommand, PropertyCommand, Reply,
     Request, SelectionCall, TextCommand, WriteBody,
@@ -1644,6 +1644,7 @@ fn text_under(
         .map(|l| l.id)
 }
 
+#[cfg(target_os = "macos")]
 fn ns_rect(b: Bounds<Pixels>) -> objc2_foundation::NSRect {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     NSRect::new(
@@ -1655,7 +1656,9 @@ fn ns_rect(b: Bounds<Pixels>) -> objc2_foundation::NSRect {
     )
 }
 /// The P-TEXT canvas slot over the viewer.
+#[cfg(target_os = "macos")]
 struct NativeInput(gpui_macos::native_text::NativeTextSlot);
+#[cfg(target_os = "macos")]
 impl TextInput for NativeInput {
     fn value(&self) -> String {
         self.0.value()
@@ -1710,6 +1713,7 @@ impl TextInput for NativeInput {
         pm_shell::flush_typing();
     }
 }
+#[cfg(target_os = "macos")]
 pub fn native_input(initial: &str, window: &Window) -> Option<Rc<dyn TextInput>> {
     let view = pm_shell::appkit::gpui_view(window)?;
     let slot = gpui_macos::native_text::NativeTextSlot::new(
@@ -1719,6 +1723,10 @@ pub fn native_input(initial: &str, window: &Window) -> Option<Rc<dyn TextInput>>
         initial,
     );
     Some(Rc::new(NativeInput(slot)))
+}
+#[cfg(not(target_os = "macos"))]
+pub fn native_input(_: &str, _: &Window) -> Option<Rc<dyn TextInput>> {
+    None
 }
 
 #[cfg(test)]

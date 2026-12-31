@@ -3,6 +3,7 @@
 //! one WebKit document below GPUI. Nothing here can wait on extension code.
 use crate::session::Controller;
 use gpui::{prelude::*, *};
+#[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
 use pm_compat_host::{
     DomPanelHost, Error as PageError, HostEvent, MacDomHost, PanelSlot, PanelSpec, Rect,
@@ -394,6 +395,7 @@ pub struct Extensions {
 impl Default for Extensions {
     fn default() -> Self {
         // An extension's sheet goes through the app's gate, as the app's own do.
+        #[cfg(target_os = "macos")]
         pm_compat_host::set_sheet_gate(pm_compat_host::SheetGate {
             begin: |parent, sheet, begin, cancel| {
                 gpui_macos::child_window::sheet(parent, sheet, begin, cancel)
@@ -884,7 +886,7 @@ impl Controller {
         if !watchdog_can_present(front, long_operation, since_wait) {
             if watchdog_can_present(true, long_operation, since_wait)
                 && !self.extensions.busy_attention
-                && !self.host.borrow().window.isKeyWindow()
+                && !crate::gpui_system::is_key(&self.host.borrow().window, cx)
             {
                 self.extensions.busy_attention = true;
                 self.host.borrow().set_attention(true);
@@ -930,17 +932,18 @@ impl Controller {
             return false;
         }
         if self.extensions.unresponsive.is_some() {
-            let shell = self.host.borrow();
-            if let Some(sheet) = shell.window.attachedSheet() {
-                shell
-                    .window
-                    .endSheet_returnCode(&sheet, objc2_app_kit::NSModalResponseAbort);
-            }
+            crate::alert::end_sheet(&self.host.borrow().window);
         }
         let mut shell = self.host.borrow_mut();
         shell.native_present = None;
         shell.native_pending = None;
-        shell.native_accessibility = vec![];
+        #[cfg(target_os = "macos")]
+        {
+            #[cfg(target_os = "macos")]
+            {
+                shell.native_accessibility = vec![];
+            }
+        }
         drop(shell);
         // Dropping the host closes the realm off the main thread.
         self.reset_extensions();
@@ -982,7 +985,13 @@ impl Controller {
             let mut shell = self.host.borrow_mut();
             shell.native_present = None;
             shell.native_pending = None;
-            shell.native_accessibility = vec![];
+            #[cfg(target_os = "macos")]
+        {
+            #[cfg(target_os = "macos")]
+            {
+                shell.native_accessibility = vec![];
+            }
+        }
             drop(shell);
             self.project_extension_scope = None;
             self.reset_extensions();
@@ -1012,7 +1021,13 @@ impl Controller {
         let mut shell = self.host.borrow_mut();
         shell.native_present = None;
         shell.native_pending = None;
-        shell.native_accessibility = vec![];
+        #[cfg(target_os = "macos")]
+        {
+            #[cfg(target_os = "macos")]
+            {
+                shell.native_accessibility = vec![];
+            }
+        }
         drop(shell);
         self.reset_extensions();
         // Automatically 3-way rebase any user built-in forks when the shipped
@@ -3461,6 +3476,10 @@ impl Controller {
             }
         }
     }
+    /// No page here (`pm_compat_host::MacDomHost`): the panel stays empty.
+    #[cfg(not(target_os = "macos"))]
+    fn open_page(&mut self, _: String, _: u64, _: &mut Context<Self>) {}
+    #[cfg(target_os = "macos")]
     fn open_page(&mut self, key: String, view: u64, cx: &mut Context<Self>) {
         // That run is over: its document goes, and its replacement starts empty.
         self.extensions.pages.remove(&key);
@@ -3738,11 +3757,17 @@ impl Controller {
     fn sync_viewport(&mut self) {
         let (size, scale) = {
             let shell = self.host.borrow();
-            let view = &shell.gpui;
-            let scale = view.window().map_or(2., |w| w.backingScaleFactor()) as f32;
-            (view.frame().size, scale)
+            #[cfg(target_os = "macos")]
+            {
+                let view = &shell.gpui;
+                let scale = view.window().map_or(2., |w| w.backingScaleFactor()) as f32;
+                let size = view.frame().size;
+                ([size.width as f32, size.height as f32], scale)
+            }
+            #[cfg(not(target_os = "macos"))]
+            (shell.size(), shell.scale())
         };
-        let viewport = (size.width as f32, size.height as f32, scale);
+        let viewport = (size[0], size[1], scale);
         if viewport.0 > 0.
             && self.extensions.viewport != Some(viewport)
             && let Some(host) = &self.extensions.host

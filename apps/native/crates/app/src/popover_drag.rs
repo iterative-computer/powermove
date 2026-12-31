@@ -133,6 +133,25 @@ pub(crate) mod native {
     }
 }
 
+/// Nobody may ask where the pointer is on the desktop or put a window
+/// somewhere on it, so a popover stays where it opened.
+#[cfg(not(target_os = "macos"))]
+pub(crate) mod native {
+    use super::Area;
+    use pm_shell::OsWindow;
+    pub fn pointer() -> (f64, f64) {
+        (0., 0.)
+    }
+    pub fn frame(_: &OsWindow) -> Area {
+        Area { x: 0., y: 0., w: 0., h: 0. }
+    }
+    pub fn content(window: &OsWindow) -> Area {
+        frame(window)
+    }
+    pub fn move_to(_: &OsWindow, _: (f64, f64)) {}
+    pub fn see_through(_: &OsWindow, _: bool) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

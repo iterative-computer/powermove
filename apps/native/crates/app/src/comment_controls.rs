@@ -45,7 +45,7 @@ pub(crate) fn open(
         let _ = cx.open_window(options, move |window, cx| {
             pm_shell::popover_frame(window, &tokens);
             // The same review runs behind other apps, where a pop-up hides.
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, target_os = "macos"))]
             if crate::comment_recording::silent() {
                 let over = move |cx: &mut App| {
                     let window = parent.update(cx, |_, w, _| pm_shell::os_window(w)).ok()??;

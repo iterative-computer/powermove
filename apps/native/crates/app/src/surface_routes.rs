@@ -37,6 +37,7 @@ impl Controller {
         }
         match name {
             "newProject" => self.new_project(cx),
+            #[cfg(target_os = "macos")]
             "newExtension" => {
                 let (owner, tokens) = {
                     let host = self.host.borrow();
@@ -170,6 +171,7 @@ impl Controller {
             }
             "bringSignIns" => self.bring_sign_ins(cx),
             "migrationReport" => crate::migration_report::open(self.profile.clone(), cx),
+            #[cfg(target_os = "macos")]
             "welcomeIntro" => crate::first_run_stage::replay(cx),
             "contactSupport" => crate::cloud::contact_support(cx),
             "errorLog" => crate::error_log::open(self.errors.clone(), cx),
@@ -198,6 +200,7 @@ impl Controller {
                 crate::cloud::open_sign_in(window, cx)
             }
             "cloudSignOut" => crate::cloud::sign_out(cx),
+            #[cfg(target_os = "macos")]
             "accountPicture" => self.account_picture(cx),
             // Settings › Transcription's Buy Aerolite: Checkout for the plan offered.
             "cloudSubscribeOffered" => crate::cloud::subscribe_offered(cx),

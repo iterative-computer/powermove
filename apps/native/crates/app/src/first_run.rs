@@ -112,7 +112,10 @@ impl Plan {
             })
         });
         Some(Self {
-            onboard: (!isolated || review) && !onboarding_completed(&profile),
+            // The film and the steps on its card are drawn on the Mac only.
+            onboard: cfg!(target_os = "macos")
+                && (!isolated || review)
+                && !onboarding_completed(&profile),
             config,
             original,
             profile,
@@ -2120,12 +2123,14 @@ struct Driver {
 #[derive(Clone)]
 enum GateWindow {
     Welcome(gpui::WindowHandle<pm_shell::welcome_view::WelcomeView>),
+    #[cfg(target_os = "macos")]
     Stage(crate::first_run_stage::StageWindow),
 }
 impl GateWindow {
     fn activate(&self, cx: &mut gpui::App) {
         let _ = match self {
             Self::Welcome(h) => h.update(cx, |_, window, _| window.activate()),
+            #[cfg(target_os = "macos")]
             Self::Stage(s) => {
                 s.activate(cx);
                 Ok(())
@@ -2198,6 +2203,7 @@ impl Driver {
                 .update(cx, |_, window, _| pm_shell::os_window(window))
                 .ok()
                 .flatten(),
+            #[cfg(target_os = "macos")]
             Some(GateWindow::Stage(stage)) => stage.ns_window(cx),
             None => None,
         };
@@ -2257,6 +2263,7 @@ impl Driver {
         let handle = self.window.borrow().clone();
         let animating = frame.animate;
         let began = match handle {
+            #[cfg(target_os = "macos")]
             Some(GateWindow::Stage(stage)) => {
                 stage.set_frame(frame, cx);
                 false
@@ -2285,6 +2292,12 @@ impl Driver {
                         frame.animate || flow.plan.launch == Launch::Migrate,
                     )
                 };
+                #[cfg(not(target_os = "macos"))]
+                let staged = {
+                    let _ = (staged, intro);
+                    false
+                };
+                #[cfg(target_os = "macos")]
                 let staged = staged
                     && crate::first_run_stage::open(
                         frame.clone(),
@@ -2683,6 +2696,7 @@ impl Driver {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
             // The wave carries the card away; the lights come up on the app.
+            #[cfg(target_os = "macos")]
             Some(GateWindow::Stage(stage)) => stage.hand_off(cx),
             None => {}
         }
@@ -2894,6 +2908,7 @@ static CHIME_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// The original scene's sound, once, with the animation. Reduce Motion is silent.
 /// Plays on a background thread so CoreAudio initialization never stalls the
 /// intro's animation frames on the main UI thread.
+#[cfg(target_os = "macos")]
 fn play_chime() {
     use objc2::{AnyThread, MainThreadMarker};
     use objc2_app_kit::NSSound;
@@ -2924,6 +2939,8 @@ fn play_chime() {
             }
         });
 }
+#[cfg(not(target_os = "macos"))]
+fn play_chime() {}
 #[cfg(test)]
 #[path = "first_run_tests.rs"]
 mod tests;

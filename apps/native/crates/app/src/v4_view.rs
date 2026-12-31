@@ -490,7 +490,7 @@ pub(crate) fn read_number(typed: &str, held: &str) -> Option<String> {
     let held = held.trim().parse().unwrap_or(0.);
     pm_surface::controls::numeric_draft(sum, held).map(|n| n.to_string())
 }
-pub(crate) fn number_reader() -> gpui_macos::native_text::NumberReader {
+pub(crate) fn number_reader() -> pm_shell::text::NumberReader {
     Rc::new(read_number)
 }
 /// A number field's value after an arrow key: the typed text (else the

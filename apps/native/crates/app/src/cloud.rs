@@ -2169,6 +2169,7 @@ pub fn billing_returned(status: &str, cx: &mut App) {
 }
 /// The app became active: while Checkout is open, or when
 /// the plan was read a while ago, it is read again.
+#[cfg(target_os = "macos")]
 fn follow_activation(cx: &mut App) {
     use objc2_app_kit::NSApplicationDidBecomeActiveNotification;
     let (tx, rx) = async_channel::unbounded::<()>();
@@ -2211,6 +2212,8 @@ fn follow_activation(cx: &mut App) {
     })
     .detach();
 }
+#[cfg(not(target_os = "macos"))]
+fn follow_activation(_: &mut App) {}
 
 /// Settings › Account › Sign Out, and Home's account menu. Signing out is
 /// this Mac forgetting the session: it never depends on the registry's

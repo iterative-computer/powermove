@@ -624,6 +624,11 @@ fn clamped(handle: &ScrollHandle) -> f32 {
 }
 
 /// Whether VoiceOver is running: it reads only what is built.
+#[cfg(target_os = "macos")]
 fn voiceover_running() -> bool {
     objc2_app_kit::NSWorkspace::sharedWorkspace().isVoiceOverEnabled()
+}
+#[cfg(not(target_os = "macos"))]
+fn voiceover_running() -> bool {
+    false
 }
