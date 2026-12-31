@@ -38,7 +38,6 @@ pub struct Sheet {
     project: String,
     /// The workspace whose storage was looked at, and whether it is full.
     room: Option<(String, bool)>,
-    looks: bool,
     /// The person sends it without the clips that are missing, or from the
     /// small copies.
     without: bool,
@@ -167,7 +166,11 @@ impl Controller {
         }
         let (link, place) = (self.cloud_link(), Default::default());
         let Some(scope) = collab::scope(&place, cx) else { return Ok(None) };
-        let Some(lists) = collab::lists(cx) else { return Ok(None) };
+        let Some(lists) = collab::lists(cx) else {
+            let Some(why) = collab::unread(cx) else { return Ok(None) };
+            let (title, note) = why.split_once(". ").unwrap_or((&why, ""));
+            return Err(problem(format!("{}.", title.trim_end_matches('.')), note, &[("again", "Try Again")]));
+        };
         let noted = link.workspace.as_ref().map(Uuid::as_str);
         let id = match &link.project {
             Some(_) => noted.filter(|id| scope.name(id).is_some()),
@@ -182,7 +185,7 @@ impl Controller {
         let Some(open) = self.published.clone() else { return Value::Null };
         let Some(comp) = Comp::of(&open) else { return Value::Null };
         let workspace = self.link_workspace(cx);
-        let reads = matches!(workspace, Ok(None)) || self.builtins.sending.looks;
+        let reads = matches!(workspace, Ok(None));
         let stands = match &workspace {
             Err(why) => Some(why.clone()),
             Ok(None) => None,
@@ -327,6 +330,7 @@ impl Controller {
                 }
                 return;
             }
+            "again" => cx.defer(collab::refresh),
             _ => self.builtins.sending.refused = None,
         }
         self.show_links(cx);
