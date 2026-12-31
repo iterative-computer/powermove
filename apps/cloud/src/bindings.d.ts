@@ -67,6 +67,12 @@ interface CloudflareBindings {
   AERO_GLOBAL_DAILY_USD?: string;
   /** What Aero costs, a secret (aero/pricing.ts has the shape). */
   AERO_PRICING?: string;
+  /** What rendering in the cloud costs and may take, a secret (cloud/settings.ts has the shape). Without it there is none. */
+  CLOUD_RENDER?: string;
+  /** One Durable Object for all renders in the cloud (src/cloud/driver.ts): it goes on with them when nobody asks. */
+  CLOUD_RENDERS?: DurableObjectNamespace;
+  /** Where machines come from (cloud/door.ts), given by tests. */
+  MACHINES?: import('./cloud/door').Door;
   /** Mails sent across all addresses in a UTC day (default 5,000). */
   EMAIL_DAILY_LIMIT?: string;
   /* Support (Median). MEDIAN_KEY is a secret (median_key_…): it signs the widget identity and verifies Median's tool

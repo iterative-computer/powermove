@@ -66,6 +66,8 @@ const ExtensionName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/);
     asker changed their copy, so the release may not draw what they saw. */
 const Running = { id: ExtensionCloudId, extensionId: ExtensionName, tree: Sha1 };
 const RunningFromStore = { id: z.string().regex(/^store:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/), extensionId: ExtensionName, release: Uuid, edited: z.boolean().default(false) };
+export const RunningExtension = z.union([z.strictObject(Running), z.strictObject(RunningFromStore)]);
+export type RunningExtension = z.infer<typeof RunningExtension>;
 
 export const RenderState = z.enum(['asked', 'accepted', 'declined', 'cancelled', 'expired', 'done', 'failed']);
 export const RenderFailure = z.enum(['files_missing', 'fonts_missing', 'extension_missing', 'extension_failed', 'disk_full', 'stopped', 'failed']);
@@ -107,7 +109,7 @@ export const Renders = {
    */
   Ask: { Req: Req(Project, Empty, z.strictObject({
     id: Uuid, commit: Sha1, comp: z.string().min(1).max(200).regex(/^[^\p{Cc}]*$/u), to: z.string().min(1).max(200),
-    extensions: z.array(z.union([z.strictObject(Running), z.strictObject(RunningFromStore)])).max(500), settings: RenderSettings,
+    extensions: z.array(RunningExtension).max(500), settings: RenderSettings,
   })), Res: RenderRequest },
   /** GET /renders/people: who can be asked to render the newest version the caller reads, last seen first, and which of its
       files aren't in the cloud (`commit` null: there is no version yet). Someone has a `drive` file when `by` is them.

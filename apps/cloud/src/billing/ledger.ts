@@ -34,15 +34,18 @@ export interface Balance { includedNano: number; usedNano: number; heldNano: num
 
 /** What AI used: Aero's requests and transcriptions. */
 export const isAi = inArray(creditLedger.usage, ['inference', 'transcription']);
+/** The rows of requests: a hold, the spend it becomes, and what was given back of one. */
+const isRequest = sql`${creditLedger.kind} in ('spend', 'hold', 'payback')`;
 /** The period's requests: the holds and spends admitted in it, wherever they settle. */
-const inPeriod = (period: Period) => sql`${creditLedger.pool} <> 'storage' and ${creditLedger.kind} in ('spend', 'hold') and ${creditLedger.periodStart} = ${period.start.toISOString()}::timestamptz`;
+const inPeriod = (period: Period) => sql`${creditLedger.pool} <> 'storage' and ${isRequest} and ${creditLedger.periodStart} = ${period.start.toISOString()}::timestamptz`;
 /** A request's share of the balance. A spend is its cost. A hold counts in full until it settles: a live one as
     reserved, one older than its expiry (its call never settled) as spent, the safe side. */
 const live = sql`${creditLedger.kind} = 'hold' and ${creditLedger.holdExpiresAt} > now()`;
-/** A request's whole amount: its cost once settled, else its hold. `extra_nano_usd` is the part of it drawn from
-    extra usage; the rest is its period's. */
-const amount = sql`case when ${creditLedger.kind} = 'spend' then ${creditLedger.costNanoUsd} else ${creditLedger.holdNanoUsd} end`;
-const planSpent = sql`case when ${live} then 0 else ${amount} - ${creditLedger.extraNanoUsd} end`;
+/** A request's whole amount: its cost once settled, else its hold; less than nothing for a payback. `extra_nano_usd` is the
+    part of it drawn from extra usage (or given back to it); the rest is its period's. */
+const amount = sql`case ${creditLedger.kind} when 'spend' then ${creditLedger.costNanoUsd} when 'payback' then - ${creditLedger.costNanoUsd} else ${creditLedger.holdNanoUsd} end`;
+const extra = sql`case when ${creditLedger.kind} = 'payback' then - ${creditLedger.extraNanoUsd} else ${creditLedger.extraNanoUsd} end`;
+const planSpent = sql`case when ${live} then 0 else ${amount} - (${extra}) end`;
 const planReserved = sql`case when ${live} then ${creditLedger.holdNanoUsd} - ${creditLedger.extraNanoUsd} else 0 end`;
 const isPlanGrant = sql`${creditLedger.kind} = 'grant' and ${creditLedger.pool} = 'plan'`;
 
@@ -63,8 +66,8 @@ export async function periodBalance(db: Db, workspaceId: string, period: Period,
 export async function extraBalance(db: Db, workspaceId: string, unit: number): Promise<Balance> {
   const [row] = await db.select({
     included: sql<string>`coalesce(sum(${creditLedger.credits}) filter (where ${creditLedger.kind} = 'grant' and ${creditLedger.pool} = 'extra' and ${creditLedger.revokedAt} is null), 0)`,
-    used: sql<string>`coalesce(sum(case when ${live} then 0 else ${creditLedger.extraNanoUsd} end) filter (where ${creditLedger.kind} in ('spend', 'hold')), 0)`,
-    held: sql<string>`coalesce(sum(case when ${live} then ${creditLedger.extraNanoUsd} else 0 end) filter (where ${creditLedger.kind} in ('spend', 'hold')), 0)`,
+    used: sql<string>`coalesce(sum(case when ${live} then 0 else ${extra} end) filter (where ${isRequest}), 0)`,
+    held: sql<string>`coalesce(sum(case when ${live} then ${creditLedger.extraNanoUsd} else 0 end) filter (where ${isRequest}), 0)`,
   }).from(creditLedger).where(eq(creditLedger.workspaceId, workspaceId));
   const includedNano = Number(row?.included ?? 0) * unit, usedNano = Number(row?.used ?? 0), heldNano = Number(row?.held ?? 0);
   return { includedNano, usedNano, heldNano, remainingNano: includedNano - usedNano - heldNano };
@@ -253,13 +256,14 @@ export async function spendable(db: Db, workspaceId: string, unit: number): Prom
 
 /** After a request settles, under the workspace's lock: plan credits its period has free again (a hold that settled
     below what it reserved) take back extra usage that earlier requests of the period drew while those plan credits
-    were held, newest first. Plan credits are always spent first, whatever order requests settle in. */
+    were held, newest first. Plan credits are always spent first, whatever order requests settle in. One that was paid back
+    has given its extra usage back already. */
 export async function repayExtra(tx: Db, workspaceId: string, period: Period, unit: number): Promise<void> {
   let free = (await periodBalance(tx, workspaceId, period, unit)).remainingNano;
   if (free <= 0) return;
   const drawn = await tx.select({ id: creditLedger.id, extra: creditLedger.extraNanoUsd }).from(creditLedger)
     .where(and(eq(creditLedger.workspaceId, workspaceId), eq(creditLedger.kind, 'spend'), sql`${creditLedger.extraNanoUsd} > 0`,
-      sql`${creditLedger.periodStart} = ${period.start.toISOString()}::timestamptz`))
+      sql`${creditLedger.periodStart} = ${period.start.toISOString()}::timestamptz`, sql`not exists (select 1 from credit_ledger back where back.idempotency_key = 'payback:' || ${outer(creditLedger.idempotencyKey)})`))
     .orderBy(desc(creditLedger.createdAt));
   for (const row of drawn) {
     if (free <= 0) break;

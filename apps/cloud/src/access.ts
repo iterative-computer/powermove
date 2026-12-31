@@ -19,7 +19,7 @@ export type Caller = { kind: 'person'; userId: string };
 export type Role = 'owner' | 'member';
 export interface Member { workspaceId: string; role: Role }
 /** Where someone is at work, and as what: a project, or without one the workspace's Library. */
-export interface Place { projectId: string | null; workspaceId: string; as: Role | 'guest' }
+export interface Place { projectId: string | null; workspaceId: string; as: Role | 'guest'; /** For a cloud render: what its person sends, or its video, from an attempt at a machine. */ render?: { id: string; attempt: number | null } }
 export interface ProjectAccess extends Place { projectId: string }
 export interface Hold {
   /** For a transaction that writes on the strength of the answer: nobody's access here changes until it ends, and one

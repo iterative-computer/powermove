@@ -34,7 +34,7 @@ async function workspacesOf(db: Db, caller: Caller, only?: string): Promise<Work
     const plan = await workspacePlan(db, workspace.id);
     return {
       id: workspace.id, name: workspace.name, role, default: workspace.defaultOf === caller.userId, plan, hosts: hosts(plan, members), takesMembers: canHaveMembers(plan), members, createdAt: workspace.createdAt.toISOString(),
-      suspended: workspace.suspendedAt !== null, proxiesOnly: workspace.proxiesOnly, deletedAt: workspace.deletedAt?.toISOString() ?? null, goneAt: goneAt(workspace.deletedAt),
+      suspended: workspace.suspendedAt !== null, proxiesOnly: workspace.proxiesOnly, cloudOriginals: workspace.cloudOriginals, deletedAt: workspace.deletedAt?.toISOString() ?? null, goneAt: goneAt(workspace.deletedAt),
     };
   }));
 }
@@ -93,6 +93,10 @@ export const workspaceRoutes = new Hono<Env>()
   })
   .patch('/:workspaceId', async (c) => {
     const caller = callerOf(c), id = idOf(c), asked = await bodyOf(c, Workspaces.Change.Req.shape.body);
+    if (asked.cloudOriginals) {
+      await ownerOf(c.var.data.db, caller, id);
+      await requirePerson(c, 'allow_cloud_originals', { workspaceId: id });
+    }
     await c.var.data.tx(async (tx) => {
       await ownerOf(tx, caller, id, { hold: 'change' });
       const [before] = await tx.select().from(workspaces).where(eq(workspaces.id, id)).limit(1);
@@ -100,6 +104,7 @@ export const workspaceRoutes = new Hono<Env>()
       const workspace = { id, name: asked.name ?? before!.name };
       if (asked.name !== undefined) await record(tx, id, caller.userId, 'workspace_renamed', { workspace });
       if (asked.proxiesOnly !== undefined && asked.proxiesOnly !== before!.proxiesOnly) await record(tx, id, caller.userId, asked.proxiesOnly ? 'proxies_only' : 'originals_too', { workspace });
+      if (asked.cloudOriginals !== undefined && asked.cloudOriginals !== before!.cloudOriginals) await record(tx, id, caller.userId, asked.cloudOriginals ? 'cloud_originals' : 'no_cloud_originals', { workspace });
     });
     return c.json(await workspaceDto(c.var.data.db, caller, id));
   })

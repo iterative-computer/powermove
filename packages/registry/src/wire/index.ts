@@ -10,4 +10,5 @@ export * from './projects';
 export * from './invites';
 export * from './sync';
 export * from './renders';
+export * from './cloud-renders';
 export * from './library';

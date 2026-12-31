@@ -4,9 +4,10 @@ import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { Sha256 } from '@powermove/registry/sha256';
 import { SYNC_LIMITS } from '@powermove/registry/wire';
 import { atProject, type Place } from '../access';
+import { keepUpload, missingFrom, newKey, stillTakes } from '../cloud/files';
 import type { Data, Db } from '../db/client';
 import { rowsOf } from '../db/list';
-import { mediaBlobs, uploadParts, uploads } from '../db/schema';
+import { cloudFiles, mediaBlobs, uploadParts, uploads } from '../db/schema';
 import { chunksOf, missingObjects, readLarge, storeObjects } from '../objects/ingest';
 import { admit } from '../storage';
 import { syncError, V2Error } from '../v2-error';
@@ -32,7 +33,10 @@ export function partBytesFor(size: number): number {
 const partCount = (upload: Pick<Upload, 'size' | 'partBytes'>) => Math.ceil(upload.size / upload.partBytes);
 const partLength = (upload: Upload, part: number) => part < partCount(upload) ? upload.partBytes : upload.size - upload.partBytes * (partCount(upload) - 1);
 
-const mine = ({ projectId, workspaceId }: Place, userId: string) => and(eq(uploads.workspaceId, workspaceId), projectId === null ? isNull(uploads.projectId) : eq(uploads.projectId, projectId), eq(uploads.userId, userId));
+const mine = ({ projectId, workspaceId, render }: Place, userId: string) => and(eq(uploads.workspaceId, workspaceId), projectId === null ? isNull(uploads.projectId) : eq(uploads.projectId, projectId), eq(uploads.userId, userId),
+  render ? and(eq(uploads.renderId, render.id), sql`${uploads.attempt} is not distinct from ${render.attempt}::int`) : isNull(uploads.renderId));
+/** Kept for longer by whatever goes on with it, unless it was given up meanwhile: what ended it isn't undone. */
+const goesOn = (id: string) => and(eq(uploads.id, id), sql`${uploads.expiresAt} > now()`);
 /** The caller's own upload, or a 404: nobody continues someone else's. */
 async function uploadOf(db: Db, access: Place, userId: string, id: string): Promise<Upload> {
   const [row] = await db.select().from(uploads).where(and(mine(access, userId), eq(uploads.id, id), sql`${uploads.expiresAt} > now()`)).limit(1);
@@ -40,23 +44,28 @@ async function uploadOf(db: Db, access: Place, userId: string, id: string): Prom
   return row;
 }
 
-export async function startUpload(data: Data, { MEDIA }: Buckets, access: Place, userId: string, asked: { kind: 'media' | 'object'; sha: string; size: number }) {
+export async function startUpload(data: Data, { MEDIA }: Buckets, access: Place, userId: string, asked: { kind: 'media' | 'object' | 'render'; sha: string; size: number }) {
   if (asked.kind === 'object' && asked.size > SYNC_LIMITS.largeObjectBytes + 1024 * 1024) throw new V2Error(413, 'too_large');
   if (asked.kind === 'media') await refuseBytes(data.db, atProject(access).projectId, access.workspaceId, [asked.sha], undefined, access.as === 'guest');
-  const missing = asked.kind === 'media' ? await missingMedia(data.db, atProject(access), [asked.sha]) : await missingObjects(data.db, access, [asked.sha]);
+  const { render } = access, missing = render ? render.attempt === null ? await missingFrom(data.db, render.id, [asked.sha]) : [asked.sha] : asked.kind === 'media' ? await missingMedia(data.db, atProject(access), [asked.sha]) : await missingObjects(data.db, access, [asked.sha]);
   if (!missing.length) return { state: 'stored' as const };
-  const same = and(mine(access, userId), eq(uploads.kind, asked.kind), eq(uploads.sha, asked.sha));
+  // An attempt has one video: another takes the place of one that isn't whole.
+  const video = render != null && render.attempt !== null, same = video ? mine(access, userId) : and(mine(access, userId), eq(uploads.kind, asked.kind), eq(uploads.sha, asked.sha));
   const [before] = await data.db.select().from(uploads).where(same).limit(1);
   if (before) {
-    if (before.expiresAt > new Date() && before.size === asked.size) return describe(data.db, before);
+    if (before.expiresAt > new Date() && before.sha === asked.sha && before.size === asked.size) return describe(data.db, before);
     await dropUpload(data, MEDIA, before);
   }
-  await data.tx((tx) => admit(tx, access, userId, { bytes: asked.size, back: 0 }));
-  const key = `media/${crypto.randomUUID()}`, multipart = await MEDIA.createMultipartUpload(key);
+  // Room for a render's video was made when it was asked for.
+  const letIn = async (tx: Db) => { if (!video) await admit(tx, access, userId, { bytes: asked.size, back: 0 }); };
+  await data.tx(letIn);
+  const key = render ? newKey() : `media/${crypto.randomUUID()}`, multipart = await MEDIA.createMultipartUpload(key);
   try {
     const made = await data.tx(async (tx) => {
-      await admit(tx, access, userId, { bytes: asked.size, back: 0 });
-      const [row] = await tx.insert(uploads).values({ projectId: access.projectId, workspaceId: access.workspaceId, userId, byGuest: access.as === 'guest', ...asked, partBytes: partBytesFor(asked.size), key, multipartId: multipart.uploadId, expiresAt: ends() }).onConflictDoNothing().returning();
+      await letIn(tx);
+      if (render) await stillTakes(tx, render);
+      if (video && await tx.$count(cloudFiles, and(eq(cloudFiles.renderId, render.id), eq(cloudFiles.attempt, render.attempt!)))) throw new V2Error(409, 'changed');
+      const [row] = await tx.insert(uploads).values({ projectId: access.projectId, workspaceId: access.workspaceId, renderId: render?.id, attempt: render?.attempt, userId, byGuest: access.as === 'guest', ...asked, partBytes: partBytesFor(asked.size), key, multipartId: multipart.uploadId, expiresAt: ends() }).onConflictDoNothing().returning();
       return row;
     });
     if (made) return await describe(data.db, made);
@@ -64,7 +73,7 @@ export async function startUpload(data: Data, { MEDIA }: Buckets, access: Place,
   // Started twice at once: both go on with the first.
   await multipart.abort().catch(() => undefined);
   const [first] = await data.db.select().from(uploads).where(same).limit(1);
-  if (!first) throw new V2Error(409, 'try_again');
+  if (!first || first.sha !== asked.sha || first.expiresAt <= new Date()) throw new V2Error(409, 'try_again');
   return describe(data.db, first);
 }
 
@@ -79,7 +88,7 @@ export async function putPart(data: Data, { MEDIA }: Buckets, access: Place, use
   if (upload.whole || part > partCount(upload) || length !== partLength(upload, part)) throw new V2Error(400, 'bad_request');
   const { etag } = await MEDIA.resumeMultipartUpload(upload.key, upload.multipartId).uploadPart(part, body);
   await data.db.insert(uploadParts).values({ uploadId: id, part, etag }).onConflictDoUpdate({ target: [uploadParts.uploadId, uploadParts.part], set: { etag } });
-  await data.db.update(uploads).set({ expiresAt: ends() }).where(eq(uploads.id, id));
+  await data.db.update(uploads).set({ expiresAt: ends() }).where(goesOn(id));
 }
 
 export async function finishUpload(data: Data, buckets: Buckets, access: Place, userId: string, id: string) {
@@ -92,7 +101,7 @@ export async function finishUpload(data: Data, buckets: Buckets, access: Place, 
     }
     // Completed before, by a request that never got to say so, is complete.
     if (!await MEDIA.head(upload.key)) await MEDIA.resumeMultipartUpload(upload.key, upload.multipartId).complete(parts);
-    await data.db.update(uploads).set({ whole: true, expiresAt: ends() }).where(eq(uploads.id, id));
+    await data.db.update(uploads).set({ whole: true, expiresAt: ends() }).where(goesOn(id));
   }
   if (upload.kind === 'object') return finishObject(data, buckets, access, userId, upload);
 
@@ -106,13 +115,19 @@ export async function finishUpload(data: Data, buckets: Buckets, access: Place, 
   const checked = upload.checked + length;
   if (checked < upload.size) {
     // Two requests at once hash the same stretch; the first to finish it counts.
-    await data.db.update(uploads).set({ checked, hash: hash.state(), expiresAt: ends() }).where(and(eq(uploads.id, id), eq(uploads.checked, upload.checked)));
+    await data.db.update(uploads).set({ checked, hash: hash.state(), expiresAt: ends() }).where(and(goesOn(id), eq(uploads.checked, upload.checked)));
     return { state: 'checking' as const, checked, size: upload.size };
   }
   if (hash.digest() !== upload.sha) { await dropUpload(data, MEDIA, upload); throw new V2Error(422, 'hash_mismatch'); }
   const finish = data.tx(async (tx) => {
+    if (access.render) await stillTakes(tx, access.render);
     // Locked against `dropUpload`: once it was cancelled its bytes are gone, or about to be.
     if (!rowsOf(await tx.execute(sql`select 1 from uploads where id = ${id}::uuid for update`)).length) throw new V2Error(409, 'try_again');
+    if (access.render) {
+      await keepUpload(tx, access.render, { ...upload, userId });
+      await tx.update(uploads).set({ size: 0, expiresAt: new Date(0) }).where(eq(uploads.id, id));
+      return;
+    }
     // A row whose bytes never came, or are being deleted, takes this file's; one that has its bytes keeps them.
     await tx.insert(mediaBlobs).values({ sha256: upload.sha, key: upload.key, size: upload.size, ready: true })
       .onConflictDoUpdate({ target: mediaBlobs.sha256, set: { key: sql`excluded.key`, ready: true, lastSeenAt: new Date() }, setWhere: sql`not ${mediaBlobs.ready}` });
@@ -146,15 +161,19 @@ export async function abortUpload(data: Data, { MEDIA }: Buckets, access: Place,
 }
 
 /** Forgets an upload, and deletes its bytes unless they became a file's. Its row is locked until they are gone, so that it
-    can't be finished meanwhile. `when`: what must still be true of it (`uploads`) by then. */
+    can't be finished meanwhile. One that may not have been stopped stays written down, over, for the next clean-up: a finish
+    that is on its way could still make a file of it. R2 stops one itself after seven days. `when`: what must still be true of it (`uploads`) by then. */
 export async function dropUpload(data: Data, bucket: R2Bucket, { id, key, multipartId }: Pick<Upload, 'id' | 'key' | 'multipartId'>, when = sql`true`): Promise<void> {
   await data.tx(async (tx) => {
-    if (!rowsOf(await tx.execute(sql`select 1 from uploads where id = ${id}::uuid and ${when} for update`)).length) return;
+    const [upload] = rowsOf<{ whole: boolean; old: boolean }>(await tx.execute(sql`select whole, created_at < now() - interval '8 days' as old from uploads where id = ${id}::uuid and ${when} for update`));
+    if (!upload) return;
     const [used] = await tx.select({ key: mediaBlobs.key }).from(mediaBlobs).where(eq(mediaBlobs.key, key)).limit(1);
-    if (!used) {
-      // Refused once the parts became a file, or R2 gave up on them itself.
-      await bucket.resumeMultipartUpload(key, multipartId).abort().catch(() => undefined);
+    const [kept] = used ? [] : await tx.select({ key: cloudFiles.key }).from(cloudFiles).where(eq(cloudFiles.key, key)).limit(1);
+    if (!used && !kept) {
+      // 10024: there is no such upload any more.
+      const stopped = await bucket.resumeMultipartUpload(key, multipartId).abort().then(() => true, (error: unknown) => String((error as Error)?.message).includes('10024'));
       await bucket.delete(key);
+      if (!stopped && !upload.whole && !upload.old) { console.error('uploads: not stopped', id); await tx.update(uploads).set({ expiresAt: new Date(0) }).where(eq(uploads.id, id)); return; }
     }
     await tx.delete(uploads).where(eq(uploads.id, id));
   });
