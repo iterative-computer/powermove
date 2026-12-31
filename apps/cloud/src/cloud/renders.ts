@@ -184,12 +184,12 @@ export const broken = (data: Data, env: CloudflareBindings, caller: Caller, id: 
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`cloud-payback:${workspaceId}`}))`);
   const looked = await lastLook(tx, workspaceId);
   const given = await tx.$count(cloudRenders, and(eq(cloudRenders.workspaceId, workspaceId), eq(cloudRenders.broken, 'paid_back'), sql`${cloudRenders.brokenAt} > greatest(clock_timestamp() - interval '30 days', ${looked?.action === 'cloud_looked' ? looked.at.toISOString() : null}::timestamptz)`));
-  if (settings && given < settings.free.paybacks) await giveBack(tx, render);
+  if (settings && given < settings.free.paybacks) await giveBack(tx, env, render);
   else await tx.update(cloudRenders).set({ broken: 'looking', brokenAt: sql`clock_timestamp()` }).where(eq(cloudRenders.id, id));
 });
 /** Pays a finished render back, and deletes its video. */
-async function giveBack(tx: Db, { id, workspaceId }: Row): Promise<void> {
-  await payBack(tx, id, workspaceId);
+async function giveBack(tx: Db, env: CloudflareBindings, { id, workspaceId }: Row): Promise<void> {
+  await payBack(tx, id, workspaceId, creditUnit(env));
   await tx.update(cloudFiles).set({ leasedUntil: sql`now()` }).where(and(eq(cloudFiles.renderId, id), sql`${cloudFiles.attempt} is not null`));
   await tx.update(cloudRenders).set({ broken: 'paid_back', brokenAt: sql`clock_timestamp()`, videoId: null }).where(eq(cloudRenders.id, id));
 }
@@ -206,12 +206,12 @@ export async function waitingForUs(data: Data, env: CloudflareBindings) {
   };
 }
 /** What one of us decided about a claim. */
-export const decide = (data: Data, admin: string, id: string, pay: boolean, reason: string): Promise<void> => data.tx(async (tx) => {
+export const decide = (data: Data, env: CloudflareBindings, admin: string, id: string, pay: boolean, reason: string): Promise<void> => data.tx(async (tx) => {
   const render = await lockRender(tx, id);
   if (!render) throw new ApiError({ error: 'not_found' });
   if (render.broken === (pay ? 'paid_back' : 'refused')) return;
   if (render.broken !== 'looking') throw new ApiError({ error: 'bad_request', detail: 'This render waits for no answer.' });
-  if (pay) await giveBack(tx, render);
+  if (pay) await giveBack(tx, env, render);
   else await tx.update(cloudRenders).set({ broken: 'refused' }).where(eq(cloudRenders.id, id));
   await tx.insert(moderationLog).values({ workspaceId: render.workspaceId, action: pay ? 'cloud_paid_back' : 'cloud_refused', reason, actor: admin });
   if (render.by) changed({ you: render.by });

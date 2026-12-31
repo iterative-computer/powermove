@@ -270,7 +270,7 @@ export const adminRoutes = new Hono<Env>()
   .post('/cloud-renders/:renderId/claim', async (c) => {
     const s = requireSession(c), { renderId } = Admin.DecideCloudClaim.Req.shape.params.parse(c.req.param());
     const { pay, reason } = Admin.DecideCloudClaim.Req.shape.body.parse(await c.req.json().catch(() => null));
-    await decide(c.var.data, s.userId, renderId, pay, reason);
+    await decide(c.var.data, c.env, s.userId, renderId, pay, reason);
     return c.body(null, 204);
   })
   .get('/admins', async (c) => c.json({ items: await grantRows(c) }))

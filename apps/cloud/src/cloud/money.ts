@@ -40,13 +40,15 @@ export async function settle(tx: Db, renderId: string, workspaceId: string, nano
 
 /** Gives back what a render cost, once. Plan credits of a period that is over come back as extra usage, which lasts: they
     would be worth nothing. It is written down on the day of the spend, so that a day never has less than nothing. */
-export async function payBack(tx: Db, renderId: string, workspaceId: string): Promise<void> {
+export async function payBack(tx: Db, renderId: string, workspaceId: string, unit: number | null): Promise<void> {
   await lockBalance(tx, workspaceId);
   const [spent] = await tx.select().from(creditLedger).where(and(eq(creditLedger.idempotencyKey, keyOf(renderId)), eq(creditLedger.kind, 'spend'))).limit(1);
   if (!spent?.costNanoUsd) return;
-  const goesOn = (await spendingPeriod(tx, workspaceId))?.period.start.getTime() === spent.periodStart?.getTime();
+  const now = (await spendingPeriod(tx, workspaceId))?.period, goesOn = now !== undefined && now.start.getTime() === spent.periodStart?.getTime();
   await tx.insert(creditLedger).values({
     workspaceId, userId: spent.userId, kind: 'payback', usage: 'render', idempotencyKey: `payback:${spent.idempotencyKey}`, credits: 0, subscriptionId: spent.subscriptionId, periodStart: spent.periodStart, periodEnd: spent.periodEnd,
     model: spent.model, costNanoUsd: spent.costNanoUsd, extraNanoUsd: goesOn ? spent.extraNanoUsd : spent.costNanoUsd, priceVersion: spent.priceVersion, createdAt: spent.createdAt,
   }).onConflictDoNothing({ target: creditLedger.idempotencyKey });
+  // What others drew of extra usage meanwhile goes back to the plan now: once the period is over it couldn't.
+  if (goesOn && unit !== null) await repayExtra(tx, workspaceId, now, unit);
 }

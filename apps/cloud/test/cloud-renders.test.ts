@@ -248,6 +248,18 @@ test('paying back is once, deletes the video, and after a few waits for one of u
   expect(said(await member.ask('POST', s.at(open, '/broken')))).toEqual([409, 'changed']);
 }));
 
+test('plan credits that a payback frees take back extra usage at once, while their period lasts', () => withData(async (data) => {
+  const s = await studio(data), { db } = data, spend = (key: string, credits: number, extra = 0) => db.insert(creditLedger).values({ workspaceId: s.workspace, userId: s.owner.id, kind: 'spend', usage: 'inference', idempotencyKey: key, credits: 0, periodStart: s.period.start, periodEnd: s.period.end, costNanoUsd: credits * CREDIT_NANO_USD, extraNanoUsd: extra * CREDIT_NANO_USD });
+  await db.insert(creditLedger).values({ workspaceId: s.workspace, userId: s.owner.id, kind: 'grant', pool: 'extra', idempotencyKey: 'pack', credits: 100 });
+  await spend('before', 993);
+  const id = await s.waiting(s.member); await s.go(); await s.draw(50);
+  // The plan has two left, and somebody needs five.
+  await spend('after', 5, 3);
+  expect(await s.credits()).toMatchObject({ used: 1000, extraUsed: 3 });
+  await s.member.ask('POST', s.at(id, '/broken'));
+  expect(await s.credits()).toEqual({ used: 998, held: 0, extraUsed: 0, extraHeld: 0 });
+}));
+
 test('a cancel costs what was drawn until the machine was last heard of, and nothing before it draws', () => withData(async (data) => {
   const s = await studio(data), { member } = s, early = await s.waiting(member);
   await s.go(); await s.boot(); await s.later(60);
