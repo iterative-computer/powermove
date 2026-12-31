@@ -3,7 +3,7 @@
   import Footer from '$lib/Footer.svelte';
   import { GITHUB } from '$lib/links';
 
-  const updated = 'December 29, 2026';
+  const updated = 'December 31, 2026';
 </script>
 
 <svelte:head>
@@ -43,6 +43,14 @@
   </p>
   <p>
     A project or workspace you delete stays for 30 days, in case it was a mistake, and then goes.
+  </p>
+
+  <h2>Review links</h2>
+  <p>
+    A review link shows a video to whoever has it, without an account. If you open one, we keep the name you type, what you write and draw, and whether you approve the video. We also keep that someone played it, but not who or how often. Your browser keeps a token that lets you change what you wrote, and where you stopped watching. We use your IP address to stop abuse, and it can be in our logs for a few days.
+  </p>
+  <p>
+    Whoever sent the link and everyone in their project see your name and what you write, and so does anyone else with the link. The sender can have their AI agent read your comments. It all stays for as long as the link does, and is deleted 30 days after the sender ends the link. You can delete your own comments on the page. For anything else, ask whoever sent you the link, or write to us.
   </p>
 
   <h2>Email</h2>

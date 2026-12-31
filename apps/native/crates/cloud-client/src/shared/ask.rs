@@ -207,6 +207,9 @@ pub struct Answers {
     pub extensions: pm_ext_history::Choices,
     /// By [`font_clash`].
     pub fonts: BTreeMap<String, Side>,
+    /// The review links this account made of the project before it was shared
+    /// go along with it.
+    pub reviews: bool,
 }
 
 impl Question {

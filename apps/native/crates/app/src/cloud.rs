@@ -2271,11 +2271,13 @@ impl std::error::Error for SoleOwner {}
 
 /// Settings › Account › Delete Account…, after its confirmation.
 pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
-    let mut confirm = copy::delete_account();
-    if let Some(going) = crate::collab::goes_with_account(cx) {
-        confirm.informative = format!("{going} {}", confirm.informative);
-    }
-    ask_to_delete(confirm, vec![], owner, cx);
+    crate::collab::links_that_go(cx, move |links, cx| {
+        let mut confirm = copy::delete_account();
+        let going = crate::collab::goes_with_account(cx).unwrap_or_default();
+        let links = crate::collab::links_that_end(links);
+        confirm.informative = [going, links, confirm.informative].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+        ask_to_delete(confirm, vec![], owner, cx);
+    });
 }
 fn ask_to_delete(
     confirm: copy::Confirmation,

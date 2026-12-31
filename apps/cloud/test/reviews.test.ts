@@ -354,6 +354,8 @@ test('the app’s own viewer plays a video by a link that is good for a while, a
   const { body: { url: again } } = await r.member.ask('GET', `/v2/reviews/${link.id}/videos/${video}/file`);
   await r.post(link, `videos/${video}/withdraw`);
   expect((await r.app.request(again, {}, r.env)).status).toBe(404);
+  // Its link is there without one, and is listed as such.
+  expect((await r.owner.ask('GET', `/v2/workspaces/${r.workspace}/reviews`)).body.items).toMatchObject([{ id: link.id, state: 'on', videos: 0, sentAt: null }]);
 }));
 
 test('nothing new is taken past the limits, and too much from one address is refused', at(async (r, data) => {

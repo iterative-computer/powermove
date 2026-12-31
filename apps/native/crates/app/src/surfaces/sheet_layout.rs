@@ -630,14 +630,14 @@ pub mod native {
             ));
             self.place(false);
         }
-        /// Shows or leaves out the row of control `id` (a choice that applies
+        /// Shows or leaves out the row of control or field `id` (a choice that applies
         /// only to another's value). Once laid out, the sheet's height eases
         /// to fit, its top edge still.
         pub fn show_row(&self, id: &str, shown: bool) {
-            let Some(control) = self.controls.get(id) else {
+            let control = self.controls.get(id).map(|control| &***control as &NSView);
+            let Some(control) = control.or_else(|| self.fields.get(id).map(|field| &****field as &NSView)) else {
                 return;
             };
-            let control: &NSView = control;
             let Some(row) = self.items.iter().find_map(|item| match item {
                 Item::Row(row) if row.views().any(|v| std::ptr::eq(v, control)) => Some(row),
                 _ => None,
