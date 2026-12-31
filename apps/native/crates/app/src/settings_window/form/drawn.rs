@@ -54,7 +54,9 @@ impl Form {
         self.stops
             .retain(|id, _| publication.surface.node(*id).is_some());
         self.changed = true;
-        self.status = None;
+        if self.status.take().is_some() {
+            self.controls.remove(&0);
+        }
         self.publication = Some(publication);
         cx.notify();
     }
@@ -155,7 +157,7 @@ impl Form {
                 .find(|n| semantic(n) == Some("settings.detail"))
         {
             let previous = self.recorder.take();
-            let narrow = f32::from(window.viewport_size().width) < s.window_width - s.page_inset;
+            let narrow = pm_shell::settings_window::compact(window, &s);
             let mut draw = Draw {
                 form: self,
                 surface: &p.surface,

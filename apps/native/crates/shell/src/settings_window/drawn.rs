@@ -22,6 +22,11 @@ pub fn remember_section(id: &str) {
     LAST.with_borrow_mut(|last| *last = Some(id.to_owned()));
 }
 
+/// Below the usual width, narrow the sidebar and stack the row controls.
+pub fn compact(window: &Window, s: &pm_design::Settings) -> bool {
+    f32::from(window.viewport_size().width) < s.window_width - s.page_inset
+}
+
 pub struct SettingsChrome {
     sender: async_channel::Sender<Event>,
     sections: RefCell<Vec<Section>>,
@@ -102,8 +107,11 @@ impl SettingsChrome {
             .clone();
         field.update(cx, |field, cx| {
             field.set_tokens(t.clone());
-            if self.pending.borrow().is_none() && field.value() != *query {
-                field.set_value(&query, cx);
+            if self.pending.borrow().is_none()
+                && !field.composing()
+                && field.editing_text() != *query
+            {
+                field.replace_text(&query, cx);
             }
             if self.focus_search.take() {
                 field.begin_editing_selecting_all(cx);
@@ -142,8 +150,7 @@ impl SettingsChrome {
     ) -> Stateful<Div> {
         let s = t.settings;
         let c = &t.colors;
-        let compact = f32::from(window.viewport_size().width) < s.window_width - s.page_inset;
-        let width = if compact {
+        let width = if compact(window, &s) {
             s.filter_width - s.page_inset
         } else {
             s.sidebar
@@ -209,12 +216,12 @@ impl SettingsChrome {
                 let sender = self.sender.clone();
                 let navigation = self.navigation.clone();
                 let id = section.id.clone();
-                row = row
-                    .hover_style(|style| style.bg(rgb(c.hover)))
-                    .on_click(move |_, window, cx| {
+                row = row.hover_style(|style| style.bg(rgb(c.hover))).on_click(
+                    move |_, window, cx| {
                         window.focus(&navigation, cx);
                         let _ = sender.try_send(Event::Select(id.clone()));
-                    });
+                    },
+                );
             }
             if selected {
                 row = row.bg(rgb(if self.navigation.is_focused(window) {
