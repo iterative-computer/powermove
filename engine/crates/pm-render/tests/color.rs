@@ -338,7 +338,7 @@ fn reference_u16(path: &std::path::Path, n: usize) -> (Vec<u16>, String) {
     let service = DecodeService::new(ServiceConfig::default());
     let src = MediaSource::open(path).unwrap();
     let mut session = service
-        .session(&src, 1, pm_media::vt::DecodePurpose::Export)
+        .session(&src, 1, pm_media::decode::DecodePurpose::Export)
         .unwrap();
     let frame = session.frame(n).unwrap();
     let label = frame.format.label.clone();
@@ -485,7 +485,7 @@ fn reference_u8(path: &std::path::Path, n: usize) -> (Vec<Vec<u8>>, String) {
     let service = DecodeService::new(ServiceConfig::default());
     let src = MediaSource::open(path).unwrap();
     let mut session = service
-        .session(&src, 1, pm_media::vt::DecodePurpose::Export)
+        .session(&src, 1, pm_media::decode::DecodePurpose::Export)
         .unwrap();
     let frame = session.frame(n).unwrap();
     let label = frame.format.label.clone();

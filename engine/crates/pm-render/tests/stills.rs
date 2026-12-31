@@ -256,7 +256,7 @@ fn tga_and_psd_are_drawn() {
             "{name}"
         );
         assert_eq!(probe_image(path), Ok(()), "{name}");
-        let stored = pm_media::image::imageio::rgba_unit(&still.frame).unwrap();
+        let stored = pm_media::image::rgba_unit(&still.frame).unwrap();
         let mut renderer = Renderer::headless().unwrap();
         let (pixels, w, h) = render(&mut renderer, path);
         assert_eq!((w, h), (96, 54), "{name}");
@@ -887,7 +887,7 @@ fn decoded_rgba8(path: &Path) -> Vec<u8> {
         pm_media::image::read(path, &pool).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     // Palette/CMYK ImageIO conversions retain half/16-bit precision.
     // Compare their display codes rather than assuming a packed u8 plane.
-    let pixels = pm_media::image::imageio::rgba_unit(&still.frame).unwrap();
+    let pixels = pm_media::image::rgba_unit(&still.frame).unwrap();
     pixels
         .chunks_exact(4)
         .flat_map(|pixel| {
@@ -909,7 +909,7 @@ fn decoded_unit(path: &Path) -> Vec<f32> {
     let pool = pm_media::pool::FramePool::new(0);
     let still =
         pm_media::image::read(path, &pool).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    pm_media::image::imageio::rgba_unit(&still.frame).unwrap()
+    pm_media::image::rgba_unit(&still.frame).unwrap()
 }
 
 /// TIFF compressions and layouts decode to the same pixels as the

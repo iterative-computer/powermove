@@ -1831,7 +1831,7 @@ impl Scene3dRenderer {
             let (pipelines, mut media) = self.standalone_media.take().unwrap_or_else(|| {
                 (
                     crate::pipelines::Pipelines::new(device),
-                    crate::media::MediaCache::new(device),
+                    crate::media::MediaCache::new(device, queue),
                 )
             });
             self.prepare_image_maps(device, encoder, plan, &mut |encoder, path, srgb| {

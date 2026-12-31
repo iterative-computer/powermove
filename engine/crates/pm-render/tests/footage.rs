@@ -106,7 +106,7 @@ fn decode(path: &Path, n: usize) -> DecodedFrame {
     let service = DecodeService::new(ServiceConfig::default());
     let src = MediaSource::open(path).unwrap();
     let mut s = service
-        .session(&src, 1, pm_media::vt::DecodePurpose::Display)
+        .session(&src, 1, pm_media::decode::DecodePurpose::Display)
         .unwrap();
     s.frame(n).unwrap()
 }
@@ -515,7 +515,7 @@ fn deinterlaces_like_bwdif(path: &Path, order: &str) {
     {
         let service = DecodeService::new(ServiceConfig::default());
         let mut session = service
-            .session(&src, 1, pm_media::vt::DecodePurpose::Display)
+            .session(&src, 1, pm_media::decode::DecodePurpose::Display)
             .unwrap();
         let push = |out: &mut Vec<u8>, v: f64| {
             let code = v.round() as u16;

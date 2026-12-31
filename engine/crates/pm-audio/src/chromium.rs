@@ -31,7 +31,7 @@
 //! Opening metadata is lazy; the spool disappears with the last reader.
 
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -121,6 +121,17 @@ fn locate() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("POWERMOVE_CHROMIUM_FFMPEG") {
         return Some(PathBuf::from(p));
     }
+    loaded()
+}
+
+/// Electron is a Mac process here; elsewhere only the named file serves.
+#[cfg(not(target_os = "macos"))]
+fn loaded() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn loaded() -> Option<PathBuf> {
     unsafe extern "C" {
         fn _dyld_image_count() -> u32;
         fn _dyld_get_image_name(index: u32) -> *const c_char;
@@ -132,7 +143,7 @@ fn locate() -> Option<PathBuf> {
             if name.is_null() {
                 continue;
             }
-            let path = CStr::from_ptr(name).to_string_lossy();
+            let path = std::ffi::CStr::from_ptr(name).to_string_lossy();
             if path.ends_with("/Libraries/libffmpeg.dylib") {
                 return Some(PathBuf::from(path.into_owned()));
             }

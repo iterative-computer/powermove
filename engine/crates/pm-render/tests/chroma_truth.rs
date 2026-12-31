@@ -15,7 +15,7 @@ mod doc;
 
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::frame::{DecodedFrame, Layout};
-use pm_media::vt::DecodePurpose;
+use pm_media::decode::DecodePurpose;
 use pm_protocol::color::Precision;
 use pm_protocol::common::{Size, Ticks};
 use pm_render::{MapResolver, OutputKind, RenderRequest, Renderer};

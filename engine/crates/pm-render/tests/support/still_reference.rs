@@ -74,7 +74,7 @@ fn samples(still: &StillImage) -> Vec<[f64; 4]> {
     let f = &still.frame;
     let (w, h) = (f.format.width, f.format.height);
     match f.format.layout {
-        Layout::Rgba => pm_media::image::imageio::rgba_unit(f)
+        Layout::Rgba => pm_media::image::rgba_unit(f)
             .unwrap()
             .chunks_exact(4)
             .map(|p| [p[0], p[1], p[2], p[3]].map(f64::from))

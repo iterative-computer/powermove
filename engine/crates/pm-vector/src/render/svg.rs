@@ -121,6 +121,20 @@ fn options(text: bool) -> usvg::Options<'static> {
     options
 }
 
+/// Off the Mac there are no system fonts: `wanted` is set when a text asks
+/// for one, so the document is refused instead of drawn without it.
+#[cfg(not(target_os = "macos"))]
+fn refuse_fonts<'a>(
+    mut options: usvg::Options<'a>,
+    wanted: &'a std::sync::atomic::AtomicBool,
+) -> usvg::Options<'a> {
+    options.font_resolver.select_font = Box::new(|_, _| {
+        wanted.store(true, std::sync::atomic::Ordering::Relaxed);
+        None
+    });
+    options
+}
+
 impl SvgDocument {
     /// Parses SVG bytes (UTF-8; SVGZ is not read), reading the XML as
     /// Chromium's parser does where roxmltree is stricter
@@ -159,8 +173,17 @@ impl SvgDocument {
             let text_nodes = doc
                 .descendants()
                 .any(|n| n.is_element() && n.tag_name().name() == "text");
-            let tree = usvg::Tree::from_xmltree(&doc, &options(text_nodes))
+            let options = options(text_nodes);
+            #[cfg(not(target_os = "macos"))]
+            let wanted = std::sync::atomic::AtomicBool::new(false);
+            #[cfg(not(target_os = "macos"))]
+            let options = refuse_fonts(options, &wanted);
+            let tree = usvg::Tree::from_xmltree(&doc, &options)
                 .map_err(|e| SvgError(e.to_string()))?;
+            #[cfg(not(target_os = "macos"))]
+            if wanted.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(SvgError("its text needs the Mac's fonts".into()));
+            }
             let unsupported = edge_mode.or_else(|| unpaintable_group(tree.root()));
             Ok::<_, SvgError>((tree, unsupported, filter_res))
         })?;

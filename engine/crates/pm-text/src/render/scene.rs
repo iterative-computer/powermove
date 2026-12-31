@@ -1150,6 +1150,10 @@ fn image_bounds(transform: Affine, width: u32, height: u32) -> Rect {
     transform.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(width), f64::from(height)))
 }
 
+/// Draws every glyph from its outline, as off the Mac, where there are no
+/// CoreGraphics masks. For comparing the two on a Mac; never set in the app.
+pub static OUTLINES_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A CoreGraphics glyph mask as an image item: coverage through the paint
 /// luminance's mask `table`, premultiplied RGBA8, at the pen `(x, y)`.
 #[cfg(all(target_os = "macos", feature = "canvas2d"))]
@@ -1387,6 +1391,7 @@ impl Painter<'_> {
             let device_size = f64::from(run.size) * scale;
             let [a, b, c, d, _, _] = m.as_coeffs();
             let canvas_mask = cfg!(all(target_os = "macos", feature = "canvas2d"))
+                && !OUTLINES_ONLY.load(std::sync::atomic::Ordering::Relaxed)
                 && self.smoothing == super::smoothing::Smoothing::Canvas2d
                 && stroke.is_none()
                 && device_size < 162.0

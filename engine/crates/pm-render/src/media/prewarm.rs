@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn playing_preparation_opens_the_source_without_a_competing_decoder() {
         let gpu = pm_gpu::Gpu::new("playing-source-preparation").unwrap();
-        let mut media = MediaCache::new(&gpu.device);
+        let mut media = MediaCache::new(&gpu.device, &gpu.queue);
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/vp9-opus.webm");
         assert!(
             media
@@ -615,7 +615,7 @@ mod tests {
     #[test]
     fn active_video_preparation_leaves_the_display_decoder_alone() {
         let gpu = pm_gpu::Gpu::new("active-video-preparation").unwrap();
-        let mut media = MediaCache::new(&gpu.device);
+        let mut media = MediaCache::new(&gpu.device, &gpu.queue);
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/vp9-opus.webm");
         media.source(&path).unwrap();
         media.video_seen.insert((path.clone(), 7), media.frame_epoch);

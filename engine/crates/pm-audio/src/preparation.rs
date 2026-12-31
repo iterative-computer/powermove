@@ -741,7 +741,7 @@ impl Executor {
             #[cfg(target_os = "macos")]
             let performance = performance_cores();
             #[cfg(not(target_os = "macos"))]
-            let performance = None;
+            let performance = None::<usize>;
             let count = worker_count(available).min(2);
             if crate::profile::enabled() {
                 crate::profile::worker_event(format!(

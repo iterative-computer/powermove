@@ -26,7 +26,7 @@ mod doc;
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::frame::{DecodedFrame, Layout};
 use pm_media::interpret::{Interpretation, resolve_video};
-use pm_media::vt::DecodePurpose;
+use pm_media::decode::DecodePurpose;
 use pm_protocol::color::{
     AlphaMode, ChromaSiting, MatrixCoefficients, Precision, Primaries, Range, SampleAlignment,
     Transfer,

@@ -350,6 +350,14 @@ fn check_composition(
                         .map(|d| node::js_value_opt(Some(d)).to_js_string().to_string_lossy())
                         .unwrap_or_default();
                     match def.as_str() {
+                        // 3D is drawn on the Mac only, so far.
+                        pm_eval::parenting::Role3d::OBJECT
+                        | crate::scene3d::legacy::SCENE3D_DEFINITION
+                        | crate::scene3d::legacy::OBJ_MODEL_DEFINITION
+                            if cfg!(not(target_os = "macos")) =>
+                        {
+                            add(layer, Feature::LayerType("3D".into()));
+                        }
                         pm_eval::parenting::Role3d::OBJECT => {
                             has_3d = true;
                         }
