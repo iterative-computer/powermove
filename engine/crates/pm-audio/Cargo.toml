@@ -30,7 +30,7 @@ symphonia = { version = "=0.6.0", default-features = false, features = ["mp3"] }
 symphonia-core = "=0.6.0"
 symphonia-bundle-mp3 = "=0.6.0"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 cpal = "0.18.2"
 
 [features]

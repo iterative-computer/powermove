@@ -3654,6 +3654,15 @@ impl Properties {
             .and_then(node_string)
             .unwrap_or_default()
             .to_owned();
+        #[cfg(target_os = "linux")]
+        let family = if family.is_empty() { pm_text::new_text::PREFERRED.into() } else { family };
+        #[cfg(target_os = "linux")]
+        let other: Vec<_> = self.font_report.fonts.iter()
+            .filter(|f| !f.family.eq_ignore_ascii_case(&family)
+                && source.get("name").and_then(node_string)
+                    .is_some_and(|name| f.layers.iter().any(|layer| layer == name)))
+            .map(|f| (f.family.clone(), f.drawn.clone()))
+            .collect();
         let facts = self.font_facts(model, &family);
         let axes = model
             .font_axes(layer, &facts, time)
@@ -3661,7 +3670,11 @@ impl Properties {
         let notice = (self.font_report.fonts.iter())
             .find(|f| f.family.eq_ignore_ascii_case(&family))
             .cloned();
-        if axes.is_empty() && facts.readable && notice.is_none() {
+        #[cfg(target_os = "linux")]
+        let has_other = !other.is_empty();
+        #[cfg(not(target_os = "linux"))]
+        let has_other = false;
+        if axes.is_empty() && facts.readable && notice.is_none() && !has_other {
             return Ok(None);
         }
         self.axes.clear();
@@ -3702,12 +3715,25 @@ impl Properties {
         };
         let drawn = (notice.as_ref())
             .filter(|_| problem != Some(Problem::Different))
-            .map(|f| if f.drawn == f.family { "This Mac’s" } else { f.drawn.as_str() });
+            .map(|f| {
+                if f.drawn != f.family {
+                    f.drawn.as_str()
+                } else if cfg!(target_os = "linux") {
+                    "Installed copy"
+                } else {
+                    "This Mac’s"
+                }
+            });
         for (id, label, value) in [("status", "Font", status), ("drawn", "Drawn In", drawn)] {
             if let Some(value) = value {
                 rows.push(json!({"id":format!("fontAxis.{id}"),"label":label,"locked":false,"disabled":true,"animation":null,
                     "control":{"kind":"status","value":value}}));
             }
+        }
+        #[cfg(target_os = "linux")]
+        for (i, (name, drawn)) in other.iter().enumerate() {
+            rows.push(json!({"id":format!("fontAxis.fallback{i}"),"label":name,"locked":false,"disabled":true,"animation":null,
+                "control":{"kind":"status","value":format!("Drawn in {drawn}")}}));
         }
         let mut section = json!({"id":"type","title":"Type Settings","collapsed":self.collapsed.get("type").copied().unwrap_or(false),"rows":rows});
         if missing {
@@ -4472,6 +4498,8 @@ impl Properties {
         }
         if intent["type"] == "section-action" && intent["action"] == "refresh-fonts" {
             // Fonts installed since are read again on the next publication.
+            #[cfg(target_os = "linux")]
+            pm_text::system_fonts::changed();
             self.fonts.clear();
             return Ok(None);
         }
@@ -5125,7 +5153,7 @@ fn font_facts(
     let installed = (!family.is_empty())
         .then(|| {
             let axes = carried.and_then(|(fonts, document)| fonts.0.axes(document, family));
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             let axes = axes.or_else(|| pm_text::registry::installed_family_axes(family));
             axes
         })

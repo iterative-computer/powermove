@@ -9,9 +9,9 @@ publish.workspace = true
 
 [features]
 default = ["system", "level2"]
-# The native font registry (CoreText on macOS). Off for `pm-wasm`, which
+# The native font registry (CoreText on macOS, Fontconfig on Linux). Off for `pm-wasm`, which
 # answers registry queries from answers and subsets main serves.
-system = []
+system = ["dep:fontique"]
 # Level 2 layout on Parley.
 level2 = ["dep:parley", "dep:parlance"]
 # The corpus tool (`pm-text-corpus`): fixtures, comparisons, WASM exports.
@@ -44,6 +44,9 @@ png = { version = "0.18", optional = true }
 vello_cpu = { version = "0.3", default-features = false, features = ["std", "u8_pipeline"], optional = true }
 libm = { version = "0.2", optional = true }
 pm-color = { path = "../pm-color", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fontique = { version = "0.12", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 memmap2 = "0.9"

@@ -6,14 +6,13 @@
 //!   `blink`, the `text-layout.ts` wrapping, raster.ts baselines and carets).
 //! - `level2` (feature `level2`): layout on Parley with grapheme-aware
 //!   breaking and font metrics.
-//! - `registry` (feature `system`, macOS): the native font registry
-//!   (CoreText matching as Blink does it, project fonts, enumeration, the
-//!   fallback manifest).
+//! - `registry` (feature `system`): project fonts and native font discovery
+//!   through CoreText on macOS and Fontique on Linux.
 //! - `answers`: the registry boundary as data, so `pm-wasm` lays text out
 //!   from recorded answers and metrics-and-shaping subsets (`subset`).
 //! - `served`: a resolver answered synchronously by a registry on another
 //!   thread, over full fonts (the engines' render threads).
-//! - `new_text`: the font new text is set in, on this Mac.
+//! - `new_text`: the font new text is set in on this computer.
 //! - `project_fonts`: the font files a project carries, and its lock.
 //! - `corpus`: the S4 corpus and its comparison with Canvas2D captures.
 //! - `render` (feature `render`): unhinted glyph outlines, color glyphs,

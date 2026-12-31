@@ -162,7 +162,11 @@ pub fn available_files() -> Vec<PathBuf> {
             files
         })
     }
-    #[cfg(not(all(target_os = "macos", feature = "system")))]
+    #[cfg(all(target_os = "linux", feature = "system"))]
+    {
+        crate::registry::linux::available_files()
+    }
+    #[cfg(not(all(any(target_os = "macos", target_os = "linux"), feature = "system")))]
     Vec::new()
 }
 
@@ -364,9 +368,13 @@ fn scope_process(path: &std::path::Path, register: bool) -> Result<(), String> {
             }
         })
     }
-    #[cfg(not(all(target_os = "macos", feature = "system")))]
+    #[cfg(all(target_os = "linux", feature = "system"))]
+    {
+        crate::registry::linux::scope_process(path, register)
+    }
+    #[cfg(not(all(any(target_os = "macos", target_os = "linux"), feature = "system")))]
     {
         let _ = (path, register);
-        Err("the native font registry is macOS only".into())
+        Err("no native font registry is available in this build".into())
     }
 }

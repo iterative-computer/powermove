@@ -21,7 +21,10 @@ const VIEWS: &[&str] = &[
     "../app/src/sign_in.rs",
     "../shell/src/agent_chooser.rs",
     "../shell/src/pill.rs",
-    "../shell/src/text.rs",
+    "../shell/src/text/mod.rs",
+    "../shell/src/text/mac.rs",
+    "../shell/src/text/drawn.rs",
+    "../shell/src/text/drawn/view.rs",
 ];
 
 /// The Agent panel's TypeScript views (the composer, the pill, the empty
