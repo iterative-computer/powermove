@@ -22,7 +22,7 @@ pm-shell = { path = "../shell" }
 pm-design = { path = "../design" }
 pm-builtins = { path = "../builtins" }
 pm-text = { path = "../../../../engine/crates/pm-text", default-features = false, features = ["system"] }
-pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
+pm-runtime-v8 = { path = "../runtime-v8" }
 pm-ext-history = { path = "../ext-history" }
 pm-store-host = { path = "../store-host" }
 pm-services = { path = "../services" }
@@ -38,6 +38,9 @@ sha2 = "0.10"
 base64 = "0.22"
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
 
 [dev-dependencies]
 pm-compat-runner = { path = "../compat-runner" }

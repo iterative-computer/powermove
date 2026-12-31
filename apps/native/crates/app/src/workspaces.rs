@@ -360,7 +360,7 @@ impl Controller {
         &mut self,
         id: String,
         name: String,
-        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        window: pm_shell::OsWindow,
         on_confirm: Option<Box<dyn FnOnce(&mut gpui::App)>>,
         cx: &mut gpui::Context<Self>,
     ) {

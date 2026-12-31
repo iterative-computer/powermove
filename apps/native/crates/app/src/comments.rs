@@ -484,7 +484,7 @@ impl Draft {
 /// A recording under way.
 struct Film {
     recorder: Recorder,
-    window: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+    window: Option<pm_shell::OsWindow>,
     /// Drawn while recording: in the movie, not on the comment's frame. It
     /// goes when the playhead moves on.
     ink: Vec<Stroke>,
@@ -499,7 +499,7 @@ struct Pressed {
 }
 /// Where `bounds` (window points) of `window` is on screen, for the camera.
 /// The comments' own layer is filmed with the window under it.
-fn shot_of(window: &objc2_app_kit::NSWindow, bounds: Bounds<Pixels>, scope: Scope) -> Option<Shot> {
+fn shot_of(window: &pm_shell::OsWindowRef, bounds: Bounds<Pixels>, scope: Scope) -> Option<Shot> {
     let under = (scope == Scope::Interface).then(|| window.parentWindow()).flatten();
     let mtm = objc2::MainThreadMarker::new()?;
     // Global top-left points: AppKit counts up from the first screen's foot.
@@ -977,7 +977,7 @@ impl CommentsSurface {
             return;
         }
         let (Some(native), Some((ffmpeg, _))) =
-            (pm_shell::appkit::ns_window(window), crate::pro_media::ffmpeg())
+            (pm_shell::os_window(window), crate::pro_media::ffmpeg())
         else {
             self.host.report("Recording isn’t available in this copy of Powermove.".into(), cx);
             return;
@@ -1012,7 +1012,7 @@ impl CommentsSurface {
     pub(crate) fn roll(
         &mut self,
         recorder: Recorder,
-        window: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+        window: Option<pm_shell::OsWindow>,
         cx: &mut Context<Self>,
     ) {
         let tick = cx.spawn(async move |this, cx| {

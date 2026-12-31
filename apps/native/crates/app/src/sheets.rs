@@ -11,7 +11,7 @@ use objc2::{
 use objc2_app_kit::{
     NSColorWell, NSControl, NSControlTextEditingDelegate, NSEventModifierFlags, NSPopUpButton,
     NSTextDelegate, NSTextField, NSTextFieldDelegate, NSTextView, NSTextViewDelegate,
-    NSUserInterfaceItemIdentification, NSWindow,
+    NSUserInterfaceItemIdentification,
 };
 use objc2_foundation::{NSNotification, NSRect, NSString};
 use std::{cell::Cell, collections::BTreeMap};
@@ -83,7 +83,7 @@ pub type SheetParts = (Sheet, BTreeMap<String, Retained<NSTextField>>);
 /// A presented sheet, its target and its stream of control ids.
 pub struct OpenSheet {
     pub sheet: Sheet,
-    owner: Retained<NSWindow>,
+    owner: pm_shell::OsWindow,
     target: Retained<Target>,
     /// What each colour well showed when the sheet opened.
     seeded: BTreeMap<String, String>,
@@ -94,7 +94,7 @@ pub struct OpenSheet {
 impl OpenSheet {
     pub fn present(
         (sheet, descriptions): SheetParts,
-        owner: &NSWindow,
+        owner: &pm_shell::OsWindowRef,
         first: Option<&str>,
     ) -> Self {
         let mtm = MainThreadMarker::new().unwrap();

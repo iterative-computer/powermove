@@ -490,7 +490,7 @@ impl PanelLibrary {
             editor.update(cx, |e, cx| e.delete_workspace_now(id, name, cx));
             return;
         }
-        let sheet_window = pm_shell::appkit::ns_window(window)
+        let sheet_window = pm_shell::os_window(window)
             .unwrap_or_else(|| editor.read(cx).host.borrow().window.clone());
         let this = cx.entity().downgrade();
         let on_confirm = Box::new(move |cx: &mut App| {
@@ -508,7 +508,7 @@ impl PanelLibrary {
         };
         let now = std::time::Instant::now();
         let skip_confirm = self.should_skip_delete_confirm(now);
-        let sheet_window = pm_shell::appkit::ns_window(window)
+        let sheet_window = pm_shell::os_window(window)
             .unwrap_or_else(|| editor.read(cx).host.borrow().window.clone());
         if let Some(ext_id) = command.strip_prefix("extensionArchive.") {
             if skip_confirm {
@@ -618,7 +618,7 @@ impl PanelLibrary {
         cx: &mut Context<Self>,
     ) -> Option<Entity<pm_shell::native_control::NativeControl>> {
         use pm_shell::native_control::{ControlSpec, Kind, NativeControl};
-        pm_shell::appkit::ns_window(window)?;
+        pm_shell::os_window(window)?;
         let key = format!("{command}|{title}");
         if !self.buttons.contains_key(&key) {
             let prefix = format!("{command}|");
@@ -1403,7 +1403,7 @@ impl Controller {
     fn confirm_library_panel_delete_in(
         &mut self,
         id: String,
-        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        window: pm_shell::OsWindow,
         on_confirm: Option<Box<dyn FnOnce(&mut App)>>,
         cx: &mut Context<Self>,
     ) {

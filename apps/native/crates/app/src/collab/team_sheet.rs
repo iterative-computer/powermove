@@ -6,7 +6,6 @@ use crate::{
     sheets::from_surface,
 };
 use gpui::App;
-use objc2_app_kit::NSWindow;
 use pm_design::Tokens;
 use serde_json::json;
 use std::{cell::Cell, rc::Rc};
@@ -35,7 +34,7 @@ pub fn surface(called: &str) -> Surface {
 pub fn open(
     called: &str,
     told: Told,
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     tokens: &Tokens,
     cx: &mut App,
     made: impl FnOnce(Place, &mut App) + 'static,

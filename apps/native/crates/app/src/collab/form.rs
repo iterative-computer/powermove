@@ -2,7 +2,6 @@
 //! runs, says there why it couldn't, and closes when it is done.
 use crate::sheets::{OpenSheet, SheetParts};
 use gpui::App;
-use objc2_app_kit::NSWindow;
 use pm_design::Tokens;
 use std::{cell::Cell, rc::Rc};
 
@@ -16,7 +15,7 @@ impl Form {
     /// "cancel" also closes the sheet.
     pub fn present(
         parts: SheetParts,
-        window: &NSWindow,
+        window: &pm_shell::OsWindowRef,
         first: Option<&str>,
         tokens: &Tokens,
         cx: &mut App,

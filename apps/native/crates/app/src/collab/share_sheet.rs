@@ -16,7 +16,7 @@ use crate::{
 };
 use gpui::App;
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
-use objc2_app_kit::{NSButton, NSPopUpButton, NSWindow};
+use objc2_app_kit::{NSButton, NSPopUpButton};
 use objc2_foundation::{NSRect, NSString};
 use pm_cloud_client::{
     Cloud, Error,
@@ -475,7 +475,7 @@ fn sheet(project: &Project, people: &ProjectPeople, exposure: Option<&Exposure>,
     }
     sheet
 }
-fn ask(window: &NSWindow, alert: Alert<bool>, cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
+fn ask(window: &pm_shell::OsWindowRef, alert: Alert<bool>, cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
     let answer = alert.sheet(window);
     cx.spawn(async move |cx| {
         if answer.recv().await.ok().flatten() == Some(true) {
@@ -495,7 +495,7 @@ fn sure(message: String, informative: &str, yes: &'static str) -> Alert<bool> {
 pub fn remove_guest(
     name: &str,
     project: &str,
-    window: &NSWindow,
+    window: &pm_shell::OsWindowRef,
     cx: &mut App,
     then: impl FnOnce(&mut App) + 'static,
 ) {

@@ -48,11 +48,11 @@ impl StageWindow {
     pub fn ns_window(
         &self,
         cx: &mut gpui::App,
-    ) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    ) -> Option<pm_shell::OsWindow> {
         let native = *self.native.borrow();
         match native {
-            Some(native) => native.update(cx, |_, w, _| pm_shell::appkit::ns_window(w)),
-            None => self.window.update(cx, |_, w, _| pm_shell::appkit::ns_window(w)),
+            Some(native) => native.update(cx, |_, w, _| pm_shell::os_window(w)),
+            None => self.window.update(cx, |_, w, _| pm_shell::os_window(w)),
         }
         .ok()
         .flatten()
@@ -68,7 +68,7 @@ impl StageWindow {
             let rect = s.welcome_rect(screen.size);
             (
                 Bounds::new(screen.origin + rect.origin, rect.size),
-                pm_shell::appkit::ns_window(window),
+                pm_shell::os_window(window),
             )
         }) else {
             return;

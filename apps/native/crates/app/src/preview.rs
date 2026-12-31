@@ -198,7 +198,7 @@ impl crate::session::Controller {
     /// Copy Library from Powermove…, from Settings › Storage.
     pub(crate) fn copy_library_from_main(
         &mut self,
-        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        window: pm_shell::OsWindow,
         cx: &mut gpui::Context<Self>,
     ) {
         let answer = confirm_alert().sheet(&window);

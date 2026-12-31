@@ -7,8 +7,6 @@
 //! Development builds may name a scratch home (`--dev-agent-home`) so a
 //! review never edits the owner's real agent apps.
 use gpui::{App, AsyncApp, Global};
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
 use pm_mcp::registration::{Action, Consent, Registration, RegistrationConsent, Review};
 use pm_services::surfaces::client_consent::{Answer, ConsentStore, RecordWork, Recorded};
 use serde_json::{Value, json};
@@ -232,7 +230,7 @@ pub fn fact(cx: &App) -> Value {
     json!({"revision":c.revision,"clients":c.info["clients"],"notes":c.notes,"errors":c.errors,"busy":c.busy})
 }
 /// A row's Add Powermove / Remove. Adding to Claude asks first.
-pub fn request(id: String, add: bool, window: Retained<NSWindow>, cx: &mut App) {
+pub fn request(id: String, add: bool, window: pm_shell::OsWindow, cx: &mut App) {
     if !cx.has_global::<Clients>() || cx.global::<Clients>().busy.is_some() {
         return;
     }
