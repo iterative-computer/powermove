@@ -532,6 +532,9 @@ fn set_property_inner(
             }
         }
     } else {
+        if channel == "c.text" && values::text(&layer, "type") == Some("text") {
+            super::text::rebase_text(&mut layer, &value);
+        }
         let speed_before = (channel == "c.speed")
             .then(|| previous_speed(&layer))
             .flatten();

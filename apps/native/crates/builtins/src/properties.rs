@@ -9,6 +9,7 @@ use pm_panel_inspector::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+mod characters;
 mod colour;
 mod reset;
 mod settings;
@@ -21,6 +22,7 @@ mod text_weight_tests;
 #[derive(Default)]
 pub struct Properties {
     adapter: V4Adapter,
+    characters: Option<characters::Characters>,
     clipboard: Option<settings::Clipboard>,
     key: String,
     handles: BTreeMap<String, String>,
@@ -321,6 +323,9 @@ impl Properties {
             self.vector_stagger_frames = 2;
             self.vector_stagger_order = "layer".into();
             self.vector_stagger_seed = 0;
+            self.key.clear();
+        }
+        if self.key.is_empty() {
             self.sequence = self
                 .sequence
                 .checked_add(1)
@@ -383,9 +388,15 @@ impl Properties {
         let mut sections = vec![];
         if let Some(layer) = model.primary().map(str::to_owned) {
             let kind = target["first"]["type"].as_str().unwrap_or_default();
+            let characters = self.selected_characters(model).map(|c| c.readout(model));
+            let selected_font = characters.as_ref().and_then(|selection| {
+                let font = model.binding_state(&Binding::Content { layer: layer.clone(), field: "font".into() }, time).ok()?;
+                selection.read(model, "font", font.value, time).0.as_str().map(str::to_owned)
+            });
             if kind == "text" {
                 model
                     .bind_text_weights(|family| {
+                        let family = selected_font.as_deref().unwrap_or(family);
                         let facts = self.fonts.entry(family.into())
                             .or_insert_with(|| font_facts(family));
                         facts.axes.iter().find(|axis| axis.tag == "wght").cloned()
@@ -405,6 +416,7 @@ impl Properties {
             if model.selected_layers().len() == 1 && !audio && studio.is_none() && !vector_shape {
                 sections.extend(self.transition_sections(model, &layer, time)?);
             }
+            let mut character_rows = vec![];
             let mut content = vec![];
             let mut layer_rows = vec![];
             let mut time_rows = vec![];
@@ -454,11 +466,18 @@ impl Properties {
                         None => continue,
                     },
                 };
-                let state = match model.binding_state(&field.binding, time) {
+                let mut state = match model.binding_state(&field.binding, time) {
                     Ok(state) => state,
                     Err(pm_panel_inspector::InspectorError::MissingProperty(_)) => continue,
                     Err(error) => return Err(error.to_string()),
                 };
+                let character_field = characters.as_ref().zip(characters::field(id));
+                if id == "content.italic" && state.value == pm_model::Value::Null {
+                    state.value = pm_model::Value::Bool(false);
+                }
+                if let Some((selection, key)) = character_field {
+                    (state.value, state.mixed) = selection.read(model, key, state.value, time);
+                }
                 let lease = self.lease(model, id, field.binding.clone())?;
                 let value = super::data::wire(&state.value);
                 let control = match (&field.kind, &value) {
@@ -485,7 +504,9 @@ impl Properties {
                             "mixed":state.mixed,"hexBinding":hex,"hex":value});
                         // What the picture is drawn with can be seen through;
                         // a label cannot.
-                        if matches!(id, "content.color" | "content.strokeColor") {
+                        // Character styles store one RGBA value. Leave all
+                        // digits in the hex editor and omit the layer opacity lease.
+                        if character_field.is_none() && matches!(id, "content.color" | "content.strokeColor") {
                             let (rgb, alpha) = colour::split(value.as_str().unwrap_or_default());
                             control["hex"] = json!(rgb);
                             control["opacityBinding"] =
@@ -595,7 +616,7 @@ impl Properties {
                     }
                     _ => continue,
                 };
-                let animation = if !field.animatable {
+                let animation = if !field.animatable || character_field.is_some() {
                     Value::Null
                 } else {
                     json!(if state.key_at_playhead {
@@ -607,7 +628,7 @@ impl Properties {
                     })
                 };
                 let mut row = json!({"id":id,"label":label,"locked":!model.editable(&layer),"animation":animation,"control":control});
-                if field.animatable
+                if field.animatable && character_field.is_none()
                     && let Some(expression) = self.expression(
                         model,
                         id,
@@ -622,7 +643,9 @@ impl Properties {
                     // Nothing it draws to blend.
                     continue;
                 }
-                if id.starts_with("layer.") {
+                if character_field.is_some() {
+                    character_rows.push(row);
+                } else if id.starts_with("layer.") {
                     layer_rows.push(row);
                 } else if id.starts_with("trim.") {
                     trim_rows.push(row);
@@ -632,6 +655,21 @@ impl Properties {
                     // A 3D layer's canvas size is not something you edit.
                     content.push(row);
                 }
+            }
+            let mut type_settings = self.type_settings(
+                model, &layer, selected_font.as_deref(), characters.as_ref(), time,
+            )?;
+            if !character_rows.is_empty() {
+                // Keep variation axes beside the font they affect.
+                let mut section = type_settings.take().unwrap_or_else(|| json!({}));
+                if let Some(axes) = section["rows"].as_array_mut() {
+                    character_rows.append(axes);
+                }
+                section["id"] = json!("characters");
+                section["title"] = json!("Selected Characters");
+                section["collapsed"] = json!(self.collapsed.get("characters").copied().unwrap_or(false));
+                section["rows"] = json!(character_rows);
+                sections.push(section);
             }
             if !content.is_empty() && !vector_shape {
                 let mut section = json!({"id":"content","title":"Content","collapsed":self.collapsed.get("content").copied().unwrap_or(kind == "text"),"rows":content});
@@ -657,7 +695,7 @@ impl Properties {
                 }
                 sections.push(json!({"id":"time","title":"Time","collapsed":self.collapsed.get("time").copied().unwrap_or(false),"rows":time_rows,"actions":["time-remap","freeze-frame","reverse"]}));
             }
-            if let Some(section) = self.type_settings(model, &layer, time)? {
+            if let Some(section) = type_settings {
                 sections.push(section);
             }
             if kind == "captions" && model.selected_layers().len() == 1 {
@@ -3621,16 +3659,18 @@ impl Properties {
         &mut self,
         model: &mut Inspector,
         layer: &str,
+        selected_font: Option<&str>,
+        characters: Option<&characters::Readout>,
         time: f64,
     ) -> Result<Option<Value>, String> {
         let source = model.layer_node(layer).map_err(|e| e.to_string())?;
         if source.get("type").and_then(node_string) != Some("text") {
             return Ok(None);
         }
-        let family = source
+        let family = selected_font.or_else(|| source
             .get("d")
             .and_then(|d| d.get("font"))
-            .and_then(node_string)
+            .and_then(node_string))
             .unwrap_or_default()
             .to_owned();
         let facts = self
@@ -3661,7 +3701,13 @@ impl Properties {
                 Ok(s) if s.animated => "animated",
                 _ => "static",
             };
-            let mut axis = json!({"binding":lease,"value":super::data::wire(&state.value),"step":1,"precision":2,"mixed":false});
+            let (value, mixed, animation) = if let Some(selection) = characters {
+                let (value, mixed) = selection.read(model, &id, state.value, time);
+                (value, mixed, None)
+            } else {
+                (state.value, false, Some(animation))
+            };
+            let mut axis = json!({"binding":lease,"value":super::data::wire(&value),"step":1,"precision":2,"mixed":mixed});
             if let Some(min) = state.axis.min {
                 axis["min"] = json!(min);
             }
@@ -3793,6 +3839,9 @@ impl Properties {
         value: pm_model::Value,
         time: f64,
     ) -> Result<Request, String> {
+        if let Some(request) = self.character_write(model, caller, handle, &value, time)? {
+            return Ok(request);
+        }
         if let Some((address, _)) = self.handles.iter().find(|(_, h)| *h == handle)
             && self.vector_defaults.contains_key(address)
         {
@@ -4868,6 +4917,19 @@ impl Properties {
             let value =
                 pm_model::json::parse(&intent["value"].to_string()).map_err(|e| e.to_string())?;
             return self.write(model, caller, handle, value, time).map(Some);
+        }
+        if self.selected_characters(model).is_some() && characters::field(row).is_some() {
+            // A character control must never invoke a layer keyframe or reset action.
+            if intent["action"] == "reset" {
+                let base = self.adapter.read(model, handle, time).ok()
+                    .and_then(|states| states.into_iter().next()).map(|s| s.value)
+                    .filter(|v| *v != pm_model::Value::Null)
+                    .or_else(|| self.axes.get(row).map(|axis| axis.default.into()));
+                if let Some(value) = base {
+                    return self.write(model, caller, handle, value, time).map(Some);
+                }
+            }
+            return Ok(None);
         }
         let mut reset_value = None;
         if intent["type"] == "row-action" && intent["action"] == "reset" {

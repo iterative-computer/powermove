@@ -387,6 +387,7 @@ pub trait Host: 'static {
     /// A shell command (the tool returning to Select).
     fn command(&self, _: &str, _: &mut App) {}
     fn vector_changed(&self, _: &mut App) {}
+    fn text_selection_changed(&self, _: &mut App) {}
     fn vector_seek(&self, _: f64, _: &mut App) {}
     /// The native editor an on-canvas text session types into.
     fn text_input(&self, _: &str, _: &mut Window, _: &mut App) -> Option<Rc<dyn text::TextInput>> {
@@ -2488,6 +2489,7 @@ impl GizmoSurface {
         // it and then acts as a Select-tool click.
         if self.text_session().is_some() && !matches!(tool, Tool::Hand | Tool::Zoom) {
             if self.text_press(event, at, frame.scale) {
+                self.text_pump(cx);
                 cx.notify();
                 return;
             }
@@ -2710,6 +2712,7 @@ impl GizmoSurface {
         let at = self.to_comp(event.position, frame);
         cx.stop_propagation();
         if self.text_context(at, frame.scale) {
+            self.text_pump(cx);
             return;
         }
         self.finish_text(false, cx);

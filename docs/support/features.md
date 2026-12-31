@@ -5,7 +5,8 @@ Everything here is in the free editor. Only Aero, Powermove's own agent, needs t
 ## Motion and editing
 
 - Layers, keyframes and easing on a timeline, with a Graph Editor (value and speed graphs), Easy Ease and hold keyframes.
-- Text with text animators, and text you can split by word, character or line.
+- Double-click a text layer, then drag over characters in the viewer. In Properties, use **Selected Characters** to change their font, weight, italic, size, tracking or color. Variable fonts also offer axis controls in the same section. Press Esc to return to layer editing.
+- Animate text or split it by word, character or line.
 - Shape and Pen tools, solids, adjustment layers and null objects.
 - Masks and track mattes (alpha, alpha inverted, luma, luma inverted).
 - Pro editing: ripple trims and deletes, slip, slide, split and shuttle, Speed/Duration, Time-Reverse Layer and Freeze Frame.

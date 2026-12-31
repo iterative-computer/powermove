@@ -2072,6 +2072,95 @@ fn return_edits_the_selected_text_and_undo_reverts_it(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn text_edit_survives_pause_settling_and_return_resumes_the_highlight(cx: &mut TestAppContext) {
+    let mut stage = unposed(
+        cx,
+        &project_of("text").replace(
+            r#""d":{"w":100,"h":100}"#,
+            r#""d":{"text":{"v":"Hello","kf":[],"expr":null}}"#,
+        ),
+    );
+    stage.recorder.playing.set(true);
+    let surface = stage.surface.clone();
+    stage.vcx.update(|window, cx| {
+        assert!(crate::gizmo::text::edit_selected_text_after(surface, window, cx))
+    });
+    let recorder = stage.recorder.clone();
+    settle(cx, move |_| recorder.input.borrow().is_some());
+    let input = stage.recorder.input.borrow().clone().unwrap();
+    assert_eq!(input.value(), "Hello");
+    stage.recorder.playing.set(false);
+    stage.recorder.time.set(Some(0.5 + 1. / 30.));
+    stage.surface.update(cx, |g, cx| g.refresh(cx));
+    let kernel = stage.rig.kernel.clone();
+    settle(cx, move |_| kernel.published(PROJECT).unwrap().entry.is_some());
+    input.set_selection(1, 4);
+    input.send(TextEvent::Selection { start: 1, end: 4 });
+    input.focused.set(false);
+    input.send(TextEvent::Blurred);
+    let surface = stage.surface.clone();
+    let kernel = stage.rig.kernel.clone();
+    settle(cx, move |cx| {
+        surface.read_with(cx, |g, _| g.text_selection() == Some(("l0", 1, 4)))
+            && kernel.published(PROJECT).unwrap().entry.is_none()
+    });
+    let surface = stage.surface.clone();
+    stage.vcx.update(|window, cx| {
+        assert!(crate::gizmo::text::edit_selected_text_after(surface, window, cx))
+    });
+    let resumed = input.clone();
+    settle(cx, move |_| resumed.focused());
+    assert_eq!(input.selection(), (1, 4));
+    stage.surface.update(cx, |g, cx| assert!(g.finish_text(false, cx)));
+}
+
+#[gpui::test]
+fn text_character_shortcuts_keep_the_range_on_blur_and_undo_together(cx: &mut TestAppContext) {
+    let mut stage = unposed(
+        cx,
+        &project_of("text").replace(
+            r#""d":{"w":100,"h":100}"#,
+            r#""d":{"text":"A😀BC","weight":400,"size":36,"italic":false}"#,
+        ),
+    );
+    let surface = stage.surface.clone();
+    stage.vcx.update(|window, cx| {
+        assert!(crate::gizmo::text::edit_selected_text_after(surface, window, cx))
+    });
+    let recorder = stage.recorder.clone();
+    settle(cx, move |_| recorder.input.borrow().is_some());
+    let input = stage.recorder.input.borrow().clone().unwrap();
+    input.set_selection(1, 3);
+    input.send(TextEvent::Selection { start: 1, end: 3 });
+    for key in ["larger", "larger10", "bold", "italic", "italic"] {
+        input.key(key);
+    }
+    input.focused.set(false);
+    input.send(TextEvent::Blurred);
+    let kernel = stage.rig.kernel.clone();
+    settle(cx, move |_| {
+        kernel.published(PROJECT).unwrap().entry.is_none()
+            && layer_value(&kernel, "l0").is_some_and(|l| l.get("d").unwrap().get("styles").is_some())
+    });
+    stage.surface.read_with(cx, |g, _| assert_eq!(g.text_selection(), Some(("l0", 1, 3))));
+    let layer = layer_value(&stage.rig.kernel, "l0").unwrap();
+    let d = layer.get("d").unwrap();
+    assert_eq!(d.get("size").unwrap().as_f64(), Some(36.));
+    let styles = d.get("styles").unwrap().as_array().unwrap();
+    assert_eq!(styles.len(), 1);
+    let value = |field| styles[0].get("p").unwrap().get(field).unwrap().get("v").unwrap();
+    assert_eq!(value("size").as_f64(), Some(47.));
+    assert_eq!(value("weight").as_f64(), Some(700.));
+    assert_eq!(value("italic").as_bool(), Some(false));
+    stage.surface.update(cx, |g, cx| assert!(g.finish_text(false, cx)));
+    let undo = Request::new(Caller::native(), HistoryCall::Undo);
+    stage.rig.kernel.call(PROJECT, undo).wait().unwrap().unwrap();
+    let layer = layer_value(&stage.rig.kernel, "l0").unwrap();
+    assert!(layer.get("d").unwrap().get("styles").is_none());
+    assert!(layer.get("compat").is_none());
+}
+
 fn pen_geometry(path: &pm_model::Value) -> Option<&pm_model::Value> {
     path.get("p")?.get("path")?.get("v")
 }
