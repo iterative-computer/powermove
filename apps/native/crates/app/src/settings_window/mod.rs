@@ -108,6 +108,7 @@ fn latest_searches(events: Vec<Event>) -> Vec<Event> {
 
 /// Shows the window `view` is in, which opens unseen until its sidebar and its
 /// page are there.
+#[cfg(target_os = "macos")]
 pub(crate) fn seen(view: &objc2_app_kit::NSView) {
     if let Some(window) = view.window().filter(|w| w.alphaValue() < 1.) {
         // A window's alpha changes at once, what is in it at the end of the
@@ -121,6 +122,7 @@ pub(crate) fn seen(view: &objc2_app_kit::NSView) {
 
 /// Frames the Settings window whose GPUI view is `view` (outside any update
 /// of that window) and sends what is done in its chrome to `owner`.
+#[cfg(target_os = "macos")]
 pub(crate) fn install(
     view: objc2::rc::Retained<objc2_app_kit::NSView>,
     owner: Entity<Controller>,
@@ -210,6 +212,16 @@ pub(crate) fn install(
         .detach();
     }
     Some(chrome)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn install(_: Entity<Controller>, _: &mut App) -> Option<Rc<SettingsChrome>> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn render(_: &Entity<Controller>, _: &mut Window, _: &mut App) -> AnyElement {
+    div().into_any_element()
 }
 
 /// Settings › Project's poster: the first of `candidates` that exists, keyed
