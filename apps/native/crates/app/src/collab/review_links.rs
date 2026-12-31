@@ -337,6 +337,14 @@ mod tests {
         assert!(sent.is_sorted_by(|a, b| a >= b));
     }
     #[test]
+    fn a_link_whose_only_video_was_cancelled_is_one_like_any_other() {
+        let all = shown("states", None, false);
+        let one = all.iter().find(|one| one["detail"].as_str().unwrap().contains("nothing sent yet")).unwrap();
+        assert!(one["detail"].as_str().unwrap().starts_with("In the Garden · Made day "));
+        assert!(one["value"].is_null() && one["error"].is_null());
+        assert_eq!(one["actionLabel"], json!("Manage…"));
+    }
+    #[test]
     fn stories_have_no_row_twice() {
         for story in STORIES {
             let mut ids: Vec<_> = shown(story, None, true).iter().map(|one| one["id"].to_string()).collect();
