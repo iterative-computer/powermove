@@ -636,6 +636,8 @@ pub struct TimelineSurface {
     controls: ControlStyleRegistry,
     clip_styles: Arc<pm_panel_timeline::render::ClipStyles>,
     clip_style_scope: Option<(u64, Option<String>)>,
+    /// [`Self::only_looked_at`].
+    looked_at: bool,
     delegate: Rc<dyn Delegate>,
     outline: Rc<Outline>,
     client: Option<TimelineClient>,
@@ -832,6 +834,9 @@ pub struct TimelineSurface {
     going: Arc<pm_panel_timeline::changes::Review>,
     review_starts: std::collections::HashMap<String, f64>,
     looking: pm_panel_timeline::changes::Looking,
+    /// Where clients' comments stand on the ruler (`review::pins`): the
+    /// moment of each stack and how far it reaches past it.
+    stood_on: Rc<[(f64, [f64; 2])]>,
     review_step: Option<usize>,
     /// The step the bar speaks of: the one gone to, once its picture is there.
     review_said: Option<usize>,
@@ -844,6 +849,8 @@ pub struct TimelineSurface {
     review_asked: bool,
     /// Where the bar was last drawn, in window points.
     change_bar_at: Drawn,
+    /// Where the card of the client's comment under the pointer is drawn.
+    note_at: Drawn,
     review_motion: pm_shell::motion::Motion<u64>,
     /// The change bar: the toolbar's glass pill, while a review waits.
     glass_bar: Option<(Entity<pm_shell::glass_bar::GlassBar>, Subscription, f32)>,
@@ -945,6 +952,7 @@ impl TimelineSurface {
             controls,
             clip_styles: Default::default(),
             clip_style_scope: None,
+            looked_at: false,
             delegate,
             outline,
             client: None,
@@ -1054,6 +1062,7 @@ impl TimelineSurface {
             going: Default::default(),
             review_starts: Default::default(),
             looking: Default::default(),
+            stood_on: Default::default(),
             review_step: None,
             review_said: None,
             review_went: None,
@@ -1061,6 +1070,7 @@ impl TimelineSurface {
             review_built: None,
             review_asked: false,
             change_bar_at: Default::default(),
+            note_at: Default::default(),
             review_motion: Default::default(),
             glass_bar: None,
             ghost_glass: None,
@@ -1291,13 +1301,17 @@ impl TimelineSurface {
             self.rebuild_presentation(cx);
         }
     }
+    /// It shows an edit that isn't the open one: what is rendered of that is
+    /// none of this one's.
+    pub(crate) fn only_looked_at(&mut self) {
+        self.looked_at = true;
+    }
     /// Readable audio originals by asset id: their clips draw waveforms.
     pub fn set_audio_sources(
         &mut self,
         sources: BTreeMap<String, PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        crate::waveforms::set_sources(&sources);
         if *self.sources != sources {
             self.sources = Arc::new(sources);
             self.rebuild_presentation(cx);
@@ -2122,7 +2136,7 @@ impl TimelineSurface {
     /// The disk render cache changed: the scene takes its bars, and the
     /// panel draws again only when they would draw other points.
     pub(crate) fn render_bars_changed(&mut self, cx: &mut Context<Self>) {
-        let Some(scene) = &self.scene else { return };
+        let Some(scene) = self.scene.as_ref().filter(|_| !self.looked_at) else { return };
         let bars = crate::render_frames::bars(self.model.index.comp_id.as_deref());
         let seen = self.drawn_bars(&bars) != self.drawn_bars(&scene.bars);
         let mut next = Scene::clone(scene);
@@ -2463,11 +2477,14 @@ impl TimelineSurface {
         .detach();
     }
     fn install(&mut self, built: Option<Built>, hold_time_mapping: bool, cx: &mut Context<Self>) {
-        let Some(built) = built else {
+        let Some(mut built) = built else {
             return;
         };
         if !self.current_composition(&built.model) {
             return;
+        }
+        if self.looked_at && !built.scene.bars.is_empty() {
+            Arc::make_mut(&mut built.scene).bars.clear();
         }
         let model = built.model.clone();
         // Gap bounds belong to one projection. An edit, mode switch or
@@ -2621,6 +2638,111 @@ impl TimelineSurface {
                 .overflow_hidden()
                 .text_color(rgb(self.tokens.colors.text))
                 .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    /// The rows of an edit that is only looked at: what each is of, in the
+    /// columns the outline has it, with nothing on it to press.
+    fn old_rows(&self, window: &Window) -> Option<AnyElement> {
+        use pm_shell::symbol::{Weight, symbol};
+        let scene = self.scene.as_ref()?;
+        let (t, m) = (&self.tokens, &self.tokens.metrics);
+        let (height, scroll) = (self.row_viewport_height(), self.view.scroll_y);
+        let width = self.view.layer_column as f32;
+        // Four switches stand side by side, then the kind.
+        let (first, each) = (m.hit * 2. / 3., m.hit * 5. / 6.);
+        let badge = first + each * 3.7;
+        let name_at = badge + m.kind_badge + t.space.xs;
+        let sign = |name: &str, color, middle: f32, window: &Window| {
+            div()
+                .absolute()
+                .left(px(middle - m.hit / 2.))
+                .w(px(m.hit))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(symbol(name, m.symbol_panel, Weight::Regular, color, window))
+        };
+        let linked = (0..).map_while(|ordinal| scene.span(ordinal)).filter(|(row, ..)| pm_panel_timeline::tracks::parse_linked_row(&row.id).is_some()).count();
+        let rows = scene.visible_range(scroll, height).filter_map(|ordinal| {
+            let (row, top, bottom) = scene.span(ordinal)?;
+            let base = div().absolute().left_0().w_full().top(px((top - scroll) as f32)).h(px((bottom - top) as f32)).overflow_hidden();
+            let name = |left: f32, before: Option<Div>, name: String| {
+                let fades = linear_gradient(90., linear_color_stop(rgba(t.colors.panel << 8), 0.), linear_color_stop(rgb(t.colors.panel), 1.));
+                let long = name.chars().count() as f32 * t.typography.body * 0.5 > width - left;
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .right_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .children(before)
+                    .child(name)
+                    .when(long, |d| d.child(div().absolute().right_0().h_full().w(px(m.hit)).bg(fades)))
+            };
+            if let pm_panel_timeline::render::RowContent::Track { clips } = &row.content {
+                let holds = match clips.as_slice() {
+                    [] => String::new(),
+                    [one] => one.name.clone(),
+                    many => format!("{} clips", many.len()),
+                };
+                let label = div()
+                    .flex_shrink_0()
+                    .mr(px(m.gap))
+                    .font_features(pm_shell::kit::tabular())
+                    .font_weight(gpui::FontWeight(t.typography.medium_weight))
+                    .text_color(rgb(if clips.is_empty() { t.colors.muted } else { t.colors.text }))
+                    .child(track_name(&row.id, linked)?);
+                return Some(
+                    base.child(name(m.gap * 2. + m.hit, Some(label), holds).text_color(rgb(t.colors.secondary)))
+                        .border_b(px(m.border))
+                        .border_color(rgb(t.colors.separator)),
+                );
+            }
+            let base = match pm_panel_timeline::v4::parse_row(&row.id).ok()? {
+                RowId::Layer(id) => {
+                    let layer = self.model.index.layer(&id)?;
+                    let (ground, ink) = crate::v4_compile::kind_badge(&layer.kind, t);
+                    let depth = m.timeline_indent * row.depth.min(4) as f32;
+                    let (on, off) = if &*layer.kind == "audio" { ("speaker.wave.2", "speaker.slash") } else { ("eye", "eye.slash") };
+                    base.child(if layer.visible { sign(on, t.colors.text, first, window) } else { sign(off, t.colors.muted, first, window) })
+                        .children(layer.locked.then(|| sign("lock.fill", t.colors.text, first + each * 2., window)))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(badge + depth))
+                                .top(px(((bottom - top) as f32 - m.kind_badge) / 2.))
+                                .size(px(m.kind_badge))
+                                .rounded(px(m.inner_radius))
+                                .bg(rgb(ground))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .children(crate::review::flip::kind_symbol(&layer.kind).map(|name| symbol(name, m.symbol_inline, Weight::Regular, ink, window))),
+                        )
+                        .child(name(name_at + depth, None, layer.name.to_string()))
+                }
+                RowId::Property { channel, .. } => base.child(name(name_at + m.timeline_indent, None, pm_panel_timeline::property_label(&channel))),
+                _ => base.child(name(name_at, None, row.accessibility_label.clone())),
+            };
+            Some(base.border_b(px(m.border)).border_color(rgb(t.colors.separator)))
+        });
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(m.ruler))
+                .w(px(width))
+                .h(px(height as f32))
+                .overflow_hidden()
+                .text_size(px(t.typography.body))
+                .text_color(rgb(t.colors.text))
+                .children(rows.collect::<Vec<_>>())
                 .into_any_element(),
         )
     }
@@ -6959,7 +7081,7 @@ impl TimelineSurface {
     pub fn scroll_time(&self) -> f64 {
         self.view.scroll_time
     }
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn scroll_y(&self) -> f64 {
         self.view.scroll_y
     }
@@ -8330,6 +8452,7 @@ impl Render for TimelineSurface {
         let ruler_tokens = self.tokens.clone();
         let ruler_controls = self.controls.clone();
         let (ruler_review, ruler_looking) = (self.review.clone(), self.looking.clone());
+        let stood_on = self.stood_on.clone();
         let time_thumb_tokens = self.tokens.clone();
         let time_thumb_controls = self.controls.clone();
         let rows_thumb_tokens = self.tokens.clone();
@@ -8838,16 +8961,24 @@ impl Render for TimelineSurface {
                                     (left, left + f32::from(text.width) as f64 + gutter)
                                 }).or_else(|| split_ruler_chip.map(|(left, right)| (left + reach, right + reach)));
                                 let cull = Cull::tracks(column, v.width, ruler as f64, 0.);
-                                // The cut markers stand over the ruler: a time
-                                // label one would cover is left out.
+                                // The cut markers and clients' comments stand
+                                // over the ruler: a time label one would cover
+                                // is left out.
                                 let pins = if ruler_review.ghosts.is_empty() {
                                     vec![]
                                 } else {
                                     pm_panel_timeline::changes::marker_ops(&frame, &ruler_review, &ruler_looking, &ruler_tokens)
                                 };
+                                let stands = pins.iter().filter(|p| p.shape == "cut-pin").map(|p| [p.bounds.x, p.bounds.x + p.bounds.width])
+                                    .chain(stood_on.iter().filter_map(|(at, [from, to])| {
+                                        let x = v.layer_column + (at - v.scroll_time) * v.pps;
+                                        // Scrolled away it covers nothing.
+                                        (x + to > column).then(|| x.max(column - from)).map(|x| [x + from, x + to])
+                                    }))
+                                    .collect::<Vec<_>>();
                                 let covered = |o: &Op| {
                                     o.id.starts_with("time:")
-                                        && pins.iter().filter(|p| p.shape == "cut-pin").any(|p| {
+                                        && stands.iter().any(|[from, to]| {
                                             let width = pm_panel_timeline::changes::text_width(
                                                 o.text.as_deref().unwrap_or_default(),
                                                 o.font_size,
@@ -8856,7 +8987,7 @@ impl Render for TimelineSurface {
                                             // dot, kept clear of its `minX`.
                                             let left = (o.bounds.x + (o.bounds.width - width) / 2.)
                                                 .max(o.detail["minX"].as_f64().unwrap_or(f64::MIN));
-                                            left < p.bounds.x + p.bounds.width + 2. && left + width > p.bounds.x - 2.
+                                            left < to + 2. && left + width > from - 2.
                                         })
                                 };
                                 paint_ops_where_with_controls(
@@ -9220,7 +9351,7 @@ impl Render for TimelineSurface {
             .children(morph_drop)
             .children(effect_row)
             .children(tip)
-            .children(self.fallback_outline(cx))
+            .children(if self.looked_at { self.old_rows(window) } else { self.fallback_outline(cx) })
             .children(self.graph_readout_element())
             .children(self.parent_pick_overlay(cx))
             .child(self.audio_overlay(cx))
@@ -9228,6 +9359,20 @@ impl Render for TimelineSurface {
             .children(change_bar)
             .children(self.easing_overlay(cx))
     }
+}
+/// A track's short name, `V1`. `linked` tracks of clips' own sound come before
+/// the other audio.
+fn track_name(row: &str, linked: usize) -> Option<String> {
+    use pm_panel_timeline::{tracks::{Area, parse_linked_row}, v4::parse_track_row};
+    if let Some(n) = parse_linked_row(row) {
+        return Some(format!("A{}", n + 1));
+    }
+    let (area, lane) = parse_track_row(row)?;
+    Some(match area {
+        Area::Video => format!("V{}", lane + 1),
+        Area::Audio => format!("A{}", linked + lane + 1),
+        Area::Captions => format!("C{}", lane + 1),
+    })
 }
 /// Where something was last drawn, in window points.
 type Drawn = Rc<std::cell::Cell<Option<Bounds<Pixels>>>>;
@@ -9532,6 +9677,13 @@ impl TimelineSurface {
             && self.looking.open.is_some()
         {
             card.read(cx).keep();
+        }
+    }
+    /// The ruler leaves out the times these stand on.
+    pub(crate) fn stand_on(&mut self, stood_on: Vec<(f64, [f64; 2])>, cx: &mut Context<Self>) {
+        if *self.stood_on != *stood_on {
+            self.stood_on = stood_on.into();
+            cx.notify();
         }
     }
     /// The newest review: ghosts, marks and seams are drawn from it.
@@ -10054,8 +10206,12 @@ impl TimelineSurface {
                 .into_any_element(),
         )
     }
-    /// What the playhead leaves clear, with its corners' radius: the change bar.
+    /// What the playhead leaves clear, with its corners' radius: a client's
+    /// comment, or the change bar.
     pub(crate) fn covers(&self) -> Option<(Bounds<Pixels>, f32)> {
+        if let Some(at) = self.note_at.get() {
+            return Some((at, self.tokens.radius.lg));
+        }
         self.change_bar_at.get().map(|at| match &self.glass_bar {
             Some((_, _, height)) => {
                 (at.inset((at.size.height - px(*height)) / 2.), height / 2.)
@@ -10074,6 +10230,14 @@ impl TimelineSurface {
         canvas(move |bounds, _, cx| tell_drawn(&at, Some(bounds), &delegate, cx), |_, _, _, _| {})
             .absolute()
             .inset_0()
+    }
+    /// Laid into a client's comment that shows over the tracks; and that none
+    /// does any more.
+    pub(crate) fn note_drawn(&self) -> impl IntoElement + use<> {
+        self.drawn_at(&self.note_at)
+    }
+    pub(crate) fn no_note(&self, cx: &mut App) {
+        tell_drawn(&self.note_at, None, &self.delegate, cx);
     }
     /// Brings the marks and the bar in as a review comes, and out as it goes.
     fn arrive(&mut self, window: &mut Window, cx: &mut Context<Self>) {

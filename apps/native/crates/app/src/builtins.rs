@@ -1,7 +1,7 @@
 //! Window-owned v4 runtime lifecycle and shell integration. The main thread
 //! only publishes immutable trees and enqueues input; JavaScript runs on owners.
 pub(crate) mod screens;
-use crate::{session::Controller, v4_view::SurfaceView};
+use crate::{review::flip, session::Controller, v4_view::SurfaceView};
 use gpui::{prelude::*, *};
 use pm_builtins::{BUILTIN_PANELS, Builtins, PlatformRequest, Publication};
 use serde_json::{Value, json};
@@ -486,6 +486,10 @@ pub struct Host {
     /// v4 extensions' viewer overlays (`overlays.viewer`).
     pub overlays: Option<Entity<crate::viewer_overlays::ViewerOverlays>>,
     pub comments: Option<Entity<crate::comments::CommentsSurface>>,
+    /// A client's comments on what they were sent, their switch in the
+    /// viewer's header, and their pins on the timeline.
+    pub(crate) client_notes: Option<Entity<crate::review::notes::ClientNotes>>,
+    client_switch: Option<Entity<crate::review::notes::Switch>>,
     /// Comments on the interface, in a window over this one while in use.
     pub interface_comments: Option<Entity<crate::comments::CommentsSurface>>,
     pub(crate) comment_layer: Option<WindowHandle<crate::comment_layer::Layer>>,
@@ -573,7 +577,8 @@ pub struct Host {
     pub(crate) export_small: bool,
     /// Asking other people of a shared project to render it.
     pub(crate) asking: crate::collab::ask_render::Asking,
-    pub export_tasks: Arc<std::sync::Mutex<pm_promedia::tasks::BackgroundTasks>>,
+    /// What the Export sheet offers of review links.
+    pub(crate) sending: crate::review::sending::sheet::Sheet,
     pub media_runtime: pm_panel_media::readiness::ObservedRuntime,
     media_probes: Arc<pm_builtins::delivery::MediaProbes>,
     /// The last settled observations and the single worker reading media.
@@ -742,6 +747,9 @@ impl Controller {
             *self.builtins.natives.sample_color.borrow_mut() = Some(Rc::new(move |at, cx| {
                 let owner = controller.upgrade().ok_or("Editor closed")?;
                 let v = owner.read(cx);
+                if flip::is_on(v) {
+                    return Err("Go to Mine to pick a color".into());
+                }
                 let slot = v
                     .host
                     .borrow()
@@ -797,13 +805,19 @@ impl Controller {
                 Rc::new(ControllerDelegate(cx.entity().downgrade()));
             let (kernel, tokens) = (self.kernel.clone(), self.host.borrow().tokens.clone());
             let comments = cx.new(|_| {
-                crate::comments::CommentsSurface::new(kernel, project.clone(), tokens, host)
+                crate::comments::CommentsSurface::new(kernel, project.clone(), tokens.clone(), host.clone())
             });
+            let editor = cx.entity().downgrade();
+            let clients = cx.new(|cx| crate::review::notes::ClientNotes::new(editor, host, comments.clone(), tokens, cx));
             self.builtins
                 .natives
                 .views
                 .borrow_mut()
-                .insert("viewer.comments".into(), comments.clone().into());
+                .insert("viewer.comments".into(), clients.clone().into());
+            let switch = cx.new(|cx| crate::review::notes::Switch::new(clients.clone(), cx));
+            self.builtins.natives.views.borrow_mut().insert(crate::review::notes::SWITCH.into(), switch.clone().into());
+            self.builtins.client_switch = Some(switch);
+            self.builtins.client_notes = Some(clients);
             comments.update(cx, |c, cx| c.refresh(cx));
             self.builtins.comments = Some(comments);
             let host: Rc<dyn crate::gizmo::Host> =
@@ -814,6 +828,9 @@ impl Controller {
             });
             comments.update(cx, |c, cx| c.refresh(cx));
             self.builtins.interface_comments = Some(comments);
+            if flip::is_on(self) {
+                flip::look::put(self, cx);
+            }
         }
         self.start_extensions(cx);
         let (tx, rx) = async_channel::bounded(1);
@@ -1323,7 +1340,7 @@ impl Controller {
         let facts = json!({"time":self.time(),"playing":playing,"looping":self.playback.looping,
             "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,
             "studioRender": status.as_ref().and_then(|s| s.studio_render),
-            "studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
+            "studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"review":crate::review::notes::linked(self, cx),"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
             "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"reduceInterfaceMotion":pm_shell::reduce_interface_motion(),"evenSidePanels":pm_shell::even_side_panels(),"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"workspaces":self.workspaces_fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"userMcp":crate::user_mcp::fact(cx),"interfaceMods":interface_mods,
             "tool": json!({ "tool": crate::session::canonical_tool_name(&self.tool), "toolShape": self.shape_variant }),
             "extensionHistory":self.builtins.extension_history.as_ref().map(|(id, versions, waiting)| json!({"id":id,"versions":versions,
@@ -1344,6 +1361,7 @@ impl Controller {
         // with agentStarters).
         // Read from the interface fact synced from the shell, never the shell
         // itself: facts are built while the shell may be mid-update.
+        facts["look"] = flip::fact(self);
         facts["agentStarters"] = self.builtins.interface_mods["agentStarters"].clone();
         facts["agentChanges"] = self.agent_changes.fact();
         facts["vectorEdit"] = vector_edit;
@@ -1507,12 +1525,45 @@ impl Controller {
         })
         .detach();
     }
+    /// What a client wrote follows the video it is about.
+    pub(crate) fn follow_client(&self, cx: &mut Context<Self>) {
+        if let Some(notes) = &self.builtins.client_notes {
+            App::notify(cx, notes.entity_id());
+        }
+    }
     /// The document, the playhead or the tool moved: the viewer's comments
     /// follow.
     pub(crate) fn refresh_comments(&self, cx: &mut Context<Self>) {
         for comments in [&self.builtins.comments, &self.builtins.interface_comments].into_iter().flatten() {
             comments.update(cx, |c, cx| c.refresh(cx));
         }
+    }
+    /// `review.turn`, `.next`, `.previous`, `.done` and `.dismiss`: a client's
+    /// comments from the keyboard. False when not one of them.
+    pub(crate) fn client_command(&mut self, what: &str, cx: &mut Context<Self>) -> bool {
+        use pm_cloud_client::wire::reviews::NoteState;
+        let Some(notes) = self.builtins.client_notes.clone() else { return false };
+        let does: fn(&mut crate::review::notes::ClientNotes, &mut Context<crate::review::notes::ClientNotes>) = match what {
+            "turn" => |notes, cx| notes.turn(cx),
+            "next" => |notes, cx| notes.step(1, cx),
+            "previous" => |notes, cx| notes.step(-1, cx),
+            "done" => |notes, cx| notes.settle(NoteState::Done, cx),
+            "dismiss" => |notes, cx| notes.settle(NoteState::Dismissed, cx),
+            _ => return false,
+        };
+        cx.defer(move |cx| notes.update(cx, does));
+        true
+    }
+    /// Escape puts the card away. In the editor's own edit it stands beside
+    /// the work, so there what is selected goes first.
+    pub(crate) fn close_client_note(&self, cx: &mut Context<Self>) -> bool {
+        let Some(notes) = self.builtins.client_notes.clone().filter(|notes| notes.read(cx).shows()) else { return false };
+        let selected = self.published.as_ref().is_some_and(|p| !p.selection.layers().is_empty());
+        if selected && !flip::is_on(self) {
+            return false;
+        }
+        cx.defer(move |cx| notes.update(cx, |notes, cx| notes.close(cx)));
+        true
     }
     /// `comment.open`, `.close`, `.resolve`, `.reopen` and `.delete`, each on
     /// a thread's id: the comments list's rows. False when not one of them.
@@ -2974,7 +3025,7 @@ impl Controller {
         Some(view.into_any_element())
     }
 
-    fn timeline_panel_tokens(&self) -> pm_design::Tokens {
+    pub(crate) fn timeline_panel_tokens(&self) -> pm_design::Tokens {
         let mut t = self.host.borrow().tokens.panel("timeline");
         if let Some(p) = &self.published
         {
@@ -3044,6 +3095,19 @@ impl Controller {
     }
 
     pub fn builtin_panel(
+        &mut self,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if id == "timeline" && flip::is_on(self) {
+            return flip::timeline_panel(self, bounds, window, cx);
+        }
+        self.own_builtin_panel(id, bounds, window, cx)
+    }
+    /// The panel as the editor's own edit has it.
+    pub(crate) fn own_builtin_panel(
         &mut self,
         id: &str,
         bounds: pm_shell::layout::Rect,
@@ -3376,7 +3440,7 @@ impl Controller {
         let header = if slot.is_some() { 0. } else { t.metrics.header };
         let body_h = (bounds.h - header).max(1.);
         // With Studio 3D views the main viewer is the first pane.
-        let split = self.host.borrow().viewer_split.get();
+        let split = if flip::is_on(self) { 1 } else { self.host.borrow().viewer_split.get() };
         let (body_w, body_h) = if split > 1 && slot.is_none() {
             let r = pm_shell::layout::Rect {
                 x: 0.,
@@ -3411,11 +3475,12 @@ impl Controller {
         self.view.cover = slot.is_some_and(|look| look.cover);
         // Free View fills the whole viewer body; the shot keeps its fit.
         let free = self.view.cover
-            || self
-                .builtins
-                .gizmos
-                .as_ref()
-                .is_some_and(|g| g.read(cx).studio_free());
+            || !flip::is_on(self)
+                && self
+                    .builtins
+                    .gizmos
+                    .as_ref()
+                    .is_some_and(|g| g.read(cx).studio_free());
         if self.view.fill.replace(free) != free {
             // The other view's picture still shows: not in this shape.
             self.host.borrow_mut().hold_viewer_picture();
@@ -3679,18 +3744,31 @@ impl Controller {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let header = self.own_builtin_header(id, bounds, tabbed, window, cx)?;
+        let looks = id == "timeline" && flip::is_on(self);
+        Some(if looks { flip::timeline_header(self, header, tabbed, cx) } else { header })
+    }
+    fn own_builtin_header(
+        &mut self,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
+        tabbed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         // Ensure the accepted header and body refer to the same native publication.
         // Only a drawn body places the timeline's native playhead and timecode:
         // a header folded over no body leaves them out.
         let place = self.builtins.timeline_place;
         let viewer_place = self.builtins.viewer_place;
-        let _ = self.builtin_panel(id, bounds, window, cx);
+        let _ = self.own_builtin_panel(id, bounds, window, cx);
         self.builtins.timeline_place = place;
         self.builtins.viewer_place = viewer_place;
         let view = self.builtins.views.get(id)?.clone();
         if !view.read(cx).has_header() || tabbed && view.read(cx).header_is_title() {
             return None;
         }
+        let placed = view.read(cx).has_semantic(crate::review::notes::SWITCH);
         let header = self
             .builtins
             .headers
@@ -3703,8 +3781,11 @@ impl Controller {
         // is laid out only by the style it is given, so one there, asked for
         // the full width of a box sized by it, came out with none and the
         // panel's + and menu did not show. Drawn in place instead.
+        // A viewer made over by an extension may have no place for the switch.
+        let switch = self.builtins.client_switch.clone().filter(|_| id == "viewer" && !placed);
+        let high = self.host.borrow().tokens.metrics.header;
         if tabbed {
-            return Some(div().flex().flex_none().h_full().child(header).into_any_element());
+            return Some(div().flex().flex_none().h_full().items_center().children(switch).child(header).into_any_element());
         }
         // Alone in its row: cached, drawn again only when its panel changes
         // (it observes the panel), not with every frame the window draws.
@@ -3714,9 +3795,11 @@ impl Controller {
         });
         Some(
             div()
+                .relative()
                 .w_full()
                 .when_some(agent_pad, |d, (left, right)| d.pl(px(left)).pr(px(right)))
                 .child(header.cached(StyleRefinement::default().w_full()))
+                .children(switch.map(|switch| div().absolute().top_0().left_0().w_full().h(px(high)).flex().items_center().justify_center().child(switch)))
                 .into_any_element(),
         )
     }
@@ -3986,6 +4069,7 @@ impl Controller {
         self.start_builtins(cx);
         if id == "export" {
             self.look_for_renders(cx);
+            self.look_for_links(cx);
         }
         if id == "settings" {
             // Settings › Media shows the protected folders as they are now,
@@ -4888,6 +4972,14 @@ impl Controller {
                     self.asking_pressed(request.input["action"].as_str().unwrap_or(""), cx);
                     Ok(Value::Null)
                 }
+                "export.send" => {
+                    self.send_link(&request.input, cx);
+                    Ok(Value::Null)
+                }
+                "export.send.press" => {
+                    self.link_pressed(request.input["action"].as_str().unwrap_or(""), cx);
+                    Ok(Value::Null)
+                }
                 "export.destination.choose" => {
                     self.choose_builtin_export_destination(request.input.clone(), cx);
                     Ok(Value::Null)
@@ -4916,6 +5008,8 @@ impl Controller {
                         if retry && result.is_ok() {
                             let _ = this.update(cx, |v, cx| v.render_pending(cx));
                         }
+                        // It may have been a client's video.
+                        cx.update(crate::review::sending::resume);
                         runtime.platform_reply(request.id, result.map(|_| Value::Null));
                     }).detach();
                     continue;
@@ -6503,7 +6597,9 @@ impl Controller {
         cx: &mut Context<Self>,
     ) {
         self.host.borrow_mut().defer_viewer_raster(after.is_some());
-        if let Some(host) = &self.extensions.host {
+        if let Some(host) = &self.extensions.host
+            && !flip::is_on(self)
+        {
             host.shell_state(serde_json::json!({
                 "zoom": self.view.zoom.unwrap_or(1.),
                 "fit": self.view.zoom.is_none(),
@@ -6517,26 +6613,15 @@ impl Controller {
             }
             let Ok(pending) = this.update(cx, |v, cx| {
                 if after.is_some() {
-                    let layer = metal::MetalLayer::new();
-                    let old = v.host.borrow().viewer_layer();
-                    if pm_engine_service::layers::configure_layer(
-                        objc2::MainThreadMarker::new().unwrap(),
-                        &layer,
-                        &old.device(),
-                    )
-                    .is_ok()
-                        && v.host.borrow_mut().stage_viewer_raster(layer.clone())
-                        && let Some(viewer) = &v.viewer
-                    {
-                        let surround = v.host.borrow().tokens.viewer_surround();
-                        v.agent_glow.back(&layer, surround);
-                        let crop = v.host.borrow().viewer_crop.get().map(|[x, y, canvas_width, canvas_height]| pm_engine_service::Crop { x, y, canvas_width, canvas_height });
-                        let _ = viewer.retarget(layer, crop);
-                        v.builtins.frame_outline = Default::default();
-                    }
+                    v.redraw_at_zoom();
                 }
                 v.host.borrow_mut().defer_viewer_raster(false);
                 cx.notify();
+                // How a client's video is looked at is nobody's to keep.
+                if flip::is_on(v) {
+                    v.update_view_builtins(cx);
+                    return None;
+                }
                 v.write_ui()
             }) else {
                 return;
@@ -6549,6 +6634,38 @@ impl Controller {
                 v.refresh(cx);
             });
         }));
+    }
+    /// Zooms or pans the picture that is looked at.
+    pub(crate) fn navigate(&mut self, change: crate::gizmo::Navigate, cx: &mut Context<Self>) {
+        let limit = self.zoom_limit();
+        let center = self.viewer_center();
+        self.view.navigate(change, center, limit);
+        self.write_view(Some(crate::gizmo::NAVIGATION_IDLE), cx);
+        let needs_refresh = {
+            let mut host = self.host.borrow_mut();
+            host.viewer_transform(self.dimensions, Some(self.view.scale.get()), self.view.shown_pan());
+            host.place_cached_viewer()
+        };
+        if needs_refresh {
+            self.redraw_at_zoom();
+        }
+        cx.notify();
+    }
+    /// Has the picture that is looked at drawn for the zoom it has now, in a
+    /// layer that takes over once that is there.
+    fn redraw_at_zoom(&mut self) {
+        let Some(viewer) = flip::viewer(self).cloned() else { return };
+        let layer = metal::MetalLayer::new();
+        let old = self.host.borrow().viewer_layer();
+        if pm_engine_service::layers::configure_layer(objc2::MainThreadMarker::new().unwrap(), &layer, &old.device()).is_ok()
+            && self.host.borrow_mut().stage_viewer_raster(layer.clone())
+        {
+            let surround = self.host.borrow().tokens.viewer_surround();
+            self.agent_glow.back(&layer, surround);
+            let crop = self.host.borrow().viewer_crop.get().map(|[x, y, canvas_width, canvas_height]| pm_engine_service::Crop { x, y, canvas_width, canvas_height });
+            let _ = viewer.retarget(layer, crop);
+            self.builtins.frame_outline = Default::default();
+        }
     }
     /// The viewer slot's centre, window points.
     fn viewer_center(&self) -> Point<Pixels> {
@@ -7185,45 +7302,7 @@ impl crate::gizmo::Host for ControllerDelegate {
         });
     }
     fn navigate(&self, change: crate::gizmo::Navigate, cx: &mut App) {
-        let _ = self.0.update(cx, |v, cx| {
-            let limit = v.zoom_limit();
-            let center = v.viewer_center();
-            v.view.navigate(change, center, limit);
-            v.write_view(Some(crate::gizmo::NAVIGATION_IDLE), cx);
-            let needs_refresh = {
-                let mut host = v.host.borrow_mut();
-                host.viewer_transform(v.dimensions, Some(v.view.scale.get()), v.view.shown_pan());
-                host.place_cached_viewer()
-            };
-            if needs_refresh
-                && let Some(viewer) = &v.viewer
-            {
-                let layer = metal::MetalLayer::new();
-                let old = v.host.borrow().viewer_layer();
-                if pm_engine_service::layers::configure_layer(
-                    objc2::MainThreadMarker::new().unwrap(),
-                    &layer,
-                    &old.device(),
-                )
-                .is_ok()
-                    && v.host.borrow_mut().stage_viewer_raster(layer.clone())
-                {
-                    let surround = v.host.borrow().tokens.viewer_surround();
-                    v.agent_glow.back(&layer, surround);
-                    let crop = v.host.borrow().viewer_crop.get().map(
-                        |[x, y, canvas_width, canvas_height]| pm_engine_service::Crop {
-                            x,
-                            y,
-                            canvas_width,
-                            canvas_height,
-                        },
-                    );
-                    let _ = viewer.retarget(layer, crop);
-                    v.builtins.frame_outline = Default::default();
-                }
-            }
-            cx.notify();
-        });
+        let _ = self.0.update(cx, |v, cx| v.navigate(change, cx));
     }
     fn report(&self, message: String, cx: &mut App) {
         crate::timeline_surface::Delegate::report(self, message, cx);

@@ -2,8 +2,9 @@
 //! people's words: shown, never acted on.
 use super::extensions::{called, called_in_cloud};
 use pm_cloud_client::wire::{
-    people::{Activity, Detail, Named, Notice, ReceivedInvite, WorkspaceRole},
+    people::{Activity, Detail, Named, Notice, ReceivedInvite, SentToo, WorkspaceRole},
     renders::RenderState,
+    reviews::{Answer, Round},
     sync::OpenExtension,
 };
 
@@ -26,6 +27,26 @@ fn role(role: Option<WorkspaceRole>) -> &'static str {
     match role {
         Some(WorkspaceRole::Owner) => "an owner",
         _ => "a member",
+    }
+}
+/// What a client did, in a line: “Alder left 3 comments on V2”.
+pub fn round(round: &Round) -> String {
+    did(round, "")
+}
+/// The same with `of` after the video: which project it is, where that isn't
+/// in front.
+fn did(round: &Round, of: &str) -> String {
+    let client = if round.client.is_empty() { "A client" } else { &round.client };
+    let notes = match round.notes {
+        0 => None,
+        1 => Some("a comment".to_owned()),
+        n => Some(format!("{n} comments")),
+    };
+    match (round.answer, notes) {
+        (Some(Answer::Approved), None) => format!("{client} approved V{}{of}", round.number),
+        (Some(Answer::Approved), Some(notes)) => format!("{client} approved V{}{of} and left {notes}", round.number),
+        (_, Some(notes)) => format!("{client} left {notes} on V{}{of}", round.number),
+        (_, None) => format!("{client} asks for changes to V{}{of}", round.number),
     }
 }
 /// `None` for a kind this version doesn't know.
@@ -83,16 +104,24 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
         "render_finished" => {
             format!("{person} finished rendering {project}. The video is in its Export window.")
         }
-        "footage_ending" => {
-            format!("Footage of {workspace} leaves the cloud{}. Until then it can all be downloaded.", on(detail))
-        }
-        "footage_removed" => {
-            format!("Footage of {workspace} left the cloud. An owner can bring it back by paying for it{}.", until(detail))
-        }
-        "footage_back" => format!("The footage of {workspace} is back in the cloud."),
+        "footage_ending" => match sent(detail) {
+            Some(SentToo::Only) => format!("Videos at the review links of {workspace} leave the cloud{} unless an owner pays for them. Comments stay.", on(detail)),
+            Some(SentToo::Too) => format!("Footage of {workspace} and the videos at its review links leave the cloud{}. Until then it can all be downloaded.", on(detail)),
+            None => format!("Footage of {workspace} leaves the cloud{}. Until then it can all be downloaded.", on(detail)),
+        },
+        "footage_removed" => match sent(detail) {
+            Some(SentToo::Only) => format!("Videos at the review links of {workspace} left the cloud. An owner can bring them back by paying for them{}.", until(detail)),
+            Some(SentToo::Too) => format!("Footage of {workspace} and the videos at its review links left the cloud. An owner can bring it back by paying for it{}.", until(detail)),
+            None => format!("Footage of {workspace} left the cloud. An owner can bring it back by paying for it{}.", until(detail)),
+        },
+        "footage_back" => match sent(detail) {
+            Some(SentToo::Only) => format!("The videos at the review links of {workspace} are back in the cloud."),
+            _ => format!("The footage of {workspace} is back in the cloud."),
+        },
         "project_finished" => {
             format!("{person} finished {project}. Its footage left the cloud; the edit and its history stay.")
         }
+        "review_round" => format!("{}.", detail.review.as_ref().map_or_else(|| "A client answered".into(), |round| did(round, &format!(" of “{}”", round.title)))),
         "mac_asking" => format!("{mac} asks to approve things for your account."),
         "mac_recovering" => format!(
             "{mac} is being let in by email. If that isn’t you, refuse it now."
@@ -105,6 +134,9 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
         },
         _ => return None,
     })
+}
+fn sent(detail: &Detail) -> Option<SentToo> {
+    detail.footage.as_ref()?.sent
 }
 fn on(detail: &Detail) -> String {
     detail.footage.as_ref().map_or_else(|| " soon".into(), |f| format!(" on {}", super::day(f.at)))
@@ -121,9 +153,11 @@ fn about(detail: &Detail) -> String {
 /// The title of a notice worth a notification while another app is in front:
 /// somebody waits for the person, what they waited for came, or footage goes
 /// unless something is done.
-pub fn aloud(kind: &str) -> Option<&'static str> {
+pub fn aloud(kind: &str, detail: &Detail) -> Option<&'static str> {
     match kind {
+        "footage_ending" if sent(detail) == Some(SentToo::Only) => Some("Review videos leave the cloud"),
         "footage_ending" => Some("Footage leaves the cloud"),
+        "review_round" => Some("Review Link"),
         "render_asked" => Some("Render request"),
         "render_declined" => Some("Render declined"),
         "render_failed" => Some("Render failed"),
@@ -193,7 +227,9 @@ pub fn activity(line: &Activity, extensions: &[OpenExtension]) -> Option<String>
         "history_started_again" => format!("started the history of {project} again"),
         "media_removed" => "removed clips only old versions used".into(),
         "media_restored" => "put clips of old versions back".into(),
+        "footage_removed" if sent(detail) == Some(SentToo::Only) => return Some(format!("Videos at review links left {workspace}")),
         "footage_removed" => return Some(format!("Footage past what is paid for left {workspace}")),
+        "footage_back" if sent(detail) == Some(SentToo::Only) => return Some(format!("Videos at the review links of {workspace} came back")),
         "footage_back" => return Some(format!("The footage of {workspace} came back")),
         "project_finished" => format!("finished {project} and took its footage out of the cloud"),
         "proxies_only" => "chose to keep full-size footage out of the cloud".into(),
@@ -246,7 +282,7 @@ mod tests {
             "unsuspended", "guest_change_accepted", "extension_blocked", "mac_asking",
             "mac_approved", "mac_recovering", "mac_removed", "signed_in", "render_asked",
             "render_accepted", "render_declined", "render_cancelled", "render_failed", "render_finished",
-            "footage_ending", "footage_removed", "footage_back", "project_finished",
+            "footage_ending", "footage_removed", "footage_back", "project_finished", "review_round",
         ];
         for kind in kinds {
             // With nothing known of it, and with everything.
@@ -260,6 +296,34 @@ mod tests {
             }
         }
         assert_eq!(text("something_new", &Detail::default()), None);
+    }
+    #[test]
+    fn footage_that_goes_is_called_what_it_is() {
+        let said = |kind: &str, sent: serde_json::Value| {
+            let of = json!({"workspace": {"id": "w", "name": "Studio"}, "footage": {"at": "2026-12-24T10:00:00.000Z", "sent": sent}});
+            text(kind, &detail(of)).unwrap()
+        };
+        for (kind, only) in [("footage_ending", "unless an owner pays for them. Comments stay."), ("footage_removed", "by paying for them"), ("footage_back", "are back")] {
+            let one = said(kind, json!("only"));
+            assert!(one.contains("ideos at the review links of Studio") && one.contains(only) && !one.contains("ootage"), "{one}");
+            // What a newer cloud may say reads as before.
+            assert_eq!(said(kind, json!("else")), said(kind, json!(null)));
+            assert!(!said(kind, json!(null)).contains("review"));
+        }
+        assert!(said("footage_ending", json!("too")).starts_with("Footage of Studio and the videos at its review links leave the cloud on"));
+    }
+    #[test]
+    fn a_clients_round_is_one_line() {
+        let said = |notes: u32, answer: Option<&str>| {
+            let id = "00000000-0000-4000-8000-000000000001";
+            let of = json!({"id": id, "documentId": "P1", "client": "Alder", "title": "Film", "videoId": id, "number": 2, "notes": notes, "answer": answer});
+            text("review_round", &detail(json!({ "review": of }))).unwrap()
+        };
+        assert_eq!(said(1, None), "Alder left a comment on V2 of “Film”.");
+        assert_eq!(said(3, Some("changes")), "Alder left 3 comments on V2 of “Film”.");
+        assert_eq!(said(0, Some("changes")), "Alder asks for changes to V2 of “Film”.");
+        assert_eq!(said(0, Some("approved")), "Alder approved V2 of “Film”.");
+        assert_eq!(said(2, Some("approved")), "Alder approved V2 of “Film” and left 2 comments.");
     }
     #[test]
     fn a_request_to_render_is_a_question_only_while_it_is_open() {

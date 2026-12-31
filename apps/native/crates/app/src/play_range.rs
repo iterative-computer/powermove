@@ -235,6 +235,8 @@ impl Controller {
     /// never become a return position for a later stop.
     pub fn transport(&mut self, command: TransportCommand) -> bool {
         match command {
+            // Nobody sees it now, and nobody is to hear it.
+            TransportCommand::Play { .. } if crate::review::flip::is_on(self) => return false,
             TransportCommand::Play { rate } if rate != PlaybackRate::STOPPED => {
                 if !self.running() {
                     self.shape_run();

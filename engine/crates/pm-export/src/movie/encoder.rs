@@ -71,8 +71,10 @@ impl Encoder {
             // A frame's time is its number.
             c.time_base = rational(spec.rate.den(), spec.rate.num());
             c.framerate = rational(spec.rate.num(), spec.rate.den());
-            c.gop_size = ((2.0 * spec.rate.to_f64()).floor() as c_int).max(1);
-            c.max_b_frames = if ON_A_CARD { 3 } else { 0 };
+            // A page that plays it gets its frames in order, and a keyframe a second.
+            let web = for_a_page(spec);
+            c.gop_size = ((if web { 1.0 } else { 2.0 } * spec.rate.to_f64()).floor() as c_int).max(1);
+            c.max_b_frames = if ON_A_CARD && !web { 3 } else { 0 };
             c.bit_rate = i64::from(spec.codec.bitrate_bps().unwrap_or(0));
             c.rc_max_rate = 2 * c.bit_rate;
             let (primaries, transfer, matrix) = spec.tags.cicp();
@@ -174,6 +176,10 @@ impl Drop for Parameters {
     }
 }
 
+fn for_a_page(spec: &ExportSpec) -> bool {
+    matches!(spec.codec, Codec::H264 { web: true, .. })
+}
+
 /// The encoder for `spec`, the frames it takes, and its options.
 fn choice(spec: &ExportSpec) -> (&'static str, c_int, Vec<(&'static str, String)>) {
     let ten = spec.codec.depth() == 10;
@@ -204,7 +210,7 @@ fn choice(spec: &ExportSpec) -> (&'static str, c_int, Vec<(&'static str, String)
         ("rc-lookahead", "32"),
         ("spatial-aq", "1"),
         ("temporal-aq", "1"),
-        ("b_ref_mode", "middle"),
+        ("b_ref_mode", if for_a_page(spec) { "disabled" } else { "middle" }),
     ];
     (name, format, options.map(|(k, v)| (k, v.into())).to_vec())
 }
@@ -225,7 +231,7 @@ fn lacks(spec: &ExportSpec) -> CardLacks {
     match spec.codec {
         same if opens(same) => CardLacks::Size,
         Codec::Hevc { ten_bit: true, .. } if opens(hevc) => CardLacks::TenBit,
-        Codec::Hevc { .. } if opens(Codec::H264 { bitrate_bps }) => CardLacks::Hevc,
+        Codec::Hevc { .. } if opens(Codec::H264 { bitrate_bps, web: false }) => CardLacks::Hevc,
         _ => CardLacks::Encoder,
     }
 }

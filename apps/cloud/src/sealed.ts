@@ -20,3 +20,20 @@ export async function unseal(env: CloudflareBindings, purpose: string, token: st
     return JSON.parse(new TextDecoder().decode(decode(body)));
   } catch { return null; }
 }
+
+/* The same for what nobody may read but us: encrypted, for the database to keep. */
+const lockKey = async (env: CloudflareBindings, purpose: string) =>
+  crypto.subtle.importKey('raw', await crypto.subtle.digest('SHA-256', encoder.encode(`locked:${purpose}:${env.BETTER_AUTH_SECRET}`)), 'AES-GCM', false, ['encrypt', 'decrypt']);
+export async function lock(env: CloudflareBindings, purpose: string, text: string): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  return `${base64url(iv)}.${base64url(new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await lockKey(env, purpose), encoder.encode(text))))}`;
+}
+/** Null for one locked under another secret. */
+export async function unlock(env: CloudflareBindings, purpose: string, locked: string): Promise<string | null> {
+  try {
+    const [iv = '', body = ''] = locked.split('.');
+    return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: decode(iv) }, await lockKey(env, purpose), decode(body)));
+  } catch { return null; }
+}
+/** What this server says of `text`, always the same and nobody else's to work out. */
+export const signed = async (env: CloudflareBindings, purpose: string, text: string): Promise<string> => base64url(new Uint8Array(await crypto.subtle.sign('HMAC', await key(env, purpose), encoder.encode(text))));

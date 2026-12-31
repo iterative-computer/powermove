@@ -1,6 +1,6 @@
 /* A provider of machines made up for tests: slow, full, gone, and one that loses its answers. And the machine it starts, which
    asks our server as a real one would, over its routes. */
-import { exchangeMessage, PASS_HEADER } from '@powermove/registry/wire';
+import { exchangeMessage, MACHINE_PASS_HEADER } from '@powermove/registry/wire';
 import { sha256Hex } from '@powermove/registry/git';
 import { base64url } from '../src/base64url';
 import type { Door, Order } from '../src/cloud/door';
@@ -41,7 +41,7 @@ export async function machine(send: Send, order: Order) {
   const sign = async (message: string) => base64url(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, new TextEncoder().encode(message))));
   let pass = '';
   const call = async (method: string, path: string, body?: unknown, more: Record<string, string> = {}) => {
-    const response = await send(`/v2/machine${path}`, { method, headers: { [PASS_HEADER]: pass, ...(body !== undefined && !(body instanceof Uint8Array) && { 'content-type': 'application/json' }), ...more }, body: body === undefined ? undefined : body instanceof Uint8Array ? new Uint8Array(body) : JSON.stringify(body) });
+    const response = await send(`/v2/machine${path}`, { method, headers: { [MACHINE_PASS_HEADER]: pass, ...(body !== undefined && !(body instanceof Uint8Array) && { 'content-type': 'application/json' }), ...more }, body: body === undefined ? undefined : body instanceof Uint8Array ? new Uint8Array(body) : JSON.stringify(body) });
     const bytes = new Uint8Array(await response.arrayBuffer()), json = response.headers.get('content-type')?.includes('json');
     return { status: response.status, bytes, body: json ? JSON.parse(new TextDecoder().decode(bytes)) as any : null };
   };

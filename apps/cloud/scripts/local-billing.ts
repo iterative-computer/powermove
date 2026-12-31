@@ -1,6 +1,7 @@
 /* The whole local billing stack in one command: Postgres (Docker Compose), the fake Stripe, the AI simulator,
    the Stripe products (stripe:setup against the fake) and the Worker (wrangler dev), then seed data:
-   Jude on Free, Mara on Aerolite with a few days of usage, so the app's billing UI has something to show.
+   Jude on Free, Mara on Aerolite with a few days of usage, so the app's billing UI has something to show, and Kit on Aero with
+   review links, on the page of theirs beside it (apps/review).
    Nothing leaves this machine; no real keys are read. Ctrl-C stops the Worker and the fakes; Postgres keeps
    running until `bun run local:down`.
 
@@ -11,7 +12,8 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { Pool } from 'pg';
-import { databaseUrl, ports, stack, workerUrl } from './lib/local-env';
+import { databaseUrl, ports, reviewUrl, stack, workerUrl, wranglerEnv } from './lib/local-env';
+import { answers, startReviewPage } from './lib/review-page';
 import { configOf } from './lib/environment';
 import { MARK, MARK_KEY } from '../src/mark';
 import { FAKE_SECRET_KEY, FAKE_WEBHOOK_SECRET, startFakeStripe } from './fake-stripe';
@@ -30,7 +32,7 @@ const run = async (command: string[], env: Record<string, string | undefined> = 
   return out;
 };
 
-console.log(`Stack ${stack}: Postgres :${ports.postgres}, Worker :${ports.worker}, fake Stripe :${ports.stripe}, AI simulator :${ports.ai}`);
+console.log(`Stack ${stack}: Postgres :${ports.postgres}, Worker :${ports.worker}, fake Stripe :${ports.stripe}, AI simulator :${ports.ai}, review page :${ports.review}`);
 process.stdout.write(await run(['bun', 'scripts/local-up.ts']));
 
 const stripe = startFakeStripe({ port: ports.stripe, webhookUrl: `${workerUrl}/v2/stripe/webhook` });
@@ -41,6 +43,7 @@ const billingVars: Record<string, string> = {
   LOCAL_POSTGRES: '1',
   DATABASE_URL: databaseUrl,
   APP_ORIGIN: workerUrl,
+  REVIEW_ORIGIN: reviewUrl,
   STRIPE_SECRET_KEY: FAKE_SECRET_KEY,
   STRIPE_WEBHOOK_SECRET: FAKE_WEBHOOK_SECRET,
   STRIPE_API_BASE: stripe.url,
@@ -64,21 +67,21 @@ const varsFile = resolve(cloud, `.wrangler/local-billing/${stack}.vars`);
 await mkdir(resolve(varsFile, '..'), { recursive: true });
 const kept = base.split('\n').filter(line => !Object.keys(billingVars).some(key => line.startsWith(`${key}=`)));
 await writeFile(varsFile, [...kept, ...Object.entries(billingVars).map(([key, value]) => `${key}=${value}`)].join('\n') + '\n');
-const state = `.wrangler/state-${stack}`, config = staging ? 'wrangler.staging.jsonc' : 'wrangler.jsonc';
+const state = resolve(cloud, `.wrangler/state-${stack}`), config = staging ? 'wrangler.staging.jsonc' : 'wrangler.jsonc';
 if (staging) for (const { bucket_name: name } of configOf(config).r2_buckets!) await run(['bunx', 'wrangler', 'r2', 'object', 'put', `${name}/${MARK_KEY}`, '--pipe', '--local', '--persist-to', state, '--config', config], {}, MARK);
 const worker = Bun.spawn(['bunx', 'wrangler', 'dev', '--config', config, '--port', String(ports.worker), '--inspector-port', String(ports.inspector), '--test-scheduled', '--env-file', varsFile, '--persist-to', state], {
-  cwd: cloud, stdout: 'inherit', stderr: 'inherit',
+  cwd: cloud, env: wranglerEnv(state), stdout: 'inherit', stderr: 'inherit',
 });
 children.push(worker);
 const stop = async () => { for (const child of children) child.kill(); await stripe.stop(); await ai.stop(); process.exit(0); };
 process.on('SIGINT', () => { void stop(); });
 process.on('SIGTERM', () => { void stop(); });
+process.on('uncaughtException', (error) => { console.error(error); for (const child of children) child.kill(); process.exit(1); });
 
-for (let i = 0; ; i++) {
-  if ((await fetch(`${workerUrl}/health`).catch(() => null))?.ok) break;
-  if (i > 120 || worker.exitCode !== null) throw new Error('The Worker did not start.');
-  await Bun.sleep(500);
-}
+await answers(`${workerUrl}/health`, worker);
+const page = await startReviewPage(state, staging);
+children.push(page);
+await answers(`${reviewUrl}/robots.txt`, page);
 
 // Seed: Jude and Mara with sessions (local:seed), then Mara through Checkout and a few days of Aero use.
 const seed = await run(['bun', 'scripts/local-seed.ts']);
@@ -115,12 +118,14 @@ if (mara.credits.used === 0) {
   mara = await (await api(maraToken, '/v2/billing')).json() as any;
 }
 
+process.stdout.write(await run(['bun', 'scripts/local-review.ts']));
 console.log(`
 Local billing stack ${stack} is up.
   Worker        ${workerUrl}
   fake Stripe   ${stripe.url}   (Checkout and Portal pages; POST /_fake/subscriptions/<id>/renew | fail-renewal | end)
   AI simulator  ${ai.url}
+  review page   ${reviewUrl}
   Jude (Free)       ${judeToken}
   Mara (Aerolite)   ${maraToken}   credits ${mara.credits.remaining} of ${mara.credits.included} left
-Ctrl-C stops the Worker and the fakes; \`bun run local:down\` removes Postgres.`);
+Ctrl-C stops both Workers and the fakes; \`bun run local:down\` removes Postgres.`);
 await new Promise(() => {});

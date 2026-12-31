@@ -103,7 +103,9 @@ pub fn refused(command: &str) -> Option<Option<&'static str>> {
         | "moveTabToNewWindow"
         | "nextTab" | "previousTab" | "checkForUpdates" | "help" | "palette" | "fieldMenu"
         | "agent" | "importNewProjectMedia" | "bringWorkspace" | "bringSignIns" | "panelLibrary" | "welcomeIntro"
-        | "contactSupport" => None,
+        | "contactSupport" | "reviewLink" => None,
+        // A client's comments, and the editor's word on them, are the person's.
+        _ if command.starts_with("review.") => None,
         "open" | "openRecent" => Some("open_project"),
         "projects" => Some("list_projects"),
         "newProject" => Some("create_project"),
@@ -384,6 +386,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_clients_comments_are_the_persons_to_settle() {
+        let rows = pm_shell::menu::palette_rows();
+        let theirs: Vec<_> = rows.iter().filter(|(_, command, _)| command.starts_with("review.")).collect();
+        assert_eq!(theirs.len(), 5);
+        assert!(theirs.iter().all(|(_, command, _)| check(command, &Default::default()).is_err()));
+    }
     /// Every command a person can reach (menus, the palette, keys) has an
     /// agent route: run_command, or a named tool that does the same job;
     /// only commands that are not edits (windows, the app) have none.
@@ -426,9 +435,11 @@ mod tests {
                     "bringSignIns",
                     "panelLibrary",
                     "welcomeIntro",
-                    "contactSupport"
+                    "contactSupport",
+                    "reviewLink"
                 ]
-                .contains(&command.as_str()),
+                .contains(&command.as_str())
+                    || command.starts_with("review."),
                 "{command} is an edit with no agent route"
             );
         }

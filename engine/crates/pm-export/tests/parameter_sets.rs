@@ -134,6 +134,7 @@ fn check(name: &str, codec: Codec, container: Container, tags: ColorTags) {
 
 const H264: Codec = Codec::H264 {
     bitrate_bps: 8_000_000,
+    web: false,
 };
 const HEVC8: Codec = Codec::Hevc {
     bitrate_bps: 8_000_000,

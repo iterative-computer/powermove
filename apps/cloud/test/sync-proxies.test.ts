@@ -122,7 +122,7 @@ test('what nothing smaller stands in for goes as it is', () => withData(async (d
 async function later(data: Data, s: Studio) {
   await data.db.execute(sql`update workspace_media set leased_until = now() - interval '2 days' where leased_until is not null`);
   await data.db.execute(sql`update media_blobs set last_seen_at = now() - interval '90 days'`);
-  await sweepStorage(data, s.env.MEDIA); await sweepStorage(data, s.env.MEDIA);
+  await sweepStorage(data, s.env); await sweepStorage(data, s.env);
 }
 
 test('an upload begun before the push that names it an original isn’t let in when it is finished', () => withData(async (data) => {

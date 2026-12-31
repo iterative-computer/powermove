@@ -37,6 +37,7 @@ fn spec(file: &str, codec: Codec, container: Container, tags: ColorTags) -> Expo
 pub fn h264() -> ExportSpec {
     let codec = Codec::H264 {
         bitrate_bps: 200_000,
+        web: false,
     };
     spec("h264.mp4", codec, Container::Mp4, ColorTags::Rec709QuickTime)
 }

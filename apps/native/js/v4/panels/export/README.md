@@ -6,6 +6,7 @@ The export window: settings, destination, progress and the render queue (panel `
 - The host publishes the project's facts and the run on the `project` query's `export` channel. Every change asks for a new `export.plan`; the plan says what will be written and what stops it.
 - Commands: `export.begin`, `export.cancel`, `export.retry`, `export.without`, `export.reveal`, `export.destination.choose`, `export.preset.save`, `export.reset`, `export.queue.add`, `export.queue.list`, `export.queue.action`, `export.dismiss`.
 - In a shared project `ask` says who else could render it and how the last one asked for goes: `export.ask` asks, `export.ask.press` is a button of its line.
+- `send` says which review links the composition can go to and what stands in the way: `export.send` freezes the edit and sends it, `export.send.press` is a way out. `link.ts`: what the person set. `link-page.tsx`: the settings page for it. The video is a job of the queue that starts by itself.
 - The engine writes the file. The panel never claims a result the host has not published.
 
 ## Customizing a fork

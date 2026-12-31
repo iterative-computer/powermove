@@ -33,7 +33,7 @@ const OPEN: readonly (readonly [method: string, path: RegExp])[] = [
   ['GET', /^\/v1\/store\//], ['POST', /^\/v1\/store\/versions$/],
   ['POST', /^\/v2\/stripe\/webhook$/],
   ['GET', /^\/v2\/(billing\/return|invites\/open)$/],
-  ['GET', /^\/v2\/media\/[^/]+$/],
+  ['GET', /^\/v2\/(media|reviews\/file)\/[^/]+$/],
   ['POST', /^\/v2\/machine\/(exchange|alive|uploads|uploads\/[^/]+\/finish|finish|stop)$/], ['GET', /^\/v2\/machine\/files(\/[^/]+)?$/], ['PUT', /^\/v2\/machine\/uploads\/[^/]+\/parts\/[^/]+$/],
 ];
 /** Refuses whoever has no session, everywhere but `OPEN`. Asked twice: first whoever brings none at all, so that nobody passing

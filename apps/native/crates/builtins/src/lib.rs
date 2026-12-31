@@ -3,6 +3,7 @@
 #![cfg_attr(test, recursion_limit = "512")]
 mod agent_context;
 pub mod agent_completion;
+pub mod agent_held;
 mod agent_host;
 mod agent_media;
 mod agent_reader;
@@ -698,7 +699,7 @@ impl Builtins {
             let mut out = json!({"threadId":thread,"runId":session.run.as_ref().map(|r| r.id.clone()),
                 "busy":session.run.is_some(),"provider":session.settings.provider.name(),
                 "model":session.settings.model,"reasoningEffort":session.settings.effort,
-                "access":if session.settings.access == Access::Editor { "editor" } else { "project" },
+                "access":if session.settings.access.confined() { "editor" } else { "project" },
                 "status":if session.run.is_some() { "running" } else if tool == "thread_cancel" { "cancelled" } else { "idle" }});
             if let (Some(out), Some(extra)) = (out.as_object_mut(), extra.as_object()) {
                 out.extend(extra.clone());
@@ -2977,6 +2978,11 @@ impl Builtins {
     pub fn observe_export_ask(&self, ask: Value) -> Result<Ticket<Evaluation>> {
         self.realm_of("export")?.eval(format!("runtime.engine('export.askObserve',{ask});__pmBuiltin.publish()"))
     }
+    /// The review links the open composition can go to, and what stands in
+    /// the way of one; null where there is nothing to send.
+    pub fn observe_export_send(&self, send: Value) -> Result<Ticket<Evaluation>> {
+        self.realm_of("export")?.eval(format!("runtime.engine('export.sendObserve',{send});__pmBuiltin.publish()"))
+    }
     /// Native shell facts, scoped to this window. Changes wake only the chrome realm.
     pub fn update_status_bar(&self, state: Value) {
         {
@@ -4536,11 +4542,12 @@ impl EngineProxy for Broker {
                 backend.native.export["sequence"] = json!(backend.native.export["sequence"].as_u64().unwrap_or(0) + 1);
                 Ok(Value::Null)
             }
-            "export.askObserve" => {
+            "export.askObserve" | "export.sendObserve" => {
                 let mut backend = entry.backend.shared();
+                let what = if operation == "export.askObserve" { "ask" } else { "send" };
                 match input {
-                    Value::Null => _ = backend.native.export.as_object_mut().map(|export| export.remove("ask")),
-                    ask => backend.native.export["ask"] = ask.clone(),
+                    Value::Null => _ = backend.native.export.as_object_mut().map(|export| export.remove(what)),
+                    facts => backend.native.export[what] = facts.clone(),
                 }
                 backend.native.export["sequence"] = json!(backend.native.export["sequence"].as_u64().unwrap_or(0) + 1);
                 Ok(Value::Null)

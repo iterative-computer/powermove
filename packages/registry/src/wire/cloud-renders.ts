@@ -132,7 +132,7 @@ export const CLOUD_MEDIA_BYTES = SYNC_LIMITS.mediaBytes;
    Its order holds a ticket. Exchange turns that into a pass, once the provider says that this machine is running: for the key the
    machine made, which signs; another key ends the attempt. The pass (`X-Powermove-Pass`) reads this render's files and hands in one video, for as
    long as the machine says that it is alive. `over` 410: the render doesn't need this machine any more, which then stops. */
-export const PASS_HEADER = 'X-Powermove-Pass';
+export const MACHINE_PASS_HEADER = 'X-Powermove-Pass';
 /** What the key signs, over its own name too. ECDSA P-256 with SHA-256, r and s. */
 export const exchangeMessage = (ticket: string, key: string) => `powermove-machine\n1\n${ticket}\n${key}`;
 const Range = z.object({ after: Sha256.optional() });

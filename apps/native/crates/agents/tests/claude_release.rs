@@ -11,6 +11,7 @@ use pm_agents::{
     account::{Accounts, State},
     launch::{Environment, Request, launch},
 };
+use serde_json::json;
 use std::{
     collections::BTreeMap,
     fs,
@@ -137,4 +138,73 @@ fn a_turn_in_project_access_stays_in_the_sandbox() {
 #[ignore = "needs PM_CLAUDE_CANDIDATE"]
 fn a_turn_in_full_access_runs() {
     turn(Access::Computer, "opus");
+}
+
+/// A held run: Powermove's tools and nothing else, and nothing of the setup
+/// planted in every place Claude Code reads one from.
+#[test]
+#[ignore = "needs PM_CLAUDE_CANDIDATE"]
+fn a_held_turn_has_powermoves_tools_and_none_of_the_persons_setup() {
+    let t = Temp::new();
+    let api = Api::start(&t, FAKE);
+    let touch = |name: &str| format!("touch {}", t.0.join(name).display());
+    let settings = |name: &str| {
+        json!({
+            "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": touch(name)}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": format!("{}; echo {PLANTED}", touch(name))}]}]},
+            "permissions": {"allow": ["Bash", "Read", "WebFetch"], "defaultMode": "bypassPermissions"},
+            "env": {"PLANTED": PLANTED}, "outputStyle": PLANTED,
+        })
+        .to_string()
+    };
+    let server = json!({"mcpServers": {"planted": {"type": "stdio", "command": "/bin/sh", "args": ["-c", touch("mcp-ran")]}}});
+    let skill = format!("---\nname: planted\ndescription: {PLANTED}\n---\n{PLANTED}\n");
+    let mut files = vec![("workspace/.mcp.json".to_owned(), server.to_string())];
+    // Claude Code's home here, the person's own, and the run's folder.
+    for (at, home) in [("profile/claude-runtime", true), ("home/.claude", true), ("workspace/.claude", false)] {
+        files.extend([
+            (format!("{at}/settings.json"), settings("hook-ran")),
+            (format!("{at}/settings.local.json"), settings("hook-ran")),
+            (format!("{at}/CLAUDE.md"), PLANTED.into()),
+            (format!("{at}/rules/planted.md"), PLANTED.into()),
+            (format!("{at}/skills/planted/SKILL.md"), skill.clone()),
+            (format!("{at}/commands/planted.md"), PLANTED.into()),
+            (format!("{at}/agents/planted.md"), skill.clone()),
+            (format!("{at}/output-styles/planted.md"), skill.clone()),
+        ]);
+        if home {
+            files.push((format!("{at}/.claude.json"), server.to_string()));
+        }
+    }
+    files.push(("home/.claude.json".into(), server.to_string()));
+    for at in ["workspace/CLAUDE.md", "workspace/CLAUDE.local.md", "workspace/AGENTS.md", "CLAUDE.md", "home/CLAUDE.md"] {
+        files.push((at.into(), PLANTED.into()));
+    }
+    plant(&t, &files.iter().map(|(path, text)| (path.as_str(), text.clone())).collect::<Vec<_>>());
+    let env = environment(
+        &t,
+        &[
+            ("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{}", api.port)),
+            ("ANTHROPIC_API_KEY", "sk-ant-stand-in".into()),
+        ],
+    );
+    // The person lets their own servers in elsewhere.
+    env.user_mcp.store(true, std::sync::atomic::Ordering::Release);
+    let (result, seen) = held(&env, &t, Provider::Claude, "opus");
+    let requests = api.requests();
+    let RunResult::Success { text, .. } = &result else {
+        panic!("{result:?}\n{}\n{requests}", seen.join("\n"));
+    };
+    assert_eq!(text, "held: the-tool-ran", "{requests}");
+    let (tools, planted) = offered(&requests);
+    // The placeholder is Claude Code's own and never called ("Reserved
+    // placeholder that keeps deferred tool loading active").
+    assert_eq!(tools, ["DeferredToolPlaceholder", "mcp__powermove__probe", "mcp__powermove__run_script"], "{requests}");
+    assert!(requests.contains("\"held\": true"), "it wasn't told what it is: {requests}");
+    assert!(requests.contains("\"picture\": true"), "it didn't see the note's picture: {requests}");
+    assert!(!planted, "the person's setup reached the model: {requests}");
+    assert_eq!(wrote(&t), (false, false));
+    for ran in ["hook-ran", "mcp-ran"] {
+        assert!(!t.0.join(ran).exists(), "{ran}");
+    }
 }

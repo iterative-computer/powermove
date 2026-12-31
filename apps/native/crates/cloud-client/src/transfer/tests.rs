@@ -67,8 +67,11 @@ impl Transport for Fake {
             }
             return reply(206, bytes);
         }
-        let path = r.path.strip_prefix(&format!("/v2/projects/{PROJECT}/")).unwrap();
+        let whose = r.path.strip_prefix("/v2/projects/").or(r.path.strip_prefix("/v2/reviews/")).unwrap();
+        let path = whose.strip_prefix(&format!("{PROJECT}/")).unwrap();
         if path == "uploads" {
+            let kind = if r.path.starts_with("/v2/reviews/") { "review" } else { "media" };
+            assert_eq!(body["kind"], kind);
             let size = body["size"].as_u64().unwrap();
             let mut parts: Vec<_> = held.parts.keys().copied().collect();
             parts.sort();
@@ -144,7 +147,7 @@ impl Setup {
         }
     }
     fn send(&self, files: &[Outgoing], transfer: &Transfer) -> Result<()> {
-        send_files(&self.cloud, &self.project, files, transfer)
+        send_files(&self.cloud, (&self.project).into(), files, transfer)
     }
     fn want(&self, sha256: &Sha256) -> Wanted {
         Wanted {
@@ -182,6 +185,25 @@ fn files_of_every_size_arrive_as_they_are() {
     assert_eq!(progress.done(), progress.total());
     // One this project never had isn't found by its hash.
     assert_eq!(s.fetch(&[s.want(&sha(b"other"))], &Transfer::default()).unwrap(), [Fetched::NotShared]);
+}
+#[test]
+fn a_video_for_a_client_goes_on_after_a_cut_and_a_small_one_is_no_media() {
+    let s = setup();
+    let review = Uuid::new(PROJECT).unwrap();
+    let send = |file: &Outgoing| send_files(&s.cloud, Objects::Review(&review), &[file.clone()], &Transfer::default().brief());
+    let file = s.file("V2.mp4", &big());
+    // One part of three is up.
+    s.fake.held().cut_after = Some(2);
+    assert!(send(&file).is_err());
+    let up = s.fake.held().parts.len();
+    assert!(up == 1, "{up}");
+    s.fake.held().cut_after = None;
+    send(&file).unwrap();
+    assert_eq!(s.fake.asked("/parts/"), 3, "no part goes twice");
+    let small = s.file("V3.mp4", b"short");
+    send(&small).unwrap();
+    assert_eq!(s.fake.asked("/media"), 0);
+    assert!(s.fake.held().files.contains_key(small.sha256.as_str()));
 }
 #[test]
 fn small_files_count_as_they_go_up() {

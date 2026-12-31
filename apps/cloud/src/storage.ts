@@ -22,6 +22,8 @@ export const leaseEnd = sql`now() + ${sql.raw(`interval '${LEASE_HOURS} hours'`)
 export const heldObject = (row: string) => sql.raw(`(${row}.dropped_at is not null and ${row}.leased_until is null)`);
 export const heldMedia = (row: string) => sql.raw(`(${row}.removed_at is not null and ${row}.leased_until is null)`);
 
+/** The files of a workspace's review links, as `f`: videos, and the pictures beside them and their notes. */
+const reviewFiles = (workspaceId: string) => sql`from review_files f join reviews r on r.id = f.review_id where r.workspace_id = ${workspaceId}::uuid`;
 /** What cloud renders take of a workspace's storage: their files, whole or on their way, and what an open one keeps free for its video. */
 const cloudBytes = (workspaceId: string): SQL => sql`(select coalesce(sum(size), 0) from cloud_files c where workspace_id = ${workspaceId}::uuid and (attempt is null or exists (select 1 from cloud_renders r where r.video_id = c.id)))
   + (select coalesce(sum(size), 0) from uploads where workspace_id = ${workspaceId}::uuid and render_id is not null and attempt is null)
@@ -31,12 +33,14 @@ export const cloudStored = async (db: Db, workspaceId: string) => Number(rowsOf<
 /** `uploading` goes by itself, within days: uploads that aren't finished, and what is there for renders in the cloud. */
 export interface Usage { used: number; held: number; uploading: number }
 export async function usage(db: Db, workspaceId: string, guest?: string): Promise<Usage> {
+  // A guest sends no video.
+  const links = (which: SQL): SQL => guest === undefined ? sql`(select coalesce(sum(f.size), 0) ${reviewFiles(workspaceId)} ${which})` : sql`0`;
   const theirs = (table: string): SQL => guest === undefined ? sql`` : table === 'uploads' ? sql`and user_id = ${guest} and by_guest` : sql`and added_by = ${guest} and by_guest`;
   const [row] = rowsOf<{ objects: string; media: string; held: string; uploading: string; cloud: string }>(await db.execute(sql`select
     (select coalesce(sum(size), 0) from workspace_objects where workspace_id = ${workspaceId}::uuid ${theirs('objects')}) as objects,
-    (select coalesce(sum(size), 0) from workspace_media where workspace_id = ${workspaceId}::uuid ${theirs('media')}) as media,
+    (select coalesce(sum(size), 0) from workspace_media where workspace_id = ${workspaceId}::uuid ${theirs('media')}) + ${links(sql``)} as media,
     (select coalesce(sum(size), 0) from workspace_objects o where workspace_id = ${workspaceId}::uuid and ${heldObject('o')} ${theirs('objects')})
-      + (select coalesce(sum(size), 0) from workspace_media m where workspace_id = ${workspaceId}::uuid and ${heldMedia('m')} ${theirs('media')}) as held,
+      + (select coalesce(sum(size), 0) from workspace_media m where workspace_id = ${workspaceId}::uuid and ${heldMedia('m')} ${theirs('media')}) + ${links(sql`and f.taken_at is not null`)} as held,
     (select coalesce(sum(size), 0) from uploads where workspace_id = ${workspaceId}::uuid and render_id is null ${theirs('uploads')}) as uploading, ${guest === undefined ? cloudBytes(workspaceId) : sql`0`} as cloud`));
   const uploading = Number(row!.uploading) + Number(row!.cloud);
   return { used: Number(row!.objects) + Number(row!.media) + uploading, held: Number(row!.held), uploading };

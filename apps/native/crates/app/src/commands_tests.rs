@@ -150,6 +150,7 @@ fn every_keymap_and_menu_command_has_an_owner(_: &mut TestAppContext) {
                 .iter()
                 .any(|s| match_arm(s, name))
             || name.starts_with("tool")
+            || name.strip_prefix("review.").is_some_and(|what| match_arm(include_str!("builtins.rs"), what))
     };
     let mut names: Vec<String> = pm_shell::keyboard::shipped()
         .into_iter()

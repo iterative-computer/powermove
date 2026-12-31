@@ -489,7 +489,7 @@ impl Controller {
         })
     }
     /// The open project alone, which needs no account.
-    fn open_project(&self) -> Option<OpenProject> {
+    pub(crate) fn open_project(&self) -> Option<OpenProject> {
         let (session, published) = (self.session.clone()?, self.published.clone()?);
         let project = published.file_project.clone()?;
         let window = Editor {
@@ -916,6 +916,12 @@ impl Controller {
     }
     /// Asks the cloud who is ahead, unless that was just asked.
     pub(crate) fn look_at_sharing(&mut self, cx: &mut Context<Self>) {
+        if let Some(document) = self.published.as_deref().and_then(crate::takes_panel::document_id) {
+            if let Some(session) = &self.session {
+                crate::review::fix::opened(&document, &session.project, cx);
+            }
+            crate::review::links::look_if_old(&document, cx);
+        }
         let Some(name) = self.sharing_name() else {
             return;
         };
