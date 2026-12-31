@@ -95,6 +95,8 @@ pub struct ClientNotes {
     corner: usize,
     placed: Option<[f32; 2]>,
     held: bool,
+    /// The viewer's size it stood in: in another it looks for its place anew.
+    room: [f32; 2],
     clock: Clock,
     /// When the open one's drawing began to be drawn again.
     draws: Option<(Uuid, Instant)>,
@@ -162,7 +164,7 @@ impl ClientNotes {
         cx.observe_global::<sending::Going>(|s, cx| if s.ending { cx.notify() }).detach();
         Self {
             editor, host, own, tokens, review: None, video: None, newest: None, open: None, ending: false, card: None, does: vec![], others: vec![],
-            bounds: Default::default(), place: Animated::new([0.; 2], Spring::SNAP, POINT_PRECISION), corner: 0, placed: None, held: false,
+            bounds: Default::default(), place: Animated::new([0.; 2], Spring::SNAP, POINT_PRECISION), corner: 0, placed: None, held: false, room: [0.; 2],
             clock: Clock::default(), draws: None, shown: None, stood: None, keeps: None, unticked: BTreeSet::new(), ahead: None,
         }
     }
@@ -807,6 +809,7 @@ impl Render for ClientNotes {
         // Too small for one: the comments are on the timeline.
         let card = if wide >= NoteCard::LEAST && view[1] >= 180. { self.the_card(&now, (wide, high), window, cx) } else { self.card = None; None };
         let dt = self.clock.tick(Instant::now()).min(1. / 30.);
+        let resized = std::mem::replace(&mut self.room, view) != view;
         root.children(layers).children(card.map(|card| {
             let (high, there) = { let card = card.read(cx); (card.high(), card.there()) };
             let to = match self.placed {
@@ -818,7 +821,11 @@ impl Render for ClientNotes {
                     at
                 }
                 None => {
-                    let (corner, to) = stands(picture, view, [wide, high], covered, self.corner, gap);
+                    let (corner, to) = stands(picture, view, [wide, high], covered, if resized { 0 } else { self.corner }, gap);
+                    // With the edge it stands at, not after it.
+                    if resized && corner == self.corner && !self.place.moving() {
+                        self.place.snap(to);
+                    }
                     self.corner = corner;
                     to
                 }
