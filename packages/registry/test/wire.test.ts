@@ -73,7 +73,7 @@ test('a render in the cloud is asked for only as a machine can make it', () => {
   for (const one of [{ maximum: -1 }, { maximum: 1.5 }, { engine: '../newest' }, { offCloud: ['x'] }, { price: 0 }]) expect(body.safeParse({ ...asked, ...one }).success).toBe(false);
   // What a machine says is numbers and hashes. It has no words of its own.
   const { body: stop } = W.Machine.Stop.Req.shape;
-  expect(stop.safeParse({ reason: 'missing', file: 'a'.repeat(64) }).success).toBe(true);
+  expect(stop.safeParse({ reason: 'missing', composition: '0123456789abcdef', layer: 'a'.repeat(16), asset: 'f'.repeat(16) }).success).toBe(true);
   for (const one of [{ reason: 'Sign in again' }, { reason: 'ours' }, { reason: 'crashed', text: 'Sign in again' }]) expect(stop.safeParse(one).success).toBe(false);
 });
 

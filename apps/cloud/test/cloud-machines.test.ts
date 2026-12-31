@@ -107,17 +107,18 @@ test('a pass opens its own render’s files and one video, and nothing else', ()
 }));
 
 test('a machine that lies gets nothing done, and nothing it says is shown', () => withData(async (data) => {
-  const s = await studio(data), { member } = s, id = await s.waiting(member), sha = await sha256Hex(bytesOf('footage'));
+  const s = await studio(data), { member } = s, id = await s.waiting(member);
   await s.go();
   const it = await s.boot(), { id: upload } = await it.send(film());
   // Done before it checked anything; a video that is none.
   expect(said(await it.finish(upload))).toEqual([409, 'changed']);
   expect((await it.call('POST', '/alive', { stage: 'done' })).status).toBe(400);
   expect((await it.call('POST', '/stop', { reason: 'ours' })).status).toBe(400);
-  expect((await it.call('POST', '/stop', { reason: 'missing', file: sha, text: 'Sign in at …' })).status).toBe(400);
-  // What it names is told only if the render has it.
-  await it.call('POST', '/stop', { reason: 'cannot_draw', file: 'f'.repeat(64), item: 3, frame: 99_999 });
-  expect((await member.ask('GET', s.at(id))).body).toMatchObject({ state: 'failed', cost: 0, failure: { reason: 'cannot_draw', files: [], item: 3, frame: null } });
+  const layer = '0123456789abcdef', asset = 'fedcba9876543210';
+  for (const more of [{ text: 'Sign in at …' }, { layer: 'Sign in at …' }, { layer: `${layer}0` }, { layer: 'My secret title' }, { asset: layer.toUpperCase() }]) expect((await it.call('POST', '/stop', { reason: 'missing', ...more })).status).toBe(400);
+  // Where it was is kept as it was told, and a frame only if the render has that many.
+  await it.call('POST', '/stop', { reason: 'cannot_draw', layer, asset, frame: 99_999 });
+  expect((await member.ask('GET', s.at(id))).body).toMatchObject({ state: 'failed', cost: 0, failure: { reason: 'cannot_draw', files: [], composition: null, layer, asset, frame: null } });
   const next = await s.waiting(member);
   await s.go();
   const bad = await s.boot(); await bad.alive('drawing'); await s.later(20); await bad.alive('checking', 1000);

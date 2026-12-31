@@ -139,7 +139,7 @@ fn a_stranger_sees_nothing_of_ours() {
 #[ignore = "root in a container"]
 fn what_it_does_ends_in_a_code() {
     for (mode, reason) in [
-        ("stops", "cannot_draw 19"),
+        ("stops", "cannot_draw 19 composition:0123456789abcdef layer:0123456789abcdef"),
         ("no video", "crashed"),
         ("link", "crashed"),
         ("link out", "crashed"),

@@ -12,8 +12,17 @@ pub struct Told {
     /// Of 1000.
     pub drawn: u32,
     pub checking: bool,
-    /// Why it stopped, and at which frame.
-    pub stopped: Option<(u8, Option<u32>)>,
+    pub stopped: Option<Stopped>,
+}
+
+/// Why it stopped, and where.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stopped {
+    pub code: u8,
+    pub frame: Option<u32>,
+    /// The composition, the layer and the asset, by the 16 digits that are
+    /// told of an id.
+    pub places: [Option<u64>; 3],
 }
 
 /// The longest line it has a use for.
@@ -33,13 +42,23 @@ impl Told {
             ["frames", n] if self.frames == 0 => self.frames = number(n).unwrap_or(0),
             ["drawn", n] => self.drawn = self.drawn.max(number(n).map_or(0, |n| far(n, self.frames))),
             ["checked", n] if number(n).is_some() => self.checking = true,
-            // The places after the frame are for whoever has the project.
-            ["stopped", code, frame, _, _, _] if self.stopped.is_none() => {
-                self.stopped = code.parse().ok().map(|code| (code, number(frame)));
+            ["stopped", code, frame, composition, layer, asset] if self.stopped.is_none() => {
+                let stopped = |code| Stopped {
+                    code,
+                    frame: number(frame),
+                    places: [composition, layer, asset].map(|id| place(id)),
+                };
+                self.stopped = code.parse().ok().map(stopped);
             }
             _ => {}
         }
     }
+}
+
+/// An id's 16 digits, as a number: whatever else is written there is none.
+fn place(id: &str) -> Option<u64> {
+    let digits = id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    digits.then(|| u64::from_str_radix(id, 16).ok()).flatten()
 }
 
 /// Reads until nobody writes any more. A line that is too long is dropped
@@ -77,8 +96,9 @@ mod tests {
     fn its_numbers_are_heard() {
         let heard = told(b"frames 200\ndrawn 50\ndrawn 100\n");
         assert_eq!(heard, Told { frames: 200, drawn: 500, ..Told::default() });
+        let at = Stopped { code: 22, frame: Some(19), places: [Some(0x0123_4567_89ab_cdef), None, None] };
         let heard = told(b"frames 200\ndrawn 200\nchecked 3\nstopped 22 19 0123456789abcdef - -\nstopped 1 - - - -\n");
-        assert_eq!(heard, Told { frames: 200, drawn: 1000, checking: true, stopped: Some((22, Some(19))) });
+        assert_eq!(heard, Told { frames: 200, drawn: 1000, checking: true, stopped: Some(at) });
     }
 
     #[test]
@@ -89,6 +109,11 @@ mod tests {
         text.extend(b"\nframes ");
         text.extend(vec![b'1'; 500]);
         assert_eq!(told(&text), Told::default());
+        // A place is 16 digits or nothing.
+        for id in ["My secret title", "AAAAAAAABBBBBBBB", "+123456789abcdef", "0123456789abcdef0", "0123456789abcde\u{e9}"] {
+            let heard = told(format!("stopped 20 - {id} {id} {id}\n").as_bytes()).stopped;
+            assert!(heard.is_none_or(|s| s.places == [None; 3]), "{id}");
+        }
         // It never goes back, never past the end, and counts its frames once.
         let heard = told(b"frames 10\nframes 1000\ndrawn 4000000\ndrawn 1\n");
         assert_eq!(heard, Told { frames: 10, drawn: 1000, ..Told::default() });

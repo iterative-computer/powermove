@@ -125,7 +125,7 @@ is never opened as a video there.
 | It ends with | The server hears |
 | --- | --- |
 | the folder or its settings don't read (10, 11) | `folder` |
-| a layer, a file or a format isn't for here (12, 20, 22, 23) | `cannot_draw`, and the frame |
+| a layer, a file or a format isn't for here (12, 20, 22, 23) | `cannot_draw` |
 | a layer's file isn't there (21) | `missing` |
 | no room (51, or before it began) | `disk` |
 | the video failed its check (60) | `broken` |
@@ -133,6 +133,11 @@ is never opened as a video there.
 | too much time, a signal, or anything else | `crashed` |
 | a file isn't what the list says | `lost` |
 | a wall isn't there, or doesn't hold | `walls` |
+
+With it go the frame, and the short ids of the composition, the layer and the
+file it stopped at, where the renderer named them ([the whole
+video](whole-video.md)). Whoever has the project finds the layer by that; the
+server can't.
 
 ## The machine's folder
 
