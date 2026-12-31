@@ -187,6 +187,13 @@ impl Sync {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn directory_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(target_os = "macos")]
 /// An open directory descriptor follows Finder renames and moves on its volume.
 fn directory_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
     use std::os::fd::AsRawFd;

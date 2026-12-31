@@ -37,8 +37,6 @@ use std::{
     time::Duration,
 };
 
-const APPLICATION_SUPPORT: &str = "Library/Application Support";
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     /// Absent on an override with no source: isolated dev and test profiles.
@@ -63,7 +61,7 @@ impl Plan {
         let support = home
             .clone()
             .filter(|home| !home.is_empty())
-            .map(|home| PathBuf::from(home).join(APPLICATION_SUPPORT));
+            .map(|home| pm_environment::folders_in(&PathBuf::from(home)).data);
         let isolated = profile.is_some();
         let defaults = support.as_deref().map(pm_first_launch::default_paths);
         let profile = profile.or_else(|| defaults.as_ref().map(|c| c.native_profile.clone()))?;

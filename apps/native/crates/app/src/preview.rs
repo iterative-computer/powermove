@@ -116,7 +116,7 @@ pub fn start(profile: Option<&Path>, development: bool) -> Result<()> {
     Ok(())
 }
 fn support(home: &Path) -> PathBuf {
-    home.join("Library/Application Support")
+    pm_environment::folders_in(home).data
 }
 /// The main app's profile to copy from. A development launch may name one
 /// (`PM_PREVIEW_MAIN_PROFILE`, a fixture); a harness launch
