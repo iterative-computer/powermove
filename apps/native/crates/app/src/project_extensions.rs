@@ -296,6 +296,7 @@ fn origin(directory: &Path, project: &str) -> std::io::Result<()> {
     fs::write(directory.join(ORIGIN), marker)
 }
 
+#[cfg(target_os = "macos")]
 pub fn sheet(
     frame: Frame,
     tokens: pm_design::Tokens,
@@ -344,6 +345,15 @@ pub fn sheet(
     })
     .ok()?;
     Some(rx)
+}
+#[cfg(not(target_os = "macos"))]
+pub fn sheet(
+    _: Frame,
+    _: pm_design::Tokens,
+    _: gpui::AnyWindowHandle,
+    _: &mut AsyncApp,
+) -> Option<async_channel::Receiver<Choice>> {
+    None
 }
 
 /// Captures the provider attribution from this window. Only the disk read

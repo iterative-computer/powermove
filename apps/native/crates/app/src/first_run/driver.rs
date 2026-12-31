@@ -60,14 +60,12 @@ struct Driver {
 #[derive(Clone)]
 enum GateWindow {
     Welcome(gpui::WindowHandle<pm_shell::welcome_view::WelcomeView>),
-    #[cfg(target_os = "macos")]
     Stage(crate::first_run_stage::StageWindow),
 }
 impl GateWindow {
     fn activate(&self, cx: &mut gpui::App) {
         let _ = match self {
             Self::Welcome(h) => h.update(cx, |_, window, _| window.activate()),
-            #[cfg(target_os = "macos")]
             Self::Stage(s) => {
                 s.activate(cx);
                 Ok(())
@@ -140,7 +138,6 @@ impl Driver {
                 .update(cx, |_, window, _| pm_shell::os_window(window))
                 .ok()
                 .flatten(),
-            #[cfg(target_os = "macos")]
             Some(GateWindow::Stage(stage)) => stage.ns_window(cx),
             None => None,
         };
@@ -200,7 +197,6 @@ impl Driver {
         let handle = self.window.borrow().clone();
         let animating = frame.animate;
         let began = match handle {
-            #[cfg(target_os = "macos")]
             Some(GateWindow::Stage(stage)) => {
                 stage.set_frame(frame, cx);
                 false
@@ -633,7 +629,6 @@ impl Driver {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
             // The wave carries the card away; the lights come up on the app.
-            #[cfg(target_os = "macos")]
             Some(GateWindow::Stage(stage)) => stage.hand_off(cx),
             None => {}
         }

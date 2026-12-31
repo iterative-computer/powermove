@@ -5,14 +5,8 @@
 //! the Store) run this flow and draw it with the Welcome view's sign-in
 //! block; the registry calls are `cloud`'s (`send_code`, `verify_code`,
 //! Google's return link, the handle).
-use gpui::{AnyWindowHandle, App, AppContext as _, Bounds, Entity, WindowBounds, WindowKind};
 use pm_shell::welcome::{Button, Frame, SignIn as SignInFrame, SignInStage};
-use pm_shell::welcome_view::{OnAction, WelcomeView, sheet_size};
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 /// Resend is offered again this long after a code goes out.
 pub(crate) const RESEND_AFTER: Duration = Duration::from_secs(30);
@@ -357,8 +351,13 @@ fn sheet_frame(flow: &SignInFlow) -> Frame {
 }
 
 /// The sheet itself, on a window.
+#[cfg(target_os = "macos")]
 mod sheet;
+#[cfg(target_os = "macos")]
 pub use sheet::open;
+/// Accounts are not here yet.
+#[cfg(not(target_os = "macos"))]
+pub fn open(_: pm_shell::OsWindow, _: &mut gpui::App) {}
 
 #[cfg(test)]
 mod tests {

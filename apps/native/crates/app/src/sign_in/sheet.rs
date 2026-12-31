@@ -1,5 +1,8 @@
 //! The sign-in sheet: its window, its workers and its buttons.
 use super::*;
+use gpui::{AnyWindowHandle, App, AppContext as _, Bounds, Entity, WindowBounds, WindowKind};
+use pm_shell::welcome_view::{OnAction, WelcomeView, sheet_size};
+use std::{cell::RefCell, rc::Rc};
 
 /// The open sign-in sheet: its flow, its view and window.
 struct Sheet {

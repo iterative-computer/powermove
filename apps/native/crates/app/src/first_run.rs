@@ -2043,8 +2043,14 @@ pub fn later_store(plan: &Plan, events: impl FnMut(Event) -> Result<()>) -> Resu
 }
 
 /// How `Flow` runs, in the stage or the Welcome window.
+#[cfg(target_os = "macos")]
 mod driver;
+#[cfg(target_os = "macos")]
 pub use driver::{gate, play_sound};
+#[cfg(not(target_os = "macos"))]
+mod plain;
+#[cfg(not(target_os = "macos"))]
+pub use plain::gate;
 pub type Server = Arc<std::sync::Mutex<Option<pm_mcp::transport::LoopbackServer>>>;
 #[derive(Clone)]
 struct Library {
@@ -2286,8 +2292,6 @@ fn play_chime() {
             }
         });
 }
-#[cfg(not(target_os = "macos"))]
-fn play_chime() {}
 #[cfg(test)]
 #[path = "first_run_tests.rs"]
 mod tests;
