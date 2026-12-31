@@ -412,7 +412,11 @@ impl HeadlessRuntime {
         let _ = self.connection.disconnect();
         let drained = if drain_exports {
             let export_jobs = self.tools.automation.lock().unwrap().export_jobs.clone();
-            export_jobs.drain(export_jobs.limit)
+            let drained = export_jobs.drain(export_jobs.limit);
+            for failure in export_jobs.failures() {
+                eprintln!("Powermove host: an export its client left behind failed: {failure}");
+            }
+            drained
         } else {
             Ok(())
         };

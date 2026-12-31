@@ -1586,7 +1586,16 @@ fn a_last_export_keeps_the_library_until_it_is_done() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let ask = |busy| request_headless_handoff(&profile, Duration::from_secs(5), busy, || {}).unwrap();
-    assert_eq!(ask(Duration::from_millis(100)), HandoffOutcome::StillWorking);
+    let first = ask(Duration::from_millis(100));
+    // Not before its export ended, which it says the reason of if that failed.
+    let working = client.child.try_wait().unwrap().is_none();
+    assert_eq!(
+        first,
+        HandoffOutcome::StillWorking,
+        "after {:?}; the helper still ran: {working}; files: {:?}",
+        left.elapsed(),
+        std::fs::read_dir(profile.join("exports")).map(|files| files.count()),
+    );
     assert_ne!(ask(Duration::from_secs(120)), HandoffOutcome::StillWorking);
     assert!(client.child.wait().unwrap().success());
     let files: Vec<_> = std::fs::read_dir(profile.join("exports"))

@@ -271,6 +271,17 @@ impl ExportJobs {
                 .any(|job| job.result.lock().is_ok_and(|r| r.is_none()))
         })
     }
+    /// Why exports ended without a file, for a host whose client left.
+    pub fn failures(&self) -> Vec<String> {
+        self.jobs.lock().map_or_else(|_| vec![], |jobs| {
+            jobs.values()
+                .filter_map(|job| match &*job.result.lock().ok()? {
+                    Some(Err(error)) => Some(error.message.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
     /// Cancels every export that hasn't finished.
     pub fn cancel_running(&self) {
         if let Ok(jobs) = self.jobs.lock() {
