@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub struct Facts {
     pub size: Value,
+    pub active_screen: Option<String>,
     pub toolbar: Option<Vec<Value>>,
     pub toolbar_visible: BTreeMap<String, bool>,
     pub toolbar_bounds: BTreeMap<String, Value>,
@@ -76,6 +77,7 @@ pub fn build(plane: &EditorControlPlane, facts: Facts, opts: &Value) -> Value {
         truncated |= n < len;
         n
     };
+    let screen_count = allow(pm_builtins::SCREENS.len());
     let stock = stock_toolbar();
     let mut toolbar = facts.toolbar.clone().unwrap_or_else(|| stock.clone());
     if !toolbar.iter().any(|i| i["id"] == "settings") {
@@ -155,6 +157,18 @@ pub fn build(plane: &EditorControlPlane, facts: Facts, opts: &Value) -> Value {
             }
             p
         }).collect::<Vec<_>>();
+    let screens = pm_builtins::SCREENS.into_iter().take(screen_count).map(|id| {
+        let section = matches!(id, "recents" | "trash");
+        let fork = if section && !facts.sources.contains_key(id) && facts.sources.contains_key("home") {
+            "home"
+        } else { id };
+        let active = facts.active_screen.as_deref().map(|current| current == id ||
+            id == "home" && matches!(current, "recents" | "trash"));
+        let target = format!("screen.{id}");
+        json!({"id":id, "kind":"screen", "source":source(&facts, fork), "active":active,
+            "change":{"fork":id, "mount":target, "setting":"pm.controls.mount",
+                "mounts":[target,format!("{target}.sidebar"),format!("{target}.content")], "modes":MODES}})
+    }).collect::<Vec<_>>();
     let mounts_count = allow(plane.controls.components.len());
     drop(allow);
     let mut mounted = Vec::new();
@@ -180,7 +194,7 @@ pub fn build(plane: &EditorControlPlane, facts: Facts, opts: &Value) -> Value {
             "statusBar":{"id":"status-bar","kind":"statusBar","source":source(&facts,"status-bar"),
                 "visible":facts.status["visible"].as_bool().unwrap_or(status.visible.unwrap_or(true)), "items":status_items,
                 "change":{"fork":"status-bar","setting":"pm.chrome.statusBar.set","keys":STATUS_KEYS,"mounts":["statusBar.leading","statusBar.trailing"],"modes":MODES}},
-            "docks":docks,"floatingPanels":floating,"mountedControls":mounted,"timelineChrome":timeline,
+            "screens":screens,"docks":docks,"floatingPanels":floating,"mountedControls":mounted,"timelineChrome":timeline,
             "project":{"id":"project","kind":"projectSettings",
                 "change":{"setting":"pm.project.settings.set","keys":PROJECT_KEYS,"read":"pm.project.settings.get","open":{"command":"projectSettings"}}},
             "protected":[{"id":"settings","kind":"protected","change":{"protected":true}},

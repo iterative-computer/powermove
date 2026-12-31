@@ -171,6 +171,9 @@ pub static BUILTIN_PANELS: std::sync::LazyLock<Vec<BuiltinPanel>> =
             })
             .collect()
     });
+/// Native application screens only start a realm when customized.
+pub const SCREENS: [&str; 4] = ["home", "recents", "trash", "store"];
+
 pub fn builtin_panel(id: &str) -> Option<&'static BuiltinPanel> {
     BUILTIN_PANELS.iter().find(|p| p.id == id)
 }
@@ -468,6 +471,8 @@ struct Broker {
     facts: Mutex<Arc<Value>>,
     status_bar: Mutex<Value>,
     panel_header_regions: Mutex<panel_header::HeaderRegions>,
+    screens: Mutex<BTreeMap<String, Value>>,
+    failed_screens: Mutex<BTreeMap<String, u64>>,
     status_bar_failed: Mutex<Option<u64>>,
     timeline_view: Arc<Mutex<Option<Arc<pm_panel_timeline::TimelineModel>>>>,
     timeline_outline: Arc<Mutex<Option<Arc<pm_panel_timeline::TimelineModel>>>>,
@@ -1863,6 +1868,8 @@ impl Builtins {
             facts: Mutex::new(Arc::new(json!({}))),
             status_bar: Mutex::new(Value::Null),
             panel_header_regions: Default::default(),
+            screens: Default::default(),
+            failed_screens: Default::default(),
             status_bar_failed: Mutex::new(None),
             timeline_view: Default::default(),
             timeline_outline: Default::default(),
@@ -3004,6 +3011,42 @@ impl Builtins {
     /// Current UI source IDs and status facts for read-only window inspection.
     pub fn interface_sources(&self) -> BTreeMap<String, String> {
         self.forks.shared().iter().map(|(panel, (fork, _))| (panel.clone(), fork.clone())).collect()
+    }
+
+    pub fn report_screen_error(&self, panel: &str, error: &str) {
+        self.broker.report(format!("{panel}: {error}"));
+    }
+
+    /// The stock screen lives in GPUI. Disabling a fork needs no new realm.
+    pub fn restore_screen(&self, panel: &str) {
+        if !SCREENS.contains(&panel) { return; }
+        let _replacement = self.panel_replacements.shared();
+        self.retire(panel);
+        self.forks.shared().remove(panel);
+        self.broker.screens.shared().remove(panel);
+        self.broker.failed_screens.shared().remove(panel);
+    }
+
+    pub fn compiler_pool(&self) -> &RuntimePool {
+        &self.pool
+    }
+
+    pub fn screen_healthy(&self, panel: &str, generation: u64) -> bool {
+        SCREENS.contains(&panel) && self.is_panel_generation(panel, generation)
+            && self.broker.failed_screens.shared().get(panel) != Some(&generation)
+    }
+
+    /// Publish only changed presentation data, and only to the owning screen.
+    pub fn update_screen(&self, panel: &str, state: Value) {
+        if !SCREENS.contains(&panel) { return; }
+        {
+            let mut screens = self.broker.screens.shared();
+            if screens.get(panel) == Some(&state) { return; }
+            screens.insert(panel.to_owned(), state);
+        }
+        if let Some(realm) = self.realms.shared().get(panel).cloned() {
+            let _ = realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()");
+        }
     }
 
     pub fn status_bar_facts(&self) -> Value {
@@ -4621,10 +4664,20 @@ impl EngineProxy for Broker {
                 (self.wake)();
                 Ok(result)
             }
+            "screen.state" if SCREENS.contains(&panel) => {
+                Ok(self.screens.shared().get(panel).cloned().unwrap_or(Value::Null))
+            }
             "chrome.statusBar" if panel == "status-bar" => {
                 Ok(self.status_bar.shared().clone())
             }
+            "screen.actionError" if SCREENS.contains(&panel) => {
+                self.report(format!("{panel}: action failed: {input}"));
+                Ok(Value::Null)
+            }
             "report" => {
+                if SCREENS.contains(&panel) {
+                    self.failed_screens.shared().insert(panel.to_owned(), generation.number);
+                }
                 if panel == "panel-header" {
                     self.panel_header_regions.shared().failed = Some(generation.number);
                 }

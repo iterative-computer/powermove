@@ -136,6 +136,7 @@ struct IdlePosterJob {
 }
 
 pub struct ProjectLibrary {
+    native_content: std::rc::Rc<std::cell::Cell<bool>>,
     pub(crate) slot_owner: Option<WeakEntity<crate::session::Controller>>,
     pub controller: LibraryController<KernelLibraryPort>,
     delete_toast: Option<Entity<crate::action_toast::ToastView>>,
@@ -294,6 +295,7 @@ impl ProjectLibrary {
         let place = place(&kernel);
         controller.query.scope = crate::collab::scope(&place, cx);
         Self {
+            native_content: std::rc::Rc::new(std::cell::Cell::new(true)),
             slot_owner: None,
             place,
             notices: false,
@@ -845,6 +847,9 @@ impl ProjectLibrary {
         );
     }
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.native_content.get() && event.keystroke.key != "escape" {
+            return;
+        }
         let columns = match self.layout {
             Layout::Grid => self.columns.max(1) as isize,
             Layout::List => 1,
@@ -2292,6 +2297,70 @@ impl ProjectLibrary {
         self.interactive(d, &row.id, cx)
     }
 }
+impl ProjectLibrary {
+    fn screen_state(&self) -> Value {
+        let c = &self.controller;
+        let items: Vec<_> = c
+            .rows
+            .iter()
+            .take(200)
+            .map(|row| {
+                json!({
+                    "id":row.id, "name":row.title(), "detail":row.length().unwrap_or_default(),
+                    "modified":row.modified_ms, "deleted":row.deleted_ms, "open":row.open
+                })
+            })
+            .collect();
+        let error = match c.content() {
+            Content::Unavailable { message, .. } => Some(message),
+            _ => None,
+        };
+        json!({"error":error, "page":c.query.section.key(), "query":c.query.text, "sort":c.query.sort.key(),
+            "layout":self.layout.key(), "items":items, "total":c.rows.len(),
+            "busy":c.busy() || matches!(c.content(), Content::Loading), "selection":c.selected})
+    }
+
+    pub(crate) fn screen_action(
+        &mut self,
+        kind: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        match kind {
+            "recents" | "trash" => self.set_section(Section::from_key(kind), cx),
+            "sort" if matches!(value, "recent" | "name") => {
+                self.set_sort(Sort::from_key(value), cx)
+            }
+            "layout" if matches!(value, "list" | "grid") => {
+                self.set_layout(Layout::from_key(value), cx)
+            }
+            "search" => self.set_text(value.into(), cx),
+            "retry" => {
+                self.controller.refresh().map_err(|_| "Could not refresh projects".to_owned())?;
+                self.pump(cx);
+            }
+            "select" | "open" | "rename" | "duplicate" | "moveToTrash" | "restore" => {
+                if !self.controller.rows.iter().any(|row| row.id == value) {
+                    return Ok(());
+                }
+                match kind {
+                    "select" => self.controller.select(value),
+                    "open" => self.controller.double_click(value, false),
+                    "rename" => self.controller.menu(value, MenuAction::Rename),
+                    "duplicate" => self.controller.menu(value, MenuAction::Duplicate),
+                    "moveToTrash" => self.controller.menu(value, MenuAction::Trash),
+                    "restore" => self.controller.menu(value, MenuAction::PutBack),
+                    _ => unreachable!(),
+                }
+                .map_err(|_| "Project action unavailable".to_string())?;
+                self.pump(cx);
+            }
+            _ => return Err("Unknown project action".into()),
+        }
+        Ok(())
+    }
+}
+
 impl Render for ProjectLibrary {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.motion.frame(window);
@@ -3032,8 +3101,11 @@ impl Render for ProjectLibrary {
             .font_family(pm_design::TEXT_FONT)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .child(sidebar)
-            .child(content)
+            .children(crate::builtins::screens::render(
+                self.slot_owner.as_ref(), section.key(), || self.screen_state(),
+                Some(sidebar.into_any_element()), content.into_any_element(),
+                self.native_content.clone(), window, cx,
+            ))
             .children(self.delete_toast.clone())
             .child(kit.settle())
     }

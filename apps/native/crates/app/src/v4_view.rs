@@ -8702,6 +8702,10 @@ impl Render for SurfaceView {
             .font_family(pm_design::TEXT_FONT)
             .child({
                 let body = self.element(0, window, cx, self.prepared.header);
+                // Unclaimed native screen regions belong to this frame's element arena.
+                if pm_builtins::SCREENS.contains(&self.publication.panel.as_str()) {
+                    self.chrome_mounts.clear();
+                }
                 if self.inset_body {
                     // Taller than the dock gives it, it scrolls rather than
                     // cutting its last rows off.

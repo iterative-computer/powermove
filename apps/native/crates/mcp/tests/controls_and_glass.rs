@@ -705,3 +705,36 @@ fn portable_workspace_export_reset_and_import_restores_full_interface_mod() {
     );
     assert!(!ok_bad, "forbidden interfaceMod target must be rejected: {bad_body}");
 }
+
+#[test]
+fn screen_mods_are_discoverable_reversible_and_exclude_protected_windows() {
+    let (_dir, mut session) = new_session();
+    let (ok, body) = run_script(&mut session, r#"
+        const list = (await pm.ui.surfaces()).filter(s => s.kind === "screen");
+        const routes = [];
+        for (const screen of (await pm.ui.tree()).regions.screens) {
+            const route = await pm.ui.read(screen.id);
+            routes.push([list.find(s => s.id === screen.id)?.fork, route.change.fork, route.change.mounts]);
+            await pm.controls.mount(route.change.mount, {id: screen.id + ".brand", kind:"label", label:"Studio"}, "replace");
+        }
+        const mounted = (await pm.ui.tree()).regions.mountedControls.map(m => m.id);
+        for (const id of mounted) await pm.controls.unmount(id);
+        return {routes, mounted, remaining: (await pm.ui.tree()).regions.mountedControls};
+    "#);
+    assert!(ok, "{body}");
+    let data = &body["value"];
+    for id in ["home", "recents", "trash", "store"] {
+        let target = format!("screen.{id}");
+        assert!(data["routes"].as_array().unwrap().contains(&json!([id, id, [
+            target, format!("{target}.sidebar"), format!("{target}.content")
+        ]])));
+        assert!(data["mounted"].as_array().unwrap().contains(&json!(target)));
+    }
+    assert_eq!(data["remaining"], json!([]));
+    for target in ["screen.settings", "screen.Settings.content", "screen.sign-in", "screen.home.unknown"] {
+        let (ok, _) = run_script(&mut session, &format!(
+            "await pm.controls.mount('{target}', {{id:'test',kind:'label',label:'Test'}});"
+        ));
+        assert!(!ok, "{target} must be rejected");
+    }
+}

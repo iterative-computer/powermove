@@ -1,5 +1,6 @@
 //! Window-owned v4 runtime lifecycle and shell integration. The main thread
 //! only publishes immutable trees and enqueues input; JavaScript runs on owners.
+pub(crate) mod screens;
 use crate::{session::Controller, v4_view::SurfaceView};
 use gpui::{prelude::*, *};
 use pm_builtins::{BUILTIN_PANELS, Builtins, PlatformRequest, Publication};
@@ -884,7 +885,7 @@ impl Controller {
         runtime.share_effect_clipboard(crate::extensions::effect_clipboard());
         let mut tickets = vec![];
         for panel in BUILTIN_PANELS.iter() {
-            if application && !panel.application {
+            if pm_builtins::SCREENS.contains(&panel.id.as_str()) || (application && !panel.application) {
                 continue;
             }
             if panel.parks && runtime.defer_mount(&panel.id) {
@@ -930,6 +931,9 @@ impl Controller {
         // runtime existed. Replay it, including surfaces mounted in Home's
         // retired runtime, even if discovery's revision has not changed.
         self.extensions.panel_runtime_changed();
+        if application {
+            self.watch_application_screens(&runtime, cx);
+        }
         self.drain_extensions(cx);
         self.poll_linked_sync(cx);
         self.wire_effect_desk();
@@ -2441,6 +2445,9 @@ impl Controller {
             return;
         }
         self.builtins.forget_surface(&id);
+        if pm_builtins::SCREENS.contains(&id.as_str()) {
+            self.errors.borrow_mut().push("Extension", &format!("{id} screen stopped: {error}"));
+        }
         let state = MemoryRecovery::after_failure(self.builtins.memory_recovery.get(&id).copied());
         self.set_panel_recovery(&id, state, cx);
         if state == MemoryRecovery::Restarting {
@@ -2661,7 +2668,7 @@ impl Controller {
                 }
                 continue;
             }
-            if p.panel == "status-bar" {
+            if p.panel == "status-bar" || pm_builtins::SCREENS.contains(&p.panel.as_str()) {
                 // A new fork generation must replace the old view atomically;
                 // it may be hidden behind the native fallback while compiling.
                 if self.builtins.views.get(&p.panel)
@@ -2691,6 +2698,10 @@ impl Controller {
             gizmos.update(cx,|g,cx|g.refresh(cx));
         }
         for error in runtime.take_errors() {
+            if error.split_once(':').is_some_and(|(id, _)| pm_builtins::SCREENS.contains(&id)) {
+                self.errors.borrow_mut().push("Extension", &error);
+                mounted = true;
+            }
             if error.starts_with("panel-header:") {
                 mounted = true;
                 let source = self.extensions.forks.iter()
@@ -4513,6 +4524,9 @@ impl Controller {
                 continue;
             }
             let result = match request.operation.as_str() {
+                "screen.action" if pm_builtins::SCREENS.contains(&request.panel.as_str()) => {
+                    self.screen_action(&request.panel, &request.input, cx)
+                }
                 "chrome.statusBar.action" if request.panel == "status-bar" => {
                     match request.input["kind"].as_str() {
                         Some("workspace") => {

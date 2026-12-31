@@ -783,3 +783,51 @@ fn files_dropped_on_home_start_a_project_that_holds_them() {
     assert_eq!(crate::new_from_media::take(&made).unwrap().paths, [clip]);
     fixture.actor.shutdown();
 }
+
+#[::core::prelude::v1::test]
+fn screen_fork_project_actions_use_the_live_library_and_ignore_stale_rows() {
+    let fixture = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open(&mut cx, &fixture);
+    view.update(cx, |v, cx| {
+        assert_eq!(v.screen_state()["total"], 2);
+        assert!(v.screen_state()["error"].is_null());
+        assert!(v.screen_action("unknown", "", cx).is_err());
+        v.screen_action("retry", "", cx).unwrap();
+        v.screen_action("search", "Second", cx).unwrap();
+    });
+    settle(&view, cx, |v| v.controller.rows.len() == 1);
+    view.update(cx, |v, cx| {
+        assert_eq!(v.screen_state()["items"][0]["name"], "Second Film");
+        v.screen_action("open", "first", cx).unwrap();
+        v.screen_action("trash", "", cx).unwrap();
+    });
+    settle(&view, cx, |v| v.controller.rows.is_empty());
+    assert_eq!(view.read_with(cx, |v, _| v.screen_state()["page"].clone()), "trash");
+    assert!(log.borrow().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn screen_fork_hidden_library_ignores_native_keys_but_allows_escape() {
+    let fixture = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open(&mut cx, &fixture);
+    // Deliver the keys in the same frame. The fixture has no shell owner
+    // and would otherwise redraw stock content between simulated keys.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.controller.select("first").unwrap();
+            v.native_content.set(false);
+            for key in ["down", "enter", "escape"] {
+                let event = KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                v.on_key(&event, window, cx);
+                assert_eq!(v.controller.selected.as_deref(), Some("first"));
+            }
+        });
+    });
+    assert_eq!(*log.borrow(), ["hide home"]);
+}

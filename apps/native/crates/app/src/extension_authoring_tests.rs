@@ -1314,3 +1314,13 @@ fn a_draft_of_what_nobody_accepted_is_tried_in_the_sandbox_alone() {
         assert_eq!(calls.load(Ordering::SeqCst) > 0, called, "{}", folder.display());
     }
 }
+
+#[test]
+fn screen_forks_can_replace_the_whole_native_screen() {
+    for screen in pm_builtins::SCREENS {
+        publish_fork(screen, Some(("mount.tsx",
+            r#"<div id="screen.sidebar" role="group" label="Navigation" />
+      <div id="screen.content" role="group" label="Content" />"#,
+            "<text>My own screen</text>", "My own screen")));
+    }
+}

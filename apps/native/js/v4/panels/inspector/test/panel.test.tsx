@@ -35,6 +35,7 @@ const ALIGN = [
   "Left",
   "Horizontal Centres",
   "Right",
+  "Vertical Centres",
   "Top",
   "Vertical Centres",
   "Bottom",
@@ -44,12 +45,15 @@ const align = (to: string, state = "") =>
     (edge) =>
       `Button "Align ${edge}"${state} (Align ${edge}\nAnchor points · To ${to})`,
   );
-const aligns = (to: string) => [
-  'Group "Align Across"',
-  ...align(to).slice(0, 3),
-  'Button "Reset Transform"',
+const alignDown = (to: string) => [
   'Group "Align Down"',
-  ...align(to).slice(3),
+  ...align(to).slice(4),
+];
+const aligns = (to: string) => [
+  'Group "Align"',
+  ...align(to).slice(0, 4),
+  'Button "Reset Transform"',
+  ...alignDown(to),
 ];
 const distribute = (state = "") =>
   ["Horizontally", "Vertically"].map(
@@ -225,9 +229,9 @@ test("a locked layer shows its values and changes nothing", async () => {
   expect(changes(usual, locked)).toEqual([
     '~ Button "Add Effect" disabled',
     "+ (Locked layers can’t be edited.)",
-    ...changed(align("composition", " disabled").slice(0, 3)),
+    ...changed(align("composition", " disabled").slice(0, 4)),
     '~ Button "Reset Transform" disabled',
-    ...changed(align("composition", " disabled").slice(3)),
+    ...changed(align("composition", " disabled").slice(4)),
     '+ Group "Opacity" (Locked layers can’t be edited.)',
     '~ NumberInput "Opacity" = "100 percent" disabled',
     '~ Button "Keyframe, Opacity" = "not animated" disabled',
@@ -294,7 +298,7 @@ test.each<[string, (value: InspectorSnapshot, row: Row) => void, string[]]>([
     (value) => (value.sections[0].collapsed = true),
     [
       '~ DisclosureTriangle "Position" closed',
-      ...aligns("composition").slice(5).map((line) => `- ${line.split(" (")[0]}`),
+      ...alignDown("composition").map((line) => `- ${line.split(" (")[0]}`),
     ],
   ],
   ["playback leaves the fields as they are", (v) => (v.playing = true), []],
@@ -854,6 +858,17 @@ test("header/menu anchors, alignment roving focus and exact effect destination",
     ).toBeDefined();
     expect(p.node("align:hcenter").props.tabIndex).toBe(0);
     await p.drive("align:hcenter", "keydown", { key: "Enter" });
+    await p.drive("align:hcenter", "keydown", { key: "ArrowRight" });
+    await p.drive("align:right", "keydown", { key: "ArrowRight" });
+    expect(p.node("align:vcenter:header").props).toMatchObject({
+      tabIndex: 0,
+      metadata: { symbol: "align.vertical.center" },
+    });
+    expect(Object.values(p.result.nodes).some(
+      (node) => node.props.focusRequest === "align:vcenter:header",
+    )).toBe(true);
+    expect(p.node("align:vcenter").props.tabIndex).toBe(-1);
+    await p.drive("align:vcenter:header", "click");
     await p.drive("inspector:content", "drop", {
       drag: {
         types: ["application/x-powermove-effect"],
@@ -871,6 +886,7 @@ test("header/menu anchors, alignment roving focus and exact effect destination",
     ]);
     expect(f.model.intents).toEqual([
       { type: "align", alignment: "hcenter" },
+      { type: "align", alignment: "vcenter" },
       { type: "drop-effect", target: "a", effect: { type: "blur" } },
     ]);
   } finally {
