@@ -13,7 +13,7 @@ use std::{
 };
 
 use gpui::{
-    App, AppContext as _, Bounds, BoxShadow, Context, DevicePixels, Entity, FocusHandle, Hsla,
+    App, AppContext as _, Bounds, BoxShadow, ClipboardEntry, ClipboardItem, Context, ExternalPaths, Image, ImageFormat, DevicePixels, Entity, FocusHandle, Hsla,
     InteractiveElement as _, IntoElement, LinuxWindowBackground, MouseButton, ParentElement as _,
     PathBuilder, Pixels, Point, Render, RenderImage, ScrollHandle, StatefulInteractiveElement as _,
     Styled as _, Window, WindowBounds, WindowOptions, canvas, div, hsla, img, linear_color_stop,
@@ -330,6 +330,9 @@ impl Render for Everything {
                 let key = &event.keystroke;
                 let said = format!("key {key}, types {:?}", key.key_char);
                 this.heard(|t| &mut t.key, said, cx);
+                if key.modifiers.control {
+                    clipboard(&key.key, cx);
+                }
             }))
             .child(div().text_xl().child(format!("Powermove on {}", self.card)))
             .child(
@@ -421,6 +424,25 @@ impl Render for Everything {
 
 /// A picture with an edge in each corner, so that a flip or a swap of
 /// channels shows.
+/// Ctrl+C copies this program's file, Ctrl+X a drawing, and Ctrl+V says what
+/// is there, for a second window of this program to try.
+fn clipboard(key: &str, cx: &mut App) {
+    let entry = match key {
+        "c" => ClipboardEntry::ExternalPaths(ExternalPaths(
+            std::env::current_exe().into_iter().collect(),
+        )),
+        "x" => ClipboardEntry::Image(Image::from_bytes(ImageFormat::Svg, b"<svg/>".to_vec())),
+        "v" => {
+            println!("clipboard {:?}", cx.read_from_clipboard());
+            return;
+        }
+        _ => return,
+    };
+    cx.write_to_clipboard(ClipboardItem {
+        entries: vec![entry],
+    });
+}
+
 fn photo() -> Arc<RenderImage> {
     let pixels = image::RgbaImage::from_fn(110, 110, |x, y| {
         // GPUI's pictures are BGRA.
