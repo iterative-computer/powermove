@@ -6,8 +6,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use pm_audio::SourceCache;
 use pm_frames::contract::{Asset, ENGINE, FILES, Hash, MANIFEST, Manifest, VERSION};
@@ -146,6 +147,31 @@ fn look(path: &Path) -> Vec<String> {
     all
 }
 
+/// `pm-open` for a folder. From here on this process opens nothing itself.
+fn open_elsewhere(folder: &Path) -> Child {
+    let (ours, theirs): (Vec<_>, Vec<_>) = (0..LINKS).map(|_| UnixStream::pair().unwrap()).unzip();
+    let mut open = Command::new(env!("CARGO_BIN_EXE_pm-open"));
+    open.arg(folder).arg(LINKS.to_string());
+    let handles: Vec<_> = theirs.iter().map(AsRawFd::as_raw_fd).collect();
+    // SAFETY: only calls that are allowed between a fork and an exec.
+    unsafe {
+        open.pre_exec(move || {
+            for (n, fd) in handles.iter().enumerate() {
+                // Out of the way of the numbers they get.
+                let high = libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, 200);
+                if high == -1 || libc::dup2(high, link::FIRST + n as i32) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let open = open.spawn().unwrap();
+    drop(theirs);
+    link::open_elsewhere(folder, ours).unwrap();
+    open
+}
+
 #[test]
 fn a_file_opened_elsewhere_reads_the_same() {
     let folder = std::env::temp_dir().join(format!("pm-link-{}", std::process::id()));
@@ -179,26 +205,7 @@ fn a_file_opened_elsewhere_reads_the_same() {
     };
     let (here, compiled) = (there.iter().map(|path| look(path)).collect::<Vec<_>>(), shader());
 
-    let (ours, theirs): (Vec<_>, Vec<_>) = (0..LINKS).map(|_| UnixStream::pair().unwrap()).unzip();
-    let mut open = Command::new(env!("CARGO_BIN_EXE_pm-open"));
-    open.arg(&folder).arg(LINKS.to_string());
-    let handles: Vec<_> = theirs.iter().map(AsRawFd::as_raw_fd).collect();
-    // SAFETY: only calls that are allowed between a fork and an exec.
-    unsafe {
-        open.pre_exec(move || {
-            for (n, fd) in handles.iter().enumerate() {
-                // Out of the way of the numbers they get.
-                let high = libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, 200);
-                if high == -1 || libc::dup2(high, link::FIRST + n as i32) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
-    let mut open = open.spawn().unwrap();
-    drop(theirs);
-    link::open_elsewhere(&folder, ours).unwrap();
+    let mut open = open_elsewhere(&folder);
 
     for ((file, path), here) in files.iter().zip(&there).zip(&here) {
         let elsewhere = look(path);
@@ -221,4 +228,38 @@ fn a_file_opened_elsewhere_reads_the_same() {
         image::read(&there[0], &FramePool::new(0)).unwrap_err();
     }
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// What the way between the two costs: every frame of `PM_FOOTAGE`, a sent
+/// folder, read as an export reads them, here and then elsewhere.
+#[test]
+#[ignore = "takes a folder with a lot of footage, by itself"]
+fn how_long_footage_takes() {
+    let folder = PathBuf::from(std::env::var_os("PM_FOOTAGE").unwrap());
+    let manifest = Manifest::open(&folder).unwrap();
+    let movies: Vec<_> = manifest.assets.values().flat_map(Asset::files).map(|file| file.path(&folder)).collect();
+    let all = || {
+        let service = DecodeService::new(ServiceConfig::default());
+        let (started, bytes) = (Instant::now(), AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            for (n, path) in movies.iter().enumerate() {
+                let (service, bytes) = (&service, &bytes);
+                scope.spawn(move || {
+                    let movie = MediaSource::open(path).unwrap();
+                    let mut session = service.session(&movie, n as u64, DecodePurpose::Export).unwrap();
+                    for n in 0..movie.index.frames.len() {
+                        bytes.fetch_add(session.frame(n).unwrap().bytes() as u64, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        let (seconds, bytes) = (started.elapsed().as_secs_f64(), bytes.into_inner() as f64);
+        println!("{:.1} GB of pixels in {seconds:.2} s", bytes / 1e9);
+    };
+    (0..2).for_each(|_| all());
+    let mut open = open_elsewhere(&folder);
+    println!("elsewhere");
+    (0..2).for_each(|_| all());
+    open.kill().unwrap();
+    open.wait().unwrap();
 }
