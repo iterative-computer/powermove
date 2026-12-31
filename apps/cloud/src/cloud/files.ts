@@ -113,9 +113,10 @@ export async function stillTakes(tx: Db, { id, attempt }: { id: string; attempt:
   const [open] = rowsOf(await tx.execute(sql`select 1 from cloud_renders where id = ${id}::uuid and ${attempt === null ? sql`state in ('preparing', 'sending')` : sql`ended_at is null and attempt = ${attempt} and state in ('starting', 'drawing', 'checking')`} for share`));
   if (!open) throw attempt === null ? new V2Error(409, 'changed') : new V2Error(410, 'over');
 }
-/** A large file that is up, and was read back: what its person sent, or a video, for an hour unless the render takes it. */
+/** A large file that is up, and was read back: what its person sent, or a video, for an hour unless the render takes it.
+    Finished twice at once, it is kept once. */
 export async function keepUpload(tx: Db, { id, attempt }: { id: string; attempt: number | null }, { id: uploadId, workspaceId, userId, sha, size, key }: { id: string; workspaceId: string; userId: string; sha: string; size: number; key: string }): Promise<void> {
-  if (attempt !== null) { await tx.insert(cloudFiles).values({ id: uploadId, workspaceId, renderId: id, attempt, by: userId, sha256: sha, size, key, leasedUntil: new Date(Date.now() + 3_600_000) }); return; }
+  if (attempt !== null) { await tx.insert(cloudFiles).values({ id: uploadId, workspaceId, renderId: id, attempt, by: userId, sha256: sha, size, key, leasedUntil: new Date(Date.now() + 3_600_000) }).onConflictDoNothing({ target: cloudFiles.id }); return; }
   const as = await keptAs(tx, id, sha);
   if (!as || as.size !== size) throw new V2Error(409, 'changed');
   const [kept] = await keep(tx, { id, workspaceId, by: userId }, [{ sha256: sha, size, once: as.once, key, ready: true }]);

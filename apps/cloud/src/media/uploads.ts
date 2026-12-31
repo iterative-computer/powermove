@@ -35,6 +35,8 @@ const partLength = (upload: Upload, part: number) => part < partCount(upload) ? 
 
 const mine = ({ projectId, workspaceId, render }: Place, userId: string) => and(eq(uploads.workspaceId, workspaceId), projectId === null ? isNull(uploads.projectId) : eq(uploads.projectId, projectId), eq(uploads.userId, userId),
   render ? and(eq(uploads.renderId, render.id), sql`${uploads.attempt} is not distinct from ${render.attempt}::int`) : isNull(uploads.renderId));
+/** Kept for longer by whatever goes on with it, unless it was given up meanwhile: what ended it isn't undone. */
+const goesOn = (id: string) => and(eq(uploads.id, id), sql`${uploads.expiresAt} > now()`);
 /** The caller's own upload, or a 404: nobody continues someone else's. */
 async function uploadOf(db: Db, access: Place, userId: string, id: string): Promise<Upload> {
   const [row] = await db.select().from(uploads).where(and(mine(access, userId), eq(uploads.id, id), sql`${uploads.expiresAt} > now()`)).limit(1);
@@ -84,7 +86,7 @@ export async function putPart(data: Data, { MEDIA }: Buckets, access: Place, use
   if (upload.whole || part > partCount(upload) || length !== partLength(upload, part)) throw new V2Error(400, 'bad_request');
   const { etag } = await MEDIA.resumeMultipartUpload(upload.key, upload.multipartId).uploadPart(part, body);
   await data.db.insert(uploadParts).values({ uploadId: id, part, etag }).onConflictDoUpdate({ target: [uploadParts.uploadId, uploadParts.part], set: { etag } });
-  await data.db.update(uploads).set({ expiresAt: ends() }).where(eq(uploads.id, id));
+  await data.db.update(uploads).set({ expiresAt: ends() }).where(goesOn(id));
 }
 
 export async function finishUpload(data: Data, buckets: Buckets, access: Place, userId: string, id: string) {
@@ -97,7 +99,7 @@ export async function finishUpload(data: Data, buckets: Buckets, access: Place, 
     }
     // Completed before, by a request that never got to say so, is complete.
     if (!await MEDIA.head(upload.key)) await MEDIA.resumeMultipartUpload(upload.key, upload.multipartId).complete(parts);
-    await data.db.update(uploads).set({ whole: true, expiresAt: ends() }).where(eq(uploads.id, id));
+    await data.db.update(uploads).set({ whole: true, expiresAt: ends() }).where(goesOn(id));
   }
   if (upload.kind === 'object') return finishObject(data, buckets, access, userId, upload);
 
@@ -111,7 +113,7 @@ export async function finishUpload(data: Data, buckets: Buckets, access: Place, 
   const checked = upload.checked + length;
   if (checked < upload.size) {
     // Two requests at once hash the same stretch; the first to finish it counts.
-    await data.db.update(uploads).set({ checked, hash: hash.state(), expiresAt: ends() }).where(and(eq(uploads.id, id), eq(uploads.checked, upload.checked)));
+    await data.db.update(uploads).set({ checked, hash: hash.state(), expiresAt: ends() }).where(and(goesOn(id), eq(uploads.checked, upload.checked)));
     return { state: 'checking' as const, checked, size: upload.size };
   }
   if (hash.digest() !== upload.sha) { await dropUpload(data, MEDIA, upload); throw new V2Error(422, 'hash_mismatch'); }
