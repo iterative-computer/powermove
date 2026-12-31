@@ -2716,10 +2716,7 @@ impl Driver {
         if opening {
             return;
         }
-        // Nothing on these steps says that an agent is waited for, or can stop
-        // it: the end of setup does both, and asks again.
-        let mut library = self.library.clone();
-        library.agent_wait = SETUP_AGENT_WAIT;
+        let library = self.library.during_setup();
         let work = cx
             .background_executor()
             .spawn(async move { library.open(None) });
@@ -2909,6 +2906,14 @@ impl Driver {
     }
 }
 impl Library {
+    /// Nothing on the steps of setup says that an agent is waited for, or can
+    /// stop it: the end of setup does both, and asks again.
+    fn during_setup(&self) -> Self {
+        Self {
+            agent_wait: SETUP_AGENT_WAIT,
+            ..self.clone()
+        }
+    }
     fn open(&self, choices: Option<serde_json::Value>) -> Result<Opened> {
         let _one = self.opening.lock().unwrap_or_else(|p| p.into_inner());
         if !self.attached.load(Ordering::Acquire) {

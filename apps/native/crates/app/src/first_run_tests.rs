@@ -2260,9 +2260,19 @@ print('held',flush=True); time.sleep(60)",
         )
         .err()
     });
+    // During setup nobody is told, so it asks only briefly.
+    let patient = Library {
+        agent_wait: pm_mcp::transport::HANDOFF_WAIT,
+        ..library.clone()
+    };
+    let began = std::time::Instant::now();
+    let setup = patient.during_setup().open(None).err();
+    let asked = began.elapsed();
     let alive = helper.try_wait().unwrap().is_none();
     let _ = helper.kill();
     let _ = helper.wait();
+    assert!(setup.is_some_and(|e| e.is::<AgentWorking>()));
+    assert!(asked < std::time::Duration::from_secs(20), "setup waited {asked:?}");
     assert_eq!(held, "held\n");
     assert!(opened.is_some_and(|e| e.is::<AgentWorking>()));
     assert!(attached.is_some_and(|e| e.is::<AgentWorking>()));
