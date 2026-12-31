@@ -5,7 +5,7 @@ use super::shared::*;
 use crate::{
     OsWindow, OsWindowRef,
     layout::Rect,
-    transient::{Choice, ComposerPicker},
+    transient::Choice,
 };
 use gpui::{prelude::*, *};
 use pm_design::{Accessibility, ControlStyleRegistry, Tokens};
@@ -21,6 +21,7 @@ mod palette;
 pub(crate) mod popup;
 mod preferences;
 mod viewer_slot;
+pub(crate) use popup::show_choices;
 pub use popup::{PopupAt, menu_overlay, popup, show_popup, show_popup_with_icons};
 pub use preferences::{set_viewer_preference, viewer_preference};
 pub use viewer_slot::ViewerPlace;
@@ -487,41 +488,6 @@ impl Host {
 
     pub fn prompt_workspace_name(&self, _workspace: &str) {}
     pub fn edit_workspace_definition(&self, _json: &str) {}
-    #[doc(hidden)]
-    pub fn dismiss_transients(&self) {}
-    /// The palette's rows as a menu of a field's choices.
-    pub fn popup(&mut self, _field: bool) {}
-    /// The menu under a control of ours (the font picker): `choices` under
-    /// `anchor`, `page` rows at a time with their search field.
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_menu(
-        &mut self,
-        _owner: Option<OsWindow>,
-        _choices: Vec<Choice>,
-        _anchor: Option<Rect>,
-        _other_triggers: Vec<Rect>,
-        _page: Option<usize>,
-        _dismiss: Option<String>,
-        _placeholder: &str,
-        _composer: Option<(ComposerPicker, bool)>,
-    ) {
-    }
-    /// The menu a composer opens as its owner types.
-    pub fn open_typed_menu(
-        &mut self,
-        _owner: Option<OsWindow>,
-        _choices: Vec<Choice>,
-        _anchor: Option<Rect>,
-        _dismiss: Option<String>,
-        _placeholder: &str,
-    ) {
-    }
-    pub fn open_add_menu(&mut self, _choices: Vec<Choice>, _anchor: Option<Rect>) {}
-    pub fn set_model_picker_profile(&mut self, _profile: &Path) {}
-    /// Replaces the open menu's rows in place. False when none is open.
-    pub fn update_menu(&mut self, _choices: Vec<Choice>, _search: Option<bool>, _dismiss: Option<String>) -> bool {
-        false
-    }
     pub fn open_chooser(
         &mut self,
         _owner: Option<OsWindow>,
