@@ -2366,7 +2366,9 @@ impl GizmoSurface {
         }
         if self.studio.hovered != layer {
             self.studio.hovered = layer;
-            self.draw(cx);
+            // After this update: an Outliner row arrives as a command, while
+            // the controller that `Host::frame` reads is still being updated.
+            self.redraw(cx);
         }
     }
     pub(super) fn studio_hover_leave(&mut self, cx: &mut Context<Self>) {

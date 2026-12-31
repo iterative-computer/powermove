@@ -3579,6 +3579,26 @@ fn the_object_under_the_pointer_is_outlined(cx: &mut TestAppContext) {
     assert_eq!(hovered(&s).as_deref(), Some("box"));
 }
 
+/// An Outliner row's highlight is a command: it comes while the controller
+/// the host reads is being updated, which used to end the app.
+#[gpui::test]
+fn an_outliner_row_highlights_while_the_controller_is_updating(cx: &mut TestAppContext) {
+    let mut s = studio_stage(cx);
+    select_ids(&mut s, cx, &[]);
+    refresh_3d(&mut s, cx);
+    let controller = s.vcx.new(|_| 0u8);
+    s.recorder.lease.replace(Some(controller.clone()));
+    let surface = s.surface.clone();
+    for layer in [Some("box"), None] {
+        let drawn = s.recorder.placements.borrow().len();
+        controller.update(&mut s.vcx, |_, cx| {
+            surface.update(cx, |g, cx| g.studio_hover_layer(layer.map(str::to_owned), cx));
+        });
+        assert_eq!(surface.read_with(&s.vcx, |g, _| g.studio_hovered()).as_deref(), layer);
+        assert!(s.recorder.placements.borrow().len() > drawn, "the outline is redrawn");
+    }
+}
+
 #[gpui::test]
 fn a_light_alone_does_not_intercept_2d_picking(cx: &mut TestAppContext) {
     let mut s = stage_with_studio_layers(cx, false);
