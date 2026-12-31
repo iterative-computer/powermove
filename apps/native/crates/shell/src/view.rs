@@ -1306,6 +1306,21 @@ impl Editor {
         plane: &crate::control_plane::EditorControlPlane,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        // A whole-window extension owns the frame outside the dock filters.
+        // Its host can go away immediately. Waiting for the docks to break
+        // into dots would keep drawing the outgoing panel as it shuts down.
+        if self.chrome.window != plane.chrome.window {
+            plane.validate()?;
+            let now = std::time::Instant::now();
+            if self.ink.swapping() {
+                // This plane supersedes any queued layout for the old owner.
+                self.ink.swapped(now);
+            }
+            if plane.chrome.window.is_none() && self.ink_enabled() {
+                self.ink.reveal(crate::ui_ink::Regions::All, now);
+            }
+            return self.apply_control_plane_now(plane, cx);
+        }
         if !self.ink_enabled() {
             return self.apply_control_plane_now(plane, cx);
         }
@@ -9807,14 +9822,22 @@ mod tests {
         let show = |id: Option<&str>, ready, cx: &mut gpui::VisualTestContext| {
             kernel.window_ready.set(ready);
             view.update(cx, |e, cx| {
-                e.chrome.window = id.map(request);
-                cx.notify();
+                let mut plane = e.control_plane();
+                plane.chrome.window = id.map(request);
+                e.apply_control_plane(&plane, cx).unwrap();
+                assert!(!e.ink.swapping());
+                assert_eq!(e.control_plane().chrome.window, plane.chrome.window);
             });
             cx.run_until_parked();
             check(id, ready, cx);
         };
         show(Some("desk"), true, cx);
         show(Some("cut"), false, cx);
+        // Leaving while an older layout is waiting must retire that layout
+        // too, even if the extension still offers its panel.
+        view.update(cx, |e, _| {
+            e.ink.edit(e.control_plane(), crate::ui_ink::Regions::All, std::time::Instant::now());
+        });
         show(None, true, cx);
         show(Some("cut"), false, cx);
         cx.executor().advance_clock(std::time::Duration::from_secs(4));
