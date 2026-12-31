@@ -1,6 +1,6 @@
 //! A draft: an open project worked on beside itself.
 use crate::common::TempDir;
-use pm_kernel::*;
+use pm_kernel::{*, state::*};
 use std::path::Path;
 
 fn kernel(root: &Path) -> Kernel {
@@ -78,4 +78,27 @@ fn a_drafts_steps_cost_the_person_none_of_theirs() {
     }
     edit(&mut k, "p", 650.);
     assert_eq!(k.project("p").unwrap().store().history().len(), 3);
+}
+
+#[test]
+fn a_draft_has_its_projects_extensions() {
+    let root = TempDir::new("draft-extensions");
+    let mut k = kernel(&root.0);
+    draft(&mut k);
+    let register = |project: &str| StateOp::Register {
+        registry: "effects".into(),
+        entry: Registration {
+            project: Some(project.into()),
+            token: project.into(),
+            owner: Writer { realm: 1, generation: 1 },
+            id: format!("glow-of-{project}"),
+            definition: pm_model::json::parse(r#"{"label":"Glow"}"#).unwrap(),
+        },
+    };
+    let tx = StateTransaction { expected_revision: None, ops: vec![register("p"), register("other")] };
+    k.state_transaction(tx).unwrap();
+    let has = |k: &Kernel, id: &str| k.state().for_project("draft").provider("effects", id).is_some();
+    assert!(has(&k, "glow-of-p") && !has(&k, "glow-of-other"));
+    k.close("draft");
+    assert!(!has(&k, "glow-of-p"));
 }

@@ -394,7 +394,11 @@ impl Kernel {
         }
         let mut supersedes = Vec::new();
         let mut ancestors = Vec::new();
-        let draft = matches!(source, OpenSource::Draft { .. });
+        let draft_of = match &source {
+            OpenSource::Draft { of } => Some(of.clone()),
+            _ => None,
+        };
+        let draft = draft_of.is_some();
         // The opened state is exactly its file or slot (not recovered work).
         let mut saved = matches!(
             source,
@@ -585,6 +589,9 @@ impl Kernel {
                 draft,
             },
         );
+        if let Some(of) = draft_of {
+            std::sync::Arc::make_mut(&mut self.state.drafts).insert(id.to_owned(), of);
+        }
         self.maintain_history(id);
         Ok(info)
     }
@@ -608,6 +615,7 @@ impl Kernel {
         self.sessions.remove(id);
         self.unproven.remove(id);
         std::sync::Arc::make_mut(&mut self.state.ui).remove(id);
+        std::sync::Arc::make_mut(&mut self.state.drafts).remove(id);
         self.history_order.retain(|p| p != id);
         let closed = self.slots.remove(id);
         if let (Some(fonts), Some(slot)) = (&self.config.fonts, &closed) {

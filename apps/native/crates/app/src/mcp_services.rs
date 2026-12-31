@@ -893,6 +893,13 @@ impl EngineJobs {
             })
         })
     }
+    /// The document whose window's extensions `published` has: its own, or
+    /// for a draft that of the project it is of.
+    fn window_document(&self, published: &Published) -> u64 {
+        let state = self.kernel.state();
+        let of = state.drafts.get(&published.project).and_then(|of| self.kernel.published(of));
+        of.map_or(published.snapshot.doc_id, |of| of.snapshot.doc_id)
+    }
     /// The definitions a job of `published` draws with: its window's, once
     /// that window's extensions have loaded when `wait` asks (ended early by
     /// `stop`: a cancelled export, a stopped capture), or with no window the
@@ -903,9 +910,10 @@ impl EngineJobs {
         wait: bool,
         stop: &(dyn Fn() -> bool + Sync),
     ) -> AnyResult<Resources> {
+        let document = self.window_document(published);
         let settled = if wait {
             pm_compat_runner::host::settle_document(
-                published.snapshot.doc_id,
+                document,
                 EXTENSIONS_WAIT,
                 &|| stop(),
             )
@@ -922,7 +930,7 @@ impl EngineJobs {
         };
         // A settled owner is authoritative even if the UI has not replaced
         // an older pending pin yet. Do not wait on the UI a second time.
-        let window = resources_of(published.snapshot.doc_id, wait && settled.is_none(), stop)
+        let window = resources_of(document, wait && settled.is_none(), stop)
             .map_err(|Stopped| anyhow::anyhow!(CAPTURE_STOPPED))?;
         // A project open nowhere (Home's poster of its stored version): no
         // realm can load its extensions, as the kernel does not hold it, so
@@ -935,12 +943,12 @@ impl EngineJobs {
         if let Some(mut resources) = window {
             if let Some(publication) = &settled {
                 native_ready(
-                    published.snapshot.doc_id,
+                    document,
                     publication.revision,
                     publication.native_surfaces,
                     stop,
                 )?;
-                resources = resources_of(published.snapshot.doc_id, false, stop)
+                resources = resources_of(document, false, stop)
                     .map_err(|Stopped| anyhow::anyhow!(CAPTURE_STOPPED))?
                     .ok_or_else(|| anyhow::anyhow!("The extension window closed"))?;
             }
@@ -948,7 +956,7 @@ impl EngineJobs {
             self.extensions
                 .lock()
                 .unwrap()
-                .remove(&published.snapshot.doc_id);
+                .remove(&document);
             if let Some(publication) = settled {
                 // The owner can finish before the UI publishes its next pin.
                 // Take definitions and availability from that single moment.
