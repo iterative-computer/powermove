@@ -2787,8 +2787,8 @@ fn text_stagger_gesture_updates_animator_channels_and_undo_restores_both() {
         legacy: false,
     };
     block_on(c.begin_drag(DragKind::TextStagger {
-        band,
-        end: true,
+        band: band.clone(),
+        edge: Some(pm_panel_timeline::render::Edge::Out),
         time: 0.,
     }))
     .unwrap();
@@ -2836,6 +2836,42 @@ fn text_stagger_gesture_updates_animator_channels_and_undo_restores_both() {
             .as_f64(),
         Some(0.1)
     );
+    block_on(c.begin_drag(DragKind::TextStagger {
+        band,
+        edge: Some(pm_panel_timeline::render::Edge::In),
+        time: 0.,
+    })).unwrap();
+    block_on(c.drag(sample(0.7))).unwrap();
+    block_on(c.finish_drag(true)).unwrap();
+    let timing = |model: &TimelineModel| ["delay", "duration", "stagger"].map(|key| {
+        model.index.channel("text", &format!("ta.a.{key}")).unwrap().value.to_value().as_f64().unwrap()
+    });
+    assert_eq!(timing(&c.model), [1.2, 0.5, 0.05]);
+    block_on(c.call(Call::History(HistoryCall::Undo))).unwrap();
+    c.sync().unwrap();
+    assert_eq!(timing(&c.model), [0.5, 1., 0.1]);
+}
+
+#[test]
+fn resizing_a_legacy_timing_strip_creates_missing_controls_in_one_undo() {
+    let document = parse(r#"{"id":"P","compId":"C","w":640,"h":360,"fps":30,"dur":10,"comps":{},"assets":{},"layers":[{"id":"text","type":"text","from":0,"dur":5,"p":{},"d":{"text":"Hello","animators":[{"id":"a","mode":"stagger","p":{"duration":{"v":1,"kf":[]}}}]}}]}"#).unwrap();
+    let (_actor, mut c) = client_with(document);
+    let band = stagger::Band {
+        layer: "text".into(), animator: "a".into(), delay: 0., duration_value: 1.,
+        stagger: 0., start: 0., duration: 1., cascade: 0., end: 1., out: false, legacy: true,
+    };
+    block_on(c.begin_drag(DragKind::TextStagger {
+        band, edge: Some(pm_panel_timeline::render::Edge::In), time: 0.,
+    })).unwrap();
+    block_on(c.drag(sample(0.5))).unwrap();
+    block_on(c.finish_drag(true)).unwrap();
+    for key in ["ta.a.duration", "ta.a.delay"] {
+        assert_eq!(c.model.index.channel("text", key).unwrap().value.to_value().as_f64(), Some(0.5));
+    }
+    block_on(c.call(Call::History(HistoryCall::Undo))).unwrap();
+    c.sync().unwrap();
+    assert!(c.model.index.channel("text", "ta.a.delay").is_none());
+    assert!(c.model.index.channel("text", "ta.a.stagger").is_none());
 }
 
 #[test]

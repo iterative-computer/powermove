@@ -1384,7 +1384,7 @@ pub enum DragKind {
     },
     TextStagger {
         band: crate::stagger::Band,
-        end: bool,
+        edge: Option<crate::render::Edge>,
         time: f64,
     },
     QuickOffsetLayers {
@@ -1965,7 +1965,7 @@ impl Drag {
             DragKind::Layers { .. } => "Move Clip".into(),
             DragKind::DuplicateLayers { .. } => "Duplicate Layers".into(),
             DragKind::TrimIn { .. } | DragKind::TrimOut { .. } => "Trim Clip".into(),
-            DragKind::TextStagger { end, .. } => if end {
+            DragKind::TextStagger { edge, .. } => if edge.is_some() {
                 "Stretch Text Animation"
             } else {
                 "Move Text Animation"
@@ -2152,8 +2152,8 @@ impl Drag {
         let delta = self.resolve_time_delta(sample)?;
         let mut out = Vec::new();
         match &self.kind {
-            DragKind::TextStagger { band, end, time } => {
-                out.extend(band.commands(*end, sample.time_delta, self.start.fps, *time))
+            DragKind::TextStagger { band, edge, time } => {
+                out.extend(band.commands(*edge, sample.time_delta, self.start.fps, *time))
             }
             DragKind::QuickOffsetKeys { groups, time } => {
                 let mut model = TimelineModel::default();

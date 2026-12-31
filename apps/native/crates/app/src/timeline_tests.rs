@@ -457,7 +457,8 @@ impl Stage {
 fn op_center(s: &mut Stage, prefix: &str) -> Point<Pixels> {
     let origin = s.origin();
     let frame = s.surface.read_with(&s.vcx, |t, _| t.frame().unwrap());
-    let op = frame.ops.iter().find(|o| o.id.starts_with(prefix)).unwrap();
+    let op = frame.ops.iter().find(|o| o.id.starts_with(prefix))
+        .unwrap_or_else(|| panic!("missing timeline op {prefix}"));
     origin
         + point(
             px((op.bounds.x + op.bounds.width / 2.) as f32),
@@ -6077,7 +6078,7 @@ fn text_animator_and_transform_headings_toggle_in_the_mounted_timeline(cx: &mut 
     layer["d"] = serde_json::json!({
         "text": "Headline", "size": 72,
         "animators": [{"id":"a","name":"Typewriter","mode":"stagger",
-            "p":{"duration":{"v":0,"kf":[]},"stagger":{"v":0.03,"kf":[]}}}]
+            "timingVersion":2,"p":{"duration":{"v":1,"kf":[]},"stagger":{"v":0.1,"kf":[]}}}]
     });
     let mut s = stage_with(cx, project.to_string(), true);
     s.idle(cx);
@@ -6103,6 +6104,24 @@ fn text_animator_and_transform_headings_toggle_in_the_mounted_timeline(cx: &mut 
     let transform = r#"timeline:transform:["transform","l0"]"#;
     assert!(!visible(&s, "ta.a.duration"));
     assert!(!visible(&s, "opacity"));
+    // Selecting the timing strip exposes both grips without opening its rows.
+    let center = op_center(&mut s, "timing:");
+    s.vcx.simulate_click(center, Modifiers::none());
+    s.idle(cx);
+    assert!(!visible(&s, "ta.a.duration"));
+    let grip = op_center(&mut s, "timing-grip:");
+    let timing = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| {
+        let f = t.frame().unwrap();
+        let band = f.ops.iter().find(|o| o.id.starts_with("timing:")).unwrap();
+        (band.bounds.x, band.bounds.x + band.bounds.width, f.viewport.pps)
+    });
+    let (start, end, pps) = timing(&s);
+    s.drag(cx, grip, grip + point(px((pps * 0.5) as f32), px(0.)), Modifiers::none());
+    let (left, right, _) = timing(&s);
+    assert!((left - start - 0.5 * pps).abs() < 1., "{start} -> {left}");
+    assert!((right - end).abs() < 1., "{end} -> {right}");
+    s.undo(cx);
+    assert_eq!(timing(&s), (start, end, pps));
     click(&mut s, cx, animator);
     assert!(visible(&s, "ta.a.duration"), "Typewriter opens");
     let duration_row = r#"timeline:row:["property","l0","ta.a.duration"]"#;

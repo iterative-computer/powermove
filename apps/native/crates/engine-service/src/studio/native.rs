@@ -1300,19 +1300,25 @@ impl SceneSource for DocumentSource {
                     },
             })
             .collect();
-        for layer in resolved.scene["extrusions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            if layer["threeD"] == true
-                && layer["extrusion"]["enabled"] == true
-                && !failures.iter().any(|f| layer["id"] == f.layer)
+        // Reserve transparent outputs even when text is empty at this tick
+        // and has no glyph triangles to contribute to the scene.
+        let comp = pm_eval::Comp::resolve(&self.snapshot.document, &request.composition)
+            .map_err(|e| e.to_string())?;
+        let mut ev = pm_eval::Evaluator::new();
+        let scope = pm_eval::Scope::open(&mut ev, &comp);
+        for layer in comp.layers() {
+            let kind = layer.get("type");
+            if (pm_eval::node::is_str(kind, "text") || pm_eval::node::is_str(kind, "shape"))
+                && scope.studio_surface(layer)
             {
-                layers.push(pm_studio3d_engine::extract::AuxiliaryLayer {
-                    id: layer["id"].as_str().ok_or("Extrusion has no ID")?.into(),
-                    include_void: false,
-                });
+                let id = pm_eval::node::string(layer.get("id"))
+                    .and_then(pm_model::JsString::as_str).ok_or("Artwork has no ID")?;
+                if !failures.iter().any(|f| f.layer == id) {
+                    layers.push(pm_studio3d_engine::extract::AuxiliaryLayer {
+                        id: id.into(),
+                        include_void: false,
+                    });
+                }
             }
         }
         if !layers.iter().any(|l| l.include_void) {

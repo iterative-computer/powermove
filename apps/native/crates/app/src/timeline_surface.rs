@@ -235,7 +235,7 @@ enum Spec {
     QuickOffsetKeys,
     TextStagger {
         band: pm_panel_timeline::stagger::Band,
-        end: bool,
+        edge: Option<Edge>,
     },
 
 }
@@ -310,6 +310,7 @@ enum Job {
     RebuildPresentation,
     Disclosure(RowId),
     SelectLayer(String, Mods),
+    SelectAnimator(String, String, Mods),
     /// A layer picked in the viewer comes into view.
     ScrollToLayer(String),
     PaletteSelectLayer {
@@ -703,6 +704,7 @@ pub struct TimelineSurface {
     zooming: bool,
     transition_selected: Option<(String, String)>,
     selected_gap: Option<SelectedGap>,
+    selected_timing: Option<(String, String)>,
     /// The rows a viewport past each edge, and while `sideways` the tracks
     /// and the ruler the tracks' width past each side (`Scene::prepare_native`,
     /// that reach), prepared for the view of the `frame` they follow: what
@@ -985,6 +987,7 @@ impl TimelineSurface {
             zooming: false,
             transition_selected: None,
             selected_gap: None,
+            selected_timing: None,
             rows: None,
             rows_handle: ScrollHandle::new(),
             tracks_handle: ScrollHandle::new(),
@@ -1236,6 +1239,7 @@ impl TimelineSurface {
             });
             self.focused_layer = None;
             self.selected_gap = None;
+            self.selected_timing = None;
             self.pending_scene = None;
             self.key_preview = None;
             self.marquee_selection = None;
@@ -3596,6 +3600,13 @@ impl TimelineSurface {
         {
             return;
         }
+        if event.button == MouseButton::Left && self.selected_timing.take().is_some() {
+            if let Some(scene) = &mut self.scene {
+                Arc::make_mut(scene).selected_timing = None;
+            }
+            self.frame = None;
+            cx.notify();
+        }
         self.ensure_frame(cx);
         if event.button == MouseButton::Left {
             let (x, y) = self.local(event.position);
@@ -3948,13 +3959,7 @@ impl TimelineSurface {
         // v1 textStagger.hit runs before a clip body's slide.
         let clip_hit = frame.hit_clip(x, y);
         if clip_hit.is_none_or(|(_, edge)| edge.is_none())
-            && let Some(op) = frame.ops.iter().rev().find(|op| {
-                let right = op.bounds.x + op.bounds.width;
-                (op.shape == "stagger" || op.id.starts_with("timing:"))
-                    && y >= op.detail["hitTop"].as_f64().unwrap_or(f64::INFINITY)
-                    && y <= op.detail["hitBottom"].as_f64().unwrap_or(f64::NEG_INFINITY)
-                    && ((x - right).abs() < 5. || (op.bounds.x - 2. ..=right).contains(&x))
-            })
+            && let Some((op, edge)) = frame.hit_stagger(x, y)
         {
             if let Ok(band) = serde_json::from_value::<pm_panel_timeline::stagger::Band>(
                 op.detail["band"].clone(),
@@ -3981,12 +3986,11 @@ impl TimelineSurface {
                     self.pump(cx);
                     return;
                 }
-                let end = (x - (op.bounds.x + op.bounds.width)).abs() < 5.;
-                self.queue
-                    .push_back(Job::SelectLayer(band.layer.clone(), mods));
+                self.selected_timing = Some((band.layer.clone(), band.animator.clone()));
+                self.queue.push_back(Job::SelectAnimator(band.layer.clone(), band.animator.clone(), mods));
                 self.gesture = Gesture::Pressed(Press {
                     origin: event.position,
-                    spec: Some(Spec::TextStagger { band, end }),
+                    spec: Some(Spec::TextStagger { band, edge }),
                     release: None,
                 });
                 self.pump(cx);
@@ -5086,7 +5090,6 @@ impl TimelineSurface {
                             return true;
                         }
                     }
-                    Some(Spec::TextStagger { .. }) => {}
                     _ if f32::from(delta.x).hypot(f32::from(delta.y)) < threshold => return true,
                     _ => {}
                 }
@@ -6536,7 +6539,8 @@ impl TimelineSurface {
         offset.abs() <= m.hit as f64 / 4.
             && y >= m.ruler as f64
             && (offset <= 0.
-                || self.clip_at(x, y).is_none_or(|(_, edge)| edge.is_none()))
+                || (self.clip_at(x, y).is_none_or(|(_, edge)| edge.is_none())
+                    && self.frame.as_ref().and_then(|f| f.hit_stagger(x, y)).is_none()))
     }
 
     /// The layer bar at `(x, y)` and the edge under it, where a bar shows.
@@ -6680,6 +6684,11 @@ impl TimelineSurface {
         } else if self.frame.as_ref().is_some_and(|f| f.hit_layer_key_across(x, y, KEY_REACH, m.row as f64).is_some()) {
             // The owner's rule: no pointing hand; a key keeps the arrow.
             CursorStyle::Arrow
+        } else if clip.as_ref().is_none_or(|(_, edge)| edge.is_none())
+            && let Some((op, edge)) = self.frame.as_ref().and_then(|f| f.hit_stagger(x, y))
+            && op.detail["locked"] != true
+        {
+            if edge.is_some() { CursorStyle::ResizeLeftRight } else { CursorStyle::OpenHand }
         } else if let Some(capsule) = self
             .frame
             .as_ref()
@@ -6886,6 +6895,8 @@ impl TimelineSurface {
         let mut next = Scene::clone(&scene);
         next.focused = self.focused;
         next.selected_gap = self.selected_gap.clone();
+        next.selected_timing = self.selected_timing.clone()
+            .filter(|(layer, _)| self.model.selection.layers().contains(layer));
         let styles = if self.clip_style_scope.as_ref().is_some_and(|(doc, comp)|
             *doc == self.model.index.doc_id && *comp == self.model.index.comp_id) {
             self.clip_styles.clone()
@@ -7067,6 +7078,9 @@ fn frame_time(model: &TimelineModel, time: f64) -> f64 {
 }
 async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, String> {
     let text = |e: pm_panel_timeline::ClientError| e.to_string();
+    if let Job::SelectAnimator(layer, animator, _) = &job {
+        client.model.select_animator(layer.clone(), animator.clone());
+    }
     match job {
         Job::Sync | Job::RebuildPresentation => {
             client.sync().map_err(text)?;
@@ -7100,7 +7114,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
                 .await
                 .map_err(text)
         }
-        Job::SelectLayer(id, mods) => {
+        Job::SelectLayer(id, mods) | Job::SelectAnimator(id, _, mods) => {
             let calls = if client.model.mode == TimelineMode::Tracks {
                 client.model.select_track_layer(&id, mods).map(|r| r.0)
             } else {
@@ -7486,7 +7500,7 @@ fn drag_kind(model: &TimelineModel, spec: Spec, time: f64) -> Result<DragKind, S
         Spec::Trim(Edge::Out) => DragKind::TrimOut { ids },
         Spec::Offset => DragKind::QuickOffsetLayers { ids },
         Spec::Keys => DragKind::Keys { ids: keys },
-        Spec::TextStagger { band, end } => DragKind::TextStagger { band, end, time },
+        Spec::TextStagger { band, edge } => DragKind::TextStagger { band, edge, time },
         Spec::QuickOffsetKeys => {
             let groups: Vec<Vec<String>> = model
                 .index
@@ -7764,19 +7778,24 @@ impl ModelPresenter for Presenter<'_> {
         }) {
             return vec![];
         }
-        crate::text_host::query(self.published, |q| {
-            let layout = q.text_layout(None, &layer.id, time)?;
-            let lines: Vec<pm_model::JsString> = layout
-                .get("lines")
+        let layout = crate::text_host::query(self.published, |q| q.text_layout(None, &layer.id, time));
+        let lines: Vec<pm_model::JsString> = match layout {
+            Ok(layout) => layout.get("lines")
                 .and_then(pm_model::Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|l| {
-                    l.get("text")
-                        .and_then(pm_model::Value::as_str)
-                        .map(Into::into)
-                })
-                .collect();
+                .filter_map(|l| l.get("text").and_then(pm_model::Value::as_str).map(Into::into))
+                .collect(),
+            // A font can still be loading. Keep the timing strip editable
+            // using explicit line breaks until measured wrapping is available.
+            Err(pm_kernel::QueryError::NeedsFonts) => {
+                let Some(text) = node.get("d").and_then(|d| d.get("text")) else { return vec![] };
+                let value = text.get("v").unwrap_or(text).to_value();
+                value.as_str().unwrap_or_default().split('\n').map(Into::into).collect()
+            }
+            Err(_) => return vec![],
+        };
+        crate::text_host::query(self.published, |q| {
             let mut bands = Vec::new();
             for animator in raw.as_array().into_iter().flatten() {
                 if animator["enabled"] == false

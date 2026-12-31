@@ -1015,7 +1015,7 @@ fn text_stagger_bands_draw_the_first_and_last_unit_intervals() {
             }]
         }
     }
-    let document = pm_model::json::parse(r#"{"id":"p","compId":"c","w":640,"h":360,"fps":30,"dur":10,"layers":[{"id":"text","name":"Text","type":"text","from":1,"dur":4,"p":{},"d":{"text":"Hello"}}],"assets":{},"comps":{}}"#).unwrap();
+    let document = pm_model::json::parse(r#"{"id":"p","compId":"c","w":640,"h":360,"fps":30,"dur":10,"layers":[{"id":"text","name":"Text","type":"text","from":1,"dur":4,"collapsed":true,"p":{"position.x":{"v":0,"kf":[]},"position.y":{"v":0,"kf":[]},"opacity":{"v":100,"kf":[]}},"d":{"text":"Hello","animators":[{"id":"a","mode":"stagger","p":{"duration":{"v":1,"kf":[]}}}]}}],"assets":{},"comps":{}}"#).unwrap();
     let store = pm_kernel::DocumentStore::new_untitled(document);
     let mut model = TimelineModel::default();
     model.index = std::sync::Arc::new(TimelineIndex::from_snapshot(&store.snapshot()));
@@ -1035,6 +1035,20 @@ fn text_stagger_bands_draw_the_first_and_last_unit_intervals() {
     assert!((points[3][0].as_f64().unwrap() - x(1.9)).abs() < 1e-9);
     assert_eq!(band.opacity, 0.8);
     assert!(band.clip.is_some());
+
+    model.toggle_disclosure("text").unwrap();
+    model.set_text_open("text", true).unwrap();
+    let mut scene = Scene::from_model(&model, &Presenter, &t, 0.).unwrap();
+    scene.selected_timing = Some(("text".into(), "a".into()));
+    let frame = scene.prepare(v, &t).unwrap();
+    let body = frame.ops.iter().find(|op| op.id.starts_with("timing:") && op.detail["band"].is_object()).unwrap();
+    let y = body.bounds.y + 9.;
+    let edge = |time| frame.hit_stagger(x(time), y).unwrap().1;
+    assert_eq!(edge(1.5), Some(Edge::In));
+    assert_eq!(edge(2.2), None);
+    assert_eq!(edge(2.9), Some(Edge::Out));
+    assert_eq!(frame.ops.iter().filter(|op| op.id.starts_with("timing-grip:")).count(), 2);
+    assert!(frame.ops.iter().any(|op| op.id.starts_with("timing-ring:")));
 }
 
 #[test]
