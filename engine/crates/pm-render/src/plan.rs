@@ -3143,8 +3143,8 @@ fn native_content_quad<'d>(
                     None => {
                         let m = scope.world_matrix(layer, time)?;
                         (
-                            (m[0] * scale.0).hypot(m[1] * scale.1),
-                            (m[2] * scale.0).hypot(m[3] * scale.1),
+                            crate::sampling::hypot(m[0] * scale.0, m[1] * scale.1),
+                            crate::sampling::hypot(m[2] * scale.0, m[3] * scale.1),
                         )
                     }
                 };

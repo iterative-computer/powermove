@@ -118,8 +118,8 @@ pub fn corner_density(p: &Plane) -> Option<(f64, f64)> {
         let jyu = (p[1] * w - y * p[2]) / (w * w);
         let jxv = (p[3] * w - x * p[5]) / (w * w);
         let jyv = (p[4] * w - y * p[5]) / (w * w);
-        du = du.max(jxu.hypot(jyu));
-        dv = dv.max(jxv.hypot(jyv));
+        du = du.max(crate::sampling::hypot(jxu, jyu));
+        dv = dv.max(crate::sampling::hypot(jxv, jyv));
     }
     Some((du, dv))
 }
