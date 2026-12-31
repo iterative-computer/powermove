@@ -34,7 +34,7 @@ pub fn open_elsewhere(folder: &Path, links: Vec<UnixStream>) -> Result<()> {
     }));
     pm_glsl::compiler::set_elsewhere(Box::new(move |request, time| {
         let answer = drawer.over(|link| {
-            say(link, &Ask::Shader(request, time))?;
+            say(link, &Ask::Shader(Box::new(request), time))?;
             hear::<std::result::Result<_, Failure>>(link)
         });
         answer.unwrap_or_else(|e| Err(Failure::new(FailureStage::CompilerProcess, e.to_string())))

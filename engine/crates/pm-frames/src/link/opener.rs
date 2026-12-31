@@ -23,10 +23,13 @@ const KEPT: usize = 256 << 20;
 
 type Answer<T> = std::result::Result<T, No>;
 
+/// Opened once, by whoever asks first.
+type Movie = OnceLock<Answer<Arc<MediaSource>>>;
+
 struct Opener {
     folder: PathBuf,
     service: &'static DecodeService,
-    movies: Mutex<HashMap<Hash, Arc<OnceLock<Answer<Arc<MediaSource>>>>>>,
+    movies: Mutex<HashMap<Hash, Arc<Movie>>>,
     frames: Open<Frames>,
     sounds: Open<Sound>,
 }
@@ -205,7 +208,7 @@ impl Opener {
                 say(link, &())
             }
             Ask::Shader(request, time) => {
-                say(link, &pm_glsl::compiler::default_pool().run(request, time))
+                say(link, &pm_glsl::compiler::default_pool().run(*request, time))
             }
         }
     }

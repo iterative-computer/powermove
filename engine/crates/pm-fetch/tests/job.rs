@@ -3,7 +3,8 @@
 //! its own, with a kernel that has cgroups v2:
 //!
 //! ```text
-//! cargo test -p pm-fetch --test job -- --ignored --test-threads 1
+//! cargo build -p pm-box -p pm-fetch --bins --examples --features pm-box/trial
+//! cargo test -p pm-fetch --features pm-box/trial --test job -- --ignored --test-threads 1
 //! ```
 //!
 //! The tests of a project take the renderer's own folder (`PM_MACHINE`, from

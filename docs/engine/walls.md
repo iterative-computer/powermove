@@ -16,7 +16,9 @@ drawer box   draws and encodes, with the card. Gets pixels, not files.
 ```
 
 Code: `pm-box` (the walls, `pm-machine`, `pm-try-out`), `pm-fetch`,
-`pm_frames::link` (the way between the two boxes).
+`pm_frames::link` (the way between the two boxes), `pm-open` and `pm-movie`
+(what runs in them), `engine/tools/cloud-machine/machine.sh` (the machine's
+folder from a build).
 
 ## A box
 
@@ -27,7 +29,8 @@ Code: `pm-box` (the walls, `pm-machine`, `pm-try-out`), `pm-fetch`,
   `/tmp` that counts as its memory;
 - the handles it is given and no others;
 - a user of its own, without any right, and no way to gain one;
-- limits on memory (no swap), processes, open files and the size of a file;
+- limits on memory (no swap), processes, open files, the size of a file, the
+  size of the disk and time;
 - a list of system calls it may make (`pm_box::calls`). Any other is refused.
 
 The walls are put up from inside, before the program starts, and then looked at
@@ -89,8 +92,16 @@ Some files are still read in the drawer, all by Rust code without C: the
 project, its laid-out text, the list of extension layers, LUTs, and SVG shapes.
 
 FFmpeg on Linux is built with the demuxers, decoders and parsers in use and
-nothing else, and opens only the `file` protocol. In a sent folder each file is
-opened as the one format the Mac found it to be.
+nothing else, and opens only the `file` protocol. In a sent folder it opens the
+files the Mac found to be movies and no others, each as the one format it was
+found to be: a list of other files that is called a movie stays a file nobody
+can read. The drawer has FFmpeg too, for the encoder, and opens one file with
+it: the video it just made, to check it.
+
+What it costs is a copy: about a millisecond for a 4K picture of 8 bits, three
+for one of 10 bits 4:2:2, in a container on an M4 Max. Three seconds of four 4K
+movies take as long to read there as in one process
+(`how_long_footage_takes` in `pm-frames`' `link` test).
 
 ## What is written
 
@@ -108,3 +119,51 @@ The fetcher hears lines of numbers from the drawer
 over only after every process that could write to it is gone: a plain file with
 one name, no larger than the order allows. The fetcher hashes and sends it. It
 is never opened as a video there.
+
+## How it ends
+
+| It ends with | The server hears |
+| --- | --- |
+| the folder or its settings don't read (10, 11) | `folder` |
+| a layer, a file or a format isn't for here (12, 20, 22, 23) | `cannot_draw`, and the frame |
+| a layer's file isn't there (21) | `missing` |
+| no room (51, or before it began) | `disk` |
+| the video failed its check (60) | `broken` |
+| a box used up its memory | `memory` |
+| too much time, a signal, or anything else | `crashed` |
+| a file isn't what the list says | `lost` |
+| a wall isn't there, or doesn't hold | `walls` |
+
+## The machine's folder
+
+```text
+/opt/powermove/pm-machine, pm-fetch, try/     one for all versions, always the newest
+/opt/powermove/engines/<version>/{bin,lib}    the renderer of one version of the app
+/opt/powermove/card/                          the driver, copied on the machine itself
+```
+
+`machine.sh base`, `engine <version>` and `card` make the three. `pm-machine`
+is started as root with `POWERMOVE_TICKET` and `POWERMOVE_ORIGIN`, and needs
+control groups v2 with memory and processes, `cryptsetup` and `mkfs.ext4`.
+
+## Showing it
+
+Everything but the card's own driver runs in a Linux container with root's
+rights, with Mesa's processor-only driver in the card's place:
+
+```sh
+PM_LOSSLESS=1 machine.sh engine <folder> trial      # and base, and card
+cargo run --example pack -- <project.pmv> <root> --movie     # on a Mac
+cargo run -p pm-frames --example hostile -- <hostile>
+cargo build -p pm-box -p pm-fetch --bins --examples --features pm-box/trial
+PM_MACHINE=<folder> PM_SENT=<root>/sent/<name> PM_HOSTILE=<hostile> \
+  cargo test -p pm-fetch --features pm-box/trial --test job -- --ignored --test-threads 1
+```
+
+They hold a job for the server's side of it, a renderer that is a stranger, a
+whole project, jobs killed at every step, and projects that mean no good.
+
+A container can't show what depends on the card: which device files, libraries,
+places in `/proc` and `/sys` and system calls its driver needs (what isn't
+listed is refused, so it would draw nothing, not more), whether the machine
+gives root its own control groups and mounts, and the encoder.

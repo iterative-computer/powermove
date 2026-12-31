@@ -75,7 +75,7 @@ enum Ask {
         frames: usize,
     },
     Close(u64),
-    Shader(Request, std::time::Duration),
+    Shader(Box<Request>, std::time::Duration),
 }
 
 /// What a movie is. Its probe as every caller gets it leaves some of itself
