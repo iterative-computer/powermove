@@ -521,8 +521,7 @@ impl ProjectLibrary {
         let (Some(form), Some(window)) = (self.controller.form.clone(), self.parent()) else {
             return;
         };
-        let mtm = objc2::MainThreadMarker::new().unwrap();
-        let sheet = new_project_sheet(&form, &self.tokens, mtm);
+        let sheet = new_project_sheet(&form, &self.tokens);
         let open = OpenSheet::present((sheet, Default::default()), &window, Some("name"));
         let actions = open.actions.clone();
         *self.sheet.borrow_mut() = Some(open);

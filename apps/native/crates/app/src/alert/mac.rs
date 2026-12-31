@@ -139,6 +139,18 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Whether a sheet or a question stands over `window`.
+pub fn sheet_shown(window: &pm_shell::OsWindowRef) -> bool {
+    window.attachedSheet().is_some()
+}
+
+/// Takes away `window`'s sheet, as if dismissed.
+pub fn end_sheet(window: &pm_shell::OsWindowRef) {
+    if let Some(sheet) = window.attachedSheet() {
+        window.endSheet_returnCode(&sheet, objc2_app_kit::NSModalResponseAbort);
+    }
+}
+
 /// Ends `window`'s sheet when it is an alert that asks nothing, as if
 /// dismissed; returns whether the window is now free of sheets.
 pub fn dismiss_notice(window: &pm_shell::OsWindowRef) -> bool {
