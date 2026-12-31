@@ -171,7 +171,7 @@ impl Drop for Form {
 }
 
 impl Form {
-    pub(super) fn new(scroll: &NSScrollView) -> Self {
+    pub(in crate::settings_window) fn new(scroll: &NSScrollView) -> Self {
         let mtm = scroll.mtm();
         let wrapper: Retained<SettingsPage> = unsafe {
             msg_send![super(SettingsPage::alloc(mtm).set_ivars(PageState::default())), init]
