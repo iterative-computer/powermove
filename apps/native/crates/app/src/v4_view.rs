@@ -5834,7 +5834,7 @@ impl SurfaceView {
                     .rounded(radius)
                     .on_key_down(move |event: &KeyDownEvent, _, cx| {
                         let m = &event.keystroke.modifiers;
-                        if m.platform || m.control || m.alt {
+                        if m.secondary() || m.control || m.alt {
                             return;
                         }
                         if control.read(cx).key(event.keystroke.key.as_str()) {
@@ -7831,8 +7831,8 @@ impl SurfaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let copy_quote = event.keystroke.modifiers.platform && event.keystroke.key == "c";
-        let cite_quote = event.keystroke.modifiers.platform
+        let copy_quote = event.keystroke.modifiers.secondary() && event.keystroke.key == "c";
+        let cite_quote = event.keystroke.modifiers.secondary()
             && event.keystroke.modifiers.shift
             && matches!(event.keystroke.key.as_str(), "." | ">");
         if cite_quote && self.cite_selection(window, cx) {
@@ -8002,7 +8002,7 @@ impl SurfaceView {
             Kit::Progress(None) => {
                 let tokens = t.clone();
                 element = element.child(if t.accessibility.reduce_motion {
-                    pm_shell::welcome_view::spinner(0., &tokens).into_any_element()
+                    pm_shell::spinner::spinner(0., &tokens).into_any_element()
                 } else {
                     div()
                         .flex_none()
@@ -8010,7 +8010,7 @@ impl SurfaceView {
                             "progress",
                             Animation::new(std::time::Duration::from_secs(1)).repeat(),
                             move |this, turn| {
-                                this.child(pm_shell::welcome_view::spinner(turn as f64, &tokens))
+                                this.child(pm_shell::spinner::spinner(turn as f64, &tokens))
                             },
                         )
                         .animate_when_visible()
@@ -9232,7 +9232,7 @@ fn modified(modifiers: Modifiers) -> EventDetail {
     EventDetail {
         shift_key: Some(modifiers.shift),
         alt_key: Some(modifiers.alt),
-        meta_key: Some(modifiers.platform),
+        meta_key: Some(modifiers.secondary()),
         ctrl_key: Some(modifiers.control),
         ..Default::default()
     }

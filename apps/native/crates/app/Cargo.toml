@@ -151,6 +151,10 @@ features = ["test-support"]
 [dev-dependencies.pm-kernel]
 path = "../kernel"
 features = ["fault-injection", "field-audit"]
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "trash", "inhibit"] }
+pollster = "0.4"
+gpui_wgpu = { package = "gpui_ce_wgpu", path = "../../vendor/gpui-ce/crates/gpui_wgpu" }
 [target.'cfg(target_os = "macos")'.dependencies]
 pm-compat-runner = { path = "../compat-runner", features = ["macos-sandbox"] }
 pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }

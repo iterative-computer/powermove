@@ -854,7 +854,7 @@ impl ProjectLibrary {
             Layout::List => 1,
         };
         match event.keystroke.key.as_str() {
-            "f" if event.keystroke.modifiers.platform => {
+            "f" if event.keystroke.modifiers.secondary() => {
                 if let Some(field) = &self.search {
                     field.read(cx).focus();
                 }

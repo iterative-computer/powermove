@@ -900,7 +900,7 @@ impl GizmoSurface {
                 (_, Some(pose), Some(Hover::Segment(segment))) => PointerEdit::Segment {
                     target: pose.targets[segment.target].clone(),
                     segment,
-                    bend: tool.edits_points() && (tool == Tool::Bend || event.modifiers.platform),
+                    bend: tool.edits_points() && (tool == Tool::Bend || event.modifiers.secondary()),
                 },
                 (Tool::Pen, _, None) => {
                     let Some(draw) = self.begin_placement(
@@ -1183,7 +1183,7 @@ impl GizmoSurface {
             PointerEdit::Move {
                 points, snap_from, ..
             } => {
-                let delta = if mods.platform {
+                let delta = if mods.secondary() {
                     self.guides.clear();
                     delta
                 } else {
