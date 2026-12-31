@@ -98,7 +98,7 @@ impl ZoomInput {
             return None;
         }
         let m = event.modifiers;
-        if !(m.control || m.platform || m.alt || matches!(event.delta, ScrollDelta::Lines(_))) {
+        if !(m.control || m.secondary() || m.alt || matches!(event.delta, ScrollDelta::Lines(_))) {
             return None;
         }
         // Electron normalises a wheel line to 40 px; trackpads already report points.
@@ -136,7 +136,7 @@ impl ZoomInput {
 pub(crate) fn trackpad_pan(event: &ScrollWheelEvent) -> bool {
     let m = event.modifiers;
     matches!(event.delta, ScrollDelta::Pixels(_))
-        && !(m.control || m.platform || m.alt || m.shift)
+        && !(m.control || m.secondary() || m.alt || m.shift)
         && event.touch_phase != TouchPhase::Cancelled
 }
 /// The viewer's zoom and pan. The pointer owns them from its first event until
@@ -2597,7 +2597,7 @@ impl GizmoSurface {
             snaps: None,
             copies: None,
         };
-        let deep = event.modifiers.platform || event.modifiers.control;
+        let deep = event.modifiers.secondary() || event.modifiers.control;
         let press = Press {
             at,
             shift: event.modifiers.shift,
@@ -2629,7 +2629,7 @@ impl GizmoSurface {
                             "shift": event.modifiers.shift,
                             "alt": event.modifiers.alt,
                             "ctrl": event.modifiers.control,
-                            "meta": event.modifiers.platform,
+                            "meta": event.modifiers.secondary(),
                         }
                     }),
                     cx,
@@ -3005,7 +3005,7 @@ impl GizmoSurface {
                         "shift": event.modifiers.shift,
                         "alt": event.modifiers.alt,
                         "ctrl": event.modifiers.control,
-                        "meta": event.modifiers.platform,
+                        "meta": event.modifiers.secondary(),
                     }
                 }),
                 cx,
@@ -3070,7 +3070,7 @@ impl GizmoSurface {
                         "shift": event.modifiers.shift,
                         "alt": event.modifiers.alt,
                         "ctrl": event.modifiers.control,
-                        "meta": event.modifiers.platform,
+                        "meta": event.modifiers.secondary(),
                     }
                 }),
                 cx,
@@ -3107,7 +3107,7 @@ impl GizmoSurface {
             }
         }
         if self.drag.is_none() {
-            self.hover_deep = event.modifiers.platform || event.modifiers.control;
+            self.hover_deep = event.modifiers.secondary() || event.modifiers.control;
             self.hover_alt = event.modifiers.alt;
             if self.bounds.contains(&event.position) {
                 self.hover(event.position, cx);
@@ -3179,7 +3179,7 @@ impl GizmoSurface {
         let mods = Mods {
             shift: event.modifiers.shift,
             alt: event.modifiers.alt,
-            command: event.modifiers.platform || event.modifiers.control,
+            command: event.modifiers.secondary() || event.modifiers.control,
         };
         let align = !snapping_suspended(self.snapping_enabled, mods.command);
         // Moves align with the composition and other layers; Command
