@@ -20,7 +20,7 @@ use crate::space3d::Rect;
 use crate::text_anim::TextAnimation;
 
 /// One wrapped line as the canvas measures it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MeasuredLine {
     pub text: String,
     /// `measureText(line).width`.

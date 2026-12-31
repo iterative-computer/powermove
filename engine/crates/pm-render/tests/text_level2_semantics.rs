@@ -1190,6 +1190,7 @@ fn compare_exact(
         bitmaps: &mut bitmaps,
         unsupported: Vec::new(),
         smoothing: Default::default(),
+        glyphs: Default::default(),
     };
     let base = Affine::translate((frame.offset.x + 100.0, frame.offset.y + 80.0));
     let mut visible = false;

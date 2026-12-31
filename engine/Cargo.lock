@@ -2041,6 +2041,7 @@ dependencies = [
  "pm-text",
  "pm-time",
  "pm-vector",
+ "serde",
  "serde_json",
  "skrifa",
 ]
@@ -2249,6 +2250,7 @@ name = "pm-render"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "flate2",
  "kurbo",
  "libm",
  "pm-color",
