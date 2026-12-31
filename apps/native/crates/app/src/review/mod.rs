@@ -10,3 +10,4 @@ pub mod fix;
 pub mod flip;
 pub mod links;
 pub mod sending;
+pub mod veil;
