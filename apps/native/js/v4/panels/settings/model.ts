@@ -311,6 +311,8 @@ const emptyMatches = (): Matches => ({
 export class SettingsModel {
   publication: Publication;
   active: Section;
+  /** A direct jump to a command must clear any local Search Commands filter. */
+  commandVisit?: number;
   query = "";
   extensionQuery = "";
   extensionType: ExtensionType = "All Types";
@@ -612,6 +614,7 @@ export class SettingsModel {
       (r) => `settings.shortcut.${r.id}` === target,
     );
     if (!command) return false;
+    this.commandVisit = (this.commandVisit ?? 0) + 1;
     this.show("shortcuts");
     this.window.scrollTo(`settings.shortcut.${command.id}`, { reduceMotion: true });
     return true;

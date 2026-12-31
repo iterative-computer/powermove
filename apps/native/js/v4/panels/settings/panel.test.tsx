@@ -939,6 +939,24 @@ const keys = {
     conflicts: [],
   },
 };
+test("a command opened by ID is visible even after filtering Shortcuts", async () => {
+  const { model, effects } = fixture({ ...keys, drawn: true });
+  model.show("shortcuts");
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={model} bindings={bindings} />);
+  const target = "settings.shortcut.split";
+  const present = () => root.inspect().nodes.some(n => n.props.id === target);
+  expect(present()).toBe(true);
+  await event(root, find(root, "Search Commands").id, "input", { value: "xyz" });
+  await root.flush();
+  expect(present()).toBe(false);
+  expect(model.showRow(target)).toBe(true);
+  await root.flush();
+  expect(present()).toBe(true);
+  expect(effects.at(-1)).toEqual(["scroll", { section: target, reduceMotion: true }]);
+  root.dispose();
+  model.dispose();
+});
 const one = { extensions: [extension()] };
 const row = (id: string) => ({ type: "row", id, action: id });
 const model = (action: string) => ({ type: "speech", id: "m", action });

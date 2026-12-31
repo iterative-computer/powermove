@@ -1486,6 +1486,7 @@ function Shortcuts({
   model,
   bindings,
 }: {
+  key?: number;
   model: SettingsModel;
   bindings: SettingsPanelProps["bindings"];
 }) {
@@ -1791,7 +1792,7 @@ function SectionContent({
         <Extensions model={model} bindings={bindings} section={section} />
       )}
       {section === "shortcuts" && (
-        <Shortcuts model={model} bindings={bindings} />
+        <Shortcuts key={model.commandVisit} model={model} bindings={bindings} />
       )}
     </div>
   );
