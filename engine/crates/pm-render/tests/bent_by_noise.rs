@@ -22,15 +22,15 @@ fn solid(id: &str, fx: Value) -> Value {
     l
 }
 
-/// Reads its picture where its picture says.
-fn follow() -> DefinitionSnapshot {
-    let source = "#version 300 es\nprecision highp float;\nin vec2 v_st;\nuniform sampler2D u_tex;\nout vec4 o;\nvoid main(){ o = texture(u_tex, v_st + texture(u_tex, v_st).xy * .1); }";
+/// Reads its picture where `map` says.
+fn follow(id: &str, map: &str) -> DefinitionSnapshot {
+    let source = format!("#version 300 es\nprecision highp float;\nin vec2 v_st;\nuniform sampler2D u_tex, u_backdrop;\nout vec4 o;\nvoid main(){{ o = texture(u_tex, v_st + texture({map}, v_st).xy * .1); }}");
     serde_json::from_value(json!({
-        "id": "acme.follow", "kind": "effect", "version": 0, "origin": "local", "renderer": null,
+        "id": id, "kind": "effect", "version": 0, "origin": "local", "renderer": null,
         "glsl": { "source": source, "bodyLineOffset": 0,
             "bodyUtf16Len": source.len(), "bodyUtf8Len": source.len() },
         "params": [],
-        "flags": { "passes": 1, "keepOrig": false, "backdrop": false, "rawShader": true,
+        "flags": { "passes": 1, "keepOrig": false, "backdrop": map == "u_backdrop", "rawShader": true,
             "viewportSafe": false, "viewportPadding": [], "clamp": false }
     }))
     .unwrap()
@@ -49,7 +49,8 @@ fn project_of(layers: Vec<Value>) -> Value {
 fn bent(doc: &Value, expected: &[&str]) {
     let mut renderer = Renderer::headless().unwrap();
     let document = load(doc);
-    renderer.set_document_effects(&document, &[follow()]).unwrap();
+    let effects = [follow("acme.follow", "u_tex"), follow("acme.glass", "u_backdrop")];
+    renderer.set_document_effects(&document, &effects).unwrap();
     let say = |b: Bent| {
         let by = b.by.unwrap_or_else(|| "its shader".into());
         format!("{}/{}: {by}", b.composition, b.layer)
@@ -84,7 +85,21 @@ fn noise_is_followed_into_what_reads_it() {
     over["fx"] = json!([fx("acme.follow")]);
     let below = |fx| solid("s", json!([fx]));
     bent(&project_of(vec![over.clone(), below(fx("invert"))]), &[]);
-    bent(&project_of(vec![over, below(fx("grain"))]), &[follows]);
+    bent(&project_of(vec![over.clone(), below(fx("grain"))]), &[follows]);
+
+    let glass = solid("a", json!([fx("acme.glass")]));
+    bent(&project_of(vec![glass.clone(), below(fx("invert"))]), &[]);
+    let sees = "Ptest-root/a: acme.glass";
+    bent(&project_of(vec![glass.clone(), below(fx("grain"))]), &[sees]);
+    // Grain over all of it is nothing they see.
+    for reads in [over, glass.clone()] {
+        bent(&project_of(vec![below(fx("grain")), reads]), &[]);
+    }
+    // A group is drawn where the group is.
+    let mut held = below(fx("grain"));
+    held["group"] = json!("g");
+    let group = layer("g", "group", json!({}), 32.0, 18.0, 1.0);
+    bent(&project_of(vec![held, glass, group]), &[sees]);
 }
 
 /// There is nothing under a shader's noise: it is the picture.

@@ -15,7 +15,7 @@ use pm_vector::render::svg::SvgDocument;
 
 use super::{File, Locked, Media, Refusal, name};
 use crate::Stop;
-use crate::contract::{Asset, Hash, Sequence, limits, write_new};
+use crate::contract::{Asset, Hash, Sequence, leads_away, limits, write_new};
 use crate::reading::Reading;
 
 #[derive(Default)]
@@ -160,6 +160,9 @@ fn one(
 ) -> Result<Result<Sent, Refusal>, Stop> {
     let failed = |e: std::io::Error| Stop::Failed(format!("{}: {e}", name(path)));
     let refused = |why: String| Ok(Err(Refusal::Media { asset: name(path), why }));
+    if leads_away(path) {
+        return refused("it leads to other files".into());
+    }
     let mut head = Vec::new();
     std::fs::File::open(path)
         .and_then(|file| file.take(4096).read_to_end(&mut head))
@@ -206,7 +209,9 @@ fn reads(path: &Path, hash: &Hash, original: bool, files: &Path) -> Result<Readi
         return Reading::of(&files.join(hash.as_str()));
     }
     let link = crate::contract::part(files);
-    std::os::unix::fs::symlink(path, &link).map_err(|e| e.to_string())?;
+    std::path::absolute(path)
+        .and_then(|path| std::os::unix::fs::symlink(path, &link))
+        .map_err(|e| e.to_string())?;
     let sent = Reading::of(&link);
     let _ = std::fs::remove_file(&link);
     let sent = sent?;

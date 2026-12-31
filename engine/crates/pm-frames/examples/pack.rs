@@ -325,9 +325,7 @@ mod mac {
                     other => other,
                 };
                 let path = unpacked.join(format!("{n}.{ext}"));
-                if !path.is_file() {
-                    std::fs::write(&path, data).map_err(|e| failed(e.to_string()))?;
-                }
+                std::fs::write(&path, data).map_err(|e| failed(e.to_string()))?;
                 media.insert(record.id.to_string_lossy(), path);
             }
             container.project().clone()

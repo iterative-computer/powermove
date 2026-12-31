@@ -389,6 +389,27 @@ mod mac {
         println!("ok   a changed file stops");
     }
 
+    /// Media is found from where this runs, and a frame is a picture and no
+    /// list of others.
+    fn media_is_found_and_leads_nowhere() {
+        let dir = Dir::new("found");
+        dir.put("photo.png", std::fs::read(fixture("still-red.png")).unwrap());
+        let mut project = Project::new(vec![picture("photo", 160.0, 90.0)]);
+        project.asset("photo", "image", "photo.png".into());
+        let before = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir.0).unwrap();
+        let refused = project.refusals(&dir.0.join("out"));
+        std::env::set_current_dir(before).unwrap();
+        assert_eq!(refused, []);
+
+        let project = everything(&dir);
+        std::fs::copy(dir.0.join("frames.pmseq"), dir.0.join("shots/s_004.png")).unwrap();
+        let refused = project.refusals(&dir.0.join("out"));
+        let said: Vec<_> = refused.iter().map(ToString::to_string).collect();
+        assert_eq!(said, ["s_004.png: it leads to other files"]);
+        println!("ok   media is found and leads nowhere");
+    }
+
     fn effect(id: &str, body: &str) -> DefinitionSnapshot {
         let source = format!(
             "#version 300 es\nprecision highp float;\nin vec2 v_st;\nuniform sampler2D u_tex;\nout vec4 o;\n{body}"
@@ -522,6 +543,7 @@ mod mac {
     pub fn main() {
         a_folder_is_all_it_takes();
         a_changed_file_stops();
+        media_is_found_and_leads_nowhere();
         all_refusals_at_once();
         layers_of_extensions();
     }

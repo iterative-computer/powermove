@@ -90,14 +90,17 @@ Each is refused by name, or decides nothing in a folder that was packed:
 sent. When it can't tell, it says no.
 
 - 3D layers, scenes and models, and extension layers that draw a mesh.
-- An effect or shader whose noise decides *where* a picture is read.
+- An effect or shader whose noise decides *where* a picture is read, or by a
+  branch *whether* it is.
   `fract(sin(x) * 43758.5)` is another number on every graphics card. As grain
   nobody sees that, nor in which small letter an ASCII effect draws; as a
   displacement the picture bends another way. The compiled program is followed,
   not its name (`pm_glsl::noise`), so an extension's effect counts like a
   built-in one, whatever its settings are. So does one that is moved by a
-  picture with noise in it, from an earlier pass, effect or layer
-  (`Renderer::bent_by_noise`).
+  picture with noise in it, from an earlier pass, effect or layer, or from what
+  it sees beneath it (`Renderer::bent_by_noise`).
+  What isn't seen is noise that weighs two places read either way against each
+  other (`mix(texture(a), texture(b), noise)`): that counts as grain.
 - Clouds and patterns of such noise: noise smoothed between its points, and any
   in a shader layer, an extension's layer or a transition, where no picture
   lies under it. Grain that an effect lays over a picture is taken.
@@ -127,7 +130,20 @@ A reader treats the folder as a stranger's. `Folder::open` checks the version
 first, then that the manifest is written the one way it can be, every id, count
 and length against `contract::limits`, and every file against its hash. Names
 are hashes, never paths; links are refused; what is asked for and not listed is
-a named stop. Then:
+a named stop.
+
+No file in the folder opens another. The one kind of file by which the engine
+opens others, the list of an image sequence (`pm_media::image::sequence`), is
+refused as a file: a sequence is written in the manifest, and the reader makes
+the list itself. The rest stays shut in what reads it: an SVG and an SVG inside
+it draw no picture by address, a glTF model with an outside buffer or image is
+refused, FFmpeg skips a movie's outside tracks (`enable_drefs` is off) and is
+built for Linux with neither playlists nor any protocol but `file`, and GLSL has
+no `#include`. A LUT, an OBJ model and the laid-out text are read as they are,
+and name no file. Whoever adds a format that names others refuses it in
+`contract::leads_away`.
+
+Then:
 
 ```rust
 let sent = Sent::open(folder, work)?;        // work: an empty folder of your own
