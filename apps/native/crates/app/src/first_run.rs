@@ -2204,6 +2204,8 @@ pub fn gate(
     })
 }
 pub type Server = Arc<std::sync::Mutex<Option<pm_mcp::transport::LoopbackServer>>>;
+/// How long an interface asked for during setup waits for an agent's call.
+const SETUP_AGENT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 #[derive(Clone)]
 struct Library {
     plan: Plan,
@@ -2697,7 +2699,10 @@ impl Driver {
         if opening {
             return;
         }
-        let library = self.library.clone();
+        // Nothing on these steps says that an agent is waited for, or can stop
+        // it: the end of setup does both, and asks again.
+        let mut library = self.library.clone();
+        library.agent_wait = SETUP_AGENT_WAIT;
         let work = cx
             .background_executor()
             .spawn(async move { library.open(None) });
@@ -2721,9 +2726,12 @@ impl Driver {
                     driver.watch_interface(cx);
                 }
                 Err(error) => {
-                    crate::error_log::shared(cx)
-                        .borrow_mut()
-                        .push("Library", &format!("{error:#}"));
+                    // An agent at work is no failure of the library.
+                    if !error.is::<AgentWorking>() {
+                        crate::error_log::shared(cx)
+                            .borrow_mut()
+                            .push("Library", &format!("{error:#}"));
+                    }
                     // Setup goes on; its end tries the library again.
                     if let Some(asked) = request::take_request() {
                         driver.failed_interface(asked.number, cx);
