@@ -417,7 +417,7 @@ impl HeadlessRuntime {
             let export_jobs = self.tools.automation.lock().unwrap().export_jobs.clone();
             let drained = export_jobs.drain(export_jobs.limit);
             for failure in export_jobs.failures() {
-                eprintln!("Powermove host: an export its client left behind failed: {failure}");
+                eprintln!("Powermove host: an export ended without a file: {failure}");
             }
             drained
         } else {
