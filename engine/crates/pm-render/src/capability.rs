@@ -207,7 +207,7 @@ fn is_property(v: Option<&Node>) -> bool {
 /// without fonts (text and captions layers are listed: they need
 /// `Renderer::set_text_fonts`).
 pub fn unsupported(document: &Document, composition: &str) -> Vec<Unsupported> {
-    check(document, composition, None, None, false)
+    check(document, composition, None, None, false, MAC)
 }
 
 /// [`unsupported`] (with media facts when `assets` is given) for a renderer
@@ -222,7 +222,7 @@ pub fn unsupported_with_definitions(
     assets: Option<&dyn AssetResolver>,
     effects: &crate::effects::Effects,
 ) -> Vec<Unsupported> {
-    check(document, composition, assets, Some(effects), false)
+    check(document, composition, assets, Some(effects), false, MAC)
 }
 
 /// [`unsupported`] plus facts read from media headers through `assets`
@@ -233,7 +233,7 @@ pub fn unsupported_with_media(
     composition: &str,
     assets: &dyn AssetResolver,
 ) -> Vec<Unsupported> {
-    check(document, composition, Some(assets), None, false)
+    check(document, composition, Some(assets), None, false, MAC)
 }
 
 /// [`unsupported_with_media`] for a renderer with fonts configured
@@ -244,20 +244,22 @@ pub fn unsupported_with_fonts(
     composition: &str,
     assets: Option<&dyn AssetResolver>,
 ) -> Vec<Unsupported> {
-    check(document, composition, assets, None, true)
+    check(document, composition, assets, None, true, MAC)
 }
 
 /// The check for a renderer as configured: media facts when `assets` is
 /// given, effects, transitions, and extension layers against `effects`
 /// when the renderer holds definitions (`Effects::configured`), and text
-/// drawn when it has fonts. What the job engine, stills, and `pm-cli` route
-/// with (`Renderer::unsupported_with_media`).
+/// drawn when it has fonts; 3D when `metal`, on a device that takes the
+/// engine's own Metal shaders. What the job engine, stills, and `pm-cli`
+/// route with (`Renderer::unsupported_with_media`).
 pub fn unsupported_for(
     document: &Document,
     composition: &str,
     assets: Option<&dyn AssetResolver>,
     effects: Option<&crate::effects::Effects>,
     fonts: bool,
+    metal: bool,
 ) -> Vec<Unsupported> {
     check(
         document,
@@ -265,8 +267,12 @@ pub fn unsupported_for(
         assets,
         effects.filter(|e| e.configured()),
         fonts,
+        metal,
     )
 }
+
+/// What a renderer that nobody described runs on.
+const MAC: bool = cfg!(target_os = "macos");
 
 fn check(
     document: &Document,
@@ -274,6 +280,7 @@ fn check(
     assets: Option<&dyn AssetResolver>,
     effects: Option<&crate::effects::Effects>,
     fonts: bool,
+    metal: bool,
 ) -> Vec<Unsupported> {
     // One look at each media file per check (`media::StampFrame`).
     let _stamps = crate::media::StampFrame::begin();
@@ -317,7 +324,7 @@ fn check(
             continue;
         };
         check_composition(
-            root, &id, comp, sampled, assets, effects, fonts, &mut out, &mut stack,
+            root, &id, comp, sampled, assets, effects, fonts, metal, &mut out, &mut stack,
         );
     }
     out.into_iter().collect()
@@ -332,6 +339,7 @@ fn check_composition(
     assets: Option<&dyn AssetResolver>,
     effects: Option<&crate::effects::Effects>,
     fonts: bool,
+    metal: bool,
     out: &mut BTreeSet<Unsupported>,
     stack: &mut Vec<(String, bool)>,
 ) {
@@ -351,11 +359,7 @@ fn check_composition(
                         .unwrap_or_default();
                     match def.as_str() {
                         // 3D is drawn on the Mac only, so far.
-                        pm_eval::parenting::Role3d::OBJECT
-                        | crate::scene3d::legacy::SCENE3D_DEFINITION
-                        | crate::scene3d::legacy::OBJ_MODEL_DEFINITION
-                            if cfg!(not(target_os = "macos")) =>
-                        {
+                        def if !metal && is_3d(def, effects) => {
                             add(layer, Feature::LayerType("3D".into()));
                         }
                         pm_eval::parenting::Role3d::OBJECT => {
@@ -499,6 +503,24 @@ fn check_composition(
             });
         }
     }
+}
+
+/// Whether an extension layer of `definition` draws objects in space.
+fn is_3d(definition: &str, effects: Option<&crate::effects::Effects>) -> bool {
+    use pm_protocol::definitions::{DefinitionKind, LayerRenderer};
+    let of = |e: &crate::effects::Effects| {
+        let snapshot = e.get(DefinitionKind::Layer, definition);
+        matches!(
+            snapshot.and_then(|d| d.renderer.as_ref()),
+            Some(LayerRenderer::Mesh { .. })
+        )
+    };
+    matches!(
+        definition,
+        pm_eval::parenting::Role3d::OBJECT
+            | crate::scene3d::legacy::SCENE3D_DEFINITION
+            | crate::scene3d::legacy::OBJ_MODEL_DEFINITION
+    ) || effects.is_some_and(of)
 }
 
 /// Whether every native-only feature the document uses (the

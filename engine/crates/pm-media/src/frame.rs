@@ -13,11 +13,11 @@ use crate::error::Result;
 use crate::pool::SlotRef;
 use pm_protocol::color::{ColorDescription, Range, SampleAlignment, Subsampling, normalization};
 use pm_protocol::interop::{DecodedLayout, SurfaceFormat};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// The texture format of one imported plane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PlaneFormat {
     R8,
     Rg8,

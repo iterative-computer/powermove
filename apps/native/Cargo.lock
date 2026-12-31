@@ -6328,6 +6328,7 @@ dependencies = [
  "bindgen",
  "blake3",
  "encoding_rs",
+ "flate2",
  "half",
  "image",
  "libc",

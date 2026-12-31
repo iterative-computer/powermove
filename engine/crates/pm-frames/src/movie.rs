@@ -13,11 +13,10 @@ use pm_export::render::{
     JobError, Problem, Unrestricted, plan_export_for, run_export_into, sink_for,
 };
 use pm_export::{CardLacks, Delivered, Error};
-use pm_protocol::priority::ExportSettings;
 use pm_render::{ReadCause, Renderer};
 use sha2::{Digest, Sha256};
 
-use crate::Stop;
+use crate::{Sent, Stop};
 
 /// Why there is no video. The numbers are fixed: one that is no longer used is
 /// not given to something else.
@@ -39,6 +38,9 @@ pub enum Code {
     Damaged = 22,
     /// A source frame or sound that does not read for another reason.
     Unread = 23,
+    /// A file on the Mac isn't the one it was when the export was asked for.
+    /// Only the Mac that packs the folder can tell.
+    Changed = 24,
     Draw = 30,
     Sound = 31,
     /// No card that draws.
@@ -81,12 +83,19 @@ impl Stopped {
 
 impl From<Stop> for Stopped {
     fn from(stop: Stop) -> Self {
-        let code = match stop {
-            Stop::Folder(_) => Code::Folder,
-            Stop::CannotDraw(_) => Code::CannotDraw,
-            Stop::Failed(_) => Code::Draw,
+        let words = stop.to_string();
+        let (code, places) = match stop {
+            Stop::Cancelled => (Code::Cancelled, vec![]),
+            Stop::Folder(_) => (Code::Folder, vec![]),
+            Stop::NoFile(places) => (Code::NoFile, places),
+            Stop::CannotDraw(places) => (Code::CannotDraw, places),
+            Stop::Changed(_) => (Code::Changed, vec![]),
+            Stop::Failed(_) => (Code::Draw, vec![]),
         };
-        Self::new(code, stop.to_string())
+        Self {
+            places,
+            ..Self::new(code, words)
+        }
     }
 }
 
@@ -130,32 +139,19 @@ impl From<JobError> for Stopped {
     }
 }
 
-/// Makes the video of `folder` at `out`, as `settings` says. Sets `cancel`
-/// itself when nobody reads `tell` any more.
+/// Makes the video of `sent` at `out`. Sets `cancel` itself when nobody reads
+/// `tell` any more.
 pub fn make(
-    folder: &Path,
-    settings: ExportSettings,
+    sent: &Sent,
     out: &Path,
     mut renderer: Renderer,
     cancel: &AtomicBool,
     tell: &mut Lines<impl Write + Send>,
 ) -> Result<Delivered, Stopped> {
-    let mut job = crate::job(folder, &mut renderer)?;
-    job.settings = settings;
+    sent.equip(&mut renderer)?;
+    let mut job = sent.job.clone();
     job.destination = out.to_owned();
     let plan = plan_export_for(&job, &renderer)?;
-    if !plan.offline.is_empty() {
-        let names: Vec<_> = plan.offline.iter().map(|clip| clip.name.as_str()).collect();
-        let words = format!("no file for {}", names.join(", "));
-        let places = plan.offline.iter().map(|clip| Problem {
-            asset: Some(clip.asset.clone()),
-            ..Problem::default()
-        });
-        return Err(Stopped {
-            places: places.collect(),
-            ..Stopped::new(Code::NoFile, words)
-        });
-    }
     let sink = sink_for(&plan)?;
     tell.line(format_args!("frames {}", plan.spec.frames), cancel);
     let mut told = Instant::now();

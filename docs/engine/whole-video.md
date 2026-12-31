@@ -1,17 +1,17 @@
 # The whole video on Linux
 
-`pm-movie` makes the finished video, with sound, from a folder. It runs the
-export itself (`pm_export::render`): the frames, their conversion and dither,
-the mix, the timecode and the order are the ones a Mac's export has. Only the
-encoder, the container and the reader that checks the file are Linux's own
-(`pm_export::movie`).
+`pm-movie` makes the finished video, with sound, from the folder a Mac packed
+([sent-folder.md](sent-folder.md)) and nothing else. It runs the export itself (`pm_export::render`): the frames,
+their conversion and dither, the mix, the timecode and the order are the ones a
+Mac's export has. Only the encoder, the container and the reader that checks
+the file are Linux's own (`pm_export::movie`).
 
 ```sh
-pm-movie <folder> <settings.json> <out>
+pm-movie <folder> <out>
 ```
 
-`settings.json` is an `ExportSettings` (`pm-protocol`). The video appears at
-`<out>` once it is checked, or not at all. A file is never overwritten.
+The folder's manifest says what to make. The video appears at `<out>` once it is
+checked, or not at all. A file is never overwritten.
 
 ## What it makes
 
@@ -54,9 +54,10 @@ project finds the layer by it. One `stopped` line for every place, at most 64.
 | 11 | the settings do not go together |
 | 12 | only a Mac makes this format |
 | 20 | a layer cannot be drawn here, or its text was not sent |
-| 21 | a layer's file is not in the folder |
+| 21 | a layer's file is not in the folder, and nobody chose to go without it |
 | 22 | a source frame is damaged |
 | 23 | a source frame or sound does not read for another reason |
+| 24 | a file changed on the Mac since the export was asked for; only packing says it |
 | 30 | drawing failed |
 | 31 | mixing failed |
 | 40 | there is no card that draws |
@@ -92,11 +93,10 @@ loss (FFV1) in the same container, through the same path. That build is for
 tests and is never shipped.
 
 ```sh
-cargo run --example reference -- <folder> <settings.json> <mac>   # on a Mac
-pm-movie <folder> <settings.json> <out.mov>                       # on Linux
-ffmpeg -i <out.mov> -f rawvideo -pix_fmt nv12 - | cmp - <mac>.yuv
+cargo run --example pack -- <project.pmv> <root> --movie --planes   # on a Mac
+pm-movie <root>/sent/<name> <out.mp4>                               # on Linux
+ffmpeg -i <out.mp4> -f rawvideo -pix_fmt nv12 - | cmp - <root>/mac/<name>.yuv
 ```
 
-`reference` lays the folder's text out for these settings and writes what the
-Mac's encoder would be given: every frame's planes, and the mix as 32-bit
-floats.
+`--planes` writes what the Mac's encoder would be given for the project
+itself: every frame's planes, and the mix as 32-bit floats.
