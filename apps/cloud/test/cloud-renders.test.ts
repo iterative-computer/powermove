@@ -2,7 +2,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
 import { sha256Hex } from '@powermove/registry/git';
-import { cloudFiles, cloudRenders, creditLedger, projectMedia, storagePayments, workspaceMembers, workspaces } from '../src/db/schema';
+import { cloudFiles, cloudRenders, creditLedger, projectMedia, storageAccounts, storagePayments, stripeCustomers, workspaceMembers, workspaces } from '../src/db/schema';
 import { billingState, repayExtra, sweepHolds } from '../src/billing/ledger';
 import { said, studio, ENGINE, MOST } from './cloud-fixture';
 import { setClock, withData } from './db';
@@ -276,6 +276,10 @@ test('room for the video is kept from the start, and a render never buys any', (
   const { limit } = (await member.ask('GET', `/v2/workspaces/${s.workspace}/storage`)).body;
   await db.update(cloudFiles).set({ size: limit });
   expect(said(await s.press(member))[1]).toBe('storage_full');
+  // Room that was agreed to is room; nothing is paid for a render to have it.
+  await db.insert(stripeCustomers).values({ workspaceId: s.workspace, userId: s.owner.id, stripeCustomerId: 'cus' });
+  await db.insert(storageAccounts).values({ workspaceId: s.workspace, limitBytes: 1e12, limitBy: s.owner.id });
+  expect((await s.press(member)).status).toBe(200);
   expect(await db.$count(storagePayments)).toBe(0);
 }));
 

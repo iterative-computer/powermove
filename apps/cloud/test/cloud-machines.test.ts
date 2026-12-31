@@ -11,7 +11,7 @@ import { letGo } from '../src/cloud/files';
 import { said, studio, type Studio } from './cloud-fixture';
 import { setClock, withData } from './db';
 import { film, machine } from './machines';
-import { bytesOf } from './sync-fixture';
+import { bytesOf, settings } from './sync-fixture';
 
 afterEach(async () => withData((data) => setClock(data)));
 const state = async (s: Studio, id: string) => { const { state, attempt, failure } = await s.row(id); return [state, attempt, failure?.reason]; };
@@ -321,6 +321,21 @@ test('a suspended workspace’s renders end, and what they left stays for whoeve
   expect(await state(s, once)).toEqual(['failed', 0, 'no_access']);
   await s.later(40 * 86_400); await letGo(data.db); await s.go();
   expect((await s.kept()).map(({ sha256 }) => sha256)).toEqual([await sha256Hex(bytesOf('ordinary'))]);
+}));
+
+test('a long video comes in parts, and is read back before anyone has it', () => withData(async (data) => {
+  const s = await studio(data), long = film('x'.repeat(17 * 1024 * 1024)), id = await s.waiting(s.member, { settings: { ...settings, delivery: { ...settings.delivery, bitrateKbps: 100_000 } } });
+  await s.go();
+  const it = await s.boot(); await it.alive('checking', 1000);
+  // What came isn't what it said would come: nothing of it stays.
+  const lie = (await it.call('POST', '/uploads', { sha: 'a'.repeat(64), size: 40 })).body;
+  await it.call('PUT', `/uploads/${lie.id}/parts/1`, long.subarray(0, 40), { 'content-length': '40' });
+  expect(said(await it.call('POST', `/uploads/${lie.id}/finish`))).toEqual([422, 'hash_mismatch']);
+  const { id: upload } = await it.send(long);
+  expect((await it.finish(upload)).status).toBe(204);
+  expect((await s.member.ask('GET', s.at(id))).body).toMatchObject({ state: 'done', video: { sha256: await sha256Hex(long), size: long.length } });
+  const end = await s.member.request('GET', s.at(id, '/video'), undefined, { range: `bytes=${long.length - 3}-${long.length - 1}` });
+  expect([end.status, await end.text()]).toEqual([206, 'xxx']);
 }));
 
 test('half a video, half a file and what was sent for one render go at once', () => withData(async (data) => {

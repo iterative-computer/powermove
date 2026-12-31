@@ -56,8 +56,9 @@ export interface Settled { balance: number; /** What of so many bytes is past th
     lock, and before anything more is let in: since then storage can only have shrunk, so nobody pays for bytes they no
     longer keep, or for the time before they came. A run that was missed is made up by the next; one repeated finds no
     time has passed. What the balance can't pay isn't owed. */
-export async function settleStorage(tx: Db, workspaceId: string, used: number): Promise<Settled> {
-  const limit = await storageLimit(tx, workspaceId);
+export async function settleStorage(tx: Db, workspaceId: string, all: number): Promise<Settled> {
+  // What is there for renders in the cloud takes room, and goes by itself: it is never paid for as storage.
+  const limit = await storageLimit(tx, workspaceId), used = all - await cloudStored(tx, workspaceId);
   const [account] = rowsOf<{ days: string; past: string }>(await tx.execute(sql`update storage_accounts a set metered_at = greatest(was.metered_at, clock_timestamp()), past_bytes = ${limit >= INCLUDED ? sql`${pastPlan(used, limit)}::bigint` : sql`least(was.past_bytes, ${pastPlan(used, limit)}::bigint)`}
     from (select metered_at, past_bytes from storage_accounts where workspace_id = ${workspaceId}::uuid) was where a.workspace_id = ${workspaceId}::uuid returning a.past_bytes as past, extract(epoch from a.metered_at - was.metered_at) / 86400 as days`));
   const past = pastOf(limit, Number(account?.past ?? 0));
@@ -114,10 +115,12 @@ export class NeedsPayment extends V2Error {
 
 /** Whether a member may add bytes that leave `used` stored past the plan, `live` of it not held for deletion. What is held
     is paid for like the rest, but takes none of the room agreed to, so a clip can be swapped for another at the limit;
-    no more than once over, which bounds what can be charged. */
-export async function admitPastPlan(tx: Db, workspaceId: string, { before, used, live }: { before: number; used: number; live: number }, told: { used: number; limit: number; needed: number }): Promise<void> {
-  const onAero = await workspacePlan(tx, workspaceId) === 'aero', agreed = onAero ? await agreedBytes(tx, workspaceId) ?? 0 : 0, past = pastPlan(used, INCLUDED);
+    no more than once over, which bounds what can be charged. What comes for a `render` in the cloud needs that room too, and
+    is never paid for. */
+export async function admitPastPlan(tx: Db, workspaceId: string, { before, used, live, render }: { before: number; used: number; live: number; render: boolean }, told: { used: number; limit: number; needed: number }): Promise<void> {
+  const onAero = await workspacePlan(tx, workspaceId) === 'aero', agreed = onAero ? await agreedBytes(tx, workspaceId) ?? 0 : 0, past = pastPlan(used - await cloudStored(tx, workspaceId), INCLUDED);
   if (!onAero || live > INCLUDED + agreed || used > INCLUDED + 2 * agreed) throw syncError({ code: 'storage_full', ...told, limit: told.limit + agreed });
+  if (render) return;
   if ((await settleStorage(tx, workspaceId, before)).balance < monthNano(past)) throw new NeedsPayment(workspaceId, past, told);
   await tx.update(storageAccounts).set({ pastBytes: past }).where(eq(storageAccounts.workspaceId, workspaceId));
 }
@@ -300,7 +303,6 @@ export async function renewStorage(data: Data, env: CloudflareBindings): Promise
     try {
       const { past, open } = await data.tx(async (tx) => {
         await lockStorage(tx, workspaceId);
-        // What is there for renders in the cloud goes by itself, and never makes anyone buy more.
         const { used } = await usage(tx, workspaceId), settled = await settleStorage(tx, workspaceId, used), past = settled.past(used - await cloudStored(tx, workspaceId)), { balance } = settled;
         return { past: balance < monthNano(past) ? past : 0, open: await paymentUnderWay(tx, workspaceId) };
       });
@@ -341,7 +343,7 @@ export async function setStorageLimit(data: Data, env: CloudflareBindings, payer
 export async function extraStorage(db: Db, env: CloudflareBindings, workspaceId: string, userId: string, used: number) {
   const [account] = await db.select().from(storageAccounts).where(eq(storageAccounts.workspaceId, workspaceId)).limit(1);
   const [limit, balance, open, most, disputed] = [await agreedBytes(db, workspaceId) ?? 0, await storageBalance(db, workspaceId), await paymentUnderWay(db, workspaceId), await mostBytes(db, workspaceId), await storageDisputed(db, workspaceId)];
-  const past = pastOf(await storageLimit(db, workspaceId), account?.pastBytes ?? 0)(used), left = Math.max(0, balance - (account ? Math.floor(price(past, Math.max(0, Date.now() - account.meteredAt.getTime()) / 86_400_000)) : 0));
+  const past = pastOf(await storageLimit(db, workspaceId), account?.pastBytes ?? 0)(used - await cloudStored(db, workspaceId)), left = Math.max(0, balance - (account ? Math.floor(price(past, Math.max(0, Date.now() - account.meteredAt.getTime()) / 86_400_000)) : 0));
   return {
     limit, limitCents: monthlyCents(limit), stored: past, storedCents: monthlyCents(past), balanceCents: Math.round(left / NANO), most, centsPerGb: env.STRIPE_PRICE_STORAGE ? EXTRA_STORAGE.centsPerGb : null,
     paidUntil: past ? untilEmpty(left, past).toISOString() : null, disputed,

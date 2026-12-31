@@ -98,7 +98,7 @@ export async function storeSmall(data: Data, bucket: R2Bucket, sender: Sender, o
   const at = new Map((await data.tx(async (tx) => {
     const here = new Set(rowsOf<{ sha256: string }>(await tx.execute(sql`select c.sha256 from cloud_files c join ${rows(good.map(({ file, once }) => ({ sha256: file.sha256, once })), 'sha256 text, once boolean')} on r.sha256 = c.sha256
       and coalesce(c.render_id, c.workspace_id) = case when r.once then ${sender.id}::uuid else ${sender.workspaceId}::uuid end where c.by = ${sender.by} and c.attempt is null`)).map(({ sha256 }) => sha256));
-    await admit(tx, { projectId: null, workspaceId: sender.workspaceId, as: 'member' }, sender.by, { bytes: good.reduce((sum, { file }) => here.has(file.sha256) ? sum : sum + file.bytes.length, 0), back: 0 });
+    await admit(tx, { projectId: null, workspaceId: sender.workspaceId, as: 'member', render: { id: sender.id, attempt: null } }, sender.by, { bytes: good.reduce((sum, { file }) => here.has(file.sha256) ? sum : sum + file.bytes.length, 0), back: 0 });
     await open(tx);
     return keep(tx, sender, good.map(({ file, once }) => ({ sha256: file.sha256, size: file.bytes.length, once, key: newKey(), ready: false })));
   })).map((row) => [row.sha256, row]));

@@ -57,6 +57,7 @@ test('a render’s settings are the app’s for one video, and hold no path and 
 test('changing a workspace asks for something to change', () => {
   const { body } = W.Workspaces.Change.Req.shape;
   expect(body.parse({ proxiesOnly: true })).toEqual({ proxiesOnly: true });
+  expect(body.parse({ cloudOriginals: false })).toEqual({ cloudOriginals: false });
   expect(body.safeParse({}).success).toBe(false);
 });
 

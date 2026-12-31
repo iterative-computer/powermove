@@ -134,7 +134,7 @@ export async function start(data: Data, env: CloudflareBindings, caller: Caller,
     if (await before(tx)) return;
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`cloud-person:${userId}`}))`);
     if (await tx.$count(cloudRenders, and(eq(cloudRenders.by, userId), isNull(cloudRenders.endedAt))) >= limits.person) throw new V2Error(409, 'limit_reached', undefined, 'cloudRenders');
-    await admit(tx, { projectId: null, workspaceId, as: 'member' }, userId, { bytes: now.room, back: 0 });
+    await admit(tx, { projectId: null, workspaceId, as: 'member', render: { id, attempt: null } }, userId, { bytes: now.room, back: 0 });
     const { comp, commit, documentId, engine, extensions, settings } = asked;
     await tx.insert(cloudRenders).values({ id, workspaceId, projectId, by: userId, documentId, commit, comp, engine, settings, extensions, offCloud: [...new Set(asked.offCloud)], maximumNano: now.maximumNano, rate: drawnNano, seconds: now.seconds, expected: now.expected, frames: now.frames, room: now.room, expiresAt: sql`clock_timestamp() + ${sql.raw(`interval '${SEND_DAYS} days'`)}` });
     await holdFor(tx, { id, workspaceId, by: userId, maximumNano: now.maximumNano, engine }, unit, version);
