@@ -24,8 +24,8 @@
     sends = false;
     if (wrong && !still()) form?.animate({ translate: ['0', '-7px', '6px', '-4px', '2px', '0'] }, 320);
   }
-  /** Not on a phone held sideways, where the keyboard would hide what is asked. */
-  const focus = (el: HTMLInputElement) => { if (innerHeight > 420) el.focus(); };
+  /** Not on a phone: it brings no keyboard for a page that asks by itself, and an iPhone then ignores the first tap too. */
+  const focus = (el: HTMLInputElement) => { if (matchMedia('(hover: hover)').matches) el.focus(); };
   /** The page behind it comes into focus. */
   const leave = (gate: Element) => { const ground = getComputedStyle(gate).backgroundColor; return { duration: still() ? 0 : 340, css: (t: number) => { const e = t * t * (3 - 2 * t); return `-webkit-backdrop-filter:blur(${34 * e}px);backdrop-filter:blur(${34 * e}px);background:color-mix(in srgb, ${ground} ${100 * e}%, transparent)`; } }; };
   const shrink = (_: Element) => ({ duration: still() ? 0 : 200, css: (t: number) => `opacity:${t};transform:scale(${0.94 + t * 0.06})` });
@@ -39,7 +39,8 @@
       {#if asks === 'name'}<input id="answer" autocomplete="name" autocapitalize="words" maxlength="60" dir="auto" enterkeyhint="go" placeholder={bare ? question : null} required bind:value={text} use:focus />
       {:else}<input id="answer" type="password" autocomplete="current-password" maxlength="200" enterkeyhint="go" placeholder={bare ? question : null} required aria-invalid={!!wrong} bind:value={text} use:focus />{/if}
     {/key}
-    <button class="pill main" disabled={sends}>{asks === 'name' ? 'Continue as Guest' : 'Continue'}</button>
+    <!-- The cursor stays: a phone's keyboard would go, and the button with it, from under the finger. -->
+    <button class="pill main" disabled={sends} onmousedown={(e) => e.preventDefault()}>{asks === 'name' ? 'Continue as Guest' : 'Continue'}</button>
     {#if wrong}<p role="alert">{wrong}</p>{:else if cramped}<p class="calm" role="status">{ROOM}</p>{/if}
   </form>
 </div></div>

@@ -131,10 +131,10 @@
 </div>
 
 <style>
-  .film { position: relative; overflow: hidden; background: #000; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  .film { border-radius: inherit; position: relative; overflow: hidden; background: #000; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   .quiet { cursor: none; }
   .pen { cursor: crosshair; }
-  video, img, canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  video, img, canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border-radius: inherit; }
   /* Never cropped: only the hair that rounding leaves at an edge. */
   :global(.stage:fullscreen) :is(video, img, canvas) { object-fit: contain; }
   canvas { opacity: 0; transition: opacity .24s; pointer-events: none; }

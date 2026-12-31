@@ -17,6 +17,8 @@
 
   let track: HTMLDivElement, dock: HTMLDivElement;
   let hover = $state.raw<{ x: number; frame: number; note?: Said } | null>(null), finger = $state(false);
+  /** Opened, and told in the list by now: its card would only lie over what was drawn. */
+  let told = $state<string | null>(null);
   const away = $derived(over && !player.awake && !player.scrubbing && !hover && player.playing);
   const share = (frame: number) => (player.frames > 1 ? frame / (player.frames - 1) : 0);
   let width = $state(0), long = $state(0);
@@ -35,6 +37,7 @@
     let note: (typeof pins)[number]['note'] | undefined, least = 12;
     for (const { note: n, face } of pins) { const far = Math.abs(share(n.frame) * r.width - x); if (far < (face ? least : Math.min(least, 9))) { least = far; note = n; } }
     const frame = note ? note.frame : Math.round((x / r.width) * (player.frames - 1)), d = dock.getBoundingClientRect();
+    if (note?.id !== told) told = null;
     hover = { x: r.left - d.left + (note ? share(frame) * r.width : x), frame, ...(note && { note }) };
     return frame;
   }
@@ -49,7 +52,7 @@
     if (!player.scrubbing) return;
     player.scrubbing = false;
     // Letting go on a comment opens it.
-    if (hover?.note) onopen(hover.note); else if (goOn) player.play();
+    if (hover?.note) { onopen(hover.note); if (talks && !over) told = hover.note.id; } else if (goOn) player.play();
     if (finger) hover = null;
   }
   function key(e: KeyboardEvent) {
@@ -77,7 +80,7 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
 <div class="dock {over ? 'over' : 'glass'}" class:laid={over} class:away inert={away} bind:this={dock} bind:clientWidth={width} onmousedown={(e) => { if (!(e.target instanceof HTMLInputElement)) e.preventDefault(); }}>
-  {#if hover}
+  {#if hover && (!told || player.scrubbing)}
     <div class="peek" transition:rise style:left="{Math.min(Math.max(hover.x, half), width - half)}px">
       <div class="card over" class:noted={hover.note} style:width={hover.note ? `${Math.max(wide, 224) + 12}px` : null}>
         {#if strip && cell}<div class="frame" style:width="{wide}px" style:aspect-ratio="{strip.width} / {strip.height}" style:background-image="url({JSON.stringify(strip.src)})" style:background-size={cell.size} style:background-position={cell.at}></div>{/if}
@@ -94,7 +97,7 @@
   </button>
   <span class="clock figures">{clock(player.second)}</span>
   <div class="track" class:held={player.scrubbing} style:--dot={dot} bind:this={track} bind:clientWidth={long} role="slider" tabindex="0" aria-label="Time" aria-valuemin="0" aria-valuemax={Math.round(player.length)} aria-valuenow={player.second} aria-valuetext="{clock(player.second)} of {clock(player.length)}"
-    onpointerdown={grab} onpointermove={drag} onpointerup={drop} onpointercancel={drop} onpointerleave={() => !player.scrubbing && (hover = null)} onkeydown={key}>
+    onpointerdown={grab} onpointermove={drag} onpointerup={drop} onpointercancel={drop} onpointerleave={() => !player.scrubbing && (hover = told = null)} onkeydown={key}>
     <div class="line"><b class="done" style:transform="scaleX({player.part})"></b></div>
     {#each pins as { note: n, face } (n.id)}
       <i class="pin" class:lit={lit === n.id} class:peopled={face} style:left="{share(n.frame) * 100}%" transition:drip><b class="dot"></b>{#if face}<b class="stands" transition:drip><Face of={n.by} size={FACE} /></b>{/if}</i>

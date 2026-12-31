@@ -87,7 +87,7 @@ const parts = {
     const m = await open('forty'); say('dots where they would touch', !(await m.has('.pin .stands')) && (await m.locator('.dot').count()) > 30);
     await m.mouse.move(700, 20); await wait(300); say('and none of them orange', !(await colours(m)).includes(orange));
     const t = await m.locator('.track').boundingBox(), dot = await m.locator('.dot').nth(30).boundingBox(); await m.mouse.move(dot.x + dot.width / 2, t.y + t.height / 2); await wait(400); say('but the one pointed at', (await colours(m)).filter((c) => c === orange).length === 1);
-    await m.mouse.down(); await m.mouse.up(); say('pressed, its comment comes in sight', await m.till(() => { const r = document.querySelector('.one.near')?.getBoundingClientRect(), l = document.querySelector('.list').getBoundingClientRect(); return r && r.top >= l.top && r.bottom <= l.bottom && document.querySelector('.list').scrollTop > 0; }));
+    await m.mouse.down(); await m.mouse.up(); say('pressed, its comment comes in sight', await m.till(() => { const r = document.querySelector('.one.near')?.getBoundingClientRect(), l = document.querySelector('.list').getBoundingClientRect(); return r && r.top >= l.top && r.bottom <= l.bottom && document.querySelector('.list').scrollTop > 0; })); say('and its card gives way to it', await m.till(() => !document.querySelector('.peek')));
   },
   async writing() {
     const p = await open('demo');
