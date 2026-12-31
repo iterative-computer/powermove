@@ -36,6 +36,14 @@ export async function endReviews(tx: Db, where: SQL): Promise<void> {
     looks into it, and goes in the scheduled run once that is lifted. */
 export const endReviewsOf = (tx: Db, userId: string, workspaceId?: string) => endReviews(tx, sql`r.project_id is null and r.suspended_at is null and r.by = ${userId} ${workspaceId ? sql`and r.workspace_id = ${workspaceId}::uuid` : sql``}`);
 
+/** The links someone made of a project before it was in the cloud go along with it: from then on everyone in it reads them, and
+    they no longer end with their maker's place. */
+export async function shareReviews(tx: Db, userId: string, project: { id: string; workspaceId: string; documentId: string }): Promise<void> {
+  const mine = sql`r.project_id is null and r.ended_at is null and r.by = ${userId} and r.workspace_id = ${project.workspaceId}::uuid and r.document_id = ${project.documentId}`;
+  const went = rowsOf<{ id: string }>(await tx.execute(sql`update reviews r set project_id = ${project.id}::uuid where ${mine} returning r.id`)).map(({ id }) => id);
+  if (went.length) await linksChanged(tx, sql`r.id::text in ${list(went)}`);
+}
+
 /** Lets go of the files nothing at their link names any more. */
 export const dropUnused = (tx: Db, reviewId?: string) => tx.execute(sql`update review_files f set review_id = null where ${reviewId ? sql`f.review_id = ${reviewId}::uuid` : sql`f.review_id is not null`} and f.leased_until is null
   and not exists (select 1 from review_videos v where v.review_id = f.review_id and f.id in (v.file_id, v.poster_id, v.strip_id)) and not exists (select 1 from review_notes n where n.review_id = f.review_id and n.still_id = f.id)`);
