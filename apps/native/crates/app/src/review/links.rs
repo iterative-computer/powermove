@@ -352,9 +352,9 @@ pub fn review_story(story: &str, cx: &mut App) {
     let scene = Scene {
         document: document.clone(),
         comp: comp.to_string(),
-        size: ["width", "height"].map(|side| number(side) as u32 & !1),
+        size: ["w", "h"].map(|side| number(side) as u32 & !1),
         rate: [rate, 1],
-        frames: (number("duration") * f64::from(rate)).round().max(1.) as u32,
+        frames: (number("dur") * f64::from(rate)).round().max(1.) as u32,
         reads: as_ == "reader",
         ..Scene::default()
     };
