@@ -1720,6 +1720,10 @@ impl TimelineModel {
         Ok(())
     }
 
+    pub fn select_animator(&mut self, layer: String, animator: String) {
+        self.reveal.active_animator = Some((layer, animator));
+    }
+
     pub fn set_animator_open(&mut self, layer: &str, animator: &str, open: bool) -> Result<(), ModelError> {
         let key = (layer.to_owned(), animator.to_owned());
         if self.row_position(&RowId::Animator { layer_id: key.0.clone(), animator: key.1.clone() }).is_none() {
