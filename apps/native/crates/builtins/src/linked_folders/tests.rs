@@ -269,7 +269,7 @@ fn media_filed_elsewhere_by_the_person_is_not_added_again() {
     assert!(plan.is_empty(), "{plan:?}");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn the_watch_hears_a_new_file_and_a_rename() {
     let (_d, root) = temp();
@@ -277,7 +277,7 @@ fn the_watch_hears_a_new_file_and_a_rename() {
     let _watch = watch::Watch::new(&[root.clone()], 0.05, move |events| {
         let _ = tx.send(events);
     })
-    .expect("FSEvents stream");
+    .expect("folder watch");
     // FSEvents may report history from just before the stream started.
     std::thread::sleep(std::time::Duration::from_millis(300));
     wav(&root.join("new.wav"));
